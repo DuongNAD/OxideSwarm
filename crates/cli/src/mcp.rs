@@ -1579,13 +1579,15 @@ pub async fn call_tool_with_context(
     match name {
         "status" => status::tool_status(state, args).await,
         "workers" => workers::tool_workers(state, args).await,
-        "submit" => submit::tool_submit(state, args, ctx).await,
-        "shard" => shard::tool_shard(state, args, ctx).await,
-        "task_result" => task_result::tool_task_result(state, args, ctx).await,
+        // Box heavy async tool handlers so adding new MCP tools never inflates
+        // call_tool_with_context's combined future beyond a 2 MiB test stack.
+        "submit" => Box::pin(submit::tool_submit(state, args, ctx)).await,
+        "shard" => Box::pin(shard::tool_shard(state, args, ctx)).await,
+        "task_result" => Box::pin(task_result::tool_task_result(state, args, ctx)).await,
         "cancel" => cancel::tool_cancel(state, args).await,
-        "doctor" => doctor::tool_doctor(state, args).await,
+        "doctor" => Box::pin(doctor::tool_doctor(state, args)).await,
         "workspaces" => workspaces::tool_workspaces(state).await,
-        "mail_wait" => mail::tool_mail_wait(state, args, ctx).await,
+        "mail_wait" => Box::pin(mail::tool_mail_wait(state, args, ctx)).await,
         other => ToolCallResult::error(format!("Unknown tool: '{other}'")),
     }
 }
