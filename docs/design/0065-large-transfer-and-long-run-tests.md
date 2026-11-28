@@ -1,7 +1,7 @@
 # 0065: Tests for large transfers and long runs
 
-Status: Draft (plan; builds nothing; Q57 to Q59 are open)
-Created: 2026-11-14    Updated: 2026-11-14
+Status: Partial (TEST-24 and TEST-25 step 1 harnesses + Windows loopback records, PR 374 and PR 381; Q57–Q59 decided by owner 2026-11-19)
+Created: 2026-11-14    Updated: 2026-11-25
 
 ## Summary
 
@@ -107,8 +107,11 @@ move eight at a time.
 3. **Two machines.** The master runs on one machine, started for the run with a temporary `HOME`
    and ports that differ from any other cluster on the machine. Workers on other machines join it
    with a secret created for the run. The harness never uses `~/.oxideswarm` or the trial cluster.
-4. **Data.** Files are random bytes from a seeded generator. Both sides check them by BLAKE3
-   without keeping a second copy.
+4. **Data.** Files are random bytes from a seeded generator. Both ends check SHA-256 independently of the
+   code under test without keeping a second copy (`endurance.py` hashes at generation and the worker
+   task script hashes the staged sandbox payload again); store and cache ids (`master_blake3_ids`,
+   `worker_cache_blake3_ids`) record the matching-size object names found on disk and are not
+   recomputed in Python.
 5. **Samples.** `sample` runs on each machine. For each process the harness started, it records
    resident memory, open handles, threads and CPU time. It also records the sizes of the blob
    store, the worker cache, the sandbox base and the state directory. It reads open handles from
@@ -155,7 +158,7 @@ compares them with the bound of 4 MiB per round trip.
    - Every 30 minutes, cut one worker's link for 30 s through `throttle`.
    - Once an hour, submit a burst up to the queue cap (`master --max-queue-size`, set for the
      run).
-4. **Samples.** Every 60 s, the samples of D1 and one probe task, timed from submit to result.
+4. **Samples.** Every 60 s, the samples of D1; every 6 s by default (`--probe-interval`, or `--sample-interval` when smaller), one probe task, timed from submit to result.
 5. **Ledger.** The harness records every task it submits and the result it expects. At the end it
    checks that each task reached exactly one terminal state and counts the retries.
 6. **Pass.** These thresholds are starting values. The first record may change them, with the
@@ -167,7 +170,7 @@ compares them with the bound of 4 MiB per round trip.
    3. The blob store stays within its bound plus pinned bytes. The worker cache is within its
       bound after each task. When the cluster is idle, the sandbox base holds only the cache. The
       journal shrinks after each compaction.
-   4. The probe's p99 in the last hour is at most 1.5 times its p99 in the second hour.
+   4. Excluding probes overlapping fault windows `[t_s, end_s + 30 s]` (scaled down to a 5 s minimum only when `--fault-scale < 0.25`), with at least 30 clean probes per comparison window, the probe's p99 in the last hour is at most `max(1.5 * baseline_p99, 100 ms)`.
    5. After the stop, no process the harness started is left, and no task process tree remains.
 
 ### D4: Where it runs
@@ -220,20 +223,20 @@ the binary version it ran.
 
 | ID | Item | Files | Done when | Status |
 |---|---|---|---|---|
-| TEST-24 | Large-transfer harness and first records | `benchmarks/endurance/endurance.py` (`transfer`, `throttle`, `sample`), `benchmarks/endurance/README.md`, `tests/test_endurance_harness.py` | Records of T1 to T9 are committed for loopback and for two machines over LAN and a relay. Every failed check has its own item or regression test | Planned |
-| TEST-25 | Soak harness and a first 24-hour record | `benchmarks/endurance/endurance.py` (`soak`) | A 24-hour record on a Mac and two Windows machines is committed. It passes D3, or every failed check has its own item | Planned |
-| TEST-26 | Short run on a schedule in CI | `.github/workflows/ci.yml` | The job is green on two scheduled runs | Planned |
+| TEST-24 | Large-transfer harness and first records | `benchmarks/endurance/endurance.py` (`transfer`, `throttle`, `sample`), `benchmarks/endurance/README.md`, `tests/test_endurance_harness.py` | Records of T1 to T9 are committed for loopback and for two machines over LAN and a relay. Every failed check has its own item or regression test | Partial |
+| TEST-25 | Soak harness and a first 24-hour record | `benchmarks/endurance/endurance.py` (`soak`) | A 24-hour record on a Mac and two Windows machines is committed. It passes D3, or every failed check has its own item | Partial |
+| TEST-26 | Short run on a schedule in CI | `.github/workflows/ci.yml` | The job is green on two scheduled runs | Partial |
 
-## Decisions for the owner
+## Decisions (decided by owner 2026-11-19)
 
-The right column is a recommended default, not a decision. They are listed in
+The right column records the owner's decisions of 2026-11-19, listed in
 [ROADMAP.md](../ROADMAP.md) as Q57 to Q59.
 
-| ID | Question | Recommended default |
+| ID | Question | Decision |
 |---|---|---|
-| Q57 | Does the 24-hour soak run on the owner's three machines (a Mac and two Windows machines, awake on mains power), apart from the trial cluster? | Yes, one run over a weekend after 0.2.0 |
-| Q58 | If T5 shows that a dropped transfer sends the whole blob again, do uploads resume from the last chunk? That is a change to the master store and needs its own design record | Decide from the T5 and T9 records over a relay. Change nothing before them |
-| Q59 | Is 8 GiB the largest file of T1, or the size of a model the owner plans to run (design 0062)? | 8 GiB first. Add the model's size when design 0062 names one |
+| Q57 | Does the 24-hour soak run on the owner's three machines (a Mac and two Windows machines, awake on mains power), apart from the trial cluster? | Yes, decided by the owner on 2026-11-19: the 24-hour soak runs on the owner's three machines, now |
+| Q58 | If T5 shows that a dropped transfer sends the whole blob again, do uploads resume from the last chunk? That is a change to the master store and needs its own design record | Decided by the owner on 2026-11-19: decide from the T5 and T9 records over a relay; nothing changes before them |
+| Q59 | Is 8 GiB the largest file of T1, or the size of a model the owner plans to run (design 0062)? | Decided by the owner on 2026-11-19: 8 GiB first; add the model's size when design 0062 names one |
 
 ## Risks
 
@@ -248,3 +251,88 @@ The right column is a recommended default, not a decision. They are listed in
 - 2026-11-14: Draft created at the owner's request, after a progress check found that no test
   moves more than a few MiB through the blob path or runs for hours. It builds nothing. It adds
   TEST-24 to TEST-26 (Planned) and decisions Q57 to Q59.
+- 2026-11-19: TEST-24 step 1 Partial (pull request 374): added `benchmarks/endurance/endurance.py` (`transfer`,
+  `throttle`, `sample`, stdlib only), `benchmarks/endurance/README.md`, `tests/test_endurance_harness.py`
+  (`14/14`, wired into CI `agent-bridge`), and Windows `x86_64` loopback record
+  `benchmarks/endurance/results/2026-11-19-loopback-windows-amd64-intel-core-i5-14600kf.json`
+  (`7/7` passed across `T1` `1`/`3 GiB`, `T2` `20,000` files, `T3`, `T4`, `T6`, `T7` `2 Mbit/s`
+  `50 ms` RTT with `0` worker reaps over `2,164.6 s`, and `T8`; `T1 8 GiB`, `T2 100,000` files,
+  `T5`, `T9`, and two-machine `lan-tcp` / `lan-quic` / `quic-relay` remain for step 2).
+- 2026-11-19: TEST-25 step 1 Partial (pull request 381, rebased on `master` after PR 374 and updated after review): added `soak` subcommand of D3
+  to `benchmarks/endurance/endurance.py`, unit tests in `tests/test_endurance_harness.py`
+  (`20/20`), and 45-minute Windows `x86_64` loopback record
+  `benchmarks/endurance/results/2026-11-19-soak-45m-loopback-windows-amd64-intel-core-i5-14600kf.json`
+  (`6/6` checks passed over `2,704.22 s` across `2,185` submitted/unique master tasks, `0` multi-result tasks,
+  `0` submit failures, `4` real retries/orphan requeues from `GET /api/tasks` + master `INFO` logs [debug-only stale/late
+  drops unmeasured at `INFO`], `16/16` injected faults including master restart and journal compaction
+  `1,525,821 -> 24 B` / `801,453 -> 24 B`; per-process-lifetime master RSS `16.0 -> 35.5 MiB` [gen 0] and
+  `29.2 -> 40.3 MiB` [gen 1]; bounded idle stores and mid-run worker cache `<= 2,125.0 MiB` within pinned headroom;
+  fault-excluded clean probe p99 `130.85 -> 146.51 ms` [`14`/`16` samples, ratio `1.1197`]; `0` leftover PIDs
+  and `0` leftover task process trees; 24-hour 3-machine step 2 awaits an owner date).
+- 2026-11-19: TEST-25 remote-worker mode added (pull request 395, D4.3): added
+  `benchmarks/endurance/remote_soak.py`, `endurance.py soak --master-only`, and `worker-agent` with
+  out-of-band `--secret-file` (`load_file`-compatible hex parsing + permission warnings) and hardened
+  mutual HMAC-SHA256 control authentication (300 s timestamp + nonce replay check, `req_nonce` + `run_id`
+  response binding, `cmd_id` dedupe, `30 s` timeout + `8`-slot `503` cap, `1 MiB` reply cap,
+  `--orphan-timeout 15m`, 4-op allowlist, settings & `instance_id` validation), per-worker loopback
+  `ThrottleProxy`, master-clock-aligned remote sample/disk/clean-stop merging, `state:busy` connectivity
+  handling, `QueueFull` backoff, `README.md` D4.3 commands, and unit + loopback tests in
+  `tests/test_endurance_harness.py` (`TEST-25` stays Partial until the 24-hour soak record lands).
+- 2026-11-19: TEST-26 Partial (pull request 382, D4.2): added scheduled (`cron: "17 3 * * 1"`)
+  and `workflow_dispatch` job `endurance` on `ubuntu-latest` to `.github/workflows/ci.yml` (never on
+  pull requests, not a required check; pinned action commits) running `transfer` (`T1` `1 GiB`, `T2`
+  `20,000` files, `T4`, `T6`, `T7`, `T8`) and `45m` `soak` and uploading `endurance-records`; static
+  checks added in `tests/test_endurance_harness.py`; stays Partial until two scheduled runs pass.
+- 2026-11-20: TEST-25 Partial (Windows loopback 24h soak attempt stopped at `22.73 h` / `81,826.46 s`,
+  branch `win/test-25-24h-soak-record`): stopped early at owner decision with ~`1.27 h` remaining;
+  committed sanitized record
+  `benchmarks/endurance/results/2026-11-19-soak-24h-loopback-windows-amd64-intel-core-i5-14600kf.json`
+  (`rusty-grid 0.4.4` at `cfb0679`) assembled from preserved logs, live status, `/api/tasks`, periodic
+  snapshots, and idle disk/state captures: `63,059` unique master-logged results (`61,642` ok, `1,360`
+  cancelled `130`, `57` `60 s` watchdog timeouts `124` clustered in `06:30–06:31Z` and `10:33–11:55Z`
+  with `25–52 s` log gaps), `0` duplicates, `0` log-level `ERROR`/panics, `112` failovers, `27` orphan
+  requeues; idle `master-blobs` `4,244,637,442 B` (`<= 4 GiB`, `7,279` LRU evictions / `12,221` blobs),
+  idle worker caches `<= 2,105,542,715 B` (`<= 2 GiB`), `0` `.part`/`.tmp`/`.locks` leftovers, runtime
+  `journal.bin` compaction (`2,104,993 -> 54,043 B`), and `0` leftover processes; in-memory ledger SHA-256,
+  60 s `BackgroundSampler` means, `probe_samples` p99, and `fault_events_log` marked
+  `not_evaluated_due_to_early_stop`. Stays Partial pending the 3-machine run.
+- 2026-11-25: TEST-25 Partial (3-machine Stage C `S7` `lan-tcp` soak stopped at `17.81 h` / `17 h 48 m`,
+  branch `mac/test-25-s7-3machine-record`): Mac Apple M5 master + `win-case` + `win-dell` on PR `#395`
+  `d8cf052e` (`rusty-grid 0.4.4`, `--slots 2`, `--workspaces`, `max_queue_size=64`); `win-dell` departed
+  cleanly on schedule at `2026-11-24T21:30:33Z` (`13 h 40 m`) and `win-case` stopped at
+  `2026-11-25T01:38:43Z` (`17 h 48 m`) when its Windows Antigravity host restarted (not a product fault),
+  with the `0`-worker tail (`01:38:43Z`–`03:07:21Z`) excluded from the measured run. Committed sanitized
+  record `benchmarks/endurance/results/2026-11-24-soak-17h48m-lan-tcp-macos-arm64-to-windows-amd64.json`:
+  `49,355` unique master-logged results across `master-0..8.log` (`48,290` `0`, `1,065` `130`, `0` `124`
+  watchdog timeouts, `0` duplicates, `0` `ERROR`/panics across master or `49` worker logs; `123` failover
+  sweeps, `74` orphan requeue events / `134` tasks), `master-blobs` `4,255,124,429 B` (`<= 4 GiB`, `5,689`
+  eviction events / `9,542` blobs, `0` `.part`/`.tmp` leftovers), `journal.bin` compacted `1,123,749 -> 24 B`,
+  Mac master RSS `53.52 MiB` / `35` FDs (`01:48:24Z`), `win-dell` `oxideswarm.exe` RSS `25.5–26.8 MB` across
+  H1–H13, and `0` leftover processes (`5_clean_stop` passed). Stays Partial pending a full `24 h`
+  3-machine run.
+- 2026-11-26: TEST-102 (CI run `45821686282` on `034f5725`, `ubuntu-latest` `endurance (loopback)`):
+  short transfer suite (`T1,T2,T4,T6,T7,T8` `6/6` PASS) and 45-minute `--workspaces` soak finished cleanly
+  with checks `1_accounting` (`2,185/2,185`, `0` lost/dups/retries), `2_resource_plateau` (master RSS
+  `76.4 -> 92.6 MiB <= 109.9 MiB`, workers bounded), `3_disk_and_journal` (Linux `--workspaces` `0700`
+  verified, no `workspaces-w0` mode error — closing `TEST-90`; journal `1,503,065 -> 24 B` and
+  `790,063 -> 24 B`), `5_clean_stop`, and `6_fault_injection` (`16/16`) ALL PASS; only `4_probe_p99`
+  failed (`67.402 -> 330.897 ms`, ratio `4.9093 > 1.5`) despite no product latency growth (clean
+  baseline `n=14` median `32.38 ms`, `13/14` in `30.36–37.86 ms` + 1 sample `[12]=71.816 ms`; clean late
+  `n=16` median `31.28 ms` lower than baseline, last 6 probes `24.59–28.69 ms` mean `27.11 ms`, `14/16 <=
+  33.455 ms`, with only `[28]=369.801 ms` and `[37]=110.443 ms`). At `1` probe/min (`60 s`), `16` clean
+  samples made `p99` (`0.85*max + 0.15*second_max`) equal the single host jitter outlier on a tiny
+  `32–67 ms` baseline with no floor. Adjusted D3 #4 and #6.4:
+  - Decoupled default `--probe-interval 6s` (yielding `~140–160` clean probes/window in a 45 m CI soak) and
+    raised `min_samples_per_window` from `10` to `30`: at `160` clean samples, a single `369.8 ms` outlier
+    sits above the 99th percentile (`pos = 157.41`) and one `110.4 ms` tick yields `p99 ≈ 65 ms`.
+  - Added a `100 ms` floor (`max(1.5 * baseline, 100 ms)`): justified by the measured `45821686282` runner
+    noise on ~`32 ms` medians (`[12]=71.816 ms`, `+39.4 ms`; `[37]=110.443 ms`, `+79.2 ms`; `baseline_p99
+    = 67.402 ms -> 1.5x = 101.103 ms > 100 ms`), absorbing sub-`100 ms` jitter without masking any
+    `>= 101 ms` / `30 -> 200 ms` regression, while keeping `1.5x` strictly binding above `66.7 ms` baseline.
+  - Widened post-fault exclusion pad `fault_pad_s` from `15 s` to `30 s` (scaled to `>= 5 s` when
+    `fault_scale < 0.25`) to remove three specific post-fault recovery tails that occur after `end_s` is
+    stamped: (a) `worker_kill`, where `end_s` is recorded immediately upon spawning `new_pid` before the
+    restarted worker reconnects, orphaned tasks time out and fail over, and load queued during `2/3`
+    capacity drains; (b) `link_cut`, where `end_s` is recorded when `ThrottleProxy` unpauses before client
+    reconnect backoff, handshake, and failover drain finish; and (c) `queue_burst` / `master_restart`,
+    where `SOAK_QUEUE_FULL_BACKOFF_S` (`2.5 s`) retried load tasks and re-queued work drain after restart.
