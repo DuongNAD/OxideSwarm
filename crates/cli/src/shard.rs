@@ -3971,65 +3971,63 @@ mod tests {
         );
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn bug36_queued_shards_within_per_task_timeout_do_not_time_out() {
+    async fn spawn_mock_slot_server_connection(
+        slots: Arc<tokio::sync::Semaphore>,
+        cancels: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Result<MessageTransport<GridStream>, String> {
         use rusty_grid_core::protocol::WireCodec;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::net::TcpListener;
+        use std::sync::atomic::Ordering;
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let worker_slots = Arc::new(Semaphore::new(1));
-        let cancel_count = Arc::new(AtomicUsize::new(0));
-        let cancel_srv = Arc::clone(&cancel_count);
-
-        let srv_handle = tokio::spawn(async move {
-            loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    break;
-                };
-                let slots = Arc::clone(&worker_slots);
-                let cancels = Arc::clone(&cancel_srv);
-                tokio::spawn(async move {
-                    let mut transport =
-                        MessageTransport::with_codec(GridStream::Tcp(stream), WireCodec::Bincode);
-                    let Ok(Some(msg)) = transport.recv_msg::<ClientMessage>().await else {
-                        return;
-                    };
-                    match msg {
-                        ClientMessage::SubmitTask { task, .. } => {
-                            let _slot = slots.acquire().await.unwrap();
-                            // Simulated execution is well within per_task_timeout_secs (4s < 10s),
-                            // while 4 queued shards on 1 slot take 16s > 10s end-to-end.
-                            tokio::time::sleep(Duration::from_secs(4)).await;
-                            let _ = transport
-                                .send_msg(&ClientResponse::TaskCompleted {
-                                    task_id: task.id,
-                                    result: TaskResult::success(
-                                        Uuid::nil(),
-                                        task.id,
-                                        Bytes::new(),
-                                        4000,
-                                        false,
-                                    ),
-                                })
-                                .await;
-                        }
-                        ClientMessage::CancelTask { task_id } => {
-                            cancels.fetch_add(1, Ordering::AcqRel);
-                            let _ = transport
-                                .send_msg(&ClientResponse::TaskCancelled {
-                                    task_id,
-                                    success: true,
-                                })
-                                .await;
-                        }
-                        _ => {}
-                    }
-                });
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let mut transport =
+                MessageTransport::with_codec(GridStream::Mock(server_io), WireCodec::Bincode);
+            let Ok(Some(msg)) = transport.recv_msg::<ClientMessage>().await else {
+                return;
+            };
+            match msg {
+                ClientMessage::SubmitTask { task, .. } => {
+                    let _slot = slots.acquire().await.unwrap();
+                    // Simulated execution is well within per_task_timeout_secs (4s < 10s),
+                    // while 4 queued shards on 1 slot take 16s > 10s end-to-end.
+                    tokio::time::sleep(Duration::from_secs(4)).await;
+                    let _ = transport
+                        .send_msg(&ClientResponse::TaskCompleted {
+                            task_id: task.id,
+                            result: TaskResult::success(
+                                Uuid::nil(),
+                                task.id,
+                                Bytes::new(),
+                                4000,
+                                false,
+                            ),
+                        })
+                        .await;
+                }
+                ClientMessage::CancelTask { task_id } => {
+                    cancels.fetch_add(1, Ordering::AcqRel);
+                    let _ = transport
+                        .send_msg(&ClientResponse::TaskCancelled {
+                            task_id,
+                            success: true,
+                        })
+                        .await;
+                }
+                _ => {}
             }
         });
+        Ok(MessageTransport::with_codec(
+            GridStream::Mock(client_io),
+            WireCodec::Bincode,
+        ))
+    }
 
+    #[tokio::test(start_paused = true)]
+    async fn bug36_queued_shards_within_per_task_timeout_do_not_time_out() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let worker_slots = Arc::new(Semaphore::new(1));
+        let cancel_count = Arc::new(AtomicUsize::new(0));
         let wid = Uuid::new_v4();
         let workers = vec![sample_worker(
             "slot-1",
@@ -4055,14 +4053,12 @@ mod tests {
             },
             reqs,
         );
-        let connect = Arc::new(move || async move {
-            let stream = tokio::net::TcpStream::connect(addr)
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok(MessageTransport::with_codec(
-                GridStream::Tcp(stream),
-                WireCodec::Bincode,
-            ))
+        let slots_for_connect = Arc::clone(&worker_slots);
+        let cancel_for_connect = Arc::clone(&cancel_count);
+        let connect = Arc::new(move || {
+            let slots = Arc::clone(&slots_for_connect);
+            let cancels = Arc::clone(&cancel_for_connect);
+            async move { spawn_mock_slot_server_connection(slots, cancels).await }
         });
 
         // Whole-run client wait budget defaults to N * per_task_timeout_secs + DEFAULT_WAIT_MARGIN_SECS.
@@ -4083,7 +4079,6 @@ mod tests {
             connect,
         )
         .await;
-        srv_handle.abort();
 
         let completed = execs
             .iter()
@@ -4107,61 +4102,10 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn bug36_explicit_wait_secs_caps_whole_shard_run() {
-        use rusty_grid_core::protocol::WireCodec;
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::net::TcpListener;
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
         let worker_slots = Arc::new(Semaphore::new(1));
         let cancel_count = Arc::new(AtomicUsize::new(0));
-        let cancel_srv = Arc::clone(&cancel_count);
-
-        let srv_handle = tokio::spawn(async move {
-            loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    break;
-                };
-                let slots = Arc::clone(&worker_slots);
-                let cancels = Arc::clone(&cancel_srv);
-                tokio::spawn(async move {
-                    let mut transport =
-                        MessageTransport::with_codec(GridStream::Tcp(stream), WireCodec::Bincode);
-                    let Ok(Some(msg)) = transport.recv_msg::<ClientMessage>().await else {
-                        return;
-                    };
-                    match msg {
-                        ClientMessage::SubmitTask { task, .. } => {
-                            let _slot = slots.acquire().await.unwrap();
-                            tokio::time::sleep(Duration::from_secs(4)).await;
-                            let _ = transport
-                                .send_msg(&ClientResponse::TaskCompleted {
-                                    task_id: task.id,
-                                    result: TaskResult::success(
-                                        Uuid::nil(),
-                                        task.id,
-                                        Bytes::new(),
-                                        4000,
-                                        false,
-                                    ),
-                                })
-                                .await;
-                        }
-                        ClientMessage::CancelTask { task_id } => {
-                            cancels.fetch_add(1, Ordering::AcqRel);
-                            let _ = transport
-                                .send_msg(&ClientResponse::TaskCancelled {
-                                    task_id,
-                                    success: true,
-                                })
-                                .await;
-                        }
-                        _ => {}
-                    }
-                });
-            }
-        });
-
         let wid = Uuid::new_v4();
         let workers = vec![sample_worker(
             "slot-1",
@@ -4187,14 +4131,12 @@ mod tests {
             },
             reqs,
         );
-        let connect = Arc::new(move || async move {
-            let stream = tokio::net::TcpStream::connect(addr)
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok(MessageTransport::with_codec(
-                GridStream::Tcp(stream),
-                WireCodec::Bincode,
-            ))
+        let slots_for_connect = Arc::clone(&worker_slots);
+        let cancel_for_connect = Arc::clone(&cancel_count);
+        let connect = Arc::new(move || {
+            let slots = Arc::clone(&slots_for_connect);
+            let cancels = Arc::clone(&cancel_for_connect);
+            async move { spawn_mock_slot_server_connection(slots, cancels).await }
         });
 
         let wait_secs = resolve_run_wait_secs(
@@ -4217,7 +4159,6 @@ mod tests {
             connect,
         )
         .await;
-        srv_handle.abort();
 
         let completed = execs
             .iter()

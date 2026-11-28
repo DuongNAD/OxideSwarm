@@ -1887,22 +1887,35 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn bug36_queued_matrix_cells_within_per_task_timeout_do_not_time_out() {
         use rusty_grid_core::protocol::WireCodec;
-        use tokio::net::TcpListener;
 
         async fn run_with_budget(explicit_wait_secs: Option<u64>) -> (usize, usize, Vec<String>) {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
             let worker_slots = Arc::new(Semaphore::new(1));
 
-            let srv_handle = tokio::spawn(async move {
-                loop {
-                    let Ok((stream, _)) = listener.accept().await else {
-                        break;
-                    };
-                    let slots = Arc::clone(&worker_slots);
+            let w = worker("w-1", &["c1", "c2", "c3", "c4"], false);
+            let spec = MatrixSpec::parse(&["tag=c1,c2,c3,c4".to_string()], 64).unwrap();
+            let cells = expand_cells(&spec, &Placement::default(), true).unwrap();
+            let per_task_timeout_secs = 10u64;
+            let reqs = TaskRequirements::new(1, 0, false, per_task_timeout_secs);
+            let placeability = check_placeability(&cells, std::slice::from_ref(&w), &reqs, false);
+            let placeable_count = placeability.iter().filter(|r| r.is_none()).count();
+            let tpl = Task::new(
+                TaskSpec::Command {
+                    program: "echo".to_string(),
+                    args: vec![],
+                    env: HashMap::new(),
+                    working_dir: None,
+                    stdin: None,
+                },
+                reqs,
+            );
+            let slots_for_connect = Arc::clone(&worker_slots);
+            let connect = Arc::new(move || {
+                let slots = Arc::clone(&slots_for_connect);
+                async move {
+                    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
                     tokio::spawn(async move {
                         let mut transport = MessageTransport::with_codec(
-                            GridStream::Tcp(stream),
+                            GridStream::Mock(server_io),
                             WireCodec::Bincode,
                         );
                         let Ok(Some(msg)) = transport.recv_msg::<ClientMessage>().await else {
@@ -1925,34 +1938,11 @@ mod tests {
                                 .await;
                         }
                     });
+                    Ok(MessageTransport::with_codec(
+                        GridStream::Mock(client_io),
+                        WireCodec::Bincode,
+                    ))
                 }
-            });
-
-            let w = worker("w-1", &["c1", "c2", "c3", "c4"], false);
-            let spec = MatrixSpec::parse(&["tag=c1,c2,c3,c4".to_string()], 64).unwrap();
-            let cells = expand_cells(&spec, &Placement::default(), true).unwrap();
-            let per_task_timeout_secs = 10u64;
-            let reqs = TaskRequirements::new(1, 0, false, per_task_timeout_secs);
-            let placeability = check_placeability(&cells, std::slice::from_ref(&w), &reqs, false);
-            let placeable_count = placeability.iter().filter(|r| r.is_none()).count();
-            let tpl = Task::new(
-                TaskSpec::Command {
-                    program: "echo".to_string(),
-                    args: vec![],
-                    env: HashMap::new(),
-                    working_dir: None,
-                    stdin: None,
-                },
-                reqs,
-            );
-            let connect = Arc::new(move || async move {
-                let stream = tokio::net::TcpStream::connect(addr)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                Ok(MessageTransport::with_codec(
-                    GridStream::Tcp(stream),
-                    WireCodec::Bincode,
-                ))
             });
 
             let wait_secs =
@@ -1968,7 +1958,6 @@ mod tests {
                 connect,
             )
             .await;
-            srv_handle.abort();
 
             let completed = execs
                 .iter()
