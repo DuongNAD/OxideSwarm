@@ -433,6 +433,14 @@ impl Drop for Session {
     }
 }
 
+#[cfg(feature = "p2p")]
+fn p2p_target_display(ticket: &str) -> String {
+    match rusty_grid_core::transport::parse_p2p_ticket(ticket) {
+        Ok(addr) => format!("iroh://{}", addr.id),
+        Err(_) => "p2p:<invalid-ticket>".to_string(),
+    }
+}
+
 impl WorkerClient {
     /// True when a plain TCP address (or `auto` discovery) is configured next to a P2P ticket.
     #[cfg(feature = "p2p")]
@@ -448,7 +456,8 @@ impl WorkerClient {
     /// again, while its LAN address still does.
     pub(super) async fn establish_stream(&self) -> GridResult<(WorkerStreamMode, String)> {
         #[cfg(feature = "p2p")]
-        if self.config.p2p_ticket.is_some() {
+        if let Some(ticket) = self.config.p2p_ticket.as_deref() {
+            let p2p_target = p2p_target_display(ticket);
             return match self.establish_p2p().await {
                 Ok(established) => {
                     self.p2p_failures.store(0, Ordering::Relaxed);
@@ -460,16 +469,24 @@ impl WorkerClient {
                         error!(
                             worker_id = %self.worker_id,
                             failures,
+                            master = %p2p_target,
                             error = %e,
                             "The P2P ticket keeps failing; the Master probably restarted with a new identity (copy its current ticket)"
                         );
                     }
                     if !self.has_tcp_fallback() {
+                        warn!(
+                            worker_id = %self.worker_id,
+                            error = %e,
+                            master = %p2p_target,
+                            "P2P connect failed; no TCP fallback address configured"
+                        );
                         return Err(e);
                     }
                     warn!(
                         error = %e,
-                        master = %self.config.master_addr,
+                        master = %p2p_target,
+                        tcp_fallback = %self.config.master_addr,
                         "P2P connect failed; falling back to the Master's TCP address"
                     );
                     self.establish_tcp().await
@@ -494,7 +511,8 @@ impl WorkerClient {
     ) -> GridResult<(WorkerStreamMode, String)> {
         let node_addr = rusty_grid_core::transport::parse_p2p_ticket(ticket_str)
             .map_err(|e| GridError::Config(format!("Invalid P2P ticket: {e}")))?;
-        info!("Connecting to Master via P2P NAT Traversal (iroh QUIC)...");
+        let p2p_target = format!("iroh://{}", node_addr.id);
+        info!(master = %p2p_target, "Connecting to Master via P2P NAT Traversal (iroh QUIC)...");
 
         let mut ep_guard = self.p2p_endpoint.lock().await;
         let (endpoint, is_cached) = match ep_guard.as_ref() {
@@ -1067,14 +1085,12 @@ impl WorkerClient {
                                 self.heartbeat_tracker.record_ack(timestamp, current_epoch_secs());
                             }
                             MasterMessage::Shutdown { reason, .. } => {
-                                // The Master is going away, not telling this worker to quit: say
-                                // goodbye and reconnect (the supervisor waits for it to come back).
+                                // The Master is going away (not the worker): keep `farewell = None`
+                                // so we close cleanly without sending `WorkerMessage::Disconnecting`,
+                                // preserving any `SESSION_RESUME` tasks/outbox without triggering
+                                // evacuation on the master.
                                 warn!(reason = %reason, "Master announced its shutdown; disconnecting and waiting for it to return");
                                 self.master_shutdown_announced = true;
-                                farewell = Some(WorkerMessage::Disconnecting {
-                                    worker_id,
-                                    reason: "Master ordered shutdown".into(),
-                                });
                                 break Err(GridError::ConnectionClosed);
                             }
                             MasterMessage::AssignTask { task } => {
@@ -1165,7 +1181,23 @@ impl WorkerClient {
                 // External shutdown signal
                 res = shutdown_rx.changed() => {
                     if res.is_ok() && *shutdown_rx.borrow() {
-                        let reason = current_evacuation_reason()
+                        let evac_reason = current_evacuation_reason();
+                        if evac_reason.is_none() {
+                            let drained = self
+                                .drain_active_tasks_for_shutdown(Duration::from_secs(2))
+                                .await;
+                            if drained > 0 {
+                                let flush_deadline =
+                                    tokio::time::Instant::now() + Duration::from_millis(500);
+                                while session.data_tx.capacity() < session.data_tx.max_capacity()
+                                    && !session.data_tx.is_closed()
+                                    && tokio::time::Instant::now() < flush_deadline
+                                {
+                                    tokio::time::sleep(Duration::from_millis(5)).await;
+                                }
+                            }
+                        }
+                        let reason = evac_reason
                             .unwrap_or_else(|| "Graceful worker shutdown".to_string());
                         info!(worker_id = %worker_id, reason = %reason, "Worker shutdown initiated; notifying Master");
                         farewell = Some(WorkerMessage::Disconnecting {
