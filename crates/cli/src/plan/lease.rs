@@ -15,9 +15,9 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    load_plan_for_snapshot, path_matches_pattern, paths_overlap, resolve_git_base_ref,
-    validate_task_id, LeaseRecord, PlanFile, PlanTask, TaskStatus, DEFAULT_PLAN_PATH,
-    LEASE_REF_PREFIX,
+    git_show_plan, load_plan_for_snapshot, path_matches_pattern, paths_overlap, read_lease_entries,
+    resolve_git_base_ref, validate_task_id, LeaseRecord, PlanFile, PlanTask, TaskStatus,
+    DEFAULT_PLAN_PATH, LEASE_REF_PREFIX,
 };
 
 /// Default lease lifetime in minutes (design 0111, D3.3).
@@ -315,40 +315,23 @@ fn read_lease_ref_prefix(
     repo_dir: &Path,
     prefix: &str,
 ) -> Result<BTreeMap<String, LeaseRefEntry>, String> {
-    let fmt = "%(refname)%1f%(objectname)%1f%(contents)%1e";
-    let raw = run_git_checked(repo_dir, &["for-each-ref", "--format", fmt, prefix])?;
-    let mut map = BTreeMap::new();
-    for rec in raw.split('\x1e') {
-        if rec.trim().is_empty() {
-            continue;
-        }
-        let mut parts = rec.splitn(3, '\x1f');
-        let (Some(refname), Some(oid), Some(body)) = (parts.next(), parts.next(), parts.next())
-        else {
-            continue;
-        };
-        let Some(task_id) = refname.trim().strip_prefix(prefix) else {
-            continue;
-        };
-        let oid = oid.trim().to_string();
-        if oid.is_empty() {
-            continue;
-        }
-        if let Ok(mut record) = toml::from_str::<LeaseRecord>(body) {
-            if record.task_id.is_empty() {
-                record.task_id = task_id.to_string();
-            }
-            map.insert(
-                task_id.to_string(),
+    // One reader for snapshot and claim (bounded body, valid task ids, entry cap); the claim path
+    // keeps unbounded `owned_paths` so the overlap check is never weakened.
+    let entries = read_lease_entries(repo_dir, prefix, false)
+        .ok_or_else(|| format!("git for-each-ref {prefix} failed"))?;
+    Ok(entries
+        .into_iter()
+        .map(|(task_id, (oid, record))| {
+            (
+                task_id.clone(),
                 LeaseRefEntry {
-                    task_id: task_id.to_string(),
+                    task_id,
                     oid,
                     record,
                 },
-            );
-        }
-    }
-    Ok(map)
+            )
+        })
+        .collect())
 }
 
 /// Fetches `refs/oxideswarm/lease/*` from `remote` into a tracking namespace
@@ -360,7 +343,7 @@ pub fn sync_remote_leases(
 ) -> Result<BTreeMap<String, LeaseRefEntry>, String> {
     let remote = validate_remote_name(remote)?;
     let pattern = format!("{LEASE_REF_PREFIX}*");
-    let listed = run_git_checked(repo_dir, &["ls-remote", &remote, &pattern])?;
+    let listed = run_git_checked(repo_dir, &["ls-remote", "--", &remote, &pattern])?;
     let track_prefix = remote_lease_prefix(&remote);
 
     if listed.trim().is_empty() {
@@ -383,7 +366,7 @@ pub fn sync_remote_leases(
     let refspec = format!("+{LEASE_REF_PREFIX}*:{track_prefix}*");
     run_git_checked(
         repo_dir,
-        &["fetch", "--prune", "--no-tags", &remote, &refspec],
+        &["fetch", "--prune", "--no-tags", "--", &remote, &refspec],
     )?;
     read_lease_ref_prefix(repo_dir, &track_prefix)
 }
@@ -417,19 +400,19 @@ fn load_plan_for_lease_ops(
     base_override: Option<&str>,
 ) -> Result<PlanFile, String> {
     if plan_path.is_some() {
-        return load_plan_for_snapshot(repo_dir, plan_path, None);
+        return load_plan_for_snapshot(repo_dir, plan_path, None).map(|(plan, _)| plan);
     }
     if let Some(base) = base_override {
         let base = validate_git_token(base, "base")?;
         let remote_ref = format!("{remote}/{base}");
         let _ = Command::new("git")
-            .args(["fetch", "--no-tags", remote, &base])
+            .args(["fetch", "--no-tags", "--", remote, &base])
             .current_dir(repo_dir)
             .output();
         if let Some(resolved) = resolve_git_base_ref(repo_dir, &remote_ref)
             .or_else(|| resolve_git_base_ref(repo_dir, &base))
         {
-            if let Ok(plan) = load_plan_for_snapshot(repo_dir, None, Some(&resolved)) {
+            if let Ok((plan, _)) = load_plan_for_snapshot(repo_dir, None, Some(&resolved)) {
                 return Ok(plan);
             }
         }
@@ -439,19 +422,19 @@ fn load_plan_for_lease_ops(
     let head_hint = resolve_git_base_ref(repo_dir, &format!("{remote}/HEAD"))
         .or_else(|| resolve_git_base_ref(repo_dir, &format!("{remote}/master")))
         .or_else(|| resolve_git_base_ref(repo_dir, "HEAD"));
-    if let Ok(initial) = load_plan_for_snapshot(repo_dir, None, head_hint.as_deref()) {
+    if let Ok((initial, _)) = load_plan_for_snapshot(repo_dir, None, head_hint.as_deref()) {
         let base = initial.project.base.clone();
         if validate_git_token(&base, "project.base").is_ok() {
             let _ = Command::new("git")
-                .args(["fetch", "--no-tags", remote, &base])
+                .args(["fetch", "--no-tags", "--", remote, &base])
                 .current_dir(repo_dir)
                 .output();
             let remote_ref = format!("{remote}/{base}");
             if let Some(resolved) = resolve_git_base_ref(repo_dir, &remote_ref)
                 .or_else(|| resolve_git_base_ref(repo_dir, &base))
             {
-                let spec = format!("{resolved}:{DEFAULT_PLAN_PATH}");
-                if let Ok(text) = run_git_checked(repo_dir, &["show", &spec]) {
+                // Size-checked before the content is read, like every other plan read.
+                if let Some(text) = git_show_plan(repo_dir, &resolved).map_err(|e| e.message)? {
                     return super::parse_plan(&text);
                 }
             }
@@ -488,7 +471,7 @@ fn rollback_pushed_lease(repo_dir: &Path, remote: &str, refname: &str, pushed_oi
     let force_arg = format!("--force-with-lease={refname}:{pushed_oid}");
     let delete_spec = format!(":{refname}");
     let _ = Command::new("git")
-        .args(["push", &force_arg, remote, &delete_spec])
+        .args(["push", &force_arg, "--", remote, &delete_spec])
         .current_dir(repo_dir)
         .output();
     delete_local_ref_if_present(repo_dir, refname);
@@ -597,11 +580,16 @@ pub fn claim_task_at(
         .clone()
         .unwrap_or_else(|| format!("{DEFAULT_BRANCH_PREFIX}{}", task.id));
     let wt_path = if opts.create_worktree {
-        Some(default_worktree_path(
-            repo_dir,
-            opts.worktree_root.as_deref(),
-            &task.id,
-        ))
+        // A relative root is taken from the repository directory, where git runs `worktree add`,
+        // so `create_dir_all` and git agree on one location.
+        let root = opts.worktree_root.as_deref().map(|r| {
+            if r.is_absolute() {
+                r.to_path_buf()
+            } else {
+                repo_dir.join(r)
+            }
+        });
+        Some(default_worktree_path(repo_dir, root.as_deref(), &task.id))
     } else {
         None
     };
@@ -629,18 +617,20 @@ pub fn claim_task_at(
         None => {
             // Create-only push: never pass `--force`, so concurrent claims race atomically on the
             // remote ref creation check.
-            run_git_checked(repo_dir, &["push", &remote, &push_spec])
+            run_git_checked(repo_dir, &["push", "--", &remote, &push_spec])
                 .map_err(|e| format!("lease claim push rejected for '{}': {e}", task.id))?;
             None
         }
         Some((old_oid, old_holder)) => {
             let lease_arg = format!("--force-with-lease={refname}:{old_oid}");
-            run_git_checked(repo_dir, &["push", &lease_arg, &remote, &push_spec]).map_err(|e| {
-                format!(
+            run_git_checked(repo_dir, &["push", &lease_arg, "--", &remote, &push_spec]).map_err(
+                |e| {
+                    format!(
                     "expired lease takeover push failed for '{}' (old holder '{old_holder}'): {e}",
                     task.id
                 )
-            })?;
+                },
+            )?;
             Some(old_holder)
         }
     };
@@ -664,7 +654,15 @@ pub fn claim_task_at(
         let wt_str = wt_dir.to_string_lossy().into_owned();
         if let Err(err) = run_git_checked(
             repo_dir,
-            &["worktree", "add", &wt_str, "-b", &branch_name, &start_point],
+            &[
+                "worktree",
+                "add",
+                "-b",
+                &branch_name,
+                "--",
+                &wt_str,
+                &start_point,
+            ],
         ) {
             rollback_pushed_lease(repo_dir, &remote, &refname, &oid);
             return Err(format!(
@@ -768,7 +766,7 @@ pub fn renew_task_at(
     let new_oid = create_lease_commit(repo_dir, &next_record, Some(&parent_oid))?;
     let push_spec = format!("{new_oid}:{refname}");
     // Strict fast-forward push (no `--force`): fails automatically if another holder replaced the ref.
-    run_git_checked(repo_dir, &["push", &remote, &push_spec]).map_err(|e| {
+    run_git_checked(repo_dir, &["push", "--", &remote, &push_spec]).map_err(|e| {
         format!(
             "lease renew fast-forward rejected for '{}': {e}",
             opts.task_id
@@ -826,7 +824,7 @@ pub fn release_task(repo_dir: &Path, opts: &ReleaseOptions) -> Result<ReleaseRes
     let refname = lease_refname(&opts.task_id);
     let lease_arg = format!("--force-with-lease={refname}:{}", current.oid);
     let delete_spec = format!(":{refname}");
-    run_git_checked(repo_dir, &["push", &lease_arg, &remote, &delete_spec])
+    run_git_checked(repo_dir, &["push", &lease_arg, "--", &remote, &delete_spec])
         .map_err(|e| format!("failed to delete remote lease ref '{refname}' on '{remote}': {e}"))?;
 
     delete_local_ref_if_present(repo_dir, &refname);
@@ -875,11 +873,11 @@ pub fn check_diff(
     let base_hint = base_override
         .and_then(|b| resolve_git_base_ref(repo_dir, b))
         .or_else(|| resolve_git_base_ref(repo_dir, "HEAD"));
-    let plan = load_plan_for_snapshot(repo_dir, plan_path, base_hint.as_deref())?;
+    let (plan, _) = load_plan_for_snapshot(repo_dir, plan_path, base_hint.as_deref())?;
     let task = find_task(&plan, &task_id)?;
 
     let out = Command::new("git")
-        .args(["diff", "--name-only", "-z", &range, "--"])
+        .args(["diff", "--name-only", "--no-renames", "-z", &range, "--"])
         .current_dir(repo_dir)
         .output()
         .map_err(|e| format!("failed to run git diff: {e}"))?;

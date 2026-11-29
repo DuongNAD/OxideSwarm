@@ -15,6 +15,8 @@ fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .args(args)
         .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_AUTHOR_NAME", "Test")
         .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
         .env("GIT_COMMITTER_NAME", "Test")
@@ -499,4 +501,20 @@ fn t2_check_diff_enforces_owned_paths_including_spaces() {
     let bad = check_diff(&wt, "origin/master..HEAD", None, None, None).expect("check_diff bad");
     assert!(!bad.ok);
     assert_eq!(bad.violations, vec!["crates/cli/src/b.rs"]);
+
+    // A rename out of an unowned path reports both sides: the deleted old path is a violation too.
+    git(
+        &wt,
+        &["mv", "crates/cli/src/b.rs", "crates/cli/src/plan/moved.rs"],
+    );
+    git(&wt, &["commit", "-m", "move unowned file into owned dir"]);
+    let moved = check_diff(&wt, "HEAD~1..HEAD", None, None, None).expect("check_diff rename");
+    assert!(
+        !moved.ok,
+        "rename source must count: {:?}",
+        moved.changed_files
+    );
+    assert!(moved
+        .violations
+        .contains(&"crates/cli/src/b.rs".to_string()));
 }

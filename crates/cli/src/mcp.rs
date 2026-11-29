@@ -927,7 +927,7 @@ pub fn available_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "plan_snapshot",
-            description: "Render a compact snapshot (at most 30 lines) of .oxideswarm/plan.toml combined with git lease refs (refs/oxideswarm/lease/<task>), contract hashes, and recent base commits.",
+            description: "Render a compact snapshot (at most 30 lines) of the plan on the base branch (.oxideswarm/plan.toml; the working tree only when the base has none) combined with git lease refs (refs/oxideswarm/lease/<task>), contract hashes, and recent base commits.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
