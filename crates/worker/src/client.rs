@@ -1768,6 +1768,12 @@ impl WorkerClient {
             )));
         }
 
+        if cfg!(target_os = "macos") && self.control.limits().no_tasks_on_metered == Some(true) {
+            let msg = "--no-tasks-on-metered has no effect on macOS: the worker cannot tell whether the network is metered, so it treats it as unmetered";
+            warn!("{msg}");
+            eprintln!("notice: {msg}");
+        }
+
         #[cfg(feature = "p2p")]
         rusty_grid_core::transport::resolve_p2p_relay_mode(
             self.config.p2p_minimal_preset,

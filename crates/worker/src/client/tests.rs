@@ -4726,7 +4726,11 @@ fn daily_budget_file_is_stable_across_restarts_of_an_unnamed_worker() {
     };
     let a = make(None);
     let b = make(None);
-    assert_ne!(a.worker_id(), b.worker_id(), "unnamed workers get a fresh id");
+    assert_ne!(
+        a.worker_id(),
+        b.worker_id(),
+        "unnamed workers get a fresh id"
+    );
     assert_eq!(
         a.resolved_daily_budget_path(),
         b.resolved_daily_budget_path(),
@@ -4746,7 +4750,10 @@ fn daily_budget_file_is_stable_across_restarts_of_an_unnamed_worker() {
             .and_then(|n| n.to_str()),
         Some("daily-budget.gpu_node_1.json")
     );
-    assert_ne!(named.resolved_daily_budget_path(), a.resolved_daily_budget_path());
+    assert_ne!(
+        named.resolved_daily_budget_path(),
+        a.resolved_daily_budget_path()
+    );
 }
 
 #[test]
@@ -4810,7 +4817,10 @@ async fn invalid_initial_limits_refuse_to_start_instead_of_running_unlimited() {
     let (_tx, rx) = tokio::sync::watch::channel(false);
     match client.run(rx).await {
         Err(GridError::Config(msg)) => {
-            assert!(msg.contains("limit"), "message should name the limits: {msg}")
+            assert!(
+                msg.contains("limit"),
+                "message should name the limits: {msg}"
+            )
         }
         other => panic!("expected GridError::Config, got {other:?}"),
     }

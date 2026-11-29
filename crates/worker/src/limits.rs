@@ -31,11 +31,7 @@ pub const CPU_RELEASE_HYSTERESIS_PCT: f32 = 10.0;
 /// Default cadence for re-evaluating contributor limits (`design 0113` D2).
 pub const LIMITS_EVAL_INTERVAL: Duration = Duration::from_secs(10);
 
-/// Rejection prefix recognized by `rusty_grid_master::queue::is_worker_rejection`.
-pub const PAUSE_REJECTION_PREFIX: &str = "Task rejected by worker: paused: ";
-
-/// Rejection text emitted when `--no-gpu-tasks` blocks a GPU task.
-pub const NO_GPU_TASKS_REJECTION_MESSAGE: &str = "Task rejected by worker: no gpu tasks";
+pub use crate::control::{NO_GPU_TASKS_REJECTION_MESSAGE, PAUSE_REJECTION_PREFIX};
 
 /// Formats a contributor-limit refusal message that a Master handles without charging a retry.
 ///
@@ -2732,7 +2728,10 @@ mod tests {
         }
         let at = turned_on_at.expect("CPU hold never turned on while the task tree kept spawning");
         println!("cpu hold turned on at t0+{at}s");
-        assert!(at <= 75, "hold must turn on within the averaging window, got {at}s");
+        assert!(
+            at <= 75,
+            "hold must turn on within the averaging window, got {at}s"
+        );
     }
     #[test]
     fn cpu_hold_persists_while_samples_are_suppressed() {
