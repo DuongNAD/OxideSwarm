@@ -4706,52 +4706,87 @@ fn invalid_initial_limits_reset_control_handle_to_defaults() {
     );
 }
 
+/// Intended behaviour change (NET-9b review): the budget file is keyed by the worker name, or one
+/// stable file for an unnamed worker, never by the per-process worker id.
 #[test]
-fn unnamed_workers_use_distinct_daily_budget_files_keyed_by_worker_id() {
+fn daily_budget_file_is_stable_across_restarts_of_an_unnamed_worker() {
     let dir = tempfile::tempdir().unwrap();
-    let client_a = WorkerClient::new(
-        WorkerConfig::new("127.0.0.1:0")
+    let make = |name: Option<&str>| {
+        let mut cfg = WorkerConfig::new("127.0.0.1:0")
             .with_no_battery(true)
             .with_no_gpu(true)
             .with_no_blender(true)
             .with_no_cuda(true)
             .with_redirection_portal(false)
-            .with_daily_budget_dir(Some(dir.path().to_path_buf())),
-    );
-    let client_b = WorkerClient::new(
-        WorkerConfig::new("127.0.0.1:0")
-            .with_no_battery(true)
-            .with_no_gpu(true)
-            .with_no_blender(true)
-            .with_no_cuda(true)
-            .with_redirection_portal(false)
-            .with_daily_budget_dir(Some(dir.path().to_path_buf())),
-    );
-    assert_ne!(client_a.worker_id(), client_b.worker_id());
-    let path_a = client_a.resolved_daily_budget_path().unwrap().to_path_buf();
-    let path_b = client_b.resolved_daily_budget_path().unwrap().to_path_buf();
-    assert_ne!(
-        path_a, path_b,
-        "two unnamed workers under one HOME must not collide on daily-budget.json"
+            .with_daily_budget_dir(Some(dir.path().to_path_buf()));
+        if let Some(n) = name {
+            cfg = cfg.with_name(n);
+        }
+        WorkerClient::new(cfg)
+    };
+    let a = make(None);
+    let b = make(None);
+    assert_ne!(a.worker_id(), b.worker_id(), "unnamed workers get a fresh id");
+    assert_eq!(
+        a.resolved_daily_budget_path(),
+        b.resolved_daily_budget_path(),
+        "a restarted unnamed worker must reuse the same daily budget file"
     );
     assert_eq!(
-        path_a.file_name().and_then(|n| n.to_str()),
-        Some(format!("daily-budget.{}.json", client_a.worker_id()).as_str())
+        a.resolved_daily_budget_path()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str()),
+        Some("daily-budget.json")
     );
+    let named = make(Some("gpu node/1"));
+    assert_eq!(
+        named
+            .resolved_daily_budget_path()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str()),
+        Some("daily-budget.gpu_node_1.json")
+    );
+    assert_ne!(named.resolved_daily_budget_path(), a.resolved_daily_budget_path());
+}
 
-    let same_id_client = WorkerClient::new(
-        WorkerConfig::new("127.0.0.1:0")
-            .with_worker_id(client_a.worker_id())
-            .with_no_battery(true)
-            .with_no_gpu(true)
-            .with_no_blender(true)
-            .with_no_cuda(true)
-            .with_redirection_portal(false)
-            .with_daily_budget_dir(Some(dir.path().to_path_buf())),
-    );
-    assert_eq!(
-        same_id_client.resolved_daily_budget_path(),
-        Some(path_a.as_path()),
-        "restarted worker with the same worker_id must reuse its exact daily budget path"
+#[test]
+fn used_task_hours_survive_a_restart_of_an_unnamed_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let day = chrono::NaiveDate::from_ymd_opt(2026, 11, 29).unwrap();
+    let make = || {
+        WorkerClient::new(
+            WorkerConfig::new("127.0.0.1:0")
+                .with_no_battery(true)
+                .with_no_gpu(true)
+                .with_no_blender(true)
+                .with_no_cuda(true)
+                .with_redirection_portal(false)
+                .with_daily_budget_dir(Some(dir.path().to_path_buf())),
+        )
+    };
+    let first = make();
+    let path = first.resolved_daily_budget_path().unwrap().to_path_buf();
+    let mut eval = crate::limits::LimitsEvaluator::with_budget_path(
+        crate::limits::WorkerLimits::default(),
+        day,
+        Some(path),
+    )
+    .unwrap();
+    eval.record_completed_task(day, Duration::from_secs(3600));
+    eval.flush_budget();
+    drop(eval);
+
+    let second = make();
+    assert_ne!(first.worker_id(), second.worker_id());
+    let mut eval2 = crate::limits::LimitsEvaluator::with_budget_path(
+        crate::limits::WorkerLimits::default(),
+        day,
+        Some(second.resolved_daily_budget_path().unwrap().to_path_buf()),
+    )
+    .unwrap();
+    assert!(
+        (eval2.used_task_hours_today(day) - 1.0).abs() < 0.01,
+        "used hours must survive the restart, got {}",
+        eval2.used_task_hours_today(day)
     );
 }

@@ -373,8 +373,8 @@ pub struct WorkerConfig {
     pub local_clock: Option<Arc<dyn crate::limits::LocalClock>>,
     /// Optional private state file path to persist daily task-hours usage across restarts.
     pub daily_budget_path: Option<PathBuf>,
-    /// Optional directory where per-worker-id daily budget files (`daily-budget.<worker_id>.json`)
-    /// are stored when `daily_budget_path` is not explicitly specified.
+    /// Optional directory where the daily budget file (`daily-budget.<name>.json` for a named worker,
+    /// `daily-budget.json` otherwise; never keyed by the per-process worker id) is stored when `daily_budget_path` is not explicitly specified.
     pub daily_budget_dir: Option<PathBuf>,
 }
 
@@ -836,8 +836,8 @@ impl WorkerConfig {
         self
     }
 
-    /// Sets the directory in which per-worker-id daily budget files (`daily-budget.<worker_id>.json`)
-    /// are stored when [`Self::with_daily_budget_path`] is not set.
+    /// Sets the directory in which the daily budget file (`daily-budget.<name>.json` or `daily-budget.json`)
+    /// is stored when [`Self::with_daily_budget_path`] is not set.
     pub fn with_daily_budget_dir(mut self, dir: Option<PathBuf>) -> Self {
         self.daily_budget_dir = dir;
         self
@@ -873,6 +873,19 @@ impl WorkerConfig {
 /// owner's own work on the phone, the gaming PC or the Mac.
 pub fn default_max_concurrency(detected_cores: usize) -> usize {
     detected_cores.saturating_sub(1).max(1)
+}
+
+/// File name of the persisted daily task-hours budget: keyed by the worker name when named, one
+/// stable file per state directory when unnamed. It is never keyed by the worker id, because an
+/// unnamed worker gets a fresh id per process and the cap would reset on every restart.
+fn daily_budget_file_name(name: Option<&str>) -> String {
+    match name
+        .map(crate::identity::sanitize_name)
+        .filter(|n| !n.is_empty())
+    {
+        Some(n) => format!("daily-budget.{n}.json"),
+        None => "daily-budget.json".to_string(),
+    }
 }
 
 /// Picks the worker id: explicit id, then the persisted one, then a fresh random one.
@@ -1329,7 +1342,7 @@ impl WorkerClient {
             config
                 .daily_budget_dir
                 .as_ref()
-                .map(|dir| dir.join(format!("daily-budget.{worker_id}.json")))
+                .map(|dir| dir.join(daily_budget_file_name(config.name.as_deref())))
         });
         let init_day = local_clock.local_now().date();
         let (limits_evaluator, effective_control_limits) =
