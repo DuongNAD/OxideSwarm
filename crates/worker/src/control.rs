@@ -1738,7 +1738,7 @@ mod tests {
         // Unnamed next to a named worker is ambiguous and both are listed.
         let mixed = worker_names_from_socket_files(["control.sock", "a.control.sock"]);
         let err = select_discovered_worker_name(&mixed).expect_err("ambiguous");
-        assert!(err.contains("(unnamed)") && err.contains("a,"), "{err}");
+        assert!(err.contains("(unnamed), a"), "{err}");
         let mixed_pipes = worker_names_from_pipe_names(
             ["oxideswarm-bob-default", "oxideswarm-bob-w1"],
             "oxideswarm-bob-",
