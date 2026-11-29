@@ -6,6 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 - Dependencies: upgrade `tokio-tungstenite` from `0.24` to `0.29` (adapting `Message::Text` / `Message::Binary` call sites to `Utf8Bytes` / `Bytes`; supersedes #142).
+- Team plan (TEAM-1, design 0111 D1/D2, no wire change): `oxideswarm plan check` and `plan status` read the shared `.oxideswarm/plan.toml`, and the MCP tool `plan_snapshot` returns a snapshot of at most 30 lines; the plan is a regular file of at most 256 KiB with at most 200 tasks (a symlink, FIFO or device is refused), task ids must be valid git ref names, and the snapshot reads the plan on the base branch (the working tree only when the base has none) and bounds every text field to 200 characters.
 
 ## [0.4.6] - 2026-11-28
 

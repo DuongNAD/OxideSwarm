@@ -29,6 +29,16 @@ pub const LEASE_REF_PREFIX: &str = "refs/oxideswarm/lease/";
 const MAX_SNAPSHOT_LINE_CHARS: usize = 160;
 /// Maximum recent merges shown on the snapshot footer line.
 const MAX_RECENT_MERGES: usize = 5;
+/// Largest accepted plan file in bytes (256 KiB; design 0111 D1.1).
+pub const MAX_PLAN_BYTES: usize = 256 * 1024;
+/// Largest accepted number of `[[task]]` entries (design 0111 D1.1: about 30 per wave, hard cap 200).
+pub const MAX_PLAN_TASKS: usize = 200;
+/// Maximum characters of any free-text field in a [`PlanSnapshot`] (an ellipsis marks a cut).
+pub const MAX_SNAPSHOT_FIELD_CHARS: usize = 200;
+/// Lease commit messages larger than this are ignored (a lease is a few hundred bytes).
+const MAX_LEASE_BODY_BYTES: usize = 16 * 1024;
+/// Maximum `owned_paths` entries kept per lease in a [`PlanSnapshot`].
+const MAX_SNAPSHOT_LEASE_PATHS: usize = 50;
 
 const KNOWN_OS: &[&str] = &["linux", "macos", "windows", "android"];
 const KNOWN_ARCH: &[&str] = &["x86_64", "aarch64", "x86", "arm"];
@@ -207,6 +217,12 @@ pub enum PlanDiagnosticKind {
     DependencyCycle,
     InvalidOwnedPath,
     OverlappingOwnedPaths,
+    /// The plan file could not be read (missing, not a regular file, a symbolic link, not UTF-8).
+    PlanUnreadable,
+    /// The plan file or its task list exceeds [`MAX_PLAN_BYTES`] / [`MAX_PLAN_TASKS`].
+    PlanTooLarge,
+    /// The plan file is not valid TOML for the plan schema.
+    PlanInvalidToml,
 }
 
 /// One structured validation error from `oxideswarm plan check`.
@@ -276,6 +292,9 @@ pub struct SnapshotTaskEntry {
 /// Structured output of `oxideswarm plan status` and MCP `plan_snapshot`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanSnapshot {
+    /// Where the plan came from: `base <ref>:<path>`, `working tree <path>`, `file <path>` or
+    /// `HEAD <path>` (design 0111 D2: the base branch wins, the working tree is the fallback).
+    pub plan_source: String,
     pub text: String,
     pub line_count: usize,
     pub base: String,
@@ -286,16 +305,123 @@ pub struct PlanSnapshot {
     pub recent_merges: Vec<String>,
 }
 
-/// Parses `.oxideswarm/plan.toml` text into [`PlanFile`].
-pub fn parse_plan(toml_str: &str) -> Result<PlanFile, String> {
-    toml::from_str::<PlanFile>(toml_str).map_err(|e| format!("invalid plan TOML: {e}"))
+/// Failure to obtain a plan, with the kind a `--json` consumer sees.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanLoadError {
+    pub kind: PlanDiagnosticKind,
+    pub message: String,
 }
 
-/// Reads and parses a plan TOML file from disk.
+impl PlanLoadError {
+    fn new(kind: PlanDiagnosticKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+}
+
+fn too_large_message(what: &str) -> String {
+    format!(
+        "{what} exceeds the plan size limit of {} KiB ({MAX_PLAN_BYTES} bytes); keep one wave of about 30 tasks (design 0111 D1.1)",
+        MAX_PLAN_BYTES / 1024
+    )
+}
+
+fn parse_plan_typed(toml_str: &str) -> Result<PlanFile, PlanLoadError> {
+    if toml_str.len() > MAX_PLAN_BYTES {
+        return Err(PlanLoadError::new(
+            PlanDiagnosticKind::PlanTooLarge,
+            too_large_message(&format!("plan text of {} bytes", toml_str.len())),
+        ));
+    }
+    toml::from_str::<PlanFile>(toml_str).map_err(|e| {
+        PlanLoadError::new(
+            PlanDiagnosticKind::PlanInvalidToml,
+            format!("invalid plan TOML: {e}"),
+        )
+    })
+}
+
+/// Parses `.oxideswarm/plan.toml` text into [`PlanFile`] (text over [`MAX_PLAN_BYTES`] is refused).
+pub fn parse_plan(toml_str: &str) -> Result<PlanFile, String> {
+    parse_plan_typed(toml_str).map_err(|e| e.message)
+}
+
+/// Reads a plan file: a regular file only (no symbolic link, FIFO or device), at most
+/// [`MAX_PLAN_BYTES`] bytes.
+fn read_plan_text(path: &Path) -> Result<String, PlanLoadError> {
+    use std::io::Read;
+    let unreadable = |what: String| PlanLoadError::new(PlanDiagnosticKind::PlanUnreadable, what);
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| unreadable(format!("cannot read plan file '{}': {e}", path.display())))?;
+    if meta.file_type().is_symlink() {
+        return Err(unreadable(format!(
+            "plan file '{}' is a symbolic link, which is refused",
+            path.display()
+        )));
+    }
+    if !meta.is_file() {
+        return Err(unreadable(format!(
+            "plan file '{}' is not a regular file",
+            path.display()
+        )));
+    }
+    if meta.len() > MAX_PLAN_BYTES as u64 {
+        return Err(PlanLoadError::new(
+            PlanDiagnosticKind::PlanTooLarge,
+            too_large_message(&format!("plan file '{}'", path.display())),
+        ));
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Never follow a link or block on a FIFO swapped in after the check above.
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options
+        .open(path)
+        .map_err(|e| unreadable(format!("cannot read plan file '{}': {e}", path.display())))?;
+    let opened = file
+        .metadata()
+        .map_err(|e| unreadable(format!("cannot read plan file '{}': {e}", path.display())))?;
+    if !opened.is_file() {
+        return Err(unreadable(format!(
+            "plan file '{}' is not a regular file",
+            path.display()
+        )));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_PLAN_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| unreadable(format!("cannot read plan file '{}': {e}", path.display())))?;
+    if bytes.len() > MAX_PLAN_BYTES {
+        return Err(PlanLoadError::new(
+            PlanDiagnosticKind::PlanTooLarge,
+            too_large_message(&format!("plan file '{}'", path.display())),
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| unreadable(format!("plan file '{}' is not valid UTF-8", path.display())))
+}
+
+fn load_plan_typed(path: &Path) -> Result<PlanFile, PlanLoadError> {
+    parse_plan_typed(&read_plan_text(path)?)
+}
+
+/// Reads and parses a plan TOML file from disk (regular file, at most [`MAX_PLAN_BYTES`]).
 pub fn load_plan(path: &Path) -> Result<PlanFile, String> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("cannot read plan file '{}': {e}", path.display()))?;
-    parse_plan(&text)
+    load_plan_typed(path).map_err(|e| e.message)
+}
+
+/// Walks up from `start` to the directory holding `.git` (a directory or a worktree file).
+pub fn find_repo_root(start: &Path) -> Option<PathBuf> {
+    start
+        .ancestors()
+        .find(|dir| dir.join(".git").exists())
+        .map(Path::to_path_buf)
 }
 
 /// Resolves the plan path from an optional override or `<repo_dir>/.oxideswarm/plan.toml`.
@@ -476,7 +602,7 @@ pub fn path_matches_pattern(path: &str, pattern: &str) -> bool {
     segment_sequences_overlap(&sp, &spat)
 }
 
-fn validate_task_id(id: &str) -> Result<(), String> {
+pub(crate) fn validate_task_id(id: &str) -> Result<(), String> {
     if id.is_empty() || id.len() > 64 {
         return Err(format!(
             "task id '{id}' must be between 1 and 64 ASCII characters"
@@ -491,6 +617,17 @@ fn validate_task_id(id: &str) -> Result<(), String> {
     }
     if !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')) {
         return Err(format!("task id '{id}' may contain only [A-Za-z0-9._-]"));
+    }
+    // The id becomes the git ref `refs/oxideswarm/lease/<id>` (design 0111 D3).
+    if id.contains("..") {
+        return Err(format!(
+            "task id '{id}' must not contain '..' (invalid in a git ref name)"
+        ));
+    }
+    if id.ends_with('.') || id.ends_with(".lock") {
+        return Err(format!(
+            "task id '{id}' must not end with '.' or '.lock' (invalid in a git ref name)"
+        ));
     }
     Ok(())
 }
@@ -705,37 +842,38 @@ fn detect_dependency_cycles(
         Visited,
     }
 
-    fn dfs(
-        idx: usize,
-        tasks: &[PlanTask],
-        task_index: &HashMap<&str, usize>,
-        state: &mut [State],
-        stack: &mut Vec<usize>,
-        reported_cycles: &mut HashSet<Vec<String>>,
-        diags: &mut Vec<PlanDiagnostic>,
-    ) {
-        state[idx] = State::Visiting;
-        stack.push(idx);
-        for dep in &tasks[idx].depends_on {
+    let mut state = vec![State::Unvisited; tasks.len()];
+    let mut reported_cycles: HashSet<Vec<String>> = HashSet::new();
+    // Explicit stack of (task index, next `depends_on` position): no recursion, so a long chain
+    // cannot overflow the thread stack. The task indices in the stack are the current path.
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    for root in 0..tasks.len() {
+        if state[root] != State::Unvisited {
+            continue;
+        }
+        state[root] = State::Visiting;
+        stack.push((root, 0));
+        while let Some(&mut (idx, ref mut next)) = stack.last_mut() {
+            let Some(dep) = tasks[idx].depends_on.get(*next) else {
+                state[idx] = State::Visited;
+                stack.pop();
+                continue;
+            };
+            *next += 1;
             let Some(&dep_idx) = task_index.get(dep.as_str()) else {
                 continue;
             };
             match state[dep_idx] {
                 State::Unvisited => {
-                    dfs(
-                        dep_idx,
-                        tasks,
-                        task_index,
-                        state,
-                        stack,
-                        reported_cycles,
-                        diags,
-                    );
+                    state[dep_idx] = State::Visiting;
+                    stack.push((dep_idx, 0));
                 }
                 State::Visiting => {
-                    if let Some(pos) = stack.iter().position(|&s| s == dep_idx) {
-                        let mut cycle_ids: Vec<String> =
-                            stack[pos..].iter().map(|&i| tasks[i].id.clone()).collect();
+                    if let Some(pos) = stack.iter().position(|&(s, _)| s == dep_idx) {
+                        let mut cycle_ids: Vec<String> = stack[pos..]
+                            .iter()
+                            .map(|&(i, _)| tasks[i].id.clone())
+                            .collect();
                         let mut canonical = cycle_ids.clone();
                         canonical.sort();
                         if reported_cycles.insert(canonical) {
@@ -751,60 +889,68 @@ fn detect_dependency_cycles(
                 State::Visited => {}
             }
         }
-        stack.pop();
-        state[idx] = State::Visited;
-    }
-
-    let mut state = vec![State::Unvisited; tasks.len()];
-    let mut stack = Vec::new();
-    let mut reported_cycles = HashSet::new();
-    for i in 0..tasks.len() {
-        if state[i] == State::Unvisited {
-            dfs(
-                i,
-                tasks,
-                task_index,
-                &mut state,
-                &mut stack,
-                &mut reported_cycles,
-                diags,
-            );
-        }
     }
 }
 
-/// Computes `reach[i][j] = true` when task `i` transitively depends on task `j`.
-fn dependency_reachability(
-    tasks: &[PlanTask],
-    task_index: &HashMap<&str, usize>,
-) -> Vec<Vec<bool>> {
-    let n = tasks.len();
-    let mut reach = vec![vec![false; n]; n];
-    for (i, t) in tasks.iter().enumerate() {
-        let mut stack: Vec<usize> = t
-            .depends_on
-            .iter()
-            .filter_map(|d| task_index.get(d.as_str()).copied())
-            .collect();
-        while let Some(u) = stack.pop() {
-            if !reach[i][u] {
-                reach[i][u] = true;
-                for d in &tasks[u].depends_on {
-                    if let Some(&v) = task_index.get(d.as_str()) {
-                        if !reach[i][v] {
-                            stack.push(v);
-                        }
-                    }
-                }
-            }
+/// Answers "does task `i` transitively depend on task `j`" with one breadth-first search per
+/// source task, computed only for tasks whose owned paths actually overlap, so memory stays
+/// proportional to the sources asked about instead of an n x n matrix.
+struct DependencyReach<'a> {
+    tasks: &'a [PlanTask],
+    task_index: &'a HashMap<&'a str, usize>,
+    reached: HashMap<usize, Vec<bool>>,
+}
+
+impl<'a> DependencyReach<'a> {
+    fn new(tasks: &'a [PlanTask], task_index: &'a HashMap<&'a str, usize>) -> Self {
+        Self {
+            tasks,
+            task_index,
+            reached: HashMap::new(),
         }
     }
-    reach
+
+    fn depends_on(&mut self, from: usize, to: usize) -> bool {
+        let (tasks, task_index) = (self.tasks, self.task_index);
+        self.reached.entry(from).or_insert_with(|| {
+            let mut seen = vec![false; tasks.len()];
+            let mut queue: Vec<usize> = tasks[from]
+                .depends_on
+                .iter()
+                .filter_map(|d| task_index.get(d.as_str()).copied())
+                .collect();
+            while let Some(u) = queue.pop() {
+                if seen[u] {
+                    continue;
+                }
+                seen[u] = true;
+                queue.extend(
+                    tasks[u]
+                        .depends_on
+                        .iter()
+                        .filter_map(|d| task_index.get(d.as_str()).copied())
+                        .filter(|&v| !seen[v]),
+                );
+            }
+            seen
+        })[to]
+    }
 }
 
 /// Validates a parsed [`PlanFile`] and returns every diagnostic found (`oxideswarm plan check`).
 pub fn validate_plan(plan: &PlanFile) -> Vec<PlanDiagnostic> {
     let mut diags = Vec::new();
+
+    if plan.tasks.len() > MAX_PLAN_TASKS {
+        diags.push(PlanDiagnostic::new(
+            PlanDiagnosticKind::PlanTooLarge,
+            format!(
+                "plan has {} tasks, more than the limit of {MAX_PLAN_TASKS}; keep one wave of about 30 tasks (design 0111 D1.1)",
+                plan.tasks.len()
+            ),
+        ));
+        return diags;
+    }
 
     let base = plan.project.base.trim();
     if base.is_empty() || base.chars().any(|c| c.is_whitespace() || c.is_control()) {
@@ -828,7 +974,22 @@ pub fn validate_plan(plan: &PlanFile) -> Vec<PlanDiagnostic> {
     validate_profiles(plan, &mut diags);
 
     let mut task_index: HashMap<&str, usize> = HashMap::new();
+    let mut lowercase_ids: HashMap<String, &str> = HashMap::new();
     for (idx, task) in plan.tasks.iter().enumerate() {
+        match lowercase_ids.get(&task.id.to_ascii_lowercase()) {
+            Some(&first) if first != task.id => diags.push(PlanDiagnostic::for_task(
+                PlanDiagnosticKind::DuplicateTaskId,
+                &task.id,
+                format!(
+                    "task ids '{first}' and '{}' differ only by ASCII case (clash on case-insensitive filesystems and git hosts)",
+                    task.id
+                ),
+            )),
+            Some(_) => {}
+            None => {
+                lowercase_ids.insert(task.id.to_ascii_lowercase(), task.id.as_str());
+            }
+        }
         if let Err(msg) = validate_task_id(&task.id) {
             diags.push(PlanDiagnostic::for_task(
                 PlanDiagnosticKind::InvalidTask,
@@ -900,7 +1061,7 @@ pub fn validate_plan(plan: &PlanFile) -> Vec<PlanDiagnostic> {
     // Check overlapping owned_paths between concurrent active (`open` / `review`) tasks. Tasks
     // ordered by `depends_on` cannot be claimed at the same time (design 0111 G3), so a
     // dependency-ordered pair is permitted to touch the same integration file.
-    let reach = dependency_reachability(&plan.tasks, &task_index);
+    let mut reach = DependencyReach::new(&plan.tasks, &task_index);
     for (i, a) in plan.tasks.iter().enumerate() {
         if !a.status.is_active() {
             continue;
@@ -909,12 +1070,12 @@ pub fn validate_plan(plan: &PlanFile) -> Vec<PlanDiagnostic> {
             if !b.status.is_active() {
                 continue;
             }
-            if reach[i][j] || reach[j][i] {
-                continue;
-            }
             for pa in &a.owned_paths {
                 for pb in &b.owned_paths {
                     if paths_overlap(pa, pb) {
+                        if reach.depends_on(i, j) || reach.depends_on(j, i) {
+                            continue;
+                        }
                         diags.push(PlanDiagnostic::for_task(
                             PlanDiagnosticKind::OverlappingOwnedPaths,
                             &a.id,
@@ -944,40 +1105,128 @@ fn run_git(repo_dir: &Path, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-fn resolve_git_base_ref(repo_dir: &Path, base: &str) -> Option<String> {
-    [
-        base.to_string(),
-        format!("origin/{base}"),
-        "HEAD".to_string(),
-    ]
-    .into_iter()
-    .find(|candidate| run_git(repo_dir, &["rev-parse", "--verify", "--quiet", candidate]).is_some())
+/// Resolves `base` or `origin/<base>` to a ref that exists (no `HEAD` fallback). A name that starts
+/// with `-` is never passed to git, where it would read as an option.
+fn resolve_strict_base_ref(repo_dir: &Path, base: &str) -> Option<String> {
+    if base.is_empty() || base.starts_with('-') {
+        return None;
+    }
+    [base.to_string(), format!("origin/{base}")]
+        .into_iter()
+        .find(|candidate| {
+            run_git(repo_dir, &["rev-parse", "--verify", "--quiet", candidate]).is_some()
+        })
 }
 
+fn resolve_git_base_ref(repo_dir: &Path, base: &str) -> Option<String> {
+    resolve_strict_base_ref(repo_dir, base).or_else(|| {
+        run_git(repo_dir, &["rev-parse", "--verify", "--quiet", "HEAD"]).map(|_| "HEAD".to_string())
+    })
+}
+
+/// Reads `<git_ref>:.oxideswarm/plan.toml` when the ref holds a plan, refusing one over the size
+/// cap before its content is read.
+fn git_show_plan(repo_dir: &Path, git_ref: &str) -> Result<Option<String>, PlanLoadError> {
+    let spec = format!("{git_ref}:{DEFAULT_PLAN_PATH}");
+    let Some(size) = run_git(repo_dir, &["cat-file", "-s", &spec]) else {
+        return Ok(None);
+    };
+    match size.trim().parse::<usize>() {
+        Ok(n) if n <= MAX_PLAN_BYTES => {}
+        _ => {
+            return Err(PlanLoadError::new(
+                PlanDiagnosticKind::PlanTooLarge,
+                too_large_message(&format!("plan '{spec}'")),
+            ));
+        }
+    }
+    Ok(run_git(repo_dir, &["show", &spec]))
+}
+
+/// Loads the plan for a snapshot and says where it came from. Design 0111 D2: with the default
+/// path the plan on the base branch wins; the working tree is used only when the base has none.
 fn load_plan_for_snapshot(
     repo_dir: &Path,
     plan_path: Option<&Path>,
-    base_ref: Option<&str>,
-) -> Result<PlanFile, String> {
-    let path = resolve_plan_path(repo_dir, plan_path);
-    if path.exists() {
-        return load_plan(&path);
+    base_override: Option<&str>,
+) -> Result<(PlanFile, String), String> {
+    if plan_path.is_some() {
+        let path = resolve_plan_path(repo_dir, plan_path);
+        return load_plan(&path).map(|p| (p, format!("file {}", path.display())));
     }
-    if plan_path.is_none() {
-        if let Some(git_ref) = base_ref {
-            let spec = format!("{git_ref}:{DEFAULT_PLAN_PATH}");
-            if let Some(text) = run_git(repo_dir, &["show", &spec]) {
-                return parse_plan(&text);
+    let working = repo_dir.join(DEFAULT_PLAN_PATH);
+    let working_present = std::fs::symlink_metadata(&working).is_ok();
+
+    let head_text = || git_show_plan(repo_dir, "HEAD").map_err(|e| e.message);
+
+    // The base branch name is named by the plan itself unless the caller overrides it.
+    let base_name = match base_override {
+        Some(b) => b.to_string(),
+        None => {
+            let from_working = if working_present {
+                Some(load_plan(&working))
+            } else {
+                None
+            };
+            match from_working {
+                Some(Ok(p)) => p.project.base,
+                other => match head_text()? {
+                    Some(text) => parse_plan(&text)?.project.base,
+                    None => {
+                        return Err(match other {
+                            Some(Err(e)) => e,
+                            _ => format!(
+                                "cannot find plan file at '{}' or 'HEAD:{DEFAULT_PLAN_PATH}'",
+                                working.display()
+                            ),
+                        });
+                    }
+                },
             }
         }
+    };
+
+    if let Some(git_ref) = resolve_strict_base_ref(repo_dir, &base_name) {
+        if let Some(text) = git_show_plan(repo_dir, &git_ref).map_err(|e| e.message)? {
+            return parse_plan(&text).map(|p| (p, format!("base {git_ref}:{DEFAULT_PLAN_PATH}")));
+        }
+    }
+    if working_present {
+        return load_plan(&working).map(|p| (p, format!("working tree {}", working.display())));
+    }
+    if let Some(text) = head_text()? {
+        return parse_plan(&text).map(|p| (p, format!("HEAD {DEFAULT_PLAN_PATH}")));
     }
     Err(format!(
-        "cannot find plan file at '{}'{}",
-        path.display(),
-        base_ref
-            .map(|r| format!(" or '{r}:{DEFAULT_PLAN_PATH}'"))
-            .unwrap_or_default()
+        "cannot find plan file at '{}' or '{base_name}:{DEFAULT_PLAN_PATH}'",
+        working.display()
     ))
+}
+
+/// Caps a free-text snapshot field: control characters become spaces and a cut ends in `...`.
+fn bound_field(raw: &str) -> String {
+    sanitize_inline(raw, MAX_SNAPSHOT_FIELD_CHARS)
+}
+
+fn bound_opt(raw: Option<String>) -> Option<String> {
+    raw.map(|s| bound_field(&s))
+}
+
+fn bound_lease(mut lease: LeaseRecord) -> LeaseRecord {
+    lease.task_id = bound_field(&lease.task_id);
+    lease.holder = bound_field(&lease.holder);
+    lease.person = bound_opt(lease.person);
+    lease.branch = bound_opt(lease.branch);
+    lease.owned_paths = lease
+        .owned_paths
+        .iter()
+        .take(MAX_SNAPSHOT_LEASE_PATHS)
+        .map(|p| bound_field(p))
+        .collect();
+    lease.expires_at = bound_field(&lease.expires_at);
+    lease.last_failure = bound_opt(lease.last_failure);
+    lease.last_fingerprint = bound_opt(lease.last_fingerprint);
+    lease
 }
 
 fn read_lease_refs(repo_dir: &Path) -> BTreeMap<String, LeaseRecord> {
@@ -991,6 +1240,9 @@ fn read_lease_refs(repo_dir: &Path) -> BTreeMap<String, LeaseRecord> {
         return leases;
     };
     for rec in raw.split('\x1e') {
+        if leases.len() >= MAX_PLAN_TASKS {
+            break;
+        }
         let trimmed = rec.trim();
         if trimmed.is_empty() {
             continue;
@@ -1001,11 +1253,14 @@ fn read_lease_refs(repo_dir: &Path) -> BTreeMap<String, LeaseRecord> {
         let Some(ref_task_id) = refname.trim().strip_prefix(LEASE_REF_PREFIX) else {
             continue;
         };
+        if body.len() > MAX_LEASE_BODY_BYTES {
+            continue;
+        }
         if let Ok(mut lease) = toml::from_str::<LeaseRecord>(body) {
             if lease.task_id.is_empty() {
                 lease.task_id = ref_task_id.to_string();
             }
-            leases.insert(ref_task_id.to_string(), lease);
+            leases.insert(ref_task_id.to_string(), bound_lease(lease));
         }
     }
     leases
@@ -1176,13 +1431,9 @@ pub fn build_snapshot(
     base_override: Option<&str>,
     now_utc: DateTime<Utc>,
 ) -> Result<PlanSnapshot, String> {
-    let candidate_base = base_override.unwrap_or("HEAD");
-    let resolved_ref = resolve_git_base_ref(repo_dir, candidate_base);
-    let plan = load_plan_for_snapshot(repo_dir, plan_path, resolved_ref.as_deref())?;
+    let (plan, plan_source) = load_plan_for_snapshot(repo_dir, plan_path, base_override)?;
 
-    let base_name = base_override
-        .unwrap_or(plan.project.base.as_str())
-        .to_string();
+    let base_name = bound_field(base_override.unwrap_or(plan.project.base.as_str()));
     let effective_ref = resolve_git_base_ref(repo_dir, &base_name);
     let base_sha = effective_ref
         .as_deref()
@@ -1191,9 +1442,9 @@ pub fn build_snapshot(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "unknown".to_string());
 
-    let mut contracts = Vec::with_capacity(plan.project.contracts.len());
-    for cpath in &plan.project.contracts {
-        let normalized = normalize_repo_path(cpath).unwrap_or_else(|_| cpath.clone());
+    let mut contracts = Vec::new();
+    for cpath in plan.project.contracts.iter().take(MAX_PLAN_TASKS) {
+        let normalized = bound_field(&normalize_repo_path(cpath).unwrap_or_else(|_| cpath.clone()));
         let sha_from_ref = effective_ref
             .as_deref()
             .and_then(|r| {
@@ -1206,8 +1457,11 @@ pub fn build_snapshot(
             .or_else(|| {
                 let full = repo_dir.join(&normalized);
                 if full.is_file() {
-                    run_git(repo_dir, &["hash-object", full.to_string_lossy().as_ref()])
-                        .map(|h| h.trim().chars().take(4).collect())
+                    run_git(
+                        repo_dir,
+                        &["hash-object", "--", full.to_string_lossy().as_ref()],
+                    )
+                    .map(|h| h.trim().chars().take(4).collect())
                 } else {
                     None
                 }
@@ -1232,8 +1486,8 @@ pub fn build_snapshot(
         .map(|t| (t.id.as_str(), t.status))
         .collect();
 
-    let mut entries = Vec::with_capacity(plan.tasks.len());
-    for task in &plan.tasks {
+    let mut entries = Vec::with_capacity(plan.tasks.len().min(MAX_PLAN_TASKS));
+    for task in plan.tasks.iter().take(MAX_PLAN_TASKS) {
         let touches_contract = task.owned_paths.iter().any(|op| {
             plan.project
                 .contracts
@@ -1304,21 +1558,22 @@ pub fn build_snapshot(
         };
 
         entries.push(SnapshotTaskEntry {
-            id: task.id.clone(),
+            id: bound_field(&task.id),
             state,
             touches_contract,
-            summary,
+            summary: bound_field(&summary),
         });
     }
 
     let recent_merges: Vec<String> = effective_ref
         .as_deref()
-        .and_then(|r| run_git(repo_dir, &["log", "-n", "5", "--format=%h %s", r]))
+        .and_then(|r| run_git(repo_dir, &["log", "-n", "5", "--format=%h %s", r, "--"]))
         .map(|out| {
             out.lines()
                 .map(str::trim)
                 .filter(|l| !l.is_empty())
-                .map(ToString::to_string)
+                .take(MAX_RECENT_MERGES)
+                .map(bound_field)
                 .collect()
         })
         .unwrap_or_default();
@@ -1328,6 +1583,7 @@ pub fn build_snapshot(
     let text = lines.join("\n");
 
     Ok(PlanSnapshot {
+        plan_source,
         text,
         line_count,
         base: base_name,
@@ -1360,22 +1616,25 @@ fn run_plan_check_cli(plan_override: Option<&Path>, json: bool) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let path = resolve_plan_path(&cwd, plan_override);
-    let plan = match load_plan(&path) {
+    let root = find_repo_root(&cwd).unwrap_or_else(|| cwd.clone());
+    // An explicit relative `--plan` is relative to where the user is, the default to the repository.
+    let explicit = plan_override.map(|p| cwd.join(p));
+    let path = resolve_plan_path(&root, explicit.as_deref());
+    let plan = match load_plan_typed(&path) {
         Ok(p) => p,
         Err(e) => {
             if json {
                 let body = serde_json::json!({
                     "ok": false,
                     "path": path.display().to_string(),
-                    "diagnostics": [{ "kind": "invalid_project", "message": e }],
+                    "diagnostics": [{ "kind": e.kind, "message": e.message }],
                 });
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&body).unwrap_or_default()
                 );
             } else {
-                eprintln!("error: {e}");
+                eprintln!("error: {}", e.message);
             }
             return ExitCode::FAILURE;
         }
@@ -1436,9 +1695,10 @@ fn run_plan_status_cli(
                 cwd.join(p)
             }
         })
-        .unwrap_or(cwd);
+        .unwrap_or_else(|| find_repo_root(&cwd).unwrap_or_else(|| cwd.clone()));
 
-    match build_snapshot(&repo_dir, plan_override, base_override, Utc::now()) {
+    let explicit = plan_override.map(|p| cwd.join(p));
+    match build_snapshot(&repo_dir, explicit.as_deref(), base_override, Utc::now()) {
         Ok(snapshot) => {
             if json {
                 println!(
@@ -1456,6 +1716,9 @@ fn run_plan_status_cli(
         }
     }
 }
+
+#[cfg(test)]
+mod limits_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1919,6 +2182,11 @@ hours = 2
             let out = Command::new("git")
                 .args(args)
                 .current_dir(repo)
+                .env(
+                    "GIT_CONFIG_GLOBAL",
+                    if cfg!(windows) { "NUL" } else { "/dev/null" },
+                )
+                .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env("GIT_AUTHOR_NAME", "Test")
                 .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
                 .env("GIT_COMMITTER_NAME", "Test")
