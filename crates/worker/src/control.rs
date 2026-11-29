@@ -150,6 +150,9 @@ fn parse_bool_flag(val: &str, key: &str) -> Result<bool, String> {
     }
 }
 
+/// Accepts the design 0113 D1 schedule: `;`-separated entries, each an optional day range
+/// (`mon`, `mon-fri`, wrapping allowed) followed by `HH:MM-HH:MM` (`24:00` allowed as the end,
+/// overnight ranges allowed). A bare `HH:MM-HH:MM` applies every day.
 fn validate_hours_window(val: &str) -> Result<(), String> {
     crate::limits::HoursSchedule::parse(val).map(|_| ())
 }
@@ -341,6 +344,108 @@ pub fn default_windows_pipe_name(worker_name: Option<&str>) -> String {
         sanitize_endpoint_segment(&user),
         sanitize_endpoint_segment(worker)
     )
+}
+
+/// Stands for the unnamed worker's default endpoint (`control.sock`, or the `default` pipe) in the
+/// discovery candidates; no sanitized worker name can contain a parenthesis.
+pub const UNNAMED_WORKER_MARKER: &str = "(unnamed)";
+
+/// Picks the worker name out of the control endpoints found next to each other: none -> `Ok(None)`,
+/// exactly one -> `Ok(Some(name))`, several -> an error that lists the names and asks for `--name`.
+/// Pure so it can be tested on any OS (design 0113 D2.4, launcher-started workers).
+pub fn select_discovered_worker_name(names: &[String]) -> Result<Option<String>, String> {
+    // `Ok(None)` also means "the unnamed default endpoint is the only candidate".
+    let mut sorted: Vec<&String> = names.iter().collect();
+    sorted.sort();
+    sorted.dedup();
+    match sorted.as_slice() {
+        [] => Ok(None),
+        [one] if one.as_str() == UNNAMED_WORKER_MARKER => Ok(None),
+        [one] => Ok(Some((*one).clone())),
+        many => Err(format!(
+            "several workers have a control endpoint here ({}); pass --name <worker> or --control-socket",
+            many.iter().map(|n| n.as_str()).collect::<Vec<_>>().join(", ")
+        )),
+    }
+}
+
+/// Worker names behind `<name>.control.sock` entries of a directory listing.
+pub fn worker_names_from_socket_files<'a>(files: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    files
+        .into_iter()
+        .filter_map(|f| {
+            if f == "control.sock" {
+                Some(UNNAMED_WORKER_MARKER)
+            } else {
+                f.strip_suffix(".control.sock")
+            }
+        })
+        .filter(|n| !n.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Worker names behind `oxideswarm-<user>-<name>` pipe names (`prefix` = `oxideswarm-<user>-`).
+pub fn worker_names_from_pipe_names<'a>(
+    pipes: impl IntoIterator<Item = &'a str>,
+    prefix: &str,
+) -> Vec<String> {
+    pipes
+        .into_iter()
+        .filter_map(|f| f.strip_prefix(prefix))
+        .filter(|n| !n.is_empty())
+        .map(|n| {
+            if n == "default" {
+                UNNAMED_WORKER_MARKER.to_string()
+            } else {
+                n.to_string()
+            }
+        })
+        .collect()
+}
+
+/// Looks in the default control directory (Unix) or the user's named pipes (Windows) for the one
+/// worker a bare `worker pause` should talk to. `Ok(None)` when nothing is found.
+pub fn discover_control_worker_name() -> Result<Option<String>, String> {
+    #[cfg(unix)]
+    {
+        let Some(dir) =
+            default_unix_socket_path(None).and_then(|p| p.parent().map(Path::to_path_buf))
+        else {
+            return Ok(None);
+        };
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            return Ok(None);
+        };
+        let files: Vec<String> = rd
+            .filter_map(Result::ok)
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        select_discovered_worker_name(&worker_names_from_socket_files(
+            files.iter().map(String::as_str),
+        ))
+    }
+    #[cfg(windows)]
+    {
+        const PIPE_DIR: &str = r"\\.\pipe\";
+        let full = default_windows_pipe_name(Some("x"));
+        let prefix = full
+            .strip_prefix(PIPE_DIR)
+            .and_then(|r| r.strip_suffix('x'))
+            .unwrap_or_default()
+            .to_string();
+        let Ok(rd) = std::fs::read_dir(PIPE_DIR) else {
+            return Ok(None);
+        };
+        let pipes: Vec<String> = rd
+            .filter_map(Result::ok)
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        select_discovered_worker_name(&worker_names_from_pipe_names(
+            pipes.iter().map(String::as_str),
+            &prefix,
+        ))
+    }
 }
 
 /// Asynchronous state transition events emitted by [`ControlHandle`] to the active worker session.
@@ -1659,6 +1764,65 @@ pub async fn send_control_request(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hours_window_accepts_the_design_format_and_rejects_garbage() {
+        for ok in [
+            "18:00-08:00",
+            "mon-fri 18:00-08:00; sat-sun 00:00-24:00",
+            "mon-fri 18:00-08:00;sat-sun 00:00-24:00;",
+            "sat 09:00-17:30",
+            "Mon 00:00-24:00",
+        ] {
+            assert!(validate_hours_window(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "",
+            ";",
+            "18:00",
+            "mon-fri",
+            "funday 18:00-08:00",
+            "mon-fri 25:00-08:00",
+            "mon-fri 18:00-24:01",
+            "mon-xyz 18:00-08:00",
+            "18:00-08:00 mon",
+        ] {
+            assert!(validate_hours_window(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn discovery_selects_zero_one_or_many_workers() {
+        let socks = ["a.control.sock", "notes.txt", ".control.sock"];
+        let names = worker_names_from_socket_files(socks);
+        assert_eq!(names, vec!["a".to_string()]);
+        // The unnamed default endpoint alone: use the default endpoint (no name).
+        let only_unnamed = worker_names_from_socket_files(["control.sock", "notes.txt"]);
+        assert_eq!(select_discovered_worker_name(&only_unnamed), Ok(None));
+        // Unnamed next to a named worker is ambiguous and both are listed.
+        let mixed = worker_names_from_socket_files(["control.sock", "a.control.sock"]);
+        let err = select_discovered_worker_name(&mixed).expect_err("ambiguous");
+        assert!(err.contains("(unnamed), a"), "{err}");
+        let mixed_pipes = worker_names_from_pipe_names(
+            ["oxideswarm-bob-default", "oxideswarm-bob-w1"],
+            "oxideswarm-bob-",
+        );
+        assert!(select_discovered_worker_name(&mixed_pipes).is_err());
+        assert_eq!(select_discovered_worker_name(&[]), Ok(None));
+        assert_eq!(
+            select_discovered_worker_name(&names),
+            Ok(Some("a".to_string()))
+        );
+        let two = worker_names_from_socket_files(["b.control.sock", "a.control.sock"]);
+        let err = select_discovered_worker_name(&two).expect_err("ambiguous");
+        assert!(err.contains("a, b"), "{err}");
+        assert!(err.contains("--name"), "{err}");
+        let pipes = worker_names_from_pipe_names(
+            ["oxideswarm-bob-w1", "oxideswarm-eve-w2", "other"],
+            "oxideswarm-bob-",
+        );
+        assert_eq!(pipes, vec!["w1".to_string()]);
+    }
+
     use super::*;
 
     fn test_handle(
@@ -2196,5 +2360,27 @@ mod tests {
                 reason: "on battery".into()
             }
         );
+    }
+
+    #[test]
+    fn hours_validation_agrees_with_the_limits_parser() {
+        for text in [
+            "mon-fri 18:00-08:00; sat-sun 00:00-24:00",
+            "mon-fri 18:00-08:00;sat-sun 00:00-24:00;",
+            "22:00-06:00",
+            "fri-mon 09:00-17:00",
+            "funday 10:00-12:00",
+            "25:00-26:00",
+            "",
+        ] {
+            assert_eq!(
+                validate_hours_window(text).is_ok(),
+                crate::limits::HoursSchedule::parse(text).is_ok(),
+                "control and limits disagree on {text:?}"
+            );
+        }
+        let d1 = "mon-fri 18:00-08:00; sat-sun 00:00-24:00";
+        assert!(validate_hours_window(d1).is_ok());
+        assert!(crate::limits::HoursSchedule::parse(d1).is_ok());
     }
 }

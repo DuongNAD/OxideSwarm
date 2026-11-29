@@ -1584,10 +1584,32 @@ impl WorkerClient {
                                 break Err(GridError::ConnectionClosed);
                             }
                         }
-                        Err(
-                            tokio::sync::broadcast::error::RecvError::Lagged(_)
-                            | tokio::sync::broadcast::error::RecvError::Closed,
-                        ) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            // Events were dropped: re-read the current state instead of the lost
+                            // events, so a pause is never missed and a resume is never stuck.
+                            if let Some(reason) = self.control.active_pause_handback_reason() {
+                                if let Some(h) = self
+                                    .spawn_hand_back_running_tasks_on_pause(
+                                        &reason,
+                                        session.data_tx.clone(),
+                                        Arc::clone(&handback_in_flight),
+                                        Arc::clone(&handback_notify),
+                                    )
+                                    .await
+                                {
+                                    _handback_guards.retain(|g| !g.is_finished());
+                                    _handback_guards.push(AbortOnDrop::new(h));
+                                }
+                            } else if handback_in_flight.load(Ordering::Acquire) > 0 {
+                                pending_resume_reconnect = true;
+                            } else if self.control.take_session_pause_rejection()
+                                && self.active_task_table.read().await.is_empty()
+                            {
+                                self.resume_reconnect_pending.store(true, Ordering::Release);
+                                break Err(GridError::ConnectionClosed);
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {}
                     }
                 }
 
