@@ -756,10 +756,28 @@ async fn net9b_live_limits_set_hours_cpu_daily_budget_and_manual_resume_while_he
     assert_eq!(snap.reason.as_deref(), Some("daily task-hours cap reached"));
 }
 
-struct SlowMeteredProbe(Duration);
-impl MeteredNetworkProbe for SlowMeteredProbe {
+/// Metered probe whose first call returns at once (so the worker registers) and whose later calls
+/// block until the test releases them: order, not wall-clock time, proves the session loop is not
+/// stalled by a slow OS probe.
+struct GatedMeteredProbe {
+    started: AtomicU32,
+    release: std::sync::Mutex<bool>,
+    cv: std::sync::Condvar,
+}
+impl GatedMeteredProbe {
+    fn release(&self) {
+        *self.release.lock().unwrap() = true;
+        self.cv.notify_all();
+    }
+}
+impl MeteredNetworkProbe for GatedMeteredProbe {
     fn probe_metered(&self) -> MeteredStatus {
-        std::thread::sleep(self.0);
+        if self.started.fetch_add(1, Ordering::SeqCst) > 0 {
+            let mut released = self.release.lock().unwrap();
+            while !*released {
+                released = self.cv.wait(released).unwrap();
+            }
+        }
         MeteredStatus::Unmetered
     }
 }
@@ -769,6 +787,11 @@ async fn net9b_slow_metered_probe_does_not_stall_session_tasks_or_control() {
     let mut cluster = Net9bCluster::new().await;
     let dir = ipc_tempdir();
     let ep = unique_endpoint(dir.path(), "slowprobe");
+    let probe = Arc::new(GatedMeteredProbe {
+        started: AtomicU32::new(0),
+        release: std::sync::Mutex::new(false),
+        cv: std::sync::Condvar::new(),
+    });
 
     cluster.spawn_worker(
         "slow-probe-box",
@@ -779,14 +802,24 @@ async fn net9b_slow_metered_probe_does_not_stall_session_tasks_or_control() {
             ..Default::default()
         },
         ProbeHandles {
-            metered_custom: Some(Arc::new(SlowMeteredProbe(Duration::from_millis(2500)))),
+            metered_custom: Some(probe.clone()),
             ..Default::default()
         },
     );
     cluster.wait_for_workers(1).await;
 
-    // While the 2.5 s blocking metered probe runs in the background, session task dispatch and
-    // control commands must complete promptly (< 1.5 s) without stalling `run_session`'s select!.
+    // Wait until a later metered probe is blocked in the background, then session task dispatch and
+    // control commands must still complete (the probe cannot finish before the test releases it).
+    for _ in 0..600 {
+        if probe.started.load(Ordering::SeqCst) >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        probe.started.load(Ordering::SeqCst) >= 2,
+        "a second, blocked metered probe never started"
+    );
     let start = Instant::now();
     let tid = cluster
         .master
@@ -814,11 +847,11 @@ async fn net9b_slow_metered_probe_does_not_stall_session_tasks_or_control() {
         .await
         .unwrap();
     assert!(matches!(r, ControlResponse::Ok { .. }));
-    assert!(
-        start.elapsed() < Duration::from_millis(1500),
-        "slow OS probe stalled session loop: elapsed {:?}",
+    println!(
+        "task + pause + resume completed in {:?} while a metered probe was blocked",
         start.elapsed()
     );
+    probe.release();
 }
 
 #[tokio::test]
