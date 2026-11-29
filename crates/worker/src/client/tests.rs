@@ -4790,3 +4790,28 @@ fn used_task_hours_survive_a_restart_of_an_unnamed_worker() {
         eval2.used_task_hours_today(day)
     );
 }
+
+#[tokio::test]
+async fn invalid_initial_limits_refuse_to_start_instead_of_running_unlimited() {
+    let invalid = crate::control::WorkerLimitsConfig {
+        local_max_cpu_pct: Some(150),
+        no_gpu_tasks: true,
+        ..Default::default()
+    };
+    let mut client = WorkerClient::new(
+        WorkerConfig::new("127.0.0.1:0")
+            .with_no_battery(true)
+            .with_no_gpu(true)
+            .with_no_blender(true)
+            .with_no_cuda(true)
+            .with_redirection_portal(false)
+            .with_initial_limits(invalid),
+    );
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    match client.run(rx).await {
+        Err(GridError::Config(msg)) => {
+            assert!(msg.contains("limit"), "message should name the limits: {msg}")
+        }
+        other => panic!("expected GridError::Config, got {other:?}"),
+    }
+}

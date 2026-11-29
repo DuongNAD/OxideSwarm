@@ -997,6 +997,8 @@ pub struct WorkerClient {
     pending_resume_outbox: Arc<std::sync::Mutex<tasks::PendingResumeOutbox>>,
     /// Local pause/resume & contributor-limits control state (`design 0113` D2).
     control: Arc<crate::control::ControlHandle>,
+    /// Why the initial contributor limits were rejected; `run` refuses to start with it.
+    initial_limits_error: Option<String>,
     /// Set by `run_session` when a pause-resume asks for an immediate reconnect without backoff.
     resume_reconnect_pending: AtomicBool,
     /// Stateful D1 limits evaluator (30 s CPU averager + daily task-hours budget + weekly hours).
@@ -1345,6 +1347,7 @@ impl WorkerClient {
                 .map(|dir| dir.join(daily_budget_file_name(config.name.as_deref())))
         });
         let init_day = local_clock.local_now().date();
+        let mut initial_limits_error = None;
         let (limits_evaluator, effective_control_limits) =
             match crate::limits::LimitsEvaluator::with_budget_path(
                 init_limits,
@@ -1353,7 +1356,8 @@ impl WorkerClient {
             ) {
                 Ok(eval) => (eval, initial_limits),
                 Err(e) => {
-                    warn!(error = %e, "Invalid initial contributor limits ignored; using defaults");
+                    error!(error = %e, "Invalid initial contributor limits; the worker will refuse to start");
+                    initial_limits_error = Some(e);
                     (
                         crate::limits::LimitsEvaluator::with_budget_path(
                             crate::limits::WorkerLimits::default(),
@@ -1417,6 +1421,7 @@ impl WorkerClient {
                 tasks::PendingResumeOutbox::with_capacity(2 * concurrency_permits.max(1)),
             )),
             control,
+            initial_limits_error,
             resume_reconnect_pending: AtomicBool::new(false),
             limits_evaluator: Arc::new(std::sync::Mutex::new(limits_evaluator)),
             limits_reeval_notify: Arc::new(tokio::sync::Notify::new()),
@@ -1756,6 +1761,12 @@ impl WorkerClient {
     /// P2P ticket). A Master going away, in any manner, only ever makes the worker reconnect.
     pub async fn run(&mut self, mut shutdown_rx: watch::Receiver<bool>) -> GridResult<()> {
         suppress_windows_error_dialogs();
+
+        if let Some(reason) = &self.initial_limits_error {
+            return Err(GridError::Config(format!(
+                "Invalid contributor limits (fix the limit flags or the config file): {reason}"
+            )));
+        }
 
         #[cfg(feature = "p2p")]
         rusty_grid_core::transport::resolve_p2p_relay_mode(
