@@ -788,6 +788,26 @@ fn resolve_control_endpoint_for_cli(
     parent_name: Option<&str>,
     config_worker_name: Option<&str>,
 ) -> Result<ControlEndpoint, String> {
+    resolve_control_endpoint_for_cli_with(
+        flag_socket,
+        parent_socket,
+        flag_name,
+        parent_name,
+        config_worker_name,
+        rusty_grid_worker::discover_control_worker_name,
+    )
+}
+
+/// `discover` runs only when neither a socket nor a worker name is known: a launcher starts the
+/// worker with `--name` on its command line, so the CLI looks for the one control endpoint it left.
+fn resolve_control_endpoint_for_cli_with(
+    flag_socket: Option<&std::path::Path>,
+    parent_socket: Option<&std::path::Path>,
+    flag_name: Option<&str>,
+    parent_name: Option<&str>,
+    config_worker_name: Option<&str>,
+    discover: impl FnOnce() -> Result<Option<String>, String>,
+) -> Result<ControlEndpoint, String> {
     let env_socket = resolve_opt_string(
         None,
         &["RUSTY_GRID_CONTROL_SOCKET", "OXIDESWARM_CONTROL_SOCKET"],
@@ -804,6 +824,10 @@ fn resolve_control_endpoint_for_cli(
         .or_else(|| clean(parent_name))
         .or_else(|| resolve_opt_string(None, &["RUSTY_GRID_WORKER_NAME", "RUSTY_GRID_NAME"], None))
         .or_else(|| clean(config_worker_name));
+    let name = match name {
+        None if socket.is_none() => discover()?,
+        other => other,
+    };
     ControlEndpoint::resolve(socket, name.as_deref()).ok_or_else(|| {
         "cannot determine default worker control socket (set --control-socket or HOME)".to_string()
     })
@@ -1389,5 +1413,27 @@ mod tests {
             ep_override,
             ControlEndpoint::resolve(None, Some("rig-beta")).expect("worker override")
         );
+    }
+
+    #[test]
+    fn control_endpoint_discovery_runs_only_without_name_or_socket() {
+        let found = resolve_control_endpoint_for_cli_with(None, None, None, None, None, || {
+            Ok(Some("launcher-w".to_string()))
+        })
+        .expect("discovered");
+        assert_eq!(
+            found,
+            ControlEndpoint::resolve(None, Some("launcher-w")).expect("endpoint")
+        );
+        let err = resolve_control_endpoint_for_cli_with(None, None, None, None, None, || {
+            Err("several workers".to_string())
+        })
+        .expect_err("ambiguous");
+        assert!(err.contains("several"));
+        // A name from the config means discovery is never consulted.
+        resolve_control_endpoint_for_cli_with(None, None, None, None, Some("cfg"), || {
+            panic!("discovery must not run")
+        })
+        .expect("config name");
     }
 }

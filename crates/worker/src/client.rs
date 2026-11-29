@@ -1777,7 +1777,24 @@ impl WorkerClient {
                     let sleep_fut = tokio::time::sleep(delay);
                     tokio::pin!(sleep_fut);
                     let mut should_break = false;
+                    // A pause while disconnected (resume grace window): the session loop is not
+                    // running, so end the surviving tasks here instead of letting them run on.
+                    let mut pause_rx = self.control.subscribe();
                     loop {
+                        if self.resume_deadline.is_some() {
+                            if let Some(reason) = self.control.active_pause_handback_reason() {
+                                self.resume_deadline = None;
+                                self.expire_resume_window(&reason).await;
+                            }
+                        }
+                        let pause_event = async {
+                            match pause_rx.recv().await {
+                                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                    std::future::pending::<()>().await
+                                }
+                            }
+                        };
                         let resume_wait = async {
                             match self.resume_deadline {
                                 Some(d) => tokio::time::sleep_until(d).await,
@@ -1804,6 +1821,7 @@ impl WorkerClient {
                                 self.resume_deadline = None;
                                 self.expire_resume_window("session-resume grace window expired").await;
                             }
+                            _ = pause_event => {}
                             _ = &mut sleep_fut => break,
                         }
                     }
