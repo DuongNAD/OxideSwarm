@@ -1911,7 +1911,10 @@ impl WorkerClient {
             self.spawn_limits_probe_poller(Some(initial_ready_tx), poller_shutdown_rx),
         );
         {
-            let probe_wait = tokio::time::timeout(Duration::from_secs(1), initial_ready_rx);
+            let probe_wait = tokio::time::timeout(
+                rusty_grid_core::capabilities::HOST_PROBE_TIMEOUT,
+                initial_ready_rx,
+            );
             tokio::select! {
                 _ = probe_wait => {}
                 _ = shutdown_rx.changed() => {}

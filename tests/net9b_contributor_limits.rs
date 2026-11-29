@@ -782,6 +782,78 @@ impl MeteredNetworkProbe for GatedMeteredProbe {
     }
 }
 
+/// Metered probe whose first call blocks until released and then reports a metered network.
+struct FirstCallGatedMeteredProbe {
+    started: AtomicU32,
+    release: std::sync::Mutex<bool>,
+    cv: std::sync::Condvar,
+}
+impl MeteredNetworkProbe for FirstCallGatedMeteredProbe {
+    fn probe_metered(&self) -> MeteredStatus {
+        self.started.fetch_add(1, Ordering::SeqCst);
+        let mut released = self.release.lock().unwrap();
+        while !*released {
+            released = self.cv.wait(released).unwrap();
+        }
+        MeteredStatus::Metered
+    }
+}
+
+struct ReleaseOnDrop(Arc<FirstCallGatedMeteredProbe>);
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        *self.0.release.lock().unwrap() = true;
+        self.0.cv.notify_all();
+    }
+}
+
+#[tokio::test]
+async fn net9b_worker_waits_for_first_metered_probe_before_registering() {
+    let mut cluster = Net9bCluster::new().await;
+    let probe = Arc::new(FirstCallGatedMeteredProbe {
+        started: AtomicU32::new(0),
+        release: std::sync::Mutex::new(false),
+        cv: std::sync::Condvar::new(),
+    });
+    let _release_guard = ReleaseOnDrop(probe.clone());
+    let dir = ipc_tempdir();
+    let ep = unique_endpoint(dir.path(), "firstprobe");
+    cluster.spawn_worker(
+        "first-probe-box",
+        1,
+        Some(ep.clone()),
+        WorkerLimitsConfig {
+            no_tasks_on_metered: Some(true),
+            ..Default::default()
+        },
+        ProbeHandles {
+            metered_custom: Some(probe.clone()),
+            ..Default::default()
+        },
+    );
+    for _ in 0..600 {
+        if probe.started.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(probe.started.load(Ordering::SeqCst), 1);
+    // Longer than the old 1 s wait: the worker must still be waiting for its first probe.
+    tokio::time::sleep(Duration::from_millis(1800)).await;
+    let listed = cluster.master.list_workers().await.unwrap();
+    assert!(
+        listed
+            .iter()
+            .all(|w| w.status == WorkerStatus::Disconnected),
+        "worker registered before its first metered probe returned: {listed:?}"
+    );
+    *probe.release.lock().unwrap() = true;
+    probe.cv.notify_all();
+    cluster.wait_for_workers(1).await;
+    let snap = poll_control_status(&ep, |s| s.state == WorkerControlState::Held).await;
+    assert_eq!(snap.reason.as_deref(), Some("metered network"));
+}
+
 #[tokio::test]
 async fn net9b_slow_metered_probe_does_not_stall_session_tasks_or_control() {
     let mut cluster = Net9bCluster::new().await;
