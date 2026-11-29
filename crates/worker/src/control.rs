@@ -386,15 +386,21 @@ pub fn default_windows_pipe_name(worker_name: Option<&str>) -> String {
     )
 }
 
+/// Stands for the unnamed worker's default endpoint (`control.sock`, or the `default` pipe) in the
+/// discovery candidates; no sanitized worker name can contain a parenthesis.
+pub const UNNAMED_WORKER_MARKER: &str = "(unnamed)";
+
 /// Picks the worker name out of the control endpoints found next to each other: none -> `Ok(None)`,
 /// exactly one -> `Ok(Some(name))`, several -> an error that lists the names and asks for `--name`.
 /// Pure so it can be tested on any OS (design 0113 D2.4, launcher-started workers).
 pub fn select_discovered_worker_name(names: &[String]) -> Result<Option<String>, String> {
+    // `Ok(None)` also means "the unnamed default endpoint is the only candidate".
     let mut sorted: Vec<&String> = names.iter().collect();
     sorted.sort();
     sorted.dedup();
     match sorted.as_slice() {
         [] => Ok(None),
+        [one] if one.as_str() == UNNAMED_WORKER_MARKER => Ok(None),
         [one] => Ok(Some((*one).clone())),
         many => Err(format!(
             "several workers have a control endpoint here ({}); pass --name <worker> or --control-socket",
@@ -407,7 +413,13 @@ pub fn select_discovered_worker_name(names: &[String]) -> Result<Option<String>,
 pub fn worker_names_from_socket_files<'a>(files: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     files
         .into_iter()
-        .filter_map(|f| f.strip_suffix(".control.sock"))
+        .filter_map(|f| {
+            if f == "control.sock" {
+                Some(UNNAMED_WORKER_MARKER)
+            } else {
+                f.strip_suffix(".control.sock")
+            }
+        })
         .filter(|n| !n.is_empty())
         .map(str::to_string)
         .collect()
@@ -422,7 +434,13 @@ pub fn worker_names_from_pipe_names<'a>(
         .into_iter()
         .filter_map(|f| f.strip_prefix(prefix))
         .filter(|n| !n.is_empty())
-        .map(str::to_string)
+        .map(|n| {
+            if n == "default" {
+                UNNAMED_WORKER_MARKER.to_string()
+            } else {
+                n.to_string()
+            }
+        })
         .collect()
 }
 
@@ -1711,14 +1729,21 @@ mod tests {
 
     #[test]
     fn discovery_selects_zero_one_or_many_workers() {
-        let socks = [
-            "a.control.sock",
-            "control.sock",
-            "notes.txt",
-            ".control.sock",
-        ];
+        let socks = ["a.control.sock", "notes.txt", ".control.sock"];
         let names = worker_names_from_socket_files(socks);
         assert_eq!(names, vec!["a".to_string()]);
+        // The unnamed default endpoint alone: use the default endpoint (no name).
+        let only_unnamed = worker_names_from_socket_files(["control.sock", "notes.txt"]);
+        assert_eq!(select_discovered_worker_name(&only_unnamed), Ok(None));
+        // Unnamed next to a named worker is ambiguous and both are listed.
+        let mixed = worker_names_from_socket_files(["control.sock", "a.control.sock"]);
+        let err = select_discovered_worker_name(&mixed).expect_err("ambiguous");
+        assert!(err.contains("(unnamed)") && err.contains("a,"), "{err}");
+        let mixed_pipes = worker_names_from_pipe_names(
+            ["oxideswarm-bob-default", "oxideswarm-bob-w1"],
+            "oxideswarm-bob-",
+        );
+        assert!(select_discovered_worker_name(&mixed_pipes).is_err());
         assert_eq!(select_discovered_worker_name(&[]), Ok(None));
         assert_eq!(
             select_discovered_worker_name(&names),
