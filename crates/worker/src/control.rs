@@ -1769,7 +1769,7 @@ mod tests {
         for ok in [
             "18:00-08:00",
             "mon-fri 18:00-08:00; sat-sun 00:00-24:00",
-            "mon-fri 18:00-08:00;sat-sun 00:00-24:00;",
+            "mon-fri 18:00-08:00;sat-sun 00:00-24:00",
             "sat 09:00-17:30",
             "Mon 00:00-24:00",
         ] {
@@ -1785,6 +1785,9 @@ mod tests {
             "mon-fri 18:00-24:01",
             "mon-xyz 18:00-08:00",
             "18:00-08:00 mon",
+            // NET-9b's parser (limits.rs, test t1_hours_schedule_parses_...) pins a trailing
+            // semicolon as an error; `limits set hours` now agrees with it.
+            "mon-fri 18:00-08:00;sat-sun 00:00-24:00;",
         ] {
             assert!(validate_hours_window(bad).is_err(), "{bad}");
         }
