@@ -1789,7 +1789,8 @@ impl WorkerClient {
                         }
                         let pause_event = async {
                             match pause_rx.recv().await {
-                                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                                Ok(_)
+                                | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                                 Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                                     std::future::pending::<()>().await
                                 }

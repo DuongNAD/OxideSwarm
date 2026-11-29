@@ -45,8 +45,9 @@ pub use client::{
 };
 pub use control::{
     discover_control_worker_name, select_discovered_worker_name, worker_names_from_pipe_names,
-    worker_names_from_socket_files, ControlEndpoint, ControlHandle, ControlRequest, ControlResponse, ControlStatusSnapshot,
-    LimitPersistHook, WorkerControlState, WorkerLimitsConfig,
+    worker_names_from_socket_files, ControlEndpoint, ControlHandle, ControlRequest,
+    ControlResponse, ControlStatusSnapshot, LimitPersistHook, WorkerControlState,
+    WorkerLimitsConfig,
 };
 pub use gpu::{GpuError, GpuNotice, NoticeLevel, WGPU_COMPILED};
 pub use heartbeat::{HeartbeatHandle, HeartbeatTracker, MobileTelemetryHandle};

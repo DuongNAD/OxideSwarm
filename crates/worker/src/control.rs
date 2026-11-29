@@ -431,8 +431,8 @@ pub fn worker_names_from_pipe_names<'a>(
 pub fn discover_control_worker_name() -> Result<Option<String>, String> {
     #[cfg(unix)]
     {
-        let Some(dir) = default_unix_socket_path(None)
-            .and_then(|p| p.parent().map(Path::to_path_buf))
+        let Some(dir) =
+            default_unix_socket_path(None).and_then(|p| p.parent().map(Path::to_path_buf))
         else {
             return Ok(None);
         };
@@ -1711,7 +1711,12 @@ mod tests {
 
     #[test]
     fn discovery_selects_zero_one_or_many_workers() {
-        let socks = ["a.control.sock", "control.sock", "notes.txt", ".control.sock"];
+        let socks = [
+            "a.control.sock",
+            "control.sock",
+            "notes.txt",
+            ".control.sock",
+        ];
         let names = worker_names_from_socket_files(socks);
         assert_eq!(names, vec!["a".to_string()]);
         assert_eq!(select_discovered_worker_name(&[]), Ok(None));

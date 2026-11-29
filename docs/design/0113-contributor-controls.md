@@ -162,7 +162,7 @@ that NET-9b does not add: until a follow-up item does, macOS always answers "can
 
 | ID | Item | Files | Done when | Status |
 |---|---|---|---|---|
-| NET-9a | Pause/resume, hand-back of running tasks, local control channel, master hold-back and `state:paused` | `crates/worker/src/{client.rs,control.rs (new)}`, `crates/master/src/{queue.rs,scheduler.rs}`, `crates/cli/src/cli_app/worker.rs` | T2, T3 pass | Planned |
+| NET-9a | Pause/resume, hand-back of running tasks, local control channel, master hold-back and `state:paused` | `crates/worker/src/{client.rs,control.rs (new)}`, `crates/master/src/{queue.rs,scheduler.rs}`, `crates/cli/src/cli_app/worker.rs` | T2, T3 pass | Partial (pull request 478 open) |
 | NET-9b | Limits: CPU threshold, hours, daily cap, battery, metered network, no GPU tasks | `crates/worker/src/limits.rs` (new), `crates/cli/src/config.rs`, `docs/reference.md` | T1 and T4 pass | Planned |
 
 ## Status log
@@ -175,3 +175,11 @@ that NET-9b does not add: until a follow-up item does, macOS always answers "can
   uses, D2.2 the separate GPU refusal text, D2.1 the polling, D3.1 how a hold-back clears; D3.4 is new
   (the code still failed such tasks; fixed in #478); macOS metered detection is a follow-up;
   `--hold-ends-tasks` is listed with the settings (missing from `limits get|set` in #481; fixed there).
+- 2026-11-29: Review fixes on #478. A bare `worker pause|resume|status|limits` now finds the one
+  `<name>.control.sock` (or `oxideswarm-<user>-<name>` pipe) of a launcher-started worker; several give
+  an error that lists them. `hours` accepts the D1 format. A lagged pause event is re-read from the
+  state. A pause while the worker is disconnected inside the resume grace window ends the surviving
+  tasks (cancelled locally, since there is no session to hand them back to; the master requeues them
+  when its own session times out). `doctor` reports a probe refused by a paused worker as a warning.
+  `--hold-ends-tasks` and the limit keys other than `no_gpu_tasks` are stored, not enforced: that is
+  NET-9b (#481).
