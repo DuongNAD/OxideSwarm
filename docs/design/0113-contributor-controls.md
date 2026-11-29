@@ -178,8 +178,11 @@ that NET-9b does not add: until a follow-up item does, macOS always answers "can
 - 2026-11-29: Review fixes on #478. A bare `worker pause|resume|status|limits` now finds the one
   `<name>.control.sock` (or `oxideswarm-<user>-<name>` pipe) of a launcher-started worker; several give
   an error that lists them. `hours` accepts the D1 format. A lagged pause event is re-read from the
-  state. A pause while the worker is disconnected inside the resume grace window ends the surviving
-  tasks (cancelled locally, since there is no session to hand them back to; the master requeues them
-  when its own session times out). `doctor` reports a probe refused by a paused worker as a warning.
+  state. Known gap: a pause while the worker is disconnected inside the resume grace window does not end the
+  surviving tasks within 5 s; they are handed back, uncharged, when the session next starts (the
+  supervisor loop does not watch pause events while it waits to reconnect). Killing them locally was
+  tried and rejected: with no session the result cannot be handed back, so the master would charge a
+  retry (the test `pause_during_reconnect_hands_back_resumed_task_on_session_start` pins the
+  hand-back at session start). `doctor` reports a probe refused by a paused worker as a warning.
   `--hold-ends-tasks` and the limit keys other than `no_gpu_tasks` are stored, not enforced: that is
   NET-9b (#481).
