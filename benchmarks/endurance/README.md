@@ -56,7 +56,7 @@ Subcommands in `TEST-24` and `TEST-25`:
   on the same state dir, proxy link cuts, and queue-cap bursts), checks every task via `TaskLedger`
   and computes all five D3 item 6 pass/fail checks (`4_probe_p99` defaults to `--probe-interval min(6s, --sample-interval)`,
   at least `30` clean probes per window outside `[t_s - 5 s, end_s + 30 s]` fault windows, `p90` pass metric
-  with a `100 ms` floor `max(1.5x baseline_p90, 100 ms)`, and `p95`/`p99` recorded for diagnostics) into
+  with a `100 ms` floor `max(1.5x baseline_p90, 100 ms)`, plus an absolute ceiling `late_p99 <= 1000 ms` (`p99_ceiling_ok`; reason `late_p99_above_ceiling`), and `slow_fraction`/`p95`/`p99` recorded for diagnostics) into
   `benchmarks/endurance/results/<UTC date>-soak-<duration>-<link>-<os>-<arch>-<cpu>.json`.
 - `throttle`: runs a standalone user-space TCP proxy bound strictly to `127.0.0.1` (`--listen`,
   `--target`, `--rate-mbps`, `--delay-ms`, `--port-file`). Used in `T6`, `T7`, and `T8`.

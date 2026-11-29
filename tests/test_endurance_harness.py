@@ -16,6 +16,7 @@ import copy
 import datetime
 import hashlib
 import importlib.util
+import inspect
 import io
 import json
 import os
@@ -1104,6 +1105,7 @@ class SoakHarnessTests(unittest.TestCase):
         self.assertEqual(ci_eval["limit_ms"], 100.0)
         self.assertEqual(ci_eval["late_p90_ms"], 71.949)
         self.assertEqual(ci_eval["late_p99_ms"], 330.897)
+        self.assertTrue(ci_eval["p99_ceiling_ok"])
 
         # 3) Coordinator regression test: a uniform late-window shift from ~30 ms to ~200 ms (or ~110 ms) MUST fail
         base_uniform = [{"t_s": 300.0 + i * 8.0, "latency_ms": 30.0, "ok": True} for i in range(120)]
@@ -1290,6 +1292,62 @@ class SoakHarnessTests(unittest.TestCase):
         self.assertEqual(res["late_p90_ms"], 34.27)
         self.assertEqual(res["baseline_p99_ms"], 135.246)
         self.assertEqual(res["late_p99_ms"], 302.41)
+        self.assertTrue(res["p99_ceiling_ok"])
+        self.assertEqual(res["p99_ceiling_ms"], 1000.0)
+        self.assertNotIn("reason", res)
+
+
+    def test_soak_probe_p99_ceiling_and_slow_fraction_test103(self):
+        """TEST-103 review: p90 alone hides a slow tail; late p99 must also stay <= 1000 ms."""
+        base = [{"t_s": 300.0 + i * 8.0, "latency_ms": 28.0 + (i % 3) * 0.5, "ok": True} for i in range(120)]
+        late_lats = [28.0 + (i % 3) * 0.5 for i in range(120)]
+        for idx in range(0, 120, 12):  # 10 of 120 would be 8.3%; use 10 probes -> ~8%
+            late_lats[idx] = 1500.0
+        slow_n = sum(1 for v in late_lats if v == 1500.0)
+        self.assertEqual(slow_n, 10)
+        late = [{"t_s": 1500.0 + i * 8.0, "latency_ms": v, "ok": True} for i, v in enumerate(late_lats)]
+        res = endurance.check_soak_probe_p99(base + late, 2700.0)
+        self.assertEqual(res["metric"], "p90")
+        self.assertLessEqual(res["late_p90_ms"], res["limit_ms"], res)
+        self.assertGreater(res["late_p99_ms"], 1000.0)
+        self.assertEqual(res["p99_ceiling_ms"], 1000.0)
+        self.assertFalse(res["p99_ceiling_ok"])
+        self.assertFalse(res["passed"], res)
+        self.assertEqual(res["reason"], "late_p99_above_ceiling")
+        self.assertEqual(res["slow_fraction"], round(10 / 120, 4))
+
+        # The ceiling is a parameter; raising it lets the same record pass and drops the reason.
+        relaxed = endurance.check_soak_probe_p99(base + late, 2700.0, p99_ceiling_ms=2000.0)
+        self.assertTrue(relaxed["passed"], relaxed)
+        self.assertTrue(relaxed["p99_ceiling_ok"])
+        self.assertNotIn("reason", relaxed)
+
+        # slow_fraction on a small hand-built window: 3 of 30 above limit_ms (100 ms floor).
+        sb = [{"t_s": 300.0 + i * 20.0, "latency_ms": 30.0, "ok": True} for i in range(30)]
+        sl = [{"t_s": 1500.0 + i * 20.0, "latency_ms": 30.0, "ok": True} for i in range(30)]
+        for i in (3, 10, 20):
+            sl[i]["latency_ms"] = 400.0
+        small = endurance.check_soak_probe_p99(sb + sl, 2700.0)
+        self.assertEqual(small["limit_ms"], 100.0)
+        self.assertEqual(small["slow_fraction"], 0.1)
+
+        # evaluate_soak_pass_checks threads the ceiling through.
+        sig = inspect.signature(endurance.evaluate_soak_pass_checks)
+        self.assertEqual(sig.parameters["probe_p99_ceiling_ms"].default, endurance.SOAK_PROBE_P99_CEILING_MS)
+
+    def test_soak_probe_ceiling_keeps_recorded_runs_passing_test103(self):
+        """The recorded CI spikes (~386-420 ms) stay far below the 1000 ms ceiling."""
+        late_ci = [31.5] * 160
+        late_ci[40] = 369.801
+        late_ci[90] = 110.443
+        base_ci = [32.0] * 160
+        probes = (
+            [{"t_s": 280.0 + i * 6.5, "latency_ms": v, "ok": True} for i, v in enumerate(base_ci)]
+            + [{"t_s": 1500.0 + i * 7.0, "latency_ms": v, "ok": True} for i, v in enumerate(late_ci)]
+        )
+        res = endurance.check_soak_probe_p99(probes, 2700.0)
+        self.assertTrue(res["passed"], res)
+        self.assertTrue(res["p99_ceiling_ok"])
 
 
 class RemoteSoakCryptoAndValidationTests(unittest.TestCase):

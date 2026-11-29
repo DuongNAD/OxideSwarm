@@ -278,6 +278,7 @@ SOAK_DEFAULT_PROBE_INTERVAL_S = 6.0
 SOAK_PROBE_PASS_PERCENTILE = 90.0
 SOAK_MIN_PROBE_SAMPLES_PER_WINDOW = 30
 SOAK_PROBE_P99_FLOOR_MS = 100.0
+SOAK_PROBE_P99_CEILING_MS = 1000.0
 SOAK_PROBE_FAULT_PAD_S = 30.0
 SOAK_MIN_PROBE_FAULT_PAD_S = 5.0
 SOAK_PROBE_PRE_FAULT_PAD_S = 5.0
@@ -868,8 +869,10 @@ def check_soak_probe_p99(
     fault_pre_pad_s: float = SOAK_PROBE_PRE_FAULT_PAD_S,
     min_samples_per_window: int = SOAK_MIN_PROBE_SAMPLES_PER_WINDOW,
     floor_ms: float = SOAK_PROBE_P99_FLOOR_MS,
+    p99_ceiling_ms: float = SOAK_PROBE_P99_CEILING_MS,
 ) -> Dict[str, Any]:
-    """Design 0065 D3 #6.4: clean non-fault probe p90 in late window <= max(1.5x baseline, floor_ms)."""
+    """Design 0065 D3 #6.4: clean non-fault probe late p90 <= max(1.5x baseline p90, floor_ms)
+    and late p99 <= p99_ceiling_ms (an absolute bound that p90 cannot hide)."""
     fault_list = list(faults) if faults is not None else []
     ok_probes = [p for p in probes if p.get("ok") and p.get("latency_ms") is not None]
     if fault_list:
@@ -905,6 +908,7 @@ def check_soak_probe_p99(
             "fault_pad_s": float(fault_pad_s),
             "min_samples_required": int(min_samples_per_window),
             "floor_ms": float(floor_ms),
+            "p99_ceiling_ms": float(p99_ceiling_ms),
             "baseline_count": len(base_rows),
             "late_count": len(late_rows),
             "passed": False,
@@ -924,7 +928,10 @@ def check_soak_probe_p99(
         max_ratio=max_ratio,
         floor_ms=floor_ms,
     )
-    return {
+    p99_ceiling_ok = late_p99 <= float(p99_ceiling_ms)
+    limit_ms = float(ratio_res["limit_ms"])
+    slow_fraction = round(sum(1 for v in late_lats if v > limit_ms) / len(late_lats), 4)
+    result: Dict[str, Any] = {
         "mode": mode,
         "metric": "p90",
         "total_probes": len(probes),
@@ -935,6 +942,9 @@ def check_soak_probe_p99(
         "fault_pad_s": float(fault_pad_s),
         "min_samples_required": int(min_samples_per_window),
         "floor_ms": float(floor_ms),
+        "p99_ceiling_ms": float(p99_ceiling_ms),
+        "p99_ceiling_ok": bool(p99_ceiling_ok),
+        "slow_fraction": slow_fraction,
         "limit_ms": ratio_res["limit_ms"],
         "baseline_count": len(base_rows),
         "late_count": len(late_rows),
@@ -946,8 +956,11 @@ def check_soak_probe_p99(
         "late_p99_ms": round(late_p99, 3),
         "ratio": ratio_res["ratio"],
         "max_ratio": max_ratio,
-        "passed": bool(ratio_res["passed"] and len(ok_probes) == len(probes)),
+        "passed": bool(ratio_res["passed"] and p99_ceiling_ok and len(ok_probes) == len(probes)),
     }
+    if ratio_res["passed"] and not p99_ceiling_ok:
+        result["reason"] = "late_p99_above_ceiling"
+    return result
 
 
 def check_soak_faults(
@@ -1005,6 +1018,7 @@ def evaluate_soak_pass_checks(
     leftover_task_trees: Optional[List[Dict[str, Any]]] = None,
     min_probe_samples_per_window: int = SOAK_MIN_PROBE_SAMPLES_PER_WINDOW,
     probe_p99_floor_ms: float = SOAK_PROBE_P99_FLOOR_MS,
+    probe_p99_ceiling_ms: float = SOAK_PROBE_P99_CEILING_MS,
     probe_fault_pad_s: float = SOAK_PROBE_FAULT_PAD_S,
     probe_fault_pre_pad_s: float = SOAK_PROBE_PRE_FAULT_PAD_S,
     expected_process_roles: Optional[Iterable[str]] = None,
@@ -1073,6 +1087,7 @@ def evaluate_soak_pass_checks(
         fault_pre_pad_s=probe_fault_pre_pad_s,
         min_samples_per_window=min_probe_samples_per_window,
         floor_ms=probe_p99_floor_ms,
+        p99_ceiling_ms=probe_p99_ceiling_ms,
     )
     trees = list(leftover_task_trees or [])
     normalized_pids: List[Any] = []
