@@ -631,7 +631,7 @@ impl AgentMeshClient {
         };
 
         if let Ok(reg_json) = reg.to_json_string() {
-            let _ = outbound_tx.send(WsMessage::Text(reg_json));
+            let _ = outbound_tx.send(WsMessage::Text(reg_json.into()));
         }
 
         // Spawn inbound reader task
@@ -734,7 +734,7 @@ impl AgentMeshClient {
                                     );
 
                                     if let Ok(json_str) = resp.to_json_string() {
-                                        let _ = reply_tx.send(WsMessage::Text(json_str));
+                                        let _ = reply_tx.send(WsMessage::Text(json_str.into()));
                                     }
                                 });
                             }
@@ -747,7 +747,7 @@ impl AgentMeshClient {
                             } => {
                                 let reply = |env: AgentMeshEnvelope| {
                                     if let Ok(json_str) = env.to_json_string() {
-                                        let _ = out_tx.send(WsMessage::Text(json_str));
+                                        let _ = out_tx.send(WsMessage::Text(json_str.into()));
                                     }
                                 };
                                 let send_nack = |code: &str, reason: String| {
@@ -1410,7 +1410,7 @@ impl AgentMeshClient {
         let json_str = envelope.to_json_string()?;
         let tx_guard = self.tx.read().await;
         if let Some(ref tx) = *tx_guard {
-            tx.send(WsMessage::Text(json_str))
+            tx.send(WsMessage::Text(json_str.into()))
                 .map_err(|e| format!("Failed to send outbound message: {}", e))?;
             Ok(())
         } else {
