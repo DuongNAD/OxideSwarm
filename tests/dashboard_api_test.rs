@@ -533,7 +533,9 @@ async fn test_websocket_frames_are_size_limited_and_snapshot_requests_are_spaced
     let (mut ws, _) = connect_async(format!("ws://{addr}/ws")).await.unwrap();
     let first = ws.next().await.unwrap().unwrap();
     assert!(first.to_text().unwrap().contains("Snapshot"));
-    ws.send(Message::Text("x".repeat(64 * 1024))).await.ok();
+    ws.send(Message::Text("x".repeat(64 * 1024).into()))
+        .await
+        .ok();
     let closed = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             match ws.next().await {
