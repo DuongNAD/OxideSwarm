@@ -952,16 +952,19 @@ pub fn available_tools() -> Vec<ToolDefinition> {
                 "properties": {
                     "task": {
                         "type": "string",
+                        "minLength": 1,
+                        "maxLength": 64,
                         "description": "Task id declared in .oxideswarm/plan.toml"
                     },
                     "profiles": {
                         "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Optional subset of task verify profile names to run"
+                        "items": { "type": "string", "minLength": 1, "maxLength": 64 },
+                        "maxItems": 32,
+                        "description": "Optional subset of task verify profile names to run; the report is then marked partial"
                     },
                     "plan_path": {
                         "type": "string",
-                        "description": "Optional path inside the repository to .oxideswarm/plan.toml"
+                        "description": "Optional explicit plan file inside the repository. Bypasses the read of the plan from the base branch and marks the report plan_source \"explicit\""
                     },
                     "repo_dir": {
                         "type": "string",
@@ -974,7 +977,8 @@ pub fn available_tools() -> Vec<ToolDefinition> {
                     "timeout_secs": {
                         "type": "integer",
                         "minimum": 1,
-                        "description": "Execution timeout per verify batch in seconds (default 1800)"
+                        "maximum": 86400,
+                        "description": "Execution timeout per verify batch in seconds (default 1800); also the whole-run deadline"
                     }
                 },
                 "required": ["task"]
@@ -1099,6 +1103,11 @@ fn check_opt_str_array(
         }
     }
 }
+
+/// MCP `verify` argument bounds (design 0111 D4).
+pub(crate) const VERIFY_MAX_PROFILES: usize = 32;
+pub(crate) const VERIFY_MAX_PROFILE_NAME: usize = 64;
+pub(crate) const VERIFY_MAX_TIMEOUT_SECS: u64 = 86_400;
 
 /// Validates tool name and arguments against the MCP tool input schemas before execution.
 pub fn validate_tool_arguments(name: &str, args: &Value) -> Result<(), String> {
@@ -1608,11 +1617,8 @@ pub fn validate_tool_arguments(name: &str, args: &Value) -> Result<(), String> {
                 .ok_or_else(|| {
                     "Missing or invalid required property 'task' (string)".to_string()
                 })?;
-            if task.chars().any(|c| c.is_whitespace() || c.is_control()) {
-                return Err(format!(
-                    "Property 'task' ('{task}') must not contain whitespace"
-                ));
-            }
+            crate::plan::validate_task_id(task)
+                .map_err(|e| format!("Property 'task' is not a valid task id: {e}"))?;
             for field in ["plan_path", "repo_dir"] {
                 if let Some(p) = check_opt_str(obj, field)? {
                     if p.trim().is_empty()
@@ -1628,17 +1634,35 @@ pub fn validate_tool_arguments(name: &str, args: &Value) -> Result<(), String> {
             }
             if let Some(base) = check_opt_str(obj, "base")? {
                 if base.trim().is_empty()
+                    || base.starts_with('-')
                     || base.chars().any(|c| c.is_whitespace() || c.is_control())
                 {
                     return Err(format!(
-                        "Property 'base' ('{base}') must be a non-empty git ref without whitespace"
+                        "Property 'base' ('{base}') must be a non-empty git ref without whitespace that does not start with '-'"
                     ));
                 }
             }
-            let _ = check_opt_str_array(obj, "profiles")?;
+            if let Some(profiles) = check_opt_str_array(obj, "profiles")? {
+                if profiles.len() > VERIFY_MAX_PROFILES {
+                    return Err(format!(
+                        "Property 'profiles' has {} items; at most {VERIFY_MAX_PROFILES} are allowed",
+                        profiles.len()
+                    ));
+                }
+                if let Some(bad) = profiles
+                    .iter()
+                    .find(|p| p.trim().is_empty() || p.len() > VERIFY_MAX_PROFILE_NAME)
+                {
+                    return Err(format!(
+                        "Property 'profiles' item '{bad}' must be 1 to {VERIFY_MAX_PROFILE_NAME} characters"
+                    ));
+                }
+            }
             if let Some(t) = check_opt_u64(obj, "timeout_secs")? {
-                if t == 0 {
-                    return Err("Property 'timeout_secs' must be at least 1".to_string());
+                if t == 0 || t > VERIFY_MAX_TIMEOUT_SECS {
+                    return Err(format!(
+                        "Property 'timeout_secs' must be between 1 and {VERIFY_MAX_TIMEOUT_SECS}"
+                    ));
                 }
             }
             Ok(())

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::verify_gate::{run_verify_gate, DEFAULT_VERIFY_TIMEOUT_SECS};
+use crate::verify_gate::{run_verify_gate_cancellable, DEFAULT_VERIFY_TIMEOUT_SECS};
 
 use super::plan::confine_mcp_path;
 use super::{McpState, ToolCallContext, ToolCallResult};
@@ -59,16 +59,24 @@ pub(crate) async fn tool_verify_in_dir(
         None => None,
     };
 
-    let profiles: Vec<String> = args
-        .get("profiles")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
+    let profiles: Vec<String> = match args.get("profiles") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                match item.as_str() {
+                    Some(s) => out.push(s.to_string()),
+                    None => {
+                        return ToolCallResult::error(
+                            "Property 'profiles' must be an array of strings",
+                        )
+                    }
+                }
+            }
+            out
+        }
+        Some(_) => return ToolCallResult::error("Property 'profiles' must be an array of strings"),
+    };
     let base_override = args.get("base").and_then(Value::as_str);
     let timeout_secs = args
         .get("timeout_secs")
@@ -85,7 +93,7 @@ pub(crate) async fn tool_verify_in_dir(
 
     let workspace_limits = state.workspace_limits;
 
-    match Box::pin(run_verify_gate(
+    let result = Box::pin(run_verify_gate_cancellable(
         &repo_dir,
         plan_path.as_deref(),
         task_id,
@@ -95,9 +103,14 @@ pub(crate) async fn tool_verify_in_dir(
         state.secret.clone(),
         Duration::from_secs(timeout_secs),
         workspace_limits,
+        Some(ctx.cancel_rx.clone()),
     ))
-    .await
-    {
+    .await;
+    if ctx.is_cancelled() {
+        ctx.aborted_by_cancel = true;
+        return ToolCallResult::error("Verify cancelled by client");
+    }
+    match result {
         Ok((_report, compact_json)) => ToolCallResult::ok(compact_json),
         Err(e) => ToolCallResult::error(e),
     }
@@ -163,5 +176,55 @@ mod tests {
         }
         let res = call_tool(&state, "verify", &json!({"task": 123})).await;
         assert!(res.is_error);
+    }
+
+    #[test]
+    fn verify_tool_schema_bounds_and_strict_arguments() {
+        let ok = |v: serde_json::Value| validate_tool_arguments("verify", &v);
+        // base: no option-like or whitespace refs.
+        assert!(ok(json!({"task": "T-1", "base": "--output=/x"})).is_err());
+        assert!(ok(json!({"task": "T-1", "base": "-h"})).is_err());
+        assert!(ok(json!({"task": "T-1", "base": "origin/master"})).is_ok());
+        // task: TEAM-1 id rule.
+        assert!(ok(json!({"task": "a..b"})).is_err());
+        assert!(ok(json!({"task": "-x"})).is_err());
+        assert!(ok(json!({"task": "x".repeat(65)})).is_err());
+        // profiles: strings only, bounded count and length.
+        assert!(ok(json!({"task": "T-1", "profiles": ["unit", 3]})).is_err());
+        assert!(ok(json!({"task": "T-1", "profiles": "unit"})).is_err());
+        assert!(ok(json!({"task": "T-1", "profiles": [""]})).is_err());
+        assert!(ok(json!({"task": "T-1", "profiles": ["p".repeat(65)]})).is_err());
+        let many: Vec<String> = (0..33).map(|i| format!("p{i}")).collect();
+        assert!(ok(json!({"task": "T-1", "profiles": many})).is_err());
+        assert!(ok(json!({"task": "T-1", "profiles": ["unit", "lint"]})).is_ok());
+        // timeout bounds.
+        assert!(ok(json!({"task": "T-1", "timeout_secs": 86_400})).is_ok());
+        assert!(ok(json!({"task": "T-1", "timeout_secs": 86_401})).is_err());
+        let schema = crate::mcp::available_tools()
+            .into_iter()
+            .find(|d| d.name == "verify")
+            .unwrap()
+            .input_schema;
+        assert_eq!(schema["properties"]["timeout_secs"]["maximum"], 86_400);
+        assert_eq!(schema["properties"]["profiles"]["maxItems"], 32);
+        assert_eq!(schema["properties"]["profiles"]["items"]["maxLength"], 64);
+        assert_eq!(schema["properties"]["task"]["maxLength"], 64);
+    }
+
+    #[tokio::test]
+    async fn tool_verify_rejects_non_string_profiles_instead_of_running_all() {
+        let state = McpState::new("127.0.0.1:0".to_string(), None);
+        let mut ctx = ToolCallContext::default();
+        let cwd = tempfile::tempdir().unwrap();
+        let res = tool_verify_in_dir(
+            &state,
+            cwd.path(),
+            &json!({"task": "T-1", "profiles": ["unit", 3]}),
+            &mut ctx,
+        )
+        .await;
+        assert!(res.is_error);
+        let ToolContent::Text { text } = &res.content[0];
+        assert!(text.contains("array of strings"), "{text}");
     }
 }

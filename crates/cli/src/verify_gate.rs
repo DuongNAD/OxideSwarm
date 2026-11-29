@@ -40,7 +40,8 @@ use crate::matrix::{
     MatrixAxis, MatrixAxisKind, MatrixCell, MatrixSpec,
 };
 use crate::plan::{
-    load_plan, path_matches_pattern, resolve_plan_path, validate_plan, VerifyProfile,
+    load_plan, parse_plan, path_matches_pattern, resolve_plan_path, validate_plan, PlanFile,
+    VerifyProfile, DEFAULT_PLAN_PATH, MAX_PLAN_BYTES,
 };
 use crate::secret_cmd::{client_secret, peer_insecure, SecretOpts};
 use crate::shard::{
@@ -211,6 +212,24 @@ pub struct VerifyGateReport {
     pub omitted: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// `true` when only a subset of the task's `verify` profiles ran (`--profile` / MCP
+    /// `profiles`): a partial PASS never proves the whole gate.
+    #[serde(default)]
+    pub partial: bool,
+    /// The task's `verify` profiles that this run did not execute (empty unless `partial`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_profiles: Vec<String>,
+    /// Machine-readable reason for `ok: false` that is not a cell failure, e.g.
+    /// `no_verify_profiles` (the task declares `verify = []`, so nothing was verified).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Where the plan came from: `base` (read from the base branch, the normal case) or
+    /// `explicit` (a local `--plan` / MCP `plan_path` override that bypasses the base read).
+    #[serde(default)]
+    pub plan_source: String,
+    /// Base commit (12 hex digits) the plan and the `owned_paths` diff were taken from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
 }
 
 /// Persistent verification record saved under `.oxideswarm/verify/<task>.json` (design 0111 D4.4 / TEAM-4).
@@ -223,6 +242,12 @@ pub struct VerifyRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub first_fingerprint: Option<String>,
     pub cells: Vec<VerifyCellReport>,
+    #[serde(default)]
+    pub partial: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub plan_source: String,
 }
 
 /// Computes a stable SHA-256 hex fingerprint for a failure (`design 0111` D5 / TEAM-4).
@@ -699,7 +724,7 @@ pub fn fit_report_to_budget(report: &mut VerifyGateReport, max_bytes: usize) -> 
 
     let serialize = |r: &VerifyGateReport| -> String {
         serde_json::to_string(r).unwrap_or_else(|_| {
-            r#"{"task":"","commit":"","ok":false,"untrusted_data":true,"cells":[],"omitted":0}"#
+            r#"{"task":"","commit":"","ok":false,"untrusted_data":true,"cells":[],"omitted":0,"partial":false,"plan_source":""}"#
                 .to_string()
         })
     };
@@ -768,78 +793,153 @@ pub fn fit_report_to_budget(report: &mut VerifyGateReport, max_bytes: usize) -> 
     json
 }
 
-/// Computes `HEAD` short SHA plus `+dirty-<sha8>` over uncommitted modifications when dirty.
-pub fn compute_worktree_commit(repo_dir: &Path) -> Result<String, String> {
-    let head = Command::new("git")
+/// Runs `git -C <repo_dir> <args>` and returns stdout, or an error naming `what` and git's stderr.
+fn git_stdout(repo_dir: &Path, args: &[&str], what: &str) -> Result<Vec<u8>, String> {
+    let out = Command::new("git")
         .arg("-C")
         .arg(repo_dir)
-        .args(["rev-parse", "--short=12", "HEAD"])
+        .args(args)
         .output()
-        .map_err(|e| format!("failed to run git rev-parse: {e}"))?;
-    if !head.status.success() {
+        .map_err(|e| format!("failed to run git {what}: {e}"))?;
+    if !out.status.success() {
         return Err(format!(
-            "git rev-parse HEAD failed: {}",
-            String::from_utf8_lossy(&head.stderr).trim()
+            "git {what} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    let head_sha = String::from_utf8_lossy(&head.stdout).trim().to_string();
+    Ok(out.stdout)
+}
 
-    let status = Command::new("git")
-        .arg("-C")
-        .arg(repo_dir)
-        .args(["status", "--porcelain", "--untracked-files=normal"])
-        .output()
-        .map_err(|e| format!("failed to run git status: {e}"))?;
-    if !status.status.success() {
+/// Resolves a user-supplied base ref (`--base`, MCP `base`, `[project].base`) to a full commit id.
+///
+/// A name that is empty, starts with `-` (it would read as a git option), or holds whitespace or
+/// control characters is refused before git runs; the rest goes through
+/// `git rev-parse --verify --end-of-options <ref>^{commit}` (also tried as `origin/<ref>`), so
+/// everything later in the gate uses the commit id and never the raw text.
+pub fn resolve_base_commit(repo_dir: &Path, base: &str) -> Result<String, String> {
+    let base = base.trim();
+    if base.is_empty() {
+        return Err("base ref must not be empty".to_string());
+    }
+    if base.starts_with('-') {
+        return Err(format!("base ref '{base}' must not start with '-'"));
+    }
+    if base.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(format!(
-            "git status failed: {}",
-            String::from_utf8_lossy(&status.stderr).trim()
+            "base ref '{base}' must not contain whitespace or control characters"
         ));
     }
-
-    let dirty_paths: Vec<String> = parse_porcelain_paths(&String::from_utf8_lossy(&status.stdout))
-        .into_iter()
-        .filter(|p| !is_verify_record_path(p))
-        .collect();
-    if dirty_paths.is_empty() {
-        return Ok(head_sha);
-    }
-
-    let mut hash_buf = Vec::new();
-    for rel in &dirty_paths {
-        hash_buf.extend_from_slice(rel.as_bytes());
-        hash_buf.push(0);
-        let full = repo_dir.join(rel);
-        if let Ok(bytes) = std::fs::read(&full) {
-            hash_buf.extend_from_slice(&bytes);
+    let mut last_err = String::new();
+    let candidates = [base.to_string(), format!("origin/{base}")];
+    for candidate in candidates {
+        let spec = format!("{candidate}^{{commit}}");
+        match git_stdout(
+            repo_dir,
+            &["rev-parse", "--verify", "--end-of-options", &spec],
+            "rev-parse",
+        ) {
+            Ok(out) => {
+                let id = String::from_utf8_lossy(&out).trim().to_string();
+                if (id.len() == 40 || id.len() == 64) && id.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return Ok(id);
+                }
+                last_err = format!("git rev-parse returned '{id}' for base ref '{base}'");
+            }
+            Err(e) => last_err = e,
         }
-        hash_buf.push(0xff);
     }
-    let digest = ring::digest::digest(&ring::digest::SHA256, &hash_buf);
-    let hex_full = hex::encode_slice(digest.as_ref());
-    Ok(format!("{head_sha}+dirty-{}", &hex_full[..8]))
+    Err(format!("cannot resolve base ref '{base}': {last_err}"))
 }
 
-fn is_verify_record_path(rel: &str) -> bool {
-    let norm = rel.replace('\\', "/");
-    norm == ".oxideswarm/verify" || norm.starts_with(".oxideswarm/verify/")
+/// Reads `<commit>:.oxideswarm/plan.toml` (relative to `repo_dir`) from git, refusing content over
+/// [`MAX_PLAN_BYTES`] without buffering more than the cap.
+fn read_plan_text_at_commit(repo_dir: &Path, commit: &str) -> Result<String, String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let spec = format!("{commit}:./{DEFAULT_PLAN_PATH}");
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(repo_dir)
+        .args(["show", &spec])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to run git show: {e}"))?;
+    let mut bytes = Vec::new();
+    if let Some(out) = child.stdout.take() {
+        out.take(MAX_PLAN_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("cannot read plan from base: {e}"))?;
+    }
+    if bytes.len() > MAX_PLAN_BYTES {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!(
+            "plan on the base branch exceeds the plan size limit of {MAX_PLAN_BYTES} bytes"
+        ));
+    }
+    let status = child
+        .wait()
+        .map_err(|e| format!("failed to wait for git show: {e}"))?;
+    if !status.success() {
+        let mut err = String::new();
+        if let Some(mut se) = child.stderr.take() {
+            let _ = se.read_to_string(&mut err);
+        }
+        return Err(format!(
+            "the base branch ({}) has no readable {DEFAULT_PLAN_PATH}; merge the plan to the base branch first: {}",
+            &commit[..commit.len().min(12)],
+            err.trim()
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| "plan on the base branch is not valid UTF-8".to_string())
 }
 
-fn parse_porcelain_paths(raw: &str) -> Vec<String> {
+/// Fails when the worktree plan differs from the base plan in anything the gate executes or
+/// checks: the task's `owned_paths` and `verify` list, and the profiles this run uses.
+fn ensure_worktree_plan_matches_base(
+    base: &PlanFile,
+    worktree: &PlanFile,
+    task_id: &str,
+    profiles: &[String],
+) -> Result<(), String> {
+    let hint = "merge the plan change to the base branch first (the gate runs what the base branch defines, not what the worktree defines)";
+    let (Some(b), Some(w)) = (
+        base.tasks.iter().find(|t| t.id == task_id),
+        worktree.tasks.iter().find(|t| t.id == task_id),
+    ) else {
+        return Err(format!(
+            "task '{task_id}' differs between the base plan and the worktree plan; {hint}"
+        ));
+    };
+    if b.owned_paths != w.owned_paths || b.verify != w.verify {
+        return Err(format!(
+            "task '{task_id}': owned_paths or verify differ between the base plan and the worktree plan; {hint}"
+        ));
+    }
+    let mut names: BTreeSet<&String> = b.verify.iter().collect();
+    names.extend(profiles.iter());
+    for name in names {
+        if base.profiles.get(name) != worktree.profiles.get(name) {
+            return Err(format!(
+                "profile '{name}' differs between the base plan and the worktree plan; {hint}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Parses `git status --porcelain=v1 -z` output (`XY <path>\0` records, renames disabled).
+fn parse_porcelain_z_paths(raw: &[u8]) -> Vec<String> {
     let mut paths = Vec::new();
-    for line in raw.lines() {
-        if line.len() < 4 {
+    for rec in raw.split(|b| *b == 0) {
+        if rec.len() < 4 {
             continue;
         }
-        let body = &line[3..];
-        let target = body
-            .split_once(" -> ")
-            .map(|(_, new)| new)
-            .unwrap_or(body)
-            .trim()
-            .trim_matches('"');
-        if !target.is_empty() {
-            paths.push(target.replace('\\', "/"));
+        let path = String::from_utf8_lossy(&rec[3..]).replace('\\', "/");
+        if !path.is_empty() {
+            paths.push(path);
         }
     }
     paths.sort();
@@ -847,8 +947,58 @@ fn parse_porcelain_paths(raw: &str) -> Vec<String> {
     paths
 }
 
+/// Paths modified, added, deleted or untracked in the working tree (every untracked file, `-z`,
+/// no rename pairing); `.oxideswarm/verify/**` records are excluded. A git failure is an error.
+fn worktree_changed_paths(repo_dir: &Path) -> Result<Vec<String>, String> {
+    let out = git_stdout(
+        repo_dir,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--no-renames",
+        ],
+        "status",
+    )?;
+    Ok(parse_porcelain_z_paths(&out)
+        .into_iter()
+        .filter(|p| !is_verify_record_path(p))
+        .collect())
+}
+
+/// Computes the `HEAD` short SHA, plus `+dirty-<tree>` when the worktree differs from `HEAD`.
+///
+/// `tree_id` is the manifest id (BLAKE3 hex) of the workspace scan that is uploaded for the run,
+/// so the label names the tree that was actually verified. Without a scan (`None`) a dirty tree
+/// is labelled `+dirty`.
+pub fn compute_worktree_commit(repo_dir: &Path, tree_id: Option<&str>) -> Result<String, String> {
+    let head = git_stdout(
+        repo_dir,
+        &["rev-parse", "--short=12", "HEAD"],
+        "rev-parse HEAD",
+    )?;
+    let head_sha = String::from_utf8_lossy(&head).trim().to_string();
+    if worktree_changed_paths(repo_dir)?.is_empty() {
+        return Ok(head_sha);
+    }
+    Ok(match tree_id {
+        Some(id) => format!("{head_sha}+dirty-{}", &id[..id.len().min(12)]),
+        None => format!("{head_sha}+dirty"),
+    })
+}
+
+fn is_verify_record_path(rel: &str) -> bool {
+    let norm = rel.replace('\\', "/");
+    norm == ".oxideswarm/verify" || norm.starts_with(".oxideswarm/verify/")
+}
+
 /// Checks changed paths (`<base>...HEAD` + working tree excluding `.oxideswarm/verify/**`)
 /// against `owned_paths` (`design 0111` D3.6). Empty `owned_paths` imposes no restriction.
+///
+/// The gate fails closed: a base that cannot be resolved, or a `git diff` / `git status` that
+/// cannot run or exits non-zero, is an error, never a silently narrower check. `base_ref` is
+/// resolved to a commit id first, so it can never be read as a git option.
 pub fn check_owned_paths_discipline(
     repo_dir: &Path,
     base_ref: &str,
@@ -857,38 +1007,21 @@ pub fn check_owned_paths_discipline(
     if owned_paths.is_empty() {
         return Ok(());
     }
+    let base_commit = resolve_base_commit(repo_dir, base_ref)?;
+    let range = format!("{base_commit}...HEAD");
+    let diff = git_stdout(
+        repo_dir,
+        &["diff", "--name-only", "-z", "--no-renames", &range],
+        "diff --name-only",
+    )?;
     let mut changed = BTreeSet::new();
-
-    if !base_ref.trim().is_empty() {
-        let range = format!("{base_ref}...HEAD");
-        if let Ok(out) = Command::new("git")
-            .arg("-C")
-            .arg(repo_dir)
-            .args(["diff", "--name-only", &range])
-            .output()
-        {
-            if out.status.success() {
-                for line in String::from_utf8_lossy(&out.stdout).lines() {
-                    let p = line.trim().replace('\\', "/");
-                    if !p.is_empty() {
-                        changed.insert(p);
-                    }
-                }
-            }
-        }
-    }
-
-    let status = Command::new("git")
-        .arg("-C")
-        .arg(repo_dir)
-        .args(["status", "--porcelain", "--untracked-files=normal"])
-        .output()
-        .map_err(|e| format!("failed to run git status: {e}"))?;
-    if status.status.success() {
-        for p in parse_porcelain_paths(&String::from_utf8_lossy(&status.stdout)) {
+    for rec in diff.split(|b| *b == 0) {
+        let p = String::from_utf8_lossy(rec).replace('\\', "/");
+        if !p.is_empty() {
             changed.insert(p);
         }
     }
+    changed.extend(worktree_changed_paths(repo_dir)?);
 
     let violations: Vec<String> = changed
         .into_iter()
@@ -1147,6 +1280,17 @@ fn sanitize_record_filename(raw: &str) -> String {
     }
 }
 
+/// Workspace name for a verify run: the sanitised, lowercased `<project>-<task>` plus a short
+/// hash of the exact (case-sensitive) task id, so `T-1` and `t-1` never share a workspace.
+fn verify_workspace_name(project: &str, task_id: &str) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, task_id.as_bytes());
+    let suffix = &hex::encode_slice(digest.as_ref())[..8];
+    let mut base = sanitize_workspace_name(&format!("{project}-{task_id}"));
+    base.truncate(64 - 9);
+    let base = base.trim_end_matches('.');
+    sanitize_workspace_name(&format!("{base}-{suffix}"))
+}
+
 fn sanitize_workspace_name(raw: &str) -> String {
     let mut cleaned: String = raw
         .chars()
@@ -1211,6 +1355,11 @@ fn write_verify_record(repo_dir: &Path, record: &VerifyRecord) -> Result<(), Str
 }
 
 /// Executes the verify gate for `--task <id>` in `repo_dir` against `master_addr`.
+///
+/// Without `plan_override` the plan is read from the base branch (`git show <base>:.oxideswarm/
+/// plan.toml`), never trusted from the agent's worktree; the run fails when the worktree plan
+/// differs from the base plan for this task or the profiles it uses. `plan_override` is an
+/// explicit local override and marks the report `plan_source: "explicit"`.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_verify_gate(
     repo_dir: &Path,
@@ -1223,8 +1372,79 @@ pub async fn run_verify_gate(
     timeout: Duration,
     workspace_limits: WorkspaceLimits,
 ) -> Result<(VerifyGateReport, String), String> {
-    let plan_path = resolve_plan_path(repo_dir, plan_override);
-    let plan = load_plan(&plan_path)?;
+    run_verify_gate_cancellable(
+        repo_dir,
+        plan_override,
+        task_id,
+        profile_filter,
+        base_override,
+        master_addr,
+        secret,
+        timeout,
+        workspace_limits,
+        None,
+    )
+    .await
+}
+
+/// Loads the plan the gate runs: `(plan, plan_source, resolved base commit)`.
+fn load_gate_plan(
+    repo_dir: &Path,
+    plan_override: Option<&Path>,
+    base_override: Option<&str>,
+    task_id: &str,
+    profile_filter: &[String],
+) -> Result<(PlanFile, &'static str, Option<String>), String> {
+    if let Some(path) = plan_override {
+        let plan_path = resolve_plan_path(repo_dir, Some(path));
+        let plan = load_plan(&plan_path)?;
+        return Ok((plan, "explicit", None));
+    }
+    let worktree_path = resolve_plan_path(repo_dir, None);
+    let worktree_plan = if std::fs::symlink_metadata(&worktree_path).is_ok() {
+        Some(load_plan(&worktree_path)?)
+    } else {
+        None
+    };
+    let base_name = match (base_override, &worktree_plan) {
+        (Some(b), _) => b.to_string(),
+        (None, Some(p)) => p.project.base.clone(),
+        (None, None) => {
+            return Err(format!(
+                "no {DEFAULT_PLAN_PATH} in the worktree and no --base given"
+            ))
+        }
+    };
+    let base_commit = resolve_base_commit(repo_dir, &base_name)?;
+    let text = read_plan_text_at_commit(repo_dir, &base_commit)?;
+    let plan = parse_plan(&text)?;
+    if let Some(wt) = &worktree_plan {
+        ensure_worktree_plan_matches_base(&plan, wt, task_id, profile_filter)?;
+    }
+    Ok((plan, "base", Some(base_commit)))
+}
+
+/// [`run_verify_gate`] with an optional cancellation receiver (`true` stops the run).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_verify_gate_cancellable(
+    repo_dir: &Path,
+    plan_override: Option<&Path>,
+    task_id: &str,
+    profile_filter: &[String],
+    base_override: Option<&str>,
+    master_addr: &str,
+    secret: Option<ClusterSecret>,
+    timeout: Duration,
+    workspace_limits: WorkspaceLimits,
+    cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Result<(VerifyGateReport, String), String> {
+    let (plan, plan_source, base_commit) = load_gate_plan(
+        repo_dir,
+        plan_override,
+        base_override,
+        task_id,
+        profile_filter,
+    )?;
     let diags = validate_plan(&plan);
     if !diags.is_empty() {
         return Err(format!(
@@ -1238,11 +1458,20 @@ pub async fn run_verify_gate(
         .tasks
         .iter()
         .find(|t| t.id == task_id)
-        .ok_or_else(|| format!("task '{task_id}' not found in {}", plan_path.display()))?;
+        .ok_or_else(|| {
+            format!(
+                "task '{task_id}' not found in the {plan_source} plan; merge the plan change to the base branch first"
+            )
+        })?;
 
-    let base_ref = base_override.unwrap_or(&plan.project.base);
+    let base_ref = base_commit
+        .as_deref()
+        .or(base_override)
+        .unwrap_or(&plan.project.base);
     check_owned_paths_discipline(repo_dir, base_ref, &task.owned_paths)?;
-    let commit = compute_worktree_commit(repo_dir)?;
+    let base_short = base_commit
+        .as_ref()
+        .map(|c| c[..c.len().min(12)].to_string());
 
     let selected_profiles: Vec<String> = if profile_filter.is_empty() {
         task.verify.clone()
@@ -1250,23 +1479,38 @@ pub async fn run_verify_gate(
         for p in profile_filter {
             if !plan.profiles.contains_key(p) {
                 return Err(format!(
-                    "profile '{p}' not defined in {}",
-                    plan_path.display()
+                    "profile '{p}' not defined in the {plan_source} plan"
                 ));
             }
         }
         profile_filter.to_vec()
     };
+    let skipped_profiles: Vec<String> = task
+        .verify
+        .iter()
+        .filter(|p| !selected_profiles.contains(p))
+        .cloned()
+        .collect();
+    let partial = !skipped_profiles.is_empty();
 
     if selected_profiles.is_empty() {
+        // Nothing was verified: a gate with no profiles must not read as a pass.
+        let commit = compute_worktree_commit(repo_dir, None)?;
         let mut report = VerifyGateReport {
             task: task.id.clone(),
-            commit: commit.clone(),
-            ok: true,
+            commit,
+            ok: false,
             untrusted_data: true,
             cells: Vec::new(),
             omitted: 0,
-            warnings: vec!["task has no verify profiles configured".to_string()],
+            warnings: vec![
+                "task has no verify profiles configured; nothing was verified".to_string(),
+            ],
+            partial,
+            skipped_profiles,
+            reason: Some("no_verify_profiles".to_string()),
+            plan_source: plan_source.to_string(),
+            base: base_short,
         };
         let json = fit_report_to_budget(&mut report, MAX_VERIFY_JSON_BYTES);
         write_verify_record(
@@ -1278,6 +1522,9 @@ pub async fn run_verify_gate(
                 timestamp_utc: Utc::now().to_rfc3339(),
                 first_fingerprint: None,
                 cells: report.cells.clone(),
+                partial: report.partial,
+                reason: report.reason.clone(),
+                plan_source: report.plan_source.clone(),
             },
         )?;
         return Ok((report, json));
@@ -1285,11 +1532,13 @@ pub async fn run_verify_gate(
 
     let scan = scan_workspace_source(repo_dir, workspace_limits)?;
     let sync_bytes = scan.prepared.bytes;
+    // The label names the tree that is uploaded, not a re-derived hash of `git status` paths.
+    let commit = compute_worktree_commit(repo_dir, Some(&scan.manifest_id.to_hex()))?;
     let project_name = repo_dir
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("project");
-    let ws_name = sanitize_workspace_name(&format!("{project_name}-{}", task.id));
+    let ws_name = verify_workspace_name(project_name, &task.id);
     let workspace_ref = WorkspaceRef::new(ws_name).with_tree(scan.manifest_id, scan.manifest_len);
 
     let mut transport = connect_master(master_addr, secret.as_ref())
@@ -1344,6 +1593,8 @@ pub async fn run_verify_gate(
             .ok_or_else(|| format!("profile '{prof_name}' missing from plan"))?;
         let base_placement = placement_from_require(&profile.require)?;
         let raw_cells = expand_profile_matrix_cells(profile, &base_placement)?;
+        // TODO(BUG-36): `--timeout-secs` is both this per-task timeout and the whole-run deadline
+        // below; split them with `resolve_run_wait_secs` once PR 486 lands.
         let reqs = TaskRequirements::generic(1, timeout.as_secs().max(1)).with_max_retries(0);
         let sharded = shard_matrix_cells(raw_cells, profile.shards, &workers, &reqs, true);
 
@@ -1419,6 +1670,7 @@ pub async fn run_verify_gate(
     let addr_arc = Arc::new(master_addr.to_string());
     let secret_arc = Arc::new(secret);
     let workers_arc = Arc::new(workers);
+    // TODO(BUG-36): whole-run deadline equals the per-task timeout (see the note on `reqs`).
     let deadline = safe_deadline(timeout);
 
     let mut join_set = tokio::task::JoinSet::new();
@@ -1426,6 +1678,7 @@ pub async fn run_verify_gate(
         let addr_arc = Arc::clone(&addr_arc);
         let secret_arc = Arc::clone(&secret_arc);
         let workers_arc = Arc::clone(&workers_arc);
+        let batch_cancel = cancel_rx.clone();
         let _pref = batch.prefer_worker;
         join_set.spawn(async move {
             let connect = Arc::new(move || {
@@ -1446,7 +1699,7 @@ pub async fn run_verify_gate(
                 batch.placeability,
                 &batch.template,
                 remaining,
-                None,
+                batch_cancel,
                 None,
                 connect,
             )
@@ -1472,6 +1725,9 @@ pub async fn run_verify_gate(
             shard_labels,
             execs,
         });
+    }
+    if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+        return Err("verify cancelled by client".to_string());
     }
     let batch_results = ordered_results.into_iter().flatten().collect::<Vec<_>>();
 
@@ -1535,6 +1791,11 @@ pub async fn run_verify_gate(
         cells: report_cells,
         omitted,
         warnings,
+        partial,
+        skipped_profiles,
+        reason: None,
+        plan_source: plan_source.to_string(),
+        base: base_short,
     };
     let compact_json = fit_report_to_budget(&mut report, MAX_VERIFY_JSON_BYTES);
 
@@ -1547,6 +1808,9 @@ pub async fn run_verify_gate(
             timestamp_utc: Utc::now().to_rfc3339(),
             first_fingerprint,
             cells: report.cells.clone(),
+            partial: report.partial,
+            reason: report.reason.clone(),
+            plan_source: report.plan_source.clone(),
         },
     )?;
 
@@ -1738,8 +2002,24 @@ async fn run_verify_command_inner(
                     "verify {} ({}): {}",
                     report.task,
                     report.commit,
-                    if report.ok { "PASS" } else { "FAIL" }
+                    match (report.ok, report.partial) {
+                        (true, true) => "PASS (partial)",
+                        (true, false) => "PASS",
+                        (false, _) => "FAIL",
+                    }
                 );
+                if report.partial {
+                    println!(
+                        "  partial run: skipped profile(s) {}",
+                        report.skipped_profiles.join(", ")
+                    );
+                }
+                if let Some(reason) = &report.reason {
+                    println!("  reason: {reason}");
+                }
+                if report.plan_source == "explicit" {
+                    println!("  plan source: explicit override (not read from the base branch)");
+                }
                 for cell in &report.cells {
                     let who = cell.worker.as_deref().unwrap_or("unplaced");
                     let link = cell.link.as_deref().unwrap_or("-");
@@ -1900,6 +2180,11 @@ boom expected true
             cells,
             omitted: 0,
             warnings: vec!["relayed worker estimate 99s".into()],
+            partial: false,
+            skipped_profiles: Vec::new(),
+            reason: None,
+            plan_source: "base".into(),
+            base: Some("0123456789ab".into()),
         };
         let encoded = fit_report_to_budget(&mut report, MAX_VERIFY_JSON_BYTES);
         assert!(
@@ -2000,8 +2285,10 @@ boom expected true
         // In-scope edit passes.
         std::fs::write(repo.join("src/lib.rs"), "pub fn f() -> i32 { 1 }\n").unwrap();
         check_owned_paths_discipline(repo, "master", &["src/**".into()]).unwrap();
-        let c1 = compute_worktree_commit(repo).unwrap();
-        assert!(c1.contains("+dirty-"), "got {c1}");
+        let c1 = compute_worktree_commit(repo, Some("0123456789abcdef")).unwrap();
+        assert!(c1.ends_with("+dirty-0123456789ab"), "got {c1}");
+        let c0 = compute_worktree_commit(repo, None).unwrap();
+        assert!(c0.ends_with("+dirty"), "got {c0}");
 
         // Out-of-scope edit fails.
         std::fs::write(repo.join("README.md"), "oops").unwrap();
@@ -2069,5 +2356,152 @@ boom expected true
         );
         assert_eq!(p.tools, vec!["rustc".to_string()]);
         assert_eq!(p.tags, vec!["fast-ssd".to_string(), "gpu".to_string()]);
+    }
+
+    // ---- review findings of PR 482 (fail-closed gate) ----
+
+    fn git_in(dir: &Path, args: &[&str]) -> std::process::Output {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    }
+
+    const TEST_PLAN: &str = "[project]\nbase = \"master\"\n\n[profile.unit]\ncommand = [\"sh\", \"run.sh\"]\n\n[[task]]\nid = \"T-1\"\ntitle = \"t\"\nstatus = \"open\"\nowned_paths = [\"src/**\"]\nverify = [\"unit\"]\n";
+
+    fn init_plan_repo(repo: &Path) {
+        git_in(repo, &["init", "-b", "master"]);
+        git_in(repo, &["config", "user.email", "t@example.com"]);
+        git_in(repo, &["config", "user.name", "T"]);
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::create_dir_all(repo.join(".oxideswarm")).unwrap();
+        std::fs::write(repo.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+        std::fs::write(repo.join("README.md"), "# init\n").unwrap();
+        std::fs::write(repo.join(".oxideswarm/plan.toml"), TEST_PLAN).unwrap();
+        git_in(repo, &["add", "-A"]);
+        git_in(repo, &["commit", "-m", "init"]);
+    }
+
+    #[test]
+    fn owned_paths_check_fails_closed_when_the_base_cannot_be_resolved() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        init_plan_repo(repo);
+        git_in(repo, &["checkout", "-b", "feature"]);
+        std::fs::write(repo.join("README.md"), "committed out of scope\n").unwrap();
+        git_in(repo, &["commit", "-am", "oops"]);
+        // A typo in the base must be an error, not a silent working-tree-only check.
+        let err =
+            check_owned_paths_discipline(repo, "no-such-base", &["src/**".into()]).unwrap_err();
+        assert!(err.contains("cannot resolve base ref"), "{err}");
+        // With the right base the committed out-of-scope file is found.
+        let err = check_owned_paths_discipline(repo, "master", &["src/**".into()]).unwrap_err();
+        assert!(err.contains("README.md"), "{err}");
+    }
+
+    #[test]
+    fn base_starting_with_dash_is_never_passed_to_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        init_plan_repo(repo);
+        let victim = dir.path().join("injected.txt");
+        let opt = format!("--output={}", victim.display());
+        let err = check_owned_paths_discipline(repo, &opt, &["src/**".into()]).unwrap_err();
+        assert!(err.contains("must not start with '-'"), "{err}");
+        assert!(!victim.exists(), "git must not have written the file");
+        assert!(resolve_base_commit(repo, "-h").is_err());
+        let id = resolve_base_commit(repo, "master").unwrap();
+        assert!(id.len() >= 40 && id.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn gate_plan_is_read_from_base_and_refuses_a_diverging_worktree_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        init_plan_repo(repo);
+
+        let (plan, source, base) = load_gate_plan(repo, None, None, "T-1", &[]).unwrap();
+        assert_eq!(source, "base");
+        assert!(base.is_some());
+        assert_eq!(plan.profiles["unit"].command, vec!["sh", "run.sh"]);
+
+        // The agent rewrites its own profile command in the worktree: refused.
+        let forged = TEST_PLAN.replace("[\"sh\", \"run.sh\"]", "[\"true\"]");
+        std::fs::write(repo.join(".oxideswarm/plan.toml"), &forged).unwrap();
+        let err = load_gate_plan(repo, None, None, "T-1", &[]).unwrap_err();
+        assert!(err.contains("profile 'unit' differs"), "{err}");
+
+        // Widening owned_paths is refused too, including when committed on a branch.
+        let widened = TEST_PLAN.replace("[\"src/**\"]", "[\"**\"]");
+        std::fs::write(repo.join(".oxideswarm/plan.toml"), &widened).unwrap();
+        git_in(repo, &["checkout", "-b", "feature"]);
+        git_in(repo, &["commit", "-am", "widen"]);
+        let err = load_gate_plan(repo, None, None, "T-1", &[]).unwrap_err();
+        assert!(err.contains("owned_paths or verify differ"), "{err}");
+
+        // An unrelated edit (the title) does not matter; the base definition still wins.
+        std::fs::write(
+            repo.join(".oxideswarm/plan.toml"),
+            TEST_PLAN.replace("title = \"t\"", "title = \"renamed\""),
+        )
+        .unwrap();
+        let (plan, source, _) = load_gate_plan(repo, None, None, "T-1", &[]).unwrap();
+        assert_eq!(source, "base");
+        assert_eq!(plan.tasks[0].title, "t");
+
+        // An explicit override is allowed for local use and is labelled as such.
+        let explicit = repo.join(".oxideswarm/plan.toml");
+        let (plan, source, base) = load_gate_plan(repo, Some(&explicit), None, "T-1", &[]).unwrap();
+        assert_eq!(source, "explicit");
+        assert!(base.is_none());
+        assert_eq!(plan.tasks[0].title, "renamed");
+    }
+
+    #[test]
+    fn gate_plan_refuses_an_option_like_base_and_a_missing_base_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        init_plan_repo(repo);
+        let err = load_gate_plan(repo, None, Some("--output=/x"), "T-1", &[]).unwrap_err();
+        assert!(err.contains("must not start with '-'"), "{err}");
+        // A base commit without a plan: the plan must be merged first.
+        git_in(repo, &["checkout", "-b", "empty-base"]);
+        git_in(repo, &["rm", "-q", ".oxideswarm/plan.toml"]);
+        git_in(repo, &["commit", "-m", "drop plan"]);
+        let err = load_gate_plan(repo, None, Some("empty-base"), "T-1", &[]).unwrap_err();
+        assert!(err.contains("merge the plan"), "{err}");
+    }
+
+    #[test]
+    fn workspace_names_keep_case_distinct_task_ids_apart() {
+        let a = verify_workspace_name("repo", "T-1");
+        let b = verify_workspace_name("repo", "t-1");
+        assert_ne!(a, b);
+        for n in [&a, &b] {
+            assert!(n.len() <= 64, "{n}");
+            rusty_grid_core::task::validate_workspace_name(n).unwrap();
+        }
+        let long = verify_workspace_name(&"p".repeat(80), &"T".repeat(64));
+        assert!(long.len() <= 64);
+        rusty_grid_core::task::validate_workspace_name(&long).unwrap();
+    }
+
+    #[test]
+    fn porcelain_z_parser_keeps_odd_names_and_untracked_files() {
+        let raw = b" M src/a b.rs\0?? dir/\xc3\xa9.txt\0";
+        assert_eq!(
+            parse_porcelain_z_paths(raw),
+            vec!["dir/\u{e9}.txt".to_string(), "src/a b.rs".to_string()]
+        );
     }
 }
