@@ -740,11 +740,15 @@ The full suite must pass on a clean machine before CI can require it.
   on `rusty-grid 0.4.5` release (`07caa5ae`, Mac Apple M5 master + Windows `win-case` + Windows `win-dell`), started
   `2026-11-27T06:11:46Z` and completed monotonic `24 h` (`86,658.8 s` actual duration) at `~2026-11-28T11:08Z`.
   Committed raw sanitized output `benchmarks/endurance/results/2026-11-27-soak-24h-lan-tcp-macos-arm64-to-windows-amd64.json`
-  (`all_passed: false` due to external host events, none caused by OxideSwarm: `win-dell` dropped at `2026-11-27T14:58:01Z`
-  [`~8 h 46 m`] on Windows Antigravity host restart; `win-case` stopped cleanly per owner decision at
-  `2026-11-28T01:45:30Z` [`~19 h 33 m`]; Mac slept `~03:35Z..08:25Z` [`~4 h 50 m`, pausing `time.monotonic()`] and woke with
-  DHCP IP `192.168.1.5 -> 192.168.1.13`, causing `master_restart` gen 11 at `09:03:48Z` / `t = 79,200.39 s` to fail bind
-  with `Can't assign requested address (os error 49)`):
+  (`all_passed: false`; the failures are only partly explained, see "What is not explained" below. Host events:
+  `win-dell` dropped at `2026-11-27T14:58:01Z` [`~8 h 46 m`] on a Windows Antigravity host restart; `win-case` stopped
+  cleanly per owner decision at `2026-11-28T01:45:30Z` [`~19 h 33 m`]; the Mac slept `~03:35Z..08:25Z` [`~4 h 50 m`, pausing
+  `time.monotonic()`] and woke with a changed DHCP address, and `master_restart` gen 11 at `09:03:48Z` / `t = 79,200.39 s`
+  then failed to bind with `Can't assign requested address (os error 49)`. The run started on battery: the JSON `power`
+  field reads "Now drawing from 'Battery Power'" and "70%; discharging". That breaks the design 0065 D4.3 / Q57
+  precondition (mains power, awake machines), so the Mac sleep is a breach of the harness setup, not an outside event.
+  "24 h" is the monotonic count: the last `~4.5 h` had no live worker (`win-case` left at `70,438 s`) and the last `~2 h`
+  had no master (gen 11 never started), so this is not 24 h of cluster operation):
   - Check 1 (Accounting, `passed: false`): `63,420` submitted and `63,420` completed (`0` lost, `0` duplicates, `0` untracked;
     `62,142` `ok`, `1,171` `cancelled`, `68` `failed`, `39` `timeout`; `107` unexpected outcomes: `66` `probe:failed`, `2`
     `noop:failed`, `30` `noop:timeout`, `4` `reused_input:timeout`, `3` `new_input:timeout`, `2` `workspace_sync:timeout`; `1`
@@ -770,8 +774,20 @@ The full suite must pass on a clean machine before CI can require it.
   - Check 6 (Fault injection, `passed: false`, `100/152` ok, `52` errors): `0` fault errors before `win-dell` dropped
     (`t < 31,600 s`) and `0` Mac/`win-case` fault errors before `win-case` left (`t < 70,400 s`); all `52` errors (`29`
     `worker_kill`, `19` `link_cut`, `2` `master_restart`, `2` `queue_burst`) followed those departures and post-wake DHCP.
-  Stays `Partial | Out` pending an uninterrupted `24 h` 3-machine run and follow-up on `reused_input` `actual: null`
-  (`01f7e5e7-cb28-4c31-9803-a932f537dc30`).
+  What is not explained:
+  - `7` probe tasks failed before any host event, at `t = 3603, 7201, 10806, 18001, 19306, 21607` and `25206 s`. Six fall in
+    scheduled fault windows and `19306 s` is the tail of a `worker_kill` at `19,201 s`, so they are harness-injected, but the
+    ledger still counts them as unexpected.
+  - "No route to host" / "Network unreachable" probe failures start at `t = 71,776 s` (`~02:08Z`), about `1 h 27 m` before the
+    stated sleep (`~03:35Z`). The probe series runs every `6 s` from `71,776` to `86,486 s` with no gap, and no probe
+    succeeded after `70,289 s`. The first `~5,200 s` of these errors is not explained by the sleep and DHCP address change.
+  - Ledger entries carry no time or error text, so the `68` failed and `39` timeout tasks cannot all be matched to an event.
+    The gen 11 log shows "Recovered terminal task references output blob(s) missing from the blob store" warnings; the
+    cause is not confirmed.
+  - The `reused_input` `actual: null` hash mismatch (`01f7e5e7-cb28-4c31-9803-a932f537dc30`) is open.
+  Stays `Partial | Out`. A rerun needs: mains power with sleep disabled and a fixed LAN address; both Windows workers alive
+  throughout; remote idle snapshots, shutdown acks and remote resource samples returned; at least `30` probes per window;
+  the `reused_input` `actual: null` case explained.
 
 ### TEST-26: Run short versions of TEST-24 and TEST-25 on a schedule in CI
 
@@ -3705,4 +3721,4 @@ Add one dated line per finished item, newest last.
 - 2026-11-27: HOST-1 to HOST-5 added (Planned, Out) from [design 0114](design/0114-llm-worker-host.md), pull request 495; the owner decided Q104 to Q107 at the recommended defaults (no OxideSwarm OS, no own engine, measure first, normal priority only in the headless image).
 - 2026-11-27: TEST-86 Implemented under the Q103 rule (`51/51` green `workspace tests (macos-latest)` jobs on `master` since 2026-11-24). TEST-26 Implemented under the Q103 rule (green on `master` runs `45889278688` and `45946160149`). TEST-103 added (Planned, In): the started run `45975322901` failed only `4_probe_p99` on two isolated `~400 ms` probes while the median stayed at `27-28 ms`; the owner decided in chat that 0.4.6 is tagged with this recorded as a false failure of the check.
 - 2026-11-27: TEST-104 added (Planned, In): the started run `46014247326` failed only `workspace tests (windows-latest)`, one Windows isolation test whose PowerShell task printed nothing within the capped `35 s`; first failure of that job in `52` `master` runs since 2026-11-24. The owner decided in chat to tag 0.4.6 with TEST-104 recorded as well.
-- 2026-11-28: TEST-25 Partial (`mac/test-25-24h-record-2026-11-27`): committed raw `24 h` monotonic / `19.5 h` active-worker 3-machine LAN TCP soak record `benchmarks/endurance/results/2026-11-27-soak-24h-lan-tcp-macos-arm64-to-windows-amd64.json` (`07caa5ae` `0.4.5` release, `86,658.8 s`, `all_passed: false` from external host departures/sleep: `win-dell` `14:58:01Z` Antigravity restart, `win-case` `01:45:30Z` owner leave, Mac sleep + DHCP `.5 -> .13` `master-11` `os error 49`; `63,420/63,420` submitted/completed, `0` lost, `0` duplicates, `0` queue errors, `1` `reused_input` `actual: null` hash mismatch `01f7e5e7-cb28-4c31-9803-a932f537dc30`; `0` fault errors pre-`win-dell` & `0` Mac/`win-case` fault errors pre-`win-case`; Mac master RSS `10.1–170.1 MiB`, `blob_store_ok: true` `<= 4 GiB`, `11` compactions `-> 24 B`, active-worker probe median `100.96–104.46 ms`, `leftover_pids: []`). Stays `Partial | Out` pending an uninterrupted `24 h` 3-machine run and investigation of `01f7e5e7-cb28-4c31-9803-a932f537dc30`.
+- 2026-11-28: TEST-25 Partial (`mac/test-25-24h-record-2026-11-27`): committed raw `24 h` monotonic / `19.5 h` active-worker 3-machine LAN TCP soak record `benchmarks/endurance/results/2026-11-27-soak-24h-lan-tcp-macos-arm64-to-windows-amd64.json` (`07caa5ae` `0.4.5` release, `86,658.8 s`, `all_passed: false`; failures only partly explained (probe failures from `71,776 s`, before the sleep; last `~4.5 h` without a live worker and last `~2 h` without a master; ledger has no per-task time or error text): `win-dell` `14:58:01Z` Antigravity restart, `win-case` `01:45:30Z` owner leave, Mac sleep (run started on battery, a breach of the D4.3 / Q57 precondition) + changed DHCP address, `master-11` `os error 49`; `63,420/63,420` submitted/completed, `0` lost, `0` duplicates, `0` queue errors, `1` `reused_input` `actual: null` hash mismatch `01f7e5e7-cb28-4c31-9803-a932f537dc30`; `0` fault errors pre-`win-dell` & `0` Mac/`win-case` fault errors pre-`win-case`; Mac master RSS `10.1–170.1 MiB`, `blob_store_ok: true` `<= 4 GiB`, `11` compactions `-> 24 B`, active-worker probe median `100.96–104.46 ms`, `leftover_pids: []`). Stays `Partial | Out` pending a rerun on mains power with both workers alive throughout, and investigation of `01f7e5e7-cb28-4c31-9803-a932f537dc30`.
