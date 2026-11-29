@@ -999,6 +999,11 @@ struct CpuAttributionState {
     known_worker_pids: HashSet<u32>,
     last_seen_task_start: Option<Instant>,
     suppress_until: Option<Instant>,
+    /// Start of the newest task tree (task start or first sighting of a tree root). New
+    /// descendants of an already-known tree can only extend the suppression up to
+    /// `tree_anchor + 2 * grace`, so a long-running task that keeps spawning processes (cargo,
+    /// rustc) cannot silence the CPU samples forever (fail-open).
+    tree_anchor: Option<Instant>,
 }
 
 impl CpuAttributionState {
@@ -1008,6 +1013,7 @@ impl CpuAttributionState {
             known_worker_pids: HashSet::new(),
             last_seen_task_start: None,
             suppress_until: None,
+            tree_anchor: None,
         }
     }
 
@@ -1015,6 +1021,7 @@ impl CpuAttributionState {
         if let Some(start) = last_task_start {
             if self.last_seen_task_start.is_none_or(|prev| start > prev) {
                 self.last_seen_task_start = Some(start);
+                self.tree_anchor = Some(self.tree_anchor.map_or(start, |a| a.max(start)));
                 let until = start + self.grace;
                 self.suppress_until = Some(self.suppress_until.map_or(until, |cur| cur.max(until)));
             }
@@ -1054,11 +1061,32 @@ impl CpuAttributionState {
         }
 
         let matched = collect_worker_tree_pids(processes, root_task_pids, live_metas);
-        if matched
+        let parent_of: HashMap<u32, Option<u32>> =
+            processes.iter().map(|p| (p.pid, p.parent_pid)).collect();
+        let mut new_root = false;
+        let mut new_descendant = false;
+        for pid in matched
             .iter()
-            .any(|pid| !self.known_worker_pids.contains(pid))
+            .filter(|pid| !self.known_worker_pids.contains(pid))
         {
+            let parent_in_tree = parent_of
+                .get(pid)
+                .copied()
+                .flatten()
+                .is_some_and(|parent| matched.contains(&parent));
+            if parent_in_tree {
+                new_descendant = true;
+            } else {
+                new_root = true;
+            }
+        }
+        if new_root {
+            self.tree_anchor = Some(now);
             let until = now + self.grace;
+            self.suppress_until = Some(self.suppress_until.map_or(until, |cur| cur.max(until)));
+        } else if new_descendant {
+            let anchor = *self.tree_anchor.get_or_insert(now);
+            let until = (now + self.grace).min(anchor + self.grace * 2);
             self.suppress_until = Some(self.suppress_until.map_or(until, |cur| cur.max(until)));
         }
         self.known_worker_pids = matched;
@@ -1720,7 +1748,13 @@ impl LimitsEvaluator {
             self.cpu_held = false;
             return None;
         };
-        let avg = self.cpu.average(now)?;
+        let Some(avg) = self.cpu.average(now) else {
+            // No trusted samples right now (task start grace): keep an existing hold instead of
+            // silently releasing it.
+            return self
+                .cpu_held
+                .then(|| format!("holding until fresh CPU samples arrive (limit {limit_pct}%)"));
+        };
         let threshold = f32::from(limit_pct);
         let release_below = (threshold - CPU_RELEASE_HYSTERESIS_PCT).max(0.0);
         if self.cpu_held {
@@ -2635,5 +2669,92 @@ mod tests {
             )
             .expect("sample allowed once 20 s passed after newest child start");
         assert!((ext - 15.0).abs() < 0.01, "expected 15%, got {ext}");
+    }
+    #[test]
+    fn cpu_hold_turns_on_while_task_tree_keeps_spawning_children() {
+        use std::ffi::OsString;
+
+        // One cargo-like task whose tree gains a new child PID every 2 s while the owner's
+        // game keeps the host at 100%: samples must keep flowing so the hold turns on.
+        let mut sampler = WorkerTreeCpuSampler::with_grace(CPU_TASK_START_GRACE);
+        let t0 = Instant::now();
+        let day = NaiveDate::from_ymd_opt(2026, 11, 29).unwrap();
+        let mut eval = LimitsEvaluator::new(
+            WorkerLimits {
+                local_max_cpu_pct: Some(50),
+                ..Default::default()
+            },
+            day,
+        )
+        .unwrap();
+        let tok_env = "RUSTY_GRID_RUN_TOKEN=11111111-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let env_task = vec![OsString::from(tok_env)];
+        let metas = vec![crate::process_tree::LiveTaskTreeMeta {
+            pgid: Some(500),
+            root_pid: Some(500),
+            run_token_env: Some(tok_env.to_string()),
+        }];
+
+        let mut turned_on_at = None;
+        for sec in 0..=100u64 {
+            let mut procs = vec![ProcessAttributionSnapshot {
+                pid: 500,
+                parent_pid: Some(1),
+                pgid: Some(500),
+                environ: &env_task,
+                cpu_usage: 10.0,
+            }];
+            // A new child every 2 s; only the two newest are alive.
+            let newest = sec / 2;
+            for n in newest.saturating_sub(1)..=newest {
+                procs.push(ProcessAttributionSnapshot {
+                    pid: 1000 + n as u32,
+                    parent_pid: Some(500),
+                    pgid: Some(500),
+                    environ: &env_task,
+                    cpu_usage: 10.0,
+                });
+            }
+            let now = t0 + Duration::from_secs(sec);
+            let cpu = sampler.filter_and_subtract(now, 100.0, 4, Some(t0), &[500], &metas, &procs);
+            let held = eval
+                .evaluate(LimitSample {
+                    now,
+                    local_now: dt(2026, 11, 29, 12, 0),
+                    host_cpu_pct: cpu,
+                    battery: BatteryStatus::OnAc,
+                    metered: MeteredStatus::Unmetered,
+                })
+                .held;
+            if held && turned_on_at.is_none() {
+                turned_on_at = Some(sec);
+            }
+        }
+        let at = turned_on_at.expect("CPU hold never turned on while the task tree kept spawning");
+        println!("cpu hold turned on at t0+{at}s");
+        assert!(at <= 75, "hold must turn on within the averaging window, got {at}s");
+    }
+    #[test]
+    fn cpu_hold_persists_while_samples_are_suppressed() {
+        let day = NaiveDate::from_ymd_opt(2026, 11, 29).unwrap();
+        let t0 = Instant::now();
+        let mut eval = LimitsEvaluator::new(
+            WorkerLimits {
+                local_max_cpu_pct: Some(50),
+                ..Default::default()
+            },
+            day,
+        )
+        .unwrap();
+        let mk = |now, cpu| LimitSample {
+            now,
+            local_now: dt(2026, 11, 29, 12, 0),
+            host_cpu_pct: cpu,
+            battery: BatteryStatus::OnAc,
+            metered: MeteredStatus::Unmetered,
+        };
+        assert!(eval.evaluate(mk(t0, Some(100.0))).held);
+        // 60 s without any trusted sample: the averager is empty but the hold must stay on.
+        assert!(eval.evaluate(mk(t0 + Duration::from_secs(60), None)).held);
     }
 }
