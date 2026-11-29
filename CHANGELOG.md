@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 - Contributor controls, part a (`NET-9a`, design 0113, pull request 478): `oxideswarm worker pause|resume|status|limits` over a same-user local control endpoint, hand-back of running tasks within 5 s without charging retries, a master hold-back with `state:paused`, and `--no-gpu-tasks`. A bare `worker pause` finds the one worker control endpoint of a launcher-started worker. `doctor` reports a probe refused by a paused worker as a warning. The automatic limits are stored here and enforced by `NET-9b`.
 
+### Changed
+- Dependencies: upgrade `tokio-tungstenite` from `0.24` to `0.29` (adapting `Message::Text` / `Message::Binary` call sites to `Utf8Bytes` / `Bytes`; supersedes #142).
+
 ## [0.4.6] - 2026-11-28
 
 The stability release, with no wire change: it still speaks protocol 10 with the one-version window of `0.4.0`, uses the same master store format (4), and mixes freely with `0.4.0` to `0.4.5`. It is the first `0.4.x` release that passes the exit check of Phase 12 (Q80, as revised by Q103): `master` ran at least three days and more than 30 runs for pushes in a row with every job green on Linux, macOS and Windows. It fixes a worker that holds only a P2P ticket (`BUG-40`) and `doctor` C8 on a relayed worker (`BUG-41`), and closes the open test items `TEST-86`, `TEST-90`, `TEST-93`, `TEST-95` and `TEST-100` to `TEST-102`.
