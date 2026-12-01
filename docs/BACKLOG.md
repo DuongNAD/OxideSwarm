@@ -234,6 +234,7 @@ Recounted on 2026-11-27 from the rows after TEST-26 and TEST-86 Implemented and 
 Recounted on 2026-11-24 from the rows with pull request 496: 315 items, 212 Implemented, 17 Partial and 86 Planned; 15 open items are In and 88 are Out.
 Recounted on 2026-11-29 from the rows with pull request 478 (NET-9 Partial): 315 items, 212 Implemented, 18 Partial and 85 Planned; 15 open items are In and 88 are Out.
 Recounted on 2026-12-01 from the rows with pull request 481 (NET-9 stays Partial): 315 items, 212 Implemented, 18 Partial and 85 Planned; 15 open items are In and 88 are Out.
+Recounted on 2026-12-02 from the rows with pull request 486 (BUG-36 Implemented, after pull request 481): 315 items, 213 Implemented, 18 Partial and 84 Planned; 15 open items are In and 87 are Out.
 "Pull requests" lists them by number, "(open)" marks one
 that is not merged yet, and "(design)" marks a design record that builds nothing.
 "Line" places an open item against the stop line of
@@ -497,7 +498,7 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | TEAM-5 | Merge flow with a verify table; this project's first wave on the plan | P2 | M | TEAM-2, TEAM-3 |  | Planned | Out | (design 0111) |
 | TEAM-6 | Grid mailbox in the master: messages, events and files between machines, long-poll wait (protocol 11, release 0.5.0, Q101) | P2 | L | TEAM-1, PROTO-4 | Q101 | Planned | Out | (design 0111) |
 | TEAM-7 | Wake-ups for idle agents (`mail watch --hook`, MCP `mail_wait`) and an `agent_bridge.py` grid backend | P2 | M | TEAM-6 |  | Planned | Out | (design 0111) |
-| BUG-36 | `shard` and `submit --matrix` give the whole run one deadline equal to the task timeout | P2 | S | AX-1, AX-2 |  | Planned | Out |  |
+| BUG-36 | `shard` and `submit --matrix` give the whole run one deadline equal to the task timeout | P2 | S | AX-1, AX-2 |  | Implemented |  | 486 (open) |
 | BUG-37 | `doctor` C5 GPU probe stays `Queued` when macOS `sysinfo 0.30.13` under-reports available RAM (`ram_mb: 1024` vs `submit` `0`) | P2 | S |  |  | Implemented |  |  |
 | BUG-38 | Windows USB kit 0.4.4: `Update OxideSwarm.cmd` fails replacing locked `oxideswarm.exe` and `uninstall.ps1` drops `$InstallRoot` in prompt | P1 | S |  |  | Implemented |  |  |
 | BUG-39 | Windows: printed `icacls /remove:g` remedy exits `1332` (`ERROR_NONE_MAPPED`) when DACL contains an unresolvable SID | P2 | S |  |  | Implemented |  |  |
@@ -2118,6 +2119,7 @@ Every "Evidence" below was read on 2026-11-17 at `master` `16b2a38`, unless it s
   fails without the change: more shards than slots, each well inside `--timeout-secs`, the run longer than it.
 - **Done when:** A run whose every task finishes inside `--timeout-secs` never reports `timed_out` because of
   queue time, and that test passes.
+- **Status (2026-11-29):** Implemented in pull request 486 (open): a separate whole-run `--wait-secs` budget, default `max(1, tasks) * max(1, timeout_secs) + 5` s, and a `shard` default timeout of 300 s instead of 60 s.
 
 ### BUG-37: `doctor` C5 GPU probe stays `Queued` when macOS `sysinfo 0.30.13` under-reports available RAM (`ram_mb: 1024` vs `submit` `0`)
 
@@ -3724,3 +3726,4 @@ Add one dated line per finished item, newest last.
 - 2026-11-27: TEST-86 Implemented under the Q103 rule (`51/51` green `workspace tests (macos-latest)` jobs on `master` since 2026-11-24). TEST-26 Implemented under the Q103 rule (green on `master` runs `45889278688` and `45946160149`). TEST-103 added (Planned, In): the started run `45975322901` failed only `4_probe_p99` on two isolated `~400 ms` probes while the median stayed at `27-28 ms`; the owner decided in chat that 0.4.6 is tagged with this recorded as a false failure of the check.
 - 2026-11-27: TEST-104 added (Planned, In): the started run `46014247326` failed only `workspace tests (windows-latest)`, one Windows isolation test whose PowerShell task printed nothing within the capped `35 s`; first failure of that job in `52` `master` runs since 2026-11-24. The owner decided in chat to tag 0.4.6 with TEST-104 recorded as well.
 - 2026-11-28: TEST-25 Partial (`mac/test-25-24h-record-2026-11-27`): committed raw `24 h` monotonic / `19.5 h` active-worker 3-machine LAN TCP soak record `benchmarks/endurance/results/2026-11-27-soak-24h-lan-tcp-macos-arm64-to-windows-amd64.json` (`07caa5ae` `0.4.5` release, `86,658.8 s`, `all_passed: false`; failures only partly explained (probe failures from `71,776 s`, before the sleep; last `~4.5 h` without a live worker and last `~2 h` without a master; ledger has no per-task time or error text): `win-dell` `14:58:01Z` Antigravity restart, `win-case` `01:45:30Z` owner leave, Mac sleep (run started on battery, a breach of the D4.3 / Q57 precondition) + changed DHCP address, `master-11` `os error 49`; `63,420/63,420` submitted/completed, `0` lost, `0` duplicates, `0` queue errors, `1` `reused_input` `actual: null` hash mismatch `01f7e5e7-cb28-4c31-9803-a932f537dc30`; `0` fault errors pre-`win-dell` & `0` Mac/`win-case` fault errors pre-`win-case`; Mac master RSS `10.1–170.1 MiB`, `blob_store_ok: true` `<= 4 GiB`, `11` compactions `-> 24 B`, active-worker probe median `100.96–104.46 ms`, `leftover_pids: []`). Stays `Partial | Out` pending a rerun on mains power with both workers alive throughout, and investigation of `01f7e5e7-cb28-4c31-9803-a932f537dc30`.
+- 2026-11-29: BUG-36 Implemented (pull request 486, open, branch `win2/bug-36-whole-run-wait-budget`): `--wait-secs` / MCP `wait_secs` is the whole-run client wait budget of `submit --matrix`, `shard` and `submit --wait` (default `max(1, tasks) * max(1, timeout_secs) + 5` s), `--timeout-secs` is only the per-task worker timeout, `DEFAULT_SHARD_TIMEOUT_SECS` rose from `60` to `300`, and MCP `shard` `wait_secs` is no longer an alias of `timeout_secs`; no wire change.
