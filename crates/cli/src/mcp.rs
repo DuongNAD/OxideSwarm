@@ -58,6 +58,7 @@ pub(crate) mod submit;
 mod submit_matrix;
 mod submit_support;
 mod task_result;
+mod tasks;
 mod workers;
 mod workspaces;
 
@@ -66,6 +67,10 @@ pub use submit::{
     stream_was_worker_truncated, truncate_stream_for_llm,
 };
 use submit_support::VerifyArgs;
+pub use tasks::{
+    negotiate_initialize_result, LEGACY_MCP_PROTOCOL_VERSION, MCP_TASKS_PROTOCOL_VERSION,
+    SUPPORTED_MCP_VERSIONS,
+};
 
 /// Protocol version advertised in initialize handshake.
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -271,6 +276,10 @@ impl McpState {
 
     pub(crate) async fn submitted_at(&self, task_id: TaskId) -> Option<Instant> {
         self.submitted_at.lock().await.1.get(&task_id).copied()
+    }
+
+    pub(crate) async fn list_submitted_task_ids(&self) -> Vec<TaskId> {
+        self.submitted_at.lock().await.0.iter().copied().collect()
     }
 
     pub fn with_workspace_limits(mut self, limits: crate::blobs::WorkspaceLimits) -> Self {
@@ -507,7 +516,7 @@ impl McpState {
 // ============================================================================
 
 pub fn available_tools() -> Vec<ToolDefinition> {
-    vec![
+    let mut tools = vec![
         ToolDefinition {
             name: "status",
             description: "Query cluster status, worker counts, or execution state of a specific task ID.",
@@ -643,7 +652,7 @@ pub fn available_tools() -> Vec<ToolDefinition> {
                     },
                     "wait_secs": {
                         "type": "integer",
-                        "description": "Client wait deadline in seconds when wait is true (default: timeout_secs + 5)"
+                        "description": "Client wait deadline in seconds when wait is true (default: 30s bounded slice via Q55, or timeout_secs + 5 when shorter)"
                     },
                     "max_retries": {
                         "type": "integer",
@@ -845,6 +854,10 @@ pub fn available_tools() -> Vec<ToolDefinition> {
                         "type": "integer",
                         "description": "Alias for timeout_secs: client wait deadline in seconds when waiting"
                     },
+                    "wait_ms": {
+                        "type": "integer",
+                        "description": "Bounded wait slice in milliseconds (implies wait=true, max 120000); returns current status and live output tail if still running when elapsed"
+                    },
                     "output_dir": {
                         "type": "string",
                         "description": "Local directory inside the working directory to download task output files into (symbolic links and paths outside the working directory are refused)"
@@ -852,6 +865,32 @@ pub fn available_tools() -> Vec<ToolDefinition> {
                     "max_output_bytes": {
                         "type": "integer",
                         "description": "Maximum escaped bytes of stdout and stderr combined to return inline (head + tail, default: 16384)"
+                    }
+                },
+                "required": ["task_id"]
+            }),
+        },
+        ToolDefinition {
+            name: "task_logs",
+            description: "Inspect buffered live stdout/stderr output for a running or recently completed task (falling back to GetTaskResult when no live chunks are buffered).",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "task_id": {
+                        "type": "string",
+                        "description": "Task UUID whose output logs to inspect"
+                    },
+                    "after_seq": {
+                        "type": "integer",
+                        "description": "Only return live chunks with master-monotonic broker_seq strictly greater than after_seq"
+                    },
+                    "tail_lines": {
+                        "type": "integer",
+                        "description": "Maximum trailing lines to return (default: 80)"
+                    },
+                    "tail_bytes": {
+                        "type": "integer",
+                        "description": "Maximum trailing bytes to return (default: 4096)"
                     }
                 },
                 "required": ["task_id"]
@@ -918,7 +957,29 @@ pub fn available_tools() -> Vec<ToolDefinition> {
                 "required": []
             }),
         },
-    ]
+    ];
+    if let Some(submit_props) = tools
+        .iter_mut()
+        .find(|t| t.name == "submit")
+        .and_then(|t| t.input_schema.get_mut("properties"))
+        .and_then(Value::as_object_mut)
+    {
+        submit_props.insert(
+            "wait_ms".to_string(),
+            json!({
+                "type": "integer",
+                "description": "Bounded wait slice in milliseconds (implies wait=true and live_output=true; default 30000 when wait=true, clamped to max 120000). If still running when the slice expires, returns { task_id, status: 'running', tail } with a bounded live output tail excerpt"
+            }),
+        );
+        submit_props.insert(
+            "live_output".to_string(),
+            json!({
+                "type": "boolean",
+                "description": "Opt in to live stdout/stderr streaming on protocol 11+ workers via the non-critical 'live-output' task extension (default: true when wait or wait_ms is set)"
+            }),
+        );
+    }
+    tools
 }
 
 // ============================================================================
@@ -1178,8 +1239,10 @@ pub fn validate_tool_arguments(name: &str, args: &Value) -> Result<(), String> {
 
             check_opt_u64(obj, "timeout_secs")?;
             check_opt_u64(obj, "wait_secs")?;
+            check_opt_u64(obj, "wait_ms")?;
             check_opt_u64(obj, "max_retries")?;
             check_opt_bool(obj, "wait")?;
+            check_opt_bool(obj, "live_output")?;
             check_opt_bool(obj, "repeatable")?;
             check_opt_u64(obj, "matrix_dim")?;
             check_opt_u64(obj, "work_group_size")?;
@@ -1493,8 +1556,18 @@ pub fn validate_tool_arguments(name: &str, args: &Value) -> Result<(), String> {
             check_opt_bool(obj, "wait")?;
             check_opt_u64(obj, "timeout_secs")?;
             check_opt_u64(obj, "wait_secs")?;
+            check_opt_u64(obj, "wait_ms")?;
             check_opt_str(obj, "output_dir")?;
             check_opt_u64(obj, "max_output_bytes")?;
+            Ok(())
+        }
+        "task_logs" => {
+            let tid = check_opt_str(obj, "task_id")?
+                .ok_or_else(|| "Missing required property 'task_id'".to_string())?;
+            Uuid::parse_str(tid).map_err(|e| format!("Invalid task_id UUID '{tid}': {e}"))?;
+            check_opt_u64(obj, "after_seq")?;
+            check_opt_u64(obj, "tail_lines")?;
+            check_opt_u64(obj, "tail_bytes")?;
             Ok(())
         }
         "cancel" => {
@@ -1538,6 +1611,7 @@ pub async fn call_tool_with_context(
         "submit" => submit::tool_submit(state, args, ctx).await,
         "shard" => shard::tool_shard(state, args, ctx).await,
         "task_result" => task_result::tool_task_result(state, args, ctx).await,
+        "task_logs" => tasks::tool_task_logs(state, args).await,
         "cancel" => cancel::tool_cancel(state, args).await,
         "doctor" => doctor::tool_doctor(state, args).await,
         "workspaces" => workspaces::tool_workspaces(state).await,
@@ -1872,16 +1946,7 @@ pub async fn run_stdio_server(state: Arc<McpState>) -> ExitCode {
             "initialize" => {
                 let resp = JsonRpcResponse::success(
                     id,
-                    json!({
-                        "protocolVersion": MCP_PROTOCOL_VERSION,
-                        "capabilities": {
-                            "tools": {}
-                        },
-                        "serverInfo": {
-                            "name": MCP_SERVER_NAME,
-                            "version": MCP_SERVER_VERSION,
-                        }
-                    }),
+                    tasks::negotiate_initialize_result(params.as_ref()),
                 );
                 send_response_line(&out_tx, &resp);
             }
@@ -1894,15 +1959,75 @@ pub async fn run_stdio_server(state: Arc<McpState>) -> ExitCode {
                 let resp = JsonRpcResponse::success(id, json!({ "tools": tools }));
                 send_response_line(&out_tx, &resp);
             }
+            "tasks/get" => {
+                let state_clone = Arc::clone(&state);
+                let out_tx_clone = out_tx.clone();
+                call_tasks.spawn(async move {
+                    let resp = tasks::handle_tasks_get(&state_clone, id, params.as_ref()).await;
+                    send_response_line(&out_tx_clone, &resp);
+                });
+            }
+            "tasks/result" => {
+                let (cancel_tx, cancel_rx) = watch::channel(false);
+                let call_seq = next_call_seq;
+                next_call_seq = next_call_seq.wrapping_add(1);
+                active_cancels
+                    .lock()
+                    .await
+                    .insert(call_seq, cancel_tx.clone());
+                let mut ctx = ToolCallContext {
+                    cancel_tx,
+                    cancel_rx,
+                    client_cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    aborted_by_cancel: false,
+                    submitted_task_id: Arc::new(Mutex::new(None)),
+                    progress_token: None,
+                    out_tx: Some(out_tx.clone()),
+                };
+                let state_clone = Arc::clone(&state);
+                let active_cancels_clone = Arc::clone(&active_cancels);
+                let out_tx_clone = out_tx.clone();
+                call_tasks.spawn(async move {
+                    let resp =
+                        tasks::handle_tasks_result(&state_clone, id, params.as_ref(), &mut ctx)
+                            .await;
+                    active_cancels_clone.lock().await.remove(&call_seq);
+                    send_response_line(&out_tx_clone, &resp);
+                });
+            }
+            "tasks/cancel" => {
+                let state_clone = Arc::clone(&state);
+                let out_tx_clone = out_tx.clone();
+                call_tasks.spawn(async move {
+                    let resp = tasks::handle_tasks_cancel(&state_clone, id, params.as_ref()).await;
+                    send_response_line(&out_tx_clone, &resp);
+                });
+            }
+            "tasks/list" => {
+                let state_clone = Arc::clone(&state);
+                let out_tx_clone = out_tx.clone();
+                call_tasks.spawn(async move {
+                    let resp = tasks::handle_tasks_list(&state_clone, id).await;
+                    send_response_line(&out_tx_clone, &resp);
+                });
+            }
             "tools/call" => {
                 let params = params.unwrap_or(Value::Null);
-                let (name, arguments) = match parse_tool_call(&id, &params) {
+                let task_augmented = params.get("task").is_some_and(Value::is_object);
+                let (name, mut arguments) = match parse_tool_call(&id, &params) {
                     Ok(call) => call,
                     Err(resp) => {
                         send_response_line(&out_tx, &resp);
                         continue;
                     }
                 };
+                if task_augmented && name == "submit" {
+                    if let Some(obj) = arguments.as_object_mut() {
+                        obj.insert("wait".to_string(), Value::Bool(false));
+                        obj.remove("wait_ms");
+                        obj.insert("live_output".to_string(), Value::Bool(true));
+                    }
+                }
 
                 let id_key = id.as_ref().and_then(request_id_key);
                 if let Some(ref key) = id_key {
@@ -1977,14 +2102,40 @@ pub async fn run_stdio_server(state: Arc<McpState>) -> ExitCode {
                     if ctx.is_client_cancelled() || ctx.aborted_by_cancel {
                         return;
                     }
-                    let resp = match serde_json::to_value(&tool_result) {
-                        Ok(val) => JsonRpcResponse::success(id, val),
-                        Err(e) => JsonRpcResponse::error(
-                            id,
-                            INTERNAL_ERROR,
-                            format!("Serialization error: {e}"),
-                            None,
-                        ),
+                    let resp = if task_augmented && name == "submit" && !tool_result.is_error {
+                        if let Some(tid) = *ctx.submitted_task_id.lock().await {
+                            JsonRpcResponse::success(
+                                id,
+                                json!({
+                                    "task": {
+                                        "taskId": tid.to_string(),
+                                        "status": "working",
+                                        "statusMessage": "Task submitted to OxideSwarm",
+                                        "pollInterval": 500,
+                                    }
+                                }),
+                            )
+                        } else {
+                            match serde_json::to_value(&tool_result) {
+                                Ok(val) => JsonRpcResponse::success(id, val),
+                                Err(e) => JsonRpcResponse::error(
+                                    id,
+                                    INTERNAL_ERROR,
+                                    format!("Serialization error: {e}"),
+                                    None,
+                                ),
+                            }
+                        }
+                    } else {
+                        match serde_json::to_value(&tool_result) {
+                            Ok(val) => JsonRpcResponse::success(id, val),
+                            Err(e) => JsonRpcResponse::error(
+                                id,
+                                INTERNAL_ERROR,
+                                format!("Serialization error: {e}"),
+                                None,
+                            ),
+                        }
                     };
                     send_response_line(&out_tx_clone, &resp);
                 });
@@ -2504,7 +2655,7 @@ mod tests {
     #[test]
     fn test_mcp3_tool_schemas_and_argument_validation() {
         let tools = available_tools();
-        assert_eq!(tools.len(), 8);
+        assert_eq!(tools.len(), 9);
         for t in &tools {
             assert!(
                 t.input_schema.get("required").is_some_and(|r| r.is_array()),
@@ -3144,5 +3295,50 @@ mod tests {
             ToolContent::Text { text } => text.as_str(),
         };
         assert!(msg_files.contains("files"), "{msg_files}");
+    }
+
+    #[test]
+    fn test_ax3_mcp_initialize_negotiation_and_task_logs_validation() {
+        // 2026-07-28 + tasks capability negotiates 2026-07-28 and advertises tasks.
+        let v26 = negotiate_initialize_result(Some(&json!({
+            "protocolVersion": "2026-07-28",
+            "capabilities": { "tasks": {} }
+        })));
+        assert_eq!(v26["protocolVersion"], "2026-07-28");
+        assert!(v26["capabilities"].get("tasks").is_some());
+
+        // 2024-11-05 (or non-tasks) receives 2024-11-05 with tools only.
+        let v24 = negotiate_initialize_result(Some(&json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": { "tools": {} }
+        })));
+        assert_eq!(v24["protocolVersion"], "2024-11-05");
+        assert!(v24["capabilities"].get("tasks").is_none());
+
+        let v26_no_tasks = negotiate_initialize_result(Some(&json!({
+            "protocolVersion": "2026-07-28",
+            "capabilities": { "tools": {} }
+        })));
+        assert_eq!(v26_no_tasks["protocolVersion"], "2024-11-05");
+        assert!(v26_no_tasks["capabilities"].get("tasks").is_none());
+
+        // Validation of task_logs and Q55 wait_ms / live_output properties.
+        let tid = Uuid::new_v4().to_string();
+        assert!(validate_tool_arguments(
+            "task_logs",
+            &json!({ "task_id": tid, "tail_lines": 20, "tail_bytes": 1024, "after_seq": 3 })
+        )
+        .is_ok());
+        assert!(validate_tool_arguments("task_logs", &json!({})).is_err());
+        assert!(validate_tool_arguments(
+            "submit",
+            &json!({ "command": "echo", "wait_ms": 5000, "live_output": true })
+        )
+        .is_ok());
+        assert!(validate_tool_arguments(
+            "task_result",
+            &json!({ "task_id": tid, "wait_ms": 2000 })
+        )
+        .is_ok());
     }
 }

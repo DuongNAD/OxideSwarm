@@ -545,7 +545,6 @@ pub(crate) async fn collect_task_output_snapshot(
 
 /// Builds a bounded lossy UTF-8 tail excerpt (`max_bytes` and `max_lines`) from buffered live
 /// output chunks for MCP `Q55` running-task summaries (`4 KiB` / `80` lines by default).
-#[allow(dead_code)]
 pub(crate) async fn fetch_live_tail_excerpt(
     master_addr: &str,
     secret: Option<&ClusterSecret>,
