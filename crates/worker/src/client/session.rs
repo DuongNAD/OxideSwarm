@@ -41,6 +41,10 @@ const CONTROL_QUEUE_CAPACITY: usize = 16;
 /// Capacity of the per-session data queue (task progress, results, checkpoints).
 const DATA_QUEUE_CAPACITY: usize = 64;
 
+/// How often an active session refreshes its proactive `state:paused` hold-back notice on the
+/// Master while a manual pause or contributor limit hold persists (`BUG-44`).
+const PAUSE_ANNOUNCE_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+
 /// After this many consecutive failed P2P dials the log escalates to an error: the ticket is
 /// almost certainly stale (the Master restarted with a new identity), not momentarily unlucky.
 #[cfg(feature = "p2p")]
@@ -775,6 +779,36 @@ impl WorkerClient {
             && self.control.take_session_reconnect_needed()
     }
 
+    /// Announces the active local pause or limit hold immediately to the Master via a sentinel
+    /// `TaskResult` with `TaskId(Uuid::nil())` (`BUG-44`, zero wire change).
+    fn announce_pause_or_hold(
+        &self,
+        session: &Session,
+        reason: &str,
+        last_pause_announce: &mut Option<tokio::time::Instant>,
+    ) {
+        let msg = WorkerMessage::TaskResult {
+            worker_id: self.worker_id,
+            task_id: TaskId(uuid::Uuid::nil()),
+            exit_code: 1,
+            stdout: rusty_grid_core::task::Bytes::new(),
+            stderr: rusty_grid_core::task::Bytes::new(),
+            execution_time_ms: 0,
+            is_gpu_executed: false,
+            device_name: None,
+            error: Some(crate::control::ControlHandle::format_pause_rejection(
+                reason,
+            )),
+            asset_bytes: None,
+            artifacts: Vec::new(),
+            outputs: Vec::new(),
+        };
+        if session.data_tx.try_send(msg).is_ok() {
+            self.control.mark_session_pause_rejection();
+            *last_pause_announce = Some(tokio::time::Instant::now());
+        }
+    }
+
     /// True when a plain TCP address (or `auto` discovery) is configured next to a P2P ticket.
     #[cfg(feature = "p2p")]
     pub(super) fn has_tcp_fallback(&self) -> bool {
@@ -1335,6 +1369,10 @@ impl WorkerClient {
         // pause happened during reconnect or the resume grace window so surviving resumed tasks
         // are handed back cleanly on session start instead of running to completion while paused.
         let mut control_rx = self.control.subscribe();
+        let mut last_pause_announce: Option<tokio::time::Instant> = None;
+        if let Some(reason) = self.control.active_pause_or_hold_reason() {
+            self.announce_pause_or_hold(&session, &reason, &mut last_pause_announce);
+        }
         let handback_in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let handback_notify = Arc::new(tokio::sync::Notify::new());
         let mut _handback_guards: Vec<AbortOnDrop> = Vec::new();
@@ -1547,6 +1585,7 @@ impl WorkerClient {
                 ev = control_rx.recv() => {
                     match ev {
                         Ok(crate::control::ControlEvent::PauseHandBack { reason }) => {
+                            self.announce_pause_or_hold(&session, &reason, &mut last_pause_announce);
                             if let Some(h) = self
                                 .spawn_hand_back_running_tasks_on_pause(
                                     &reason,
@@ -1560,19 +1599,38 @@ impl WorkerClient {
                                 _handback_guards.push(AbortOnDrop::new(h));
                             }
                         }
+                        Ok(crate::control::ControlEvent::HoldAnnounce { reason }) => {
+                            if last_pause_announce.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+                                self.announce_pause_or_hold(&session, &reason, &mut last_pause_announce);
+                            }
+                        }
                         Ok(crate::control::ControlEvent::LimitsUpdated) => {
                             self.probe_refresh_notify.notify_one();
                             self.sync_and_evaluate_limits(true).await;
-                            if self.should_reconnect_after_hold_clears(&session).await {
-                                info!(
-                                    worker_id = %worker_id,
-                                    "Worker limits updated and hold cleared; closing session to re-register immediately"
-                                );
-                                self.resume_reconnect_pending.store(true, Ordering::Release);
-                                break Err(GridError::ConnectionClosed);
+                            if let Some(reason) = self.control.active_pause_or_hold_reason() {
+                                if last_pause_announce.is_none() {
+                                    self.announce_pause_or_hold(
+                                        &session,
+                                        &reason,
+                                        &mut last_pause_announce,
+                                    );
+                                }
+                            } else {
+                                last_pause_announce = None;
+                                if self.should_reconnect_after_hold_clears(&session).await {
+                                    info!(
+                                        worker_id = %worker_id,
+                                        "Worker limits updated and hold cleared; closing session to re-register immediately"
+                                    );
+                                    self.resume_reconnect_pending.store(true, Ordering::Release);
+                                    break Err(GridError::ConnectionClosed);
+                                }
                             }
                         }
                         Ok(crate::control::ControlEvent::ResumeReconnect) => {
+                            if !self.control.is_paused_or_held() {
+                                last_pause_announce = None;
+                            }
                             if handback_in_flight.load(Ordering::Acquire) > 0 {
                                 pending_resume_reconnect = true;
                             } else if self.should_reconnect_after_hold_clears(&session).await {
@@ -1587,6 +1645,15 @@ impl WorkerClient {
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                             // Events were dropped: re-read the current state instead of the lost
                             // events, so a pause is never missed and a resume is never stuck.
+                            if let Some(reason) = self.control.active_pause_or_hold_reason() {
+                                self.announce_pause_or_hold(
+                                    &session,
+                                    &reason,
+                                    &mut last_pause_announce,
+                                );
+                            } else {
+                                last_pause_announce = None;
+                            }
                             if let Some(reason) = self.control.active_pause_handback_reason() {
                                 if let Some(h) = self
                                     .spawn_hand_back_running_tasks_on_pause(
@@ -1615,25 +1682,39 @@ impl WorkerClient {
 
                 _ = limit_eval_tick.tick() => {
                     self.sync_and_evaluate_limits(true).await;
-                    if self.should_reconnect_after_hold_clears(&session).await {
-                        info!(
-                            worker_id = %worker_id,
-                            "Contributor limit hold cleared; closing session to re-register immediately"
-                        );
-                        self.resume_reconnect_pending.store(true, Ordering::Release);
-                        break Err(GridError::ConnectionClosed);
+                    if let Some(reason) = self.control.active_pause_or_hold_reason() {
+                        if last_pause_announce
+                            .is_none_or(|t| t.elapsed() >= PAUSE_ANNOUNCE_REFRESH_INTERVAL)
+                        {
+                            self.announce_pause_or_hold(&session, &reason, &mut last_pause_announce);
+                        }
+                    } else {
+                        last_pause_announce = None;
+                        if self.should_reconnect_after_hold_clears(&session).await {
+                            info!(
+                                worker_id = %worker_id,
+                                "Contributor limit hold cleared; closing session to re-register immediately"
+                            );
+                            self.resume_reconnect_pending.store(true, Ordering::Release);
+                            break Err(GridError::ConnectionClosed);
+                        }
                     }
                 }
 
                 _ = self.limits_reeval_notify.notified() => {
                     self.sync_and_evaluate_limits(true).await;
-                    if self.should_reconnect_after_hold_clears(&session).await {
-                        info!(
-                            worker_id = %worker_id,
-                            "Completed task idle check cleared hold; closing session to re-register immediately"
-                        );
-                        self.resume_reconnect_pending.store(true, Ordering::Release);
-                        break Err(GridError::ConnectionClosed);
+                    if let Some(reason) = self.control.active_pause_or_hold_reason() {
+                        self.announce_pause_or_hold(&session, &reason, &mut last_pause_announce);
+                    } else {
+                        last_pause_announce = None;
+                        if self.should_reconnect_after_hold_clears(&session).await {
+                            info!(
+                                worker_id = %worker_id,
+                                "Completed task idle check cleared hold; closing session to re-register immediately"
+                            );
+                            self.resume_reconnect_pending.store(true, Ordering::Release);
+                            break Err(GridError::ConnectionClosed);
+                        }
                     }
                 }
 
@@ -1654,6 +1735,9 @@ impl WorkerClient {
 
                 _ = pause_expiry_tick.tick() => {
                     let _ = self.control.check_pause_expiry();
+                    if !self.control.is_paused_or_held() {
+                        last_pause_announce = None;
+                    }
                     if pending_resume_reconnect && handback_in_flight.load(Ordering::Acquire) == 0 {
                         pending_resume_reconnect = false;
                         session.flush_data_queue_briefly(Duration::from_millis(500)).await;
