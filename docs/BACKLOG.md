@@ -233,6 +233,7 @@ Recounted on 2026-11-27 from the rows with pull request 495 (HOST-1 to HOST-5, d
 Recounted on 2026-11-27 from the rows after TEST-26 and TEST-86 Implemented and TEST-103 and TEST-104 added: 315 items, 212 Implemented, 17 Partial and 86 Planned; 15 open items are In and 88 are Out.
 Recounted on 2026-11-24 from the rows with pull request 496: 315 items, 212 Implemented, 17 Partial and 86 Planned; 15 open items are In and 88 are Out.
 Recounted on 2026-11-29 from the rows with pull request 478 (NET-9 Partial): 315 items, 212 Implemented, 18 Partial and 85 Planned; 15 open items are In and 88 are Out.
+Recounted on 2026-12-01 from the rows with TEST-104 Partial: 315 items, 212 Implemented, 19 Partial and 84 Planned; 15 open items are In and 88 are Out.
 "Pull requests" lists them by number, "(open)" marks one
 that is not merged yet, and "(design)" marks a design record that builds nothing.
 "Line" places an open item against the stop line of
@@ -359,7 +360,7 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | TEST-100 | CI `endurance (loopback)`: `endurance.py soak` fails in `run_soak` with `AttributeError: 'SoakCluster' object has no attribute 'leftover_pids'` | P1 | S | TEST-26 |  | Implemented |  |  |
 | TEST-102 | CI `endurance (loopback)`: `4_probe_p99` fails on shared-runner single-sample jitter (`67.4 -> 330.9 ms` across `14`/`16` probes) | P1 | S | TEST-26 |  | Implemented |  |  |
 | TEST-103 | CI `endurance (loopback)`: `4_probe_p99` still fails after TEST-102 on two isolated `~400 ms` probes among `160` late probes | P2 | S | TEST-102 |  | Planned | In |  |
-| TEST-104 | Windows CI: `test_a_task_cannot_signal_or_inspect_foreign_processes` gets no output from its PowerShell task within the capped `35 s` | P2 | S | TEST-69 |  | Planned | In |  |
+| TEST-104 | Windows CI: `test_a_task_cannot_signal_or_inspect_foreign_processes` gets no output from its PowerShell task within the capped `35 s` | P2 | S | TEST-69 |  | Partial | In |  |
 | DOC-1 | Correct false status claims | P1 | M | INT-4 |  | Implemented |  | 60 |
 | DOC-2 | Remove unbacked performance numbers | P1 | S | INT-4 |  | Implemented |  | 61 |
 | DOC-3 | Align design records with the code | P1 | M | INT-4 |  | Implemented |  | 68 |
@@ -1190,6 +1191,24 @@ The standard in `docs/README.md` requires "only what the code does". These items
   `fs: task did not start: [] (stderr: Task timed out after 35s)`; the other `30` tests of the binary passed.
   The task printed nothing, not even `TASK_STARTED`, and stderr was empty. This is the first failure of the
   job in `52` `ci.yml` runs on `master` since `2026-11-24T00:00:00Z`.
+  - **2026-12-01 Windows 11 reproduction & timing study** (`RUSTY_GRID_REQUIRE_APPCONTAINER=1`, non-elevated,
+    14 physical / 20 logical cores, clean trees):
+    - Baseline clean `origin/master` (`abe9f283`, `git status --porcelain` empty): `50/50` passed alone
+      (`wall 2.672–3.844 s`, median `3.172 s`, `0` hangs) and `50/50` passed under `4` Python CPU busy loops
+      (`wall 3.203–3.984 s`, median `3.703 s`, `0` hangs).
+    - Fix commit `2832f943` (branch `win/test-104-windows-isolation-timeout`, `60 -> 35 s` clamp removed in
+      `win_task`/`win_cmd_task`, `[timing]` prints `to_task_started` and `total` ms): `50/50` passed alone
+      (`0` hangs; `to_task_started` p50 / p95 / max: `fs` `189 / 365 / 421 ms`, `fs+net` `148 / 242 / 5696 ms`,
+      `off` `113 / 223 / 1926 ms`; total task ms p50 / max: `fs` `331 / 700 ms`, `fs+net` `290 / 6000 ms`,
+      `off` `249 / 2148 ms`) and `50/50` passed under `4` Python CPU busy loops (`0` hangs; `to_task_started`
+      p50 / p95 / max: `fs` `217 / 267 / 276 ms`, `fs+net` `170 / 212 / 221 ms`, `off` `134 / 174 / 182 ms`;
+      total task ms p50 / max: `fs` `371 / 464 ms`, `fs+net` `336 / 417 ms`, `off` `288 / 371 ms`).
+    - **Cause:** Slow PowerShell cold start, not an AppContainer hang (`0` hangs across `200/200` runs / `600`
+      PowerShell spawns). Even on an idle 14-core Windows 11 desktop, time to `TASK_STARTED` spiked `38×`
+      (`148 -> 5696 ms`, finishing the rest of the task in `304 ms`) under `fs+net` and `17×`
+      (`113 -> 1926 ms`) under `off`. On a loaded 4-vCPU `windows-latest` runner executing all `31` isolation
+      tests in parallel, the silent `60 -> 35 s` clamp in `win_task`/`win_cmd_task` (added in `63828123`)
+      terminated a slow PowerShell start before `TASK_STARTED` was printed.
 - **Problem:** The test asks `win_task` for `60 s`, and `win_task` silently caps a request of exactly `60`
   to `35 s`. A PowerShell start inside a fresh AppContainer profile with a private desktop on a starved
   runner can take that long, so the test decides on a wall-clock window (the lesson of TEST-36 to TEST-38).
@@ -1202,7 +1221,9 @@ The standard in `docs/README.md` requires "only what the code does". These items
   3. If a run hangs past `90 s`, it is a BUG in the Windows isolation start-up: capture the process tree and
      file it.
 - **Done when:** The cause is written here, the test passes `50/50` under busy loops on Windows 11, and the
-  next `20` `workspace tests (windows-latest)` jobs on `master` pass.
+  next `20` `workspace tests (windows-latest)` jobs on `master` pass. (Steps 1–2 and `50/50` under busy loops
+  done on `2026-12-01`; stays `Partial | In` pending `20` passing `workspace tests (windows-latest)` jobs on
+  `master` after merge.)
 
 ### AND-1: Make the Android app build
 
@@ -3723,3 +3744,4 @@ Add one dated line per finished item, newest last.
 - 2026-11-27: TEST-86 Implemented under the Q103 rule (`51/51` green `workspace tests (macos-latest)` jobs on `master` since 2026-11-24). TEST-26 Implemented under the Q103 rule (green on `master` runs `45889278688` and `45946160149`). TEST-103 added (Planned, In): the started run `45975322901` failed only `4_probe_p99` on two isolated `~400 ms` probes while the median stayed at `27-28 ms`; the owner decided in chat that 0.4.6 is tagged with this recorded as a false failure of the check.
 - 2026-11-27: TEST-104 added (Planned, In): the started run `46014247326` failed only `workspace tests (windows-latest)`, one Windows isolation test whose PowerShell task printed nothing within the capped `35 s`; first failure of that job in `52` `master` runs since 2026-11-24. The owner decided in chat to tag 0.4.6 with TEST-104 recorded as well.
 - 2026-11-28: TEST-25 Partial (`mac/test-25-24h-record-2026-11-27`): committed raw `24 h` monotonic / `19.5 h` active-worker 3-machine LAN TCP soak record `benchmarks/endurance/results/2026-11-27-soak-24h-lan-tcp-macos-arm64-to-windows-amd64.json` (`07caa5ae` `0.4.5` release, `86,658.8 s`, `all_passed: false`; failures only partly explained (probe failures from `71,776 s`, before the sleep; last `~4.5 h` without a live worker and last `~2 h` without a master; ledger has no per-task time or error text): `win-dell` `14:58:01Z` Antigravity restart, `win-case` `01:45:30Z` owner leave, Mac sleep (run started on battery, a breach of the D4.3 / Q57 precondition) + changed DHCP address, `master-11` `os error 49`; `63,420/63,420` submitted/completed, `0` lost, `0` duplicates, `0` queue errors, `1` `reused_input` `actual: null` hash mismatch `01f7e5e7-cb28-4c31-9803-a932f537dc30`; `0` fault errors pre-`win-dell` & `0` Mac/`win-case` fault errors pre-`win-case`; Mac master RSS `10.1–170.1 MiB`, `blob_store_ok: true` `<= 4 GiB`, `11` compactions `-> 24 B`, active-worker probe median `100.96–104.46 ms`, `leftover_pids: []`). Stays `Partial | Out` pending a rerun on mains power with both workers alive throughout, and investigation of `01f7e5e7-cb28-4c31-9803-a932f537dc30`.
+- 2026-12-01: TEST-104 Partial (`win/test-104-windows-isolation-timeout`): reproduced `0` hangs across `200/200` Windows 11 runs (`RUSTY_GRID_REQUIRE_APPCONTAINER=1`: `50` alone + `50` under `4` busy loops on clean `abe9f283`, and `50` alone + `50` under `4` busy loops on `2832f943`), while observing real PowerShell startup spikes up to `5696 ms` (`fs+net`, `38×` median `148 ms`) and `1926 ms` (`off`, `17×` median `113 ms`) even on an idle desktop; removed the silent `60 -> 35 s` timeout clamp in `win_task`/`win_cmd_task` (`crates/worker/tests/test_feat3_os_isolation.rs`) and added `[timing]` prints for `to_task_started` and `total` ms without asserting a wall-clock window. Stays `Partial | In` pending `20` green `workspace tests (windows-latest)` jobs on `master`.
