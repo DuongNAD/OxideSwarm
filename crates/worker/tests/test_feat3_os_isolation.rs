@@ -5475,7 +5475,7 @@ $null = [WinClipProbe]::WriteText($env:T_PREV)
             assert!(
                 !result.is_success()
                     && result.stderr_str().contains(
-                        "lies outside the task sandbox, worker toolchain directories, and system directories readable by AppContainers"
+                        "lies outside the task sandbox, worker toolchain/tool-pack directories, and system directories readable by AppContainers"
                     ),
                 "{level}: expected program-path policy refusal, got: {:?}",
                 result.stderr_str()

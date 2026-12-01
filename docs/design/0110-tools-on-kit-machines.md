@@ -331,7 +331,8 @@ machine whose owner said No), other versions than the kit's, and tools the kit d
   `uninstall.ps1 -Yes` removed the throwaway install folder and revoked all AppContainer ACL grants under
   `-Isolation fs`.
 - 2026-12-01: TOOL-2 implemented and verified (`crates/cli/tests/test_tool2_tool_packs.rs`, worker/master/core/cli
-  unit suites). Pending coordinator ruling (`MSG_20261201_073704`), `crates/core/src/tool_pack.rs` adapts the
-  protocol-10 `opt:tool-pack=...` tag transport behind a single seam so wire protocol 10 and `wire_layout.txt`
-  stay untouched while moving to `Extension` later touches only `crates/core/src/tool_pack.rs`.
+  unit suites). Per coordinator Option C ruling (`MSG_20261201_110303`), `0.4.x` stays on protocol-10
+  `opt:tool-pack=...` tag transport behind the `crates/core/src/tool_pack.rs` seam (zero `EXTENSION_REGISTRY`
+  or `wire_layout.txt` changes), and `extension id 2` (`tool-packs`) remains reserved for the protocol 11 train
+  (matching `#516` moving `LIVE_OUTPUT_EXTENSION_ID` to `3`).
 
