@@ -156,8 +156,9 @@ pub struct ExtensionInfo {
 
 /// Registry id of the non-critical worker-scoped `"live-output"` task extension (AX-3, design 0109).
 ///
-/// Id `1` is reserved by `CACHE-1` (`action-cache`, design 0100) on the protocol 11 train.
-pub const LIVE_OUTPUT_EXTENSION_ID: u16 = 2;
+/// Id `1` is allocated to `CACHE-1` (`action-cache`, design 0100) and id `2` is reserved for
+/// `TOOL-2` (`tool-packs`, design 0110) on the protocol 11 train (coordinator ruling 2026-12-01).
+pub const LIVE_OUTPUT_EXTENSION_ID: u16 = 3;
 /// Payload byte enabling opt-in live stdout/stderr streaming (AX-3, design 0109 D1).
 pub const LIVE_OUTPUT_EXT_ENABLED: u8 = 0x01;
 

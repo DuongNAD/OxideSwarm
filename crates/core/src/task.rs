@@ -3941,7 +3941,7 @@ mod tests {
     fn worker_advertises_an_ext_tag_per_understood_extension() {
         let tags = worker_extension_tags();
         // Worker and Both scope only; the master-scope test entry is not advertised.
-        assert_eq!(tags, vec!["ext:2", "ext:32769", "ext:32770", "ext:32772"]);
+        assert_eq!(tags, vec!["ext:3", "ext:32769", "ext:32770", "ext:32772"]);
         for tag in &tags {
             assert!(crate::placement::validate_user_tag(tag).is_err());
         }
@@ -3958,7 +3958,7 @@ mod tests {
         assert!(task.has_live_output());
         assert_eq!(task.validate_extensions("master"), Ok(()));
         assert_eq!(task.validate_extensions("worker"), Ok(()));
-        // Non-critical extension: does NOT require `ext:2` on placement, and is not withheld from v10.
+        // Non-critical extension: does NOT require `ext:3` on placement, and is not withheld from v10.
         assert!(task.required_extension_ids().is_empty());
         assert!(!task.withheld_from_peer(10));
         assert!(task.for_peer(10).has_live_output());

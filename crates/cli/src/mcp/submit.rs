@@ -1370,7 +1370,7 @@ pub(super) async fn tool_submit(
                     }
                     _ => ("running".to_string(), "unknown".to_string()),
                 };
-                let tail = super::tasks::fetch_q55_tail_for_task(state, task_id).await;
+                let tail = Box::pin(super::tasks::fetch_q55_tail_for_task(state, task_id)).await;
                 let mut body = json!({
                     "task_id": task_id.to_string(),
                     "status": status_str,

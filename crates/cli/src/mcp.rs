@@ -1606,15 +1606,15 @@ pub async fn call_tool_with_context(
         return ToolCallResult::error(err);
     }
     match name {
-        "status" => status::tool_status(state, args).await,
-        "workers" => workers::tool_workers(state, args).await,
-        "submit" => submit::tool_submit(state, args, ctx).await,
-        "shard" => shard::tool_shard(state, args, ctx).await,
-        "task_result" => task_result::tool_task_result(state, args, ctx).await,
-        "task_logs" => tasks::tool_task_logs(state, args).await,
-        "cancel" => cancel::tool_cancel(state, args).await,
-        "doctor" => doctor::tool_doctor(state, args).await,
-        "workspaces" => workspaces::tool_workspaces(state).await,
+        "status" => Box::pin(status::tool_status(state, args)).await,
+        "workers" => Box::pin(workers::tool_workers(state, args)).await,
+        "submit" => Box::pin(submit::tool_submit(state, args, ctx)).await,
+        "shard" => Box::pin(shard::tool_shard(state, args, ctx)).await,
+        "task_result" => Box::pin(task_result::tool_task_result(state, args, ctx)).await,
+        "task_logs" => Box::pin(tasks::tool_task_logs(state, args)).await,
+        "cancel" => Box::pin(cancel::tool_cancel(state, args)).await,
+        "doctor" => Box::pin(doctor::tool_doctor(state, args)).await,
+        "workspaces" => Box::pin(workspaces::tool_workspaces(state)).await,
         other => ToolCallResult::error(format!("Unknown tool: '{other}'")),
     }
 }
@@ -3340,5 +3340,19 @@ mod tests {
             &json!({ "task_id": tid, "wait_ms": 2000 })
         )
         .is_ok());
+    }
+
+    #[test]
+    fn test_ax3_call_tool_future_size_stays_bounded() {
+        let state = McpState::new("127.0.0.1:0".to_string(), None);
+        let args = json!({});
+        for tool in ["submit", "task_result", "task_logs", "shard", "doctor"] {
+            let fut = call_tool(&state, tool, &args);
+            let fut_size = std::mem::size_of_val(&fut);
+            assert!(
+                fut_size <= 16 * 1024,
+                "call_tool({tool}) future must stay small enough for 2 MiB Linux test stacks, got {fut_size} bytes"
+            );
+        }
     }
 }

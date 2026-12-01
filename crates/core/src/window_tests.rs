@@ -49,7 +49,7 @@ const DIFFERS_FROM_PREVIOUS: &[(&str, &str)] = &[
         "added in protocol 11 for live output streaming (AX-3, design 0109)",
     ),
     (
-        "Extension::00002",
+        "Extension::00003",
         "added non-critical `live-output` task extension in protocol 11 (AX-3, design 0109)",
     ),
     (

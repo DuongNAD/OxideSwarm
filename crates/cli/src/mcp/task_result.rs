@@ -157,7 +157,8 @@ pub(super) async fn tool_task_result(
                 })) => {
                     let now = tokio::time::Instant::now();
                     if now >= deadline {
-                        let tail = super::tasks::fetch_q55_tail_for_task(state, tid).await;
+                        let tail =
+                            Box::pin(super::tasks::fetch_q55_tail_for_task(state, tid)).await;
                         return ToolCallResult::ok_json(&json!({
                             "task_id": tid.to_string(),
                             "status": if status.is_terminal() { format!("{:?}", status) } else { "running".to_string() },
@@ -182,7 +183,7 @@ pub(super) async fn tool_task_result(
                         }
                         _ = tokio::time::sleep_until(sleep_until) => {
                             if tokio::time::Instant::now() >= deadline {
-                                let tail = super::tasks::fetch_q55_tail_for_task(state, tid).await;
+                                let tail = Box::pin(super::tasks::fetch_q55_tail_for_task(state, tid)).await;
                                 return ToolCallResult::ok_json(&json!({
                                     "task_id": tid.to_string(),
                                     "status": if status.is_terminal() { format!("{:?}", status) } else { "running".to_string() },
@@ -226,7 +227,7 @@ pub(super) async fn tool_task_result(
                 assigned_worker,
                 error,
             }) => {
-                let tail = super::tasks::fetch_q55_tail_for_task(state, task_id).await;
+                let tail = Box::pin(super::tasks::fetch_q55_tail_for_task(state, task_id)).await;
                 ToolCallResult::ok_json(&json!({
                     "task_id": task_id.to_string(),
                     "status": format!("{:?}", status),
