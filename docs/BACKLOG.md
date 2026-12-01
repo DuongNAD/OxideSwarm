@@ -232,6 +232,7 @@ Recounted on 2026-11-24 from the rows with pull request 492: 308 items, 210 Impl
 Recounted on 2026-11-27 from the rows with pull request 495 (HOST-1 to HOST-5, design 0114): 313 items, 210 Implemented, 19 Partial and 84 Planned; 15 open items are In and 88 are Out.
 Recounted on 2026-11-27 from the rows after TEST-26 and TEST-86 Implemented and TEST-103 and TEST-104 added: 315 items, 212 Implemented, 17 Partial and 86 Planned; 15 open items are In and 88 are Out.
 Recounted on 2026-11-24 from the rows with pull request 496: 315 items, 212 Implemented, 17 Partial and 86 Planned; 15 open items are In and 88 are Out.
+Recounted on 2026-11-29 from the rows with pull request 478 (NET-9 Partial): 315 items, 212 Implemented, 18 Partial and 85 Planned; 15 open items are In and 88 are Out.
 "Pull requests" lists them by number, "(open)" marks one
 that is not merged yet, and "(design)" marks a design record that builds nothing.
 "Line" places an open item against the stop line of
@@ -554,7 +555,7 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | HOST-3 | Process profile for model services on an opted-in worker: priority, pinned cores, huge pages | P2 | M | HOST-1, LLM-9 | Q106 | Planned | Out | (design 0114) |
 | HOST-5 | Headless Linux worker image booted from the USB kit | P2 | L | HOST-1, HOST-3 | Q106, Q107 | Planned | Out | (design 0114) |
 | ECO-9 | Per-participant quotas: running tasks, slots and priority | P2 | L | ENROLL-1 | Q97 (decided 2026-11-19) | Planned | Out | (design 0094) |
-| NET-9 | Contributor controls on each machine: CPU, hours, battery, metered network, a local stop | P2 | M |  | Q97 (decided 2026-11-19) | Planned | Out | (design 0094), (design 0113) |
+| NET-9 | Contributor controls on each machine: CPU, hours, battery, metered network, a local stop | P2 | M |  | Q97 (decided 2026-11-19) | Partial | Out | 478 (open), (design 0094), (design 0113) |
 | NET-10 | Contribution credits per participant, display only | P2 | M | ECO-9 | Q96, Q97 (decided 2026-11-19) | Planned | Out | (design 0094) |
 | APP-6 | Pilot campaign: an Anima Engine sweep on several owners' machines, every result verified | P2 | M | ENROLL-1, APP-4, NET-9, NET-10 | Q94, Q95 (decided 2026-11-19) | Planned | Out | 376, 383 (open), (design 0094) |
 
