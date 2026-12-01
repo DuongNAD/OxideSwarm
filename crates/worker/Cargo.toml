@@ -40,11 +40,13 @@ objc2-metal = { version = "0.3", default-features = false, features = ["MTLDevic
 [target.'cfg(windows)'.dependencies]
 # Job Objects for task process trees (already in Cargo.lock via tokio / mio)
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Isolation", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Memory", "Win32_System_Pipes", "Win32_System_SystemServices", "Win32_System_Threading"] }
+# Live DXGI local video memory budget probe (design 0067 D2, FEAT-9b; already in Cargo.lock via wgpu-hal)
+windows = { version = "0.62", default-features = false, features = ["Win32_Graphics_Dxgi"], optional = true }
 
 [features]
 default = ["p2p"]
 p2p = ["dep:iroh", "rusty_grid_core/p2p"]
-gpu-wgpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck", "dep:objc2-metal"]
+gpu-wgpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck", "dep:objc2-metal", "dep:windows"]
 3d = []
 
 [dev-dependencies]
