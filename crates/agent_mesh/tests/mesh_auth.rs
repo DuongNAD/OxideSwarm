@@ -64,7 +64,7 @@ impl Raw {
 
     async fn send(&mut self, value: Value) {
         // A peer the hub already hung up on may fail to write; that is not what the test checks.
-        let _ = self.ws.send(Message::Text(value.to_string())).await;
+        let _ = self.ws.send(Message::Text(value.to_string().into())).await;
     }
 
     async fn next(&mut self, within: Duration) -> Frame {
@@ -319,7 +319,8 @@ async fn test_pre_registration_frames_are_constrained() {
         .ws
         .send(Message::Text(
             json!({ "type": "NodeRegistration", "from": "big", "pad": "x".repeat(200_000) })
-                .to_string(),
+                .to_string()
+                .into(),
         ))
         .await;
     oversized.expect_closed().await;

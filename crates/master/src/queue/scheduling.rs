@@ -275,7 +275,7 @@ impl TaskQueue {
         pre_ref.validate().map_err(GridError::Config)?;
         let entry_bytes = task_active_bytes(pre_ref);
         #[cfg(feature = "otel")]
-        let requires_gpu = pre_ref.requirements.gpu_required;
+        let requires_gpu = pre_ref.requirements.gpu_required || pre_ref.spec.requires_gpu();
 
         if check_room_first {
             self.check_room(entry_bytes).await?;

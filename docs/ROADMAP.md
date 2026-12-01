@@ -124,13 +124,7 @@ stages with an exit check each; its Stage 1 is Phase 19 of [BACKLOG.md](BACKLOG.
 
 ## Where the project stands
 
-The state at `master` `e25d0ce` on 2026-11-17: release 0.3.0 plus protocol 10, which has an
-extension slot for optional task fields (PROTO-3) and accepts peers at protocol 9 (PROTO-4). Release
-0.3.0 itself is release 0.2.0 plus SCALE-2, FEAT-9a (task VRAM, protocol 9), GPU command tasks
-under isolation (FEAT-3e) and the fixes of the audit of 2026-11-15. The previous version of this
-section described `96ce571` of 2026-11-16. This is the only roadmap of the project
-(DOC-10). [BACKLOG.md](BACKLOG.md) holds the items and their status, and section 5 of `PROJECT.md`
-links here.
+Release `0.4.6` shipped on 2026-11-28 at protocol 10 (store format 4), meeting the Q80/Q103 stability exit check, and `0.4.7` work (`TOOL-1`, `TOOL-3` to `TOOL-5`) has begun landing on `master` (earlier snapshot: `master` `e25d0ce` on 2026-11-17, release 0.3.0 plus protocol 10 with the extension slot of PROTO-3 and one-version window of PROTO-4). This is the only roadmap of the project (DOC-10). [BACKLOG.md](BACKLOG.md) holds the items and their status, and section 5 of `PROJECT.md` links here.
 
 ### What works
 
@@ -168,7 +162,7 @@ Each row is a limit a user meets today, and the item that removes it.
 
 ## Releases
 
-The state on 2026-11-17. A release takes what is merged: a wire change ships within 48 hours of its
+The state on 2026-11-28. A release takes what is merged: a wire change ships within 48 hours of its
 merge ([design 0076](design/0076-protocol-compatibility-and-release-train.md), D1), so a release
 number does not fix its content in advance.
 
@@ -185,16 +179,15 @@ number does not fix its content in advance.
 | `0.4.7` | Machines set up from a USB kit take every task kind, and their owners control them: the developer toolset of [design 0110](design/0110-tools-on-kit-machines.md) (TOOL-1, TOOL-3, TOOL-4, TOOL-5) and the contributor controls of design 0113 (pull request 472) (NET-9a, NET-9b); the TEST-24 and TEST-25 records (Q103) | Planned for about 2026-11-30. Prepared as draft pull requests while `0.4.6` waits; merged after its tag | `0.4.6` |
 | `0.4.8` | Several coding agents on one project without a wire change: TEAM-1 to TEAM-5 of [design 0111](design/0111-team-plan-leases-and-verify-gate.md) (shared plan and snapshot, path leases, verify gate, circuit breaker, merge flow) and the rest of AX-2; this project runs one wave on the plan | Planned for about 2026-12-03. Prepared as draft pull requests while `0.4.6` waits | `0.4.7` |
 | `0.4.9` | The tray app of design 0112 (TRAY-1 to TRAY-3, and TRAY-4 when it needs no wire change): the worker in the background with its state in view, Pause, limits, first-run join and updates | Planned for about 2026-12-10; it may merge into `0.4.8` if both are ready | `0.4.8` and NET-9a |
-| `0.5.0` | Coding agents and machines on one project (Q101): AX-1 to AX-3 and CACHE-1 of design 0056, TEAM-1 to TEAM-7 of [design 0111](design/0111-team-plan-leases-and-verify-gate.md), with protocol 11 for the grid mailbox (TEAM-6). The toolset of [design 0110](design/0110-tools-on-kit-machines.md) (TOOL-1 to TOOL-5) and TEAM-1 to TEAM-5 need no wire change and may ship in `0.4.x` first | Planned. AX-1 and the client part of AX-2 shipped in `0.4.5`; the TEAM and TOOL items are in the BACKLOG Index | The stability release (Q80) |
-| `0.6.0` | Language model serving across machines ([design 0067](design/0067-multi-node-llm-serving-and-admission.md)) | Design only. No item of it is in the BACKLOG Index | `0.5.0`, and the steps under "Before 0.6.0 has items" |
+| `0.5.0` | Coding agents and machines on one project (Q101): AX-1 to AX-3 and CACHE-1 of design 0056, TEAM-1 to TEAM-7 of [design 0111](design/0111-team-plan-leases-and-verify-gate.md), with protocol 11 for the grid mailbox (TEAM-6). The toolset of [design 0110](design/0110-tools-on-kit-machines.md) (TOOL-1 to TOOL-5) and TEAM-1 to TEAM-5 need no wire change and may ship in `0.4.x` first | Planned. AX-1 and the client part of AX-2 shipped in `0.4.5`; the TEAM and TOOL items are in the BACKLOG Index (`TOOL-1`, `TOOL-3` to `TOOL-5` merged for `0.4.7`) | `0.4.7`–`0.4.8` and the protocol 11 train (`0.4.6` stability release shipped on 2026-11-28) |
+| `0.6.0` | Language model serving across machines ([design 0067](design/0067-multi-node-llm-serving-and-admission.md)) | Planned (Phase 18 entered the BACKLOG Index in PR 368 on 2026-11-24, all `Planned \| Out`) | `0.5.0`, and the steps under "Before 0.6.0 has items" |
 
 The wave table of [design 0056](design/0056-frontier-program.md) (D8) planned other content for
 `0.3.0` and `0.4.0`. Its order of waves stands, and its release numbers do not.
 
 ### Stability
 
-Phase 12 has two goals. The first, the upgrade, is merged. The second, a cluster and a test suite
-that run stably, is not reached.
+Phase 12 has two goals. The first, the upgrade (`0.4.0`), merged on 2026-11-17. The second, a cluster and a test suite that run stably, **was reached in `v0.4.6` on 2026-11-28** under Q103 (`>= 3` days since the last failing push test and `>= 30` consecutive green push runs across Linux, macOS and Windows), with `TEST-103` and `TEST-104` tracked in [BACKLOG.md](BACKLOG.md) as open follow-ups from manual `workflow_dispatch` runs. Historical record from 2026-11-16 to 2026-11-17:
 
 - On 2026-11-16 (UTC) `master` had 40 CI runs for pushes. 18 passed, 10 failed and 12 ended as
   cancelled, although the workflow never cancels a run for a push (`.github/workflows/ci.yml`,
@@ -244,11 +237,9 @@ the last merge are enough when the code was reviewed as a draft before.
 ### Before 0.6.0 has items
 
 Design 0067 is research and a plan. Its own work items are spike R22 and LLM-14. R22 has one record
-of 2026-11-16, with the model server and the load generator on the same GPU machine. LLM-14 is
-Design only. The items that would serve a model are in no Index: LLM-1
-([design 0038](design/0038-large-language-model-inference.md)), LLM-6 (design 0056), LLM-9
-([design 0061](design/0061-first-application-model-tunnel.md)) and FEAT-9b, the live GPU memory
-report that design 0067 names.
+of 2026-11-16, with the model server and the load generator on the same GPU machine. Phase 18
+(including `R21`, `APP-1`, `R22`, `FEAT-9b` and `LLM-1` to `LLM-15`) entered [BACKLOG.md](BACKLOG.md)
+in pull request 368 on 2026-11-24, all `Planned | Out`, and remains gated behind steps 2 and 3 below.
 
 In order:
 
@@ -980,3 +971,4 @@ Q64 to Q67 in [design 0076](design/0076-protocol-compatibility-and-release-train
   The dates are estimates; a release still takes what is merged (design 0076, D1), and every tag needs
   the owner.
 - 2026-11-27: Q103 decided by the owner: a shorter exit check for `0.4.6` (three days and 30 green runs for pushes), the TEST-24 and TEST-25 records move to `0.4.7`, and `0.4.7` to `0.4.9` follow a few days apart. New estimates: `0.4.6` about 2026-11-28, `0.4.7` about 2026-11-30, `0.4.8` about 2026-12-03, `0.4.9` about 2026-12-10.
+- 2026-11-28: Updated stale post-`0.4.6` sentences in "Where the project stands", "Releases", "Stability" (noting `v0.4.6` satisfied Q103 with `TEST-103` and `TEST-104` open), and "Before 0.6.0 has items" (noting Phase 18 entered [BACKLOG.md](BACKLOG.md) in PR 368, all `Planned | Out`).
