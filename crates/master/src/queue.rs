@@ -950,6 +950,8 @@ struct TaskQueueInner {
     workspace_active_tasks: HashMap<String, HashSet<TaskId>>,
     /// Lock-free Prometheus queue counters and latency histogram shared with [`TaskQueue`].
     metrics: Arc<crate::metrics::QueueMetrics>,
+    /// Bounded in-memory broker for opt-in live stdout/stderr streaming (`AX-3`, design 0109 D3).
+    output_broker: Arc<crate::output_broker::TaskOutputBroker>,
     /// Active `"run"` OpenTelemetry spans kept open from [`TaskQueue::mark_running_from`] until
     /// execution completes, retries, or cancels.
     #[cfg(feature = "otel")]
@@ -1204,9 +1206,11 @@ impl TaskQueueInner {
             .is_some_and(|entry| entry.state.is_terminal())
         {
             self.remove_retained(&oldest);
+            self.output_broker.remove(&oldest);
             self.append_non_durable(&JournalRecord::TaskEvicted { task_id: oldest });
         } else {
             self.terminal_sizes.remove(&oldest);
+            self.output_broker.remove(&oldest);
         }
         true
     }
@@ -1235,6 +1239,7 @@ impl TaskQueueInner {
         }
         if let Some(state) = self.tasks.get(&task_id).map(|e| e.state) {
             self.metrics.record_terminal(state);
+            self.output_broker.mark_terminal(task_id, state.into());
         }
         let (size, hot_size) = self.tasks.get(&task_id).map_or((0, None), |e| {
             (retained_bytes(e), e.result.as_ref().map(task_result_bytes))
@@ -1505,6 +1510,7 @@ const UNRESUMED_ZERO_RETRY_ERROR: &str =
 pub struct TaskQueue {
     inner: Arc<RwLock<TaskQueueInner>>,
     metrics: Arc<crate::metrics::QueueMetrics>,
+    output_broker: Arc<crate::output_broker::TaskOutputBroker>,
     adoption_holds: Arc<std::sync::atomic::AtomicUsize>,
     session_resume_hold_secs: Arc<std::sync::atomic::AtomicU64>,
     session_resume_workers: Arc<std::sync::Mutex<HashSet<Uuid>>>,
@@ -1569,6 +1575,9 @@ impl TaskQueue {
         let session_resume_tracker =
             Arc::new(std::sync::Mutex::new(SessionResumeTracker::default()));
         let metrics = Arc::new(crate::metrics::QueueMetrics::new());
+        let output_broker = Arc::clone(&crate::output_broker::TaskOutputBroker::new(
+            crate::output_broker::DEFAULT_GLOBAL_LIVE_BUFFER_BYTES,
+        ));
         Self {
             inner: Arc::new(RwLock::new(TaskQueueInner {
                 tasks: HashMap::new(),
@@ -1605,10 +1614,12 @@ impl TaskQueue {
                 workspace_affinity: HashMap::new(),
                 workspace_active_tasks: HashMap::new(),
                 metrics: Arc::clone(&metrics),
+                output_broker: Arc::clone(&output_broker),
                 #[cfg(feature = "otel")]
                 run_spans: HashMap::new(),
             })),
             metrics,
+            output_broker,
             adoption_holds,
             session_resume_hold_secs,
             session_resume_workers,
@@ -1618,6 +1629,36 @@ impl TaskQueue {
             #[cfg(test)]
             ready_views_calls: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
+    }
+
+    /// Replaces this queue's live output broker with one configured for `max_global_bytes`
+    /// (`0` disables live output buffering). Must be called before sharing the queue.
+    pub fn with_live_output_budget(mut self, max_global_bytes: usize) -> Self {
+        let broker = crate::output_broker::TaskOutputBroker::new(max_global_bytes);
+        if let Ok(mut inner) = self.inner.try_write() {
+            inner.output_broker = Arc::clone(&broker);
+        }
+        self.output_broker = broker;
+        self
+    }
+
+    /// Returns the bounded live output broker coupled to this queue's lifecycle and eviction.
+    pub fn output_broker(&self) -> &Arc<crate::output_broker::TaskOutputBroker> {
+        &self.output_broker
+    }
+
+    /// Returns `true` iff `task_id` is non-terminal and currently owned by `(worker_id, session_id)`
+    /// as its primary execution assignment (used to authorize `WorkerMessage::TaskOutputChunk`).
+    pub async fn is_task_owned_by_session(
+        &self,
+        task_id: &TaskId,
+        worker_id: Uuid,
+        session_id: u64,
+    ) -> bool {
+        let inner = self.inner.read().await;
+        inner.tasks.get(task_id).is_some_and(|entry| {
+            !entry.state.is_terminal() && owned_by(entry, &worker_id, Some(session_id))
+        })
     }
 
     /// Variant of `assigned_loads` that computes each active or held task's VRAM reservation via

@@ -189,6 +189,10 @@ pub struct ServerConfig {
     /// Byte cap for active (non-terminal) tasks in the queue
     /// (default: [`DEFAULT_MAX_ACTIVE_BYTES`], 256 MiB).
     pub max_active_bytes: usize,
+    /// Global byte budget for in-memory live stdout/stderr output streaming (`AX-3`, design 0109
+    /// D3; default: [`crate::output_broker::DEFAULT_GLOBAL_LIVE_BUFFER_BYTES`], 32 MiB; `0`
+    /// disables live output buffering). Additive on top of `max_active_bytes` and `max_terminal_bytes`.
+    pub max_live_output_bytes: usize,
     /// Optional task-count capacity for active (non-terminal) tasks in the queue (`None` = unbounded by count).
     pub max_queue_size: Option<usize>,
     /// Tasks of one Map/Reduce job submitted at once (default: [`DEFAULT_MAPREDUCE_PARALLELISM`]);
@@ -273,6 +277,7 @@ impl Default for ServerConfig {
             max_terminal_tasks: DEFAULT_MAX_TERMINAL_TASKS,
             max_terminal_bytes: DEFAULT_MAX_TERMINAL_BYTES,
             max_active_bytes: DEFAULT_MAX_ACTIVE_BYTES,
+            max_live_output_bytes: crate::output_broker::DEFAULT_GLOBAL_LIVE_BUFFER_BYTES,
             max_queue_size: None,
             mapreduce_parallelism: DEFAULT_MAPREDUCE_PARALLELISM,
             implicit_local_dashboard: false,
@@ -505,6 +510,12 @@ impl ServerConfig {
         self
     }
 
+    /// Sets the global byte budget for in-memory live stdout/stderr output streaming (`0` disables).
+    pub fn with_max_live_output_bytes(mut self, max: usize) -> Self {
+        self.max_live_output_bytes = max;
+        self
+    }
+
     /// Sets the task-count cap of active (non-terminal) tasks in the queue (`None` = unbounded by count).
     pub fn with_max_queue_size(mut self, max: Option<usize>) -> Self {
         self.max_queue_size = max;
@@ -676,7 +687,8 @@ impl MasterServer {
             config.max_terminal_tasks,
             config.max_terminal_bytes,
             config.max_active_bytes,
-        );
+        )
+        .with_live_output_budget(config.max_live_output_bytes);
         let scheduler_notify = Arc::new(tokio::sync::Notify::new());
         let waiters = Arc::new(RwLock::new(HashMap::new()));
         Self::bind_full(config, registry, queue, scheduler_notify, waiters).await
@@ -1004,7 +1016,8 @@ impl MasterServer {
             config.max_terminal_tasks,
             config.max_terminal_bytes,
             config.max_active_bytes,
-        );
+        )
+        .with_live_output_budget(config.max_live_output_bytes);
         let scheduler_notify = Arc::new(tokio::sync::Notify::new());
         let waiters = Arc::new(RwLock::new(HashMap::new()));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -1442,6 +1455,11 @@ impl MasterServer {
     /// Returns a reference to the associated `TaskQueue`.
     pub fn queue(&self) -> &TaskQueue {
         &self.queue
+    }
+
+    /// Returns a reference to the bounded live output broker.
+    pub fn output_broker(&self) -> &Arc<crate::output_broker::TaskOutputBroker> {
+        self.queue.output_broker()
     }
 
     /// Returns a reference to the scheduler notification trigger.
@@ -2139,6 +2157,11 @@ impl MasterHandle {
     /// The blob store of task inputs and output files, if this master runs one.
     pub fn blob_store(&self) -> Option<&Arc<BlobStore>> {
         self.blob_store.as_ref()
+    }
+
+    /// Returns the bounded live task output broker (`AX-3`).
+    pub fn output_broker(&self) -> &Arc<crate::output_broker::TaskOutputBroker> {
+        self.queue.output_broker()
     }
 
     /// Admits a task for submission through this handle (see `admit_blob_task`); returns

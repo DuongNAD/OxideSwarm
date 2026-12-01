@@ -130,6 +130,7 @@ pub(crate) async fn handle_client_connection<S: AsyncRead + AsyncWrite + Unpin +
     auth_ctx: MasterAuthContext,
     v3_peer: Option<AuthenticatedV3Peer>,
     member_conn: Option<ConnectionId>,
+    mut shutdown_rx: watch::Receiver<bool>,
     #[cfg(feature = "dashboard")] broadcast_tx: Option<
         tokio::sync::broadcast::Sender<crate::dashboard::dto::DashboardStreamMessage>,
     >,
@@ -532,6 +533,207 @@ pub(crate) async fn handle_client_connection<S: AsyncRead + AsyncWrite + Unpin +
                     broadcast_tx.as_ref(),
                 )
                 .await?;
+            }
+            ClientMessage::SubscribeTaskOutput {
+                task_id,
+                after_seq,
+                follow,
+            } => {
+                if let Some(version) = transport.last_peer_version() {
+                    if version < 11 {
+                        send_client_response(
+                            &mut transport,
+                            &ClientResponse::Error {
+                                message: format!(
+                                    "SubscribeTaskOutput requires protocol version 11 or newer (peer sent v{version})"
+                                ),
+                            },
+                        )
+                        .await?;
+                        continue;
+                    }
+                    transport.set_peer_version(version);
+                }
+                let Some(info) = queue.get_task(&task_id).await else {
+                    send_client_response(
+                        &mut transport,
+                        &ClientResponse::Error {
+                            message: format!("Task {task_id} not found"),
+                        },
+                    )
+                    .await?;
+                    continue;
+                };
+                let known_terminal = info.state.is_terminal().then(|| info.state.into());
+                let mut sub = match queue.output_broker().subscribe(
+                    task_id,
+                    after_seq,
+                    follow,
+                    known_terminal,
+                ) {
+                    Ok(s) => s,
+                    Err(message) => {
+                        send_client_response(&mut transport, &ClientResponse::Error { message })
+                            .await?;
+                        continue;
+                    }
+                };
+                // Close the narrow race where a zero-chunk task became terminal between `get_task`
+                // and `subscribe`: re-check once after registering the live subscriber.
+                if sub.rx.is_some() {
+                    match queue.get_task(&task_id).await {
+                        Some(latest) if latest.state.is_terminal() => {
+                            queue
+                                .output_broker()
+                                .mark_terminal(task_id, latest.state.into());
+                        }
+                        None => {
+                            queue.output_broker().remove(&task_id);
+                        }
+                        Some(_) => {}
+                    }
+                }
+
+                // Transition this dedicated connection into streaming mode (design 0109 D3),
+                // sending `TaskOutputChunk*` -> `TaskOutputEnd` and then closing cleanly.
+                const LIVE_CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+                let (mut writer, mut reader) = transport.split();
+
+                let mut dropped_bytes = sub.dropped_bytes;
+                let mut write_failed = false;
+                for chunk in sub.replay.drain(..) {
+                    let resp = ClientResponse::TaskOutputChunk {
+                        task_id,
+                        stream: chunk.stream,
+                        seq: chunk.seq,
+                        attempt: chunk.attempt,
+                        dropped_bytes,
+                        bytes: chunk.bytes,
+                    };
+                    if tokio::time::timeout(LIVE_CLIENT_WRITE_TIMEOUT, writer.send_msg(&resp))
+                        .await
+                        .map_or(true, |r| r.is_err())
+                    {
+                        write_failed = true;
+                        break;
+                    }
+                }
+
+                if !write_failed {
+                    if let Some(mut rx) = sub.rx.take() {
+                        if *shutdown_rx.borrow() {
+                            let end = ClientResponse::TaskOutputEnd {
+                                task_id,
+                                dropped_bytes,
+                                terminal_status: None,
+                            };
+                            let _ =
+                                tokio::time::timeout(Duration::from_secs(2), writer.send_msg(&end))
+                                    .await;
+                        } else {
+                            loop {
+                                tokio::select! {
+                                    biased;
+                                    res = shutdown_rx.changed() => {
+                                        if res.is_err() || *shutdown_rx.borrow() {
+                                            let end = ClientResponse::TaskOutputEnd {
+                                                task_id,
+                                                dropped_bytes,
+                                                terminal_status: None,
+                                            };
+                                            let _ = tokio::time::timeout(
+                                                Duration::from_secs(2),
+                                                writer.send_msg(&end),
+                                            )
+                                            .await;
+                                            break;
+                                        }
+                                    }
+                                    peer_in = reader.recv_msg::<ClientMessage>() => {
+                                        // Peer disconnected or sent unexpected frame on streaming conn.
+                                        let _ = peer_in;
+                                        break;
+                                    }
+                                    event = rx.recv() => {
+                                        match event {
+                                            Some(crate::output_broker::LiveOutputEvent::Chunk {
+                                                stream,
+                                                seq,
+                                                attempt,
+                                                dropped_bytes: db,
+                                                bytes,
+                                            }) => {
+                                                dropped_bytes = db;
+                                                let resp = ClientResponse::TaskOutputChunk {
+                                                    task_id,
+                                                    stream,
+                                                    seq,
+                                                    attempt,
+                                                    dropped_bytes,
+                                                    bytes,
+                                                };
+                                                if tokio::time::timeout(
+                                                    LIVE_CLIENT_WRITE_TIMEOUT,
+                                                    writer.send_msg(&resp),
+                                                )
+                                                .await
+                                                .map_or(true, |r| r.is_err())
+                                                {
+                                                    break;
+                                                }
+                                            }
+                                            Some(crate::output_broker::LiveOutputEvent::End {
+                                                dropped_bytes: db,
+                                                terminal_status,
+                                            }) => {
+                                                let end = ClientResponse::TaskOutputEnd {
+                                                    task_id,
+                                                    dropped_bytes: db,
+                                                    terminal_status,
+                                                };
+                                                let _ = tokio::time::timeout(
+                                                    LIVE_CLIENT_WRITE_TIMEOUT,
+                                                    writer.send_msg(&end),
+                                                )
+                                                .await;
+                                                break;
+                                            }
+                                            None => {
+                                                let terminal_status = queue
+                                                    .get_task(&task_id)
+                                                    .await
+                                                    .filter(|i| i.state.is_terminal())
+                                                    .map(|i| i.state.into());
+                                                let end = ClientResponse::TaskOutputEnd {
+                                                    task_id,
+                                                    dropped_bytes,
+                                                    terminal_status,
+                                                };
+                                                let _ = tokio::time::timeout(
+                                                    LIVE_CLIENT_WRITE_TIMEOUT,
+                                                    writer.send_msg(&end),
+                                                )
+                                                .await;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let end = ClientResponse::TaskOutputEnd {
+                            task_id,
+                            dropped_bytes,
+                            terminal_status: sub.terminal_status,
+                        };
+                        let _ =
+                            tokio::time::timeout(LIVE_CLIENT_WRITE_TIMEOUT, writer.send_msg(&end))
+                                .await;
+                    }
+                }
+                drop(sub);
+                break;
             }
         }
     }
