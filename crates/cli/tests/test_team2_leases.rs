@@ -15,7 +15,10 @@ fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .args(args)
         .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_AUTHOR_NAME", "Test")
         .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
@@ -57,6 +60,9 @@ fn setup_bare_fixture(plan_toml: &str) -> BareFixture {
 
     std::fs::create_dir_all(seed.join(".oxideswarm")).unwrap();
     git(&seed, &["init", "-b", "master"]);
+    // Keep line endings consistent between test git helpers (GIT_CONFIG_NOSYSTEM=1)
+    // and product `git worktree add` (which inherits Windows system core.autocrlf=true).
+    git(&seed, &["config", "core.autocrlf", "false"]);
     std::fs::write(seed.join(".oxideswarm/plan.toml"), plan_toml).unwrap();
     std::fs::create_dir_all(seed.join("crates/cli/src/plan")).unwrap();
     std::fs::write(seed.join("crates/cli/src/plan/a.rs"), "// a\n").unwrap();
@@ -69,6 +75,8 @@ fn setup_bare_fixture(plan_toml: &str) -> BareFixture {
 
     git(tmp.path(), &["clone", &bare_str, clone_a.to_str().unwrap()]);
     git(tmp.path(), &["clone", &bare_str, clone_b.to_str().unwrap()]);
+    git(&clone_a, &["config", "core.autocrlf", "false"]);
+    git(&clone_b, &["config", "core.autocrlf", "false"]);
 
     BareFixture {
         _tmp: tmp,
