@@ -110,6 +110,8 @@ detect_logical_cores() {
         nproc
     elif [ -r /proc/cpuinfo ]; then
         awk '/^processor[ \t]*:/{c++} END{print (c>0?c:1)}' /proc/cpuinfo
+    elif command -v sysctl >/dev/null 2>&1; then
+        sysctl -n hw.ncpu 2>/dev/null || printf '1'
     else
         printf '1'
     fi

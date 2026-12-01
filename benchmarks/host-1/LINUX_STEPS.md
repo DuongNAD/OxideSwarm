@@ -34,7 +34,11 @@ Confirm the output lists `NVIDIA GeForce RTX 5060 Ti`, driver version, total `16
 
 ## 3. Stage the pinned `b12810` Linux archives and models in `/tmp/host1`
 
-Download (or copy over LAN from the Windows scratch folder) the exact files below into `/tmp/host1`:
+Create `/tmp/host1/downloads` and download (or copy over LAN from the Windows scratch folder) the exact files below into `/tmp/host1/downloads` (and copy the two `.gguf` files into `/tmp/host1/models`):
+
+```bash
+mkdir -p /tmp/host1/downloads /tmp/host1/models
+```
 
 | Asset | Expected SHA-256 |
 |---|---|

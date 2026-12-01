@@ -248,11 +248,28 @@ function Invoke-BenchRun([string]$ExePath, [string]$ExtraPathDir, [string[]]$Ben
         }
         $ErrLog = "$JsonOutPath.stderr.log"
         $TmpOut = "$JsonOutPath.tmp"
-        & $ExePath @BenchArgs 1> $TmpOut 2> $ErrLog
-        $rc = $LASTEXITCODE
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $ExePath
+        $psi.Arguments = (($BenchArgs | ForEach-Object {
+            if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ }
+        }) -join ' ')
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+        $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        $errTask = $proc.StandardError.ReadToEndAsync()
+        $outText = $proc.StandardOutput.ReadToEnd()
+        $proc.WaitForExit()
+        $errText = $errTask.GetAwaiter().GetResult()
+        $rc = $proc.ExitCode
+        Write-Utf8NoBom $ErrLog $errText
         if ($rc -ne 0) {
             throw "llama-bench failed with exit code $rc (see $([System.IO.Path]::GetFileName($ErrLog)))"
         }
+        Write-Utf8NoBom $TmpOut $outText
         Move-Item -Force -LiteralPath $TmpOut -Destination $JsonOutPath
         Scrub-BenchJson $JsonOutPath
     } finally {
