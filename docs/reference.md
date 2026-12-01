@@ -823,7 +823,7 @@ Note: Refusal strings sent back to the master use generic category reasons only 
 | `-o`, `--output-asset <OUTPUT_PATH>` (alias `--glb-output`) | — | Destination path to write the generated or rigged `.glb` asset |
 | `--insecure` | `false` (`RUSTY_GRID_INSECURE`, `[submit].insecure`) | Allow submitting to a remote, `auto`, or P2P master without a cluster secret |
 
-#### Inspection, MapReduce, Doctor, Secret, Mode, MCP & Worker Control Subcommands
+#### Inspection, MapReduce, Doctor, Secret, Mode & MCP Subcommands
 | Subcommand | Flags / Aliases | Description |
 | :--- | :--- | :--- |
 | `oxideswarm submit` | See [`oxideswarm submit` Flags](#oxideswarm-submit-flags) | Submit a single task or `--matrix` fan-out |
