@@ -5,11 +5,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.4.7] - 2026-12-01
+
+A patch release (draft preparation) with no wire change: it still speaks protocol 10 with the one-version window of `0.4.0`, uses the same master store format (4), and mixes freely with `0.4.0` to `0.4.6`. It adds the developer toolset for Windows USB kit machines (`TOOL-1`, `TOOL-3` to `TOOL-5`), contributor controls part a (`NET-9a`), the `tokio-tungstenite` `0.29` upgrade, and the `TEST-25` 3-machine LAN TCP soak record.
+
+### Upgrading from 0.4.6
+
+- Replace the binaries in any order; no clean stop is needed.
+- `scripts/install.sh` and `scripts/install.ps1` install `0.4.7` by default (`--version` picks another release).
+
 ### Added
 - Contributor controls, part a (`NET-9a`, design 0113, pull request 478): `oxideswarm worker pause|resume|status|limits` over a same-user local control endpoint, hand-back of running tasks within 5 s without charging retries, a master hold-back with `state:paused`, and `--no-gpu-tasks`. A bare `worker pause` finds the one worker control endpoint of a launcher-started worker. `doctor` reports a probe refused by a paused worker as a warning. The automatic limits are stored here and enforced by `NET-9b`.
+- Developer toolset for Windows USB kit machines (`TOOL-1`, `TOOL-3` to `TOOL-5`, [design 0110](docs/design/0110-tools-on-kit-machines.md), pull requests 477 and 479): `rusty_grid_core` host probing for `python` (skipping WindowsApps and macOS CLT stubs), `make_kit.sh --toolset`, and Windows USB kit support bundling pinned private Python, Rust GNU toolchain, MinGW-w64, and MinGit with SHA-256 verification and backward-compatible `kit_format=0` install support.
 
 ### Changed
 - Dependencies: upgrade `tokio-tungstenite` from `0.24` to `0.29` (adapting `Message::Text` / `Message::Binary` call sites to `Utf8Bytes` / `Bytes`; supersedes #142).
+- CI workflows: bumped `actions/upload-artifact` to `7.0.2` (pull request 343) and `actions/download-artifact` to `8.0.2` (pull request 345).
+
+### Tests and benchmarks
+- Endurance soak (`TEST-25`, pull request 499): committed the 24 h monotonic / 19.5 h active-worker 3-machine LAN TCP soak record (`benchmarks/endurance/results/2026-11-27-soak-24h-lan-tcp-macos-arm64-to-windows-amd64.json`, `all_passed: false`; `TEST-25` stays `Partial` pending a mains-power rerun with both workers alive throughout).
+
+### Documentation
+- Design record `0113` (contributor controls `NET-9a` and `NET-9b`, pull request 472), post-`0.4.6` roadmap updates (pull request 501), and the post-`0.4.6` root-cause and single-Mac handoff guide (pull request 502).
 
 ## [0.4.6] - 2026-11-28
 
