@@ -6,7 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Contributor controls, part a (`NET-9a`, design 0113, pull request 478): `oxideswarm worker pause|resume|status|limits` over a same-user local control endpoint, hand-back of running tasks within 5 s without charging retries, a master hold-back with `state:paused`, and `--no-gpu-tasks`. A bare `worker pause` finds the one worker control endpoint of a launcher-started worker. `doctor` reports a probe refused by a paused worker as a warning. The automatic limits are stored here and enforced by `NET-9b`.
 - Display-only contribution credits ledger on the master (`NET-10` Option B, [design 0096](docs/design/0096-contribution-credits.md), zero wire or store-format change): added `crates/master/src/credits.rs` (bounded append-only `UsageRecord` ledger keyed by immutable member id with display-time label resolution, sharing its envelope with `LLM-10`, persisted in compact JSON `credits.snapshot.json` and per-line BLAKE3-checksummed `credits.journal.jsonl` via a single batching writer thread after worker ACK and waiter notify with low-water compaction, fail-open quarantine on corrupt files, `--max-credit-records` / `--max-credit-bytes`, master duration clamping, and GPU billing strictly on `gpu_reserved`), `GET /api/credits` (`AuthScope::Observer` showing labels only; `AuthScope::Admin` seeing `member_ids`), and a dashboard Q96 panel (`Ran for others`, `Used from others`, `Self-run`) in `crates/master/src/dashboard.html`; `ClientResponse` credits fields for `oxideswarm members list` and `oxideswarm status` wait for the protocol 11 train with `BUG-22` and `ECO-9`.
+
+### Changed
+- Dependencies: upgrade `tokio-tungstenite` from `0.24` to `0.29` (adapting `Message::Text` / `Message::Binary` call sites to `Utf8Bytes` / `Bytes`; supersedes #142).
 
 ## [0.4.6] - 2026-11-28
 
