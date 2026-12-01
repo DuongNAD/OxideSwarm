@@ -31,6 +31,7 @@ use super::capture::{append_note, cancellation, check_cancelled_now};
 use super::checkpoint::{
     capture_tx_for_isolation, ProcessCheckpointCtx, PROCESS_CHECKPOINT_DIR_NAME,
 };
+use super::supervise::prepend_tool_pack_paths;
 #[cfg(not(windows))]
 use super::supervise::resolve_default_shell;
 #[cfg(windows)]
@@ -338,6 +339,11 @@ impl TaskRunner {
             Err(e) => return fail(format!("checkpoint preparation panicked: {e}")),
         };
 
+        let tool_packs = match self.prepare_task_tool_packs(task).await {
+            Ok(packs) => packs,
+            Err(e) => return fail(format!("Tool packs: {e}")),
+        };
+
         let result = self
             .execute_process_supervised_with_checkpoint(
                 task.id,
@@ -353,6 +359,7 @@ impl TaskRunner {
                 start_time,
                 Some(ws_ctx),
                 Some(cp_ctx),
+                &tool_packs,
             )
             .await;
 
@@ -533,6 +540,22 @@ impl TaskRunner {
             }
         };
 
+        let tool_packs = match self.prepare_task_tool_packs(task).await {
+            Ok(packs) => packs,
+            Err(e) => {
+                let _ = sandbox.destroy().await;
+                return TaskResult::failure(
+                    self.worker_id,
+                    task.id,
+                    EXIT_CODE_GENERAL_ERROR,
+                    "",
+                    format!("Failed to prepare tool packs: {e}"),
+                    start_time.elapsed().as_millis() as u64,
+                    Some(format!("Tool packs: {e}")),
+                );
+            }
+        };
+
         let result = self
             .execute_process_supervised_with_checkpoint(
                 task.id,
@@ -548,6 +571,7 @@ impl TaskRunner {
                 start_time,
                 None,
                 Some(cp_ctx),
+                &tool_packs,
             )
             .await;
 
@@ -647,13 +671,33 @@ impl TaskRunner {
             }
         };
 
+        let tool_packs = match self.prepare_task_tool_packs(task).await {
+            Ok(packs) => packs,
+            Err(e) => {
+                let _ = sandbox.destroy().await;
+                return TaskResult::failure(
+                    self.worker_id,
+                    task.id,
+                    EXIT_CODE_GENERAL_ERROR,
+                    "",
+                    format!("Failed to prepare tool packs: {e}"),
+                    start_time.elapsed().as_millis() as u64,
+                    Some(format!("Tool packs: {e}")),
+                );
+            }
+        };
+        let pack_path_entries: Vec<PathBuf> = tool_packs
+            .iter()
+            .flat_map(|p| p.path_entries.iter().cloned())
+            .collect();
+
         #[cfg(windows)]
         let effective_path = {
             let base = env
                 .get("PATH")
                 .cloned()
                 .unwrap_or_else(|| std::env::var("PATH").unwrap_or_default());
-            augment_windows_path(&base)
+            prepend_tool_pack_paths(&pack_path_entries, &augment_windows_path(&base))
         };
 
         #[cfg(windows)]
@@ -685,6 +729,7 @@ impl TaskRunner {
                 .get("PATH")
                 .cloned()
                 .unwrap_or_else(|| std::env::var("PATH").unwrap_or_default());
+            let path = prepend_tool_pack_paths(&pack_path_entries, &path);
             (
                 resolve_default_shell(&path),
                 vec![script_path.to_string_lossy().to_string()],
@@ -749,6 +794,7 @@ impl TaskRunner {
                 start_time,
                 None,
                 Some(cp_ctx),
+                &tool_packs,
             )
             .await;
 
@@ -830,6 +876,22 @@ impl TaskRunner {
                 Some(format!("Input files: {e}")),
             );
         }
+
+        let tool_packs = match self.prepare_task_tool_packs(task).await {
+            Ok(packs) => packs,
+            Err(e) => {
+                let _ = sandbox.destroy().await;
+                return TaskResult::failure(
+                    self.worker_id,
+                    task.id,
+                    EXIT_CODE_GENERAL_ERROR,
+                    "",
+                    format!("Failed to prepare tool packs: {e}"),
+                    start_time.elapsed().as_millis() as u64,
+                    Some(format!("Tool packs: {e}")),
+                );
+            }
+        };
 
         // Materialize source files into sandbox
         for (rel_path, content) in source_files {
@@ -982,7 +1044,7 @@ impl TaskRunner {
         };
 
         let mut res = self
-            .execute_process_supervised(
+            .execute_process_supervised_with_checkpoint(
                 task.id,
                 sandbox.path(),
                 program,
@@ -994,6 +1056,9 @@ impl TaskRunner {
                 child_pid,
                 cancel_rx,
                 start_time,
+                None,
+                None,
+                &tool_packs,
             )
             .await;
 

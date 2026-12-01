@@ -22,7 +22,8 @@ use tokio::sync::Mutex;
 
 use rusty_grid_core::blob::{
     hash_reader, open_regular_file_nofollow, validate_blob_path, validate_symlink_target,
-    validate_task_inputs, BlobFile, BlobId, BlobSymlink, TaskInput, TreeManifest, SANDBOX_ROOT,
+    validate_task_inputs, BlobFile, BlobHasher, BlobId, BlobSymlink, TaskInput, TreeManifest,
+    SANDBOX_ROOT,
 };
 use rusty_grid_core::blob_transfer::{
     download_blob, for_each_concurrently, missing_blobs, upload_blob, BlobChannel, BlobError,
@@ -32,6 +33,10 @@ use rusty_grid_core::cluster_auth::ClusterSecret;
 use rusty_grid_core::error::GridResult;
 use rusty_grid_core::protocol::{
     ClientMessage, ClientResponse, MessageReader, MessageTransport, MessageWriter,
+};
+use rusty_grid_core::tool_pack::{
+    validate_tool_pack_name, validate_tool_pack_version, ToolPackFormat, ToolPackRef,
+    MAX_TOOL_PACKS_PER_TASK,
 };
 use rusty_grid_core::transport::GridStream;
 
@@ -941,6 +946,182 @@ pub async fn upload_inputs<C: BlobChannel>(
     })
 }
 
+/// Parsed CLI `--tool-pack NAME[@VERSION]=ARCHIVE` specification before hashing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolPackSpec {
+    pub name: String,
+    pub version: Option<String>,
+    pub archive_path: PathBuf,
+}
+
+/// Parses `--tool-pack NAME[@VERSION]=ARCHIVE`, validating pack name and optional version.
+pub fn parse_tool_pack_spec(raw: &str) -> Result<ToolPackSpec, String> {
+    let Some((lhs, rhs)) = raw.split_once('=') else {
+        return Err(format!(
+            "--tool-pack '{raw}': expected NAME[@VERSION]=ARCHIVE"
+        ));
+    };
+    let archive_trimmed = rhs.trim();
+    if archive_trimmed.is_empty() {
+        return Err(format!(
+            "--tool-pack '{raw}': archive path after '=' cannot be empty"
+        ));
+    }
+    let (raw_name, version) = match lhs.split_once('@') {
+        Some((n, v)) => (
+            n,
+            Some(validate_tool_pack_version(v).map_err(|e| format!("--tool-pack: {e}"))?),
+        ),
+        None => (lhs, None),
+    };
+    let name = validate_tool_pack_name(raw_name).map_err(|e| format!("--tool-pack: {e}"))?;
+    Ok(ToolPackSpec {
+        name,
+        version,
+        archive_path: PathBuf::from(rhs),
+    })
+}
+
+/// Hashed and validated portable tool packs ready for blob upload and task attachment.
+#[derive(Debug, Clone, Default)]
+pub struct PreparedToolPacks {
+    pub packs: Vec<ToolPackRef>,
+    pub upload_sources: Vec<(BlobId, u64, PathBuf)>,
+    pub total_bytes: u64,
+}
+
+/// Validates and BLAKE3-hashes all tool pack archives named by CLI `--tool-pack` flags.
+pub fn scan_tool_packs(specs: &[ToolPackSpec]) -> Result<PreparedToolPacks, String> {
+    if specs.len() > MAX_TOOL_PACKS_PER_TASK {
+        return Err(format!(
+            "--tool-pack: at most {MAX_TOOL_PACKS_PER_TASK} tool packs per task (got {})",
+            specs.len()
+        ));
+    }
+    let mut prepared = PreparedToolPacks::default();
+    let mut seen_names = std::collections::HashSet::with_capacity(specs.len());
+    let mut seen_blobs = std::collections::HashSet::with_capacity(specs.len());
+    let mut buf = [0u8; 64 * 1024];
+
+    for spec in specs {
+        if !seen_names.insert(spec.name.clone()) {
+            return Err(format!(
+                "--tool-pack: tool pack '{}' is specified more than once",
+                spec.name
+            ));
+        }
+        let (mut file, meta) = open_regular_file_nofollow(&spec.archive_path).map_err(|e| {
+            format!(
+                "--tool-pack '{}': cannot open regular archive '{}': {e}",
+                spec.name,
+                spec.archive_path.display()
+            )
+        })?;
+        if meta.len() == 0 {
+            return Err(format!(
+                "--tool-pack '{}': archive '{}' is empty",
+                spec.name,
+                spec.archive_path.display()
+            ));
+        }
+        let n0 = file.read(&mut buf[..512]).map_err(|e| {
+            format!(
+                "--tool-pack '{}': failed reading archive '{}': {e}",
+                spec.name,
+                spec.archive_path.display()
+            )
+        })?;
+        let format = ToolPackFormat::from_path_or_magic(&spec.archive_path, &buf[..n0])
+            .map_err(|e| format!("--tool-pack '{}': {e}", spec.name))?;
+        let mut hasher = BlobHasher::new();
+        hasher.update(&buf[..n0]);
+        let mut total: u64 = n0 as u64;
+        loop {
+            let n = file.read(&mut buf).map_err(|e| {
+                format!(
+                    "--tool-pack '{}': failed reading archive '{}': {e}",
+                    spec.name,
+                    spec.archive_path.display()
+                )
+            })?;
+            if n == 0 {
+                break;
+            }
+            total += n as u64;
+            hasher.update(&buf[..n]);
+        }
+        let blob_id = hasher.finish();
+        prepared.total_bytes = prepared.total_bytes.saturating_add(total);
+        if seen_blobs.insert(blob_id) {
+            prepared
+                .upload_sources
+                .push((blob_id, total, spec.archive_path.clone()));
+        }
+        prepared.packs.push(ToolPackRef {
+            name: spec.name.clone(),
+            version: spec.version.clone(),
+            blob_id,
+            size_bytes: total,
+            format,
+        });
+    }
+    Ok(prepared)
+}
+
+/// Uploads any tool pack archive blobs of `prepared` that the master does not already hold.
+pub async fn upload_tool_packs<C: BlobChannel>(
+    channel: &C,
+    prepared: &PreparedToolPacks,
+) -> Result<UploadReport, String> {
+    if prepared.upload_sources.is_empty() {
+        return Ok(UploadReport {
+            blobs: 0,
+            uploaded: 0,
+            bytes: 0,
+        });
+    }
+    let ids: Vec<BlobId> = prepared
+        .upload_sources
+        .iter()
+        .map(|(id, _, _)| *id)
+        .collect();
+    let missing = missing_blobs(channel, &ids)
+        .await
+        .map_err(|e| e.to_string())?;
+    let uploaded = missing.len();
+    let jobs: Vec<(BlobId, u64, PathBuf)> = missing
+        .into_iter()
+        .filter_map(|id| {
+            prepared
+                .upload_sources
+                .iter()
+                .find(|(bid, _, _)| *bid == id)
+                .cloned()
+        })
+        .collect();
+    let bytes = for_each_concurrently(jobs, |(id, expected_size, path)| async move {
+        let (std_file, meta) = open_regular_file_nofollow(&path)?;
+        if meta.len() != expected_size {
+            return Err(BlobError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "tool pack archive '{}' changed on disk between scan and upload",
+                    path.display()
+                ),
+            )));
+        }
+        let tokio_file = tokio::fs::File::from_std(std_file);
+        upload_blob(channel, id, expected_size, tokio_file).await
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(UploadReport {
+        blobs: ids.len(),
+        uploaded,
+        bytes,
+    })
+}
+
 /// Creates the directories of `rel` below `root`, refusing to go through a symbolic link or a
 /// file, and returns the path the file goes to.
 pub(crate) fn prepare_destination(root: &Path, rel: &str) -> Result<PathBuf, String> {
@@ -1634,5 +1815,61 @@ mod tests {
                 scan_folded.prepared.skipped
             );
         }
+    }
+
+    #[test]
+    fn tool_pack_spec_and_scan_validate_formats_versions_and_duplicates() {
+        let parsed = parse_tool_pack_spec("python@3.12.8=/tmp/py.zip").expect("parse with version");
+        assert_eq!(parsed.name, "python");
+        assert_eq!(parsed.version.as_deref(), Some("3.12.8"));
+        assert_eq!(parsed.archive_path, PathBuf::from("/tmp/py.zip"));
+
+        let parsed_no_ver = parse_tool_pack_spec("rust=/opt/rust.tar.gz").expect("parse no ver");
+        assert_eq!(parsed_no_ver.name, "rust");
+        assert_eq!(parsed_no_ver.version, None);
+
+        assert!(parse_tool_pack_spec("noequals").is_err());
+        assert!(parse_tool_pack_spec("py=").is_err());
+        assert!(parse_tool_pack_spec("py@=/tmp/a.zip").is_err());
+        assert!(parse_tool_pack_spec("bad/name=/tmp/a.zip").is_err());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let zip_path = tmp.path().join("py.zip");
+        std::fs::write(&zip_path, b"PK\x03\x04dummyzip").unwrap();
+        let tgz_path = tmp.path().join("rust.tar.gz");
+        std::fs::write(&tgz_path, b"\x1f\x8b\x08\x00dummytgz").unwrap();
+        let empty_path = tmp.path().join("empty.zip");
+        std::fs::write(&empty_path, b"").unwrap();
+        let bad_magic = tmp.path().join("fake.zip");
+        std::fs::write(&bad_magic, b"NOTAZIP").unwrap();
+
+        let prepared = scan_tool_packs(&[
+            parse_tool_pack_spec(&format!("python@3.12={}", zip_path.display())).unwrap(),
+            parse_tool_pack_spec(&format!("rust={}", tgz_path.display())).unwrap(),
+        ])
+        .expect("scan valid packs");
+        assert_eq!(prepared.packs.len(), 2);
+        assert_eq!(prepared.packs[0].format, ToolPackFormat::Zip);
+        assert_eq!(prepared.packs[1].format, ToolPackFormat::TarGz);
+        assert_eq!(prepared.upload_sources.len(), 2);
+
+        // Duplicate pack names rejected
+        assert!(scan_tool_packs(&[
+            parse_tool_pack_spec(&format!("python={}", zip_path.display())).unwrap(),
+            parse_tool_pack_spec(&format!("python@2={}", tgz_path.display())).unwrap(),
+        ])
+        .is_err());
+
+        // Empty and mismatched magic rejected
+        assert!(scan_tool_packs(&[parse_tool_pack_spec(&format!(
+            "empty={}",
+            empty_path.display()
+        ))
+        .unwrap()])
+        .is_err());
+        assert!(scan_tool_packs(&[
+            parse_tool_pack_spec(&format!("bad={}", bad_magic.display())).unwrap()
+        ])
+        .is_err());
     }
 }

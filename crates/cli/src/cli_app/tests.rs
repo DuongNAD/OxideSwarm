@@ -1554,3 +1554,32 @@ async fn test_cli_env_lock_serializes_wire_codec_mutation_and_restores_on_panic(
         r2.unwrap();
     }
 }
+
+#[test]
+fn submit_parses_repeatable_tool_pack_and_rejects_on_gpu() {
+    let parsed = submit_args(&[
+        "--tool-pack",
+        "python@3.12.8=/tmp/python.zip",
+        "--tool-pack",
+        "rust=/opt/rust.tar.gz",
+        "--",
+        "python3",
+        "--version",
+    ]);
+    assert_eq!(
+        parsed.tool_packs,
+        vec![
+            "python@3.12.8=/tmp/python.zip".to_string(),
+            "rust=/opt/rust.tar.gz".to_string(),
+        ]
+    );
+    assert!(build_task_spec(&parsed).is_ok());
+
+    let gpu = SubmitArgs {
+        task_type: "gpu".to_string(),
+        tool_packs: vec!["python=/tmp/python.zip".to_string()],
+        ..Default::default()
+    };
+    let err = build_task_spec(&gpu).unwrap_err();
+    assert!(err.contains("--tool-pack"), "{err}");
+}

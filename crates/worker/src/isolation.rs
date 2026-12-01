@@ -343,6 +343,9 @@ pub(crate) struct Jail<'a> {
     /// and workspace metadata (`state.json`, `lock`) are denied.
     #[cfg_attr(windows, allow(dead_code))]
     pub workspace_root: Option<&'a Path>,
+    /// Unpacked read-only tool pack directories (`<sandbox_base>/cache/tools/<blake3>/`) for
+    /// this task.
+    pub tool_pack_dirs: &'a [PathBuf],
 }
 
 /// The program and arguments to spawn so that the task runs confined at `jail.level`.
@@ -984,7 +987,89 @@ fn validate_jail_dirs(jail: &Jail<'_>) -> Result<(), String> {
         jail.workspace_root,
         jail.protected_files,
     )?;
+    validate_tool_pack_dirs(jail.tool_pack_dirs, jail.sandbox_base)?;
     Ok(())
+}
+
+/// Ensures every tool pack directory in `dirs` is a real non-symlink directory strictly inside
+/// `<sandbox_base>/cache/tools/<64-hex-blake3>`, rejecting any symlink or traversal attempt.
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows, test)),
+    allow(dead_code)
+)]
+pub(crate) fn validate_tool_pack_dirs(
+    dirs: &[PathBuf],
+    sandbox_base: &Path,
+) -> Result<Vec<PathBuf>, String> {
+    if dirs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let cache_dir = sandbox_base.join("cache");
+    let cache_meta = std::fs::symlink_metadata(&cache_dir).map_err(|e| {
+        format!(
+            "cannot inspect tool pack cache '{}': {e}",
+            cache_dir.display()
+        )
+    })?;
+    if cache_meta.file_type().is_symlink() || !cache_meta.is_dir() {
+        return Err(format!(
+            "tool pack cache '{}' is not a real directory",
+            cache_dir.display()
+        ));
+    }
+    let tools_root = cache_dir.join("tools");
+    let tools_meta = std::fs::symlink_metadata(&tools_root).map_err(|e| {
+        format!(
+            "cannot inspect tool packs root '{}': {e}",
+            tools_root.display()
+        )
+    })?;
+    if tools_meta.file_type().is_symlink() || !tools_meta.is_dir() {
+        return Err(format!(
+            "tool packs root '{}' is not a real directory",
+            tools_root.display()
+        ));
+    }
+    let canon_tools_root = tools_root.canonicalize().map_err(|e| {
+        format!(
+            "cannot canonicalize tool packs root '{}': {e}",
+            tools_root.display()
+        )
+    })?;
+    let mut validated = Vec::with_capacity(dirs.len());
+    for dir in dirs {
+        let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+            return Err(format!("invalid tool pack dir '{}'", dir.display()));
+        };
+        let id = rusty_grid_core::blob::BlobId::from_hex(name).map_err(|_| {
+            format!(
+                "tool pack dir '{}' is not named by a valid BLAKE3 digest",
+                dir.display()
+            )
+        })?;
+        let meta = std::fs::symlink_metadata(dir)
+            .map_err(|e| format!("cannot inspect tool pack dir '{}': {e}", dir.display()))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!(
+                "tool pack dir '{}' is not a real directory",
+                dir.display()
+            ));
+        }
+        let canon = dir
+            .canonicalize()
+            .map_err(|e| format!("cannot canonicalize tool pack dir '{}': {e}", dir.display()))?;
+        let expected = canon_tools_root.join(id.to_hex());
+        if canon != expected {
+            return Err(format!(
+                "tool pack dir '{}' resolved to '{}', expected '{}'",
+                dir.display(),
+                canon.display(),
+                expected.display()
+            ));
+        }
+        validated.push(canon);
+    }
+    Ok(validated)
 }
 
 /// The Linux implementation: Landlock, `seccomp` and namespaces, applied by a `pre_exec` hook.
@@ -1278,6 +1363,7 @@ mod tests {
             sandbox_dir: Path::new("/nonexistent-base/t1"),
             extra_writable_dir: None,
             workspace_root: None,
+            tool_pack_dirs: &[],
         };
         let args = macos::arguments(&jail);
         assert_eq!(args[0], "-p");
@@ -1341,6 +1427,7 @@ mod tests {
             sandbox_dir: Path::new("/sb/t"),
             extra_writable_dir: None,
             workspace_root: None,
+            tool_pack_dirs: &[],
         };
         let err = wrap_program(&jail, "sh", &[], "/bin").unwrap_err();
         assert!(err.contains("not implemented yet"), "{err}");
@@ -1371,6 +1458,7 @@ mod tests {
             sandbox_dir: Path::new(r"C:\sb\t"),
             extra_writable_dir: None,
             workspace_root: None,
+            tool_pack_dirs: &[],
         };
         let err =
             wrap_program(&jail, "no-such-program-feat3", &[], r"C:\Windows\System32").unwrap_err();
@@ -1826,6 +1914,7 @@ mod tests {
             sandbox_dir: &sb_dir,
             extra_writable_dir: None,
             workspace_root: Some(&usb_ws),
+            tool_pack_dirs: &[],
         };
         let comspec =
             std::env::var("COMSPEC").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".to_string());
@@ -2310,6 +2399,7 @@ mod tests {
             sandbox_dir: &sb_dir,
             extra_writable_dir: None,
             workspace_root: Some(&host_usb_ws),
+            tool_pack_dirs: &[],
         };
         let guard_err_host =
             match windows::WindowsAppContainerGuard::create(uuid::Uuid::new_v4(), &jail_host, &cmd)
@@ -2354,6 +2444,7 @@ mod tests {
             sandbox_dir: &sb_dir,
             extra_writable_dir: None,
             workspace_root: Some(&env_ox_ws),
+            tool_pack_dirs: &[],
         };
         let guard_err_env = match windows::WindowsAppContainerGuard::create(
             uuid::Uuid::new_v4(),
@@ -2549,6 +2640,7 @@ mod tests {
             sandbox_dir: &ws_tree,
             extra_writable_dir: Some(&ws_tmp),
             workspace_root: Some(&ws_root),
+            tool_pack_dirs: &[],
         };
         let guard = windows::WindowsAppContainerGuard::create(uuid::Uuid::new_v4(), &jail, &cmd)
             .expect(
@@ -2817,6 +2909,7 @@ mod tests {
             sandbox_dir: &sb_dir,
             extra_writable_dir: None,
             workspace_root: Some(&usb_ws),
+            tool_pack_dirs: &[],
         };
 
         // Probe mklink /J availability up front (creating a probe junction and deleting it).
@@ -3278,6 +3371,7 @@ mod tests {
             sandbox_dir: &probe_dir,
             extra_writable_dir: None,
             workspace_root: None,
+            tool_pack_dirs: &[],
         };
         let comspec =
             std::env::var("COMSPEC").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".to_string());

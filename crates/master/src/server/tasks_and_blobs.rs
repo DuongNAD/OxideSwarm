@@ -214,6 +214,14 @@ pub(crate) async fn admit_blob_task(
     };
     task.validate()?;
     let mut inputs = task.inputs.clone();
+    for pack in rusty_grid_core::tool_pack::extract_task_tool_packs(task)? {
+        inputs.push(rusty_grid_core::blob::TaskInput::file(
+            format!("tool-pack:{}", pack.name),
+            pack.blob_id,
+            pack.size_bytes,
+            false,
+        ));
+    }
     if let Some(ws_input) = workspace_tree {
         inputs.push(ws_input);
     }

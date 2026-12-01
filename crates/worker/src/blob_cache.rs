@@ -126,6 +126,7 @@ impl Drop for OwnerLockGuard {
 pub struct BlobCache {
     objects: PathBuf,
     tmp: PathBuf,
+    tools_dir: Option<PathBuf>,
     max_bytes: u64,
     _owner_lock: OwnerLockGuard,
     inner: Mutex<Inner>,
@@ -213,9 +214,23 @@ impl BlobCache {
             bytes = inner.total_bytes,
             "Worker blob cache opened"
         );
+        let tools_dir = if dir
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("blobs"))
+        {
+            dir.parent().map(|p| p.join("tools"))
+        } else {
+            None
+        };
+        if let Some(ref td) = tools_dir {
+            let live_ids: std::collections::HashSet<BlobId> =
+                inner.entries.keys().copied().collect();
+            crate::tool_packs::sweep_orphan_tool_dirs(td, &live_ids);
+        }
         Ok(Arc::new(Self {
             objects,
             tmp,
+            tools_dir,
             max_bytes,
             _owner_lock: owner_lock,
             inner: Mutex::new(inner),
@@ -445,11 +460,21 @@ impl BlobCache {
         crate::sandbox::set_permissions(dest, if executable { 0o755 } else { 0o644 })
     }
 
+    /// Refreshes LRU recency for `id` if it is already present in the cache.
+    pub(crate) fn touch_existing(&self, id: &BlobId) -> bool {
+        self.lock().touch(id)
+    }
+
     pub(crate) fn drop_corrupt(&self, id: &BlobId) {
         warn!(blob = %id, "Cached blob no longer matches its id; dropping it");
-        let mut inner = self.lock();
-        let _ = std::fs::remove_file(self.object_path(id));
-        inner.remove(id);
+        {
+            let mut inner = self.lock();
+            let _ = std::fs::remove_file(self.object_path(id));
+            inner.remove(id);
+        }
+        if let Some(ref td) = self.tools_dir {
+            crate::tool_packs::remove_unpacked_for_blob(td, id);
+        }
     }
 
     /// Evicts least recently used blobs that nothing pins, at most [`EVICTION_BATCH_SIZE`] files
@@ -457,7 +482,7 @@ impl BlobCache {
     pub fn evict_to_fit(&self) -> usize {
         let mut total_evicted = 0;
         loop {
-            let batch = {
+            let victims = {
                 let mut inner = self.lock();
                 let mut excess = inner.total_bytes.saturating_sub(self.max_bytes);
                 if excess == 0 {
@@ -483,8 +508,14 @@ impl BlobCache {
                         debug!(blob = %id, error = %e, "Could not delete an evicted blob");
                     }
                 }
-                victims.len()
+                victims
             };
+            if let Some(ref td) = self.tools_dir {
+                for id in &victims {
+                    crate::tool_packs::remove_unpacked_for_blob(td, id);
+                }
+            }
+            let batch = victims.len();
             total_evicted += batch;
             if batch < EVICTION_BATCH_SIZE {
                 break;
@@ -900,7 +931,7 @@ fn ensure_private_cache_dir(dir: &Path, emit_warnings: bool) -> io::Result<()> {
     }
 }
 
-fn create_private_dir_all(dir: &Path) -> io::Result<()> {
+pub(crate) fn create_private_dir_all(dir: &Path) -> io::Result<()> {
     ensure_private_cache_dir(dir, false)
 }
 
@@ -1805,5 +1836,68 @@ mod tests {
             drop(sib);
         }
         assert_eq!(std::fs::read_dir(&owners).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn tool_pack_dirs_survive_while_pinned_and_evict_with_blob() {
+        let tmp = tempfile::tempdir().unwrap();
+        let blobs_dir = tmp.path().join("blobs");
+        let tools_dir = tmp.path().join("tools");
+
+        let mut tar = Vec::new();
+        let data = b"#!/bin/sh\necho ok\n";
+        let mut hdr = [0u8; 512];
+        hdr[..5].copy_from_slice(b"mybin");
+        hdr[100..108].copy_from_slice(b"0000755\0");
+        hdr[108..116].copy_from_slice(b"0000000\0");
+        hdr[116..124].copy_from_slice(b"0000000\0");
+        hdr[124..136].copy_from_slice(format!("{:011o}\0", data.len()).as_bytes());
+        hdr[136..148].copy_from_slice(b"00000000000\0");
+        hdr[148..156].fill(b' ');
+        hdr[156] = b'0';
+        hdr[257..263].copy_from_slice(b"ustar\0");
+        hdr[263..265].copy_from_slice(b"00");
+        let sum: u32 = hdr.iter().map(|&b| b as u32).sum();
+        hdr[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        tar.extend_from_slice(&hdr);
+        tar.extend_from_slice(data);
+        tar.resize(tar.len() + (512 - (data.len() % 512)) % 512, 0);
+        tar.resize(tar.len() + 1024, 0);
+
+        let pack_id = BlobId::of(&tar);
+        let cache = BlobCache::open(&blobs_dir, tar.len() as u64 + 64).unwrap();
+        let write_blob = |id: BlobId, bytes: &[u8]| {
+            let p = cache.temp_path();
+            std::fs::write(&p, bytes).unwrap();
+            cache.adopt(&p, id, bytes.len() as u64).unwrap();
+            cache.evict_to_fit();
+        };
+        write_blob(pack_id, &tar);
+
+        let pack = rusty_grid_core::tool_pack::ToolPackRef {
+            name: "mybin".to_string(),
+            version: None,
+            blob_id: pack_id,
+            size_bytes: tar.len() as u64,
+            format: rusty_grid_core::tool_pack::ToolPackFormat::Tar,
+        };
+        let tool_cache = crate::tool_packs::ToolPackCache::new(tools_dir);
+        let unpacked = tool_cache.ensure_unpacked(&cache, &pack).unwrap();
+        assert!(unpacked.root_dir.is_dir());
+
+        let pin = cache.pin([pack_id]);
+        let filler = vec![b'z'; 512];
+        write_blob(BlobId::of(&filler), &filler);
+        assert!(cache.contains(&pack_id));
+        assert!(unpacked.root_dir.exists());
+
+        drop(pin);
+        let filler2 = vec![b'y'; 512];
+        write_blob(BlobId::of(&filler2), &filler2);
+        assert!(!cache.contains(&pack_id));
+        assert!(
+            !unpacked.root_dir.exists(),
+            "unpacked tool dir must be removed when its blob is evicted"
+        );
     }
 }

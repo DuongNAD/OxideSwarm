@@ -107,7 +107,11 @@ fn ensure_descendants_grant_rx(root: &Path, sid: PSID, user_sid: PSID) -> io::Re
 /// on `path` itself and lets Win32 `SetNamedSecurityInfoW` propagate `(I)(OI)(CI)(RX)` to
 /// descendants, then verifies via [`ensure_descendants_grant_rx`] that every existing
 /// file and subdirectory under `path` actually received `(RX)` (N6).
-fn grant_rx_recursive(path: &Path, sid: PSID, manifest_path: Option<&Path>) -> io::Result<()> {
+pub(super) fn grant_rx_recursive(
+    path: &Path,
+    sid: PSID,
+    manifest_path: Option<&Path>,
+) -> io::Result<()> {
     if !path.exists() || is_reparse_point(path) {
         return Ok(());
     }

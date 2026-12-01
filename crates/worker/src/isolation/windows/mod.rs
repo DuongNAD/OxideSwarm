@@ -33,7 +33,7 @@ use std::io;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use toolchain::{protect_sandbox_base, validate_workspace_root_ancestors_safe};
+use toolchain::{grant_rx_recursive, protect_sandbox_base, validate_workspace_root_ancestors_safe};
 use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, HANDLE};
 use windows_sys::Win32::Security::Authorization::{GRANT_ACCESS, SET_ACCESS};
 use windows_sys::Win32::Security::Isolation::{
@@ -483,6 +483,18 @@ impl WindowsAppContainerGuard {
                     Some(manifest.as_path())
                 };
                 protect_sandbox_base(jail.sandbox_base, toolchain_sid.as_psid(), manifest_opt)?;
+                if !jail.tool_pack_dirs.is_empty() {
+                    let validated_tools =
+                        super::validate_tool_pack_dirs(jail.tool_pack_dirs, jail.sandbox_base)
+                            .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))?;
+                    let cache_dir = jail.sandbox_base.join("cache");
+                    let tools_root = cache_dir.join("tools");
+                    protect_sandbox_base(&cache_dir, toolchain_sid.as_psid(), manifest_opt)?;
+                    protect_sandbox_base(&tools_root, toolchain_sid.as_psid(), manifest_opt)?;
+                    for tool_dir in validated_tools {
+                        grant_rx_recursive(&tool_dir, toolchain_sid.as_psid(), manifest_opt)?;
+                    }
+                }
                 if let Some(ws_root) = jail.workspace_root {
                     #[cfg(test)]
                     ws_root_recheck_test_hook::run_before_recheck(ws_root);
@@ -899,6 +911,7 @@ pub(super) async fn probe_with_config(
             sandbox_dir: &norm_probe_dir,
             extra_writable_dir: None,
             workspace_root: None,
+            tool_pack_dirs: &[],
         };
         let comspec = std::env::var("COMSPEC")
             .unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".to_string());

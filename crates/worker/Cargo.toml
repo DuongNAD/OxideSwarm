@@ -24,6 +24,8 @@ chrono = { workspace = true, features = ["serde"] }
 getrandom = "0.4"
 tempfile = "3"
 sysinfo = { workspace = true }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+crc32fast = "1"
 iroh = { workspace = true, optional = true }
 wgpu = { version = "30", optional = true }
 pollster = { version = "1.0", optional = true }

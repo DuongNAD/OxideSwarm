@@ -2257,9 +2257,11 @@ impl Task {
         self
     }
 
-    /// True when the task moves files through the blob store (inputs or output patterns).
+    /// True when the task moves files through the blob store (inputs, output patterns, or tool packs).
     pub fn uses_blobs(&self) -> bool {
-        !self.inputs.is_empty() || !self.output_globs.is_empty()
+        !self.inputs.is_empty()
+            || !self.output_globs.is_empty()
+            || crate::tool_pack::task_has_tool_packs(self)
     }
 
     /// True when the task carries `opt:repeatable` for speculative straggler re-run (`0060` D3).
@@ -2285,6 +2287,7 @@ impl Task {
 
         self.placement()?;
         crate::placement::validate_task_user_tags(&self.tags)?;
+        crate::tool_pack::extract_task_tool_packs(self)?;
         self.validate_extensions("master")?;
 
         let mut total_staged: u64 = 0;

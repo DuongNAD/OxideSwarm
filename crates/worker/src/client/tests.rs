@@ -2597,6 +2597,7 @@ fn test_worker_advertises_system_tags_then_user_tags() {
     ];
     expected.extend(rusty_grid_core::capabilities::detect_host_tools());
     expected.extend(rusty_grid_core::task::worker_extension_tags());
+    expected.push(rusty_grid_core::tool_pack::OPT_TOOL_PACKS_TAG.to_string());
     expected.push("laptop".to_string());
     assert_eq!(
             client.capabilities().tags,

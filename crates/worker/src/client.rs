@@ -955,6 +955,10 @@ fn advertised_tags(
             tags.push(tag);
         }
     }
+    let tool_packs_tag = rusty_grid_core::tool_pack::OPT_TOOL_PACKS_TAG.to_string();
+    if !tags.contains(&tool_packs_tag) {
+        tags.push(tool_packs_tag);
+    }
     for tag in user_tags {
         if !tags.contains(tag)
             && !tag.starts_with(rusty_grid_core::placement::SLOTS_TAG_PREFIX)

@@ -802,6 +802,18 @@ impl TaskQueue {
                     }
                 } else {
                     let mut inputs = entry.task.inputs.clone();
+                    if let Ok(packs) =
+                        rusty_grid_core::tool_pack::extract_task_tool_packs(&entry.task)
+                    {
+                        for pack in packs {
+                            inputs.push(rusty_grid_core::blob::TaskInput::file(
+                                format!("tool-pack:{}", pack.name),
+                                pack.blob_id,
+                                pack.size_bytes,
+                                false,
+                            ));
+                        }
+                    }
                     if let Some(ref ws) = entry.task.workspace {
                         if let Some(rusty_grid_core::task::WorkspaceSource::Tree {
                             manifest,

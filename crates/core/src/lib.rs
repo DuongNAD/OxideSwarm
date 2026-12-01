@@ -23,6 +23,7 @@ pub mod private_file;
 pub mod process_spawn;
 pub mod protocol;
 pub mod task;
+pub mod tool_pack;
 pub mod transport;
 
 #[cfg(test)]

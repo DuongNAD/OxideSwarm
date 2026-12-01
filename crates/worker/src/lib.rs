@@ -32,6 +32,7 @@ pub mod runner;
 pub mod sandbox;
 pub mod sim;
 pub mod staging;
+pub mod tool_packs;
 #[cfg(feature = "gpu-wgpu")]
 pub mod wgpu_engine;
 // LV-4: cfg(windows) HANDLE DACL/path verification syscalls for workspace-root protection.
