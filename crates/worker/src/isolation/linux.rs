@@ -665,7 +665,9 @@ mod sys {
                     rules.push(Rule { fd, access });
                 }
             }
-            for path in super::validate_tool_pack_dirs(jail.tool_pack_dirs, jail.sandbox_base)? {
+            for path in
+                crate::isolation::validate_tool_pack_dirs(jail.tool_pack_dirs, jail.sandbox_base)?
+            {
                 if let Some(fd) = open_path(&path) {
                     let access = access_for(Want::ReadExec, is_dir(&fd), handled);
                     rules.push(Rule { fd, access });
