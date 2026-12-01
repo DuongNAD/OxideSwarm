@@ -230,6 +230,20 @@ pub(crate) fn sweep_orphan_tool_dirs(tools_dir: &Path, live_blobs: &HashSet<Blob
     }
 }
 
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if (meta.file_attributes() & 0x0400) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 /// Removes a directory tree whose files and directories may be marked read-only, without
 /// following symlinks.
 pub fn remove_readonly_tree(path: &Path) -> Result<(), String> {
@@ -243,8 +257,15 @@ pub fn remove_readonly_tree(path: &Path) -> Result<(), String> {
             ))
         }
     };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
+    let is_link = is_symlink_or_reparse(&meta);
+    if is_link || !meta.is_dir() {
         let _ = clear_readonly_file(path);
+        #[cfg(windows)]
+        if is_link && meta.is_dir() {
+            fs::remove_dir(path)
+                .map_err(|e| format!("failed to remove symlink dir '{}': {e}", path.display()))?;
+            return Ok(());
+        }
         fs::remove_file(path).map_err(|e| format!("failed to remove '{}': {e}", path.display()))?;
         return Ok(());
     }
@@ -455,7 +476,9 @@ fn dir_has_regular_files(dir: &Path, ignore_marker: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{ErrorKind, Write};
+    #[cfg(unix)]
+    use std::io::ErrorKind;
+    use std::io::Write;
     use std::time::Duration;
 
     use crc32fast::Hasher as Crc32Hasher;
@@ -788,5 +811,58 @@ mod tests {
         assert!(blob_cache.contains(&wrong_id));
         assert!(tc.ensure_unpacked(&blob_cache, &p_wrong).is_err());
         assert!(!blob_cache.contains(&wrong_id));
+    }
+
+    #[test]
+    fn rejects_windows_unsafe_archive_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let blob_cache = BlobCache::open(&tmp.path().join("blobs"), 16 * 1024 * 1024).unwrap();
+        let tc = ToolPackCache::new(tmp.path().join("tools"));
+
+        let bad_entries = [
+            "bin/tool:stream",
+            "bin/tool.exe:$DATA",
+            "C:/Windows/win.ini",
+            "C:tool.exe",
+            "bin/foo.",
+            "bin/foo ",
+            "bin/ foo",
+            "bin/bad|name",
+            "bin/CON",
+            "bin/nul.txt",
+            "bin/COM1.exe",
+            "bin/lpt9.cmd",
+            "PRN",
+            "aux.bin",
+        ];
+        for bad in bad_entries {
+            let bad_zip = build_zip(&[(bad, b"x", false, 0o100644, false)]);
+            let p_zip = put_pack(&blob_cache, "badz", ToolPackFormat::Zip, &bad_zip);
+            assert!(
+                tc.ensure_unpacked(&blob_cache, &p_zip).is_err(),
+                "zip must reject unsafe entry '{bad}'"
+            );
+
+            let bad_tar = build_tar(&[(bad, b"x", b'0', 0o644)]);
+            let p_tar = put_pack(&blob_cache, "badt", ToolPackFormat::Tar, &bad_tar);
+            assert!(
+                tc.ensure_unpacked(&blob_cache, &p_tar).is_err(),
+                "tar must reject unsafe entry '{bad}'"
+            );
+        }
+
+        // Internal spaces remain valid on all platforms.
+        let ok_zip = build_zip(&[(
+            "My Tool/bin/run.cmd",
+            b"@echo ok\r\n",
+            false,
+            0o100644,
+            false,
+        )]);
+        let p_ok = put_pack(&blob_cache, "ok", ToolPackFormat::Zip, &ok_zip);
+        let unpacked = tc
+            .ensure_unpacked(&blob_cache, &p_ok)
+            .expect("internal space allowed");
+        assert!(unpacked.root_dir.join("My Tool/bin/run.cmd").is_file());
     }
 }

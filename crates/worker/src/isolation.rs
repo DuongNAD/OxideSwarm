@@ -1004,6 +1004,19 @@ pub(crate) fn validate_tool_pack_dirs(
     if dirs.is_empty() {
         return Ok(Vec::new());
     }
+    let is_real_dir = |meta: &std::fs::Metadata| -> bool {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if (meta.file_attributes() & 0x0400) != 0 {
+                return false;
+            }
+        }
+        true
+    };
     let cache_dir = sandbox_base.join("cache");
     let cache_meta = std::fs::symlink_metadata(&cache_dir).map_err(|e| {
         format!(
@@ -1011,7 +1024,7 @@ pub(crate) fn validate_tool_pack_dirs(
             cache_dir.display()
         )
     })?;
-    if cache_meta.file_type().is_symlink() || !cache_meta.is_dir() {
+    if !is_real_dir(&cache_meta) {
         return Err(format!(
             "tool pack cache '{}' is not a real directory",
             cache_dir.display()
@@ -1024,7 +1037,7 @@ pub(crate) fn validate_tool_pack_dirs(
             tools_root.display()
         )
     })?;
-    if tools_meta.file_type().is_symlink() || !tools_meta.is_dir() {
+    if !is_real_dir(&tools_meta) {
         return Err(format!(
             "tool packs root '{}' is not a real directory",
             tools_root.display()
@@ -1049,7 +1062,7 @@ pub(crate) fn validate_tool_pack_dirs(
         })?;
         let meta = std::fs::symlink_metadata(dir)
             .map_err(|e| format!("cannot inspect tool pack dir '{}': {e}", dir.display()))?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
+        if !is_real_dir(&meta) {
             return Err(format!(
                 "tool pack dir '{}' is not a real directory",
                 dir.display()

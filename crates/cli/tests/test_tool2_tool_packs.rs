@@ -4,9 +4,9 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-#[cfg(unix)]
-use std::process::{Child, Stdio};
+#[cfg(any(unix, target_os = "windows"))]
+use std::process::Child;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -28,7 +28,7 @@ use rusty_grid_master::server::{
 };
 use rusty_grid_master::ReaperConfig;
 use rusty_grid_worker::client::{WorkerClient, WorkerConfig};
-#[cfg(unix)]
+#[cfg(any(unix, target_os = "windows"))]
 use rusty_grid_worker::tool_packs::READY_MARKER_NAME;
 use rusty_grid_worker::MobileTelemetryHandle;
 use tempfile::TempDir;
@@ -38,10 +38,10 @@ use uuid::Uuid;
 
 const BIN: &str = env!("CARGO_BIN_EXE_oxideswarm");
 
-#[cfg(unix)]
+#[cfg(any(unix, target_os = "windows"))]
 struct ChildGuard(Child);
 
-#[cfg(unix)]
+#[cfg(any(unix, target_os = "windows"))]
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -200,6 +200,7 @@ fn new_cli(home: &Path) -> Command {
         .env_remove("RUSTY_GRID_MASTER_ADDR")
         .env_remove("RUSTY_GRID_INSECURE")
         .env_remove("RUSTY_GRID_TOKEN")
+        .env_remove("RUSTY_GRID_ACL_GRANT_LOG")
         .env("NO_COLOR", "1")
         .stdin(Stdio::null());
     cmd
@@ -522,6 +523,190 @@ async fn macos_isolation_allows_tool_pack_read_exec_and_denies_write_and_blobs()
     assert!(stdout.contains("ISO_PACK_OK"), "{stdout}");
     assert!(stdout.contains("readonly-data"), "{stdout}");
     assert!(stdout.contains("ISO_GUARDS_OK"), "{stdout}");
+}
+
+#[cfg(target_os = "windows")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn windows_isolation_allows_tool_pack_read_exec_and_denies_write_and_blobs() {
+    let (master, _store_dir) = start_master().await;
+    let addr = master.server_addr().to_string();
+    let home = tempfile::tempdir().unwrap();
+    let worker_sb_root = tempfile::tempdir().unwrap();
+    let worker_sb = worker_sb_root.path().join("sandboxes");
+    let worker_log = home.path().join("worker.stderr");
+    let log_file = fs::File::create(&worker_log).unwrap();
+
+    let mut worker_cmd = new_cli(home.path());
+    worker_cmd
+        .args([
+            "worker",
+            "--master",
+            &addr,
+            "--name",
+            "iso-win-worker",
+            "--sandbox-base-dir",
+            worker_sb.to_str().unwrap(),
+            "--isolation",
+            "fs",
+            "--no-portal",
+            "--insecure",
+        ])
+        .env("CARGO_HOME", home.path().join(".cargo"))
+        .env("RUSTUP_HOME", home.path().join(".rustup"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(log_file));
+    let _worker = ChildGuard(worker_cmd.spawn().expect("spawn isolated worker"));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if master
+            .list_workers()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .any(|w| w.status != WorkerStatus::Disconnected)
+        {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let err_text = fs::read_to_string(&worker_log).unwrap_or_default();
+            panic!("isolated windows worker did not register within 30s; stderr:\n{err_text}");
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let pack_dir = tempfile::tempdir().unwrap();
+    let zip = build_zip(&[
+        ("bin/", b"", false, 0o040755, true),
+        (
+            "bin/probe_tool.cmd",
+            b"@echo ISO_PACK_OK\r\n",
+            true,
+            0o100644,
+            false,
+        ),
+        ("share/info.txt", b"readonly-data", false, 0o100444, false),
+    ]);
+    let pack_id = rusty_grid_core::blob::BlobId::of(&zip);
+    let zip_path = pack_dir.path().join("probe.zip");
+    fs::write(&zip_path, &zip).unwrap();
+
+    let unpacked_dir = worker_sb.join("cache").join("tools").join(pack_id.to_hex());
+    let blobs_dir = worker_sb.join("cache").join("blobs");
+
+    // 1. Direct packed executable on first run (exercises Requirement 4 `in_tool_pack` before grants exist).
+    let mut submit1 = new_cli(home.path());
+    submit1.args([
+        "submit",
+        "--master",
+        &addr,
+        "--insecure",
+        "--require-isolation",
+        "fs",
+        "--tool-pack",
+        &format!("probe={}", zip_path.display()),
+        "--wait",
+        "--",
+        "probe_tool",
+    ]);
+    let out1 = run_cli(submit1).await;
+    assert!(
+        out1.status.success(),
+        "isolated windows tool pack direct exec failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out1.stdout),
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let stdout1 = String::from_utf8_lossy(&out1.stdout);
+    assert!(stdout1.contains("ISO_PACK_OK"), "{stdout1}");
+    assert!(unpacked_dir.join(READY_MARKER_NAME).is_file());
+    assert!(blobs_dir.is_dir());
+
+    // 2. Reading unpacked data files from AppContainer succeeds.
+    let info_path = unpacked_dir.join("share").join("info.txt");
+    let mut submit2 = new_cli(home.path());
+    submit2.args([
+        "submit",
+        "--master",
+        &addr,
+        "--insecure",
+        "--require-isolation",
+        "fs",
+        "--tool-pack",
+        &format!("probe={}", zip_path.display()),
+        "--env",
+        &format!("INFO_FILE={}", info_path.display()),
+        "--wait",
+        "--",
+        "cmd.exe",
+        "/C",
+        "type \"%INFO_FILE%\"",
+    ]);
+    let out2 = run_cli(submit2).await;
+    assert!(
+        out2.status.success(),
+        "isolated windows tool pack data read failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out2.stdout),
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    let stdout2 = String::from_utf8_lossy(&out2.stdout);
+    assert!(stdout2.contains("readonly-data"), "{stdout2}");
+
+    // 3. Writing into unpacked tool pack directory from AppContainer is denied.
+    let tamper_path = unpacked_dir.join("tamper");
+    let mut submit3 = new_cli(home.path());
+    submit3.args([
+        "submit",
+        "--master",
+        &addr,
+        "--insecure",
+        "--require-isolation",
+        "fs",
+        "--tool-pack",
+        &format!("probe={}", zip_path.display()),
+        "--env",
+        &format!("TAMPER_FILE={}", tamper_path.display()),
+        "--wait",
+        "--",
+        "cmd.exe",
+        "/C",
+        "echo x > \"%TAMPER_FILE%\"",
+    ]);
+    let out3 = run_cli(submit3).await;
+    assert!(
+        !out3.status.success(),
+        "writing to unpacked tool pack dir inside AppContainer must fail: stdout={}",
+        String::from_utf8_lossy(&out3.stdout)
+    );
+    assert!(!tamper_path.exists());
+
+    // 4. Listing cache/blobs from AppContainer is denied.
+    let mut submit4 = new_cli(home.path());
+    submit4.args([
+        "submit",
+        "--master",
+        &addr,
+        "--insecure",
+        "--require-isolation",
+        "fs",
+        "--tool-pack",
+        &format!("probe={}", zip_path.display()),
+        "--env",
+        &format!("BLOBS_DIR={}", blobs_dir.display()),
+        "--wait",
+        "--",
+        "cmd.exe",
+        "/C",
+        "dir /b \"%BLOBS_DIR%\"",
+    ]);
+    let out4 = run_cli(submit4).await;
+    assert!(
+        !out4.status.success(),
+        "listing cache/blobs inside AppContainer must fail: stdout={}",
+        String::from_utf8_lossy(&out4.stdout)
+    );
+
+    drop(_worker);
+    rusty_grid_worker::tool_packs::remove_readonly_tree(&unpacked_dir)
+        .expect("cleanup unpacked tool pack tree on windows");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

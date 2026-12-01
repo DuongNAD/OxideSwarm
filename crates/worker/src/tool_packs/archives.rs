@@ -211,9 +211,10 @@ pub(super) fn validate_archive_rel_path(
             "tool pack entry '{raw}' must be relative (leading '/')"
         ));
     }
-    let bytes = raw.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        return Err(format!("tool pack entry '{raw}' contains a drive prefix"));
+    if raw.contains(':') {
+        return Err(format!(
+            "tool pack entry '{raw}' contains forbidden ':' (drive prefix or NTFS stream)"
+        ));
     }
     let mut trimmed = raw.trim_end_matches('/');
     while let Some(rest) = trimmed.strip_prefix("./") {
@@ -234,8 +235,25 @@ pub(super) fn validate_archive_rel_path(
                 "tool pack entry '{raw}' contains forbidden path segment '{seg}'"
             ));
         }
+        if seg.ends_with('.') || seg.ends_with(' ') {
+            return Err(format!(
+                "tool pack entry '{raw}' contains segment '{seg}' ending with a dot or space"
+            ));
+        }
+        if seg.starts_with(' ')
+            || seg
+                .bytes()
+                .any(|b| b < 0x20 || matches!(b, b'<' | b'>' | b'"' | b'|' | b'?' | b'*'))
+        {
+            return Err(format!(
+                "tool pack entry '{raw}' contains forbidden character in segment '{seg}'"
+            ));
+        }
         parts.push(seg.to_string());
     }
+    rusty_grid_core::task::validate_relative_sandbox_path(&parts.join("/")).map_err(|e| {
+        format!("tool pack entry '{raw}' failed cross-platform path validation: {e}")
+    })?;
     if parts.len() > max_depth {
         return Err(format!(
             "tool pack entry '{raw}' exceeds maximum path depth ({} > {max_depth})",
