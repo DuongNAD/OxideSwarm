@@ -210,7 +210,7 @@ Cannot run 'python.exe' with --isolation fs: program 'python.exe' was not found 
 Error: Isolation error for 'python.exe' (fs): program 'python.exe' was not found in PATH
 ```
 
-If your script runs longer than `--timeout-secs`, the waited client exits `1` when the deadline expires (and the worker terminates the task process tree):
+If your script runs longer than `--timeout-secs`, the worker watchdog kills the task process tree after `--timeout-secs` of execution and records `Exit Code: 124` (`Task timed out after <N>s`). Because `oxideswarm submit --wait` does not have a separate `--wait-secs` flag and reuses the same `--timeout-secs` value for the client wait deadline, the client stops waiting at `<N>s` from submission—usually before the worker finishes setup and watchdog teardown—and exits `1` with `Timed out after <N>s waiting for task <TASK_ID> to complete`. Check the task's final worker outcome with `oxideswarm result <TASK_ID>`:
 
 On the client machine (PowerShell):
 
@@ -226,10 +226,28 @@ oxideswarm.exe submit `
   -- python.exe -c "import time; time.sleep(10)"
 ```
 
-Expected error output (exit code `1`):
+Expected client wait-timeout output (exit code `1`):
 
 ```text
 Timed out after 3s waiting for task <TASK_ID> to complete
+```
+
+Once the worker's 3 s watchdog terminates `python.exe`, `oxideswarm.exe result <TASK_ID>` exits `124` and reports the worker-side timeout:
+
+```powershell
+oxideswarm.exe result <TASK_ID> `
+  --master <MASTER_IP>:8088 `
+  --secret-file "$env:USERPROFILE\.oxideswarm\cluster.secret"
+```
+
+```text
+Task <TASK_ID> failed.
+Worker: <WORKER_UUID>
+Exit Code: 124
+Execution Time: <MS>ms
+Stderr:
+Task timed out after 3s
+Error: Task timed out after 3s
 ```
 
 If you later stop all workers and turn off `--isolation fs` on a Windows host where `--isolation-read-dir` was used, run `windows\revoke-isolation-acls.ps1` to remove the `oxideswarm.toolchain` ACL entry recorded in `windows_acl_grants.txt`.
@@ -283,9 +301,11 @@ Run on 2026-11-27 between 05:28:39 and 05:30:15 UTC on a Windows 11 laptop using
 | Run on `--worker friend-pc` (`THRESHOLD=20.0`) | `--worker friend-pc`, `--env`, `--input`, `--output "out/*"`, `--output-dir .\py-out` | `0` | `16.381 s` | `16134 ms` | Uploaded 2 of 2 blobs; `matched=4/6 python=3.13.3`; saved `filtered.csv` (64 B) and `summary.json` (305 B) |
 | Re-run with `--env THRESHOLD=30.0` | Same inputs, new `--env`, `--output-dir .\py-out-strict` | `0` | `15.814 s` | `15556 ms` | `sent 0 of 2 blobs (0 B), 2 already on the master`; `matched=2/6`; saved `summary.json` (304 B) |
 | Chosen worker lacks Python (`--worker plain-pc`) | `python.exe analyze.py` on `plain-pc` (`--wait`) | `1` | `0.181 s` | `20 ms` | Failed: `Isolation error for 'python.exe' (fs): program 'python.exe' was not found in PATH` |
-| Short timeout (`--timeout-secs 3`) | `time.sleep(10)` on `friend-pc` (`--timeout-secs 3 --wait`) | `1` | `3.098 s` | — | Exited `1`: `Timed out after 3s waiting for task <TASK_ID> to complete` |
+| Short timeout (`--timeout-secs 3`) | `time.sleep(10)` on `friend-pc` (`--timeout-secs 3 --wait`) | `1` | `3.098 s` | — (client wait deadline fired first) | Client exited `1`: `Timed out after 3s waiting for task <TASK_ID> to complete` |
 
 After stopping the workers, `powershell -NoProfile -ExecutionPolicy Bypass -File windows\revoke-isolation-acls.ps1 -RemoveManifest` exited `0` and `icacls` confirmed zero leftover `oxideswarm.toolchain` capability SIDs on the Python directory.
+
+In a follow-up isolated loopback check on `origin/master` commit `abe9f283` (`2026-12-01`), the same `--timeout-secs 3 --wait` command exited `1` at `3.07 s` (`Timed out after 3s waiting for task <TASK_ID> to complete`), while polling `oxideswarm result <TASK_ID>` showed the task stayed `Running` (`result` exit `3`) through AppContainer setup until the worker watchdog logged `Killing runaway process after watchdog timeout` (`timeout_secs=3`), terminated `python.exe` (verified via `Win32_Process`), and `oxideswarm result <TASK_ID>` returned exit `124` (`Exit Code: 124`, `Execution Time: 12611ms`, `Task timed out after 3s`).
 
 ## Troubleshooting
 
@@ -294,6 +314,6 @@ After stopping the workers, `powershell -NoProfile -ExecutionPolicy Bypass -File
 | `Isolation error for 'python.exe' (fs): program 'python.exe' was not found in PATH` | Chosen worker has no Python installed in `PATH`, or Python lives in a user folder not on `PATH` | Install Python on the worker host (or use an already-installed interpreter path), ensure it is in `PATH`, and pass `--isolation-read-dir` if it lives under `%LOCALAPPDATA%`. |
 | Windows worker rejects `--command C:\Users\<USER>\...\python.exe` under `--isolation fs` | Python directory inside user profile is not allowlisted for AppContainer reads | Restart the worker with `--isolation-read-dir "$env:LOCALAPPDATA\Programs\Python\Python313"` (exact version folder, never `%LOCALAPPDATA%` itself). |
 | Script fails with `ModuleNotFoundError: No module named ...` | Chosen worker has Python but lacks a third-party library, or `--isolation-read-dir` did not cover its site-packages / venv | Pre-install required packages on the worker machine (OxideSwarm stages your script and data, not pip environments) or allowlist the virtual environment directory with `--isolation-read-dir`. |
-| Task exits `1` with `Timed out after <N>s waiting for task ...` | Script took longer than `--timeout-secs` (default `60` s) | Raise `--timeout-secs` on `submit` to cover the expected runtime plus margin. |
+| `submit --wait` exits `1` with `Timed out after <N>s waiting for task ...` | `submit --wait` reuses `--timeout-secs` (default `60` s) as the client wait deadline (no separate `--wait-secs` flag), so the client deadline fires before worker setup and the worker-side `--timeout-secs` watchdog finish (`result <TASK_ID>` reports `Running` until the worker watchdog finishes and emits exit `124`) | Run `oxideswarm.exe result <TASK_ID>` to check the final worker outcome (`124` if the task timed out on the worker), and raise `--timeout-secs` on `submit` above your expected setup plus script runtime. |
 | Worker refuses `%TEMP%\rusty_grid\sandboxes` at start-up | `%TEMP%` DACL grants access to another account or leftover SID (`ensure_private_dir`) | Pass `--sandbox-base-dir "$env:LOCALAPPDATA\OxideSwarm\sandboxes"`. See [gpu-workloads.md](gpu-workloads.md#troubleshooting). |
 | `submit --worker <NAME>` stays `Queued` or warns no matching worker is connected | Worker `--name` typo, worker offline, or conflicting `--os` / `--require-isolation` flag | Run `oxideswarm.exe workers --json` and match the exact `name` and advertised tags. |
