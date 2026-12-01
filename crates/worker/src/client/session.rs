@@ -406,6 +406,18 @@ impl Session {
         }
     }
 
+    /// Waits briefly for queued data frames (such as pause hand-back results) to leave `data_tx`
+    /// before closing a session to re-register.
+    pub(super) async fn flush_data_queue_briefly(&self, timeout: Duration) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        while self.data_tx.capacity() < self.data_tx.max_capacity()
+            && !self.data_tx.is_closed()
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     /// Ends the session: queues `farewell`, lets the writers flush the control queue (bounded),
     /// then stops every lane task, which closes the sockets.
     pub(super) async fn close(mut self, farewell: Option<WorkerMessage>) {
@@ -433,6 +445,14 @@ impl Drop for Session {
     }
 }
 
+#[cfg(feature = "p2p")]
+fn p2p_target_display(ticket: &str) -> String {
+    match rusty_grid_core::transport::parse_p2p_ticket(ticket) {
+        Ok(addr) => format!("iroh://{}", addr.id),
+        Err(_) => "p2p:<invalid-ticket>".to_string(),
+    }
+}
+
 impl WorkerClient {
     /// True when a plain TCP address (or `auto` discovery) is configured next to a P2P ticket.
     #[cfg(feature = "p2p")]
@@ -448,7 +468,8 @@ impl WorkerClient {
     /// again, while its LAN address still does.
     pub(super) async fn establish_stream(&self) -> GridResult<(WorkerStreamMode, String)> {
         #[cfg(feature = "p2p")]
-        if self.config.p2p_ticket.is_some() {
+        if let Some(ticket) = self.config.p2p_ticket.as_deref() {
+            let p2p_target = p2p_target_display(ticket);
             return match self.establish_p2p().await {
                 Ok(established) => {
                     self.p2p_failures.store(0, Ordering::Relaxed);
@@ -460,16 +481,24 @@ impl WorkerClient {
                         error!(
                             worker_id = %self.worker_id,
                             failures,
+                            master = %p2p_target,
                             error = %e,
                             "The P2P ticket keeps failing; the Master probably restarted with a new identity (copy its current ticket)"
                         );
                     }
                     if !self.has_tcp_fallback() {
+                        warn!(
+                            worker_id = %self.worker_id,
+                            error = %e,
+                            master = %p2p_target,
+                            "P2P connect failed; no TCP fallback address configured"
+                        );
                         return Err(e);
                     }
                     warn!(
                         error = %e,
-                        master = %self.config.master_addr,
+                        master = %p2p_target,
+                        tcp_fallback = %self.config.master_addr,
                         "P2P connect failed; falling back to the Master's TCP address"
                     );
                     self.establish_tcp().await
@@ -494,7 +523,8 @@ impl WorkerClient {
     ) -> GridResult<(WorkerStreamMode, String)> {
         let node_addr = rusty_grid_core::transport::parse_p2p_ticket(ticket_str)
             .map_err(|e| GridError::Config(format!("Invalid P2P ticket: {e}")))?;
-        info!("Connecting to Master via P2P NAT Traversal (iroh QUIC)...");
+        let p2p_target = format!("iroh://{}", node_addr.id);
+        info!(master = %p2p_target, "Connecting to Master via P2P NAT Traversal (iroh QUIC)...");
 
         let mut ep_guard = self.p2p_endpoint.lock().await;
         let (endpoint, is_cached) = match ep_guard.as_ref() {
@@ -978,6 +1008,31 @@ impl WorkerClient {
                 }
             }
         }
+        self.control.clear_session_pause_rejection();
+        // Subscribe BEFORE spawning the session task loop and immediately check whether a
+        // pause happened during reconnect or the resume grace window so surviving resumed tasks
+        // are handed back cleanly on session start instead of running to completion while paused.
+        let mut control_rx = self.control.subscribe();
+        let handback_in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let handback_notify = Arc::new(tokio::sync::Notify::new());
+        let mut _handback_guards: Vec<AbortOnDrop> = Vec::new();
+        if let Some(reason) = self.control.active_pause_handback_reason() {
+            if let Some(h) = self
+                .spawn_hand_back_running_tasks_on_pause(
+                    &reason,
+                    session.data_tx.clone(),
+                    Arc::clone(&handback_in_flight),
+                    Arc::clone(&handback_notify),
+                )
+                .await
+            {
+                _handback_guards.push(AbortOnDrop(h));
+            }
+        }
+        let mut pending_resume_reconnect = false;
+        let mut pause_expiry_tick = tokio::time::interval(Duration::from_secs(1));
+        pause_expiry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
         let mut farewell: Option<WorkerMessage> = None;
         let _outbox_flush_guard = (!buffered_checkpoints.is_empty()
             || !buffered_results.is_empty())
@@ -1160,6 +1215,101 @@ impl WorkerClient {
                     }
                 }
 
+                // Local pause / resume control transitions (`design 0113` D2/D3).
+                ev = control_rx.recv() => {
+                    match ev {
+                        Ok(crate::control::ControlEvent::PauseHandBack { reason }) => {
+                            if let Some(h) = self
+                                .spawn_hand_back_running_tasks_on_pause(
+                                    &reason,
+                                    session.data_tx.clone(),
+                                    Arc::clone(&handback_in_flight),
+                                    Arc::clone(&handback_notify),
+                                )
+                                .await
+                            {
+                                _handback_guards.retain(|g| !g.0.is_finished());
+                                _handback_guards.push(AbortOnDrop(h));
+                            }
+                        }
+                        Ok(crate::control::ControlEvent::ResumeReconnect) => {
+                            if handback_in_flight.load(Ordering::Acquire) > 0 {
+                                pending_resume_reconnect = true;
+                            } else if self.control.take_session_pause_rejection()
+                                && self.active_task_table.read().await.is_empty()
+                            {
+                                info!(
+                                    worker_id = %worker_id,
+                                    "Worker resumed while held back; closing session to re-register immediately"
+                                );
+                                self.resume_reconnect_pending.store(true, Ordering::Release);
+                                break Err(GridError::ConnectionClosed);
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            // Events were dropped: re-read the current state instead of the lost
+                            // events, so a pause is never missed and a resume is never stuck.
+                            if let Some(reason) = self.control.active_pause_handback_reason() {
+                                if let Some(h) = self
+                                    .spawn_hand_back_running_tasks_on_pause(
+                                        &reason,
+                                        session.data_tx.clone(),
+                                        Arc::clone(&handback_in_flight),
+                                        Arc::clone(&handback_notify),
+                                    )
+                                    .await
+                                {
+                                    _handback_guards.retain(|g| !g.0.is_finished());
+                                    _handback_guards.push(AbortOnDrop(h));
+                                }
+                            } else if handback_in_flight.load(Ordering::Acquire) > 0 {
+                                pending_resume_reconnect = true;
+                            } else if self.control.take_session_pause_rejection()
+                                && self.active_task_table.read().await.is_empty()
+                            {
+                                self.resume_reconnect_pending.store(true, Ordering::Release);
+                                break Err(GridError::ConnectionClosed);
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {}
+                    }
+                }
+
+                _ = handback_notify.notified(), if pending_resume_reconnect => {
+                    if handback_in_flight.load(Ordering::Acquire) == 0 {
+                        pending_resume_reconnect = false;
+                        if self.control.take_session_pause_rejection()
+                            && self.active_task_table.read().await.is_empty()
+                        {
+                            info!(
+                                worker_id = %worker_id,
+                                "Worker resumed after pause hand-back finished; closing session to re-register immediately"
+                            );
+                            session.flush_data_queue_briefly(Duration::from_millis(500)).await;
+                            self.resume_reconnect_pending.store(true, Ordering::Release);
+                            break Err(GridError::ConnectionClosed);
+                        }
+                    }
+                }
+
+                _ = pause_expiry_tick.tick() => {
+                    let _ = self.control.check_pause_expiry();
+                    if pending_resume_reconnect && handback_in_flight.load(Ordering::Acquire) == 0 {
+                        pending_resume_reconnect = false;
+                        if self.control.take_session_pause_rejection()
+                            && self.active_task_table.read().await.is_empty()
+                        {
+                            info!(
+                                worker_id = %worker_id,
+                                "Worker resumed after pause hand-back finished; closing session to re-register immediately"
+                            );
+                            session.flush_data_queue_briefly(Duration::from_millis(500)).await;
+                            self.resume_reconnect_pending.store(true, Ordering::Release);
+                            break Err(GridError::ConnectionClosed);
+                        }
+                    }
+                }
+
                 // External shutdown signal
                 res = shutdown_rx.changed() => {
                     if res.is_ok() && *shutdown_rx.borrow() {
@@ -1198,6 +1348,7 @@ impl WorkerClient {
         if outcome.is_err()
             && !*shutdown_rx.borrow()
             && current_evacuation_reason().is_none()
+            && !self.resume_reconnect_pending.load(Ordering::Acquire)
             && grace > Duration::ZERO
         {
             self.resume_deadline = Some(tokio::time::Instant::now() + grace);
