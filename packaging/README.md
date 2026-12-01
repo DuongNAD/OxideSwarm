@@ -78,7 +78,18 @@ packaging/
         ├── install_termux_daemon.sh     # One-click environment and daemon installer
         ├── start_worker.sh              # Multi-mode daemon supervisor with wake-lock holding
         └── start-oxideswarm             # Termux:Boot startup hook script
+├── homebrew/                            # Homebrew Formula (ECO-5 partial)
+│   ├── README.md                        # Local/tap installation & checksum update guide
+│   └── Formula/
+│       └── oxideswarm.rb                # Prebuilt release formula for macOS (arm64/x86_64) & Linux x86_64
+└── container/                           # OCI Container Definitions (ECO-5 partial)
+    ├── README.md                        # Master/worker image build, runtime secrets, and verification guide
+    ├── Dockerfile                       # Multi-stage fetcher/base/master/worker built from release archives
+    ├── entrypoint.sh                    # Secret auto-wiring, 0700 perms, and healthcheck wrapper
+    └── docker-compose.yml               # Example compose stack mounting cluster.secret read-only
 ```
+
+> **Package manager & container definitions (`ECO-5` partial):** See [homebrew/README.md](homebrew/README.md) for the Homebrew formula (`Formula/oxideswarm.rb`) and [container/README.md](container/README.md) for the multi-stage master/worker container `Dockerfile` built from verified release archives (no `cluster.secret` is packaged; mount it read-only at `/run/secrets/cluster.secret`).
 
 ---
 

@@ -1,0 +1,51 @@
+# Example single-host master + worker stack built from verified OxideSwarm release archives.
+#
+# Never commit cluster.secret! Before `docker compose up`:
+#   oxideswarm secret generate --out ./cluster.secret
+#   chown 10001:10001 ./cluster.secret && chmod 0600 ./cluster.secret
+#
+# Alternatively, use a Docker named volume or Swarm/Compose `secrets:` with uid: "10001" and mode: 0400.
+
+services:
+  master:
+    build:
+      context: ../..
+      dockerfile: packaging/container/Dockerfile
+      target: master
+    ports:
+      - "127.0.0.1:8088:8088"
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - master-state:/var/lib/oxideswarm/state
+      - ./cluster.secret:/run/secrets/cluster.secret:ro
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: ../..
+      dockerfile: packaging/container/Dockerfile
+      target: worker
+    depends_on:
+      master:
+        condition: service_healthy
+    environment:
+      RUSTY_GRID_MASTER: master:8088
+    volumes:
+      - worker-sandboxes:/var/lib/oxideswarm/sandboxes
+      - ./cluster.secret:/run/secrets/cluster.secret:ro
+    command:
+      - worker
+      - --master
+      - master:8088
+      - --name
+      - container-worker-1
+      - --no-portal
+      - --sandbox-base-dir
+      - /var/lib/oxideswarm/sandboxes
+      - --isolation
+      - "off"
+    restart: unless-stopped
+
+volumes:
+  master-state:
+  worker-sandboxes:

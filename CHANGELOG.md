@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 - Contributor controls, part a (`NET-9a`, design 0113, pull request 478): `oxideswarm worker pause|resume|status|limits` over a same-user local control endpoint, hand-back of running tasks within 5 s without charging retries, a master hold-back with `state:paused`, and `--no-gpu-tasks`. A bare `worker pause` finds the one worker control endpoint of a launcher-started worker. `doctor` reports a probe refused by a paused worker as a warning. The automatic limits are stored here and enforced by `NET-9b`.
+- Packaging (`ECO-5` partial): added the Homebrew formula (`packaging/homebrew/Formula/oxideswarm.rb`), multi-stage OCI container definitions for `master` and `worker` built from SHA-256-verified release archives (`packaging/container/Dockerfile`, `entrypoint.sh`, `docker-compose.yml`), release checksum updater (`scripts/update_packaging_checksums.py`), and `tests/test_eco5_packaging.py` (with zero baked cluster secrets).
 
 ### Changed
 - Dependencies: upgrade `tokio-tungstenite` from `0.24` to `0.29` (adapting `Message::Text` / `Message::Binary` call sites to `Utf8Bytes` / `Bytes`; supersedes #142).
