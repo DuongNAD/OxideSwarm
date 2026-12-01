@@ -14,6 +14,59 @@ pub const DEFAULT_RESUME_DELAY: Duration = Duration::from_secs(60);
 pub enum FullscreenReason {
     Direct3DFullscreen,
     BusyFullscreen,
+    MacOsFullscreenWindow,
+}
+
+/// Active display geometry in points for macOS window-coverage classification.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DisplayBounds {
+    pub width: f64,
+    pub height: f64,
+}
+
+/// Window metadata snapshot used to classify macOS full-screen foreground apps.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MacOsWindowRect {
+    pub owner_pid: u32,
+    pub layer: i32,
+    pub width: f64,
+    pub height: f64,
+    pub alpha: f64,
+    pub on_screen: bool,
+}
+
+/// Pure classifier for macOS window lists (`design 0112` D4.1): ignores our own PID, off-screen/
+/// transparent windows, desktop layers (`< 0`), and menu/overlay layers (`>= 25`), reporting
+/// active full-screen when another app's normal window covers `>= 98%` of `display`.
+pub fn classify_macos_fullscreen_windows(
+    own_pid: u32,
+    display: DisplayBounds,
+    windows: &[MacOsWindowRect],
+) -> FullscreenReading {
+    if !display.width.is_finite()
+        || !display.height.is_finite()
+        || display.width <= 0.0
+        || display.height <= 0.0
+    {
+        return FullscreenReading::Inactive;
+    }
+    let min_w = display.width * 0.98;
+    let min_h = display.height * 0.98;
+    let found = windows.iter().any(|w| {
+        w.owner_pid != own_pid
+            && w.on_screen
+            && w.alpha > 0.0
+            && (0..25).contains(&w.layer)
+            && w.width.is_finite()
+            && w.height.is_finite()
+            && w.width >= min_w
+            && w.height >= min_h
+    });
+    if found {
+        FullscreenReading::Active(FullscreenReason::MacOsFullscreenWindow)
+    } else {
+        FullscreenReading::Inactive
+    }
 }
 
 /// Output of probing the local OS full-screen state.
@@ -311,6 +364,82 @@ mod tests {
         assert_eq!(
             guard.evaluate(t0 + Duration::from_secs(120), false, Some(&paused_fs)),
             FullscreenAction::None
+        );
+    }
+
+    #[test]
+    fn classify_macos_fullscreen_windows_filters_own_layers_and_partial_windows() {
+        let display = DisplayBounds {
+            width: 1512.0,
+            height: 982.0,
+        };
+        assert_eq!(
+            classify_macos_fullscreen_windows(
+                100,
+                DisplayBounds {
+                    width: 0.0,
+                    height: 982.0
+                },
+                &[]
+            ),
+            FullscreenReading::Inactive
+        );
+
+        let non_fullscreen = vec![
+            // Own window covering full display is ignored.
+            MacOsWindowRect {
+                owner_pid: 100,
+                layer: 0,
+                width: 1512.0,
+                height: 982.0,
+                alpha: 1.0,
+                on_screen: true,
+            },
+            // Desktop wallpaper window (layer < 0) is ignored.
+            MacOsWindowRect {
+                owner_pid: 200,
+                layer: -1,
+                width: 1512.0,
+                height: 982.0,
+                alpha: 1.0,
+                on_screen: true,
+            },
+            // Overlay / dock layer (>= 25) is ignored.
+            MacOsWindowRect {
+                owner_pid: 201,
+                layer: 25,
+                width: 1512.0,
+                height: 982.0,
+                alpha: 1.0,
+                on_screen: true,
+            },
+            // Normal window below 98% height coverage (e.g. menu bar present) is Inactive.
+            MacOsWindowRect {
+                owner_pid: 202,
+                layer: 0,
+                width: 1512.0,
+                height: 940.0,
+                alpha: 1.0,
+                on_screen: true,
+            },
+        ];
+        assert_eq!(
+            classify_macos_fullscreen_windows(100, display, &non_fullscreen),
+            FullscreenReading::Inactive
+        );
+
+        let mut with_game = non_fullscreen;
+        with_game.push(MacOsWindowRect {
+            owner_pid: 300,
+            layer: 0,
+            width: 1512.0,
+            height: 982.0,
+            alpha: 1.0,
+            on_screen: true,
+        });
+        assert_eq!(
+            classify_macos_fullscreen_windows(100, display, &with_game),
+            FullscreenReading::Active(FullscreenReason::MacOsFullscreenWindow)
         );
     }
 }
