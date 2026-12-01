@@ -748,8 +748,22 @@ Every subcommand inherits the global flags below and responds to `--help` (`-h`)
 | `--insecure` | `false` (`RUSTY_GRID_INSECURE`, `[worker].insecure`) | Allow connecting to a remote, `auto`, or P2P master without a cluster secret |
 | `--rendezvous <URL>` | `OXIDESWARM_RENDEZVOUS`, `RUSTY_GRID_RENDEZVOUS` | `http://HOST[:PORT][/PATH]` URL of Tier 3 HTTP rendezvous registry for cross-subnet discovery (`https://` is refused upfront; use a reverse proxy for TLS) |
 | `--control-socket <PATH>` | `$XDG_RUNTIME_DIR/oxideswarm/[<name>.]control.sock`, `$OXIDESWARM_HOME/[<name>.]control.sock`, or `~/.oxideswarm/[<name>.]control.sock` (`\\.\pipe\oxideswarm-<user>-<name>` on Windows; `RUSTY_GRID_CONTROL_SOCKET`, `OXIDESWARM_CONTROL_SOCKET`) | Local same-user control socket or Windows named pipe for `oxideswarm worker pause\|resume\|status\|limits` (`design 0113` D2). Without `--name`, `--control-socket` or a name from the environment or config, the CLI uses the one `<name>.control.sock` (or `oxideswarm-<user>-<name>` pipe) it finds; with several it lists them and asks for `--name`. The CLI must use the same `OXIDESWARM_HOME` as the worker (the USB kit service sets `OXIDESWARM_HOME=$ROOT/home`) or pass `--control-socket` |
-| `--no-gpu-tasks` | `false` (`RUSTY_GRID_NO_GPU_TASKS`, `[worker].no_gpu_tasks`) | Refuse GPU task assignments (`Task rejected by worker: no gpu tasks`) while continuing to execute CPU tasks normally (`design 0113` D2/D3) |
-| `--hold-ends-tasks` | `false` | Stored by `NET-9a` (pull request 478) but enforced only by `NET-9b` (pull request 481): hand back currently running tasks when an automatic contributor limit holds the worker (`design 0113` D2.3) |
+| `--local-max-cpu-pct <P>`, `--hours "<SPEC>"`, `--max-task-hours-per-day <H>`, `--no-tasks-on-battery`, `--no-tasks-on-metered`, `--no-gpu-tasks`, `--hold-ends-tasks` | Contributor Resource Limits table below | Contributor resource limits (`NET-9b`, `design 0113` D1/D2) |
+
+##### Contributor Resource Limits (NET-9b, design 0113 D1)
+| Flag / Config Key | Default / Env / `[worker]` Key | Description |
+| :--- | :--- | :--- |
+| `--local-max-cpu-pct <P>` | unset (`RUSTY_GRID_LOCAL_MAX_CPU_PCT`, `[worker].local_max_cpu_pct`) | Hold new tasks while host CPU utilization averaged over 30 s exceeds `P` (`1..=100`); complements the master's host CPU threshold |
+| `--hours "<SPEC>"` | unset (`RUSTY_GRID_HOURS`, `[worker].hours`) | Weekly execution schedule in local wall-clock time (e.g. `"mon-fri 18:00-08:00; sat-sun 00:00-24:00"`, comma days, wrap-around ranges like `fri-mon`, or bare `HH:MM-HH:MM`); outside the schedule the worker holds new tasks |
+| `--max-task-hours-per-day <H>` | unset (`RUSTY_GRID_MAX_TASK_HOURS_PER_DAY`, `[worker].max_task_hours_per_day`) | Maximum cumulative task run time per local calendar day in hours (`(0, 24]`), reset at local midnight |
+| `--no-tasks-on-battery` | `false` (`RUSTY_GRID_NO_TASKS_ON_BATTERY`, `[worker].no_tasks_on_battery`) | Hold new tasks while running on battery power (`GetSystemPowerStatus` on Windows; `/sys/class/power_supply` or `pmset` on Unix) |
+| `--no-tasks-on-metered` | `false` (`RUSTY_GRID_NO_TASKS_ON_METERED`, `[worker].no_tasks_on_metered`) | Hold new tasks while the OS reports a metered connection (Windows `INetworkCostManager` via COM, Linux NetworkManager `Metered`; where unavailable, logs once at start that it cannot tell and treats the network as unmetered; on macOS it has no effect and the worker says so at start-up) |
+| `--no-gpu-tasks` | `false` (`RUSTY_GRID_NO_GPU_TASKS`, `[worker].no_gpu_tasks`) | Refuse GPU tasks (`Task rejected by worker: no gpu tasks`) while continuing to accept CPU tasks |
+| `--hold-ends-tasks` | `false` (`RUSTY_GRID_HOLD_ENDS_TASKS`, `[worker].hold_ends_tasks`) | Also hand back already-running tasks when an automatic limit (battery, metered network, hours, daily cap) triggers a hold; a CPU hold never ends running tasks (thrash risk, design 0113 D2.3). |
+
+Daily task-hours state: with `--max-task-hours-per-day` the worker keeps the used hours of the local day in a private file (mode 600) in the state directory (`~/.oxideswarm`, or the directory of the config file): `daily-budget.<name>.json` for a worker started with `--name`, `daily-budget.json` otherwise. It is not keyed by the worker id, so the used hours survive a restart; two unnamed workers under one state directory share it, so give each its own `--name`. The worker refuses to start when its initial limits are invalid, and waits up to 3 s for the first battery and metered probe before it registers.
+
+Note: Refusal strings sent back to the master use generic category reasons only (`"on battery"`, `"metered network"`, `"outside allowed hours"`, `"daily task-hours cap reached"`, `"host cpu above limit"`) and never expose the contributor's schedule or location.
 
 #### `oxideswarm submit` Flags
 | Flag / Alias | Default / Env / Config | Description |
