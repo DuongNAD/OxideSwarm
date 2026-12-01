@@ -2775,15 +2775,24 @@ mod tests {
 
     #[test]
     fn tree_cpu_sampler_skips_startup_sample_before_minimum_cpu_update_interval() {
-        let mut sampler = WorkerTreeCpuSampler::new();
-        let immediately = Instant::now();
-        // BUG-43: calling `sample_external_cpu_pct` right after `WorkerTreeCpuSampler::new()`
-        // (within `sysinfo::MINIMUM_CPU_UPDATE_INTERVAL`) must return `None` instead of polling
+        // Use zero task-start grace so concurrent `process_tree::tests` running in the same
+        // test binary (which register entries in the process-global `live_task_tree_metas`
+        // table) never push this sampler into a 20 s suppression window during the test.
+        let mut sampler = WorkerTreeCpuSampler::with_grace(Duration::ZERO);
+        let t0 = sampler.last_cpu_refresh;
+        // BUG-43: calling `sample_external_cpu_pct` right after construction (within
+        // `sysinfo::MINIMUM_CPU_UPDATE_INTERVAL`) must return `None` instead of polling
         // `sysinfo` too early and returning a bogus 100.0% spike on Windows.
         assert_eq!(
-            sampler.sample_external_cpu_pct(immediately, None, &[]),
+            sampler.sample_external_cpu_pct(t0, None, &[]),
             None,
             "must suppress sample within sysinfo::MINIMUM_CPU_UPDATE_INTERVAL of baseline refresh"
+        );
+        let just_before = t0 + sysinfo::MINIMUM_CPU_UPDATE_INTERVAL - Duration::from_millis(1);
+        assert_eq!(
+            sampler.sample_external_cpu_pct(just_before, None, &[]),
+            None,
+            "must still suppress sample 1 ms before MINIMUM_CPU_UPDATE_INTERVAL"
         );
         // Once `MINIMUM_CPU_UPDATE_INTERVAL` has elapsed, the next sample succeeds.
         std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL + Duration::from_millis(25));
