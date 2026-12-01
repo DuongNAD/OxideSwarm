@@ -570,6 +570,8 @@ impl WorkerClient {
         let suppress = Arc::clone(&suppress_result);
         let blob_client_slot = Arc::clone(&self.blob_client);
         let session_data_tx = Arc::clone(&self.session_data_tx);
+        let session_live_tx = Arc::clone(&self.session_live_tx);
+        let negotiated_version = self.negotiated_protocol_version.load(Ordering::Acquire);
         let current_session_hold_secs = Arc::clone(&self.current_session_hold_secs);
         let resume_window_active = Arc::clone(&self.resume_window_active);
         let pending_resume_outbox = Arc::clone(&self.pending_resume_outbox);
@@ -711,6 +713,21 @@ impl WorkerClient {
             let checkpoint_tx = negotiated
                 .contains(ProtocolCapabilities::CHECKPOINT_DELTA)
                 .then_some(cp_tx);
+            let live_output_enabled = task.has_live_output()
+                && negotiated.contains(ProtocolCapabilities::LIVE_OUTPUT)
+                && negotiated_version >= 11;
+            let (live_out_tx, mut live_out_rx) =
+                mpsc::channel::<WorkerMessage>(crate::runner::LIVE_QUEUE_CAPACITY);
+            let live_output_tx = live_output_enabled.then_some(live_out_tx);
+            let forward_live_chunk = |live_msg: WorkerMessage| {
+                let tx_opt = session_live_tx
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Some(tx) = tx_opt {
+                    let _ = tx.try_send(live_msg);
+                }
+            };
             let forward_checkpoint = |cp_msg: WorkerMessage, is_final: bool| {
                 let session_data_tx = &session_data_tx;
                 let outbound_tx = &outbound_tx;
@@ -748,10 +765,11 @@ impl WorkerClient {
             let mut exec_cancel_tx = Some(exec_cancel_tx);
             let mut cancelled_reason: Option<String> = None;
             let mut result = {
-                let exec_fut = runner.execute_task_with_checkpoint(
+                let exec_fut = runner.execute_task_with_streams(
                     &task,
                     effective_checkpoint.as_ref(),
                     checkpoint_tx,
+                    live_output_tx,
                     Some(child_pid_clone),
                     Some(exec_cancel_rx),
                 );
@@ -761,6 +779,9 @@ impl WorkerClient {
                         res = &mut exec_fut => break res,
                         Some(cp_msg) = cp_rx.recv() => {
                             forward_checkpoint(cp_msg, false).await;
+                        }
+                        Some(live_msg) = live_out_rx.recv(), if live_output_enabled => {
+                            forward_live_chunk(live_msg);
                         }
                         reason = cancellation(&mut cancel_slot) => {
                             if let Some(tx) = exec_cancel_tx.take() {
@@ -775,6 +796,32 @@ impl WorkerClient {
                     }
                 }
             };
+            if live_output_enabled {
+                // Drain only immediately-queued chunks within <= 50 ms so excess live output
+                // never delays `WorkerMessage::TaskResult` (design 0109 D2).
+                let drain_deadline = tokio::time::Instant::now() + Duration::from_millis(50);
+                while let Ok(live_msg) = live_out_rx.try_recv() {
+                    let tx_opt = session_live_tx
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    let Some(tx) = tx_opt else {
+                        break;
+                    };
+                    match tx.try_send(live_msg) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(msg)) => {
+                            if tokio::time::timeout_at(drain_deadline, tx.send(msg))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => break,
+                    }
+                }
+            }
             while let Ok(cp_msg) = cp_rx.try_recv() {
                 forward_checkpoint(cp_msg, true).await;
             }

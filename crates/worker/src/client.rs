@@ -787,10 +787,15 @@ pub struct WorkerClient {
     /// Intersection of `ProtocolCapabilities` advertised by this worker and acknowledged by the
     /// Master in the current connection's `RegisterAck` (`features & all_supported()`).
     negotiated_features: AtomicU64,
+    /// Protocol version echoed by the Master in the current connection's `RegisterAck`.
+    negotiated_protocol_version: AtomicU32,
     /// The blob requester of the current session, if its Master has a blob store.
     blob_client: Arc<std::sync::RwLock<Option<Arc<BlobClient>>>>,
     /// Current session's outbound data channel (`Some` while `run_session` is active).
     session_data_tx: Arc<std::sync::RwLock<Option<mpsc::Sender<WorkerMessage>>>>,
+    /// Current session's dedicated low-priority live-output channel (`Some` while `run_session`
+    /// is active), strictly isolated from `session_data_tx` (design 0109 D2).
+    session_live_tx: Arc<std::sync::RwLock<Option<mpsc::Sender<WorkerMessage>>>>,
     /// `session-resume=<secs>` negotiated in the current session's `RegisterAck` (`0` if disabled).
     current_session_hold_secs: Arc<AtomicU64>,
     /// `session-resume=<secs>` negotiated in the most recent connected session.
@@ -1132,8 +1137,12 @@ impl WorkerClient {
             master_takes_mobile_telemetry: AtomicBool::new(false),
             master_has_blobs: AtomicBool::new(false),
             negotiated_features: AtomicU64::new(initial_features.bits()),
+            negotiated_protocol_version: AtomicU32::new(
+                rusty_grid_core::protocol::PROTOCOL_VERSION_CURRENT,
+            ),
             blob_client: Arc::new(std::sync::RwLock::new(None)),
             session_data_tx: Arc::new(std::sync::RwLock::new(None)),
+            session_live_tx: Arc::new(std::sync::RwLock::new(None)),
             current_session_hold_secs: Arc::new(AtomicU64::new(0)),
             last_negotiated_hold_secs: AtomicU64::new(0),
             last_heartbeat_interval_ms: AtomicU64::new(0),

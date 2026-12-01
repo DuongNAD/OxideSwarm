@@ -16,7 +16,9 @@ use crate::isolation::IsolationLevel;
 use crate::process_tree::{configure_command, ProcessTree};
 use crate::sandbox::sanitize_relative_path;
 
-use super::capture::{append_note, cancellation, check_cancelled_now, AbortOnDrop, OutputReaders};
+use super::capture::{
+    append_note, cancellation, check_cancelled_now, AbortOnDrop, LiveOutputSink, OutputReaders,
+};
 use super::checkpoint::{
     pack_checkpoint_if_changed, ProcessCheckpointCtx, CHECKPOINT_ENV_VAR,
     MIN_CHECKPOINT_POLL_INTERVAL,
@@ -408,7 +410,7 @@ impl TaskRunner {
     /// grandchild outlives the task. The run is over when the direct child has exited and its
     /// output has been drained for at most `pipe_drain_grace`: a background process that kept the
     /// output pipes open cannot turn a finished task into a timeout.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub(crate) async fn execute_process_supervised(
         &self,
         task_id: TaskId,
@@ -440,7 +442,7 @@ impl TaskRunner {
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub(crate) async fn execute_process_supervised_with_workspace(
         &self,
         task_id: TaskId,
@@ -470,6 +472,7 @@ impl TaskRunner {
             start_time,
             workspace_ctx,
             None,
+            None,
         )
         .await
     }
@@ -490,6 +493,7 @@ impl TaskRunner {
         start_time: Instant,
         workspace_ctx: Option<WorkspaceProcessCtx<'_>>,
         mut checkpoint_ctx: Option<ProcessCheckpointCtx>,
+        live_sink: Option<LiveOutputSink>,
     ) -> TaskResult {
         if let Some(reason) = check_cancelled_now(&mut cancel_rx) {
             return TaskResult::failure(
@@ -977,8 +981,12 @@ impl TaskRunner {
         };
 
         // Concurrent asynchronous bounded stdout / stderr readers
-        let mut readers =
-            OutputReaders::spawn(child_stdout, child_stderr, self.config.max_output_bytes);
+        let mut readers = OutputReaders::spawn_with_live(
+            child_stdout,
+            child_stderr,
+            self.config.max_output_bytes,
+            live_sink,
+        );
 
         enum Ended {
             Exited(std::io::Result<std::process::ExitStatus>),
