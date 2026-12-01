@@ -12,6 +12,8 @@
 packaging/android/termux/start-oxideswarm  text eol=lf
 packaging/android/app/gradlew              text eol=lf
 packaging/usb/tools.lock                   text eol=lf
+*.rb                                       text eol=lf
+packaging/container/Dockerfile             text eol=lf
 
 # Windows scripts
 *.cmd                                      text eol=crlf

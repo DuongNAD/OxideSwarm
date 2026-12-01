@@ -184,6 +184,20 @@ class Eco5ContainerTests(unittest.TestCase):
         self.assertNotIn("OXIDESWARM_SECRET=", compose_text)
         self.assertNotIn("oxs1-", compose_text)
         self.assertIn("127.0.0.1:8088:8088", compose_text)
+        self.assertIn("--web-ui-addr 0.0.0.0:8080", compose_text)
+        for line in compose_text.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            self.assertNotIn(
+                "8080:8080",
+                stripped,
+                "Port 8080 must stay commented out unless --web-ui-addr 0.0.0.0:8080 is enabled",
+            )
+
+        gitattrs = (ROOT / ".gitattributes").read_text(encoding="utf-8")
+        self.assertRegex(gitattrs, r"(?m)^\*\.rb\s+text eol=lf\s*$")
+        self.assertRegex(gitattrs, r"(?m)^packaging/container/Dockerfile\s+text eol=lf\s*$")
 
         for doc in (HOMEBREW_README, CONTAINER_README):
             doc_text = doc.read_text(encoding="utf-8")

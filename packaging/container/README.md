@@ -54,7 +54,7 @@ Never commit `cluster.secret` or pass secret values via build args (`--build-arg
 
 ## Running Master and Worker
 
-Using Compose (binds master ports on `127.0.0.1` only):
+Using Compose (binds master cluster port on `127.0.0.1:8088`; the dashboard binds container loopback `127.0.0.1:8080` by default — opt in to host access with `--web-ui-addr 0.0.0.0:8080` and `-p 127.0.0.1:8080:8080` per [docker-compose.yml](docker-compose.yml)):
 
 ```bash
 docker compose -f packaging/container/docker-compose.yml up -d
