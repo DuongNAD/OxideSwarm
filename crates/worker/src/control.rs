@@ -6,7 +6,7 @@
 //! verified to belong to the same OS user before any command runs.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -48,6 +48,8 @@ pub struct WorkerLimitsConfig {
     pub no_tasks_on_metered: Option<bool>,
     #[serde(default)]
     pub no_gpu_tasks: bool,
+    #[serde(default)]
+    pub hold_ends_tasks: bool,
 }
 
 impl WorkerLimitsConfig {
@@ -116,9 +118,12 @@ impl WorkerLimitsConfig {
             "no_gpu_tasks" => {
                 self.no_gpu_tasks = parse_bool_flag(val, "no_gpu_tasks")?;
             }
+            "hold_ends_tasks" => {
+                self.hold_ends_tasks = parse_bool_flag(val, "hold_ends_tasks")?;
+            }
             _ => {
                 return Err(format!(
-                    "unknown worker limit key '{key}' (expected one of: local_max_cpu_pct, hours, max_task_hours_per_day, no_tasks_on_battery, no_tasks_on_metered, no_gpu_tasks)"
+                    "unknown worker limit key '{key}' (expected one of: local_max_cpu_pct, hours, max_task_hours_per_day, no_tasks_on_battery, no_tasks_on_metered, no_gpu_tasks, hold_ends_tasks)"
                 ));
             }
         }
@@ -149,54 +154,7 @@ fn parse_bool_flag(val: &str, key: &str) -> Result<bool, String> {
 /// (`mon`, `mon-fri`, wrapping allowed) followed by `HH:MM-HH:MM` (`24:00` allowed as the end,
 /// overnight ranges allowed). A bare `HH:MM-HH:MM` applies every day.
 fn validate_hours_window(val: &str) -> Result<(), String> {
-    let usage = || {
-        format!(
-            "invalid hours window '{val}' (expected [<day>[-<day>] ]HH:MM-HH:MM[; ...], e.g. \"mon-fri 18:00-08:00; sat-sun 00:00-24:00\")"
-        )
-    };
-    let mut entries = 0;
-    for entry in val.split(';') {
-        let entry = entry.trim();
-        if entry.is_empty() {
-            continue;
-        }
-        entries += 1;
-        let (days, window) = match entry.rsplit_once(char::is_whitespace) {
-            Some((d, w)) => (Some(d.trim()), w.trim()),
-            None => (None, entry),
-        };
-        if let Some(days) = days {
-            let mut parts = days.splitn(2, '-');
-            let first = parts.next().unwrap_or_default().trim();
-            if !is_weekday(first) || !parts.next().is_none_or(|d| is_weekday(d.trim())) {
-                return Err(usage());
-            }
-        }
-        let Some((start, end)) = window.split_once('-') else {
-            return Err(usage());
-        };
-        parse_hhmm(start.trim())?;
-        let end = end.trim();
-        if end != "24:00" {
-            parse_hhmm(end)?;
-        }
-    }
-    if entries == 0 {
-        return Err(usage());
-    }
-    Ok(())
-}
-
-fn is_weekday(s: &str) -> bool {
-    matches!(
-        s.to_ascii_lowercase().as_str(),
-        "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun"
-    )
-}
-
-fn parse_hhmm(s: &str) -> Result<NaiveTime, String> {
-    NaiveTime::parse_from_str(s, "%H:%M")
-        .map_err(|_| format!("invalid time '{s}' (expected HH:MM 24-hour clock)"))
+    crate::limits::HoursSchedule::parse(val).map(|_| ())
 }
 
 /// High-level local operational state reported by `oxideswarm worker status`.
@@ -225,6 +183,8 @@ pub struct ControlStatusSnapshot {
     pub worker_name: String,
     pub state: WorkerControlState,
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
     pub paused_until_epoch_ms: Option<u64>,
     pub no_gpu_tasks: bool,
     pub active_tasks: usize,
@@ -493,6 +453,7 @@ pub fn discover_control_worker_name() -> Result<Option<String>, String> {
 pub enum ControlEvent {
     PauseHandBack { reason: String },
     ResumeReconnect,
+    LimitsUpdated,
 }
 
 /// Assignment eligibility outcome checked in `WorkerClient` right before running an `AssignTask`.
@@ -525,6 +486,7 @@ struct ControlStateInner {
     paused_until_epoch_ms: Option<u64>,
     held: bool,
     hold_reason: Option<String>,
+    hold_detail: Option<String>,
     hold_hand_back_running: bool,
     limits: WorkerLimitsConfig,
 }
@@ -540,7 +502,9 @@ pub struct ControlHandle {
     limit_update_lock: Mutex<()>,
     inner: Mutex<ControlStateInner>,
     event_tx: broadcast::Sender<ControlEvent>,
-    session_sent_pause_rejection: AtomicBool,
+    next_rejection_seq: AtomicU64,
+    session_pause_rejection_gen: AtomicU64,
+    session_gpu_pause_rejection_gen: AtomicU64,
 }
 
 impl std::fmt::Debug for ControlHandle {
@@ -578,11 +542,14 @@ impl ControlHandle {
                 paused_until_epoch_ms: None,
                 held: false,
                 hold_reason: None,
+                hold_detail: None,
                 hold_hand_back_running: false,
                 limits,
             }),
             event_tx,
-            session_sent_pause_rejection: AtomicBool::new(false),
+            next_rejection_seq: AtomicU64::new(1),
+            session_pause_rejection_gen: AtomicU64::new(0),
+            session_gpu_pause_rejection_gen: AtomicU64::new(0),
         })
     }
 
@@ -631,22 +598,76 @@ impl ControlHandle {
         self.event_tx.subscribe()
     }
 
-    /// Records that the current master session received a pause refusal or hold-back.
+    /// Records that the current master session received a full-worker pause or hold refusal.
     pub fn mark_session_pause_rejection(&self) {
-        self.session_sent_pause_rejection
-            .store(true, Ordering::Release);
+        let gen_id = self.next_rejection_seq.fetch_add(1, Ordering::AcqRel);
+        self.session_pause_rejection_gen
+            .store(gen_id, Ordering::Release);
+    }
+
+    /// Records that the current master session received a `--no-gpu-tasks` refusal.
+    pub fn mark_session_gpu_pause_rejection(&self) {
+        let gen_id = self.next_rejection_seq.fetch_add(1, Ordering::AcqRel);
+        self.session_gpu_pause_rejection_gen
+            .store(gen_id, Ordering::Release);
+    }
+
+    /// Captures the current full-pause and GPU-pause rejection generations before sending a result.
+    pub fn pause_rejection_snapshot(&self) -> (u64, u64) {
+        (
+            self.session_pause_rejection_gen.load(Ordering::Acquire),
+            self.session_gpu_pause_rejection_gen.load(Ordering::Acquire),
+        )
+    }
+
+    /// Clears holdback tracking when a completed task result resets Master's hold-back timer.
+    pub fn clear_session_pause_rejection_on_completed_result(
+        &self,
+        snapshot: (u64, u64),
+        task_requires_gpu: bool,
+    ) {
+        if snapshot.0 != 0 {
+            let _ = self.session_pause_rejection_gen.compare_exchange(
+                snapshot.0,
+                0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+        if task_requires_gpu && snapshot.1 != 0 {
+            let _ = self.session_gpu_pause_rejection_gen.compare_exchange(
+                snapshot.1,
+                0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
     }
 
     /// Resets the per-session pause refusal tracker when a fresh master session connects.
     pub fn clear_session_pause_rejection(&self) {
-        self.session_sent_pause_rejection
-            .store(false, Ordering::Release);
+        self.session_pause_rejection_gen.store(0, Ordering::Release);
+        self.session_gpu_pause_rejection_gen
+            .store(0, Ordering::Release);
     }
 
-    /// Returns and clears whether the current session needs an immediate reconnect on resume.
+    /// Returns and clears whether the current session sent a full-worker pause refusal.
     pub fn take_session_pause_rejection(&self) -> bool {
-        self.session_sent_pause_rejection
-            .swap(false, Ordering::AcqRel)
+        self.session_pause_rejection_gen.swap(0, Ordering::AcqRel) != 0
+    }
+
+    /// Returns and clears whether the current session should reconnect now that local holds cleared.
+    pub fn take_session_reconnect_needed(&self) -> bool {
+        if self.is_paused_or_held() {
+            return false;
+        }
+        let full = self.session_pause_rejection_gen.swap(0, Ordering::AcqRel) != 0;
+        let gpu = !self.no_gpu_tasks()
+            && self
+                .session_gpu_pause_rejection_gen
+                .swap(0, Ordering::AcqRel)
+                != 0;
+        full || gpu
     }
 
     /// Formats the worker's `Task rejected by worker: paused: <reason>` message.
@@ -668,13 +689,14 @@ impl ControlHandle {
     }
 
     fn build_snapshot(&self, inner: &ControlStateInner) -> ControlStatusSnapshot {
-        let (state, reason) = if inner.paused {
+        let (state, reason, detail) = if inner.paused {
             (
                 WorkerControlState::Paused,
                 inner
                     .pause_reason
                     .clone()
                     .or_else(|| Some("contributor paused worker".to_string())),
+                None,
             )
         } else if inner.held {
             (
@@ -683,9 +705,10 @@ impl ControlHandle {
                     .hold_reason
                     .clone()
                     .or_else(|| Some("local contributor limit active".to_string())),
+                inner.hold_detail.clone(),
             )
         } else {
-            (WorkerControlState::Running, None)
+            (WorkerControlState::Running, None, None)
         };
         let config_path = self
             .config_path
@@ -703,6 +726,7 @@ impl ControlHandle {
             worker_name: self.worker_name.clone(),
             state,
             reason,
+            detail,
             paused_until_epoch_ms: inner.paused_until_epoch_ms,
             no_gpu_tasks: inner.limits.no_gpu_tasks,
             active_tasks: self.active_tasks.load(Ordering::Acquire),
@@ -749,16 +773,18 @@ impl ControlHandle {
 
     /// Clears contributor pause state and asks the active session to reconnect if held back.
     pub fn resume(&self) -> ControlStatusSnapshot {
-        let (was_paused, snapshot) = {
+        let (was_paused, still_held, snapshot) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let was_paused = inner.paused;
             inner.paused = false;
             inner.pause_reason = None;
             inner.paused_until = None;
             inner.paused_until_epoch_ms = None;
-            (was_paused, self.build_snapshot(&inner))
+            (was_paused, inner.held, self.build_snapshot(&inner))
         };
-        if was_paused || self.session_sent_pause_rejection.load(Ordering::Acquire) {
+        if !still_held
+            && (was_paused || self.session_pause_rejection_gen.load(Ordering::Acquire) != 0)
+        {
             let _ = self.event_tx.send(ControlEvent::ResumeReconnect);
         }
         snapshot
@@ -766,11 +792,23 @@ impl ControlHandle {
 
     /// Sets or clears automatic hold state (for D1 limit enforcement; `NET-9b`).
     pub fn set_held(&self, held: bool, reason: Option<String>, hand_back_running: bool) {
+        self.set_held_with_detail(held, reason, None, hand_back_running);
+    }
+
+    /// Sets or clears automatic hold state alongside a local-only explanation string.
+    pub fn set_held_with_detail(
+        &self,
+        held: bool,
+        reason: Option<String>,
+        detail: Option<String>,
+        hand_back_running: bool,
+    ) {
         let mut trigger_handback = None;
         let mut trigger_resume = false;
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let was_held = inner.held;
+            let was_hand_back = inner.hold_hand_back_running;
             inner.held = held;
             inner.hold_hand_back_running = held && hand_back_running;
             inner.hold_reason = if held {
@@ -785,7 +823,16 @@ impl ControlHandle {
             } else {
                 None
             };
-            if held && !was_held && hand_back_running {
+            inner.hold_detail = if held {
+                detail
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            } else {
+                None
+            };
+            if held && !inner.paused && inner.hold_hand_back_running && !was_hand_back {
                 trigger_handback = inner.hold_reason.clone();
             } else if !held && was_held && !inner.paused {
                 trigger_resume = true;
@@ -798,6 +845,21 @@ impl ControlHandle {
         } else if trigger_resume {
             let _ = self.event_tx.send(ControlEvent::ResumeReconnect);
         }
+    }
+
+    /// Returns `true` when either manual pause or an automatic contributor limit hold is active.
+    pub fn is_paused_or_held(&self) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.paused || inner.held
+    }
+
+    /// Returns a cloned snapshot of the current contributor limits configuration.
+    pub fn limits(&self) -> WorkerLimitsConfig {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .limits
+            .clone()
     }
 
     /// Checks whether a timed pause has expired; if so, clears it and emits `ResumeReconnect`.
@@ -876,6 +938,7 @@ impl ControlHandle {
             inner.limits = candidate;
             self.build_snapshot(&inner)
         };
+        let _ = self.event_tx.send(ControlEvent::LimitsUpdated);
         if gpu_toggled_off {
             let _ = self.event_tx.send(ControlEvent::ResumeReconnect);
         }
@@ -1706,7 +1769,7 @@ mod tests {
         for ok in [
             "18:00-08:00",
             "mon-fri 18:00-08:00; sat-sun 00:00-24:00",
-            "mon-fri 18:00-08:00;sat-sun 00:00-24:00;",
+            "mon-fri 18:00-08:00;sat-sun 00:00-24:00",
             "sat 09:00-17:30",
             "Mon 00:00-24:00",
         ] {
@@ -1722,6 +1785,9 @@ mod tests {
             "mon-fri 18:00-24:01",
             "mon-xyz 18:00-08:00",
             "18:00-08:00 mon",
+            // NET-9b's parser (limits.rs, test t1_hours_schedule_parses_...) pins a trailing
+            // semicolon as an error; `limits set hours` now agrees with it.
+            "mon-fri 18:00-08:00;sat-sun 00:00-24:00;",
         ] {
             assert!(validate_hours_window(bad).is_err(), "{bad}");
         }
@@ -1951,6 +2017,124 @@ mod tests {
         assert!(!sock.exists(), "socket must be removed cleanly on shutdown");
     }
 
+    #[test]
+    fn resume_while_held_skips_reconnect_and_limits_set_emits_updated() {
+        let handle = ControlHandle::new(
+            Uuid::new_v4(),
+            "held-box",
+            Arc::new(AtomicUsize::new(0)),
+            WorkerLimitsConfig::default(),
+            None,
+            None,
+        );
+        let mut rx = handle.subscribe();
+        handle.set_held_with_detail(
+            true,
+            Some("on battery".into()),
+            Some("running on battery power".into()),
+            false,
+        );
+        handle.mark_session_pause_rejection();
+        let paused = handle.pause(None, Some("break".into())).unwrap();
+        assert_eq!(paused.state, WorkerControlState::Paused);
+        let _ = rx.try_recv(); // PauseHandBack
+
+        // Manual resume while held keeps Held state and must not emit ResumeReconnect.
+        let resumed = handle.resume();
+        assert_eq!(resumed.state, WorkerControlState::Held);
+        assert_eq!(resumed.reason.as_deref(), Some("on battery"));
+        assert_eq!(resumed.detail.as_deref(), Some("running on battery power"));
+        assert!(rx.try_recv().is_err());
+
+        // `limits set` emits LimitsUpdated and supports D1 weekday schedule syntax.
+        handle
+            .set_limit("hours", "mon-fri 22:00-07:00; sat-sun 00:00-24:00")
+            .unwrap();
+        assert_eq!(rx.try_recv().unwrap(), ControlEvent::LimitsUpdated);
+        assert_eq!(
+            handle.limits().hours.as_deref(),
+            Some("mon-fri 22:00-07:00; sat-sun 00:00-24:00")
+        );
+        assert!(handle.set_limit("hours", "10:00-10:00").is_err());
+    }
+
+    #[test]
+    fn session_pause_rejection_clears_on_completed_result_and_respects_gpu_separation() {
+        let handle = ControlHandle::new(
+            Uuid::new_v4(),
+            "race-box",
+            Arc::new(AtomicUsize::new(0)),
+            WorkerLimitsConfig::default(),
+            None,
+            None,
+        );
+
+        // 1. Full pause rejection + completed CPU result CAS clears it cleanly.
+        handle.mark_session_pause_rejection();
+        let snap = handle.pause_rejection_snapshot();
+        handle.clear_session_pause_rejection_on_completed_result(snap, false);
+        assert!(!handle.take_session_reconnect_needed());
+
+        // 2. Stale snapshot CAS must NOT clear a newer pause rejection.
+        handle.mark_session_pause_rejection();
+        let stale = handle.pause_rejection_snapshot();
+        handle.mark_session_pause_rejection();
+        handle.clear_session_pause_rejection_on_completed_result(stale, false);
+        assert!(handle.take_session_reconnect_needed());
+        assert!(!handle.take_session_reconnect_needed());
+
+        // 3. GPU-only rejection stays separate from CPU completions and gates reconnect on !no_gpu_tasks.
+        handle.set_limit("no_gpu_tasks", "true").unwrap();
+        handle.mark_session_gpu_pause_rejection();
+        let gpu_snap = handle.pause_rejection_snapshot();
+        handle.clear_session_pause_rejection_on_completed_result(gpu_snap, false);
+        assert!(!handle.take_session_reconnect_needed()); // still no_gpu_tasks=true
+        handle.set_limit("no_gpu_tasks", "false").unwrap();
+        assert!(handle.take_session_reconnect_needed()); // reconnect clears gpu gen
+
+        // Re-mark GPU rejection and clear via GPU result.
+        handle.mark_session_gpu_pause_rejection();
+        let gpu_snap2 = handle.pause_rejection_snapshot();
+        handle.clear_session_pause_rejection_on_completed_result(gpu_snap2, true);
+        assert!(!handle.take_session_reconnect_needed());
+    }
+
+    #[test]
+    fn limits_set_and_get_hold_ends_tasks_round_trip() {
+        let handle = test_handle(WorkerLimitsConfig::default(), None);
+
+        match handle.handle_request(ControlRequest::LimitsGet) {
+            ControlResponse::Limits { limits, .. } => assert!(!limits.hold_ends_tasks),
+            other => panic!("expected LimitsGet response, got {other:?}"),
+        }
+
+        let set_true = handle.handle_request(ControlRequest::LimitsSet {
+            key: "hold_ends_tasks".into(),
+            value: "true".into(),
+        });
+        assert!(
+            matches!(set_true, ControlResponse::Ok { .. }),
+            "expected Ok setting hold_ends_tasks=true, got {set_true:?}"
+        );
+        match handle.handle_request(ControlRequest::LimitsGet) {
+            ControlResponse::Limits { limits, .. } => assert!(limits.hold_ends_tasks),
+            other => panic!("expected LimitsGet after setting true, got {other:?}"),
+        }
+
+        let set_false = handle.handle_request(ControlRequest::LimitsSet {
+            key: "hold-ends-tasks".into(),
+            value: "false".into(),
+        });
+        assert!(
+            matches!(set_false, ControlResponse::Ok { .. }),
+            "expected Ok setting hold-ends-tasks=false, got {set_false:?}"
+        );
+        match handle.handle_request(ControlRequest::LimitsGet) {
+            ControlResponse::Limits { limits, .. } => assert!(!limits.hold_ends_tasks),
+            other => panic!("expected LimitsGet after setting false, got {other:?}"),
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn unix_control_checks_reject_broad_custom_dir_wrong_uid_and_slow_clients() {
@@ -2125,5 +2309,81 @@ mod tests {
 
         let _ = shutdown_tx.send(true);
         srv.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn set_held_hands_back_when_hold_hand_back_running_flips_false_to_true() {
+        let handle = test_handle(WorkerLimitsConfig::default(), None);
+        let mut rx = handle.subscribe();
+
+        // 1. CPU hold starts (`hand_back_running = false`) -> no PauseHandBack event.
+        handle.set_held_with_detail(
+            true,
+            Some("host cpu above limit".into()),
+            Some("cpu high".into()),
+            false,
+        );
+        assert!(rx.try_recv().is_err());
+
+        // 2. While still held, reason transitions to battery with `--hold-ends-tasks` (`true`) ->
+        //    MUST emit `ControlEvent::PauseHandBack`.
+        handle.set_held_with_detail(
+            true,
+            Some("on battery".into()),
+            Some("running on battery".into()),
+            true,
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            ControlEvent::PauseHandBack {
+                reason: "on battery".into()
+            }
+        );
+
+        // 3. Repeated tick with `hand_back_running = true` must NOT re-emit PauseHandBack.
+        handle.set_held_with_detail(
+            true,
+            Some("on battery".into()),
+            Some("running on battery".into()),
+            true,
+        );
+        assert!(rx.try_recv().is_err());
+
+        // 4. Clearing hold emits ResumeReconnect, then holding with `hand_back_running = false`
+        //    and flipping `limits set hold_ends_tasks true` (`hand_back_running = true`) emits PauseHandBack.
+        handle.set_held_with_detail(false, None, None, false);
+        assert_eq!(rx.try_recv().unwrap(), ControlEvent::ResumeReconnect);
+
+        handle.set_held_with_detail(true, Some("on battery".into()), None, false);
+        assert!(rx.try_recv().is_err());
+        handle.set_held_with_detail(true, Some("on battery".into()), None, true);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            ControlEvent::PauseHandBack {
+                reason: "on battery".into()
+            }
+        );
+    }
+
+    #[test]
+    fn hours_validation_agrees_with_the_limits_parser() {
+        for text in [
+            "mon-fri 18:00-08:00; sat-sun 00:00-24:00",
+            "mon-fri 18:00-08:00;sat-sun 00:00-24:00;",
+            "22:00-06:00",
+            "fri-mon 09:00-17:00",
+            "funday 10:00-12:00",
+            "25:00-26:00",
+            "",
+        ] {
+            assert_eq!(
+                validate_hours_window(text).is_ok(),
+                crate::limits::HoursSchedule::parse(text).is_ok(),
+                "control and limits disagree on {text:?}"
+            );
+        }
+        let d1 = "mon-fri 18:00-08:00; sat-sun 00:00-24:00";
+        assert!(validate_hours_window(d1).is_ok());
+        assert!(crate::limits::HoursSchedule::parse(d1).is_ok());
     }
 }
