@@ -10,6 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 - Dependencies: upgrade `tokio-tungstenite` from `0.24` to `0.29` (adapting `Message::Text` / `Message::Binary` call sites to `Utf8Bytes` / `Bytes`; supersedes #142).
+- Dependencies / CI: upgrade `curve25519-dalek` from `5.0.0` to `5.1.0` in `Cargo.lock` and `fuzz/Cargo.lock` (`RUSTSEC-2026-0620`), and ignore `RUSTSEC-2026-0620` in `.cargo/audit.toml` for transitive `4.1.3` (`snow`/`spake2`, which is only affected when built on nightly for AVX-512 CPUs whereas OxideSwarm builds on pinned stable `1.96.0`; remove once `snow`/`spake2` upgrade to `>= 5.1.0`).
 
 ## [0.4.6] - 2026-11-28
 
