@@ -11,6 +11,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Changed
 - Dependencies: upgrade `tokio-tungstenite` from `0.24` to `0.29` (adapting `Message::Text` / `Message::Binary` call sites to `Utf8Bytes` / `Bytes`; supersedes #142).
 - Dependencies / CI: upgrade `curve25519-dalek` from `5.0.0` to `5.1.0` in `Cargo.lock` and `fuzz/Cargo.lock` (`RUSTSEC-2026-0620`), and ignore `RUSTSEC-2026-0620` in `.cargo/audit.toml` for transitive `4.1.3` (`snow`/`spake2`, which is only affected when built on nightly for AVX-512 CPUs whereas OxideSwarm builds on pinned stable `1.96.0`; remove once `snow`/`spake2` upgrade to `>= 5.1.0`).
+- Dependencies: upgrade `snow` from `0.10.0` to `0.10.2` in `Cargo.lock` and `fuzz/Cargo.lock` (`RUSTSEC-2026-0626`, GHSA-hxgq-9wwm-g797: a failed handshake message did not roll back the cipher state). OxideSwarm's OXS-AUTH v3 (`Noise_IK_25519_ChaChaPoly_BLAKE2s`) drops a handshake on the first error and never retries it, so the change is defensive. `snow` 0.10.2 moves to `aes-gcm` 0.11, which adds a few RustCrypto crates to the lock file.
 
 ## [0.4.6] - 2026-11-28
 
