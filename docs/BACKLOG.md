@@ -441,7 +441,7 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | ECO-3 | Multi-tenancy and quotas | P2 | L | SCALE-1 |  | Planned | Out |  |
 | ECO-4 | Observability: metrics and traces | P2 | M |  |  | Implemented |  | (design 0050), 225 |
 | ECO-5 | Packaging for package managers and containers | P2 | M | REL-4 | Yes | Planned | Out |  |
-| ECO-6 | Client SDKs and a versioned public API | P3 | L | FEAT-8 |  | Planned | Out |  |
+| ECO-6 | Client SDKs and a versioned public API | P3 | L | FEAT-8 |  | Planned | Out | (design 0115) |
 | ECO-7 | Integrations for coding agents and CI | P2 | M | DOC-7 |  | Planned | Out |  |
 | ECO-8 | Documentation site and community | P3 | M | REL-5 | Yes | Planned | Out |  |
 | NET-1 | WebAssembly task type with limits and a deterministic mode | P3 | L | ENROLL-1 | Yes | Planned | Out | (design 0054) |
