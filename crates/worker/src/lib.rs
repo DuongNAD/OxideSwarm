@@ -13,6 +13,7 @@ pub mod backoff;
 pub mod blob_cache;
 pub mod blob_client;
 pub mod client;
+pub mod control;
 pub mod cpu_simd;
 #[cfg(feature = "3d")]
 pub mod gen3d;
@@ -41,6 +42,12 @@ pub use backoff::{BackoffConfig, ExponentialBackoff};
 pub use blob_cache::{BlobCache, CachePin, DEFAULT_BLOB_CACHE_MAX_BYTES};
 pub use client::{
     compute_effective_resume_grace, WorkerClient, WorkerConfig, RESUME_SAFETY_MARGIN,
+};
+pub use control::{
+    discover_control_worker_name, select_discovered_worker_name, worker_names_from_pipe_names,
+    worker_names_from_socket_files, ControlEndpoint, ControlHandle, ControlRequest,
+    ControlResponse, ControlStatusSnapshot, LimitPersistHook, WorkerControlState,
+    WorkerLimitsConfig,
 };
 pub use gpu::{GpuError, GpuNotice, NoticeLevel, WGPU_COMPILED};
 pub use heartbeat::{HeartbeatHandle, HeartbeatTracker, MobileTelemetryHandle};
