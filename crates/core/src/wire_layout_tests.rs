@@ -38,7 +38,7 @@ use crate::mapreduce::{MapFunctionSpec, MapReduceJobSpec, MapReduceResult, Reduc
 use crate::protocol::{
     deserialize_message, serialize_client_message_with_version,
     serialize_client_response_with_version, serialize_message, ClientMessage, ClientResponse,
-    InboundMessage, MasterMessage, ProtocolCapabilities, WireCodec, WorkerMessage,
+    InboundMessage, MasterMessage, OutputStream, ProtocolCapabilities, WireCodec, WorkerMessage,
     PROTOCOL_VERSION_CURRENT, PROTOCOL_VERSION_MIN_COMPATIBLE, WIRE_FORMAT_BINCODE,
     WIRE_FORMAT_JSON,
 };
@@ -491,6 +491,16 @@ pub(crate) fn worker_messages() -> Vec<(&'static str, WorkerMessage)> {
                 running: vec![task_id(), TaskId(fixed_uuid(0x06))],
             },
         ),
+        (
+            "TaskOutputChunk",
+            WorkerMessage::TaskOutputChunk {
+                worker_id: worker_id(),
+                task_id: task_id(),
+                stream: OutputStream::Stderr,
+                seq: 42,
+                bytes: Bytes::from_static(b"line 1\n\xff"),
+            },
+        ),
     ];
     check_instances("WorkerMessage", &all, |msg| match msg {
         WorkerMessage::Register { .. } => "Register",
@@ -504,6 +514,7 @@ pub(crate) fn worker_messages() -> Vec<(&'static str, WorkerMessage)> {
         WorkerMessage::UnknownVariant { .. } => "UnknownVariant",
         WorkerMessage::BlobRequest { .. } => "BlobRequest",
         WorkerMessage::ResumeSession { .. } => "ResumeSession",
+        WorkerMessage::TaskOutputChunk { .. } => "TaskOutputChunk",
     });
     all
 }
@@ -713,6 +724,14 @@ pub(crate) fn client_messages() -> Vec<(&'static str, ClientMessage)> {
                 worker_id: worker_id(),
             },
         ),
+        (
+            "SubscribeTaskOutput",
+            ClientMessage::SubscribeTaskOutput {
+                task_id: task_id(),
+                after_seq: Some(17),
+                follow: true,
+            },
+        ),
     ];
     check_instances("ClientMessage", &all, |msg| match msg {
         ClientMessage::SubmitTask { .. } => "SubmitTask",
@@ -736,6 +755,7 @@ pub(crate) fn client_messages() -> Vec<(&'static str, ClientMessage)> {
         ClientMessage::RevokeMember { .. } => "RevokeMember",
         ClientMessage::RenameMember { .. } => "RenameMember",
         ClientMessage::ReleaseWorkerId { .. } => "ReleaseWorkerId",
+        ClientMessage::SubscribeTaskOutput { .. } => "SubscribeTaskOutput",
     });
     all
 }
@@ -954,6 +974,25 @@ pub(crate) fn client_responses() -> Vec<(&'static str, ClientResponse)> {
                 worker_id: worker_id(),
             },
         ),
+        (
+            "TaskOutputChunk",
+            ClientResponse::TaskOutputChunk {
+                task_id: task_id(),
+                stream: OutputStream::Stderr,
+                seq: 42,
+                attempt: 2,
+                dropped_bytes: 2_048,
+                bytes: Bytes::from_static(b"chunk\xfe\n"),
+            },
+        ),
+        (
+            "TaskOutputEnd",
+            ClientResponse::TaskOutputEnd {
+                task_id: task_id(),
+                dropped_bytes: 3_072,
+                terminal_status: Some(TaskStatus::Completed),
+            },
+        ),
     ];
     check_instances("ClientResponse", &all, |msg| match msg {
         ClientResponse::TaskSubmitted { .. } => "TaskSubmitted",
@@ -982,6 +1021,8 @@ pub(crate) fn client_responses() -> Vec<(&'static str, ClientResponse)> {
         ClientResponse::MemberRevoked { .. } => "MemberRevoked",
         ClientResponse::MemberRenamed { .. } => "MemberRenamed",
         ClientResponse::WorkerIdReleased { .. } => "WorkerIdReleased",
+        ClientResponse::TaskOutputChunk { .. } => "TaskOutputChunk",
+        ClientResponse::TaskOutputEnd { .. } => "TaskOutputEnd",
     });
     all
 }

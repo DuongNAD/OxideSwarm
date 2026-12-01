@@ -3941,9 +3941,38 @@ mod tests {
     fn worker_advertises_an_ext_tag_per_understood_extension() {
         let tags = worker_extension_tags();
         // Worker and Both scope only; the master-scope test entry is not advertised.
-        assert_eq!(tags, vec!["ext:32769", "ext:32770", "ext:32772"]);
+        assert_eq!(tags, vec!["ext:2", "ext:32769", "ext:32770", "ext:32772"]);
         for tag in &tags {
             assert!(crate::placement::validate_user_tag(tag).is_err());
+        }
+    }
+
+    #[test]
+    fn live_output_extension_validates_payload_and_stays_v10_compatible() {
+        let mut task = Task::new(
+            TaskSpec::command("echo", vec!["hi".into()]),
+            TaskRequirements::generic(1, 64),
+        );
+        assert!(!task.has_live_output());
+        task = task.with_live_output();
+        assert!(task.has_live_output());
+        assert_eq!(task.validate_extensions("master"), Ok(()));
+        assert_eq!(task.validate_extensions("worker"), Ok(()));
+        // Non-critical extension: does NOT require `ext:2` on placement, and is not withheld from v10.
+        assert!(task.required_extension_ids().is_empty());
+        assert!(!task.withheld_from_peer(10));
+        assert!(task.for_peer(10).has_live_output());
+
+        // Critical flag is rejected on the non-critical `live-output` extension.
+        let mut bad_crit = task.clone();
+        bad_crit.extensions[0].critical = true;
+        assert!(bad_crit.validate_extensions("master").is_err());
+
+        // Wrong payload bytes are rejected.
+        for bad_bytes in [vec![], vec![0x00], vec![0x01, 0x02]] {
+            let mut bad = task.clone();
+            bad.extensions[0].bytes = bad_bytes;
+            assert!(bad.validate_extensions("master").is_err());
         }
     }
 
