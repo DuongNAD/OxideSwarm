@@ -1107,6 +1107,7 @@ impl CpuAttributionState {
 /// Stateful host CPU sampler that excludes the worker's own active task process trees.
 pub struct WorkerTreeCpuSampler {
     sys: sysinfo::System,
+    last_cpu_refresh: Instant,
     state: CpuAttributionState,
 }
 
@@ -1140,6 +1141,7 @@ impl WorkerTreeCpuSampler {
         sys.refresh_cpu_specifics(sysinfo::CpuRefreshKind::nothing().with_cpu_usage());
         Self {
             sys,
+            last_cpu_refresh: Instant::now(),
             state: CpuAttributionState::new(grace),
         }
     }
@@ -1177,11 +1179,20 @@ impl WorkerTreeCpuSampler {
         last_task_start: Option<Instant>,
         root_task_pids: &[u32],
     ) -> Option<f32> {
+        self.state.record_task_start_if_newer(last_task_start);
+        // `sysinfo` documents `MINIMUM_CPU_UPDATE_INTERVAL` (200 ms) between CPU refreshes;
+        // calling sooner (notably right after `WorkerTreeCpuSampler::new()` on Windows) yields
+        // bogus `100.0%` readings (BUG-43).
+        if now.saturating_duration_since(self.last_cpu_refresh)
+            < sysinfo::MINIMUM_CPU_UPDATE_INTERVAL
+        {
+            return None;
+        }
+        self.last_cpu_refresh = now;
         self.sys
             .refresh_cpu_specifics(sysinfo::CpuRefreshKind::nothing().with_cpu_usage());
         let global = self.sys.global_cpu_usage();
         let logical_cpus = self.sys.cpus().len();
-        self.state.record_task_start_if_newer(last_task_start);
 
         let live_metas = crate::process_tree::live_task_tree_metas();
         if !self
@@ -1728,6 +1739,11 @@ impl LimitsEvaluator {
     /// Cumulative hours accumulated so far on `local_day`.
     pub fn used_task_hours_today(&mut self, local_day: NaiveDate) -> f64 {
         self.budget.used_hours(local_day)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cpu_sample_count(&self) -> usize {
+        self.cpu.samples.len()
     }
 
     /// Evaluates whether `--no-gpu-tasks` blocks an incoming assignment.
@@ -2755,5 +2771,33 @@ mod tests {
         assert!(eval.evaluate(mk(t0, Some(100.0))).held);
         // 60 s without any trusted sample: the averager is empty but the hold must stay on.
         assert!(eval.evaluate(mk(t0 + Duration::from_secs(60), None)).held);
+    }
+
+    #[test]
+    fn tree_cpu_sampler_skips_startup_sample_before_minimum_cpu_update_interval() {
+        let mut sampler = WorkerTreeCpuSampler::new();
+        let immediately = Instant::now();
+        // BUG-43: calling `sample_external_cpu_pct` right after `WorkerTreeCpuSampler::new()`
+        // (within `sysinfo::MINIMUM_CPU_UPDATE_INTERVAL`) must return `None` instead of polling
+        // `sysinfo` too early and returning a bogus 100.0% spike on Windows.
+        assert_eq!(
+            sampler.sample_external_cpu_pct(immediately, None, &[]),
+            None,
+            "must suppress sample within sysinfo::MINIMUM_CPU_UPDATE_INTERVAL of baseline refresh"
+        );
+        // Once `MINIMUM_CPU_UPDATE_INTERVAL` has elapsed, the next sample succeeds.
+        std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL + Duration::from_millis(25));
+        let later = Instant::now();
+        let reading = sampler.sample_external_cpu_pct(later, None, &[]);
+        assert!(
+            reading.is_some_and(|pct| (0.0..=100.0).contains(&pct)),
+            "expected valid CPU reading after MINIMUM_CPU_UPDATE_INTERVAL, got {reading:?}"
+        );
+        // A second immediate call right after a real refresh must also be suppressed.
+        assert_eq!(
+            sampler.sample_external_cpu_pct(later, None, &[]),
+            None,
+            "must suppress back-to-back refresh within MINIMUM_CPU_UPDATE_INTERVAL"
+        );
     }
 }
