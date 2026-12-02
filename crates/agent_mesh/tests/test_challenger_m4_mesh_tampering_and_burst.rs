@@ -429,7 +429,7 @@ async fn test_adv_websocket_delivery_ack_and_correlation_routing() {
         token: None,
     };
     ws_tx
-        .send(WsMessage::Text(reg_env.to_json_string().unwrap()))
+        .send(WsMessage::Text(reg_env.to_json_string().unwrap().into()))
         .await
         .expect("Send registration failed");
 
@@ -461,7 +461,7 @@ async fn test_adv_websocket_delivery_ack_and_correlation_routing() {
         timestamp: 5000,
     };
     ws_tx
-        .send(WsMessage::Text(req_3d.to_json_string().unwrap()))
+        .send(WsMessage::Text(req_3d.to_json_string().unwrap().into()))
         .await
         .expect("Send 3D command failed");
 
