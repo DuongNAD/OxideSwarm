@@ -33,7 +33,8 @@ use wgpu::*;
 
 use crate::cpu_simd::{self, ComputeReport, MatrixMetrics, Verification};
 use crate::gpu::{
-    check_gemm_request, DeviceLimits, GpuError, GpuProbe, GpuProbeOutcome, GPU_MAX_DIM,
+    check_gemm_request, DeviceLimits, GpuError, GpuMemorySnapshot, GpuProbe, GpuProbeOutcome,
+    GPU_MAX_DIM,
 };
 
 /// The GEMM shader with the work group edge as a `const` line to be substituted.
@@ -402,6 +403,22 @@ impl WgpuEngine {
         self.device_limits
     }
 
+    /// Queries live GPU memory metrics from the active backend device (macOS Metal; Windows DXGI
+    /// and Linux NVML/sysfs are follow-ups).
+    pub fn query_live_gpu_memory(&self) -> Option<GpuMemorySnapshot> {
+        if self.is_lost() {
+            return None;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            probe_metal_memory(&self.device)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
+        }
+    }
+
     fn lost_reason(&self) -> String {
         lock(&self.background_error)
             .clone()
@@ -715,6 +732,29 @@ impl WgpuEngine {
     }
 }
 
+#[cfg(target_os = "macos")]
+// LV-4: wgpu::Device::as_hal::<wgpu::hal::api::Metal>() is required to read MTLDevice memory properties.
+#[allow(unsafe_code)]
+fn probe_metal_memory(device: &Device) -> Option<GpuMemorySnapshot> {
+    use objc2_metal::MTLDevice;
+    // SAFETY: `as_hal` borrows the live `wgpu_hal::metal::Device` under its internal lock; we
+    // only read immutable/atomic `MTLDevice` properties (`recommendedMaxWorkingSetSize`,
+    // `currentAllocatedSize`, `hasUnifiedMemory`) and never mutate or destroy the device.
+    let raw_hal = unsafe { device.as_hal::<wgpu::hal::api::Metal>() }?;
+    let raw = raw_hal.raw_device();
+    let working_set_bytes = raw.recommendedMaxWorkingSetSize();
+    if working_set_bytes == 0 {
+        return None;
+    }
+    let allocated_bytes = raw.currentAllocatedSize() as u64;
+    let unified_memory = raw.hasUnifiedMemory();
+    Some(GpuMemorySnapshot {
+        working_set_mb: working_set_bytes / (1024 * 1024),
+        current_allocated_mb: allocated_bytes / (1024 * 1024),
+        unified_memory,
+    })
+}
+
 /// Why no engine could be handed out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum InitFailure {
@@ -830,16 +870,35 @@ impl EngineProvider {
                 device_name: lease.engine.adapter_info.name.clone(),
                 backend: format!("{:?}", lease.engine.adapter_info.backend),
                 device_type: format!("{:?}", lease.engine.adapter_info.device_type),
+                memory: lease.engine.query_live_gpu_memory(),
             }),
             Err(InitFailure::NoAdapter) => GpuProbeOutcome::NoAdapter,
             Err(InitFailure::Failed(reason)) => GpuProbeOutcome::Failed(reason),
         }
+    }
+
+    /// Reads live GPU memory metrics from an already-initialized, non-lost engine without
+    /// triggering a cold adapter initialization.
+    pub fn live_memory(&self) -> Option<GpuMemorySnapshot> {
+        let engine = {
+            let slot = lock(&self.slot);
+            slot.engine
+                .as_ref()
+                .filter(|e| !e.is_lost())
+                .map(Arc::clone)?
+        };
+        engine.query_live_gpu_memory()
     }
 }
 
 /// [`EngineProvider::probe`] on the shared provider.
 pub fn probe_shared_engine() -> GpuProbeOutcome {
     EngineProvider::shared().probe()
+}
+
+/// Reads live GPU memory from the shared engine if one is active.
+pub fn query_shared_gpu_memory() -> Option<GpuMemorySnapshot> {
+    EngineProvider::shared().live_memory()
 }
 
 #[cfg(test)]
@@ -1104,5 +1163,36 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(late.check(), Err(GpuError::Interrupted(_))));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_live_gpu_memory_reports_working_set_and_unified_flag() {
+        let Some(engine) = own_engine("metal_live_gpu_memory_reports_working_set_and_unified_flag")
+        else {
+            return;
+        };
+        let snap = engine
+            .query_live_gpu_memory()
+            .expect("Metal device must report recommendedMaxWorkingSetSize");
+        let mut sys = sysinfo::System::new();
+        sys.refresh_memory();
+        let total_ram_mb = sys.total_memory() / (1024 * 1024);
+        let avail_mb = sys.available_memory() / (1024 * 1024);
+        assert!(snap.working_set_mb > 0, "{snap:?}");
+        assert!(
+            snap.working_set_mb <= total_ram_mb.max(1),
+            "working_set_mb={} > total_ram_mb={}",
+            snap.working_set_mb,
+            total_ram_mb
+        );
+        let usable = crate::gpu::usable_gpu_memory_mb(snap, Some(avail_mb));
+        assert!(usable <= snap.working_set_mb, "{snap:?} usable={usable}");
+        if snap.unified_memory && avail_mb > 0 {
+            assert!(
+                usable <= avail_mb,
+                "unified usable={usable} must not exceed avail_mb={avail_mb}"
+            );
+        }
     }
 }

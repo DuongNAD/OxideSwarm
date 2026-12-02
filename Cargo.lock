@@ -3641,6 +3641,7 @@ dependencies = [
  "getrandom 0.4.3",
  "iroh",
  "libc",
+ "objc2-metal",
  "pollster",
  "rusty_grid_core",
  "rusty_grid_master",
