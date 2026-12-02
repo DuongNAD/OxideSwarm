@@ -5,6 +5,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Tests and benchmarks
+- Endurance soak probe and output `--wait-secs` budget (`TEST-106`): `benchmarks/endurance/endurance.py` now passes explicit `--wait-secs 240` (`SOAK_PROBE_WAIT_SECS`, subprocess timeout `270 s`) on soak probes (`--timeout-secs 60`) and `--wait-secs 660` (`SOAK_OUTPUT_WAIT_SECS`, subprocess timeout `690 s`) on soak output tasks (`--timeout-secs 600`) — and bumps `T8` concurrent-upload subprocess timeout to `150 s` — so probes queued behind the full-scale simultaneous `worker_kill` (`60 s`) + `link_cut` (`30 s`) + `queue_burst` (`80` tasks) fault at `t = 3600 s` / `10800 s` no longer hit `BUG-36`'s `65 s` default client wait budget and fail `1_accounting` (`tests/test_endurance_harness.py`).
+
 ## [0.4.7] - 2026-12-02
 
 A patch release with no wire change: it still speaks protocol 10 with the one-version window of `0.4.0`, uses the same master store format (4), and mixes freely with `0.4.0` to `0.4.6`. It adds the developer toolset for Windows USB kit machines (`TOOL-1`, `TOOL-3` to `TOOL-5`), contributor controls (`NET-9a`, `NET-9b`), the whole-run `--wait-secs` budget (`BUG-36`), the `BUG-42` and `BUG-43` worker fixes, dependency security updates (`RUSTSEC-2026-0620`, `RUSTSEC-2026-0626`), the `TEST-25` 3-machine LAN TCP soak record, and test fixes (`TEST-103`, `TEST-105`).
