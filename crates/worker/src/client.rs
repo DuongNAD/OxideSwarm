@@ -165,17 +165,42 @@ pub const MOBILE_TELEMETRY_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 /// re-reads it.
 pub const MOBILE_POLL_INTERVAL: Duration = Duration::from_secs(30);
 
-/// Aborts the wrapped task when dropped.
-struct AbortOnDrop(JoinHandle<()>);
+/// Aborts the wrapped task when dropped unless gracefully awaited via [`AbortOnDrop::shutdown_gracefully`].
+pub(super) struct AbortOnDrop(Option<JoinHandle<()>>);
+
+impl AbortOnDrop {
+    pub(super) fn new(handle: JoinHandle<()>) -> Self {
+        Self(Some(handle))
+    }
+
+    pub(super) fn is_finished(&self) -> bool {
+        self.0.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
+    async fn shutdown_gracefully(
+        mut self,
+        stop_tx: &tokio::sync::watch::Sender<bool>,
+        timeout: Duration,
+    ) {
+        let _ = stop_tx.send(true);
+        if let Some(handle) = self.0.as_mut() {
+            if tokio::time::timeout(timeout, handle).await.is_ok() {
+                self.0 = None;
+            }
+        }
+    }
+}
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
-        self.0.abort();
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
     }
 }
 
 /// Configuration options for initializing and connecting a Worker client.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WorkerConfig {
     /// Address of the Master node to connect to (e.g. "127.0.0.1:8088"; the dashboard is on :8080).
     pub master_addr: String,
@@ -334,6 +359,35 @@ pub struct WorkerConfig {
     pub control_config_path: Option<PathBuf>,
     /// Persistence callback invoked by `oxideswarm worker limits set` to update `[worker]` TOML keys.
     pub limit_persist_hook: Option<crate::control::LimitPersistHook>,
+    /// Also hand back already-running tasks when an automatic contributor limit holds (`NET-9b`).
+    pub hold_ends_tasks: bool,
+    /// Interval for re-evaluating automatic contributor limits (default: [`crate::limits::LIMITS_EVAL_INTERVAL`]).
+    pub limit_eval_interval: Duration,
+    /// Optional battery probe override (for tests; defaults to [`crate::limits::SystemBatteryProbe`] unless `no_battery`).
+    pub battery_probe: Option<Arc<dyn crate::limits::BatteryProbe>>,
+    /// Optional metered-network probe override (for tests; defaults to [`crate::limits::SystemMeteredNetworkProbe`]).
+    pub metered_probe: Option<Arc<dyn crate::limits::MeteredNetworkProbe>>,
+    /// Optional host CPU probe override (for tests; defaults to [`crate::limits::SystemHostCpuProbe`]).
+    pub cpu_probe: Option<Arc<dyn crate::limits::HostCpuProbe>>,
+    /// Optional local wall-clock override (for tests; defaults to [`crate::limits::SystemLocalClock`]).
+    pub local_clock: Option<Arc<dyn crate::limits::LocalClock>>,
+    /// Optional private state file path to persist daily task-hours usage across restarts.
+    pub daily_budget_path: Option<PathBuf>,
+    /// Optional directory where the daily budget file (`daily-budget.<name>.json` for a named worker,
+    /// `daily-budget.json` otherwise; never keyed by the per-process worker id) is stored when `daily_budget_path` is not explicitly specified.
+    pub daily_budget_dir: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for WorkerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkerConfig")
+            .field("master_addr", &self.master_addr)
+            .field("name", &self.name)
+            .field("no_battery", &self.no_battery)
+            .field("hold_ends_tasks", &self.hold_ends_tasks)
+            .field("limit_eval_interval", &self.limit_eval_interval)
+            .finish_non_exhaustive()
+    }
 }
 
 impl WorkerConfig {
@@ -396,6 +450,14 @@ impl WorkerConfig {
             initial_limits: crate::control::WorkerLimitsConfig::default(),
             control_config_path: None,
             limit_persist_hook: None,
+            hold_ends_tasks: false,
+            limit_eval_interval: crate::limits::LIMITS_EVAL_INTERVAL,
+            battery_probe: None,
+            metered_probe: None,
+            cpu_probe: None,
+            local_clock: None,
+            daily_budget_path: None,
+            daily_budget_dir: None,
         }
     }
 
@@ -705,6 +767,7 @@ impl WorkerConfig {
 
     /// Configures the initial contributor limits state (`design 0113` D1/D2).
     pub fn with_initial_limits(mut self, limits: crate::control::WorkerLimitsConfig) -> Self {
+        self.hold_ends_tasks = limits.hold_ends_tasks;
         self.initial_limits = limits;
         self
     }
@@ -721,6 +784,62 @@ impl WorkerConfig {
         hook: Option<crate::control::LimitPersistHook>,
     ) -> Self {
         self.limit_persist_hook = hook;
+        self
+    }
+
+    /// Configures `--hold-ends-tasks`: hand back running tasks on automatic limit holds (`NET-9b`).
+    pub fn with_hold_ends_tasks(mut self, enabled: bool) -> Self {
+        self.hold_ends_tasks = enabled;
+        self.initial_limits.hold_ends_tasks = enabled;
+        self
+    }
+
+    /// Overrides the periodic evaluation cadence for automatic contributor limits.
+    pub fn with_limit_eval_interval(mut self, interval: Duration) -> Self {
+        self.limit_eval_interval = interval;
+        self
+    }
+
+    /// Injects a custom [`BatteryProbe`] (used by `net9b` integration tests).
+    pub fn with_battery_probe(
+        mut self,
+        probe: Option<Arc<dyn crate::limits::BatteryProbe>>,
+    ) -> Self {
+        self.battery_probe = probe;
+        self
+    }
+
+    /// Injects a custom [`MeteredNetworkProbe`] (used by `net9b` integration tests).
+    pub fn with_metered_probe(
+        mut self,
+        probe: Option<Arc<dyn crate::limits::MeteredNetworkProbe>>,
+    ) -> Self {
+        self.metered_probe = probe;
+        self
+    }
+
+    /// Injects a custom [`HostCpuProbe`] (used by `net9b` integration tests).
+    pub fn with_cpu_probe(mut self, probe: Option<Arc<dyn crate::limits::HostCpuProbe>>) -> Self {
+        self.cpu_probe = probe;
+        self
+    }
+
+    /// Injects a custom [`LocalClock`] (used by `net9b` integration tests).
+    pub fn with_local_clock(mut self, clock: Option<Arc<dyn crate::limits::LocalClock>>) -> Self {
+        self.local_clock = clock;
+        self
+    }
+
+    /// Sets the private state file path for persisting daily contributor task-hours across restarts.
+    pub fn with_daily_budget_path(mut self, path: Option<PathBuf>) -> Self {
+        self.daily_budget_path = path;
+        self
+    }
+
+    /// Sets the directory in which the daily budget file (`daily-budget.<name>.json` or `daily-budget.json`)
+    /// is stored when [`Self::with_daily_budget_path`] is not set.
+    pub fn with_daily_budget_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.daily_budget_dir = dir;
         self
     }
 
@@ -756,6 +875,19 @@ pub fn default_max_concurrency(detected_cores: usize) -> usize {
     detected_cores.saturating_sub(1).max(1)
 }
 
+/// File name of the persisted daily task-hours budget: keyed by the worker name when named, one
+/// stable file per state directory when unnamed. It is never keyed by the worker id, because an
+/// unnamed worker gets a fresh id per process and the cap would reset on every restart.
+fn daily_budget_file_name(name: Option<&str>) -> String {
+    match name
+        .map(crate::identity::sanitize_name)
+        .filter(|n| !n.is_empty())
+    {
+        Some(n) => format!("daily-budget.{n}.json"),
+        None => "daily-budget.json".to_string(),
+    }
+}
+
 /// Picks the worker id: explicit id, then the persisted one, then a fresh random one.
 fn resolve_worker_id(config: &WorkerConfig) -> Uuid {
     if let Some(id) = config.worker_id {
@@ -787,6 +919,23 @@ fn resolve_worker_id(config: &WorkerConfig) -> Uuid {
         }
     }
     Uuid::new_v4()
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CachedLimitProbes {
+    pub(super) battery: crate::limits::BatteryStatus,
+    pub(super) metered: crate::limits::MeteredStatus,
+    pub(super) host_cpu_pct: Option<f32>,
+}
+
+impl Default for CachedLimitProbes {
+    fn default() -> Self {
+        Self {
+            battery: crate::limits::BatteryStatus::Unknown,
+            metered: crate::limits::MeteredStatus::Unknown,
+            host_cpu_pct: None,
+        }
+    }
 }
 
 /// Autonomous Worker client managing connection, registration, task execution, and communication with Master.
@@ -848,8 +997,26 @@ pub struct WorkerClient {
     pending_resume_outbox: Arc<std::sync::Mutex<tasks::PendingResumeOutbox>>,
     /// Local pause/resume & contributor-limits control state (`design 0113` D2).
     control: Arc<crate::control::ControlHandle>,
+    /// Why the initial contributor limits were rejected; `run` refuses to start with it.
+    initial_limits_error: Option<String>,
     /// Set by `run_session` when a pause-resume asks for an immediate reconnect without backoff.
     resume_reconnect_pending: AtomicBool,
+    /// Stateful D1 limits evaluator (30 s CPU averager + daily task-hours budget + weekly hours).
+    limits_evaluator: Arc<std::sync::Mutex<crate::limits::LimitsEvaluator>>,
+    /// Wakes `run_session` after completed tasks record daily runtime or background probes refresh.
+    limits_reeval_notify: Arc<tokio::sync::Notify>,
+    /// Wakes the background OS probe poller when limits change.
+    probe_refresh_notify: Arc<tokio::sync::Notify>,
+    /// Monotonic start instant of the most recently launched task (for CPU tree start grace).
+    last_task_start: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+    /// Resolved daily task-hours persistence file path (`None` when persistence is disabled).
+    #[cfg(test)]
+    daily_budget_path: Option<PathBuf>,
+    cached_limit_probes: Arc<std::sync::Mutex<CachedLimitProbes>>,
+    battery_probe: Option<Arc<dyn crate::limits::BatteryProbe>>,
+    metered_probe: Arc<dyn crate::limits::MeteredNetworkProbe>,
+    cpu_probe: Option<Arc<dyn crate::limits::HostCpuProbe>>,
+    local_clock: Arc<dyn crate::limits::LocalClock>,
     #[cfg(feature = "p2p")]
     p2p_endpoint: Arc<tokio::sync::Mutex<Option<iroh::Endpoint>>>,
     #[cfg(feature = "p2p")]
@@ -1163,11 +1330,67 @@ impl WorkerClient {
             initial_features.insert(ProtocolCapabilities::WORKSPACES);
         }
 
+        let local_clock: Arc<dyn crate::limits::LocalClock> = config
+            .local_clock
+            .clone()
+            .unwrap_or_else(|| Arc::new(crate::limits::SystemLocalClock));
+        let battery_probe = config.battery_probe.clone().or_else(|| {
+            (!config.no_battery).then(|| {
+                Arc::new(crate::limits::SystemBatteryProbe) as Arc<dyn crate::limits::BatteryProbe>
+            })
+        });
+        let metered_probe: Arc<dyn crate::limits::MeteredNetworkProbe> = config
+            .metered_probe
+            .clone()
+            .unwrap_or_else(|| Arc::new(crate::limits::SystemMeteredNetworkProbe));
+        let cpu_probe = config.cpu_probe.clone();
+        let mut initial_limits = config.initial_limits.clone();
+        initial_limits.hold_ends_tasks |= config.hold_ends_tasks;
+        let init_limits = crate::limits::WorkerLimits::from_control_config(&initial_limits);
+        let daily_budget_path = config.daily_budget_path.clone().or_else(|| {
+            config
+                .daily_budget_dir
+                .as_ref()
+                .map(|dir| dir.join(daily_budget_file_name(config.name.as_deref())))
+        });
+        let init_day = local_clock.local_now().date();
+        let mut initial_limits_error = None;
+        let (limits_evaluator, effective_control_limits) =
+            match crate::limits::LimitsEvaluator::with_budget_path(
+                init_limits,
+                init_day,
+                daily_budget_path.clone(),
+            ) {
+                Ok(eval) => (eval, initial_limits),
+                Err(e) => {
+                    error!(error = %e, "Invalid initial contributor limits; the worker will refuse to start");
+                    initial_limits_error = Some(e);
+                    (
+                        crate::limits::LimitsEvaluator::with_budget_path(
+                            crate::limits::WorkerLimits::default(),
+                            init_day,
+                            daily_budget_path.clone(),
+                        )
+                        .expect("default limits are valid"),
+                        crate::control::WorkerLimitsConfig::default(),
+                    )
+                }
+            };
+        if config.no_battery
+            && config.battery_probe.is_none()
+            && effective_control_limits.no_tasks_on_battery == Some(true)
+        {
+            warn!(
+                worker_id = %worker_id,
+                "Both no_battery and --no-tasks-on-battery are set; battery probing is disabled so --no-tasks-on-battery will never hold tasks"
+            );
+        }
+
         let control = crate::control::ControlHandle::new(
             worker_id,
             capabilities.name.clone(),
             Arc::clone(&active_tasks),
-            config.initial_limits.clone(),
+            effective_control_limits,
             config.control_config_path.clone(),
             config.limit_persist_hook.clone(),
         );
@@ -1205,7 +1428,19 @@ impl WorkerClient {
                 tasks::PendingResumeOutbox::with_capacity(2 * concurrency_permits.max(1)),
             )),
             control,
+            initial_limits_error,
             resume_reconnect_pending: AtomicBool::new(false),
+            limits_evaluator: Arc::new(std::sync::Mutex::new(limits_evaluator)),
+            limits_reeval_notify: Arc::new(tokio::sync::Notify::new()),
+            probe_refresh_notify: Arc::new(tokio::sync::Notify::new()),
+            last_task_start: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(test)]
+            daily_budget_path,
+            cached_limit_probes: Arc::new(std::sync::Mutex::new(CachedLimitProbes::default())),
+            battery_probe,
+            metered_probe,
+            cpu_probe,
+            local_clock,
             #[cfg(feature = "p2p")]
             p2p_endpoint: Arc::new(tokio::sync::Mutex::new(None)),
             #[cfg(feature = "p2p")]
@@ -1457,6 +1692,11 @@ impl WorkerClient {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn resolved_daily_budget_path(&self) -> Option<&std::path::Path> {
+        self.daily_budget_path.as_deref()
+    }
+
     /// Returns the active backoff configuration.
     pub fn backoff_config(&self) -> &BackoffConfig {
         &self.backoff_config
@@ -1528,6 +1768,18 @@ impl WorkerClient {
     /// P2P ticket). A Master going away, in any manner, only ever makes the worker reconnect.
     pub async fn run(&mut self, mut shutdown_rx: watch::Receiver<bool>) -> GridResult<()> {
         suppress_windows_error_dialogs();
+
+        if let Some(reason) = &self.initial_limits_error {
+            return Err(GridError::Config(format!(
+                "Invalid contributor limits (fix the limit flags or the config file): {reason}"
+            )));
+        }
+
+        if cfg!(target_os = "macos") && self.control.limits().no_tasks_on_metered == Some(true) {
+            let msg = "--no-tasks-on-metered has no effect on macOS: the worker cannot tell whether the network is metered, so it treats it as unmetered";
+            warn!("{msg}");
+            eprintln!("notice: {msg}");
+        }
 
         #[cfg(feature = "p2p")]
         rusty_grid_core::transport::resolve_p2p_relay_mode(
@@ -1616,7 +1868,7 @@ impl WorkerClient {
             let portal_shutdown_rx = shutdown_rx.clone();
             let beacon_ref = Arc::clone(&self.master_beacon);
             let secret = self.config.cluster_secret.clone();
-            AbortOnDrop(tokio::spawn(async move {
+            AbortOnDrop::new(tokio::spawn(async move {
                 spawn_worker_redirection_portal_with_secret(
                     portal_port,
                     beacon_ref,
@@ -1634,7 +1886,7 @@ impl WorkerClient {
             && !self.config.no_battery
             && self.mobile.snapshot().is_some())
         .then(|| {
-            AbortOnDrop(spawn_mobile_poller(
+            AbortOnDrop::new(spawn_mobile_poller(
                 self.mobile.clone(),
                 MOBILE_POLL_INTERVAL,
                 detect_live_mobile_status,
@@ -1676,6 +1928,23 @@ impl WorkerClient {
                 }
             })
         });
+
+        let (initial_ready_tx, initial_ready_rx) = tokio::sync::oneshot::channel();
+        let (poller_shutdown_tx, poller_shutdown_rx) = watch::channel(false);
+        let limits_probe_poller = AbortOnDrop::new(
+            self.spawn_limits_probe_poller(Some(initial_ready_tx), poller_shutdown_rx),
+        );
+        {
+            let probe_wait = tokio::time::timeout(
+                rusty_grid_core::capabilities::HOST_PROBE_TIMEOUT,
+                initial_ready_rx,
+            );
+            tokio::select! {
+                _ = probe_wait => {}
+                _ = shutdown_rx.changed() => {}
+            }
+        }
+        self.sync_and_evaluate_limits(false).await;
 
         let mut run_result = Ok(());
         loop {
@@ -1831,6 +2100,33 @@ impl WorkerClient {
             }
         }
 
+        limits_probe_poller
+            .shutdown_gracefully(&poller_shutdown_tx, Duration::from_secs(2))
+            .await;
+
+        let final_persist = self
+            .limits_evaluator
+            .lock()
+            .ok()
+            .and_then(|eval| eval.pending_budget_persist(true));
+        if let Some(work) = final_persist {
+            let day = work.day;
+            let used_ms = work.used_ms;
+            let persisted = tokio::task::spawn_blocking(move || match work.write_to_disk() {
+                Ok(()) => true,
+                Err(err) => {
+                    warn!(error = %err, "Failed to persist daily task budget on shutdown");
+                    false
+                }
+            })
+            .await
+            .unwrap_or(false);
+            if persisted {
+                if let Ok(mut eval) = self.limits_evaluator.lock() {
+                    eval.mark_budget_persisted(day, used_ms);
+                }
+            }
+        }
         run_result
     }
 }

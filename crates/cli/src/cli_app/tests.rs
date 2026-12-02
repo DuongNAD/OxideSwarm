@@ -1573,3 +1573,75 @@ fn workers_json_enrichment_extracts_usable_vram_mb_from_master_tag() {
     let enriched_plain = super::tasks::enrich_listed_worker_json(&plain);
     assert!(enriched_plain.get("usable_vram_mb").is_none());
 }
+
+#[test]
+fn bug36_submit_and_shard_parse_wait_secs_flag() {
+    let default_submit = submit_args(&["--wait", "--", "true"]);
+    assert_eq!(default_submit.wait_secs, None);
+
+    let matrix_wait = submit_args(&[
+        "--matrix",
+        "os=linux,windows",
+        "--wait-secs",
+        "125",
+        "--",
+        "true",
+    ]);
+    assert_eq!(matrix_wait.wait_secs, Some(125));
+
+    let default_shard = match parse(&["shard", "--count", "4", "--", "true"]).command {
+        Commands::Shard(a) => a,
+        other => panic!("expected shard, got {other:?}"),
+    };
+    assert_eq!(default_shard.timeout_secs, None);
+    assert_eq!(default_shard.wait_secs, None);
+
+    let custom_shard = match parse(&[
+        "shard",
+        "--count",
+        "4",
+        "--timeout-secs",
+        "30",
+        "--wait-secs",
+        "90",
+        "--",
+        "true",
+    ])
+    .command
+    {
+        Commands::Shard(a) => a,
+        other => panic!("expected shard, got {other:?}"),
+    };
+    assert_eq!(custom_shard.timeout_secs, Some(30));
+    assert_eq!(custom_shard.wait_secs, Some(90));
+}
+
+#[test]
+fn test_worker_d1_contributor_limit_flags_parse() {
+    let cli = parse(&[
+        "worker",
+        "--local-max-cpu-pct",
+        "70",
+        "--hours",
+        "mon-fri 22:00-07:00; sat-sun 00:00-24:00",
+        "--max-task-hours-per-day",
+        "4.5",
+        "--no-tasks-on-battery",
+        "--no-tasks-on-metered",
+        "--no-gpu-tasks",
+        "--hold-ends-tasks",
+    ]);
+    let Commands::Worker(w) = cli.command else {
+        panic!("expected Worker command");
+    };
+    assert_eq!(w.local_max_cpu_pct, Some(70));
+    assert_eq!(
+        w.hours.as_deref(),
+        Some("mon-fri 22:00-07:00; sat-sun 00:00-24:00")
+    );
+    assert_eq!(w.max_task_hours_per_day, Some(4.5));
+    assert!(w.no_tasks_on_battery);
+    assert!(w.no_tasks_on_metered);
+    assert!(w.no_gpu_tasks);
+    assert!(w.hold_ends_tasks);
+}

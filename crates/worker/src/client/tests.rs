@@ -4678,3 +4678,192 @@ fn test_bug40_ticket_plus_explicit_address_falls_back_to_tcp_and_logs_p2p_target
         "fallback warning must name master={expected_p2p} and tcp_fallback={tcp_addr}, got:\n{joined}"
     );
 }
+
+#[test]
+fn invalid_initial_limits_reset_control_handle_to_defaults() {
+    let invalid = crate::control::WorkerLimitsConfig {
+        local_max_cpu_pct: Some(150),
+        hours: Some("funday 10:00-12:00".to_string()),
+        max_task_hours_per_day: Some(-1.0),
+        no_tasks_on_battery: Some(true),
+        no_tasks_on_metered: Some(true),
+        no_gpu_tasks: true,
+        hold_ends_tasks: true,
+    };
+    let client = WorkerClient::new(
+        WorkerConfig::new("127.0.0.1:0")
+            .with_no_battery(true)
+            .with_no_gpu(true)
+            .with_no_blender(true)
+            .with_no_cuda(true)
+            .with_redirection_portal(false)
+            .with_initial_limits(invalid),
+    );
+    assert_eq!(
+        client.control_handle().limits(),
+        crate::control::WorkerLimitsConfig::default(),
+        "ControlHandle limits must reset to defaults when LimitsEvaluator rejects invalid initial limits"
+    );
+}
+
+/// Intended behaviour change (NET-9b review): the budget file is keyed by the worker name, or one
+/// stable file for an unnamed worker, never by the per-process worker id.
+#[test]
+fn daily_budget_file_is_stable_across_restarts_of_an_unnamed_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let make = |name: Option<&str>| {
+        let mut cfg = WorkerConfig::new("127.0.0.1:0")
+            .with_no_battery(true)
+            .with_no_gpu(true)
+            .with_no_blender(true)
+            .with_no_cuda(true)
+            .with_redirection_portal(false)
+            .with_daily_budget_dir(Some(dir.path().to_path_buf()));
+        if let Some(n) = name {
+            cfg = cfg.with_name(n);
+        }
+        WorkerClient::new(cfg)
+    };
+    let a = make(None);
+    let b = make(None);
+    assert_ne!(
+        a.worker_id(),
+        b.worker_id(),
+        "unnamed workers get a fresh id"
+    );
+    assert_eq!(
+        a.resolved_daily_budget_path(),
+        b.resolved_daily_budget_path(),
+        "a restarted unnamed worker must reuse the same daily budget file"
+    );
+    assert_eq!(
+        a.resolved_daily_budget_path()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str()),
+        Some("daily-budget.json")
+    );
+    let named = make(Some("gpu node/1"));
+    assert_eq!(
+        named
+            .resolved_daily_budget_path()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str()),
+        Some("daily-budget.gpu_node_1.json")
+    );
+    assert_ne!(
+        named.resolved_daily_budget_path(),
+        a.resolved_daily_budget_path()
+    );
+}
+
+#[test]
+fn used_task_hours_survive_a_restart_of_an_unnamed_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let day = chrono::NaiveDate::from_ymd_opt(2026, 11, 29).unwrap();
+    let make = || {
+        WorkerClient::new(
+            WorkerConfig::new("127.0.0.1:0")
+                .with_no_battery(true)
+                .with_no_gpu(true)
+                .with_no_blender(true)
+                .with_no_cuda(true)
+                .with_redirection_portal(false)
+                .with_daily_budget_dir(Some(dir.path().to_path_buf())),
+        )
+    };
+    let first = make();
+    let path = first.resolved_daily_budget_path().unwrap().to_path_buf();
+    let mut eval = crate::limits::LimitsEvaluator::with_budget_path(
+        crate::limits::WorkerLimits::default(),
+        day,
+        Some(path),
+    )
+    .unwrap();
+    eval.record_completed_task(day, Duration::from_secs(3600));
+    eval.flush_budget();
+    drop(eval);
+
+    let second = make();
+    assert_ne!(first.worker_id(), second.worker_id());
+    let mut eval2 = crate::limits::LimitsEvaluator::with_budget_path(
+        crate::limits::WorkerLimits::default(),
+        day,
+        Some(second.resolved_daily_budget_path().unwrap().to_path_buf()),
+    )
+    .unwrap();
+    assert!(
+        (eval2.used_task_hours_today(day) - 1.0).abs() < 0.01,
+        "used hours must survive the restart, got {}",
+        eval2.used_task_hours_today(day)
+    );
+}
+
+#[tokio::test]
+async fn invalid_initial_limits_refuse_to_start_instead_of_running_unlimited() {
+    let invalid = crate::control::WorkerLimitsConfig {
+        local_max_cpu_pct: Some(150),
+        no_gpu_tasks: true,
+        ..Default::default()
+    };
+    let mut client = WorkerClient::new(
+        WorkerConfig::new("127.0.0.1:0")
+            .with_no_battery(true)
+            .with_no_gpu(true)
+            .with_no_blender(true)
+            .with_no_cuda(true)
+            .with_redirection_portal(false)
+            .with_initial_limits(invalid),
+    );
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    match client.run(rx).await {
+        Err(GridError::Config(msg)) => {
+            assert!(
+                msg.contains("limit"),
+                "message should name the limits: {msg}"
+            )
+        }
+        other => panic!("expected GridError::Config, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn sync_and_evaluate_limits_consumes_cached_cpu_sample_once() {
+    let lim = crate::control::WorkerLimitsConfig {
+        local_max_cpu_pct: Some(50),
+        ..Default::default()
+    };
+    let client = WorkerClient::new(
+        WorkerConfig::new("127.0.0.1:0")
+            .with_no_battery(true)
+            .with_no_gpu(true)
+            .with_no_blender(true)
+            .with_no_cuda(true)
+            .with_redirection_portal(false)
+            .with_initial_limits(lim),
+    );
+    // One 90% CPU poll followed by four non-CPU re-evaluation ticks must only push 90% once.
+    client.cached_limit_probes.lock().unwrap().host_cpu_pct = Some(90.0);
+    for _ in 0..5 {
+        client.sync_and_evaluate_limits(false).await;
+    }
+    assert_eq!(
+        client.cached_limit_probes.lock().unwrap().host_cpu_pct,
+        None,
+        "cached host_cpu_pct must be consumed via take() so non-CPU ticks do not re-push stale readings"
+    );
+    assert_eq!(
+        client.limits_evaluator.lock().unwrap().cpu_sample_count(),
+        1,
+        "five re-evaluations with one CPU poll must record exactly one CPU sample"
+    );
+    // Two subsequent low readings add exactly two more samples (total 3, not 7).
+    for _ in 0..2 {
+        client.cached_limit_probes.lock().unwrap().host_cpu_pct = Some(10.0);
+        client.sync_and_evaluate_limits(false).await;
+    }
+    assert_eq!(
+        client.limits_evaluator.lock().unwrap().cpu_sample_count(),
+        3,
+        "each new CPU poll must be recorded once"
+    );
+}
