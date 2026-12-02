@@ -239,6 +239,7 @@ Recounted on 2026-12-02 from the rows with pull request 500 (TEST-103 Partial, a
 Recounted on 2026-12-02 from the rows with BUG-43 Implemented (after pull requests 486 and 500): 316 items, 214 Implemented, 19 Partial and 83 Planned; 15 open items are In and 87 are Out.
 Recounted on 2026-12-02 from the rows with pull request 524 (BUG-42 Implemented, after pull request 522): 317 items, 215 Implemented, 19 Partial and 83 Planned; 15 open items are In and 87 are Out.
 Recounted on 2026-12-02 from the rows with pull request 525 (TEST-105 Implemented, after pull requests 522 and 524): 318 items, 216 Implemented, 19 Partial and 83 Planned; 15 open items are In and 87 are Out.
+Recounted on 2026-12-02 from the rows with pull request 384 (ECO-9 Partial, after pull request 525): 318 items, 216 Implemented, 20 Partial and 82 Planned; 15 open items are In and 87 are Out.
 "Pull requests" lists them by number, "(open)" marks one
 that is not merged yet, and "(design)" marks a design record that builds nothing.
 "Line" places an open item against the stop line of
@@ -424,7 +425,7 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | JOIN-1 | Join a machine with one token | P2 | M |  |  | Partial | Out | 163 |
 | LINK-1 | Show whether each link is direct or relayed | P2 | M |  | Yes | Partial | In | 159 |
 | BENCH-1 | Publish benchmarks with the scripts that measured them | P2 | M |  |  | Implemented |  | 162, 175, 187, 189 |
-| ENROLL-1 | A key per machine, invites and revocation | P1 | L | JOIN-1 |  | Partial | In | (design 0051), 190, 201, 328 |
+| ENROLL-1 | A key per machine, invites and revocation | P1 | L | JOIN-1 |  | Partial | In | (design 0051, 0097), 190, 201, 328, 384 (open) |
 | JOIN-2 | Join on a LAN with a short code | P2 | M | ENROLL-1 |  | Implemented |  | (design 0052), 221 |
 | USB-1 | Set up machines from a USB stick | P2 | M | ENROLL-1, REL-4 |  | Partial | In | (design 0053), 185, 195, 207, 228 |
 | TOOL-1 | Probe `python`; `--toolset` kits and a pinned private Python in the Windows USB kit | P2 | M | USB-1 |  | Planned | Out | (design 0110) |
@@ -563,7 +564,7 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | HOST-2 | Host factors (huge pages, physical cores, a desktop on the GPU) in the worker log and `doctor` | P3 | S | HOST-1 | Q106 | Planned | Out | (design 0114) |
 | HOST-3 | Process profile for model services on an opted-in worker: priority, pinned cores, huge pages | P2 | M | HOST-1, LLM-9 | Q106 | Planned | Out | (design 0114) |
 | HOST-5 | Headless Linux worker image booted from the USB kit | P2 | L | HOST-1, HOST-3 | Q106, Q107 | Planned | Out | (design 0114) |
-| ECO-9 | Per-participant quotas: running tasks, slots and priority | P2 | L | ENROLL-1 | Q97 (decided 2026-11-19) | Planned | Out | (design 0094) |
+| ECO-9 | Per-participant quotas: running tasks, slots and priority | P2 | L | ENROLL-1 | Q97 (decided 2026-11-19) | Partial | Out | (design 0094, 0097), 384 (open) |
 | NET-9 | Contributor controls on each machine: CPU, hours, battery, metered network, a local stop | P2 | M |  | Q97 (decided 2026-11-19) | Partial | Out | 478 (open), 481 (open), (design 0094), (design 0113) |
 | NET-10 | Contribution credits per participant, display only | P2 | M | ECO-9 | Q96, Q97 (decided 2026-11-19) | Planned | Out | (design 0094) |
 | APP-6 | Pilot campaign: an Anima Engine sweep on several owners' machines, every result verified | P2 | M | ENROLL-1, APP-4, NET-9, NET-10 | Q94, Q95 (decided 2026-11-19) | Planned | Out | 376, 383 (open), (design 0094) |
@@ -1404,9 +1405,14 @@ then JOIN-2 and USB-1 in parallel.
   resume hold and without their checkpoints; `tests/cli_revoke_e2e.rs` passes on macOS. ENROLL-1d
   dashboard API/UI, tests, and docs are built (`crates/master/src/web_ui/members.rs`,
   `crates/master/src/dashboard.html`, `tests/dashboard_api_test.rs`, `tests/dashboard_security_test.rs`,
-  `docs/reference.md`, `docs/guides/add-a-machine.md`, `docs/SECURITY.md`, `README.md`). Open:
-  cancelling the member's submitted tasks (design 0051 D5 step 2, a store format change for the
-  owner) and the recorded live `--p2p` invite run from another network.
+  `docs/reference.md`, `docs/guides/add-a-machine.md`, `docs/SECURITY.md`, `README.md`). ENROLL-1c, step 2
+  (draft pull request 384, `store format 5`, [design 0097](design/0097-per-participant-quotas.md)):
+  `PersistedTaskEntry` and `JournalRecord::TaskSubmitted` now persist `submitted_by_member`,
+  `TaskStore::open` upgrades clean-shutdown format `4` snapshots automatically, and `RevokeMember` +
+  dashboard member revocation cancel active queued and running tasks submitted by the revoked member
+  while notifying executing workers and leaving other members' tasks intact
+  (`test_eco9_participant_quotas::enroll_1c_step2_revoke_member_cancels_running_and_queued_tasks`
+  passes on macOS). Open: the recorded live `--p2p` invite run from another network.
 
 ### USB-1: Set up machines from a USB stick
 
@@ -3034,6 +3040,18 @@ The owner decided Q94 to Q97 on 2026-11-19 at the recommended answers ("Approve 
   connection and one who submits through twenty each get half the slots; a submission over the
   queued cap gets the typed error; the submitter and the caps survive a master restart with
   `--state-dir`. `members list` shows the label.
+- **Status (2026-11-19, Partial):** Master-side per-participant quotas, participant-keyed weighted
+  fair share, priority bands, `TaskStore` format `4 -> 5`, RBAC HTTP endpoints
+  (`GET /api/quotas` with non-Admin D9 redaction, `POST /api/quotas/default`,
+  `POST /api/quotas/participants/{participant}`, `POST /api/members/{member_id}/participant`),
+  Cockpit quota card, and master CLI/TOML flags (`--default-participant-*`,
+  `--participant-quota`) are implemented on draft pull request 384 ([design 0097](design/0097-per-participant-quotas.md));
+  `crates/master/tests/test_eco9_participant_quotas.rs` (11 loopback tests, plus MapReduce attribution,
+  stranded lowered `max_slots` -> `Unfulfillable`, revocation write-lock check, unbanded priority
+  clamping, `--verify N` upfront cap, and real `v0.4.4` binary store fixtures) passes 3/3 consecutive
+  runs on macOS. Protocol 10 wire definitions are unchanged; the CLI wire additions (`members list`
+  label column, `status` wait/quota fields, `members label`, `invite --participant`) remain open
+  for the protocol 11 train with BUG-22 and NET-10.
 
 ### NET-9: Contributor controls on each machine
 
@@ -3621,6 +3639,7 @@ Add one dated line per finished item, newest last.
 - 2026-11-19: TEST-25 Partial (step 1, pull request 381, open, [design 0065](design/0065-large-transfer-and-long-run-tests.md)): added `soak` subcommand of D3 to `benchmarks/endurance/endurance.py`, unit tests in `tests/test_endurance_harness.py` (`20/20`), and 45-minute Windows `x86_64` loopback record `benchmarks/endurance/results/2026-11-19-soak-45m-loopback-windows-amd64-intel-core-i5-14600kf.json` at `4c11a45` (`6/6` checks passed over `2,704.22 s` across `2,185` submitted and unique master-logged tasks, `0` multi-result tasks, `0` submit failures, `4` retries/orphan requeues from `/api/tasks` + master `INFO` logs [debug-only stale/late counts unmeasured at `INFO`], `16/16` injected faults, master per-process RSS `16.0 -> 35.5 MiB` / `29.2 -> 40.3 MiB`, `journal.bin` compaction `1,525,821 -> 24 B` / `801,453 -> 24 B`, idle stores within `4 GiB` / `2 GiB` bounds and mid-run worker cache `<= 2,125.0 MiB`, fault-excluded clean probe p99 `130.85 -> 146.51 ms` [ratio `1.1197`], `0` leftover PIDs or task process trees; 24-hour 3-machine run remains for step 2, awaiting an owner date). Counted from the rows: 225 items, 151 Implemented, 19 Partial and 55 Planned; 24 open items In, 50 Out.
 - 2026-11-19: TEST-60 Implemented (pull request 378, open; text in the archive): replaced short `1–5 s` timeouts and the `< 2 s` wall-clock assertion in `crates/worker/src/client/tests.rs` with generous condition waits (`TEST_WAIT_TIMEOUT = 60 s` via `timeout_at` / `timeout`, `30 s` on `junk .exe` and Unix hung-Blender checks) and raised tight mock task timeouts to `30–60 s` (reproduced on `origin/master` with `9/20` failures in full `rusty_grid_worker --lib` under `6` busy loops hitting all four `5 s` `Elapsed(())` timeouts; post-fix `20/20` alone `client::tests`, `20/20` `client::tests` under `6` busy loops, and `20/20` full `rusty_grid_worker --lib` under `6` busy loops).
 - 2026-11-19: APP-6 Partial (item stays `Planned`, pull request 376, open): steps 1 and 4 done (`benchmarks/campaigns/2026-11-pilot/README.md`, 200-unit `manifest.json` with `verify_checksums.txt` and runner blocker, `dry_run_manifest.json` + `standin_workload.py`, `benchmarks/campaigns/driver.py`, `tests/test_campaign_driver.py`); steps 2 and 3 remain Planned.
+- 2026-11-19: ECO-9 Partial and ENROLL-1c step 2 complete (draft pull request 384, open, [design 0097](design/0097-per-participant-quotas.md)): added master participant labels, `GridError::QuotaExceeded` (`QUOTA_EXCEEDED`), priority-banded fair share, per-participant running/slot/queued caps, MapReduce quota attribution, lowered `max_slots` `Unfulfillable` failure, revocation write-lock guard, unbanded priority clamping, unconfigured quota-controller bypass, `--verify N` upfront cap, master CLI/TOML flags, RBAC HTTP `/api/quotas*` and `/api/members/{member_id}/participant` endpoints + Cockpit card, `TaskStore` format `4 -> 5` (`submitted_by_member` + clean-shutdown upgrade verified with real `v0.4.4` binary fixtures), and `RevokeMember` + dashboard member revocation cancelling submitted tasks (`test_eco9_participant_quotas`); protocol 10 wire definitions stay unchanged with CLI wire fields deferred to the protocol 11 train with BUG-22 and NET-10.
 - 2026-11-19: TEST-66 Implemented (pull request 387, open; text in the archive): replaced fixed sleeps and wall-clock upper bounds (`< 2 s`, `< 3 s`, `10 s` stop timeout, `5 s` backoff-interrupt timeout) in `tests/worker_cluster_auth.rs` with `TEST_WAIT_TIMEOUT` (`60 s`) condition waits, a `Notify` connect gate in `test_shutdown_interrupts_a_handshake_with_a_silent_master`, and a `25 s` (< `30 s` floor) shutdown check in `test_auth_failure_backs_off_instead_of_hot_looping_and_shutdown_interrupts_it` (`1/5` workspace Run 5 fail on `origin/master`; `20/20` before-fix and `20/20` after-fix in `worker_cluster_auth` under `6` Python busy loops on 10-core Apple Silicon macOS).
 - 2026-11-19: LV-4 Partial (step 3, branch `win/lv-4-forbid-unsafe`, [design 0058](design/0058-lasting-value.md)): added `#![forbid(unsafe_code)]` to all 4 zero-`unsafe` binary crate roots (`oxideswarm`, `rusty-grid`, `ox-mode`, `agent-mesh`) and `#![deny(unsafe_code)]` to all 6 library crate roots with surgical `#[allow(unsafe_code)]` + `// LV-4:` reasons on `android_bridge`'s 10 `#[no_mangle]` JNI functions, `agent_mesh::executor`, `master::store` (`store::fuzzing` `forbid`), `core::{capabilities, noise_auth, private_file}` + test-only `blob::tests`/`task::tests`, `cli::{join, mode_cli::dev_launch}`, and `worker::{blob_cache, isolation, process_tree, sandbox, workspace}` + test-only `client::tests`/`runner::{outcome_tests, process_tree_tests}`/`staging::tests`; full module inventory recorded in design 0058, zero runtime change (items unchanged: still Waiting for CI Miri run on `master`).
 - 2026-11-19: APP-6 stays Partial (item stays `Planned`, pull request 383, open): the runner is ready (Anima Engine pull request 167, merge commit `963f436e`); the pilot sheet and `manifest.json` moved to `run_esel1_experiment --trial` with `runner_ready: true` and `out/trial/verify_checksums.txt`, and record the owner's exception to Anima Engine rule `QĐ-OXS` for this pilot; steps 2 and 3 remain Planned.

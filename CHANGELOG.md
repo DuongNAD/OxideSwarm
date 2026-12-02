@@ -5,6 +5,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- Master per-participant labels, resource quotas, priority-banded weighted fair share, and revocation task cancellation (`ECO-9`, `ENROLL-1c` step 2, [design 0097](docs/design/0097-per-participant-quotas.md)):
+  - Added participant labels stored on the master (`members.json`, defaulting v2 secret and local/unauthenticated peers to `"organiser"` and unlabeled v3 members to `member:<member_id>`), plus `GridError::QuotaExceeded` (`QUOTA_EXCEEDED`, marked transient when `max_queued_tasks` rejects new work).
+  - Enforced per-participant caps (`max_running_tasks`, `max_slots`, `max_queued_tasks`), `priority_band` (`high`/`normal`/`low`), and `fair_share_weight` across `FairShareQueues`, the master scheduler (including non-starving exclusion of capped high-priority participants and live `rekey_member_participant` updates), HTTP submission (`POST /api/tasks`), and master CLI/TOML configuration (`--default-participant-max-running`, `--default-participant-max-slots`, `--default-participant-max-queued`, `--default-participant-priority`, `--participant-quota`, `RUSTY_GRID_DEFAULT_PARTICIPANT_*`, and `[master.participant_quotas.*]`).
+  - Added RBAC dashboard APIs and Cockpit quota card (`GET /api/quotas` with non-Admin redaction of member mappings and `member:<id>` identifiers, `POST /api/quotas/default`, `POST /api/quotas/participants/{participant}`, and `POST /api/members/{member_id}/participant`).
+  - Completed `ENROLL-1c` step 2: `RevokeMember` and dashboard member revocation now cancel active queued and running tasks submitted by the revoked member while leaving other members' tasks intact.
+  - Note: protocol 10 wire definitions stay unchanged (`PROTOCOL_VERSION_CURRENT == 10`); remote CLI RPC additions (`members list` label column, `status` wait/quota fields, `members label`, `invite --participant`) defer to the protocol 11 train.
+
+### Changed
+- Master durable `TaskStore` format bumped from `4` to `5` (`crates/master/src/store.rs`, persisting `submitted_by_member` on `PersistedTaskEntry` and `JournalRecord::TaskSubmitted`): stop the old `0.4.x` master cleanly first (`SIGINT`/`SIGTERM`); an uncompacted format-4 `journal.bin` is refused before anything is rewritten, and there is no downgrade to `0.4.x` without a pre-upgrade `--state-dir` backup (see `DEPLOYMENT.md`).
+
 ## [0.4.7] - 2026-12-02
 
 A patch release with no wire change: it still speaks protocol 10 with the one-version window of `0.4.0`, uses the same master store format (4), and mixes freely with `0.4.0` to `0.4.6`. It adds the developer toolset for Windows USB kit machines (`TOOL-1`, `TOOL-3` to `TOOL-5`), contributor controls (`NET-9a`, `NET-9b`), the whole-run `--wait-secs` budget (`BUG-36`), the `BUG-42` and `BUG-43` worker fixes, dependency security updates (`RUSTSEC-2026-0620`, `RUSTSEC-2026-0626`), the `TEST-25` 3-machine LAN TCP soak record, and test fixes (`TEST-103`, `TEST-105`).
