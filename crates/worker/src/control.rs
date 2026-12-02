@@ -251,6 +251,21 @@ impl ControlEndpoint {
         }
     }
 
+    /// Validates OS-specific endpoint constraints (Unix `SUN_LEN - 1` byte limit).
+    pub fn validate(&self) -> Result<(), String> {
+        #[cfg(unix)]
+        {
+            match self {
+                ControlEndpoint::UnixSocket(path) => validate_unix_socket_path_len(path),
+            }
+        }
+        #[cfg(windows)]
+        {
+            let _ = self;
+            Ok(())
+        }
+    }
+
     /// Resolves the control endpoint for `worker_name`, using `explicit_socket` when provided.
     pub fn resolve(explicit_socket: Option<&Path>, worker_name: Option<&str>) -> Option<Self> {
         #[cfg(unix)]
@@ -274,6 +289,40 @@ impl ControlEndpoint {
     }
 }
 
+/// Maximum Unix domain socket path byte length supported by `sockaddr_un.sun_path` minus NUL.
+#[cfg(unix)]
+pub const MAX_UNIX_SOCKET_PATH_BYTES: usize = if cfg!(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+)) {
+    103
+} else {
+    107
+};
+
+#[cfg(unix)]
+fn unix_path_byte_len(path: &Path) -> usize {
+    use std::os::unix::ffi::OsStrExt;
+    path.as_os_str().as_bytes().len()
+}
+
+/// Validates that `path` fits inside `sockaddr_un.sun_path` on this Unix platform.
+#[cfg(unix)]
+pub fn validate_unix_socket_path_len(path: &Path) -> Result<(), String> {
+    let len = unix_path_byte_len(path);
+    if len > MAX_UNIX_SOCKET_PATH_BYTES {
+        return Err(format!(
+            "control socket path '{}' is {len} bytes, exceeding this OS's Unix domain socket path limit of {MAX_UNIX_SOCKET_PATH_BYTES} bytes (SUN_LEN - 1); pass a shorter path via --control-socket or RUSTY_GRID_CONTROL_SOCKET, or unset it to use the automatic short fallback under /tmp/oxs-<uid>/",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Sanitizes a worker or user segment for use in a socket filename or Windows pipe name.
 pub fn sanitize_endpoint_segment(raw: &str) -> String {
     let cleaned: String = raw
@@ -294,8 +343,72 @@ pub fn sanitize_endpoint_segment(raw: &str) -> String {
     }
 }
 
+#[cfg(unix)]
+fn unix_socket_filename(worker_name: Option<&str>) -> String {
+    match worker_name.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) => format!("{}.control.sock", sanitize_endpoint_segment(name)),
+        None => "control.sock".to_string(),
+    }
+}
+
+#[cfg(unix)]
+fn unix_fallback_root_for_uid(uid: u32) -> PathBuf {
+    PathBuf::from(format!("/tmp/oxs-{uid}"))
+}
+
+#[cfg(unix)]
+fn unix_fallback_dir_for(preferred_dir: &Path, uid: u32) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    let hash = rusty_grid_core::blob::BlobId::of(preferred_dir.as_os_str().as_bytes()).to_hex();
+    unix_fallback_root_for_uid(uid).join(&hash[..16])
+}
+
+/// Chooses the Unix control socket path inside `preferred_dir`, falling back deterministically to
+/// `/tmp/oxs-<uid>/...` when the preferred path would exceed `MAX_UNIX_SOCKET_PATH_BYTES`.
+#[cfg(unix)]
+pub fn unix_socket_path_for_dir(preferred_dir: &Path, worker_name: Option<&str>) -> PathBuf {
+    unix_socket_path_for_dir_with_uid(preferred_dir, worker_name, crate::sandbox::current_euid())
+}
+
+#[cfg(unix)]
+pub(crate) fn unix_socket_path_for_dir_with_uid(
+    preferred_dir: &Path,
+    worker_name: Option<&str>,
+    uid: u32,
+) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    let file = unix_socket_filename(worker_name);
+    let preferred = preferred_dir.join(&file);
+    if unix_path_byte_len(&preferred) <= MAX_UNIX_SOCKET_PATH_BYTES {
+        return preferred;
+    }
+    let by_dir = unix_fallback_dir_for(preferred_dir, uid).join(&file);
+    if unix_path_byte_len(&by_dir) <= MAX_UNIX_SOCKET_PATH_BYTES {
+        return by_dir;
+    }
+    let full_hex = rusty_grid_core::blob::BlobId::of(preferred.as_os_str().as_bytes()).to_hex();
+    unix_fallback_root_for_uid(uid).join(format!("{}.sock", &full_hex[..32]))
+}
+
+#[cfg(unix)]
+pub(crate) fn default_unix_socket_dir_with(
+    xdg_runtime_dir: Option<&std::ffi::OsStr>,
+    oxideswarm_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if let Some(xdg) = xdg_runtime_dir.filter(|v| !v.is_empty()) {
+        Some(PathBuf::from(xdg).join("oxideswarm"))
+    } else if let Some(ox_home) = oxideswarm_home.filter(|v| !v.is_empty()) {
+        Some(PathBuf::from(ox_home))
+    } else {
+        let home = home.filter(|v| !v.is_empty())?;
+        Some(PathBuf::from(home).join(".oxideswarm"))
+    }
+}
+
 /// Default Unix control socket path (`$XDG_RUNTIME_DIR/oxideswarm/...`, `$OXIDESWARM_HOME/...`,
-/// or `$HOME/.oxideswarm/...`, per `design 0113` D2.4).
+/// or `$HOME/.oxideswarm/...`, per `design 0113` D2.4), falling back to `/tmp/oxs-<uid>/...`
+/// when the preferred path exceeds `MAX_UNIX_SOCKET_PATH_BYTES`.
 #[cfg(unix)]
 pub fn default_unix_socket_path(worker_name: Option<&str>) -> Option<PathBuf> {
     default_unix_socket_path_with(
@@ -313,19 +426,8 @@ pub(crate) fn default_unix_socket_path_with(
     oxideswarm_home: Option<&std::ffi::OsStr>,
     home: Option<&std::ffi::OsStr>,
 ) -> Option<PathBuf> {
-    let dir = if let Some(xdg) = xdg_runtime_dir.filter(|v| !v.is_empty()) {
-        PathBuf::from(xdg).join("oxideswarm")
-    } else if let Some(ox_home) = oxideswarm_home.filter(|v| !v.is_empty()) {
-        PathBuf::from(ox_home)
-    } else {
-        let home = home.filter(|v| !v.is_empty())?;
-        PathBuf::from(home).join(".oxideswarm")
-    };
-    let file = match worker_name.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(name) => format!("{}.control.sock", sanitize_endpoint_segment(name)),
-        None => "control.sock".to_string(),
-    };
-    Some(dir.join(file))
+    let dir = default_unix_socket_dir_with(xdg_runtime_dir, oxideswarm_home, home)?;
+    Some(unix_socket_path_for_dir(&dir, worker_name))
 }
 
 /// Default Windows named pipe path (`\\.\pipe\oxideswarm-<user>-<worker-name>`).
@@ -404,26 +506,47 @@ pub fn worker_names_from_pipe_names<'a>(
         .collect()
 }
 
+#[cfg(unix)]
+pub(crate) fn discover_control_worker_name_in_dir(
+    preferred_dir: &Path,
+    uid: u32,
+) -> Result<Option<String>, String> {
+    let mut files = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(preferred_dir) {
+        files.extend(
+            rd.filter_map(Result::ok)
+                .filter_map(|e| e.file_name().into_string().ok()),
+        );
+    }
+    let fallback_dir = unix_fallback_dir_for(preferred_dir, uid);
+    if std::fs::symlink_metadata(&fallback_dir).is_ok()
+        && unix_ipc::verify_existing_private_fallback_chain(&fallback_dir, uid).is_ok()
+    {
+        if let Ok(rd) = std::fs::read_dir(&fallback_dir) {
+            files.extend(
+                rd.filter_map(Result::ok)
+                    .filter_map(|e| e.file_name().into_string().ok()),
+            );
+        }
+    }
+    select_discovered_worker_name(&worker_names_from_socket_files(
+        files.iter().map(String::as_str),
+    ))
+}
+
 /// Looks in the default control directory (Unix) or the user's named pipes (Windows) for the one
 /// worker a bare `worker pause` should talk to. `Ok(None)` when nothing is found.
 pub fn discover_control_worker_name() -> Result<Option<String>, String> {
     #[cfg(unix)]
     {
-        let Some(dir) =
-            default_unix_socket_path(None).and_then(|p| p.parent().map(Path::to_path_buf))
-        else {
+        let Some(dir) = default_unix_socket_dir_with(
+            std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
+            std::env::var_os("OXIDESWARM_HOME").as_deref(),
+            std::env::var_os("HOME").as_deref(),
+        ) else {
             return Ok(None);
         };
-        let Ok(rd) = std::fs::read_dir(&dir) else {
-            return Ok(None);
-        };
-        let files: Vec<String> = rd
-            .filter_map(Result::ok)
-            .filter_map(|e| e.file_name().into_string().ok())
-            .collect();
-        select_discovered_worker_name(&worker_names_from_socket_files(
-            files.iter().map(String::as_str),
-        ))
+        discover_control_worker_name_in_dir(&dir, crate::sandbox::current_euid())
     }
     #[cfg(windows)]
     {
@@ -1146,13 +1269,19 @@ where
 #[cfg(unix)]
 mod unix_ipc {
     use super::*;
-    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
     use tokio::net::{UnixListener, UnixStream};
 
     struct SocketCleanup(PathBuf);
     impl Drop for SocketCleanup {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
+            let fallback_root = unix_fallback_root_for_uid(crate::sandbox::current_euid());
+            if let Some(parent) = self.0.parent() {
+                if parent.parent() == Some(fallback_root.as_path()) {
+                    let _ = std::fs::remove_dir(parent);
+                }
+            }
         }
     }
 
@@ -1187,7 +1316,112 @@ mod unix_ipc {
         candidates.into_iter().any(|c| c == dir)
     }
 
+    pub(super) fn ensure_private_fallback_dir(root: &Path, my_uid: u32) -> Result<(), String> {
+        let parent = root
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "control socket fallback directory {} has no parent directory",
+                    root.display()
+                )
+            })?;
+        let parent_meta = std::fs::metadata(parent).map_err(|e| {
+            format!(
+                "cannot stat control socket fallback parent {}: {e}",
+                parent.display()
+            )
+        })?;
+        if let Some(reason) = crate::sandbox::parent_refusal(&parent_meta, my_uid) {
+            return Err(format!(
+                "unsafe control socket fallback parent {}: {reason}",
+                parent.display()
+            ));
+        }
+        match std::fs::DirBuilder::new().mode(0o700).create(root) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => {
+                return Err(format!(
+                    "failed to create control socket fallback directory {}: {e}",
+                    root.display()
+                ));
+            }
+        }
+        let meta = std::fs::symlink_metadata(root).map_err(|e| {
+            format!(
+                "cannot stat control socket fallback directory {}: {e}",
+                root.display()
+            )
+        })?;
+        if let Some(reason) = crate::sandbox::root_refusal(&meta, my_uid) {
+            return Err(format!(
+                "unsafe control socket fallback directory {}: {reason}",
+                root.display()
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn verify_existing_private_fallback_chain(
+        dir: &Path,
+        my_uid: u32,
+    ) -> Result<(), String> {
+        let fallback_root = unix_fallback_root_for_uid(my_uid);
+        let tmp_parent = fallback_root
+            .parent()
+            .ok_or_else(|| "control socket fallback root has no parent directory".to_string())?;
+        let tmp_meta = std::fs::metadata(tmp_parent).map_err(|e| {
+            format!(
+                "cannot stat control socket fallback parent {}: {e}",
+                tmp_parent.display()
+            )
+        })?;
+        if let Some(reason) = crate::sandbox::parent_refusal(&tmp_meta, my_uid) {
+            return Err(format!(
+                "unsafe control socket fallback parent {}: {reason}",
+                tmp_parent.display()
+            ));
+        }
+        let root_meta = std::fs::symlink_metadata(&fallback_root).map_err(|e| {
+            format!(
+                "cannot stat control socket fallback directory {}: {e}",
+                fallback_root.display()
+            )
+        })?;
+        if let Some(reason) = crate::sandbox::root_refusal(&root_meta, my_uid) {
+            return Err(format!(
+                "unsafe control socket fallback directory {}: {reason}",
+                fallback_root.display()
+            ));
+        }
+        if dir != fallback_root {
+            let dir_meta = std::fs::symlink_metadata(dir).map_err(|e| {
+                format!(
+                    "cannot stat control socket fallback directory {}: {e}",
+                    dir.display()
+                )
+            })?;
+            if let Some(reason) = crate::sandbox::root_refusal(&dir_meta, my_uid) {
+                return Err(format!(
+                    "unsafe control socket fallback directory {}: {reason}",
+                    dir.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn ensure_private_socket_dir(dir: &Path, my_uid: u32) -> Result<(), String> {
+        let fallback_root = unix_fallback_root_for_uid(my_uid);
+        if dir == fallback_root {
+            return ensure_private_fallback_dir(dir, my_uid);
+        }
+        if dir.parent() == Some(fallback_root.as_path()) {
+            ensure_private_fallback_dir(&fallback_root, my_uid)?;
+            return ensure_private_fallback_dir(dir, my_uid);
+        }
+
         if let Ok(meta) = std::fs::symlink_metadata(dir) {
             if meta.file_type().is_symlink() {
                 return Err(format!(
@@ -1241,6 +1475,7 @@ mod unix_ipc {
         handle: Arc<ControlHandle>,
         mut shutdown_rx: watch::Receiver<bool>,
     ) -> Result<(), String> {
+        validate_unix_socket_path_len(&sock_path)?;
         let my_uid = current_process_uid().await?;
         let parent = sock_path
             .parent()
@@ -1339,7 +1574,14 @@ mod unix_ipc {
         sock_path: &Path,
         req: &ControlRequest,
     ) -> Result<ControlResponse, String> {
+        validate_unix_socket_path_len(sock_path)?;
         let my_uid = current_process_uid().await?;
+        let fallback_root = unix_fallback_root_for_uid(my_uid);
+        if let Some(parent) = sock_path.parent() {
+            if parent == fallback_root || parent.parent() == Some(fallback_root.as_path()) {
+                verify_existing_private_fallback_chain(parent, my_uid)?;
+            }
+        }
         let meta = std::fs::symlink_metadata(sock_path).map_err(|e| {
             format!(
                 "cannot stat worker control socket {}: {e}",
@@ -1960,7 +2202,8 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let sock_dir = dir.path().join("priv");
-        let sock = sock_dir.join("worker.control.sock");
+        let sock = unix_socket_path_for_dir(&sock_dir, Some("worker"));
+        let actual_sock_dir = sock.parent().unwrap().to_path_buf();
         let handle = test_handle(WorkerLimitsConfig::default(), None);
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -1983,7 +2226,11 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(sock.exists(), "socket must exist");
-        let dir_mode = std::fs::metadata(&sock_dir).unwrap().permissions().mode() & 0o777;
+        let dir_mode = std::fs::metadata(&actual_sock_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         let sock_mode = std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
         assert_eq!(dir_mode, 0o700);
         assert_eq!(sock_mode, 0o600);
@@ -2039,12 +2286,16 @@ mod tests {
         }
 
         // Symlink refusal check.
-        let link = sock_dir.join("evil.link.sock");
+        let link = actual_sock_dir.join("evil.link.sock");
         std::os::unix::fs::symlink(&sock, &link).unwrap();
-        let err = send_control_request(&ControlEndpoint::UnixSocket(link), &ControlRequest::Status)
-            .await
-            .unwrap_err();
+        let err = send_control_request(
+            &ControlEndpoint::UnixSocket(link.clone()),
+            &ControlRequest::Status,
+        )
+        .await
+        .unwrap_err();
         assert!(err.contains("symlink"), "unexpected error: {err}");
+        let _ = std::fs::remove_file(&link);
 
         let _ = shutdown_tx.send(true);
         srv.await.unwrap().unwrap();
@@ -2445,5 +2696,235 @@ mod tests {
         let d1 = "mon-fri 18:00-08:00; sat-sun 00:00-24:00";
         assert!(validate_hours_window(d1).is_ok());
         assert!(crate::limits::HoursSchedule::parse(d1).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_control_socket_falls_back_when_preferred_dir_exceeds_sun_len() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut long_dir = tmp
+            .path()
+            .join("ox-long-ctrl-0123456789abcdef0123456789abcdef");
+        while long_dir.as_os_str().as_bytes().len() < 86 {
+            long_dir = long_dir.join("0123456789abcdef");
+        }
+        std::fs::create_dir_all(&long_dir).unwrap();
+
+        let uid = crate::sandbox::current_euid();
+        let fallback_root = unix_fallback_root_for_uid(uid);
+        let resolved = default_unix_socket_path_with(
+            Some("worker-long-dir"),
+            None,
+            Some(long_dir.as_os_str()),
+            None,
+        )
+        .expect("resolved path");
+        assert!(
+            resolved.starts_with(&fallback_root),
+            "expected fallback under {}, got {}",
+            fallback_root.display(),
+            resolved.display()
+        );
+        assert!(
+            unix_path_byte_len(&resolved) <= MAX_UNIX_SOCKET_PATH_BYTES,
+            "fallback path {} exceeded limit",
+            resolved.display()
+        );
+
+        let handle = test_handle(WorkerLimitsConfig::default(), None);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let srv_sock = resolved.clone();
+        let srv_handle = Arc::clone(&handle);
+        let srv = tokio::spawn(async move {
+            serve_control_endpoint(
+                ControlEndpoint::UnixSocket(srv_sock),
+                srv_handle,
+                shutdown_rx,
+            )
+            .await
+        });
+
+        for _ in 0..50 {
+            if resolved.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(resolved.exists(), "fallback socket must exist");
+        let parent_dir = resolved.parent().unwrap();
+        assert_eq!(
+            std::fs::metadata(&fallback_root)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(parent_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&resolved).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let ep = ControlEndpoint::UnixSocket(resolved.clone());
+        assert!(matches!(
+            send_control_request(&ep, &ControlRequest::Status)
+                .await
+                .unwrap(),
+            ControlResponse::Status { .. }
+        ));
+        assert!(matches!(
+            send_control_request(
+                &ep,
+                &ControlRequest::Pause {
+                    until_epoch_ms: None,
+                    reason: Some("sun-len".into()),
+                }
+            )
+            .await
+            .unwrap(),
+            ControlResponse::Ok { .. }
+        ));
+        assert!(matches!(
+            send_control_request(&ep, &ControlRequest::Resume)
+                .await
+                .unwrap(),
+            ControlResponse::Ok { .. }
+        ));
+        assert_eq!(
+            discover_control_worker_name_in_dir(&long_dir, uid).unwrap(),
+            Some("worker-long-dir".to_string())
+        );
+
+        let _ = shutdown_tx.send(true);
+        srv.await.unwrap().unwrap();
+        assert!(!resolved.exists(), "fallback socket must clean up");
+        assert!(
+            !parent_dir.exists(),
+            "empty fallback hash dir must clean up"
+        );
+
+        // An 85-char worker name exceeds SUN_LEN even in the per-dir fallback and hashes under /tmp/oxs-<uid>/.
+        let long_name = "w".repeat(85);
+        let hashed = unix_socket_path_for_dir_with_uid(&long_dir, Some(&long_name), uid);
+        assert_eq!(hashed.parent(), Some(fallback_root.as_path()));
+        assert!(
+            unix_path_byte_len(&hashed) <= 57,
+            "hashed socket {} unexpectedly long ({} bytes)",
+            hashed.display(),
+            unix_path_byte_len(&hashed)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_control_socket_explicit_overlong_path_reports_limit_clearly() {
+        let overlong = PathBuf::from(format!("/tmp/{}.sock", "a".repeat(110)));
+        assert_eq!(unix_path_byte_len(&overlong), 120);
+        let limit_str = MAX_UNIX_SOCKET_PATH_BYTES.to_string();
+
+        let (_, shutdown_rx) = watch::channel(false);
+        let srv_err = serve_control_endpoint(
+            ControlEndpoint::UnixSocket(overlong.clone()),
+            test_handle(WorkerLimitsConfig::default(), None),
+            shutdown_rx,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            srv_err.contains("120")
+                && srv_err.contains(&limit_str)
+                && srv_err.contains("SUN_LEN")
+                && !srv_err.contains("os error 63"),
+            "unexpected server limit error: {srv_err}"
+        );
+
+        let cli_err = send_control_request(
+            &ControlEndpoint::UnixSocket(overlong),
+            &ControlRequest::Status,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            cli_err.contains("120")
+                && cli_err.contains(&limit_str)
+                && cli_err.contains("SUN_LEN")
+                && !cli_err.contains("os error 63"),
+            "unexpected client limit error: {cli_err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_fallback_dir_enforces_sandbox_owner_and_mode_checks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let uid = crate::sandbox::current_euid();
+
+        // (a) World-writable parent without sticky bit (0o777) -> refused (`sticky bit`).
+        let open_parent = tmp.path().join("open-parent");
+        std::fs::create_dir(&open_parent).unwrap();
+        std::fs::set_permissions(&open_parent, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let err_parent =
+            unix_ipc::ensure_private_fallback_dir(&open_parent.join("oxs"), uid).unwrap_err();
+        assert!(
+            err_parent.contains("sticky bit"),
+            "unexpected: {err_parent}"
+        );
+
+        // (b) Symlink at target -> refused (`symbolic link`).
+        let priv_parent = tmp.path().join("priv-parent");
+        std::fs::create_dir(&priv_parent).unwrap();
+        std::fs::set_permissions(&priv_parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let real_dir = tmp.path().join("real");
+        std::fs::create_dir(&real_dir).unwrap();
+        let link_target = priv_parent.join("symlink-oxs");
+        std::os::unix::fs::symlink(&real_dir, &link_target).unwrap();
+        let err_link = unix_ipc::ensure_private_fallback_dir(&link_target, uid).unwrap_err();
+        assert!(err_link.contains("symbolic link"), "unexpected: {err_link}");
+
+        // (c) Regular file at target -> refused (`not a directory`).
+        let file_target = priv_parent.join("file-oxs");
+        std::fs::write(&file_target, b"x").unwrap();
+        let err_file = unix_ipc::ensure_private_fallback_dir(&file_target, uid).unwrap_err();
+        assert!(
+            err_file.contains("not a directory"),
+            "unexpected: {err_file}"
+        );
+
+        // (d) Pre-existing 0o755 dir at target -> refused (`700`) without chmodding it.
+        let broad_target = priv_parent.join("broad-oxs");
+        std::fs::create_dir(&broad_target).unwrap();
+        std::fs::set_permissions(&broad_target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err_mode = unix_ipc::ensure_private_fallback_dir(&broad_target, uid).unwrap_err();
+        assert!(err_mode.contains("700"), "unexpected: {err_mode}");
+        assert_eq!(
+            std::fs::symlink_metadata(&broad_target)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755,
+            "existing broad directory must never be chmodded"
+        );
+
+        // (e) Missing dir under a private (0o700) parent -> created with mode 0o700 and succeeds.
+        let clean_target = priv_parent.join("clean-oxs");
+        unix_ipc::ensure_private_fallback_dir(&clean_target, uid).unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&clean_target)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
     }
 }

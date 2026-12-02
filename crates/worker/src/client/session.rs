@@ -739,21 +739,30 @@ impl WorkerClient {
             self.probe_refresh_notify.notify_one();
         }
 
-        let cached = *self
-            .cached_limit_probes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let (host_cpu_pct, battery, metered) = {
+            let mut guard = self
+                .cached_limit_probes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let cpu = if need_cpu {
+                guard.host_cpu_pct.take()
+            } else {
+                guard.host_cpu_pct = None;
+                None
+            };
+            (cpu, guard.battery, guard.metered)
+        };
         let sample = crate::limits::LimitSample {
             now: std::time::Instant::now(),
             local_now: self.local_clock.local_now(),
-            host_cpu_pct: if need_cpu { cached.host_cpu_pct } else { None },
+            host_cpu_pct,
             battery: if need_battery {
-                cached.battery
+                battery
             } else {
                 crate::limits::BatteryStatus::Unknown
             },
             metered: if need_metered {
-                cached.metered
+                metered
             } else {
                 crate::limits::MeteredStatus::Unknown
             },
