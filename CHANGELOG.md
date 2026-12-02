@@ -6,6 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Fixed
+- Windows worker isolation handle lifetimes & Win32 buffer alignment (`D6`): guarded `HWINSTA` / `HDESK` creation with an RAII `ScopedWin32Handle` (`CloseWindowStation` / `CloseDesktop`) and `OpenProcessToken` with `OwnedHandle` so setup failures never leak handles, restored modified workspace DACLs on early AppContainer setup failure, allocated `usize`-aligned buffers with checked struct lengths for `TOKEN_USER` / `TOKEN_DEFAULT_DACL` / `PROC_THREAD_ATTRIBUTE_LIST`, and replaced unchecked `as u32` ACL/capability/path length casts with checked `u32::try_from`.
 - Master retry backoff & timestamps (`D6`): clamped `RetryPolicy::calculate_backoff` exponent/multiplier so high attempts or non-positive/NaN multipliers saturate instead of wrapping `i32` or yielding `NaN`, and replaced negative-clock `timestamp() as u64` casts across `rusty_grid_master` with `now_utc_secs` / `clamp_utc_timestamp`.
 
 ## [0.4.7] - 2026-12-02

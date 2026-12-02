@@ -1,6 +1,6 @@
 //! AppContainer child process creation, restricted LUA token handling, and stdio pipes.
 
-use super::acl::{explicit_access, OwnedSid};
+use super::acl::{alloc_aligned_win32_buf, checked_win32_struct_len, explicit_access, OwnedSid};
 use super::path::to_wide;
 use super::WINDOWS_SPAWN_LOCK;
 use std::collections::BTreeMap;
@@ -101,14 +101,23 @@ unsafe fn apply_current_user_owner_and_default_dacl(token: HANDLE, user_sid: PSI
     if needed == 0 {
         return;
     }
-    let mut buf = vec![0u8; needed as usize];
+    let mut buf = alloc_aligned_win32_buf(needed as usize);
+    let buf_bytes = buf.len() * std::mem::size_of::<usize>();
+    let Ok(cap_u32) = u32::try_from(buf_bytes) else {
+        return;
+    };
     if GetTokenInformation(
         token,
         TokenDefaultDacl,
         buf.as_mut_ptr() as *mut core::ffi::c_void,
-        needed,
+        cap_u32,
         &mut needed,
     ) == 0
+    {
+        return;
+    }
+    if checked_win32_struct_len::<TOKEN_DEFAULT_DACL>(needed, buf_bytes, "TOKEN_DEFAULT_DACL")
+        .is_err()
     {
         return;
     }
@@ -585,10 +594,12 @@ pub(super) fn spawn_with_security_capabilities(
                 let _ =
                     InitializeProcThreadAttributeList(std::ptr::null_mut(), 2, 0, &mut attr_size);
             }
-            let mut attr_buf = vec![0u8; attr_size.max(64)];
+            let mut attr_buf = alloc_aligned_win32_buf(attr_size.max(64));
+            attr_size = attr_buf.len() * std::mem::size_of::<usize>();
             let attr_list = attr_buf.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
-            // SAFETY: `attr_buf` allocates `attr_size.max(64)` writable bytes (aligned by the system
-            // allocator) matching `attr_size`, and `attr_list` is freed via `DeleteProcThreadAttributeList`.
+            // SAFETY: `attr_buf` is `usize`-aligned with `attr_size` writable bytes (at least
+            // the queried size and >= 64 bytes), and `attr_list` is freed via
+            // `DeleteProcThreadAttributeList` below.
             if unsafe { InitializeProcThreadAttributeList(attr_list, 2, 0, &mut attr_size) } == 0 {
                 Some(io::Error::last_os_error())
             } else {
