@@ -239,6 +239,7 @@ Recounted on 2026-12-02 from the rows with pull request 500 (TEST-103 Partial, a
 Recounted on 2026-12-02 from the rows with BUG-43 Implemented (after pull requests 486 and 500): 316 items, 214 Implemented, 19 Partial and 83 Planned; 15 open items are In and 87 are Out.
 Recounted on 2026-12-02 from the rows with pull request 524 (BUG-42 Implemented, after pull request 522): 317 items, 215 Implemented, 19 Partial and 83 Planned; 15 open items are In and 87 are Out.
 Recounted on 2026-12-02 from the rows with pull request 525 (TEST-105 Implemented, after pull requests 522 and 524): 318 items, 216 Implemented, 19 Partial and 83 Planned; 15 open items are In and 87 are Out.
+Recounted on 2026-12-02 from the rows with pull request 513 (TEST-104 Partial, after pull request 525): 318 items, 216 Implemented, 20 Partial and 82 Planned; 15 open items are In and 87 are Out.
 "Pull requests" lists them by number, "(open)" marks one
 that is not merged yet, and "(design)" marks a design record that builds nothing.
 "Line" places an open item against the stop line of
@@ -365,7 +366,7 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | TEST-100 | CI `endurance (loopback)`: `endurance.py soak` fails in `run_soak` with `AttributeError: 'SoakCluster' object has no attribute 'leftover_pids'` | P1 | S | TEST-26 |  | Implemented |  |  |
 | TEST-102 | CI `endurance (loopback)`: `4_probe_p99` fails on shared-runner single-sample jitter (`67.4 -> 330.9 ms` across `14`/`16` probes) | P1 | S | TEST-26 |  | Implemented |  |  |
 | TEST-103 | CI `endurance (loopback)`: `4_probe_p99` still fails after TEST-102 on two isolated `~400 ms` probes among `160` late probes | P2 | S | TEST-102 |  | Partial | In | (open) |
-| TEST-104 | Windows CI: `test_a_task_cannot_signal_or_inspect_foreign_processes` gets no output from its PowerShell task within the capped `35 s` | P2 | S | TEST-69 |  | Planned | In |  |
+| TEST-104 | Windows CI: `test_a_task_cannot_signal_or_inspect_foreign_processes` gets no output from its PowerShell task within the capped `35 s` | P2 | S | TEST-69 |  | Partial | In |  |
 | TEST-105 | Windows: 8 `e2e_opaque_suite` speed-calibration and repeatable-straggler tests flake under parallel load | P2 | S |  |  | Implemented |  |  |
 | DOC-1 | Correct false status claims | P1 | M | INT-4 |  | Implemented |  | 60 |
 | DOC-2 | Remove unbacked performance numbers | P1 | S | INT-4 |  | Implemented |  | 61 |
@@ -1199,6 +1200,24 @@ The standard in `docs/README.md` requires "only what the code does". These items
   `fs: task did not start: [] (stderr: Task timed out after 35s)`; the other `30` tests of the binary passed.
   The task printed nothing, not even `TASK_STARTED`, and stderr was empty. This is the first failure of the
   job in `52` `ci.yml` runs on `master` since `2026-11-24T00:00:00Z`.
+  - **2026-12-01 Windows 11 reproduction & timing study** (`RUSTY_GRID_REQUIRE_APPCONTAINER=1`, non-elevated,
+    14 physical / 20 logical cores, clean trees):
+    - Baseline clean `origin/master` (`abe9f283`, `git status --porcelain` empty): `50/50` passed alone
+      (`wall 2.672–3.844 s`, median `3.172 s`, `0` hangs) and `50/50` passed under `4` Python CPU busy loops
+      (`wall 3.203–3.984 s`, median `3.703 s`, `0` hangs).
+    - Fix commit `2832f943` (branch `win/test-104-windows-isolation-timeout`, `60 -> 35 s` clamp removed in
+      `win_task`/`win_cmd_task`, `[timing]` prints `to_task_started` and `total` ms): `50/50` passed alone
+      (`0` hangs; `to_task_started` p50 / p95 / max: `fs` `189 / 365 / 421 ms`, `fs+net` `148 / 242 / 5696 ms`,
+      `off` `113 / 223 / 1926 ms`; total task ms p50 / max: `fs` `331 / 700 ms`, `fs+net` `290 / 6000 ms`,
+      `off` `249 / 2148 ms`) and `50/50` passed under `4` Python CPU busy loops (`0` hangs; `to_task_started`
+      p50 / p95 / max: `fs` `217 / 267 / 276 ms`, `fs+net` `170 / 212 / 221 ms`, `off` `134 / 174 / 182 ms`;
+      total task ms p50 / max: `fs` `371 / 464 ms`, `fs+net` `336 / 417 ms`, `off` `288 / 371 ms`).
+    - **Cause:** Slow PowerShell cold start, not an AppContainer hang (`0` hangs across `200/200` runs / `600`
+      PowerShell spawns). Even on an idle 14-core Windows 11 desktop, time to `TASK_STARTED` spiked `38×`
+      (`148 -> 5696 ms`, finishing the rest of the task in `304 ms`) under `fs+net` and `17×`
+      (`113 -> 1926 ms`) under `off`. On a loaded 4-vCPU `windows-latest` runner executing all `31` isolation
+      tests in parallel, the silent `60 -> 35 s` clamp in `win_task`/`win_cmd_task` (added in `63828123`)
+      terminated a slow PowerShell start before `TASK_STARTED` was printed.
 - **Problem:** The test asks `win_task` for `60 s`, and `win_task` silently caps a request of exactly `60`
   to `35 s`. A PowerShell start inside a fresh AppContainer profile with a private desktop on a starved
   runner can take that long, so the test decides on a wall-clock window (the lesson of TEST-36 to TEST-38).
@@ -1211,7 +1230,9 @@ The standard in `docs/README.md` requires "only what the code does". These items
   3. If a run hangs past `90 s`, it is a BUG in the Windows isolation start-up: capture the process tree and
      file it.
 - **Done when:** The cause is written here, the test passes `50/50` under busy loops on Windows 11, and the
-  next `20` `workspace tests (windows-latest)` jobs on `master` pass.
+  next `20` `workspace tests (windows-latest)` jobs on `master` pass. (Steps 1–2 and `50/50` under busy loops
+  done on `2026-12-01`; stays `Partial | In` pending `20` passing `workspace tests (windows-latest)` jobs on
+  `master` after merge.)
 
 ### AND-1: Make the Android app build
 
@@ -3741,3 +3762,4 @@ Add one dated line per finished item, newest last.
 - 2026-12-01: BUG-43 Implemented (`win/bug-43-windows-startup-cpu-false-hold`, claim `claims/item/BUG-43__win__20261201T170637584395Z__29d65fba.json`, text in `docs/BACKLOG-ARCHIVE.md`): reproduced `7/9` live Windows 11 starts (`306bdac3` and merged `origin/master` `0c055780`) booting directly into `state=held ("host cpu above limit")` (`74.5–100.0%` reported on idle `10–23%` host) because `WorkerTreeCpuSampler::sample_external_cpu_pct` (`crates/worker/src/limits.rs`) polled `sysinfo` `< 1 ms` after `WorkerTreeCpuSampler::new()` (below `sysinfo::MINIMUM_CPU_UPDATE_INTERVAL = 200 ms`) and `sync_and_evaluate_limits` (`crates/worker/src/client/session.rs`) copied `cached_limit_probes.host_cpu_pct` without `.take()`. Tracked `last_cpu_refresh: Instant` in `WorkerTreeCpuSampler` (returning `None` before `MINIMUM_CPU_UPDATE_INTERVAL`) and consumed `cached_limit_probes.host_cpu_pct` via `.take()`; verified two failing-first unit tests (`tree_cpu_sampler_skips_startup_sample_before_minimum_cpu_update_interval` and `sync_and_evaluate_limits_consumes_cached_cpu_sample_once`), `limits::tests` (`18/18`), `net9b_contributor_limits` (`7/7`), `net9a_contributor_controls` (`2/2`), workspace `clippy --all-targets -- -D warnings`, `fmt`, and `10/10` consecutive live Windows 11 worker starts (`--local-max-cpu-pct 45`, `0` false holds).
 - 2026-12-01: TEST-105 Implemented (`win/test-105-opaque-suite-flakes`, claim `claims/item/TEST-105__win__20261201T153155133452Z__e47c18ae.json`, text in `docs/BACKLOG-ARCHIVE.md`): reproduced all 8 Windows parallel-load flakes in `crates/cli/tests/e2e_opaque_suite.rs` (`0/5` passing on `origin/master` `0eea9324` under 4 CPU busy loops: `f6_t1_workers_json_shows_speed_tag`, `f6_t1_dashboard_exposes_worker_speed`, `t3_f4_f6_dashboard_and_cli_speed_surface_consistency`, `f6_t1_speed_aware_batch_steering_m1`, `s3_heterogeneous_speed_and_repeatable_straggler_pipeline_e2e`, `f5_t2_repeatable_under_10s_never_duplicated`, `f5_t1_repeatable_sibling_failure_tolerated`, `f5_t2_repeatable_10pct_cluster_slot_copy_cap`). Warmed shells with worker-unique `TaskKey`s (`warm_sh`), replaced `$(cat mode.txt)` subshell forks with POSIX builtin `read -r d < mode.txt` (`SPEED_SH`), scaled `w-slow`'s synthetic sleep from `w-fast`'s observed `SpeedBook` EMA (`prime_sh_ema` / `prime_pair_scaled`), replaced racy `block_fast(..., 2|3)` / `sleep 12` blockers with `sub_while_fast_blocked` (block `sleep 60`, `wait_run` on target, cancel blocker), synchronized `f5_t1_repeatable_sibling_failure_tolerated` via marker files (`SPEC_STARTED` / `SLOW_DONE`) with a fast `$HOME/primed` gate, and gave straggler waiters `STRAG_TO` (`90 s`) plus command args on timeout; verified `10/10` consecutive parallel runs of all 8 targets + 3 siblings (`110/110`, wall `18.88–27.31 s`, median `19.87 s`) under 4 CPU busy loops plus full `e2e_opaque_suite` (`95/95`).
 - 2026-12-02: Release 0.4.7 prepared (no wire change: protocol 10, store format 4): Windows USB kit developer toolset (TOOL-1, TOOL-3 to TOOL-5; pull requests 477 and 479), contributor controls (NET-9a #478, NET-9b #481, guide/reference #523), whole-run --wait-secs budget (BUG-36 #486), worker control socket and startup CPU fixes (BUG-42 #524, BUG-43 #522), dependency updates (tokio-tungstenite 0.29 #503, curve25519-dalek 5.1.0 / RUSTSEC-2026-0620 #517, snow 0.10.2 / RUSTSEC-2026-0626 #521), TEST-25 3-machine soak record (#499), TEST-103 (#500), and TEST-105 (#525).
+- 2026-12-01: TEST-104 Partial (`win/test-104-windows-isolation-timeout`): reproduced `0` hangs across `200/200` Windows 11 runs (`RUSTY_GRID_REQUIRE_APPCONTAINER=1`: `50` alone + `50` under `4` busy loops on clean `abe9f283`, and `50` alone + `50` under `4` busy loops on `2832f943`), while observing real PowerShell startup spikes up to `5696 ms` (`fs+net`, `38×` median `148 ms`) and `1926 ms` (`off`, `17×` median `113 ms`) even on an idle desktop; removed the silent `60 -> 35 s` timeout clamp in `win_task`/`win_cmd_task` (`crates/worker/tests/test_feat3_os_isolation.rs`) and added `[timing]` prints for `to_task_started` and `total` ms without asserting a wall-clock window. Stays `Partial | In` pending `20` green `workspace tests (windows-latest)` jobs on `master`.
