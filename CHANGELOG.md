@@ -5,6 +5,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.4.8] - TBD (Draft)
+
+A feature and reliability release with no wire change: `0.4.8` still speaks protocol 10 with the one-version window of `0.4.0`, uses the same master store format (4), and mixes freely with `0.4.0` through `0.4.7`. Versions stay `0.4.7` in this draft branch until the remaining Phase 2 `TEAM` PRs merge; pending items below will be promoted or dropped before final `[COORD-MERGE]`.
+
+### Upgrading from 0.4.7
+
+- Replace the `oxideswarm` binaries in any order; no clean cluster stop, wire migration, or master store migration is needed.
+- Repositories using multi-agent coordination on a shared plan should commit `.oxideswarm/plan.toml` on `master` before running `oxideswarm plan ...` or `oxideswarm verify`.
+
+### Added
+- Shared team plan (`TEAM-1`, pending `#475`, [design 0111](docs/design/0111-team-plan-leases-and-verify-gate.md)): `.oxideswarm/plan.toml`, `oxideswarm plan check|status`, and MCP `plan_snapshot` (30-line status snapshot).
+- Task claims and path leases (`TEAM-2`, pending `#480`): git-ref task claims and path leases, worktree helpers, `oxideswarm plan claim|release|check-diff`, and MCP claim/lease tools (`Q100`).
+- Fail-closed verification gate (`TEAM-3`, pending `#482`): `oxideswarm verify` and MCP `verify` sync an isolated worktree onto the target base commit, run configured verification profiles, and return compact failure JSON.
+- Verification circuit breaker (`TEAM-4`, pending `#484`): trips after three identical verification failures and emits a notice for the person.
+- Person-merged PR flow and first wave plan (`TEAM-5`, pending `#483` and `#485`): `oxideswarm pr` body builder from verify records and `.oxideswarm/plan.toml` wave 1 plan.
+- Usable VRAM scheduling (`FEAT-9b`, pending `#512` and `#514`, [design 0067](docs/design/0067-multi-node-llm-serving-and-admission.md)): macOS Apple Silicon (Metal) and Windows (DXGI) usable-VRAM probing and scheduling headroom.
+- Developer tool packs (`TOOL-2`, pending `#515`, [design 0110](docs/design/0110-tools-on-kit-machines.md), `[COORD-MERGE]`): portable tool packs delivered to workers as cached blobs.
+
+### Changed
+- Packaging (`ECO-5`, pending `#520`, `[COORD-MERGE]`): Homebrew formula and OCI container image packaging definitions.
+- Reference and first-use guides (`ADOPT-4` and `D5`):
+  - Merged (`#491`): added `docs/guides/test-matrix-on-the-grid.md` (`submit --matrix`) and linked it in `docs/README.md`.
+  - Pending: `docs/guides/batch-files-on-windows.md` (`#490`), `docs/guides/python-script-on-a-chosen-machine.md` (`#493`), and missing runtime/test environment variable entries in `docs/reference.md` (`#527`).
+
+### Fixed
+- Contributor local-hold status (`BUG-44`, pending `#526`): workers that hold locally (`--local-max-cpu-pct` / schedule / budget) or idle-pause announce hold state promptly instead of waiting for a task refusal.
+- Windows AppContainer signal test (`TEST-104`, pending `#513`): stabilized `test_a_task_cannot_signal_or_inspect_foreign_processes` output under Windows AppContainer sandboxes.
+- Input validation, bounds, and arithmetic safety (`D6`, pending): `agent_mesh` bridge validation (`#528`), `rusty_grid_worker` pause deadline and backoff saturation (`#529`), `rusty_grid_core` lease/discovery timestamps (`#530`, `[COORD-MERGE]`), `rusty_grid_cli` SWRR `i128` shard weights (`#531`), `rusty_grid_master` backoff/timestamp clamping (`#533`), and `rusty_grid_cli` `ExitCode`/MCP `u32` bounds (`#534`).
+
 ## [0.4.7] - 2026-12-02
 
 A patch release with no wire change: it still speaks protocol 10 with the one-version window of `0.4.0`, uses the same master store format (4), and mixes freely with `0.4.0` to `0.4.6`. It adds the developer toolset for Windows USB kit machines (`TOOL-1`, `TOOL-3` to `TOOL-5`), contributor controls (`NET-9a`, `NET-9b`), the whole-run `--wait-secs` budget (`BUG-36`), the `BUG-42` and `BUG-43` worker fixes, dependency security updates (`RUSTSEC-2026-0620`, `RUSTSEC-2026-0626`), the `TEST-25` 3-machine LAN TCP soak record, and test fixes (`TEST-103`, `TEST-105`).
