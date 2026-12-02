@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 - Master retry backoff & timestamps (`D6`): clamped `RetryPolicy::calculate_backoff` exponent/multiplier so high attempts or non-positive/NaN multipliers saturate instead of wrapping `i32` or yielding `NaN`, and replaced negative-clock `timestamp() as u64` casts across `rusty_grid_master` with `now_utc_secs` / `clamp_utc_timestamp`.
+- Windows USB setup kit external-disk detection (`USB-1`, [design 0053](docs/design/0053-usb-setup-kit.md)): `packaging/usb/install.ps1` (`Test-InstallDrive`) now queries non-elevated Windows Storage WMI (`MSFT_Partition`/`MSFT_Disk.BusType`) and checks `Win32_DiskDrive.MediaType` so UASP USB SSDs (which report `InterfaceType=SCSI`), external Thunderbolt/eSATA enclosures, FireWire/SD/MMC drives, and file-backed virtual disks are refused as install targets, with standard-user Windows test coverage for both bus detection and the three `.cmd` launchers.
 
 ## [0.4.7] - 2026-12-02
 
