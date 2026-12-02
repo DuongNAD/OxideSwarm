@@ -99,7 +99,7 @@ stages with an exit check each; its Stage 1 is Phase 19 of [BACKLOG.md](BACKLOG.
   (TEST-70 to TEST-72, TEST-75 and TEST-76 did not land), `0.4.6` is the stability release: the exit
   check of Q80 as revised by Q103 holds, with BUG-40 and BUG-41 and the test items TEST-86 to TEST-102,
   and `0.4.7` (draft) adds the Windows USB kit developer toolset (TOOL-1, TOOL-3 to TOOL-5) and
-  contributor controls (NET-9a, with NET-9b pending) with no wire change.
+  contributor controls (NET-9a and NET-9b) with no wire change.
   Stability releases with no wire change
   continue as `0.4.x` (Q80). `0.5.0` is the protocol 11 release for coding agents and machines working on one
   project: bet A of design 0056 with the shared plan, path leases, verify gate and grid mailbox of design 0111
@@ -126,7 +126,7 @@ stages with an exit check each; its Stage 1 is Phase 19 of [BACKLOG.md](BACKLOG.
 
 ## Where the project stands
 
-Release `0.4.7` is prepared (draft) at protocol 10 (store format 4, no wire change) following the `0.4.6` stability release on 2026-11-28 (Q80/Q103), adding the Windows USB kit developer toolset (`TOOL-1`, `TOOL-3` to `TOOL-5`) and contributor controls (`NET-9a`, with `NET-9b` pending) (earlier snapshot: `master` `e25d0ce` on 2026-11-17, release 0.3.0 plus protocol 10 with the extension slot of PROTO-3 and one-version window of PROTO-4). This is the only roadmap of the project (DOC-10). [BACKLOG.md](BACKLOG.md) holds the items and their status, and section 5 of `PROJECT.md` links here.
+Release `0.4.7` is prepared (draft) at protocol 10 (store format 4, no wire change) following the `0.4.6` stability release on 2026-11-28 (Q80/Q103), adding the Windows USB kit developer toolset (`TOOL-1`, `TOOL-3` to `TOOL-5`) and contributor controls (`NET-9a` and `NET-9b`) (earlier snapshot: `master` `e25d0ce` on 2026-11-17, release 0.3.0 plus protocol 10 with the extension slot of PROTO-3 and one-version window of PROTO-4). This is the only roadmap of the project (DOC-10). [BACKLOG.md](BACKLOG.md) holds the items and their status, and section 5 of `PROJECT.md` links here.
 
 ### What works
 
@@ -164,7 +164,7 @@ Each row is a limit a user meets today, and the item that removes it.
 
 ## Releases
 
-The state on 2026-12-01. A release takes what is merged: a wire change ships within 48 hours of its
+The state on 2026-12-02. A release takes what is merged: a wire change ships within 48 hours of its
 merge ([design 0076](design/0076-protocol-compatibility-and-release-train.md), D1), so a release
 number does not fix its content in advance.
 
@@ -178,7 +178,7 @@ number does not fix its content in advance.
 | `0.4.4` | The Windows USB kit: the folder menu, uninstall of older kits, the worker check, and `-Isolation fs` with `--workspaces` (BUG-29 to BUG-32); the Windows workspace root refuses junctions and symbolic links in every folder from home down and hard-linked marker or lock files (SEC-17); the run summary of `submit --wait` (ADOPT-2); build provenance for every archive (LV-5); `ox-mode dev cluster` on OS-picked ports (TEST-52) and test fixes (TEST-29, TEST-31, TEST-55, TEST-56) | Released on 2026-11-19, no wire change | Nothing |
 | `0.4.5` | The Windows USB kit update replaces a running worker's binary and the uninstall prompt names the folder (BUG-38); macOS available RAM read correctly with `sysinfo` 0.38 and `doctor` probes without a RAM floor (BUG-37); macOS task spawns serialised (BUG-35) and the worker supervisor fixes BUG-33 and BUG-34; the printed Windows `icacls` remedy (BUG-39); Windows tasks without console windows (TEST-88); install scripts (ADOPT-3); client-side `submit --matrix` and `shard` (AX-1, AX-2 Partial), process-task checkpoints (FEAT-5), Agent Mesh verified delivery (MESH-2, MESH-3), 3D routing (3D-2, 3D-3); endurance harness and records (TEST-24 to TEST-26) and test fixes (TEST-57 to TEST-99; TEST-70 to TEST-72, TEST-75 and TEST-76 did not land) | Released on 2026-11-25, no wire change | Nothing |
 | `0.4.6` | Stability, the second goal of Phase 12 of [BACKLOG.md](BACKLOG.md): the open test items (TEST-86, TEST-90, TEST-93, TEST-95, TEST-100, TEST-101), TEST-26 green, BUG-40 and BUG-41 | Released on 2026-11-28 at protocol 10 (release pull request; no wire change, store format 4) | Nothing |
-| `0.4.7` | Machines set up from a USB kit take every task kind, and their owners control them: the developer toolset of [design 0110](design/0110-tools-on-kit-machines.md) (TOOL-1, TOOL-3, TOOL-4, TOOL-5) and the contributor controls of design 0113 (pull request 472) (NET-9a, NET-9b); the TEST-24 and TEST-25 records (Q103) | Prepared on 2026-12-01 at protocol 10 (draft release pull request; no wire change, store format 4; target ~2026-12-02, Q108) | Merge of open 0.4.7 pull requests (#517, #481, #486, #500), three consecutive green CI runs on master (Q108), and owner tag `v0.4.7` |
+| `0.4.7` | Machines set up from a USB kit take every task kind, and their owners control them: the developer toolset of [design 0110](design/0110-tools-on-kit-machines.md) (TOOL-1, TOOL-3, TOOL-4, TOOL-5) and the contributor controls of design 0113 (pull request 472) (NET-9a, NET-9b); the TEST-24 and TEST-25 records (Q103) | Prepared on 2026-12-02 at protocol 10 (draft release pull request; no wire change, store format 4; target ~2026-12-02, Q108) | Merge of open 0.4.7 pull requests (#522, #523, #524, #525), three consecutive green CI runs on master (Q108), and owner tag `v0.4.7` |
 | `0.4.8` | Several coding agents on one project without a wire change: TEAM-1 to TEAM-5 of [design 0111](design/0111-team-plan-leases-and-verify-gate.md) (shared plan and snapshot, path leases, verify gate, circuit breaker, merge flow) and the rest of AX-2; this project runs one wave on the plan | Planned for about 2026-12-04 (Q108). Prepared as draft pull requests | `0.4.7` |
 | `0.4.9` | The tray app of design 0112 (TRAY-1 to TRAY-3, and TRAY-4 when it needs no wire change): the worker in the background with its state in view, Pause, limits, first-run join and updates | Planned for about 2026-12-06 (Q108); it may merge into `0.4.8` if both are ready | `0.4.8` and NET-9a |
 | `0.5.0` | Coding agents and machines on one project (Q101): AX-1 to AX-3 and CACHE-1 of design 0056, TEAM-1 to TEAM-7 of [design 0111](design/0111-team-plan-leases-and-verify-gate.md), with protocol 11 for the grid mailbox (TEAM-6). The toolset of [design 0110](design/0110-tools-on-kit-machines.md) (TOOL-1 to TOOL-5) and TEAM-1 to TEAM-5 need no wire change and may ship in `0.4.x` first | Planned. AX-1 and the client part of AX-2 shipped in `0.4.5`; the TEAM and TOOL items are in the BACKLOG Index (`TOOL-1`, `TOOL-3` to `TOOL-5` merged for `0.4.7`) | `0.4.7`–`0.4.8` and the protocol 11 train (`0.4.6` stability release shipped on 2026-11-28) |

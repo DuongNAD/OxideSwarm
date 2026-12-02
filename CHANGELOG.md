@@ -5,28 +5,39 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-## [0.4.7] - 2026-12-01
+## [0.4.7] - 2026-12-02
 
-A patch release (draft preparation) with no wire change: it still speaks protocol 10 with the one-version window of `0.4.0`, uses the same master store format (4), and mixes freely with `0.4.0` to `0.4.6`. It adds the developer toolset for Windows USB kit machines (`TOOL-1`, `TOOL-3` to `TOOL-5`), contributor controls part a (`NET-9a`), the `tokio-tungstenite` `0.29` upgrade, and the `TEST-25` 3-machine LAN TCP soak record.
+A patch release (draft preparation) with no wire change: it still speaks protocol 10 with the one-version window of `0.4.0`, uses the same master store format (4), and mixes freely with `0.4.0` to `0.4.6`. It adds the developer toolset for Windows USB kit machines (`TOOL-1`, `TOOL-3` to `TOOL-5`), contributor controls (`NET-9a`, `NET-9b`), the whole-run `--wait-secs` budget (`BUG-36`), the `BUG-42` and `BUG-43` worker fixes, dependency security updates (`RUSTSEC-2026-0620`, `RUSTSEC-2026-0626`), the `TEST-25` 3-machine LAN TCP soak record, and test fixes (`TEST-103`, `TEST-105`).
 
 ### Upgrading from 0.4.6
 
 - Replace the binaries in any order; no clean stop is needed.
+- Upgrade the master before workers so `state:paused` hold-back for paused or locally limited workers takes effect immediately (`docs/design/0113-contributor-controls.md` D3.5; older masters still re-queue refused tasks cleanly without charging retries).
 - `scripts/install.sh` and `scripts/install.ps1` install `0.4.7` by default (`--version` picks another release).
 
 ### Added
-- Contributor controls, part a (`NET-9a`, design 0113, pull request 478): `oxideswarm worker pause|resume|status|limits` over a same-user local control endpoint, hand-back of running tasks within 5 s without charging retries, a master hold-back with `state:paused`, and `--no-gpu-tasks`. A bare `worker pause` finds the one worker control endpoint of a launcher-started worker. `doctor` reports a probe refused by a paused worker as a warning. The automatic limits are stored here and enforced by `NET-9b`.
+- Contributor controls, part a (`NET-9a`, [design 0113](docs/design/0113-contributor-controls.md), pull request 478): `oxideswarm worker pause|resume|status|limits` over a same-user local control endpoint, hand-back of running tasks within 5 s without charging retries, a master hold-back with `state:paused`, and `--no-gpu-tasks`. A bare `worker pause` finds the one worker control endpoint of a launcher-started worker. `doctor` reports a probe refused by a paused worker as a warning.
+- Contributor controls, part b (`NET-9b`, [design 0113](docs/design/0113-contributor-controls.md), pull request 481): automatic contributor resource limits enforced locally on `oxideswarm worker` (`--local-max-cpu-pct` host CPU cap excluding the worker's own task process trees with 30 s average and hysteresis, `--hours` weekly local wall-clock schedule, `--max-task-hours-per-day` private `daily-budget[.<name>].json` cap, `--no-tasks-on-battery`, `--no-tasks-on-metered`, and `--hold-ends-tasks`), persisted and updated live via `oxideswarm worker limits set`, `[worker]` keys in `rusty-grid.toml`, and `RUSTY_GRID_*` environment variables.
 - Developer toolset for Windows USB kit machines (`TOOL-1`, `TOOL-3` to `TOOL-5`, [design 0110](docs/design/0110-tools-on-kit-machines.md), pull requests 477 and 479): `rusty_grid_core` host probing for `python` (skipping WindowsApps and macOS CLT stubs), `make_kit.sh --toolset`, and Windows USB kit support bundling pinned private Python, Rust GNU toolchain, MinGW-w64, and MinGit with SHA-256 verification and backward-compatible `kit_format=0` install support.
 
 ### Changed
+- Whole-run wait budget of `submit --matrix`, `shard` and single-task `submit --wait` (`BUG-36`, pull request 486, no wire change): `--timeout-secs` / MCP `timeout_secs` is now only the per-task worker timeout (`TaskRequirements::timeout_secs`), and the client's whole-run wait budget is `--wait-secs` / MCP `wait_secs`. Without it the budget is `max(1, tasks) * max(1, timeout_secs) + 5` seconds (`DEFAULT_WAIT_MARGIN_SECS` is `5`; `tasks` is the placeable cells for `--matrix`, builders plus shards for `shard`, and `1` for `submit --wait`), so queued shards and cells no longer report `timed_out` at the per-task limit. `shard` runs the `--build-once` builders and the shards under one shared deadline. The default per-shard timeout rose from `60` s to `300` s (`DEFAULT_SHARD_TIMEOUT_SECS`); `--build-once` and `--workspace` keep `1800` s (`DEFAULT_BUILD_ONCE_TIMEOUT_SECS`), and `submit` keeps `60` s (`1800` s with `--workspace`). The default budget ignores master-side retries, so a run can report `timed_out (wait budget)` while the master still retries; pass `--wait-secs` to bound a large run. MCP `shard` `wait_secs` is no longer an alias of `timeout_secs`: a caller that passed only `wait_secs=N` now gets the default per-shard timeout plus an `N`-second whole-run budget.
 - Dependencies: upgrade `tokio-tungstenite` from `0.24` to `0.29` (adapting `Message::Text` / `Message::Binary` call sites to `Utf8Bytes` / `Bytes`; supersedes #142).
+- Dependencies / CI: upgrade `curve25519-dalek` from `5.0.0` to `5.1.0` in `Cargo.lock` and `fuzz/Cargo.lock` (`RUSTSEC-2026-0620`, pull request 517), and ignore `RUSTSEC-2026-0620` in `.cargo/audit.toml` for transitive `4.1.3` (`snow`/`spake2`, which is only affected when built on nightly for AVX-512 CPUs whereas OxideSwarm builds on pinned stable `1.96.0`; remove once `snow`/`spake2` upgrade to `>= 5.1.0`).
+- Dependencies: upgrade `snow` from `0.10.0` to `0.10.2` in `Cargo.lock` and `fuzz/Cargo.lock` (`RUSTSEC-2026-0626`, pull request 521, GHSA-hxgq-9wwm-g797: a failed handshake message did not roll back the cipher state). OxideSwarm's OXS-AUTH v3 (`Noise_IK_25519_ChaChaPoly_BLAKE2s`) drops a handshake on the first error and never retries it, so the change is defensive. `snow` 0.10.2 moves to `aes-gcm` 0.11, which adds a few RustCrypto crates to the lock file.
 - CI workflows: bumped `actions/upload-artifact` to `7.0.2` (pull request 343) and `actions/download-artifact` to `8.0.2` (pull request 345).
+
+### Fixed
+- Worker control socket path length fallback (`BUG-42`, pull request 524): when the default Unix domain socket path exceeds the OS `SUN_LEN` limit (`104` bytes on macOS, `108` on Linux), `oxideswarm worker` and `oxideswarm worker pause|resume|status|limits` fall back cleanly to `/tmp/oxs-<uid>/<hash>.sock` inside a mode `0700` non-symlink owner-checked directory, and explicit `--control-socket` / `RUSTY_GRID_CONTROL_SOCKET` paths over `SUN_LEN` report the length limit clearly instead of a raw OS error.
+- Worker startup CPU false holds on Windows (`BUG-43`, pull request 522): `WorkerTreeCpuSampler` respects `sysinfo::MINIMUM_CPU_UPDATE_INTERVAL` on start-up and consumes cached CPU samples once rather than re-reading an initial baseline spike, eliminating false CPU holds when `--local-max-cpu-pct` is enabled on Windows.
 
 ### Tests and benchmarks
 - Endurance soak (`TEST-25`, pull request 499): committed the 24 h monotonic / 19.5 h active-worker 3-machine LAN TCP soak record (`benchmarks/endurance/results/2026-11-27-soak-24h-lan-tcp-macos-arm64-to-windows-amd64.json`, `all_passed: false`; `TEST-25` stays `Partial` pending a mains-power rerun with both workers alive throughout).
+- Endurance soak probe check robustness (`TEST-103`, pull request 500): `check_soak_probe_p99` switches its pass/fail check to `p90` with an absolute `late_p99 <= 1000 ms` ceiling (`SOAK_PROBE_P99_CEILING_MS`), `5 s` pre-fault pad (`soak_pre_fault_pad_seconds`), and diagnostic `p95`/`p99`/`slow_fraction` reporting so isolated shared-runner tail outliers no longer false-fail soak runs while uniform latency regressions still fail.
+- Opaque-box CLI suite stability (`TEST-105`, pull request 525): eliminated 8 Windows parallel-load flakes in `crates/cli/tests/e2e_opaque_suite.rs` (`speed:` tag assertions and `f5_t1_repeatable_sibling_failure_tolerated`).
 
 ### Documentation
-- Design record `0113` (contributor controls `NET-9a` and `NET-9b`, pull request 472), post-`0.4.6` roadmap updates (pull request 501), and the post-`0.4.6` root-cause and single-Mac handoff guide (pull request 502).
+- Design record `0113` (contributor controls `NET-9a` and `NET-9b`, pull request 472), post-`0.4.6` roadmap updates (pull request 501), the post-`0.4.6` root-cause and single-Mac handoff guide (pull request 502), and the contributor-controls guide with reconciled `docs/reference.md` `NET-9a`/`NET-9b` entries (`docs/guides/contributor-controls.md`, linked in `docs/README.md`, pull request 523).
 
 ## [0.4.6] - 2026-11-28
 
