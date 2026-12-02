@@ -5,6 +5,7 @@
 
 use serde::Serialize;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
 use std::process::Command;
 
 /// Default launchd LaunchAgent label for the contributor menu-bar tray app.
