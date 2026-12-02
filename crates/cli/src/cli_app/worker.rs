@@ -689,6 +689,12 @@ pub(super) async fn run_worker(
     .map(PathBuf::from);
     let control_endpoint =
         ControlEndpoint::resolve(control_socket_override.as_deref(), config.name.as_deref());
+    if let Some(ref endpoint) = control_endpoint {
+        if let Err(e) = endpoint.validate() {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
     let persist_hook = config_write_path.clone().map(|path| {
         LimitPersistHook(std::sync::Arc::new(move |limits: &WorkerLimitsConfig| {
             persist_worker_limits_to_toml(&path, limits).map(|()| Some(path.clone()))
@@ -874,9 +880,11 @@ fn resolve_control_endpoint_for_cli_with(
         None if socket.is_none() => discover()?,
         other => other,
     };
-    ControlEndpoint::resolve(socket, name.as_deref()).ok_or_else(|| {
+    let endpoint = ControlEndpoint::resolve(socket, name.as_deref()).ok_or_else(|| {
         "cannot determine default worker control socket (set --control-socket or HOME)".to_string()
-    })
+    })?;
+    endpoint.validate()?;
+    Ok(endpoint)
 }
 
 pub(crate) async fn run_worker_control_action(
