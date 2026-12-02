@@ -14,10 +14,12 @@ use rusty_grid_core::task::{CheckpointData, Task, TaskId, TaskResult, TaskStatus
 use rusty_grid_core::{GridResult, MasterMessage, MessageTransport, WorkerMessage};
 
 use crate::blob_store::BlobStore;
-use crate::queue::{ResultDisposition, TaskQueue, TaskState};
+use crate::credits::{CreditsLedger, TaskUsageInput, MAX_CREDIT_DURATION_MS};
+use crate::queue::{ResultDisposition, ResultOutcome, TaskQueue, TaskState};
 use crate::registry::WorkerRegistry;
 
 use super::handshakes::AbortOnDrop;
+use super::members::MemberStore;
 use super::WaiterMap;
 
 /// Dashboard broadcast channel type, so signatures stay readable.
@@ -540,11 +542,71 @@ pub(super) async fn apply_task_result(
         session_id,
         result,
         blob_store,
+        None,
+        None,
         false,
         #[cfg(feature = "dashboard")]
         broadcast_tx,
     )
     .await;
+}
+
+async fn prepare_terminal_credit(
+    credits: Option<&Arc<CreditsLedger>>,
+    registry: &WorkerRegistry,
+    members: Option<&Arc<MemberStore>>,
+    worker_id: Uuid,
+    task_id: TaskId,
+    outcome: &ResultOutcome,
+    result: &TaskResult,
+) -> Option<(Arc<CreditsLedger>, TaskUsageInput)> {
+    if outcome.rejected {
+        return None;
+    }
+    let ledger = credits?;
+    let runner_member_id = match registry.worker_owner(&worker_id).await {
+        Some(mid) => Some(mid),
+        None => members.and_then(|m| m.worker_owner(&worker_id)),
+    };
+    let timeout_cap_ms = if outcome.timeout_secs > 0 {
+        outcome.timeout_secs.saturating_mul(1000)
+    } else {
+        MAX_CREDIT_DURATION_MS
+    };
+    let duration_ms = result
+        .execution_time_ms
+        .min(outcome.elapsed_since_submit_ms)
+        .min(timeout_cap_ms)
+        .min(MAX_CREDIT_DURATION_MS);
+    Some((
+        Arc::clone(ledger),
+        TaskUsageInput {
+            task_id,
+            worker_id,
+            duration_ms,
+            cpu_cores: outcome.cpu_cores,
+            gpu_reserved: outcome.gpu_reserved,
+            exit_code: result.exit_code,
+            verified: None,
+            runner_member_id,
+            submitter_member_id: outcome.submitted_by_member.clone(),
+        },
+    ))
+}
+
+fn enqueue_terminal_credit(credit_entry: Option<(Arc<CreditsLedger>, TaskUsageInput)>) {
+    if let Some((ledger, input)) = credit_entry {
+        ledger.enqueue_task(input);
+    }
+}
+
+async fn notify_result_waiters(waiters: &WaiterMap, task_id: TaskId, result: TaskResult) {
+    let mut lock = waiters.write().await;
+    if let Some(senders) = lock.remove(&task_id) {
+        for tx in senders {
+            let _ = tx.send(result.clone());
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -557,6 +619,8 @@ async fn apply_task_result_inner(
     session_id: Option<u64>,
     mut result: TaskResult,
     blob_store: Option<&Arc<BlobStore>>,
+    credits: Option<&Arc<CreditsLedger>>,
+    members: Option<&Arc<MemberStore>>,
     spawn_waiter_ack: bool,
     #[cfg(feature = "dashboard")] broadcast_tx: Option<&DashboardTx>,
 ) {
@@ -675,7 +739,7 @@ async fn apply_task_result_inner(
     //    input pins. When terminal, input pins are released and output pins stay held for
     //    `output_pin_retention` so the client can download them.
     if outcome.disposition == ResultDisposition::Terminal {
-        if let Some((loser_wid, loser_sid, loser_live)) = outcome.cancel_sibling {
+        if let Some((loser_wid, loser_sid, ref loser_live)) = outcome.cancel_sibling {
             let cancel_msg = MasterMessage::CancelTask {
                 task_id,
                 reason: Some(
@@ -699,10 +763,10 @@ async fn apply_task_result_inner(
                     );
                 }
             });
-            match (loser_sid, loser_live) {
+            match (loser_sid, loser_live.as_ref()) {
                 (Some(sid), Some(live)) => {
                     registry
-                        .release_dispatch_if_live(&loser_wid, sid, &live)
+                        .release_dispatch_if_live(&loser_wid, sid, live)
                         .await;
                 }
                 (Some(sid), None) => registry.release_dispatch(&loser_wid, sid).await,
@@ -721,6 +785,10 @@ async fn apply_task_result_inner(
                 });
             }
         }
+        let credit_entry = prepare_terminal_credit(
+            credits, registry, members, worker_id, task_id, &outcome, &result,
+        )
+        .await;
         if let Some(store) = blob_store {
             store.unpin_task(&task_id).await;
         }
@@ -751,14 +819,8 @@ async fn apply_task_result_inner(
                                 .await;
                         }
                     }
-                    {
-                        let mut lock = waiters.write().await;
-                        if let Some(senders) = lock.remove(&task_id) {
-                            for tx in senders {
-                                let _ = tx.send(result.clone());
-                            }
-                        }
-                    }
+                    notify_result_waiters(&waiters, task_id, result).await;
+                    enqueue_terminal_credit(credit_entry);
                     cold_queue.spawn_cold_maintenance().await;
                 });
             } else {
@@ -769,14 +831,8 @@ async fn apply_task_result_inner(
                             .await;
                     }
                 }
-                {
-                    let mut lock = waiters.write().await;
-                    if let Some(senders) = lock.remove(&task_id) {
-                        for tx in senders {
-                            let _ = tx.send(result.clone());
-                        }
-                    }
-                }
+                notify_result_waiters(waiters, task_id, result).await;
+                enqueue_terminal_credit(credit_entry);
                 queue.spawn_cold_maintenance().await;
             }
         } else {
@@ -801,14 +857,8 @@ async fn apply_task_result_inner(
                         .await;
                 }
             }
-            {
-                let mut lock = waiters.write().await;
-                if let Some(senders) = lock.remove(&task_id) {
-                    for tx in senders {
-                        let _ = tx.send(result.clone());
-                    }
-                }
-            }
+            notify_result_waiters(waiters, task_id, result).await;
+            enqueue_terminal_credit(credit_entry);
             queue.spawn_cold_maintenance().await;
         }
     } else if let Some(ack_token) = ack_token {
@@ -1104,6 +1154,8 @@ pub(crate) async fn handle_session_task_message(
     worker_id: Uuid,
     session_id: u64,
     blob_store: Option<&Arc<BlobStore>>,
+    credits: Option<&Arc<CreditsLedger>>,
+    members: Option<&Arc<MemberStore>>,
     #[cfg(feature = "dashboard")] broadcast_tx: Option<&DashboardTx>,
 ) {
     match msg {
@@ -1166,6 +1218,8 @@ pub(crate) async fn handle_session_task_message(
             let scheduler_notify = Arc::clone(scheduler_notify);
             let waiters = Arc::clone(waiters);
             let blob_store = blob_store.cloned();
+            let credits = credits.cloned();
+            let members = members.cloned();
             #[cfg(feature = "dashboard")]
             let broadcast_tx = broadcast_tx.cloned();
             let _ = tokio::spawn(async move {
@@ -1178,6 +1232,8 @@ pub(crate) async fn handle_session_task_message(
                     Some(session_id),
                     result,
                     blob_store.as_ref(),
+                    credits.as_ref(),
+                    members.as_ref(),
                     true,
                     #[cfg(feature = "dashboard")]
                     broadcast_tx.as_ref(),

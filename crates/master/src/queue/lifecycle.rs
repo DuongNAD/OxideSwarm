@@ -318,6 +318,10 @@ impl TaskQueue {
             timeout_secs,
             task_requires_gpu,
             resumed_from_checkpoint,
+            cpu_cores,
+            gpu_reserved,
+            submitted_by_member,
+            elapsed_since_submit_ms,
             reporting_session_id,
             reporting_session_live,
         ) = {
@@ -333,6 +337,12 @@ impl TaskQueue {
                 && entry
                     .adoptable_by
                     .is_some_and(|(w, until)| w == worker_id && now_instant < until);
+            let mono_ms =
+                u64::try_from(entry.submitted_instant.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let utc_ms = now_epoch
+                .saturating_sub(entry.submitted_at_utc)
+                .saturating_add(1)
+                .saturating_mul(1000);
             let (reporting_session_id, reporting_session_live) = if spec_owner {
                 entry
                     .speculative
@@ -359,6 +369,10 @@ impl TaskQueue {
                 } else {
                     entry.resumed_from_checkpoint
                 },
+                entry.task.requirements.cpu_cores.max(1),
+                entry.task.requirements.requires_gpu_or_vram() || entry.task.spec.requires_gpu(),
+                entry.submitted_by_member.clone(),
+                mono_ms.max(utc_ms),
                 reporting_session_id,
                 reporting_session_live,
             )
@@ -383,6 +397,10 @@ impl TaskQueue {
                     task_key,
                     timeout_secs,
                     resumed_from_checkpoint,
+                    cpu_cores,
+                    gpu_reserved,
+                    submitted_by_member,
+                    elapsed_since_submit_ms,
                     session_id: None,
                     session_live: None,
                     cancel_sibling: None,
@@ -441,6 +459,10 @@ impl TaskQueue {
                     task_key,
                     timeout_secs,
                     resumed_from_checkpoint,
+                    cpu_cores,
+                    gpu_reserved,
+                    submitted_by_member,
+                    elapsed_since_submit_ms,
                     session_id: reporting_session_id,
                     session_live: reporting_session_live,
                     cancel_sibling: None,
@@ -533,6 +555,10 @@ impl TaskQueue {
                         task_key,
                         timeout_secs,
                         resumed_from_checkpoint,
+                        cpu_cores,
+                        gpu_reserved,
+                        submitted_by_member,
+                        elapsed_since_submit_ms,
                         session_id: reporting_session_id,
                         session_live: reporting_session_live,
                         cancel_sibling: None,
@@ -882,6 +908,10 @@ impl TaskQueue {
                 task_key,
                 timeout_secs,
                 resumed_from_checkpoint,
+                cpu_cores,
+                gpu_reserved,
+                submitted_by_member,
+                elapsed_since_submit_ms,
                 session_id: reporting_session_id,
                 session_live: reporting_session_live,
                 cancel_sibling,

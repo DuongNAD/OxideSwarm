@@ -1376,6 +1376,8 @@ async fn test_worker_session_50_results_batch_in_group_commit() {
             worker_id,
             session_id,
             handle.blob_store.as_ref(),
+            None,
+            None,
             #[cfg(feature = "dashboard")]
             None,
         )
@@ -1612,6 +1614,8 @@ async fn rvb_hundred_results_one_session() {
             w,
             sid,
             h.blob_store.as_ref(),
+            None,
+            None,
             #[cfg(feature = "dashboard")]
             None,
         )
@@ -1937,6 +1941,8 @@ async fn test_failed_store_sync_suppresses_result_ack_across_all_paths() {
         worker_id,
         session_id,
         handle.blob_store.as_ref(),
+        None,
+        None,
         #[cfg(feature = "dashboard")]
         None,
     )
@@ -2010,6 +2016,8 @@ async fn test_failed_store_sync_suppresses_result_ack_across_all_paths() {
         worker_id,
         session_id,
         handle.blob_store.as_ref(),
+        None,
+        None,
         #[cfg(feature = "dashboard")]
         None,
     )
@@ -2074,6 +2082,8 @@ async fn test_failed_store_sync_suppresses_result_ack_across_all_paths() {
         worker_id,
         session_id,
         handle.blob_store.as_ref(),
+        None,
+        None,
         #[cfg(feature = "dashboard")]
         None,
     )

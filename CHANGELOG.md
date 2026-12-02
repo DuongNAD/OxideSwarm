@@ -5,6 +5,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- Display-only contribution credits ledger on the master (`NET-10` Option B, [design 0096](docs/design/0096-contribution-credits.md), zero wire or store-format change): added `crates/master/src/credits.rs` (bounded append-only `UsageRecord` ledger keyed by immutable member id with display-time label resolution, sharing its envelope with `LLM-10`, persisted in compact JSON `credits.snapshot.json` and per-line BLAKE3-checksummed `credits.journal.jsonl` via a single batching writer thread after worker ACK and waiter notify with low-water compaction, fail-open quarantine on corrupt files, `--max-credit-records` / `--max-credit-bytes`, master duration clamping, and GPU billing strictly on `gpu_reserved`), `GET /api/credits` (`AuthScope::Observer` showing labels only; `AuthScope::Admin` seeing `member_ids`), and a dashboard Q96 panel (`Ran for others`, `Used from others`, `Self-run`) in `crates/master/src/dashboard.html`; `ClientResponse` credits fields for `oxideswarm members list` and `oxideswarm status` wait for the protocol 11 train with `BUG-22` and `ECO-9`.
+
 ## [0.4.7] - 2026-12-02
 
 A patch release with no wire change: it still speaks protocol 10 with the one-version window of `0.4.0`, uses the same master store format (4), and mixes freely with `0.4.0` to `0.4.6`. It adds the developer toolset for Windows USB kit machines (`TOOL-1`, `TOOL-3` to `TOOL-5`), contributor controls (`NET-9a`, `NET-9b`), the whole-run `--wait-secs` budget (`BUG-36`), the `BUG-42` and `BUG-43` worker fixes, dependency security updates (`RUSTSEC-2026-0620`, `RUSTSEC-2026-0626`), the `TEST-25` 3-machine LAN TCP soak record, and test fixes (`TEST-103`, `TEST-105`).
