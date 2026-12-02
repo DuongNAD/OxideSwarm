@@ -7,7 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [0.4.7] - 2026-12-02
 
-A patch release (draft preparation) with no wire change: it still speaks protocol 10 with the one-version window of `0.4.0`, uses the same master store format (4), and mixes freely with `0.4.0` to `0.4.6`. It adds the developer toolset for Windows USB kit machines (`TOOL-1`, `TOOL-3` to `TOOL-5`), contributor controls (`NET-9a`, `NET-9b`), the whole-run `--wait-secs` budget (`BUG-36`), the `BUG-42` and `BUG-43` worker fixes, dependency security updates (`RUSTSEC-2026-0620`, `RUSTSEC-2026-0626`), the `TEST-25` 3-machine LAN TCP soak record, and test fixes (`TEST-103`, `TEST-105`).
+A patch release with no wire change: it still speaks protocol 10 with the one-version window of `0.4.0`, uses the same master store format (4), and mixes freely with `0.4.0` to `0.4.6`. It adds the developer toolset for Windows USB kit machines (`TOOL-1`, `TOOL-3` to `TOOL-5`), contributor controls (`NET-9a`, `NET-9b`), the whole-run `--wait-secs` budget (`BUG-36`), the `BUG-42` and `BUG-43` worker fixes, dependency security updates (`RUSTSEC-2026-0620`, `RUSTSEC-2026-0626`), the `TEST-25` 3-machine LAN TCP soak record, and test fixes (`TEST-103`, `TEST-105`).
 
 ### Upgrading from 0.4.6
 
@@ -28,7 +28,7 @@ A patch release (draft preparation) with no wire change: it still speaks protoco
 - CI workflows: bumped `actions/upload-artifact` to `7.0.2` (pull request 343) and `actions/download-artifact` to `8.0.2` (pull request 345).
 
 ### Fixed
-- Worker control socket path length fallback (`BUG-42`, pull request 524): when the default Unix domain socket path exceeds the OS `SUN_LEN` limit (`104` bytes on macOS, `108` on Linux), `oxideswarm worker` and `oxideswarm worker pause|resume|status|limits` fall back cleanly to `/tmp/oxs-<uid>/<hash>.sock` inside a mode `0700` non-symlink owner-checked directory, and explicit `--control-socket` / `RUSTY_GRID_CONTROL_SOCKET` paths over `SUN_LEN` report the length limit clearly instead of a raw OS error.
+- Worker control socket path length fallback (`BUG-42`, pull request 524): when the default Unix domain socket path exceeds the OS `SUN_LEN - 1` limit (`103` bytes on macOS, `107` on Linux), `oxideswarm worker` and `oxideswarm worker pause|resume|status|limits` fall back cleanly to `/tmp/oxs-<uid>/<dir_hash16>/<name>.control.sock` (or a 32-hex hash filename for long names) inside a mode `0700` non-symlink owner-checked directory, and explicit `--control-socket` / `RUSTY_GRID_CONTROL_SOCKET` / `OXIDESWARM_CONTROL_SOCKET` paths over the `SUN_LEN - 1` limit report the length bound clearly instead of a raw OS error.
 - Worker startup CPU false holds on Windows (`BUG-43`, pull request 522): `WorkerTreeCpuSampler` respects `sysinfo::MINIMUM_CPU_UPDATE_INTERVAL` on start-up and consumes cached CPU samples once rather than re-reading an initial baseline spike, eliminating false CPU holds when `--local-max-cpu-pct` is enabled on Windows.
 
 ### Tests and benchmarks

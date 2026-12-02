@@ -4825,3 +4825,45 @@ async fn invalid_initial_limits_refuse_to_start_instead_of_running_unlimited() {
         other => panic!("expected GridError::Config, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn sync_and_evaluate_limits_consumes_cached_cpu_sample_once() {
+    let lim = crate::control::WorkerLimitsConfig {
+        local_max_cpu_pct: Some(50),
+        ..Default::default()
+    };
+    let client = WorkerClient::new(
+        WorkerConfig::new("127.0.0.1:0")
+            .with_no_battery(true)
+            .with_no_gpu(true)
+            .with_no_blender(true)
+            .with_no_cuda(true)
+            .with_redirection_portal(false)
+            .with_initial_limits(lim),
+    );
+    // One 90% CPU poll followed by four non-CPU re-evaluation ticks must only push 90% once.
+    client.cached_limit_probes.lock().unwrap().host_cpu_pct = Some(90.0);
+    for _ in 0..5 {
+        client.sync_and_evaluate_limits(false).await;
+    }
+    assert_eq!(
+        client.cached_limit_probes.lock().unwrap().host_cpu_pct,
+        None,
+        "cached host_cpu_pct must be consumed via take() so non-CPU ticks do not re-push stale readings"
+    );
+    assert_eq!(
+        client.limits_evaluator.lock().unwrap().cpu_sample_count(),
+        1,
+        "five re-evaluations with one CPU poll must record exactly one CPU sample"
+    );
+    // Two subsequent low readings add exactly two more samples (total 3, not 7).
+    for _ in 0..2 {
+        client.cached_limit_probes.lock().unwrap().host_cpu_pct = Some(10.0);
+        client.sync_and_evaluate_limits(false).await;
+    }
+    assert_eq!(
+        client.limits_evaluator.lock().unwrap().cpu_sample_count(),
+        3,
+        "each new CPU poll must be recorded once"
+    );
+}
