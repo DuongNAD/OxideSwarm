@@ -3658,6 +3658,7 @@ dependencies = [
  "tracing",
  "uuid",
  "wgpu",
+ "windows",
  "windows-sys 0.61.2",
 ]
 
