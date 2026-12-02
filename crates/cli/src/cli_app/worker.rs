@@ -138,11 +138,13 @@ pub(super) async fn run_worker(
     secret_opts: SecretOpts,
 ) -> ExitCode {
     rusty_grid_core::capabilities::suppress_windows_error_dialogs();
+    let worker_cfg = config_file.as_ref().and_then(|c| c.worker.clone());
     if let Some(action) = args.action.clone() {
         return run_worker_control_action(
             action,
             args.control_socket.as_deref(),
             args.name.as_deref(),
+            worker_cfg.as_ref().and_then(|w| w.name.as_deref()),
         )
         .await;
     }
@@ -154,7 +156,6 @@ pub(super) async fn run_worker(
                 return ExitCode::FAILURE;
             }
         };
-    let worker_cfg = config_file.as_ref().and_then(|c| c.worker.clone());
     let hw_cfg = worker_cfg.as_ref().and_then(|w| w.hardware.clone());
 
     let p2p_minimal = resolve_p2p_minimal();
@@ -633,18 +634,52 @@ pub(super) async fn run_worker(
     config = config.with_wire_codec(wire_codec);
 
     let config_write_path = resolve_config_write_path(config_file.as_ref());
-    let mut initial_limits = config_write_path
+    let loaded_file_limits = config_write_path
         .as_deref()
-        .and_then(|p| load_worker_limits_from_toml(p).ok())
-        .unwrap_or_default();
-    let no_gpu_tasks_override = resolve_bool(
-        args.no_gpu_tasks.then_some(true),
-        &["RUSTY_GRID_NO_GPU_TASKS"],
-        None,
-        initial_limits.no_gpu_tasks,
-    );
-    initial_limits.no_gpu_tasks = no_gpu_tasks_override;
-    let _hold_ends_tasks = args.hold_ends_tasks;
+        .and_then(|p| load_worker_limits_from_toml(p).ok());
+    let fallback_file_cfg = worker_cfg.clone().or_else(|| {
+        loaded_file_limits
+            .as_ref()
+            .map(|lim| crate::config::WorkerFileConfig {
+                local_max_cpu_pct: lim.local_max_cpu_pct,
+                hours: lim.hours.clone(),
+                max_task_hours_per_day: lim.max_task_hours_per_day,
+                no_tasks_on_battery: lim.no_tasks_on_battery,
+                no_tasks_on_metered: lim.no_tasks_on_metered,
+                no_gpu_tasks: Some(lim.no_gpu_tasks),
+                hold_ends_tasks: Some(lim.hold_ends_tasks),
+                ..Default::default()
+            })
+    });
+    let cli_limits = crate::config::WorkerLimitsCliOverrides {
+        local_max_cpu_pct: args.local_max_cpu_pct,
+        hours: args.hours.clone(),
+        max_task_hours_per_day: args.max_task_hours_per_day,
+        no_tasks_on_battery: args.no_tasks_on_battery.then_some(true),
+        no_tasks_on_metered: args.no_tasks_on_metered.then_some(true),
+        no_gpu_tasks: args.no_gpu_tasks.then_some(true),
+        hold_ends_tasks: args.hold_ends_tasks.then_some(true),
+    };
+    let resolved_limits = match crate::config::resolve_worker_limits_from(
+        &cli_limits,
+        fallback_file_cfg.as_ref(),
+        |name| std::env::var(name).ok(),
+    ) {
+        Ok(lim) => lim,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let initial_limits = WorkerLimitsConfig {
+        local_max_cpu_pct: resolved_limits.local_max_cpu_pct,
+        hours: resolved_limits.hours.clone(),
+        max_task_hours_per_day: resolved_limits.max_task_hours_per_day,
+        no_tasks_on_battery: resolved_limits.no_tasks_on_battery.then_some(true),
+        no_tasks_on_metered: resolved_limits.no_tasks_on_metered.then_some(true),
+        no_gpu_tasks: resolved_limits.no_gpu_tasks,
+        hold_ends_tasks: resolved_limits.hold_ends_tasks,
+    };
 
     let control_socket_override = resolve_opt_string(
         args.control_socket.map(|p| p.display().to_string()),
@@ -659,11 +694,19 @@ pub(super) async fn run_worker(
             persist_worker_limits_to_toml(&path, limits).map(|()| Some(path.clone()))
         }))
     });
+    let budget_dir = config_write_path
+        .as_deref()
+        .and_then(|p| p.parent())
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(PathBuf::from)
+        .or_else(crate::config::default_oxideswarm_dir);
     config = config
         .with_control_endpoint(control_endpoint)
         .with_initial_limits(initial_limits)
+        .with_hold_ends_tasks(resolved_limits.hold_ends_tasks)
         .with_control_config_path(config_write_path)
-        .with_limit_persist_hook(persist_hook);
+        .with_limit_persist_hook(persist_hook)
+        .with_daily_budget_dir(budget_dir);
 
     let mut client = WorkerClient::new(config);
     if let Err(e) = client.validate_isolation_config() {
@@ -690,6 +733,11 @@ pub(super) async fn run_worker(
         eprintln!(
             "Warning: host battery and thermal protection is disabled (RUSTY_GRID_NO_BATTERY); this worker will accept tasks regardless of battery level or thermal state"
         );
+        if resolved_limits.no_tasks_on_battery {
+            eprintln!(
+                "Warning: --no-tasks-on-battery is ignored while RUSTY_GRID_NO_BATTERY is enabled"
+            );
+        }
     }
     match peer_outcome {
         PeerSecretOutcome::Authenticated => println!("Cluster authentication: enabled"),
@@ -784,6 +832,27 @@ fn resolve_control_endpoint_for_cli(
     parent_socket: Option<&std::path::Path>,
     flag_name: Option<&str>,
     parent_name: Option<&str>,
+    config_worker_name: Option<&str>,
+) -> Result<ControlEndpoint, String> {
+    resolve_control_endpoint_for_cli_with(
+        flag_socket,
+        parent_socket,
+        flag_name,
+        parent_name,
+        config_worker_name,
+        rusty_grid_worker::discover_control_worker_name,
+    )
+}
+
+/// `discover` runs only when neither a socket nor a worker name is known: a launcher starts the
+/// worker with `--name` on its command line, so the CLI looks for the one control endpoint it left.
+fn resolve_control_endpoint_for_cli_with(
+    flag_socket: Option<&std::path::Path>,
+    parent_socket: Option<&std::path::Path>,
+    flag_name: Option<&str>,
+    parent_name: Option<&str>,
+    config_worker_name: Option<&str>,
+    discover: impl FnOnce() -> Result<Option<String>, String>,
 ) -> Result<ControlEndpoint, String> {
     let env_socket = resolve_opt_string(
         None,
@@ -792,10 +861,19 @@ fn resolve_control_endpoint_for_cli(
     )
     .map(PathBuf::from);
     let socket = flag_socket.or(parent_socket).or(env_socket.as_deref());
-    let name = flag_name
-        .or(parent_name)
-        .map(str::to_string)
-        .or_else(|| resolve_opt_string(None, &["RUSTY_GRID_WORKER_NAME", "RUSTY_GRID_NAME"], None));
+    let clean = |v: Option<&str>| {
+        v.map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let name = clean(flag_name)
+        .or_else(|| clean(parent_name))
+        .or_else(|| resolve_opt_string(None, &["RUSTY_GRID_WORKER_NAME", "RUSTY_GRID_NAME"], None))
+        .or_else(|| clean(config_worker_name));
+    let name = match name {
+        None if socket.is_none() => discover()?,
+        other => other,
+    };
     ControlEndpoint::resolve(socket, name.as_deref()).ok_or_else(|| {
         "cannot determine default worker control socket (set --control-socket or HOME)".to_string()
     })
@@ -805,6 +883,7 @@ pub(crate) async fn run_worker_control_action(
     action: WorkerControlSubcommand,
     parent_socket: Option<&std::path::Path>,
     parent_name: Option<&str>,
+    config_worker_name: Option<&str>,
 ) -> ExitCode {
     let (socket_flag, name_flag, json, req) = match action {
         WorkerControlSubcommand::Pause(p) => {
@@ -858,6 +937,7 @@ pub(crate) async fn run_worker_control_action(
         parent_socket,
         name_flag.as_deref(),
         parent_name,
+        config_worker_name,
     ) {
         Ok(ep) => ep,
         Err(e) => {
@@ -919,8 +999,14 @@ pub(crate) async fn run_worker_control_action(
             if let Some(err) = snapshot.last_error.as_deref() {
                 println!("  last_error={err}");
             }
+            if let Some(detail) = snapshot.detail.as_deref() {
+                println!("  detail={detail}");
+            }
             if let Some(ms) = snapshot.paused_until_epoch_ms {
                 println!("  paused_until_epoch_ms={ms}");
+            }
+            if let Some(err) = snapshot.control_server_error {
+                println!("  control_server_error={err}");
             }
             ExitCode::SUCCESS
         }
@@ -946,6 +1032,7 @@ pub(crate) async fn run_worker_control_action(
             println!("  no_tasks_on_battery = {:?}", limits.no_tasks_on_battery);
             println!("  no_tasks_on_metered = {:?}", limits.no_tasks_on_metered);
             println!("  no_gpu_tasks = {}", limits.no_gpu_tasks);
+            println!("  hold_ends_tasks = {}", limits.hold_ends_tasks);
             if let Some(p) = config_path {
                 println!("  config = {p}");
             }
@@ -1009,7 +1096,7 @@ pub(crate) fn load_worker_limits_from_toml(
         max_task_hours_per_day: worker_tbl
             .get("max_task_hours_per_day")
             .and_then(|v| v.as_float().or_else(|| v.as_integer().map(|i| i as f64)))
-            .filter(|f| f.is_finite() && *f > 0.0),
+            .filter(|f| f.is_finite() && *f > 0.0 && *f <= 24.0),
         no_tasks_on_battery: worker_tbl
             .get("no_tasks_on_battery")
             .and_then(|v| v.as_bool()),
@@ -1018,6 +1105,10 @@ pub(crate) fn load_worker_limits_from_toml(
             .and_then(|v| v.as_bool()),
         no_gpu_tasks: worker_tbl
             .get("no_gpu_tasks")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        hold_ends_tasks: worker_tbl
+            .get("hold_ends_tasks")
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
     })
@@ -1091,6 +1182,11 @@ pub(crate) fn persist_worker_limits_to_toml(
         worker_tbl["no_gpu_tasks"] = toml_edit::value(true);
     } else {
         worker_tbl.remove("no_gpu_tasks");
+    }
+    if limits.hold_ends_tasks {
+        worker_tbl["hold_ends_tasks"] = toml_edit::value(true);
+    } else {
+        worker_tbl.remove("hold_ends_tasks");
     }
 
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -1311,6 +1407,14 @@ mod tests {
                 "no_gpu_tasks",
                 "true",
             ],
+            vec![
+                "oxideswarm",
+                "worker",
+                "limits",
+                "set",
+                "hold_ends_tasks",
+                "true",
+            ],
         ] {
             let cli = Cli::try_parse_from(argv).expect("parse worker control CLI");
             assert!(matches!(cli.command, Commands::Worker(_)));
@@ -1331,6 +1435,7 @@ mod tests {
             no_tasks_on_battery: Some(true),
             no_tasks_on_metered: Some(true),
             no_gpu_tasks: true,
+            hold_ends_tasks: true,
         };
         persist_worker_limits_to_toml(&cfg_path, &limits).unwrap();
         let raw = std::fs::read_to_string(&cfg_path).unwrap();
@@ -1338,6 +1443,26 @@ mod tests {
         assert!(raw.contains("name = \"mac-box\""));
         let loaded = load_worker_limits_from_toml(&cfg_path).unwrap();
         assert_eq!(loaded, limits);
+
+        // Matches fallback_file_cfg construction when no startup rusty-grid.toml existed.
+        let fallback_cfg = WorkerFileConfig {
+            local_max_cpu_pct: loaded.local_max_cpu_pct,
+            hours: loaded.hours.clone(),
+            max_task_hours_per_day: loaded.max_task_hours_per_day,
+            no_tasks_on_battery: loaded.no_tasks_on_battery,
+            no_tasks_on_metered: loaded.no_tasks_on_metered,
+            no_gpu_tasks: Some(loaded.no_gpu_tasks),
+            hold_ends_tasks: Some(loaded.hold_ends_tasks),
+            ..Default::default()
+        };
+        let resolved = crate::config::resolve_worker_limits_from(
+            &crate::config::WorkerLimitsCliOverrides::default(),
+            Some(&fallback_cfg),
+            |_| None,
+        )
+        .unwrap();
+        assert!(resolved.hold_ends_tasks);
+        assert!(resolved.no_gpu_tasks);
     }
 
     #[test]
@@ -1371,5 +1496,45 @@ mod tests {
             ),
             Some(PathBuf::from("/custom/ox/rusty-grid.toml"))
         );
+    }
+
+    #[test]
+    fn resolve_control_endpoint_for_cli_falls_back_to_config_worker_name() {
+        let ep = resolve_control_endpoint_for_cli(None, None, None, None, Some("rig-alpha"))
+            .expect("resolve endpoint");
+        assert_eq!(
+            ep,
+            ControlEndpoint::resolve(None, Some("rig-alpha")).expect("worker endpoint")
+        );
+        // Explicit `--name` overrides `[worker].name`.
+        let ep_override =
+            resolve_control_endpoint_for_cli(None, None, Some("rig-beta"), None, Some("rig-alpha"))
+                .expect("resolve override");
+        assert_eq!(
+            ep_override,
+            ControlEndpoint::resolve(None, Some("rig-beta")).expect("worker override")
+        );
+    }
+
+    #[test]
+    fn control_endpoint_discovery_runs_only_without_name_or_socket() {
+        let found = resolve_control_endpoint_for_cli_with(None, None, None, None, None, || {
+            Ok(Some("launcher-w".to_string()))
+        })
+        .expect("discovered");
+        assert_eq!(
+            found,
+            ControlEndpoint::resolve(None, Some("launcher-w")).expect("endpoint")
+        );
+        let err = resolve_control_endpoint_for_cli_with(None, None, None, None, None, || {
+            Err("several workers".to_string())
+        })
+        .expect_err("ambiguous");
+        assert!(err.contains("several"));
+        // A name from the config means discovery is never consulted.
+        resolve_control_endpoint_for_cli_with(None, None, None, None, Some("cfg"), || {
+            panic!("discovery must not run")
+        })
+        .expect("config name");
     }
 }

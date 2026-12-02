@@ -130,6 +130,8 @@ The defaults let work continue. The owner can overrule any of them before the it
 | Q13 | Which ecosystem comes first: (A) each person or team runs a cluster that trusted people add machines to, or (B) a public grid where strangers run each other's code? | A, decided by the owner on 2026-11-09. B waits for real users and its own design | ENROLL-1, JOIN-2, USB-1 |
 | Q99 | How does Rust reach machines set up from the USB kit? | Decided by the owner on 2026-11-26: the full toolset, Python, Rust (GNU) and Git in the Windows kit plus tool packs ([design 0110](design/0110-tools-on-kit-machines.md)) | TOOL-1 to TOOL-5 |
 | Q100 | Where do task path leases live first: git refs on the project's remote, or the master? | Git refs: no wire change, visible to people, survive a master restart ([design 0111](design/0111-team-plan-leases-and-verify-gate.md) D3) | TEAM-2 |
+| Q104 | Build an OxideSwarm operating system or bare-metal kernel to run local models faster? | Decided by the owner on 2026-11-27: no; reopen only if HOST-1 shows a gap above 25 % that a tuned headless Linux does not close ([design 0114](design/0114-llm-worker-host.md)) | HOST-1 |
+| Q105 | Write an inference engine of our own? | Decided by the owner on 2026-11-27: no; run upstream engines through `LLM-12`, custom kernels only as ordinary tasks ([design 0114](design/0114-llm-worker-host.md)) | LLM-12, HOST-3 |
 
 ## Index
 
@@ -226,6 +228,14 @@ Recounted on 2026-11-24 from the rows with pull request 470: 307 items, 206 Impl
 Recounted on 2026-11-24 from the rows with pull request 476: 307 items, 207 Implemented, 20 Partial and 80 Planned; 19 open items are In and 81 are Out.
 Recounted on 2026-11-24 from the rows with pull request 474: 307 items, 208 Implemented, 20 Partial and 79 Planned; 18 open items are In and 81 are Out.
 Recounted on 2026-11-24 from the rows with pull request 489: 308 items, 210 Implemented, 19 Partial and 79 Planned; 17 open items are In and 81 are Out.
+Recounted on 2026-11-24 from the rows with pull request 492: 308 items, 210 Implemented, 19 Partial and 79 Planned; 15 open items are In and 83 are Out.
+Recounted on 2026-11-27 from the rows with pull request 495 (HOST-1 to HOST-5, design 0114): 313 items, 210 Implemented, 19 Partial and 84 Planned; 15 open items are In and 88 are Out.
+Recounted on 2026-11-27 from the rows after TEST-26 and TEST-86 Implemented and TEST-103 and TEST-104 added: 315 items, 212 Implemented, 17 Partial and 86 Planned; 15 open items are In and 88 are Out.
+Recounted on 2026-11-24 from the rows with pull request 496: 315 items, 212 Implemented, 17 Partial and 86 Planned; 15 open items are In and 88 are Out.
+Recounted on 2026-11-29 from the rows with pull request 478 (NET-9 Partial): 315 items, 212 Implemented, 18 Partial and 85 Planned; 15 open items are In and 88 are Out.
+Recounted on 2026-12-01 from the rows with pull request 481 (NET-9 stays Partial): 315 items, 212 Implemented, 18 Partial and 85 Planned; 15 open items are In and 88 are Out.
+Recounted on 2026-12-02 from the rows with pull request 486 (BUG-36 Implemented, after pull request 481): 315 items, 213 Implemented, 18 Partial and 84 Planned; 15 open items are In and 87 are Out.
+Recounted on 2026-12-02 from the rows with pull request 500 (TEST-103 Partial, after pull requests 481 and 486): 315 items, 213 Implemented, 19 Partial and 83 Planned; 15 open items are In and 87 are Out.
 "Pull requests" lists them by number, "(open)" marks one
 that is not merged yet, and "(design)" marks a design record that builds nothing.
 "Line" places an open item against the stop line of
@@ -277,9 +287,9 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | TEST-22 | Ignore UUID and metric `4090` tokens in `workflow_modes_test` | P1 | S | TEST-19 |  | Implemented |  | 200 |
 | TEST-21 | Fix Windows `m6_challenger_1_stress` and `test_sec6_mesh_sandbox` flakes | P1 | S | TEST-20 |  | Implemented |  | 198 |
 | TEST-23 | Find why `master_restart_recovery` loses `out.txt` on Windows | P1 | M | FEAT-1 |  | Implemented |  | 305, 357 |
-| TEST-24 | Test large transfers between machines | P2 | M | BENCH-1 | Yes | Partial | In | 374, (design 0065) |
-| TEST-25 | Run a cluster for 24 hours under load and faults | P2 | L | TEST-24 | Yes | Partial | In | (design 0065) |
-| TEST-26 | Run short versions of TEST-24 and TEST-25 on a schedule in CI | P3 | S | TEST-24, TEST-25 |  | Partial | In | 382, (design 0065) |
+| TEST-24 | Test large transfers between machines | P2 | M | BENCH-1 | Yes | Partial | Out | 374, (design 0065) |
+| TEST-25 | Run a cluster for 24 hours under load and faults | P2 | L | TEST-24 | Yes | Partial | Out | (design 0065) |
+| TEST-26 | Run short versions of TEST-24 and TEST-25 on a schedule in CI | P3 | S | TEST-24, TEST-25 |  | Implemented |  | 382, (design 0065) |
 | TEST-27 | Find why the `mesh_auth` slow-consumer test times out on macOS | P2 | S | |  | Implemented |  | 263, 303 |
 | TEST-28 | Make the group-commit timing test meaningful on slow runners | P1 | S |  |  | Implemented |  | 265 |
 | TEST-29 | Find why `workspace tests (windows-latest)` loses its runner at 60 minutes | P1 | M |  |  | Implemented |  | 283, 358 (open) |
@@ -334,7 +344,7 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | TEST-83 | Replace wall-clock upper bounds in master and core tests with structural proofs and 60 s hang guards | P2 | M |  |  | Implemented |  | 406 (open) |
 | TEST-84 | Replace wall-clock upper bounds in `android_bridge`, `cli`, `agent_mesh`, and Python tests with structural checks and 60 s guards | P2 | M |  |  | Implemented |  | 407 |
 | TEST-85 | Windows: the `submit --type compile` runtime test times out after 60 s | P1 | S |  |  | Implemented |  | 417, 430 |
-| TEST-86 | macOS: `shard` tests stall for 60 s when run beside other shard tests | P1 | S | BUG-35 |  | Partial | In | 418, 409 (open) |
+| TEST-86 | macOS: `shard` tests stall for 60 s when run beside other shard tests | P1 | S | BUG-35 |  | Implemented |  | 418, 409 |
 | TEST-87 | macOS: worker portal loopback test fails when its LAN-side bind finds the port in use | P2 | S |  |  | Implemented |  | 429 |
 | TEST-88 | Windows: worker tests open console windows and leave `PING.EXE` running | P2 | S |  |  | Implemented |  | 424 |
 | TEST-89 | macOS: `test_wave3_e2e.py` worker does not reach `state:connected` within 15 s | P2 | S |  |  | Implemented |  | 425, 427 |
@@ -351,6 +361,8 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | TEST-101 | Make `rusty_grid_core` `cluster_auth::tests::default_path_lives_under_home` independent of caller `OXIDESWARM_HOME` | P2 | S |  |  | Implemented |  |  |
 | TEST-100 | CI `endurance (loopback)`: `endurance.py soak` fails in `run_soak` with `AttributeError: 'SoakCluster' object has no attribute 'leftover_pids'` | P1 | S | TEST-26 |  | Implemented |  |  |
 | TEST-102 | CI `endurance (loopback)`: `4_probe_p99` fails on shared-runner single-sample jitter (`67.4 -> 330.9 ms` across `14`/`16` probes) | P1 | S | TEST-26 |  | Implemented |  |  |
+| TEST-103 | CI `endurance (loopback)`: `4_probe_p99` still fails after TEST-102 on two isolated `~400 ms` probes among `160` late probes | P2 | S | TEST-102 |  | Partial | In | (open) |
+| TEST-104 | Windows CI: `test_a_task_cannot_signal_or_inspect_foreign_processes` gets no output from its PowerShell task within the capped `35 s` | P2 | S | TEST-69 |  | Planned | In |  |
 | DOC-1 | Correct false status claims | P1 | M | INT-4 |  | Implemented |  | 60 |
 | DOC-2 | Remove unbacked performance numbers | P1 | S | INT-4 |  | Implemented |  | 61 |
 | DOC-3 | Align design records with the code | P1 | M | INT-4 |  | Implemented |  | 68 |
@@ -487,7 +499,7 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | TEAM-5 | Merge flow with a verify table; this project's first wave on the plan | P2 | M | TEAM-2, TEAM-3 |  | Planned | Out | (design 0111) |
 | TEAM-6 | Grid mailbox in the master: messages, events and files between machines, long-poll wait (protocol 11, release 0.5.0, Q101) | P2 | L | TEAM-1, PROTO-4 | Q101 | Planned | Out | (design 0111) |
 | TEAM-7 | Wake-ups for idle agents (`mail watch --hook`, MCP `mail_wait`) and an `agent_bridge.py` grid backend | P2 | M | TEAM-6 |  | Planned | Out | (design 0111) |
-| BUG-36 | `shard` and `submit --matrix` give the whole run one deadline equal to the task timeout | P2 | S | AX-1, AX-2 |  | Planned | Out |  |
+| BUG-36 | `shard` and `submit --matrix` give the whole run one deadline equal to the task timeout | P2 | S | AX-1, AX-2 |  | Implemented |  | 486 (open) |
 | BUG-37 | `doctor` C5 GPU probe stays `Queued` when macOS `sysinfo 0.30.13` under-reports available RAM (`ram_mb: 1024` vs `submit` `0`) | P2 | S |  |  | Implemented |  |  |
 | BUG-38 | Windows USB kit 0.4.4: `Update OxideSwarm.cmd` fails replacing locked `oxideswarm.exe` and `uninstall.ps1` drops `$InstallRoot` in prompt | P1 | S |  |  | Implemented |  |  |
 | BUG-39 | Windows: printed `icacls /remove:g` remedy exits `1332` (`ERROR_NONE_MAPPED`) when DACL contains an unresolvable SID | P2 | S |  |  | Implemented |  |  |
@@ -540,8 +552,13 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | LLM-8 | Batch inference (`llm batch`) | P3 | M | LLM-1 |  | Planned | Out | (design 0056) |
 | LLM-10 | Usage records for tunnels (`llm usage`) | P3 | M | LLM-9, ENROLL-1 |  | Planned | Out | (design 0061) |
 | LLM-11 | A balance per member, display only | P3 | S | LLM-10 | Q14 | Planned | Out | (design 0061) |
+| HOST-1 | Spike: OS overhead of model decode on our machines (Windows desktop, headless Linux, tuned headless Linux) | P2 | S |  | Yes | Planned | Out | (design 0114) |
+| HOST-4 | Guide: a fast model worker | P3 | S | HOST-1 |  | Planned | Out | (design 0114) |
+| HOST-2 | Host factors (huge pages, physical cores, a desktop on the GPU) in the worker log and `doctor` | P3 | S | HOST-1 | Q106 | Planned | Out | (design 0114) |
+| HOST-3 | Process profile for model services on an opted-in worker: priority, pinned cores, huge pages | P2 | M | HOST-1, LLM-9 | Q106 | Planned | Out | (design 0114) |
+| HOST-5 | Headless Linux worker image booted from the USB kit | P2 | L | HOST-1, HOST-3 | Q106, Q107 | Planned | Out | (design 0114) |
 | ECO-9 | Per-participant quotas: running tasks, slots and priority | P2 | L | ENROLL-1 | Q97 (decided 2026-11-19) | Planned | Out | (design 0094) |
-| NET-9 | Contributor controls on each machine: CPU, hours, battery, metered network, a local stop | P2 | M |  | Q97 (decided 2026-11-19) | Planned | Out | (design 0094) |
+| NET-9 | Contributor controls on each machine: CPU, hours, battery, metered network, a local stop | P2 | M |  | Q97 (decided 2026-11-19) | Partial | Out | 478 (open), 481 (open), (design 0094), (design 0113) |
 | NET-10 | Contribution credits per participant, display only | P2 | M | ECO-9 | Q96, Q97 (decided 2026-11-19) | Planned | Out | (design 0094) |
 | APP-6 | Pilot campaign: an Anima Engine sweep on several owners' machines, every result verified | P2 | M | ENROLL-1, APP-4, NET-9, NET-10 | Q94, Q95 (decided 2026-11-19) | Planned | Out | 376, 383 (open), (design 0094) |
 
@@ -722,6 +739,59 @@ The full suite must pass on a clean machine before CI can require it.
   - Check 5 (Clean stop): `passed` (`0` leftover processes on Mac or Windows workers; Mac workdir preserved
     outside `/tmp` locally).
   Stays `Partial | In` pending a full uninterrupted `24 h` 3-machine run.
+- **Update (2026-11-28, 24 h monotonic / 19.5 h active-worker 3-machine LAN TCP soak record, branch `mac/test-25-24h-record-2026-11-27`):**
+  Ran `endurance.py soak --master-only --link lan-tcp --duration 24h --fault-scale 1.0 --load-scale 1.0 --workers 2 --slots 2 --workspaces --max-queue-size 64 --blob-store-mb 4096 --blob-cache-mb 2048 --sample-interval 60s --probe-interval 6s`
+  on `rusty-grid 0.4.5` release (`07caa5ae`, Mac Apple M5 master + Windows `win-case` + Windows `win-dell`), started
+  `2026-11-27T06:11:46Z` and completed monotonic `24 h` (`86,658.8 s` actual duration) at `~2026-11-28T11:08Z`.
+  Committed raw sanitized output `benchmarks/endurance/results/2026-11-27-soak-24h-lan-tcp-macos-arm64-to-windows-amd64.json`
+  (`all_passed: false`; the failures are only partly explained, see "What is not explained" below. Host events:
+  `win-dell` dropped at `2026-11-27T14:58:01Z` [`~8 h 46 m`] on a Windows Antigravity host restart; `win-case` stopped
+  cleanly per owner decision at `2026-11-28T01:45:30Z` [`~19 h 33 m`]; the Mac slept `~03:35Z..08:25Z` [`~4 h 50 m`, pausing
+  `time.monotonic()`] and woke with a changed DHCP address, and `master_restart` gen 11 at `09:03:48Z` / `t = 79,200.39 s`
+  then failed to bind with `Can't assign requested address (os error 49)`. The run started on battery: the JSON `power`
+  field reads "Now drawing from 'Battery Power'" and "70%; discharging". That breaks the design 0065 D4.3 / Q57
+  precondition (mains power, awake machines), so the Mac sleep is a breach of the harness setup, not an outside event.
+  "24 h" is the monotonic count: the last `~4.5 h` had no live worker (`win-case` left at `70,438 s`) and the last `~2 h`
+  had no master (gen 11 never started), so this is not 24 h of cluster operation):
+  - Check 1 (Accounting, `passed: false`): `63,420` submitted and `63,420` completed (`0` lost, `0` duplicates, `0` untracked;
+    `62,142` `ok`, `1,171` `cancelled`, `68` `failed`, `39` `timeout`; `107` unexpected outcomes: `66` `probe:failed`, `2`
+    `noop:failed`, `30` `noop:timeout`, `4` `reused_input:timeout`, `3` `new_input:timeout`, `2` `workspace_sync:timeout`; `1`
+    `hash_mismatch` on `reused_input` task `01f7e5e7-cb28-4c31-9803-a932f537dc30` reporting `actual: null` despite
+    `outcome: ok`, flagged for follow-up; `160` expected `queue_burst` `QueueFull` refusals; `13,712` submit failures
+    dominated by post-departure/post-DHCP `8,970` `os error 65`, `2,607` `os error 51`, and `2,131` `QueueFull`). Master
+    audit across `12` generations (`master-0..10` live, `master-11` bind failure): `63,350` unique master-logged results
+    (`0` duplicates, `0` queue record errors, `70` missing from master results after gen 11 bind failure, `74` failover
+    sweeps [`2` reaper, `0` superseded], `52` orphan requeues / `54` requeues logged, `49` retries/failovers across `47`
+    tasks from `11` `/api/tasks` snapshots).
+  - Check 2 (Resource plateau, `passed: false`, `no_common_process_roles`): Mac master across `11` live generations (`1,317`
+    samples of `1,440` total) bounded at `10,092,544–170,098,688 B` (`10.1–170.1 MiB`), peak handles `<= 57`, peak threads
+    `<= 17`.
+  - Check 3 (Disk & journal, `passed: false`, missing remote idle snapshots): Mac `blob_store_ok: true` (`peak
+    4,293,921,565 B <= 4 GiB`, `idle 4,262,464,284 B`), `tmp_leftovers: {}`, `journal_compaction_ok: true` (`11` scheduled
+    compactions: `gen 0..9` shrank `346,992–1,899,942 B -> 24 B`, `gen 10` `24 -> 24 B`).
+  - Check 4 (Probe p99, `passed: false`, `late_count = 0` in hour 24): `12,136` probes (`10,306` ok across
+    `t = 0.04..70,289.6 s`, `519` baseline H2 clean probes); active-worker medians stayed flat (`H2` 2-worker `p50 103.24 ms` /
+    `p95 221.21 ms` / `p99 631.99 ms`; `H18` 1-worker `p50 100.96 ms` / `p95 226.61 ms`; `H19` 1-worker `p50 104.22 ms` /
+    `p95 205.49 ms`; `H19.5` 1-worker `p50 104.46 ms` / `p95 275.19 ms`).
+  - Check 5 (Clean stop, `passed: false`, `missing_remote_shutdowns` for departed `win-case`/`win-dell`): Mac
+    `leftover_pids: []`, `leftover_task_trees: []`.
+  - Check 6 (Fault injection, `passed: false`, `100/152` ok, `52` errors): `0` fault errors before `win-dell` dropped
+    (`t < 31,600 s`) and `0` Mac/`win-case` fault errors before `win-case` left (`t < 70,400 s`); all `52` errors (`29`
+    `worker_kill`, `19` `link_cut`, `2` `master_restart`, `2` `queue_burst`) followed those departures and post-wake DHCP.
+  What is not explained:
+  - `7` probe tasks failed before any host event, at `t = 3603, 7201, 10806, 18001, 19306, 21607` and `25206 s`. Six fall in
+    scheduled fault windows and `19306 s` is the tail of a `worker_kill` at `19,201 s`, so they are harness-injected, but the
+    ledger still counts them as unexpected.
+  - "No route to host" / "Network unreachable" probe failures start at `t = 71,776 s` (`~02:08Z`), about `1 h 27 m` before the
+    stated sleep (`~03:35Z`). The probe series runs every `6 s` from `71,776` to `86,486 s` with no gap, and no probe
+    succeeded after `70,289 s`. The first `~5,200 s` of these errors is not explained by the sleep and DHCP address change.
+  - Ledger entries carry no time or error text, so the `68` failed and `39` timeout tasks cannot all be matched to an event.
+    The gen 11 log shows "Recovered terminal task references output blob(s) missing from the blob store" warnings; the
+    cause is not confirmed.
+  - The `reused_input` `actual: null` hash mismatch (`01f7e5e7-cb28-4c31-9803-a932f537dc30`) is open.
+  Stays `Partial | Out`. A rerun needs: mains power with sleep disabled and a fixed LAN address; both Windows workers alive
+  throughout; remote idle snapshots, shutdown acks and remote resource samples returned; at least `30` probes per window;
+  the `reused_input` `actual: null` case explained.
 
 ### TEST-26: Run short versions of TEST-24 and TEST-25 on a schedule in CI
 
@@ -733,7 +803,7 @@ The full suite must pass on a clean machine before CI can require it.
   schedule, never for pull requests. It runs T1 at 1 GiB, T2 at 20,000 files, T4, T6, T7 and T8 on
   loopback and a soak of 45 minutes, and uploads the JSON record as an artifact. It is not a
   required check.
-- **Done when:** The job is green on two scheduled runs.
+- **Done when:** The job is green on two runs on `master`, scheduled or started by hand (Q103, 2026-11-27; it was two scheduled runs).
 - **Partial (2026-11-19, branch `win/test-26-ci-endurance`):** Added the `endurance` job on
   `ubuntu-latest` (`timeout-minutes: 150`, pinned action commit SHAs) to
   `.github/workflows/ci.yml` for `schedule` (`cron: "17 3 * * 1"`) and `workflow_dispatch` only
@@ -743,6 +813,10 @@ The full suite must pass on a clean machine before CI can require it.
   `endurance-records` (`transfer-loopback.json` and `soak-45m-loopback.json`, `if: always()`).
   Static checks in `tests/test_endurance_harness.py` (`EnduranceCiWorkflowTests`) verify trigger,
   pins, commands, and upload step. Stays Partial until green on two scheduled runs.
+- **Implemented (2026-11-27):** Green on two runs on `master` under the Q103 rule: `45889278688` and
+  `45946160149`, plus later green runs `45963013877` and `45988260366`. The started run `45975322901`
+  (`a255c3c7`) failed only `4_probe_p99`; that is TEST-103, a check that is still too sensitive, not a
+  regression of the cluster.
 
 ### TEST-86: macOS: `shard` tests stall for 60 s when run beside other shard tests
 
@@ -806,6 +880,10 @@ The full suite must pass on a clean machine before CI can require it.
       `test_cli_matrix_input_dedup_output_dir_isolation_and_workspace_sync` (`0.204 s`).
   - **2026-11-26 CI check (`master` push runs since `2026-11-24T00:00:00Z`):** `33/33` `workspace tests (macos-latest)` jobs passed (`45297098266` `2026-11-24T00:25:56Z` through `45781445276` `2026-11-26T08:14:09Z`, `b253f601`), with `0` `test_ax2_shard` or `test_ax1_matrix` stalls. Stays `Partial | In` until the `TEST-86` streak holds and the owner closes it.
 
+- **Implemented (2026-11-27, Q103):** `51/51` `workspace tests (macos-latest)` jobs passed on `master` `ci.yml` runs
+  (push and `workflow_dispatch`) created from `2026-11-24T00:00:00Z` to `46000945497` (`2026-11-27T12:42:52Z`,
+  `a255c3c7`), with no stall of `test_ax2_shard` or `test_ax1_matrix`. The cause of the one stall in run
+  `45054272288` stays unknown; a new stall reopens this item.
 ### TEST-88: Windows worker tests open console windows and leave `PING.EXE` running
 
 - **Evidence:** Incident `INC-20261123-001` (case PC, Windows 11 Pro, commit `8e55dac9`). The S9 loop ran
@@ -1077,6 +1155,57 @@ The full suite must pass on a clean machine before CI can require it.
 The standard in `docs/README.md` requires "only what the code does". These items apply it.
 
 ## Phase 4: finish partial features
+
+
+### TEST-103: CI `endurance (loopback)`: `4_probe_p99` still fails after TEST-102 on two isolated `~400 ms` probes
+
+- **Evidence:** `master` CI `workflow_dispatch` run `45975322901` (`2026-11-27T09:37:59Z`, `a255c3c7`, which
+  contains the TEST-102 fix), job `endurance (loopback)` on `ubuntu-latest` (4 cores): checks
+  `1_accounting`, `2_resource_plateau`, `3_disk_and_journal`, `5_clean_stop` and `6_fault_injection` passed;
+  `4_probe_p99` failed with `baseline_p99_ms = 131.578` (`n = 138`), `late_p99_ms = 296.324` (`n = 160`),
+  `limit_ms = 197.367`, `ratio = 2.2521 > 1.5`. All `439` probes succeeded. The median per 5-minute bucket
+  stayed between `26.7` and `28.9 ms` for the whole 45 minutes, so latency did not drift. The late p99 comes
+  from two isolated samples, `419.5 ms` at `2377 s` (23 s before the worker kill at `2400 s`, which the
+  30 s pad after a fault does not cover) and `386.1 ms` at `2607 s`; with `160` samples p99 is about the
+  second worst sample. The baseline p99 also rests on single samples (`196.7 ms` at `760 s`, `154.2 ms` at
+  `730 s`). The endurance job passed on `master` runs `45963013877` and `45988260366` with the same code.
+- **Problem:** A ratio of two p99 values from about 150 samples on a shared runner is decided by the two
+  worst samples of each window, so two host stalls fail the job even when the cluster is unchanged.
+  TEST-102 lowered the floor from `500` to `100 ms` on purpose, so a uniform slowdown to about `200 ms`
+  is caught; the fix must keep that.
+- **Do:**
+  1. Failing check first: replay the samples of run `45975322901` in `tests/test_endurance_harness.py`
+     and show that the current check fails them.
+  2. Make the check robust to a few isolated spikes while it still fails the TEST-102 slowdown cases, for
+     example by comparing a lower percentile (p90 or p95) or by trimming the worst `k` samples per window,
+     and by also padding the time just before a fault starts. Record the choice in design 0065 D3 #6.4.
+  3. Keep `--probe-interval 6s` and the `100 ms` floor unless the design record explains a change.
+- **Done when:** The replay of `45975322901` and the TEST-102 replay of `45821686282` pass, the uniform
+  slowdown tests of TEST-102 still fail as they should, `python3 tests/test_endurance_harness.py` passes,
+  and the job is green on two later runs on `master`.
+
+
+### TEST-104: Windows CI: `test_a_task_cannot_signal_or_inspect_foreign_processes` gets no output from its PowerShell task within the capped `35 s`
+
+- **Evidence:** `master` CI `workflow_dispatch` run `46014247326` (`2026-11-27T14:15:17Z`, `a255c3c7`), job
+  `workspace tests (windows-latest)`: `crates/worker/tests/test_feat3_os_isolation.rs:4675`
+  (`windows::test_a_task_cannot_signal_or_inspect_foreign_processes`) failed with
+  `fs: task did not start: [] (stderr: Task timed out after 35s)`; the other `30` tests of the binary passed.
+  The task printed nothing, not even `TASK_STARTED`, and stderr was empty. This is the first failure of the
+  job in `52` `ci.yml` runs on `master` since `2026-11-24T00:00:00Z`.
+- **Problem:** The test asks `win_task` for `60 s`, and `win_task` silently caps a request of exactly `60`
+  to `35 s`. A PowerShell start inside a fresh AppContainer profile with a private desktop on a starved
+  runner can take that long, so the test decides on a wall-clock window (the lesson of TEST-36 to TEST-38).
+  One run cannot tell a slow start from a hang in the AppContainer or desktop set-up.
+- **Do:**
+  1. Reproduce on Windows 11: run the test 50 times alone and 50 times under 4 to 6 CPU busy loops, and
+     record the time to `TASK_STARTED` per run.
+  2. If the start is only slow, remove the special `60 -> 35` cap in `win_task` and `win_cmd_task` for
+     this test (or use `WIN_WAIT_TIMEOUT`), and print the elapsed time instead of asserting a window.
+  3. If a run hangs past `90 s`, it is a BUG in the Windows isolation start-up: capture the process tree and
+     file it.
+- **Done when:** The cause is written here, the test passes `50/50` under busy loops on Windows 11, and the
+  next `20` `workspace tests (windows-latest)` jobs on `master` pass.
 
 ### AND-1: Make the Android app build
 
@@ -1991,6 +2120,7 @@ Every "Evidence" below was read on 2026-11-17 at `master` `16b2a38`, unless it s
   fails without the change: more shards than slots, each well inside `--timeout-secs`, the run longer than it.
 - **Done when:** A run whose every task finishes inside `--timeout-secs` never reports `timed_out` because of
   queue time, and that test passes.
+- **Status (2026-11-29):** Implemented in pull request 486 (open): a separate whole-run `--wait-secs` budget, default `max(1, tasks) * max(1, timeout_secs) + 5` s, and a `shard` default timeout of 300 s instead of 60 s.
 
 ### BUG-37: `doctor` C5 GPU probe stays `Queued` when macOS `sysinfo 0.30.13` under-reports available RAM (`ram_mb: 1024` vs `submit` `0`)
 
@@ -2935,6 +3065,12 @@ The owner decided Q94 to Q97 on 2026-11-19 at the recommended answers ("Approve 
   and the task completes on another worker with its retry count unchanged. The record of APP-6 lists
   the controls each contributor set.
 
+- **Design (2026-11-26):** [Design 0113](design/0113-contributor-controls.md), for release 0.4.7 with no wire change.
+  NET-9a: pause/resume (running tasks rerun elsewhere within 5 s, uncharged), the same-user local control channel
+  (`oxideswarm worker pause|resume|status|limits`, also used by the tray app of design 0112) and a master
+  hold-back with `state:paused`, so a paused worker is not offered tasks it would bounce. NET-9b (**Partial**, pull request 481 open): the limits
+  (`--local-max-cpu-pct`, `--hours`, `--max-task-hours-per-day`, `--no-tasks-on-battery`, `--no-tasks-on-metered`,
+  `--no-gpu-tasks`).
 ### NET-10: Contribution credits per participant, display only
 
 - **Evidence:** Read on 2026-11-19 at `master` `f77eabd`. A task result carries the worker id and the
@@ -3586,3 +3722,11 @@ Add one dated line per finished item, newest last.
 - 2026-11-26: TEST-101 Implemented (`win2/test-101-default-path-oxideswarm-home`, claim `claims/item/TEST-101__win__20261126T080448414890Z__9d72ebc8.json`): refactored `ClusterSecret::default_path()` in `crates/core/src/cluster_auth.rs` to delegate to private `default_path_with(env)` without changing product behaviour or calling `std::env::set_var`, updated `default_path_lives_under_home` to test the `HOME`/`USERPROFILE` branch deterministically, and added `default_path_honours_oxideswarm_home_override`; verified `20/20` with `OXIDESWARM_HOME` set and `20/20` without `OXIDESWARM_HOME` on Windows.
 - 2026-11-26: TEST-100 added and Implemented (`mac/test-100-endurance-soak-leftover-pids`, claim `claims/item/TEST-100__mac-ag__20261126T075303895610Z__d9eab88c.json`): added failing-first `test_endurance_no_duplicate_top_level_defs_and_soak_cluster_contract` in `tests/test_endurance_harness.py` (failed before fix on the 5 duplicate top-level definitions from `751be5b5` and detached `SoakCluster.leftover_pids`), removed the identical duplicate `resolve_master_arg..RemoteEnduranceCluster` block (`lines 3705-3978`) in `benchmarks/endurance/endurance.py` so `leftover_pids` returns to `SoakCluster`, and verified `tests/test_endurance_harness.py` (`40` tests: `39` ok, `1` skipped), `tests/test_m1_challenger_hygiene.py`, `fmt`, workspace `clippy`, and a 5-minute loopback soak (`--duration 5m --fault-scale 0.1 --sample-interval 5s`, `6/6 PASS`, `280/280` tasks, `leftover_pids=[]`).
 - 2026-11-26: TEST-102 Implemented and TEST-90 Implemented (`mac/test-102-soak-probe-p99`, claim `claims/item/TEST-102__mac-ag__20261126T181703649531Z__14209a41.json`): CI run `45821686282` (`034f5725`, `ubuntu-latest` `endurance (loopback)`) passed `transfer` (`6/6`), `1_accounting` (`2,185/2,185`), `2_resource_plateau`, `3_disk_and_journal` (Linux `--workspaces` `0700` confirmed, closing `TEST-90`), `5_clean_stop`, and `6_fault_injection` (`16/16`), failing only `4_probe_p99` (`67.402 -> 330.897 ms`, `ratio 4.9093` on `14`/`16` probes despite lower late median `31.28 vs 32.38 ms`) due to 60 s probe cadence, missing latency floor, and 15 s fault pad; added `--probe-interval 6s` (`min(6s, --sample-interval)`), `30` clean probes/window minimum, `100 ms` floor (`max(1.5x baseline, 100 ms)`, catching `30 -> 200 ms` uniform regressions), `30 s` post-fault exclusion pad (`soak_fault_pad_seconds`), failing-first tests in `tests/test_endurance_harness.py`, and design `0065` status-log update.
+- 2026-11-28: Release 0.4.6 prepared (no wire change: protocol 10, store format 4): the stability release of Phase 12 (exit check of Q80 as revised by Q103), with BUG-40, BUG-41, TEST-86, TEST-90, TEST-93, TEST-95, TEST-100 to TEST-102, the TEST-25 remote-worker soak mode and LV-14; approved by the owner in chat.
+- 2026-11-27: HOST-1 to HOST-5 added (Planned, Out) from [design 0114](design/0114-llm-worker-host.md), pull request 495; the owner decided Q104 to Q107 at the recommended defaults (no OxideSwarm OS, no own engine, measure first, normal priority only in the headless image).
+- 2026-11-27: TEST-86 Implemented under the Q103 rule (`51/51` green `workspace tests (macos-latest)` jobs on `master` since 2026-11-24). TEST-26 Implemented under the Q103 rule (green on `master` runs `45889278688` and `45946160149`). TEST-103 added (Planned, In): the started run `45975322901` failed only `4_probe_p99` on two isolated `~400 ms` probes while the median stayed at `27-28 ms`; the owner decided in chat that 0.4.6 is tagged with this recorded as a false failure of the check.
+- 2026-11-27: TEST-104 added (Planned, In): the started run `46014247326` failed only `workspace tests (windows-latest)`, one Windows isolation test whose PowerShell task printed nothing within the capped `35 s`; first failure of that job in `52` `master` runs since 2026-11-24. The owner decided in chat to tag 0.4.6 with TEST-104 recorded as well.
+- 2026-11-28: TEST-103 Partial (`mac/test-103-soak-probe-robustness`): replayed CI run `45975322901` (`439` probes, `base_p99=135.246 -> late_p99=302.410 ms`, `p95=96.762 ms` with only `3.24 ms` below `100 ms`), switched `check_soak_probe_p99` pass/fail metric in `benchmarks/endurance/endurance.py` to `p90` (`32.592 -> 34.270 ms <= 100 ms` on `45975322901`; `71.949 ms <= 100 ms` on `45821686282`; uniform `110`/`200 ms` shifts still fail) while retaining `p95`/`p99` diagnostics and adding a `5 s` pre-fault pad (`soak_pre_fault_pad_seconds`), updated design `0065` D3 #6.4 and `benchmarks/endurance/README.md`, and verified `tests/test_endurance_harness.py`. Stays `Partial` awaiting two green `endurance (loopback)` runs on `master`.
+- 2026-11-29: TEST-103 review follow-up (`mac/test-103-soak-probe-robustness`, pull request 500): `check_soak_probe_p99` keeps the `p90` ratio check and adds the absolute bound `late_p99 <= 1000 ms` (`SOAK_PROBE_P99_CEILING_MS`, `p99_ceiling_ok`, reason `late_p99_above_ceiling`) plus the diagnostic `slow_fraction`, so a regression that slows up to 10% of probes by seconds still fails; the replays of runs `45975322901` and `45821686282` still pass.
+- 2026-11-28: TEST-25 Partial (`mac/test-25-24h-record-2026-11-27`): committed raw `24 h` monotonic / `19.5 h` active-worker 3-machine LAN TCP soak record `benchmarks/endurance/results/2026-11-27-soak-24h-lan-tcp-macos-arm64-to-windows-amd64.json` (`07caa5ae` `0.4.5` release, `86,658.8 s`, `all_passed: false`; failures only partly explained (probe failures from `71,776 s`, before the sleep; last `~4.5 h` without a live worker and last `~2 h` without a master; ledger has no per-task time or error text): `win-dell` `14:58:01Z` Antigravity restart, `win-case` `01:45:30Z` owner leave, Mac sleep (run started on battery, a breach of the D4.3 / Q57 precondition) + changed DHCP address, `master-11` `os error 49`; `63,420/63,420` submitted/completed, `0` lost, `0` duplicates, `0` queue errors, `1` `reused_input` `actual: null` hash mismatch `01f7e5e7-cb28-4c31-9803-a932f537dc30`; `0` fault errors pre-`win-dell` & `0` Mac/`win-case` fault errors pre-`win-case`; Mac master RSS `10.1–170.1 MiB`, `blob_store_ok: true` `<= 4 GiB`, `11` compactions `-> 24 B`, active-worker probe median `100.96–104.46 ms`, `leftover_pids: []`). Stays `Partial | Out` pending a rerun on mains power with both workers alive throughout, and investigation of `01f7e5e7-cb28-4c31-9803-a932f537dc30`.
+- 2026-11-29: BUG-36 Implemented (pull request 486, open, branch `win2/bug-36-whole-run-wait-budget`): `--wait-secs` / MCP `wait_secs` is the whole-run client wait budget of `submit --matrix`, `shard` and `submit --wait` (default `max(1, tasks) * max(1, timeout_secs) + 5` s), `--timeout-secs` is only the per-task worker timeout, `DEFAULT_SHARD_TIMEOUT_SECS` rose from `60` to `300`, and MCP `shard` `wait_secs` is no longer an alias of `timeout_secs`; no wire change.
