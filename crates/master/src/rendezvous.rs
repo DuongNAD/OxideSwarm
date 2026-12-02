@@ -170,7 +170,7 @@ impl KeyedRendezvousStore {
             }
         }
 
-        let now = chrono::Utc::now().timestamp() as u64;
+        let now = crate::now_utc_secs();
         if let Some(ref secret) = self.config.cluster_secret {
             if !lease.verify(secret, LEASE_CLOCK_SKEW_SECS) {
                 return Err((
@@ -241,7 +241,7 @@ impl KeyedRendezvousStore {
             return Err(404);
         };
 
-        let now = chrono::Utc::now().timestamp() as u64;
+        let now = crate::now_utc_secs();
         let lease = {
             let guard = self.leases.read().await;
             let Some(found) = guard.get(&slot_key) else {
@@ -442,7 +442,7 @@ mod tests {
 
         // Reading without read auth returns 401; reading with wrong cluster auth returns 401.
         assert_eq!(store.lookup(Some(&key_a), None).await, Err(401));
-        let now = chrono::Utc::now().timestamp() as u64;
+        let now = crate::now_utc_secs();
         let auth_b_for_a = sign_rendezvous_read_auth(&sec_b, &key_a, now);
         assert_eq!(
             store.lookup(Some(&key_a), Some(&auth_b_for_a)).await,

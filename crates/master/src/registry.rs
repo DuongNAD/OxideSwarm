@@ -1,7 +1,6 @@
 //! Thread-safe worker registry tracking registered worker nodes, capabilities,
 //! operational status, and connection sessions.
 
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -548,7 +547,7 @@ impl WorkerRegistry {
         inner.next_session_id += 1;
 
         let now_instant = Instant::now();
-        let now_epoch = Utc::now().timestamp() as u64;
+        let now_epoch = crate::now_utc_secs();
         let mut superseded_session = None;
 
         if let Some(existing) = inner.workers.get_mut(&worker_id) {
