@@ -6,6 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Fixed
+- macOS `fork()` pre-exec `SIGKILL` race (`BUG-45`): `rusty_grid_core::process_spawn::with_macos_spawn_lock` primes `libsystem_notify`'s one-time `_os_alloc_once` state once in the parent before spawning (`notify_is_valid_token(0)`), preventing `fork()` -> `libSystem_atfork_child` -> `_notify_fork_child` from aborting child processes pre-exec with `BUG IN CLIENT OF LIBPLATFORM: os_once_t is corrupt` (`SIGKILL`) when sibling threads trigger first-time `libsystem_notify` initialization concurrently.
 - Master retry backoff & timestamps (`D6`): clamped `RetryPolicy::calculate_backoff` exponent/multiplier so high attempts or non-positive/NaN multipliers saturate instead of wrapping `i32` or yielding `NaN`, and replaced negative-clock `timestamp() as u64` casts across `rusty_grid_master` with `now_utc_secs` / `clamp_utc_timestamp`.
 
 ## [0.4.7] - 2026-12-02

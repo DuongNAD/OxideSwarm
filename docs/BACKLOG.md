@@ -239,6 +239,7 @@ Recounted on 2026-12-02 from the rows with pull request 500 (TEST-103 Partial, a
 Recounted on 2026-12-02 from the rows with BUG-43 Implemented (after pull requests 486 and 500): 316 items, 214 Implemented, 19 Partial and 83 Planned; 15 open items are In and 87 are Out.
 Recounted on 2026-12-02 from the rows with pull request 524 (BUG-42 Implemented, after pull request 522): 317 items, 215 Implemented, 19 Partial and 83 Planned; 15 open items are In and 87 are Out.
 Recounted on 2026-12-02 from the rows with pull request 525 (TEST-105 Implemented, after pull requests 522 and 524): 318 items, 216 Implemented, 19 Partial and 83 Planned; 15 open items are In and 87 are Out.
+Recounted on 2026-12-03 from the rows with BUG-45 Implemented (after pull request 525): 319 items, 217 Implemented, 19 Partial and 83 Planned; 15 open items are In and 87 are Out.
 "Pull requests" lists them by number, "(open)" marks one
 that is not merged yet, and "(design)" marks a design record that builds nothing.
 "Line" places an open item against the stop line of
@@ -511,6 +512,7 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | BUG-40 | A worker that has only a P2P ticket falls back to TCP `127.0.0.1:8088` when the P2P dial fails | P2 | S |  |  | Implemented |  |  |
 | BUG-42 | Unix worker control socket path exceeds `SUN_LEN` when `TMPDIR` or `OXIDESWARM_HOME` is long | P2 | S |  | agent-mac-ag | Implemented |  |  |
 | BUG-43 | Windows worker with `--local-max-cpu-pct` boots into false `Held("host cpu above limit")` from `< 200 ms` `sysinfo` startup sample and unconsumed cached CPU | P1 | S | NET-9 |  | Implemented |  |  |
+| BUG-45 | macOS: `pre_exec` `fork()` aborts child pre-exec with `SIGKILL` when racing `libsystem_notify` `_os_alloc_once` | P1 | S | BUG-35 | agent-mac-ag | Implemented |  |  |
 | LV-4 | An inventory of `unsafe`, with comments, a lint and Miri | P2 | M |  |  | Implemented |  | 324, 330, 336, 337, 340, (design 0058) |
 | LV-15 | Release runbook, secret inventory and a second releaser | P2 | M | LV-5 | Yes | Partial | In | 351, (design 0058) |
 | LV-18 | Fuzz targets for the remaining parsers of untrusted bytes | P1 | M | LV-1 |  | Implemented |  | 326, 335, (design 0058) |
