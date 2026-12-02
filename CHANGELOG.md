@@ -5,6 +5,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+- CI (`CI-2`, [design 0116](docs/design/0116-cut-macos-ci-load.md)): add fail-closed docs-only PR detection (`scripts/ci_changes.py`) to skip macOS/Windows matrices on `*.md` / `docs/**` / `benchmarks/**/results/**` PRs, skip Darwin builds in `.github/workflows/release.yml` on pull requests, fold `launcher scripts (macos-latest)` into `agent bridge (macos-latest)`, and expose an aggregate `ci required` status job.
+
 ### Fixed
 - Master retry backoff & timestamps (`D6`): clamped `RetryPolicy::calculate_backoff` exponent/multiplier so high attempts or non-positive/NaN multipliers saturate instead of wrapping `i32` or yielding `NaN`, and replaced negative-clock `timestamp() as u64` casts across `rusty_grid_master` with `now_utc_secs` / `clamp_utc_timestamp`.
 
