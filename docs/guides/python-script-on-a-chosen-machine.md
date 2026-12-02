@@ -6,7 +6,7 @@ Stage a Python script and a CSV input file onto a specific worker machine (`--wo
 
 ## Prerequisites
 
-- **The chosen worker machine must already have Python and any libraries your script imports installed.** OxideSwarm stages your script and data files with `--input`, not a Python interpreter or virtual environment, and tasks never download programs at runtime (`HOST_PROBED_TOOLS` in `crates/core/src/capabilities.rs` does not probe `python` by default in `0.4.5`).
+- **The chosen worker machine must already have Python and any libraries your script imports installed.** OxideSwarm stages your script and data files with `--input`, not a Python interpreter or virtual environment, and tasks never download programs at runtime (while `0.4.7+` automatically probes `tool:python` in `HOST_PROBED_TOOLS` via `#477` while skipping WindowsApps and macOS CLT stubs, `0.4.5` did not probe `python` by default, and neither stages third-party pip packages or venvs for you).
 - An OxideSwarm `0.4.5` or later master and one or more workers authenticated with `--secret-file` (see [two-machine-cluster.md](two-machine-cluster.md) and [reference.md](../reference.md#complete-flag-reference); never use `--insecure`).
 - You can practice on a single Windows machine by setting `<MASTER_IP>` to `127.0.0.1` and running the master (`--listen 127.0.0.1:8088`), workers (each with `--no-portal`, its own `--name`, and its own `--sandbox-base-dir`), and client commands from separate terminals.
 - Note for Windows `--isolation fs` workers: if Python is installed inside your user profile (for example `%LOCALAPPDATA%\Programs\Python\Python313`), pass `--isolation-read-dir` so confined AppContainer tasks can read and run it ([design 0074](../design/0074-external-runtime-allowlist-and-gpu-workloads.md)).
@@ -210,7 +210,7 @@ Cannot run 'python.exe' with --isolation fs: program 'python.exe' was not found 
 Error: Isolation error for 'python.exe' (fs): program 'python.exe' was not found in PATH
 ```
 
-If your script runs longer than `--timeout-secs`, the worker watchdog kills the task process tree after `--timeout-secs` of execution and records `Exit Code: 124` (`Task timed out after <N>s`). Because `oxideswarm submit --wait` does not have a separate `--wait-secs` flag and reuses the same `--timeout-secs` value for the client wait deadline, the client stops waiting at `<N>s` from submission—usually before the worker finishes setup and watchdog teardown—and exits `1` with `Timed out after <N>s waiting for task <TASK_ID> to complete`. Check the task's final worker outcome with `oxideswarm result <TASK_ID>`:
+If your script runs longer than `--timeout-secs`, the worker watchdog kills the task process tree after `--timeout-secs` of execution and records `Exit Code: 124` (`Task timed out after <N>s`). By default on `0.4.7+`, `oxideswarm submit --wait` has a separate `--wait-secs` whole-run wait budget defaulting to `max(1, timeout_secs) + 5` s (so `--timeout-secs 3 --wait` waits `8 s`, letting the `3 s` worker watchdog finish cleanly and return `Exit Code: 124` unless you pass a tighter `--wait-secs` such as `--wait-secs 3`, or Windows AppContainer startup exceeds the `+5 s` margin). On `0.4.5`–`0.4.6` (before `#486`), `submit --wait` reused `--timeout-secs` directly without `--wait-secs`, so the client wait deadline expired first at `<N>s` with exit `1` and you checked the final outcome with `oxideswarm result <TASK_ID>`:
 
 On the client machine (PowerShell):
 
@@ -222,17 +222,18 @@ oxideswarm.exe submit `
   --os windows `
   --require-isolation fs `
   --timeout-secs 3 `
+  --wait-secs 3 `
   --wait `
   -- python.exe -c "import time; time.sleep(10)"
 ```
 
-Expected client wait-timeout output (exit code `1`):
+Expected client wait-timeout output when `--wait-secs` expires first (exit code `1`):
 
 ```text
 Timed out after 3s waiting for task <TASK_ID> to complete
 ```
 
-Once the worker's 3 s watchdog terminates `python.exe`, `oxideswarm.exe result <TASK_ID>` exits `124` and reports the worker-side timeout:
+Once the worker's 3 s watchdog terminates `python.exe`, `oxideswarm.exe result <TASK_ID>` exits `124` and reports the worker-side timeout (or `submit --timeout-secs 3 --wait` with the default `8 s` wait budget prints `Exit Code: 124` once setup + `3 s` run + teardown fit inside `8 s`):
 
 ```powershell
 oxideswarm.exe result <TASK_ID> `
@@ -314,6 +315,6 @@ In a follow-up isolated loopback check on `origin/master` commit `abe9f283` (`20
 | `Isolation error for 'python.exe' (fs): program 'python.exe' was not found in PATH` | Chosen worker has no Python installed in `PATH`, or Python lives in a user folder not on `PATH` | Install Python on the worker host (or use an already-installed interpreter path), ensure it is in `PATH`, and pass `--isolation-read-dir` if it lives under `%LOCALAPPDATA%`. |
 | Windows worker rejects `--command C:\Users\<USER>\...\python.exe` under `--isolation fs` | Python directory inside user profile is not allowlisted for AppContainer reads | Restart the worker with `--isolation-read-dir "$env:LOCALAPPDATA\Programs\Python\Python313"` (exact version folder, never `%LOCALAPPDATA%` itself). |
 | Script fails with `ModuleNotFoundError: No module named ...` | Chosen worker has Python but lacks a third-party library, or `--isolation-read-dir` did not cover its site-packages / venv | Pre-install required packages on the worker machine (OxideSwarm stages your script and data, not pip environments) or allowlist the virtual environment directory with `--isolation-read-dir`. |
-| `submit --wait` exits `1` with `Timed out after <N>s waiting for task ...` | `submit --wait` reuses `--timeout-secs` (default `60` s) as the client wait deadline (no separate `--wait-secs` flag), so the client deadline fires before worker setup and the worker-side `--timeout-secs` watchdog finish (`result <TASK_ID>` reports `Running` until the worker watchdog finishes and emits exit `124`) | Run `oxideswarm.exe result <TASK_ID>` to check the final worker outcome (`124` if the task timed out on the worker), and raise `--timeout-secs` on `submit` above your expected setup plus script runtime. |
+| `submit --wait` exits `1` with `Timed out after <N>s waiting for task ...` | The whole-run wait budget (`--wait-secs`, defaulting to `max(1, timeout_secs) + 5` s on `0.4.7+`, or equal to `--timeout-secs` on `0.4.5`–`0.4.6`) expired before worker setup + execution + watchdog teardown finished (`result <TASK_ID>` reports `Running` until finished, then exit `124` on worker timeout) | Run `oxideswarm.exe result <TASK_ID>` to check the final worker outcome (`124` if the task timed out on the worker), and raise `--wait-secs` (and/or `--timeout-secs`) on `submit` above your expected setup plus script runtime. |
 | Worker refuses `%TEMP%\rusty_grid\sandboxes` at start-up | `%TEMP%` DACL grants access to another account or leftover SID (`ensure_private_dir`) | Pass `--sandbox-base-dir "$env:LOCALAPPDATA\OxideSwarm\sandboxes"`. See [gpu-workloads.md](gpu-workloads.md#troubleshooting). |
 | `submit --worker <NAME>` stays `Queued` or warns no matching worker is connected | Worker `--name` typo, worker offline, or conflicting `--os` / `--require-isolation` flag | Run `oxideswarm.exe workers --json` and match the exact `name` and advertised tags. |
