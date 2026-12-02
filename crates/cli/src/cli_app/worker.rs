@@ -634,19 +634,52 @@ pub(super) async fn run_worker(
     config = config.with_wire_codec(wire_codec);
 
     let config_write_path = resolve_config_write_path(config_file.as_ref());
-    let mut initial_limits = config_write_path
+    let loaded_file_limits = config_write_path
         .as_deref()
-        .and_then(|p| load_worker_limits_from_toml(p).ok())
-        .unwrap_or_default();
-    let no_gpu_tasks_override = resolve_bool(
-        args.no_gpu_tasks.then_some(true),
-        &["RUSTY_GRID_NO_GPU_TASKS"],
-        None,
-        initial_limits.no_gpu_tasks,
-    );
-    initial_limits.no_gpu_tasks = no_gpu_tasks_override;
-    // `#478` (`NET-9a`) defines the `--hold-ends-tasks` CLI flag; `#481` (`NET-9b`) consumes it for limit holds.
-    let _hold_ends_tasks = args.hold_ends_tasks;
+        .and_then(|p| load_worker_limits_from_toml(p).ok());
+    let fallback_file_cfg = worker_cfg.clone().or_else(|| {
+        loaded_file_limits
+            .as_ref()
+            .map(|lim| crate::config::WorkerFileConfig {
+                local_max_cpu_pct: lim.local_max_cpu_pct,
+                hours: lim.hours.clone(),
+                max_task_hours_per_day: lim.max_task_hours_per_day,
+                no_tasks_on_battery: lim.no_tasks_on_battery,
+                no_tasks_on_metered: lim.no_tasks_on_metered,
+                no_gpu_tasks: Some(lim.no_gpu_tasks),
+                hold_ends_tasks: Some(lim.hold_ends_tasks),
+                ..Default::default()
+            })
+    });
+    let cli_limits = crate::config::WorkerLimitsCliOverrides {
+        local_max_cpu_pct: args.local_max_cpu_pct,
+        hours: args.hours.clone(),
+        max_task_hours_per_day: args.max_task_hours_per_day,
+        no_tasks_on_battery: args.no_tasks_on_battery.then_some(true),
+        no_tasks_on_metered: args.no_tasks_on_metered.then_some(true),
+        no_gpu_tasks: args.no_gpu_tasks.then_some(true),
+        hold_ends_tasks: args.hold_ends_tasks.then_some(true),
+    };
+    let resolved_limits = match crate::config::resolve_worker_limits_from(
+        &cli_limits,
+        fallback_file_cfg.as_ref(),
+        |name| std::env::var(name).ok(),
+    ) {
+        Ok(lim) => lim,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let initial_limits = WorkerLimitsConfig {
+        local_max_cpu_pct: resolved_limits.local_max_cpu_pct,
+        hours: resolved_limits.hours.clone(),
+        max_task_hours_per_day: resolved_limits.max_task_hours_per_day,
+        no_tasks_on_battery: resolved_limits.no_tasks_on_battery.then_some(true),
+        no_tasks_on_metered: resolved_limits.no_tasks_on_metered.then_some(true),
+        no_gpu_tasks: resolved_limits.no_gpu_tasks,
+        hold_ends_tasks: resolved_limits.hold_ends_tasks,
+    };
 
     let control_socket_override = resolve_opt_string(
         args.control_socket.map(|p| p.display().to_string()),
@@ -656,16 +689,30 @@ pub(super) async fn run_worker(
     .map(PathBuf::from);
     let control_endpoint =
         ControlEndpoint::resolve(control_socket_override.as_deref(), config.name.as_deref());
+    if let Some(ref endpoint) = control_endpoint {
+        if let Err(e) = endpoint.validate() {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
     let persist_hook = config_write_path.clone().map(|path| {
         LimitPersistHook(std::sync::Arc::new(move |limits: &WorkerLimitsConfig| {
             persist_worker_limits_to_toml(&path, limits).map(|()| Some(path.clone()))
         }))
     });
+    let budget_dir = config_write_path
+        .as_deref()
+        .and_then(|p| p.parent())
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(PathBuf::from)
+        .or_else(crate::config::default_oxideswarm_dir);
     config = config
         .with_control_endpoint(control_endpoint)
         .with_initial_limits(initial_limits)
+        .with_hold_ends_tasks(resolved_limits.hold_ends_tasks)
         .with_control_config_path(config_write_path)
-        .with_limit_persist_hook(persist_hook);
+        .with_limit_persist_hook(persist_hook)
+        .with_daily_budget_dir(budget_dir);
 
     let mut client = WorkerClient::new(config);
     if let Err(e) = client.validate_isolation_config() {
@@ -692,6 +739,11 @@ pub(super) async fn run_worker(
         eprintln!(
             "Warning: host battery and thermal protection is disabled (RUSTY_GRID_NO_BATTERY); this worker will accept tasks regardless of battery level or thermal state"
         );
+        if resolved_limits.no_tasks_on_battery {
+            eprintln!(
+                "Warning: --no-tasks-on-battery is ignored while RUSTY_GRID_NO_BATTERY is enabled"
+            );
+        }
     }
     match peer_outcome {
         PeerSecretOutcome::Authenticated => println!("Cluster authentication: enabled"),
@@ -828,9 +880,11 @@ fn resolve_control_endpoint_for_cli_with(
         None if socket.is_none() => discover()?,
         other => other,
     };
-    ControlEndpoint::resolve(socket, name.as_deref()).ok_or_else(|| {
+    let endpoint = ControlEndpoint::resolve(socket, name.as_deref()).ok_or_else(|| {
         "cannot determine default worker control socket (set --control-socket or HOME)".to_string()
-    })
+    })?;
+    endpoint.validate()?;
+    Ok(endpoint)
 }
 
 pub(crate) async fn run_worker_control_action(
@@ -940,6 +994,9 @@ pub(crate) async fn run_worker_control_action(
                 "  active_tasks={}, no_gpu_tasks={}",
                 snapshot.active_tasks, snapshot.no_gpu_tasks
             );
+            if let Some(detail) = snapshot.detail.as_deref() {
+                println!("  detail={detail}");
+            }
             if let Some(ms) = snapshot.paused_until_epoch_ms {
                 println!("  paused_until_epoch_ms={ms}");
             }
@@ -970,6 +1027,7 @@ pub(crate) async fn run_worker_control_action(
             println!("  no_tasks_on_battery = {:?}", limits.no_tasks_on_battery);
             println!("  no_tasks_on_metered = {:?}", limits.no_tasks_on_metered);
             println!("  no_gpu_tasks = {}", limits.no_gpu_tasks);
+            println!("  hold_ends_tasks = {}", limits.hold_ends_tasks);
             if let Some(p) = config_path {
                 println!("  config = {p}");
             }
@@ -1033,7 +1091,7 @@ pub(crate) fn load_worker_limits_from_toml(
         max_task_hours_per_day: worker_tbl
             .get("max_task_hours_per_day")
             .and_then(|v| v.as_float().or_else(|| v.as_integer().map(|i| i as f64)))
-            .filter(|f| f.is_finite() && *f > 0.0),
+            .filter(|f| f.is_finite() && *f > 0.0 && *f <= 24.0),
         no_tasks_on_battery: worker_tbl
             .get("no_tasks_on_battery")
             .and_then(|v| v.as_bool()),
@@ -1042,6 +1100,10 @@ pub(crate) fn load_worker_limits_from_toml(
             .and_then(|v| v.as_bool()),
         no_gpu_tasks: worker_tbl
             .get("no_gpu_tasks")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        hold_ends_tasks: worker_tbl
+            .get("hold_ends_tasks")
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
     })
@@ -1115,6 +1177,11 @@ pub(crate) fn persist_worker_limits_to_toml(
         worker_tbl["no_gpu_tasks"] = toml_edit::value(true);
     } else {
         worker_tbl.remove("no_gpu_tasks");
+    }
+    if limits.hold_ends_tasks {
+        worker_tbl["hold_ends_tasks"] = toml_edit::value(true);
+    } else {
+        worker_tbl.remove("hold_ends_tasks");
     }
 
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -1335,6 +1402,14 @@ mod tests {
                 "no_gpu_tasks",
                 "true",
             ],
+            vec![
+                "oxideswarm",
+                "worker",
+                "limits",
+                "set",
+                "hold_ends_tasks",
+                "true",
+            ],
         ] {
             let cli = Cli::try_parse_from(argv).expect("parse worker control CLI");
             assert!(matches!(cli.command, Commands::Worker(_)));
@@ -1355,6 +1430,7 @@ mod tests {
             no_tasks_on_battery: Some(true),
             no_tasks_on_metered: Some(true),
             no_gpu_tasks: true,
+            hold_ends_tasks: true,
         };
         persist_worker_limits_to_toml(&cfg_path, &limits).unwrap();
         let raw = std::fs::read_to_string(&cfg_path).unwrap();
@@ -1362,6 +1438,26 @@ mod tests {
         assert!(raw.contains("name = \"mac-box\""));
         let loaded = load_worker_limits_from_toml(&cfg_path).unwrap();
         assert_eq!(loaded, limits);
+
+        // Matches fallback_file_cfg construction when no startup rusty-grid.toml existed.
+        let fallback_cfg = WorkerFileConfig {
+            local_max_cpu_pct: loaded.local_max_cpu_pct,
+            hours: loaded.hours.clone(),
+            max_task_hours_per_day: loaded.max_task_hours_per_day,
+            no_tasks_on_battery: loaded.no_tasks_on_battery,
+            no_tasks_on_metered: loaded.no_tasks_on_metered,
+            no_gpu_tasks: Some(loaded.no_gpu_tasks),
+            hold_ends_tasks: Some(loaded.hold_ends_tasks),
+            ..Default::default()
+        };
+        let resolved = crate::config::resolve_worker_limits_from(
+            &crate::config::WorkerLimitsCliOverrides::default(),
+            Some(&fallback_cfg),
+            |_| None,
+        )
+        .unwrap();
+        assert!(resolved.hold_ends_tasks);
+        assert!(resolved.no_gpu_tasks);
     }
 
     #[test]
