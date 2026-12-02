@@ -31,7 +31,7 @@ A feature and reliability release with no wire change: `0.4.8` still speaks prot
 
 ### Fixed
 - Contributor local-hold status (`BUG-44`, pending `#526`): workers that hold locally (`--local-max-cpu-pct` / schedule / budget) or idle-pause announce hold state promptly instead of waiting for a task refusal.
-- Windows AppContainer signal test (`TEST-104`, pending `#513`): stabilized `test_a_task_cannot_signal_or_inspect_foreign_processes` output under Windows AppContainer sandboxes.
+- Windows AppContainer isolation test timing (`TEST-104`, pending `#513`): removed the silent `60 -> 35 s` timeout clamp in Windows isolation test helpers (`win_task` / `win_cmd_task` in `crates/worker`) and added startup timing diagnostics so slow PowerShell AppContainer cold starts are not truncated.
 - Input validation, bounds, and arithmetic safety (`D6`, pending): `agent_mesh` bridge validation (`#528`), `rusty_grid_worker` pause deadline and backoff saturation (`#529`), `rusty_grid_core` lease/discovery timestamps (`#530`, `[COORD-MERGE]`), `rusty_grid_cli` SWRR `i128` shard weights (`#531`), `rusty_grid_master` backoff/timestamp clamping (`#533`), and `rusty_grid_cli` `ExitCode`/MCP `u32` bounds (`#534`).
 
 ## [0.4.7] - 2026-12-02
