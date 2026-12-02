@@ -434,7 +434,7 @@ fn load_plan_for_lease_ops(
     base_override: Option<&str>,
 ) -> Result<PlanFile, String> {
     if plan_path.is_some() {
-        return load_plan_for_snapshot(repo_dir, plan_path, None);
+        return load_plan_for_snapshot(repo_dir, plan_path, None).map(|(plan, _)| plan);
     }
     if let Some(base) = base_override {
         let base = validate_git_token(base, "base")?;
@@ -446,7 +446,7 @@ fn load_plan_for_lease_ops(
         if let Some(resolved) = resolve_git_base_ref(repo_dir, &remote_ref)
             .or_else(|| resolve_git_base_ref(repo_dir, &base))
         {
-            if let Ok(plan) = load_plan_for_snapshot(repo_dir, None, Some(&resolved)) {
+            if let Ok((plan, _)) = load_plan_for_snapshot(repo_dir, None, Some(&resolved)) {
                 return Ok(plan);
             }
         }
@@ -456,7 +456,7 @@ fn load_plan_for_lease_ops(
     let head_hint = resolve_git_base_ref(repo_dir, &format!("{remote}/HEAD"))
         .or_else(|| resolve_git_base_ref(repo_dir, &format!("{remote}/master")))
         .or_else(|| resolve_git_base_ref(repo_dir, "HEAD"));
-    if let Ok(initial) = load_plan_for_snapshot(repo_dir, None, head_hint.as_deref()) {
+    if let Ok((initial, _)) = load_plan_for_snapshot(repo_dir, None, head_hint.as_deref()) {
         let base = initial.project.base.clone();
         if validate_git_token(&base, "project.base").is_ok() {
             let _ = Command::new("git")
@@ -892,7 +892,7 @@ pub fn check_diff(
     let base_hint = base_override
         .and_then(|b| resolve_git_base_ref(repo_dir, b))
         .or_else(|| resolve_git_base_ref(repo_dir, "HEAD"));
-    let plan = load_plan_for_snapshot(repo_dir, plan_path, base_hint.as_deref())?;
+    let (plan, _) = load_plan_for_snapshot(repo_dir, plan_path, base_hint.as_deref())?;
     let task = find_task(&plan, &task_id)?;
 
     let out = Command::new("git")
