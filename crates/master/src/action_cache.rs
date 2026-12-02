@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -117,6 +116,8 @@ pub struct ActionCache {
     persist_lock: Mutex<()>,
     hits: AtomicU64,
     misses: AtomicU64,
+    #[cfg(test)]
+    before_disk_write: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl ActionCache {
@@ -133,6 +134,8 @@ impl ActionCache {
             persist_lock: Mutex::new(()),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
+            #[cfg(test)]
+            before_disk_write: Mutex::new(None),
         });
 
         if cache.max_bytes > 0 {
@@ -149,7 +152,7 @@ impl ActionCache {
             return None;
         }
 
-        let now_unix = Utc::now().timestamp().max(0) as u64;
+        let now_unix = u64::try_from(Utc::now().timestamp()).unwrap_or(0);
         enum ProbeOutcome {
             Miss,
             Hit(Box<TaskResult>),
@@ -247,9 +250,9 @@ impl ActionCache {
 
         let mut normalized = result.clone();
         normalized.cached = false;
-        let now_unix = Utc::now().timestamp().max(0) as u64;
+        let now_unix = u64::try_from(Utc::now().timestamp()).unwrap_or(0);
 
-        let (evicted, snapshot) = {
+        let evicted = {
             let _persist_guard = self.lock_persist();
             let mut evicted = Vec::new();
             let snapshot = {
@@ -278,21 +281,23 @@ impl ActionCache {
                 st.total_bytes = st.total_bytes.saturating_add(size_bytes);
                 self.snapshot_for_disk(&st)
             };
-            (evicted, snapshot)
+            if let Some(ref snap) = snapshot {
+                #[cfg(test)]
+                self.run_before_disk_write_hook();
+                self.write_snapshot_locked(snap);
+            }
+            evicted
         };
 
         self.unpin_and_evict_keys(&evicted);
-        if let Some(ref snap) = snapshot {
-            self.write_snapshot_under_persist_lock(snap);
-        }
         true
     }
 
     /// Removes `key` from the cache, releases any output blob pins, and updates disk state.
     pub fn invalidate(&self, key: &ActionCacheKey) {
-        let (removed, snapshot) = {
+        let removed = {
             let _persist_guard = self.lock_persist();
-            let (removed, snap) = {
+            let (removed, snapshot) = {
                 let mut st = self.lock_state();
                 let removed = st.remove_key(key).is_some();
                 let snap = if removed {
@@ -302,16 +307,18 @@ impl ActionCache {
                 };
                 (removed, snap)
             };
-            (removed, snap)
+            if let Some(ref snap) = snapshot {
+                #[cfg(test)]
+                self.run_before_disk_write_hook();
+                self.write_snapshot_locked(snap);
+            }
+            removed
         };
         if removed {
             if let Some(ref store) = self.blob_store {
                 if store.unpin_cache_entry_sync(&key.0) {
                     store.spawn_evict_if_over_limit();
                 }
-            }
-            if let Some(ref snap) = snapshot {
-                self.write_snapshot_under_persist_lock(snap);
             }
         }
     }
@@ -334,6 +341,26 @@ impl ActionCache {
 
     fn lock_persist(&self) -> std::sync::MutexGuard<'_, ()> {
         self.persist_lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(test)]
+    fn set_before_disk_write_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self
+            .before_disk_write
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    #[cfg(test)]
+    fn run_before_disk_write_hook(&self) {
+        let hook = self
+            .before_disk_write
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(f) = hook {
+            f();
+        }
     }
 
     fn unpin_and_evict_keys(&self, keys: &[ActionCacheKey]) {
@@ -388,79 +415,82 @@ impl ActionCache {
 
         let mut dirty = false;
         let mut evicted = Vec::new();
-        let snapshot = {
+        {
             let _persist_guard = self.lock_persist();
-            let mut st = self.lock_state();
+            let snapshot = {
+                let mut st = self.lock_state();
 
-            for item in parsed.entries {
-                let Ok(key) = ActionCacheKey::from_hex(&item.key_hex) else {
-                    dirty = true;
-                    continue;
-                };
-                if !item.result.is_success() {
-                    dirty = true;
-                    continue;
-                }
-                let size_bytes = entry_bytes(&item.result);
-                if size_bytes > self.max_bytes {
-                    dirty = true;
-                    continue;
-                }
-
-                let output_ids = unique_output_ids(&item.result);
-                if !output_ids.is_empty() {
-                    let Some(ref store) = self.blob_store else {
+                for item in parsed.entries {
+                    let Ok(key) = ActionCacheKey::from_hex(&item.key_hex) else {
                         dirty = true;
                         continue;
                     };
-                    if !store.pin_cache_entry(key.0, &output_ids) {
+                    if !item.result.is_success() {
                         dirty = true;
                         continue;
                     }
-                }
-
-                if st.entries.contains_key(&key) {
-                    st.remove_key(&key);
-                    dirty = true;
-                }
-                while st.total_bytes.saturating_add(size_bytes) > self.max_bytes {
-                    match st.evict_oldest() {
-                        Some(old_key) => {
-                            evicted.push(old_key);
-                            dirty = true;
-                        }
-                        None => break,
+                    let size_bytes = entry_bytes(&item.result);
+                    if size_bytes > self.max_bytes {
+                        dirty = true;
+                        continue;
                     }
+
+                    let output_ids = unique_output_ids(&item.result);
+                    if !output_ids.is_empty() {
+                        let Some(ref store) = self.blob_store else {
+                            dirty = true;
+                            continue;
+                        };
+                        if !store.pin_cache_entry(key.0, &output_ids) {
+                            dirty = true;
+                            continue;
+                        }
+                    }
+
+                    if st.entries.contains_key(&key) {
+                        st.remove_key(&key);
+                        dirty = true;
+                    }
+                    while st.total_bytes.saturating_add(size_bytes) > self.max_bytes {
+                        match st.evict_oldest() {
+                            Some(old_key) => {
+                                evicted.push(old_key);
+                                dirty = true;
+                            }
+                            None => break,
+                        }
+                    }
+
+                    let mut normalized = item.result;
+                    normalized.cached = false;
+                    st.tick += 1;
+                    let tick = st.tick;
+                    st.entries.insert(
+                        key,
+                        CacheEntry {
+                            result: normalized,
+                            size_bytes,
+                            tick,
+                            last_used_unix_secs: item.last_used_unix_secs,
+                        },
+                    );
+                    st.lru.insert(tick, key);
+                    st.total_bytes = st.total_bytes.saturating_add(size_bytes);
                 }
 
-                let mut normalized = item.result;
-                normalized.cached = false;
-                st.tick += 1;
-                let tick = st.tick;
-                st.entries.insert(
-                    key,
-                    CacheEntry {
-                        result: normalized,
-                        size_bytes,
-                        tick,
-                        last_used_unix_secs: item.last_used_unix_secs,
-                    },
-                );
-                st.lru.insert(tick, key);
-                st.total_bytes = st.total_bytes.saturating_add(size_bytes);
-            }
+                if dirty {
+                    self.snapshot_for_disk(&st)
+                } else {
+                    None
+                }
+            };
 
-            if dirty {
-                self.snapshot_for_disk(&st)
-            } else {
-                None
+            if let Some(ref snap) = snapshot {
+                self.write_snapshot_locked(snap);
             }
-        };
+        }
 
         self.unpin_and_evict_keys(&evicted);
-        if let Some(ref snap) = snapshot {
-            self.write_snapshot_under_persist_lock(snap);
-        }
     }
 
     fn snapshot_for_disk(&self, st: &CacheState) -> Option<PersistedActionCache> {
@@ -486,20 +516,21 @@ impl ActionCache {
         if self.persist_path.is_none() {
             return;
         }
+        let _persist_guard = self.lock_persist();
         let snapshot = {
             let st = self.lock_state();
             self.snapshot_for_disk(&st)
         };
         if let Some(ref snap) = snapshot {
-            self.write_snapshot_under_persist_lock(snap);
+            self.write_snapshot_locked(snap);
         }
     }
 
-    fn write_snapshot_under_persist_lock(&self, snapshot: &PersistedActionCache) {
+    /// Caller must hold `self.persist_lock`.
+    fn write_snapshot_locked(&self, snapshot: &PersistedActionCache) {
         let Some(ref path) = self.persist_path else {
             return;
         };
-        let _persist_guard = self.lock_persist();
         if let Err(e) = write_json_atomic(path, snapshot) {
             warn!(path = %path.display(), error = %e, "Failed to persist action cache");
         }
@@ -536,24 +567,55 @@ fn unique_output_ids(result: &TaskResult) -> Vec<BlobId> {
 }
 
 fn write_json_atomic(path: &Path, snapshot: &PersistedActionCache) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let existed = parent.exists();
+        #[cfg(windows)]
+        rusty_grid_core::private_file::create_private_dir_all(parent)?;
+        #[cfg(not(windows))]
         fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if !existed {
+                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = existed;
     }
+
     let bytes = serde_json::to_vec(snapshot)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let tmp = path.with_extension("json.tmp");
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
+
+    #[cfg(windows)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        rusty_grid_core::private_file::write_private_replace(path, &bytes)
     }
-    let mut file = opts.open(&tmp)?;
-    file.write_all(&bytes)?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&tmp, path)
+    #[cfg(not(windows))]
+    {
+        use std::io::Write;
+
+        let tmp = path.with_extension("json.tmp");
+        let _ = fs::remove_file(&tmp);
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let res = opts
+            .open(&tmp)
+            .and_then(|mut file| {
+                file.write_all(&bytes)?;
+                file.sync_all()
+            })
+            .and_then(|()| fs::rename(&tmp, path));
+        if res.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        res
+    }
 }
 
 #[cfg(test)]
@@ -688,5 +750,166 @@ mod tests {
         );
         assert_eq!(pruned.stats().entries, 0);
         assert!(pruned.lookup(&k2).is_none());
+    }
+
+    #[test]
+    fn concurrent_insert_and_invalidate_never_overwrite_with_stale_snapshot() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let persist_path = tmp.path().join(ACTION_CACHE_FILE);
+
+        let cache = ActionCache::open(
+            ActionCacheConfig {
+                max_bytes: 1024 * 1024,
+                persist_path: Some(persist_path.clone()),
+            },
+            None,
+        );
+
+        let k1 = ActionCacheKey([31u8; 32]);
+        let k2 = ActionCacheKey([32u8; 32]);
+        let k3 = ActionCacheKey([33u8; 32]);
+        let r1 = TaskResult::success(Uuid::new_v4(), TaskId::new(), "one", 1, false);
+        let r2 = TaskResult::success(Uuid::new_v4(), TaskId::new(), "two", 1, false);
+        let r3 = TaskResult::success(Uuid::new_v4(), TaskId::new(), "three", 1, false);
+
+        // Sub-case A: insert(k1) must not overwrite newer insert(k2) with stale snapshot.
+        let fired_a = Arc::new(AtomicBool::new(false));
+        let (entered_tx_a, entered_rx_a) = mpsc::channel();
+        let (ready_tx_a, ready_rx_a) = mpsc::channel();
+        let ready_rx_a = Arc::new(Mutex::new(Some(ready_rx_a)));
+        let fired_a_hook = Arc::clone(&fired_a);
+        cache.set_before_disk_write_hook(Some(Arc::new(move || {
+            if !fired_a_hook.swap(true, Ordering::SeqCst) {
+                let _ = entered_tx_a.send(());
+                if let Some(rx) = ready_rx_a.lock().unwrap().take() {
+                    let _ = rx.recv();
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        })));
+
+        let cache_a = Arc::clone(&cache);
+        let r1_clone = r1.clone();
+        let t_a = std::thread::spawn(move || {
+            assert!(cache_a.insert(k1, &r1_clone));
+        });
+
+        entered_rx_a.recv().unwrap();
+        let cache_b = Arc::clone(&cache);
+        let r2_clone = r2.clone();
+        let t_b = std::thread::spawn(move || {
+            ready_tx_a.send(()).unwrap();
+            assert!(cache_b.insert(k2, &r2_clone));
+        });
+
+        t_a.join().unwrap();
+        t_b.join().unwrap();
+        cache.set_before_disk_write_hook(None);
+
+        let reopened_a = ActionCache::open(
+            ActionCacheConfig {
+                max_bytes: 1024 * 1024,
+                persist_path: Some(persist_path.clone()),
+            },
+            None,
+        );
+        assert!(
+            reopened_a.lookup(&k1).is_some(),
+            "first concurrent insert must persist"
+        );
+        assert!(
+            reopened_a.lookup(&k2).is_some(),
+            "second concurrent insert must not be overwritten by stale snapshot"
+        );
+        drop(reopened_a);
+
+        // Sub-case B: insert(k3) paused before write must not resurrect k3 after invalidate(k3).
+        let fired_b = Arc::new(AtomicBool::new(false));
+        let (entered_tx_b, entered_rx_b) = mpsc::channel();
+        let (ready_tx_b, ready_rx_b) = mpsc::channel();
+        let ready_rx_b = Arc::new(Mutex::new(Some(ready_rx_b)));
+        let fired_b_hook = Arc::clone(&fired_b);
+        cache.set_before_disk_write_hook(Some(Arc::new(move || {
+            if !fired_b_hook.swap(true, Ordering::SeqCst) {
+                let _ = entered_tx_b.send(());
+                if let Some(rx) = ready_rx_b.lock().unwrap().take() {
+                    let _ = rx.recv();
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        })));
+
+        let cache_c = Arc::clone(&cache);
+        let t_c = std::thread::spawn(move || {
+            assert!(cache_c.insert(k3, &r3));
+        });
+
+        entered_rx_b.recv().unwrap();
+        let cache_d = Arc::clone(&cache);
+        let t_d = std::thread::spawn(move || {
+            ready_tx_b.send(()).unwrap();
+            cache_d.invalidate(&k3);
+        });
+
+        t_c.join().unwrap();
+        t_d.join().unwrap();
+        cache.set_before_disk_write_hook(None);
+        drop(cache);
+
+        let reopened_b = ActionCache::open(
+            ActionCacheConfig {
+                max_bytes: 1024 * 1024,
+                persist_path: Some(persist_path),
+            },
+            None,
+        );
+        assert!(
+            reopened_b.lookup(&k3).is_none(),
+            "invalidated entry must not be resurrected by stale snapshot write"
+        );
+    }
+
+    #[test]
+    fn persisted_action_cache_uses_private_permissions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("state");
+        let persist_path = dir.join(ACTION_CACHE_FILE);
+
+        let cache = ActionCache::open(
+            ActionCacheConfig {
+                max_bytes: 1024 * 1024,
+                persist_path: Some(persist_path.clone()),
+            },
+            None,
+        );
+        let key = ActionCacheKey([41u8; 32]);
+        let res = TaskResult::success(Uuid::new_v4(), TaskId::new(), "secret", 1, false);
+        assert!(cache.insert(key, &res));
+        drop(cache);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            let file_mode = fs::metadata(&persist_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700, "state dir must be mode 0700");
+            assert_eq!(file_mode, 0o600, "action_cache.json must be mode 0600");
+        }
+
+        #[cfg(windows)]
+        {
+            use rusty_grid_core::private_file::{current_user_sid, open_grants, read_dacl};
+            let user = current_user_sid().unwrap();
+            let (dir_aces, dir_protected) = read_dacl(&dir).unwrap();
+            assert!(dir_protected, "state dir DACL must not inherit");
+            assert!(open_grants(&dir_aces, &user).is_empty(), "{dir_aces:?}");
+            let (file_aces, file_protected) = read_dacl(&persist_path).unwrap();
+            assert!(file_protected, "action_cache.json DACL must not inherit");
+            assert!(open_grants(&file_aces, &user).is_empty(), "{file_aces:?}");
+        }
     }
 }
