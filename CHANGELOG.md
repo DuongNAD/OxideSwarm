@@ -5,6 +5,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+- Master retry backoff & timestamps (`D6`): clamped `RetryPolicy::calculate_backoff` exponent/multiplier so high attempts or non-positive/NaN multipliers saturate instead of wrapping `i32` or yielding `NaN`, and replaced negative-clock `timestamp() as u64` casts across `rusty_grid_master` with `now_utc_secs` / `clamp_utc_timestamp`.
+
 ### Tests and benchmarks
 - Endurance soak probe and output `--wait-secs` budget (`TEST-106`): `benchmarks/endurance/endurance.py` now passes explicit `--wait-secs 240` (`SOAK_PROBE_WAIT_SECS`, subprocess timeout `270 s`) on soak probes (`--timeout-secs 60`) and `--wait-secs 660` (`SOAK_OUTPUT_WAIT_SECS`, subprocess timeout `690 s`) on soak output tasks (`--timeout-secs 600`) — and bumps `T8` concurrent-upload subprocess timeout to `150 s` — so probes queued behind the full-scale simultaneous `worker_kill` (`60 s`) + `link_cut` (`30 s`) + `queue_burst` (`80` tasks) fault at `t = 3600 s` / `10800 s` no longer hit `BUG-36`'s `65 s` default client wait budget and fail `1_accounting` (`tests/test_endurance_harness.py`).
 
