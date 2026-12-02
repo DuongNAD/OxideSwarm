@@ -378,10 +378,7 @@ fn derive_connected_view(
             let detail = err_hint.unwrap_or("waiting for master");
             let line = format!("Status: Not connected{link_suffix} — {detail}");
             let can_pause = snap.state == WorkerControlState::Running;
-            let can_resume = matches!(
-                snap.state,
-                WorkerControlState::Paused | WorkerControlState::Held
-            );
+            let can_resume = snap.state == WorkerControlState::Paused;
             (icon, line, can_pause, can_resume)
         }
         // Treat both `Some(true)` and legacy `None` (no `connected` field) as connected.
@@ -486,6 +483,7 @@ mod tests {
             worker_name: "default".to_string(),
             state: WorkerControlState::Running,
             reason: None,
+            detail: None,
             paused_until_epoch_ms: None,
             no_gpu_tasks: false,
             active_tasks: 0,
@@ -497,6 +495,7 @@ mod tests {
             master_addr: Some("127.0.0.1:8088".to_string()),
             dashboard_url: Some("http://127.0.0.1:18080/dashboard".to_string()),
             tasks_started: 0,
+            control_server_error: None,
         }
     }
 
@@ -571,6 +570,42 @@ mod tests {
         );
         assert_eq!(err.icon_state, TrayIconState::Error);
         assert!(err.tooltip.contains("quic timeout"));
+    }
+
+    #[test]
+    fn disconnected_held_disables_resume_while_disconnected_paused_enables_it() {
+        let sup = SupervisorPhase::Running {
+            pid: 4242,
+            uptime_secs: 15,
+        };
+
+        let mut held_disc = sample_snapshot();
+        held_disc.connected = Some(false);
+        held_disc.state = WorkerControlState::Held;
+        held_disc.reason = Some("host cpu above limit".to_string());
+        let held_view = derive_view(
+            &ControlPollState::Connected(Box::new(held_disc)),
+            &sup,
+            true,
+            false,
+        );
+        assert_eq!(held_view.icon_state, TrayIconState::Disconnected);
+        assert!(!held_view.pause_1h_enabled);
+        assert!(!held_view.resume_enabled);
+
+        let mut paused_disc = sample_snapshot();
+        paused_disc.connected = Some(false);
+        paused_disc.state = WorkerControlState::Paused;
+        paused_disc.reason = Some("contributor paused worker".to_string());
+        let paused_view = derive_view(
+            &ControlPollState::Connected(Box::new(paused_disc)),
+            &sup,
+            true,
+            false,
+        );
+        assert_eq!(paused_view.icon_state, TrayIconState::Disconnected);
+        assert!(!paused_view.pause_1h_enabled);
+        assert!(paused_view.resume_enabled);
     }
 
     #[test]

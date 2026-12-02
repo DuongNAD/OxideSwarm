@@ -85,28 +85,41 @@ impl FullscreenReading {
     }
 }
 
-/// Maps Windows `QUERY_USER_NOTIFICATION_STATE` values to [`FullscreenReading`].
+/// Maps Windows `QUERY_USER_NOTIFICATION_STATE` values to [`FullscreenReading`], factoring in
+/// whether an active foreground window exists (`GetForegroundWindow() != 0`).
 ///
 /// Values follow `windows-sys` `Win32::UI::Shell`:
-/// - `2` (`QUNS_BUSY`): exclusive/full-screen or presentation busy
-/// - `3` (`QUNS_RUNNING_D3D_FULL_SCREEN`): Direct3D exclusive full-screen
-pub fn classify_windows_quns(raw_state: i32) -> FullscreenReading {
+/// - `2` (`QUNS_BUSY`): full-screen or presentation busy when a foreground window is present; on
+///   Windows 11 a locked or disconnected session also reports `QUNS_BUSY` with `GetForegroundWindow()
+///   == 0`, which must not trigger a fullscreen pause.
+/// - `3` (`QUNS_RUNNING_D3D_FULL_SCREEN`): Direct3D exclusive full-screen.
+pub fn classify_windows_quns_with_foreground(
+    raw_state: i32,
+    has_foreground_window: bool,
+) -> FullscreenReading {
     match raw_state {
         3 => FullscreenReading::Active(FullscreenReason::Direct3DFullscreen),
-        2 => FullscreenReading::Active(FullscreenReason::BusyFullscreen),
-        1 | 4 | 5 | 6 | 7 => FullscreenReading::Inactive,
+        2 if has_foreground_window => FullscreenReading::Active(FullscreenReason::BusyFullscreen),
+        1 | 2 | 4 | 5 | 6 | 7 => FullscreenReading::Inactive,
         other => FullscreenReading::ProbeError(format!("unexpected QUNS value {other}")),
     }
+}
+
+/// Maps Windows `QUERY_USER_NOTIFICATION_STATE` values to [`FullscreenReading`] assuming an
+/// active foreground window is present.
+pub fn classify_windows_quns(raw_state: i32) -> FullscreenReading {
+    classify_windows_quns_with_foreground(raw_state, true)
 }
 
 #[cfg(target_os = "windows")]
 mod win_ffi {
     #![allow(unsafe_code)]
 
-    use super::{classify_windows_quns, FullscreenReading};
+    use super::{classify_windows_quns_with_foreground, FullscreenReading};
     use windows_sys::Win32::UI::Shell::{
         SHQueryUserNotificationState, QUERY_USER_NOTIFICATION_STATE,
     };
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
     pub fn probe_windows_quns() -> FullscreenReading {
         let mut state: QUERY_USER_NOTIFICATION_STATE = 0;
@@ -119,7 +132,10 @@ mod win_ffi {
                 hr as u32
             ))
         } else {
-            classify_windows_quns(state)
+            // SAFETY: `GetForegroundWindow` takes no arguments and returns either a window handle
+            // or null when the session is locked/non-interactive; we only inspect nullness.
+            let has_foreground = !unsafe { GetForegroundWindow() }.is_null();
+            classify_windows_quns_with_foreground(state, has_foreground)
         }
     }
 }
@@ -222,6 +238,7 @@ mod tests {
             worker_name: "default".to_string(),
             state,
             reason: reason.map(str::to_string),
+            detail: None,
             paused_until_epoch_ms: None,
             no_gpu_tasks: false,
             active_tasks: 0,
@@ -233,6 +250,7 @@ mod tests {
             master_addr: None,
             dashboard_url: None,
             tasks_started: 0,
+            control_server_error: None,
         }
     }
 
@@ -254,6 +272,26 @@ mod tests {
             classify_windows_quns(99),
             FullscreenReading::ProbeError(_)
         ));
+    }
+
+    #[test]
+    fn classify_windows_quns_ignores_busy_without_foreground_window() {
+        assert_eq!(
+            classify_windows_quns_with_foreground(2, false),
+            FullscreenReading::Inactive
+        );
+        assert_eq!(
+            classify_windows_quns_with_foreground(2, true),
+            FullscreenReading::Active(FullscreenReason::BusyFullscreen)
+        );
+        assert_eq!(
+            classify_windows_quns_with_foreground(3, false),
+            FullscreenReading::Active(FullscreenReason::Direct3DFullscreen)
+        );
+        assert_eq!(
+            classify_windows_quns_with_foreground(1, false),
+            FullscreenReading::Inactive
+        );
     }
 
     #[test]
