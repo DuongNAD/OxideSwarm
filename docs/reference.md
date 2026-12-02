@@ -998,6 +998,8 @@ $$\text{CLI Flags} > \text{Environment Variables} > \text{Configuration File (\t
 | `RUSTY_GRID_SANDBOX_BASE_DIR` | Worker | Base filesystem directory for task execution sandboxes (`--sandbox-base-dir` outranks it; used as given on Unix, checked and created with a protected owner-only DACL on Windows). Without either, the worker uses `<TMPDIR or temp dir>/rusty_grid-<euid>/sandboxes` on Unix, private to its user ([design 0021](design/0021-private-default-sandbox-base.md)), and `%TEMP%\rusty_grid\sandboxes` on Windows |
 | `RUSTY_GRID_ISOLATION` | Worker | Isolation level of task processes (`--isolation`): `off`, `fs`, or `fs+net` |
 | `RUSTY_GRID_ISOLATION_READ_DIRS` | Worker | OS path-list-separated (`:` on Unix, `;` on Windows) external read-only runtime directories permitted under `--isolation fs` or `fs+net` (`--isolation-read-dir`, `[worker].isolation_read_dirs`, [design 0074](design/0074-external-runtime-allowlist-and-gpu-workloads.md)) |
+| `RUSTY_GRID_ACL_GRANT_LOG` | Worker (Windows) | Override path for the Windows AppContainer ACL grant manifest log read by `windows\revoke-isolation-acls.ps1` (default: `<OXIDESWARM_HOME or user home>\isolation-acl-grants.log`) |
+| `RUSTY_GRID_ISOLATION_NO_USERNS` | Worker (Linux) | When set, skips unprivileged user/network namespace creation under `--isolation fs+net` so tasks share the worker's network namespace and rely on seccomp `socket()` refusal ([design 0033](design/0033-os-level-task-isolation.md)) |
 | `RUSTY_GRID_TASK_PRIORITY` | Worker | Process scheduling priority (`--task-priority`): `normal`, `below-normal`, or `idle` |
 | `RUSTY_GRID_KEEP_SANDBOXES` | Worker | Retains task working directories upon completion (`--keep-sandboxes`) |
 | `RUSTY_GRID_BLOB_CACHE_MB` | Worker | Megabytes of task input and output files cached in `<sandbox base>/cache/blobs` (`--blob-cache-mb`; default `2048`) |
@@ -1031,6 +1033,9 @@ $$\text{CLI Flags} > \text{Environment Variables} > \text{Configuration File (\t
 | `OX_SHARD_INDEX` | `oxideswarm shard` / MCP `shard` | 1-based shard index (`1..=OX_SHARD_TOTAL`) injected into each shard's `TaskSpec::Command` or `TaskSpec::ShellScript` environment (overrides colliding `--env` entries) |
 | `OX_SHARD_TOTAL` | `oxideswarm shard` / MCP `shard` | Total shard count (`N`) injected into each shard's environment (overrides colliding `--env` entries) |
 | `OXIDESWARM_BUILD_ONCE_ARCHIVE` | `oxideswarm shard --build-once` | Sandbox-relative path to the staged `(os, arch)` `cargo nextest archive` file inside shard `Task::inputs` (overrides colliding `--env` entries) |
+| `RUSTY_GRID_RUN_TOKEN` | Task Runner | Per-task UUIDv4 run token injected into child task environments for process-tree teardown and `NET-9b` worker-owned CPU attribution |
+| `OXIDESWARM_MATRIX_CELL` | `oxideswarm submit --matrix` / MCP `submit` | Matrix cell label injected into each `submit --matrix` / MCP `matrix` task environment ([design 0101](design/0101-matrix-fanout.md)) |
+| `OXIDESWARM_MATRIX_INDEX` | `oxideswarm submit --matrix` / MCP `submit` | 0-based matrix cell index injected into each `submit --matrix` / MCP `matrix` task environment ([design 0101](design/0101-matrix-fanout.md)) |
 
 #### Tier E: Subnet Discovery & Network Helpers
 | Variable | Component | Purpose |
@@ -1039,6 +1044,8 @@ $$\text{CLI Flags} > \text{Environment Variables} > \text{Configuration File (\t
 | `RUSTY_GRID_DISCOVERY_CANDIDATES` | Discovery | Secondary alias for `OXIDESWARM_DISCOVERY_CANDIDATES` |
 | `OXIDESWARM_RENDEZVOUS` | Discovery | Tier 3 HTTP rendezvous registry URL for discovery fallback on isolated subnets |
 | `RUSTY_GRID_RENDEZVOUS` | Discovery | Secondary alias for `OXIDESWARM_RENDEZVOUS` |
+| `RUSTY_GRID_PAIR_BIND_HOST` | `oxideswarm pair` (Tests) | Internal test override for the short-code pairing TCP/UDP listener bind host (for example `127.0.0.1`) |
+| `RUSTY_GRID_PAIR_UDP_PORT` | `oxideswarm pair` (Tests) | Internal test override for the short-code pairing UDP discovery port (`0` = ephemeral on inviter) |
 
 #### Tier F: Agent Mesh Framework
 | Variable | Component | Purpose |
@@ -1067,6 +1074,8 @@ $$\text{CLI Flags} > \text{Environment Variables} > \text{Configuration File (\t
 | `OXIDESWARM_SYNC_DIR` | Sync Probe | Base directory override for `scripts/sync_network/sync_network.py` |
 | `OXIDE_ROOT` | Benchmarks | Root workspace directory override used by benchmark runners |
 | `OXIDESWARM_DOWNLOAD_BASE` | Install Scripts | Download base URL override for `scripts/install.sh` and `scripts/install.ps1` (default: `https://github.com/DuongNAD/OxideSwarm/releases/download`; [design 0059](design/0059-first-users.md)) |
+| `OXIDESWARM_USB_DOWNLOAD_BASE_URL` | `oxideswarm usb-kit` | Optional HTTPS base URL override for `--download` release archives and online `SHA256SUMS` verification (default: `https://github.com/DuongNAD/OxideSwarm/releases/download`) |
+| `OXIDESWARM_USB_ONLINE_SUMS_URL` | `oxideswarm usb-kit` | Optional explicit HTTPS URL for online `SHA256SUMS` verification in `oxideswarm usb-kit` (`off` disables the online check) |
 | `OX_SCRIPT_ROOT` | Test Suite | Custom script root used by `test_launcher_scripts.py` for regression verification |
 
 ### Workflow modes (`ox-mode`)
