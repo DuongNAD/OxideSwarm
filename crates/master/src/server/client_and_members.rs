@@ -90,13 +90,21 @@ async fn listed_worker(
     #[cfg(not(feature = "p2p"))]
     let link = "link:TCP/LAN".to_string();
 
+    let usable_vram = w.usable_vram_mb();
     let mut caps = w.capabilities;
     caps.tags.retain(|t| {
         !(t.starts_with(rusty_grid_core::placement::LINK_TAG_PREFIX)
             || t.starts_with(rusty_grid_core::placement::ID_TAG_PREFIX)
             || t.starts_with(rusty_grid_core::placement::STATE_TAG_PREFIX)
-            || t.starts_with(rusty_grid_core::placement::FEAT_TAG_PREFIX))
+            || t.starts_with(rusty_grid_core::placement::FEAT_TAG_PREFIX)
+            || t.starts_with(rusty_grid_core::placement::OPT_USABLE_VRAM_MB_PREFIX))
     });
+    if let Some(usable) = usable_vram {
+        caps.tags.push(format!(
+            "{}{usable}",
+            rusty_grid_core::placement::OPT_USABLE_VRAM_MB_PREFIX
+        ));
+    }
     caps.tags.push(link);
     caps.tags.push(format!(
         "{}{}",

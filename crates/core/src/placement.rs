@@ -53,11 +53,18 @@ pub const EXT_TAG_PREFIX: &str = "ext:";
 /// Prefix of the tag the master adds to a listed worker with the protocol version it registered
 /// with (`proto:9`, design 0083 D4).
 pub const PROTO_TAG_PREFIX: &str = "proto:";
-/// Prefix of opt-in task-behavior tags set by CLI/MCP flags (`opt:repeatable`, design 0060 D3).
+/// Prefix of opt-in task-behavior tags set by CLI/MCP flags (`opt:repeatable`, design 0060 D3),
+/// and worker/master memory-accounting tags (`opt:unified-vram`, `opt:usable-vram-mb=<MB>`, design 0067 D2).
 pub const OPT_TAG_PREFIX: &str = "opt:";
 /// Task tag marking a task safe to re-run speculatively if a running attempt becomes a straggler
 /// (design 0060 D3).
 pub const OPT_REPEATABLE_TAG: &str = "opt:repeatable";
+/// Worker-advertised tag indicating unified GPU/host memory (e.g. Apple Silicon Metal) where
+/// usable GPU memory is bounded by host free RAM (design 0067 D2, FEAT-9b).
+pub const OPT_UNIFIED_VRAM_TAG: &str = "opt:unified-vram";
+/// Prefix of the master-computed tag on `ListWorkers`/`ClusterStatus` carrying live usable GPU
+/// memory in MiB (`opt:usable-vram-mb=<MB>`, design 0067 D2, FEAT-9b).
+pub const OPT_USABLE_VRAM_MB_PREFIX: &str = "opt:usable-vram-mb=";
 /// Prefix of the measured relative speed tag the master adds to listed workers (`speed:1.0`,
 /// design 0060 D4).
 pub const SPEED_TAG_PREFIX: &str = "speed:";
@@ -202,6 +209,17 @@ pub fn tag_value<'a>(tags: &'a [String], prefix: &str) -> Option<&'a str> {
 /// True when `tags` carries [`OPT_REPEATABLE_TAG`] (`opt:repeatable`, design 0060 D3).
 pub fn is_repeatable_tags(tags: &[String]) -> bool {
     tags.iter().any(|t| t == OPT_REPEATABLE_TAG)
+}
+
+/// True when `tags` carries [`OPT_UNIFIED_VRAM_TAG`] (`opt:unified-vram`, design 0067 D2).
+pub fn has_unified_vram_tag(tags: &[String]) -> bool {
+    tags.iter().any(|t| t == OPT_UNIFIED_VRAM_TAG)
+}
+
+/// Parses the master-computed live usable GPU memory in MiB from [`OPT_USABLE_VRAM_MB_PREFIX`]
+/// (`opt:usable-vram-mb=<MB>`), if present and valid.
+pub fn listed_usable_vram_mb(tags: &[String]) -> Option<u64> {
+    tag_value(tags, OPT_USABLE_VRAM_MB_PREFIX).and_then(|v| v.parse::<u64>().ok())
 }
 
 /// Validates bare (non-`require:`) tags on a submitted [`crate::task::Task`].
@@ -879,5 +897,31 @@ mod tests {
         assert_eq!(listed_worker_id(&caps), Some(id));
         assert!(pinned.matches_listed(&caps));
         assert_eq!(tag_value(&caps.tags, OS_TAG_PREFIX), Some("macos"));
+    }
+
+    #[test]
+    fn test_unified_and_usable_vram_tag_helpers_and_user_rejection() {
+        assert!(!has_unified_vram_tag(&tags(&["os:macos"])));
+        assert!(has_unified_vram_tag(&tags(&[
+            "os:macos",
+            OPT_UNIFIED_VRAM_TAG
+        ])));
+
+        assert_eq!(listed_usable_vram_mb(&tags(&["os:macos"])), None);
+        assert_eq!(
+            listed_usable_vram_mb(&tags(&["opt:usable-vram-mb=0"])),
+            Some(0)
+        );
+        assert_eq!(
+            listed_usable_vram_mb(&tags(&["opt:usable-vram-mb=12288"])),
+            Some(12_288)
+        );
+        assert_eq!(
+            listed_usable_vram_mb(&tags(&["opt:usable-vram-mb=invalid"])),
+            None
+        );
+
+        assert!(validate_user_tag(OPT_UNIFIED_VRAM_TAG).is_err());
+        assert!(validate_user_tag("opt:usable-vram-mb=4096").is_err());
     }
 }
