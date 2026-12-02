@@ -5,6 +5,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+- Worker pause duration & backoff (`crates/worker/src/control.rs`, `crates/worker/src/backoff.rs`, `D6`): `parse_pause_until` validates `i64::try_from`, `chrono::TimeDelta::try_seconds`, and `checked_add_signed` instead of wrapping or panicking on out-of-range relative durations; `ExponentialBackoff::next_delay` saturates high attempt exponents at `i32::MAX` and short-circuits zero initial backoff instead of wrapping to zero or producing `0.0 * inf = NaN`.
+
 ## [0.4.7] - 2026-12-02
 
 A patch release with no wire change: it still speaks protocol 10 with the one-version window of `0.4.0`, uses the same master store format (4), and mixes freely with `0.4.0` to `0.4.6`. It adds the developer toolset for Windows USB kit machines (`TOOL-1`, `TOOL-3` to `TOOL-5`), contributor controls (`NET-9a`, `NET-9b`), the whole-run `--wait-secs` budget (`BUG-36`), the `BUG-42` and `BUG-43` worker fixes, dependency security updates (`RUSTSEC-2026-0620`, `RUSTSEC-2026-0626`), the `TEST-25` 3-machine LAN TCP soak record, and test fixes (`TEST-103`, `TEST-105`).
@@ -38,9 +41,6 @@ A patch release with no wire change: it still speaks protocol 10 with the one-ve
 
 ### Documentation
 - Design record `0113` (contributor controls `NET-9a` and `NET-9b`, pull request 472), post-`0.4.6` roadmap updates (pull request 501), the post-`0.4.6` root-cause and single-Mac handoff guide (pull request 502), and the contributor-controls guide with reconciled `docs/reference.md` `NET-9a`/`NET-9b` entries (`docs/guides/contributor-controls.md`, linked in `docs/README.md`, pull request 523).
-
-### Fixed
-- `rusty_grid_worker` pause deadline and backoff overflow (`crates/worker/src/control.rs`, `crates/worker/src/backoff.rs`): replaced unchecked `secs as i64` / `DateTime + Duration` in `parse_pause_until` with checked `i64::try_from`, `TimeDelta::try_seconds`, and `checked_add_signed` so oversized `--until` durations return an error cleanly instead of panicking, and saturated the `ExponentialBackoff::next_delay` exponent at `i32::MAX` while short-circuiting `initial == 0` so high attempt counts no longer wrap to zero delay or jump via `0.0 * inf = NaN`.
 
 ## [0.4.6] - 2026-11-28
 
