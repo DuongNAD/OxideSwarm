@@ -39,6 +39,9 @@ A patch release with no wire change: it still speaks protocol 10 with the one-ve
 ### Documentation
 - Design record `0113` (contributor controls `NET-9a` and `NET-9b`, pull request 472), post-`0.4.6` roadmap updates (pull request 501), the post-`0.4.6` root-cause and single-Mac handoff guide (pull request 502), and the contributor-controls guide with reconciled `docs/reference.md` `NET-9a`/`NET-9b` entries (`docs/guides/contributor-controls.md`, linked in `docs/README.md`, pull request 523).
 
+### Fixed
+- `agent_mesh` bridge input validation (`crates/agent_mesh/src/bridge.rs`): replaced silent `u64 as u32` truncation on peer-supplied `priority`, `iterations`, `matrix_dim`/`simulated_matrix_dim`, and `work_group_size` with `parse_optional_u32` range checks, rejected out-of-range or non-integer JSON byte arrays in `parse_binary_data` and `parse_input_bytes`, and validated `0x`/`0X`-prefixed `input_data` hex strings over ASCII bytes so multi-byte UTF-8 after `0x` is rejected cleanly instead of panicking on a non-char-boundary slice.
+
 ## [0.4.6] - 2026-11-28
 
 The stability release, with no wire change: it still speaks protocol 10 with the one-version window of `0.4.0`, uses the same master store format (4), and mixes freely with `0.4.0` to `0.4.5`. It is the first `0.4.x` release that passes the exit check of Phase 12 (Q80, as revised by Q103): `master` ran at least three days and more than 30 runs for pushes in a row with every job green on Linux, macOS and Windows. It fixes a worker that holds only a P2P ticket (`BUG-40`) and `doctor` C8 on a relayed worker (`BUG-41`), and closes the open test items `TEST-86`, `TEST-90`, `TEST-93`, `TEST-95` and `TEST-100` to `TEST-102`.
