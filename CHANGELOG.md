@@ -5,6 +5,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+- CLI shard weights (`crates/cli/src/shard.rs`, `D6`): `spread_shards_swrr` now uses `i128` weights with saturating arithmetic so large `slots` values cannot wrap negative (`usize as i64`) or overflow `i64` weight sums.
+
 ## [0.4.7] - 2026-12-02
 
 A patch release with no wire change: it still speaks protocol 10 with the one-version window of `0.4.0`, uses the same master store format (4), and mixes freely with `0.4.0` to `0.4.6`. It adds the developer toolset for Windows USB kit machines (`TOOL-1`, `TOOL-3` to `TOOL-5`), contributor controls (`NET-9a`, `NET-9b`), the whole-run `--wait-secs` budget (`BUG-36`), the `BUG-42` and `BUG-43` worker fixes, dependency security updates (`RUSTSEC-2026-0620`, `RUSTSEC-2026-0626`), the `TEST-25` 3-machine LAN TCP soak record, and test fixes (`TEST-103`, `TEST-105`).
@@ -38,9 +41,6 @@ A patch release with no wire change: it still speaks protocol 10 with the one-ve
 
 ### Documentation
 - Design record `0113` (contributor controls `NET-9a` and `NET-9b`, pull request 472), post-`0.4.6` roadmap updates (pull request 501), the post-`0.4.6` root-cause and single-Mac handoff guide (pull request 502), and the contributor-controls guide with reconciled `docs/reference.md` `NET-9a`/`NET-9b` entries (`docs/guides/contributor-controls.md`, linked in `docs/README.md`, pull request 523).
-
-### Fixed
-- CLI shard weights (`D6`): `spread_shards_swrr` now uses `i128` weights with saturating arithmetic so large `slots` values cannot wrap negative (`usize as i64`) or overflow `i64` weight sums.
 
 ## [0.4.6] - 2026-11-28
 
