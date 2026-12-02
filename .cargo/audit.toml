@@ -1,0 +1,8 @@
+[advisories]
+# RUSTSEC-2026-0620 (curve25519-dalek AVX-512 backend, patched in >= 5.1.0):
+# - curve25519-dalek 5.x in Cargo.lock and fuzz/Cargo.lock is upgraded to 5.1.0.
+# - curve25519-dalek 4.1.3 (pulled in transitively by snow 0.10.0 and spake2 0.4.0)
+#   has no patched 4.x release; versions 4.0.0-4.1.3 are affected only when built with
+#   nightly on an AVX-512 CPU, whereas our builds use the pinned stable Rust 1.96.0.
+# Remove this ignore once snow and spake2 move to curve25519-dalek >= 5.1.0.
+ignore = ["RUSTSEC-2026-0620"]
