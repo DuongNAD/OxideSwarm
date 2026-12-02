@@ -39,6 +39,9 @@ A patch release with no wire change: it still speaks protocol 10 with the one-ve
 ### Documentation
 - Design record `0113` (contributor controls `NET-9a` and `NET-9b`, pull request 472), post-`0.4.6` roadmap updates (pull request 501), the post-`0.4.6` root-cause and single-Mac handoff guide (pull request 502), and the contributor-controls guide with reconciled `docs/reference.md` `NET-9a`/`NET-9b` entries (`docs/guides/contributor-controls.md`, linked in `docs/README.md`, pull request 523).
 
+### Fixed
+- `rusty_grid_worker` pause deadline and backoff overflow (`crates/worker/src/control.rs`, `crates/worker/src/backoff.rs`): replaced unchecked `secs as i64` / `DateTime + Duration` in `parse_pause_until` with checked `i64::try_from`, `TimeDelta::try_seconds`, and `checked_add_signed` so oversized `--until` durations return an error cleanly instead of panicking, and saturated the `ExponentialBackoff::next_delay` exponent at `i32::MAX` while short-circuiting `initial == 0` so high attempt counts no longer wrap to zero delay or jump via `0.0 * inf = NaN`.
+
 ## [0.4.6] - 2026-11-28
 
 The stability release, with no wire change: it still speaks protocol 10 with the one-version window of `0.4.0`, uses the same master store format (4), and mixes freely with `0.4.0` to `0.4.5`. It is the first `0.4.x` release that passes the exit check of Phase 12 (Q80, as revised by Q103): `master` ran at least three days and more than 30 runs for pushes in a row with every job green on Linux, macOS and Windows. It fixes a worker that holds only a P2P ticket (`BUG-40`) and `doctor` C8 on a relayed worker (`BUG-41`), and closes the open test items `TEST-86`, `TEST-90`, `TEST-93`, `TEST-95` and `TEST-100` to `TEST-102`.
