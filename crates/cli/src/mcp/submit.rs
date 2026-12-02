@@ -1122,7 +1122,7 @@ pub(super) async fn tool_submit(
             prepared_inputs,
             ws_uploads,
             ws_meta,
-            wait_secs,
+            explicit_wait_secs,
             max_output_bytes,
             submit_started,
         )
