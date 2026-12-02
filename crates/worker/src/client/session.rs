@@ -41,6 +41,9 @@ const CONTROL_QUEUE_CAPACITY: usize = 16;
 /// Capacity of the per-session data queue (task progress, results, checkpoints).
 const DATA_QUEUE_CAPACITY: usize = 64;
 
+/// Capacity of the per-session low-priority live-output queue (`TaskOutputChunk`, design 0109 D2).
+const LIVE_SESSION_QUEUE_CAPACITY: usize = 64;
+
 /// After this many consecutive failed P2P dials the log escalates to an error: the ticket is
 /// almost certainly stale (the Master restarted with a new identity), not momentarily unlucky.
 #[cfg(feature = "p2p")]
@@ -215,6 +218,7 @@ pub(super) async fn lane_writer<W: AsyncWrite + Unpin>(
     mut writer: MessageWriter<W>,
     mut control_rx: mpsc::Receiver<WorkerMessage>,
     mut data_rx: mpsc::Receiver<WorkerMessage>,
+    mut live_rx: mpsc::Receiver<WorkerMessage>,
     lane: &'static str,
     mut closing: watch::Receiver<bool>,
     events: mpsc::Sender<Inbound>,
@@ -226,17 +230,23 @@ pub(super) async fn lane_writer<W: AsyncWrite + Unpin>(
                 if *closing.borrow() {
                     return;
                 }
-                tokio::select! {
-                    biased;
-                    Some(msg) = control_rx.recv() => msg,
-                    changed = closing.changed() => {
-                        if changed.is_err() {
-                            return;
+                match data_rx.try_recv() {
+                    Ok(msg) => msg,
+                    Err(_) => {
+                        tokio::select! {
+                            biased;
+                            Some(msg) = control_rx.recv() => msg,
+                            changed = closing.changed() => {
+                                if changed.is_err() {
+                                    return;
+                                }
+                                continue;
+                            }
+                            Some(msg) = data_rx.recv() => msg,
+                            Some(msg) = live_rx.recv() => msg,
+                            else => return,
                         }
-                        continue;
                     }
-                    Some(msg) = data_rx.recv() => msg,
-                    else => return,
                 }
             }
         };
@@ -302,6 +312,16 @@ pub(super) async fn lane_writer<W: AsyncWrite + Unpin>(
                         );
                         continue;
                     }
+                    WorkerMessage::TaskOutputChunk { task_id, seq, .. } => {
+                        warn!(
+                            %task_id,
+                            seq,
+                            size,
+                            max,
+                            "Live output chunk exceeds maximum frame size; dropping chunk"
+                        );
+                        continue;
+                    }
                     _ => {}
                 }
             }
@@ -337,8 +357,10 @@ pub(super) fn spawn_lane_reader<R: AsyncRead + Unpin + Send + 'static>(
 pub(super) struct Session {
     pub(super) control_tx: mpsc::Sender<WorkerMessage>,
     pub(super) data_tx: mpsc::Sender<WorkerMessage>,
+    pub(super) live_tx: mpsc::Sender<WorkerMessage>,
     pub(super) control_rx: Option<mpsc::Receiver<WorkerMessage>>,
     pub(super) data_rx: Option<mpsc::Receiver<WorkerMessage>>,
+    pub(super) live_rx: Option<mpsc::Receiver<WorkerMessage>>,
     pub(super) inbound_tx: mpsc::Sender<Inbound>,
     pub(super) inbound_rx: mpsc::Receiver<Inbound>,
     pub(super) closing_tx: watch::Sender<bool>,
@@ -351,13 +373,16 @@ impl Session {
     pub(super) fn new(clock: Arc<IoClock>) -> Self {
         let (control_tx, control_rx) = mpsc::channel(CONTROL_QUEUE_CAPACITY);
         let (data_tx, data_rx) = mpsc::channel(DATA_QUEUE_CAPACITY);
+        let (live_tx, live_rx) = mpsc::channel(LIVE_SESSION_QUEUE_CAPACITY);
         let (inbound_tx, inbound_rx) = mpsc::channel(64);
         let (closing_tx, _) = watch::channel(false);
         Self {
             control_tx,
             data_tx,
+            live_tx,
             control_rx: Some(control_rx),
             data_rx: Some(data_rx),
+            live_rx: Some(live_rx),
             inbound_tx,
             inbound_rx,
             closing_tx,
@@ -369,6 +394,7 @@ impl Session {
 
     /// Starts the reader and writer tasks of one lane. `control` / `data` say which outbound
     /// queues this lane serves: a single TCP stream serves both, a QUIC session one each.
+    /// Live output chunks always ride the `data` lane at strictly lower priority than `data_rx`.
     pub(super) fn attach_lane<W, R>(
         &mut self,
         writer: MessageWriter<W>,
@@ -388,10 +414,15 @@ impl Session {
             .then(|| self.data_rx.take())
             .flatten()
             .unwrap_or_else(closed_queue);
+        let live_rx = data
+            .then(|| self.live_rx.take())
+            .flatten()
+            .unwrap_or_else(closed_queue);
         self.writers.push(tokio::spawn(lane_writer(
             writer,
             control_rx,
             data_rx,
+            live_rx,
             lane,
             self.closing_tx.subscribe(),
             self.inbound_tx.clone(),
@@ -1284,6 +1315,10 @@ impl WorkerClient {
                 .session_data_tx
                 .write()
                 .unwrap_or_else(|e| e.into_inner()) = Some(session.data_tx.clone());
+            *self
+                .session_live_tx
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = Some(session.live_tx.clone());
             self.resume_window_active.store(false, Ordering::Release);
             (cps, res)
         };
@@ -1728,6 +1763,10 @@ impl WorkerClient {
             .session_data_tx
             .write()
             .unwrap_or_else(|e| e.into_inner()) = None;
+        *self
+            .session_live_tx
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
 
         // Cleanly terminate heartbeat task and the lanes
         heartbeat_handle.stop().await;
@@ -1806,6 +1845,7 @@ impl WorkerClient {
         self.master_has_blobs.store(false, Ordering::Release);
         self.current_session_hold_secs.store(0, Ordering::Release);
         self.negotiated_features.store(0, Ordering::Release);
+        self.negotiated_protocol_version.store(0, Ordering::Release);
         let advertised = self.advertised_features();
         let mut capabilities = self.capabilities.clone();
         capabilities.mobile = self.mobile.snapshot();
@@ -1879,6 +1919,8 @@ impl WorkerClient {
                 let negotiated = features & advertised;
                 self.negotiated_features
                     .store(negotiated.bits(), Ordering::Release);
+                self.negotiated_protocol_version
+                    .store(protocol_version, Ordering::Release);
 
                 let takes_telemetry = negotiated.contains(ProtocolCapabilities::MOBILE_TELEMETRY)
                     && master_features::announced(

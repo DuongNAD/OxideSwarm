@@ -1534,6 +1534,7 @@ fn big_result(worker_id: Uuid, bytes: usize) -> WorkerMessage {
 struct LaneHarness {
     control_tx: mpsc::Sender<WorkerMessage>,
     data_tx: mpsc::Sender<WorkerMessage>,
+    live_tx: mpsc::Sender<WorkerMessage>,
     closing_tx: watch::Sender<bool>,
     events_rx: mpsc::Receiver<Inbound>,
     peer: MessageReader<tokio::io::DuplexStream>,
@@ -1544,12 +1545,14 @@ fn spawn_lane(pipe_capacity: usize) -> LaneHarness {
     let (a, b) = tokio::io::duplex(pipe_capacity);
     let (control_tx, control_rx) = mpsc::channel(8);
     let (data_tx, data_rx) = mpsc::channel(8);
+    let (live_tx, live_rx) = mpsc::channel(8);
     let (events_tx, events_rx) = mpsc::channel(8);
     let (closing_tx, closing_rx) = watch::channel(false);
     let task = tokio::spawn(lane_writer(
         MessageWriter::new(a),
         control_rx,
         data_rx,
+        live_rx,
         "test",
         closing_rx,
         events_tx,
@@ -1557,11 +1560,57 @@ fn spawn_lane(pipe_capacity: usize) -> LaneHarness {
     LaneHarness {
         control_tx,
         data_tx,
+        live_tx,
         closing_tx,
         events_rx,
         peer: MessageReader::new(b),
         task,
     }
+}
+
+#[tokio::test]
+async fn test_lane_writer_sends_data_ahead_of_queued_live_output() {
+    use rusty_grid_core::protocol::OutputStream;
+    let mut lane = spawn_lane(1024);
+    let worker_id = Uuid::new_v4();
+    let task_id = TaskId::new();
+    // Flood live_tx with a large first chunk blocking the tiny pipe plus queued live chunks.
+    let big_live = WorkerMessage::TaskOutputChunk {
+        worker_id,
+        task_id,
+        stream: OutputStream::Stdout,
+        seq: 1,
+        bytes: rusty_grid_core::task::Bytes::from(vec![b'L'; 16 * 1024]),
+    };
+    let queued_live = WorkerMessage::TaskOutputChunk {
+        worker_id,
+        task_id,
+        stream: OutputStream::Stdout,
+        seq: 2,
+        bytes: rusty_grid_core::task::Bytes::from_static(b"second\n"),
+    };
+    lane.live_tx.send(big_live).await.unwrap();
+    lane.live_tx.send(queued_live).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // A TaskResult arriving on data_tx must preempt the second queued live chunk.
+    lane.data_tx.send(big_result(worker_id, 10)).await.unwrap();
+
+    let mut order = Vec::new();
+    for step in 0..3 {
+        let msg = tokio::time::timeout(TEST_WAIT_TIMEOUT, lane.peer.recv_msg::<WorkerMessage>())
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for frame {step}"))
+            .unwrap()
+            .expect("frame");
+        order.push(match msg {
+            WorkerMessage::TaskOutputChunk { seq, .. } => format!("live:{seq}"),
+            WorkerMessage::TaskResult { stdout, .. } => format!("result:{}", stdout.0.len()),
+            other => format!("other:{}", other.variant_name()),
+        });
+    }
+    assert_eq!(order, vec!["live:1", "result:10", "live:2"]);
+    let _ = lane.closing_tx.send(true);
+    let _ = lane.task.await;
 }
 
 #[tokio::test]
@@ -1908,10 +1957,11 @@ async fn test_encrypted_lane_writer_accounts_for_full_25_byte_aead_overhead() {
 
     let (_control_tx, control_rx) = mpsc::channel(8);
     let (data_tx, data_rx) = mpsc::channel(8);
+    let (_live_tx, live_rx) = mpsc::channel(8);
     let (events_tx, mut events_rx) = mpsc::channel(8);
     let (_closing_tx, closing_rx) = watch::channel(false);
     let lane_task = tokio::spawn(lane_writer(
-        writer, control_rx, data_rx, "enc-test", closing_rx, events_tx,
+        writer, control_rx, data_rx, live_rx, "enc-test", closing_rx, events_tx,
     ));
 
     let worker_id = Uuid::new_v4();

@@ -1,12 +1,15 @@
 //! Bounded stream capture, cancellation helpers, output artifact harvesting, and blob staging.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
+use uuid::Uuid;
 
+use rusty_grid_core::protocol::{OutputStream, WorkerMessage, MAX_LIVE_OUTPUT_CHUNK_BYTES};
 use rusty_grid_core::task::{
     sha256_digest, Bytes, BytesMut, OutputArtifact, Task, TaskId, TaskResult,
     MAX_AGGREGATE_ARTIFACT_BYTES, MAX_OUTPUT_ARTIFACT_BYTES,
@@ -20,6 +23,51 @@ use super::{TaskRunner, EXIT_CODE_CANCELLED, EXIT_CODE_GENERAL_ERROR, EXIT_CODE_
 /// The notice inserted between the preserved head and tail when a capture exceeds its size limit.
 pub(super) const TRUNCATION_NOTICE: &[u8] =
     b"\n[rusty_grid: output truncated after exceeding size limit]\n";
+
+/// Maximum number of live output chunks queued per executing task (64 × 16 KiB = 1 MiB max).
+pub(crate) const LIVE_QUEUE_CAPACITY: usize = 64;
+
+/// Maximum time a partial line waits in the live-output staging buffer before flushing.
+pub(crate) const LIVE_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Non-blocking per-task tee that emits [`WorkerMessage::TaskOutputChunk`] frames without ever
+/// stalling child pipe draining or altering [`StreamCapture`] output (design 0109 D2).
+#[derive(Clone)]
+pub(crate) struct LiveOutputSink {
+    worker_id: Uuid,
+    task_id: TaskId,
+    tx: mpsc::Sender<WorkerMessage>,
+    next_seq: Arc<AtomicU64>,
+}
+
+impl LiveOutputSink {
+    pub(crate) fn new(worker_id: Uuid, task_id: TaskId, tx: mpsc::Sender<WorkerMessage>) -> Self {
+        Self {
+            worker_id,
+            task_id,
+            tx,
+            next_seq: Arc::new(AtomicU64::new(1)),
+        }
+    }
+
+    fn emit(&self, stream: OutputStream, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        for piece in data.chunks(MAX_LIVE_OUTPUT_CHUNK_BYTES) {
+            let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+            let msg = WorkerMessage::TaskOutputChunk {
+                worker_id: self.worker_id,
+                task_id: self.task_id,
+                stream,
+                seq,
+                bytes: Bytes::from(piece.to_vec()),
+            };
+            // Strictly non-blocking: drop excess live chunks rather than stalling pipe EOF.
+            let _ = self.tx.try_send(msg);
+        }
+    }
+}
 
 /// Bytes captured from one output stream so far. Shared with the reader so that what has been
 /// read is still there when the reader has to be abandoned (a timeout, or a background process
@@ -112,20 +160,79 @@ fn lock_capture(capture: &SharedCapture) -> std::sync::MutexGuard<'_, StreamCapt
 }
 
 /// Reads `reader` to EOF into `capture`, keeping at most `max_bytes` and draining the rest.
+/// When `live` is `Some`, tees a non-blocking stream of `<= 16 KiB` chunks after updating
+/// `capture` so Design 0022 head/tail output remains byte-for-byte invariant.
 async fn read_into_capture<R: tokio::io::AsyncRead + Unpin>(
     mut reader: R,
     max_bytes: usize,
     capture: SharedCapture,
+    live: Option<(OutputStream, LiveOutputSink)>,
 ) {
     use tokio::io::AsyncReadExt;
 
     let mut scratch = [0u8; 8192];
+    let Some((stream, sink)) = live else {
+        loop {
+            match reader.read(&mut scratch).await {
+                Ok(0) => break, // EOF reached
+                Ok(n) => lock_capture(&capture).push(&scratch[..n], max_bytes),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    warn!(error = %e, "Task output stream read ended with error");
+                    break;
+                }
+            }
+        }
+        return;
+    };
+
+    let mut staging: Vec<u8> = Vec::with_capacity(MAX_LIVE_OUTPUT_CHUNK_BYTES.min(8192));
+    let mut flush_deadline: Option<tokio::time::Instant> = None;
+
+    let flush_staging = |staging: &mut Vec<u8>, sink: &LiveOutputSink| {
+        if !staging.is_empty() {
+            sink.emit(stream, staging);
+            staging.clear();
+        }
+    };
+
     loop {
-        match reader.read(&mut scratch).await {
-            Ok(0) => break, // EOF reached
-            Ok(n) => lock_capture(&capture).push(&scratch[..n], max_bytes),
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => {
+        let read_res = match flush_deadline {
+            Some(deadline) => {
+                tokio::select! {
+                    biased;
+                    res = reader.read(&mut scratch) => Some(res),
+                    _ = tokio::time::sleep_until(deadline) => None,
+                }
+            }
+            None => Some(reader.read(&mut scratch).await),
+        };
+        match read_res {
+            None => {
+                flush_staging(&mut staging, &sink);
+                flush_deadline = None;
+            }
+            Some(Ok(0)) => {
+                flush_staging(&mut staging, &sink);
+                break; // EOF reached
+            }
+            Some(Ok(n)) => {
+                let bytes = &scratch[..n];
+                // 1. Update Design 0022 head/tail capture first.
+                lock_capture(&capture).push(bytes, max_bytes);
+                // 2. Stage and flush live chunks on `\n`, >= 16 KiB, or 100 ms idle.
+                let has_newline = bytes.contains(&b'\n');
+                staging.extend_from_slice(bytes);
+                if has_newline || staging.len() >= MAX_LIVE_OUTPUT_CHUNK_BYTES {
+                    flush_staging(&mut staging, &sink);
+                    flush_deadline = None;
+                } else if flush_deadline.is_none() && !staging.is_empty() {
+                    flush_deadline = Some(tokio::time::Instant::now() + LIVE_FLUSH_INTERVAL);
+                }
+            }
+            Some(Err(e)) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Some(Err(e)) => {
+                flush_staging(&mut staging, &sink);
                 warn!(error = %e, "Task output stream read ended with error");
                 break;
             }
@@ -142,7 +249,7 @@ pub async fn read_bounded_stream<R: tokio::io::AsyncRead + Unpin>(
     max_bytes: usize,
 ) -> (Bytes, bool) {
     let capture = SharedCapture::default();
-    read_into_capture(reader, max_bytes, Arc::clone(&capture)).await;
+    read_into_capture(reader, max_bytes, Arc::clone(&capture), None).await;
     let captured = std::mem::take(&mut *lock_capture(&capture));
     captured.finish()
 }
@@ -156,6 +263,7 @@ pub(super) struct OutputReaders {
 }
 
 impl OutputReaders {
+    #[allow(dead_code)]
     pub(super) fn spawn<Out, Err>(
         stdout: Option<Out>,
         stderr: Option<Err>,
@@ -165,14 +273,30 @@ impl OutputReaders {
         Out: tokio::io::AsyncRead + Unpin + Send + 'static,
         Err: tokio::io::AsyncRead + Unpin + Send + 'static,
     {
+        Self::spawn_with_live(stdout, stderr, max_bytes, None)
+    }
+
+    pub(super) fn spawn_with_live<Out, Err>(
+        stdout: Option<Out>,
+        stderr: Option<Err>,
+        max_bytes: usize,
+        live_sink: Option<LiveOutputSink>,
+    ) -> Self
+    where
+        Out: tokio::io::AsyncRead + Unpin + Send + 'static,
+        Err: tokio::io::AsyncRead + Unpin + Send + 'static,
+    {
         let stdout_capture = SharedCapture::default();
         let stderr_capture = SharedCapture::default();
+        let stdout_live = live_sink.clone().map(|s| (OutputStream::Stdout, s));
+        let stderr_live = live_sink.map(|s| (OutputStream::Stderr, s));
         Self {
             stdout: stdout.map(|pipe| {
                 tokio::spawn(read_into_capture(
                     pipe,
                     max_bytes,
                     Arc::clone(&stdout_capture),
+                    stdout_live,
                 ))
             }),
             stderr: stderr.map(|pipe| {
@@ -180,6 +304,7 @@ impl OutputReaders {
                     pipe,
                     max_bytes,
                     Arc::clone(&stderr_capture),
+                    stderr_live,
                 ))
             }),
             stdout_capture,
@@ -777,5 +902,123 @@ mod output_stat_error_tests {
                 "expected '{bad_expected}' to be rejected, got: {err}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn live_output_tee_preserves_design_0022_head_tail_and_never_blocks_on_full_channel() {
+        use tokio::io::AsyncWriteExt;
+
+        // Build > 64 KiB payload with distinct bytes so head/tail truncation is exact.
+        let mut payload = Vec::with_capacity(96 * 1024);
+        for i in 0..3072u32 {
+            payload.extend_from_slice(format!("line-{i:04}-payload-abcdef0123456789\n").as_bytes());
+        }
+        let max_bytes = 8 * 1024;
+
+        // Reference Design 0022 capture without live sink.
+        let (baseline_bytes, baseline_trunc) =
+            read_bounded_stream(std::io::Cursor::new(payload.clone()), max_bytes).await;
+        assert!(baseline_trunc);
+
+        // Live sink with tiny capacity = 2 and NO reader draining it: must drop cleanly without
+        // stalling EOF, and final capture must equal `baseline_bytes` byte-for-byte.
+        let (tx, mut rx) = mpsc::channel(2);
+        let sink = LiveOutputSink::new(Uuid::new_v4(), TaskId::new(), tx);
+        let (mut writer, reader) = tokio::io::duplex(4096);
+        let payload_write = payload.clone();
+        let writer_task = tokio::spawn(async move {
+            writer.write_all(&payload_write).await.unwrap();
+            writer.shutdown().await.unwrap();
+        });
+        let capture = SharedCapture::default();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            read_into_capture(
+                reader,
+                max_bytes,
+                Arc::clone(&capture),
+                Some((OutputStream::Stdout, sink)),
+            ),
+        )
+        .await
+        .expect("full live output channel must never stall pipe draining");
+        writer_task.await.unwrap();
+
+        let (live_bytes, live_trunc) = std::mem::take(&mut *lock_capture(&capture)).finish();
+        assert_eq!(live_trunc, baseline_trunc);
+        assert_eq!(
+            live_bytes.as_bytes(),
+            baseline_bytes.as_bytes(),
+            "Design 0022 head/tail output must remain byte-for-byte identical with live tee"
+        );
+
+        let mut received = 0usize;
+        while let Ok(msg) = rx.try_recv() {
+            match msg {
+                WorkerMessage::TaskOutputChunk {
+                    stream, bytes, seq, ..
+                } => {
+                    assert_eq!(stream, OutputStream::Stdout);
+                    assert!(seq >= 1);
+                    assert!(bytes.len() <= MAX_LIVE_OUTPUT_CHUNK_BYTES);
+                    received += 1;
+                }
+                other => panic!("unexpected msg: {other:?}"),
+            }
+        }
+        assert_eq!(received, 2, "only channel capacity chunks were buffered");
+    }
+
+    #[tokio::test]
+    async fn live_output_tee_flushes_newline_immediately_and_partial_line_after_interval() {
+        use tokio::io::AsyncWriteExt;
+
+        let (tx, mut rx) = mpsc::channel(16);
+        let sink = LiveOutputSink::new(Uuid::new_v4(), TaskId::new(), tx);
+        let (mut writer, reader) = tokio::io::duplex(4096);
+        let capture = SharedCapture::default();
+        let reader_task = tokio::spawn(read_into_capture(
+            reader,
+            64 * 1024,
+            Arc::clone(&capture),
+            Some((OutputStream::Stdout, sink)),
+        ));
+
+        // Newline flushes immediately without waiting for EOF.
+        writer.write_all(b"first line\n").await.unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("newline chunk must flush before EOF")
+            .expect("chunk");
+        match first {
+            WorkerMessage::TaskOutputChunk {
+                stream, seq, bytes, ..
+            } => {
+                assert_eq!(stream, OutputStream::Stdout);
+                assert_eq!(seq, 1);
+                assert_eq!(bytes.as_bytes(), b"first line\n");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // Partial line without newline flushes after LIVE_FLUSH_INTERVAL (~100 ms).
+        writer.write_all(b"progress 50%\r").await.unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("partial line must flush via LIVE_FLUSH_INTERVAL")
+            .expect("chunk");
+        match second {
+            WorkerMessage::TaskOutputChunk {
+                stream, seq, bytes, ..
+            } => {
+                assert_eq!(stream, OutputStream::Stdout);
+                assert_eq!(seq, 2);
+                assert_eq!(bytes.as_bytes(), b"progress 50%\r");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        drop(writer);
+        reader_task.await.unwrap();
     }
 }

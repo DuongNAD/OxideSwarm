@@ -43,18 +43,25 @@ pub(super) async fn tool_task_result(
         }
     }
 
-    let wait = args.get("wait").and_then(Value::as_bool).unwrap_or(false);
-    let timeout_secs = args
-        .get("wait_secs")
-        .or_else(|| args.get("timeout_secs"))
-        .and_then(Value::as_u64)
-        .unwrap_or(60);
+    let explicit_wait_ms = args.get("wait_ms").and_then(Value::as_u64);
+    let wait =
+        explicit_wait_ms.is_some() || args.get("wait").and_then(Value::as_bool).unwrap_or(false);
+    let wait_duration = if let Some(ms) = explicit_wait_ms {
+        Duration::from_millis(ms.min(super::tasks::MAX_Q55_WAIT_MS))
+    } else {
+        let timeout_secs = args
+            .get("wait_secs")
+            .or_else(|| args.get("timeout_secs"))
+            .and_then(Value::as_u64)
+            .unwrap_or(60);
+        Duration::from_secs(timeout_secs)
+    };
 
-    if wait && timeout_secs > 0 {
+    if wait && !wait_duration.is_zero() {
         if let Err(e) = state.resolve_target_addr().await {
             return ToolCallResult::error(e);
         }
-        let deadline = crate::matrix::safe_deadline(Duration::from_secs(timeout_secs));
+        let deadline = crate::matrix::safe_deadline(wait_duration);
         let mut transport = match state.connect_dedicated_until(deadline).await {
             Ok(t) => t,
             Err(e) => return ToolCallResult::error(e),
@@ -150,12 +157,15 @@ pub(super) async fn tool_task_result(
                 })) => {
                     let now = tokio::time::Instant::now();
                     if now >= deadline {
+                        let tail =
+                            Box::pin(super::tasks::fetch_q55_tail_for_task(state, tid)).await;
                         return ToolCallResult::ok_json(&json!({
                             "task_id": tid.to_string(),
-                            "status": format!("{:?}", status),
+                            "status": if status.is_terminal() { format!("{:?}", status) } else { "running".to_string() },
                             "state": state_name,
                             "error": error,
                             "timed_out": true,
+                            "tail": tail,
                         }));
                     }
                     step += 1;
@@ -173,12 +183,14 @@ pub(super) async fn tool_task_result(
                         }
                         _ = tokio::time::sleep_until(sleep_until) => {
                             if tokio::time::Instant::now() >= deadline {
+                                let tail = Box::pin(super::tasks::fetch_q55_tail_for_task(state, tid)).await;
                                 return ToolCallResult::ok_json(&json!({
                                     "task_id": tid.to_string(),
-                                    "status": format!("{:?}", status),
+                                    "status": if status.is_terminal() { format!("{:?}", status) } else { "running".to_string() },
                                     "state": state_name,
                                     "error": error,
                                     "timed_out": true,
+                                    "tail": tail,
                                 }));
                             }
                         }
@@ -214,13 +226,17 @@ pub(super) async fn tool_task_result(
                 state_name,
                 assigned_worker,
                 error,
-            }) => ToolCallResult::ok_json(&json!({
-                "task_id": task_id.to_string(),
-                "status": format!("{:?}", status),
-                "state": state_name,
-                "assigned_worker": assigned_worker,
-                "error": error,
-            })),
+            }) => {
+                let tail = Box::pin(super::tasks::fetch_q55_tail_for_task(state, task_id)).await;
+                ToolCallResult::ok_json(&json!({
+                    "task_id": task_id.to_string(),
+                    "status": format!("{:?}", status),
+                    "state": state_name,
+                    "assigned_worker": assigned_worker,
+                    "error": error,
+                    "tail": tail,
+                }))
+            }
             Ok(ClientResponse::Error { message }) => ToolCallResult::error(message),
             Ok(other) => ToolCallResult::error(format!("Unexpected Master response: {other:?}")),
             Err(e) => ToolCallResult::error(e),

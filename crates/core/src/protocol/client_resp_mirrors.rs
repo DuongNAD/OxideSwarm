@@ -2,9 +2,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::capabilities::WorkerCapabilities;
-use crate::task::{TaskId, TaskResult, TaskStatus, WorkspaceAffinity};
+use crate::task::{Bytes as TaskBytes, TaskId, TaskResult, TaskStatus, WorkspaceAffinity};
 
-use super::{default_protocol_version, ClientResponse, PROTOCOL_VERSION_CURRENT};
+use super::{default_protocol_version, ClientResponse, OutputStream, PROTOCOL_VERSION_CURRENT};
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -172,6 +172,26 @@ pub(super) enum HumanClientResponse {
         #[serde(default = "default_protocol_version")]
         protocol_version: u32,
     },
+    TaskOutputChunk {
+        task_id: TaskId,
+        stream: OutputStream,
+        seq: u64,
+        attempt: u32,
+        #[serde(default)]
+        dropped_bytes: u64,
+        bytes: TaskBytes,
+        #[serde(default = "default_protocol_version")]
+        protocol_version: u32,
+    },
+    TaskOutputEnd {
+        task_id: TaskId,
+        #[serde(default)]
+        dropped_bytes: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        terminal_status: Option<TaskStatus>,
+        #[serde(default = "default_protocol_version")]
+        protocol_version: u32,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -307,6 +327,21 @@ pub(super) enum BinaryClientResponse {
     },
     WorkerIdReleased {
         worker_id: Uuid,
+        protocol_version: u32,
+    },
+    TaskOutputChunk {
+        task_id: TaskId,
+        stream: OutputStream,
+        seq: u64,
+        attempt: u32,
+        dropped_bytes: u64,
+        bytes: TaskBytes,
+        protocol_version: u32,
+    },
+    TaskOutputEnd {
+        task_id: TaskId,
+        dropped_bytes: u64,
+        terminal_status: Option<TaskStatus>,
         protocol_version: u32,
     },
 }
@@ -753,6 +788,32 @@ impl HumanClientResponse {
                     protocol_version,
                 }
             }
+            ClientResponse::TaskOutputChunk {
+                task_id,
+                stream,
+                seq,
+                attempt,
+                dropped_bytes,
+                bytes,
+            } => HumanClientResponse::TaskOutputChunk {
+                task_id,
+                stream,
+                seq,
+                attempt,
+                dropped_bytes,
+                bytes,
+                protocol_version,
+            },
+            ClientResponse::TaskOutputEnd {
+                task_id,
+                dropped_bytes,
+                terminal_status,
+            } => HumanClientResponse::TaskOutputEnd {
+                task_id,
+                dropped_bytes,
+                terminal_status,
+                protocol_version,
+            },
         }
     }
 
@@ -832,6 +893,12 @@ impl HumanClientResponse {
                 protocol_version, ..
             }
             | Self::WorkerIdReleased {
+                protocol_version, ..
+            }
+            | Self::TaskOutputChunk {
+                protocol_version, ..
+            }
+            | Self::TaskOutputEnd {
                 protocol_version, ..
             } => *protocol_version,
         }
@@ -1028,6 +1095,32 @@ impl BinaryClientResponse {
                     protocol_version,
                 }
             }
+            ClientResponse::TaskOutputChunk {
+                task_id,
+                stream,
+                seq,
+                attempt,
+                dropped_bytes,
+                bytes,
+            } => BinaryClientResponse::TaskOutputChunk {
+                task_id,
+                stream,
+                seq,
+                attempt,
+                dropped_bytes,
+                bytes,
+                protocol_version,
+            },
+            ClientResponse::TaskOutputEnd {
+                task_id,
+                dropped_bytes,
+                terminal_status,
+            } => BinaryClientResponse::TaskOutputEnd {
+                task_id,
+                dropped_bytes,
+                terminal_status,
+                protocol_version,
+            },
         }
     }
 
@@ -1107,6 +1200,12 @@ impl BinaryClientResponse {
                 protocol_version, ..
             }
             | Self::WorkerIdReleased {
+                protocol_version, ..
+            }
+            | Self::TaskOutputChunk {
+                protocol_version, ..
+            }
+            | Self::TaskOutputEnd {
                 protocol_version, ..
             } => *protocol_version,
         }
@@ -1264,6 +1363,32 @@ impl From<HumanClientResponse> for ClientResponse {
             HumanClientResponse::WorkerIdReleased { worker_id, .. } => {
                 ClientResponse::WorkerIdReleased { worker_id }
             }
+            HumanClientResponse::TaskOutputChunk {
+                task_id,
+                stream,
+                seq,
+                attempt,
+                dropped_bytes,
+                bytes,
+                ..
+            } => ClientResponse::TaskOutputChunk {
+                task_id,
+                stream,
+                seq,
+                attempt,
+                dropped_bytes,
+                bytes,
+            },
+            HumanClientResponse::TaskOutputEnd {
+                task_id,
+                dropped_bytes,
+                terminal_status,
+                ..
+            } => ClientResponse::TaskOutputEnd {
+                task_id,
+                dropped_bytes,
+                terminal_status,
+            },
         }
     }
 }
@@ -1415,6 +1540,32 @@ impl From<BinaryClientResponse> for ClientResponse {
             BinaryClientResponse::WorkerIdReleased { worker_id, .. } => {
                 ClientResponse::WorkerIdReleased { worker_id }
             }
+            BinaryClientResponse::TaskOutputChunk {
+                task_id,
+                stream,
+                seq,
+                attempt,
+                dropped_bytes,
+                bytes,
+                ..
+            } => ClientResponse::TaskOutputChunk {
+                task_id,
+                stream,
+                seq,
+                attempt,
+                dropped_bytes,
+                bytes,
+            },
+            BinaryClientResponse::TaskOutputEnd {
+                task_id,
+                dropped_bytes,
+                terminal_status,
+                ..
+            } => ClientResponse::TaskOutputEnd {
+                task_id,
+                dropped_bytes,
+                terminal_status,
+            },
         }
     }
 }

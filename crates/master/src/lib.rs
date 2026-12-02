@@ -14,6 +14,7 @@ mod member_connections;
 pub mod metrics;
 #[cfg(feature = "otel")]
 pub mod otel;
+pub mod output_broker;
 pub mod queue;
 pub mod reaper;
 pub mod registry;
@@ -45,6 +46,11 @@ pub use cold_results::{
 pub use fair_share::SubmitterId;
 pub use liveness::{RxClock, StampedStream};
 pub use mapreduce::MapReduceEngine;
+pub use output_broker::{
+    BufferedChunk, LiveOutputEvent, OutputBrokerStats, OutputSubscription, TaskOutputBroker,
+    DEFAULT_GLOBAL_LIVE_BUFFER_BYTES, DEFAULT_MAX_GLOBAL_LOG_SUBSCRIBERS,
+    DEFAULT_MAX_SUBSCRIBERS_PER_TASK, DEFAULT_POST_TERMINAL_GRACE, DEFAULT_TASK_LIVE_BUFFER_BYTES,
+};
 pub use queue::{
     classify_worker_rejection, is_worker_rejection, AssignedLoad, CancelOutcome, DelayedRetryKey,
     QueueOrderKey, QueueStats, ResultDisposition, ResultOutcome, RetryAttempt, RetryPolicy,
