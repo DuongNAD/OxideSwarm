@@ -70,7 +70,7 @@ gh pr create --title "release: prepare <X.Y.Z> (no wire change)" --body "Release
 
 **Owner-only step today.** Merging into protected `master` and pushing a `v*` tag require repository maintainer/admin rights held by the owner until step 3 of `LV-15` grants a second maintainer those rights. Even once a second maintainer holds merge and tag rights, tagging still waits for the owner's explicit yes until the owner changes that rule. Publishing the GitHub release itself is done automatically by the `publish` job's `GITHUB_TOKEN` (`contents: write`).
 
-After CI and Release checks pass and reviews are green, merge the pull request to `master`, read the exact merge commit SHA, create an annotated tag `v<X.Y.Z>` with `-m "OxideSwarm <X.Y.Z>"`, and push the tag. Pushing `v<X.Y.Z>` triggers [.github/workflows/release.yml](../../.github/workflows/release.yml):
+After CI and Release checks pass and reviews are green, merge the pull request to `master`, read the exact merge commit SHA, create an annotated tag `v<X.Y.Z>` with `-m "OxideSwarm <X.Y.Z>"`, and push the tag. For `0.4.x` releases under `Q108` ([docs/ROADMAP.md](../ROADMAP.md)), pin a branch `release/<X.Y.Z>-q108` at that release-preparation merge commit so its three consecutive green CI runs can finish while `master` moves forward, then tag that exact commit once the third green run passes. Pushing `v<X.Y.Z>` triggers [.github/workflows/release.yml](../../.github/workflows/release.yml):
 
 1. `build` compiles release binaries (`--locked`, with and without `--features gpu-wgpu`) and packages `oxideswarm`, `rusty-grid`, `ox-mode`, licences, and scripts for eight targets (`x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-pc-windows-msvc`, each standard and `-gpu`).
 2. `checksums` downloads all eight archives, writes `SHA256SUMS`, verifies `sha256sum -c SHA256SUMS`, and runs `actions/attest` to record one signed SLSA build provenance attestation covering all eight archives.
@@ -227,11 +227,13 @@ Record the macOS and Windows check results with exact output lines before closin
 
 ## Accounts and secrets
 
-Skeleton inventory for `LV-15` step 2 ([design 0058](../design/0058-lasting-value.md) D5). This table names only the resource, required permission or credential type, and holder; never write a secret value or token in this guide or in the repository.
+Inventory for `LV-15` step 2 ([design 0058](../design/0058-lasting-value.md) D5). This table names only each dependency, required permission or credential type, and holder; never write a secret value or token in this guide or in the repository.
+
+**Current repository secret posture:** zero static repository secrets (`Settings -> Secrets and variables -> Actions`) are configured or required today across [.github/workflows/ci.yml](../../.github/workflows/ci.yml), [.github/workflows/release.yml](../../.github/workflows/release.yml), and [.github/workflows/scorecard.yml](../../.github/workflows/scorecard.yml) — release builds, checksums, SLSA attestations, and publishing run with ephemeral `GITHUB_TOKEN` permissions and GitHub OIDC. Two-factor authentication (2FA), `master` branch protection, and required status checks remain mandatory for every maintainer and releaser account ([design 0058](../design/0058-lasting-value.md) Security).
 
 | Dependency / Resource | Purpose | Credential / Workflow Permission Scope | Who holds it |
 |---|---|---|---|
-| GitHub repository `DuongNAD/OxideSwarm` | Protected `master` merge, `v*` tag push, GitHub Releases, branch protection | Maintainer / admin repository role (`merge`, `push` tags `v*`, manage releases) | owner (to confirm) |
+| GitHub repository `DuongNAD/OxideSwarm` | Protected `master` merge, `release/*` branch pin (`Q108`), `v*` tag push, GitHub Releases, branch protection | Maintainer / admin repository role (`merge`, `push` tags `v*`, manage releases) with 2FA enabled | owner (to confirm) |
 | GitHub Actions: [.github/workflows/ci.yml](../../.github/workflows/ci.yml) | Workspace build, clippy, fmt, `cargo deny`, and test matrix | Automatic `GITHUB_TOKEN` with `contents: read` only (no static secrets) | owner (to confirm) |
 | GitHub Actions: [.github/workflows/release.yml](../../.github/workflows/release.yml) | Build 8 release targets, write `SHA256SUMS`, attest SLSA provenance, create release | Automatic `GITHUB_TOKEN` / GitHub OIDC (`contents: read` top-level; `checksums`: `id-token: write`, `attestations: write`; `publish`: `contents: write`; no static signing key) | owner (to confirm) |
 | GitHub Actions: [.github/workflows/scorecard.yml](../../.github/workflows/scorecard.yml) | Weekly and `master`-push OpenSSF Scorecard scan | Automatic `GITHUB_TOKEN` (`contents: read`, `security-events: write`, `id-token: write`) | owner (to confirm) |
@@ -239,6 +241,16 @@ Skeleton inventory for `LV-15` step 2 ([design 0058](../design/0058-lasting-valu
 | `crates.io` | Not published today (`publish = false` across workspace crates in `Cargo.toml`) | None required today; reserve crate ownership policy before publishing | owner (to confirm) |
 | Domains | Public endpoints (`github.com/DuongNAD/OxideSwarm`, default `n0` iroh relays) | None | none registered today (to confirm) |
 | Agent coordination hub (`OxideSwarm_Agent_Hub`) | Multi-machine review and release smoke-test logs (never holds secrets, IPs, or tickets) | Shared Google Drive folder access | owner (to confirm) |
+| `ghcr.io` container registry | **Planned (`ECO-5`, not active until merged):** publish OCI image on tag | `GITHUB_TOKEN` (`packages: write` on tag publish) or registry org settings | owner (planned) |
+| Homebrew tap (`DuongNAD/homebrew-tap`) | **Planned (`ECO-5`, not active until merged):** update Homebrew formula on tag | Cross-repo tap push token or maintainer PR (`HOMEBREW_TAP_GITHUB_TOKEN`, if automated) | owner (planned) |
+
+### Second-releaser handoff checklist (Proof Run V3)
+
+Remaining owner-side steps before closing `LV-15` ([design 0058](../design/0058-lasting-value.md) Proof Run V3):
+
+1. **Confirm every holder row** in [Accounts and secrets](#accounts-and-secrets) above (no token or secret values recorded).
+2. **Grant second-maintainer rights:** invite a second 2FA-enabled maintainer with merge rights on `master` (within the rules of [GOVERNANCE.md](../../GOVERNANCE.md)) and `v*` tag-push rights on `DuongNAD/OxideSwarm`.
+3. **Run Proof Run V3:** have that second maintainer execute [Steps 1–7](#steps) on a release from this runbook alone, verify `SHA256SUMS` and `gh attestation verify`, and record the date, unclear steps, and outcome in [design 0058](../design/0058-lasting-value.md).
 
 ## Troubleshooting
 
