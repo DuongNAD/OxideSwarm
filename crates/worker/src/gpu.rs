@@ -13,6 +13,7 @@
 //! * [`GpuError`] is the one error type of the GPU path.
 
 use rusty_grid_core::capabilities::WorkerCapabilities;
+use rusty_grid_core::placement::OPT_UNIFIED_VRAM_TAG;
 
 /// True when this binary contains the wgpu compute engine.
 pub const WGPU_COMPILED: bool = cfg!(feature = "gpu-wgpu");
@@ -207,12 +208,45 @@ pub struct GpuRequest {
     pub gpu_name: Option<String>,
 }
 
+/// Live memory reading from a GPU adapter (design 0067 D2, FEAT-9b).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpuMemorySnapshot {
+    /// Recommended maximum working-set size in MiB (e.g. Metal `recommendedMaxWorkingSetSize`).
+    pub working_set_mb: u64,
+    /// Memory currently allocated by this device in MiB (e.g. Metal `currentAllocatedSize`).
+    pub current_allocated_mb: u64,
+    /// True on unified-memory GPUs (Apple Silicon) whose usable pool is shared with host RAM.
+    pub unified_memory: bool,
+}
+
+/// Computes live usable GPU memory in MiB from an adapter snapshot and host free RAM.
+///
+/// For unified-memory GPUs (Apple Silicon Metal), `working_set_mb - current_allocated_mb` is
+/// bounded by `host_available_ram_mb` when positive (design 0067 D2, Q62).
+pub fn usable_gpu_memory_mb(
+    snapshot: GpuMemorySnapshot,
+    host_available_ram_mb: Option<u64>,
+) -> u64 {
+    let working_set_free = snapshot
+        .working_set_mb
+        .saturating_sub(snapshot.current_allocated_mb);
+    if snapshot.unified_memory {
+        match host_available_ram_mb {
+            Some(avail) if avail > 0 => working_set_free.min(avail),
+            _ => working_set_free,
+        }
+    } else {
+        working_set_free
+    }
+}
+
 /// An adapter the engine was initialised on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GpuProbe {
     pub device_name: String,
     pub backend: String,
     pub device_type: String,
+    pub memory: Option<GpuMemorySnapshot>,
 }
 
 /// What looking for a real GPU found.
@@ -232,6 +266,8 @@ fn clear_gpu(caps: &mut WorkerCapabilities) {
     caps.has_gpu = false;
     caps.is_simulated_gpu = false;
     caps.gpu_device_name = None;
+    caps.vram_mb = None;
+    caps.tags.retain(|t| t != OPT_UNIFIED_VRAM_TAG);
 }
 
 /// Decides what `caps` advertise about the GPU.
@@ -285,13 +321,27 @@ pub fn apply_gpu_policy(
         GpuProbeOutcome::Found(found) => {
             caps.has_gpu = true;
             caps.is_simulated_gpu = false;
+            caps.tags.retain(|t| t != OPT_UNIFIED_VRAM_TAG);
             let label = request
                 .gpu_name
                 .clone()
                 .unwrap_or_else(|| found.device_name.clone());
             caps.gpu_device_name = Some(label);
+            let mem_detail = if let Some(mem) = found.memory {
+                if caps.vram_mb.is_none() && mem.working_set_mb > 0 {
+                    caps.vram_mb = Some(mem.working_set_mb);
+                }
+                if mem.unified_memory {
+                    caps.tags.push(OPT_UNIFIED_VRAM_TAG.to_string());
+                    format!(", working set {} MiB, unified memory", mem.working_set_mb)
+                } else {
+                    format!(", working set {} MiB", mem.working_set_mb)
+                }
+            } else {
+                String::new()
+            };
             vec![GpuNotice::info(format!(
-                "GPU compute enabled on {} ({}, {})",
+                "GPU compute enabled on {} ({}, {}{mem_detail})",
                 found.device_name, found.backend, found.device_type
             ))]
         }
@@ -332,6 +382,19 @@ pub fn probe_real_gpu() -> GpuProbeOutcome {
     }
 }
 
+/// Reads live GPU memory usage from an already-initialized shared engine without triggering a
+/// cold adapter probe.
+pub fn probe_live_gpu_memory() -> Option<GpuMemorySnapshot> {
+    #[cfg(feature = "gpu-wgpu")]
+    {
+        crate::wgpu_engine::query_shared_gpu_memory()
+    }
+    #[cfg(not(feature = "gpu-wgpu"))]
+    {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -345,6 +408,7 @@ mod tests {
             device_name: name.to_string(),
             backend: "Metal".to_string(),
             device_type: "IntegratedGpu".to_string(),
+            memory: None,
         })
     }
 
@@ -624,5 +688,122 @@ mod tests {
         assert!(GpuError::InvalidRequest("x".into())
             .to_string()
             .starts_with("invalid GPU request"));
+    }
+
+    #[test]
+    fn usable_gpu_memory_mb_bounds_unified_memory_by_host_free_ram() {
+        let unified = GpuMemorySnapshot {
+            working_set_mb: 21_845,
+            current_allocated_mb: 1_000,
+            unified_memory: true,
+        };
+        assert_eq!(usable_gpu_memory_mb(unified, Some(12_000)), 12_000);
+        assert_eq!(usable_gpu_memory_mb(unified, Some(25_000)), 20_845);
+        assert_eq!(usable_gpu_memory_mb(unified, None), 20_845);
+        assert_eq!(usable_gpu_memory_mb(unified, Some(0)), 20_845);
+
+        let saturated_alloc = GpuMemorySnapshot {
+            working_set_mb: 512,
+            current_allocated_mb: 900,
+            unified_memory: true,
+        };
+        assert_eq!(usable_gpu_memory_mb(saturated_alloc, Some(4096)), 0);
+
+        let discrete = GpuMemorySnapshot {
+            working_set_mb: 16_384,
+            current_allocated_mb: 2_048,
+            unified_memory: false,
+        };
+        assert_eq!(usable_gpu_memory_mb(discrete, Some(1_024)), 14_336);
+        assert_eq!(
+            usable_gpu_memory_mb(
+                GpuMemorySnapshot {
+                    working_set_mb: 0,
+                    current_allocated_mb: 0,
+                    unified_memory: true,
+                },
+                Some(8_192)
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn apply_gpu_policy_populates_metal_working_set_and_unified_tag() {
+        let unified_probe = || {
+            GpuProbeOutcome::Found(GpuProbe {
+                device_name: "Apple M5".to_string(),
+                backend: "Metal".to_string(),
+                device_type: "IntegratedGpu".to_string(),
+                memory: Some(GpuMemorySnapshot {
+                    working_set_mb: 21_845,
+                    current_allocated_mb: 0,
+                    unified_memory: true,
+                }),
+            })
+        };
+
+        let mut c = caps();
+        let notices = apply_gpu_policy(
+            &mut c,
+            &GpuRequest {
+                auto_detect: true,
+                ..Default::default()
+            },
+            unified_probe,
+        );
+        assert_eq!(c.vram_mb, Some(21_845));
+        assert!(c.tags.iter().any(|t| t == OPT_UNIFIED_VRAM_TAG));
+        assert!(notices[0].message.contains("21845 MiB"));
+        assert!(notices[0].message.contains("unified memory"));
+
+        // Explicit --vram-mb override is preserved while keeping opt:unified-vram.
+        let mut overridden = caps().with_vram_mb(Some(16_000));
+        apply_gpu_policy(
+            &mut overridden,
+            &GpuRequest {
+                gpu: Some(true),
+                ..Default::default()
+            },
+            unified_probe,
+        );
+        assert_eq!(overridden.vram_mb, Some(16_000));
+        assert!(overridden.tags.iter().any(|t| t == OPT_UNIFIED_VRAM_TAG));
+
+        // Discrete adapter does not carry opt:unified-vram.
+        let mut discrete = caps();
+        apply_gpu_policy(
+            &mut discrete,
+            &GpuRequest {
+                auto_detect: true,
+                ..Default::default()
+            },
+            || {
+                GpuProbeOutcome::Found(GpuProbe {
+                    device_name: "Discrete GPU".to_string(),
+                    backend: "Vulkan".to_string(),
+                    device_type: "DiscreteGpu".to_string(),
+                    memory: Some(GpuMemorySnapshot {
+                        working_set_mb: 16_384,
+                        current_allocated_mb: 0,
+                        unified_memory: false,
+                    }),
+                })
+            },
+        );
+        assert_eq!(discrete.vram_mb, Some(16_384));
+        assert!(!discrete.tags.iter().any(|t| t == OPT_UNIFIED_VRAM_TAG));
+
+        // clear_gpu removes vram_mb and opt:unified-vram.
+        apply_gpu_policy(
+            &mut overridden,
+            &GpuRequest {
+                no_gpu: true,
+                ..Default::default()
+            },
+            never_probed,
+        );
+        assert_eq!(overridden.vram_mb, None);
+        assert!(!overridden.tags.iter().any(|t| t == OPT_UNIFIED_VRAM_TAG));
     }
 }

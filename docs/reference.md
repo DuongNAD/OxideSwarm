@@ -243,7 +243,15 @@ flowchart LR
 - **GPU:** a worker built with `--features gpu-wgpu` detects GPU compute hardware (`--gpu`,
   optional `--vram-mb <MB>`), verifies matrix multiplication on Metal, Vulkan or DirectX 12 against
   a CPU sample (`--type gpu`), and executes GPU command tasks (`submit --gpu --vram-mb <MB>`,
-  [design 0068](design/0068-task-vram-accounting.md)). Under `--isolation fs`, native Metal
+  [design 0068](design/0068-task-vram-accounting.md)). On macOS, a `--features gpu-wgpu` worker
+  probes `MTLDevice.recommendedMaxWorkingSetSize` and `hasUnifiedMemory` at startup: if `--vram-mb`
+  was not explicitly overridden, `vram_mb` defaults to the Metal working-set limit and the worker
+  tags itself `opt:unified-vram` so the master bounds live usable GPU memory by `ram_available_mb`
+  from heartbeats (`opt:usable-vram-mb=<MB>`, `workers --json` `usable_vram_mb`, no wire change;
+  [design 0067](design/0067-multi-node-llm-serving-and-admission.md) D2). When live usable GPU
+  memory drops below a task's `vram_mb` while staying within the static `vram_mb` ceiling, the task
+  waits in the queue instead of failing. Windows DXGI (`IDXGIAdapter3::QueryVideoMemoryInfo`) and
+  Linux NVML/sysfs live polling are follow-ups. Under `--isolation fs`, native Metal
   (macOS) and Vulkan/CUDA/OptiX (Windows) run directly, and `--isolation-read-dir <DIR>` grants
   read-only access to external Python, CUDA, or ML runtimes
   ([design 0074](design/0074-external-runtime-allowlist-and-gpu-workloads.md),
@@ -411,7 +419,7 @@ OxideSwarm `0.4.7` covers the user story above. What it does not do yet:
 | On Windows, `cargo` under isolation needs a worker that is not elevated | Since release `0.1.2` (FEAT-3d) a Windows workspace worker runs with `--isolation fs`; an elevated worker drops `tool:cargo` | Run the worker as an ordinary user ([design 0033](design/0033-os-level-task-isolation.md) D4) |
 | Workspace trees skip symbolic links that leave the tree or traverse another link, and creating links on Windows needs Developer Mode | Out-of-tree or chained links are skipped with a notice; a Windows worker without Developer Mode skips symbolic links during sync and prints a warning to the task's `stderr` | By design ([design 0039](design/0039-agent-workspaces.md) W11) |
 | Only the hash branch of the built-in test task resumes from a checkpoint | Every other task restarts from the beginning after a worker loss | FEAT-5 |
-| User GPU workloads run on macOS and Windows under `--isolation fs` via `--isolation-read-dir`; Linux isolation omits GPU devices | The built-in GPU task is a verified matrix-multiply benchmark. Command tasks run native Metal (Apple Silicon) and Vulkan/CUDA/OptiX (Windows NVIDIA) under `--isolation fs`, `--isolation-read-dir` exposes external Python/ML runtimes read-only ([gpu-workloads.md](guides/gpu-workloads.md); cross-machine `--isolation off` baseline in [benchmarks/gpu-run](../benchmarks/gpu-run/README.md)), and `--vram-mb` (FEAT-9a) reserves static VRAM on `master`; Linux Landlock lacks `/dev/nvidia*` and `/dev/dri/*` rules, and live per-process free VRAM polling is not built | `R20` (Linux), `FEAT-9b` (live VRAM polling, [design 0067](design/0067-multi-node-llm-serving-and-admission.md)), [design 0074](design/0074-external-runtime-allowlist-and-gpu-workloads.md) |
+| User GPU workloads run on macOS and Windows under `--isolation fs` via `--isolation-read-dir`; Linux isolation omits GPU devices | The built-in GPU task is a verified matrix-multiply benchmark. Command tasks run native Metal (Apple Silicon) and Vulkan/CUDA/OptiX (Windows NVIDIA) under `--isolation fs`, `--isolation-read-dir` exposes external Python/ML runtimes read-only ([gpu-workloads.md](guides/gpu-workloads.md); cross-machine `--isolation off` baseline in [benchmarks/gpu-run](../benchmarks/gpu-run/README.md)), `--vram-mb` (FEAT-9a) reserves static VRAM on `master`, and on macOS (`--features gpu-wgpu`) `vram_mb` defaults to Metal `recommendedMaxWorkingSetSize` with unified-memory live usable VRAM bounded by heartbeat `ram_available_mb` (`opt:unified-vram`, `opt:usable-vram-mb=<MB>`); Linux Landlock lacks `/dev/nvidia*` and `/dev/dri/*` rules, and Windows DXGI / Linux NVML live VRAM polling remain open | `R20` (Linux), `FEAT-9b` (Windows/Linux live VRAM polling, [design 0067](design/0067-multi-node-llm-serving-and-admission.md)), [design 0074](design/0074-external-runtime-allowlist-and-gpu-workloads.md) |
 | The Android app does not compile | Phones join through Termux only | AND-1 |
 | Compatibility spans one protocol version, newer master first | A `0.4.0` master serves `0.3.0` workers and clients, but an older master refuses newer peers, and a peer two versions behind is refused | PROTO-5 (Partial: `ci.yml` pins `v0.3.0` alongside the newest release; awaiting live PR CI run) |
 
@@ -722,7 +730,7 @@ Every subcommand inherits the global flags below and responds to `--help` (`-h`)
 | `--no-gpu` | `false` (`RUSTY_GRID_NO_GPU`, `[worker].no_gpu`) | Never probe or advertise a GPU |
 | `--simulate-gpu` | `false` (`RUSTY_GRID_SIMULATE_GPU`, `[worker].simulate_gpu`) | Test mode: advertise a simulated GPU backed by CPU execution (`is_simulated_gpu = true`) |
 | `--gpu-name <NAME>` | Auto-detected (`RUSTY_GRID_GPU_NAME`, `[worker].gpu_name`) | Override advertised GPU model name |
-| `--vram-mb <MB>` | Auto-detected (`RUSTY_GRID_VRAM_MB`, `RUSTY_GRID_GPU_VRAM_MB`, `OXIDE_SWARM_VRAM_MB`, `[worker].vram_mb`) | Override advertised GPU VRAM in megabytes |
+| `--vram-mb <MB>` | Auto-detected (`RUSTY_GRID_VRAM_MB`, `RUSTY_GRID_GPU_VRAM_MB`, `OXIDE_SWARM_VRAM_MB`, `[worker].vram_mb`) | Override advertised GPU VRAM in megabytes (on macOS with `--features gpu-wgpu`, defaults to `MTLDevice.recommendedMaxWorkingSetSize` and tags `opt:unified-vram` when unified) |
 | `--cuda` | Auto-detected (`RUSTY_GRID_CUDA`, `RUSTY_GRID_ENABLE_CUDA`, `OXIDE_SWARM_CUDA`, `[worker].cuda`) | Explicitly advertise CUDA support |
 | `--no-cuda` | `false` (`RUSTY_GRID_NO_CUDA`, `RUSTY_GRID_DISABLE_CUDA`, `OXIDE_SWARM_NO_CUDA`, `[worker].no_cuda`) | Explicitly disable CUDA support |
 | `--blender` | Auto-detected (`RUSTY_GRID_BLENDER`, `RUSTY_GRID_ENABLE_BLENDER`, `[worker].blender`) | Explicitly advertise headless Blender capability |
@@ -829,7 +837,7 @@ Note: Refusal strings sent back to the master use generic category reasons only 
 | `oxideswarm submit` | See [`oxideswarm submit` Flags](#oxideswarm-submit-flags) | Submit a single task or `--matrix` fan-out |
 | `oxideswarm shard` | `--count <N>`, `--build-once`, `--build-source <DIR>`, `--junit-out <PATH>`, `--junit-glob <PATTERN>`, `--output-dir <DIR>`, `--fail-fast`, `--json`, `--master <ADDR\|auto\|TICKET>`, `--relay-url <URL>`, `--insecure`, `--type <TYPE>` (alias `--task-type`), `--shell`, `--command <PROG>`, `--script-file <PATH>`, `--interpreter <PROG>`, `--stdin-file <PATH>`, `--cores <N>`, `--ram-mb <MB>` (alias `--ram`), `--vram-mb <MB>` (alias `--vram`), `--gpu`, `--timeout-secs <SECS>`, `--wait-secs <SECS>`, `--max-retries <N>`, `--repeatable`, `--os <OS>`, `--arch <ARCH>`, `--worker <NAME\|ID>`, `--require-isolation <LEVEL>`, `--require-tag <TAG>`, `--require-tool <TOOL>`, `--env <KEY=VALUE>`, `--input <LOCAL[:SANDBOX]>` (alias `--file`), `--output <PATTERN>` (alias `--expected-output`), `--workspace <NAME>`, `--sync <DIR>`, `--no-sync`, `--cwd <REL>`, `--workspace-max-files <N>`, `--workspace-max-mb <MB>`, `-- <ARGS>...` | Fan out a command, shell script, or Cargo nextest `--build-once` suite across `N` (`1..=256`) parallel shards (per-shard default `--timeout-secs` `300`, or `1800` with `--build-once` / `--workspace`; was `60` before `BUG-36`; `--timeout-secs` is only the per-task worker timeout, and `--wait-secs` is the separate whole-run client wait budget, defaulting to `max(1, builders + shards) * max(1, timeout_secs) + 5` seconds, shared by the builders and the shards; the default budget ignores master-side retries, so a run can report `timed_out (wait budget)` while the master still retries, and a large run's default budget can be long (for example `256` shards at `1800` s), so pass `--wait-secs` to bound it) with 1-based `OX_SHARD_INDEX`/`OX_SHARD_TOTAL`, `slots:`-weighted Smooth Weighted Round-Robin spreading through soft `prefer:worker=<id>` tags (ignored while that worker is busy or gone), `--fail-fast` cancellation, `--junit-out` XML merging, and per-`(os, arch)` `--build-once` staging via `OXIDESWARM_BUILD_ONCE_ARCHIVE` in `Task::inputs` (`--workspace` is mutually exclusive with `--build-once` and `--input` and serializes on one worker; [design 0103](design/0103-ax2-sharded-runs.md), [sharded-runs guide](guides/sharded-runs.md)) |
 | `oxideswarm status` | `--master <ADDR\|auto\|TICKET>`, `--relay-url <URL>`, `--task-id <UUID>` (alias `--task`), `--workers`, `--json`, `--insecure` | Query cluster summary metrics, a specific task's status (`--task-id`), or connected workers (`--workers`) |
-| `oxideswarm workers` | `--master <ADDR\|auto\|TICKET>`, `--relay-url <URL>`, `--json`, `--insecure` | List connected workers with OS/arch, cores, RAM, GPU, tags (including master-computed `speed:<factor>` from `SpeedBook` over shared keys, also exposed as `speed` in `workers --json`, `status --json`, and `WorkerUiInfo::speed_factor` on `/api/status` and the dashboard, [design 0060](design/0060-speed-aware-placement.md), and `state:paused` while under a contributor-pause hold-back: `60 s` initial hold-back doubling per consecutive pause refusal up to `10 min`, cleared on session reconnect or a non-refusal task result; `--no-gpu-tasks` holds back only GPU assignments and keeps `state:connected`; `crates/master/src/registry.rs`), and running task counts |
+| `oxideswarm workers` | `--master <ADDR\|auto\|TICKET>`, `--relay-url <URL>`, `--json`, `--insecure` | List connected workers with OS/arch, cores, RAM, GPU, tags (including master-computed `speed:<factor>` from `SpeedBook` over shared keys and `opt:usable-vram-mb=<MB>` for live usable GPU memory, also exposed as `speed` and `usable_vram_mb` in `workers --json`, `status --json`, and `WorkerUiInfo::speed_factor` on `/api/status` and the dashboard, [design 0060](design/0060-speed-aware-placement.md), [design 0067](design/0067-multi-node-llm-serving-and-admission.md), and `state:paused` while under a contributor-pause hold-back: `60 s` initial hold-back doubling per consecutive pause refusal up to `10 min`, cleared on session reconnect or a non-refusal task result; `--no-gpu-tasks` holds back only GPU assignments and keeps `state:connected`; `crates/master/src/registry.rs`), and running task counts |
 | `oxideswarm workspaces` | `--master <ADDR\|auto\|TICKET>`, `--relay-url <URL>`, `--json`, `--insecure` | List the master's workspace affinity map (`name`, `worker`, `last_used_utc`; lists the master's affinity map only, not the workspaces stored on workers, which needs W2b) |
 | `oxideswarm result <ID>` | `<ID>`, `--master <ADDR\|auto\|TICKET>`, `--relay-url <URL>`, `-w` / `--wait`, `--json`, `--output-dir <DIR>`, `--insecure` | Fetch stdout/stderr, exit code, and output blobs for task `<ID>` |
 | `oxideswarm cancel <ID>` | `<ID>`, `--master <ADDR\|auto\|TICKET>`, `--relay-url <URL>`, `--json`, `--insecure` | Cancel a queued or running task `<ID>` and terminate its worker process tree |
@@ -993,11 +1001,17 @@ $$\text{CLI Flags} > \text{Environment Variables} > \text{Configuration File (\t
 | `RUSTY_GRID_REQUIRE_GPU` | Worker (Tests) | In tests (`1`), asserts that failure to initialize a physical GPU is fatal instead of skipping |
 | `RUSTY_GRID_REQUIRE_BLENDER` | Worker (Tests) | In tests (`1` or `true`), asserts that a missing host Blender binary is fatal instead of skipping |
 | `RUSTY_GRID_REQUIRE_SYMLINKS` | Worker / CLI (Tests) | In tests (`1`), asserts that Windows `ERROR_PRIVILEGE_NOT_HELD` (`1314`) on symbolic link creation is fatal instead of skipping |
+| `RUSTY_GRID_REQUIRE_APPCONTAINER` | Worker (Tests) | In Windows isolation tests (set in CI), asserts that missing AppContainer preconditions are fatal instead of skipping |
+| `RUSTY_GRID_REQUIRE_LANDLOCK` | Worker (Tests) | In Linux isolation tests (set in CI), asserts that missing Landlock preconditions are fatal instead of skipping |
+| `RUSTY_GRID_REQUIRE_USERNS` | Worker (Tests) | In Linux isolation tests (set in CI), asserts that failing to enter an unprivileged user namespace is fatal instead of skipping |
+| `RUSTY_GRID_REQUIRE_IPV6` | Worker (Tests) | In isolation tests, asserts that missing host outbound IPv6 connectivity is fatal instead of skipping |
 | `RUSTY_GRID_MAX_CONCURRENCY` | Worker | Maximum simultaneous concurrent tasks executed (`--max-concurrency`) |
 | `RUSTY_GRID_MAX_CONCURRENT_TASKS` | Worker | Secondary alias for maximum concurrent tasks (`--max-concurrent-tasks`) |
 | `RUSTY_GRID_SANDBOX_BASE_DIR` | Worker | Base filesystem directory for task execution sandboxes (`--sandbox-base-dir` outranks it; used as given on Unix, checked and created with a protected owner-only DACL on Windows). Without either, the worker uses `<TMPDIR or temp dir>/rusty_grid-<euid>/sandboxes` on Unix, private to its user ([design 0021](design/0021-private-default-sandbox-base.md)), and `%TEMP%\rusty_grid\sandboxes` on Windows |
 | `RUSTY_GRID_ISOLATION` | Worker | Isolation level of task processes (`--isolation`): `off`, `fs`, or `fs+net` |
 | `RUSTY_GRID_ISOLATION_READ_DIRS` | Worker | OS path-list-separated (`:` on Unix, `;` on Windows) external read-only runtime directories permitted under `--isolation fs` or `fs+net` (`--isolation-read-dir`, `[worker].isolation_read_dirs`, [design 0074](design/0074-external-runtime-allowlist-and-gpu-workloads.md)) |
+| `RUSTY_GRID_ACL_GRANT_LOG` | Worker | Explicit path to the reversible Windows AppContainer ACL grant manifest file (default: `<OXIDESWARM_HOME>/windows_acl_grants.txt`, else `~/.oxideswarm/windows_acl_grants.txt`) |
+| `RUSTY_GRID_ISOLATION_NO_USERNS` | Worker | When set on Linux, forces `fs+net` isolation to skip unprivileged user namespaces and rely on seccomp `socket()` refusal ([design 0033](design/0033-os-level-task-isolation.md)) |
 | `RUSTY_GRID_TASK_PRIORITY` | Worker | Process scheduling priority (`--task-priority`): `normal`, `below-normal`, or `idle` |
 | `RUSTY_GRID_KEEP_SANDBOXES` | Worker | Retains task working directories upon completion (`--keep-sandboxes`) |
 | `RUSTY_GRID_BLOB_CACHE_MB` | Worker | Megabytes of task input and output files cached in `<sandbox base>/cache/blobs` (`--blob-cache-mb`; default `2048`) |
@@ -1023,6 +1037,7 @@ $$\text{CLI Flags} > \text{Environment Variables} > \text{Configuration File (\t
 | Variable | Component | Purpose |
 | :--- | :--- | :--- |
 | `RUSTY_GRID_TASK_ID` | Task Runner | UUIDv4 string of the currently executing task (injected into child env) |
+| `RUSTY_GRID_RUN_TOKEN` | Task Runner | Per-run UUIDv4 token injected into task child processes for descendant process-tree attribution, cleanup (`setsid()` survivors), and `NET-9b` worker-owned CPU attribution |
 | `RUSTY_GRID_WORKER_ID` | Task Runner | UUIDv4 string of the assigned worker node |
 | `RUSTY_GRID_SANDBOX_DIR` | Task Runner | Absolute path to the isolated scratch working directory (or the workspace `tree/` directory for workspace tasks) |
 | `RUSTY_GRID_WORKSPACE` | Task Runner | Workspace name when the task runs inside a persistent named workspace (`Task::workspace`) |
@@ -1031,6 +1046,8 @@ $$\text{CLI Flags} > \text{Environment Variables} > \text{Configuration File (\t
 | `OX_SHARD_INDEX` | `oxideswarm shard` / MCP `shard` | 1-based shard index (`1..=OX_SHARD_TOTAL`) injected into each shard's `TaskSpec::Command` or `TaskSpec::ShellScript` environment (overrides colliding `--env` entries) |
 | `OX_SHARD_TOTAL` | `oxideswarm shard` / MCP `shard` | Total shard count (`N`) injected into each shard's environment (overrides colliding `--env` entries) |
 | `OXIDESWARM_BUILD_ONCE_ARCHIVE` | `oxideswarm shard --build-once` | Sandbox-relative path to the staged `(os, arch)` `cargo nextest archive` file inside shard `Task::inputs` (overrides colliding `--env` entries) |
+| `OXIDESWARM_MATRIX_CELL` | `oxideswarm submit --matrix` / MCP `submit` | Label of the matrix cell injected into each cell's `TaskSpec::Command` or `TaskSpec::ShellScript` environment ([design 0101](design/0101-matrix-fanout.md)) |
+| `OXIDESWARM_MATRIX_INDEX` | `oxideswarm submit --matrix` / MCP `submit` | 0-based index of the matrix cell injected into each cell's `TaskSpec::Command` or `TaskSpec::ShellScript` environment ([design 0101](design/0101-matrix-fanout.md)) |
 
 #### Tier E: Subnet Discovery & Network Helpers
 | Variable | Component | Purpose |
@@ -1039,6 +1056,8 @@ $$\text{CLI Flags} > \text{Environment Variables} > \text{Configuration File (\t
 | `RUSTY_GRID_DISCOVERY_CANDIDATES` | Discovery | Secondary alias for `OXIDESWARM_DISCOVERY_CANDIDATES` |
 | `OXIDESWARM_RENDEZVOUS` | Discovery | Tier 3 HTTP rendezvous registry URL for discovery fallback on isolated subnets |
 | `RUSTY_GRID_RENDEZVOUS` | Discovery | Secondary alias for `OXIDESWARM_RENDEZVOUS` |
+| `RUSTY_GRID_PAIR_BIND_HOST` | Pairing (Tests) | Internal test override for the TCP/UDP bind host used by `oxideswarm invite --code` / `join --code` (e.g. `127.0.0.1`; [design 0052](design/0052-short-code-pairing.md)) |
+| `RUSTY_GRID_PAIR_UDP_PORT` | Pairing (Tests) | Internal test override for the short-code pairing UDP discovery port (`0` selects an ephemeral port; [design 0052](design/0052-short-code-pairing.md)) |
 
 #### Tier F: Agent Mesh Framework
 | Variable | Component | Purpose |
@@ -1067,6 +1086,8 @@ $$\text{CLI Flags} > \text{Environment Variables} > \text{Configuration File (\t
 | `OXIDESWARM_SYNC_DIR` | Sync Probe | Base directory override for `scripts/sync_network/sync_network.py` |
 | `OXIDE_ROOT` | Benchmarks | Root workspace directory override used by benchmark runners |
 | `OXIDESWARM_DOWNLOAD_BASE` | Install Scripts | Download base URL override for `scripts/install.sh` and `scripts/install.ps1` (default: `https://github.com/DuongNAD/OxideSwarm/releases/download`; [design 0059](design/0059-first-users.md)) |
+| `OXIDESWARM_USB_DOWNLOAD_BASE_URL` | USB Setup Kit (Tests) | Internal test override for the HTTPS release download base URL used by `oxideswarm usb-kit --download` (default: `https://github.com/DuongNAD/OxideSwarm/releases/download`; [design 0053](design/0053-usb-setup-kit.md)) |
+| `OXIDESWARM_USB_ONLINE_SUMS_URL` | USB Setup Kit (Tests) | Internal test override for the HTTPS `SHA256SUMS` verification URL used by `oxideswarm usb-kit` (`off` disables online verification; [design 0053](design/0053-usb-setup-kit.md)) |
 | `OX_SCRIPT_ROOT` | Test Suite | Custom script root used by `test_launcher_scripts.py` for regression verification |
 
 ### Workflow modes (`ox-mode`)
