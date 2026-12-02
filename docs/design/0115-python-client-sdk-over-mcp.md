@@ -264,7 +264,7 @@ Planned under `sdk/python/`:
 
 | ID | Item | Files | Done when | Status |
 |---|---|---|---|---|
-| `ECO-6a` | Design record for Python SDK over `oxideswarm mcp` | `docs/design/0115-python-client-sdk-over-mcp.md`, `docs/README.md`, `docs/BACKLOG.md` | Design record reviewed and merged | Partial (this Draft PR) |
+| `ECO-6a` | Design record for Python SDK over `oxideswarm mcp` | `docs/design/0115-python-client-sdk-over-mcp.md`, `docs/README.md`, `docs/BACKLOG.md` | Design record reviewed and merged | Partial (this PR) |
 | `ECO-6b` | `oxideswarm-sdk` pure-stdlib Python package (`status`, `workers`, `submit`, `task_result`, `cancel`) + unit tests | `sdk/python/**` | All unit checks pass on Linux/macOS/Windows | Planned |
 | `ECO-6c` | Master + `oxideswarm mcp` conformance test + CI step | `sdk/python/tests/`, `.github/workflows/ci.yml` | Conformance suite passes in CI against built binary | Planned |
 | `ECO-6d` | Second language SDK (or typed `shard`/`doctor`/`workspaces` + schema snapshot gate per `Q10`) | Open (step 3) | Second SDK + shared schema conformance pass in CI | Planned |
@@ -273,3 +273,4 @@ Planned under `sdk/python/`:
 
 - `2026-12-01`: Claimed `design 0115` and opened draft design record PR for `ECO-6` step 1 (docs only, per coordinator addendum).
 - `2026-12-02`: Rebased/merged onto `master` (`f1ecfb11`) and expanded `D2` with method signatures (`D2.1`), concrete MCP JSON-RPC / `isError` exception mapping (`D2.2`), and the 4-layer timeout hierarchy (`D2.3`) for `ECO-6` step 2 (docs only).
+- `2026-12-02`: Merged `origin/master` (`4a70be66`), marked PR #518 Ready, and logged the three `D6` open decisions as owner proposals in `DAILY_2026-12-02.md`.
