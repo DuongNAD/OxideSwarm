@@ -3151,7 +3151,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rusty_grid_cli"
-version = "0.4.6"
+version = "0.4.7"
 dependencies = [
  "argon2",
  "base64 0.23.1",
@@ -3182,7 +3182,7 @@ dependencies = [
 
 [[package]]
 name = "rusty_grid_core"
-version = "0.4.6"
+version = "0.4.7"
 dependencies = [
  "bincode",
  "blake3",
@@ -3225,7 +3225,7 @@ dependencies = [
 
 [[package]]
 name = "rusty_grid_master"
-version = "0.4.6"
+version = "0.4.7"
 dependencies = [
  "axum",
  "bincode",
@@ -3250,7 +3250,7 @@ dependencies = [
 
 [[package]]
 name = "rusty_grid_worker"
-version = "0.4.6"
+version = "0.4.7"
 dependencies = [
  "chrono",
  "getrandom 0.4.3",
