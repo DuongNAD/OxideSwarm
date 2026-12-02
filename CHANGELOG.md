@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 - Master retry backoff & timestamps (`D6`): clamped `RetryPolicy::calculate_backoff` exponent/multiplier so high attempts or non-positive/NaN multipliers saturate instead of wrapping `i32` or yielding `NaN`, and replaced negative-clock `timestamp() as u64` casts across `rusty_grid_master` with `now_utc_secs` / `clamp_utc_timestamp`.
+- Worker checkpoint iteration restore (`crates/worker/src/runner.rs`, `D6`): `restore_builtin_hash_checkpoint` now checks JSON object checkpoints before the `>= 16`-byte binary path (so `>= 24`-byte JSON checkpoints are no longer shadowed and misparsed as raw little-endian bytes) and saturates binary/JSON `u64` iteration counts via `u32::try_from(...).unwrap_or(u32::MAX)` instead of silently truncating `u64 as u32` (which wrapped `2^32` back to `0` and reset task initialization).
 
 ## [0.4.7] - 2026-12-02
 
