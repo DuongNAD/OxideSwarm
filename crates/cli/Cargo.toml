@@ -73,6 +73,8 @@ tempfile = "3"
 futures = { workspace = true }
 agent_mesh = { workspace = true }
 bytes = { workspace = true }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+crc32fast = "1"
 
 [[test]]
 name = "test_3d_autorig_pipeline"

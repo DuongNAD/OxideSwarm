@@ -458,6 +458,20 @@ impl WorkerClient {
             let _ = outbound_tx.send(WorkerMessage::from(result)).await;
             return;
         }
+        if let Err(reason) = rusty_grid_core::tool_pack::extract_task_tool_packs(&task) {
+            warn!(task_id = %task_id, %reason, "Refusing task: invalid tool pack metadata");
+            let result = TaskResult::failure(
+                worker_id,
+                task_id,
+                EXIT_CODE_GENERAL_ERROR,
+                "",
+                reason.clone(),
+                0,
+                Some(reason),
+            );
+            let _ = outbound_tx.send(WorkerMessage::from(result)).await;
+            return;
+        }
 
         // Verify task requirements against worker capabilities
         if !self.capabilities.satisfies(&task.requirements) {
@@ -500,6 +514,7 @@ impl WorkerClient {
             .workspace
             .as_ref()
             .is_some_and(|ws| ws.source.is_some());
+        let has_tool_packs = rusty_grid_core::tool_pack::task_has_tool_packs(&task);
 
         if (!task.staged_files.is_empty() || !task.expected_outputs.is_empty())
             && !negotiated.contains(ProtocolCapabilities::FILE_STAGING)
@@ -523,7 +538,10 @@ impl WorkerClient {
             return;
         }
 
-        if (!task.inputs.is_empty() || !task.output_globs.is_empty() || has_workspace_tree)
+        if (!task.inputs.is_empty()
+            || !task.output_globs.is_empty()
+            || has_workspace_tree
+            || has_tool_packs)
             && !negotiated.contains(ProtocolCapabilities::BLOB_TRANSFER)
         {
             warn!(
@@ -578,7 +596,8 @@ impl WorkerClient {
         let skip_sandbox_touch = self.runner.config().fake_runner.is_some()
             && task.inputs.is_empty()
             && task.output_globs.is_empty()
-            && !has_workspace_tree;
+            && !has_workspace_tree
+            && !has_tool_packs;
         if !skip_sandbox_touch {
             // Nothing may touch the sandbox base (the reclaim below, the blob cache, the sandbox
             // itself) while another local user could have replaced its private root (design 0021).
@@ -695,7 +714,7 @@ impl WorkerClient {
             // Every blob the inputs (and workspace tree, if any) need is in the cache (and pinned)
             // before the run starts.
             let mut cancel_slot = Some(cancel_rx);
-            let _inputs = if task.inputs.is_empty() && !has_workspace_tree {
+            let _inputs = if task.inputs.is_empty() && !has_workspace_tree && !has_tool_packs {
                 None
             } else {
                 let current_blob_client = blob_client_slot

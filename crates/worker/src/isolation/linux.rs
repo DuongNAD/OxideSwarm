@@ -665,6 +665,14 @@ mod sys {
                     rules.push(Rule { fd, access });
                 }
             }
+            for path in
+                crate::isolation::validate_tool_pack_dirs(jail.tool_pack_dirs, jail.sandbox_base)?
+            {
+                if let Some(fd) = open_path(&path) {
+                    let access = access_for(Want::ReadExec, is_dir(&fd), handled);
+                    rules.push(Rule { fd, access });
+                }
+            }
 
             // SAFETY: plain getters.
             let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
@@ -980,6 +988,7 @@ exit 0"#;
             sandbox_dir: dir,
             extra_writable_dir: None,
             workspace_root: None,
+            tool_pack_dirs: &[],
         };
         let confinement = Confinement::build(&jail).map_err(fail)?;
         let inside = canonical(dir);

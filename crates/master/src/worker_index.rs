@@ -186,6 +186,7 @@ pub(crate) struct WorkerAttrIndex {
     feat_three_d: BitSet,
     feat_workspaces: BitSet,
     feat_tree_v2: BitSet,
+    feat_tool_packs: BitSet,
 }
 
 impl WorkerAttrIndex {
@@ -209,6 +210,7 @@ impl WorkerAttrIndex {
         let mut feat_three_d = BitSet::new(len);
         let mut feat_workspaces = BitSet::new(len);
         let mut feat_tree_v2 = BitSet::new(len);
+        let mut feat_tool_packs = BitSet::new(len);
 
         let mut seen_os: HashSet<String> = HashSet::new();
         let mut seen_arch: HashSet<String> = HashSet::new();
@@ -298,6 +300,14 @@ impl WorkerAttrIndex {
             if worker.features.contains(ProtocolCapabilities::TREE_V2) {
                 feat_tree_v2.set(idx);
             }
+            if worker
+                .capabilities
+                .tags
+                .iter()
+                .any(|t| t == rusty_grid_core::tool_pack::OPT_TOOL_PACKS_TAG)
+            {
+                feat_tool_packs.set(idx);
+            }
         }
 
         Self {
@@ -318,6 +328,7 @@ impl WorkerAttrIndex {
             feat_three_d,
             feat_workspaces,
             feat_tree_v2,
+            feat_tool_packs,
         }
     }
 
@@ -404,6 +415,12 @@ impl WorkerAttrIndex {
                 return false;
             };
             mask.and_assign(m);
+            if mask.is_empty() {
+                return false;
+            }
+        }
+        if placement.requires_tool_packs {
+            mask.and_assign(&self.feat_tool_packs);
             if mask.is_empty() {
                 return false;
             }
@@ -1149,5 +1166,59 @@ mod tests {
             .free_candidate_mask(&Placement::default(), cpu_caps, 1, false, &[])
             .map_or_else(Vec::new, |m| m.iter_ones().collect());
         assert_eq!(cpu_mask, vec![0]);
+    }
+
+    #[test]
+    fn placement_requires_tool_packs_matches_only_capable_workers() {
+        let w_legacy = make_worker(
+            Uuid::new_v4(),
+            "legacy",
+            4,
+            8192,
+            false,
+            false,
+            vec!["os:linux".into(), "arch:x86_64".into()],
+            ProtocolCapabilities::BLOB_TRANSFER,
+        );
+        let w_packs = make_worker(
+            Uuid::new_v4(),
+            "modern",
+            4,
+            8192,
+            false,
+            false,
+            vec![
+                "os:linux".into(),
+                "arch:x86_64".into(),
+                rusty_grid_core::tool_pack::OPT_TOOL_PACKS_TAG.into(),
+            ],
+            ProtocolCapabilities::BLOB_TRANSFER,
+        );
+        let workers = vec![w_legacy, w_packs];
+        let placement = Placement {
+            requires_tool_packs: true,
+            ..Placement::default()
+        };
+        let caps = CapRequirements {
+            requires_gpu: false,
+            requires_blender: false,
+            required_features: ProtocolCapabilities::BLOB_TRANSFER,
+        };
+        let reg = RegisteredIndex::build(&workers);
+        assert!(reg.any_fits_all(&workers, &TaskRequirements::default(), 0, &placement, caps));
+        let meta = vec![
+            SeatStaticMeta {
+                host_busy: false,
+                is_gpu: false,
+                is_real_gpu: false,
+                initial_load: 0,
+            };
+            2
+        ];
+        let sched = WorkerIndex::build(&workers, meta, &[4, 4], &[[true; 4], [true; 4]]);
+        let mask: Vec<usize> = sched
+            .free_candidate_mask(&placement, caps, 1, false, &[])
+            .map_or_else(Vec::new, |m| m.iter_ones().collect());
+        assert_eq!(mask, vec![1]);
     }
 }

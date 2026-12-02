@@ -172,6 +172,9 @@ pub fn build_task_spec(args: &SubmitArgs) -> Result<TaskSpec, String> {
     if !args.inputs.is_empty() && !is_command && kind != "shell" && !is_compile {
         return only_for("--input (or --file)", "command and shell");
     }
+    if !args.tool_packs.is_empty() && !is_command && kind != "shell" && !is_compile {
+        return only_for("--tool-pack", "command, shell, and compile");
+    }
     if !args.outputs.is_empty() && !is_command && kind != "shell" && !is_compile {
         if matches!(
             kind.as_str(),
@@ -784,6 +787,30 @@ fn listed_worker_name(workers: &[WorkerCapabilities], worker_id: Uuid) -> Option
         .map(|w| w.name.clone())
 }
 
+async fn upload_prepared_tool_packs(
+    master_addr: &str,
+    secret: Option<&rusty_grid_core::cluster_auth::ClusterSecret>,
+    prepared: &crate::blobs::PreparedToolPacks,
+) -> Result<(), String> {
+    if prepared.packs.is_empty() {
+        return Ok(());
+    }
+    let connection = crate::blobs::BlobConnection::connect(master_addr, secret)
+        .await
+        .map_err(|e| e.to_string())?;
+    let report = crate::blobs::upload_tool_packs(&connection, prepared).await?;
+    eprintln!(
+        "Tool packs: {} pack(s) ({}); sent {} of {} blobs ({}), {} already on the master",
+        prepared.packs.len(),
+        rusty_grid_worker::staging::human_bytes(prepared.total_bytes),
+        report.uploaded,
+        report.blobs,
+        rusty_grid_worker::staging::human_bytes(report.bytes),
+        report.blobs - report.uploaded
+    );
+    Ok(())
+}
+
 /// `--verify`: runs the task again on `replicas` other workers and compares the outputs with the
 /// first run's (`first`).
 #[allow(clippy::too_many_arguments)]
@@ -870,6 +897,35 @@ async fn run_submit_with_secret_inner(
         }
     };
 
+    let prepared_tool_packs = if args.tool_packs.is_empty() {
+        crate::blobs::PreparedToolPacks::default()
+    } else {
+        let mut specs = Vec::with_capacity(args.tool_packs.len());
+        for raw in &args.tool_packs {
+            match crate::blobs::parse_tool_pack_spec(raw) {
+                Ok(s) => specs.push(s),
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        match crate::blobs::scan_tool_packs(&specs) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    };
+    let mut effective_placement = placement.clone();
+    if !prepared_tool_packs.packs.is_empty() {
+        effective_placement.requires_tool_packs = true;
+        let provided =
+            rusty_grid_core::tool_pack::tool_pack_provided_tools(&prepared_tool_packs.packs);
+        effective_placement.tools.retain(|t| !provided.contains(t));
+    }
+
     let matrix_cells = if args.matrix.is_empty() {
         None
     } else {
@@ -897,7 +953,7 @@ async fn run_submit_with_secret_inner(
             spec,
             TaskSpec::Command { .. } | TaskSpec::ShellScript { .. }
         );
-        match crate::matrix::expand_cells(&matrix_spec, &placement, allow_env) {
+        match crate::matrix::expand_cells(&matrix_spec, &effective_placement, allow_env) {
             Ok(cells) => Some(cells),
             Err(e) => {
                 eprintln!("{e}");
@@ -1072,6 +1128,7 @@ async fn run_submit_with_secret_inner(
             placement,
             requirements,
             inputs,
+            prepared_tool_packs,
             workspace_ref,
             workspace_scan,
             output_globs,
@@ -1096,7 +1153,7 @@ async fn run_submit_with_secret_inner(
 
     // A constrained or workspace task nobody can take would wait silently; say so (it is still
     // submitted, a matching worker may connect later).
-    if !placement.is_empty()
+    if !effective_placement.is_empty()
         || workspace_ref.is_some()
         || preflight_vram_mb.is_some()
         || requires_blender
@@ -1111,13 +1168,13 @@ async fn run_submit_with_secret_inner(
                     "Warning: no connected worker supports workspaces yet; the task will wait"
                 );
             }
-            if !placement.is_empty()
+            if !effective_placement.is_empty()
                 && !workers
                     .iter()
-                    .any(|w| listed_as_connected(w) && placement.matches_listed(w))
+                    .any(|w| listed_as_connected(w) && effective_placement.matches_listed(w))
             {
                 eprintln!(
-                    "Warning: no connected worker matches the placement constraints ({placement}); the task waits in the queue until one does"
+                    "Warning: no connected worker matches the placement constraints ({effective_placement}); the task waits in the queue until one does"
                 );
             }
             if let Some(req_vram) = preflight_vram_mb {
@@ -1204,10 +1261,26 @@ async fn run_submit_with_secret_inner(
         }
     };
 
+    if let Err(e) =
+        upload_prepared_tool_packs(&master_addr, secret.as_ref(), &prepared_tool_packs).await
+    {
+        eprintln!("Uploading tool packs failed: {e}");
+        return ExitCode::FAILURE;
+    }
+
     let mut task = Task::new(spec, requirements)
         .with_placement(&placement)
         .with_inputs(inputs.inputs)
         .with_output_globs(output_globs.clone());
+    if !prepared_tool_packs.packs.is_empty() {
+        if let Err(e) = rusty_grid_core::tool_pack::attach_task_tool_packs(
+            &mut task,
+            &prepared_tool_packs.packs,
+        ) {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    }
     if args.repeatable {
         task.tags
             .push(rusty_grid_core::placement::OPT_REPEATABLE_TAG.to_string());
@@ -1388,7 +1461,7 @@ async fn run_submit_with_secret_inner(
                         &master_addr,
                         secret.as_ref(),
                         template,
-                        &placement,
+                        &effective_placement,
                         &result,
                         worker_name.clone(),
                         replicas,
@@ -1552,6 +1625,7 @@ async fn run_matrix_submit(
     placement: Placement,
     requirements: TaskRequirements,
     inputs: crate::blobs::PreparedInputs,
+    prepared_tool_packs: crate::blobs::PreparedToolPacks,
     workspace_ref: Option<rusty_grid_core::task::WorkspaceRef>,
     workspace_scan: Option<crate::blobs::WorkspaceScan>,
     output_globs: Vec<String>,
@@ -1664,10 +1738,27 @@ async fn run_matrix_submit(
         }
     };
 
+    if placeable_count > 0 {
+        if let Err(e) = upload_prepared_tool_packs(master_addr, secret, &prepared_tool_packs).await
+        {
+            eprintln!("Uploading tool packs failed: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+
     let mut template = Task::new(spec, requirements.clone())
         .with_placement(&placement)
         .with_inputs(inputs.inputs)
         .with_output_globs(output_globs);
+    if !prepared_tool_packs.packs.is_empty() {
+        if let Err(e) = rusty_grid_core::tool_pack::attach_task_tool_packs(
+            &mut template,
+            &prepared_tool_packs.packs,
+        ) {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    }
     if args.repeatable {
         template
             .tags

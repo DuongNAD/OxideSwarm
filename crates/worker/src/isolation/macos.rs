@@ -274,6 +274,16 @@ pub(super) fn arguments(jail: &Jail<'_>) -> Vec<String> {
             extra_read.push(dir);
         }
     }
+    if let Ok(validated_packs) =
+        super::validate_tool_pack_dirs(jail.tool_pack_dirs, jail.sandbox_base)
+    {
+        for dir in validated_packs {
+            let dir = canonical(&dir);
+            if !extra_read.contains(&dir) {
+                extra_read.push(dir);
+            }
+        }
+    }
 
     // Directories on the way to an allowed path that the deny rules cover: their metadata
     // must stay readable for `realpath()`.
@@ -390,6 +400,7 @@ pub(super) async fn probe(level: IsolationLevel, sandbox_base: &Path) -> Result<
             sandbox_dir: &probe_dir,
             extra_writable_dir: None,
             workspace_root: None,
+            tool_pack_dirs: &[],
         };
         // Write inside: must work. Write beside the sandbox: must not.
         let script = "echo ok > \"$1/inside\" || exit 2; if echo no > \"$2/outside\" 2>/dev/null; then rm -f \"$2/outside\"; exit 3; fi";

@@ -152,6 +152,9 @@ pub async fn fetch_task_inputs(
             top.push((*manifest, *manifest_size));
         }
     }
+    for pack in rusty_grid_core::tool_pack::extract_task_tool_packs(task)? {
+        top.push((pack.blob_id, pack.size_bytes));
+    }
     pin.extend(top.iter().map(|(id, _)| *id));
     fetch_missing(top, client, cache).await?;
 

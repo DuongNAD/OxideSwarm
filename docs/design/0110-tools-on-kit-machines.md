@@ -256,7 +256,7 @@ machine whose owner said No), other versions than the kit's, and tools the kit d
 | TOOL-3 | Private Rust GNU toolchain in the Windows kit, `CARGO_HOME` in the install folder, workspaces from the private `cargo`, isolation grant | `packaging/usb/{install.ps1,uninstall.ps1,tools.lock}`, `tests/test_launcher_scripts.py` | The Rust part of T3, T5 and T6 recorded | Planned |
 | TOOL-5 | Private MinGW-w64 C toolchain in the Windows kit (and as a tool pack), so crates that compile C build | `packaging/usb/{make_kit.sh,install.ps1,tools.lock}` | T6 passes on a kit machine and a `cargo build` of OxideSwarm (it needs `ring`) passes there | Planned |
 | TOOL-4 | Private MinGit in the Windows kit with its GPL source notice | `packaging/usb/{make_kit.sh,install.ps1,tools.lock}` | The Git part of T3 passes and `NOTICE.txt` names the source | Planned |
-| TOOL-2 | Tool packs as cached blobs | `crates/core/src/task/extension.rs`, `crates/worker/src/{blob_cache.rs,staging.rs}`, `crates/cli` | A Python pack and a Rust pack run on a worker that has neither installed, each archive sent once per worker | Planned |
+| TOOL-2 | Tool packs as cached blobs | `crates/core/src/tool_pack.rs`, `crates/worker/src/{tool_packs.rs,blob_cache.rs,isolation.rs}`, `crates/cli/src/{blobs.rs,cli_app.rs,cli_app/submit.rs}` | A Python pack and a Rust pack run on a worker that has neither installed, each archive sent once per worker | Implemented |
 | Q99 | Owner decision: how Rust reaches kit machines | this record | Decided 2026-11-26: the full toolset (kit and tool packs) | Decided |
 
 ## Status log
@@ -330,4 +330,9 @@ machine whose owner said No), other versions than the kit's, and tools the kit d
   (`add_c(40, 2) = 42`), `-Update` preserved the installed tools and reconnected the worker, and
   `uninstall.ps1 -Yes` removed the throwaway install folder and revoked all AppContainer ACL grants under
   `-Isolation fs`.
+- 2026-12-01: TOOL-2 implemented and verified (`crates/cli/tests/test_tool2_tool_packs.rs`, worker/master/core/cli
+  unit suites). Per coordinator Option C ruling (`MSG_20261201_110303`), `0.4.x` stays on protocol-10
+  `opt:tool-pack=...` tag transport behind the `crates/core/src/tool_pack.rs` seam (zero `EXTENSION_REGISTRY`
+  or `wire_layout.txt` changes), and `extension id 2` (`tool-packs`) remains reserved for the protocol 11 train
+  (matching `#516` moving `LIVE_OUTPUT_EXTENSION_ID` to `3`).
 

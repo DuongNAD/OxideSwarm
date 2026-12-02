@@ -891,9 +891,11 @@ impl<
         capabilities.tags.retain(|t| {
             let ext_forged = peer_version < rusty_grid_core::task::EXTENSION_PROTOCOL_VERSION
                 && t.starts_with(rusty_grid_core::placement::EXT_TAG_PREFIX);
+            let allowed_worker_opt = t == rusty_grid_core::tool_pack::OPT_TOOL_PACKS_TAG;
             !(t.starts_with(rusty_grid_core::placement::PROTO_TAG_PREFIX)
                 || t.starts_with(rusty_grid_core::placement::SPEED_TAG_PREFIX)
-                || t.starts_with(rusty_grid_core::placement::OPT_TAG_PREFIX)
+                || (t.starts_with(rusty_grid_core::placement::OPT_TAG_PREFIX)
+                    && !allowed_worker_opt)
                 || t.starts_with(rusty_grid_core::placement::STATE_TAG_PREFIX)
                 || t.starts_with(rusty_grid_core::placement::ID_TAG_PREFIX)
                 || t.starts_with(rusty_grid_core::placement::LINK_TAG_PREFIX)
@@ -3660,5 +3662,63 @@ mod tests {
             registry.get_worker(wid_mux).await.unwrap().status,
             crate::registry::WorkerStatus::Disconnected
         );
+    }
+
+    #[tokio::test]
+    async fn registration_keeps_opt_tool_packs_while_stripping_forged_opt_tags() {
+        let registry = WorkerRegistry::new();
+        let queue = TaskQueue::new();
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let waiters = Arc::new(tokio::sync::RwLock::new(HashMap::new()));
+        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+
+        let (ctrl_master, ctrl_worker) = tokio::io::duplex(64 * 1024);
+        let (data_master, _data_worker) = tokio::io::duplex(64 * 1024);
+        let handle = spawn_test_multiplexed_session(
+            ctrl_master,
+            data_master,
+            registry.clone(),
+            queue,
+            notify,
+            waiters,
+            stop_rx,
+            None,
+        );
+
+        let wid = Uuid::new_v4();
+        let mut caps = WorkerCapabilities::new("tool-pack-worker", 4, 4096, false, false, None);
+        caps.tags.extend([
+            "os:macos".to_string(),
+            rusty_grid_core::tool_pack::OPT_TOOL_PACKS_TAG.to_string(),
+            "opt:repeatable".to_string(),
+            "opt:forged".to_string(),
+        ]);
+        let mut wt = MessageTransport::with_codec(ctrl_worker, WireCodec::Bincode);
+        wt.send_msg(&WorkerMessage::Register {
+            worker_id: wid,
+            capabilities: caps,
+            protocol_version: PROTOCOL_VERSION_CURRENT,
+            features: ProtocolCapabilities::all_supported(),
+        })
+        .await
+        .unwrap();
+        let ack = wt.recv_msg::<MasterMessage>().await.unwrap();
+        assert!(matches!(
+            ack,
+            Some(MasterMessage::RegisterAck { accepted: true, .. })
+        ));
+        let registered = registry.get_worker(wid).await.unwrap();
+        assert!(registered
+            .capabilities
+            .tags
+            .iter()
+            .any(|t| t == rusty_grid_core::tool_pack::OPT_TOOL_PACKS_TAG));
+        assert!(!registered
+            .capabilities
+            .tags
+            .iter()
+            .any(|t| t == "opt:repeatable" || t == "opt:forged"));
+        drop(wt);
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
     }
 }

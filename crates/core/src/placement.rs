@@ -219,8 +219,13 @@ pub fn validate_task_user_tags(tags: &[String]) -> Result<(), String> {
             ));
         }
         if tag.starts_with(OPT_TAG_PREFIX) && tag != OPT_REPEATABLE_TAG {
+            if tag.starts_with(crate::tool_pack::OPT_TOOL_PACK_PREFIX) {
+                crate::tool_pack::ToolPackRef::parse_tag(tag)?;
+                continue;
+            }
             return Err(format!(
-                "task tag `{tag}` starts with reserved prefix `{OPT_TAG_PREFIX}` (only `{OPT_REPEATABLE_TAG}` is supported)"
+                "task tag `{tag}` starts with reserved prefix `{OPT_TAG_PREFIX}` (only `{OPT_REPEATABLE_TAG}` or `{}` is supported)",
+                crate::tool_pack::OPT_TOOL_PACK_PREFIX
             ));
         }
     }
@@ -311,6 +316,9 @@ pub struct Placement {
     /// sorted and without duplicates. Not readable from `require:` task tags: the master derives
     /// them from a task's critical extensions.
     pub extensions: Vec<u16>,
+    /// True when the task carries portable tool packs (`TOOL-2`) and requires a worker advertising
+    /// [`crate::tool_pack::OPT_TOOL_PACKS_TAG`]. Derived by the master, not from `require:` tags.
+    pub requires_tool_packs: bool,
 }
 
 impl Placement {
@@ -323,6 +331,7 @@ impl Placement {
             && self.tools.is_empty()
             && self.tags.is_empty()
             && self.extensions.is_empty()
+            && !self.requires_tool_packs
     }
 
     /// Adds the extension ids a worker must advertise (`ext:<id>`), keeping the list sorted.
@@ -471,6 +480,13 @@ impl Placement {
         }) {
             return false;
         }
+        if self.requires_tool_packs
+            && !worker_tags
+                .iter()
+                .any(|t| t == crate::tool_pack::OPT_TOOL_PACKS_TAG)
+        {
+            return false;
+        }
         self.tags.iter().all(|wanted| worker_tags.contains(wanted))
     }
 
@@ -508,6 +524,9 @@ impl fmt::Display for Placement {
         }
         for id in &self.extensions {
             parts.push(format!("ext={id}"));
+        }
+        if self.requires_tool_packs {
+            parts.push("tool-packs".to_string());
         }
         f.write_str(&parts.join(", "))
     }
@@ -583,6 +602,19 @@ mod tests {
         );
         assert!(validate_task_user_tags(&tags(&["speed:1.0"])).is_err());
         assert!(validate_task_user_tags(&tags(&["opt:unknown"])).is_err());
+        assert!(validate_task_user_tags(&tags(&["opt:tool-pack=bad"])).is_err());
+        let valid_pack = crate::tool_pack::ToolPackRef {
+            name: "python".into(),
+            version: Some("3.12".into()),
+            blob_id: crate::blob::BlobId::of(b"py"),
+            size_bytes: 128,
+            format: crate::tool_pack::ToolPackFormat::Zip,
+        }
+        .to_tag();
+        assert_eq!(
+            validate_task_user_tags(std::slice::from_ref(&valid_pack)),
+            Ok(())
+        );
         assert!(Placement::from_task_tags(&tags(&[OPT_REPEATABLE_TAG]))
             .unwrap()
             .is_empty());
@@ -784,6 +816,7 @@ mod tests {
             tools: tags(&["cargo", "git", "rustc"]),
             tags: tags(&["cpu", "office"]),
             extensions: Vec::new(),
+            requires_tool_packs: false,
         };
         assert_eq!(Placement::from_task_tags(&p.to_task_tags()).unwrap(), p);
     }

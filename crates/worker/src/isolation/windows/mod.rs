@@ -33,7 +33,7 @@ use std::io;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use toolchain::{protect_sandbox_base, validate_workspace_root_ancestors_safe};
+use toolchain::{grant_rx_recursive, protect_sandbox_base, validate_workspace_root_ancestors_safe};
 use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, HANDLE};
 use windows_sys::Win32::Security::Authorization::{GRANT_ACCESS, SET_ACCESS};
 use windows_sys::Win32::Security::Isolation::{
@@ -338,9 +338,18 @@ impl WindowsAppContainerGuard {
         }
 
         let toolchain_sid = OwnedSid::oxideswarm_toolchain()?;
+        let validated_tool_dirs: Vec<PathBuf> = if jail.tool_pack_dirs.is_empty() {
+            Vec::new()
+        } else {
+            super::validate_tool_pack_dirs(jail.tool_pack_dirs, jail.sandbox_base)
+                .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))?
+                .into_iter()
+                .map(|d| normalize_win_path(&d))
+                .collect()
+        };
 
         // Requirement 4: No grants for program paths. A program must resolve inside the
-        // sandbox, the worker's granted toolchain dirs, or system directories that
+        // sandbox, the worker's granted toolchain/tool-pack dirs, or system directories that
         // AppContainers can already read (`C:\Windows`, `C:\Program Files`, etc.).
         let prog_path = Path::new(program);
         if prog_path.is_absolute() {
@@ -369,6 +378,9 @@ impl WindowsAppContainerGuard {
                 .extra_read_only_dirs
                 .iter()
                 .any(|d| !d.as_os_str().is_empty() && path_starts_with_ci(prog_path, d));
+            let in_tool_pack = validated_tool_dirs
+                .iter()
+                .any(|d| path_starts_with_ci(prog_path, d));
             let already_granted =
                 dacl_already_grants_sid(prog_path, toolchain_sid.as_psid(), FILE_READ_ATTRIBUTES);
             if !(in_sandbox
@@ -377,12 +389,13 @@ impl WindowsAppContainerGuard {
                 || in_msvc
                 || in_system
                 || in_extra_read
+                || in_tool_pack
                 || already_granted)
             {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     format!(
-                        "program '{}' lies outside the task sandbox, worker toolchain directories, and system directories readable by AppContainers",
+                        "program '{}' lies outside the task sandbox, worker toolchain/tool-pack directories, and system directories readable by AppContainers",
                         prog_path.display()
                     ),
                 ));
@@ -483,6 +496,15 @@ impl WindowsAppContainerGuard {
                     Some(manifest.as_path())
                 };
                 protect_sandbox_base(jail.sandbox_base, toolchain_sid.as_psid(), manifest_opt)?;
+                if !validated_tool_dirs.is_empty() {
+                    let cache_dir = normalize_win_path(&jail.sandbox_base.join("cache"));
+                    let tools_root = normalize_win_path(&cache_dir.join("tools"));
+                    protect_sandbox_base(&cache_dir, toolchain_sid.as_psid(), manifest_opt)?;
+                    protect_sandbox_base(&tools_root, toolchain_sid.as_psid(), manifest_opt)?;
+                    for tool_dir in &validated_tool_dirs {
+                        grant_rx_recursive(tool_dir, toolchain_sid.as_psid(), manifest_opt)?;
+                    }
+                }
                 if let Some(ws_root) = jail.workspace_root {
                     #[cfg(test)]
                     ws_root_recheck_test_hook::run_before_recheck(ws_root);
@@ -899,6 +921,7 @@ pub(super) async fn probe_with_config(
             sandbox_dir: &norm_probe_dir,
             extra_writable_dir: None,
             workspace_root: None,
+            tool_pack_dirs: &[],
         };
         let comspec = std::env::var("COMSPEC")
             .unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".to_string());

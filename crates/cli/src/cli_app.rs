@@ -1007,6 +1007,13 @@ pub struct SubmitArgs {
     pub inputs: Vec<String>,
 
     #[arg(
+        long = "tool-pack",
+        value_name = "NAME[@VERSION]=ARCHIVE",
+        help = "Command, shell and compile tasks: attach a portable tool pack archive (.zip, .tar, .tar.gz/.tgz) cached by content hash and prepended to PATH (repeatable)"
+    )]
+    pub tool_packs: Vec<String>,
+
+    #[arg(
         long = "output",
         alias = "expected-output",
         value_name = "PATTERN",

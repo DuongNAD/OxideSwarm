@@ -362,6 +362,12 @@ impl Task {
     pub fn scheduling_placement(&self) -> Result<crate::placement::Placement, String> {
         let mut placement = self.placement()?;
         placement.require_extensions(&self.required_extension_ids());
+        let packs = crate::tool_pack::extract_task_tool_packs(self)?;
+        if !packs.is_empty() {
+            placement.requires_tool_packs = true;
+            let provided = crate::tool_pack::tool_pack_provided_tools(&packs);
+            placement.tools.retain(|tool| !provided.contains(tool));
+        }
         Ok(placement)
     }
 

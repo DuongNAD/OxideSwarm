@@ -45,6 +45,41 @@ pub(super) fn augment_windows_path_for_isolation(existing_path: &str) -> String 
     prepend_msvc_bin_if_present(augmented)
 }
 
+/// Prepends unpacked tool-pack executable directories ahead of `existing_path` using the OS `PATH`
+/// separator.
+pub(super) fn prepend_tool_pack_paths(entries: &[PathBuf], existing_path: &str) -> String {
+    if entries.is_empty() {
+        return existing_path.to_string();
+    }
+    let combined = entries
+        .iter()
+        .cloned()
+        .chain(std::env::split_paths(existing_path).filter(|p| !p.as_os_str().is_empty()));
+    match std::env::join_paths(combined) {
+        Ok(joined) => joined.to_string_lossy().into_owned(),
+        Err(_) => existing_path.to_string(),
+    }
+}
+
+/// Resolves a bare executable name against unpacked tool-pack `PATH` directories so Unix
+/// `posix_spawnp`/`execvp` uses the child's prepended pack entry even under `--isolation off`.
+#[cfg(not(windows))]
+fn resolve_unix_tool_pack_program(program: &str, entries: &[PathBuf]) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt;
+    if entries.is_empty() || program.contains('/') {
+        return None;
+    }
+    for dir in entries {
+        let candidate = dir.join(program);
+        if let Ok(meta) = std::fs::metadata(&candidate) {
+            if meta.is_file() && (meta.permissions().mode() & 0o111) != 0 {
+                return Some(candidate.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
+}
+
 #[cfg(windows)]
 fn prepend_msvc_bin_if_present(augmented: String) -> String {
     if let Some((msvc_bin, _)) = crate::isolation::windows::resolve_windows_msvc_env() {
@@ -408,7 +443,7 @@ impl TaskRunner {
     /// grandchild outlives the task. The run is over when the direct child has exited and its
     /// output has been drained for at most `pipe_drain_grace`: a background process that kept the
     /// output pipes open cannot turn a finished task into a timeout.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub(crate) async fn execute_process_supervised(
         &self,
         task_id: TaskId,
@@ -440,7 +475,7 @@ impl TaskRunner {
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub(crate) async fn execute_process_supervised_with_workspace(
         &self,
         task_id: TaskId,
@@ -470,6 +505,7 @@ impl TaskRunner {
             start_time,
             workspace_ctx,
             None,
+            &[],
         )
         .await
     }
@@ -490,6 +526,7 @@ impl TaskRunner {
         start_time: Instant,
         workspace_ctx: Option<WorkspaceProcessCtx<'_>>,
         mut checkpoint_ctx: Option<ProcessCheckpointCtx>,
+        tool_packs: &[crate::tool_packs::UnpackedToolPack],
     ) -> TaskResult {
         if let Some(reason) = check_cancelled_now(&mut cancel_rx) {
             return TaskResult::failure(
@@ -502,6 +539,12 @@ impl TaskRunner {
                 Some(format!("Cancelled: {reason}")),
             );
         }
+
+        let tool_pack_path_entries: Vec<PathBuf> = tool_packs
+            .iter()
+            .flat_map(|p| p.path_entries.iter().cloned())
+            .collect();
+        let tool_pack_dirs: Vec<PathBuf> = tool_packs.iter().map(|p| p.root_dir.clone()).collect();
 
         let effective_path = match env.get("PATH") {
             Some(p) => {
@@ -534,6 +577,7 @@ impl TaskRunner {
                 }
             }
         };
+        let effective_path = prepend_tool_pack_paths(&tool_pack_path_entries, &effective_path);
 
         #[cfg(windows)]
         let effective_path = if self.config.isolation != IsolationLevel::Off {
@@ -630,7 +674,8 @@ impl TaskRunner {
             }
         };
         #[cfg(not(windows))]
-        let resolved_program = program.to_string();
+        let resolved_program = resolve_unix_tool_pack_program(program, &tool_pack_path_entries)
+            .unwrap_or_else(|| program.to_string());
 
         // Under `--isolation fs|fs+net` the task is confined by the platform's mechanism (macOS:
         // `sandbox-exec` wraps the program; Linux: a `pre_exec` hook registered below). When
@@ -685,6 +730,7 @@ impl TaskRunner {
             sandbox_dir: &eff_sandbox_path,
             extra_writable_dir: eff_extra_writable_dir.as_deref(),
             workspace_root: eff_workspace_root.as_deref(),
+            tool_pack_dirs: &tool_pack_dirs,
         });
         let isolation_failure = |e: &str| {
             TaskResult::failure(
@@ -854,6 +900,7 @@ impl TaskRunner {
             let sandbox_dir = eff_sandbox_path.clone();
             let extra_writable = eff_extra_writable_dir.clone();
             let ws_root = eff_workspace_root.clone();
+            let win_tool_pack_dirs = tool_pack_dirs.clone();
             let run_token = configured.run_token();
             let std_cmd = cmd.as_std();
             let prog_for_setup = std_cmd.get_program().to_string_lossy().to_string();
@@ -881,6 +928,7 @@ impl TaskRunner {
                     sandbox_dir: &sandbox_dir,
                     extra_writable_dir: extra_writable.as_deref(),
                     workspace_root: ws_root.as_deref(),
+                    tool_pack_dirs: &win_tool_pack_dirs,
                 };
                 crate::isolation::windows::WindowsAppContainerGuard::create_blocking(
                     run_token,

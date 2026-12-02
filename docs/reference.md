@@ -794,6 +794,7 @@ Note: Refusal strings sent back to the master use generic category reasons only 
 | `--interpreter <PROG>` | `sh` / `cmd.exe` | Shell tasks: run the script with `<PROG>` (e.g. `python3`, `bash`) |
 | `--env <KEY=VALUE>` | Repeatable | Set an environment variable in the task process |
 | `--input <LOCAL[:SANDBOX]>` (alias `--file`) | Repeatable | Stage a local file or directory into the worker's task sandbox (deduplicated via blob store) |
+| `--tool-pack <NAME[@VERSION]=ARCHIVE>` | Repeatable | Attach a portable tool pack archive (`.zip`, `.tar`, or `.tar.gz`/`.tgz`) for command, shell, or compile tasks. Uploaded once to the master blob store by BLAKE3 hash (only missing blobs are sent), unpacked read-only by the worker on first use into `<sandbox base>/cache/tools/<blake3>/` (coupled to blob-cache LRU eviction and cleaned up together), and prepended (`bin`/`cmd`, nested `<top>/bin`/`<top>/cmd`, or root) to `PATH`. Satisfies matching `--require-tool <NAME>` (plus `cargo`/`rustc` for pack `rust`) and places only on workers advertising `opt:tool-packs` ([design 0110](design/0110-tools-on-kit-machines.md)) |
 | `--workspace <NAME>` | — | Run the task inside a persistent named workspace (`[a-z0-9][a-z0-9._-]{0,63}`) on a `--workspaces` worker (mutually exclusive with `--input`) |
 | `--sync <DIR>` | Current directory (`.` when `--workspace` is set) | Local directory to sync into `--workspace` before execution |
 | `--no-sync` | `false` | Run inside `--workspace` as it already exists on the worker without syncing local files |

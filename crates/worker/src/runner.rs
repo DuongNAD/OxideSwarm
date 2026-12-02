@@ -426,6 +426,8 @@ pub struct TaskRunner {
     /// The blob cache, opened lazily and retried on subsequent tasks if an earlier open failed
     /// (see [`TaskRunner::ensure_blob_cache`] and [`TaskRunner::blob_cache`]).
     blob_cache: Arc<BlobCacheSlot>,
+    /// Shared coordinator for atomic unpacked read-only tool packs in `<sandbox base>/cache/tools`.
+    tool_pack_cache: Arc<crate::tool_packs::ToolPackCache>,
     /// Persistent named workspace store, opened at worker start-up or on first workspace task
     /// when `config.workspaces` is true.
     workspace_store: std::sync::RwLock<Option<WorkspaceStore>>,
@@ -438,11 +440,15 @@ impl TaskRunner {
     pub fn new(worker_id: Uuid, capabilities: WorkerCapabilities, config: RunnerConfig) -> Self {
         rusty_grid_core::capabilities::suppress_windows_error_dialogs();
         let initial_store = config.workspace_store.clone();
+        let tool_pack_cache = Arc::new(crate::tool_packs::ToolPackCache::new(
+            config.sandbox_config.base_dir.join("cache").join("tools"),
+        ));
         Self {
             worker_id,
             capabilities,
             config,
             blob_cache: Arc::new(BlobCacheSlot::new()),
+            tool_pack_cache,
             workspace_store: std::sync::RwLock::new(initial_store),
             #[cfg(feature = "gpu-wgpu")]
             gpu_engine: crate::wgpu_engine::EngineProvider::shared(),
@@ -536,6 +542,29 @@ impl TaskRunner {
         if let Some(cache) = self.blob_cache_if_open() {
             cache.release_task_outputs(task_id);
         }
+    }
+
+    /// Unpacks every portable tool pack referenced by `task` into `<sandbox base>/cache/tools/`
+    /// with read-only permissions, returning them in declared task order.
+    pub(super) async fn prepare_task_tool_packs(
+        &self,
+        task: &Task,
+    ) -> Result<Vec<crate::tool_packs::UnpackedToolPack>, String> {
+        let packs = rusty_grid_core::tool_pack::extract_task_tool_packs(task)?;
+        if packs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let blob_cache = self.ensure_blob_cache().await?;
+        let tool_cache = Arc::clone(&self.tool_pack_cache);
+        tokio::task::spawn_blocking(move || {
+            let mut unpacked = Vec::with_capacity(packs.len());
+            for pack in &packs {
+                unpacked.push(tool_cache.ensure_unpacked(&blob_cache, pack)?);
+            }
+            Ok(unpacked)
+        })
+        .await
+        .map_err(|e| format!("tool pack unpack task panicked: {e}"))?
     }
 
     /// Opens (creating and checking privacy on) the worker's persistent workspace store when
