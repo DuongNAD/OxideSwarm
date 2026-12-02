@@ -12,6 +12,7 @@ import datetime
 import os
 import re
 import subprocess
+import sys
 import unittest
 import urllib.parse
 
@@ -530,6 +531,25 @@ class TestMilestone1EmpiricalStress(unittest.TestCase):
         )
         self.assertIn("text: set", out)
         self.assertIn("eol: lf", out)
+
+    def test_changelog_fragments_valid(self):
+        """Verify any fragments in changelog.d/ pass format/newline/BOM validation."""
+        assembler = os.path.join(self.repo_root, "scripts", "assemble_changelog.py")
+        fragments_dir = os.path.join(self.repo_root, "changelog.d")
+        if not os.path.isfile(assembler) or not os.path.isdir(fragments_dir):
+            return
+        res = subprocess.run(
+            [sys.executable, assembler, "--fragments-dir", fragments_dir, "--check"],
+            cwd=self.repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            res.returncode,
+            0,
+            f"changelog.d/ validation failed:\n{res.stdout}\n{res.stderr}",
+        )
 
 
 if __name__ == '__main__':
