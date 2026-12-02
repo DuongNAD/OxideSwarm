@@ -49,7 +49,7 @@ pub fn persistence_wanted(name: Option<&str>, id_file_env: Option<&std::ffi::OsS
 }
 
 /// Reduces a worker name to a file-name-safe suffix (`[A-Za-z0-9._-]`, at most 64 bytes).
-fn sanitize_name(name: &str) -> String {
+pub(crate) fn sanitize_name(name: &str) -> String {
     name.trim()
         .chars()
         .map(|c| {
