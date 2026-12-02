@@ -52,6 +52,10 @@ pub use control::{
     ControlRequest, ControlResponse, ControlStatusSnapshot, LimitPersistHook, WorkerControlState,
     WorkerLimitsConfig,
 };
+#[cfg(unix)]
+pub use control::{
+    unix_socket_path_for_dir, validate_unix_socket_path_len, MAX_UNIX_SOCKET_PATH_BYTES,
+};
 pub use gpu::{GpuError, GpuNotice, NoticeLevel, WGPU_COMPILED};
 pub use heartbeat::{HeartbeatHandle, HeartbeatTracker, MobileTelemetryHandle};
 pub use isolation::{

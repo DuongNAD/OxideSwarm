@@ -195,7 +195,10 @@ async fn wait_for_file(path: &std::path::Path) {
 async fn t2_pause_hands_back_running_tasks_uncharged_holds_back_and_resumes() {
     let mut cluster = Net9Cluster::new().await;
     let ctrl_dir = tempfile::tempdir().expect("ctrl dir");
-    let sock_path = ctrl_dir.path().join("priv").join("worker-a.control.sock");
+    let sock_path = rusty_grid_worker::unix_socket_path_for_dir(
+        &ctrl_dir.path().join("priv"),
+        Some("worker-a"),
+    );
     let ep_a = ControlEndpoint::UnixSocket(sock_path.clone());
 
     let worker_a = cluster.spawn_worker(
@@ -451,7 +454,8 @@ async fn t2_no_gpu_tasks_holds_back_only_gpu_tasks() {
 async fn t3_control_cli_round_trip_and_limits_persistence() {
     let mut cluster = Net9Cluster::new().await;
     let tmp = tempfile::tempdir().expect("tempdir");
-    let sock_path = tmp.path().join("ctrl").join("cli-test.control.sock");
+    let sock_path =
+        rusty_grid_worker::unix_socket_path_for_dir(&tmp.path().join("ctrl"), Some("cli-test"));
     let cfg_path = tmp.path().join("rusty-grid.toml");
     std::fs::write(&cfg_path, "# keep comment\n[worker]\nname = \"cli-box\"\n").unwrap();
 
@@ -592,7 +596,10 @@ async fn pause_during_reconnect_hands_back_resumed_task_on_session_start() {
     });
 
     let ctrl_dir = tempfile::tempdir().expect("ctrl dir");
-    let sock_path = ctrl_dir.path().join("priv").join("reconnect.control.sock");
+    let sock_path = rusty_grid_worker::unix_socket_path_for_dir(
+        &ctrl_dir.path().join("priv"),
+        Some("reconnect"),
+    );
     let ep_a = ControlEndpoint::UnixSocket(sock_path.clone());
     let sandbox_a = tempfile::tempdir().expect("sandbox a");
     let mut cfg_a = WorkerConfig::new(proxy_addr)
@@ -715,7 +722,8 @@ async fn t3_control_channel_enforces_same_user_and_refuses_oversized_frames() {
 
     let mut cluster = Net9Cluster::new().await;
     let ctrl_dir = tempfile::tempdir().expect("ctrl dir");
-    let sock_path = ctrl_dir.path().join("priv").join("t3-sec.control.sock");
+    let sock_path =
+        rusty_grid_worker::unix_socket_path_for_dir(&ctrl_dir.path().join("priv"), Some("t3-sec"));
     cluster.spawn_worker(
         "t3-sec",
         1,
@@ -823,7 +831,10 @@ async fn t3_windows_named_pipe_cli_round_trip() {
 async fn t2_resume_during_active_pause_handback_reregisters_immediately() {
     let mut cluster = Net9Cluster::new().await;
     let ctrl_dir = tempfile::tempdir().expect("ctrl dir");
-    let sock_path = ctrl_dir.path().join("priv").join("resume-hb.control.sock");
+    let sock_path = rusty_grid_worker::unix_socket_path_for_dir(
+        &ctrl_dir.path().join("priv"),
+        Some("resume-hb"),
+    );
     let ep = ControlEndpoint::UnixSocket(sock_path.clone());
 
     cluster.spawn_worker(
@@ -897,4 +908,160 @@ async fn t2_resume_during_active_pause_handback_reregisters_immediately() {
         .expect("worker resumed during handback must accept new work (< 60s)");
     assert_eq!(res2.exit_code, 0, "{:?}", res2.error);
     assert!(res2.stdout_str().contains("resumed-during-handback-ok"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn t3_control_channel_survives_80_byte_tmpdir_and_rejects_overlong_env_socket() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::process::Stdio;
+
+    struct ChildGuard(Option<tokio::process::Child>);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(ref mut child) = self.0 {
+                let _ = child.start_kill();
+            }
+        }
+    }
+
+    let cluster = Net9Cluster::new().await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // Build an >= 80-byte OXIDESWARM_HOME so `<long_home>/long-home-box.control.sock` exceeds
+    // macOS/Linux SUN_LEN - 1 (103/107 bytes) without falling back in the test harness.
+    let mut long_home = tmp
+        .path()
+        .join("ox-long-home-0123456789abcdef0123456789abcdef");
+    while long_home.as_os_str().as_bytes().len() < 84 {
+        long_home = long_home.join("0123456789abcdef");
+    }
+    std::fs::create_dir_all(&long_home).expect("create long_home");
+    let sb = tempfile::tempdir().expect("sandbox");
+    let bin = env!("CARGO_BIN_EXE_oxideswarm");
+
+    let mut worker_cmd = Command::new(bin);
+    worker_cmd
+        .env_remove("XDG_RUNTIME_DIR")
+        .env_remove("RUSTY_GRID_CONTROL_SOCKET")
+        .env_remove("OXIDESWARM_CONTROL_SOCKET")
+        .env_remove("RUSTY_GRID_WORKER_NAME")
+        .env_remove("RUSTY_GRID_NAME")
+        .env("OXIDESWARM_HOME", &long_home)
+        .env("HOME", &long_home)
+        .env("RUSTY_GRID_NO_BATTERY", "1")
+        .args([
+            "worker",
+            "--master",
+            &cluster.addr,
+            "--insecure",
+            "--no-portal",
+            "--no-gpu",
+            "--sandbox-base-dir",
+        ])
+        .arg(sb.path())
+        .args([
+            "--name",
+            "long-home-box",
+            "--cores",
+            "1",
+            "--ram-mb",
+            "1024",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let _worker = ChildGuard(Some(worker_cmd.spawn().expect("spawn worker")));
+    cluster.wait_for_workers(1).await;
+
+    let run_cli = |args: &[&str], extra_sock: Option<&str>| {
+        let mut cmd = Command::new(bin);
+        cmd.env_remove("XDG_RUNTIME_DIR")
+            .env_remove("RUSTY_GRID_CONTROL_SOCKET")
+            .env_remove("OXIDESWARM_CONTROL_SOCKET")
+            .env_remove("RUSTY_GRID_WORKER_NAME")
+            .env_remove("RUSTY_GRID_NAME")
+            .env("OXIDESWARM_HOME", &long_home)
+            .env("HOME", &long_home)
+            .args(args);
+        if let Some(s) = extra_sock {
+            cmd.env("RUSTY_GRID_CONTROL_SOCKET", s);
+        }
+        async move { cmd.output().await.expect("run oxideswarm CLI") }
+    };
+
+    // Wait briefly for the control socket listener to bind after worker registration.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let named_out = loop {
+        let out = run_cli(
+            &["worker", "status", "--name", "long-home-box", "--json"],
+            None,
+        )
+        .await;
+        if out.status.success() || Instant::now() >= deadline {
+            break out;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(
+        named_out.status.success(),
+        "named worker status under long OXIDESWARM_HOME failed: {}",
+        String::from_utf8_lossy(&named_out.stderr)
+    );
+    let named_json: serde_json::Value = serde_json::from_slice(&named_out.stdout).unwrap();
+    assert_eq!(named_json["snapshot"]["state"], "running");
+
+    // Bare discovery (no `--name` and no `--control-socket`) must find the fallback socket too.
+    let bare_out = run_cli(&["worker", "status", "--json"], None).await;
+    assert!(
+        bare_out.status.success(),
+        "bare worker status discovery under long OXIDESWARM_HOME failed: {}",
+        String::from_utf8_lossy(&bare_out.stderr)
+    );
+    let bare_json: serde_json::Value = serde_json::from_slice(&bare_out.stdout).unwrap();
+    assert_eq!(bare_json["snapshot"]["state"], "running");
+
+    // Explicit RUSTY_GRID_CONTROL_SOCKET > SUN_LEN must fail loudly with limit details, not `os error 63`.
+    let overlong_sock = format!("/tmp/{}.sock", "x".repeat(120));
+    let expected_limit = if cfg!(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    )) {
+        "103"
+    } else {
+        "107"
+    };
+
+    let cli_err = run_cli(&["worker", "status", "--json"], Some(&overlong_sock)).await;
+    assert!(!cli_err.status.success());
+    let cli_stderr = String::from_utf8_lossy(&cli_err.stderr);
+    assert!(
+        cli_stderr.contains(expected_limit)
+            && cli_stderr.contains("SUN_LEN")
+            && !cli_stderr.contains("os error 63"),
+        "expected clear SUN_LEN limit error from CLI status, got: {cli_stderr}"
+    );
+
+    let worker_err = run_cli(
+        &[
+            "worker",
+            "--master",
+            "127.0.0.1:1",
+            "--insecure",
+            "--no-portal",
+            "--no-gpu",
+        ],
+        Some(&overlong_sock),
+    )
+    .await;
+    assert!(!worker_err.status.success());
+    let worker_stderr = String::from_utf8_lossy(&worker_err.stderr);
+    assert!(
+        worker_stderr.contains(expected_limit)
+            && worker_stderr.contains("SUN_LEN")
+            && !worker_stderr.contains("os error 63"),
+        "expected clear SUN_LEN limit error from worker startup, got: {worker_stderr}"
+    );
 }
