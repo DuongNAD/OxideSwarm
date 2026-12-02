@@ -591,7 +591,7 @@ async fn test_stress_keepalive_ping_pong_under_heavy_load() {
     for i in 0..ping_count {
         let payload = format!("load_ping_payload_{i}").into_bytes();
         write
-            .send(Message::Ping(payload.clone()))
+            .send(Message::Ping(payload.clone().into()))
             .await
             .expect("send ping frame");
 
@@ -650,14 +650,14 @@ async fn test_stress_keepalive_ping_pong_under_heavy_load() {
         .await
         .expect("send unknown action");
     write
-        .send(Message::Binary(vec![0xAA, 0xBB, 0xCC, 0xDD]))
+        .send(Message::Binary(vec![0xAA, 0xBB, 0xCC, 0xDD].into()))
         .await
         .expect("send binary frame");
 
     // Verify subsequent ping/pong still functions after unexpected frames
     let canary_payload = b"canary_after_unknown".to_vec();
     write
-        .send(Message::Ping(canary_payload.clone()))
+        .send(Message::Ping(canary_payload.clone().into()))
         .await
         .expect("send canary ping");
 

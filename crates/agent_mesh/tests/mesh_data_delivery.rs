@@ -111,7 +111,7 @@ async fn raw_node(ws_url: &str, node_id: &str) -> RawWs {
         "to": "hub",
         "platform": "linux",
     });
-    ws.send(WsMsg::Text(reg.to_string())).await.unwrap();
+    ws.send(WsMsg::Text(reg.to_string().into())).await.unwrap();
     match next_envelope(&mut ws).await {
         AgentMeshEnvelope::NodeRegistrationAck { .. } => {}
         other => panic!("registration of {node_id} failed: {other:?}"),
@@ -122,7 +122,7 @@ async fn raw_node(ws_url: &str, node_id: &str) -> RawWs {
 async fn raw_send(ws: &mut RawWs, env: &AgentMeshEnvelope) {
     use futures::SinkExt;
     use tokio_tungstenite::tungstenite::protocol::Message as WsMsg;
-    ws.send(WsMsg::Text(env.to_json_string().unwrap()))
+    ws.send(WsMsg::Text(env.to_json_string().unwrap().into()))
         .await
         .unwrap();
 }
@@ -581,7 +581,10 @@ async fn test_corrupt_checksum_nack_and_binary_bytes_e2e() {
         "to": "hub",
         "platform": "linux",
     });
-    raw_ws.send(WsMsg::Text(reg.to_string())).await.unwrap();
+    raw_ws
+        .send(WsMsg::Text(reg.to_string().into()))
+        .await
+        .unwrap();
     let _reg_ack = raw_ws.next().await.unwrap().unwrap();
 
     let (mut envs, corr_id, _) =
@@ -597,7 +600,7 @@ async fn test_corrupt_checksum_nack_and_binary_bytes_e2e() {
     }
     for env in envs {
         raw_ws
-            .send(WsMsg::Text(env.to_json_string().unwrap()))
+            .send(WsMsg::Text(env.to_json_string().unwrap().into()))
             .await
             .unwrap();
     }
@@ -810,7 +813,10 @@ async fn test_chunk_edge_cases_duplicate_seq_inconsistent_total_and_oob_seq() {
         "to": "hub",
         "platform": "linux",
     });
-    raw_ws.send(WsMsg::Text(reg.to_string())).await.unwrap();
+    raw_ws
+        .send(WsMsg::Text(reg.to_string().into()))
+        .await
+        .unwrap();
     let _reg_ack = raw_ws.next().await.unwrap().unwrap();
 
     // 1. Duplicate chunk sequence (0, 0, 1) reassembles cleanly to DeliveryAck and persists exact bytes.
@@ -819,19 +825,19 @@ async fn test_chunk_edge_cases_duplicate_seq_inconsistent_total_and_oob_seq() {
         AgentMeshEnvelope::new_data_payload_chunks("edge-sender", "chunk-consumer", dup_payload, 8);
     assert_eq!(dup_chunks.len(), 3);
     raw_ws
-        .send(WsMsg::Text(dup_chunks[0].to_json_string().unwrap()))
+        .send(WsMsg::Text(dup_chunks[0].to_json_string().unwrap().into()))
         .await
         .unwrap();
     raw_ws
-        .send(WsMsg::Text(dup_chunks[0].to_json_string().unwrap()))
+        .send(WsMsg::Text(dup_chunks[0].to_json_string().unwrap().into()))
         .await
         .unwrap();
     raw_ws
-        .send(WsMsg::Text(dup_chunks[1].to_json_string().unwrap()))
+        .send(WsMsg::Text(dup_chunks[1].to_json_string().unwrap().into()))
         .await
         .unwrap();
     raw_ws
-        .send(WsMsg::Text(dup_chunks[2].to_json_string().unwrap()))
+        .send(WsMsg::Text(dup_chunks[2].to_json_string().unwrap().into()))
         .await
         .unwrap();
 
@@ -869,7 +875,7 @@ async fn test_chunk_edge_cases_duplicate_seq_inconsistent_total_and_oob_seq() {
     }
     for env in bad_total_chunks {
         raw_ws
-            .send(WsMsg::Text(env.to_json_string().unwrap()))
+            .send(WsMsg::Text(env.to_json_string().unwrap().into()))
             .await
             .unwrap();
     }
@@ -900,7 +906,7 @@ async fn test_chunk_edge_cases_duplicate_seq_inconsistent_total_and_oob_seq() {
         *sequence_number = 2;
     }
     raw_ws
-        .send(WsMsg::Text(oob_chunks[1].to_json_string().unwrap()))
+        .send(WsMsg::Text(oob_chunks[1].to_json_string().unwrap().into()))
         .await
         .unwrap();
     let nack_oob_env = next_final_reply(&mut raw_ws).await;
