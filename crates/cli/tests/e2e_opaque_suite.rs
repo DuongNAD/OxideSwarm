@@ -107,6 +107,7 @@ fn wait_until(to: Duration, mut pred: impl FnMut() -> bool) -> bool {
 }
 
 fn run_to(mut c: Command, to: Duration) -> Output {
+    let cmd_dbg = format!("{c:?}");
     c.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut ch = c.spawn().expect("spawn");
     let (mut op, mut ep) = (ch.stdout.take().unwrap(), ch.stderr.take().unwrap());
@@ -128,7 +129,10 @@ fn run_to(mut c: Command, to: Duration) -> Output {
             None => {
                 let _ = ch.kill();
                 let _ = ch.wait();
-                panic!("timeout {to:?}\n{}", txt(&eh.join().unwrap_or_default()));
+                panic!(
+                    "timeout {to:?} running {cmd_dbg}\n{}",
+                    txt(&eh.join().unwrap_or_default())
+                );
             }
         }
     };
@@ -271,13 +275,37 @@ fn block_fast(h: &Path, g: &str, secs: u32) {
     );
     wait_run(h, g, &tid);
 }
+/// Blocks `w-fast` (single slot) until `sh` is confirmed `Running` on `w-slow`, then cancels the
+/// blocker immediately so `w-fast` becomes idle with zero wall-clock submission race.
+fn sub_while_fast_blocked(h: &Path, g: &str, sh: &str, extra: &[&str]) -> String {
+    let btid = sub_tid(h, g, "sleep 60", &["--require-tag", "tier-fast"]);
+    wait_run(h, g, &btid);
+    let tid = sub_tid(h, g, sh, extra);
+    wait_run(h, g, &tid);
+    cancel_tid(h, g, &btid);
+    tid
+}
 fn assert_slow_cancelled(h: &Path, g: &str, sh: &Path, marker: &str) {
     let a = ["--require-tag", "tier-slow", "--wait"];
-    assert!(sub_sh(h, g, "echo slow-free", &a, HANG_TO).status.success());
+    assert!(sub_sh(h, g, "echo slow-free", &a, STRAG_TO)
+        .status
+        .success());
     assert!(!sh.join(marker).exists(), "slow sibling must be cancelled");
 }
+fn res_wait_to(h: &Path, g: &str, tid: &str, to: Duration) -> Value {
+    let mut c = cmd_for(BIN_OX, h);
+    c.args(["result", tid, "--master", g, "--wait", "--json"]);
+    let o = run_to(c, to);
+    assert!(
+        o.status.success(),
+        "result {tid} ({:?}): {}",
+        o.status.code(),
+        txt(&o.stderr)
+    );
+    jv(&o)
+}
 fn res_wait(h: &Path, g: &str, tid: &str) -> Value {
-    oxj(h, &["result", tid, "--master", g, "--wait", "--json"])
+    res_wait_to(h, g, tid, HANG_TO)
 }
 fn task_st(h: &Path, g: &str, tid: &str) -> Value {
     oxj(h, &["status", "--master", g, "--task-id", tid, "--json"])
@@ -288,14 +316,38 @@ fn cancel_tid(h: &Path, g: &str, tid: &str) {
         true
     );
 }
-fn prime_sh(h: &Path, g: &str, tag: &str, sh: &str, inp: Option<&str>) {
-    for _ in 0..2 {
-        let mut ex = vec!["--require-tag", tag, "--wait"];
-        if let Some(i) = inp {
-            ex.extend(["--input", i]);
-        }
-        assert!(sub_sh(h, g, sh, &ex, HANG_TO).status.success());
+/// Warms up shell execution on one worker using a worker-unique TaskKey so it never enters
+/// `SpeedBook::relative_speed_factors` (which only compares keys shared by >= 2 workers).
+fn warm_sh(h: &Path, g: &str, tag: &str) {
+    let ex = ["--require-tag", tag, "--wait"];
+    assert!(sub_sh(h, g, &format!("echo warm-{tag}"), &ex, STRAG_TO)
+        .status
+        .success());
+}
+/// Primes a worker's `SpeedBook` EMA for `sh` and returns the tracked `avg_ms` (folding up to 2
+/// extra samples if the first run hit a cold-start spike so EMA settles before computing delays).
+fn prime_sh_ema(h: &Path, g: &str, tag: &str, sh: &str, inp: Option<&str>) -> f64 {
+    let mut ex = vec!["--require-tag", tag];
+    if let Some(i) = inp {
+        ex.extend(["--input", i]);
     }
+    let mut ema: Option<f64> = None;
+    let mut last_ms = 1.0_f64;
+    let mut runs = 0usize;
+    while runs < 2 || (runs < 4 && ema.is_some_and(|e| e > last_ms * 2.0 && e > 500.0)) {
+        let j = sub_sh_j(h, g, sh, &ex, STRAG_TO);
+        let ms = j["execution_time_ms"].as_u64().unwrap_or(1).max(1) as f64;
+        ema = Some(match ema {
+            None => ms,
+            Some(cur) => 0.3 * ms + 0.7 * cur,
+        });
+        last_ms = ms;
+        runs += 1;
+    }
+    ema.unwrap_or(1.0)
+}
+fn prime_sh(h: &Path, g: &str, tag: &str, sh: &str, inp: Option<&str>) {
+    let _ = prime_sh_ema(h, g, tag, sh, inp);
 }
 fn wait_run(h: &Path, g: &str, tid: &str) {
     let ok = wait_until(HANG_TO, || {
@@ -720,11 +772,23 @@ fn assert_bp_recover(h: &Path, m1: MasterGuard, w1: Service, sds: &str, tid: &st
     assert_eq!(task_st(h, &m2.g(), tid)["status"], "Completed");
     assert_eq!(hg_j(m2.d(), "/api/status", None)["tasks"]["queued"], 0);
 }
+/// Builtin-read speed probe script (`read -r` avoids spawning a `cat` subprocess per task).
+/// Reads seconds to sleep from `mode.txt` (`0` = fast path).
+const SPEED_SH: &str = "read -r d < mode.txt; if [ \"$d\" != 0 ]; then sleep \"$d\"; fi; echo sp";
+
+/// Primes `w-fast` and `w-slow` with a slow sleep scaled from `w-fast`'s observed EMA so shell
+/// spawn jitter under parallel Windows load never inverts their relative `SpeedBook` speeds.
+fn prime_pair_scaled(h: &Path, g: &str, sh: &str, min_slow_secs: f64, mult: f64) {
+    warm_sh(h, g, "tier-fast");
+    warm_sh(h, g, "tier-slow");
+    fs::write(h.join("mode_fast"), "0\n").unwrap();
+    let fast_ema = prime_sh_ema(h, g, "tier-fast", sh, Some("mode_fast:mode.txt"));
+    let slow_secs = ((fast_ema * mult) / 1000.0).clamp(min_slow_secs, 15.0);
+    fs::write(h.join("mode_slow"), format!("{slow_secs:.2}\n")).unwrap();
+    let _ = prime_sh_ema(h, g, "tier-slow", sh, Some("mode_slow:mode.txt"));
+}
 fn prime_pair(h: &Path, g: &str, sh: &str) {
-    fs::write(h.join("mode_fast"), "0").unwrap();
-    fs::write(h.join("mode_slow"), "1").unwrap();
-    prime_sh(h, g, "tier-fast", sh, Some("mode_fast:mode.txt"));
-    prime_sh(h, g, "tier-slow", sh, Some("mode_slow:mode.txt"));
+    prime_pair_scaled(h, g, sh, 1.5, 4.0);
 }
 fn stop_m(m: MasterGuard, _extra: Option<&Path>) {
     #[cfg(unix)]
@@ -2035,11 +2099,16 @@ fn f5_t1_repeatable_straggler_rescued_by_fast_worker() {
     let m = m_ok(h.path());
     let g = m.g();
     let (_wf, _ws) = w_pair(fh.path(), sh.path(), &g, true);
-    let sh_s = "if [ -f \"$HOME/is_slow\" ]; then sleep 25 && touch \"$HOME/slow_done\"; fi; echo rescued-fast";
+    let fid = wid(h.path(), &g, "w-fast");
+    warm_sh(h.path(), &g, "tier-fast");
+    let sh_s = "if [ -f \"$HOME/is_slow\" ]; then sleep 60 && touch \"$HOME/slow_done\"; fi; echo rescued-fast";
     prime_sh(h.path(), &g, "tier-fast", sh_s, None);
-    block_fast(h.path(), &g, 3);
-    let j = sub_sh_j(h.path(), &g, sh_s, &["--repeatable"], STRAG_TO);
-    assert!(j["worker_name"] == "w-fast" && str_f(&j, "stdout").contains("rescued-fast"));
+    let tid = sub_while_fast_blocked(h.path(), &g, sh_s, &["--repeatable"]);
+    let j = res_wait_to(h.path(), &g, &tid, STRAG_TO);
+    assert!(
+        j["worker_id"] == fid && str_f(&j, "stdout").contains("rescued-fast"),
+        "{j}"
+    );
     assert_slow_cancelled(h.path(), &g, sh.path(), "slow_done");
 }
 
@@ -2050,14 +2119,50 @@ fn f5_t1_repeatable_sibling_failure_tolerated() {
     let m = m_ok(h.path());
     let g = m.g();
     let (_wf, _ws) = w_pair(fh.path(), sh.path(), &g, true);
-    let sh_s =
-        "if [ -f \"$HOME/is_slow\" ]; then sleep 12; exit 2; else sleep 3; echo sibling-ok; fi";
+    let fid = wid(h.path(), &g, "w-fast");
+    warm_sh(h.path(), &g, "tier-fast");
+    warm_sh(h.path(), &g, "tier-slow");
+    // Prime fast without delay (no `$HOME/primed`) so `3 * avg_ms << 10 s`, then synchronize the
+    // slow primary's failure (`exit 2`) after the speculative fast sibling starts so both execute
+    // concurrently regardless of host scheduling jitter.
+    let sh_s = concat!(
+        "if [ -f \"$HOME/is_slow\" ]; then ",
+        "i=0; while [ ! -f \"$SPEC_STARTED\" ] && [ \"$i\" -lt 300 ]; do sleep 0.2; i=$((i+1)); done; ",
+        "touch \"$SLOW_DONE\"; exit 2; ",
+        "elif [ -f \"$HOME/primed\" ]; then ",
+        "touch \"$SPEC_STARTED\"; ",
+        "i=0; while [ ! -f \"$SLOW_DONE\" ] && [ \"$i\" -lt 200 ]; do sleep 0.2; i=$((i+1)); done; ",
+        "sleep 0.5; echo sibling-ok; ",
+        "else echo prime-ok; fi"
+    );
     prime_sh(h.path(), &g, "tier-fast", sh_s, None);
-    block_fast(h.path(), &g, 3);
-    let j = sub_sh_j(h.path(), &g, sh_s, &["--repeatable"], STRAG_TO);
+    fs::write(fh.path().join("primed"), "1").unwrap();
+    let spec_started = h
+        .path()
+        .join("spec_started")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let slow_done = h
+        .path()
+        .join("slow_done")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let env_spec = format!("SPEC_STARTED={spec_started}");
+    let env_done = format!("SLOW_DONE={slow_done}");
+    let tid = sub_while_fast_blocked(
+        h.path(),
+        &g,
+        sh_s,
+        &["--repeatable", "--env", &env_spec, "--env", &env_done],
+    );
+    let j = res_wait_to(h.path(), &g, &tid, STRAG_TO);
     assert!(
-        j["worker_name"] == "w-fast" && str_f(&j, "stdout").contains("sibling-ok"),
+        j["worker_id"] == fid && str_f(&j, "stdout").contains("sibling-ok"),
         "{j}"
+    );
+    assert!(
+        h.path().join("slow_done").exists(),
+        "slow primary must have exited with failure before fast sibling completed"
     );
 }
 
@@ -2068,13 +2173,11 @@ fn f5_t1_non_repeatable_control_never_duplicated() {
     let m = m_ok(h.path());
     let g = m.g();
     let (_wf, _ws) = w_pair(fh.path(), sh.path(), &g, true);
+    let sid = wid(h.path(), &g, "w-slow");
     let sh_s = "if [ -f \"$HOME/is_slow\" ]; then sleep 12; echo slow-ran; else echo fast-ran; fi";
     prime_sh(h.path(), &g, "tier-fast", sh_s, None);
-    block_fast(h.path(), &g, 3);
-    assert_eq!(
-        sub_sh_j(h.path(), &g, sh_s, &[], STRAG_TO)["worker_name"],
-        "w-slow"
-    );
+    let tid = sub_while_fast_blocked(h.path(), &g, sh_s, &[]);
+    assert_eq!(res_wait_to(h.path(), &g, &tid, STRAG_TO)["worker_id"], sid);
 }
 
 #[test]
@@ -2105,12 +2208,14 @@ fn f5_t2_repeatable_10pct_cluster_slot_copy_cap() {
     let _ws1 = w_tag(sh1.path(), &g, "w-slow1", "1", "1", "tier-slow");
     let _ws2 = w_tag(sh2.path(), &g, "w-slow2", "1", "1", "tier-slow");
     let fid = wid(p, &g, "w-fast");
-    let sh_s = "if [ -f \"$HOME/is_slow\" ]; then sleep 30; else if ! mkdir \"$HOME/run.lock\" 2>/dev/null; then touch \"$HOME/overlap\"; fi; sleep 2; rmdir \"$HOME/run.lock\" 2>/dev/null; fi; echo cap-ok";
+    warm_sh(p, &g, "tier-fast");
+    let sh_s = "if [ -f \"$HOME/is_slow\" ]; then sleep 60; elif [ -f \"$HOME/primed\" ]; then if ! mkdir \"$HOME/run.lock\" 2>/dev/null; then touch \"$HOME/overlap\"; fi; sleep 2; rmdir \"$HOME/run.lock\" 2>/dev/null; fi; echo cap-ok";
     prime_sh(p, &g, "tier-fast", sh_s, None);
+    fs::write(fh.path().join("primed"), "1").unwrap();
     let btid = sub_tid(
         p,
         &g,
-        "sleep 12",
+        "sleep 60",
         &["--cores", "8", "--require-tag", "tier-fast"],
     );
     wait_run(p, &g, &btid);
@@ -2121,8 +2226,9 @@ fn f5_t2_repeatable_10pct_cluster_slot_copy_cap() {
             t
         })
         .collect();
+    cancel_tid(p, &g, &btid);
     for tid in &tids {
-        let r = res_wait(p, &g, tid);
+        let r = res_wait_to(p, &g, tid, STRAG_TO);
         assert!(
             r["exit_code"] == 0 && r["worker_id"] == fid,
             "tid {tid}: {r}"
@@ -2185,13 +2291,13 @@ fn f5_t2_repeatable_under_10s_never_duplicated() {
     let m = m_ok(h.path());
     let g = m.g();
     let (_wf, _ws) = w_pair(fh.path(), sh.path(), &g, true);
-    let sh_s = "if [ -f \"$HOME/is_slow\" ]; then sleep 4; echo slow-4s; else echo fast; fi";
+    let sid = wid(h.path(), &g, "w-slow");
+    warm_sh(h.path(), &g, "tier-fast");
+    warm_sh(h.path(), &g, "tier-slow");
+    let sh_s = "if [ -f \"$HOME/is_slow\" ]; then sleep 3; echo slow-3s; else echo fast; fi";
     prime_sh(h.path(), &g, "tier-fast", sh_s, None);
-    block_fast(h.path(), &g, 2);
-    assert_eq!(
-        sub_sh_j(h.path(), &g, sh_s, &["--repeatable"], HANG_TO)["worker_name"],
-        "w-slow"
-    );
+    let tid = sub_while_fast_blocked(h.path(), &g, sh_s, &["--repeatable"]);
+    assert_eq!(res_wait_to(h.path(), &g, &tid, STRAG_TO)["worker_id"], sid);
 }
 
 #[test]
@@ -2240,15 +2346,14 @@ fn f6_t1_speed_aware_batch_steering_m1() {
     let m = start_m(p, BIN_OX, false, true, &["--speed-hold-factor", "1.5"], &[]);
     let g = m.g();
     let (_wf, _ws) = w_pair(p, p, &g, true);
-    let sh_s = "if [ \"$(cat mode.txt)\" = 1 ]; then sleep 2.0; fi; echo steer";
-    prime_pair(p, &g, sh_s);
+    prime_pair_scaled(p, &g, SPEED_SH, 2.0, 5.0);
     let ids: Vec<String> = (0..4)
-        .map(|_| sub_tid(p, &g, sh_s, &["--input", "mode_fast:mode.txt"]))
+        .map(|_| sub_tid(p, &g, SPEED_SH, &["--input", "mode_fast:mode.txt"]))
         .collect();
     let fid = wid(p, &g, "w-fast");
     let fast_n = ids
         .iter()
-        .filter(|id| res_wait(p, &g, id)["worker_id"] == fid)
+        .filter(|id| res_wait_to(p, &g, id, STRAG_TO)["worker_id"] == fid)
         .count();
     assert!(fast_n >= 3, "expected w-fast >= 3/4, got {fast_n}");
 }
@@ -2260,11 +2365,7 @@ fn f6_t1_workers_json_shows_speed_tag() {
     let m = m_ok(p);
     let g = m.g();
     let (_wf, _ws) = w_pair(p, p, &g, false);
-    prime_pair(
-        p,
-        &g,
-        "if [ \"$(cat mode.txt)\" = 1 ]; then sleep 0.6; fi; echo sp",
-    );
+    prime_pair(p, &g, SPEED_SH);
     let wk = oxj(p, &["workers", "--master", &g, "--json"]);
     let wf = arr(&wk).iter().find(|w| w["name"] == "w-fast").unwrap();
     let ws = arr(&wk).iter().find(|w| w["name"] == "w-slow").unwrap();
@@ -2279,11 +2380,7 @@ fn f6_t1_dashboard_exposes_worker_speed() {
     let m = m_dash(p, &[]);
     let (g, d) = (m.g(), m.d());
     let (_wf, _ws) = w_pair(p, p, &g, false);
-    prime_pair(
-        p,
-        &g,
-        "if [ \"$(cat mode.txt)\" = 1 ]; then sleep 0.6; fi; echo sp",
-    );
+    prime_pair(p, &g, SPEED_SH);
     let html = hg(d, "/", None);
     assert!(html.status == 200 && html.body.to_ascii_lowercase().contains("speed"));
     let (st, aw) = (hg_j(d, "/api/status", None), hg_j(d, "/api/workers", None));
@@ -2724,8 +2821,7 @@ fn t3_f6_f1_speed_steering_with_placement_tag_override() {
     let m = start_m(p, BIN_OX, false, true, &["--speed-hold-factor", "1.5"], &[]);
     let g = m.g();
     let (_wf, _ws) = w_pair(p, p, &g, false);
-    let sh_s = "if [ \"$(cat mode.txt)\" = 1 ]; then sleep 0.6; fi; echo override-ok";
-    prime_pair(p, &g, sh_s);
+    prime_pair(p, &g, SPEED_SH);
     let ex = [
         "--require-tag",
         "tier-slow",
@@ -2734,7 +2830,7 @@ fn t3_f6_f1_speed_steering_with_placement_tag_override() {
         "--wait",
         "--json",
     ];
-    let o = sub_sh(p, &g, sh_s, &ex, HANG_TO);
+    let o = sub_sh(p, &g, SPEED_SH, &ex, STRAG_TO);
     assert!(o.status.success() && jv(&o)["worker_name"] == "w-slow");
 }
 
@@ -2787,11 +2883,7 @@ fn t3_f4_f6_dashboard_and_cli_speed_surface_consistency() {
     let m = m_dash(p, &[]);
     let (g, d) = (m.g(), m.d());
     let (_wf, _ws) = w_pair(p, p, &g, false);
-    prime_pair(
-        p,
-        &g,
-        "if [ \"$(cat mode.txt)\" = 1 ]; then sleep 0.6; fi; echo sp",
-    );
+    prime_pair(p, &g, SPEED_SH);
     let cli_w = oxj(p, &["workers", "--master", &g, "--json"]);
     let (st, aw) = (hg_j(d, "/api/status", None), hg_j(d, "/api/workers", None));
     for name in ["w-fast", "w-slow"] {
@@ -2897,19 +2989,27 @@ fn s3_heterogeneous_speed_and_repeatable_straggler_pipeline_e2e() {
     let m = m_dash(p, &["--speed-hold-factor", "1.5"]);
     let g = m.g();
     let (_wf, _ws) = w_pair(fh.path(), sh.path(), &g, true);
-    let sp_s = "if [ -f \"$HOME/is_slow\" ]; then sleep 1.0; fi; echo s3-done";
-    prime_sh(p, &g, "tier-fast", sp_s, None);
-    prime_sh(p, &g, "tier-slow", sp_s, None);
+    warm_sh(p, &g, "tier-fast");
+    warm_sh(p, &g, "tier-slow");
+    let sp_s = "if [ -f \"$HOME/slow_secs\" ]; then read -r d < \"$HOME/slow_secs\"; sleep \"$d\"; fi; echo s3-done";
+    let fast_ema = prime_sh_ema(p, &g, "tier-fast", sp_s, None);
+    let slow_secs = ((fast_ema * 4.0) / 1000.0).clamp(1.5, 15.0);
+    fs::write(sh.path().join("slow_secs"), format!("{slow_secs:.2}\n")).unwrap();
+    let _ = prime_sh_ema(p, &g, "tier-slow", sp_s, None);
     let wk = oxj(p, &["workers", "--master", &g, "--json"]);
     let wf = arr(&wk).iter().find(|w| w["name"] == "w-fast").unwrap();
     let ws = arr(&wk).iter().find(|w| w["name"] == "w-slow").unwrap();
     assert!(has_tag_pfx(wf, "speed:") && worker_speed(wf).is_some_and(|s| (s - 1.0).abs() < 0.05));
     assert!(has_tag_pfx(ws, "speed:") && worker_speed(ws).is_some_and(|s| s > 1.2));
-    let rep_s = "if [ -f \"$HOME/is_slow\" ]; then sleep 25 && touch \"$HOME/s3_slow_done\"; fi; echo s3-rescued";
+    let rep_s = "if [ -f \"$HOME/is_slow\" ]; then sleep 60 && touch \"$HOME/s3_slow_done\"; fi; echo s3-rescued";
+    let fid = wid(p, &g, "w-fast");
     prime_sh(p, &g, "tier-fast", rep_s, None);
-    block_fast(p, &g, 3);
-    let j = sub_sh_j(p, &g, rep_s, &["--repeatable"], STRAG_TO);
-    assert!(j["worker_name"] == "w-fast" && str_f(&j, "stdout").contains("s3-rescued"));
+    let tid = sub_while_fast_blocked(p, &g, rep_s, &["--repeatable"]);
+    let j = res_wait_to(p, &g, &tid, STRAG_TO);
+    assert!(
+        j["worker_id"] == fid && str_f(&j, "stdout").contains("s3-rescued"),
+        "{j}"
+    );
     assert_slow_cancelled(p, &g, sh.path(), "s3_slow_done");
 }
 

@@ -232,6 +232,13 @@ Recounted on 2026-11-24 from the rows with pull request 492: 308 items, 210 Impl
 Recounted on 2026-11-27 from the rows with pull request 495 (HOST-1 to HOST-5, design 0114): 313 items, 210 Implemented, 19 Partial and 84 Planned; 15 open items are In and 88 are Out.
 Recounted on 2026-11-27 from the rows after TEST-26 and TEST-86 Implemented and TEST-103 and TEST-104 added: 315 items, 212 Implemented, 17 Partial and 86 Planned; 15 open items are In and 88 are Out.
 Recounted on 2026-11-24 from the rows with pull request 496: 315 items, 212 Implemented, 17 Partial and 86 Planned; 15 open items are In and 88 are Out.
+Recounted on 2026-11-29 from the rows with pull request 478 (NET-9 Partial): 315 items, 212 Implemented, 18 Partial and 85 Planned; 15 open items are In and 88 are Out.
+Recounted on 2026-12-01 from the rows with pull request 481 (NET-9 stays Partial): 315 items, 212 Implemented, 18 Partial and 85 Planned; 15 open items are In and 88 are Out.
+Recounted on 2026-12-02 from the rows with pull request 486 (BUG-36 Implemented, after pull request 481): 315 items, 213 Implemented, 18 Partial and 84 Planned; 15 open items are In and 87 are Out.
+Recounted on 2026-12-02 from the rows with pull request 500 (TEST-103 Partial, after pull requests 481 and 486): 315 items, 213 Implemented, 19 Partial and 83 Planned; 15 open items are In and 87 are Out.
+Recounted on 2026-12-02 from the rows with BUG-43 Implemented (after pull requests 486 and 500): 316 items, 214 Implemented, 19 Partial and 83 Planned; 15 open items are In and 87 are Out.
+Recounted on 2026-12-02 from the rows with pull request 524 (BUG-42 Implemented, after pull request 522): 317 items, 215 Implemented, 19 Partial and 83 Planned; 15 open items are In and 87 are Out.
+Recounted on 2026-12-02 from the rows with pull request 525 (TEST-105 Implemented, after pull requests 522 and 524): 318 items, 216 Implemented, 19 Partial and 83 Planned; 15 open items are In and 87 are Out.
 "Pull requests" lists them by number, "(open)" marks one
 that is not merged yet, and "(design)" marks a design record that builds nothing.
 "Line" places an open item against the stop line of
@@ -357,8 +364,9 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | TEST-101 | Make `rusty_grid_core` `cluster_auth::tests::default_path_lives_under_home` independent of caller `OXIDESWARM_HOME` | P2 | S |  |  | Implemented |  |  |
 | TEST-100 | CI `endurance (loopback)`: `endurance.py soak` fails in `run_soak` with `AttributeError: 'SoakCluster' object has no attribute 'leftover_pids'` | P1 | S | TEST-26 |  | Implemented |  |  |
 | TEST-102 | CI `endurance (loopback)`: `4_probe_p99` fails on shared-runner single-sample jitter (`67.4 -> 330.9 ms` across `14`/`16` probes) | P1 | S | TEST-26 |  | Implemented |  |  |
-| TEST-103 | CI `endurance (loopback)`: `4_probe_p99` still fails after TEST-102 on two isolated `~400 ms` probes among `160` late probes | P2 | S | TEST-102 |  | Planned | In |  |
+| TEST-103 | CI `endurance (loopback)`: `4_probe_p99` still fails after TEST-102 on two isolated `~400 ms` probes among `160` late probes | P2 | S | TEST-102 |  | Partial | In | (open) |
 | TEST-104 | Windows CI: `test_a_task_cannot_signal_or_inspect_foreign_processes` gets no output from its PowerShell task within the capped `35 s` | P2 | S | TEST-69 |  | Planned | In |  |
+| TEST-105 | Windows: 8 `e2e_opaque_suite` speed-calibration and repeatable-straggler tests flake under parallel load | P2 | S |  |  | Implemented |  |  |
 | DOC-1 | Correct false status claims | P1 | M | INT-4 |  | Implemented |  | 60 |
 | DOC-2 | Remove unbacked performance numbers | P1 | S | INT-4 |  | Implemented |  | 61 |
 | DOC-3 | Align design records with the code | P1 | M | INT-4 |  | Implemented |  | 68 |
@@ -495,12 +503,14 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | TEAM-5 | Merge flow with a verify table; this project's first wave on the plan | P2 | M | TEAM-2, TEAM-3 |  | Planned | Out | (design 0111) |
 | TEAM-6 | Grid mailbox in the master: messages, events and files between machines, long-poll wait (protocol 11, release 0.5.0, Q101) | P2 | L | TEAM-1, PROTO-4 | Q101 | Planned | Out | (design 0111) |
 | TEAM-7 | Wake-ups for idle agents (`mail watch --hook`, MCP `mail_wait`) and an `agent_bridge.py` grid backend | P2 | M | TEAM-6 |  | Planned | Out | (design 0111) |
-| BUG-36 | `shard` and `submit --matrix` give the whole run one deadline equal to the task timeout | P2 | S | AX-1, AX-2 |  | Planned | Out |  |
+| BUG-36 | `shard` and `submit --matrix` give the whole run one deadline equal to the task timeout | P2 | S | AX-1, AX-2 |  | Implemented |  | 486 (open) |
 | BUG-37 | `doctor` C5 GPU probe stays `Queued` when macOS `sysinfo 0.30.13` under-reports available RAM (`ram_mb: 1024` vs `submit` `0`) | P2 | S |  |  | Implemented |  |  |
 | BUG-38 | Windows USB kit 0.4.4: `Update OxideSwarm.cmd` fails replacing locked `oxideswarm.exe` and `uninstall.ps1` drops `$InstallRoot` in prompt | P1 | S |  |  | Implemented |  |  |
 | BUG-39 | Windows: printed `icacls /remove:g` remedy exits `1332` (`ERROR_NONE_MAPPED`) when DACL contains an unresolvable SID | P2 | S |  |  | Implemented |  |  |
 | BUG-41 | `doctor` C8 fails after 60 s on a relayed worker instead of reporting the slow rate | P3 | S |  |  | Implemented |  |  |
 | BUG-40 | A worker that has only a P2P ticket falls back to TCP `127.0.0.1:8088` when the P2P dial fails | P2 | S |  |  | Implemented |  |  |
+| BUG-42 | Unix worker control socket path exceeds `SUN_LEN` when `TMPDIR` or `OXIDESWARM_HOME` is long | P2 | S |  | agent-mac-ag | Implemented |  |  |
+| BUG-43 | Windows worker with `--local-max-cpu-pct` boots into false `Held("host cpu above limit")` from `< 200 ms` `sysinfo` startup sample and unconsumed cached CPU | P1 | S | NET-9 |  | Implemented |  |  |
 | LV-4 | An inventory of `unsafe`, with comments, a lint and Miri | P2 | M |  |  | Implemented |  | 324, 330, 336, 337, 340, (design 0058) |
 | LV-15 | Release runbook, secret inventory and a second releaser | P2 | M | LV-5 | Yes | Partial | In | 351, (design 0058) |
 | LV-18 | Fuzz targets for the remaining parsers of untrusted bytes | P1 | M | LV-1 |  | Implemented |  | 326, 335, (design 0058) |
@@ -554,7 +564,7 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | HOST-3 | Process profile for model services on an opted-in worker: priority, pinned cores, huge pages | P2 | M | HOST-1, LLM-9 | Q106 | Planned | Out | (design 0114) |
 | HOST-5 | Headless Linux worker image booted from the USB kit | P2 | L | HOST-1, HOST-3 | Q106, Q107 | Planned | Out | (design 0114) |
 | ECO-9 | Per-participant quotas: running tasks, slots and priority | P2 | L | ENROLL-1 | Q97 (decided 2026-11-19) | Planned | Out | (design 0094) |
-| NET-9 | Contributor controls on each machine: CPU, hours, battery, metered network, a local stop | P2 | M |  | Q97 (decided 2026-11-19) | Planned | Out | (design 0094), (design 0113) |
+| NET-9 | Contributor controls on each machine: CPU, hours, battery, metered network, a local stop | P2 | M |  | Q97 (decided 2026-11-19) | Partial | Out | 478 (open), 481 (open), (design 0094), (design 0113) |
 | NET-10 | Contribution credits per participant, display only | P2 | M | ECO-9 | Q96, Q97 (decided 2026-11-19) | Planned | Out | (design 0094) |
 | APP-6 | Pilot campaign: an Anima Engine sweep on several owners' machines, every result verified | P2 | M | ENROLL-1, APP-4, NET-9, NET-10 | Q94, Q95 (decided 2026-11-19) | Planned | Out | 376, 383 (open), (design 0094) |
 
@@ -735,6 +745,59 @@ The full suite must pass on a clean machine before CI can require it.
   - Check 5 (Clean stop): `passed` (`0` leftover processes on Mac or Windows workers; Mac workdir preserved
     outside `/tmp` locally).
   Stays `Partial | In` pending a full uninterrupted `24 h` 3-machine run.
+- **Update (2026-11-28, 24 h monotonic / 19.5 h active-worker 3-machine LAN TCP soak record, branch `mac/test-25-24h-record-2026-11-27`):**
+  Ran `endurance.py soak --master-only --link lan-tcp --duration 24h --fault-scale 1.0 --load-scale 1.0 --workers 2 --slots 2 --workspaces --max-queue-size 64 --blob-store-mb 4096 --blob-cache-mb 2048 --sample-interval 60s --probe-interval 6s`
+  on `rusty-grid 0.4.5` release (`07caa5ae`, Mac Apple M5 master + Windows `win-case` + Windows `win-dell`), started
+  `2026-11-27T06:11:46Z` and completed monotonic `24 h` (`86,658.8 s` actual duration) at `~2026-11-28T11:08Z`.
+  Committed raw sanitized output `benchmarks/endurance/results/2026-11-27-soak-24h-lan-tcp-macos-arm64-to-windows-amd64.json`
+  (`all_passed: false`; the failures are only partly explained, see "What is not explained" below. Host events:
+  `win-dell` dropped at `2026-11-27T14:58:01Z` [`~8 h 46 m`] on a Windows Antigravity host restart; `win-case` stopped
+  cleanly per owner decision at `2026-11-28T01:45:30Z` [`~19 h 33 m`]; the Mac slept `~03:35Z..08:25Z` [`~4 h 50 m`, pausing
+  `time.monotonic()`] and woke with a changed DHCP address, and `master_restart` gen 11 at `09:03:48Z` / `t = 79,200.39 s`
+  then failed to bind with `Can't assign requested address (os error 49)`. The run started on battery: the JSON `power`
+  field reads "Now drawing from 'Battery Power'" and "70%; discharging". That breaks the design 0065 D4.3 / Q57
+  precondition (mains power, awake machines), so the Mac sleep is a breach of the harness setup, not an outside event.
+  "24 h" is the monotonic count: the last `~4.5 h` had no live worker (`win-case` left at `70,438 s`) and the last `~2 h`
+  had no master (gen 11 never started), so this is not 24 h of cluster operation):
+  - Check 1 (Accounting, `passed: false`): `63,420` submitted and `63,420` completed (`0` lost, `0` duplicates, `0` untracked;
+    `62,142` `ok`, `1,171` `cancelled`, `68` `failed`, `39` `timeout`; `107` unexpected outcomes: `66` `probe:failed`, `2`
+    `noop:failed`, `30` `noop:timeout`, `4` `reused_input:timeout`, `3` `new_input:timeout`, `2` `workspace_sync:timeout`; `1`
+    `hash_mismatch` on `reused_input` task `01f7e5e7-cb28-4c31-9803-a932f537dc30` reporting `actual: null` despite
+    `outcome: ok`, flagged for follow-up; `160` expected `queue_burst` `QueueFull` refusals; `13,712` submit failures
+    dominated by post-departure/post-DHCP `8,970` `os error 65`, `2,607` `os error 51`, and `2,131` `QueueFull`). Master
+    audit across `12` generations (`master-0..10` live, `master-11` bind failure): `63,350` unique master-logged results
+    (`0` duplicates, `0` queue record errors, `70` missing from master results after gen 11 bind failure, `74` failover
+    sweeps [`2` reaper, `0` superseded], `52` orphan requeues / `54` requeues logged, `49` retries/failovers across `47`
+    tasks from `11` `/api/tasks` snapshots).
+  - Check 2 (Resource plateau, `passed: false`, `no_common_process_roles`): Mac master across `11` live generations (`1,317`
+    samples of `1,440` total) bounded at `10,092,544–170,098,688 B` (`10.1–170.1 MiB`), peak handles `<= 57`, peak threads
+    `<= 17`.
+  - Check 3 (Disk & journal, `passed: false`, missing remote idle snapshots): Mac `blob_store_ok: true` (`peak
+    4,293,921,565 B <= 4 GiB`, `idle 4,262,464,284 B`), `tmp_leftovers: {}`, `journal_compaction_ok: true` (`11` scheduled
+    compactions: `gen 0..9` shrank `346,992–1,899,942 B -> 24 B`, `gen 10` `24 -> 24 B`).
+  - Check 4 (Probe p99, `passed: false`, `late_count = 0` in hour 24): `12,136` probes (`10,306` ok across
+    `t = 0.04..70,289.6 s`, `519` baseline H2 clean probes); active-worker medians stayed flat (`H2` 2-worker `p50 103.24 ms` /
+    `p95 221.21 ms` / `p99 631.99 ms`; `H18` 1-worker `p50 100.96 ms` / `p95 226.61 ms`; `H19` 1-worker `p50 104.22 ms` /
+    `p95 205.49 ms`; `H19.5` 1-worker `p50 104.46 ms` / `p95 275.19 ms`).
+  - Check 5 (Clean stop, `passed: false`, `missing_remote_shutdowns` for departed `win-case`/`win-dell`): Mac
+    `leftover_pids: []`, `leftover_task_trees: []`.
+  - Check 6 (Fault injection, `passed: false`, `100/152` ok, `52` errors): `0` fault errors before `win-dell` dropped
+    (`t < 31,600 s`) and `0` Mac/`win-case` fault errors before `win-case` left (`t < 70,400 s`); all `52` errors (`29`
+    `worker_kill`, `19` `link_cut`, `2` `master_restart`, `2` `queue_burst`) followed those departures and post-wake DHCP.
+  What is not explained:
+  - `7` probe tasks failed before any host event, at `t = 3603, 7201, 10806, 18001, 19306, 21607` and `25206 s`. Six fall in
+    scheduled fault windows and `19306 s` is the tail of a `worker_kill` at `19,201 s`, so they are harness-injected, but the
+    ledger still counts them as unexpected.
+  - "No route to host" / "Network unreachable" probe failures start at `t = 71,776 s` (`~02:08Z`), about `1 h 27 m` before the
+    stated sleep (`~03:35Z`). The probe series runs every `6 s` from `71,776` to `86,486 s` with no gap, and no probe
+    succeeded after `70,289 s`. The first `~5,200 s` of these errors is not explained by the sleep and DHCP address change.
+  - Ledger entries carry no time or error text, so the `68` failed and `39` timeout tasks cannot all be matched to an event.
+    The gen 11 log shows "Recovered terminal task references output blob(s) missing from the blob store" warnings; the
+    cause is not confirmed.
+  - The `reused_input` `actual: null` hash mismatch (`01f7e5e7-cb28-4c31-9803-a932f537dc30`) is open.
+  Stays `Partial | Out`. A rerun needs: mains power with sleep disabled and a fixed LAN address; both Windows workers alive
+  throughout; remote idle snapshots, shutdown acks and remote resource samples returned; at least `30` probes per window;
+  the `reused_input` `actual: null` case explained.
 
 ### TEST-26: Run short versions of TEST-24 and TEST-25 on a schedule in CI
 
@@ -2064,6 +2127,7 @@ Every "Evidence" below was read on 2026-11-17 at `master` `16b2a38`, unless it s
   fails without the change: more shards than slots, each well inside `--timeout-secs`, the run longer than it.
 - **Done when:** A run whose every task finishes inside `--timeout-secs` never reports `timed_out` because of
   queue time, and that test passes.
+- **Status (2026-11-29):** Implemented in pull request 486 (open): a separate whole-run `--wait-secs` budget, default `max(1, tasks) * max(1, timeout_secs) + 5` s, and a `shard` default timeout of 300 s instead of 60 s.
 
 ### BUG-37: `doctor` C5 GPU probe stays `Queued` when macOS `sysinfo 0.30.13` under-reports available RAM (`ram_mb: 1024` vs `submit` `0`)
 
@@ -3011,7 +3075,7 @@ The owner decided Q94 to Q97 on 2026-11-19 at the recommended answers ("Approve 
 - **Design (2026-11-26):** [Design 0113](design/0113-contributor-controls.md), for release 0.4.7 with no wire change.
   NET-9a: pause/resume (running tasks rerun elsewhere within 5 s, uncharged), the same-user local control channel
   (`oxideswarm worker pause|resume|status|limits`, also used by the tray app of design 0112) and a master
-  hold-back with `state:paused`, so a paused worker is not offered tasks it would bounce. NET-9b: the limits
+  hold-back with `state:paused`, so a paused worker is not offered tasks it would bounce. NET-9b (**Partial**, pull request 481 open): the limits
   (`--local-max-cpu-pct`, `--hours`, `--max-task-hours-per-day`, `--no-tasks-on-battery`, `--no-tasks-on-metered`,
   `--no-gpu-tasks`).
 ### NET-10: Contribution credits per participant, display only
@@ -3671,3 +3735,9 @@ Add one dated line per finished item, newest last.
 - 2026-11-27: HOST-1 to HOST-5 added (Planned, Out) from [design 0114](design/0114-llm-worker-host.md), pull request 495; the owner decided Q104 to Q107 at the recommended defaults (no OxideSwarm OS, no own engine, measure first, normal priority only in the headless image).
 - 2026-11-27: TEST-86 Implemented under the Q103 rule (`51/51` green `workspace tests (macos-latest)` jobs on `master` since 2026-11-24). TEST-26 Implemented under the Q103 rule (green on `master` runs `45889278688` and `45946160149`). TEST-103 added (Planned, In): the started run `45975322901` failed only `4_probe_p99` on two isolated `~400 ms` probes while the median stayed at `27-28 ms`; the owner decided in chat that 0.4.6 is tagged with this recorded as a false failure of the check.
 - 2026-11-27: TEST-104 added (Planned, In): the started run `46014247326` failed only `workspace tests (windows-latest)`, one Windows isolation test whose PowerShell task printed nothing within the capped `35 s`; first failure of that job in `52` `master` runs since 2026-11-24. The owner decided in chat to tag 0.4.6 with TEST-104 recorded as well.
+- 2026-11-28: TEST-103 Partial (`mac/test-103-soak-probe-robustness`): replayed CI run `45975322901` (`439` probes, `base_p99=135.246 -> late_p99=302.410 ms`, `p95=96.762 ms` with only `3.24 ms` below `100 ms`), switched `check_soak_probe_p99` pass/fail metric in `benchmarks/endurance/endurance.py` to `p90` (`32.592 -> 34.270 ms <= 100 ms` on `45975322901`; `71.949 ms <= 100 ms` on `45821686282`; uniform `110`/`200 ms` shifts still fail) while retaining `p95`/`p99` diagnostics and adding a `5 s` pre-fault pad (`soak_pre_fault_pad_seconds`), updated design `0065` D3 #6.4 and `benchmarks/endurance/README.md`, and verified `tests/test_endurance_harness.py`. Stays `Partial` awaiting two green `endurance (loopback)` runs on `master`.
+- 2026-11-29: TEST-103 review follow-up (`mac/test-103-soak-probe-robustness`, pull request 500): `check_soak_probe_p99` keeps the `p90` ratio check and adds the absolute bound `late_p99 <= 1000 ms` (`SOAK_PROBE_P99_CEILING_MS`, `p99_ceiling_ok`, reason `late_p99_above_ceiling`) plus the diagnostic `slow_fraction`, so a regression that slows up to 10% of probes by seconds still fails; the replays of runs `45975322901` and `45821686282` still pass.
+- 2026-11-28: TEST-25 Partial (`mac/test-25-24h-record-2026-11-27`): committed raw `24 h` monotonic / `19.5 h` active-worker 3-machine LAN TCP soak record `benchmarks/endurance/results/2026-11-27-soak-24h-lan-tcp-macos-arm64-to-windows-amd64.json` (`07caa5ae` `0.4.5` release, `86,658.8 s`, `all_passed: false`; failures only partly explained (probe failures from `71,776 s`, before the sleep; last `~4.5 h` without a live worker and last `~2 h` without a master; ledger has no per-task time or error text): `win-dell` `14:58:01Z` Antigravity restart, `win-case` `01:45:30Z` owner leave, Mac sleep (run started on battery, a breach of the D4.3 / Q57 precondition) + changed DHCP address, `master-11` `os error 49`; `63,420/63,420` submitted/completed, `0` lost, `0` duplicates, `0` queue errors, `1` `reused_input` `actual: null` hash mismatch `01f7e5e7-cb28-4c31-9803-a932f537dc30`; `0` fault errors pre-`win-dell` & `0` Mac/`win-case` fault errors pre-`win-case`; Mac master RSS `10.1–170.1 MiB`, `blob_store_ok: true` `<= 4 GiB`, `11` compactions `-> 24 B`, active-worker probe median `100.96–104.46 ms`, `leftover_pids: []`). Stays `Partial | Out` pending a rerun on mains power with both workers alive throughout, and investigation of `01f7e5e7-cb28-4c31-9803-a932f537dc30`.
+- 2026-11-29: BUG-36 Implemented (pull request 486, open, branch `win2/bug-36-whole-run-wait-budget`): `--wait-secs` / MCP `wait_secs` is the whole-run client wait budget of `submit --matrix`, `shard` and `submit --wait` (default `max(1, tasks) * max(1, timeout_secs) + 5` s), `--timeout-secs` is only the per-task worker timeout, `DEFAULT_SHARD_TIMEOUT_SECS` rose from `60` to `300`, and MCP `shard` `wait_secs` is no longer an alias of `timeout_secs`; no wire change.
+- 2026-12-01: BUG-43 Implemented (`win/bug-43-windows-startup-cpu-false-hold`, claim `claims/item/BUG-43__win__20261201T170637584395Z__29d65fba.json`, text in `docs/BACKLOG-ARCHIVE.md`): reproduced `7/9` live Windows 11 starts (`306bdac3` and merged `origin/master` `0c055780`) booting directly into `state=held ("host cpu above limit")` (`74.5–100.0%` reported on idle `10–23%` host) because `WorkerTreeCpuSampler::sample_external_cpu_pct` (`crates/worker/src/limits.rs`) polled `sysinfo` `< 1 ms` after `WorkerTreeCpuSampler::new()` (below `sysinfo::MINIMUM_CPU_UPDATE_INTERVAL = 200 ms`) and `sync_and_evaluate_limits` (`crates/worker/src/client/session.rs`) copied `cached_limit_probes.host_cpu_pct` without `.take()`. Tracked `last_cpu_refresh: Instant` in `WorkerTreeCpuSampler` (returning `None` before `MINIMUM_CPU_UPDATE_INTERVAL`) and consumed `cached_limit_probes.host_cpu_pct` via `.take()`; verified two failing-first unit tests (`tree_cpu_sampler_skips_startup_sample_before_minimum_cpu_update_interval` and `sync_and_evaluate_limits_consumes_cached_cpu_sample_once`), `limits::tests` (`18/18`), `net9b_contributor_limits` (`7/7`), `net9a_contributor_controls` (`2/2`), workspace `clippy --all-targets -- -D warnings`, `fmt`, and `10/10` consecutive live Windows 11 worker starts (`--local-max-cpu-pct 45`, `0` false holds).
+- 2026-12-01: TEST-105 Implemented (`win/test-105-opaque-suite-flakes`, claim `claims/item/TEST-105__win__20261201T153155133452Z__e47c18ae.json`, text in `docs/BACKLOG-ARCHIVE.md`): reproduced all 8 Windows parallel-load flakes in `crates/cli/tests/e2e_opaque_suite.rs` (`0/5` passing on `origin/master` `0eea9324` under 4 CPU busy loops: `f6_t1_workers_json_shows_speed_tag`, `f6_t1_dashboard_exposes_worker_speed`, `t3_f4_f6_dashboard_and_cli_speed_surface_consistency`, `f6_t1_speed_aware_batch_steering_m1`, `s3_heterogeneous_speed_and_repeatable_straggler_pipeline_e2e`, `f5_t2_repeatable_under_10s_never_duplicated`, `f5_t1_repeatable_sibling_failure_tolerated`, `f5_t2_repeatable_10pct_cluster_slot_copy_cap`). Warmed shells with worker-unique `TaskKey`s (`warm_sh`), replaced `$(cat mode.txt)` subshell forks with POSIX builtin `read -r d < mode.txt` (`SPEED_SH`), scaled `w-slow`'s synthetic sleep from `w-fast`'s observed `SpeedBook` EMA (`prime_sh_ema` / `prime_pair_scaled`), replaced racy `block_fast(..., 2|3)` / `sleep 12` blockers with `sub_while_fast_blocked` (block `sleep 60`, `wait_run` on target, cancel blocker), synchronized `f5_t1_repeatable_sibling_failure_tolerated` via marker files (`SPEC_STARTED` / `SLOW_DONE`) with a fast `$HOME/primed` gate, and gave straggler waiters `STRAG_TO` (`90 s`) plus command args on timeout; verified `10/10` consecutive parallel runs of all 8 targets + 3 siblings (`110/110`, wall `18.88–27.31 s`, median `19.87 s`) under 4 CPU busy loops plus full `e2e_opaque_suite` (`95/95`).
