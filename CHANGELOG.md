@@ -6,6 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Fixed
+- MCP custom relay (`LINK-1`, [design 0049](docs/design/0049-custom-relay.md)): added `--relay-url <URL>` to `oxideswarm mcp`, resolved config `status_relay_url()` (`CLI > RUSTY_GRID_RELAY_URL > [status]/[client]/[submit]/top-level relay_url`) upfront before starting stdio, and scoped `with_client_relay_url` into every spawned MCP tool and cancel task.
 - Master retry backoff & timestamps (`D6`): clamped `RetryPolicy::calculate_backoff` exponent/multiplier so high attempts or non-positive/NaN multipliers saturate instead of wrapping `i32` or yielding `NaN`, and replaced negative-clock `timestamp() as u64` casts across `rusty_grid_master` with `now_utc_secs` / `clamp_utc_timestamp`.
 
 ## [0.4.7] - 2026-12-02
