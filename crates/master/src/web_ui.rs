@@ -139,7 +139,7 @@ impl WebUiState {
         };
 
         ClusterSnapshotDto {
-            timestamp_utc: chrono::Utc::now().timestamp() as u64,
+            timestamp_utc: crate::now_utc_secs(),
             uptime_secs: self.started_at.elapsed().as_secs(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             status: status_dto,
@@ -646,7 +646,7 @@ async fn api_status(
     identity: Option<Extension<AuthIdentity>>,
 ) -> impl IntoResponse {
     let workers_info = state.registry.list_all_workers().await;
-    let now_epoch = chrono::Utc::now().timestamp() as u64;
+    let now_epoch = crate::now_utc_secs();
     // Addresses of the other machines are for authenticated callers only.
     let discovery_hosts = identity.is_some().then(|| discovery_hosts(&workers_info));
 
@@ -1538,7 +1538,7 @@ pub async fn api_rendezvous_register(
             ));
         }
     } else {
-        let now = chrono::Utc::now().timestamp() as u64;
+        let now = crate::now_utc_secs();
         if now + crate::rendezvous::LEASE_CLOCK_SKEW_SECS < lease.timestamp
             || crate::rendezvous::is_lease_expired(&lease, now)
         {
@@ -1564,7 +1564,7 @@ pub async fn api_rendezvous_master(
 ) -> Result<Json<rusty_grid_core::discovery::RendezvousLease>, StatusCode> {
     let guard = state.rendezvous_registry.read().await;
     if let Some(ref lease) = *guard {
-        let now = chrono::Utc::now().timestamp() as u64;
+        let now = crate::now_utc_secs();
         if !crate::rendezvous::is_lease_expired(lease, now) {
             let mut lease = lease.clone();
             let has_bearer_observer = crate::auth::extract_credential(&headers, uri.query())
