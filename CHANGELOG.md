@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 - Master retry backoff & timestamps (`D6`): clamped `RetryPolicy::calculate_backoff` exponent/multiplier so high attempts or non-positive/NaN multipliers saturate instead of wrapping `i32` or yielding `NaN`, and replaced negative-clock `timestamp() as u64` casts across `rusty_grid_master` with `now_utc_secs` / `clamp_utc_timestamp`.
+- Agent Mesh process-group & chunk sequence guards (`crates/agent_mesh/src/executor.rs`, `protocol.rs`, `D6`): `safe_unix_pgid` validates `i32::try_from(pgid)` and `pgid > 0` before calling `libc::killpg` (preventing `0` or `i32`-wrapping casts to `libc::pid_t`), and multi-chunk `DataPayload` construction saturates `sequence_number` via `u32::try_from(idx).unwrap_or(u32::MAX)` consistently with `total_chunks`.
 
 ## [0.4.7] - 2026-12-02
 
