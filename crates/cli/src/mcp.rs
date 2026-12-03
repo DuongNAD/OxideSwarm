@@ -3691,7 +3691,14 @@ mod tests {
     fn test_ax3_call_tool_future_size_stays_bounded() {
         let state = McpState::new("127.0.0.1:0".to_string(), None);
         let args = json!({});
-        for tool in ["submit", "task_result", "task_logs", "shard", "doctor", "verify"] {
+        for tool in [
+            "submit",
+            "task_result",
+            "task_logs",
+            "shard",
+            "doctor",
+            "verify",
+        ] {
             let fut = call_tool(&state, tool, &args);
             let fut_size = std::mem::size_of_val(&fut);
             assert!(
