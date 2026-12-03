@@ -5,8 +5,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- Team plan (`TEAM-1`, [design 0111](docs/design/0111-team-plan-leases-and-verify-gate.md) D1/D2, no wire change): `oxideswarm plan check` and `plan status` read the shared `.oxideswarm/plan.toml`, and the MCP tool `plan_snapshot` returns a snapshot of at most 30 lines; the plan is a regular file of at most 256 KiB with at most 200 tasks (a symlink, FIFO or device is refused), task ids must be valid git ref names, and the snapshot reads the plan on the base branch (the working tree only when the base has none) and bounds every text field to 200 characters.
+
 ### Fixed
 - `agent_mesh` bridge input validation (`crates/agent_mesh/src/bridge.rs`, `D6`): replaced silent `u64 as u32` truncation on peer-supplied `priority`, `iterations`, `matrix_dim`/`simulated_matrix_dim`, and `work_group_size` with `parse_optional_u32` range checks, rejected out-of-range or non-integer JSON byte arrays in `parse_binary_data` and `parse_input_bytes`, and validated `0x`/`0X`-prefixed `input_data` hex strings over ASCII bytes so multi-byte UTF-8 after `0x` is rejected cleanly instead of panicking on a non-char-boundary slice.
+- Master retry backoff & timestamps (`D6`): clamped `RetryPolicy::calculate_backoff` exponent/multiplier so high attempts or non-positive/NaN multipliers saturate instead of wrapping `i32` or yielding `NaN`, and replaced negative-clock `timestamp() as u64` casts across `rusty_grid_master` with `now_utc_secs` / `clamp_utc_timestamp`.
+- Worker checkpoint iteration restore (`crates/worker/src/runner.rs`, `D6`): `restore_builtin_hash_checkpoint` now checks JSON object checkpoints before the `>= 16`-byte binary path (so `>= 24`-byte JSON checkpoints are no longer shadowed and misparsed as raw little-endian bytes) and saturates binary/JSON `u64` iteration counts via `u32::try_from(...).unwrap_or(u32::MAX)` instead of silently truncating `u64 as u32` (which wrapped `2^32` back to `0` and reset task initialization).
+- Agent Mesh process-group & chunk sequence guards (`crates/agent_mesh/src/executor.rs`, `protocol.rs`, `D6`): `safe_unix_pgid` validates `i32::try_from(pgid)` and `pgid > 0` before calling `libc::killpg` (preventing `0` or `i32`-wrapping casts to `libc::pid_t`), and multi-chunk `DataPayload` construction saturates `sequence_number` via `u32::try_from(idx).unwrap_or(u32::MAX)` consistently with `total_chunks`.
+
+### Tests and benchmarks
+- Endurance soak probe and output `--wait-secs` budget (`TEST-106`): `benchmarks/endurance/endurance.py` now passes explicit `--wait-secs 240` (`SOAK_PROBE_WAIT_SECS`, subprocess timeout `270 s`) on soak probes (`--timeout-secs 60`) and `--wait-secs 660` (`SOAK_OUTPUT_WAIT_SECS`, subprocess timeout `690 s`) on soak output tasks (`--timeout-secs 600`) — and bumps `T8` concurrent-upload subprocess timeout to `150 s` — so probes queued behind the full-scale simultaneous `worker_kill` (`60 s`) + `link_cut` (`30 s`) + `queue_burst` (`80` tasks) fault at `t = 3600 s` / `10800 s` no longer hit `BUG-36`'s `65 s` default client wait budget and fail `1_accounting` (`tests/test_endurance_harness.py`).
 
 ## [0.4.7] - 2026-12-02
 

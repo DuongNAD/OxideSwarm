@@ -1556,6 +1556,74 @@ async fn test_cli_env_lock_serializes_wire_codec_mutation_and_restores_on_panic(
 }
 
 #[test]
+fn test_plan_cli_subcommands_parse_cleanly() {
+    let check_cli = Cli::try_parse_from([
+        "oxideswarm",
+        "plan",
+        "check",
+        "--plan",
+        "custom.toml",
+        "--json",
+    ])
+    .expect("parse plan check");
+    let Commands::Plan(check_args) = check_cli.command else {
+        panic!("expected Plan");
+    };
+    let crate::plan::PlanSubcommand::Check { plan, json } = check_args.command else {
+        panic!("expected Check");
+    };
+    assert_eq!(plan.as_deref(), Some(std::path::Path::new("custom.toml")));
+    assert!(json);
+
+    let status_cli = Cli::try_parse_from([
+        "oxideswarm",
+        "plan",
+        "status",
+        "--repo",
+        ".",
+        "--base",
+        "master",
+        "--json",
+    ])
+    .expect("parse plan status");
+    let Commands::Plan(status_args) = status_cli.command else {
+        panic!("expected Plan");
+    };
+    let crate::plan::PlanSubcommand::Status {
+        plan,
+        repo,
+        base,
+        json,
+    } = status_args.command
+    else {
+        panic!("expected Status");
+    };
+    assert!(plan.is_none());
+    assert_eq!(repo.as_deref(), Some(std::path::Path::new(".")));
+    assert_eq!(base.as_deref(), Some("master"));
+    assert!(json);
+}
+
+#[test]
+fn workers_json_enrichment_extracts_usable_vram_mb_from_master_tag() {
+    let caps = rusty_grid_core::WorkerCapabilities::new("mac", 8, 32_768, true, false, None)
+        .with_vram_mb(Some(21_845))
+        .with_tags(vec![
+            "os:macos".into(),
+            "opt:unified-vram".into(),
+            "opt:usable-vram-mb=9216".into(),
+            "link:TCP/LAN".into(),
+        ]);
+    let enriched = super::tasks::enrich_listed_worker_json(&caps);
+    assert_eq!(enriched["vram_mb"], 21_845);
+    assert_eq!(enriched["usable_vram_mb"], 9_216);
+
+    let plain = rusty_grid_core::WorkerCapabilities::new("cpu", 4, 8_192, false, false, None);
+    let enriched_plain = super::tasks::enrich_listed_worker_json(&plain);
+    assert!(enriched_plain.get("usable_vram_mb").is_none());
+}
+
+#[test]
 fn bug36_submit_and_shard_parse_wait_secs_flag() {
     let default_submit = submit_args(&["--wait", "--", "true"]);
     assert_eq!(default_submit.wait_secs, None);
