@@ -26,6 +26,7 @@ before adding or changing a document.
 | [guides/post-0.4.6-handoff.md](guides/post-0.4.6-handoff.md) | Handoff and single-Mac queue: verified root causes across open defects and PRs, owner merge order after 0.4.6, Mac-doable work (M1 to M10), and items waiting on Windows, multiple machines, or the owner | Owner, coding agents |
 | [fuzz/README.md](../fuzz/README.md) | Runbook: the `cargo fuzz` targets for the frame reader, the server handshake and `TreeManifest::decode` (`LV-1`), the encrypted record layer, join tokens and invites, the master's journal and snapshot readers, and the JSON-RPC reader of `oxideswarm mcp` (`LV-18`), how to run them, the one-hour and five-minute records, open targets | Contributors, coding agents |
 | [SECURITY.md](SECURITY.md) | Threat model, cluster secret, ports, tokens, who runs tasks | Users, reviewers |
+| [guides/openssf-best-practices-checklist.md](guides/openssf-best-practices-checklist.md) | Supply-chain audit (`LV-5`) and OpenSSF Best Practices (Passing level) evidence checklist for the owner | Owner, reviewers |
 | [GOVERNANCE.md](../GOVERNANCE.md) | Project roles, decision-making, maintainer path, and planned neutral stewardship (`LV-14`) | Contributors |
 | [CODE_OF_CONDUCT.md](../CODE_OF_CONDUCT.md) | Contributor Covenant 2.1 community standards and private reporting route (`LV-14`) | Contributors |
 | [DEPLOYMENT.md](../DEPLOYMENT.md) | Agent Mesh deployment and operations (not the compute grid) | Users |
