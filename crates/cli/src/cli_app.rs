@@ -180,6 +180,12 @@ pub enum Commands {
     /// Workflow modes and presets (test, dev, doc, research)
     Mode(mode_cli::ModeCliArgs),
 
+    /// Validate `.oxideswarm/plan.toml` and view the team wave snapshot
+    Plan(crate::plan::PlanArgs),
+
+    /// Sync the current worktree and run task verification profiles across the grid (TEAM-3)
+    Verify(crate::verify_gate::VerifyGateArgs),
+
     /// Model Context Protocol (MCP) server for external AI coding agents (Claude Desktop, Cline, Cursor)
     Mcp(crate::mcp::McpArgs),
 
@@ -1488,6 +1494,10 @@ pub async fn run_cli_with(cli: Cli) -> ExitCode {
             } else {
                 ExitCode::from(code as u8)
             }
+        }
+        Commands::Plan(args) => crate::plan::run_plan_command(args),
+        Commands::Verify(args) => {
+            crate::verify_gate::run_verify_command(args, config_file, secret_opts).await
         }
         Commands::Mcp(args) => crate::mcp::run_mcp(args, config_file, secret_opts).await,
         Commands::Rendezvous(args) => {
