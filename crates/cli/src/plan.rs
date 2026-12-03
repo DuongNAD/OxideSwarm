@@ -19,6 +19,8 @@ use rusty_grid_core::placement::{
 
 use crate::shard::HARD_MAX_SHARDS;
 
+pub mod lease;
+
 /// Default path of the shared team plan relative to the repository root.
 pub const DEFAULT_PLAN_PATH: &str = ".oxideswarm/plan.toml";
 /// Hard upper bound on rendered snapshot lines (design 0111, D2).
@@ -79,6 +81,142 @@ pub enum PlanSubcommand {
         base: Option<String>,
 
         /// Print structured JSON snapshot alongside line metrics
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Claim a task lease (`refs/oxideswarm/lease/<task-id>`) and create an isolated worktree
+    Claim {
+        /// Task id in `.oxideswarm/plan.toml`
+        #[arg(value_name = "TASK_ID")]
+        task_id: String,
+
+        /// Claiming agent identifier stored in the lease record
+        #[arg(long, value_name = "AGENT_ID")]
+        holder: String,
+
+        /// Optional human owner override for the lease record
+        #[arg(long, value_name = "PERSON")]
+        person: Option<String>,
+
+        /// Git remote hosting `refs/oxideswarm/lease/*` (default: `origin`)
+        #[arg(long, value_name = "REMOTE", default_value = lease::DEFAULT_REMOTE)]
+        remote: String,
+
+        /// Override base branch/ref name from `[project].base`
+        #[arg(long, value_name = "REF")]
+        base: Option<String>,
+
+        /// Path to the plan TOML file (default: `.oxideswarm/plan.toml`)
+        #[arg(long, value_name = "PATH")]
+        plan: Option<PathBuf>,
+
+        /// Git repository directory (default: current directory)
+        #[arg(long, value_name = "DIR")]
+        repo: Option<PathBuf>,
+
+        /// Branch name to create for the worktree (default: `team/<task-id>`)
+        #[arg(long, value_name = "BRANCH")]
+        branch: Option<String>,
+
+        /// Parent directory under which `wt-<task-id>` is created (default: parent of repo)
+        #[arg(long, value_name = "DIR")]
+        worktree_root: Option<PathBuf>,
+
+        /// Claim the lease ref without creating a git worktree
+        #[arg(long)]
+        no_worktree: bool,
+
+        /// Lease TTL in minutes (default: 45, max: 1440)
+        #[arg(long, value_name = "MINS", default_value_t = lease::DEFAULT_LEASE_TTL_MINS)]
+        ttl_minutes: i64,
+
+        /// Print machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Renew an active task lease via a strictly fast-forward push
+    Renew {
+        /// Task id whose lease should be extended
+        #[arg(value_name = "TASK_ID")]
+        task_id: String,
+
+        /// Holder agent identifier (must match the current lease holder)
+        #[arg(long, value_name = "AGENT_ID")]
+        holder: String,
+
+        /// Git remote hosting `refs/oxideswarm/lease/*` (default: `origin`)
+        #[arg(long, value_name = "REMOTE", default_value = lease::DEFAULT_REMOTE)]
+        remote: String,
+
+        /// Git repository directory (default: current directory)
+        #[arg(long, value_name = "DIR")]
+        repo: Option<PathBuf>,
+
+        /// Expected current remote lease commit OID for compare-and-swap check
+        #[arg(long, value_name = "OID")]
+        expected_oid: Option<String>,
+
+        /// Extended lease TTL in minutes from now (default: 45, max: 1440)
+        #[arg(long, value_name = "MINS", default_value_t = lease::DEFAULT_LEASE_TTL_MINS)]
+        ttl_minutes: i64,
+
+        /// Print machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Release a task lease by deleting `refs/oxideswarm/lease/<task-id>` on the remote
+    Release {
+        /// Task id whose lease ref should be deleted
+        #[arg(value_name = "TASK_ID")]
+        task_id: String,
+
+        /// Expected current lease holder (required unless `--force` is passed)
+        #[arg(long, value_name = "AGENT_ID")]
+        holder: Option<String>,
+
+        /// Git remote hosting `refs/oxideswarm/lease/*` (default: `origin`)
+        #[arg(long, value_name = "REMOTE", default_value = lease::DEFAULT_REMOTE)]
+        remote: String,
+
+        /// Git repository directory (default: current directory)
+        #[arg(long, value_name = "DIR")]
+        repo: Option<PathBuf>,
+
+        /// Release even if `holder` is omitted or held by another agent
+        #[arg(long)]
+        force: bool,
+
+        /// Print machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Verify that every path changed in `<range>` lies within the task's `owned_paths`
+    CheckDiff {
+        /// Git diff range such as `origin/master..HEAD`
+        #[arg(value_name = "RANGE")]
+        range: String,
+
+        /// Task id in `.oxideswarm/plan.toml` (inferred from `team/<id>` branch if omitted)
+        #[arg(long, value_name = "TASK_ID")]
+        task: Option<String>,
+
+        /// Path to the plan TOML file (default: `.oxideswarm/plan.toml`)
+        #[arg(long, value_name = "PATH")]
+        plan: Option<PathBuf>,
+
+        /// Git repository directory (default: current directory)
+        #[arg(long, value_name = "DIR")]
+        repo: Option<PathBuf>,
+
+        /// Override base branch/ref name when loading `.oxideswarm/plan.toml` from git
+        #[arg(long, value_name = "REF")]
+        base: Option<String>,
+
+        /// Print machine-readable JSON diagnostics
         #[arg(long)]
         json: bool,
     },
@@ -1118,7 +1256,7 @@ fn resolve_strict_base_ref(repo_dir: &Path, base: &str) -> Option<String> {
         })
 }
 
-fn resolve_git_base_ref(repo_dir: &Path, base: &str) -> Option<String> {
+pub(crate) fn resolve_git_base_ref(repo_dir: &Path, base: &str) -> Option<String> {
     resolve_strict_base_ref(repo_dir, base).or_else(|| {
         run_git(repo_dir, &["rev-parse", "--verify", "--quiet", "HEAD"]).map(|_| "HEAD".to_string())
     })
@@ -1126,7 +1264,10 @@ fn resolve_git_base_ref(repo_dir: &Path, base: &str) -> Option<String> {
 
 /// Reads `<git_ref>:.oxideswarm/plan.toml` when the ref holds a plan, refusing one over the size
 /// cap before its content is read.
-fn git_show_plan(repo_dir: &Path, git_ref: &str) -> Result<Option<String>, PlanLoadError> {
+pub(crate) fn git_show_plan(
+    repo_dir: &Path,
+    git_ref: &str,
+) -> Result<Option<String>, PlanLoadError> {
     let spec = format!("{git_ref}:{DEFAULT_PLAN_PATH}");
     let Some(size) = run_git(repo_dir, &["cat-file", "-s", &spec]) else {
         return Ok(None);
@@ -1145,7 +1286,7 @@ fn git_show_plan(repo_dir: &Path, git_ref: &str) -> Result<Option<String>, PlanL
 
 /// Loads the plan for a snapshot and says where it came from. Design 0111 D2: with the default
 /// path the plan on the base branch wins; the working tree is used only when the base has none.
-fn load_plan_for_snapshot(
+pub(crate) fn load_plan_for_snapshot(
     repo_dir: &Path,
     plan_path: Option<&Path>,
     base_override: Option<&str>,
@@ -1229,30 +1370,39 @@ fn bound_lease(mut lease: LeaseRecord) -> LeaseRecord {
     lease
 }
 
-fn read_lease_refs(repo_dir: &Path) -> BTreeMap<String, LeaseRecord> {
+/// Reads every lease ref under `prefix` (the local `refs/oxideswarm/lease/` or a remote tracking
+/// namespace) as `(oid, record)` keyed by task id. Ref names that are not valid task ids, bodies
+/// over [`MAX_LEASE_BODY_BYTES`] and entries beyond [`MAX_PLAN_TASKS`] are skipped. `bound` also
+/// truncates the free-text fields for the snapshot; a claim keeps the full `owned_paths` so the
+/// overlap check never sees a cut list. `None` when `git for-each-ref` fails.
+pub(crate) fn read_lease_entries(
+    repo_dir: &Path,
+    prefix: &str,
+    bound: bool,
+) -> Option<BTreeMap<String, (String, LeaseRecord)>> {
     let mut leases = BTreeMap::new();
-    // Separate commits with RS (0x1e) and refname/body with US (0x1f) so multiline bodies parse intact.
-    let fmt = "%(refname)%1f%(contents)%1e";
-    let Some(raw) = run_git(
-        repo_dir,
-        &["for-each-ref", "--format", fmt, LEASE_REF_PREFIX],
-    ) else {
-        return leases;
-    };
+    // Separate commits with RS (0x1e) and refname/oid/body with US (0x1f) so multiline bodies parse intact.
+    let fmt = "%(refname)%1f%(objectname)%1f%(contents)%1e";
+    let raw = run_git(repo_dir, &["for-each-ref", "--format", fmt, prefix])?;
     for rec in raw.split('\x1e') {
         if leases.len() >= MAX_PLAN_TASKS {
             break;
         }
-        let trimmed = rec.trim();
-        if trimmed.is_empty() {
+        if rec.trim().is_empty() {
             continue;
         }
-        let Some((refname, body)) = rec.split_once('\x1f') else {
+        let mut parts = rec.splitn(3, '\x1f');
+        let (Some(refname), Some(oid), Some(body)) = (parts.next(), parts.next(), parts.next())
+        else {
             continue;
         };
-        let Some(ref_task_id) = refname.trim().strip_prefix(LEASE_REF_PREFIX) else {
+        let Some(ref_task_id) = refname.trim().strip_prefix(prefix) else {
             continue;
         };
+        let oid = oid.trim();
+        if oid.is_empty() || validate_task_id(ref_task_id).is_err() {
+            continue;
+        }
         if body.len() > MAX_LEASE_BODY_BYTES {
             continue;
         }
@@ -1260,10 +1410,19 @@ fn read_lease_refs(repo_dir: &Path) -> BTreeMap<String, LeaseRecord> {
             if lease.task_id.is_empty() {
                 lease.task_id = ref_task_id.to_string();
             }
-            leases.insert(ref_task_id.to_string(), bound_lease(lease));
+            let lease = if bound { bound_lease(lease) } else { lease };
+            leases.insert(ref_task_id.to_string(), (oid.to_string(), lease));
         }
     }
-    leases
+    Some(leases)
+}
+
+fn read_lease_refs(repo_dir: &Path) -> BTreeMap<String, LeaseRecord> {
+    read_lease_entries(repo_dir, LEASE_REF_PREFIX, true)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(id, (_, lease))| (id, lease))
+        .collect()
 }
 
 /// Strips newlines and control characters and caps width so one task never consumes multiple lines.
@@ -1605,6 +1764,88 @@ pub fn run_plan_command(args: PlanArgs) -> ExitCode {
             base,
             json,
         } => run_plan_status_cli(plan.as_deref(), repo.as_deref(), base.as_deref(), json),
+        PlanSubcommand::Claim {
+            task_id,
+            holder,
+            person,
+            remote,
+            base,
+            plan,
+            repo,
+            branch,
+            worktree_root,
+            no_worktree,
+            ttl_minutes,
+            json,
+        } => {
+            let opts = lease::ClaimOptions {
+                task_id,
+                holder,
+                person,
+                remote,
+                base,
+                plan_path: plan,
+                branch,
+                worktree_root,
+                create_worktree: !no_worktree,
+                ttl_minutes,
+            };
+            lease::run_plan_claim_cli(&opts, repo.as_deref(), json)
+        }
+        PlanSubcommand::Renew {
+            task_id,
+            holder,
+            remote,
+            repo,
+            expected_oid,
+            ttl_minutes,
+            json,
+        } => {
+            let opts = lease::RenewOptions {
+                task_id,
+                holder,
+                remote,
+                expected_oid,
+                ttl_minutes,
+                blocked: None,
+                verify_attempts: None,
+                verify_failures: None,
+                last_failure: None,
+                last_fingerprint: None,
+            };
+            lease::run_plan_renew_cli(&opts, repo.as_deref(), json)
+        }
+        PlanSubcommand::Release {
+            task_id,
+            holder,
+            remote,
+            repo,
+            force,
+            json,
+        } => {
+            let opts = lease::ReleaseOptions {
+                task_id,
+                holder,
+                remote,
+                force,
+            };
+            lease::run_plan_release_cli(&opts, repo.as_deref(), json)
+        }
+        PlanSubcommand::CheckDiff {
+            range,
+            task,
+            plan,
+            repo,
+            base,
+            json,
+        } => lease::run_plan_check_diff_cli(
+            &range,
+            task.as_deref(),
+            plan.as_deref(),
+            repo.as_deref(),
+            base.as_deref(),
+            json,
+        ),
     }
 }
 
