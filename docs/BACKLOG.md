@@ -242,6 +242,7 @@ Recounted on 2026-12-02 from the rows with pull request 525 (TEST-105 Implemente
 Recounted on 2026-12-02 from the rows with pull request 513 (TEST-104 Partial, after pull request 525): 318 items, 216 Implemented, 20 Partial and 82 Planned; 15 open items are In and 87 are Out.
 Recounted on 2026-12-02 from the rows with TEST-106 Implemented (after pull request 513): 319 items, 217 Implemented, 20 Partial and 82 Planned; 15 open items are In and 87 are Out.
 Recounted on 2026-12-03 from the rows with TEAM-1, TEAM-2, and TEAM-3 Implemented (pull requests 475, 480, and 482, after TEST-106): 319 items, 220 Implemented, 20 Partial and 79 Planned; 15 open items are In and 84 are Out.
+Recounted on 2026-12-03 from the rows with TEAM-4 Implemented (pull request 484, after pull request 482): 319 items, 221 Implemented, 20 Partial and 78 Planned; 15 open items are In and 83 are Out.
 "Pull requests" lists them by number, "(open)" marks one
 that is not merged yet, and "(design)" marks a design record that builds nothing.
 "Line" places an open item against the stop line of
@@ -502,8 +503,8 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | AX-3 | Live output, `logs`, and MCP tasks | P2 | L | PROTO-4 | Q55 | Planned | In | (design 0056) |
 | TEAM-1 | Shared plan file `.oxideswarm/plan.toml`, `plan check` and a 30-line snapshot | P2 | M | AX-1 |  | Implemented |  | 475, (design 0111) |
 | TEAM-2 | Task claims and path leases as git refs, worktrees, `plan check-diff` | P2 | M | TEAM-1 | Q100 | Implemented |  | 480, (design 0111) |
-| TEAM-3 | Verify gate: sync a worktree, run the task's profiles, return compact failure JSON | P2 | M | TEAM-1, AX-2 |  | Implemented |  | 482 (open), (design 0111) |
-| TEAM-4 | Circuit breaker after three identical failures, notice to the person | P2 | S | TEAM-2, TEAM-3 |  | Planned | Out | (design 0111) |
+| TEAM-3 | Verify gate: sync a worktree, run the task's profiles, return compact failure JSON | P2 | M | TEAM-1, AX-2 |  | Implemented |  | 482, (design 0111) |
+| TEAM-4 | Circuit breaker after three identical failures, notice to the person | P2 | S | TEAM-2, TEAM-3 |  | Implemented |  | 484 (open), (design 0111) |
 | TEAM-5 | Merge flow with a verify table; this project's first wave on the plan | P2 | M | TEAM-2, TEAM-3 |  | Planned | Out | (design 0111) |
 | TEAM-6 | Grid mailbox in the master: messages, events and files between machines, long-poll wait (protocol 11, release 0.5.0, Q101) | P2 | L | TEAM-1, PROTO-4 | Q101 | Planned | Out | (design 0111) |
 | TEAM-7 | Wake-ups for idle agents (`mail watch --hook`, MCP `mail_wait`) and an `agent_bridge.py` grid backend | P2 | M | TEAM-6 |  | Planned | Out | (design 0111) |
@@ -2134,7 +2135,7 @@ Every "Evidence" below was read on 2026-11-17 at `master` `16b2a38`, unless it s
   the master for events, notes and files with a long-poll wait (protocol 11), and TEAM-7 wake-ups for idle agents
   and a grid backend for `agent_bridge.py`, replacing the Drive hub.
 - **Done when:** Test plan T1 to T5 of design 0111 pass or are recorded, T4 with zero file conflicts.
-- **Status (2026-12-03):** TEAM-1 (#475), TEAM-2 (#480), and TEAM-3 (#482, open) Implemented ([design 0111](design/0111-team-plan-leases-and-verify-gate.md)).
+- **Status (2026-12-03):** TEAM-1 (#475), TEAM-2 (#480), TEAM-3 (#482), and TEAM-4 (#484, open) Implemented ([design 0111](design/0111-team-plan-leases-and-verify-gate.md)).
 
 ### BUG-36: `shard` and `submit --matrix` give the whole run one deadline equal to the task timeout
 
@@ -3769,3 +3770,4 @@ Add one dated line per finished item, newest last.
 - 2026-12-01: TEST-104 Partial (`win/test-104-windows-isolation-timeout`): reproduced `0` hangs across `200/200` Windows 11 runs (`RUSTY_GRID_REQUIRE_APPCONTAINER=1`: `50` alone + `50` under `4` busy loops on clean `abe9f283`, and `50` alone + `50` under `4` busy loops on `2832f943`), while observing real PowerShell startup spikes up to `5696 ms` (`fs+net`, `38×` median `148 ms`) and `1926 ms` (`off`, `17×` median `113 ms`) even on an idle desktop; removed the silent `60 -> 35 s` timeout clamp in `win_task`/`win_cmd_task` (`crates/worker/tests/test_feat3_os_isolation.rs`) and added `[timing]` prints for `to_task_started` and `total` ms without asserting a wall-clock window. Stays `Partial | In` pending `20` green `workspace tests (windows-latest)` jobs on `master`.
 - 2026-12-02: TEST-106 Implemented (`win/test-106-soak-probe-wait-secs`, claim `claims/item/TEST-106__win__20261202T105638976353Z__943b7fb2.json`, text in `docs/BACKLOG-ARCHIVE.md`): 4 h Windows loopback soak on `f1ecfb11` completed all `13,080/13,080` master tasks with `0` lost/duplicates/errors, failing `1_accounting` strictly on 2 probes (`t = 3600.84 s`, `65,025.4 ms`; `t = 10804.24 s`, `65,019.1 ms`) that hit `BUG-36`'s `65 s` default `--wait-secs` while queued behind the simultaneous `worker_kill` (`60 s`) + `link_cut` (`30 s`) + `queue_burst` (`80` tasks) triple fault. Added `SOAK_PROBE_WAIT_SECS = 240` (`--wait-secs 240`, subprocess `timeout=270.0`), `SOAK_OUTPUT_WAIT_SECS = 660` (`--wait-secs 660`, subprocess `timeout=690.0`), and `T8` subprocess `timeout=150.0` in `benchmarks/endurance/endurance.py`, plus failing-first `test_soak_probe_and_output_explicit_wait_secs_test106` in `tests/test_endurance_harness.py`.
 - 2026-12-03: TEAM-1 (#475), TEAM-2 (#480), and TEAM-3 (#482) Implemented ([design 0111](design/0111-team-plan-leases-and-verify-gate.md): shared `.oxideswarm/plan.toml` + `plan check`/`status` + MCP `plan_snapshot`, git ref task leases + worktrees + `plan check-diff` + MCP `task_claim`/`task_renew`/`task_release`, and fail-closed `oxideswarm verify` gate + MCP `verify`). Index recount: 319 items, 220 Implemented, 20 Partial and 79 Planned; 15 open items are In and 84 are Out.
+- 2026-12-03: TEAM-4 Implemented (`mac/team-4-circuit-breaker`, pull request 484, [design 0111](design/0111-team-plan-leases-and-verify-gate.md)): added lease circuit breaker (trip after 3 consecutive identical verify failures + person notice), `oxideswarm plan unblock`, per-agent hourly verify cap (`--max-verifies-per-hour` / `OXIDESWARM_MAX_VERIFIES_PER_HOUR`), MCP `verify` `remote`/`agent` parameters, and `.oxideswarm/verify` workspace scan exclusion. Index recount: 319 items, 221 Implemented, 20 Partial and 78 Planned; 15 open items are In and 83 are Out.

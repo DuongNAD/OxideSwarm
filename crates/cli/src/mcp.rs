@@ -1156,6 +1156,14 @@ pub fn available_tools() -> Vec<ToolDefinition> {
                         "type": "string",
                         "description": "Optional git base ref overriding [project].base for owned_paths diff check"
                     },
+                    "remote": {
+                        "type": "string",
+                        "description": "Optional git remote hosting refs/oxideswarm/lease/* (default: origin)"
+                    },
+                    "agent": {
+                        "type": "string",
+                        "description": "Optional calling agent identifier for hourly verify cap and lease holder check"
+                    },
                     "timeout_secs": {
                         "type": "integer",
                         "minimum": 1,
@@ -1860,6 +1868,14 @@ pub fn validate_tool_arguments(name: &str, args: &Value) -> Result<(), String> {
                         "Property 'base' ('{base}') must be a non-empty git ref without whitespace that does not start with '-'"
                     ));
                 }
+            }
+            if let Some(remote) = check_opt_str(obj, "remote")? {
+                crate::plan::lease::validate_remote_name(remote)
+                    .map_err(|e| format!("Invalid property 'remote': {e}"))?;
+            }
+            if let Some(agent) = check_opt_str(obj, "agent")? {
+                crate::plan::lease::validate_holder(agent)
+                    .map_err(|e| format!("Invalid property 'agent': {e}"))?;
             }
             if let Some(profiles) = check_opt_str_array(obj, "profiles")? {
                 if profiles.len() > VERIFY_MAX_PROFILES {
