@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 - Team plan (`TEAM-1`, [design 0111](docs/design/0111-team-plan-leases-and-verify-gate.md) D1/D2, no wire change): `oxideswarm plan check` and `plan status` read the shared `.oxideswarm/plan.toml`, and the MCP tool `plan_snapshot` returns a snapshot of at most 30 lines; the plan is a regular file of at most 256 KiB with at most 200 tasks (a symlink, FIFO or device is refused), task ids must be valid git ref names, and the snapshot reads the plan on the base branch (the working tree only when the base has none) and bounds every text field to 200 characters.
+- Git ref task claims and path leases (`TEAM-2`, [design 0111](docs/design/0111-team-plan-leases-and-verify-gate.md), no wire change): added `oxideswarm plan claim|renew|release|check-diff` and MCP tools `task_claim`, `task_renew`, and `task_release` using compare-and-swap git refs (`refs/oxideswarm/lease/<task-id>`) and isolated git worktrees with `owned_paths` conflict enforcement.
 
 ### Fixed
 - Master retry backoff & timestamps (`D6`): clamped `RetryPolicy::calculate_backoff` exponent/multiplier so high attempts or non-positive/NaN multipliers saturate instead of wrapping `i32` or yielding `NaN`, and replaced negative-clock `timestamp() as u64` casts across `rusty_grid_master` with `now_utc_secs` / `clamp_utc_timestamp`.
