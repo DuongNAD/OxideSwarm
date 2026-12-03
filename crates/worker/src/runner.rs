@@ -983,20 +983,11 @@ impl TaskRunner {
 
                 // 1. Restore delta state from checkpoint if available
                 if let Some(cp) = checkpoint {
-                    let slice = cp.delta_state.as_slice();
-                    if slice.len() >= 16 {
-                        let iter_bytes: [u8; 8] = slice[0..8].try_into().unwrap_or([0; 8]);
-                        let state_bytes: [u8; 8] = slice[8..16].try_into().unwrap_or([0; 8]);
-                        start_iter = u64::from_le_bytes(iter_bytes) as u32;
-                        state = u64::from_le_bytes(state_bytes);
-                    } else if let Ok(val) = serde_json::from_slice::<serde_json::Value>(slice) {
-                        if let (Some(iter), Some(st)) = (
-                            val.get("iteration").and_then(|v| v.as_u64()),
-                            val.get("state").and_then(|v| v.as_u64()),
-                        ) {
-                            start_iter = iter as u32;
-                            state = st;
-                        }
+                    if let Some((restored_iter, restored_state)) =
+                        restore_builtin_hash_checkpoint(cp.delta_state.as_slice())
+                    {
+                        start_iter = restored_iter;
+                        state = restored_state;
                     }
                 }
 
@@ -1342,6 +1333,25 @@ pub(in crate::runner) use {
 #[cfg(all(test, windows))]
 #[allow(unused_imports)]
 pub(in crate::runner) use supervise::resolve_windows_executable;
+
+/// Restores `(start_iter, state)` from a JSON object (`{"iteration": ..., "state": ...}`) or
+/// binary (`16+` bytes, two little-endian `u64`s) builtin-test checkpoint, saturating
+/// `start_iter` at `u32::MAX` instead of wrapping `u64` checkpoint iterations to `0`.
+pub(crate) fn restore_builtin_hash_checkpoint(slice: &[u8]) -> Option<(u32, u64)> {
+    if let Ok(serde_json::Value::Object(map)) = serde_json::from_slice::<serde_json::Value>(slice) {
+        let iter = map.get("iteration").and_then(|v| v.as_u64())?;
+        let st = map.get("state").and_then(|v| v.as_u64())?;
+        return Some((u32::try_from(iter).unwrap_or(u32::MAX), st));
+    }
+    if slice.len() >= 16 {
+        let iter_bytes: [u8; 8] = slice[0..8].try_into().unwrap_or([0; 8]);
+        let state_bytes: [u8; 8] = slice[8..16].try_into().unwrap_or([0; 8]);
+        let start_iter = u32::try_from(u64::from_le_bytes(iter_bytes)).unwrap_or(u32::MAX);
+        let state = u64::from_le_bytes(state_bytes);
+        return Some((start_iter, state));
+    }
+    None
+}
 
 #[cfg(test)]
 mod tests;
