@@ -120,6 +120,11 @@ notes       = "Keep the JSON field names of design 0040."
    any other task may claim paths that read it; the snapshot flags it.
 4. **`oxideswarm plan check`** validates the file: unknown dependencies, cycles, two open tasks whose
    `owned_paths` overlap, profiles that name unknown tags. A CI job runs it on every pull request.
+5. **Limits (D1.1, 2026-11-29).** The plan is read as a regular file only (a symbolic link, FIFO or device
+   is refused) of at most 256 KiB with at most 200 tasks; the reader checks dependency cycles without
+   recursion, so a hostile file cannot exhaust the stack or memory. A task id is also a git ref component
+   (`refs/oxideswarm/lease/<id>`): it must not contain `..`, end in `.` or `.lock`, or differ from another
+   id only by ASCII case.
 
 ### D2 The snapshot (TEAM-1)
 
@@ -136,6 +141,11 @@ recent merges: #470 T-9, #468 T-7
 ```
 
 An agent calls it when it starts and before it claims; it never needs another agent's messages.
+
+Note of 2026-11-29: the snapshot reads the plan on the base branch (`git show <base>:.oxideswarm/plan.toml`,
+the base being `--base` or the `[project].base` named by the plan) and uses the working-tree file only when
+the base has none (for example before the first plan is merged); the snapshot names the source in
+`plan_source`. Every free-text field is cut at 200 characters and the task list at 200 entries.
 
 ### D3 Task claims and path leases as git refs (TEAM-2)
 

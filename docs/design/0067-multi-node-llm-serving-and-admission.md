@@ -316,3 +316,11 @@ The owner accepted every recommended default on 2026-11-24. The decisions are al
   `vram_mb` exceeds live usable memory without blocking CPU tasks or failing them as unfulfillable,
   and exposes `opt:usable-vram-mb=<MB>` (`workers --json` and MCP `usable_vram_mb`). Windows DXGI
   (`IDXGIAdapter3::QueryVideoMemoryInfo`) and Linux NVML/sysfs live polling remain follow-ups.
+- 2026-12-01: Windows DXGI slice of `FEAT-9b` drafted on top of the macOS slice (zero wire change,
+  protocol 10): a `--features gpu-wgpu` worker on Windows queries
+  `IDXGIAdapter3::QueryVideoMemoryInfo` (`DXGI_MEMORY_SEGMENT_GROUP_LOCAL`) directly via the
+  `wgpu` DX12 HAL adapter (`as_hal::<wgpu::hal::api::Dx12>()`) or by matching the active hardware
+  adapter via `CreateDXGIFactory1` when `wgpu` selects Vulkan, reporting
+  `Budget - CurrentUsage` (`usable_gpu_memory_mb`) instead of raw physical VRAM when `--vram-mb`
+  was not explicitly overridden (integrated Windows GPUs also set `opt:unified-vram`). Linux
+  NVML/sysfs and heartbeat-level discrete VRAM delta updates remain follow-ups.
