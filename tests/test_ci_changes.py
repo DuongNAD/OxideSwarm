@@ -1,0 +1,294 @@
+#!/usr/bin/env python3
+"""Tests for scripts/ci_changes.py and CI-2 macOS load-reduction workflows (stdlib only)."""
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.abspath(os.path.join(HERE, ".."))
+SCRIPT_PATH = os.path.join(ROOT, "scripts", "ci_changes.py")
+CI_YML_PATH = os.path.join(ROOT, ".github", "workflows", "ci.yml")
+RELEASE_YML_PATH = os.path.join(ROOT, ".github", "workflows", "release.yml")
+
+
+def load_ci_changes():
+    spec = importlib.util.spec_from_file_location("ci_changes", SCRIPT_PATH)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {SCRIPT_PATH}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def read_text(path):
+    with open(path, encoding="utf-8") as fh:
+        return fh.read()
+
+
+def job_block(yml_text, job_id):
+    marker = f"\n  {job_id}:\n"
+    idx = yml_text.index(marker)
+    rest = yml_text[idx + 1 :]
+    m = re.search(r"\n  [a-zA-Z0-9_-]+:\n", rest)
+    return rest if m is None else rest[: m.start()]
+
+
+class ClassifierTests(unittest.TestCase):
+    def test_is_docs_only_allowlist_and_fail_closed(self):
+        mod = load_ci_changes()
+        self.assertFalse(mod.is_docs_only([]))
+        self.assertFalse(mod.is_docs_only([""]))
+        self.assertFalse(mod.is_docs_only(["../README.md"]))
+        self.assertFalse(mod.is_docs_only(["/docs/README.md"]))
+        self.assertTrue(mod.is_docs_only(["README.md"]))
+        self.assertTrue(
+            mod.is_docs_only(
+                [
+                    "CHANGELOG.md",
+                    "docs/guides/foo.md",
+                    "docs/design/0116-cut-macos-ci-load.md",
+                    "packaging/README.md",
+                ]
+            )
+        )
+        self.assertTrue(
+            mod.is_docs_only(
+                [
+                    "benchmarks/endurance/results/2026-12-02.json",
+                    "benchmarks/model-bringup/results/note.md",
+                ]
+            )
+        )
+        self.assertFalse(mod.is_docs_only(["benchmarks/endurance/endurance.py"]))
+        self.assertFalse(mod.is_docs_only(["docs/README.md", "crates/cli/src/lib.rs"]))
+        self.assertFalse(mod.is_docs_only([".github/workflows/ci.yml"]))
+        self.assertFalse(mod.is_docs_only(["Cargo.toml"]))
+        self.assertFalse(mod.is_docs_only(["CITATION.cff"]))
+
+    def test_compute_outputs_matrix_selection(self):
+        mod = load_ci_changes()
+        full_all = '["ubuntu-latest", "macos-latest", "windows-latest"]'
+        full_unix = '["ubuntu-latest", "macos-latest"]'
+        docs_list = '["ubuntu-latest"]'
+
+        self.assertEqual(
+            mod.compute_outputs("pull_request", ["docs/README.md", "README.md"]),
+            {"docs_only": "true", "os_all": docs_list, "os_unix": docs_list},
+        )
+        self.assertEqual(
+            mod.compute_outputs("pull_request", ["docs/README.md", "Cargo.toml"]),
+            {"docs_only": "false", "os_all": full_all, "os_unix": full_unix},
+        )
+        self.assertEqual(
+            mod.compute_outputs("pull_request", []),
+            {"docs_only": "false", "os_all": full_all, "os_unix": full_unix},
+        )
+        self.assertEqual(
+            mod.compute_outputs("pull_request", None),
+            {"docs_only": "false", "os_all": full_all, "os_unix": full_unix},
+        )
+        self.assertEqual(
+            mod.compute_outputs("push", ["README.md"]),
+            {"docs_only": "false", "os_all": full_all, "os_unix": full_unix},
+        )
+        self.assertEqual(
+            mod.compute_outputs("workflow_dispatch", ["docs/BACKLOG.md"]),
+            {"docs_only": "false", "os_all": full_all, "os_unix": full_unix},
+        )
+
+
+class GitCliTests(unittest.TestCase):
+    def _git(self, cwd, *args):
+        subprocess.run(
+            ["git", *args],
+            cwd=cwd,
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+    def _run_cli(self, repo, event_name):
+        with tempfile.NamedTemporaryFile("w+", encoding="utf-8", delete=False) as out:
+            out_path = out.name
+        try:
+            env = dict(os.environ)
+            env["GITHUB_EVENT_NAME"] = event_name
+            proc = subprocess.run(
+                [sys.executable, SCRIPT_PATH, "--github-output", out_path],
+                cwd=repo,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            parsed = {}
+            for line in read_text(out_path).splitlines():
+                k, v = line.split("=", 1)
+                parsed[k] = v
+            return parsed, proc.stdout
+        finally:
+            if os.path.exists(out_path):
+                os.unlink(out_path)
+
+    def test_pr_merge_commit_docs_only_vs_mixed_and_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._git(tmp, "init", "-b", "master")
+            self._git(tmp, "config", "user.name", "Test")
+            self._git(tmp, "config", "user.email", "test@example.com")
+            with open(os.path.join(tmp, "README.md"), "w", encoding="utf-8") as fh:
+                fh.write("# Test\n")
+            with open(os.path.join(tmp, "lib.rs"), "w", encoding="utf-8") as fh:
+                fh.write("pub fn a() {}\n")
+            self._git(tmp, "add", ".")
+            self._git(tmp, "commit", "-m", "base")
+
+            # 1) Docs-only PR branch merged into master with --no-ff
+            self._git(tmp, "checkout", "-b", "docs-pr", "master")
+            os.makedirs(os.path.join(tmp, "docs"), exist_ok=True)
+            os.makedirs(os.path.join(tmp, "benchmarks", "sweep", "results"), exist_ok=True)
+            with open(os.path.join(tmp, "docs", "guide.md"), "w", encoding="utf-8") as fh:
+                fh.write("guide\n")
+            with open(
+                os.path.join(tmp, "benchmarks", "sweep", "results", "run.json"),
+                "w",
+                encoding="utf-8",
+            ) as fh:
+                fh.write("{}\n")
+            self._git(tmp, "add", ".")
+            self._git(tmp, "commit", "-m", "docs change")
+            self._git(tmp, "checkout", "master")
+            self._git(tmp, "merge", "--no-ff", "docs-pr", "-m", "merge docs")
+
+            out_docs, _ = self._run_cli(tmp, "pull_request")
+            self.assertEqual(out_docs["docs_only"], "true")
+            self.assertEqual(json.loads(out_docs["os_all"]), ["ubuntu-latest"])
+            self.assertEqual(json.loads(out_docs["os_unix"]), ["ubuntu-latest"])
+
+            # Non-PR event on the same merge commit stays fail-closed (full CI)
+            out_push, _ = self._run_cli(tmp, "push")
+            self.assertEqual(out_push["docs_only"], "false")
+            self.assertEqual(
+                json.loads(out_push["os_all"]),
+                ["ubuntu-latest", "macos-latest", "windows-latest"],
+            )
+
+            # 2) Mixed code + docs PR merge commit runs full matrix
+            self._git(tmp, "checkout", "-b", "code-pr", "master")
+            with open(os.path.join(tmp, "docs", "note.md"), "w", encoding="utf-8") as fh:
+                fh.write("note\n")
+            with open(os.path.join(tmp, "lib.rs"), "w", encoding="utf-8") as fh:
+                fh.write("pub fn b() {}\n")
+            self._git(tmp, "add", ".")
+            self._git(tmp, "commit", "-m", "code + docs")
+            self._git(tmp, "checkout", "master")
+            self._git(tmp, "merge", "--no-ff", "code-pr", "-m", "merge code")
+
+            out_code, _ = self._run_cli(tmp, "pull_request")
+            self.assertEqual(out_code["docs_only"], "false")
+            self.assertEqual(
+                json.loads(out_code["os_all"]),
+                ["ubuntu-latest", "macos-latest", "windows-latest"],
+            )
+            self.assertEqual(
+                json.loads(out_code["os_unix"]),
+                ["ubuntu-latest", "macos-latest"],
+            )
+
+            # 3) Single-parent commit without HEAD^2 fails closed to full CI
+            with open(os.path.join(tmp, "README.md"), "w", encoding="utf-8") as fh:
+                fh.write("# Amended\n")
+            self._git(tmp, "add", "README.md")
+            self._git(tmp, "commit", "-m", "direct commit")
+            out_single, _ = self._run_cli(tmp, "pull_request")
+            self.assertEqual(out_single["docs_only"], "false")
+
+
+class WorkflowContractTests(unittest.TestCase):
+    def test_ci_yml_structure_and_pinning(self):
+        ci = read_text(CI_YML_PATH)
+        changes = job_block(ci, "changes")
+        self.assertIn("runs-on: ubuntu-latest", changes)
+        self.assertIn("fetch-depth: 2", changes)
+        self.assertIn("scripts/ci_changes.py", changes)
+
+        for j in ("clippy", "gpu-wgpu", "test", "workspace-test", "agent-bridge"):
+            blk = job_block(ci, j)
+            self.assertIn("needs: changes", blk, j)
+            self.assertIn("os: ${{ fromJson(needs.changes.outputs.os_all) }}", blk, j)
+
+        sec5 = job_block(ci, "sec5-hardened-runner")
+        self.assertIn("needs: changes", sec5)
+        self.assertIn("os: ${{ fromJson(needs.changes.outputs.os_unix) }}", sec5)
+
+        launcher = job_block(ci, "launcher-scripts")
+        self.assertIn("name: launcher scripts (ubuntu-latest)", launcher)
+        self.assertIn("runs-on: ubuntu-latest", launcher)
+        self.assertNotIn("macos-latest", launcher)
+
+        bridge = job_block(ci, "agent-bridge")
+        self.assertIn("timeout-minutes: 20", bridge)
+        self.assertIn("tests/test_ci_changes.py", bridge)
+        self.assertIn("if: runner.os == 'macOS'", bridge)
+        self.assertIn('export PATH="/bin:$PATH"', bridge)
+        self.assertIn("python3 tests/test_launcher_scripts.py", bridge)
+
+        gate = job_block(ci, "ci-required")
+        self.assertIn("name: ci required", gate)
+        self.assertIn("always()", gate)
+        for dep in (
+            "changes",
+            "fmt",
+            "clippy",
+            "gpu-wgpu",
+            "test",
+            "workspace-test",
+            "sec5-hardened-runner",
+            "launcher-scripts",
+            "agent-bridge",
+            "audit",
+            "deny",
+        ):
+            self.assertIn(dep, gate)
+
+        # Ensure no job-level `if:` line references `matrix.` (invalid in GitHub Actions).
+        for line in ci.splitlines():
+            if line.startswith("    if:"):
+                self.assertNotIn("matrix.", line)
+
+        # Every `uses:` action must be pinned to a 40-hex SHA.
+        for line in ci.splitlines():
+            if "uses:" in line and not line.lstrip().startswith("#"):
+                self.assertRegex(line, r"@[0-9a-f]{40}\b", f"unpinned action in ci.yml: {line}")
+
+    def test_release_yml_darwin_gate_and_pinning(self):
+        rel = read_text(RELEASE_YML_PATH)
+        self.assertIn("branches: [master]", rel)
+        self.assertIn("tags: ['v*']", rel)
+        self.assertIn("'.github/workflows/release.yml'", rel)
+        self.assertIn("'Cargo.toml'", rel)
+        self.assertIn("'Cargo.lock'", rel)
+
+        plan = job_block(rel, "plan")
+        self.assertIn("runs-on: ubuntu-latest", plan)
+        self.assertIn("pull_request", plan)
+        self.assertIn("aarch64-apple-darwin", plan)
+        self.assertIn("x86_64-apple-darwin", plan)
+        self.assertIn("outputs:", plan)
+
+        build = job_block(rel, "build")
+        self.assertIn("needs: plan", build)
+        self.assertIn("include: ${{ fromJson(needs.plan.outputs.targets) }}", build)
+
+        for line in rel.splitlines():
+            if "uses:" in line and not line.lstrip().startswith("#"):
+                self.assertRegex(line, r"@[0-9a-f]{40}\b", f"unpinned action in release.yml: {line}")
+
+
+if __name__ == "__main__":
+    unittest.main()
