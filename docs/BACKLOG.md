@@ -239,6 +239,10 @@ Recounted on 2026-12-02 from the rows with pull request 500 (TEST-103 Partial, a
 Recounted on 2026-12-02 from the rows with BUG-43 Implemented (after pull requests 486 and 500): 316 items, 214 Implemented, 19 Partial and 83 Planned; 15 open items are In and 87 are Out.
 Recounted on 2026-12-02 from the rows with pull request 524 (BUG-42 Implemented, after pull request 522): 317 items, 215 Implemented, 19 Partial and 83 Planned; 15 open items are In and 87 are Out.
 Recounted on 2026-12-02 from the rows with pull request 525 (TEST-105 Implemented, after pull requests 522 and 524): 318 items, 216 Implemented, 19 Partial and 83 Planned; 15 open items are In and 87 are Out.
+Recounted on 2026-12-02 from the rows with pull request 513 (TEST-104 Partial, after pull request 525): 318 items, 216 Implemented, 20 Partial and 82 Planned; 15 open items are In and 87 are Out.
+Recounted on 2026-12-02 from the rows with TEST-106 Implemented (after pull request 513): 319 items, 217 Implemented, 20 Partial and 82 Planned; 15 open items are In and 87 are Out.
+Recounted on 2026-12-03 from the rows with TEAM-1, TEAM-2, and TEAM-3 Implemented (pull requests 475, 480, and 482, after TEST-106): 319 items, 220 Implemented, 20 Partial and 79 Planned; 15 open items are In and 84 are Out.
+Recounted on 2026-12-03 from the rows with TEAM-4 Implemented (pull request 484, after pull request 482): 319 items, 221 Implemented, 20 Partial and 78 Planned; 15 open items are In and 83 are Out.
 "Pull requests" lists them by number, "(open)" marks one
 that is not merged yet, and "(design)" marks a design record that builds nothing.
 "Line" places an open item against the stop line of
@@ -365,8 +369,9 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | TEST-100 | CI `endurance (loopback)`: `endurance.py soak` fails in `run_soak` with `AttributeError: 'SoakCluster' object has no attribute 'leftover_pids'` | P1 | S | TEST-26 |  | Implemented |  |  |
 | TEST-102 | CI `endurance (loopback)`: `4_probe_p99` fails on shared-runner single-sample jitter (`67.4 -> 330.9 ms` across `14`/`16` probes) | P1 | S | TEST-26 |  | Implemented |  |  |
 | TEST-103 | CI `endurance (loopback)`: `4_probe_p99` still fails after TEST-102 on two isolated `~400 ms` probes among `160` late probes | P2 | S | TEST-102 |  | Partial | In | (open) |
-| TEST-104 | Windows CI: `test_a_task_cannot_signal_or_inspect_foreign_processes` gets no output from its PowerShell task within the capped `35 s` | P2 | S | TEST-69 |  | Planned | In |  |
+| TEST-104 | Windows CI: `test_a_task_cannot_signal_or_inspect_foreign_processes` gets no output from its PowerShell task within the capped `35 s` | P2 | S | TEST-69 |  | Partial | In |  |
 | TEST-105 | Windows: 8 `e2e_opaque_suite` speed-calibration and repeatable-straggler tests flake under parallel load | P2 | S |  |  | Implemented |  |  |
+| TEST-106 | Endurance soak: probe and output `submit --wait` omit `--wait-secs` and time out at `65 s` during simultaneous `worker_kill` + `link_cut` + `queue_burst` | P2 | S | BUG-36, TEST-25 |  | Implemented |  |  |
 | DOC-1 | Correct false status claims | P1 | M | INT-4 |  | Implemented |  | 60 |
 | DOC-2 | Remove unbacked performance numbers | P1 | S | INT-4 |  | Implemented |  | 61 |
 | DOC-3 | Align design records with the code | P1 | M | INT-4 |  | Implemented |  | 68 |
@@ -448,7 +453,7 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | ECO-3 | Multi-tenancy and quotas | P2 | L | SCALE-1 |  | Planned | Out |  |
 | ECO-4 | Observability: metrics and traces | P2 | M |  |  | Implemented |  | (design 0050), 225 |
 | ECO-5 | Packaging for package managers and containers | P2 | M | REL-4 | Yes | Planned | Out |  |
-| ECO-6 | Client SDKs and a versioned public API | P3 | L | FEAT-8 |  | Planned | Out |  |
+| ECO-6 | Client SDKs and a versioned public API | P3 | L | FEAT-8 |  | Planned | Out | (design 0115) |
 | ECO-7 | Integrations for coding agents and CI | P2 | M | DOC-7 |  | Planned | Out |  |
 | ECO-8 | Documentation site and community | P3 | M | REL-5 | Yes | Planned | Out |  |
 | NET-1 | WebAssembly task type with limits and a deterministic mode | P3 | L | ENROLL-1 | Yes | Planned | Out | (design 0054) |
@@ -496,10 +501,10 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | AX-1 | Matrix fan-out in `submit` and in MCP | P1 | M | ADOPT-1 |  | Implemented |  | (design 0056), (design 0101), 0e13d69d, 58c41543, 36a2d647 |
 | AX-2 | Sharded runs, with a build-once mode for Rust | P2 | M | AX-1 |  | Partial | In | (design 0056), (design 0103) |
 | AX-3 | Live output, `logs`, and MCP tasks | P2 | L | PROTO-4 | Q55 | Planned | In | (design 0056) |
-| TEAM-1 | Shared plan file `.oxideswarm/plan.toml`, `plan check` and a 30-line snapshot | P2 | M | AX-1 |  | Planned | Out | (design 0111) |
-| TEAM-2 | Task claims and path leases as git refs, worktrees, `plan check-diff` | P2 | M | TEAM-1 | Q100 | Planned | Out | (design 0111) |
-| TEAM-3 | Verify gate: sync a worktree, run the task's profiles, return compact failure JSON | P2 | M | TEAM-1, AX-2 |  | Planned | Out | (design 0111) |
-| TEAM-4 | Circuit breaker after three identical failures, notice to the person | P2 | S | TEAM-2, TEAM-3 |  | Planned | Out | (design 0111) |
+| TEAM-1 | Shared plan file `.oxideswarm/plan.toml`, `plan check` and a 30-line snapshot | P2 | M | AX-1 |  | Implemented |  | 475, (design 0111) |
+| TEAM-2 | Task claims and path leases as git refs, worktrees, `plan check-diff` | P2 | M | TEAM-1 | Q100 | Implemented |  | 480, (design 0111) |
+| TEAM-3 | Verify gate: sync a worktree, run the task's profiles, return compact failure JSON | P2 | M | TEAM-1, AX-2 |  | Implemented |  | 482, (design 0111) |
+| TEAM-4 | Circuit breaker after three identical failures, notice to the person | P2 | S | TEAM-2, TEAM-3 |  | Implemented |  | 484 (open), (design 0111) |
 | TEAM-5 | Merge flow with a verify table; this project's first wave on the plan | P2 | M | TEAM-2, TEAM-3 |  | Planned | Out | (design 0111) |
 | TEAM-6 | Grid mailbox in the master: messages, events and files between machines, long-poll wait (protocol 11, release 0.5.0, Q101) | P2 | L | TEAM-1, PROTO-4 | Q101 | Planned | Out | (design 0111) |
 | TEAM-7 | Wake-ups for idle agents (`mail watch --hook`, MCP `mail_wait`) and an `agent_bridge.py` grid backend | P2 | M | TEAM-6 |  | Planned | Out | (design 0111) |
@@ -1199,6 +1204,24 @@ The standard in `docs/README.md` requires "only what the code does". These items
   `fs: task did not start: [] (stderr: Task timed out after 35s)`; the other `30` tests of the binary passed.
   The task printed nothing, not even `TASK_STARTED`, and stderr was empty. This is the first failure of the
   job in `52` `ci.yml` runs on `master` since `2026-11-24T00:00:00Z`.
+  - **2026-12-01 Windows 11 reproduction & timing study** (`RUSTY_GRID_REQUIRE_APPCONTAINER=1`, non-elevated,
+    14 physical / 20 logical cores, clean trees):
+    - Baseline clean `origin/master` (`abe9f283`, `git status --porcelain` empty): `50/50` passed alone
+      (`wall 2.672–3.844 s`, median `3.172 s`, `0` hangs) and `50/50` passed under `4` Python CPU busy loops
+      (`wall 3.203–3.984 s`, median `3.703 s`, `0` hangs).
+    - Fix commit `2832f943` (branch `win/test-104-windows-isolation-timeout`, `60 -> 35 s` clamp removed in
+      `win_task`/`win_cmd_task`, `[timing]` prints `to_task_started` and `total` ms): `50/50` passed alone
+      (`0` hangs; `to_task_started` p50 / p95 / max: `fs` `189 / 365 / 421 ms`, `fs+net` `148 / 242 / 5696 ms`,
+      `off` `113 / 223 / 1926 ms`; total task ms p50 / max: `fs` `331 / 700 ms`, `fs+net` `290 / 6000 ms`,
+      `off` `249 / 2148 ms`) and `50/50` passed under `4` Python CPU busy loops (`0` hangs; `to_task_started`
+      p50 / p95 / max: `fs` `217 / 267 / 276 ms`, `fs+net` `170 / 212 / 221 ms`, `off` `134 / 174 / 182 ms`;
+      total task ms p50 / max: `fs` `371 / 464 ms`, `fs+net` `336 / 417 ms`, `off` `288 / 371 ms`).
+    - **Cause:** Slow PowerShell cold start, not an AppContainer hang (`0` hangs across `200/200` runs / `600`
+      PowerShell spawns). Even on an idle 14-core Windows 11 desktop, time to `TASK_STARTED` spiked `38×`
+      (`148 -> 5696 ms`, finishing the rest of the task in `304 ms`) under `fs+net` and `17×`
+      (`113 -> 1926 ms`) under `off`. On a loaded 4-vCPU `windows-latest` runner executing all `31` isolation
+      tests in parallel, the silent `60 -> 35 s` clamp in `win_task`/`win_cmd_task` (added in `63828123`)
+      terminated a slow PowerShell start before `TASK_STARTED` was printed.
 - **Problem:** The test asks `win_task` for `60 s`, and `win_task` silently caps a request of exactly `60`
   to `35 s`. A PowerShell start inside a fresh AppContainer profile with a private desktop on a starved
   runner can take that long, so the test decides on a wall-clock window (the lesson of TEST-36 to TEST-38).
@@ -1211,7 +1234,9 @@ The standard in `docs/README.md` requires "only what the code does". These items
   3. If a run hangs past `90 s`, it is a BUG in the Windows isolation start-up: capture the process tree and
      file it.
 - **Done when:** The cause is written here, the test passes `50/50` under busy loops on Windows 11, and the
-  next `20` `workspace tests (windows-latest)` jobs on `master` pass.
+  next `20` `workspace tests (windows-latest)` jobs on `master` pass. (Steps 1–2 and `50/50` under busy loops
+  done on `2026-12-01`; stays `Partial | In` pending `20` passing `workspace tests (windows-latest)` jobs on
+  `master` after merge.)
 
 ### AND-1: Make the Android app build
 
@@ -2109,6 +2134,7 @@ Every "Evidence" below was read on 2026-11-17 at `master` `16b2a38`, unless it s
   the master for events, notes and files with a long-poll wait (protocol 11), and TEAM-7 wake-ups for idle agents
   and a grid backend for `agent_bridge.py`, replacing the Drive hub.
 - **Done when:** Test plan T1 to T5 of design 0111 pass or are recorded, T4 with zero file conflicts.
+- **Status (2026-12-03):** TEAM-1 (#475), TEAM-2 (#480), TEAM-3 (#482), and TEAM-4 (#484, open) Implemented ([design 0111](design/0111-team-plan-leases-and-verify-gate.md)).
 
 ### BUG-36: `shard` and `submit --matrix` give the whole run one deadline equal to the task timeout
 
@@ -3738,3 +3764,8 @@ Add one dated line per finished item, newest last.
 - 2026-11-29: BUG-36 Implemented (pull request 486, open, branch `win2/bug-36-whole-run-wait-budget`): `--wait-secs` / MCP `wait_secs` is the whole-run client wait budget of `submit --matrix`, `shard` and `submit --wait` (default `max(1, tasks) * max(1, timeout_secs) + 5` s), `--timeout-secs` is only the per-task worker timeout, `DEFAULT_SHARD_TIMEOUT_SECS` rose from `60` to `300`, and MCP `shard` `wait_secs` is no longer an alias of `timeout_secs`; no wire change.
 - 2026-12-01: BUG-43 Implemented (`win/bug-43-windows-startup-cpu-false-hold`, claim `claims/item/BUG-43__win__20261201T170637584395Z__29d65fba.json`, text in `docs/BACKLOG-ARCHIVE.md`): reproduced `7/9` live Windows 11 starts (`306bdac3` and merged `origin/master` `0c055780`) booting directly into `state=held ("host cpu above limit")` (`74.5–100.0%` reported on idle `10–23%` host) because `WorkerTreeCpuSampler::sample_external_cpu_pct` (`crates/worker/src/limits.rs`) polled `sysinfo` `< 1 ms` after `WorkerTreeCpuSampler::new()` (below `sysinfo::MINIMUM_CPU_UPDATE_INTERVAL = 200 ms`) and `sync_and_evaluate_limits` (`crates/worker/src/client/session.rs`) copied `cached_limit_probes.host_cpu_pct` without `.take()`. Tracked `last_cpu_refresh: Instant` in `WorkerTreeCpuSampler` (returning `None` before `MINIMUM_CPU_UPDATE_INTERVAL`) and consumed `cached_limit_probes.host_cpu_pct` via `.take()`; verified two failing-first unit tests (`tree_cpu_sampler_skips_startup_sample_before_minimum_cpu_update_interval` and `sync_and_evaluate_limits_consumes_cached_cpu_sample_once`), `limits::tests` (`18/18`), `net9b_contributor_limits` (`7/7`), `net9a_contributor_controls` (`2/2`), workspace `clippy --all-targets -- -D warnings`, `fmt`, and `10/10` consecutive live Windows 11 worker starts (`--local-max-cpu-pct 45`, `0` false holds).
 - 2026-12-01: TEST-105 Implemented (`win/test-105-opaque-suite-flakes`, claim `claims/item/TEST-105__win__20261201T153155133452Z__e47c18ae.json`, text in `docs/BACKLOG-ARCHIVE.md`): reproduced all 8 Windows parallel-load flakes in `crates/cli/tests/e2e_opaque_suite.rs` (`0/5` passing on `origin/master` `0eea9324` under 4 CPU busy loops: `f6_t1_workers_json_shows_speed_tag`, `f6_t1_dashboard_exposes_worker_speed`, `t3_f4_f6_dashboard_and_cli_speed_surface_consistency`, `f6_t1_speed_aware_batch_steering_m1`, `s3_heterogeneous_speed_and_repeatable_straggler_pipeline_e2e`, `f5_t2_repeatable_under_10s_never_duplicated`, `f5_t1_repeatable_sibling_failure_tolerated`, `f5_t2_repeatable_10pct_cluster_slot_copy_cap`). Warmed shells with worker-unique `TaskKey`s (`warm_sh`), replaced `$(cat mode.txt)` subshell forks with POSIX builtin `read -r d < mode.txt` (`SPEED_SH`), scaled `w-slow`'s synthetic sleep from `w-fast`'s observed `SpeedBook` EMA (`prime_sh_ema` / `prime_pair_scaled`), replaced racy `block_fast(..., 2|3)` / `sleep 12` blockers with `sub_while_fast_blocked` (block `sleep 60`, `wait_run` on target, cancel blocker), synchronized `f5_t1_repeatable_sibling_failure_tolerated` via marker files (`SPEC_STARTED` / `SLOW_DONE`) with a fast `$HOME/primed` gate, and gave straggler waiters `STRAG_TO` (`90 s`) plus command args on timeout; verified `10/10` consecutive parallel runs of all 8 targets + 3 siblings (`110/110`, wall `18.88–27.31 s`, median `19.87 s`) under 4 CPU busy loops plus full `e2e_opaque_suite` (`95/95`).
+- 2026-12-02: Release 0.4.7 prepared (no wire change: protocol 10, store format 4): Windows USB kit developer toolset (TOOL-1, TOOL-3 to TOOL-5; pull requests 477 and 479), contributor controls (NET-9a #478, NET-9b #481, guide/reference #523), whole-run --wait-secs budget (BUG-36 #486), worker control socket and startup CPU fixes (BUG-42 #524, BUG-43 #522), dependency updates (tokio-tungstenite 0.29 #503, curve25519-dalek 5.1.0 / RUSTSEC-2026-0620 #517, snow 0.10.2 / RUSTSEC-2026-0626 #521), TEST-25 3-machine soak record (#499), TEST-103 (#500), and TEST-105 (#525).
+- 2026-12-01: TEST-104 Partial (`win/test-104-windows-isolation-timeout`): reproduced `0` hangs across `200/200` Windows 11 runs (`RUSTY_GRID_REQUIRE_APPCONTAINER=1`: `50` alone + `50` under `4` busy loops on clean `abe9f283`, and `50` alone + `50` under `4` busy loops on `2832f943`), while observing real PowerShell startup spikes up to `5696 ms` (`fs+net`, `38×` median `148 ms`) and `1926 ms` (`off`, `17×` median `113 ms`) even on an idle desktop; removed the silent `60 -> 35 s` timeout clamp in `win_task`/`win_cmd_task` (`crates/worker/tests/test_feat3_os_isolation.rs`) and added `[timing]` prints for `to_task_started` and `total` ms without asserting a wall-clock window. Stays `Partial | In` pending `20` green `workspace tests (windows-latest)` jobs on `master`.
+- 2026-12-02: TEST-106 Implemented (`win/test-106-soak-probe-wait-secs`, claim `claims/item/TEST-106__win__20261202T105638976353Z__943b7fb2.json`, text in `docs/BACKLOG-ARCHIVE.md`): 4 h Windows loopback soak on `f1ecfb11` completed all `13,080/13,080` master tasks with `0` lost/duplicates/errors, failing `1_accounting` strictly on 2 probes (`t = 3600.84 s`, `65,025.4 ms`; `t = 10804.24 s`, `65,019.1 ms`) that hit `BUG-36`'s `65 s` default `--wait-secs` while queued behind the simultaneous `worker_kill` (`60 s`) + `link_cut` (`30 s`) + `queue_burst` (`80` tasks) triple fault. Added `SOAK_PROBE_WAIT_SECS = 240` (`--wait-secs 240`, subprocess `timeout=270.0`), `SOAK_OUTPUT_WAIT_SECS = 660` (`--wait-secs 660`, subprocess `timeout=690.0`), and `T8` subprocess `timeout=150.0` in `benchmarks/endurance/endurance.py`, plus failing-first `test_soak_probe_and_output_explicit_wait_secs_test106` in `tests/test_endurance_harness.py`.
+- 2026-12-03: TEAM-1 (#475), TEAM-2 (#480), and TEAM-3 (#482) Implemented ([design 0111](design/0111-team-plan-leases-and-verify-gate.md): shared `.oxideswarm/plan.toml` + `plan check`/`status` + MCP `plan_snapshot`, git ref task leases + worktrees + `plan check-diff` + MCP `task_claim`/`task_renew`/`task_release`, and fail-closed `oxideswarm verify` gate + MCP `verify`). Index recount: 319 items, 220 Implemented, 20 Partial and 79 Planned; 15 open items are In and 84 are Out.
+- 2026-12-03: TEAM-4 Implemented (`mac/team-4-circuit-breaker`, pull request 484, [design 0111](design/0111-team-plan-leases-and-verify-gate.md)): added lease circuit breaker (trip after 3 consecutive identical verify failures + person notice), `oxideswarm plan unblock`, per-agent hourly verify cap (`--max-verifies-per-hour` / `OXIDESWARM_MAX_VERIFIES_PER_HOUR`), MCP `verify` `remote`/`agent` parameters, and `.oxideswarm/verify` workspace scan exclusion. Index recount: 319 items, 221 Implemented, 20 Partial and 78 Planned; 15 open items are In and 83 are Out.
