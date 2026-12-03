@@ -206,17 +206,67 @@ pub struct GpuRequest {
     pub auto_detect: bool,
     /// `--gpu-name`: the label to advertise instead of the adapter's own name.
     pub gpu_name: Option<String>,
+    /// When true, a live OS-usable memory reading from the GPU probe (e.g. DXGI
+    /// `Budget - CurrentUsage` on Windows or Metal `recommendedMaxWorkingSetSize` on macOS)
+    /// replaces an auto-detected physical `caps.vram_mb` (such as `nvidia-smi memory.total`).
+    /// Leave false when `--vram-mb` / `RUSTY_GRID_VRAM_MB` was set explicitly by the user.
+    pub allow_probe_vram_override: bool,
 }
 
 /// Live memory reading from a GPU adapter (design 0067 D2, FEAT-9b).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GpuMemorySnapshot {
-    /// Recommended maximum working-set size in MiB (e.g. Metal `recommendedMaxWorkingSetSize`).
+    /// OS-granted GPU memory budget / working-set limit in MiB (e.g. Metal
+    /// `recommendedMaxWorkingSetSize`, or Windows DXGI `DXGI_QUERY_VIDEO_MEMORY_INFO.Budget`).
     pub working_set_mb: u64,
-    /// Memory currently allocated by this device in MiB (e.g. Metal `currentAllocatedSize`).
+    /// Memory currently allocated by this device/process in MiB (e.g. Metal
+    /// `currentAllocatedSize`, or Windows DXGI `DXGI_QUERY_VIDEO_MEMORY_INFO.CurrentUsage`).
     pub current_allocated_mb: u64,
-    /// True on unified-memory GPUs (Apple Silicon) whose usable pool is shared with host RAM.
+    /// True on unified-memory GPUs (Apple Silicon, integrated WDDM) whose usable pool is shared
+    /// with host RAM.
     pub unified_memory: bool,
+}
+
+/// Raw byte counters returned by Windows DXGI `IDXGIAdapter3::QueryVideoMemoryInfo` for
+/// `DXGI_MEMORY_SEGMENT_GROUP_LOCAL` (design 0067 D2, FEAT-9b).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DxgiLocalMemoryInfo {
+    /// OS-provided video memory budget for this process in bytes (`Budget`).
+    pub budget_bytes: u64,
+    /// Current local video memory usage of this process in bytes (`CurrentUsage`).
+    pub current_usage_bytes: u64,
+}
+
+/// Converts a DXGI `DXGI_MEMORY_SEGMENT_GROUP_LOCAL` reading into a [`GpuMemorySnapshot`].
+///
+/// Returns `None` when `budget_bytes` is below 1 MiB (invalid or unsupported adapter reading).
+/// `working_set_mb` floors `budget_bytes` to MiB and `current_allocated_mb` rounds
+/// `current_usage_bytes` up to MiB so [`usable_gpu_memory_mb`] (`Budget - CurrentUsage`) never
+/// overstates available GPU memory by a partial megabyte.
+pub fn dxgi_local_memory_to_snapshot(
+    info: DxgiLocalMemoryInfo,
+    unified_memory: bool,
+) -> Option<GpuMemorySnapshot> {
+    const MIB: u64 = 1024 * 1024;
+    let working_set_mb = info.budget_bytes / MIB;
+    if working_set_mb == 0 {
+        return None;
+    }
+    Some(GpuMemorySnapshot {
+        working_set_mb,
+        current_allocated_mb: info.current_usage_bytes.div_ceil(MIB),
+        unified_memory,
+    })
+}
+
+/// Queries DXGI local video memory through an injectable `source` closure (a real
+/// `IDXGIAdapter3::QueryVideoMemoryInfo` call on Windows, or a fake source in unit tests).
+pub fn query_dxgi_memory_with<E>(
+    unified_memory: bool,
+    source: impl FnOnce() -> Result<DxgiLocalMemoryInfo, E>,
+) -> Option<GpuMemorySnapshot> {
+    let info = source().ok()?;
+    dxgi_local_memory_to_snapshot(info, unified_memory)
 }
 
 /// Computes live usable GPU memory in MiB from an adapter snapshot and host free RAM.
@@ -328,12 +378,24 @@ pub fn apply_gpu_policy(
                 .unwrap_or_else(|| found.device_name.clone());
             caps.gpu_device_name = Some(label);
             let mem_detail = if let Some(mem) = found.memory {
-                if caps.vram_mb.is_none() && mem.working_set_mb > 0 {
-                    caps.vram_mb = Some(mem.working_set_mb);
+                let advertised_vram = if mem.unified_memory {
+                    mem.working_set_mb
+                } else {
+                    usable_gpu_memory_mb(mem, None)
+                };
+                if (caps.vram_mb.is_none() || request.allow_probe_vram_override)
+                    && advertised_vram > 0
+                {
+                    caps.vram_mb = Some(advertised_vram);
                 }
                 if mem.unified_memory {
                     caps.tags.push(OPT_UNIFIED_VRAM_TAG.to_string());
                     format!(", working set {} MiB, unified memory", mem.working_set_mb)
+                } else if mem.current_allocated_mb > 0 {
+                    format!(
+                        ", usable {} MiB (budget {} MiB, in use {} MiB)",
+                        advertised_vram, mem.working_set_mb, mem.current_allocated_mb
+                    )
                 } else {
                     format!(", working set {} MiB", mem.working_set_mb)
                 }
@@ -805,5 +867,157 @@ mod tests {
         );
         assert_eq!(overridden.vram_mb, None);
         assert!(!overridden.tags.iter().any(|t| t == OPT_UNIFIED_VRAM_TAG));
+    }
+
+    #[test]
+    fn dxgi_fake_source_computes_usable_budget_and_handles_edge_cases() {
+        const MIB: u64 = 1024 * 1024;
+
+        // Discrete GPU (e.g. RTX 5060 Ti under WDDM): partial-MiB usage rounds up so usable
+        // memory is never overstated, and host free RAM does not clamp a discrete VRAM pool.
+        let discrete = query_dxgi_memory_with(false, || {
+            Ok::<_, &'static str>(DxgiLocalMemoryInfo {
+                budget_bytes: 15_400 * MIB + 512 * 1024,
+                current_usage_bytes: 256 * MIB + 1,
+            })
+        })
+        .expect("positive DXGI budget yields snapshot");
+        assert_eq!(
+            discrete,
+            GpuMemorySnapshot {
+                working_set_mb: 15_400,
+                current_allocated_mb: 257,
+                unified_memory: false,
+            }
+        );
+        assert_eq!(usable_gpu_memory_mb(discrete, Some(2_048)), 15_143);
+
+        // Zero current usage stays exact.
+        let idle = query_dxgi_memory_with(false, || {
+            Ok::<_, &'static str>(DxgiLocalMemoryInfo {
+                budget_bytes: 15_400 * MIB,
+                current_usage_bytes: 0,
+            })
+        })
+        .unwrap();
+        assert_eq!(idle.current_allocated_mb, 0);
+        assert_eq!(usable_gpu_memory_mb(idle, Some(1_024)), 15_400);
+
+        // WDDM over-budget (CurrentUsage > Budget) saturates to 0 without underflow.
+        let over_budget = query_dxgi_memory_with(false, || {
+            Ok::<_, &'static str>(DxgiLocalMemoryInfo {
+                budget_bytes: 4_096 * MIB,
+                current_usage_bytes: 5_000 * MIB,
+            })
+        })
+        .unwrap();
+        assert_eq!(usable_gpu_memory_mb(over_budget, None), 0);
+
+        // Integrated WDDM GPU (unified memory) is bounded by host free RAM.
+        let integrated = query_dxgi_memory_with(true, || {
+            Ok::<_, &'static str>(DxgiLocalMemoryInfo {
+                budget_bytes: 8_192 * MIB,
+                current_usage_bytes: 128 * MIB,
+            })
+        })
+        .unwrap();
+        assert!(integrated.unified_memory);
+        assert_eq!(usable_gpu_memory_mb(integrated, Some(3_072)), 3_072);
+        assert_eq!(usable_gpu_memory_mb(integrated, Some(16_384)), 8_064);
+
+        // Zero or sub-MiB budget and DXGI errors return None cleanly.
+        assert_eq!(
+            query_dxgi_memory_with(false, || {
+                Ok::<_, &'static str>(DxgiLocalMemoryInfo {
+                    budget_bytes: 0,
+                    current_usage_bytes: 0,
+                })
+            }),
+            None
+        );
+        assert_eq!(
+            query_dxgi_memory_with(false, || {
+                Ok::<_, &'static str>(DxgiLocalMemoryInfo {
+                    budget_bytes: MIB - 1,
+                    current_usage_bytes: 0,
+                })
+            }),
+            None
+        );
+        assert_eq!(
+            query_dxgi_memory_with(false, || Err("DXGI_ERROR_DEVICE_REMOVED")),
+            None
+        );
+    }
+
+    #[test]
+    fn apply_gpu_policy_prefers_dxgi_usable_over_physical_vram_unless_user_overrode() {
+        let dxgi_probe = || {
+            GpuProbeOutcome::Found(GpuProbe {
+                device_name: "NVIDIA GeForce RTX 5060 Ti".to_string(),
+                backend: "Dx12".to_string(),
+                device_type: "DiscreteGpu".to_string(),
+                memory: Some(GpuMemorySnapshot {
+                    working_set_mb: 15_400,
+                    current_allocated_mb: 250,
+                    unified_memory: false,
+                }),
+            })
+        };
+
+        // Auto-detected nvidia-smi physical VRAM (16303 MiB) is replaced by DXGI Budget - Usage
+        // (15150 MiB) when the user did not explicitly set --vram-mb.
+        let mut auto_vram = caps().with_vram_mb(Some(16_303));
+        let notices = apply_gpu_policy(
+            &mut auto_vram,
+            &GpuRequest {
+                gpu: Some(true),
+                allow_probe_vram_override: true,
+                ..Default::default()
+            },
+            dxgi_probe,
+        );
+        assert_eq!(auto_vram.vram_mb, Some(15_150));
+        assert!(!auto_vram.tags.iter().any(|t| t == OPT_UNIFIED_VRAM_TAG));
+        assert!(
+            notices[0]
+                .message
+                .contains("usable 15150 MiB (budget 15400 MiB, in use 250 MiB)"),
+            "{}",
+            notices[0].message
+        );
+
+        // Explicit --vram-mb override is preserved even when DXGI reports a different budget.
+        let mut explicit_vram = caps().with_vram_mb(Some(12_000));
+        apply_gpu_policy(
+            &mut explicit_vram,
+            &GpuRequest {
+                gpu: Some(true),
+                allow_probe_vram_override: false,
+                ..Default::default()
+            },
+            dxgi_probe,
+        );
+        assert_eq!(explicit_vram.vram_mb, Some(12_000));
+
+        // When the probe returns no live memory snapshot, auto-detected physical VRAM stays intact.
+        let mut fallback = caps().with_vram_mb(Some(16_303));
+        apply_gpu_policy(
+            &mut fallback,
+            &GpuRequest {
+                gpu: Some(true),
+                allow_probe_vram_override: true,
+                ..Default::default()
+            },
+            || {
+                GpuProbeOutcome::Found(GpuProbe {
+                    device_name: "NVIDIA GeForce RTX 5060 Ti".to_string(),
+                    backend: "Vulkan".to_string(),
+                    device_type: "DiscreteGpu".to_string(),
+                    memory: None,
+                })
+            },
+        );
+        assert_eq!(fallback.vram_mb, Some(16_303));
     }
 }
