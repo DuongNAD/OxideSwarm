@@ -26,7 +26,7 @@
 //! 10. `task_claim`: Atomically claim a task lease ref (`refs/oxideswarm/lease/<task-id>`) and worktree.
 //! 11. `task_renew`: Renew an active task lease ref via fast-forward push.
 //! 12. `task_release`: Delete a task lease ref on the remote.
-//! 13. `verify`: Sync worktree into worker workspaces and run task verify profiles (<= 4 KiB JSON).
+//! 13. `verify`: Sync the current worktree into worker workspaces, run task verify profiles, and return compact (<= 4 KiB) failure JSON.
 //!
 //! # Stdout Hygiene
 //!
@@ -929,7 +929,7 @@ pub fn available_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "plan_snapshot",
-            description: "Render a compact snapshot (at most 30 lines) of .oxideswarm/plan.toml combined with git lease refs (refs/oxideswarm/lease/<task>), contract hashes, and recent base commits.",
+            description: "Render a compact snapshot (at most 30 lines) of the plan on the base branch (.oxideswarm/plan.toml; the working tree only when the base has none) combined with git lease refs (refs/oxideswarm/lease/<task>), contract hashes, and recent base commits.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -947,50 +947,6 @@ pub fn available_tools() -> Vec<ToolDefinition> {
                     }
                 },
                 "required": []
-            }),
-        },
-        ToolDefinition {
-            name: "verify",
-            description: "Sync the current worktree into worker workspaces, run the task's configured verify profiles across the grid, and return compact (<= 4 KiB) failure JSON.",
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "task": {
-                        "type": "string",
-                        "description": "Task id declared in .oxideswarm/plan.toml"
-                    },
-                    "profiles": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Optional subset of task verify profile names to run"
-                    },
-                    "plan_path": {
-                        "type": "string",
-                        "description": "Optional path inside the repository to .oxideswarm/plan.toml"
-                    },
-                    "repo_dir": {
-                        "type": "string",
-                        "description": "Optional repository subdirectory inside the working directory"
-                    },
-                    "base": {
-                        "type": "string",
-                        "description": "Optional git base ref overriding [project].base for owned_paths diff check"
-                    },
-                    "remote": {
-                        "type": "string",
-                        "description": "Optional git remote hosting refs/oxideswarm/lease/* (default: origin)"
-                    },
-                    "agent": {
-                        "type": "string",
-                        "description": "Optional calling agent identifier for hourly verify cap and lease holder check"
-                    },
-                    "timeout_secs": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "Execution timeout per verify batch in seconds (default 1800)"
-                    }
-                },
-                "required": ["task"]
             }),
         },
         ToolDefinition {
@@ -1131,6 +1087,54 @@ pub fn available_tools() -> Vec<ToolDefinition> {
                 "required": ["task_id"]
             }),
         },
+        ToolDefinition {
+            name: "verify",
+            description: "Sync the current worktree into worker workspaces, run the task's configured verify profiles across the grid, and return compact (<= 4 KiB) failure JSON.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "task": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 64,
+                        "description": "Task id declared in .oxideswarm/plan.toml"
+                    },
+                    "profiles": {
+                        "type": "array",
+                        "items": { "type": "string", "minLength": 1, "maxLength": 64 },
+                        "maxItems": 32,
+                        "description": "Optional subset of task verify profile names to run; the report is then marked partial"
+                    },
+                    "plan_path": {
+                        "type": "string",
+                        "description": "Optional explicit plan file inside the repository. Bypasses the read of the plan from the base branch and marks the report plan_source \"explicit\""
+                    },
+                    "repo_dir": {
+                        "type": "string",
+                        "description": "Optional repository subdirectory inside the working directory"
+                    },
+                    "base": {
+                        "type": "string",
+                        "description": "Optional git base ref overriding [project].base for owned_paths diff check"
+                    },
+                    "remote": {
+                        "type": "string",
+                        "description": "Optional git remote hosting refs/oxideswarm/lease/* (default: origin)"
+                    },
+                    "agent": {
+                        "type": "string",
+                        "description": "Optional calling agent identifier for hourly verify cap and lease holder check"
+                    },
+                    "timeout_secs": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 86400,
+                        "description": "Execution timeout per verify batch in seconds (default 1800); also the whole-run deadline"
+                    }
+                },
+                "required": ["task"]
+            }),
+        },
     ]
 }
 
@@ -1250,6 +1254,11 @@ fn check_opt_str_array(
         }
     }
 }
+
+/// MCP `verify` argument bounds (design 0111 D4).
+pub(crate) const VERIFY_MAX_PROFILES: usize = 32;
+pub(crate) const VERIFY_MAX_PROFILE_NAME: usize = 64;
+pub(crate) const VERIFY_MAX_TIMEOUT_SECS: u64 = 86_400;
 
 /// Validates tool name and arguments against the MCP tool input schemas before execution.
 pub fn validate_tool_arguments(name: &str, args: &Value) -> Result<(), String> {
@@ -1752,6 +1761,9 @@ pub fn validate_tool_arguments(name: &str, args: &Value) -> Result<(), String> {
             }
             Ok(())
         }
+        "task_claim" => lease::validate_task_claim_args(obj),
+        "task_renew" => lease::validate_task_renew_args(obj),
+        "task_release" => lease::validate_task_release_args(obj),
         "verify" => {
             let task = check_opt_str(obj, "task")?
                 .map(str::trim)
@@ -1759,11 +1771,8 @@ pub fn validate_tool_arguments(name: &str, args: &Value) -> Result<(), String> {
                 .ok_or_else(|| {
                     "Missing or invalid required property 'task' (string)".to_string()
                 })?;
-            if task.chars().any(|c| c.is_whitespace() || c.is_control()) {
-                return Err(format!(
-                    "Property 'task' ('{task}') must not contain whitespace"
-                ));
-            }
+            crate::plan::validate_task_id(task)
+                .map_err(|e| format!("Property 'task' is not a valid task id: {e}"))?;
             for field in ["plan_path", "repo_dir"] {
                 if let Some(p) = check_opt_str(obj, field)? {
                     if p.trim().is_empty()
@@ -1779,10 +1788,11 @@ pub fn validate_tool_arguments(name: &str, args: &Value) -> Result<(), String> {
             }
             if let Some(base) = check_opt_str(obj, "base")? {
                 if base.trim().is_empty()
+                    || base.starts_with('-')
                     || base.chars().any(|c| c.is_whitespace() || c.is_control())
                 {
                     return Err(format!(
-                        "Property 'base' ('{base}') must be a non-empty git ref without whitespace"
+                        "Property 'base' ('{base}') must be a non-empty git ref without whitespace that does not start with '-'"
                     ));
                 }
             }
@@ -1794,17 +1804,31 @@ pub fn validate_tool_arguments(name: &str, args: &Value) -> Result<(), String> {
                 crate::plan::lease::validate_holder(agent)
                     .map_err(|e| format!("Invalid property 'agent': {e}"))?;
             }
-            let _ = check_opt_str_array(obj, "profiles")?;
+            if let Some(profiles) = check_opt_str_array(obj, "profiles")? {
+                if profiles.len() > VERIFY_MAX_PROFILES {
+                    return Err(format!(
+                        "Property 'profiles' has {} items; at most {VERIFY_MAX_PROFILES} are allowed",
+                        profiles.len()
+                    ));
+                }
+                if let Some(bad) = profiles
+                    .iter()
+                    .find(|p| p.trim().is_empty() || p.len() > VERIFY_MAX_PROFILE_NAME)
+                {
+                    return Err(format!(
+                        "Property 'profiles' item '{bad}' must be 1 to {VERIFY_MAX_PROFILE_NAME} characters"
+                    ));
+                }
+            }
             if let Some(t) = check_opt_u64(obj, "timeout_secs")? {
-                if t == 0 {
-                    return Err("Property 'timeout_secs' must be at least 1".to_string());
+                if t == 0 || t > VERIFY_MAX_TIMEOUT_SECS {
+                    return Err(format!(
+                        "Property 'timeout_secs' must be between 1 and {VERIFY_MAX_TIMEOUT_SECS}"
+                    ));
                 }
             }
             Ok(())
         }
-        "task_claim" => lease::validate_task_claim_args(obj),
-        "task_renew" => lease::validate_task_renew_args(obj),
-        "task_release" => lease::validate_task_release_args(obj),
         other => Err(format!("Unknown tool: '{other}'")),
     }
 }
@@ -1833,10 +1857,10 @@ pub async fn call_tool_with_context(
         "doctor" => Box::pin(doctor::tool_doctor(state, args)).await,
         "workspaces" => Box::pin(workspaces::tool_workspaces(state)).await,
         "plan_snapshot" => Box::pin(plan::tool_plan_snapshot(args)).await,
-        "verify" => Box::pin(verify::tool_verify(state, args, ctx)).await,
         "task_claim" => Box::pin(lease::tool_task_claim(args)).await,
         "task_renew" => Box::pin(lease::tool_task_renew(args)).await,
         "task_release" => Box::pin(lease::tool_task_release(args)).await,
+        "verify" => Box::pin(verify::tool_verify(state, args, ctx)).await,
         other => ToolCallResult::error(format!("Unknown tool: '{other}'")),
     }
 }

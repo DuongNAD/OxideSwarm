@@ -118,8 +118,32 @@ impl Drop for VerifyCluster {
     }
 }
 
+fn git_cmd() -> Command {
+    let mut cmd = Command::new("git");
+    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1");
+    cmd
+}
+
+fn commit_all(dir: &Path, msg: &str) {
+    git_cmd()
+        .arg("-C")
+        .arg(dir)
+        .args(["add", "-A"])
+        .output()
+        .unwrap();
+    assert!(git_cmd()
+        .arg("-C")
+        .arg(dir)
+        .args(["commit", "-m", msg])
+        .output()
+        .unwrap()
+        .status
+        .success());
+}
+
 fn init_test_repo(dir: &Path) {
-    assert!(Command::new("git")
+    assert!(git_cmd()
         .arg("-C")
         .arg(dir)
         .args(["init", "-b", "master"])
@@ -127,13 +151,13 @@ fn init_test_repo(dir: &Path) {
         .unwrap()
         .status
         .success());
-    Command::new("git")
+    git_cmd()
         .arg("-C")
         .arg(dir)
         .args(["config", "user.email", "test@example.com"])
         .output()
         .unwrap();
-    Command::new("git")
+    git_cmd()
         .arg("-C")
         .arg(dir)
         .args(["config", "user.name", "Test"])
@@ -166,13 +190,13 @@ verify = ["unit"]
     .unwrap();
     std::fs::write(dir.join("README.md"), "# initial\n").unwrap();
 
-    Command::new("git")
+    git_cmd()
         .arg("-C")
         .arg(dir)
         .args(["add", "-A"])
         .output()
         .unwrap();
-    assert!(Command::new("git")
+    assert!(git_cmd()
         .arg("-C")
         .arg(dir)
         .args(["commit", "-m", "initial"])
@@ -319,4 +343,201 @@ async fn t3_verify_gate_refuses_changes_outside_owned_paths() {
         err.contains("outside task owned_paths") && err.contains("README.md"),
         "{err}"
     );
+}
+
+#[tokio::test]
+async fn t3_task_without_verify_profiles_is_not_a_pass() {
+    let repo_dir = tempfile::tempdir().expect("repo dir");
+    init_test_repo(repo_dir.path());
+    let plan = std::fs::read_to_string(repo_dir.path().join(".oxideswarm/plan.toml")).unwrap();
+    std::fs::write(
+        repo_dir.path().join(".oxideswarm/plan.toml"),
+        plan.replace("verify = [\"unit\"]", "verify = []"),
+    )
+    .unwrap();
+    commit_all(repo_dir.path(), "empty verify");
+
+    // No cluster is needed: nothing is run, and nothing may read as verified.
+    let (report, json) = run_verify_gate(
+        repo_dir.path(),
+        None,
+        "T-1",
+        &[],
+        None,
+        "127.0.0.1:1",
+        None,
+        Duration::from_secs(10),
+        WorkspaceLimits::default(),
+    )
+    .await
+    .expect("empty verify list reports instead of erroring");
+    assert!(!report.ok, "{json}");
+    assert_eq!(report.reason.as_deref(), Some("no_verify_profiles"));
+    assert_eq!(report.plan_source, "base");
+    assert!(report.cells.is_empty());
+    let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(parsed["ok"], false);
+    assert_eq!(parsed["reason"], "no_verify_profiles");
+}
+
+#[tokio::test]
+async fn t3_verify_gate_refuses_a_worktree_plan_that_diverges_from_base() {
+    let repo_dir = tempfile::tempdir().expect("repo dir");
+    init_test_repo(repo_dir.path());
+    // The agent swaps its own verify command for `true` in the worktree.
+    let plan = std::fs::read_to_string(repo_dir.path().join(".oxideswarm/plan.toml")).unwrap();
+    std::fs::write(
+        repo_dir.path().join(".oxideswarm/plan.toml"),
+        plan.replace("[\"sh\", \"src/run_check.sh\"]", "[\"true\"]"),
+    )
+    .unwrap();
+    let err = run_verify_gate(
+        repo_dir.path(),
+        None,
+        "T-1",
+        &[],
+        None,
+        "127.0.0.1:1",
+        None,
+        Duration::from_secs(10),
+        WorkspaceLimits::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("differs between the base plan"), "{err}");
+}
+
+#[tokio::test]
+async fn t3_verify_gate_fails_on_unresolvable_or_option_like_base() {
+    let repo_dir = tempfile::tempdir().expect("repo dir");
+    init_test_repo(repo_dir.path());
+    let victim = repo_dir.path().join("injected.txt");
+    for base in [
+        "no-such-base".to_string(),
+        format!("--output={}", victim.display()),
+    ] {
+        let err = run_verify_gate(
+            repo_dir.path(),
+            None,
+            "T-1",
+            &[],
+            Some(&base),
+            "127.0.0.1:1",
+            None,
+            Duration::from_secs(10),
+            WorkspaceLimits::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.contains("base ref") || err.contains("cannot resolve"),
+            "{err}"
+        );
+    }
+    assert!(!victim.exists());
+}
+
+#[cfg(unix)]
+fn add_lint_profile(dir: &Path) {
+    let plan = std::fs::read_to_string(dir.join(".oxideswarm/plan.toml")).unwrap();
+    let plan = plan
+        .replace(
+            "[[task]]",
+            "[profile.lint]\ncommand = [\"sh\", \"src/lint.sh\"]\n\n[[task]]",
+        )
+        .replace("verify = [\"unit\"]", "verify = [\"unit\", \"lint\"]");
+    std::fs::write(dir.join(".oxideswarm/plan.toml"), plan).unwrap();
+    std::fs::write(dir.join("src/lint.sh"), "echo lint ok\nexit 0\n").unwrap();
+    std::fs::write(dir.join("src/run_check.sh"), "echo ok\nexit 0\n").unwrap();
+    commit_all(dir, "two profiles");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn t3_subset_run_is_partial_and_label_names_the_uploaded_tree() {
+    let mut cluster = VerifyCluster::new().await;
+    cluster.spawn_workspace_worker("ws-worker");
+    cluster.wait_for_workers(1).await;
+    let repo_dir = tempfile::tempdir().expect("repo dir");
+    init_test_repo(repo_dir.path());
+    add_lint_profile(repo_dir.path());
+
+    // An untracked file inside a new directory: the old `git status --porcelain` hash missed it.
+    std::fs::create_dir_all(repo_dir.path().join("src/newdir")).unwrap();
+    std::fs::write(repo_dir.path().join("src/newdir/x.txt"), "x\n").unwrap();
+    let scan =
+        rusty_grid_cli::blobs::scan_workspace_source(repo_dir.path(), WorkspaceLimits::default())
+            .unwrap();
+    let tree_prefix = scan.manifest_id.to_hex()[..12].to_string();
+
+    let (report, json) = run_verify_gate(
+        repo_dir.path(),
+        None,
+        "T-1",
+        &["unit".to_string()],
+        None,
+        &cluster.addr,
+        None,
+        Duration::from_secs(30),
+        WorkspaceLimits::default(),
+    )
+    .await
+    .expect("subset run executes");
+    assert!(report.ok, "{json}");
+    assert!(report.partial, "{json}");
+    assert_eq!(report.skipped_profiles, vec!["lint".to_string()]);
+    assert_eq!(report.plan_source, "base");
+    assert!(
+        report.commit.ends_with(&format!("+dirty-{tree_prefix}")),
+        "commit {} vs tree {tree_prefix}",
+        report.commit
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(parsed["partial"], true);
+
+    // The full run is not partial.
+    let (full, _) = run_verify_gate(
+        repo_dir.path(),
+        None,
+        "T-1",
+        &[],
+        None,
+        &cluster.addr,
+        None,
+        Duration::from_secs(30),
+        WorkspaceLimits::default(),
+    )
+    .await
+    .expect("full run executes");
+    assert!(full.ok);
+    assert!(!full.partial);
+    assert!(full.skipped_profiles.is_empty());
+    assert_eq!(full.cells.len(), 2);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn t3_cancelled_run_stops_instead_of_reporting() {
+    let mut cluster = VerifyCluster::new().await;
+    cluster.spawn_workspace_worker("ws-worker");
+    cluster.wait_for_workers(1).await;
+    let repo_dir = tempfile::tempdir().expect("repo dir");
+    init_test_repo(repo_dir.path());
+    let (tx, rx) = watch::channel(false);
+    tx.send(true).unwrap();
+    let err = rusty_grid_cli::verify_gate::run_verify_gate_cancellable(
+        repo_dir.path(),
+        None,
+        "T-1",
+        &[],
+        None,
+        &cluster.addr,
+        None,
+        Duration::from_secs(30),
+        WorkspaceLimits::default(),
+        Some(rx),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("cancelled"), "{err}");
 }

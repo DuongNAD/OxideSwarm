@@ -274,9 +274,9 @@ async fn test_adversarial_runner_corrupted_and_boundary_delta_payloads() {
     assert!(!res2.stdout.contains("resumed"));
 
     // Case 3: Malformed string delta payload (>= 16 bytes)
-    // EMPIRICAL FINDING: Because runner.rs checks `if slice.len() >= 16` before JSON parsing,
-    // any payload with >= 16 bytes is blindly decoded as little-endian u64 integers.
-    // The first 8 bytes b"{\"iterat" are parsed as start_iter = 1953047163.
+    // restore_builtin_hash_checkpoint parses JSON objects before checking slice.len() >= 16,
+    // so an object missing a numeric `iteration` returns None and safely starts at iteration 0
+    // instead of interpreting ASCII bytes as a raw binary u64.
     let malformed_json_cp = CheckpointData::new(
         3,
         TaskBytes::copy_from_slice(b"{\"iteration\": \"not_a_num\"}"),
@@ -285,15 +285,15 @@ async fn test_adversarial_runner_corrupted_and_boundary_delta_payloads() {
         .execute_task_with_checkpoint(&task, Some(&malformed_json_cp), None, None, None)
         .await;
     assert!(res3.is_success(), "Malformed delta must not panic runner");
-    // Verify empirical behavior: runner interprets b"{\"iterat" as u64
     assert!(
-        res3.stdout.contains("resumed from 1953047163"),
-        "Empirical finding: runner.rs:433 treats >=16-byte text as binary integer (start_iter: 1953047163)"
+        !res3.stdout.contains("resumed"),
+        "Malformed JSON object delta must safely fall back to iteration 0 instead of decoding ASCII as binary u64; got: {}",
+        res3.stdout
     );
 
     // Case 4: JSON delta payload (>= 16 bytes)
-    // EMPIRICAL FINDING: The JSON parsing branch in runner.rs:438 is UNREACHABLE for any JSON payload
-    // because any JSON payload with iteration/state is >= 16 bytes and gets trapped by line 433!
+    // Valid JSON objects with numeric `iteration` and `state` must be restored cleanly rather than
+    // being shadowed by the raw >=16-byte binary branch.
     let valid_json = serde_json::json!({
         "iteration": 50,
         "state": 123456789u64
@@ -305,15 +305,15 @@ async fn test_adversarial_runner_corrupted_and_boundary_delta_payloads() {
         .await;
     assert!(res4.is_success(), "JSON delta must succeed without panic");
     println!("res4 stdout: {}", res4.stdout);
-    // Demonstrates that runner fails to parse JSON and instead reads binary slice:
     let json_parsed_correctly = res4.stdout.contains("resumed from 50");
     println!(
         "Was JSON parsed correctly as iteration 50? {}",
         json_parsed_correctly
     );
     assert!(
-        !json_parsed_correctly,
-        "Empirical finding: runner.rs:438 JSON deserializer is completely bypassed by line 433 slice.len() >= 16"
+        json_parsed_correctly,
+        "JSON checkpoint payload must resume from iteration 50; got: {}",
+        res4.stdout
     );
 
     // Case 5: Out-of-bounds start_iter (e.g. 500 when iters is 100)

@@ -301,6 +301,10 @@ verify = ["unit"]
         "remote lease ref must be deleted after plan done"
     );
 
+    git(&clone_a, &["add", ".oxideswarm/plan.toml"]);
+    git(&clone_a, &["commit", "-m", "mark T-1 done"]);
+    git(&clone_a, &["push", "origin", "main"]);
+
     let snap =
         build_snapshot(&clone_a, None, None, chrono::Utc::now()).expect("snapshot after plan done");
     assert!(
@@ -308,10 +312,6 @@ verify = ["unit"]
         "expected T-2 no longer blocked by T-1 in snapshot:\n{}",
         snap.text
     );
-
-    git(&clone_a, &["add", ".oxideswarm/plan.toml"]);
-    git(&clone_a, &["commit", "-m", "mark T-1 done"]);
-    git(&clone_a, &["push", "origin", "main"]);
 
     let claim_t2 = claim_task(
         &clone_a,
@@ -330,4 +330,156 @@ verify = ["unit"]
     )
     .expect("T-2 should now be claimable after T-1 is done");
     assert_eq!(claim_t2.task_id, "T-2");
+}
+
+#[test]
+fn t4_team5_dirty_commit_label_and_base_alias_resolve_staleness() {
+    let root = TempDir::new().expect("tempdir");
+    let bare = root.path().join("bare.git");
+    let clone_a = root.path().join("clone_a");
+    let clone_other = root.path().join("clone_other");
+    std::fs::create_dir_all(&clone_a).unwrap();
+
+    git(
+        root.path(),
+        &[
+            "init",
+            "--bare",
+            "--initial-branch=main",
+            bare.to_str().unwrap(),
+        ],
+    );
+    git(
+        root.path(),
+        &["clone", bare.to_str().unwrap(), clone_a.to_str().unwrap()],
+    );
+    git(&clone_a, &["config", "user.name", "Agent A"]);
+    git(
+        &clone_a,
+        &["config", "user.email", "agent-a@oxideswarm.local"],
+    );
+
+    std::fs::create_dir_all(clone_a.join(".oxideswarm/verify")).unwrap();
+    let plan_toml = r#"[project]
+base = "main"
+
+[profile.unit]
+command = ["cargo", "test"]
+
+[[task]]
+id = "T-1"
+title = "Dirty label and base alias check"
+status = "open"
+owned_paths = ["src/**"]
+verify = ["unit"]
+"#;
+    std::fs::write(clone_a.join(".oxideswarm/plan.toml"), plan_toml).unwrap();
+    git(&clone_a, &["checkout", "-B", "main"]);
+    git(&clone_a, &["add", "."]);
+    git(&clone_a, &["commit", "-m", "init"]);
+    git(&clone_a, &["push", "-u", "origin", "main"]);
+
+    let main_sha = git(&clone_a, &["rev-parse", "HEAD"]);
+    let short_main: String = main_sha.chars().take(12).collect();
+
+    // 1. +dirty-<tree> commit label without explicit base/base_commit resolves merge-base cleanly.
+    let dirty_json = format!(
+        r#"{{
+  "task": "T-1",
+  "commit": "{main_sha}+dirty-0123456789ab",
+  "ok": true,
+  "cells": [{{ "profile": "unit", "worker": "mac-m5", "exit": 0, "secs": 1.0 }}]
+}}"#
+    );
+    std::fs::write(clone_a.join(".oxideswarm/verify/T-1.json"), dirty_json).unwrap();
+    let fresh = build_plan_pr_body(
+        &clone_a,
+        &PlanPrBodyOptions {
+            task_id: "T-1".to_string(),
+            plan_path: None,
+            base: None,
+            remote: "origin".to_string(),
+            record_paths: Vec::new(),
+            branch: Some("team/T-1".to_string()),
+            summary: None,
+            require_fresh: true,
+        },
+    )
+    .expect("fresh dirty record");
+    assert!(!fresh.stale);
+    assert_eq!(fresh.status, "PASS");
+    assert_eq!(fresh.verified_base_commit, main_sha);
+
+    // 2. Advance main -> dirty record is now STALE!
+    git(
+        root.path(),
+        &[
+            "clone",
+            bare.to_str().unwrap(),
+            clone_other.to_str().unwrap(),
+        ],
+    );
+    git(&clone_other, &["config", "user.name", "Maintainer"]);
+    git(
+        &clone_other,
+        &["config", "user.email", "maintainer@oxideswarm.local"],
+    );
+    std::fs::write(clone_other.join("README.md"), "update\n").unwrap();
+    git(&clone_other, &["add", "README.md"]);
+    git(&clone_other, &["commit", "-m", "advance"]);
+    git(&clone_other, &["push", "origin", "main"]);
+    git(&clone_a, &["fetch", "origin", "main"]);
+
+    let stale = build_plan_pr_body(
+        &clone_a,
+        &PlanPrBodyOptions {
+            task_id: "T-1".to_string(),
+            plan_path: None,
+            base: None,
+            remote: "origin".to_string(),
+            record_paths: Vec::new(),
+            branch: Some("team/T-1".to_string()),
+            summary: None,
+            require_fresh: true,
+        },
+    )
+    .expect("stale dirty record");
+    assert!(stale.stale);
+    assert_eq!(stale.status, "STALE");
+
+    // 3. VerifyGateReport-shaped record with `"base": "<12-hex>"` and `"partial": true` -> status PARTIAL.
+    let partial_path = clone_a.join(".oxideswarm/verify/partial.json");
+    git(&clone_a, &["merge", "--ff-only", "origin/main"]);
+    let updated_main_sha = git(&clone_a, &["rev-parse", "HEAD"]);
+    let updated_short: String = updated_main_sha.chars().take(12).collect();
+    let partial_json = format!(
+        r#"{{
+  "task": "T-1",
+  "commit": "{updated_main_sha}",
+  "base": "{updated_short}",
+  "ok": true,
+  "partial": true,
+  "skipped_profiles": ["ci-windows"],
+  "cells": [{{ "profile": "unit", "worker": "mac-m5", "exit": 0, "secs": 1.0 }}]
+}}"#
+    );
+    std::fs::write(&partial_path, partial_json).unwrap();
+    let partial_out = build_plan_pr_body(
+        &clone_a,
+        &PlanPrBodyOptions {
+            task_id: "T-1".to_string(),
+            plan_path: None,
+            base: None,
+            remote: "origin".to_string(),
+            record_paths: vec![partial_path],
+            branch: Some("team/T-1".to_string()),
+            summary: None,
+            require_fresh: true,
+        },
+    )
+    .expect("partial record");
+    assert!(!partial_out.stale);
+    assert_eq!(partial_out.status, "PARTIAL");
+    assert_eq!(partial_out.verified_base_commit, updated_short);
+    assert_ne!(short_main, updated_short);
 }

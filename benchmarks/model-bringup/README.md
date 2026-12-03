@@ -21,6 +21,7 @@ Spike R14 was numbered R11 on 2026-11-11. The record of that day carries the old
 | 6. A model built from memory with `llama_model_init_from_user` (R17) | | Planned |
 | 7. A split model with the head on the stronger machine (R18) | | Planned |
 | 8. The concurrency knee of a model server on the GPU machine (R22) | None: commands only | One record, 2026-11-16 |
+| 9. Mesh-LLM and Skippy code/docs reading (R21 Part 1; Part 2 owner) | None: primary-source reading | [One record, 2026-12-03](2026-12-03-r21-mesh-llm-part1.md) |
 
 ## Session 1: a small decision model on one machine
 

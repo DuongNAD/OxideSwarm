@@ -68,11 +68,21 @@ pub struct VerifyRecord {
     #[serde(default)]
     pub title: Option<String>,
     pub commit: String,
-    #[serde(default)]
+    #[serde(default, alias = "base")]
     pub base_commit: Option<String>,
     #[serde(default)]
     pub base_branch: Option<String>,
     pub ok: bool,
+    #[serde(default)]
+    pub blocked: bool,
+    #[serde(default)]
+    pub partial: bool,
+    #[serde(default)]
+    pub skipped_profiles: Vec<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub plan_source: Option<String>,
     #[serde(default)]
     pub timestamp_utc: Option<String>,
     #[serde(default)]
@@ -238,6 +248,27 @@ fn validate_non_empty_token(raw: &str, field: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+fn compute_overall_status(records: &[VerifyRecord]) -> &'static str {
+    let total_cells: usize = records.iter().map(|r| r.cells.len()).sum();
+    let any_fail = records.iter().any(|r| {
+        !r.ok
+            || r.blocked
+            || r.reason.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || r.cells
+                .iter()
+                .any(|c| c.exit != 0 || !c.failures.is_empty())
+    });
+    if records.is_empty() || (total_cells == 0 && !any_fail) {
+        "UNVERIFIED"
+    } else if any_fail {
+        "FAIL"
+    } else if records.iter().any(|r| r.partial) {
+        "PARTIAL"
+    } else {
+        "PASS"
+    }
+}
+
 /// Renders the GFM Markdown verification table for `records` (design 0111, D6.1).
 pub fn render_verify_table(records: &[VerifyRecord], default_base_commit: Option<&str>) -> String {
     let has_any_cell = records.iter().any(|r| !r.cells.is_empty());
@@ -366,18 +397,7 @@ pub fn render_pr_body(opts: &PrBodyOptions, records: &[VerifyRecord]) -> Result<
     }
 
     let total_cells: usize = records.iter().map(|r| r.cells.len()).sum();
-    let all_pass = !records.is_empty()
-        && total_cells > 0
-        && records
-            .iter()
-            .all(|r| r.ok && r.cells.iter().all(|c| c.exit == 0 && c.failures.is_empty()));
-    let overall_status = if total_cells == 0 {
-        "UNVERIFIED"
-    } else if all_pass {
-        "PASS"
-    } else {
-        "FAIL"
-    };
+    let overall_status = compute_overall_status(records);
 
     out.push_str("\n## Verification\n\n");
     if stale {
@@ -396,6 +416,39 @@ pub fn render_pr_body(opts: &PrBodyOptions, records: &[VerifyRecord]) -> Result<
             "**Status:** `{overall_status}` ({total_cells} cell(s))\n\n"
         ));
     }
+    if records.iter().any(|r| r.blocked) {
+        out.push_str(&format!(
+            "> **BLOCKED:** circuit breaker tripped — a person must run `oxideswarm plan unblock {safe_task_id}` before resuming.\n\n"
+        ));
+    }
+    if records.iter().any(|r| r.partial) {
+        let mut skipped: Vec<String> = Vec::new();
+        for rec in records.iter().filter(|r| r.partial) {
+            for p in &rec.skipped_profiles {
+                let escaped = escape_code_span(p);
+                if !escaped.is_empty() && !skipped.contains(&escaped) {
+                    skipped.push(escaped);
+                }
+            }
+        }
+        let skipped_clause = if skipped.is_empty() {
+            String::new()
+        } else {
+            let formatted: Vec<String> = skipped.into_iter().map(|p| format!("`{p}`")).collect();
+            format!("; skipped {}", formatted.join(", "))
+        };
+        out.push_str(&format!(
+            "> **PARTIAL:** subset verify run (does not prove the full verify gate{skipped_clause}).\n\n"
+        ));
+    }
+    if records
+        .iter()
+        .any(|r| r.plan_source.as_deref().map(str::trim) == Some("explicit"))
+    {
+        out.push_str(
+            "> **Note:** verify ran with an explicit local `--plan` override (`plan_source: explicit`), not the base branch plan.\n\n",
+        );
+    }
     out.push_str(&render_verify_table(records, Some(&base_commit)));
     out.push('\n');
 
@@ -403,6 +456,17 @@ pub fn render_pr_body(opts: &PrBodyOptions, records: &[VerifyRecord]) -> Result<
     let mut omitted_total = 0usize;
     for rec in records {
         omitted_total = omitted_total.saturating_add(rec.omitted);
+        if let Some(reason) = rec
+            .reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            failure_lines.push(format!(
+                "- `{safe_task_id}` [reason]: {}",
+                escape_md_cell(reason)
+            ));
+        }
         for cell in &rec.cells {
             let worker_disp = cell
                 .worker
@@ -657,9 +721,11 @@ pub fn build_plan_pr_body(
                 .map(str::trim)
                 .is_some_and(|s| !s.is_empty());
             if !has_explicit {
-                if let Some(mb) = run_git_trimmed(repo_dir, &["merge-base", rec.commit.trim(), cur])
-                {
-                    rec.base_commit = Some(mb);
+                let commit_ref = rec.commit.trim().split('+').next().unwrap_or("").trim();
+                if !commit_ref.is_empty() && !commit_ref.starts_with('-') {
+                    if let Some(mb) = run_git_trimmed(repo_dir, &["merge-base", commit_ref, cur]) {
+                        rec.base_commit = Some(mb);
+                    }
                 }
             }
         }
@@ -700,20 +766,10 @@ pub fn build_plan_pr_body(
     let markdown = render_pr_body(&render_opts, &records)?;
     let stale = check_records_stale(&render_opts, &records);
 
-    let total_cells: usize = records.iter().map(|r| r.cells.len()).sum();
-    let all_pass = !records.is_empty()
-        && total_cells > 0
-        && records
-            .iter()
-            .all(|r| r.ok && r.cells.iter().all(|c| c.exit == 0 && c.failures.is_empty()));
     let status = if stale {
         "STALE".to_string()
-    } else if total_cells == 0 {
-        "UNVERIFIED".to_string()
-    } else if all_pass {
-        "PASS".to_string()
     } else {
-        "FAIL".to_string()
+        compute_overall_status(&records).to_string()
     };
 
     Ok(PlanPrBodyOutput {
@@ -1269,6 +1325,11 @@ mod tests {
                 base_commit: None,
                 base_branch: None,
                 ok: true,
+                blocked: false,
+                partial: false,
+                skipped_profiles: Vec::new(),
+                reason: None,
+                plan_source: None,
                 timestamp_utc: None,
                 first_fingerprint: None,
                 untrusted_data: None,
@@ -1282,5 +1343,137 @@ mod tests {
 
         // Non-ASCII base_commit char-boundary slicing must never panic.
         assert_eq!(short_sha("éééééééééééérest").chars().count(), 12);
+    }
+
+    #[test]
+    fn test_pr_body_handles_verify_gate_base_alias_partial_blocked_and_explicit_plan() {
+        // 1. VerifyGateReport uses `"base"` instead of `"base_commit"`, plus `partial`,
+        // `skipped_profiles`, `blocked`, `plan_source`, and `reason`.
+        let partial_json = r#"{
+  "task": "T-12",
+  "commit": "abcdef123456+dirty-0123456789ab",
+  "base": "87c7c6d61234",
+  "ok": true,
+  "partial": true,
+  "skipped_profiles": ["ci-windows", "ci-linux"],
+  "plan_source": "explicit",
+  "cells": [
+    {
+      "profile": "ci-macos",
+      "os": "macos",
+      "worker": "mac-m5",
+      "exit": 0,
+      "secs": 9.5,
+      "failures": []
+    }
+  ],
+  "omitted": 0
+}"#;
+        let partial_rec = parse_verify_record(partial_json).expect("parse VerifyGateReport JSON");
+        assert_eq!(partial_rec.base_commit.as_deref(), Some("87c7c6d61234"));
+
+        // Fresh matching base, but partial + explicit plan -> status must be PARTIAL (never PASS).
+        let partial_body = render_pr_body(
+            &PrBodyOptions {
+                task_id: "T-12".to_string(),
+                task_title: Some("Partial verify gate check".to_string()),
+                branch: Some("team/T-12".to_string()),
+                base_branch: Some("master".to_string()),
+                base_commit: "87c7c6d61234".to_string(),
+                summary: None,
+                current_base_commit: Some("87c7c6d612345678".to_string()),
+            },
+            std::slice::from_ref(&partial_rec),
+        )
+        .expect("render partial body");
+        assert!(
+            partial_body.contains("**Status:** `PARTIAL` (1 cell(s))"),
+            "{partial_body}"
+        );
+        assert!(partial_body.contains("> **PARTIAL:**"), "{partial_body}");
+        assert!(partial_body.contains("`ci-windows`"), "{partial_body}");
+        assert!(
+            partial_body.contains("plan_source: explicit"),
+            "{partial_body}"
+        );
+
+        // Stale check via `base` alias when current_base_commit differs.
+        let stale_body = render_pr_body(
+            &PrBodyOptions {
+                task_id: "T-12".to_string(),
+                task_title: None,
+                branch: None,
+                base_branch: Some("master".to_string()),
+                base_commit: "87c7c6d61234".to_string(),
+                summary: None,
+                current_base_commit: Some("deadbeef12345678".to_string()),
+            },
+            &[partial_rec],
+        )
+        .expect("render stale partial body");
+        assert!(stale_body.contains("**Status:** `STALE`"), "{stale_body}");
+
+        // 2. Blocked lease overrides `ok: true` -> FAIL + BLOCKED callout.
+        let blocked_json = r#"{
+  "task": "T-12",
+  "commit": "abcdef123456",
+  "ok": true,
+  "blocked": true,
+  "cells": [
+    { "profile": "unit", "exit": 0, "secs": 1.0, "failures": [] }
+  ]
+}"#;
+        let blocked_rec = parse_verify_record(blocked_json).expect("parse blocked JSON");
+        let blocked_body = render_pr_body(
+            &PrBodyOptions {
+                task_id: "T-12".to_string(),
+                task_title: None,
+                branch: None,
+                base_branch: None,
+                base_commit: "87c7c6d61234".to_string(),
+                summary: None,
+                current_base_commit: Some("87c7c6d61234".to_string()),
+            },
+            &[blocked_rec],
+        )
+        .expect("render blocked body");
+        assert!(
+            blocked_body.contains("**Status:** `FAIL` (1 cell(s))"),
+            "{blocked_body}"
+        );
+        assert!(blocked_body.contains("> **BLOCKED:**"), "{blocked_body}");
+        assert!(
+            blocked_body.contains("oxideswarm plan unblock T-12"),
+            "{blocked_body}"
+        );
+
+        // 3. Zero-cell record with ok:false and reason -> FAIL (never UNVERIFIED) + ### Failures.
+        let reason_json = r#"{
+  "task": "T-12",
+  "commit": "abcdef123456",
+  "ok": false,
+  "reason": "no_verify_profiles",
+  "cells": []
+}"#;
+        let reason_rec = parse_verify_record(reason_json).expect("parse reason JSON");
+        let reason_body = render_pr_body(
+            &PrBodyOptions {
+                task_id: "T-12".to_string(),
+                task_title: None,
+                branch: None,
+                base_branch: None,
+                base_commit: "87c7c6d61234".to_string(),
+                summary: None,
+                current_base_commit: Some("87c7c6d61234".to_string()),
+            },
+            &[reason_rec],
+        )
+        .expect("render reason body");
+        assert!(
+            reason_body.contains("**Status:** `FAIL` (0 cell(s))"),
+            "{reason_body}"
+        );
+        assert!(reason_body.contains("### Failures"), "{reason_body}");
+        assert!(reason_body.contains("no_verify_profiles"), "{reason_body}");
     }
 }
