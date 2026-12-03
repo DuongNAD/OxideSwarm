@@ -1291,7 +1291,10 @@ pub(crate) fn resolve_git_base_ref(repo_dir: &Path, base: &str) -> Option<String
 
 /// Reads `<git_ref>:.oxideswarm/plan.toml` when the ref holds a plan, refusing one over the size
 /// cap before its content is read.
-fn git_show_plan(repo_dir: &Path, git_ref: &str) -> Result<Option<String>, PlanLoadError> {
+pub(crate) fn git_show_plan(
+    repo_dir: &Path,
+    git_ref: &str,
+) -> Result<Option<String>, PlanLoadError> {
     let spec = format!("{git_ref}:{DEFAULT_PLAN_PATH}");
     let Some(size) = run_git(repo_dir, &["cat-file", "-s", &spec]) else {
         return Ok(None);
@@ -1394,30 +1397,39 @@ fn bound_lease(mut lease: LeaseRecord) -> LeaseRecord {
     lease
 }
 
-fn read_lease_refs(repo_dir: &Path) -> BTreeMap<String, LeaseRecord> {
+/// Reads every lease ref under `prefix` (the local `refs/oxideswarm/lease/` or a remote tracking
+/// namespace) as `(oid, record)` keyed by task id. Ref names that are not valid task ids, bodies
+/// over [`MAX_LEASE_BODY_BYTES`] and entries beyond [`MAX_PLAN_TASKS`] are skipped. `bound` also
+/// truncates the free-text fields for the snapshot; a claim keeps the full `owned_paths` so the
+/// overlap check never sees a cut list. `None` when `git for-each-ref` fails.
+pub(crate) fn read_lease_entries(
+    repo_dir: &Path,
+    prefix: &str,
+    bound: bool,
+) -> Option<BTreeMap<String, (String, LeaseRecord)>> {
     let mut leases = BTreeMap::new();
-    // Separate commits with RS (0x1e) and refname/body with US (0x1f) so multiline bodies parse intact.
-    let fmt = "%(refname)%1f%(contents)%1e";
-    let Some(raw) = run_git(
-        repo_dir,
-        &["for-each-ref", "--format", fmt, LEASE_REF_PREFIX],
-    ) else {
-        return leases;
-    };
+    // Separate commits with RS (0x1e) and refname/oid/body with US (0x1f) so multiline bodies parse intact.
+    let fmt = "%(refname)%1f%(objectname)%1f%(contents)%1e";
+    let raw = run_git(repo_dir, &["for-each-ref", "--format", fmt, prefix])?;
     for rec in raw.split('\x1e') {
         if leases.len() >= MAX_PLAN_TASKS {
             break;
         }
-        let trimmed = rec.trim();
-        if trimmed.is_empty() {
+        if rec.trim().is_empty() {
             continue;
         }
-        let Some((refname, body)) = rec.split_once('\x1f') else {
+        let mut parts = rec.splitn(3, '\x1f');
+        let (Some(refname), Some(oid), Some(body)) = (parts.next(), parts.next(), parts.next())
+        else {
             continue;
         };
-        let Some(ref_task_id) = refname.trim().strip_prefix(LEASE_REF_PREFIX) else {
+        let Some(ref_task_id) = refname.trim().strip_prefix(prefix) else {
             continue;
         };
+        let oid = oid.trim();
+        if oid.is_empty() || validate_task_id(ref_task_id).is_err() {
+            continue;
+        }
         if body.len() > MAX_LEASE_BODY_BYTES {
             continue;
         }
@@ -1425,10 +1437,19 @@ fn read_lease_refs(repo_dir: &Path) -> BTreeMap<String, LeaseRecord> {
             if lease.task_id.is_empty() {
                 lease.task_id = ref_task_id.to_string();
             }
-            leases.insert(ref_task_id.to_string(), bound_lease(lease));
+            let lease = if bound { bound_lease(lease) } else { lease };
+            leases.insert(ref_task_id.to_string(), (oid.to_string(), lease));
         }
     }
-    leases
+    Some(leases)
+}
+
+fn read_lease_refs(repo_dir: &Path) -> BTreeMap<String, LeaseRecord> {
+    read_lease_entries(repo_dir, LEASE_REF_PREFIX, true)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(id, (_, lease))| (id, lease))
+        .collect()
 }
 
 /// Strips newlines and control characters and caps width so one task never consumes multiple lines.

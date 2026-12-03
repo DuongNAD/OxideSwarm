@@ -15,6 +15,11 @@ fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .args(args)
         .current_dir(dir)
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_AUTHOR_NAME", "Test")
         .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
         .env("GIT_COMMITTER_NAME", "Test")
@@ -55,6 +60,9 @@ fn setup_bare_fixture(plan_toml: &str) -> BareFixture {
 
     std::fs::create_dir_all(seed.join(".oxideswarm")).unwrap();
     git(&seed, &["init", "-b", "master"]);
+    // Keep line endings consistent between test git helpers (GIT_CONFIG_NOSYSTEM=1)
+    // and product `git worktree add` (which inherits Windows system core.autocrlf=true).
+    git(&seed, &["config", "core.autocrlf", "false"]);
     std::fs::write(seed.join(".oxideswarm/plan.toml"), plan_toml).unwrap();
     std::fs::create_dir_all(seed.join("crates/cli/src/plan")).unwrap();
     std::fs::write(seed.join("crates/cli/src/plan/a.rs"), "// a\n").unwrap();
@@ -67,6 +75,8 @@ fn setup_bare_fixture(plan_toml: &str) -> BareFixture {
 
     git(tmp.path(), &["clone", &bare_str, clone_a.to_str().unwrap()]);
     git(tmp.path(), &["clone", &bare_str, clone_b.to_str().unwrap()]);
+    git(&clone_a, &["config", "core.autocrlf", "false"]);
+    git(&clone_b, &["config", "core.autocrlf", "false"]);
 
     BareFixture {
         _tmp: tmp,
@@ -499,4 +509,20 @@ fn t2_check_diff_enforces_owned_paths_including_spaces() {
     let bad = check_diff(&wt, "origin/master..HEAD", None, None, None).expect("check_diff bad");
     assert!(!bad.ok);
     assert_eq!(bad.violations, vec!["crates/cli/src/b.rs"]);
+
+    // A rename out of an unowned path reports both sides: the deleted old path is a violation too.
+    git(
+        &wt,
+        &["mv", "crates/cli/src/b.rs", "crates/cli/src/plan/moved.rs"],
+    );
+    git(&wt, &["commit", "-m", "move unowned file into owned dir"]);
+    let moved = check_diff(&wt, "HEAD~1..HEAD", None, None, None).expect("check_diff rename");
+    assert!(
+        !moved.ok,
+        "rename source must count: {:?}",
+        moved.changed_files
+    );
+    assert!(moved
+        .violations
+        .contains(&"crates/cli/src/b.rs".to_string()));
 }

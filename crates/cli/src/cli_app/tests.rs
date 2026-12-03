@@ -1777,6 +1777,25 @@ fn test_plan_lease_and_check_diff_subcommands_parse_cleanly() {
 }
 
 #[test]
+fn workers_json_enrichment_extracts_usable_vram_mb_from_master_tag() {
+    let caps = rusty_grid_core::WorkerCapabilities::new("mac", 8, 32_768, true, false, None)
+        .with_vram_mb(Some(21_845))
+        .with_tags(vec![
+            "os:macos".into(),
+            "opt:unified-vram".into(),
+            "opt:usable-vram-mb=9216".into(),
+            "link:TCP/LAN".into(),
+        ]);
+    let enriched = super::tasks::enrich_listed_worker_json(&caps);
+    assert_eq!(enriched["vram_mb"], 21_845);
+    assert_eq!(enriched["usable_vram_mb"], 9_216);
+
+    let plain = rusty_grid_core::WorkerCapabilities::new("cpu", 4, 8_192, false, false, None);
+    let enriched_plain = super::tasks::enrich_listed_worker_json(&plain);
+    assert!(enriched_plain.get("usable_vram_mb").is_none());
+}
+
+#[test]
 fn bug36_submit_and_shard_parse_wait_secs_flag() {
     let default_submit = submit_args(&["--wait", "--", "true"]);
     assert_eq!(default_submit.wait_secs, None);
