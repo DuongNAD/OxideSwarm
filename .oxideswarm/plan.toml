@@ -221,7 +221,7 @@ owned_paths = [
 verify = ["ci-linux", "ci-macos", "ci-windows"]
 hours = 2
 person = "DuongNAD"
-notes = "PR #483 (win2/team-5-pr-body-generator, merged ahead of #485)."
+notes = "Merged PR #483 (win2/team-5-pr-body-generator)."
 
 [[task]]
 id = "BUG-45"
