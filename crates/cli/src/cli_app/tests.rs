@@ -1700,6 +1700,55 @@ fn test_ax3_streaming_utf8_decoder_and_tail_slicing() {
 }
 
 #[test]
+fn test_plan_cli_subcommands_parse_cleanly() {
+    let check_cli = Cli::try_parse_from([
+        "oxideswarm",
+        "plan",
+        "check",
+        "--plan",
+        "custom.toml",
+        "--json",
+    ])
+    .expect("parse plan check");
+    let Commands::Plan(check_args) = check_cli.command else {
+        panic!("expected Plan");
+    };
+    let crate::plan::PlanSubcommand::Check { plan, json } = check_args.command else {
+        panic!("expected Check");
+    };
+    assert_eq!(plan.as_deref(), Some(std::path::Path::new("custom.toml")));
+    assert!(json);
+
+    let status_cli = Cli::try_parse_from([
+        "oxideswarm",
+        "plan",
+        "status",
+        "--repo",
+        ".",
+        "--base",
+        "master",
+        "--json",
+    ])
+    .expect("parse plan status");
+    let Commands::Plan(status_args) = status_cli.command else {
+        panic!("expected Plan");
+    };
+    let crate::plan::PlanSubcommand::Status {
+        plan,
+        repo,
+        base,
+        json,
+    } = status_args.command
+    else {
+        panic!("expected Status");
+    };
+    assert!(plan.is_none());
+    assert_eq!(repo.as_deref(), Some(std::path::Path::new(".")));
+    assert_eq!(base.as_deref(), Some("master"));
+    assert!(json);
+}
+
+#[test]
 fn workers_json_enrichment_extracts_usable_vram_mb_from_master_tag() {
     let caps = rusty_grid_core::WorkerCapabilities::new("mac", 8, 32_768, true, false, None)
         .with_vram_mb(Some(21_845))
