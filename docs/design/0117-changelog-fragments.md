@@ -57,17 +57,18 @@ Each PR adds one regular file `changelog.d/<pr-or-item>.md` (lowercase ASCII mat
 ## Test plan
 
 - `python scripts/assemble_changelog.py --check` (0 fragments in repo cleanly accepted)
-- `python tests/test_changelog_fragments.py` (unit tests for parsing, error diagnostics, deterministic ordering, `--dry-run`, `--apply` fragment cleanup, `--unreleased`, and preservation of `[0.4.7]` and older entries)
-- `python tests/test_m1_challenger_hygiene.py` (`6/6` including `test_changelog_fragments_valid`)
+- `python tests/test_m1_challenger_hygiene.py` (`12/12` including `test_changelog_fragments_valid` and `ChangelogFragmentAssemblerTests` covering parsing, error diagnostics, deterministic ordering, `--dry-run`, `--apply` fragment cleanup, `--unreleased`, and preservation of `[0.4.7]` and older entries)
+- `cargo test --locked -j 2 -p rusty_grid_master --lib test_every_non_rust_file_in_tests_is_named_by_a_runner` (`1/1`)
 - `cargo test --locked -j 2 -p rusty_grid_cli --test e2e_opaque_suite f2_t` (`11/11` including `f2_t1_python_hygiene_suite_passes`)
 
 ## Work items
 
 | ID | Item | Files | Done when | Status |
 |---|---|---|---|---|
-| CHG-1 | Changelog fragments under `changelog.d/`, assembler script, hygiene check, and unit tests | `docs/design/0117-changelog-fragments.md`, `changelog.d/README.md`, `scripts/assemble_changelog.py`, `tests/test_changelog_fragments.py`, `tests/test_m1_challenger_hygiene.py` | Unit tests + hygiene + `f2_t` pass cleanly in this Draft PR | Partial (Draft proposal) |
+| CHG-1 | Changelog fragments under `changelog.d/`, assembler script, hygiene check, and unit tests | `docs/design/0117-changelog-fragments.md`, `changelog.d/README.md`, `scripts/assemble_changelog.py`, `tests/test_m1_challenger_hygiene.py` | Unit tests + hygiene + `manifest_tests` + `f2_t` pass cleanly in this Draft PR | Partial (Draft proposal) |
 | CHG-2 | Update `CLAUDE.md`, `docs/guides/cut-a-release.md`, and optional CI transition check | `CLAUDE.md`, `docs/guides/cut-a-release.md` | Coordinator approves D3 open questions and follow-up PR updates agent/release docs | Planned |
 
 ## Status log
 
 - 2026-12-02: Draft design record, `changelog.d/README.md`, `scripts/assemble_changelog.py`, `tests/test_changelog_fragments.py`, and `test_changelog_fragments_valid` hygiene hook created for `CHG-1` (`win2/chg-1-changelog-fragments`).
+- 2026-12-03: Folded `tests/test_changelog_fragments.py` into `ChangelogFragmentAssemblerTests` inside `tests/test_m1_challenger_hygiene.py` and removed the standalone `tests/` script so `manifest_tests::test_every_non_rust_file_in_tests_is_named_by_a_runner` passes without altering `.github/workflows/ci.yml`.
