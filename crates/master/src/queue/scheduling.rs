@@ -481,7 +481,7 @@ impl TaskQueue {
 
             let sequence = inner.next_sequence;
             let now_instant = Instant::now();
-            let now_epoch = Utc::now().timestamp() as u64;
+            let now_epoch = crate::now_utc_secs();
             inner.next_sequence += 1;
 
             let ack = if inner.store.is_some() {
