@@ -30,6 +30,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Agent Mesh process-group & chunk sequence guards (`crates/agent_mesh/src/executor.rs`, `protocol.rs`, `D6`): `safe_unix_pgid` validates `i32::try_from(pgid)` and `pgid > 0` before calling `libc::killpg` (preventing `0` or `i32`-wrapping casts to `libc::pid_t`), and multi-chunk `DataPayload` construction saturates `sequence_number` via `u32::try_from(idx).unwrap_or(u32::MAX)` consistently with `total_chunks`.
 
 ### Tests and benchmarks
+- Loopback `reqwest` test clients (`TEST-108`): added `.no_proxy()` to all loopback HTTP test clients in `rusty_grid_master`, `agent_mesh`, and `tests/` so `cargo test` and `oxideswarm verify` do not route `http://127.0.0.1:<port>` requests through an inherited `HTTP_PROXY` when `NO_PROXY` is unset.
 - Endurance soak probe and output `--wait-secs` budget (`TEST-106`): `benchmarks/endurance/endurance.py` now passes explicit `--wait-secs 240` (`SOAK_PROBE_WAIT_SECS`, subprocess timeout `270 s`) on soak probes (`--timeout-secs 60`) and `--wait-secs 660` (`SOAK_OUTPUT_WAIT_SECS`, subprocess timeout `690 s`) on soak output tasks (`--timeout-secs 600`) — and bumps `T8` concurrent-upload subprocess timeout to `150 s` — so probes queued behind the full-scale simultaneous `worker_kill` (`60 s`) + `link_cut` (`30 s`) + `queue_burst` (`80` tasks) fault at `t = 3600 s` / `10800 s` no longer hit `BUG-36`'s `65 s` default client wait budget and fail `1_accounting` (`tests/test_endurance_harness.py`).
 
 ## [0.4.7] - 2026-12-02
