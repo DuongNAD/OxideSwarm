@@ -4223,6 +4223,124 @@ public class Program {
             )
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_windows_usb_external_bus_detection_and_cmd_launchers(self):
+        # USB-1 (design 0053): refuse UASP/Thunderbolt/SD/MMC/virtual external disks even when
+        # legacy Win32_DiskDrive.InterfaceType reports SCSI, and exercise the Windows .cmd
+        # launchers as a standard user (no secrets/tokens).
+        install_ps1 = read(os.path.join(ROOT, "packaging", "usb", "install.ps1"))
+        for needle in (
+            "function Test-ExternalDiskReason",
+            "function Get-DriveBusType",
+            "Root\\Microsoft\\Windows\\Storage",
+            "MSFT_Partition",
+            "MSFT_Disk",
+            "MediaType",
+            "BusType",
+        ):
+            self.assertIn(needle, install_ps1)
+
+        if not (IS_WINDOWS and shutil.which("powershell")):
+            return
+
+        ps_env = {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}
+        tmp = os.path.realpath(tempfile.mkdtemp(prefix="ox_win_usb1_bus_"))
+        try:
+            # 1. Unit-test AST-extracted Test-ExternalDiskReason and Get-DriveBusType (non-elevated).
+            src_ps1 = os.path.join(ROOT, "packaging", "usb", "install.ps1").replace("'", "''")
+            driver = os.path.join(tmp, "usb_bus_test.ps1")
+            script = f"""
+$ErrorActionPreference = 'Stop'
+$tokens = $null; $errs = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile('{src_ps1}', [ref]$tokens, [ref]$errs)
+if ($errs -and $errs.Count -gt 0) {{ throw "parse failed: $($errs | Out-String)" }}
+$wanted = @('Test-ExternalDiskReason', 'Get-DriveBusType')
+$funcs = $ast.FindAll({{ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $wanted -contains $n.Name }}, $true)
+if ($funcs.Count -ne $wanted.Count) {{ throw "expected $($wanted.Count) functions, found $($funcs.Count)" }}
+foreach ($fn in $funcs) {{ . ([scriptblock]::Create($fn.Extent.Text)) }}
+
+# UASP USB enclosure reporting SCSI in Win32_DiskDrive.InterfaceType must be refused via Storage BusType=7.
+$r = Test-ExternalDiskReason 'D:\\' 'SCSI' 'Fixed hard disk media' 7
+if (-not $r -or $r -notmatch 'USB') {{ throw "UASP BusType=7 not refused: '$r'" }}
+$r = Test-ExternalDiskReason 'D:\\' 'SCSI' 'Fixed hard disk media' 'USB'
+if (-not $r -or $r -notmatch 'USB') {{ throw "BusType='USB' not refused: '$r'" }}
+
+# Thunderbolt / eSATA external enclosure reporting NVMe/SCSI + External MediaType must be refused.
+$r = Test-ExternalDiskReason 'D:\\' 'SCSI' 'External hard disk media' 17
+if (-not $r -or $r -notmatch 'external') {{ throw "External MediaType not refused: '$r'" }}
+$r = Test-ExternalDiskReason 'D:\\' 'SCSI' 'Removable Media' 11
+if (-not $r -or $r -notmatch 'external|removable') {{ throw "Removable MediaType not refused: '$r'" }}
+
+# Other removable/external/virtual Storage bus types (1394=4, SD=12, MMC=13, FileBackedVirtual=15).
+foreach ($bt in @(4, 12, 13, 15, '1394', 'SD', 'MMC', 'FileBackedVirtual')) {{
+    $r = Test-ExternalDiskReason 'D:\\' 'SCSI' 'Fixed hard disk media' $bt
+    if (-not $r) {{ throw "BusType=$bt was not refused" }}
+}}
+
+# Legacy WMI fallback when Storage BusType is unavailable.
+$r = Test-ExternalDiskReason 'D:\\' 'USB' $null $null
+if (-not $r -or $r -notmatch 'USB') {{ throw "Legacy InterfaceType=USB not refused: '$r'" }}
+
+# Internal fixed disks (NVMe=17, SATA=11, SAS=10, RAID=8, Spaces=16, unknown fallback $null) pass.
+foreach ($bt in @(17, 11, 10, 8, 16, 'NVMe', 'SATA', 'SAS', 'RAID', 'Spaces', $null)) {{
+    $r = Test-ExternalDiskReason 'E:\\' 'SCSI' 'Fixed hard disk media' $bt
+    if ($r) {{ throw "Internal fixed disk BusType=$bt unexpectedly refused: '$r'" }}
+}}
+
+# Live standard-user Storage WMI probe on SystemDrive must not throw.
+$sysDrive = if ($env:SystemDrive) {{ $env:SystemDrive }} else {{ 'C:' }}
+$liveBus = Get-DriveBusType $sysDrive
+Write-Output "LIVE_SYS_BUS=$liveBus"
+Write-Output 'USB_BUS_OK'
+"""
+            with open(driver, "w", encoding="utf-8", newline="\r\n") as f:
+                f.write(script)
+            res = subprocess.run(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", driver],
+                env=ps_env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout)
+            self.assertIn("USB_BUS_OK", res.stdout)
+
+            # 2. Standard-user execution of the three Windows .cmd launchers (choosing N to eject).
+            kit_dir = os.path.join(tmp, "cmd_kit")
+            os.makedirs(kit_dir, exist_ok=True)
+            for name in ("Install OxideSwarm.cmd", "Update OxideSwarm.cmd", "Uninstall OxideSwarm.cmd"):
+                shutil.copyfile(os.path.join(ROOT, "packaging", "usb", name), os.path.join(kit_dir, name))
+            inv_log = os.path.join(tmp, "cmd_invocations.log")
+            for stub_name in ("install.ps1", "uninstall.ps1"):
+                with open(os.path.join(kit_dir, stub_name), "w", encoding="utf-8", newline="\r\n") as f:
+                    f.write(
+                        f"Add-Content -LiteralPath '{inv_log.replace(chr(39), chr(39)*2)}' "
+                        f"-Value ('{stub_name}:' + ($args -join ' '))\r\n"
+                        "$code = if ($env:FAKE_STUB_EXIT) { [int]$env:FAKE_STUB_EXIT } else { 0 }\r\n"
+                        "exit $code\r\n"
+                    )
+
+            cases = [
+                ("Install OxideSwarm.cmd", ["-NoAutostart"], "install.ps1:-NoAutostart", 0),
+                ("Install OxideSwarm.cmd", ["-NoAutostart"], "install.ps1:-NoAutostart", 7),
+                ("Update OxideSwarm.cmd", ["-NoGpu"], "install.ps1:-Update -NoGpu", 0),
+                ("Update OxideSwarm.cmd", ["-NoGpu"], "install.ps1:-Update -NoGpu", 7),
+                ("Uninstall OxideSwarm.cmd", ["-Yes"], "uninstall.ps1:-Yes", 0),
+                ("Uninstall OxideSwarm.cmd", ["-Yes"], "uninstall.ps1:-Yes", 7),
+            ]
+            for cmd_name, extra_args, expected_line, exit_code in cases:
+                if os.path.exists(inv_log):
+                    os.remove(inv_log)
+                cmd_path = os.path.join(kit_dir, cmd_name)
+                run_env = dict(ps_env, FAKE_STUB_EXIT=str(exit_code))
+                proc = subprocess.run(
+                    ["cmd.exe", "/c", cmd_path] + extra_args,
+                    cwd=kit_dir, env=run_env, input="N\r\n\r\n",
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30,
+                )
+                self.assertEqual(proc.returncode, exit_code, f"{cmd_name} rc={proc.returncode} out={proc.stdout}")
+                self.assertIn("Eject the stick", proc.stdout, f"{cmd_name} out={proc.stdout}")
+                self.assertEqual(read(inv_log).strip(), expected_line, f"{cmd_name} log")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
     def test_windows_ci_feat3_dedup_cannot_drop_step7_or_new_tests(self):
         ci_text = read(os.path.join(ROOT, ".github", "workflows", "ci.yml"))
         step7_marker = "- name: Windows AppContainer isolation tests (--test-threads=1 --nocapture)"

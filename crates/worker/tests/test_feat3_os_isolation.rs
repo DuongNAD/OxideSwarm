@@ -3174,11 +3174,8 @@ mod windows {
         for (k, v) in extra_env {
             env.insert((*k).into(), (*v).into());
         }
-        let capped_timeout = if timeout_secs == 60 {
-            35
-        } else {
-            timeout_secs.min(90)
-        };
+        // Respect the caller's hang-guard timeout (TEST-104): an earlier `60 -> 35` clamp cut
+        // slow PowerShell AppContainer cold starts short on starved CI runners.
         Task::new(
             TaskSpec::Command {
                 program: r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".into(),
@@ -3192,7 +3189,7 @@ mod windows {
                 working_dir: None,
                 stdin: None,
             },
-            TaskRequirements::generic(1, capped_timeout),
+            TaskRequirements::generic(1, timeout_secs),
         )
     }
 
@@ -3206,11 +3203,7 @@ mod windows {
         for (k, v) in extra_env {
             env.insert((*k).into(), (*v).into());
         }
-        let capped_timeout = if timeout_secs == 60 {
-            35
-        } else {
-            timeout_secs.min(90)
-        };
+        // Respect the caller's hang-guard timeout (TEST-104).
         Task::new(
             TaskSpec::Command {
                 program: r"C:\Windows\System32\cmd.exe".into(),
@@ -3219,7 +3212,7 @@ mod windows {
                 working_dir: None,
                 stdin: None,
             },
-            TaskRequirements::generic(1, capped_timeout),
+            TaskRequirements::generic(1, timeout_secs),
         )
     }
 
@@ -4575,6 +4568,7 @@ foreach ($wellKnown in @('openssh-ssh-agent', 'docker_engine')) {
         let script = format!(
             r#"{WIN_CSHARP_HELPER}
 [Console]::Out.WriteLine('TASK_STARTED')
+[Console]::Out.WriteLine('TASK_STARTED_MS=' + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())
 Compile-CSharp @"
 using System;
 using System.Runtime.InteropServices;
@@ -4665,16 +4659,36 @@ try {{
             ("SECRET_ADDR", secret_addr.as_str()),
             ("SECRET_LEN", secret_len.as_str()),
         ];
+        let report_timing = |label: &str, t0_epoch_ms: i128, elapsed: Duration, got: &[String]| {
+            let to_started_ms = got
+                .iter()
+                .find_map(|l| l.strip_prefix("TASK_STARTED_MS="))
+                .and_then(|v| v.trim().parse::<i128>().ok())
+                .map(|ts| ts.saturating_sub(t0_epoch_ms).max(0))
+                .unwrap_or(-1);
+            eprintln!(
+                "[timing] test_a_task_cannot_signal_or_inspect_foreign_processes ({label}): to_task_started={to_started_ms}ms total={}ms",
+                elapsed.as_millis()
+            );
+        };
         for level in [IsolationLevel::Fs, IsolationLevel::FsNet] {
             let rig = Rig::new(level, false);
+            let t0_epoch_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as i128;
+            let started = Instant::now();
             let result = rig
                 .runner
                 .execute_task(&win_task(&rig, &script, &envs, 60), None, None)
                 .await;
+            let elapsed = started.elapsed();
             let got = lines(&result);
+            report_timing(&level.to_string(), t0_epoch_ms, elapsed, &got);
             assert!(
                 got.contains(&"TASK_STARTED".to_string()),
-                "{level}: task did not start: {got:?} (stderr: {})",
+                "{level}: task did not start after {}ms: {got:?} (stderr: {})",
+                elapsed.as_millis(),
                 result.stderr_str()
             );
             assert!(
@@ -4703,14 +4717,21 @@ try {{
 
         // Control (`off`): can ReadProcessMemory on worker, open worker handle, and terminate victim.
         let control_rig = Rig::new(IsolationLevel::Off, false);
+        let t0_epoch_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i128;
+        let started = Instant::now();
         let control = control_rig
             .runner
             .execute_task(&win_task(&control_rig, &script, &envs, 60), None, None)
             .await;
+        let elapsed = started.elapsed();
         let _ = victim.kill();
         let _ = victim.wait();
         std::hint::black_box(&secret_bytes);
         let control_got = lines(&control);
+        report_timing("off", t0_epoch_ms, elapsed, &control_got);
         assert!(
             control_got.contains(&"TASK_STARTED".to_string())
                 && control_got.contains(&"RPM_LEAK=WORKER-MEM-SECRET-feat3c".to_string())
