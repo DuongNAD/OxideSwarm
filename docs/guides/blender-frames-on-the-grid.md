@@ -196,7 +196,7 @@ Pass `--cycles-device CUDA` (or `METAL` on macOS workers) if OptiX is not availa
 
 ### 5. Fan out an animation across workers with `oxideswarm shard`
 
-Use `oxideswarm shard --count 2` to split frames `1..6` across two workers (`shard-01` renders `[1, 3, 5]` and `shard-02` renders `[2, 4, 6]`). Each shard runs inside its own AppContainer sandbox (`crates/worker/src/isolation/windows/mod.rs`), writes `renders/frame_####.png`, and returns its PNGs under `.\out-shard\<shard_slug>\renders\` ([sharded-runs.md](sharded-runs.md), [reference.md](../reference.md#oxideswarm-shard-flags)).
+Use `oxideswarm shard --count 2` to split frames `1..6` across two workers (`shard-01` renders `[1, 3, 5]` and `shard-02` renders `[2, 4, 6]`). Each shard runs inside its own AppContainer sandbox (`crates/worker/src/isolation/windows/mod.rs`), writes `renders/frame_####.png`, and returns its PNGs under `.\out-shard\<shard_slug>\renders\` ([sharded-runs.md](sharded-runs.md), [reference.md](../reference.md#command-line-reference)).
 
 On the client machine (PowerShell):
 
