@@ -1787,10 +1787,16 @@ none needs a design record of its own.
   - Step 4: every `uses:` names a full commit with its tag in a comment; Dependabot already had the
     `github-actions` ecosystem.
   - Step 5: `.github/workflows/scorecard.yml` (weekly, pushes to `master`, SARIF to code scanning,
-    results published) and its badge. It runs on the default branch only, so it has not run yet:
-    its first run is the push of the merge.
-  - Owner (step 6): make `cargo deny` a required check once it is green on `master`, and fill in
-    the OpenSSF Best Practices questionnaire.
+    results published) and its badge.
+  - **2026-12-02 verification (`master`):** `Scorecard analysis` and `cargo deny` both run and pass on
+    `master` (at `2996b363`: Scorecard run `46894380634`, job `143506705902`; `cargo deny` run
+    `46894380689`, job `143506708720`; and at `2f480454`: Scorecard run `46813434483` and `cargo deny`
+    run `46813434424`, job `143229083701`). Following `#540` (`7e4c7eef`), `cargo deny` is gated inside
+    the `ci required` check; [openssf-best-practices-checklist.md](guides/openssf-best-practices-checklist.md)
+    (`#547`) maps repository evidence to the Passing-level criteria for Step 6.
+  - Owner (step 6): fill in the OpenSSF Best Practices questionnaire using
+    [openssf-best-practices-checklist.md](guides/openssf-best-practices-checklist.md) and add the badge
+    to `README.md`.
 
 ### LV-10: Citation file and a DOI per release
 
