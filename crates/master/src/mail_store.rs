@@ -521,7 +521,11 @@ fn parse_journal(path: &Path, bytes: &[u8], snapshot_generation: u64) -> GridRes
         }
         let len = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
         let chk = u32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap());
-        if chk != len_check(len) || len as usize > MAX_FRAME_SIZE {
+        let len_usize = usize::try_from(len).ok();
+        let end_opt = len_usize
+            .filter(|&n| n <= MAX_FRAME_SIZE)
+            .and_then(|n| off.checked_add(FRAME_HEADER_LEN)?.checked_add(n));
+        if chk != len_check(len) || end_opt.is_none() {
             if scan_valid_frame_follows(bytes, off + 1) {
                 return Err(GridError::Storage(format!(
                     "{} is corrupt at byte {off}; refusing to open",
@@ -531,7 +535,7 @@ fn parse_journal(path: &Path, bytes: &[u8], snapshot_generation: u64) -> GridRes
             out.truncated_tail = true;
             break;
         }
-        let end = off + FRAME_HEADER_LEN + len as usize;
+        let end = end_opt.unwrap();
         if end > total {
             out.truncated_tail = true;
             break;
