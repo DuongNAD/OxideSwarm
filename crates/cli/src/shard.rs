@@ -225,22 +225,25 @@ pub fn spread_shards_swrr(
         return Err("cannot spread shards across zero eligible workers".to_string());
     }
 
-    let weights: Vec<i64> = eligible.iter().map(|w| w.slots.max(1) as i64).collect();
-    let total_weight: i64 = weights.iter().sum();
-    let mut current_weight = vec![0i64; eligible.len()];
+    let weights: Vec<i128> = eligible
+        .iter()
+        .map(|w| i128::try_from(w.slots.max(1)).unwrap_or(i128::from(u64::MAX)))
+        .collect();
+    let total_weight: i128 = weights.iter().fold(0i128, |acc, &w| acc.saturating_add(w));
+    let mut current_weight = vec![0i128; eligible.len()];
     let mut assignments = Vec::with_capacity(count);
 
     for index in 1..=count {
         let mut best_k = 0usize;
-        let mut best_val = i64::MIN;
+        let mut best_val = i128::MIN;
         for (k, weight) in weights.iter().enumerate() {
-            current_weight[k] += *weight;
+            current_weight[k] = current_weight[k].saturating_add(*weight);
             if current_weight[k] > best_val {
                 best_val = current_weight[k];
                 best_k = k;
             }
         }
-        current_weight[best_k] -= total_weight;
+        current_weight[best_k] = current_weight[best_k].saturating_sub(total_weight);
 
         let chosen = &eligible[best_k];
         let placement = base_placement.clone();
@@ -2926,6 +2929,64 @@ mod tests {
                 Some(a.worker_target_key.as_str())
             );
         }
+    }
+
+    #[test]
+    fn test_swrr_spread_handles_huge_slots_without_wrap_or_overflow() {
+        let mk_eligible = |id_num: u128, name: &str, slots: usize| EligibleWorker {
+            id: Some(Uuid::from_u128(id_num)),
+            name: name.to_string(),
+            target_key: name.to_string(),
+            slots,
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            nextest_version: None,
+            has_cargo_nextest: false,
+            has_cargo: true,
+        };
+
+        // Case 1: usize::MAX wrapped to -1i64 under `as i64`, starving the second worker.
+        let pair_max = vec![
+            mk_eligible(1, "w-a", usize::MAX),
+            mk_eligible(2, "w-b", usize::MAX),
+        ];
+        let max_assignments = spread_shards_swrr(4, &pair_max, &Placement::default()).unwrap();
+        assert_eq!(
+            max_assignments
+                .iter()
+                .filter(|a| a.worker_name == "w-a")
+                .count(),
+            2
+        );
+        assert_eq!(
+            max_assignments
+                .iter()
+                .filter(|a| a.worker_name == "w-b")
+                .count(),
+            2
+        );
+
+        // Case 2: summing two i64::MAX weights overflowed `i64`.
+        let half_max = usize::try_from(i64::MAX).unwrap();
+        let pair_i64_max = vec![
+            mk_eligible(3, "w-a", half_max),
+            mk_eligible(4, "w-b", half_max),
+        ];
+        let i64_assignments = spread_shards_swrr(4, &pair_i64_max, &Placement::default()).unwrap();
+        assert_eq!(
+            i64_assignments
+                .iter()
+                .filter(|a| a.worker_name == "w-a")
+                .count(),
+            2
+        );
+        assert_eq!(
+            i64_assignments
+                .iter()
+                .filter(|a| a.worker_name == "w-b")
+                .count(),
+            2
+        );
     }
 
     #[test]

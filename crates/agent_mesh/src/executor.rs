@@ -374,10 +374,11 @@ impl CommandExecutor {
 
         #[cfg(unix)]
         {
-            if let Some(pgid) = process_group_id {
-                // SAFETY: killpg only sends a signal; the id is the process group we created.
+            if let Some(pgid) = process_group_id.and_then(safe_unix_pgid) {
+                // SAFETY: killpg only sends a signal; `safe_unix_pgid` checked `pgid > 0` and
+                // fits in `libc::pid_t` for the process group we created.
                 unsafe {
-                    libc::killpg(pgid as libc::pid_t, libc::SIGKILL);
+                    libc::killpg(pgid, libc::SIGKILL);
                 }
             }
         }
@@ -521,6 +522,14 @@ fn render_capture((bytes, truncated): Capture) -> String {
         ));
     }
     text
+}
+
+/// Validates a `u32` process-group id before passing it to `libc::killpg`, rejecting `0`
+/// (which targets the caller's own process group) and values above `i32::MAX` (which would
+/// wrap to a negative `pid_t`).
+#[cfg(any(unix, test))]
+fn safe_unix_pgid(pgid: u32) -> Option<i32> {
+    i32::try_from(pgid).ok().filter(|&p| p > 0)
 }
 
 #[cfg(test)]
@@ -807,5 +816,14 @@ mod tests {
         assert_eq!(res.status, "success");
         assert_eq!(res.exit_code, 0);
         assert_eq!(res.stdout, "hello");
+    }
+
+    #[test]
+    fn test_safe_unix_pgid_rejects_zero_and_i32_overflow() {
+        assert_eq!(safe_unix_pgid(0), None);
+        assert_eq!(safe_unix_pgid(1), Some(1));
+        assert_eq!(safe_unix_pgid(i32::MAX as u32), Some(i32::MAX));
+        assert_eq!(safe_unix_pgid((i32::MAX as u32) + 1), None);
+        assert_eq!(safe_unix_pgid(u32::MAX), None);
     }
 }

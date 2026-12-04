@@ -12,16 +12,19 @@ pub(super) async fn tool_doctor(state: &McpState, args: &Value) -> ToolCallResul
     let mut options = DoctorOptions::default();
 
     if let Some(exp) = args.get("expect_workers").and_then(Value::as_u64) {
-        options.expect_workers = exp as usize;
+        options.expect_workers = usize::try_from(exp).unwrap_or(usize::MAX);
     }
     if let Some(to) = args.get("timeout_secs").and_then(Value::as_u64) {
         options.probe_timeout = Duration::from_secs(to);
     }
-    if let Some(dim) = args.get("gpu_dim").and_then(Value::as_u64) {
-        options.gpu_dim = dim as u32;
+    if let Some(dim) = match super::parse_optional_u32(args, "gpu_dim") {
+        Ok(v) => v,
+        Err(err) => return err,
+    } {
+        options.gpu_dim = dim;
     }
     if let Some(spread) = args.get("spread_tasks").and_then(Value::as_u64) {
-        options.spread_tasks = Some(spread as usize);
+        options.spread_tasks = Some(usize::try_from(spread).unwrap_or(usize::MAX));
     }
     if let Some(skip_gpu) = args.get("skip_gpu").and_then(Value::as_bool) {
         options.skip_gpu = skip_gpu;
