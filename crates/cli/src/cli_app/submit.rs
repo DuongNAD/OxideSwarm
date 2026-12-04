@@ -1708,7 +1708,7 @@ async fn run_submit_with_secret_inner(
                     _ => ExitCode::SUCCESS,
                 }
             } else if result.exit_code != 0 {
-                ExitCode::from(result.exit_code.min(255) as u8)
+                super::exit_code_from_i32(result.exit_code)
             } else {
                 ExitCode::FAILURE
             }

@@ -2068,3 +2068,14 @@ fn test_worker_d1_contributor_limit_flags_parse() {
     assert!(w.no_gpu_tasks);
     assert!(w.hold_ends_tasks);
 }
+
+#[test]
+fn test_clamp_exit_code_byte_never_wraps_nonzero_to_zero() {
+    assert_eq!(clamp_exit_code_byte(0), 0);
+    assert_eq!(clamp_exit_code_byte(42), 42);
+    assert_eq!(clamp_exit_code_byte(-1), 1);
+    assert_eq!(clamp_exit_code_byte(-256), 1);
+    assert_eq!(clamp_exit_code_byte(256), 255);
+    assert_eq!(clamp_exit_code_byte(i32::MIN), 1);
+    assert_eq!(clamp_exit_code_byte(i32::MAX), 255);
+}

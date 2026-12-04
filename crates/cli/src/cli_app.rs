@@ -1553,14 +1553,7 @@ pub async fn run_cli_with(cli: Cli) -> ExitCode {
         Commands::Members(args) => {
             crate::members_cmd::run_members(args, config_file, secret_opts).await
         }
-        Commands::Mode(args) => {
-            let code = mode_cli::run_mode_cli(args).await;
-            if code == 0 {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::from(code as u8)
-            }
-        }
+        Commands::Mode(args) => exit_code_from_i32(mode_cli::run_mode_cli(args).await),
         Commands::Plan(args) => crate::plan::run_plan_command(args),
         Commands::Verify(args) => {
             crate::verify_gate::run_verify_command(args, config_file, secret_opts).await
@@ -1572,6 +1565,22 @@ pub async fn run_cli_with(cli: Cli) -> ExitCode {
     };
     rusty_grid_core::transport::drain_pending_p2p_client_closes().await;
     exit_code
+}
+
+pub(crate) fn clamp_exit_code_byte(code: i32) -> u8 {
+    if code == 0 {
+        0
+    } else {
+        u8::try_from(code.clamp(1, 255)).unwrap_or(1)
+    }
+}
+
+pub(crate) fn exit_code_from_i32(code: i32) -> ExitCode {
+    if code == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(clamp_exit_code_byte(code))
+    }
 }
 
 /// Resolve a string option across CLI > Env > Config while keeping the name of the source
