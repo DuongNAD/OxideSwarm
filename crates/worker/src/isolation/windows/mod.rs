@@ -19,10 +19,10 @@ mod toolchain;
 
 use super::{HostDirs, IsolationLevel, Jail};
 use acl::{
-    merge_entries_on_path, merge_entries_on_path_unprotected,
+    checked_acl_entry_count, merge_entries_on_path, merge_entries_on_path_unprotected,
     set_protected_dacl_on_single_link_file_if_exists,
 };
-use desktop::{create_per_task_desktop, CloseDesktop};
+use desktop::{create_per_task_desktop, CloseDesktop, ScopedWin32Handle};
 use path::{discover_msvc_details, to_wide};
 use spawn::{
     ensure_process_token_default_dacl_grants_current_user, spawn_with_security_capabilities,
@@ -429,7 +429,8 @@ impl WindowsAppContainerGuard {
             ));
         }
 
-        type SetupOut = (HANDLE, Vec<u16>, Vec<OwnedSid>, Vec<PathBuf>);
+        type SetupOut = (ScopedWin32Handle, Vec<u16>, Vec<OwnedSid>);
+        let mut workspace_dirs_to_restore = Vec::new();
         let setup_res = (|| -> io::Result<SetupOut> {
             let user_sid = OwnedSid::current_user()?;
             let system_sid = OwnedSid::from_well_known(WinLocalSystemSid)?;
@@ -496,7 +497,6 @@ impl WindowsAppContainerGuard {
                 }
             }
 
-            let mut workspace_dirs_to_restore = Vec::new();
             if let Some(ws_root) = jail.workspace_root {
                 let traverse_mask = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
                 if let Some(ws_dir) = jail.sandbox_dir.parent() {
@@ -604,12 +604,6 @@ impl WindowsAppContainerGuard {
                 set_protected_dacl_on_path(jail.sandbox_dir, &sandbox_entries)?;
             }
 
-            // Create a dedicated per-task private Desktop on the worker's non-interactive
-            // Window Station granting `DESKTOP_TASK_MASK` only to `CurrentUser` and this
-            // task's `app_container_sid`. Fail the task if desktop creation fails (N7).
-            let (desktop_handle, desktop_name_wide) =
-                create_per_task_desktop(app_container_sid, run_token)?;
-
             let mut capability_sids = vec![toolchain_sid];
             if jail.level == IsolationLevel::Fs {
                 let net_client = OwnedSid::from_well_known(WinCapabilityInternetClientSid)?;
@@ -618,29 +612,31 @@ impl WindowsAppContainerGuard {
                 capability_sids.push(net_client);
                 capability_sids.push(net_private);
             }
-            Ok((
-                desktop_handle,
-                desktop_name_wide,
-                capability_sids,
-                workspace_dirs_to_restore,
-            ))
+
+            // Create a dedicated per-task private Desktop on the worker's non-interactive
+            // Window Station granting `DESKTOP_TASK_MASK` only to `CurrentUser` and this
+            // task's `app_container_sid`. Fail the task if desktop creation fails (N7).
+            let (desktop_handle, desktop_name_wide) =
+                create_per_task_desktop(app_container_sid, run_token)?;
+
+            Ok((desktop_handle, desktop_name_wide, capability_sids))
         })();
 
-        let (desktop_handle, desktop_name_wide, capability_sids, workspace_dirs_to_restore) =
-            match setup_res {
-                Ok(v) => v,
-                Err(e) => {
-                    // SAFETY: `app_container_sid` is a valid non-null SID from `CreateAppContainerProfile`
-                    // or `DeriveAppContainerSidFromAppContainerName` freed once here because no guard
-                    // is returned; `wide_profile_name` is a live NUL-terminated UTF-16 buffer.
-                    unsafe {
-                        FreeSid(app_container_sid);
-                        let _ = DeleteAppContainerProfile(wide_profile_name.as_ptr());
-                    }
-                    release_worker_prefix_guard(&worker_prefix);
-                    return Err(e);
+        let (desktop_handle, desktop_name_wide, capability_sids) = match setup_res {
+            Ok(v) => v,
+            Err(e) => {
+                restore_workspace_dirs_owner_only(&mut workspace_dirs_to_restore);
+                // SAFETY: `app_container_sid` is a valid non-null SID from `CreateAppContainerProfile`
+                // or `DeriveAppContainerSidFromAppContainerName` freed once here because no guard
+                // is returned; `wide_profile_name` is a live NUL-terminated UTF-16 buffer.
+                unsafe {
+                    FreeSid(app_container_sid);
+                    let _ = DeleteAppContainerProfile(wide_profile_name.as_ptr());
                 }
-            };
+                release_worker_prefix_guard(&worker_prefix);
+                return Err(e);
+            }
+        };
 
         let mut capability_attrs: Vec<SID_AND_ATTRIBUTES> = capability_sids
             .iter()
@@ -650,6 +646,21 @@ impl WindowsAppContainerGuard {
             })
             .collect();
 
+        let capability_count = match checked_acl_entry_count(capability_attrs.len()) {
+            Ok(count) => count,
+            Err(e) => {
+                drop(desktop_handle);
+                restore_workspace_dirs_owner_only(&mut workspace_dirs_to_restore);
+                // SAFETY: `app_container_sid` is a valid non-null SID freed once here on error.
+                unsafe {
+                    FreeSid(app_container_sid);
+                    let _ = DeleteAppContainerProfile(wide_profile_name.as_ptr());
+                }
+                release_worker_prefix_guard(&worker_prefix);
+                return Err(e);
+            }
+        };
+
         let security_capabilities = Box::new(SECURITY_CAPABILITIES {
             AppContainerSid: app_container_sid,
             Capabilities: if capability_attrs.is_empty() {
@@ -657,7 +668,7 @@ impl WindowsAppContainerGuard {
             } else {
                 capability_attrs.as_mut_ptr()
             },
-            CapabilityCount: capability_attrs.len() as u32,
+            CapabilityCount: capability_count,
             Reserved: 0,
         });
 
@@ -665,7 +676,7 @@ impl WindowsAppContainerGuard {
             worker_prefix,
             wide_profile_name,
             app_container_sid,
-            desktop_handle,
+            desktop_handle: desktop_handle.into_raw(),
             desktop_name_wide,
             _capability_sids: capability_sids,
             _capability_attrs: capability_attrs,
@@ -693,45 +704,7 @@ impl WindowsAppContainerGuard {
             return;
         }
         self.cleaned_up = true;
-        if !self.workspace_dirs_to_restore.is_empty() {
-            match (
-                OwnedSid::current_user(),
-                OwnedSid::from_well_known(WinLocalSystemSid),
-                OwnedSid::from_well_known(WinBuiltinAdministratorsSid),
-            ) {
-                (Ok(user_sid), Ok(system_sid), Ok(admins_sid)) => {
-                    let inherit = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
-                    let owner_only_entries = [
-                        explicit_access(user_sid.as_psid(), FILE_ALL_ACCESS, SET_ACCESS, inherit),
-                        explicit_access(system_sid.as_psid(), FILE_ALL_ACCESS, SET_ACCESS, inherit),
-                        explicit_access(admins_sid.as_psid(), FILE_ALL_ACCESS, SET_ACCESS, inherit),
-                    ];
-                    for dir in self.workspace_dirs_to_restore.drain(..) {
-                        if dir.exists() && !is_reparse_point(&dir) {
-                            if let Err(err) = set_protected_dacl_on_path(&dir, &owner_only_entries)
-                            {
-                                tracing::warn!(
-                                    path = %dir.display(),
-                                    error = %err,
-                                    "Failed to restore owner-only DACL on workspace directory during AppContainer cleanup"
-                                );
-                            }
-                        }
-                    }
-                }
-                (u_res, s_res, a_res) => {
-                    for dir in self.workspace_dirs_to_restore.drain(..) {
-                        tracing::warn!(
-                            path = %dir.display(),
-                            user_sid_err = ?u_res.as_ref().err(),
-                            system_sid_err = ?s_res.as_ref().err(),
-                            admins_sid_err = ?a_res.as_ref().err(),
-                            "Failed to resolve owner-only SIDs to restore workspace directory DACL during AppContainer cleanup"
-                        );
-                    }
-                }
-            }
-        }
+        restore_workspace_dirs_owner_only(&mut self.workspace_dirs_to_restore);
         // SAFETY: `desktop_handle` (`CloseDesktop`) and `app_container_sid` (`FreeSid`) are each
         // non-null when freed once and nulled; `wide_profile_name` / moved `wide_name` remains a
         // live NUL-terminated UTF-16 `Vec<u16>` across `DeleteAppContainerProfile`.
@@ -769,6 +742,48 @@ impl WindowsAppContainerGuard {
 impl Drop for WindowsAppContainerGuard {
     fn drop(&mut self) {
         self.cleanup();
+    }
+}
+
+fn restore_workspace_dirs_owner_only(dirs: &mut Vec<PathBuf>) {
+    if dirs.is_empty() {
+        return;
+    }
+    match (
+        OwnedSid::current_user(),
+        OwnedSid::from_well_known(WinLocalSystemSid),
+        OwnedSid::from_well_known(WinBuiltinAdministratorsSid),
+    ) {
+        (Ok(user_sid), Ok(system_sid), Ok(admins_sid)) => {
+            let inherit = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+            let owner_only_entries = [
+                explicit_access(user_sid.as_psid(), FILE_ALL_ACCESS, SET_ACCESS, inherit),
+                explicit_access(system_sid.as_psid(), FILE_ALL_ACCESS, SET_ACCESS, inherit),
+                explicit_access(admins_sid.as_psid(), FILE_ALL_ACCESS, SET_ACCESS, inherit),
+            ];
+            for dir in dirs.drain(..) {
+                if dir.exists() && !is_reparse_point(&dir) {
+                    if let Err(err) = set_protected_dacl_on_path(&dir, &owner_only_entries) {
+                        tracing::warn!(
+                            path = %dir.display(),
+                            error = %err,
+                            "Failed to restore owner-only DACL on workspace directory during AppContainer cleanup"
+                        );
+                    }
+                }
+            }
+        }
+        (u_res, s_res, a_res) => {
+            for dir in dirs.drain(..) {
+                tracing::warn!(
+                    path = %dir.display(),
+                    user_sid_err = ?u_res.as_ref().err(),
+                    system_sid_err = ?s_res.as_ref().err(),
+                    admins_sid_err = ?a_res.as_ref().err(),
+                    "Failed to resolve owner-only SIDs to restore workspace directory DACL during AppContainer cleanup"
+                );
+            }
+        }
     }
 }
 
