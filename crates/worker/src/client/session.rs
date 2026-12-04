@@ -223,33 +223,86 @@ pub(super) async fn lane_writer<W: AsyncWrite + Unpin>(
     mut closing: watch::Receiver<bool>,
     events: mpsc::Sender<Inbound>,
 ) {
+    let mut deferred_live: std::collections::VecDeque<WorkerMessage> =
+        std::collections::VecDeque::new();
+    let mut flush_first: std::collections::VecDeque<WorkerMessage> =
+        std::collections::VecDeque::new();
+
     loop {
-        let msg = match control_rx.try_recv() {
+        let mut msg = match control_rx.try_recv() {
             Ok(msg) => msg,
             Err(_) => {
                 if *closing.borrow() {
                     return;
                 }
-                match data_rx.try_recv() {
-                    Ok(msg) => msg,
-                    Err(_) => {
-                        tokio::select! {
-                            biased;
-                            Some(msg) = control_rx.recv() => msg,
-                            changed = closing.changed() => {
-                                if changed.is_err() {
-                                    return;
+                if let Some(msg) = flush_first.pop_front() {
+                    msg
+                } else {
+                    match data_rx.try_recv() {
+                        Ok(msg) => msg,
+                        Err(_) => {
+                            if let Some(msg) = deferred_live.pop_front() {
+                                msg
+                            } else {
+                                tokio::select! {
+                                    biased;
+                                    Some(msg) = control_rx.recv() => msg,
+                                    changed = closing.changed() => {
+                                        if changed.is_err() {
+                                            return;
+                                        }
+                                        continue;
+                                    }
+                                    Some(msg) = data_rx.recv() => msg,
+                                    Some(msg) = live_rx.recv() => msg,
+                                    else => return,
                                 }
-                                continue;
                             }
-                            Some(msg) = data_rx.recv() => msg,
-                            Some(msg) = live_rx.recv() => msg,
-                            else => return,
                         }
                     }
                 }
             }
         };
+
+        // Keep already-queued live output chunks for a finishing task ahead of its own
+        // `TaskResult` so the Master ingests trailing output before marking the task terminal,
+        // while preserving priority over other tasks' queued live output.
+        if let WorkerMessage::TaskResult { task_id, .. } = &msg {
+            let target_id = *task_id;
+            let mut remaining_deferred =
+                std::collections::VecDeque::with_capacity(deferred_live.len());
+            while let Some(item) = deferred_live.pop_front() {
+                if matches!(item, WorkerMessage::TaskOutputChunk { task_id: tid, .. } if tid == target_id)
+                {
+                    flush_first.push_back(item);
+                } else {
+                    remaining_deferred.push_back(item);
+                }
+            }
+            deferred_live = remaining_deferred;
+
+            for _ in 0..LIVE_SESSION_QUEUE_CAPACITY {
+                match live_rx.try_recv() {
+                    Ok(item) => {
+                        if matches!(item, WorkerMessage::TaskOutputChunk { task_id: tid, .. } if tid == target_id)
+                        {
+                            flush_first.push_back(item);
+                        } else {
+                            if deferred_live.len() >= LIVE_SESSION_QUEUE_CAPACITY {
+                                deferred_live.pop_front();
+                            }
+                            deferred_live.push_back(item);
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+
+            if !flush_first.is_empty() {
+                flush_first.push_back(msg);
+                msg = flush_first.pop_front().expect("non-empty flush_first");
+            }
+        }
         if let Err(e) = writer.send_msg(&msg).await {
             if let ProtocolError::FrameTooLarge { size, max } = e {
                 match msg {

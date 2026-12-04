@@ -102,6 +102,14 @@ struct LiveCluster {
 
 impl LiveCluster {
     async fn spawn(secret_seed: u8, with_worker: bool) -> Self {
+        Self::spawn_with_slots(secret_seed, with_worker, None).await
+    }
+
+    async fn spawn_with_slots(
+        secret_seed: u8,
+        with_worker: bool,
+        max_concurrency: Option<usize>,
+    ) -> Self {
         let secret = ClusterSecret::from_bytes(&[secret_seed; 32]).expect("valid secret");
         let secret_hex = secret.to_hex();
         let blob_dir = tempfile::tempdir().expect("blob dir");
@@ -129,7 +137,7 @@ impl LiveCluster {
 
         if with_worker {
             let sandbox_dir = tempfile::tempdir().expect("sandbox dir");
-            let wcfg = WorkerConfig::new(cluster.master_addr.clone())
+            let mut wcfg = WorkerConfig::new(cluster.master_addr.clone())
                 .with_no_battery(true)
                 .with_name("worker-ax3-e2e")
                 .with_cluster_secret(cluster.secret.clone())
@@ -137,26 +145,37 @@ impl LiveCluster {
                 .with_ram_mb(4096)
                 .with_sandbox_base_dir(sandbox_dir.path())
                 .with_redirection_portal(false);
+            if let Some(slots) = max_concurrency {
+                wcfg = wcfg.with_max_concurrency(slots);
+            }
             cluster._dirs.push(sandbox_dir);
             let mut client = WorkerClient::new(wcfg);
             let (tx, rx) = watch::channel(false);
             let handle = tokio::spawn(async move {
-                let _ = client.run(rx).await;
+                if let Err(e) = client.run(rx).await {
+                    eprintln!("[LiveCluster worker exit error]: {e}");
+                }
             });
             cluster.workers.push((tx, handle));
 
             let deadline = Instant::now() + Duration::from_secs(10);
+            let mut connected = false;
             while Instant::now() < deadline {
                 if let Ok(workers) = cluster.master.list_workers().await {
                     if workers
                         .iter()
                         .any(|w| w.status != WorkerStatus::Disconnected)
                     {
+                        connected = true;
                         break;
                     }
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
+            assert!(
+                connected,
+                "LiveCluster worker failed to register within 10s"
+            );
         }
 
         cluster
@@ -828,5 +847,463 @@ async fn test_ax3_mcp_2026_07_28_tasks_and_q55_tail_fallback() {
             .unwrap_or("")
             .contains("LIVE_LINE_TWO"),
         "expected final stdout with LIVE_LINE_TWO: {done_body}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_ax3_submit_follow_honors_wait_secs_budget() {
+    // 1-slot worker: task 1 occupies the single slot for ~3s; task 2 has `--timeout-secs 2`
+    // (plenty for its <1s runtime) and `--wait-secs 15` (covers queue + runtime).
+    let cluster = LiveCluster::spawn_with_slots(0x75, true, Some(1)).await;
+    let home = tempfile::tempdir().expect("home dir");
+    let flag_path = home.path().join("hold_slot.flag");
+    let (hold_prog, hold_args) = sentinel_live_command(&flag_path);
+
+    let mut holder = isolated_cli_command(home.path())
+        .args([
+            "submit",
+            "--master",
+            &cluster.master_addr,
+            "--secret",
+            &cluster.secret_hex,
+            "--follow",
+            "--timeout-secs",
+            "30",
+            "--command",
+            hold_prog,
+            "--",
+        ])
+        .args(&hold_args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn slot holder");
+
+    let holder_stdout = holder.stdout.take().expect("holder stdout");
+    let (h_tx, mut h_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let h_reader = tokio::task::spawn_blocking(move || {
+        for line in BufReader::new(holder_stdout).lines().map_while(Result::ok) {
+            let _ = h_tx.send(line);
+        }
+    });
+    let mut holder_running = false;
+    let dl = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < dl {
+        if let Ok(Some(line)) = tokio::time::timeout(Duration::from_millis(200), h_rx.recv()).await
+        {
+            if line.contains("LIVE_LINE_ONE") {
+                holder_running = true;
+                break;
+            }
+        }
+    }
+    assert!(holder_running, "holder task must be occupying the 1 slot");
+
+    // Release the slot after 2.6s (strictly > task 2's `--timeout-secs 2`, well inside `--wait-secs 15`).
+    let flag_release = flag_path.clone();
+    let releaser = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(2600)).await;
+        let _ = std::fs::write(&flag_release, b"go");
+    });
+
+    let follow_out = tokio::task::spawn_blocking({
+        let home_path = home.path().to_path_buf();
+        let addr = cluster.master_addr.clone();
+        let secret_hex = cluster.secret_hex.clone();
+        move || {
+            isolated_cli_command(&home_path)
+                .args([
+                    "submit",
+                    "--master",
+                    &addr,
+                    "--secret",
+                    &secret_hex,
+                    "--follow",
+                    "--timeout-secs",
+                    "2",
+                    "--wait-secs",
+                    "15",
+                    "--type",
+                    "shell",
+                    "--command",
+                    "echo FOLLOW_AFTER_QUEUE",
+                ])
+                .output()
+                .expect("run queued submit --follow")
+        }
+    })
+    .await
+    .expect("join queued submit");
+
+    let _ = releaser.await;
+    let _ = holder.wait();
+    let _ = h_reader.await;
+
+    let stdout_s = String::from_utf8_lossy(&follow_out.stdout);
+    let stderr_s = String::from_utf8_lossy(&follow_out.stderr);
+    assert!(
+        follow_out.status.success(),
+        "submit --follow must honor --wait-secs 15 instead of timing out at --timeout-secs 2; stdout={stdout_s} stderr={stderr_s}"
+    );
+    assert!(
+        stdout_s.contains("FOLLOW_AFTER_QUEUE"),
+        "expected FOLLOW_AFTER_QUEUE in stdout, got: {stdout_s}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_ax3_cancel_while_following_stops_stream_and_kills_tree() {
+    let cluster = LiveCluster::spawn(0x76, true).await;
+    let home = tempfile::tempdir().expect("home dir");
+    let flag_path = home.path().join("never_created.flag");
+    let (prog, cmd_args) = sentinel_live_command(&flag_path);
+
+    let mut submit_child = isolated_cli_command(home.path())
+        .args([
+            "submit",
+            "--master",
+            &cluster.master_addr,
+            "--secret",
+            &cluster.secret_hex,
+            "--follow",
+            "--timeout-secs",
+            "30",
+            "--command",
+            prog,
+            "--",
+        ])
+        .args(&cmd_args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn submit --follow");
+
+    let submit_stdout = submit_child.stdout.take().expect("submit stdout");
+    let (s_tx, mut s_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let s_reader = tokio::task::spawn_blocking(move || {
+        for line in BufReader::new(submit_stdout).lines().map_while(Result::ok) {
+            let _ = s_tx.send(line);
+        }
+    });
+
+    let mut saw_one = false;
+    let dl = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < dl {
+        if let Ok(Some(line)) = tokio::time::timeout(Duration::from_millis(200), s_rx.recv()).await
+        {
+            if line.contains("LIVE_LINE_ONE") {
+                saw_one = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_one,
+        "submit --follow must emit LIVE_LINE_ONE before cancel"
+    );
+
+    let active_tasks = cluster.master.queue().list_tasks().await;
+    assert_eq!(active_tasks.len(), 1);
+    let task_id = active_tasks[0].task_id;
+
+    let mut logs_child = isolated_cli_command(home.path())
+        .args([
+            "logs",
+            &task_id.to_string(),
+            "--master",
+            &cluster.master_addr,
+            "--secret",
+            &cluster.secret_hex,
+            "--follow",
+            "--json",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn logs --follow --json");
+    let logs_stdout = logs_child.stdout.take().expect("logs stdout");
+    let (l_tx, mut l_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let l_reader = tokio::task::spawn_blocking(move || {
+        for line in BufReader::new(logs_stdout).lines().map_while(Result::ok) {
+            let _ = l_tx.send(line);
+        }
+    });
+
+    let mut logs_lines = Vec::new();
+    let mut logs_saw_one = false;
+    let l_dl = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < l_dl {
+        if let Ok(Some(line)) = tokio::time::timeout(Duration::from_millis(200), l_rx.recv()).await
+        {
+            let hit = line.contains("LIVE_LINE_ONE");
+            logs_lines.push(line);
+            if hit {
+                logs_saw_one = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        logs_saw_one,
+        "logs --follow --json must see LIVE_LINE_ONE before cancel; got {logs_lines:?}"
+    );
+
+    // Cancel the running task externally via `oxideswarm cancel`.
+    let cancel_out = isolated_cli_command(home.path())
+        .args([
+            "cancel",
+            &task_id.to_string(),
+            "--master",
+            &cluster.master_addr,
+            "--secret",
+            &cluster.secret_hex,
+        ])
+        .output()
+        .expect("run oxideswarm cancel");
+    assert!(
+        cancel_out.status.success(),
+        "oxideswarm cancel failed: {}",
+        String::from_utf8_lossy(&cancel_out.stderr)
+    );
+
+    // `logs --follow --json` must terminate cleanly with `terminal_status: "Cancelled"`.
+    while let Ok(Some(line)) = tokio::time::timeout(Duration::from_secs(10), l_rx.recv()).await {
+        logs_lines.push(line);
+    }
+    let _ = l_reader.await;
+    let logs_status = logs_child.wait().expect("wait logs after cancel");
+    assert!(
+        logs_status.success(),
+        "logs --follow must exit 0 on terminal task"
+    );
+    let parsed_logs: Vec<Value> = logs_lines
+        .iter()
+        .map(|l| serde_json::from_str(l).expect("valid ndjson"))
+        .collect();
+    assert!(
+        parsed_logs
+            .iter()
+            .any(|v| v["event"] == "end" && v["terminal_status"] == "Cancelled"),
+        "logs --follow --json must report terminal_status='Cancelled', got {parsed_logs:?}"
+    );
+
+    // `submit --follow` must also finish promptly with non-zero exit code (cancelled).
+    let submit_status = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::task::spawn_blocking(move || submit_child.wait().expect("wait submit after cancel")),
+    )
+    .await
+    .expect("submit --follow must exit promptly on cancel")
+    .expect("join submit wait");
+    let _ = s_reader.await;
+    assert!(
+        !submit_status.success(),
+        "cancelled submit --follow must exit non-zero"
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_ax3_windows_appcontainer_live_pipe_and_partial_line_flush() {
+    if rusty_grid_worker::isolation::windows::OwnedSid::oxideswarm_toolchain().is_err() {
+        assert!(
+            std::env::var_os("RUSTY_GRID_REQUIRE_APPCONTAINER").is_none(),
+            "AppContainer required (RUSTY_GRID_REQUIRE_APPCONTAINER) but unavailable"
+        );
+        eprintln!("skipped: AppContainer unavailable on this Windows host");
+        return;
+    }
+
+    let cluster = LiveCluster::spawn(0x77, false).await;
+    let home = tempfile::tempdir().expect("home dir");
+    let sb_dir = home.path().join(".oxideswarm").join("sandboxes");
+    let empty_cargo = home.path().join("cargo_home");
+    let empty_rustup = home.path().join("rustup_home");
+    std::fs::create_dir_all(&sb_dir).expect("create sandbox dir");
+    std::fs::create_dir_all(&empty_cargo).expect("create cargo dir");
+    std::fs::create_dir_all(&empty_rustup).expect("create rustup dir");
+    let secret_file = home.path().join("cluster.secret");
+    std::fs::write(&secret_file, format!("{}\n", cluster.secret_hex)).expect("write secret file");
+
+    // Spawn a real `oxideswarm worker --isolation fs` with isolated empty toolchain dirs so
+    // AppContainer setup runs in milliseconds without touching host `~/.cargo` or `~/.oxideswarm`.
+    let mut worker_child = isolated_cli_command(home.path())
+        .env("CARGO_HOME", &empty_cargo)
+        .env("RUSTUP_HOME", &empty_rustup)
+        .env("RUSTY_GRID_DISABLE_DISCOVERY", "1")
+        .env("RUSTY_GRID_DISABLE_WEB_UI", "1")
+        .env("RUSTY_GRID_NO_BATTERY", "1")
+        .args([
+            "worker",
+            "--master",
+            &cluster.master_addr,
+            "--name",
+            "worker-ax3-appcontainer",
+            "--secret-file",
+        ])
+        .arg(&secret_file)
+        .args([
+            "--isolation",
+            "fs",
+            "--no-portal",
+            "--no-gpu",
+            "--sandbox-base-dir",
+        ])
+        .arg(&sb_dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn oxideswarm worker --isolation fs");
+    let worker_stderr = worker_child.stderr.take().expect("worker stderr");
+    let worker_stderr_task = tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let mut s = String::new();
+        let mut r = worker_stderr;
+        let _ = r.read_to_string(&mut s);
+        s
+    });
+
+    struct KillChildOnDrop(Child);
+    impl Drop for KillChildOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut worker_guard = KillChildOnDrop(worker_child);
+
+    let reg_deadline = Instant::now() + Duration::from_secs(20);
+    let mut worker_ready = false;
+    while Instant::now() < reg_deadline {
+        if let Ok(Some(exit)) = worker_guard.0.try_wait() {
+            let err = worker_stderr_task.await.unwrap_or_default();
+            panic!("AppContainer worker exited early ({exit}): {err}");
+        }
+        if let Ok(workers) = cluster.master.list_workers().await {
+            if workers
+                .iter()
+                .any(|w| w.status != WorkerStatus::Disconnected)
+            {
+                worker_ready = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    if !worker_ready {
+        let _ = worker_guard.0.kill();
+        let _ = worker_guard.0.wait();
+        let err = worker_stderr_task.await.unwrap_or_default();
+        panic!("AppContainer worker (--isolation fs) failed to register within 20s; stderr={err}");
+    }
+
+    // Emits a partial stdout token (no trailing newline) and a stderr line, sleeps 1.2s so the
+    // 100 ms live-flush timer fires on AppContainerChild's tokio::fs::File anonymous pipe, then
+    // finishes the line and exits 0.
+    let ps = "[Console]::Out.Write('APPCONTAINER_PARTIAL_LIVE'); [Console]::Out.Flush(); \
+              [Console]::Error.WriteLine('APPCONTAINER_STDERR_LIVE'); [Console]::Error.Flush(); \
+              Start-Sleep -Milliseconds 1200; \
+              [Console]::Out.WriteLine('_DONE'); [Console]::Out.Flush()";
+
+    let started = Instant::now();
+    let mut submit_child = isolated_cli_command(home.path())
+        .args([
+            "submit",
+            "--master",
+            &cluster.master_addr,
+            "--secret",
+            &cluster.secret_hex,
+            "--follow",
+            "--json",
+            "--timeout-secs",
+            "30",
+            "--command",
+            "powershell.exe",
+            "--",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            ps,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn submit --follow under AppContainer");
+
+    let submit_stdout = submit_child.stdout.take().expect("submit stdout");
+    let submit_stderr = submit_child.stderr.take().expect("submit stderr");
+    let stderr_reader = tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let mut s = String::new();
+        let mut r = submit_stderr;
+        let _ = r.read_to_string(&mut s);
+        s
+    });
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(Instant, String)>();
+    let reader = tokio::task::spawn_blocking(move || {
+        for line in BufReader::new(submit_stdout).lines().map_while(Result::ok) {
+            let _ = tx.send((Instant::now(), line));
+        }
+    });
+
+    let mut partial_at: Option<Instant> = None;
+    let mut done_at: Option<Instant> = None;
+    let mut saw_stderr_live = false;
+    let mut lines = Vec::new();
+    while let Ok(Some((at, line))) = tokio::time::timeout(Duration::from_secs(30), rx.recv()).await
+    {
+        if let Ok(val) = serde_json::from_str::<Value>(&line) {
+            if val["event"] == "output" {
+                let text = val["text"].as_str().unwrap_or("");
+                if val["stream"] == "stdout"
+                    && text.contains("APPCONTAINER_PARTIAL_LIVE")
+                    && partial_at.is_none()
+                {
+                    partial_at = Some(at);
+                }
+                if val["stream"] == "stderr" && text.contains("APPCONTAINER_STDERR_LIVE") {
+                    saw_stderr_live = true;
+                }
+                if val["stream"] == "stdout" && text.contains("_DONE") && done_at.is_none() {
+                    done_at = Some(at);
+                }
+            }
+        }
+        lines.push(line);
+    }
+    let _ = reader.await;
+    let status = submit_child.wait().expect("wait AppContainer submit");
+    let stderr_text = stderr_reader.await.unwrap_or_default();
+    let _ = started;
+    assert!(
+        status.success(),
+        "AppContainer submit --follow must succeed; lines={lines:?} stderr={stderr_text}"
+    );
+    let partial_t = partial_at.unwrap_or_else(|| {
+        panic!("expected live stdout partial chunk APPCONTAINER_PARTIAL_LIVE; lines={lines:?}")
+    });
+    let done_t =
+        done_at.unwrap_or_else(|| panic!("expected final stdout chunk _DONE; lines={lines:?}"));
+    assert!(
+        done_t.saturating_duration_since(partial_t) >= Duration::from_millis(400),
+        "partial line must flush via 100ms timer BEFORE the 1.2s sleep ends (delta={:?}); lines={lines:?}",
+        done_t.saturating_duration_since(partial_t)
+    );
+    assert!(
+        saw_stderr_live,
+        "expected live stderr chunk APPCONTAINER_STDERR_LIVE under AppContainer; lines={lines:?}"
+    );
+    let final_json: Value = serde_json::from_str(lines.last().expect("final json")).expect("json");
+    assert_eq!(
+        final_json["stdout"].as_str().unwrap_or("").trim(),
+        "APPCONTAINER_PARTIAL_LIVE_DONE",
+        "TaskResult stdout must stay byte-for-byte intact under AppContainer live tee: {final_json}"
+    );
+    assert!(
+        final_json["stderr"]
+            .as_str()
+            .unwrap_or("")
+            .contains("APPCONTAINER_STDERR_LIVE"),
+        "TaskResult stderr must stay intact under AppContainer live tee: {final_json}"
     );
 }

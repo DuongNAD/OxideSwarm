@@ -117,6 +117,8 @@ pub(crate) struct LiveChunkEmitter {
     last_attempt: Option<u32>,
     pub received_chunks: bool,
     pub dropped_bytes: u64,
+    pub streamed_stdout_bytes: usize,
+    pub streamed_stderr_bytes: usize,
 }
 
 impl LiveChunkEmitter {
@@ -130,6 +132,8 @@ impl LiveChunkEmitter {
             last_attempt: None,
             received_chunks: false,
             dropped_bytes: 0,
+            streamed_stdout_bytes: 0,
+            streamed_stderr_bytes: 0,
         }
     }
 
@@ -143,6 +147,14 @@ impl LiveChunkEmitter {
     ) {
         self.received_chunks = true;
         self.dropped_bytes = self.dropped_bytes.max(dropped_bytes);
+        match stream {
+            OutputStream::Stdout => {
+                self.streamed_stdout_bytes = self.streamed_stdout_bytes.saturating_add(bytes.len());
+            }
+            OutputStream::Stderr => {
+                self.streamed_stderr_bytes = self.streamed_stderr_bytes.saturating_add(bytes.len());
+            }
+        }
 
         if self.json {
             let text = match stream {

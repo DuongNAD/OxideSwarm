@@ -1225,6 +1225,8 @@ async fn run_submit_with_secret_inner(
     let wait_secs = crate::matrix::resolve_run_wait_secs(args.wait_secs, 1, timeout_secs);
 
     let mut live_stream_clean = false;
+    let mut live_streamed_stdout_bytes = 0usize;
+    let mut live_streamed_stderr_bytes = 0usize;
     let response = if args.follow {
         // Race-free streaming submission (design 0109 D4):
         // 1. Submit with `wait: false` to obtain `TaskSubmitted { task_id }`.
@@ -1254,7 +1256,7 @@ async fn run_submit_with_secret_inner(
                         let _ = ctrl_c_tx.send(true);
                     }
                 });
-                let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
+                let deadline = std::time::Instant::now() + Duration::from_secs(wait_secs);
                 let mut emitter = super::logs::LiveChunkEmitter::new(submitted_id, args.json);
                 let stream_res = super::logs::stream_task_output_live(
                     &master_addr,
@@ -1272,7 +1274,13 @@ async fn run_submit_with_secret_inner(
                     Ok(outcome) => {
                         if outcome.interrupted {
                             emitter.finish_decoders();
-                            send_best_effort_cancel(&mut transport, submitted_id).await;
+                            send_best_effort_cancel(
+                                &mut transport,
+                                &master_addr,
+                                secret.as_ref(),
+                                submitted_id,
+                            )
+                            .await;
                             if args.json {
                                 println!(
                                     "{}",
@@ -1291,7 +1299,7 @@ async fn run_submit_with_secret_inner(
                         if outcome.timed_out {
                             emitter.finish_decoders();
                             let msg = format!(
-                                "Timed out after {timeout_secs}s waiting for task {submitted_id} to complete"
+                                "Timed out after {wait_secs}s waiting for task {submitted_id} to complete"
                             );
                             eprintln!("{msg}");
                             if args.json {
@@ -1328,14 +1336,23 @@ async fn run_submit_with_secret_inner(
                     }
                 }
                 emitter.finish_decoders();
+                live_streamed_stdout_bytes = emitter.streamed_stdout_bytes;
+                live_streamed_stderr_bytes = emitter.streamed_stderr_bytes;
 
                 // Poll `GetTaskResult` until terminal, still honoring `deadline` and `Ctrl+C`.
                 let get_result_msg = ClientMessage::GetTaskResult {
                     task_id: submitted_id,
                 };
+                let mut reconnected_once = false;
                 loop {
                     if *ctrl_c_rx.borrow() {
-                        send_best_effort_cancel(&mut transport, submitted_id).await;
+                        send_best_effort_cancel(
+                            &mut transport,
+                            &master_addr,
+                            secret.as_ref(),
+                            submitted_id,
+                        )
+                        .await;
                         if args.json {
                             println!(
                                 "{}",
@@ -1352,7 +1369,7 @@ async fn run_submit_with_secret_inner(
                     let now = std::time::Instant::now();
                     if now >= deadline {
                         let msg = format!(
-                            "Timed out after {timeout_secs}s waiting for task {submitted_id} to complete"
+                            "Timed out after {wait_secs}s waiting for task {submitted_id} to complete"
                         );
                         eprintln!("{msg}");
                         if args.json {
@@ -1367,17 +1384,35 @@ async fn run_submit_with_secret_inner(
                         }
                         return ExitCode::FAILURE;
                     }
-                    let resp = match exchange(
-                        &mut transport,
-                        &master_addr,
-                        had_secret,
-                        &get_result_msg,
-                        "Failed to fetch task result",
-                    )
-                    .await
-                    {
+                    let resp = match transport.send_msg(&get_result_msg).await {
+                        Ok(()) => match transport.recv_msg::<ClientResponse>().await {
+                            Ok(Some(r)) => Ok(r),
+                            Ok(None) => Err(GridError::ConnectionClosed),
+                            Err(e) => Err(GridError::from(e)),
+                        },
+                        Err(e) => Err(GridError::from(e)),
+                    };
+                    let resp = match resp {
                         Ok(r) => r,
-                        Err(code) => return code,
+                        Err(e) => {
+                            // A long live stream can let the idle submit socket time out (e.g.
+                            // over QUIC/P2P); reconnect once before failing `GetTaskResult`.
+                            if !reconnected_once {
+                                reconnected_once = true;
+                                if let Ok(fresh) =
+                                    connect_master(&master_addr, secret.as_ref()).await
+                                {
+                                    transport = fresh;
+                                    continue;
+                                }
+                            }
+                            return report_master_failure(
+                                &master_addr,
+                                had_secret,
+                                "Failed to fetch task result",
+                                &e,
+                            );
+                        }
                     };
                     match resp {
                         ClientResponse::TaskStatusInfo { .. } => {
@@ -1677,10 +1712,14 @@ async fn run_submit_with_secret_inner(
                         );
                     }
                 }
-                if !live_stream_clean && !result.stdout.is_empty() {
+                let stdout_streamed_all =
+                    live_stream_clean && live_streamed_stdout_bytes == result.stdout.len();
+                let stderr_streamed_all =
+                    live_stream_clean && live_streamed_stderr_bytes == result.stderr.len();
+                if !stdout_streamed_all && !result.stdout.is_empty() {
                     println!("Stdout:\n{}", result.stdout_str().trim());
                 }
-                if !live_stream_clean && !result.stderr.is_empty() {
+                if !stderr_streamed_all && !result.stderr.is_empty() {
                     eprintln!("Stderr:\n{}", result.stderr_str().trim());
                 }
                 if let Some(ref error) = result.error {
@@ -1730,12 +1769,22 @@ async fn run_submit_with_secret_inner(
 
 async fn send_best_effort_cancel(
     transport: &mut MessageTransport<GridStream>,
+    master_addr: &str,
+    secret: Option<&rusty_grid_core::cluster_auth::ClusterSecret>,
     task_id: rusty_grid_core::task::TaskId,
 ) {
     let cancel_msg = ClientMessage::CancelTask { task_id };
     let _ = tokio::time::timeout(Duration::from_secs(2), async {
-        if transport.send_msg(&cancel_msg).await.is_ok() {
-            let _ = transport.recv_msg::<ClientResponse>().await;
+        if transport.send_msg(&cancel_msg).await.is_ok()
+            && transport.recv_msg::<ClientResponse>().await.is_ok()
+        {
+            return;
+        }
+        if let Ok(mut fresh) = connect_master(master_addr, secret).await {
+            if fresh.send_msg(&cancel_msg).await.is_ok() {
+                let _ = fresh.recv_msg::<ClientResponse>().await;
+            }
+            fresh.close().await;
         }
     })
     .await;
