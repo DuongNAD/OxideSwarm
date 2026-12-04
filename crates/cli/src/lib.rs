@@ -3,6 +3,7 @@
 #![deny(unsafe_code)]
 
 pub mod blobs;
+pub mod cargo_build_once;
 pub mod cli_app;
 pub mod config;
 pub mod connect;
