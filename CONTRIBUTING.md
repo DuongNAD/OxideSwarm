@@ -11,9 +11,9 @@ Thank you for contributing to OxideSwarm. Before making changes, read [`CLAUDE.m
 ## 2. Development & Architecture Rules
 
 1. **Workspace layout (7 crates)**:
-   - `crates/core` (`rusty_grid_core`): wire framing, codec, cluster authentication (`v2` shared secret and `v3` Noise_IK + Ed25519 member identity/invites), AEAD record layer, discovery, and shared types.
+   - `crates/core` (`rusty_grid_core`): wire framing, codec, cluster authentication (`v2` shared secret and `v3` `Noise_IK_25519_ChaChaPoly_BLAKE2s` X25519 member identity/invites), AEAD record layer, discovery, and shared types.
    - `crates/master` (`rusty_grid_master`): task scheduler, worker registry, blob store, HTTP rendezvous registry, and Axum web dashboard (`8080/tcp`).
-   - `crates/worker` (`rusty_grid_worker`): task runner, OS task isolation (`--isolation fs`/`fs-net`), sandbox management, local contributor control IPC (`control`), CPU/GPU compute, 3D (`gen3d`), and auto-rigging (`autorig`).
+   - `crates/worker` (`rusty_grid_worker`): task runner, OS task isolation (`--isolation fs`/`fs+net`), sandbox management, local contributor control IPC (`control`), CPU/GPU compute, 3D (`gen3d`), and auto-rigging (`autorig`).
    - `crates/cli` (`rusty_grid_cli`): `oxideswarm` / `rusty-grid` / `ox-mode` binaries and MCP stdio server (`oxideswarm mcp`).
    - `crates/tray` (`oxideswarm_tray`, binary `oxideswarm-tray`): contributor desktop tray app and worker supervisor ([design 0112](docs/design/0112-tray-app-for-contributors.md)).
    - `crates/android_bridge` (`rusty_grid_android_bridge`, library `oxideworker`): Android JNI bridge.
