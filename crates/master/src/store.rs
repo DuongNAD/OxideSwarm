@@ -92,9 +92,11 @@ pub const JOURNAL_MAGIC: &[u8; 8] = b"OXSWJRN1";
 pub const SNAPSHOT_MAGIC: &[u8; 8] = b"OXSWSNP1";
 /// On-disk layout version written by this module. Version 2 appended `Task::workspace` to the
 /// bincode form of `Task` (protocol version 6), version 3 appended `TaskRequirements::vram_mb`
-/// (protocol version 9), and version 4 appended `Task::extensions` and
-/// `TaskRequirements::extensions` (protocol version 10, design 0082).
-pub const STORE_FORMAT_VERSION: u32 = 4;
+/// (protocol version 9), version 4 appended `Task::extensions` and
+/// `TaskRequirements::extensions` (protocol version 10, design 0082), and version 5 added
+/// trailing `JournalRecord::TaskSubmitterRecorded` plus optional
+/// `PersistedTaskEntry::submitter_member_id` (design 0051 `ENROLL-1c` step 2).
+pub const STORE_FORMAT_VERSION: u32 = 5;
 /// Oldest layout version this module still opens. A version 1 journal can only hold records of
 /// the old `Task` layout, and the protocol version in its header (below 6) refuses those records
 /// (`read_journal`); a version 1 snapshot is JSON and carries over unchanged, as does a version 1
@@ -181,6 +183,12 @@ pub enum JournalRecord {
     TaskEvicted {
         task_id: TaskId,
     },
+    /// Records the enrolled OXS-AUTH v3 member ID that submitted `task_id` (`ENROLL-1c` step 2,
+    /// design 0051 D5). Appended right after `TaskSubmitted` in the same durable group commit.
+    TaskSubmitterRecorded {
+        task_id: TaskId,
+        member_id: String,
+    },
 }
 
 /// One task as stored in a snapshot. Counters and optional fields default so that a snapshot
@@ -217,6 +225,8 @@ pub struct PersistedTaskEntry {
     pub error_message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cold_result: Option<crate::cold_results::ColdResultSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submitter_member_id: Option<String>,
 }
 
 /// Point-in-time image of the queue written by compaction.
@@ -1534,6 +1544,7 @@ mod tests {
                 result: None,
                 error_message: None,
                 cold_result: None,
+                submitter_member_id: None,
             })
             .collect();
         SnapshotImage {
@@ -2057,6 +2068,7 @@ mod tests {
                 result: Some(result),
                 error_message: None,
                 cold_result: None,
+                submitter_member_id: None,
             }],
             terminal_order: vec![id],
         };
@@ -2236,6 +2248,13 @@ mod tests {
                 },
             ),
             ("TaskEvicted", JournalRecord::TaskEvicted { task_id: id }),
+            (
+                "TaskSubmitterRecorded",
+                JournalRecord::TaskSubmitterRecorded {
+                    task_id: id,
+                    member_id: "0123456789abcdef".into(),
+                },
+            ),
         ]
     }
 

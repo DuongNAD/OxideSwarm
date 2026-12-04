@@ -1,7 +1,7 @@
 # 0051: A key per machine, invites and revocation
 
-Status: Accepted (direction chosen by the owner on 2026-11-09, decision Q13); Partial: ENROLL-1a, ENROLL-1b, ENROLL-1c (revocation lanes/requeue), and ENROLL-1d (dashboard API/UI/tests/docs) built; ENROLL-1c submitted-task cancellation and live two-network run pending
-Created: 2026-11-09    Updated: 2026-11-21
+Status: Accepted (direction chosen by the owner on 2026-11-09, decision Q13); Partial: ENROLL-1a, ENROLL-1b, ENROLL-1c (revocation lanes, submitted-task cancellation, and requeue), and ENROLL-1d (dashboard API/UI/tests/docs) built; ENROLL-1d live two-network run pending
+Created: 2026-11-09    Updated: 2026-12-04
 
 ## Summary
 
@@ -254,8 +254,17 @@ oxideswarm invite [--roles worker[,client]] [--uses N] [--expires 24h] [--no-app
      together. A rolled-back enrollment closes the connections of its key the same way;
   2. cancels the tasks the member submitted, whether queued or running. The master records the
      submitting member of each task in its queue and journal; this needs no wire change.
-     **Planned**: the queue and the journal do not record the submitter yet, and adding it changes
-     the store format (`STORE_FORMAT_VERSION`), which the owner decides;
+     **Implemented** (`ENROLL-1c` step 2, `STORE_FORMAT_VERSION = 5`, backward-compatible read of
+     versions 1 to 4): `TaskEntry::submitter_member_id` is recorded on OXS-AUTH v3 `SubmitTask`
+     and `SubmitMapReduce` submissions (appending trailing `JournalRecord::TaskSubmitterRecorded`
+     in the same durable group commit and persisting optional `PersistedTaskEntry::submitter_member_id`
+     in `snapshot.bin`). `revoke_member_with_teardown` runs step 2
+     (`cancel_member_submitted_tasks_with_broadcast`) before step 3 so a task submitted by the
+     revoked member running on its own worker is cancelled rather than requeued, sends
+     `MasterMessage::CancelTask` to executing primary/speculative workers, wakes waiters, and
+     broadcasts dashboard updates. A post-submit membership re-check cancels any in-flight
+     submission that raced with revocation; a rolled-back enrollment that loses the `client` role
+     cancels its submitted tasks the same way;
   3. requeues the tasks running on the member's workers at once, skipping the session-resume hold
      and dropping checkpoints those workers wrote. **Implemented** (`ENROLL-1c`,
      `TaskQueue::handle_workers_revoked`) for every worker id the member's claims and the registry
@@ -357,13 +366,18 @@ joins through iroh, through the owner's relay if one is set (`--relay-url`,
   - an expired invite and a rejected request write nothing.
 - **Revocation** (`tests/cli_revoke_e2e.rs`): a revoked client loses its open `submit --wait`, MCP
   and blob connections. Its queued and running tasks are cancelled. A task on a revoked worker is
-  requeued without the resume hold and without its checkpoint. **Implemented** for every part but
-  the cancellation (step 2): the TCP test closes a worker session, a waiting `submit --wait`, a
+  requeued without the resume hold and without its checkpoint. **Implemented** for all four
+  revocation steps: the TCP test closes a worker session, a waiting `submit --wait`, a
   connection holding a `GetTaskResult` answer and a `BlobConnection`, and sees the worker's task
-  run on another member's worker while the master holds disconnected tasks for 3,600 s; the P2P
+  run on another member's worker while the master holds disconnected tasks for 3,600 s; the
+  submitted-task cancellation test (`revoke_cancels_tasks_submitted_by_revoked_member_and_keeps_others`)
+  verifies that revoking a member cancels both its running and queued tasks on another member's
+  worker while letting the kept member's queued task run to completion; the P2P
   test closes a QUIC worker and a `STREAM_CLIENT` connection; both check that the revoked key is
   refused and that the other member's connections stay up. The unit tests cover the registry
-  (`member_connections.rs`), the requeue, the checkpoint that stays dropped after a crash and the
+  (`member_connections.rs`), submitter persistence across journal replay and snapshot compaction
+  (`test_submitter_member_id_survives_journal_and_snapshot_and_lists_active_only`), the requeue,
+  the checkpoint that stays dropped after a crash and the
   checkpoint of a task whose last failure was on a revoked worker (`queue/recovery_tests.rs`), and
   the refusal of a claim for a non-member and the pruning of claims (`members.rs`). The MCP
   server's pooled and dedicated connections and its `BlobConnection`s are client connections
@@ -379,7 +393,7 @@ joins through iroh, through the owner's relay if one is set (`--relay-url`,
 |---|---|---|---|---|
 | ENROLL-1a | Node and master keys; OXS-AUTH v3 (Noise `IK`, cleartext HELLO, `Split()` into the record layer); a member list read at start | `crates/core/src/cluster_auth.rs`, `crates/core/src/noise_auth.rs` (new), `crates/master/src/members.rs` (new), `crates/master/src/server.rs`, `crates/worker/src/client.rs`, `crates/cli/src/connect.rs`, `crates/cli/src/config.rs`, `crates/cli/src/cli_app.rs`, `crates/cli/src/secret_cmd.rs`, `tests/enroll_v3_e2e.rs` (new) | v3 unit tests pass, and a worker whose key is in a hand-written `members.json` runs a task next to a v2 worker | Implemented |
 | ENROLL-1b | Invites, `ENROLL`, pending requests, pairing check, approval, `invite`, `members`, `join` with invites, `--auth`, admin enrolment of the master's host, protocol 8 | `crates/core/src/noise_auth.rs`, `crates/core/src/protocol.rs`, `crates/core/src/wire_layout_tests.rs`, `crates/core/tests/data/wire_layout.txt`, `crates/master/src/members.rs`, `crates/master/src/server.rs`, `crates/master/src/session.rs`, `crates/cli/src/members_cmd.rs` (new), `crates/cli/src/join.rs`, `crates/cli/src/secret_cmd.rs`, `crates/cli/src/cli_app.rs`, `tests/cli_enroll_e2e.rs` (new) | `cli_enroll_e2e` passes on Linux, macOS and Windows | Implemented |
-| ENROLL-1c | Roles per message, worker-id ownership, revocation across all lanes, submitter of each task | `crates/master/src/members.rs`, `crates/master/src/server.rs`, `crates/master/src/session.rs`, `crates/master/src/queue.rs`, `crates/master/src/store.rs` | `cli_revoke_e2e` and the role tests pass on Linux, macOS and Windows | Partial |
+| ENROLL-1c | Roles per message, worker-id ownership, revocation across all lanes, submitter of each task | `crates/master/src/members.rs`, `crates/master/src/server.rs`, `crates/master/src/session.rs`, `crates/master/src/queue.rs`, `crates/master/src/store.rs`, `crates/master/src/mapreduce.rs` | `cli_revoke_e2e` and the role tests pass on Linux, macOS and Windows | Implemented |
 | ENROLL-1d | Dashboard members page with approval, `docs/SECURITY.md`, `README.md`, guide `docs/guides/add-a-machine.md` | `crates/master/src/web_ui.rs`, `crates/master/src/web_ui/members.rs`, `crates/master/src/auth.rs`, `crates/master/src/dashboard.html`, `tests/dashboard_api_test.rs`, `tests/dashboard_security_test.rs`, docs | A dashboard API test lists, approves and revokes; the guide's live run from another network is recorded | Partial (API, UI, security/API tests, and docs complete; live two-network guide run pending) |
 
 ## Status log
@@ -405,3 +419,4 @@ joins through iroh, through the owner's relay if one is set (`--relay-url`,
 - 2026-11-18: `ENROLL-1c`, first part: revocation steps 1 and 3 and known limits 5 and 6 are Implemented (`crates/master/src/member_connections.rs`, `crates/master/src/session.rs`, `crates/master/src/server/client_and_members.rs`, `crates/master/src/server/tasks_and_blobs.rs`, `crates/master/src/queue/lifecycle.rs`, `crates/master/src/members.rs`, `tests/cli_revoke_e2e.rs`). `members revoke` closes every connection of the member at once (TCP and QUIC worker sessions, TCP and P2P `STREAM_CLIENT` client connections, which include `BlobConnection` and MCP), requeues the tasks of its workers without the session-resume hold and without their checkpoints, and claims of non-members are pruned at load, on revoke and after a `Register` that lands after its member was removed. No wire change and no store format change. Step 2 (cancel the tasks the member submitted) stays Planned: it needs the submitter in the queue and the journal, a store format change for the owner to decide. `ENROLL-1c` stays Partial.
 - 2026-11-18: `ENROLL-1c` review fixes (pull request 328): the worker-id claim refuses a key that is not an enrolled member, under the member store lock that orders it against `revoke_member`, and the post-claim re-check stays as a backstop (a revocation that cancels the handler can skip it); revocation and a rolled-back enrollment sweep all of the key's workers in one queue call (`TaskQueue::handle_workers_revoked`) that compacts the store once; a queued or retrying task whose last failed attempt ran on a revoked worker also loses its checkpoint.
 - 2026-11-21: `ENROLL-1d` implemented for dashboard API/UI, security tests, and docs (`crates/master/src/server.rs`, `crates/master/src/member_connections.rs`, `crates/master/src/server/client_and_members.rs`, `crates/master/src/members.rs`, `crates/master/src/web_ui.rs`, `crates/master/src/web_ui/members.rs`, `crates/master/src/auth.rs`, `crates/master/src/dashboard.html`, `tests/dashboard_api_test.rs`, `tests/dashboard_security_test.rs`, `docs/reference.md`, `docs/guides/add-a-machine.md`, `docs/SECURITY.md`, `README.md`): wired `MasterAuthContext` and `WaiterMap` onto `MasterHandle` and `WebUiState`; added `AuthScope::Admin`-enforced `/api/members*` (`GET`, `approve`, `reject`, `revoke`, `rename`) and `/api/invites*` (`GET`, `POST`, `DELETE`) endpoints with `Method::DELETE` CORS preflight, reusing `revoke_member_with_teardown`; added XSS-safe `Members` tab in `dashboard.html`; `ENROLL-1d` stays `Partial` awaiting the recorded live two-network `--p2p` guide run.
+- 2026-12-04: `ENROLL-1c` step 2 implemented (Draft, `[C]` security/store, no wire change, `STORE_FORMAT_VERSION = 5` with backward-compatible read of versions 1 to 4): recorded `submitter_member_id` on v3 `SubmitTask` and `SubmitMapReduce` entries via trailing `JournalRecord::TaskSubmitterRecorded` and optional `PersistedTaskEntry::submitter_member_id`, cancelled all queued/running/retrying tasks submitted by a revoked member (or rolled-back client enrollment) before step 3 worker requeue with post-submit revocation race guard, added `test_submitter_member_id_survives_journal_and_snapshot_and_lists_active_only` and `revoke_cancels_tasks_submitted_by_revoked_member_and_keeps_others`.

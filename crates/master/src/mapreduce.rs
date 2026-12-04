@@ -124,6 +124,7 @@ pub struct MapReduceEngine {
     waiters: WaiterMap,
     registry: Option<WorkerRegistry>,
     parallelism: usize,
+    submitter_member_id: Option<String>,
     #[cfg(test)]
     cancel_abandoned_calls: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -141,6 +142,7 @@ impl MapReduceEngine {
             waiters,
             registry: None,
             parallelism: DEFAULT_MAPREDUCE_PARALLELISM,
+            submitter_member_id: None,
             #[cfg(test)]
             cancel_abandoned_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
@@ -166,6 +168,13 @@ impl MapReduceEngine {
     /// tasks are only cancelled in the queue (a task already running finishes unobserved).
     pub fn with_registry(mut self, registry: WorkerRegistry) -> Self {
         self.registry = Some(registry);
+        self
+    }
+
+    /// Attributes submitted map and reduce tasks to an enrolled OXS-AUTH v3 member ID so member
+    /// revocation cancels them (`ENROLL-1c` step 2, design 0051 D5).
+    pub fn with_submitter_member(mut self, member_id: Option<String>) -> Self {
+        self.submitter_member_id = member_id;
         self
     }
 
@@ -428,7 +437,15 @@ impl MapReduceEngine {
         let wait_start = Instant::now();
         let mut backoff = Duration::from_millis(25);
         loop {
-            match self.queue.try_submit_slot(&mut task_slot).await {
+            match self
+                .queue
+                .try_submit_slot_from_member(
+                    &mut task_slot,
+                    crate::fair_share::SubmitterId::Default,
+                    self.submitter_member_id.clone(),
+                )
+                .await
+            {
                 Ok(_) => {
                     guard.armed = true;
                     break;

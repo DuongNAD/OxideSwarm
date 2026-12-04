@@ -72,17 +72,25 @@ impl TaskQueue {
     ///
     /// When the queue is full (`QueueFull` or `QueueByteLimitExceeded`), `task_slot` is left
     /// untouched so the caller can retry after backoff without ever cloning the task payload.
+    #[cfg(test)]
     pub(crate) async fn try_submit_slot(&self, task_slot: &mut Option<Task>) -> GridResult<TaskId> {
-        self.try_submit_slot_from(task_slot, SubmitterId::Default)
+        self.try_submit_slot_from_member(task_slot, SubmitterId::Default, None)
             .await
     }
 
-    /// Like [`try_submit_slot`](Self::try_submit_slot), associating the task with `submitter` for
-    /// multi-client fair-share scheduling.
-    pub(crate) async fn try_submit_slot_from(
+    /// Attempts to submit the task in `task_slot` with priority 0, taking ownership from
+    /// `task_slot` (`*task_slot = None`) only if the task is accepted into the queue, while
+    /// associating the task with `submitter` for multi-client fair-share scheduling and optionally
+    /// attributing it to an enrolled OXS-AUTH v3 `submitter_member_id` for revocation cancellation
+    /// (`ENROLL-1c` step 2).
+    ///
+    /// When the queue is full (`QueueFull` or `QueueByteLimitExceeded`), `task_slot` is left
+    /// untouched so the caller can retry after backoff without ever cloning the task payload.
+    pub(crate) async fn try_submit_slot_from_member(
         &self,
         task_slot: &mut Option<Task>,
         submitter: SubmitterId,
+        submitter_member_id: Option<String>,
     ) -> GridResult<TaskId> {
         let task_ref = task_slot
             .as_ref()
@@ -139,7 +147,16 @@ impl TaskQueue {
                     sequence,
                     submitted_at_utc: now_epoch,
                 };
-                inner.append_durable(&record)?
+                if let Some(ref member_id) = submitter_member_id {
+                    inner.append_non_durable(&record);
+                    let sub_rec = JournalRecord::TaskSubmitterRecorded {
+                        task_id: task_ref.id,
+                        member_id: member_id.clone(),
+                    };
+                    inner.append_durable(&sub_rec)?
+                } else {
+                    inner.append_durable(&record)?
+                }
             } else {
                 None
             };
@@ -156,6 +173,7 @@ impl TaskQueue {
                 priority: 0,
                 sequence,
                 submitter,
+                submitter_member_id,
                 state: TaskState::Queued,
                 assigned_worker_id: None,
                 submitted_at_utc: now_epoch,
@@ -281,6 +299,21 @@ impl TaskQueue {
         submitter: SubmitterId,
         requires_tree_v2: bool,
     ) -> GridResult<TaskId> {
+        self.submit_from_member_with_tree_v2(task, priority, submitter, None, requires_tree_v2)
+            .await
+    }
+
+    /// Submits a task with explicit `priority`, `submitter` fair-share attribution, optional
+    /// enrolled OXS-AUTH v3 `submitter_member_id` (for `ENROLL-1c` revocation cancellation), and
+    /// pre-checked `requires_tree_v2` feature requirement.
+    pub async fn submit_from_member_with_tree_v2(
+        &self,
+        task: Task,
+        priority: u32,
+        submitter: SubmitterId,
+        submitter_member_id: Option<String>,
+        requires_tree_v2: bool,
+    ) -> GridResult<TaskId> {
         task.validate().map_err(GridError::Config)?;
         #[cfg(feature = "otel")]
         let requires_gpu = task.requirements.gpu_required || task.spec.requires_gpu();
@@ -332,7 +365,16 @@ impl TaskQueue {
                     sequence,
                     submitted_at_utc: now_epoch,
                 };
-                inner.append_durable(&record)?
+                if let Some(ref member_id) = submitter_member_id {
+                    inner.append_non_durable(&record);
+                    let sub_rec = JournalRecord::TaskSubmitterRecorded {
+                        task_id: task.id,
+                        member_id: member_id.clone(),
+                    };
+                    inner.append_durable(&sub_rec)?
+                } else {
+                    inner.append_durable(&record)?
+                }
             } else {
                 None
             };
@@ -347,6 +389,7 @@ impl TaskQueue {
                 priority,
                 sequence,
                 submitter,
+                submitter_member_id,
                 state: TaskState::Queued,
                 assigned_worker_id: None,
                 submitted_at_utc: now_epoch,

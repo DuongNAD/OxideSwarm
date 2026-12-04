@@ -133,6 +133,7 @@ async fn test_attach_store_and_replay_recovers_all_d2_5_states_and_preserves_cou
                     task_key: submitted_key,
                     priority: 0,
                     submitter: SubmitterId::Default,
+                    submitter_member_id: None,
                     sequence: seq,
                     state: TaskState::Submitted,
                     assigned_worker_id: None,
@@ -2690,4 +2691,145 @@ async fn tier5_adopt_session_tasks_dedup_already_owned_and_cancelled_session_liv
         spec_entry.assigned_session_live.is_none(),
         "speculative attempt must not touch primary assigned_session_live"
     );
+}
+
+/// Design 0051 D5 (`ENROLL-1c` step 2): `active_task_ids_by_submitter` returns every non-terminal
+/// task (queued, running, retrying) submitted by the target member in submission order, ignoring
+/// terminal tasks, other members' tasks, and v2/unattributed tasks; `submitter_member_id` survives
+/// both journal replay (before compaction) and snapshot compaction.
+#[tokio::test]
+async fn test_submitter_member_id_survives_journal_and_snapshot_and_lists_active_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let member_a = "aaaa111122223333".to_string();
+    let member_b = "bbbb444455556666".to_string();
+    let worker_id = Uuid::new_v4();
+
+    let (t_a_queued, t_a_running, t_a_done, t_b_queued, t_v2_queued) = {
+        let (store, recovered) = TaskStore::open(dir.path()).unwrap();
+        let queue = TaskQueue::new();
+        queue
+            .attach_store_and_replay(store, recovered, Duration::ZERO)
+            .await
+            .unwrap();
+
+        let t_a_queued = queue
+            .submit_from_member_with_tree_v2(
+                echo_task("a-queued"),
+                0,
+                SubmitterId::Default,
+                Some(member_a.clone()),
+                false,
+            )
+            .await
+            .unwrap();
+        let t_a_running = queue
+            .submit_from_member_with_tree_v2(
+                echo_task("a-running"),
+                0,
+                SubmitterId::Default,
+                Some(member_a.clone()),
+                false,
+            )
+            .await
+            .unwrap();
+        let t_a_done = queue
+            .submit_from_member_with_tree_v2(
+                echo_task("a-done"),
+                0,
+                SubmitterId::Default,
+                Some(member_a.clone()),
+                false,
+            )
+            .await
+            .unwrap();
+        let t_b_queued = queue
+            .submit_from_member_with_tree_v2(
+                echo_task("b-queued"),
+                0,
+                SubmitterId::Default,
+                Some(member_b.clone()),
+                false,
+            )
+            .await
+            .unwrap();
+        let t_v2_queued = queue.submit(echo_task("v2-queued")).await.unwrap();
+
+        queue
+            .schedule_tasks_batch_in_sessions(&[(t_a_running, worker_id, 1)])
+            .await;
+        queue
+            .mark_running_from(worker_id, Some(1), &t_a_running)
+            .await
+            .unwrap();
+
+        queue
+            .schedule_tasks_batch_in_sessions(&[(t_a_done, worker_id, 1)])
+            .await;
+        queue
+            .mark_running_from(worker_id, Some(1), &t_a_done)
+            .await
+            .unwrap();
+        queue
+            .record_result_from(
+                worker_id,
+                Some(1),
+                TaskResult::success(worker_id, t_a_done, b"ok".to_vec(), 5, false),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            queue.active_task_ids_by_submitter(&member_a).await,
+            vec![t_a_queued, t_a_running]
+        );
+        assert_eq!(
+            queue.active_task_ids_by_submitter(&member_b).await,
+            vec![t_b_queued]
+        );
+        // Drop without compacting so reopen exercises journal replay (TaskSubmitterRecorded).
+        (t_a_queued, t_a_running, t_a_done, t_b_queued, t_v2_queued)
+    };
+
+    // 1. Reopen via journal replay (before snapshot compaction).
+    {
+        let (store, recovered) = TaskStore::open(dir.path()).unwrap();
+        let queue = TaskQueue::new();
+        queue
+            .attach_store_and_replay(store, recovered, Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(
+            queue.active_task_ids_by_submitter(&member_a).await,
+            vec![t_a_queued, t_a_running],
+            "journal replay must preserve submitter_member_id and omit completed tasks"
+        );
+        assert_eq!(
+            queue.active_task_ids_by_submitter(&member_b).await,
+            vec![t_b_queued]
+        );
+        assert!(queue.get_task(&t_a_done).await.is_some());
+        assert!(queue.get_task(&t_v2_queued).await.is_some());
+
+        // Compact into snapshot.bin and close cleanly.
+        queue.close_and_compact_store().await;
+    }
+
+    // 2. Reopen from compacted snapshot.bin.
+    {
+        let (store, recovered) = TaskStore::open(dir.path()).unwrap();
+        let queue = TaskQueue::new();
+        queue
+            .attach_store_and_replay(store, recovered, Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(
+            queue.active_task_ids_by_submitter(&member_a).await,
+            vec![t_a_queued, t_a_running],
+            "snapshot compaction must preserve submitter_member_id"
+        );
+        assert_eq!(
+            queue.active_task_ids_by_submitter(&member_b).await,
+            vec![t_b_queued]
+        );
+    }
 }
