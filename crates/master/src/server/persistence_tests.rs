@@ -1740,13 +1740,15 @@ async fn test_failed_store_is_reported_in_cluster_status_and_dashboard() {
             .dashboard_addr()
             .expect("dashboard must be enabled in this test");
         let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
-        let status_dto: crate::dashboard::dto::ClusterStatusDto =
-            reqwest::get(format!("http://{dash_addr}/api/status"))
-                .await
-                .unwrap()
-                .json()
-                .await
-                .unwrap();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let status_dto: crate::dashboard::dto::ClusterStatusDto = http
+            .get(format!("http://{dash_addr}/api/status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
         assert!(
             status_dto
                 .store_error
@@ -1757,7 +1759,9 @@ async fn test_failed_store_is_reported_in_cluster_status_and_dashboard() {
         );
         assert_eq!(status_dto.tasks.store_error, status_dto.store_error);
 
-        let html = reqwest::get(format!("http://{dash_addr}/"))
+        let html = http
+            .get(format!("http://{dash_addr}/"))
+            .send()
             .await
             .unwrap()
             .text()

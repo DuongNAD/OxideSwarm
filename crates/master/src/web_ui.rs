@@ -2046,7 +2046,10 @@ mod tests {
             .await;
         });
         let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
-        let status = reqwest::Client::new()
+        let status = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
             .get(format!("http://{addr}/api/status"))
             .send()
             .await

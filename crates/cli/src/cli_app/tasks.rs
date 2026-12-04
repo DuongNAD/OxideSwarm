@@ -604,7 +604,7 @@ async fn run_result_inner(
                 return if result.is_success() {
                     ExitCode::SUCCESS
                 } else {
-                    let code = result.exit_code.clamp(1, 255) as u8;
+                    let code = u8::try_from(result.exit_code.clamp(1, 255)).unwrap_or(1);
                     ExitCode::from(if code == 3 { 1 } else { code })
                 };
             }

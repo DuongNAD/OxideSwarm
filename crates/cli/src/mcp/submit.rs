@@ -515,7 +515,7 @@ pub(super) async fn format_completed_task_result_with_start(
     let max_output_bytes = args
         .get("max_output_bytes")
         .and_then(Value::as_u64)
-        .map(|n| n as usize)
+        .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
         .unwrap_or(DEFAULT_MCP_MAX_OUTPUT_BYTES);
 
     let mut saved_outputs: Option<Vec<std::path::PathBuf>> = None;
@@ -709,11 +709,14 @@ pub(super) async fn tool_submit(
     // Build TaskSpec
     let spec = match task_type.as_str() {
         "gpu" => {
-            let dim = args.get("matrix_dim").and_then(Value::as_u64).unwrap_or(64) as u32;
-            let tile = args
-                .get("work_group_size")
-                .and_then(Value::as_u64)
-                .unwrap_or(16) as u32;
+            let dim = match super::parse_optional_u32(args, "matrix_dim") {
+                Ok(v) => v.unwrap_or(64),
+                Err(err) => return err,
+            };
+            let tile = match super::parse_optional_u32(args, "work_group_size") {
+                Ok(v) => v.unwrap_or(16),
+                Err(err) => return err,
+            };
             TaskSpec::gpu_compute_with_params("matrix_multiply", vec![1, 2, 3, 4], tile, dim)
         }
         "shell" => {
@@ -850,7 +853,10 @@ pub(super) async fn tool_submit(
     };
 
     // Requirements
-    let cores = args.get("cores").and_then(Value::as_u64).unwrap_or(1) as usize;
+    let cores = args
+        .get("cores")
+        .and_then(Value::as_u64)
+        .map_or(1, |n| usize::try_from(n).unwrap_or(usize::MAX));
     let ram_mb = args.get("ram_mb").and_then(Value::as_u64).unwrap_or(0);
     let vram_mb = args
         .get("vram_mb")
@@ -875,8 +881,11 @@ pub(super) async fn tool_submit(
     if let Some(vram) = vram_mb {
         requirements = requirements.with_vram_mb(vram);
     }
-    if let Some(retries) = args.get("max_retries").and_then(Value::as_u64) {
-        requirements = requirements.with_max_retries(retries as u32);
+    if let Some(retries) = match super::parse_optional_u32(args, "max_retries") {
+        Ok(v) => v,
+        Err(err) => return err,
+    } {
+        requirements = requirements.with_max_retries(retries);
     }
 
     // Placement
