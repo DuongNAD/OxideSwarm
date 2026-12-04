@@ -5,6 +5,11 @@
 use clap::Parser;
 use oxideswarm_tray::control::{default_log_dir, resolve_oxideswarm_home, ControlClient};
 use oxideswarm_tray::fullscreen::DEFAULT_RESUME_DELAY;
+use oxideswarm_tray::join::{
+    default_usb_mount_roots, detect_membership_in, discover_usb_kit_sources,
+    read_join_token_from_reader, run_join_from_usb_source, run_join_with_token, JoinExecConfig,
+    MembershipStatus,
+};
 use oxideswarm_tray::launchd::{
     install_and_start as launchd_install, start as launchd_start, status as launchd_status,
     stop as launchd_stop, uninstall as launchd_uninstall, LaunchdConfig, DEFAULT_LAUNCHD_LABEL,
@@ -60,7 +65,7 @@ struct Cli {
     #[arg(long)]
     status: bool,
 
-    /// Print `--status` or `--launchd-*` output as JSON.
+    /// Print `--status`, `--launchd-*`, `--membership-status`, or `--join-*` output as JSON.
     #[arg(long)]
     json: bool,
 
@@ -91,6 +96,30 @@ struct Cli {
     /// Override LaunchAgents directory for `--launchd-*` commands and plist tests.
     #[arg(long, value_name = "DIR")]
     launchd_plist_dir: Option<PathBuf>,
+
+    /// Check whether this machine holds local cluster membership credentials and discovered USB kits.
+    #[arg(long, group = "join_action")]
+    membership_status: bool,
+
+    /// Read a join token or invite from standard input and run `oxideswarm join` (never logged).
+    #[arg(long, group = "join_action")]
+    join_stdin: bool,
+
+    /// Scan `<DIR>` for an OxideSwarm USB setup kit (`invite.oxs` or `join.token`) and join.
+    #[arg(long, value_name = "DIR", group = "join_action")]
+    join_usb_dir: Option<PathBuf>,
+
+    /// Pass `--no-doctor` to `oxideswarm join` during `--join-stdin` or `--join-usb-dir`.
+    #[arg(long)]
+    join_no_doctor: bool,
+
+    /// Pass `--replace-secret` to `oxideswarm join` during `--join-stdin` or `--join-usb-dir`.
+    #[arg(long)]
+    join_replace_secret: bool,
+
+    /// Pass `--replace-master` to `oxideswarm join` during `--join-stdin` or `--join-usb-dir`.
+    #[arg(long)]
+    join_replace_master: bool,
 
     /// Extra arguments forwarded verbatim to `oxideswarm worker ...`.
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -252,6 +281,91 @@ fn run_launchd_cli(cli: &Cli, cfg: &LaunchdConfig) -> Option<ExitCode> {
     }
 }
 
+fn run_join_cli(
+    cli: &Cli,
+    join_cfg: &JoinExecConfig,
+    membership: &MembershipStatus,
+) -> Option<ExitCode> {
+    if cli.membership_status {
+        let usb_roots = default_usb_mount_roots();
+        let usb_sources = discover_usb_kit_sources(&usb_roots);
+        if cli.json {
+            let payload = serde_json::json!({
+                "membership": membership,
+                "usb_sources": usb_sources,
+            });
+            match serde_json::to_string_pretty(&payload) {
+                Ok(body) => println!("{body}"),
+                Err(err) => {
+                    eprintln!("failed to serialize membership status JSON: {err}");
+                    return Some(ExitCode::from(1));
+                }
+            }
+        } else {
+            println!(
+                "Joined: {} (cluster.secret={}, node.key={}, config={}, override={})",
+                membership.joined,
+                membership.has_cluster_secret,
+                membership.has_node_key,
+                membership.has_config,
+                membership.explicit_worker_override
+            );
+            println!("USB kit sources found: {}", usb_sources.len());
+        }
+        return Some(ExitCode::SUCCESS);
+    }
+
+    if cli.join_stdin {
+        let res = read_join_token_from_reader(std::io::stdin().lock())
+            .and_then(|(token, _)| run_join_with_token(join_cfg, &token));
+        return Some(print_join_result(res, cli.json));
+    }
+
+    if let Some(usb_dir) = &cli.join_usb_dir {
+        let sources = discover_usb_kit_sources(std::slice::from_ref(usb_dir));
+        let res = match sources.first() {
+            Some(source) => run_join_from_usb_source(join_cfg, source),
+            None => Err(format!(
+                "no valid `invite.oxs` or `join.token` found in {}",
+                usb_dir.display()
+            )),
+        };
+        return Some(print_join_result(res, cli.json));
+    }
+
+    None
+}
+
+fn print_join_result(
+    res: Result<oxideswarm_tray::join::JoinOutcome, String>,
+    json_out: bool,
+) -> ExitCode {
+    match res {
+        Ok(outcome) => {
+            if json_out {
+                match serde_json::to_string_pretty(&outcome) {
+                    Ok(body) => println!("{body}"),
+                    Err(err) => {
+                        eprintln!("failed to serialize join result JSON: {err}");
+                        return ExitCode::from(1);
+                    }
+                }
+            } else {
+                println!("{} ({:?})", outcome.summary, outcome.kind);
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            if json_out {
+                println!("{}", serde_json::json!({ "error": err }));
+            } else {
+                eprintln!("{err}");
+            }
+            ExitCode::from(1)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let _ = tracing_subscriber::fmt()
@@ -262,6 +376,18 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let log_dir = cli.log_dir.clone().unwrap_or_else(default_log_dir);
     let tray_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("oxideswarm-tray"));
+    let ox_home = resolve_oxideswarm_home();
+    let worker_bin_resolved = cli
+        .worker_bin
+        .clone()
+        .unwrap_or_else(resolve_default_worker_bin);
+    let mut join_cfg = JoinExecConfig::for_cli(worker_bin_resolved.clone(), ox_home.clone());
+    join_cfg.no_doctor = cli.join_no_doctor;
+    join_cfg.replace_secret = cli.join_replace_secret;
+    join_cfg.replace_master = cli.join_replace_master;
+
+    let membership = detect_membership_in(ox_home.as_deref(), &cli.worker_args, true);
+
     let launchd_cfg = LaunchdConfig {
         label: cli.launchd_label.clone(),
         tray_bin,
@@ -269,12 +395,16 @@ fn main() -> ExitCode {
         worker_name: cli.name.clone(),
         control_socket: cli.control_socket.clone(),
         log_dir: log_dir.clone(),
-        oxideswarm_home: resolve_oxideswarm_home(),
+        oxideswarm_home: ox_home,
         worker_args: cli.worker_args.clone(),
         plist_dir: cli.launchd_plist_dir.clone(),
     };
 
     if let Some(code) = run_launchd_cli(&cli, &launchd_cfg) {
+        return code;
+    }
+
+    if let Some(code) = run_join_cli(&cli, &join_cfg, &membership) {
         return code;
     }
 
@@ -287,14 +417,13 @@ fn main() -> ExitCode {
     let supervisor = if cli.no_spawn {
         None
     } else {
-        let bin = cli.worker_bin.unwrap_or_else(resolve_default_worker_bin);
         let mut args = cli.worker_args;
         forward_control_flags(
             &mut args,
             cli.name.as_deref(),
             cli.control_socket.as_deref(),
         );
-        let mut cfg = SupervisorConfig::new(bin, args);
+        let mut cfg = SupervisorConfig::new(worker_bin_resolved, args);
         cfg.log_file = Some(log_dir.join("worker.log"));
         Some(cfg)
     };
@@ -307,6 +436,9 @@ fn main() -> ExitCode {
         fullscreen_guard_enabled: !cli.no_fullscreen_pause,
         fullscreen_resume_delay: Duration::from_secs(cli.fullscreen_resume_delay_secs),
         launchd: cfg!(target_os = "macos").then_some(launchd_cfg),
+        join: Some(join_cfg),
+        usb_search_roots: Vec::new(),
+        initial_joined: membership.joined,
     };
 
     match run_app(app_cfg) {

@@ -2,6 +2,10 @@
 
 use crate::control::ControlClient;
 use crate::fullscreen::{probe_fullscreen, FullscreenAction, FullscreenGuard};
+use crate::join::{
+    default_usb_mount_roots, detect_membership_in, discover_usb_kit_sources,
+    prompt_hidden_token_dialog, run_join_from_usb_source, run_join_with_token, JoinExecConfig,
+};
 use crate::launchd::LaunchdConfig;
 use crate::state::{
     check_first_task_notice, derive_view, pause_until_1h_ms, validate_dashboard_url,
@@ -27,6 +31,9 @@ pub struct TrayAppConfig {
     pub fullscreen_guard_enabled: bool,
     pub fullscreen_resume_delay: Duration,
     pub launchd: Option<LaunchdConfig>,
+    pub join: Option<JoinExecConfig>,
+    pub usb_search_roots: Vec<PathBuf>,
+    pub initial_joined: bool,
 }
 
 /// User-initiated command sent from the native tray menu to the backend loop.
@@ -38,6 +45,8 @@ pub enum TrayCommand {
     SetLimit { key: String, value: String },
     ToggleFullscreenGuard,
     ToggleLaunchAtLogin,
+    JoinFromUsbKit,
+    JoinWithTokenDialog,
     OpenDashboard,
     OpenLogs,
     CheckUpdates,
@@ -94,7 +103,11 @@ pub fn run_app(config: TrayAppConfig) -> Result<(), String> {
     let mut initial_view = derive_view(
         &ControlPollState::Pending,
         if config.supervisor.is_some() {
-            &SupervisorPhase::Starting
+            if config.initial_joined {
+                &SupervisorPhase::Starting
+            } else {
+                &SupervisorPhase::NotJoined
+            }
         } else {
             &SupervisorPhase::External
         },
@@ -156,7 +169,11 @@ struct BackendState<'a> {
 impl<'a> BackendState<'a> {
     fn new(config: &'a TrayAppConfig, supervisor: Option<WorkerSupervisor>) -> Self {
         let sup_phase = if supervisor.is_some() {
-            SupervisorPhase::Starting
+            if config.initial_joined {
+                SupervisorPhase::Starting
+            } else {
+                SupervisorPhase::NotJoined
+            }
         } else {
             SupervisorPhase::External
         };
@@ -260,6 +277,51 @@ impl<'a> BackendState<'a> {
                 #[cfg(not(target_os = "macos"))]
                 tracing::info!("Start at Login toggle is only available on macOS");
             }
+            TrayCommand::JoinFromUsbKit => {
+                if let Some(join_cfg) = &self.config.join {
+                    let roots = if self.config.usb_search_roots.is_empty() {
+                        default_usb_mount_roots()
+                    } else {
+                        self.config.usb_search_roots.clone()
+                    };
+                    let sources = discover_usb_kit_sources(&roots);
+                    match sources.first() {
+                        Some(source) => match run_join_from_usb_source(join_cfg, source) {
+                            Ok(outcome) => {
+                                tracing::info!(
+                                    "joined cluster from USB kit ({:?}): {}",
+                                    outcome.kind,
+                                    outcome.summary
+                                );
+                                self.activate_after_join();
+                            }
+                            Err(err) => tracing::warn!("USB kit join failed: {err}"),
+                        },
+                        None => tracing::warn!(
+                            "no USB setup kit (`invite.oxs` or `join.token`) found on mounted drives"
+                        ),
+                    }
+                }
+            }
+            TrayCommand::JoinWithTokenDialog => {
+                if let Some(join_cfg) = &self.config.join {
+                    match prompt_hidden_token_dialog() {
+                        Ok(Some((token, _))) => match run_join_with_token(join_cfg, &token) {
+                            Ok(outcome) => {
+                                tracing::info!(
+                                    "joined cluster from pasted credential ({:?}): {}",
+                                    outcome.kind,
+                                    outcome.summary
+                                );
+                                self.activate_after_join();
+                            }
+                            Err(err) => tracing::warn!("cluster join failed: {err}"),
+                        },
+                        Ok(None) => tracing::debug!("cluster join dialog cancelled by user"),
+                        Err(err) => tracing::warn!("{err}"),
+                    }
+                }
+            }
             TrayCommand::OpenDashboard => {
                 let url = self
                     .last_view
@@ -285,6 +347,19 @@ impl<'a> BackendState<'a> {
         true
     }
 
+    fn activate_after_join(&mut self) {
+        if self.sup_phase == SupervisorPhase::NotJoined {
+            self.sup_phase = SupervisorPhase::Starting;
+            if let Some(sup) = self.supervisor.as_mut() {
+                sup.start_if_stopped();
+                self.sup_phase = sup.step(Instant::now());
+                if matches!(self.sup_phase, SupervisorPhase::Running { .. }) {
+                    self.sup_running_since = Some(Instant::now());
+                }
+            }
+        }
+    }
+
     async fn stop_supervised_for_pause(&mut self) {
         if let Some(sup) = self.supervisor.as_mut() {
             sup.stop_and_wait().await;
@@ -295,6 +370,19 @@ impl<'a> BackendState<'a> {
 
     async fn tick(&mut self) {
         let now = Instant::now();
+        if self.sup_phase == SupervisorPhase::NotJoined {
+            if let Some(join_cfg) = &self.config.join {
+                let status = detect_membership_in(join_cfg.oxideswarm_home.as_deref(), &[], true);
+                if status.joined {
+                    tracing::info!("cluster membership detected; starting supervised worker");
+                    self.activate_after_join();
+                }
+            }
+            if self.sup_phase == SupervisorPhase::NotJoined {
+                self.guard.evaluate(now, false, None);
+                return;
+            }
+        }
         if let Some(sup) = self.supervisor.as_mut() {
             self.sup_phase = sup.step(now);
             match self.sup_phase {
@@ -309,7 +397,9 @@ impl<'a> BackendState<'a> {
 
         let can_poll = !matches!(
             self.sup_phase,
-            SupervisorPhase::Backoff { .. } | SupervisorPhase::StoppedByUser
+            SupervisorPhase::NotJoined
+                | SupervisorPhase::Backoff { .. }
+                | SupervisorPhase::StoppedByUser
         );
         if !can_poll {
             self.guard.evaluate(now, false, None);
@@ -490,6 +580,8 @@ mod native_ui {
     const ID_PAUSE_METERED: &str = "limit_metered";
     const ID_OPEN_DASHBOARD: &str = "open_dashboard";
     const ID_OPEN_LOGS: &str = "open_logs";
+    const ID_JOIN_USB: &str = "join_usb_kit";
+    const ID_JOIN_TOKEN: &str = "join_token_dialog";
     const ID_LAUNCH_AT_LOGIN: &str = "launch_at_login";
     const ID_CHECK_UPDATES: &str = "check_updates";
     const ID_QUIT: &str = "quit";
@@ -522,6 +614,9 @@ mod native_ui {
         pause_battery: CheckMenuItem,
         pause_metered: CheckMenuItem,
         open_dashboard: MenuItem,
+        join_usb: MenuItem,
+        #[cfg(target_os = "macos")]
+        join_token: MenuItem,
         #[cfg(target_os = "macos")]
         launch_at_login: Option<CheckMenuItem>,
     }
@@ -629,6 +724,15 @@ mod native_ui {
             None,
         );
         let open_logs = MenuItem::with_id(ID_OPEN_LOGS, "Open logs", true, None);
+        let join_usb =
+            MenuItem::with_id(ID_JOIN_USB, "Join from USB kit", initial.not_joined, None);
+        #[cfg(target_os = "macos")]
+        let join_token = MenuItem::with_id(
+            ID_JOIN_TOKEN,
+            "Join with token or invite...",
+            initial.not_joined,
+            None,
+        );
         #[cfg(target_os = "macos")]
         let launch_at_login = initial.launch_at_login.map(|checked| {
             CheckMenuItem::with_id(ID_LAUNCH_AT_LOGIN, "Start at Login", true, checked, None)
@@ -651,9 +755,11 @@ mod native_ui {
             &sep2,
             &limits_submenu,
             &sep3,
-            &open_dashboard,
-            &open_logs,
+            &join_usb,
         ];
+        #[cfg(target_os = "macos")]
+        items.push(&join_token);
+        items.extend_from_slice(&[&open_dashboard, &open_logs]);
         #[cfg(target_os = "macos")]
         if let Some(ref item) = launch_at_login {
             items.push(item);
@@ -675,6 +781,9 @@ mod native_ui {
                 pause_battery,
                 pause_metered,
                 open_dashboard,
+                join_usb,
+                #[cfg(target_os = "macos")]
+                join_token,
                 #[cfg(target_os = "macos")]
                 launch_at_login,
             },
@@ -715,6 +824,9 @@ mod native_ui {
         handles
             .open_dashboard
             .set_enabled(view.dashboard_url.is_some());
+        handles.join_usb.set_enabled(view.not_joined);
+        #[cfg(target_os = "macos")]
+        handles.join_token.set_enabled(view.not_joined);
         #[cfg(target_os = "macos")]
         if let (Some(item), Some(checked)) = (&handles.launch_at_login, view.launch_at_login) {
             item.set_checked(checked);
@@ -775,6 +887,8 @@ mod native_ui {
             }),
             ID_OPEN_DASHBOARD => Some(TrayCommand::OpenDashboard),
             ID_OPEN_LOGS => Some(TrayCommand::OpenLogs),
+            ID_JOIN_USB => Some(TrayCommand::JoinFromUsbKit),
+            ID_JOIN_TOKEN => Some(TrayCommand::JoinWithTokenDialog),
             ID_LAUNCH_AT_LOGIN => Some(TrayCommand::ToggleLaunchAtLogin),
             ID_CHECK_UPDATES => Some(TrayCommand::CheckUpdates),
             ID_QUIT => Some(TrayCommand::Quit),
@@ -949,6 +1063,9 @@ mod tests {
             fullscreen_guard_enabled: false,
             fullscreen_resume_delay: Duration::from_secs(60),
             launchd: None,
+            join: None,
+            usb_search_roots: Vec::new(),
+            initial_joined: true,
         };
         let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel();
         let (view_tx, _view_rx) = mpsc::channel();
