@@ -288,6 +288,8 @@ pub struct VerifyGateReport {
 pub struct VerifyRecord {
     pub task: String,
     pub commit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
     pub ok: bool,
     #[serde(default)]
     pub blocked: bool,
@@ -297,6 +299,8 @@ pub struct VerifyRecord {
     pub cells: Vec<VerifyCellReport>,
     #[serde(default)]
     pub partial: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_profiles: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     #[serde(default)]
@@ -1667,12 +1671,14 @@ fn finalize_verify_gate(
         &VerifyRecord {
             task: report.task.clone(),
             commit: report.commit.clone(),
+            base: report.base.clone(),
             ok: report.ok,
             blocked: report.blocked,
             timestamp_utc: Utc::now().to_rfc3339(),
             first_fingerprint,
             cells: report.cells.clone(),
             partial: report.partial,
+            skipped_profiles: report.skipped_profiles.clone(),
             reason: report.reason.clone(),
             plan_source: report.plan_source.clone(),
         },

@@ -495,6 +495,50 @@ async fn t3_subset_run_is_partial_and_label_names_the_uploaded_tree() {
     let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert_eq!(parsed["partial"], true);
 
+    // Persisted .oxideswarm/verify/T-1.json must retain `base` and `skipped_profiles`
+    // so `oxideswarm plan pr-body` renders skipped profiles and checks staleness against
+    // the exact base commit verified (rather than guessing via `git merge-base`).
+    let persisted_raw =
+        std::fs::read_to_string(repo_dir.path().join(".oxideswarm/verify/T-1.json"))
+            .expect("verify record written");
+    let persisted: serde_json::Value =
+        serde_json::from_str(&persisted_raw).expect("valid verify record JSON");
+    assert_eq!(
+        persisted["base"].as_str(),
+        report.base.as_deref(),
+        "persisted verify record must include base commit: {persisted_raw}"
+    );
+    assert_eq!(
+        persisted["skipped_profiles"],
+        serde_json::json!(["lint"]),
+        "persisted verify record must include skipped_profiles: {persisted_raw}"
+    );
+
+    let pr_out = rusty_grid_cli::pr_body::build_plan_pr_body(
+        repo_dir.path(),
+        &rusty_grid_cli::pr_body::PlanPrBodyOptions {
+            task_id: "T-1".to_string(),
+            plan_path: None,
+            base: None,
+            remote: "origin".to_string(),
+            record_paths: Vec::new(),
+            branch: Some("team/T-1".to_string()),
+            summary: None,
+            require_fresh: true,
+        },
+    )
+    .expect("pr-body builds from persisted verify record");
+    assert!(
+        pr_out.markdown.contains("; skipped `lint`"),
+        "pr-body partial banner must list skipped profiles from persisted record:\n{}",
+        pr_out.markdown
+    );
+    assert_eq!(
+        pr_out.verified_base_commit,
+        report.base.clone().unwrap(),
+        "pr-body must use persisted base commit"
+    );
+
     // The full run is not partial.
     let (full, _) = run_verify_gate(
         repo_dir.path(),
@@ -513,6 +557,86 @@ async fn t3_subset_run_is_partial_and_label_names_the_uploaded_tree() {
     assert!(!full.partial);
     assert!(full.skipped_profiles.is_empty());
     assert_eq!(full.cells.len(), 2);
+
+    let full_persisted_raw =
+        std::fs::read_to_string(repo_dir.path().join(".oxideswarm/verify/T-1.json"))
+            .expect("full verify record written");
+    let full_persisted: serde_json::Value =
+        serde_json::from_str(&full_persisted_raw).expect("valid full verify record JSON");
+    assert_eq!(full_persisted["base"].as_str(), full.base.as_deref());
+    assert!(
+        full_persisted.get("skipped_profiles").is_none(),
+        "non-partial persisted record omits empty skipped_profiles: {full_persisted_raw}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn t3_persisted_base_flags_stale_pr_body_even_when_branch_contains_newer_base() {
+    let mut cluster = VerifyCluster::new().await;
+    cluster.spawn_workspace_worker("ws-worker");
+    cluster.wait_for_workers(1).await;
+    let repo_dir = tempfile::tempdir().expect("repo dir");
+    init_test_repo(repo_dir.path());
+    std::fs::write(
+        repo_dir.path().join("src/run_check.sh"),
+        "echo ok\nexit 0\n",
+    )
+    .unwrap();
+    commit_all(repo_dir.path(), "passing base B1");
+
+    // Record base B1, then advance master to B2 (so HEAD == B2 while we verify against --base B1).
+    let base_b1 = String::from_utf8(
+        Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(repo_dir.path())
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    std::fs::write(repo_dir.path().join("src/extra.txt"), "b2\n").unwrap();
+    commit_all(repo_dir.path(), "advance master to B2");
+
+    let (report, json) = run_verify_gate(
+        repo_dir.path(),
+        None,
+        "T-1",
+        &[],
+        Some(&base_b1),
+        &cluster.addr,
+        None,
+        Duration::from_secs(30),
+        WorkspaceLimits::default(),
+    )
+    .await
+    .expect("verify against B1 executes");
+    assert!(report.ok, "{json}");
+    assert_eq!(report.base.as_deref(), Some(&base_b1[..12]));
+
+    // HEAD is already B2, so `git merge-base HEAD master` == B2; only the persisted `base` (B1)
+    // lets `plan pr-body` detect that the verify record is STALE against current master (B2).
+    let pr_out = rusty_grid_cli::pr_body::build_plan_pr_body(
+        repo_dir.path(),
+        &rusty_grid_cli::pr_body::PlanPrBodyOptions {
+            task_id: "T-1".to_string(),
+            plan_path: None,
+            base: None,
+            remote: "origin".to_string(),
+            record_paths: Vec::new(),
+            branch: Some("team/T-1".to_string()),
+            summary: None,
+            require_fresh: true,
+        },
+    )
+    .expect("pr-body builds");
+    assert!(
+        pr_out.stale && pr_out.status == "STALE",
+        "expected STALE when verified against B1 ({}) while master is B2: {pr_out:?}",
+        &base_b1[..12]
+    );
 }
 
 #[cfg(unix)]
