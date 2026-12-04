@@ -1108,8 +1108,11 @@ $$\text{CLI Flags} > \text{Environment Variables} > \text{Configuration File (\t
 | `OXIDESWARM_SYNC_DIR` | Sync Probe | Base directory override for `scripts/sync_network/sync_network.py` |
 | `OXIDE_ROOT` | Benchmarks | Root workspace directory override used by benchmark runners |
 | `OXIDESWARM_DOWNLOAD_BASE` | Install Scripts | Download base URL override for `scripts/install.sh` and `scripts/install.ps1` (default: `https://github.com/DuongNAD/OxideSwarm/releases/download`; [design 0059](design/0059-first-users.md)) |
-| `OXIDESWARM_USB_DOWNLOAD_BASE_URL` | USB Setup Kit (Tests) | Internal test override for the HTTPS release download base URL used by `oxideswarm usb-kit --download` (default: `https://github.com/DuongNAD/OxideSwarm/releases/download`; [design 0053](design/0053-usb-setup-kit.md)) |
-| `OXIDESWARM_USB_ONLINE_SUMS_URL` | USB Setup Kit (Tests) | Internal test override for the HTTPS `SHA256SUMS` verification URL used by `oxideswarm usb-kit` (`off` disables online verification; [design 0053](design/0053-usb-setup-kit.md)) |
+| `OXIDESWARM_USB_DOWNLOAD_BASE_URL` | USB Setup Kit (Tests) | Internal test override for the HTTPS release download base URL used by `oxideswarm usb create --download` (default: `https://github.com/DuongNAD/OxideSwarm/releases/download`; [design 0053](design/0053-usb-setup-kit.md)) |
+| `OXIDESWARM_USB_ONLINE_SUMS_URL` | USB Setup Kit (Tests) | Internal test override for the HTTPS `SHA256SUMS` verification URL used by `oxideswarm usb create` (`off` disables online verification; [design 0053](design/0053-usb-setup-kit.md)) |
+| `OXIDESWARM_TOOLS_LOCK` | USB Setup Kit | Override path to the SHA-256-pinned developer toolset lock file read by `packaging/usb/make_kit.sh --toolset` (default: `packaging/usb/tools.lock`; [design 0110](design/0110-tools-on-kit-machines.md)) |
+| `OXIDESWARM_TOOLS_CACHE` | USB Setup Kit | Local download cache directory for `packaging/usb/make_kit.sh --toolset` when `--tools-dir` is unset (default: `${XDG_CACHE_HOME:-$HOME/.cache}/oxideswarm/usb-tools`; [design 0110](design/0110-tools-on-kit-machines.md)) |
+| `OXIDESWARM_TOOLS_NOTICE_FILE` | USB Setup Kit | Explicit notice file copied into `<KIT>/tools/NOTICE.txt` by `packaging/usb/make_kit.sh --toolset` instead of generating default licence notices ([design 0110](design/0110-tools-on-kit-machines.md)) |
 | `OX_SCRIPT_ROOT` | Test Suite | Custom script root used by `test_launcher_scripts.py` for regression verification |
 
 ### Workflow modes (`ox-mode`)
