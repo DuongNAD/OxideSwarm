@@ -966,14 +966,23 @@ async fn run_mail_exec(command: &str, consumer: &str, msg: &MailMessage) {
             sanitize_single_line(&msg.topic, 120),
         );
 
-    match tokio::time::timeout(Duration::from_secs(EXEC_TIMEOUT_SECS), cmd.status()).await {
+    let mut child = match rusty_grid_core::process_spawn::spawn_tokio(&mut cmd) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[mail watch --exec WARN] failed to run command: {e}");
+            return;
+        }
+    };
+
+    match tokio::time::timeout(Duration::from_secs(EXEC_TIMEOUT_SECS), child.wait()).await {
         Ok(Ok(status)) if !status.success() => {
             eprintln!("[mail watch --exec WARN] command exited with {status}");
         }
         Ok(Err(e)) => {
-            eprintln!("[mail watch --exec WARN] failed to run command: {e}");
+            eprintln!("[mail watch --exec WARN] failed to wait on command: {e}");
         }
         Err(_) => {
+            let _ = child.start_kill();
             eprintln!("[mail watch --exec WARN] command timed out after {EXEC_TIMEOUT_SECS}s");
         }
         Ok(Ok(_)) => {}

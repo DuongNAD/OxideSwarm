@@ -2559,6 +2559,31 @@ mod tests {
             &json!({"consumer": "agent-win-2", "timeout_secs": 301})
         )
         .is_err());
+        assert!(validate_tool_arguments(
+            "mail_wait",
+            &json!({"consumer": "agent-win-2", "timeout_secs": -1})
+        )
+        .is_err());
+        assert!(validate_tool_arguments(
+            "mail_wait",
+            &json!({"consumer": "agent-win-2", "after": -1})
+        )
+        .is_err());
+        assert!(validate_tool_arguments(
+            "mail_wait",
+            &json!({"consumer": "agent-win-2", "after": "10"})
+        )
+        .is_err());
+        assert!(validate_tool_arguments(
+            "mail_wait",
+            &json!({"consumer": "agent-win-2", "topics": "review"})
+        )
+        .is_err());
+        assert!(validate_tool_arguments(
+            "mail_wait",
+            &json!({"consumer": "agent-win-2", "topics": ["review", 42]})
+        )
+        .is_err());
         for t in &tools {
             assert!(
                 t.input_schema.get("required").is_some_and(|r| r.is_array()),
