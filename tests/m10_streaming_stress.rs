@@ -51,7 +51,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 fn http_client(timeout: Option<Duration>) -> reqwest::Client {
     let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
-    let mut builder = reqwest::Client::builder();
+    let mut builder = reqwest::Client::builder().no_proxy();
     if let Some(t) = timeout {
         builder = builder.timeout(t);
     }
