@@ -1,7 +1,6 @@
 //! Thread-safe worker registry tracking registered worker nodes, capabilities,
 //! operational status, and connection sessions.
 
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -167,6 +166,20 @@ pub struct WorkerInfo {
 }
 
 impl WorkerInfo {
+    /// Live usable GPU memory in MiB for placement and `workers` reporting (design 0067 D2,
+    /// FEAT-9b). For unified-memory GPUs (`opt:unified-vram`), caps `capabilities.vram_mb` at
+    /// `ram_available_mb` when positive.
+    pub fn usable_vram_mb(&self) -> Option<u64> {
+        let cap = self.capabilities.vram_mb?;
+        if rusty_grid_core::placement::has_unified_vram_tag(&self.capabilities.tags)
+            && self.ram_available_mb > 0
+        {
+            Some(cap.min(self.ram_available_mb))
+        } else {
+            Some(cap)
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         worker_id: Uuid,
@@ -534,7 +547,7 @@ impl WorkerRegistry {
         inner.next_session_id += 1;
 
         let now_instant = Instant::now();
-        let now_epoch = Utc::now().timestamp() as u64;
+        let now_epoch = crate::now_utc_secs();
         let mut superseded_session = None;
 
         if let Some(existing) = inner.workers.get_mut(&worker_id) {
@@ -3758,5 +3771,58 @@ mod tests {
         assert_eq!(sched.len(), 1);
         assert!(!sched[0].paused);
         assert!(!sched[0].gpu_paused);
+    }
+
+    #[test]
+    fn worker_info_usable_vram_mb_clamps_unified_memory_by_available_ram() {
+        let addr: SocketAddr = "127.0.0.1:9455".parse().unwrap();
+        let mut unified = WorkerInfo::new(
+            Uuid::new_v4(),
+            1,
+            WorkerCapabilities::new("mac", 8, 32_768, true, false, None)
+                .with_vram_mb(Some(21_845))
+                .with_tags(vec![
+                    rusty_grid_core::placement::OPT_UNIFIED_VRAM_TAG.to_string()
+                ]),
+            WorkerStatus::Connected,
+            1000,
+            1000,
+            0,
+            addr.to_string(),
+        );
+        unified.ram_available_mb = 8_192;
+        assert_eq!(unified.usable_vram_mb(), Some(8_192));
+
+        unified.ram_available_mb = 28_000;
+        assert_eq!(unified.usable_vram_mb(), Some(21_845));
+
+        unified.ram_available_mb = 0;
+        assert_eq!(unified.usable_vram_mb(), Some(21_845));
+
+        let mut discrete = WorkerInfo::new(
+            Uuid::new_v4(),
+            1,
+            WorkerCapabilities::new("rtx", 16, 65_536, true, false, None)
+                .with_vram_mb(Some(16_384)),
+            WorkerStatus::Connected,
+            1000,
+            1000,
+            0,
+            addr.to_string(),
+        );
+        discrete.ram_available_mb = 2_048;
+        assert_eq!(discrete.usable_vram_mb(), Some(16_384));
+
+        let no_vram = WorkerInfo::new(
+            Uuid::new_v4(),
+            1,
+            WorkerCapabilities::new("cpu", 4, 8_192, false, false, None),
+            WorkerStatus::Connected,
+            1000,
+            1000,
+            0,
+            addr.to_string(),
+        );
+        assert_eq!(no_vram.usable_vram_mb(), None);
     }
 }

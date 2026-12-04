@@ -603,7 +603,7 @@ impl AgentMeshEnvelope {
                 from: from.clone(),
                 to: to.clone(),
                 payload_type: Some("raw_bytes".to_string()),
-                sequence_number: idx as u32,
+                sequence_number: u32::try_from(idx).unwrap_or(u32::MAX),
                 total_chunks,
                 chunk_size_bytes: chunk.len(),
                 data: Some(text),

@@ -190,7 +190,7 @@ Sizes are the backlog's S, M and L. No item is in [BACKLOG.md](../BACKLOG.md).
 | ID | Item | Size | Needs | Files | Done when | Status |
 |---|---|---|---|---|---|---|
 | R20 | Spike: a GPU inside the sandbox on each system (D3) | S for each system | A machine of each system with a GPU | `benchmarks/` | The record holds, for each system, the result with isolation off and on, and the rule where one was found (macOS Metal and Windows AppContainer Vulkan/CUDA/OptiX recorded; Linux Planned) | Partial |
-| R21 | Spike: what Mesh-LLM already does (D3) | S | The owner's two machines | `benchmarks/`, this record | The table of D3 is in this record's status log | Planned |
+| R21 | Spike: what Mesh-LLM already does (D3) | S | The owner's two machines | `benchmarks/`, this record | The table of D3 is in this record's status log (Part 1 recorded 2026-12-03; Part 2 owner) | Partial |
 | SCHED-5 | A worker lowers its slots on battery, heat or memory pressure (D4) | M | A design record | `crates/worker/src/` | A worker on battery reports fewer slots and takes fewer tasks, and a test shows both | Planned |
 
 ## Decisions for the owner
@@ -218,6 +218,7 @@ The right column is a recommended default, not a decision. They are listed in
 
 - `FEAT-9a` (`Q56`): [docs/design/0068-task-vram-accounting.md](0068-task-vram-accounting.md).
 - `R20` (macOS and Windows) / `FEAT-3e`: [docs/design/0074-external-runtime-allowlist-and-gpu-workloads.md](0074-external-runtime-allowlist-and-gpu-workloads.md).
+- `R21` Part 1 (Mesh-LLM / Skippy reading): [benchmarks/model-bringup/2026-12-03-r21-mesh-llm-part1.md](../../benchmarks/model-bringup/2026-12-03-r21-mesh-llm-part1.md).
 
 ## Status log
 
@@ -231,3 +232,12 @@ The right column is a recommended default, not a decision. They are listed in
   of running Mesh-LLM as a service. Part 1 of R21 (reading Mesh-LLM's documents and code) is
   assigned to an agent; part 2 (install it on the owner's two machines and serve one model) stays
   with the owner.
+- 2026-12-03: Completed **R21 Part 1** from primary-source GitHub repositories `Mesh-LLM/mesh-llm` (`v0.80.0` / `Cargo.toml` `0.81.0-rc.1`, `main` `b5b4102f`, `Apache-2.0` / `MIT OR Apache-2.0`) and `Mesh-LLM/skippy` (`v0.80.8`, `main` `cca9ae35`, `Apache-2.0`); full record and Part 2 security checklist in [benchmarks/model-bringup/2026-12-03-r21-mesh-llm-part1.md](../../benchmarks/model-bringup/2026-12-03-r21-mesh-llm-part1.md). Part 2 stays with the owner (no item closed before Part 2). Summary of the D3 table:
+
+  | Planned item | What Mesh-LLM / Skippy does | What is left (pending Part 2) |
+  |---|---|---|
+  | `LLM-1` Expert routing | Peer model routing over iroh QUIC (`network/proxy.rs`, `network/router.rs`) by `model` field. | Likely closable after Part 2; at most a short operator guide if run alongside OxideSwarm. |
+  | `LLM-6` OpenAI gateway | OpenAI (`/v1/*`) + Anthropic Messages + `/systemone` proxy on `127.0.0.1:9337` with admission states and cache affinity. | Likely closable/narrowable after Part 2; routed HTTP/1.1 uses `Connection: close` and Skippy `0.80.8` has no request tiers (`LLM-14`). |
+  | `LLM-12` Streaming weight runner | Not covered: Skippy loads GGUF or certified stage layer-package files from local disk (`mmap`). | Stays open if `Q44` (no disk copy on target) stays required; revisit only if per-stage layer packages suffice. |
+  | `LLM-13` `llm push` tensor cache | Uses immutable HF/bucket layer-package repos (`skippy models package`/`certify`), not LAN push from a local GGUF over an OxideSwarm tunnel. | Stays open if offline/private LAN push without external package hosting is needed. |
+  | `LLM-2` / `LLM-8` / `LLM-9`–`LLM-11` / `LLM-14` | Service units via OS init (not grid tasks); no JSONL shard batch runner; separate identity/tunnels from `ENROLL-1`; no interactive-vs-batch tiers in Skippy `0.80.8` (`Mesh-LLM/skippy#113`). | Remain OxideSwarm scope where needed; `LLM-4`/`LLM-5` split RPC tunnels are likely superseded by Skippy stage splits, and `LLM-15` can test Mesh-LLM's `/systemone` Laya endpoint directly. |

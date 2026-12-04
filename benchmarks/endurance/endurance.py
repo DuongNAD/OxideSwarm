@@ -283,6 +283,12 @@ SOAK_PROBE_FAULT_PAD_S = 30.0
 SOAK_MIN_PROBE_FAULT_PAD_S = 5.0
 SOAK_PROBE_PRE_FAULT_PAD_S = 5.0
 SOAK_MIN_PROBE_PRE_FAULT_PAD_S = 1.0
+SOAK_PROBE_TIMEOUT_SECS = 60
+SOAK_PROBE_WAIT_SECS = 240
+SOAK_PROBE_SUBPROCESS_TIMEOUT_S = float(SOAK_PROBE_WAIT_SECS + 30)
+SOAK_OUTPUT_TIMEOUT_SECS = 600
+SOAK_OUTPUT_WAIT_SECS = 660
+SOAK_OUTPUT_SUBPROCESS_TIMEOUT_S = float(SOAK_OUTPUT_WAIT_SECS + 30)
 
 
 def soak_fault_pad_seconds(
@@ -4640,7 +4646,7 @@ def run_t8(args: argparse.Namespace, work_root: str) -> Dict[str, Any]:
             r_b = c.run_client(
                 ["submit", "--input", f_b + ":b.bin", "--timeout-secs", "120", "--wait"]
                 + ["--command", args.worker_python, "--", "-c", "print('b')"],
-                timeout=120.0,
+                timeout=150.0,
             )
             rc_b, out_b, err_b = r_b.returncode, r_b.stdout or "", r_b.stderr or ""
         if proxy is not None:
@@ -5292,7 +5298,9 @@ def _run_output_soak_task(
         "--output-dir",
         out_dir,
         "--timeout-secs",
-        "600",
+        str(SOAK_OUTPUT_TIMEOUT_SECS),
+        "--wait-secs",
+        str(SOAK_OUTPUT_WAIT_SECS),
         "--wait",
         "--json",
     ] + _worker_python_args(
@@ -5306,7 +5314,7 @@ def _run_output_soak_task(
     for attempt in range(SOAK_QUEUE_FULL_MAX_ATTEMPTS):
         cluster.enter_submit(timeout=60.0)
         try:
-            res = cluster.run_client(cmd_args, timeout=600.0)
+            res = cluster.run_client(cmd_args, timeout=SOAK_OUTPUT_SUBPROCESS_TIMEOUT_S)
         finally:
             cluster.exit_submit()
         parsed = extract_json_payload(res.stdout)
@@ -5475,8 +5483,21 @@ def run_soak(
             t_sub = time.perf_counter()
             try:
                 res = cluster.run_client(
-                    ["submit", "--wait", "--json", "--timeout-secs", "60", "--command", args.worker_python, "--", "-c", "print('PROBE_OK')"],
-                    timeout=90.0,
+                    [
+                        "submit",
+                        "--wait",
+                        "--json",
+                        "--timeout-secs",
+                        str(SOAK_PROBE_TIMEOUT_SECS),
+                        "--wait-secs",
+                        str(SOAK_PROBE_WAIT_SECS),
+                        "--command",
+                        args.worker_python,
+                        "--",
+                        "-c",
+                        "print('PROBE_OK')",
+                    ],
+                    timeout=SOAK_PROBE_SUBPROCESS_TIMEOUT_S,
                 )
                 dt_ms = round((time.perf_counter() - t_sub) * 1000.0, 3)
             finally:

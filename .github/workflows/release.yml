@@ -2,8 +2,9 @@ name: Release
 
 # On a `v*` tag this builds release archives for Linux, macOS and Windows (with and without
 # `gpu-wgpu`), writes SHA256SUMS, attests the build provenance of every archive and creates the
-# GitHub release. On a pull request that touches this file or the dependency manifests it runs the
-# same build and packaging and keeps the files as workflow artifacts only: no tag, no release.
+# GitHub release. Pushes to `master` touching this file or the dependency manifests build all eight
+# targets as well (warming the release cache). Pull requests build the Linux and Windows targets
+# only (`CI-2`, design 0116) and keep the files as workflow artifacts: no tag, no release.
 #
 # A manual run (`gh workflow run release.yml --ref <branch> -f mode=attest-only`) builds, writes
 # SHA256SUMS and attests, and creates no release: the publish job runs only for a pushed `v*` tag,
@@ -14,7 +15,12 @@ name: Release
 
 on:
   push:
+    branches: [master]
     tags: ['v*']
+    paths:
+      - '.github/workflows/release.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
   pull_request:
     paths:
       - '.github/workflows/release.yml'
@@ -33,7 +39,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -41,20 +47,30 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
+  plan:
+    name: select build targets
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      targets: ${{ steps.select.outputs.targets }}
+    steps:
+      - id: select
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            targets='[{"os":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu","gpu":false},{"os":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu","gpu":true},{"os":"windows-latest","target":"x86_64-pc-windows-msvc","gpu":false},{"os":"windows-latest","target":"x86_64-pc-windows-msvc","gpu":true}]'
+          else
+            targets='[{"os":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu","gpu":false},{"os":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu","gpu":true},{"os":"macos-latest","target":"aarch64-apple-darwin","gpu":false},{"os":"macos-latest","target":"aarch64-apple-darwin","gpu":true},{"os":"macos-15-intel","target":"x86_64-apple-darwin","gpu":false},{"os":"macos-15-intel","target":"x86_64-apple-darwin","gpu":true},{"os":"windows-latest","target":"x86_64-pc-windows-msvc","gpu":false},{"os":"windows-latest","target":"x86_64-pc-windows-msvc","gpu":true}]'
+          fi
+          echo "targets=${targets}" >> "$GITHUB_OUTPUT"
+
   build:
     name: build (${{ matrix.target }}${{ matrix.gpu && ' gpu' || '' }})
+    needs: plan
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { os: ubuntu-22.04,      target: x86_64-unknown-linux-gnu,  gpu: false }
-          - { os: ubuntu-22.04,      target: x86_64-unknown-linux-gnu,  gpu: true }
-          - { os: macos-latest,     target: aarch64-apple-darwin,      gpu: false }
-          - { os: macos-latest,     target: aarch64-apple-darwin,      gpu: true }
-          - { os: macos-15-intel,   target: x86_64-apple-darwin,       gpu: false }
-          - { os: macos-15-intel,   target: x86_64-apple-darwin,       gpu: true }
-          - { os: windows-latest,   target: x86_64-pc-windows-msvc,    gpu: false }
-          - { os: windows-latest,   target: x86_64-pc-windows-msvc,    gpu: true }
+        include: ${{ fromJson(needs.plan.outputs.targets) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     defaults:
@@ -76,8 +92,10 @@ jobs:
         run: |
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             version="${GITHUB_REF_NAME#v}"
-          else
+          elif [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
             version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)-pr${GITHUB_SHA::7}"
+          else
+            version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)-dev${GITHUB_SHA::7}"
           fi
           echo "version=${version}" >> "$GITHUB_OUTPUT"
 

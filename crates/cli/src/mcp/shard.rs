@@ -300,7 +300,10 @@ pub(super) async fn tool_shard(
         Err(e) => return ToolCallResult::error(format!("Invalid placement constraints: {e}")),
     };
 
-    let cores = args.get("cores").and_then(Value::as_u64).unwrap_or(1) as usize;
+    let cores = args
+        .get("cores")
+        .and_then(Value::as_u64)
+        .map_or(1, |n| usize::try_from(n).unwrap_or(usize::MAX));
     let ram_mb = args.get("ram_mb").and_then(Value::as_u64).unwrap_or(0);
     let vram_mb = args
         .get("vram_mb")
@@ -318,10 +321,10 @@ pub(super) async fn tool_shard(
         .unwrap_or(default_timeout)
         .max(1);
     let explicit_wait_secs = args.get("wait_secs").and_then(Value::as_u64);
-    let max_retries = args
-        .get("max_retries")
-        .and_then(Value::as_u64)
-        .and_then(|n| u32::try_from(n).ok());
+    let max_retries = match super::parse_optional_u32(args, "max_retries") {
+        Ok(v) => v,
+        Err(err) => return err,
+    };
     let repeatable = args
         .get("repeatable")
         .and_then(Value::as_bool)
@@ -329,7 +332,7 @@ pub(super) async fn tool_shard(
     let max_output_bytes = args
         .get("max_output_bytes")
         .and_then(Value::as_u64)
-        .map(|n| n as usize)
+        .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
         .unwrap_or(DEFAULT_MCP_MAX_OUTPUT_BYTES);
 
     let requirements = TaskRequirements {

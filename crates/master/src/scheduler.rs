@@ -1163,7 +1163,7 @@ impl<'a> Engine<'a> {
             if req_vram_mb == 0 {
                 return 0;
             }
-            let Some(cap) = seat.worker.capabilities.vram_mb else {
+            let Some(cap) = seat.worker.usable_vram_mb() else {
                 return u64::MAX;
             };
             seat.used_vram_mb()
@@ -1218,12 +1218,19 @@ impl<'a> Engine<'a> {
         }
     }
 
+    fn is_seat_usable_vram_below(&self, seat: &Seat<'_>, req_vram_mb: u64) -> bool {
+        req_vram_mb > 0
+            && seat
+                .worker
+                .usable_vram_mb()
+                .is_some_and(|cap| cap < req_vram_mb)
+    }
+
     fn is_seat_vram_short(&self, seat: &Seat<'_>, req_vram_mb: u64) -> bool {
         req_vram_mb > 0
             && seat
                 .worker
-                .capabilities
-                .vram_mb
+                .usable_vram_mb()
                 .is_some_and(|cap| cap.saturating_sub(seat.used_vram_mb()) < req_vram_mb)
     }
 
@@ -1370,6 +1377,7 @@ impl<'a> Engine<'a> {
             if !statically_fits_with_vram(req, req_vram, seat.worker)
                 || !seat.worker.features.contains(view.required_features)
                 || (self.is_seat_ram_short(seat, req.ram_mb) && seat.load() == 0)
+                || self.is_seat_usable_vram_below(seat, req_vram)
             {
                 return false;
             }
@@ -1491,6 +1499,7 @@ impl<'a> Engine<'a> {
                     let seat = &self.seats[idx];
                     if !statically_fits_with_vram(req, req_vram, seat.worker)
                         || self.is_seat_ram_short(seat, req.ram_mb)
+                        || self.is_seat_usable_vram_below(seat, req_vram)
                         || !seat.worker.features.contains(view.required_features)
                     {
                         continue;
@@ -1526,12 +1535,13 @@ impl<'a> Engine<'a> {
                 }
                 let host_busy = self.worker_index.meta(idx).host_busy;
                 let ram_short = self.is_seat_ram_short(seat, req.ram_mb);
-                if (host_busy || ram_short) && seat.load() == 0 {
+                let usable_vram_below = self.is_seat_usable_vram_below(seat, req_vram);
+                if (host_busy || ram_short || usable_vram_below) && seat.load() == 0 {
                     continue;
                 }
                 let vram_short = self.is_seat_vram_short(seat, req_vram);
                 matching.push(idx);
-                if self.reserved[idx] || host_busy || ram_short {
+                if self.reserved[idx] || host_busy || ram_short || usable_vram_below {
                     continue;
                 }
                 let used = seat.used_slots();
@@ -9179,5 +9189,97 @@ mod tests {
         let r_recovered = WorkloadScheduler::matchmake(&cfg, &[old_c5], &[w_fixed_sysinfo]);
         assert_eq!(r_recovered.assignments.len(), 1);
         assert!(r_recovered.skipped.is_empty());
+    }
+
+    #[tokio::test]
+    async fn feat9b_unified_vram_worker_holds_task_waiting_under_ram_pressure_without_blocking_cpu()
+    {
+        let (registry, queue, _waiters, notify) = scheduler_fixture().await;
+        let wid = Uuid::new_v4();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let session = registry
+            .register(
+                wid,
+                WorkerCapabilities::new("mac-unified", 4, 32_768, true, false, None)
+                    .with_vram_mb(Some(10_240))
+                    .with_tags(vec![
+                        rusty_grid_core::placement::OPT_UNIFIED_VRAM_TAG.to_string()
+                    ]),
+                "127.0.0.1:9456".parse().unwrap(),
+                tx,
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Simulate a local model server using unified RAM so free host RAM drops to 3,072 MiB.
+        registry
+            .record_heartbeat_session(&wid, 0, 1001, 5.0, 3_072, Some(session))
+            .await
+            .unwrap();
+
+        let big_vram = Task::new(
+            TaskSpec::new_gpu_compute("big-vram", 64),
+            TaskRequirements {
+                gpu_required: true,
+                ..TaskRequirements::generic(1, 256)
+            }
+            .with_vram_mb(6_144),
+        );
+        let small_cpu = Task::new(
+            TaskSpec::builtin_test("hash_compute", 10),
+            TaskRequirements::generic(1, 256),
+        );
+        let big_id = queue.submit(big_vram).await.unwrap();
+        let cpu_id = queue.submit(small_cpu).await.unwrap();
+
+        let config = SchedulerConfig {
+            fail_unfulfillable_tasks: true,
+            ..SchedulerConfig::default().without_host_cpu_backpressure()
+        };
+        let sched = WorkloadScheduler::new(config, registry.clone(), queue.clone(), notify);
+
+        // `big_vram` stays queued/waiting (not failed despite fail_unfulfillable_tasks=true, since
+        // capabilities.vram_mb=10240 fits), and does NOT hold back `small_cpu` on that worker.
+        let r1 = sched.schedule_once().await.unwrap();
+        assert_eq!(r1.assignments.len(), 1);
+        assert_eq!(r1.assignments[0].task_id, cpu_id);
+        assert!(matches!(
+            rx.recv().await,
+            Some(MasterMessage::AssignTask { .. })
+        ));
+        assert_eq!(
+            queue.get_task(&big_id).await.unwrap().state,
+            crate::queue::TaskState::Queued
+        );
+
+        // Once the external consumer frees RAM (8,192 MiB available), `big_vram` places immediately.
+        registry
+            .record_heartbeat_session(&wid, 1, 1002, 5.0, 8_192, Some(session))
+            .await
+            .unwrap();
+        let r2 = sched.schedule_once().await.unwrap();
+        assert_eq!(r2.assignments.len(), 1);
+        assert_eq!(r2.assignments[0].task_id, big_id);
+    }
+
+    #[test]
+    fn feat9b_discrete_gpu_worker_is_not_clamped_by_host_available_ram() {
+        let config = SchedulerConfig::default().without_host_cpu_backpressure();
+        let mut discrete = make_worker("rtx-16g", 8, 32_768, true, false);
+        discrete.capabilities.vram_mb = Some(16_384);
+        discrete.ram_available_mb = 2_048;
+
+        let task = Task::new(
+            TaskSpec::new_gpu_compute("discrete-vram", 64),
+            TaskRequirements {
+                gpu_required: true,
+                ..TaskRequirements::generic(1, 256)
+            }
+            .with_vram_mb(8_192),
+        );
+        let report = WorkloadScheduler::matchmake(&config, &[task], &[discrete]);
+        assert_eq!(report.assignments.len(), 1);
+        assert!(report.skipped.is_empty());
     }
 }

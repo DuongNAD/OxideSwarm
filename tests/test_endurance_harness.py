@@ -1349,6 +1349,157 @@ class SoakHarnessTests(unittest.TestCase):
         self.assertTrue(res["passed"], res)
         self.assertTrue(res["p99_ceiling_ok"])
 
+    def test_soak_probe_and_output_explicit_wait_secs_test106(self):
+        """TEST-106: soak probes and output submits must pass explicit --wait-secs above triple-fault queue drain."""
+        import subprocess as _sp
+
+        probe_calls = []
+
+        class _FakeSoakCluster:
+            def __init__(self, *_a, **_kw):
+                self._master_restarting = threading.Event()
+                self._master_task_stats = {}
+                self._api_snapshots_taken = 0
+                self._api_snapshot_errors = []
+                self.forbidden_secrets = ()
+                self.compactions = []
+
+            def remote_worker_metadata(self):
+                return []
+
+            def start(self):
+                pass
+
+            def mark_soak_started(self, _t0):
+                pass
+
+            def active_pids(self):
+                return {}
+
+            def dir_map(self):
+                return {}
+
+            def enter_submit(self, timeout=60.0):
+                pass
+
+            def exit_submit(self):
+                pass
+
+            def run_client(self, cmd_args, timeout=120.0, master_addr=None):
+                cmd = list(cmd_args)
+                if cmd[:1] == ["status"]:
+                    return _sp.CompletedProcess(cmd, 0, '{"pending_tasks": 0, "running_tasks": 0}\n', "")
+                probe_calls.append((cmd, float(timeout)))
+                if "--output" in cmd:
+                    return _sp.CompletedProcess(
+                        cmd,
+                        0,
+                        json.dumps({"task_id": "22222222-2222-3333-4444-555555555555", "outputs": []}) + "\n",
+                        "",
+                    )
+                return _sp.CompletedProcess(
+                    cmd,
+                    0,
+                    json.dumps({"task_id": "11111111-2222-3333-4444-555555555555", "stdout": "PROBE_OK\n"}) + "\n",
+                    "",
+                )
+
+            def idle_disk_snapshot(self):
+                return {}
+
+            def snapshot_master_task_retries(self):
+                pass
+
+            def stop(self):
+                pass
+
+            def audit_master_logs(self, expected_task_ids=None):
+                return {
+                    "master_generations": 1,
+                    "result_messages_logged": len(expected_task_ids or ()),
+                    "unique_result_tasks": len(expected_task_ids or ()),
+                    "multi_result_tasks": {},
+                    "queue_record_errors": 0,
+                    "missing_from_master_results": [],
+                    "untracked_master_results": [],
+                    "requeued_task_ids": [],
+                    "failover_sweeps": 0,
+                    "orphan_requeues": 0,
+                    "reaper_failovers": 0,
+                    "requeues_logged": 0,
+                }
+
+            def leftover_pids(self):
+                return []
+
+            def leftover_process_trees(self):
+                return []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ns = endurance.build_parser().parse_args(
+                ["soak", "--bin", "fake", "--duration", "1s", "--work-dir", tmp, "--no-workspaces"]
+            )
+            fake_meta = {"size_bytes": 16, "sha256": "0" * 64}
+            with (
+                mock.patch.object(endurance, "SoakCluster", _FakeSoakCluster),
+                mock.patch.object(endurance, "plan_soak_minute", return_value=[]),
+                mock.patch.object(endurance, "plan_soak_faults", return_value=[]),
+                mock.patch.object(endurance, "generate_seeded_file", return_value=fake_meta),
+            ):
+                endurance.run_soak(
+                    ns,
+                    tmp,
+                    {
+                        "duration_s": 0.05,
+                        "sample_interval_s": 0.05,
+                        "probe_interval_s": 0.05,
+                        "fault_scale": 1.0,
+                        "load_scale": 0.1,
+                        "workers": 3,
+                        "slots": 4,
+                        "max_queue_size": 64,
+                        "blob_store_mb": 256,
+                        "blob_cache_mb": 128,
+                        "master_only": False,
+                    },
+                )
+
+            self.assertGreaterEqual(len(probe_calls), 1, "expected at least one soak probe submit call")
+            for cmd, sub_timeout in probe_calls:
+                self.assertEqual(cmd[:1], ["submit"])
+                self.assertIn("--wait", cmd)
+                self.assertIn("--timeout-secs", cmd)
+                self.assertIn("--wait-secs", cmd, "soak probe must pass explicit --wait-secs (BUG-36 default is 65s)")
+                t_secs = int(cmd[cmd.index("--timeout-secs") + 1])
+                w_secs = int(cmd[cmd.index("--wait-secs") + 1])
+                self.assertEqual(t_secs, 60)
+                self.assertGreaterEqual(w_secs, 180)
+                self.assertGreater(sub_timeout, float(w_secs))
+
+            # Part B: output soak task also passes explicit --wait-secs > timeout-secs and subprocess timeout > wait-secs.
+            probe_calls.clear()
+            out_cluster = _FakeSoakCluster()
+            ledger = endurance.TaskLedger()
+            endurance._run_output_soak_task(
+                out_cluster,
+                ledger,
+                endurance.sys.executable,
+                16,
+                42,
+                os.path.join(tmp, "out"),
+                tmp,
+            )
+            self.assertEqual(len(probe_calls), 1)
+            out_cmd, out_timeout = probe_calls[0]
+            self.assertIn("--wait", out_cmd)
+            self.assertIn("--timeout-secs", out_cmd)
+            self.assertIn("--wait-secs", out_cmd, "soak output task must pass explicit --wait-secs")
+            out_t_secs = int(out_cmd[out_cmd.index("--timeout-secs") + 1])
+            out_w_secs = int(out_cmd[out_cmd.index("--wait-secs") + 1])
+            self.assertEqual(out_t_secs, 600)
+            self.assertGreater(out_w_secs, out_t_secs + 5)
+            self.assertGreater(out_timeout, float(out_w_secs))
+
 
 class RemoteSoakCryptoAndValidationTests(unittest.TestCase):
     @staticmethod

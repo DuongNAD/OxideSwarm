@@ -499,7 +499,7 @@ pub struct WorkspaceScan {
 /// 0039 W11). It honours `.gitignore`, `.ignore` and `.git/info/exclude` (also outside a git
 /// repository, and only those found inside `root`: no parent directory and no global excludes, so
 /// the result does not depend on the machine), includes hidden files and empty directories, and
-/// always leaves out `.git`. Relative symbolic links whose target stays inside `root` without
+/// always leaves out `.git` and `.oxideswarm/verify` (local gate state). Relative symbolic links whose target stays inside `root` without
 /// traversing through another link are included in the manifest; links that leave `root`, are
 /// absolute, or traverse through another link, as well as special files, are skipped and listed in
 /// `prepared.skipped`. Fails when a limit of `limits` is exceeded.
@@ -519,6 +519,7 @@ pub fn scan_workspace_source(
     let mut files = Vec::new();
     let mut symlinks = Vec::new();
     let mut seen_dirs = Vec::new();
+    let root_for_filter = root.to_path_buf();
     let walker = ignore::WalkBuilder::new(root)
         .hidden(false)
         .parents(false)
@@ -526,7 +527,20 @@ pub fn scan_workspace_source(
         .require_git(false)
         .follow_links(false)
         .sort_by_file_path(|a, b| a.cmp(b))
-        .filter_entry(|e| e.file_name() != ".git")
+        .filter_entry(move |e| {
+            if e.file_name() == ".git" {
+                return false;
+            }
+            if let Ok(rel) = e.path().strip_prefix(&root_for_filter) {
+                let mut comps = rel.components();
+                if matches!(comps.next(), Some(Component::Normal(a)) if a == ".oxideswarm")
+                    && matches!(comps.next(), Some(Component::Normal(b)) if b == "verify")
+                {
+                    return false;
+                }
+            }
+            true
+        })
         .build();
     for entry in walker {
         let entry = entry.map_err(|e| format!("workspace source {}: {e}", root.display()))?;
@@ -1633,6 +1647,24 @@ mod tests {
                 "{:?}",
                 scan_folded.prepared.skipped
             );
+        }
+
+        #[test]
+        fn scan_workspace_source_excludes_oxideswarm_verify_state_and_keeps_plan() {
+            let dir = tempfile::tempdir().unwrap();
+            let r = dir.path();
+            write(r, ".oxideswarm/plan.toml", "[project]\nbase = \"master\"\n");
+            write(r, "src/lib.rs", "pub fn ok() {}");
+
+            let scan1 = scan_workspace_source(r, WorkspaceLimits::default()).unwrap();
+            assert_eq!(paths(&scan1), vec![".oxideswarm/plan.toml", "src/lib.rs"]);
+
+            write(r, ".oxideswarm/verify/rate_limit.json", "{\"agents\":{}}");
+            write(r, ".oxideswarm/verify/T-1.json", "{\"ok\":true}");
+
+            let scan2 = scan_workspace_source(r, WorkspaceLimits::default()).unwrap();
+            assert_eq!(scan2.manifest_id, scan1.manifest_id);
+            assert_eq!(paths(&scan2), vec![".oxideswarm/plan.toml", "src/lib.rs"]);
         }
     }
 }

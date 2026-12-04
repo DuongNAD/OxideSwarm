@@ -27,6 +27,7 @@ use rusty_grid_master::server::{MasterServer, ServerConfig};
 fn http_client() -> reqwest::Client {
     let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
     reqwest::Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(5))
         .build()
         .expect("reqwest client")
@@ -961,7 +962,7 @@ async fn test_adversarial_high_concurrency_stream_burst() {
         let sse_url = format!("{}/api/stream/sse?token=stream-token", base_url);
         let handle = tokio::spawn(async move {
             let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
-            let client = reqwest::Client::builder().build().unwrap();
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
             let mut res = client.get(&sse_url).send().await.expect("connect sse");
             assert_eq!(res.status(), StatusCode::OK);
             let chunk = res.chunk().await.expect("read chunk").expect("first chunk");
@@ -976,8 +977,7 @@ async fn test_adversarial_high_concurrency_stream_burst() {
     }
 
     // Submit 5 tasks while clients are connected
-    let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
-    let client = reqwest::Client::new();
+    let client = http_client();
     for i in 0..5 {
         let resp = client
             .post(format!("{}/api/tasks", base_url))

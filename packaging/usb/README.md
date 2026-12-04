@@ -221,9 +221,9 @@ the folder in advance (`-Update` still accepts legacy `%LOCALAPPDATA%\OxideSwarm
 fresh installs refuse `%LOCALAPPDATA%\OxideSwarm` and `%LOCALAPPDATA%\oxideswarm\workspaces` so they
 never collide with a non-USB worker's default workspace root). A folder outside `%LOCALAPPDATA%`:
 
-- must be on a fixed NTFS or ReFS drive, not on the kit's drive, not the root of a drive, and new,
-  empty or an earlier install of the kit. FAT and exFAT keep no permissions, and a removable drive
-  can be pulled out while a task runs;
+- must be on an internal fixed NTFS or ReFS drive (not USB/UASP, Thunderbolt/external, FireWire, SD, MMC, or file-backed virtual), not on the kit's drive, not the root of a drive, and new,
+  empty or an earlier install of the kit. FAT and exFAT keep no permissions, and a removable or external
+  drive can be pulled out while a task runs;
 - gets a protected DACL the installer builds itself: full control for the current user, `SYSTEM` and
   `Administrators` only, owned by the current user. A new folder is created with it in one call; an
   existing one must belong to the current user and hold nothing another account owns or has rights

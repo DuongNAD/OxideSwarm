@@ -1202,12 +1202,19 @@ impl WorkerClient {
             elevated_on_windows,
         ));
         // A real GPU is advertised only if this binary can compute on one (see `gpu`).
+        let vram_explicitly_overridden = config.vram_mb.is_some()
+            || std::env::var("RUSTY_GRID_VRAM_MB")
+                .or_else(|_| std::env::var("OXIDE_SWARM_VRAM_MB"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .is_some();
         let gpu_request = GpuRequest {
             no_gpu: config.no_gpu,
             simulate_gpu: config.simulate_gpu,
             gpu: config.gpu,
             auto_detect: config.auto_detect_gpu || physical_gpu_requested_by_env(),
             gpu_name: config.gpu_name.clone(),
+            allow_probe_vram_override: !vram_explicitly_overridden,
         };
         let gpu_notices = apply_gpu_policy(&mut capabilities, &gpu_request, probe_real_gpu);
         for notice in &gpu_notices {
@@ -1977,11 +1984,13 @@ impl WorkerClient {
 
             match outcome {
                 Ok(()) => {
+                    self.control.set_disconnected(None);
                     info!(worker_id = %self.worker_id, "Worker connection ended cleanly");
                     break;
                 }
                 Err(e) => {
                     if *shutdown_rx.borrow() {
+                        self.control.set_disconnected(None);
                         info!(worker_id = %self.worker_id, "Worker terminating on shutdown signal after connection notice");
                         self.resume_deadline = None;
                         self.expire_resume_window("FAST_SHUTDOWN").await;
@@ -1989,6 +1998,7 @@ impl WorkerClient {
                     }
 
                     if self.resume_reconnect_pending.swap(false, Ordering::AcqRel) {
+                        self.control.set_disconnected(None);
                         info!(
                             worker_id = %self.worker_id,
                             "Worker resumed; reconnecting immediately to clear hold-back"
@@ -1996,6 +2006,8 @@ impl WorkerClient {
                         backoff.reset();
                         continue;
                     }
+
+                    self.control.set_disconnected(Some(e.to_string()));
 
                     if let GridError::Config(_) = e {
                         error!(worker_id = %self.worker_id, error = %e, "Worker configuration error; not retrying");

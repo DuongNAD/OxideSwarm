@@ -907,3 +907,46 @@ cat "$OXIDESWARM_CHECKPOINT_DIR/state.txt"
         other => panic!("unexpected: {other:?}"),
     }
 }
+
+#[test]
+fn test_restore_builtin_hash_checkpoint_saturates_u64_iteration_overflow() {
+    let mut valid_bin = Vec::with_capacity(16);
+    valid_bin.extend_from_slice(&42u64.to_le_bytes());
+    valid_bin.extend_from_slice(&0x1234u64.to_le_bytes());
+    assert_eq!(
+        restore_builtin_hash_checkpoint(&valid_bin),
+        Some((42, 0x1234))
+    );
+
+    let mut overflow_bin = Vec::with_capacity(16);
+    overflow_bin.extend_from_slice(&(1u64 << 32).to_le_bytes());
+    overflow_bin.extend_from_slice(&0xdead_beefu64.to_le_bytes());
+    assert_eq!(
+        restore_builtin_hash_checkpoint(&overflow_bin),
+        Some((u32::MAX, 0xdead_beef))
+    );
+
+    let mut max_bin = Vec::with_capacity(16);
+    max_bin.extend_from_slice(&u64::MAX.to_le_bytes());
+    max_bin.extend_from_slice(&0xfeedu64.to_le_bytes());
+    assert_eq!(
+        restore_builtin_hash_checkpoint(&max_bin),
+        Some((u32::MAX, 0xfeed))
+    );
+
+    let valid_json = br#"{"iteration":12,"state":34}"#;
+    assert_eq!(restore_builtin_hash_checkpoint(valid_json), Some((12, 34)));
+
+    let overflow_json = br#"{"iteration":4294967296,"state":99}"#;
+    assert_eq!(
+        restore_builtin_hash_checkpoint(overflow_json),
+        Some((u32::MAX, 99))
+    );
+
+    assert_eq!(restore_builtin_hash_checkpoint(&[1, 2, 3]), None);
+    assert_eq!(restore_builtin_hash_checkpoint(br#"{"iteration":1}"#), None);
+    assert_eq!(
+        restore_builtin_hash_checkpoint(br#"{"iteration":1,"other":"missing_state_field"}"#),
+        None
+    );
+}
