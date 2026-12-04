@@ -7,7 +7,6 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
 use rusty_grid_core::error::{GridError, GridResult};
 use rusty_grid_core::protocol::ProtocolCapabilities;
 use rusty_grid_core::task::{Task, TaskId, TaskRequirements};
@@ -131,7 +130,7 @@ impl TaskQueue {
 
             let sequence = inner.next_sequence;
             let now_instant = Instant::now();
-            let now_epoch = Utc::now().timestamp() as u64;
+            let now_epoch = crate::now_utc_secs();
 
             let ack = if inner.store.is_some() {
                 let record = JournalRecord::TaskSubmitted {
@@ -284,7 +283,7 @@ impl TaskQueue {
     ) -> GridResult<TaskId> {
         task.validate().map_err(GridError::Config)?;
         #[cfg(feature = "otel")]
-        let requires_gpu = task.requirements.gpu_required;
+        let requires_gpu = task.requirements.gpu_required || task.spec.requires_gpu();
 
         let (task_id, sequence, ack) = {
             let mut inner = self.inner.write().await;
@@ -324,7 +323,7 @@ impl TaskQueue {
 
             let sequence = inner.next_sequence;
             let now_instant = Instant::now();
-            let now_epoch = Utc::now().timestamp() as u64;
+            let now_epoch = crate::now_utc_secs();
 
             let ack = if inner.store.is_some() {
                 let record = JournalRecord::TaskSubmitted {
@@ -876,7 +875,7 @@ impl TaskQueue {
         let (scheduled, ack) = {
             let mut inner = self.inner.write().await;
             let now = Instant::now();
-            let now_epoch = Utc::now().timestamp() as u64;
+            let now_epoch = crate::now_utc_secs();
             let policy = inner.retry_policy.clone();
 
             let found_key = inner
@@ -954,7 +953,7 @@ impl TaskQueue {
         let (task, ack) = {
             let mut inner = self.inner.write().await;
             let now = Instant::now();
-            let now_epoch = Utc::now().timestamp() as u64;
+            let now_epoch = crate::now_utc_secs();
             let policy = inner.retry_policy.clone();
             let priority_info = {
                 let entry = inner.tasks.get(task_id)?;
@@ -1055,7 +1054,7 @@ impl TaskQueue {
         let (scheduled, acks) = {
             let mut inner = self.inner.write().await;
             let now = Instant::now();
-            let now_epoch = Utc::now().timestamp() as u64;
+            let now_epoch = crate::now_utc_secs();
             let policy = inner.retry_policy.clone();
             let mut scheduled = Vec::with_capacity(assignments.len());
             let mut acks = Vec::new();
@@ -1413,7 +1412,7 @@ impl TaskQueue {
             let record = JournalRecord::TaskRunning {
                 task_id: *task_id,
                 worker_id,
-                timestamp_utc: Utc::now().timestamp() as u64,
+                timestamp_utc: crate::now_utc_secs(),
             };
             let ack = if zero_retries {
                 inner.append_durable_warn(&record)

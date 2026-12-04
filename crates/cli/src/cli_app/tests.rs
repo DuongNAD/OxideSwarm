@@ -692,12 +692,16 @@ fn test_worker_state_counts_only_connected_workers() {
         .with_tags(vec!["state:connected".to_string()]);
     let gone = WorkerCapabilities::new("b", 4, 4096, false, false, None)
         .with_tags(vec!["state:disconnected".to_string()]);
+    let paused = WorkerCapabilities::new("p", 4, 4096, false, false, None)
+        .with_tags(vec!["state:paused".to_string()]);
     let untagged = WorkerCapabilities::new("c", 4, 4096, false, false, None);
     assert_eq!(worker_state(&connected), Some("connected"));
     assert_eq!(worker_state(&gone), Some("disconnected"));
+    assert_eq!(worker_state(&paused), Some("paused"));
     assert_eq!(worker_state(&untagged), None);
     assert!(worker_is_connected(&connected));
     assert!(!worker_is_connected(&gone));
+    assert!(worker_is_connected(&paused));
     assert!(worker_is_connected(&untagged));
 }
 
@@ -1549,4 +1553,374 @@ async fn test_cli_env_lock_serializes_wire_codec_mutation_and_restores_on_panic(
         r1.unwrap();
         r2.unwrap();
     }
+}
+
+#[test]
+fn test_plan_cli_subcommands_parse_cleanly() {
+    let check_cli = Cli::try_parse_from([
+        "oxideswarm",
+        "plan",
+        "check",
+        "--plan",
+        "custom.toml",
+        "--json",
+    ])
+    .expect("parse plan check");
+    let Commands::Plan(check_args) = check_cli.command else {
+        panic!("expected Plan");
+    };
+    let crate::plan::PlanSubcommand::Check { plan, json } = check_args.command else {
+        panic!("expected Check");
+    };
+    assert_eq!(plan.as_deref(), Some(std::path::Path::new("custom.toml")));
+    assert!(json);
+
+    let status_cli = Cli::try_parse_from([
+        "oxideswarm",
+        "plan",
+        "status",
+        "--repo",
+        ".",
+        "--base",
+        "master",
+        "--json",
+    ])
+    .expect("parse plan status");
+    let Commands::Plan(status_args) = status_cli.command else {
+        panic!("expected Plan");
+    };
+    let crate::plan::PlanSubcommand::Status {
+        plan,
+        repo,
+        base,
+        json,
+    } = status_args.command
+    else {
+        panic!("expected Status");
+    };
+    assert!(plan.is_none());
+    assert_eq!(repo.as_deref(), Some(std::path::Path::new(".")));
+    assert_eq!(base.as_deref(), Some("master"));
+    assert!(json);
+}
+
+#[test]
+fn test_plan_lease_and_check_diff_subcommands_parse_cleanly() {
+    let claim_cli = Cli::try_parse_from([
+        "oxideswarm",
+        "plan",
+        "claim",
+        "TEAM-2",
+        "--holder",
+        "agent-win-2",
+        "--person",
+        "alice",
+        "--remote",
+        "upstream",
+        "--base",
+        "master",
+        "--plan",
+        ".oxideswarm/plan.toml",
+        "--repo",
+        ".",
+        "--branch",
+        "team/TEAM-2",
+        "--worktree-root",
+        "..",
+        "--no-worktree",
+        "--ttl-minutes",
+        "30",
+        "--json",
+    ])
+    .expect("parse plan claim");
+    let Commands::Plan(claim_args) = claim_cli.command else {
+        panic!("expected Plan");
+    };
+    let crate::plan::PlanSubcommand::Claim {
+        task_id,
+        holder,
+        person,
+        remote,
+        base,
+        branch,
+        no_worktree,
+        ttl_minutes,
+        json,
+        ..
+    } = claim_args.command
+    else {
+        panic!("expected Claim");
+    };
+    assert_eq!(task_id, "TEAM-2");
+    assert_eq!(holder, "agent-win-2");
+    assert_eq!(person.as_deref(), Some("alice"));
+    assert_eq!(remote, "upstream");
+    assert_eq!(base.as_deref(), Some("master"));
+    assert_eq!(branch.as_deref(), Some("team/TEAM-2"));
+    assert!(no_worktree);
+    assert_eq!(ttl_minutes, 30);
+    assert!(json);
+
+    let renew_cli = Cli::try_parse_from([
+        "oxideswarm",
+        "plan",
+        "renew",
+        "TEAM-2",
+        "--holder",
+        "agent-win-2",
+        "--expected-oid",
+        "0123456789abcdef0123456789abcdef01234567",
+        "--ttl-minutes",
+        "60",
+    ])
+    .expect("parse plan renew");
+    let Commands::Plan(renew_args) = renew_cli.command else {
+        panic!("expected Plan");
+    };
+    assert!(matches!(
+        renew_args.command,
+        crate::plan::PlanSubcommand::Renew {
+            ttl_minutes: 60,
+            ..
+        }
+    ));
+
+    let release_cli = Cli::try_parse_from([
+        "oxideswarm",
+        "plan",
+        "release",
+        "TEAM-2",
+        "--force",
+        "--json",
+    ])
+    .expect("parse plan release");
+    let Commands::Plan(release_args) = release_cli.command else {
+        panic!("expected Plan");
+    };
+    assert!(matches!(
+        release_args.command,
+        crate::plan::PlanSubcommand::Release {
+            force: true,
+            json: true,
+            ..
+        }
+    ));
+
+    let diff_cli = Cli::try_parse_from([
+        "oxideswarm",
+        "plan",
+        "check-diff",
+        "origin/master..HEAD",
+        "--task",
+        "TEAM-2",
+        "--json",
+    ])
+    .expect("parse plan check-diff");
+    let Commands::Plan(diff_args) = diff_cli.command else {
+        panic!("expected Plan");
+    };
+    assert!(matches!(
+        diff_args.command,
+        crate::plan::PlanSubcommand::CheckDiff { json: true, .. }
+    ));
+
+    let unblock_cli = Cli::try_parse_from([
+        "oxideswarm",
+        "plan",
+        "unblock",
+        "TEAM-4",
+        "--by",
+        "alice",
+        "--note",
+        "fixed flaky env",
+        "--remote",
+        "origin",
+        "--json",
+    ])
+    .expect("parse plan unblock");
+    let Commands::Plan(unblock_args) = unblock_cli.command else {
+        panic!("expected Plan");
+    };
+    assert!(matches!(
+        unblock_args.command,
+        crate::plan::PlanSubcommand::Unblock { json: true, .. }
+    ));
+
+    let verify_cli = Cli::try_parse_from([
+        "oxideswarm",
+        "verify",
+        "--task",
+        "TEAM-4",
+        "--remote",
+        "origin",
+        "--agent",
+        "agent-mac-ag",
+        "--max-verifies-per-hour",
+        "10",
+        "--hub-dir",
+        "/tmp/hub",
+        "--json",
+    ])
+    .expect("parse verify with breaker flags");
+    let Commands::Verify(vargs) = verify_cli.command else {
+        panic!("expected Verify");
+    };
+    assert_eq!(vargs.task, "TEAM-4");
+    assert_eq!(vargs.remote, "origin");
+    assert_eq!(vargs.agent.as_deref(), Some("agent-mac-ag"));
+    assert_eq!(vargs.max_verifies_per_hour, Some(10));
+    assert_eq!(
+        vargs.hub_dir.as_deref(),
+        Some(std::path::Path::new("/tmp/hub"))
+    );
+    assert!(vargs.json);
+
+    let pr_body_cli = Cli::try_parse_from([
+        "oxideswarm",
+        "plan",
+        "pr-body",
+        "--task",
+        "TEAM-5",
+        "--plan",
+        ".oxideswarm/plan.toml",
+        "--repo",
+        ".",
+        "--base",
+        "master",
+        "--remote",
+        "origin",
+        "--record",
+        ".oxideswarm/verify/TEAM-5.json",
+        "--branch",
+        "team/TEAM-5",
+        "--summary",
+        "Render PR body",
+        "--require-fresh",
+        "--json",
+    ])
+    .expect("parse plan pr-body");
+    let Commands::Plan(pr_body_args) = pr_body_cli.command else {
+        panic!("expected Plan");
+    };
+    assert!(matches!(
+        pr_body_args.command,
+        crate::plan::PlanSubcommand::PrBody {
+            require_fresh: true,
+            json: true,
+            ..
+        }
+    ));
+
+    let done_cli = Cli::try_parse_from([
+        "oxideswarm",
+        "plan",
+        "done",
+        "TEAM-5",
+        "--plan",
+        ".oxideswarm/plan.toml",
+        "--repo",
+        ".",
+        "--remote",
+        "origin",
+        "--json",
+    ])
+    .expect("parse plan done");
+    let Commands::Plan(done_args) = done_cli.command else {
+        panic!("expected Plan");
+    };
+    assert!(matches!(
+        done_args.command,
+        crate::plan::PlanSubcommand::Done { json: true, .. }
+    ));
+}
+
+#[test]
+fn workers_json_enrichment_extracts_usable_vram_mb_from_master_tag() {
+    let caps = rusty_grid_core::WorkerCapabilities::new("mac", 8, 32_768, true, false, None)
+        .with_vram_mb(Some(21_845))
+        .with_tags(vec![
+            "os:macos".into(),
+            "opt:unified-vram".into(),
+            "opt:usable-vram-mb=9216".into(),
+            "link:TCP/LAN".into(),
+        ]);
+    let enriched = super::tasks::enrich_listed_worker_json(&caps);
+    assert_eq!(enriched["vram_mb"], 21_845);
+    assert_eq!(enriched["usable_vram_mb"], 9_216);
+
+    let plain = rusty_grid_core::WorkerCapabilities::new("cpu", 4, 8_192, false, false, None);
+    let enriched_plain = super::tasks::enrich_listed_worker_json(&plain);
+    assert!(enriched_plain.get("usable_vram_mb").is_none());
+}
+
+#[test]
+fn bug36_submit_and_shard_parse_wait_secs_flag() {
+    let default_submit = submit_args(&["--wait", "--", "true"]);
+    assert_eq!(default_submit.wait_secs, None);
+
+    let matrix_wait = submit_args(&[
+        "--matrix",
+        "os=linux,windows",
+        "--wait-secs",
+        "125",
+        "--",
+        "true",
+    ]);
+    assert_eq!(matrix_wait.wait_secs, Some(125));
+
+    let default_shard = match parse(&["shard", "--count", "4", "--", "true"]).command {
+        Commands::Shard(a) => a,
+        other => panic!("expected shard, got {other:?}"),
+    };
+    assert_eq!(default_shard.timeout_secs, None);
+    assert_eq!(default_shard.wait_secs, None);
+
+    let custom_shard = match parse(&[
+        "shard",
+        "--count",
+        "4",
+        "--timeout-secs",
+        "30",
+        "--wait-secs",
+        "90",
+        "--",
+        "true",
+    ])
+    .command
+    {
+        Commands::Shard(a) => a,
+        other => panic!("expected shard, got {other:?}"),
+    };
+    assert_eq!(custom_shard.timeout_secs, Some(30));
+    assert_eq!(custom_shard.wait_secs, Some(90));
+}
+
+#[test]
+fn test_worker_d1_contributor_limit_flags_parse() {
+    let cli = parse(&[
+        "worker",
+        "--local-max-cpu-pct",
+        "70",
+        "--hours",
+        "mon-fri 22:00-07:00; sat-sun 00:00-24:00",
+        "--max-task-hours-per-day",
+        "4.5",
+        "--no-tasks-on-battery",
+        "--no-tasks-on-metered",
+        "--no-gpu-tasks",
+        "--hold-ends-tasks",
+    ]);
+    let Commands::Worker(w) = cli.command else {
+        panic!("expected Worker command");
+    };
+    assert_eq!(w.local_max_cpu_pct, Some(70));
+    assert_eq!(
+        w.hours.as_deref(),
+        Some("mon-fri 22:00-07:00; sat-sun 00:00-24:00")
+    );
+    assert_eq!(w.max_task_hours_per_day, Some(4.5));
+    assert!(w.no_tasks_on_battery);
+    assert!(w.no_tasks_on_metered);
+    assert!(w.no_gpu_tasks);
+    assert!(w.hold_ends_tasks);
 }

@@ -33,7 +33,8 @@ use wgpu::*;
 
 use crate::cpu_simd::{self, ComputeReport, MatrixMetrics, Verification};
 use crate::gpu::{
-    check_gemm_request, DeviceLimits, GpuError, GpuProbe, GpuProbeOutcome, GPU_MAX_DIM,
+    check_gemm_request, DeviceLimits, GpuError, GpuMemorySnapshot, GpuProbe, GpuProbeOutcome,
+    GPU_MAX_DIM,
 };
 
 /// The GEMM shader with the work group edge as a `const` line to be substituted.
@@ -106,11 +107,16 @@ impl GemmControl {
     }
 }
 
-fn new_instance() -> Instance {
+fn new_instance_with_backends(backends: Backends) -> Instance {
     Instance::new(InstanceDescriptor {
-        backends: Backends::all(),
+        backends,
         ..InstanceDescriptor::new_without_display_handle()
     })
+}
+
+#[cfg(test)]
+fn new_instance() -> Instance {
+    new_instance_with_backends(Backends::all())
 }
 
 /// Preference order of an adapter, or `None` if it cannot be used: software rasterizers, and
@@ -156,7 +162,7 @@ fn adapter_rank(adapter: &Adapter) -> Option<i32> {
 
 /// Picks the adapter to compute on: wgpu's own high-performance choice (a discrete GPU wins over
 /// an integrated one) if it is usable, otherwise the best usable one by [`rank_adapter`].
-fn select_adapter(instance: &Instance) -> Option<Adapter> {
+fn select_adapter(instance: &Instance, backends: Backends) -> Option<Adapter> {
     let preferred = pollster::block_on(instance.request_adapter(&RequestAdapterOptions {
         power_preference: PowerPreference::HighPerformance,
         force_fallback_adapter: false,
@@ -168,11 +174,10 @@ fn select_adapter(instance: &Instance) -> Option<Adapter> {
             return Some(adapter);
         }
     }
-    let mut ranked: Vec<(i32, Adapter)> =
-        pollster::block_on(instance.enumerate_adapters(Backends::all()))
-            .into_iter()
-            .filter_map(|adapter| adapter_rank(&adapter).map(|rank| (rank, adapter)))
-            .collect();
+    let mut ranked: Vec<(i32, Adapter)> = pollster::block_on(instance.enumerate_adapters(backends))
+        .into_iter()
+        .filter_map(|adapter| adapter_rank(&adapter).map(|rank| (rank, adapter)))
+        .collect();
     ranked.sort_by_key(|(rank, _)| std::cmp::Reverse(*rank));
     ranked.into_iter().next().map(|(_, adapter)| adapter)
 }
@@ -249,6 +254,9 @@ pub struct WgpuEngine {
     pub adapter_info: AdapterInfo,
     pub device: Arc<Device>,
     pub queue: Arc<Queue>,
+    /// Adapter kept alive for live backend memory queries (e.g. DXGI `IDXGIAdapter3`).
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    adapter: Adapter,
     /// Device limits as granted at start-up (`Device::limits` panics on a lost device).
     device_limits: DeviceLimits,
     gemm_bind_group_layout: BindGroupLayout,
@@ -274,7 +282,12 @@ impl WgpuEngine {
     /// Attempts to initialize the WGPU compute engine with a physical GPU.
     /// Returns Ok(None) if no physical GPU adapter is available on the host.
     pub fn try_init() -> Result<Option<Self>, String> {
-        let initialised = catch_unwind(AssertUnwindSafe(Self::try_init_unguarded));
+        Self::try_init_with_backends(Backends::all())
+    }
+
+    fn try_init_with_backends(backends: Backends) -> Result<Option<Self>, String> {
+        let initialised =
+            catch_unwind(AssertUnwindSafe(move || Self::try_init_unguarded(backends)));
         match initialised {
             Ok(result) => result,
             Err(payload) => Err(format!(
@@ -284,9 +297,9 @@ impl WgpuEngine {
         }
     }
 
-    fn try_init_unguarded() -> Result<Option<Self>, String> {
-        let instance = new_instance();
-        let adapter = match select_adapter(&instance) {
+    fn try_init_unguarded(backends: Backends) -> Result<Option<Self>, String> {
+        let instance = new_instance_with_backends(backends);
+        let adapter = match select_adapter(&instance, backends) {
             Some(a) => a,
             None => return Ok(None),
         };
@@ -377,6 +390,7 @@ impl WgpuEngine {
             adapter_info,
             device: Arc::new(device),
             queue: Arc::new(queue),
+            adapter,
             device_limits: device_limits_from(&adapter_limits),
             gemm_bind_group_layout,
             pipelines: Mutex::new(HashMap::new()),
@@ -400,6 +414,26 @@ impl WgpuEngine {
     /// The limits tasks are checked against ([`check_gemm_request`]).
     pub fn device_limits(&self) -> DeviceLimits {
         self.device_limits
+    }
+
+    /// Queries live GPU memory metrics from the active backend device (macOS Metal and Windows
+    /// DXGI `IDXGIAdapter3::QueryVideoMemoryInfo`; Linux NVML/sysfs is a follow-up).
+    pub fn query_live_gpu_memory(&self) -> Option<GpuMemorySnapshot> {
+        if self.is_lost() {
+            return None;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            probe_metal_memory(&self.device)
+        }
+        #[cfg(target_os = "windows")]
+        {
+            probe_dxgi_memory(&self.adapter, &self.adapter_info)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            None
+        }
     }
 
     fn lost_reason(&self) -> String {
@@ -715,6 +749,119 @@ impl WgpuEngine {
     }
 }
 
+#[cfg(target_os = "macos")]
+// LV-4: wgpu::Device::as_hal::<wgpu::hal::api::Metal>() is required to read MTLDevice memory properties.
+#[allow(unsafe_code)]
+fn probe_metal_memory(device: &Device) -> Option<GpuMemorySnapshot> {
+    use objc2_metal::MTLDevice;
+    // SAFETY: `as_hal` borrows the live `wgpu_hal::metal::Device` under its internal lock; we
+    // only read immutable/atomic `MTLDevice` properties (`recommendedMaxWorkingSetSize`,
+    // `currentAllocatedSize`, `hasUnifiedMemory`) and never mutate or destroy the device.
+    let raw_hal = unsafe { device.as_hal::<wgpu::hal::api::Metal>() }?;
+    let raw = raw_hal.raw_device();
+    let working_set_bytes = raw.recommendedMaxWorkingSetSize();
+    if working_set_bytes == 0 {
+        return None;
+    }
+    let allocated_bytes = raw.currentAllocatedSize() as u64;
+    let unified_memory = raw.hasUnifiedMemory();
+    Some(GpuMemorySnapshot {
+        working_set_mb: working_set_bytes / (1024 * 1024),
+        current_allocated_mb: allocated_bytes / (1024 * 1024),
+        unified_memory,
+    })
+}
+
+#[cfg(target_os = "windows")]
+// LV-4: wgpu::Adapter::as_hal::<wgpu::hal::api::Dx12>() and DXGI COM calls are required to query
+// IDXGIAdapter3::QueryVideoMemoryInfo for live WDDM local video memory budget (design 0067 D2).
+#[allow(unsafe_code)]
+fn probe_dxgi_memory(adapter: &Adapter, info: &AdapterInfo) -> Option<GpuMemorySnapshot> {
+    let unified_memory = matches!(info.device_type, DeviceType::IntegratedGpu);
+    // Direct wgpu/DX12 HAL path: reuse the adapter's own IDXGIAdapter3 without re-enumerating.
+    // SAFETY: `as_hal` borrows the live `wgpu_hal::dx12::Adapter` under its internal lock;
+    // `as_raw()` returns the COM-managed `&IDXGIAdapter3`, and we only invoke read-only
+    // `QueryVideoMemoryInfo` without mutating or releasing the adapter.
+    if let Some(raw_hal) = unsafe { adapter.as_hal::<wgpu::hal::api::Dx12>() } {
+        return query_dxgi_adapter3(raw_hal.as_raw(), unified_memory);
+    }
+    // Non-DX12 backend on Windows (e.g. Vulkan on NVIDIA): match the same physical GPU via DXGI.
+    let adapter3 = find_dxgi_adapter3_for_info(info)?;
+    query_dxgi_adapter3(&adapter3, unified_memory)
+}
+
+#[cfg(target_os = "windows")]
+// LV-4: Calls IDXGIAdapter3::QueryVideoMemoryInfo on a validated COM interface pointer.
+#[allow(unsafe_code)]
+fn query_dxgi_adapter3(
+    adapter3: &windows::Win32::Graphics::Dxgi::IDXGIAdapter3,
+    unified_memory: bool,
+) -> Option<GpuMemorySnapshot> {
+    use windows::Win32::Graphics::Dxgi::{
+        DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO,
+    };
+    crate::gpu::query_dxgi_memory_with(unified_memory, || {
+        let mut mem_info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        // SAFETY: `adapter3` is a valid live COM `IDXGIAdapter3` and `&mut mem_info` is a valid
+        // writable out-parameter for `QueryVideoMemoryInfo(node_index=0, LOCAL)`.
+        unsafe {
+            adapter3.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut mem_info)
+        }?;
+        Ok::<_, windows::core::Error>(crate::gpu::DxgiLocalMemoryInfo {
+            budget_bytes: mem_info.Budget,
+            current_usage_bytes: mem_info.CurrentUsage,
+        })
+    })
+}
+
+#[cfg(target_os = "windows")]
+// LV-4: Enumerates DXGI hardware adapters via CreateDXGIFactory1 to match a non-DX12 wgpu adapter.
+#[allow(unsafe_code)]
+fn find_dxgi_adapter3_for_info(
+    info: &AdapterInfo,
+) -> Option<windows::Win32::Graphics::Dxgi::IDXGIAdapter3> {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, IDXGIAdapter3, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
+    };
+
+    // SAFETY: `CreateDXGIFactory1` creates a new reference-counted `IDXGIFactory1` COM object
+    // with no raw pointer preconditions.
+    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.ok()?;
+    let match_pci = info.vendor != 0 && info.device != 0;
+    let target_name = info.name.trim();
+    for index in 0u32.. {
+        // SAFETY: `factory` is a valid `IDXGIFactory1`; `EnumAdapters1` returns `Err` when
+        // `index` reaches the end of the adapter list (`DXGI_ERROR_NOT_FOUND`).
+        let adapter1 = match unsafe { factory.EnumAdapters1(index) } {
+            Ok(a) => a,
+            Err(_) => break,
+        };
+        // SAFETY: `adapter1` is a valid `IDXGIAdapter1`; `GetDesc1` fills a value struct.
+        let Ok(desc) = (unsafe { adapter1.GetDesc1() }) else {
+            continue;
+        };
+        if (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0 {
+            continue;
+        }
+        let matched = if match_pci {
+            desc.VendorId == info.vendor && desc.DeviceId == info.device
+        } else {
+            let nul = desc
+                .Description
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(desc.Description.len());
+            let name = String::from_utf16_lossy(&desc.Description[..nul]);
+            name.trim() == target_name
+        };
+        if matched {
+            return adapter1.cast::<IDXGIAdapter3>().ok();
+        }
+    }
+    None
+}
+
 /// Why no engine could be handed out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum InitFailure {
@@ -830,16 +977,35 @@ impl EngineProvider {
                 device_name: lease.engine.adapter_info.name.clone(),
                 backend: format!("{:?}", lease.engine.adapter_info.backend),
                 device_type: format!("{:?}", lease.engine.adapter_info.device_type),
+                memory: lease.engine.query_live_gpu_memory(),
             }),
             Err(InitFailure::NoAdapter) => GpuProbeOutcome::NoAdapter,
             Err(InitFailure::Failed(reason)) => GpuProbeOutcome::Failed(reason),
         }
+    }
+
+    /// Reads live GPU memory metrics from an already-initialized, non-lost engine without
+    /// triggering a cold adapter initialization.
+    pub fn live_memory(&self) -> Option<GpuMemorySnapshot> {
+        let engine = {
+            let slot = lock(&self.slot);
+            slot.engine
+                .as_ref()
+                .filter(|e| !e.is_lost())
+                .map(Arc::clone)?
+        };
+        engine.query_live_gpu_memory()
     }
 }
 
 /// [`EngineProvider::probe`] on the shared provider.
 pub fn probe_shared_engine() -> GpuProbeOutcome {
     EngineProvider::shared().probe()
+}
+
+/// Reads live GPU memory from the shared engine if one is active.
+pub fn query_shared_gpu_memory() -> Option<GpuMemorySnapshot> {
+    EngineProvider::shared().live_memory()
 }
 
 #[cfg(test)]
@@ -943,8 +1109,8 @@ mod tests {
         let Some(engine) = own_engine("the_device_is_created_with_the_adapters_own_limits") else {
             return;
         };
-        let adapter =
-            select_adapter(&new_instance()).expect("the engine just started on an adapter");
+        let adapter = select_adapter(&new_instance(), Backends::all())
+            .expect("the engine just started on an adapter");
         let granted = engine.device.limits();
         let offered = adapter.limits();
         assert_eq!(granted.max_buffer_size, offered.max_buffer_size);
@@ -1104,5 +1270,96 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(late.check(), Err(GpuError::Interrupted(_))));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_live_gpu_memory_reports_working_set_and_unified_flag() {
+        let Some(engine) = own_engine("metal_live_gpu_memory_reports_working_set_and_unified_flag")
+        else {
+            return;
+        };
+        let snap = engine
+            .query_live_gpu_memory()
+            .expect("Metal device must report recommendedMaxWorkingSetSize");
+        let mut sys = sysinfo::System::new();
+        sys.refresh_memory();
+        let total_ram_mb = sys.total_memory() / (1024 * 1024);
+        let avail_mb = sys.available_memory() / (1024 * 1024);
+        assert!(snap.working_set_mb > 0, "{snap:?}");
+        assert!(
+            snap.working_set_mb <= total_ram_mb.max(1),
+            "working_set_mb={} > total_ram_mb={}",
+            snap.working_set_mb,
+            total_ram_mb
+        );
+        let usable = crate::gpu::usable_gpu_memory_mb(snap, Some(avail_mb));
+        assert!(usable <= snap.working_set_mb, "{snap:?} usable={usable}");
+        if snap.unified_memory && avail_mb > 0 {
+            assert!(
+                usable <= avail_mb,
+                "unified usable={usable} must not exceed avail_mb={avail_mb}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn dxgi_live_gpu_memory_reports_budget_and_usage_on_windows_gpu() {
+        let Some(engine) =
+            own_engine("dxgi_live_gpu_memory_reports_budget_and_usage_on_windows_gpu")
+        else {
+            return;
+        };
+        println!(
+            "default wgpu adapter: name={:?} backend={:?} device_type={:?} vendor=0x{:04x} device=0x{:04x}",
+            engine.adapter_info.name,
+            engine.adapter_info.backend,
+            engine.adapter_info.device_type,
+            engine.adapter_info.vendor,
+            engine.adapter_info.device
+        );
+        let snap = engine
+            .query_live_gpu_memory()
+            .expect("Windows GPU must report DXGI local video memory budget");
+        let usable = crate::gpu::usable_gpu_memory_mb(snap, None);
+        println!("default adapter DXGI snapshot: {snap:?} usable_mb={usable}");
+        assert!(snap.working_set_mb > 0, "{snap:?}");
+        assert!(usable <= snap.working_set_mb, "{snap:?} usable={usable}");
+        assert_eq!(
+            snap.unified_memory,
+            matches!(engine.adapter_info.device_type, DeviceType::IntegratedGpu)
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn dxgi_live_gpu_memory_on_dx12_hal_path_reports_budget_and_usage() {
+        let engine = match WgpuEngine::try_init_with_backends(Backends::DX12) {
+            Ok(Some(engine)) => engine,
+            other => {
+                assert!(
+                    std::env::var("RUSTY_GRID_REQUIRE_GPU").as_deref() != Ok("1"),
+                    "RUSTY_GRID_REQUIRE_GPU=1 but DX12 GPU engine could not start: {other:?}"
+                );
+                println!("dxgi_live_gpu_memory_on_dx12_hal_path: skipped ({other:?})");
+                return;
+            }
+        };
+        assert_eq!(engine.adapter_info.backend, Backend::Dx12);
+        let snap = engine
+            .query_live_gpu_memory()
+            .expect("DX12 adapter must report DXGI QueryVideoMemoryInfo local budget");
+        let usable = crate::gpu::usable_gpu_memory_mb(snap, None);
+        println!(
+            "DX12 HAL adapter: name={:?} device_type={:?} snapshot={snap:?} usable_mb={usable}",
+            engine.adapter_info.name, engine.adapter_info.device_type
+        );
+        assert!(snap.working_set_mb > 0, "{snap:?}");
+        assert!(usable <= snap.working_set_mb, "{snap:?} usable={usable}");
+        assert_eq!(
+            snap.unified_memory,
+            matches!(engine.adapter_info.device_type, DeviceType::IntegratedGpu)
+        );
     }
 }

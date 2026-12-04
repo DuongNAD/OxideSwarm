@@ -309,3 +309,18 @@ The owner accepted every recommended default on 2026-11-24. The decisions are al
   the `R22` record: admission also counts prompt plus answer tokens. `Q63` no longer names `v0.2.0`
   (the project is at `0.4.x`); it waits for single-hop `LLM-9`. Nothing is built yet: the model items
   still wait for `Q41`, `Q54`, spike `R21` and the stability release of `Q80`.
+- 2026-12-01: macOS Metal slice of `FEAT-9b` drafted with zero wire change (protocol 10): a
+  `--features gpu-wgpu` worker on macOS probes `MTLDevice.recommendedMaxWorkingSetSize` and
+  `hasUnifiedMemory`, sets `vram_mb` when not overridden, and adds `opt:unified-vram` so the master
+  computes `usable_vram_mb = min(vram_mb, ram_available_mb)` from heartbeats, holds GPU tasks whose
+  `vram_mb` exceeds live usable memory without blocking CPU tasks or failing them as unfulfillable,
+  and exposes `opt:usable-vram-mb=<MB>` (`workers --json` and MCP `usable_vram_mb`). Windows DXGI
+  (`IDXGIAdapter3::QueryVideoMemoryInfo`) and Linux NVML/sysfs live polling remain follow-ups.
+- 2026-12-01: Windows DXGI slice of `FEAT-9b` drafted on top of the macOS slice (zero wire change,
+  protocol 10): a `--features gpu-wgpu` worker on Windows queries
+  `IDXGIAdapter3::QueryVideoMemoryInfo` (`DXGI_MEMORY_SEGMENT_GROUP_LOCAL`) directly via the
+  `wgpu` DX12 HAL adapter (`as_hal::<wgpu::hal::api::Dx12>()`) or by matching the active hardware
+  adapter via `CreateDXGIFactory1` when `wgpu` selects Vulkan, reporting
+  `Budget - CurrentUsage` (`usable_gpu_memory_mb`) instead of raw physical VRAM when `--vram-mb`
+  was not explicitly overridden (integrated Windows GPUs also set `opt:unified-vram`). Linux
+  NVML/sysfs and heartbeat-level discrete VRAM delta updates remain follow-ups.

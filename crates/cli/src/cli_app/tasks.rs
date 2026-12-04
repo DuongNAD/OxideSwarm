@@ -145,28 +145,8 @@ async fn run_status_inner(
         match response {
             ClientResponse::WorkerList { workers } => {
                 if args.json {
-                    let enriched_workers: Vec<serde_json::Value> = workers
-                        .iter()
-                        .map(|w| {
-                            let link = parse_worker_link(w);
-                            let speed = parse_worker_speed(w);
-                            let mut val = serde_json::to_value(w).unwrap_or_default();
-                            if let Some(obj) = val.as_object_mut() {
-                                if let Some(l) = link {
-                                    obj.insert("link".to_string(), serde_json::Value::String(l));
-                                }
-                                if let Some(s) = speed {
-                                    if let Some(num) = serde_json::Number::from_f64(s) {
-                                        obj.insert(
-                                            "speed".to_string(),
-                                            serde_json::Value::Number(num),
-                                        );
-                                    }
-                                }
-                            }
-                            val
-                        })
-                        .collect();
+                    let enriched_workers: Vec<serde_json::Value> =
+                        workers.iter().map(enrich_listed_worker_json).collect();
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&enriched_workers).unwrap()
@@ -235,28 +215,8 @@ async fn run_status_inner(
                 workers,
             } => {
                 if args.json {
-                    let enriched_workers: Vec<serde_json::Value> = workers
-                        .iter()
-                        .map(|w| {
-                            let link = parse_worker_link(w);
-                            let speed = parse_worker_speed(w);
-                            let mut val = serde_json::to_value(w).unwrap_or_default();
-                            if let Some(obj) = val.as_object_mut() {
-                                if let Some(l) = link {
-                                    obj.insert("link".to_string(), serde_json::Value::String(l));
-                                }
-                                if let Some(s) = speed {
-                                    if let Some(num) = serde_json::Number::from_f64(s) {
-                                        obj.insert(
-                                            "speed".to_string(),
-                                            serde_json::Value::Number(num),
-                                        );
-                                    }
-                                }
-                            }
-                            val
-                        })
-                        .collect();
+                    let enriched_workers: Vec<serde_json::Value> =
+                        workers.iter().map(enrich_listed_worker_json).collect();
                     let mut out = serde_json::json!({
                         "total_tasks": total_tasks,
                         "pending_tasks": pending_tasks,
@@ -717,7 +677,7 @@ pub(super) fn worker_state(w: &rusty_grid_core::WorkerCapabilities) -> Option<&s
 /// Whether a listed worker is connected. A worker without a `state:` tag counts as connected,
 /// which is how such a listing was meant before the master added the tag.
 pub(super) fn worker_is_connected(w: &rusty_grid_core::WorkerCapabilities) -> bool {
-    worker_state(w).is_none_or(|state| state == "connected")
+    worker_state(w).is_none_or(|state| state != "disconnected")
 }
 
 pub(super) fn parse_worker_speed_str(w: &rusty_grid_core::WorkerCapabilities) -> Option<&str> {
@@ -727,6 +687,32 @@ pub(super) fn parse_worker_speed_str(w: &rusty_grid_core::WorkerCapabilities) ->
 
 pub(super) fn parse_worker_speed(w: &rusty_grid_core::WorkerCapabilities) -> Option<f64> {
     parse_worker_speed_str(w).and_then(|v| v.parse::<f64>().ok())
+}
+
+pub(super) fn enrich_listed_worker_json(
+    w: &rusty_grid_core::WorkerCapabilities,
+) -> serde_json::Value {
+    let link = parse_worker_link(w);
+    let speed = parse_worker_speed(w);
+    let usable_vram_mb = rusty_grid_core::placement::listed_usable_vram_mb(&w.tags);
+    let mut val = serde_json::to_value(w).unwrap_or_default();
+    if let Some(obj) = val.as_object_mut() {
+        if let Some(l) = link {
+            obj.insert("link".to_string(), serde_json::Value::String(l));
+        }
+        if let Some(s) = speed {
+            if let Some(num) = serde_json::Number::from_f64(s) {
+                obj.insert("speed".to_string(), serde_json::Value::Number(num));
+            }
+        }
+        if let Some(usable) = usable_vram_mb {
+            obj.insert(
+                "usable_vram_mb".to_string(),
+                serde_json::Value::Number(serde_json::Number::from(usable)),
+            );
+        }
+    }
+    val
 }
 
 pub(super) fn parse_worker_link(w: &rusty_grid_core::WorkerCapabilities) -> Option<String> {
