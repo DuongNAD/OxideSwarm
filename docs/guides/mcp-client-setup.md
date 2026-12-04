@@ -97,8 +97,8 @@ When `~/.oxideswarm/rusty-grid.toml` sets `master`, the client configuration onl
 
 ## Verify
 
-On the client machine, send a JSON-RPC `initialize` request, `tools/list`, and a `tools/call` for
-`status` to `oxideswarm mcp`:
+On the client machine (macOS or Linux), send a JSON-RPC `initialize` request, `tools/list`, and a
+`tools/call` for `status` to `oxideswarm mcp`:
 
 ```bash
 printf '%s\n%s\n%s\n' \
@@ -108,12 +108,24 @@ printf '%s\n%s\n%s\n' \
   | <OXIDESWARM_BIN> mcp --master 127.0.0.1:8088
 ```
 
+On the client machine (Windows PowerShell):
+
+```powershell
+@(
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"verify","version":"1.0"}}}'
+  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+  '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"status","arguments":{}}}'
+) | & <OXIDESWARM_BIN> mcp --master 127.0.0.1:8088
+```
+
 Expected output on `stdout` when the master is running with no workers registered yet (three
-JSON-RPC `2.0` lines, with `"cluster_status": "no_workers"` in response `id: 3`, or `"ok"` when at
-least one worker is connected):
+JSON-RPC `2.0` lines: `serverInfo.version` matches the built crate version, `tools/list` returns all
+13 tools — `status`, `workers`, `submit`, `shard`, `task_result`, `cancel`, `doctor`, `workspaces`,
+`plan_snapshot`, `task_claim`, `task_renew`, `task_release`, and `verify` — and response `id: 3`
+reports `"cluster_status": "no_workers"`, or `"ok"` when at least one worker is connected):
 
 ```text
-{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"tools":{}},"protocolVersion":"2024-11-05","serverInfo":{"name":"oxideswarm","version":"0.1.0"}}}
+{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"tools":{}},"protocolVersion":"2024-11-05","serverInfo":{"name":"oxideswarm","version":"0.4.7"}}}
 {"jsonrpc":"2.0","id":2,"result":{"tools":[{"description":"Query cluster status, worker counts, or execution state of a specific task ID.","inputSchema":...,"name":"status"},...]}}
 {"jsonrpc":"2.0","id":3,"result":{"content":[{"text":"{\n  \"active_bytes\": 0,\n  \"cluster_status\": \"no_workers\",\n  \"completed_tasks\": 0,\n  \"connected_workers\": 0,\n  \"failed_tasks\": 0,\n  \"master\": \"127.0.0.1:8088\",\n  \"max_active_bytes\": 268435456,\n  \"pending_tasks\": 0,\n  \"running_tasks\": 0,\n  \"total_tasks\": 0,\n  \"total_workers\": 0\n}","type":"text"}],"isError":false}}
 ```
