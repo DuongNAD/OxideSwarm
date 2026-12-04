@@ -319,7 +319,7 @@ async fn test_dashboard_websocket_telemetry_stream() {
     // 5. Verify Ping/Pong frame handling
     let ping_payload = b"oxide_ping".to_vec();
     write
-        .send(Message::Ping(ping_payload.clone()))
+        .send(Message::Ping(ping_payload.clone().into()))
         .await
         .expect("send ping");
 

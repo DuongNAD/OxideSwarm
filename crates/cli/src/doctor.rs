@@ -195,6 +195,10 @@ impl WorkerSummary {
     fn connected(&self) -> bool {
         self.state.as_deref() != Some("disconnected")
     }
+
+    fn paused(&self) -> bool {
+        self.state.as_deref() == Some("paused")
+    }
 }
 
 /// How the master reaches a worker.
@@ -498,8 +502,41 @@ fn failure_text(result: &TaskResult) -> String {
     text.lines().next().unwrap_or("").trim().to_string()
 }
 
-/// The verdict of a probe from what its task returned.
+/// Worker refusal text of a locally paused worker (`Task rejected by worker: paused: ...`).
+const PAUSE_REFUSAL_MARKER: &str = "rejected by worker: paused";
+
+/// A probe the worker refused because its contributor paused it is expected, not a fault
+/// (design 0113 D3.3): the master may still list the worker as `state:connected`.
+fn soften_pause_refusal(outcome: Outcome, detail: String) -> (Outcome, String) {
+    if outcome == Outcome::Fail && detail.to_ascii_lowercase().contains(PAUSE_REFUSAL_MARKER) {
+        (
+            Outcome::Warn,
+            format!("worker is paused by its contributor, probe not run: {detail}"),
+        )
+    } else {
+        (outcome, detail)
+    }
+}
+
 fn judge(probe: &Probe, collected: Option<&Collected>, timeout: Duration) -> (Outcome, String) {
+    let (o, d) = judge_raw(probe, collected, timeout);
+    soften_pause_refusal(o, d)
+}
+
+fn judge_throughput(
+    worker: &WorkerSummary,
+    worker_id: Uuid,
+    probe_bytes: usize,
+    collected: Option<&Collected>,
+    elapsed: Duration,
+    timeout: Duration,
+) -> (Outcome, String) {
+    let (o, d) = judge_throughput_raw(worker, worker_id, probe_bytes, collected, elapsed, timeout);
+    soften_pause_refusal(o, d)
+}
+
+/// The verdict of a probe from what its task returned.
+fn judge_raw(probe: &Probe, collected: Option<&Collected>, timeout: Duration) -> (Outcome, String) {
     let result = match collected {
         Some(Collected::Done(result)) => result,
         Some(Collected::Refused(message)) => {
@@ -736,10 +773,13 @@ async fn run_checks(
         )
     };
     report.push("C2", "Workers", None, outcome, detail);
+    paused_worker_check(report);
+    let active_connected: Vec<WorkerSummary> =
+        connected.iter().filter(|w| !w.paused()).cloned().collect();
 
-    // C3 to C5: probes pinned to each connected worker.
+    // C3 to C5: probes pinned to each active connected worker (skipping paused ones).
     let mut probes: Vec<Probe> = Vec::new();
-    for w in &connected {
+    for w in &active_connected {
         let Some(worker_id) = w.id else {
             report.push(
                 "C3",
@@ -796,7 +836,7 @@ async fn run_checks(
         let (id, name) = probe.kind.check();
         let (outcome, detail) = match &probe.task {
             Ok(task_id) => judge(probe, collected.get(task_id), options.probe_timeout),
-            Err(message) => (
+            Err(message) => soften_pause_refusal(
                 Outcome::Fail,
                 format!("the master refused the probe: {message}"),
             ),
@@ -810,17 +850,22 @@ async fn run_checks(
     }
     if options.skip_gpu {
         report.push("C5", "GPU probe", None, Outcome::Skip, "--skip-gpu");
-    } else if !connected.is_empty() && !listed.iter().any(|c| c.can_execute_gpu()) {
+    } else if !active_connected.is_empty()
+        && !listed
+            .iter()
+            .filter(|c| !c.tags.iter().any(|t| t == "state:paused"))
+            .any(|c| c.can_execute_gpu())
+    {
         report.push(
             "C5",
             "GPU probe",
             None,
             Outcome::Skip,
-            "no worker advertises a GPU",
+            "no active worker advertises a GPU",
         );
     }
 
-    spread_check(&mut transport, options, &connected, report).await?;
+    spread_check(&mut transport, options, &active_connected, report).await?;
     link_check(report);
     if !options.skip_throughput {
         throughput_check(
@@ -828,7 +873,7 @@ async fn run_checks(
             secret,
             &mut transport,
             options,
-            &connected,
+            &active_connected,
             report,
         )
         .await?;
@@ -843,6 +888,26 @@ async fn run_checks(
     }
     transport.close().await;
     Ok(())
+}
+
+/// Emits a `WARN` for each connected worker that is held back due to contributor pause
+/// (`state:paused`), without failing `doctor`.
+fn paused_worker_check(report: &mut DoctorReport) {
+    let paused_names: Vec<String> = report
+        .workers
+        .iter()
+        .filter(|w| w.paused())
+        .map(|w| w.name.clone())
+        .collect();
+    for name in paused_names {
+        report.push(
+            "C2",
+            "Workers",
+            Some(name.as_str()),
+            Outcome::Warn,
+            "worker is paused (state:paused); skipping active probes",
+        );
+    }
 }
 
 /// C7: warns for every connected worker whose link goes through a relay.
@@ -925,7 +990,7 @@ fn format_throughput_mbps(bytes: usize, elapsed: Duration) -> String {
 }
 
 /// Evaluates one worker's C8 throughput probe outcome and detail message.
-fn judge_throughput(
+fn judge_throughput_raw(
     worker: &WorkerSummary,
     worker_id: Uuid,
     probe_bytes: usize,
@@ -1632,6 +1697,45 @@ mod tests {
         }
         let throughput = throughput_task(id, "macos", &[], timeout);
         assert_eq!(throughput.requirements.ram_mb, 0);
+    }
+
+    #[test]
+    fn test_net9a_pause_refusal_is_a_warning_not_a_failure() {
+        let refused =
+            "the master refused the probe: Task rejected by worker: paused: gaming".to_string();
+        let (o, d) = soften_pause_refusal(Outcome::Fail, refused);
+        assert_eq!(o, Outcome::Warn);
+        assert!(d.contains("paused"));
+        let (o, _) = soften_pause_refusal(Outcome::Fail, "exit code 1: boom".to_string());
+        assert_eq!(o, Outcome::Fail);
+        let (o, _) = soften_pause_refusal(Outcome::Pass, "ok".to_string());
+        assert_eq!(o, Outcome::Pass);
+    }
+
+    #[test]
+    fn test_net9a_doctor_warns_on_paused_worker_without_failing() {
+        let mut report = DoctorReport {
+            master: "m".into(),
+            workers: vec![
+                WorkerSummary::of(&caps("paused-box", &["state:paused"])),
+                WorkerSummary::of(&caps("ready-box", &["state:connected"])),
+            ],
+            checks: Vec::new(),
+            auth_failed: false,
+        };
+        assert!(report.workers[0].connected());
+        assert!(report.workers[0].paused());
+        assert!(!report.workers[1].paused());
+        paused_worker_check(&mut report);
+        let warns: Vec<&Check> = report
+            .checks
+            .iter()
+            .filter(|c| c.outcome == Outcome::Warn)
+            .collect();
+        assert_eq!(warns.len(), 1);
+        assert_eq!(warns[0].worker.as_deref(), Some("paused-box"));
+        assert!(warns[0].detail.contains("state:paused"));
+        assert!(!report.failed());
     }
 
     #[tokio::test]

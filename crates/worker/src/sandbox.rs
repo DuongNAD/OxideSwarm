@@ -717,7 +717,7 @@ impl SandboxError {
 
 /// Effective user id of the worker process.
 #[cfg(unix)]
-fn current_euid() -> u32 {
+pub(crate) fn current_euid() -> u32 {
     // SAFETY: `geteuid()` is thread-safe and has no preconditions.
     unsafe { libc::geteuid() }
 }
@@ -1145,7 +1145,7 @@ pub(crate) fn ensure_private_dir_windows_with(
 /// the sticky bit. Either way another user could rename the root away and put their own in its
 /// place.
 #[cfg(unix)]
-fn parent_refusal(meta: &std::fs::Metadata, euid: u32) -> Option<String> {
+pub(crate) fn parent_refusal(meta: &std::fs::Metadata, euid: u32) -> Option<String> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     if meta.uid() != 0 && meta.uid() != euid {
         return Some(format!(
@@ -1168,7 +1168,7 @@ fn parent_refusal(meta: &std::fs::Metadata, euid: u32) -> Option<String> {
 /// symbolic link, is not a directory, belongs to another user, or has a group or other permission
 /// bit.
 #[cfg(unix)]
-fn root_refusal(meta: &std::fs::Metadata, euid: u32) -> Option<String> {
+pub(crate) fn root_refusal(meta: &std::fs::Metadata, euid: u32) -> Option<String> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     if meta.file_type().is_symlink() {
         return Some("it is a symbolic link".to_string());

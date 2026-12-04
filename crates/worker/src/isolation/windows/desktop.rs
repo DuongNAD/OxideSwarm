@@ -1,6 +1,6 @@
 //! Isolated per-task Windows Window Station and Desktop creation.
 
-use super::acl::{explicit_access, OwnedSid};
+use super::acl::{checked_acl_entry_count, explicit_access, OwnedSid};
 use super::path::to_wide;
 use super::spawn::ensure_process_token_default_dacl_grants_current_user;
 use super::WINDOWS_SPAWN_LOCK;
@@ -27,6 +27,7 @@ extern "system" {
         dwdesiredaccess: u32,
         lpsa: *const SECURITY_ATTRIBUTES,
     ) -> HANDLE;
+    fn CloseWindowStation(hwinsta: HANDLE) -> i32;
     fn SetProcessWindowStation(hwinsta: HANDLE) -> i32;
     fn CreateDesktopW(
         lpszdesktop: *const u16,
@@ -46,6 +47,52 @@ extern "system" {
     ) -> i32;
 }
 
+/// RAII guard for Win32 USER handles (`HWINSTA` / `HDESK`) that must be closed with
+/// `CloseWindowStation` / `CloseDesktop` rather than `CloseHandle`.
+pub(super) struct ScopedWin32Handle {
+    raw: HANDLE,
+    closer: fn(HANDLE),
+}
+
+impl ScopedWin32Handle {
+    pub(super) fn new(raw: HANDLE, closer: fn(HANDLE)) -> Self {
+        Self { raw, closer }
+    }
+
+    pub(super) fn as_raw(&self) -> HANDLE {
+        self.raw
+    }
+
+    pub(super) fn into_raw(mut self) -> HANDLE {
+        let raw = self.raw;
+        self.raw = std::ptr::null_mut();
+        raw
+    }
+}
+
+impl Drop for ScopedWin32Handle {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            (self.closer)(self.raw);
+            self.raw = std::ptr::null_mut();
+        }
+    }
+}
+
+fn close_window_station(handle: HANDLE) {
+    // SAFETY: `handle` is an owned non-null `HWINSTA` from `CreateWindowStationW` closed once.
+    unsafe {
+        let _ = CloseWindowStation(handle);
+    }
+}
+
+fn close_desktop(handle: HANDLE) {
+    // SAFETY: `handle` is an owned non-null `HDESK` from `CreateDesktopW` closed once.
+    unsafe {
+        let _ = CloseDesktop(handle);
+    }
+}
+
 fn set_window_object_protected_dacl(
     handle: HANDLE,
     entries: &[EXPLICIT_ACCESS_W],
@@ -56,20 +103,24 @@ fn set_window_object_protected_dacl(
             "null window object handle",
         ));
     }
+    let entry_count = checked_acl_entry_count(entries.len())?;
     let mut new_dacl: *mut ACL = std::ptr::null_mut();
-    // SAFETY: `entries.as_ptr()` points to `entries.len()` initialized `EXPLICIT_ACCESS_W` values
+    // SAFETY: `entries.as_ptr()` points to `entry_count` initialized `EXPLICIT_ACCESS_W` values
     // borrowing live SIDs for the duration of this call; on success `new_dacl` receives a
     // `LocalAlloc` ACL freed via `LocalFree` below.
     let rc = unsafe {
         SetEntriesInAclW(
-            entries.len() as u32,
+            entry_count,
             entries.as_ptr(),
             std::ptr::null(),
             &mut new_dacl,
         )
     };
-    if rc != ERROR_SUCCESS || new_dacl.is_null() {
+    if rc != ERROR_SUCCESS {
         return Err(io::Error::from_raw_os_error(rc as i32));
+    }
+    if new_dacl.is_null() {
+        return Err(io::Error::other("SetEntriesInAclW succeeded with null ACL"));
     }
     // SAFETY: `handle` was checked non-null above and identifies a live Window Station or Desktop
     // opened by this process, and `new_dacl` is the non-null ACL allocated by `SetEntriesInAclW`.
@@ -177,7 +228,7 @@ fn grant_sid_on_window_object(handle: HANDLE, sid: PSID, access_mask: u32) -> io
 pub(super) fn create_per_task_desktop(
     app_container_sid: PSID,
     run_token: uuid::Uuid,
-) -> io::Result<(HANDLE, Vec<u16>)> {
+) -> io::Result<(ScopedWin32Handle, Vec<u16>)> {
     static WORKER_WINSTA: OnceLock<Result<(usize, String), String>> = OnceLock::new();
 
     ensure_process_token_default_dacl_grants_current_user();
@@ -191,25 +242,28 @@ pub(super) fn create_per_task_desktop(
         let system_sid = OwnedSid::from_well_known(WinLocalSystemSid).map_err(|e| e.to_string())?;
         let admins_sid =
             OwnedSid::from_well_known(WinBuiltinAdministratorsSid).map_err(|e| e.to_string())?;
-        // SAFETY: Under `WINDOWS_SPAWN_LOCK`, `buf` (`512` B) backs `GetUserObjectInformationW`,
-        // `wide_default` is NUL-terminated, `orig_winsta` is restored, `default_desk` is closed
-        // via `CloseDesktop`, and `alt_winsta` is cached in `WORKER_WINSTA` for process lifetime.
+        // SAFETY: Under `WINDOWS_SPAWN_LOCK`, `alt_winsta` is wrapped in `ScopedWin32Handle` so
+        // any early failure closes it via `CloseWindowStation`, `buf` (`512` B) backs
+        // `GetUserObjectInformationW`, `wide_default` is NUL-terminated, `orig_winsta` is
+        // restored, `default_desk` is closed via `ScopedWin32Handle(CloseDesktop)`, and on
+        // success `alt_winsta.into_raw()` transfers ownership to `WORKER_WINSTA` for process life.
         unsafe {
             // Open/create the logon session's built-in non-interactive Window Station
             // (`NULL` -> `Service-0x0-<LogonId>$`).
-            let alt_winsta =
+            let alt_winsta_raw =
                 CreateWindowStationW(std::ptr::null(), 0, 0x000F_037F, std::ptr::null());
-            if alt_winsta.is_null() {
+            if alt_winsta_raw.is_null() {
                 return Err(format!(
                     "CreateWindowStationW failed: {}",
                     io::Error::last_os_error()
                 ));
             }
+            let alt_winsta = ScopedWin32Handle::new(alt_winsta_raw, close_window_station);
 
             let mut buf = vec![0u16; 256];
             let mut needed: u32 = 0;
             if GetUserObjectInformationW(
-                alt_winsta,
+                alt_winsta.as_raw(),
                 2,
                 buf.as_mut_ptr() as *mut core::ffi::c_void,
                 (buf.len() * 2) as u32,
@@ -230,14 +284,18 @@ pub(super) fn create_per_task_desktop(
                 .into_owned();
 
             const WINSTA_TASK_MASK: u32 = 0x0002_0123;
-            grant_sid_on_window_object(alt_winsta, user_sid.as_psid(), 0x000F_037F)
+            grant_sid_on_window_object(alt_winsta.as_raw(), user_sid.as_psid(), 0x000F_037F)
                 .map_err(|e| format!("grant user_sid on Window Station failed: {e}"))?;
-            grant_sid_on_window_object(alt_winsta, system_sid.as_psid(), 0x000F_037F)
+            grant_sid_on_window_object(alt_winsta.as_raw(), system_sid.as_psid(), 0x000F_037F)
                 .map_err(|e| format!("grant system_sid on Window Station failed: {e}"))?;
-            grant_sid_on_window_object(alt_winsta, admins_sid.as_psid(), 0x000F_037F)
+            grant_sid_on_window_object(alt_winsta.as_raw(), admins_sid.as_psid(), 0x000F_037F)
                 .map_err(|e| format!("grant admins_sid on Window Station failed: {e}"))?;
-            grant_sid_on_window_object(alt_winsta, toolchain_sid.as_psid(), WINSTA_TASK_MASK)
-                .map_err(|e| format!("grant toolchain_sid on Window Station failed: {e}"))?;
+            grant_sid_on_window_object(
+                alt_winsta.as_raw(),
+                toolchain_sid.as_psid(),
+                WINSTA_TASK_MASK,
+            )
+            .map_err(|e| format!("grant toolchain_sid on Window Station failed: {e}"))?;
 
             // When `alt_winsta` is a non-interactive Window Station (e.g.
             // `Service-0x0-<LogonId>$` on `windows-latest`), console processes such as
@@ -251,9 +309,9 @@ pub(super) fn create_per_task_desktop(
             // with `STATUS_ACCESS_DENIED (os error 5)`.
             if !winsta_name.eq_ignore_ascii_case("WinSta0") {
                 let orig_winsta = GetProcessWindowStation();
-                if !orig_winsta.is_null() && SetProcessWindowStation(alt_winsta) != 0 {
+                if !orig_winsta.is_null() && SetProcessWindowStation(alt_winsta.as_raw()) != 0 {
                     let wide_default = to_wide(OsStr::new("Default"));
-                    let default_desk = CreateDesktopW(
+                    let default_desk_raw = CreateDesktopW(
                         wide_default.as_ptr(),
                         std::ptr::null(),
                         std::ptr::null(),
@@ -262,34 +320,34 @@ pub(super) fn create_per_task_desktop(
                         std::ptr::null(),
                     );
                     let _ = SetProcessWindowStation(orig_winsta);
-                    if !default_desk.is_null() {
+                    if !default_desk_raw.is_null() {
+                        let default_desk = ScopedWin32Handle::new(default_desk_raw, close_desktop);
                         const DESKTOP_TASK_MASK: u32 = 0x0002_00C7;
                         let _ = grant_sid_on_window_object(
-                            default_desk,
+                            default_desk.as_raw(),
                             user_sid.as_psid(),
                             0x000F_01FF,
                         );
                         let _ = grant_sid_on_window_object(
-                            default_desk,
+                            default_desk.as_raw(),
                             system_sid.as_psid(),
                             0x000F_01FF,
                         );
                         let _ = grant_sid_on_window_object(
-                            default_desk,
+                            default_desk.as_raw(),
                             admins_sid.as_psid(),
                             0x000F_01FF,
                         );
                         let _ = grant_sid_on_window_object(
-                            default_desk,
+                            default_desk.as_raw(),
                             toolchain_sid.as_psid(),
                             DESKTOP_TASK_MASK,
                         );
-                        let _ = CloseDesktop(default_desk);
                     }
                 }
             }
 
-            Ok((alt_winsta as usize, winsta_name))
+            Ok((alt_winsta.into_raw() as usize, winsta_name))
         }
     });
 
@@ -307,7 +365,7 @@ pub(super) fn create_per_task_desktop(
 
     // SAFETY: Under `WINDOWS_SPAWN_LOCK`, `alt_winsta_raw` comes from `WORKER_WINSTA`,
     // `wide_desk_name` is NUL-terminated for `CreateDesktopW`, `orig_winsta` is restored,
-    // and the returned desktop handle transfers to `WindowsAppContainerGuard`.
+    // and the returned desktop handle is wrapped in `ScopedWin32Handle(CloseDesktop)` immediately.
     let alt_desk = unsafe {
         let orig_winsta = GetProcessWindowStation();
         if orig_winsta.is_null() {
@@ -333,7 +391,7 @@ pub(super) fn create_per_task_desktop(
         if let Some(e) = desk_err {
             return Err(e);
         }
-        desk
+        ScopedWin32Handle::new(desk, close_desktop)
     };
 
     const DESKTOP_TASK_MASK: u32 = 0x0002_00C7;
@@ -358,15 +416,53 @@ pub(super) fn create_per_task_desktop(
             NO_INHERITANCE,
         ),
     ];
-    if let Err(e) = set_window_object_protected_dacl(alt_desk, &desk_entries) {
-        // SAFETY: `alt_desk` is a valid non-null desktop handle created above and is closed once
-        // here because `create_per_task_desktop` fails before transferring ownership.
-        unsafe {
-            let _ = CloseDesktop(alt_desk);
-        }
-        return Err(e);
-    }
+    set_window_object_protected_dacl(alt_desk.as_raw(), &desk_entries)?;
 
     let full_desktop = format!("{winsta_name}\\{desk_name}");
     Ok((alt_desk, to_wide(OsStr::new(&full_desktop))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static CLOSED_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+    fn count_close(_h: HANDLE) {
+        CLOSED_COUNT.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn d6_scoped_window_handle_closes_on_drop_and_disarms_on_into_raw() {
+        CLOSED_COUNT.store(0, Ordering::SeqCst);
+        let dummy = 0x1234usize as HANDLE;
+
+        {
+            let guard = ScopedWin32Handle::new(dummy, count_close);
+            assert_eq!(guard.as_raw(), dummy);
+        }
+        assert_eq!(
+            CLOSED_COUNT.load(Ordering::SeqCst),
+            1,
+            "dropping ScopedWin32Handle must invoke closer once"
+        );
+
+        let transferred = {
+            let guard = ScopedWin32Handle::new(dummy, count_close);
+            guard.into_raw()
+        };
+        assert_eq!(transferred, dummy);
+        assert_eq!(
+            CLOSED_COUNT.load(Ordering::SeqCst),
+            1,
+            "into_raw must disarm Drop so transferred handle is not double-closed"
+        );
+
+        // Null handle must be a no-op on drop.
+        {
+            let _guard = ScopedWin32Handle::new(std::ptr::null_mut(), count_close);
+        }
+        assert_eq!(CLOSED_COUNT.load(Ordering::SeqCst), 1);
+    }
 }

@@ -882,18 +882,21 @@ impl<
 
         // Tags only the master may set (design 0083 M1, design 0060 D3/D4, M5 Tier-5): the master
         // adds `proto:<n>`, `speed:<factor>`, `link:<path>`, `id:<uuid>`, `state:<state>`, and
-        // `feat:<feature>` itself, and `opt:*` is reserved for task options, so worker-supplied
-        // values for any of those prefixes are dropped; `ext:*` is dropped from a worker below the
-        // extension protocol, which cannot enforce an extension whatever it claims (a v0.3.0
+        // `feat:<feature>` itself, and `opt:*` is reserved for task options except the worker-probed
+        // `opt:unified-vram` marker (design 0067 D2, FEAT-9b; user `--tag` still blocks all `opt:*`),
+        // so worker-supplied values for forged prefixes are dropped; `ext:*` is dropped from a worker
+        // below the extension protocol, which cannot enforce an extension whatever it claims (a v0.3.0
         // worker does not reserve the prefix and may carry `--tag ext:<id>`).
         let mut capabilities = capabilities;
         let tags_before = capabilities.tags.len();
         capabilities.tags.retain(|t| {
             let ext_forged = peer_version < rusty_grid_core::task::EXTENSION_PROTOCOL_VERSION
                 && t.starts_with(rusty_grid_core::placement::EXT_TAG_PREFIX);
+            let opt_forged = t.starts_with(rusty_grid_core::placement::OPT_TAG_PREFIX)
+                && t != rusty_grid_core::placement::OPT_UNIFIED_VRAM_TAG;
             !(t.starts_with(rusty_grid_core::placement::PROTO_TAG_PREFIX)
                 || t.starts_with(rusty_grid_core::placement::SPEED_TAG_PREFIX)
-                || t.starts_with(rusty_grid_core::placement::OPT_TAG_PREFIX)
+                || opt_forged
                 || t.starts_with(rusty_grid_core::placement::STATE_TAG_PREFIX)
                 || t.starts_with(rusty_grid_core::placement::ID_TAG_PREFIX)
                 || t.starts_with(rusty_grid_core::placement::LINK_TAG_PREFIX)
@@ -3660,5 +3663,99 @@ mod tests {
             registry.get_worker(wid_mux).await.unwrap().status,
             crate::registry::WorkerStatus::Disconnected
         );
+    }
+
+    #[tokio::test]
+    async fn register_preserves_opt_unified_vram_and_strips_forged_opt_tags() {
+        use rusty_grid_core::placement::{OPT_UNIFIED_VRAM_TAG, OPT_USABLE_VRAM_MB_PREFIX};
+        use rusty_grid_core::protocol::ProtocolCapabilities;
+
+        let (ctrl_master, ctrl_worker) = tokio::io::duplex(64 * 1024);
+        let (data_master, _data_worker) = tokio::io::duplex(64 * 1024);
+        let registry = WorkerRegistry::new();
+        let queue = TaskQueue::new();
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let waiters: WaiterMap = Arc::new(RwLock::new(HashMap::new()));
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let blob_dir = tempfile::tempdir().unwrap();
+        let blob_store = BlobStore::open(&BlobStoreConfig::new(
+            blob_dir.path().join("blobs"),
+            DEFAULT_BLOB_STORE_MAX_BYTES,
+        ))
+        .unwrap();
+
+        let mut worker_transport = MessageTransport::with_codec(ctrl_worker, WireCodec::Json);
+        let reg_clone = registry.clone();
+        let handle = spawn_test_multiplexed_session(
+            ctrl_master,
+            data_master,
+            reg_clone,
+            queue,
+            notify,
+            waiters,
+            stop_rx,
+            Some(blob_store),
+        );
+
+        let worker_id = Uuid::new_v4();
+        let caps = WorkerCapabilities::new("mac-metal", 10, 32_768, true, false, None)
+            .with_vram_mb(Some(25_559))
+            .with_tags(vec![
+                OPT_UNIFIED_VRAM_TAG.to_string(),
+                format!("{OPT_USABLE_VRAM_MB_PREFIX}99999"),
+                "opt:repeatable".to_string(),
+                "slots:4".to_string(),
+            ]);
+        worker_transport
+            .send_msg(&WorkerMessage::Register {
+                worker_id,
+                capabilities: caps,
+                protocol_version: PROTOCOL_VERSION_CURRENT,
+                features: ProtocolCapabilities::all_supported(),
+            })
+            .await
+            .unwrap();
+
+        let ack = worker_transport.recv_msg::<MasterMessage>().await.unwrap();
+        assert!(matches!(
+            ack,
+            Some(MasterMessage::RegisterAck { accepted: true, .. })
+        ));
+
+        let stored = registry
+            .get_worker(worker_id)
+            .await
+            .expect("worker registered");
+        assert!(
+            stored
+                .capabilities
+                .tags
+                .iter()
+                .any(|t| t == OPT_UNIFIED_VRAM_TAG),
+            "opt:unified-vram must survive Register sanitization: {:?}",
+            stored.capabilities.tags
+        );
+        assert!(
+            !stored
+                .capabilities
+                .tags
+                .iter()
+                .any(|t| t.starts_with(OPT_USABLE_VRAM_MB_PREFIX) || t == "opt:repeatable"),
+            "forged opt:* tags must be stripped: {:?}",
+            stored.capabilities.tags
+        );
+
+        registry
+            .record_heartbeat_session(&worker_id, 0, 1001, 10.0, 8_192, Some(stored.session_id))
+            .await
+            .unwrap();
+        let updated = registry
+            .get_worker(worker_id)
+            .await
+            .expect("worker after heartbeat");
+        assert_eq!(updated.usable_vram_mb(), Some(8_192));
+
+        let _ = stop_tx.send(true);
+        let _ = handle.await;
     }
 }

@@ -6,7 +6,6 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
 use rusty_grid_core::error::GridResult;
 use rusty_grid_core::task::{TaskId, TaskResult};
 use uuid::Uuid;
@@ -523,7 +522,7 @@ impl TaskQueue {
         sorted_entries.sort_unstable_by_key(|e| e.sequence);
 
         let now = Instant::now();
-        let now_epoch = Utc::now().timestamp() as u64;
+        let now_epoch = crate::now_utc_secs();
         let max_secs = rusty_grid_core::protocol::master_features::MAX_SESSION_RESUME_HOLD_SECS;
         let max_hold = Duration::from_secs(max_secs);
         if session_resume_hold > max_hold {
@@ -889,7 +888,7 @@ impl TaskQueue {
         {
             let mut inner = self.inner.write().await;
             let now = Instant::now();
-            let now_epoch = Utc::now().timestamp() as u64;
+            let now_epoch = crate::now_utc_secs();
 
             for &task_id in running {
                 if !seen.insert(task_id) {
@@ -1067,7 +1066,7 @@ impl TaskQueue {
         {
             let mut inner = self.inner.write().await;
             let now = Instant::now();
-            let now_epoch = Utc::now().timestamp() as u64;
+            let now_epoch = crate::now_utc_secs();
             let expired: Vec<(TaskId, Option<Uuid>, bool, bool)> = inner
                 .held_tasks
                 .iter()

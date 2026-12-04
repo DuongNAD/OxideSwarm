@@ -2073,7 +2073,7 @@ mod tests {
             timestamp: now_ms(),
         };
         raw_ws
-            .send(WsMsg::Text(reg.to_json_string().unwrap()))
+            .send(WsMsg::Text(reg.to_json_string().unwrap().into()))
             .await
             .unwrap();
         let _ack = raw_ws.next().await;

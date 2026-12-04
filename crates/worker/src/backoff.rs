@@ -76,9 +76,14 @@ impl ExponentialBackoff {
     pub fn next_delay(&mut self) -> Duration {
         self.attempt = self.attempt.saturating_add(1);
 
-        let exponent = (self.attempt - 1) as i32;
-        let base_ms = (self.config.initial.as_millis() as f64) * self.config.factor.powi(exponent);
-        let capped_ms = base_ms.min(self.config.max.as_millis() as f64);
+        let exponent = i32::try_from(self.attempt - 1).unwrap_or(i32::MAX);
+        let capped_ms = if self.config.initial.is_zero() {
+            0.0
+        } else {
+            let base_ms =
+                (self.config.initial.as_millis() as f64) * self.config.factor.powi(exponent);
+            base_ms.min(self.config.max.as_millis() as f64)
+        };
 
         let jitter = Self::random_jitter_fraction(self.config.jitter_ratio);
         let delay_ms = (capped_ms * (1.0 + jitter)).max(0.0);
@@ -206,5 +211,26 @@ mod tests {
         assert!(ExponentialBackoff::is_retryable_error(&GridError::Io(
             io::Error::new(io::ErrorKind::ConnectionReset, "connection reset")
         )));
+    }
+
+    #[test]
+    fn test_high_attempt_exponent_saturates_instead_of_wrapping_to_zero() {
+        let mut backoff = ExponentialBackoff::new(BackoffConfig {
+            initial: Duration::from_millis(100),
+            max: Duration::from_millis(1000),
+            factor: 2.0,
+            jitter_ratio: 0.0,
+        });
+        backoff.attempt = i32::MAX as u32 + 1;
+        assert_eq!(backoff.next_delay(), Duration::from_millis(1000));
+
+        let mut zero_initial = ExponentialBackoff::new(BackoffConfig {
+            initial: Duration::ZERO,
+            max: Duration::from_millis(1000),
+            factor: 2.0,
+            jitter_ratio: 0.0,
+        });
+        zero_initial.attempt = 2000;
+        assert_eq!(zero_initial.next_delay(), Duration::ZERO);
     }
 }

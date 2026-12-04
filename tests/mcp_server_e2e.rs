@@ -1854,10 +1854,53 @@ async fn test_mcp_and_cli_workspace_sync_dir_refusals_and_wait_warning() {
         "expected no-workspace-worker warning, got: {wait_body:?}"
     );
 
-    // 4. CLI `submit --workspace ... --wait --timeout-secs 1` prints the same warning to stderr
-    //    and honours `--timeout-secs 1` as a wait deadline instead of hanging.
+    // 4. CLI `submit --workspace ... --wait --timeout-secs 1 --wait-secs 1` prints the same warning
+    //    to stderr and honours `--wait-secs 1` as an explicit wait deadline instead of hanging, while
+    //    omitting `--wait-secs` uses `1 * timeout_secs + 5 = 6s`.
     let started = std::time::Instant::now();
     let cli_wait = mcp_command(home.path())
+        .args([
+            "--secret",
+            &cluster.secret_hex,
+            "submit",
+            "--master",
+            &cluster.master_addr,
+            "--workspace",
+            "oxideswarm",
+            "--no-sync",
+            "--wait",
+            "--timeout-secs",
+            "1",
+            "--wait-secs",
+            "1",
+            "--command",
+            "echo",
+            "--",
+            "hi",
+        ])
+        .output()
+        .expect("run oxideswarm submit --workspace --wait --timeout-secs 1 --wait-secs 1");
+    let elapsed = started.elapsed();
+    println!("submit --workspace --wait --timeout-secs 1 --wait-secs 1 finished in {elapsed:?}");
+    assert!(
+        !cli_wait.status.success(),
+        "submit --wait must fail on timeout"
+    );
+    assert!(
+        elapsed < Duration::from_secs(60),
+        "submit --wait --timeout-secs 1 --wait-secs 1 hung past 60s guard (took {elapsed:?})"
+    );
+    let stderr = String::from_utf8_lossy(&cli_wait.stderr);
+    assert!(
+        stderr.contains("no connected worker supports workspaces yet; the task will wait"),
+        "stderr missing workspace support warning: {stderr}"
+    );
+    assert!(
+        stderr.contains("Timed out after 1s waiting for task"),
+        "stderr missing wait timeout message: {stderr}"
+    );
+
+    let cli_default_wait = mcp_command(home.path())
         .args([
             "--secret",
             &cluster.secret_hex,
@@ -1877,24 +1920,14 @@ async fn test_mcp_and_cli_workspace_sync_dir_refusals_and_wait_warning() {
         ])
         .output()
         .expect("run oxideswarm submit --workspace --wait --timeout-secs 1");
-    let elapsed = started.elapsed();
-    println!("submit --workspace --wait --timeout-secs 1 finished in {elapsed:?}");
     assert!(
-        !cli_wait.status.success(),
-        "submit --wait must fail on timeout"
+        !cli_default_wait.status.success(),
+        "submit --wait with default wait budget must fail on timeout"
     );
+    let default_stderr = String::from_utf8_lossy(&cli_default_wait.stderr);
     assert!(
-        elapsed < Duration::from_secs(60),
-        "submit --wait --timeout-secs 1 hung past 60s guard (took {elapsed:?})"
-    );
-    let stderr = String::from_utf8_lossy(&cli_wait.stderr);
-    assert!(
-        stderr.contains("no connected worker supports workspaces yet; the task will wait"),
-        "stderr missing workspace support warning: {stderr}"
-    );
-    assert!(
-        stderr.contains("Timed out after 1s waiting for task"),
-        "stderr missing wait timeout message: {stderr}"
+        default_stderr.contains("Timed out after 6s waiting for task"),
+        "stderr missing default 6s (1*1+5) wait timeout message: {default_stderr}"
     );
 
     // 5. CLI `submit` warns when `--workspace-max-files` is given without `--workspace`.

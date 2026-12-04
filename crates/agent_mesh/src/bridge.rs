@@ -226,10 +226,10 @@ impl AgentGridBridge {
         let timeout_secs = timeout.as_secs().max(1);
 
         let (spec, reqs) = if let Some(test_name) = args.get("test_name").and_then(|v| v.as_str()) {
-            let iterations = args
-                .get("iterations")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(100_000) as u32;
+            let iterations = match parse_optional_u32(args.get("iterations"), "iterations") {
+                Ok(v) => v.unwrap_or(100_000),
+                Err(msg) => return make_error_response(from, correlation_id, command, 1, &msg),
+            };
             let duration_ms = args
                 .get("duration_ms")
                 .and_then(|v| v.as_u64())
@@ -268,18 +268,25 @@ impl AgentGridBridge {
                 .unwrap_or("gemm")
                 .to_string();
 
-            let simulated_matrix_dim = args
-                .get("matrix_dim")
-                .or_else(|| args.get("simulated_matrix_dim"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(64) as u32;
+            let (matrix_dim_key, matrix_dim_val) = match args.get("matrix_dim") {
+                Some(v) => ("matrix_dim", Some(v)),
+                None => ("simulated_matrix_dim", args.get("simulated_matrix_dim")),
+            };
+            let simulated_matrix_dim = match parse_optional_u32(matrix_dim_val, matrix_dim_key) {
+                Ok(v) => v.unwrap_or(64),
+                Err(msg) => return make_error_response(from, correlation_id, command, 1, &msg),
+            };
 
-            let work_group_size = args
-                .get("work_group_size")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(16) as u32;
+            let work_group_size =
+                match parse_optional_u32(args.get("work_group_size"), "work_group_size") {
+                    Ok(v) => v.unwrap_or(16),
+                    Err(msg) => return make_error_response(from, correlation_id, command, 1, &msg),
+                };
 
-            let input_data = parse_input_bytes(args.get("input_data"));
+            let input_data = match parse_input_bytes(args.get("input_data")) {
+                Ok(b) => b,
+                Err(msg) => return make_error_response(from, correlation_id, command, 1, &msg),
+            };
 
             let gpu_required = args
                 .get("gpu_required")
@@ -306,7 +313,10 @@ impl AgentGridBridge {
             )
         };
 
-        let priority = args.get("priority").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        let priority = match parse_optional_u32(args.get("priority"), "priority") {
+            Ok(v) => v.unwrap_or(0),
+            Err(msg) => return make_error_response(from, correlation_id, command, 1, &msg),
+        };
         let task = match apply_tags_and_placement(Task::new(spec, reqs), args, "grid_compute") {
             Ok(t) => t,
             Err(msg) => return make_error_response(from, correlation_id, command, 1, &msg),
@@ -369,7 +379,10 @@ impl AgentGridBridge {
             target_dir: None,
         };
         let reqs = TaskRequirements::generic(2, timeout_secs);
-        let priority = args.get("priority").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        let priority = match parse_optional_u32(args.get("priority"), "priority") {
+            Ok(v) => v.unwrap_or(0),
+            Err(msg) => return make_error_response(from, correlation_id, command, 1, &msg),
+        };
         let task = match apply_tags_and_placement(Task::new(spec, reqs), args, "grid_compile") {
             Ok(t) => t,
             Err(msg) => return make_error_response(from, correlation_id, command, 1, &msg),
@@ -524,7 +537,10 @@ impl AgentGridBridge {
             Ok(b) => b.unwrap_or(true),
             Err(msg) => return make_error_response(from, correlation_id, command, 1, &msg),
         };
-        let priority = args.get("priority").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        let priority = match parse_optional_u32(args.get("priority"), "priority") {
+            Ok(v) => v.unwrap_or(0),
+            Err(msg) => return make_error_response(from, correlation_id, command, 1, &msg),
+        };
         let mut task = Task::new(spec, reqs);
         task.staged_files = staged_files;
         task.expected_outputs = expected_outputs;
@@ -989,7 +1005,10 @@ impl AgentGridBridge {
             extensions: Vec::new(),
         };
 
-        let priority = args.get("priority").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        let priority = match parse_optional_u32(args.get("priority"), "priority") {
+            Ok(v) => v.unwrap_or(0),
+            Err(msg) => return make_error_response(from, correlation_id, command, 1, &msg),
+        };
         let wait = match parse_optional_bool(args.get("wait"), "wait") {
             Ok(b) => b.unwrap_or(true),
             Err(msg) => return make_error_response(from, correlation_id, command, 1, &msg),
@@ -1133,7 +1152,10 @@ impl AgentGridBridge {
             extensions: Vec::new(),
         };
 
-        let priority = args.get("priority").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        let priority = match parse_optional_u32(args.get("priority"), "priority") {
+            Ok(v) => v.unwrap_or(0),
+            Err(msg) => return make_error_response(from, correlation_id, command, 1, &msg),
+        };
         let wait = match parse_optional_bool(args.get("wait"), "wait") {
             Ok(b) => b.unwrap_or(true),
             Err(msg) => return make_error_response(from, correlation_id, command, 1, &msg),
@@ -1216,6 +1238,17 @@ fn parse_optional_bool(val: Option<&Value>, field: &str) -> Result<Option<bool>,
         None | Some(Value::Null) => Ok(None),
         Some(Value::Bool(b)) => Ok(Some(*b)),
         Some(_) => Err(format!("'{field}' must be a boolean")),
+    }
+}
+
+fn parse_optional_u32(val: Option<&Value>, field: &str) -> Result<Option<u32>, String> {
+    match val {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| format!("'{field}' must be an integer between 0 and {}", u32::MAX)),
     }
 }
 
@@ -1503,29 +1536,43 @@ fn parse_expected_outputs(val: Option<&Value>) -> Result<Vec<String>, String> {
     }
 }
 
-fn parse_input_bytes(val: Option<&Value>) -> Vec<u8> {
+fn parse_input_bytes(val: Option<&Value>) -> Result<Vec<u8>, String> {
     match val {
+        None | Some(Value::Null) => Ok(Vec::new()),
         Some(Value::String(s)) => {
-            if s.starts_with("0x") || s.starts_with("0X") {
-                (2..s.len())
-                    .step_by(2)
-                    .filter_map(|i| {
-                        if i + 2 <= s.len() {
-                            u8::from_str_radix(&s[i..i + 2], 16).ok()
-                        } else {
-                            None
-                        }
-                    })
-                    .collect()
+            if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+                if hex.len() % 2 != 0 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(
+                        "'input_data' with 0x prefix must have an even number of hex digits"
+                            .to_string(),
+                    );
+                }
+                let mut out = Vec::with_capacity(hex.len() / 2);
+                for pair in hex.as_bytes().chunks_exact(2) {
+                    let s_pair = std::str::from_utf8(pair).map_err(|_| {
+                        "'input_data' with 0x prefix must contain ASCII hex digits".to_string()
+                    })?;
+                    let byte = u8::from_str_radix(s_pair, 16).map_err(|_| {
+                        "'input_data' with 0x prefix must contain valid hex bytes".to_string()
+                    })?;
+                    out.push(byte);
+                }
+                Ok(out)
             } else {
-                s.as_bytes().to_vec()
+                Ok(s.as_bytes().to_vec())
             }
         }
         Some(Value::Array(arr)) => arr
             .iter()
-            .filter_map(|v| v.as_u64().map(|n| n as u8))
+            .map(|v| {
+                v.as_u64()
+                    .and_then(|n| u8::try_from(n).ok())
+                    .ok_or_else(|| {
+                        "'input_data' array elements must be integers between 0 and 255".to_string()
+                    })
+            })
             .collect(),
-        _ => Vec::new(),
+        Some(_) => Err("'input_data' must be a string or byte array".to_string()),
     }
 }
 
@@ -1543,16 +1590,21 @@ fn parse_input_bytes(val: Option<&Value>) -> Vec<u8> {
 /// 5. anything else is refused. The string's own bytes are never used as the
 ///    payload and the hub never reads files a peer names.
 ///
-/// A JSON array of numbers is taken as raw bytes; other JSON types give an
+/// A JSON array must contain integers in `0..=255` (out-of-range or
+/// non-integer elements are refused); other non-string JSON types give an
 /// empty result.
 fn parse_binary_data(val: Option<&Value>, field: &str) -> Result<Vec<u8>, String> {
     let refusal =
         || format!("{field} must be base64, hex or a byte array; file paths are not accepted");
     match val {
-        Some(Value::Array(arr)) => Ok(arr
+        Some(Value::Array(arr)) => arr
             .iter()
-            .filter_map(|v| v.as_u64().map(|n| n as u8))
-            .collect()),
+            .map(|v| {
+                v.as_u64()
+                    .and_then(|n| u8::try_from(n).ok())
+                    .ok_or_else(refusal)
+            })
+            .collect(),
         Some(Value::String(s)) => {
             let s_trim = s.trim();
             if s_trim.is_empty() {
@@ -2661,6 +2713,228 @@ mod tests {
                 assert!(stderr.starts_with("Task not found:"), "{stderr}");
             }
             other => panic!("expected CommandResponse, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_binary_data_refuses_out_of_range_and_non_byte_arrays() {
+        for bad in [
+            serde_json::json!([256]),
+            serde_json::json!([-1]),
+            serde_json::json!(["x"]),
+            serde_json::json!([1, 300]),
+            serde_json::json!([1.5]),
+        ] {
+            let err = parse_binary_data(Some(&bad), "input_mesh")
+                .expect_err(&format!("expected error for {bad}"));
+            assert_eq!(
+                err, "input_mesh must be base64, hex or a byte array; file paths are not accepted",
+                "for {bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bridge_refuses_overflowing_u32_and_bad_input_data_without_submitting() {
+        use crate::grid_backend::{
+            BoxGridFuture, GridClusterStatus, GridTaskResult, GridTaskStatus,
+        };
+        use futures::future::BoxFuture;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingRejectBackend {
+            submits: Arc<AtomicUsize>,
+        }
+        impl GridBackend for CountingRejectBackend {
+            fn submit_task(&self, _: Task, _: u32) -> BoxGridFuture<'_, TaskId> {
+                self.submits.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Err(GridError::Config("should not submit".into())) })
+            }
+            fn submit_and_wait(
+                &self,
+                _: Task,
+                _: u32,
+                _: Duration,
+            ) -> BoxGridFuture<'_, TaskResult> {
+                self.submits.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Err(GridError::Config("should not submit".into())) })
+            }
+            fn get_task_status(&self, tid: TaskId) -> BoxGridFuture<'_, GridTaskStatus> {
+                Box::pin(async move { Err(GridError::TaskNotFound(tid.0)) })
+            }
+            fn get_task_result(&self, tid: TaskId) -> BoxGridFuture<'_, GridTaskResult> {
+                Box::pin(async move { Err(GridError::TaskNotFound(tid.0)) })
+            }
+            fn wait_task(&self, _: TaskId, _: Duration) -> BoxGridFuture<'_, TaskResult> {
+                Box::pin(async { Err(GridError::Config("should not wait".into())) })
+            }
+            fn cancel_task(&self, _: TaskId) -> BoxGridFuture<'_, bool> {
+                Box::pin(async { Ok(false) })
+            }
+            fn cluster_status(&self) -> BoxGridFuture<'_, GridClusterStatus> {
+                Box::pin(async { Err(GridError::Config("unused".into())) })
+            }
+            fn list_workers(&self) -> BoxGridFuture<'_, serde_json::Value> {
+                Box::pin(async { Ok(serde_json::json!([])) })
+            }
+            fn health_check(&self) -> BoxGridFuture<'_, ()> {
+                Box::pin(async { Ok(()) })
+            }
+            fn close(&self) -> BoxFuture<'_, ()> {
+                Box::pin(async {})
+            }
+        }
+
+        let submits = Arc::new(AtomicUsize::new(0));
+        let bridge = AgentGridBridge::with_backend(Arc::new(CountingRejectBackend {
+            submits: Arc::clone(&submits),
+        }));
+
+        let cases = [
+            (
+                "grid_submit",
+                serde_json::json!({ "program": "echo", "priority": 4_294_967_296u64 }),
+            ),
+            (
+                "grid_submit",
+                serde_json::json!({ "program": "echo", "priority": -1 }),
+            ),
+            (
+                "grid_compile",
+                serde_json::json!({
+                    "source_files": { "lib.rs": "" },
+                    "priority": 4_294_967_296u64,
+                }),
+            ),
+            (
+                "grid_compute",
+                serde_json::json!({ "test_name": "t", "iterations": 4_294_967_296u64 }),
+            ),
+            (
+                "grid_compute",
+                serde_json::json!({ "kernel": "gemm", "matrix_dim": 4_294_967_296u64 }),
+            ),
+            (
+                "grid_compute",
+                serde_json::json!({ "kernel": "gemm", "work_group_size": 4_294_967_296u64 }),
+            ),
+            (
+                "grid_compute",
+                serde_json::json!({ "kernel": "gemm", "priority": 4_294_967_296u64 }),
+            ),
+            (
+                "grid_compute",
+                serde_json::json!({ "kernel": "gemm", "input_data": "0xa\u{00e9}" }),
+            ),
+            (
+                "grid_compute",
+                serde_json::json!({ "kernel": "gemm", "input_data": [256] }),
+            ),
+            (
+                "grid_3d_generate",
+                serde_json::json!({
+                    "prompt": "cube",
+                    "engine": "auto",
+                    "priority": 4_294_967_296u64,
+                }),
+            ),
+            (
+                "grid_auto_rig",
+                serde_json::json!({
+                    "input_mesh": "Z2xURg==",
+                    "priority": 4_294_967_296u64,
+                }),
+            ),
+        ];
+
+        for (cmd, args) in cases {
+            let req = AgentMeshEnvelope::new_command_request(
+                "peer",
+                "grid",
+                cmd,
+                args.clone(),
+                Some(2000),
+            );
+            match bridge.handle_command(&req).await {
+                AgentMeshEnvelope::CommandResponse {
+                    status,
+                    exit_code,
+                    stderr,
+                    ..
+                } => {
+                    assert_eq!(status, "failed", "cmd={cmd} args={args} stderr={stderr}");
+                    assert_eq!(exit_code, 1, "cmd={cmd} args={args} stderr={stderr}");
+                    assert!(
+                        !stderr.contains("should not submit"),
+                        "cmd={cmd} args={args} reached backend: {stderr}"
+                    );
+                }
+                other => panic!("expected CommandResponse for {cmd}, got {other:?}"),
+            }
+        }
+        assert_eq!(submits.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn parse_optional_u32_rejects_overflow_negative_and_non_integer() {
+        assert_eq!(parse_optional_u32(None, "priority"), Ok(None));
+        assert_eq!(parse_optional_u32(Some(&Value::Null), "priority"), Ok(None));
+        assert_eq!(
+            parse_optional_u32(Some(&serde_json::json!(0)), "priority"),
+            Ok(Some(0))
+        );
+        assert_eq!(
+            parse_optional_u32(Some(&serde_json::json!(u32::MAX)), "priority"),
+            Ok(Some(u32::MAX))
+        );
+        for bad in [
+            serde_json::json!(u64::from(u32::MAX) + 1),
+            serde_json::json!(-1),
+            serde_json::json!(1.5),
+            serde_json::json!("1"),
+        ] {
+            let err = parse_optional_u32(Some(&bad), "priority")
+                .expect_err(&format!("expected error for {bad}"));
+            assert!(err.contains("priority"), "{err}");
+        }
+    }
+
+    #[test]
+    fn parse_input_bytes_handles_valid_inputs_and_refuses_utf8_hex_and_bad_bytes() {
+        assert_eq!(parse_input_bytes(None), Ok(Vec::new()));
+        assert_eq!(parse_input_bytes(Some(&Value::Null)), Ok(Vec::new()));
+        assert_eq!(
+            parse_input_bytes(Some(&serde_json::json!(""))),
+            Ok(Vec::new())
+        );
+        assert_eq!(
+            parse_input_bytes(Some(&serde_json::json!("hello"))),
+            Ok(b"hello".to_vec())
+        );
+        assert_eq!(
+            parse_input_bytes(Some(&serde_json::json!("0xdeadbeef"))),
+            Ok(vec![0xde, 0xad, 0xbe, 0xef])
+        );
+        assert_eq!(
+            parse_input_bytes(Some(&serde_json::json!("0X01ff"))),
+            Ok(vec![0x01, 0xff])
+        );
+        assert_eq!(
+            parse_input_bytes(Some(&serde_json::json!([0, 127, 255]))),
+            Ok(vec![0, 127, 255])
+        );
+        for bad in [
+            serde_json::json!("0xa\u{00e9}"),
+            serde_json::json!("0x123"),
+            serde_json::json!("0xzz"),
+            serde_json::json!([256]),
+            serde_json::json!([-1]),
+            serde_json::json!(["bad"]),
+            serde_json::json!(123),
+        ] {
+            let err =
+                parse_input_bytes(Some(&bad)).expect_err(&format!("expected error for {bad}"));
+            assert!(err.contains("input_data"), "{err}");
         }
     }
 }

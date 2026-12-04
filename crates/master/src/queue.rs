@@ -301,12 +301,23 @@ impl RetryPolicy {
 
     /// Calculates exponential backoff delay in milliseconds for the given 1-based attempt.
     pub fn calculate_backoff(&self, attempt: u32) -> u64 {
-        if attempt == 0 {
+        if attempt == 0 || self.initial_backoff_ms == 0 {
             return 0;
         }
-        let exp = (attempt - 1) as i32;
-        let factor = self.backoff_multiplier.powi(exp);
-        let delay = (self.initial_backoff_ms as f64 * factor).round() as u64;
+        if attempt == 1 || !self.backoff_multiplier.is_finite() || self.backoff_multiplier <= 0.0 {
+            return self.initial_backoff_ms.min(self.max_backoff_ms);
+        }
+        let exp = i32::try_from(attempt - 1).unwrap_or(i32::MAX);
+        #[allow(clippy::cast_precision_loss)]
+        let raw = (self.initial_backoff_ms as f64) * self.backoff_multiplier.powi(exp);
+        #[allow(clippy::cast_precision_loss)]
+        if !raw.is_finite() || raw >= (self.max_backoff_ms as f64) {
+            return self.max_backoff_ms;
+        }
+        // SAFETY of cast: `raw` is finite, clamped below `max_backoff_ms` (which fits in `u64`),
+        // and `.max(0.0)` guarantees non-negative before converting.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let delay = raw.round().max(0.0) as u64;
         delay.min(self.max_backoff_ms)
     }
 }
@@ -739,6 +750,17 @@ pub enum ResultDisposition {
     SiblingFailed,
 }
 
+/// Sub-kind of a worker-side task refusal (`design 0113` D2 & D3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerRejectionKind {
+    /// Generic worker refusal (low battery, insufficient capabilities, sandbox base unusable).
+    Generic,
+    /// Worker is locally paused by its contributor (`Task rejected by worker: paused: <reason>`).
+    Paused,
+    /// Worker is running with `--no-gpu-tasks` (`Task rejected by worker: no gpu tasks`).
+    NoGpuTasks,
+}
+
 /// Outcome of `TaskQueue::record_result_from`.
 #[derive(Debug, Clone)]
 pub struct ResultOutcome {
@@ -748,6 +770,10 @@ pub struct ResultOutcome {
     /// The result was a worker-side refusal to run the task at all (see [`is_worker_rejection`]);
     /// the caller should penalise the worker.
     pub rejected: bool,
+    /// Structured kind of worker-side refusal, if [`Self::rejected`] is `true`.
+    pub rejection_kind: Option<WorkerRejectionKind>,
+    /// True when the task required a GPU (so completing it clears any `no gpu tasks` hold-back).
+    pub task_requires_gpu: bool,
     /// True when the task was held in `TaskState::Queued` under an active `adoptable_by` window for
     /// this worker and was adopted + completed in one step (e.g. a QUIC data-lane `TaskResult`
     /// arriving before `ResumeSession` on the control lane).
@@ -798,25 +824,37 @@ const WORKER_REJECTION_MARKERS: &[&str] = &[
     "rejected by worker: sandbox base unusable",
 ];
 
-/// True when `result` is a worker refusing to run a task at all (critically low battery,
-/// capabilities insufficient, no GPU for a GPU task) rather than the task failing.
+/// Classifies a worker-side task refusal (`None` when the task actually ran or was cancelled).
 ///
-/// Such a result is produced instantly, before anything executes, so it says nothing about the
-/// task: another worker may run it fine. It also makes the refusing worker look permanently idle,
-/// which is how one stale-snapshot phone ends up absorbing a large share of a cluster's work.
-pub fn is_worker_rejection(result: &TaskResult) -> bool {
+/// Such a result is produced without running the task, so another worker may run it fine and
+/// the refusing worker should be cooled down or held back (`design 0113` D2/D3).
+pub fn classify_worker_rejection(result: &TaskResult) -> Option<WorkerRejectionKind> {
     if result.exit_code == 0
         || result.exit_code == 130
         || result.execution_time_ms != 0
         || !result.stdout.0.is_empty()
     {
-        return false;
+        return None;
     }
     let mut text = result.error.clone().unwrap_or_default();
     text.push(' ');
     text.push_str(&result.stderr_str());
     let text = text.to_ascii_lowercase();
-    WORKER_REJECTION_MARKERS.iter().any(|m| text.contains(m))
+    if text.contains("rejected by worker: paused") {
+        Some(WorkerRejectionKind::Paused)
+    } else if text.contains("rejected by worker: no gpu tasks") {
+        Some(WorkerRejectionKind::NoGpuTasks)
+    } else if WORKER_REJECTION_MARKERS.iter().any(|m| text.contains(m)) {
+        Some(WorkerRejectionKind::Generic)
+    } else {
+        None
+    }
+}
+
+/// True when `result` is a worker refusing to run a task at all (critically low battery,
+/// capabilities insufficient, no GPU for a GPU task, or contributor pause) rather than the task failing.
+pub fn is_worker_rejection(result: &TaskResult) -> bool {
+    classify_worker_rejection(result).is_some()
 }
 
 /// True when `entry` is currently assigned to `worker_id` (and, if both sides know it, `session_id`).
@@ -1679,5 +1717,39 @@ impl TaskQueue {
             }
         }
         loads
+    }
+}
+
+#[cfg(test)]
+mod backoff_tests {
+    use super::RetryPolicy;
+
+    #[test]
+    fn test_calculate_backoff_saturates_without_i32_wrap_or_nan() {
+        let policy = RetryPolicy::default();
+        assert_eq!(policy.calculate_backoff(0), 0);
+        assert_eq!(policy.calculate_backoff(1), policy.initial_backoff_ms);
+        assert_eq!(
+            policy.calculate_backoff((i32::MAX as u32) + 2),
+            policy.max_backoff_ms
+        );
+        assert_eq!(policy.calculate_backoff(u32::MAX), policy.max_backoff_ms);
+
+        let zero_initial = RetryPolicy {
+            initial_backoff_ms: 0,
+            ..RetryPolicy::default()
+        };
+        assert_eq!(zero_initial.calculate_backoff(10_000), 0);
+
+        for bad_mult in [f64::NAN, f64::INFINITY, -2.0] {
+            let p = RetryPolicy {
+                backoff_multiplier: bad_mult,
+                ..RetryPolicy::default()
+            };
+            assert_eq!(
+                p.calculate_backoff(2),
+                p.initial_backoff_ms.min(p.max_backoff_ms)
+            );
+        }
     }
 }

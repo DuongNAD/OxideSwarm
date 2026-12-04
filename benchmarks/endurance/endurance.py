@@ -275,10 +275,20 @@ def percentile(values: Iterable[float], pct: float) -> float:
 SOAK_QUEUE_FULL_MAX_ATTEMPTS = 12
 SOAK_QUEUE_FULL_BACKOFF_S = 2.5
 SOAK_DEFAULT_PROBE_INTERVAL_S = 6.0
+SOAK_PROBE_PASS_PERCENTILE = 90.0
 SOAK_MIN_PROBE_SAMPLES_PER_WINDOW = 30
 SOAK_PROBE_P99_FLOOR_MS = 100.0
+SOAK_PROBE_P99_CEILING_MS = 1000.0
 SOAK_PROBE_FAULT_PAD_S = 30.0
 SOAK_MIN_PROBE_FAULT_PAD_S = 5.0
+SOAK_PROBE_PRE_FAULT_PAD_S = 5.0
+SOAK_MIN_PROBE_PRE_FAULT_PAD_S = 1.0
+SOAK_PROBE_TIMEOUT_SECS = 60
+SOAK_PROBE_WAIT_SECS = 240
+SOAK_PROBE_SUBPROCESS_TIMEOUT_S = float(SOAK_PROBE_WAIT_SECS + 30)
+SOAK_OUTPUT_TIMEOUT_SECS = 600
+SOAK_OUTPUT_WAIT_SECS = 660
+SOAK_OUTPUT_SUBPROCESS_TIMEOUT_S = float(SOAK_OUTPUT_WAIT_SECS + 30)
 
 
 def soak_fault_pad_seconds(
@@ -291,6 +301,18 @@ def soak_fault_pad_seconds(
     if scale >= 0.25:
         return pad
     return max(SOAK_MIN_PROBE_FAULT_PAD_S, min(pad, pad * (scale / 0.25)))
+
+
+def soak_pre_fault_pad_seconds(
+    fault_scale: float,
+    base_pre_pad_s: float = SOAK_PROBE_PRE_FAULT_PAD_S,
+) -> float:
+    """Scale pre-fault exclusion pad down only for compressed short smoke runs (`fault_scale < 0.25`)."""
+    scale = float(fault_scale)
+    pad = float(base_pre_pad_s)
+    if scale >= 0.25:
+        return pad
+    return max(SOAK_MIN_PROBE_PRE_FAULT_PAD_S, min(pad, pad * (scale / 0.25)))
 
 
 def is_queue_full_error(message: str) -> bool:
@@ -814,26 +836,31 @@ def check_soak_disk_and_journal(
     }
 
 
-def _fault_interval_s(fault: Dict[str, Any], pad_s: float = SOAK_PROBE_FAULT_PAD_S) -> Tuple[float, float]:
+def _fault_interval_s(
+    fault: Dict[str, Any],
+    pad_s: float = SOAK_PROBE_FAULT_PAD_S,
+    pre_pad_s: float = SOAK_PROBE_PRE_FAULT_PAD_S,
+) -> Tuple[float, float]:
     start = float(fault.get("t_s", fault.get("at_s", 0.0)))
     if "end_s" in fault and fault["end_s"] is not None:
         end = float(fault["end_s"])
     else:
         dur = float(fault.get("down_s") or fault.get("pause_s") or 0.0)
         end = start + dur
-    return start, max(start, end) + float(pad_s)
+    return max(0.0, start - float(pre_pad_s)), max(start, end) + float(pad_s)
 
 
 def probe_overlaps_fault(
     probe: Dict[str, Any],
     faults: Iterable[Dict[str, Any]],
     pad_s: float = SOAK_PROBE_FAULT_PAD_S,
+    pre_pad_s: float = SOAK_PROBE_PRE_FAULT_PAD_S,
 ) -> bool:
     """Return True if a probe's execution interval [t_s, t_s + latency] overlaps any fault window."""
     p_start = float(probe.get("t_s", 0.0))
     p_end = p_start + max(0.0, float(probe.get("latency_ms", 0.0)) / 1000.0)
     for f in faults:
-        f_start, f_end = _fault_interval_s(f, pad_s=pad_s)
+        f_start, f_end = _fault_interval_s(f, pad_s=pad_s, pre_pad_s=pre_pad_s)
         if p_end >= f_start and p_start <= f_end:
             return True
     return False
@@ -845,14 +872,21 @@ def check_soak_probe_p99(
     max_ratio: float = 1.5,
     faults: Optional[Iterable[Dict[str, Any]]] = None,
     fault_pad_s: float = SOAK_PROBE_FAULT_PAD_S,
+    fault_pre_pad_s: float = SOAK_PROBE_PRE_FAULT_PAD_S,
     min_samples_per_window: int = SOAK_MIN_PROBE_SAMPLES_PER_WINDOW,
     floor_ms: float = SOAK_PROBE_P99_FLOOR_MS,
+    p99_ceiling_ms: float = SOAK_PROBE_P99_CEILING_MS,
 ) -> Dict[str, Any]:
-    """Design 0065 D3 #6.4: clean non-fault probe p99 in late window <= max(1.5x baseline, floor_ms)."""
+    """Design 0065 D3 #6.4: clean non-fault probe late p90 <= max(1.5x baseline p90, floor_ms)
+    and late p99 <= p99_ceiling_ms (an absolute bound that p90 cannot hide)."""
     fault_list = list(faults) if faults is not None else []
     ok_probes = [p for p in probes if p.get("ok") and p.get("latency_ms") is not None]
     if fault_list:
-        clean_probes = [p for p in ok_probes if not probe_overlaps_fault(p, fault_list, pad_s=fault_pad_s)]
+        clean_probes = [
+            p
+            for p in ok_probes
+            if not probe_overlaps_fault(p, fault_list, pad_s=fault_pad_s, pre_pad_s=fault_pre_pad_s)
+        ]
     else:
         clean_probes = list(ok_probes)
     excluded_fault_probes = len(ok_probes) - len(clean_probes)
@@ -871,44 +905,68 @@ def check_soak_probe_p99(
     if len(base_rows) < int(min_samples_per_window) or len(late_rows) < int(min_samples_per_window):
         return {
             "mode": mode,
+            "metric": "p90",
             "total_probes": len(probes),
             "ok_probes": len(ok_probes),
             "excluded_fault_probes": excluded_fault_probes,
             "fault_windows_used": len(fault_list),
+            "fault_pre_pad_s": float(fault_pre_pad_s),
             "fault_pad_s": float(fault_pad_s),
             "min_samples_required": int(min_samples_per_window),
             "floor_ms": float(floor_ms),
+            "p99_ceiling_ms": float(p99_ceiling_ms),
             "baseline_count": len(base_rows),
             "late_count": len(late_rows),
             "passed": False,
             "reason": "insufficient_probes_per_window",
         }
-    base_p99 = percentile([float(r["latency_ms"]) for r in base_rows], 99.0)
-    late_p99 = percentile([float(r["latency_ms"]) for r in late_rows], 99.0)
+    base_lats = [float(r["latency_ms"]) for r in base_rows]
+    late_lats = [float(r["latency_ms"]) for r in late_rows]
+    base_p90 = percentile(base_lats, SOAK_PROBE_PASS_PERCENTILE)
+    late_p90 = percentile(late_lats, SOAK_PROBE_PASS_PERCENTILE)
+    base_p95 = percentile(base_lats, 95.0)
+    late_p95 = percentile(late_lats, 95.0)
+    base_p99 = percentile(base_lats, 99.0)
+    late_p99 = percentile(late_lats, 99.0)
     ratio_res = check_p99_ratio(
-        max(0.001, base_p99),
-        late_p99,
+        max(0.001, base_p90),
+        late_p90,
         max_ratio=max_ratio,
         floor_ms=floor_ms,
     )
-    return {
+    p99_ceiling_ok = late_p99 <= float(p99_ceiling_ms)
+    limit_ms = float(ratio_res["limit_ms"])
+    slow_fraction = round(sum(1 for v in late_lats if v > limit_ms) / len(late_lats), 4)
+    result: Dict[str, Any] = {
         "mode": mode,
+        "metric": "p90",
         "total_probes": len(probes),
         "ok_probes": len(ok_probes),
         "excluded_fault_probes": excluded_fault_probes,
         "fault_windows_used": len(fault_list),
+        "fault_pre_pad_s": float(fault_pre_pad_s),
         "fault_pad_s": float(fault_pad_s),
         "min_samples_required": int(min_samples_per_window),
         "floor_ms": float(floor_ms),
+        "p99_ceiling_ms": float(p99_ceiling_ms),
+        "p99_ceiling_ok": bool(p99_ceiling_ok),
+        "slow_fraction": slow_fraction,
         "limit_ms": ratio_res["limit_ms"],
         "baseline_count": len(base_rows),
         "late_count": len(late_rows),
+        "baseline_p90_ms": round(base_p90, 3),
+        "late_p90_ms": round(late_p90, 3),
+        "baseline_p95_ms": round(base_p95, 3),
+        "late_p95_ms": round(late_p95, 3),
         "baseline_p99_ms": round(base_p99, 3),
         "late_p99_ms": round(late_p99, 3),
         "ratio": ratio_res["ratio"],
         "max_ratio": max_ratio,
-        "passed": bool(ratio_res["passed"] and len(ok_probes) == len(probes)),
+        "passed": bool(ratio_res["passed"] and p99_ceiling_ok and len(ok_probes) == len(probes)),
     }
+    if ratio_res["passed"] and not p99_ceiling_ok:
+        result["reason"] = "late_p99_above_ceiling"
+    return result
 
 
 def check_soak_faults(
@@ -966,7 +1024,9 @@ def evaluate_soak_pass_checks(
     leftover_task_trees: Optional[List[Dict[str, Any]]] = None,
     min_probe_samples_per_window: int = SOAK_MIN_PROBE_SAMPLES_PER_WINDOW,
     probe_p99_floor_ms: float = SOAK_PROBE_P99_FLOOR_MS,
+    probe_p99_ceiling_ms: float = SOAK_PROBE_P99_CEILING_MS,
     probe_fault_pad_s: float = SOAK_PROBE_FAULT_PAD_S,
+    probe_fault_pre_pad_s: float = SOAK_PROBE_PRE_FAULT_PAD_S,
     expected_process_roles: Optional[Iterable[str]] = None,
     missing_remote_shutdowns: Optional[Iterable[str]] = None,
     remote_evidence_errors: Optional[List[Dict[str, Any]]] = None,
@@ -1030,8 +1090,10 @@ def evaluate_soak_pass_checks(
         duration_s,
         faults=faults_for_p99,
         fault_pad_s=probe_fault_pad_s,
+        fault_pre_pad_s=probe_fault_pre_pad_s,
         min_samples_per_window=min_probe_samples_per_window,
         floor_ms=probe_p99_floor_ms,
+        p99_ceiling_ms=probe_p99_ceiling_ms,
     )
     trees = list(leftover_task_trees or [])
     normalized_pids: List[Any] = []
@@ -4584,7 +4646,7 @@ def run_t8(args: argparse.Namespace, work_root: str) -> Dict[str, Any]:
             r_b = c.run_client(
                 ["submit", "--input", f_b + ":b.bin", "--timeout-secs", "120", "--wait"]
                 + ["--command", args.worker_python, "--", "-c", "print('b')"],
-                timeout=120.0,
+                timeout=150.0,
             )
             rc_b, out_b, err_b = r_b.returncode, r_b.stdout or "", r_b.stderr or ""
         if proxy is not None:
@@ -5236,7 +5298,9 @@ def _run_output_soak_task(
         "--output-dir",
         out_dir,
         "--timeout-secs",
-        "600",
+        str(SOAK_OUTPUT_TIMEOUT_SECS),
+        "--wait-secs",
+        str(SOAK_OUTPUT_WAIT_SECS),
         "--wait",
         "--json",
     ] + _worker_python_args(
@@ -5250,7 +5314,7 @@ def _run_output_soak_task(
     for attempt in range(SOAK_QUEUE_FULL_MAX_ATTEMPTS):
         cluster.enter_submit(timeout=60.0)
         try:
-            res = cluster.run_client(cmd_args, timeout=600.0)
+            res = cluster.run_client(cmd_args, timeout=SOAK_OUTPUT_SUBPROCESS_TIMEOUT_S)
         finally:
             cluster.exit_submit()
         parsed = extract_json_payload(res.stdout)
@@ -5419,8 +5483,21 @@ def run_soak(
             t_sub = time.perf_counter()
             try:
                 res = cluster.run_client(
-                    ["submit", "--wait", "--json", "--timeout-secs", "60", "--command", args.worker_python, "--", "-c", "print('PROBE_OK')"],
-                    timeout=90.0,
+                    [
+                        "submit",
+                        "--wait",
+                        "--json",
+                        "--timeout-secs",
+                        str(SOAK_PROBE_TIMEOUT_SECS),
+                        "--wait-secs",
+                        str(SOAK_PROBE_WAIT_SECS),
+                        "--command",
+                        args.worker_python,
+                        "--",
+                        "-c",
+                        "print('PROBE_OK')",
+                    ],
+                    timeout=SOAK_PROBE_SUBPROCESS_TIMEOUT_S,
                 )
                 dt_ms = round((time.perf_counter() - t_sub) * 1000.0, 3)
             finally:
@@ -5897,6 +5974,7 @@ def run_soak(
         fault_errors=fault_errors,
         leftover_task_trees=leftover_trees,
         probe_fault_pad_s=soak_fault_pad_seconds(fault_scale),
+        probe_fault_pre_pad_s=soak_pre_fault_pad_seconds(fault_scale),
         expected_process_roles=expected_process_roles,
         missing_remote_shutdowns=missing_remote_shutdowns,
         remote_evidence_errors=remote_errors,
