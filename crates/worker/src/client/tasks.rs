@@ -679,6 +679,7 @@ impl WorkerClient {
             };
 
             tracker.increment_active_tasks();
+            control.record_task_started();
 
             let progress = WorkerMessage::TaskProgress {
                 worker_id,

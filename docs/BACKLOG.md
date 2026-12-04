@@ -130,6 +130,7 @@ The defaults let work continue. The owner can overrule any of them before the it
 | Q13 | Which ecosystem comes first: (A) each person or team runs a cluster that trusted people add machines to, or (B) a public grid where strangers run each other's code? | A, decided by the owner on 2026-11-09. B waits for real users and its own design | ENROLL-1, JOIN-2, USB-1 |
 | Q99 | How does Rust reach machines set up from the USB kit? | Decided by the owner on 2026-11-26: the full toolset, Python, Rust (GNU) and Git in the Windows kit plus tool packs ([design 0110](design/0110-tools-on-kit-machines.md)) | TOOL-1 to TOOL-5 |
 | Q100 | Where do task path leases live first: git refs on the project's remote, or the master? | Git refs: no wire change, visible to people, survive a master restart ([design 0111](design/0111-team-plan-leases-and-verify-gate.md) D3) | TEAM-2 |
+| Q102 | Tray app toolkit: a native tray menu with the dashboard in the browser, or a Tauri window? | Decided by the owner on 2026-11-27: the native tray menu (`tray-icon`, `muda`), with the dashboard in the browser ([design 0112](design/0112-tray-app-for-contributors.md) D5; Tauri was measured at 18 times the binary size and 10 times the crates) | TRAY-1 |
 | Q104 | Build an OxideSwarm operating system or bare-metal kernel to run local models faster? | Decided by the owner on 2026-11-27: no; reopen only if HOST-1 shows a gap above 25 % that a tuned headless Linux does not close ([design 0114](design/0114-llm-worker-host.md)) | HOST-1 |
 | Q105 | Write an inference engine of our own? | Decided by the owner on 2026-11-27: no; run upstream engines through `LLM-12`, custom kernels only as ordinary tasks ([design 0114](design/0114-llm-worker-host.md)) | LLM-12, HOST-3 |
 
@@ -244,6 +245,7 @@ Recounted on 2026-12-02 from the rows with TEST-106 Implemented (after pull requ
 Recounted on 2026-12-03 from the rows with TEAM-1, TEAM-2, and TEAM-3 Implemented (pull requests 475, 480, and 482, after TEST-106): 319 items, 220 Implemented, 20 Partial and 79 Planned; 15 open items are In and 84 are Out.
 Recounted on 2026-12-03 from the rows with TEAM-4 Implemented (pull request 484, after pull request 482): 319 items, 221 Implemented, 20 Partial and 78 Planned; 15 open items are In and 83 are Out.
 Recounted on 2026-12-03 from the rows with TEAM-5 Implemented (pull requests 483 and 485, after pull request 484): 319 items, 222 Implemented, 20 Partial and 77 Planned; 15 open items are In and 82 are Out.
+Recounted on 2026-12-04 from the rows with design 0112 (TRAY-1 to TRAY-4, pull request 469, after pull request 485): 323 items, 222 Implemented, 20 Partial and 81 Planned; 15 open items are In and 86 are Out.
 "Pull requests" lists them by number, "(open)" marks one
 that is not merged yet, and "(design)" marks a design record that builds nothing.
 "Line" places an open item against the stop line of
@@ -571,6 +573,10 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | HOST-5 | Headless Linux worker image booted from the USB kit | P2 | L | HOST-1, HOST-3 | Q106, Q107 | Planned | Out | (design 0114) |
 | ECO-9 | Per-participant quotas: running tasks, slots and priority | P2 | L | ENROLL-1 | Q97 (decided 2026-11-19) | Planned | Out | (design 0094) |
 | NET-9 | Contributor controls on each machine: CPU, hours, battery, metered network, a local stop | P2 | M |  | Q97 (decided 2026-11-19) | Partial | Out | 478 (open), 481 (open), (design 0094), (design 0113) |
+| TRAY-1 | Tray app: start and watch the worker, state, Pause/Resume, Limits, logs, Quit | P2 | M | NET-9 | Q102 | Planned | Out | (design 0112) |
+| TRAY-2 | Tray app: first-run join from a token, invite or USB kit; verified updates | P2 | M | TRAY-1 |  | Planned | Out | (design 0112) |
+| TRAY-3 | Tray app in the USB kit and installers, start at logon by default, `--no-tray` | P2 | S | TRAY-1 |  | Planned | Out | (design 0112) |
+| TRAY-4 | Pause while a full-screen program runs; GPU on/off for new tasks | P2 | M | TRAY-1, NET-9 |  | Planned | Out | (design 0112) |
 | NET-10 | Contribution credits per participant, display only | P2 | M | ECO-9 | Q96, Q97 (decided 2026-11-19) | Planned | Out | (design 0094) |
 | APP-6 | Pilot campaign: an Anima Engine sweep on several owners' machines, every result verified | P2 | M | ENROLL-1, APP-4, NET-9, NET-10 | Q94, Q95 (decided 2026-11-19) | Planned | Out | 376, 383 (open), (design 0094) |
 
@@ -1787,10 +1793,16 @@ none needs a design record of its own.
   - Step 4: every `uses:` names a full commit with its tag in a comment; Dependabot already had the
     `github-actions` ecosystem.
   - Step 5: `.github/workflows/scorecard.yml` (weekly, pushes to `master`, SARIF to code scanning,
-    results published) and its badge. It runs on the default branch only, so it has not run yet:
-    its first run is the push of the merge.
-  - Owner (step 6): make `cargo deny` a required check once it is green on `master`, and fill in
-    the OpenSSF Best Practices questionnaire.
+    results published) and its badge.
+  - **2026-12-02 verification (`master`):** `Scorecard analysis` and `cargo deny` both run and pass on
+    `master` (at `2996b363`: Scorecard run `46894380634`, job `143506705902`; `cargo deny` run
+    `46894380689`, job `143506708720`; and at `2f480454`: Scorecard run `46813434483` and `cargo deny`
+    run `46813434424`, job `143229083701`). Following `#540` (`7e4c7eef`), `cargo deny` is gated inside
+    the `ci required` check; [openssf-best-practices-checklist.md](guides/openssf-best-practices-checklist.md)
+    (`#547`) maps repository evidence to the Passing-level criteria for Step 6.
+  - Owner (step 6): fill in the OpenSSF Best Practices questionnaire using
+    [openssf-best-practices-checklist.md](guides/openssf-best-practices-checklist.md) and add the badge
+    to `README.md`.
 
 ### LV-10: Citation file and a DOI per release
 
@@ -3113,6 +3125,19 @@ The owner decided Q94 to Q97 on 2026-11-19 at the recommended answers ("Approve 
   hold-back with `state:paused`, so a paused worker is not offered tasks it would bounce. NET-9b (**Partial**, pull request 481 open): the limits
   (`--local-max-cpu-pct`, `--hours`, `--max-task-hours-per-day`, `--no-tasks-on-battery`, `--no-tasks-on-metered`,
   `--no-gpu-tasks`).
+
+### TRAY-1 to TRAY-4: A tray app for contributors
+
+- **Evidence:** Friend trial of 2026-11-26: kits made with `--no-autostart` needed someone to find the install
+  folder and start the worker after every restart; with start at logon, the worker runs with no window, and the
+  person at the machine cannot see it, pause it, or keep it out of a game except through Task Manager or by
+  uninstalling. GPU tasks run inside the worker and do not yield.
+- **Do:** [Design 0112](design/0112-tray-app-for-contributors.md): TRAY-1 a tray app (Windows notification area,
+  macOS menu bar, Linux tray) that starts and watches the worker, shows connected / idle / busy / paused, and
+  offers Pause, Resume, the NET-9 limits, logs and Quit over a same-user local control channel; TRAY-2 first-run
+  join and verified updates; TRAY-3 the tray in the USB kit and installers with start at logon by default and
+  `--no-tray`; TRAY-4 pause while a full-screen program runs, and GPU on/off.
+- **Done when:** Test plan T1 to T4 of design 0112 pass or are recorded.
 ### NET-10: Contribution credits per participant, display only
 
 - **Evidence:** Read on 2026-11-19 at `master` `f77eabd`. A task result carries the worker id and the
