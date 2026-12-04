@@ -1,0 +1,38 @@
+# R21 addendum (2026-12-02): design 0067 and 0.6.0 context for Mesh-LLM
+
+Read-only Part 1 research note for [design 0067](../../docs/design/0067-multi-node-llm-serving-and-admission.md) (`Q60` to `Q63`) and `0.6.0` (`Q101`, [ROADMAP.md](../../docs/ROADMAP.md#before-060-has-items)), complementing [2026-12-03-r21-mesh-llm-part1.md](../model-bringup/2026-12-03-r21-mesh-llm-part1.md) (`#546`) and Draft pull request 369 (`benchmarks/mesh-llm/2026-11-19-r21-reading.md`) without overlapping their files. Builds nothing in OxideSwarm; R21 Part 2 (two-machine install and live verification) and trial `APP-1` / `R22` remain with the owner.
+
+## Upstream snapshot (2026-12-02)
+
+Checked read-only via the GitHub API on 2026-12-02 against [`Mesh-LLM/mesh-llm`](https://github.com/Mesh-LLM/mesh-llm) (`archived: false`, `license: Apache-2.0`, default branch `main`, pushed `2026-12-02T16:21:07Z`; nothing installed, built, or executed):
+
+- **`main` commit read:** `b7d27da912ec` (`2026-12-01T18:02:52Z`, `75` commits ahead of `dc8a8fafb8bd` read on 2026-11-19 in Draft PR 369).
+- **Latest release:** `v0.80.0` (`2026-11-16T06:09:50Z`, `112` assets) remains the newest published tag.
+- **Notable upstream changes since `dc8a8fafb8bd` (`github-api-source`, `github-api-doc`):**
+  - Persistent trust policies & auth audit logging ([PR #2948](https://github.com/Mesh-LLM/mesh-llm/commit/2ab418ae), `2026-11-29`): adds `mesh/crates/mesh-llm-commands/src/auth/trust.rs` (`TrustCommand::{Add, Remove, List, Policy}`) and Windows ACL hardening for audit logs (`windows_acl.rs`).
+  - Consolidated configuration reference (`mesh/docs-site/content/configuration/config-reference.mdx`) and VRAM accounting specification (`mesh/docs/specs/vram-accounting.md`, `mesh/crates/mesh-llm-system/src/vram.rs`) documenting exact wiring status of concurrency, KV-tier, and memory fields.
+
+### Basis vocabulary
+
+- `github-api-doc`: upstream markdown/MDX documentation read at `b7d27da912ec`.
+- `github-api-source`: upstream Rust source read at `b7d27da912ec`.
+- `unverified`: runtime behavior on real GPUs / across machines (deferred to R21 Part 2).
+
+## Design 0067 direction mapping at `b7d27da912ec`
+
+| Design 0067 / 0.6.0 item | What Mesh-LLM provides at `b7d27da912ec` | What remains for OxideSwarm | Basis & Q54 recommendation |
+|---|---|---|---|
+| **D1 / `LLM-14` (`Q61`)**<br>Knee-point admission control, prompt+answer token pool cap, & `interactive` vs. `batch` bands | Exposes `gpu.parallel` (`--parallel`), `throughput.tuning_profile` (`throughput \| balanced \| saver`), `throughput.continuous_batching`, `runtime.activity.response` (`pause_remote \| pause_all \| reduce_priority`), and `request_tiers.owners` (`local \| trusted \| mesh`). However, `config-reference.mdx` marks **`request_tiers.local_kv_reserve_percent` as `partial`** ("accepted and resolved; no KV is reserved until the Skippy runtime has request tiers") and marks **`throughput.priority` as `rejected`** ("no model-scoped scheduling or OS-priority consumer"). | Per-request `interactive` (LIVA) vs. `batch` (agents / classroom) KV-token admission gating at the measured knee `C_opt`, plus loopback `/metrics` saturation monitoring if Mesh-LLM/Skippy still truncates answers under `C = 32`. | `github-api-doc` (`config-reference.mdx`), runtime behavior `unverified`. **Keep `LLM-14` Design only** behind `R21` Part 2 / `R22`: verify `C = 32` knee behavior against Mesh-LLM before building gateway admission. |
+| **D2 / `FEAT-9b` (`Q62`)**<br>OS-usable GPU memory budget (`DXGI Budget - Usage`, Metal working set, NVML free) | `vram-accounting.md` and `mesh-llm-system/src/vram.rs` distinguish Rated VRAM, System-reported VRAM, and Reserved VRAM (`allocatable = system_reported - reserved`), built at **startup** (`HardwareSurvey` snapshot, CUDA/NVML enricher in `hardware/enrichers.rs`), and explicitly state: *"Live used-memory counters are not reserved VRAM."* No `recommendedMaxWorkingSetSize` or DXGI `QueryVideoMemoryInfo` dynamic budget polling was found. | Periodic OS-usable GPU memory reporting for grid tasks (`#512` macOS Metal merged into `master` at `0dda42c0`; `#514` Windows DXGI `QueryVideoMemoryInfo` merged into `master` at `b7b0f8f7`). | `github-api-doc` + `github-api-source`. **Keep `FEAT-9b` in OxideSwarm**: Mesh-LLM uses static startup reserve subtraction for model planning, not live OS budget polling for multi-tenant grid tasks. |
+| **D3 / `LLM-2`, `LLM-5`**<br>Authenticated paired service orchestration & loopback listeners | OpenAI listener (`9337`) and management console (`3131`) default `runtime.listen_all = false` (`127.0.0.1` loopback), and `#2948` (`2ab418ae`) adds persistent `mesh-llm auth trust` policies and ACL-hardened auth audit logs (`auth/trust.rs`). | Supervising non-model grid services and verifying cross-machine allowlist enforcement in a live two-machine test. | `github-api-source` (`accept.rs`, `trust.rs`), `github-api-doc`. **Reuse** Mesh-LLM as an external loopback process for models pending Part 2 allowlist verification. |
+| **D4 / `Q63`, `SCALE-3`**<br>Control-plane vs. direct fast-rail data-plane separation | `mesh-llm-transport` (`transport_iroh.rs`) uses `iroh::endpoint::Connection::open_bi` bidirectional QUIC streams (`IrohBiStream`) and mDNS reverse dial (`mdns_reverse_dial.rs`), with relay fallback handled by `iroh`. Explicit multi-NIC direct fast-rail hints (Thunderbolt IP bridge vs. management Wi-Fi) were not seen. | Grid blob peer transfer (`SCALE-3`) and explicit fast-rail probing (`Q63`, already deferred after single-hop `LLM-9`). | `github-api-source`, runtime throughput `unverified`. **No change**: keep `SCALE-3` / `Q63` independent of `R21`. |
+| **D5 / `R22` (`Q60`)**<br>Concurrency Pareto knee benchmark (`C = 1..32`) | Upstream v0.80.0 / `b7d27da912ec` adds `model_fit.cache_idle_slots`, `throughput.pipeline_decode_groups`, and `throughput.last_stage_decode_batch`, which may shift split/continuous-batching throughput; no external `R22` benchmark applies to the owner's GPU + Mac pair. | Owner live run on `Mac + Windows RTX GPU` measuring `C = 1, 2, 4, 8, 16, 32` throughput, TTFT, ITL, and early answer truncation. | `unverified` (`R22` hardware spike). Must run on owner machines alongside `APP-1`. |
+
+## Owner checklist for R21 Part 2 + `APP-1` / `R22` alignment
+
+Builds on the Part 2 checklists in [2026-12-03-r21-mesh-llm-part1.md](../model-bringup/2026-12-03-r21-mesh-llm-part1.md) (`#546`) and Draft PR 369 (`2026-11-19-r21-reading.md`) with design 0067 checks:
+
+1. **Auth & exposure gate:** keep `runtime.listen_all = false`, configure persistent allowlist via `mesh-llm auth trust` (`#2948`), and verify an untrusted second key is rejected before serving any model traffic beyond loopback.
+2. **Usable VRAM check (`D2`):** compare `mesh-llm gpus` startup allocatable bytes against OxideSwarm `FEAT-9b` (`oxideswarm workers --json` `usable_vram_mb`) on the Mac (Apple Silicon Metal) and Windows GPU PC while running background desktop load.
+3. **Knee-point & tier check (`D1` / `D5`):** run the `R22` coding concurrency sweep (`C = 1, 2, 4, 8, 16, 32`) through the Mac loopback endpoint (`http://127.0.0.1:9337/v1`) and verify whether answers cut short at `C = 32` (as seen on `llama-server` on 2026-11-16) and whether interactive prompt latency degrades under concurrent batch load (`request_tiers.local_kv_reserve_percent` is documented `partial` / inactive until Skippy runtime tiers land).
+4. **Update backlog status only after Part 2:** `docs/ROADMAP.md` ("Before 0.6.0 has items") step 2 (`R21`), step 3 (`APP-1`), and step 4 (`Q54` item gating into `BACKLOG.md`) remain gated until the owner completes Part 2 on physical hardware.
