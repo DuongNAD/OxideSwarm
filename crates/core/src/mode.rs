@@ -119,7 +119,7 @@ impl ModeExecutionResult {
             stdout: String::new(),
             stderr: String::new(),
             metrics: HashMap::new(),
-            timestamp: Utc::now().timestamp() as u64,
+            timestamp: u64::try_from(Utc::now().timestamp()).unwrap_or(0),
         }
     }
 
