@@ -307,7 +307,7 @@ fn resolve_body(body: &str, body_file: Option<&Path>) -> Result<String, String> 
             }
             let (mut file, meta) = open_regular_file_nofollow(path)
                 .map_err(|e| format!("cannot open --body-file '{}': {e}", path.display()))?;
-            if meta.len() as usize > MAX_MAIL_BODY_BYTES {
+            if meta.len() > MAX_MAIL_BODY_BYTES as u64 {
                 return Err(format!(
                     "--body-file '{}' is {} bytes, above the {MAX_MAIL_BODY_BYTES} byte limit",
                     path.display(),
