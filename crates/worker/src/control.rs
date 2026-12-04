@@ -1210,7 +1210,13 @@ pub fn parse_pause_until(spec: &str, now_utc: DateTime<Utc>) -> Result<u64, Stri
         return Err("--until value cannot be empty".to_string());
     }
     if let Some(secs) = parse_relative_duration_secs(trimmed)? {
-        let target = now_utc + chrono::Duration::seconds(secs as i64);
+        let secs_i64 =
+            i64::try_from(secs).map_err(|_| "pause deadline out of range".to_string())?;
+        let delta = chrono::TimeDelta::try_seconds(secs_i64)
+            .ok_or_else(|| "pause deadline out of range".to_string())?;
+        let target = now_utc
+            .checked_add_signed(delta)
+            .ok_or_else(|| "pause deadline out of range".to_string())?;
         return u64::try_from(target.timestamp_millis())
             .map_err(|_| "pause deadline out of range".to_string());
     }
@@ -2250,6 +2256,20 @@ mod tests {
         assert!(parse_pause_until("0m", now).is_err());
         assert!(parse_pause_until("2020-01-01T00:00:00Z", now).is_err());
         assert!(parse_pause_until("not-a-time", now).is_err());
+    }
+
+    #[test]
+    fn parse_pause_until_rejects_overflowing_relative_durations_without_panicking() {
+        let now = Utc::now();
+        for spec in [
+            "9223372036854775808s",
+            "10000000000000000s",
+            "10000000000000s",
+        ] {
+            let err = parse_pause_until(spec, now)
+                .expect_err(&format!("expected out-of-range error for {spec}"));
+            assert!(err.contains("out of range"), "spec={spec} err={err}");
+        }
     }
 
     #[cfg(unix)]
