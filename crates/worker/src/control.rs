@@ -478,11 +478,16 @@ pub fn validate_windows_pipe_name(name: &str) -> Result<(), String> {
     if name.is_empty() {
         return Err("Windows control pipe name cannot be empty".to_string());
     }
-    if name.bytes().any(|b| b < 0x20 || b == 0x7f) {
+    if name.chars().any(char::is_control) {
         return Err("Windows control pipe name cannot contain control characters".to_string());
     }
     const PREFIX: &str = r"\\.\pipe\";
-    if name.len() <= PREFIX.len() || !name[..PREFIX.len()].eq_ignore_ascii_case(PREFIX) {
+    let Some(head) = name.as_bytes().get(..PREFIX.len()) else {
+        return Err(format!(
+            "Windows control pipe name '{name}' must start with '{PREFIX}' and include a non-empty pipe name"
+        ));
+    };
+    if name.len() <= PREFIX.len() || !head.eq_ignore_ascii_case(PREFIX.as_bytes()) {
         return Err(format!(
             "Windows control pipe name '{name}' must start with '{PREFIX}' and include a non-empty pipe name"
         ));
@@ -3184,6 +3189,7 @@ mod tests {
         for bad in [
             "",
             "not-a-pipe",
+            "ééééé",
             r"\\.\pipe\",
             "\\\\.\\pipe\\bad\0name",
             "\\\\.\\pipe\\bad\nname",
@@ -3196,6 +3202,13 @@ mod tests {
                 "invalid Windows pipe {bad:?} must be rejected"
             );
         }
+
+        assert!(
+            ControlEndpoint::NamedPipe(r"\\.\pipe\café".to_string())
+                .validate()
+                .is_ok(),
+            "valid non-ASCII leaf after ASCII prefix must be accepted"
+        );
 
         let long_worker = "w".repeat(300);
         let auto_pipe = default_windows_pipe_name(Some(&long_worker));
