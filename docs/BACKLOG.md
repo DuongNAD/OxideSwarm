@@ -130,6 +130,7 @@ The defaults let work continue. The owner can overrule any of them before the it
 | Q13 | Which ecosystem comes first: (A) each person or team runs a cluster that trusted people add machines to, or (B) a public grid where strangers run each other's code? | A, decided by the owner on 2026-11-09. B waits for real users and its own design | ENROLL-1, JOIN-2, USB-1 |
 | Q99 | How does Rust reach machines set up from the USB kit? | Decided by the owner on 2026-11-26: the full toolset, Python, Rust (GNU) and Git in the Windows kit plus tool packs ([design 0110](design/0110-tools-on-kit-machines.md)) | TOOL-1 to TOOL-5 |
 | Q100 | Where do task path leases live first: git refs on the project's remote, or the master? | Git refs: no wire change, visible to people, survive a master restart ([design 0111](design/0111-team-plan-leases-and-verify-gate.md) D3) | TEAM-2 |
+| Q102 | Tray app toolkit: a native tray menu with the dashboard in the browser, or a Tauri window? | Decided by the owner on 2026-11-27: the native tray menu (`tray-icon`, `muda`), with the dashboard in the browser ([design 0112](design/0112-tray-app-for-contributors.md) D5; Tauri was measured at 18 times the binary size and 10 times the crates) | TRAY-1 |
 | Q104 | Build an OxideSwarm operating system or bare-metal kernel to run local models faster? | Decided by the owner on 2026-11-27: no; reopen only if HOST-1 shows a gap above 25 % that a tuned headless Linux does not close ([design 0114](design/0114-llm-worker-host.md)) | HOST-1 |
 | Q105 | Write an inference engine of our own? | Decided by the owner on 2026-11-27: no; run upstream engines through `LLM-12`, custom kernels only as ordinary tasks ([design 0114](design/0114-llm-worker-host.md)) | LLM-12, HOST-3 |
 
@@ -242,6 +243,10 @@ Recounted on 2026-12-02 from the rows with pull request 525 (TEST-105 Implemente
 Recounted on 2026-12-02 from the rows with pull request 513 (TEST-104 Partial, after pull request 525): 318 items, 216 Implemented, 20 Partial and 82 Planned; 15 open items are In and 87 are Out.
 Recounted on 2026-12-02 from the rows with TEST-106 Implemented (after pull request 513): 319 items, 217 Implemented, 20 Partial and 82 Planned; 15 open items are In and 87 are Out.
 Recounted on 2026-12-03 from the rows with TEAM-1, TEAM-2, and TEAM-3 Implemented (pull requests 475, 480, and 482, after TEST-106): 319 items, 220 Implemented, 20 Partial and 79 Planned; 15 open items are In and 84 are Out.
+Recounted on 2026-12-03 from the rows with TEAM-4 Implemented (pull request 484, after pull request 482): 319 items, 221 Implemented, 20 Partial and 78 Planned; 15 open items are In and 83 are Out.
+Recounted on 2026-12-03 from the rows with TEAM-5 Implemented (pull requests 483 and 485, after pull request 484): 319 items, 222 Implemented, 20 Partial and 77 Planned; 15 open items are In and 82 are Out.
+Recounted on 2026-12-04 from the rows with design 0112 (TRAY-1 to TRAY-4, pull request 469, after pull request 485): 323 items, 222 Implemented, 20 Partial and 81 Planned; 15 open items are In and 86 are Out.
+Recounted on 2026-12-04 from the rows with BUG-44 Implemented (pull request 526, after pull request 469): 324 items, 223 Implemented, 20 Partial and 81 Planned; 15 open items are In and 86 are Out.
 "Pull requests" lists them by number, "(open)" marks one
 that is not merged yet, and "(design)" marks a design record that builds nothing.
 "Line" places an open item against the stop line of
@@ -502,9 +507,9 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | AX-3 | Live output, `logs`, and MCP tasks | P2 | L | PROTO-4 | Q55 | Planned | In | (design 0056) |
 | TEAM-1 | Shared plan file `.oxideswarm/plan.toml`, `plan check` and a 30-line snapshot | P2 | M | AX-1 |  | Implemented |  | 475, (design 0111) |
 | TEAM-2 | Task claims and path leases as git refs, worktrees, `plan check-diff` | P2 | M | TEAM-1 | Q100 | Implemented |  | 480, (design 0111) |
-| TEAM-3 | Verify gate: sync a worktree, run the task's profiles, return compact failure JSON | P2 | M | TEAM-1, AX-2 |  | Implemented |  | 482 (open), (design 0111) |
-| TEAM-4 | Circuit breaker after three identical failures, notice to the person | P2 | S | TEAM-2, TEAM-3 |  | Planned | Out | (design 0111) |
-| TEAM-5 | Merge flow with a verify table; this project's first wave on the plan | P2 | M | TEAM-2, TEAM-3 |  | Planned | Out | (design 0111) |
+| TEAM-3 | Verify gate: sync a worktree, run the task's profiles, return compact failure JSON | P2 | M | TEAM-1, AX-2 |  | Implemented |  | 482, (design 0111) |
+| TEAM-4 | Circuit breaker after three identical failures, notice to the person | P2 | S | TEAM-2, TEAM-3 |  | Implemented |  | 484, (design 0111) |
+| TEAM-5 | Merge flow with a verify table; this project's first wave on the plan | P2 | M | TEAM-2, TEAM-3 |  | Implemented |  | 483, 485 (open), (design 0111) |
 | TEAM-6 | Grid mailbox in the master: messages, events and files between machines, long-poll wait (protocol 11, release 0.5.0, Q101) | P2 | L | TEAM-1, PROTO-4 | Q101 | Planned | Out | (design 0111) |
 | TEAM-7 | Wake-ups for idle agents (`mail watch --hook`, MCP `mail_wait`) and an `agent_bridge.py` grid backend | P2 | M | TEAM-6 |  | Planned | Out | (design 0111) |
 | BUG-36 | `shard` and `submit --matrix` give the whole run one deadline equal to the task timeout | P2 | S | AX-1, AX-2 |  | Implemented |  | 486 (open) |
@@ -515,6 +520,7 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | BUG-40 | A worker that has only a P2P ticket falls back to TCP `127.0.0.1:8088` when the P2P dial fails | P2 | S |  |  | Implemented |  |  |
 | BUG-42 | Unix worker control socket path exceeds `SUN_LEN` when `TMPDIR` or `OXIDESWARM_HOME` is long | P2 | S |  | agent-mac-ag | Implemented |  |  |
 | BUG-43 | Windows worker with `--local-max-cpu-pct` boots into false `Held("host cpu above limit")` from `< 200 ms` `sysinfo` startup sample and unconsumed cached CPU | P1 | S | NET-9 |  | Implemented |  |  |
+| BUG-44 | Locally held or idle-paused worker stays `state:connected` on master until a task refusal, causing `doctor` to stall and exit 1 | P2 | S |  | agent-mac-ag | Implemented |  |  |
 | LV-4 | An inventory of `unsafe`, with comments, a lint and Miri | P2 | M |  |  | Implemented |  | 324, 330, 336, 337, 340, (design 0058) |
 | LV-15 | Release runbook, secret inventory and a second releaser | P2 | M | LV-5 | Yes | Partial | In | 351, (design 0058) |
 | LV-18 | Fuzz targets for the remaining parsers of untrusted bytes | P1 | M | LV-1 |  | Implemented |  | 326, 335, (design 0058) |
@@ -569,6 +575,10 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | HOST-5 | Headless Linux worker image booted from the USB kit | P2 | L | HOST-1, HOST-3 | Q106, Q107 | Planned | Out | (design 0114) |
 | ECO-9 | Per-participant quotas: running tasks, slots and priority | P2 | L | ENROLL-1 | Q97 (decided 2026-11-19) | Planned | Out | (design 0094) |
 | NET-9 | Contributor controls on each machine: CPU, hours, battery, metered network, a local stop | P2 | M |  | Q97 (decided 2026-11-19) | Partial | Out | 478 (open), 481 (open), (design 0094), (design 0113) |
+| TRAY-1 | Tray app: start and watch the worker, state, Pause/Resume, Limits, logs, Quit | P2 | M | NET-9 | Q102 | Planned | Out | (design 0112) |
+| TRAY-2 | Tray app: first-run join from a token, invite or USB kit; verified updates | P2 | M | TRAY-1 |  | Planned | Out | (design 0112) |
+| TRAY-3 | Tray app in the USB kit and installers, start at logon by default, `--no-tray` | P2 | S | TRAY-1 |  | Planned | Out | (design 0112) |
+| TRAY-4 | Pause while a full-screen program runs; GPU on/off for new tasks | P2 | M | TRAY-1, NET-9 |  | Planned | Out | (design 0112) |
 | NET-10 | Contribution credits per participant, display only | P2 | M | ECO-9 | Q96, Q97 (decided 2026-11-19) | Planned | Out | (design 0094) |
 | APP-6 | Pilot campaign: an Anima Engine sweep on several owners' machines, every result verified | P2 | M | ENROLL-1, APP-4, NET-9, NET-10 | Q94, Q95 (decided 2026-11-19) | Planned | Out | 376, 383 (open), (design 0094) |
 
@@ -1785,10 +1795,16 @@ none needs a design record of its own.
   - Step 4: every `uses:` names a full commit with its tag in a comment; Dependabot already had the
     `github-actions` ecosystem.
   - Step 5: `.github/workflows/scorecard.yml` (weekly, pushes to `master`, SARIF to code scanning,
-    results published) and its badge. It runs on the default branch only, so it has not run yet:
-    its first run is the push of the merge.
-  - Owner (step 6): make `cargo deny` a required check once it is green on `master`, and fill in
-    the OpenSSF Best Practices questionnaire.
+    results published) and its badge.
+  - **2026-12-02 verification (`master`):** `Scorecard analysis` and `cargo deny` both run and pass on
+    `master` (at `2996b363`: Scorecard run `46894380634`, job `143506705902`; `cargo deny` run
+    `46894380689`, job `143506708720`; and at `2f480454`: Scorecard run `46813434483` and `cargo deny`
+    run `46813434424`, job `143229083701`). Following `#540` (`7e4c7eef`), `cargo deny` is gated inside
+    the `ci required` check; [openssf-best-practices-checklist.md](guides/openssf-best-practices-checklist.md)
+    (`#547`) maps repository evidence to the Passing-level criteria for Step 6.
+  - Owner (step 6): fill in the OpenSSF Best Practices questionnaire using
+    [openssf-best-practices-checklist.md](guides/openssf-best-practices-checklist.md) and add the badge
+    to `README.md`.
 
 ### LV-10: Citation file and a DOI per release
 
@@ -1849,6 +1865,14 @@ none needs a design record of its own.
 - **Done when:** The two files and the `README.md` section exist and are linked, the links test of
   `tests/test_m1_challenger_hygiene.py` passes, and the status log records what the repository
   page shows as the licence after step 3.
+- **Status (2026-12-02, Partial):** Steps 1–3, 5, and 6 are implemented (`GOVERNANCE.md`,
+  `CODE_OF_CONDUCT.md`, `"How this project is built"` in `README.md`, links in
+  `README.md`/`CONTRIBUTING.md`/`docs/README.md`, and root `LICENSE` pointer removed while keeping
+  `LICENSE-MIT` and `LICENSE-APACHE` and updating `.github/workflows/release.yml`). Post-merge GitHub
+  API verification on 2026-12-02 (`gh api repos/DuongNAD/OxideSwarm --jq .license`) reports
+  `spdx_id: "Apache-2.0"` (no longer `NOASSERTION`, so root `LICENSE` stays removed while `Cargo.toml`,
+  `README.md`, and `CITATION.cff` declare dual `MIT OR Apache-2.0`). Step 4 (`.github/FUNDING.yml`)
+  stays owner-gated until a sponsorship account is named.
 
 ## Phase 11: findings of the audit of 2026-11-15
 
@@ -2133,7 +2157,7 @@ Every "Evidence" below was read on 2026-11-17 at `master` `16b2a38`, unless it s
   the master for events, notes and files with a long-poll wait (protocol 11), and TEAM-7 wake-ups for idle agents
   and a grid backend for `agent_bridge.py`, replacing the Drive hub.
 - **Done when:** Test plan T1 to T5 of design 0111 pass or are recorded, T4 with zero file conflicts.
-- **Status (2026-12-03):** TEAM-1 (#475), TEAM-2 (#480), and TEAM-3 (#482, open) Implemented ([design 0111](design/0111-team-plan-leases-and-verify-gate.md)).
+- **Status (2026-12-03):** TEAM-1 (#475), TEAM-2 (#480), TEAM-3 (#482), TEAM-4 (#484), and TEAM-5 (#483, #485 open) Implemented ([design 0111](design/0111-team-plan-leases-and-verify-gate.md)).
 
 ### BUG-36: `shard` and `submit --matrix` give the whole run one deadline equal to the task timeout
 
@@ -2289,6 +2313,11 @@ Every "Evidence" below was read on 2026-11-17 at `master` `16b2a38`, unless it s
   2 accounts and workflow-permissions skeleton table) and adds it to `docs/README.md`. Confirming
   holders in step 2, granting a second person merge/release rights (step 3), and proof run V3
   (step 4) stay with the owner.
+- **Note (2026-12-03):** Pull request 532 updated `docs/guides/cut-a-release.md` with the `Q108`
+  `release/<X.Y.Z>-q108` branch-pin flow, verified zero-static-secret workflow posture across
+  `ci.yml`/`release.yml`/`scorecard.yml`, and the Proof Run V3 second-releaser handoff checklist;
+  post-`CI-2` (`#540`) `ci required` and PR-vs-tag `release.yml` target selection are also recorded.
+  Steps 2–4 remain owner-gated (item stays `Partial`).
 
 ## Phase 14: public launch
 
@@ -3102,6 +3131,19 @@ The owner decided Q94 to Q97 on 2026-11-19 at the recommended answers ("Approve 
   hold-back with `state:paused`, so a paused worker is not offered tasks it would bounce. NET-9b (**Partial**, pull request 481 open): the limits
   (`--local-max-cpu-pct`, `--hours`, `--max-task-hours-per-day`, `--no-tasks-on-battery`, `--no-tasks-on-metered`,
   `--no-gpu-tasks`).
+
+### TRAY-1 to TRAY-4: A tray app for contributors
+
+- **Evidence:** Friend trial of 2026-11-26: kits made with `--no-autostart` needed someone to find the install
+  folder and start the worker after every restart; with start at logon, the worker runs with no window, and the
+  person at the machine cannot see it, pause it, or keep it out of a game except through Task Manager or by
+  uninstalling. GPU tasks run inside the worker and do not yield.
+- **Do:** [Design 0112](design/0112-tray-app-for-contributors.md): TRAY-1 a tray app (Windows notification area,
+  macOS menu bar, Linux tray) that starts and watches the worker, shows connected / idle / busy / paused, and
+  offers Pause, Resume, the NET-9 limits, logs and Quit over a same-user local control channel; TRAY-2 first-run
+  join and verified updates; TRAY-3 the tray in the USB kit and installers with start at logon by default and
+  `--no-tray`; TRAY-4 pause while a full-screen program runs, and GPU on/off.
+- **Done when:** Test plan T1 to T4 of design 0112 pass or are recorded.
 ### NET-10: Contribution credits per participant, display only
 
 - **Evidence:** Read on 2026-11-19 at `master` `f77eabd`. A task result carries the worker id and the
@@ -3766,4 +3808,7 @@ Add one dated line per finished item, newest last.
 - 2026-12-02: Release 0.4.7 prepared (no wire change: protocol 10, store format 4): Windows USB kit developer toolset (TOOL-1, TOOL-3 to TOOL-5; pull requests 477 and 479), contributor controls (NET-9a #478, NET-9b #481, guide/reference #523), whole-run --wait-secs budget (BUG-36 #486), worker control socket and startup CPU fixes (BUG-42 #524, BUG-43 #522), dependency updates (tokio-tungstenite 0.29 #503, curve25519-dalek 5.1.0 / RUSTSEC-2026-0620 #517, snow 0.10.2 / RUSTSEC-2026-0626 #521), TEST-25 3-machine soak record (#499), TEST-103 (#500), and TEST-105 (#525).
 - 2026-12-01: TEST-104 Partial (`win/test-104-windows-isolation-timeout`): reproduced `0` hangs across `200/200` Windows 11 runs (`RUSTY_GRID_REQUIRE_APPCONTAINER=1`: `50` alone + `50` under `4` busy loops on clean `abe9f283`, and `50` alone + `50` under `4` busy loops on `2832f943`), while observing real PowerShell startup spikes up to `5696 ms` (`fs+net`, `38×` median `148 ms`) and `1926 ms` (`off`, `17×` median `113 ms`) even on an idle desktop; removed the silent `60 -> 35 s` timeout clamp in `win_task`/`win_cmd_task` (`crates/worker/tests/test_feat3_os_isolation.rs`) and added `[timing]` prints for `to_task_started` and `total` ms without asserting a wall-clock window. Stays `Partial | In` pending `20` green `workspace tests (windows-latest)` jobs on `master`.
 - 2026-12-02: TEST-106 Implemented (`win/test-106-soak-probe-wait-secs`, claim `claims/item/TEST-106__win__20261202T105638976353Z__943b7fb2.json`, text in `docs/BACKLOG-ARCHIVE.md`): 4 h Windows loopback soak on `f1ecfb11` completed all `13,080/13,080` master tasks with `0` lost/duplicates/errors, failing `1_accounting` strictly on 2 probes (`t = 3600.84 s`, `65,025.4 ms`; `t = 10804.24 s`, `65,019.1 ms`) that hit `BUG-36`'s `65 s` default `--wait-secs` while queued behind the simultaneous `worker_kill` (`60 s`) + `link_cut` (`30 s`) + `queue_burst` (`80` tasks) triple fault. Added `SOAK_PROBE_WAIT_SECS = 240` (`--wait-secs 240`, subprocess `timeout=270.0`), `SOAK_OUTPUT_WAIT_SECS = 660` (`--wait-secs 660`, subprocess `timeout=690.0`), and `T8` subprocess `timeout=150.0` in `benchmarks/endurance/endurance.py`, plus failing-first `test_soak_probe_and_output_explicit_wait_secs_test106` in `tests/test_endurance_harness.py`.
+- 2026-12-02: LV-14 step 3 post-merge verification (`origin/master`): confirmed `GOVERNANCE.md`, `CODE_OF_CONDUCT.md`, `LICENSE-MIT`, and `LICENSE-APACHE` are present on `master` (with root `LICENSE` removed and linked from `README.md`, `CONTRIBUTING.md`, and `docs/README.md`) and `gh api repos/DuongNAD/OxideSwarm --jq .license` returns `spdx_id: "Apache-2.0"` (no longer `NOASSERTION`); step 4 (`.github/FUNDING.yml`) remains owner-gated.
 - 2026-12-03: TEAM-1 (#475), TEAM-2 (#480), and TEAM-3 (#482) Implemented ([design 0111](design/0111-team-plan-leases-and-verify-gate.md): shared `.oxideswarm/plan.toml` + `plan check`/`status` + MCP `plan_snapshot`, git ref task leases + worktrees + `plan check-diff` + MCP `task_claim`/`task_renew`/`task_release`, and fail-closed `oxideswarm verify` gate + MCP `verify`). Index recount: 319 items, 220 Implemented, 20 Partial and 79 Planned; 15 open items are In and 84 are Out.
+- 2026-12-03: TEAM-4 Implemented (`mac/team-4-circuit-breaker`, pull request 484, [design 0111](design/0111-team-plan-leases-and-verify-gate.md)): added lease circuit breaker (trip after 3 consecutive identical verify failures + person notice), `oxideswarm plan unblock`, per-agent hourly verify cap (`--max-verifies-per-hour` / `OXIDESWARM_MAX_VERIFIES_PER_HOUR`), MCP `verify` `remote`/`agent` parameters, and `.oxideswarm/verify` workspace scan exclusion. Index recount: 319 items, 221 Implemented, 20 Partial and 78 Planned; 15 open items are In and 83 are Out.
+- 2026-12-03: TEAM-5 Implemented (`win2/team-5-pr-body-generator` #483 and `win2/team-d7-first-wave-plan` #485, [design 0111](design/0111-team-plan-leases-and-verify-gate.md) D6/D7): added `oxideswarm plan pr-body` / `plan done` and committed `.oxideswarm/plan.toml` with CI verify profiles (`ci-linux`, `ci-macos`, `ci-windows`) and first-wave task graph (`TEAM-1`–`TEAM-5` `done`, `BUG-45`/`LINK-1`/`REL-048` `open`). Index recount: 319 items, 222 Implemented, 20 Partial and 77 Planned; 15 open items are In and 82 are Out.
