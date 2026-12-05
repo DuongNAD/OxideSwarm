@@ -15,7 +15,7 @@ Stage a Python script and a CSV input file onto a specific worker machine (`--wo
 
 ### 1. Start the chosen Python worker (and optionally a plain worker without Python)
 
-On Windows with `--isolation fs` ([design 0033](../design/0033-os-level-task-isolation.md)), tasks can read `C:\Windows\System32` and `C:\Program Files`, whereas per-user folders under `%LOCALAPPDATA%` require `--isolation-read-dir` pointing to the exact Python directory (`--tag python` is optional metadata while `--worker` selects the worker by name; see [reference.md](../reference.md#oxideswarm-worker-flags)). On `%TEMP%` directories with foreign ACEs (`ensure_private_dir`), pass `--sandbox-base-dir` under `$env:LOCALAPPDATA\OxideSwarm\`.
+On Windows with `--isolation fs` ([design 0033](../design/0033-os-level-task-isolation.md)), tasks can read `C:\Windows\System32` and `C:\Program Files`, whereas per-user folders under `%LOCALAPPDATA%` require `--isolation-read-dir` pointing to the exact Python directory (`--tag python` is optional metadata while `--worker` selects the worker by name; see [reference.md](../reference.md#oxideswarm-worker-flags)). On `%TEMP%` directories with foreign ACEs (`ensure_private_dir`), pass `--sandbox-base-dir` under `$env:LOCALAPPDATA\OxideSwarm\sandboxes\`.
 
 On the Windows worker machine that has Python installed (`friend-pc`, PowerShell):
 
@@ -27,7 +27,7 @@ oxideswarm.exe worker `
   --isolation fs `
   --isolation-read-dir "$env:LOCALAPPDATA\Programs\Python\Python313" `
   --max-concurrency 2 `
-  --sandbox-base-dir "$env:LOCALAPPDATA\OxideSwarm\sandboxes-friend" `
+  --sandbox-base-dir "$env:LOCALAPPDATA\OxideSwarm\sandboxes\friend" `
   --secret-file "$env:USERPROFILE\.oxideswarm\cluster.secret"
 ```
 
@@ -42,7 +42,7 @@ oxideswarm.exe worker `
   --isolation fs `
   --max-concurrency 2 `
   --no-portal `
-  --sandbox-base-dir "$env:LOCALAPPDATA\OxideSwarm\sandboxes-plain" `
+  --sandbox-base-dir "$env:LOCALAPPDATA\OxideSwarm\sandboxes\plain" `
   --secret-file "$env:USERPROFILE\.oxideswarm\cluster.secret"
 ```
 
