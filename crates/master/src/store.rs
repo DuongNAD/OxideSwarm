@@ -97,10 +97,15 @@ pub const SNAPSHOT_MAGIC: &[u8; 8] = b"OXSWSNP1";
 /// trailing `JournalRecord::TaskSubmitterRecorded` plus optional
 /// `PersistedTaskEntry::submitter_member_id` (design 0051 `ENROLL-1c` step 2).
 pub const STORE_FORMAT_VERSION: u32 = 5;
-/// Oldest layout version this module still opens. A version 1 journal can only hold records of
-/// the old `Task` layout, and the protocol version in its header (below 6) refuses those records
-/// (`read_journal`); a version 1 snapshot is JSON and carries over unchanged, as does a version 1
-/// journal with no records, so the clean-shutdown upgrade of `DEPLOYMENT.md` 3.5 keeps working.
+/// Oldest store format whose uncompacted bincode journal records decode identically under
+/// [`STORE_FORMAT_VERSION`] at [`PROTOCOL_VERSION_CURRENT`]. Format 5 only appended a trailing
+/// `JournalRecord::TaskSubmitterRecorded` variant after format 4's variants (`0..=7`), so
+/// format-4 journals replay verbatim and upgrade their 24-byte header to format 5 on open.
+const MIN_COMPATIBLE_JOURNAL_FORMAT: u32 = 4;
+/// Oldest layout version this module still opens. A version 1..=3 journal can only hold records of
+/// an older `Task` layout and is refused if uncompacted (`parse_journal`); a snapshot is JSON and
+/// carries over unchanged, as does a header-only journal of a clean shutdown, so the clean-shutdown
+/// upgrade of `DEPLOYMENT.md` 3.5 keeps working.
 pub const MIN_STORE_FORMAT_VERSION: u32 = 1;
 /// Size of the file header in bytes.
 pub const HEADER_LEN: usize = 24;
@@ -379,8 +384,8 @@ impl TaskStore {
         let journal_path = dir.join(JOURNAL_FILE);
         let loaded = read_journal(&journal_path, snapshot_generation)?;
         if let Some(s) = &snapshot {
-            if s.version != PROTOCOL_VERSION_CURRENT {
-                // Self-describing JSON: carry it over to the current protocol version.
+            if s.version != PROTOCOL_VERSION_CURRENT || s.format != STORE_FORMAT_VERSION {
+                // Self-describing JSON: carry it over to the current format and protocol version.
                 write_snapshot_file(&dir, s.generation, &s.image)?;
             }
         }
@@ -396,6 +401,19 @@ impl TaskStore {
                     .set_len(loaded.valid_len)
                     .and_then(|()| sync_file_all(&journal, &dir, "journal_tail"))
                     .map_err(|e| storage_io(&journal_path, "truncate", e))?;
+            }
+            if loaded.format != STORE_FORMAT_VERSION {
+                // Additive format upgrade (e.g. 4 -> 5 at protocol 10): existing frames decode
+                // identically, so stamp the current format version in the 24-byte header before
+                // any new-variant frame is appended. Only the format u32 changes; magic, protocol
+                // and generation are identical.
+                journal
+                    .seek(SeekFrom::Start(0))
+                    .and_then(|_| {
+                        journal.write_all(&header_bytes(JOURNAL_MAGIC, snapshot_generation))
+                    })
+                    .and_then(|()| sync_file_all(&journal, &dir, "journal_header"))
+                    .map_err(|e| storage_io(&journal_path, "upgrade header", e))?;
             }
             journal
                 .seek(SeekFrom::End(0))
@@ -908,6 +926,7 @@ fn reset_journal(
 }
 
 struct Header {
+    format: u32,
     protocol: u32,
     generation: u64,
 }
@@ -928,6 +947,7 @@ fn parse_header(path: &Path, magic: &[u8; 8], bytes: &[u8]) -> GridResult<Header
         )));
     }
     Ok(Header {
+        format,
         protocol: u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
         generation: u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
     })
@@ -1000,6 +1020,7 @@ fn write_snapshot_file(dir: &Path, generation: u64, image: &SnapshotImage) -> Gr
 
 struct LoadedSnapshot {
     image: SnapshotImage,
+    format: u32,
     version: u32,
     generation: u64,
 }
@@ -1042,6 +1063,7 @@ fn parse_snapshot(path: &Path, bytes: &[u8]) -> GridResult<LoadedSnapshot> {
         .map_err(|e| corrupt(&format!("cannot decode the snapshot: {e}")))?;
     Ok(LoadedSnapshot {
         image,
+        format: header.format,
         version: header.protocol,
         generation: header.generation,
     })
@@ -1049,11 +1071,13 @@ fn parse_snapshot(path: &Path, bytes: &[u8]) -> GridResult<LoadedSnapshot> {
 
 struct LoadedJournal {
     records: Vec<JournalRecord>,
+    /// Store format version read from the journal header (`STORE_FORMAT_VERSION` when recreated).
+    format: u32,
     /// Length of the valid prefix (header plus whole frames).
     valid_len: u64,
     truncated_tail: bool,
     /// The file must be recreated with a fresh header (missing, torn or all-zero header, a
-    /// header-only journal of another protocol version, or a stale generation).
+    /// header-only journal of an incompatible format or protocol version, or a stale generation).
     reset: bool,
     /// The records were discarded because the journal predates the snapshot.
     stale: bool,
@@ -1127,6 +1151,7 @@ fn read_journal(path: &Path, snapshot_generation: u64) -> GridResult<LoadedJourn
 fn parse_journal(path: &Path, bytes: &[u8], snapshot_generation: u64) -> GridResult<LoadedJournal> {
     let mut out = LoadedJournal {
         records: Vec::new(),
+        format: STORE_FORMAT_VERSION,
         valid_len: HEADER_LEN as u64,
         truncated_tail: false,
         reset: false,
@@ -1152,6 +1177,7 @@ fn parse_journal(path: &Path, bytes: &[u8], snapshot_generation: u64) -> GridRes
         return Ok(out);
     }
     let header = parse_header(path, JOURNAL_MAGIC, bytes)?;
+    out.format = header.format;
     if header.generation < snapshot_generation {
         warn!(
             "task store: {} (generation {}) predates the snapshot (generation {}); a compaction \
@@ -1173,15 +1199,19 @@ fn parse_journal(path: &Path, bytes: &[u8], snapshot_generation: u64) -> GridRes
         )));
     }
     if bytes.len() == HEADER_LEN {
-        out.reset = header.protocol != PROTOCOL_VERSION_CURRENT;
+        out.reset = header.protocol != PROTOCOL_VERSION_CURRENT
+            || header.format < MIN_COMPATIBLE_JOURNAL_FORMAT;
         return Ok(out);
     }
-    if header.protocol != PROTOCOL_VERSION_CURRENT {
+    if header.protocol != PROTOCOL_VERSION_CURRENT || header.format < MIN_COMPATIBLE_JOURNAL_FORMAT
+    {
         return Err(GridError::Storage(format!(
-            "{} holds uncompacted records written by protocol version {}, but this binary \
-             is protocol version {PROTOCOL_VERSION_CURRENT}; start the previous binary and stop \
-             it cleanly (which compacts the journal) before upgrading",
+            "{} holds uncompacted records written by store format {} / protocol version {}, but \
+             this binary is store format {STORE_FORMAT_VERSION} / protocol version \
+             {PROTOCOL_VERSION_CURRENT}; start the previous binary and stop it cleanly (which \
+             compacts the journal) before upgrading",
             path.display(),
+            header.format,
             header.protocol
         )));
     }
@@ -1750,6 +1780,91 @@ mod tests {
             set_header_format(&journal_path(dir.path()), format);
             let msg = expect_storage_err(TaskStore::open(dir.path()));
             assert!(msg.contains("store format version"), "{msg}");
+        }
+    }
+
+    /// Format 4 -> 5 is purely additive at protocol version 10 (trailing
+    /// `JournalRecord::TaskSubmitterRecorded` + optional JSON `submitter_member_id`). Both a
+    /// clean-shutdown format-4 store and an uncompacted format-4 journal must open cleanly and
+    /// upgrade their on-disk headers to format 5 before appending v5 records, while uncompacted
+    /// format 1..=3 journals stay refused even if their protocol field says 10.
+    #[test]
+    fn format_4_clean_shutdown_and_uncompacted_journal_upgrade_to_format_5() {
+        // 1. Clean shutdown at format 4, protocol 10 (and JSON snapshot lacking submitter_member_id).
+        let dir = tempfile::tempdir().unwrap();
+        let image = image_with(2);
+        {
+            let (store, _) = TaskStore::open(dir.path()).unwrap();
+            store.compact_blocking(image.clone()).unwrap();
+        }
+        // Rewrite snapshot payload stripping optional `submitter_member_id` (simulating a v4 writer)
+        // and stamp format = 4 on both snapshot.bin and journal.bin.
+        {
+            let mut v: serde_json::Value = serde_json::to_value(&image).unwrap();
+            for entry in v["tasks"].as_array_mut().unwrap() {
+                entry.as_object_mut().unwrap().remove("submitter_member_id");
+            }
+            let payload = serde_json::to_vec(&v).unwrap();
+            let mut snap_bytes = header_bytes(SNAPSHOT_MAGIC, 1).to_vec();
+            snap_bytes[8..12].copy_from_slice(&4u32.to_le_bytes());
+            snap_bytes.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+            snap_bytes.extend_from_slice(blake3::hash(&payload).as_bytes());
+            snap_bytes.extend_from_slice(&payload);
+            std::fs::write(dir.path().join(SNAPSHOT_FILE), snap_bytes).unwrap();
+            set_header_format(&journal_path(dir.path()), 4);
+        }
+        {
+            let (store, rec) = TaskStore::open(dir.path()).unwrap();
+            assert_eq!(rec.snapshot.as_ref(), Some(&image));
+            assert!(rec.records.is_empty());
+            drop(store);
+        }
+        for name in [SNAPSHOT_FILE, JOURNAL_FILE] {
+            let bytes = std::fs::read(dir.path().join(name)).unwrap();
+            let format = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+            assert_eq!(
+                format, STORE_FORMAT_VERSION,
+                "{name} header was not upgraded from format 4 to {STORE_FORMAT_VERSION}"
+            );
+        }
+
+        // 2. Uncompacted format-4 journal at protocol 10 replays cleanly, upgrades header to 5,
+        //    and accepts subsequent v5 `TaskSubmitterRecorded` records.
+        let dir = tempfile::tempdir().unwrap();
+        let rec_v4 = submitted("v4-uncompacted", 1);
+        let task_id = match &rec_v4 {
+            JournalRecord::TaskSubmitted { task, .. } => task.id,
+            _ => unreachable!(),
+        };
+        write_all(dir.path(), std::slice::from_ref(&rec_v4));
+        set_header_format(&journal_path(dir.path()), 4);
+        let rec_v5 = JournalRecord::TaskSubmitterRecorded {
+            task_id,
+            member_id: "0123456789abcdef".to_string(),
+        };
+        {
+            let (store, rec) = TaskStore::open(dir.path()).unwrap();
+            assert_eq!(rec.records, vec![rec_v4.clone()]);
+            let bytes = std::fs::read(journal_path(dir.path())).unwrap();
+            let format = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+            assert_eq!(
+                format, STORE_FORMAT_VERSION,
+                "uncompacted format-4 journal header must upgrade to {STORE_FORMAT_VERSION} before v5 appends"
+            );
+            store.append_durable_blocking(&rec_v5).unwrap();
+        }
+        {
+            let (_store, rec) = TaskStore::open(dir.path()).unwrap();
+            assert_eq!(rec.records, vec![rec_v4, rec_v5]);
+        }
+
+        // 3. Uncompacted format 1..=3 journals stay refused even if protocol header claims current.
+        for old_format in [1_u32, 2_u32, 3_u32] {
+            let dir = tempfile::tempdir().unwrap();
+            write_all(dir.path(), &[marker(1)]);
+            set_header_format(&journal_path(dir.path()), old_format);
+            let msg = expect_storage_err(TaskStore::open(dir.path()));
+            assert!(msg.contains("uncompacted records"), "{msg}");
         }
     }
 
