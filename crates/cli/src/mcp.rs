@@ -1117,6 +1117,14 @@ pub fn available_tools() -> Vec<ToolDefinition> {
                         "type": "string",
                         "description": "Optional git base ref overriding [project].base for owned_paths diff check"
                     },
+                    "remote": {
+                        "type": "string",
+                        "description": "Optional git remote hosting refs/oxideswarm/lease/* (default: origin)"
+                    },
+                    "agent": {
+                        "type": "string",
+                        "description": "Optional calling agent identifier for hourly verify cap and lease holder check"
+                    },
                     "timeout_secs": {
                         "type": "integer",
                         "minimum": 1,
@@ -1222,6 +1230,35 @@ fn check_opt_u64(obj: &serde_json::Map<String, Value>, key: &str) -> Result<Opti
             .as_u64()
             .map(Some)
             .ok_or_else(|| format!("Property '{key}' must be a non-negative integer")),
+    }
+}
+
+fn check_opt_u32(obj: &serde_json::Map<String, Value>, key: &str) -> Result<Option<u32>, String> {
+    match check_opt_u64(obj, key)? {
+        None => Ok(None),
+        Some(n) => u32::try_from(n).map(Some).map_err(|_| {
+            format!(
+                "Property '{key}' value {n} exceeds u32 maximum ({})",
+                u32::MAX
+            )
+        }),
+    }
+}
+
+pub(super) fn parse_optional_u32(args: &Value, field: &str) -> Result<Option<u32>, ToolCallResult> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => match v.as_u64() {
+            Some(n) => u32::try_from(n).map(Some).map_err(|_| {
+                ToolCallResult::error(format!(
+                    "Property '{field}' value {n} exceeds u32 maximum ({})",
+                    u32::MAX
+                ))
+            }),
+            None => Err(ToolCallResult::error(format!(
+                "Property '{field}' must be a non-negative integer"
+            ))),
+        },
     }
 }
 
@@ -1392,11 +1429,11 @@ pub fn validate_tool_arguments(name: &str, args: &Value) -> Result<(), String> {
 
             check_opt_u64(obj, "timeout_secs")?;
             check_opt_u64(obj, "wait_secs")?;
-            check_opt_u64(obj, "max_retries")?;
+            check_opt_u32(obj, "max_retries")?;
             check_opt_bool(obj, "wait")?;
             check_opt_bool(obj, "repeatable")?;
-            check_opt_u64(obj, "matrix_dim")?;
-            check_opt_u64(obj, "work_group_size")?;
+            check_opt_u32(obj, "matrix_dim")?;
+            check_opt_u32(obj, "work_group_size")?;
             let max_matrix_cells = check_opt_u64(obj, "max_matrix_cells")?;
             let matrix_val = obj.get("matrix").filter(|v| !v.is_null());
             if max_matrix_cells.is_some() && matrix_val.is_none() {
@@ -1621,7 +1658,7 @@ pub fn validate_tool_arguments(name: &str, args: &Value) -> Result<(), String> {
 
             check_opt_u64(obj, "timeout_secs")?;
             check_opt_u64(obj, "wait_secs")?;
-            check_opt_u64(obj, "max_retries")?;
+            check_opt_u32(obj, "max_retries")?;
             check_opt_bool(obj, "repeatable")?;
 
             let files_opt = check_opt_str_array(obj, "files")?;
@@ -1720,7 +1757,7 @@ pub fn validate_tool_arguments(name: &str, args: &Value) -> Result<(), String> {
         "doctor" => {
             check_opt_u64(obj, "expect_workers")?;
             check_opt_u64(obj, "timeout_secs")?;
-            check_opt_u64(obj, "gpu_dim")?;
+            check_opt_u32(obj, "gpu_dim")?;
             check_opt_u64(obj, "spread_tasks")?;
             check_opt_bool(obj, "skip_gpu")?;
             check_opt_bool(obj, "skip_spread")?;
@@ -1787,6 +1824,14 @@ pub fn validate_tool_arguments(name: &str, args: &Value) -> Result<(), String> {
                         "Property 'base' ('{base}') must be a non-empty git ref without whitespace that does not start with '-'"
                     ));
                 }
+            }
+            if let Some(remote) = check_opt_str(obj, "remote")? {
+                crate::plan::lease::validate_remote_name(remote)
+                    .map_err(|e| format!("Invalid property 'remote': {e}"))?;
+            }
+            if let Some(agent) = check_opt_str(obj, "agent")? {
+                crate::plan::lease::validate_holder(agent)
+                    .map_err(|e| format!("Invalid property 'agent': {e}"))?;
             }
             if let Some(profiles) = check_opt_str_array(obj, "profiles")? {
                 if profiles.len() > VERIFY_MAX_PROFILES {
@@ -3473,6 +3518,46 @@ mod tests {
             ToolContent::Text { text } => text.as_str(),
         };
         assert!(msg_files.contains("files"), "{msg_files}");
+    }
+
+    #[tokio::test]
+    async fn test_mcp_u32_overflow_rejected() {
+        let state = McpState::new("127.0.0.1:0".to_string(), None);
+        let cases = [
+            (
+                "submit",
+                "max_retries",
+                json!({"type": "command", "command": "echo hi", "max_retries": 4_294_967_296u64}),
+            ),
+            (
+                "submit",
+                "matrix_dim",
+                json!({"type": "gpu", "matrix_dim": 4_294_967_360u64}),
+            ),
+            (
+                "submit",
+                "work_group_size",
+                json!({"type": "gpu", "work_group_size": 4_294_967_312u64}),
+            ),
+            (
+                "shard",
+                "max_retries",
+                json!({"count": 1, "command": "echo hi", "max_retries": 4_294_967_296u64}),
+            ),
+            ("doctor", "gpu_dim", json!({"gpu_dim": 4_294_967_360u64})),
+        ];
+
+        for (tool, field, args) in cases {
+            let res = call_tool(&state, tool, &args).await;
+            assert!(res.is_error, "{tool} {field} must error: {res:?}");
+            let msg = match &res.content[0] {
+                ToolContent::Text { text } => text.as_str(),
+            };
+            assert!(
+                msg.contains(field) && msg.contains("u32"),
+                "{tool} {field} error should mention '{field}' and 'u32', got: {msg}"
+            );
+        }
     }
 
     #[test]

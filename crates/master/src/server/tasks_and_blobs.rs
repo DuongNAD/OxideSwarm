@@ -571,6 +571,31 @@ async fn apply_task_result_inner(
         result.worker_id = worker_id;
     }
 
+    // Proactive local pause/hold announcement from a worker (`BUG-44`, zero wire change):
+    // marks the active session `state:paused` immediately without touching the task queue.
+    if task_id.0.is_nil()
+        && crate::queue::classify_worker_rejection(&result)
+            == Some(crate::queue::WorkerRejectionKind::Paused)
+    {
+        if registry
+            .refresh_pause_holdback(&worker_id, session_id)
+            .await
+            .is_some()
+        {
+            #[cfg(feature = "dashboard")]
+            if let Some(b_tx) = broadcast_tx {
+                if b_tx.receiver_count() > 0 {
+                    if let Some(info) = registry.get_worker(worker_id).await {
+                        let _ = b_tx.send(
+                            crate::dashboard::dto::DashboardStreamMessage::WorkerRegistered(info),
+                        );
+                    }
+                }
+            }
+        }
+        return;
+    }
+
     info!(
         worker_id = %worker_id,
         task_id = %task_id,

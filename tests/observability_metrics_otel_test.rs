@@ -127,6 +127,7 @@ async fn test_metrics_requires_observer_scope_and_rejects_unauthenticated() {
 
     let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
     let client = reqwest::Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(5))
         .build()
         .expect("reqwest client");
@@ -227,6 +228,7 @@ async fn test_metrics_scrape_live_master_worker_blob_journal_and_redaction() {
 
     let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
     let client = reqwest::Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(5))
         .build()
         .expect("reqwest client");

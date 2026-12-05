@@ -324,3 +324,17 @@ The owner accepted every recommended default on 2026-11-24. The decisions are al
   `Budget - CurrentUsage` (`usable_gpu_memory_mb`) instead of raw physical VRAM when `--vram-mb`
   was not explicitly overridden (integrated Windows GPUs also set `opt:unified-vram`). Linux
   NVML/sysfs and heartbeat-level discrete VRAM delta updates remain follow-ups.
+- 2026-12-02: Added read-only R21 Part 1 addendum
+  ([2026-12-02-r21-design-0067-addendum.md](../../benchmarks/mesh-llm/2026-12-02-r21-design-0067-addendum.md))
+  evaluating `Mesh-LLM/mesh-llm` (`main` `b7d27da912ec`, 75 commits past PR 369's baseline) against
+  directions `D1` to `D5` and `0.6.0` (`Q101`); confirms `FEAT-9b` live usable-memory probing and
+  `LLM-14` per-request interactive/batch KV admission remain uncovered upstream (`local_kv_reserve_percent`
+  documented `partial`, `throughput.priority` `rejected`, and `vram-accounting.md` startup-only). R21
+  Part 2 and `R22` remain owner-gated.
+- 2026-12-05: Added Phase 6 `LLM-14` research note
+  ([2026-12-05-llm14-token-budget-admission-note.md](../../benchmarks/model-bringup/2026-12-05-llm14-token-budget-admission-note.md))
+  analyzing the Session 8 (`coding C = 32`) silent KV truncation mode (`requests_deferred == 0`),
+  content-blind declared token-budget reservation (`Q61` + design 0061 `G3`), calibrated
+  `Interactive` vs `Batch` slot/token admission predicates, mapping onto `crates/master/src/`
+  (`fair_share.rs`, `metrics.rs`, `speed.rs`), and a deterministic 5-case verification blueprint.
+  No code or `BACKLOG.md` changes.

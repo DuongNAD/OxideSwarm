@@ -48,8 +48,8 @@ pub use client::{
 };
 pub use control::{
     discover_control_worker_name, select_discovered_worker_name, worker_names_from_pipe_names,
-    worker_names_from_socket_files, ControlEndpoint, ControlHandle, ControlRequest,
-    ControlResponse, ControlStatusSnapshot, LimitPersistHook, WorkerControlState,
+    worker_names_from_socket_files, ControlEndpoint, ControlHandle, ControlLinkKind,
+    ControlRequest, ControlResponse, ControlStatusSnapshot, LimitPersistHook, WorkerControlState,
     WorkerLimitsConfig,
 };
 #[cfg(unix)]
