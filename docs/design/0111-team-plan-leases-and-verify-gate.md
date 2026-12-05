@@ -1,7 +1,7 @@
 # 0111: One project, several coding agents and machines: a shared plan, path leases and a verify gate
 
-Status: Draft
-Created: 2026-11-26    Updated: 2026-11-26
+Status: Partial (TEAM-1 to TEAM-5 implemented in pull requests 475, 480, 482, 483, 484, 485, 486, and 553; TEAM-6 and TEAM-7 wait on protocol 11 in draft pull requests 487 and 488)
+Created: 2026-11-26    Updated: 2026-12-05
 
 ## Summary
 
@@ -335,13 +335,13 @@ content-addressed blob store and a journal that survives restarts.
 
 | ID | Item | Files | Done when | Status |
 |---|---|---|---|---|
-| TEAM-1 | Shared plan file, `plan check`, `plan status` / `plan_snapshot` | `crates/cli/src/plan.rs` (new), `crates/cli/src/mcp.rs`, `docs/reference.md` | T1 (plan parts) passes; the snapshot of this repository's first wave fits 30 lines | Planned |
-| TEAM-2 | Task claims and path leases as git refs, worktrees, `plan check-diff` | `crates/cli/src/plan/lease.rs` (new), CI workflow | T2 passes | Planned |
-| TEAM-3 | Verify gate with compact failure JSON | `crates/cli/src/verify_gate.rs` (new), `crates/cli/src/mcp.rs` | T3 (verify part) passes | Partial (PR 482, review fixes applied; budget split waits for PR 486) |
-| TEAM-4 | Circuit breaker and notice to the person | `crates/cli/src/plan/lease.rs`, `scripts/agent_bridge.py` | T3 (breaker part) passes | Planned |
-| TEAM-5 | Merge flow: pull request table, re-verify on the latest base, this project's first wave | `crates/cli`, `.oxideswarm/plan.toml` | T4 recorded | Planned |
-| TEAM-6 | Grid mailbox in the master: send, fetch, ack, long-poll wait, attachments as blobs (protocol 11) | `crates/core/src/protocol.rs`, `crates/master/src/server`, `crates/master/src/store.rs`, `crates/cli/src/mail.rs` (new) | T5 (mailbox part) passes; wire layout files updated | Planned |
-| TEAM-7 | Wake-ups: `mail watch --hook` / `--exec`, MCP `mail_wait`, `agent_bridge.py --backend grid` | `crates/cli/src/mail.rs`, `scripts/agent_bridge.py`, `scripts/agent_bridge_hook.sh` | T5 (wake part) passes; this project runs one week on the grid backend | Planned |
+| TEAM-1 | Shared plan file, `plan check`, `plan status` / `plan_snapshot` | `crates/cli/src/plan.rs` (new), `crates/cli/src/mcp.rs`, `docs/reference.md` | T1 (plan parts) passes; the snapshot of this repository's first wave fits 30 lines | Implemented (PR 475) |
+| TEAM-2 | Task claims and path leases as git refs, worktrees, `plan check-diff` | `crates/cli/src/plan/lease.rs` (new), CI workflow | T2 passes | Implemented (PR 480) |
+| TEAM-3 | Verify gate with compact failure JSON | `crates/cli/src/verify_gate.rs` (new), `crates/cli/src/mcp.rs` | T3 (verify part) passes | Implemented (PRs 482, 486, 553) |
+| TEAM-4 | Circuit breaker and notice to the person | `crates/cli/src/plan/lease.rs`, `scripts/agent_bridge.py` | T3 (breaker part) passes | Implemented (PR 484) |
+| TEAM-5 | Merge flow: pull request table, re-verify on the latest base, this project's first wave | `crates/cli`, `.oxideswarm/plan.toml` | T4 recorded | Implemented (PRs 483, 485) |
+| TEAM-6 | Grid mailbox in the master: send, fetch, ack, long-poll wait, attachments as blobs (protocol 11) | `crates/core/src/protocol.rs`, `crates/master/src/server`, `crates/master/src/store.rs`, `crates/cli/src/mail.rs` (new) | T5 (mailbox part) passes; wire layout files updated | Planned (draft PR 487) |
+| TEAM-7 | Wake-ups: `mail watch --hook` / `--exec`, MCP `mail_wait`, `agent_bridge.py --backend grid` | `crates/cli/src/mail.rs`, `scripts/agent_bridge.py`, `scripts/agent_bridge_hook.sh` | T5 (wake part) passes; this project runs one week on the grid backend | Planned (draft PR 488) |
 | Q100 | Where leases live first: git refs (default) or the master | this record | The owner answers or accepts the default | Open |
 
 ## Status log
@@ -361,4 +361,8 @@ content-addressed blob store and a journal that survives restarts.
 - 2026-11-26: The owner decided Q101 ("Là 0.5.0"): the first release with protocol 11 is `0.5.0`, and it carries
   this record (TEAM-1 to TEAM-7) with bet A of design 0056; language model serving moves to `0.6.0`
   (`docs/ROADMAP.md`). TEAM-1 to TEAM-5 may still ship in `0.4.x` after the stability release.
+- 2026-12-05: Status sync on `master` (`0e3f581c`): `TEAM-1` (PR 475), `TEAM-2` (PR 480), `TEAM-3` (PR 482,
+  with `BUG-36` PR 486 and `BUG-46` PR 553), `TEAM-4` (PR 484), and `TEAM-5` (PRs 483 and 485) are all
+  merged on `master`. `TEAM-6` (draft PR 487) and `TEAM-7` (draft PR 488) remain on the protocol 11 train
+  (`0.5.0`).
 

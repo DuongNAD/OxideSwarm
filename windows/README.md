@@ -38,7 +38,10 @@ The Windows launcher suite enables high-performance computing machines (such as 
 | `stop_worker.cmd` | Terminates **only** the processes started by these launchers (tracked by PID file) | Double-click or command line |
 | `install_service.cmd` | Installs a persistent Windows Service running on system startup: `install_service.cmd IP:8088 [secret-path]` | Double-click / CLI (requests UAC elevation) |
 | `oxctl.ps1` | Core PowerShell execution engine behind all the above launchers | Internal engine (do not run directly) |
+| `revoke-isolation-acls.ps1` | Revokes `oxideswarm.toolchain` capability SIDs, restores `sandbox_base` SDDL, and removes leftover `oxideswarm.task.*` AppContainer profiles after stopping `--isolation fs`/`fs+net` workers (`-ManifestPath`, `-Paths`, `-RemoveManifest`, `-DryRun`, `-Force`) | PowerShell (`powershell -File windows\revoke-isolation-acls.ps1`) |
 | `..\connect_remote.cmd` | Pairs with a Master on an **external network** using a P2P ticket and cluster secret | Double-click |
+
+> **Contributor Tray App:** For an interactive Windows system-tray icon with Pause/Resume, contributor limits, and full-screen pause, build and run `oxideswarm-tray.exe` (`crates/tray`, [design 0112](../docs/design/0112-tray-app-for-contributors.md)).
 
 > **Process Containment Note:** To stop a persistent Windows Service installed via `install_service.cmd`, execute `Stop-Service OxideSwarmWorker` in an Administrator PowerShell console.
 

@@ -1,7 +1,7 @@
 # 0113: Contributor controls: pause, limits the worker enforces, and a local control channel (NET-9)
 
-Status: Draft
-Created: 2026-11-26    Updated: 2026-11-26
+Status: Implemented (NET-9a in pull request 478, NET-9b in pull request 481; follow-up fixes BUG-43 in 522, BUG-42 in 524, BUG-44 in 526)
+Created: 2026-11-26    Updated: 2026-12-05
 
 ## Summary
 
@@ -164,8 +164,8 @@ that NET-9b does not add: until a follow-up item does, macOS always answers "can
 
 | ID | Item | Files | Done when | Status |
 |---|---|---|---|---|
-| NET-9a | Pause/resume, hand-back of running tasks, local control channel, master hold-back and `state:paused` | `crates/worker/src/{client.rs,control.rs (new)}`, `crates/master/src/{queue.rs,scheduler.rs}`, `crates/cli/src/cli_app/worker.rs` | T2, T3 pass | Partial (pull request 478 open) |
-| NET-9b | Limits: CPU threshold, hours, daily cap, battery, metered network, no GPU tasks | `crates/worker/src/limits.rs` (new), `crates/cli/src/config.rs`, `docs/reference.md` | T1 and T4 pass | Partial (pull request 481 open) |
+| NET-9a | Pause/resume, hand-back of running tasks, local control channel, master hold-back and `state:paused` | `crates/worker/src/{client.rs,control.rs (new)}`, `crates/master/src/{queue.rs,scheduler.rs}`, `crates/cli/src/cli_app/worker.rs` | T2, T3 pass | Implemented (PRs 478, 524, 526) |
+| NET-9b | Limits: CPU threshold, hours, daily cap, battery, metered network, no GPU tasks | `crates/worker/src/limits.rs` (new), `crates/cli/src/config.rs`, `docs/reference.md` | T1 and T4 pass | Implemented (PRs 481, 522, 526) |
 
 ## Status log
 
@@ -200,3 +200,5 @@ that NET-9b does not add: until a follow-up item does, macOS always answers "can
   `Task rejected by worker: paused: <reason>` (zero wire change, Protocol 10); the master calls
   `refresh_pause_holdback` (`state:paused`) without touching the task queue or escalating refusal backoff,
   so `doctor` softens to `WARN` immediately without waiting for a pinned probe timeout.
+- 2026-12-05: Status sync on `master` (`0e3f581c`): `NET-9a` (PR 478), `NET-9b` (PR 481), `BUG-43` (PR 522),
+  `BUG-42` (PR 524), and `BUG-44` (PR 526) are all merged on `master`.

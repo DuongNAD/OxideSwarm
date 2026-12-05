@@ -66,7 +66,7 @@ cargo build --release --bin rusty-grid --features gpu-wgpu
 ### Step 3: Install and Start the Daemon
 Run the automated installer with `sudo`:
 ```bash
-sudo bash packaging/macos/install_mac_daemon.sh --master 192.168.1.100:8088 --secret-file ~/cluster.secret
+sudo bash packaging/macos/install_mac_daemon.sh --master <MASTER_IP>:8088 --secret-file ~/cluster.secret
 ```
 
 The installer will:
@@ -109,16 +109,16 @@ sudo bash packaging/macos/install_mac_daemon.sh [OPTIONS]
 ### Examples:
 ```bash
 # Connect to remote master via direct IP
-sudo bash packaging/macos/install_mac_daemon.sh --master 192.168.1.100:8088 --secret-file ~/cluster.secret --name macbook-pro-m3
+sudo bash packaging/macos/install_mac_daemon.sh --master <MASTER_IP>:8088 --secret-file ~/cluster.secret --name macbook-worker
 
 # Connect via P2P NAT Traversal ticket (Iroh); the master must run with --p2p
 sudo bash packaging/macos/install_mac_daemon.sh --p2p-ticket-file ticket.txt --secret-file ~/cluster.secret
 
 # Dedicated account instead of your own
-sudo bash packaging/macos/install_mac_daemon.sh --master 192.168.1.100:8088 --secret-file ~/cluster.secret --user _oxideswarm
+sudo bash packaging/macos/install_mac_daemon.sh --master <MASTER_IP>:8088 --secret-file ~/cluster.secret --user _oxideswarm
 
 # Non-root dry run simulation (writes nothing; shows the config and plist it would create)
-bash packaging/macos/install_mac_daemon.sh --dry-run --master 10.0.0.1:8088 --insecure
+bash packaging/macos/install_mac_daemon.sh --dry-run --master <MASTER_IP>:8088 --insecure
 ```
 
 ---
