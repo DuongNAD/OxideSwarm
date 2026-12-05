@@ -15,7 +15,7 @@ Render single frames and sharded multi-frame animations of a Blender scene on GP
 
 ### 1. Start GPU workers with the `blender` tag and `fs` isolation
 
-Start each render worker with `--gpu`, `--tag blender`, `--isolation fs` ([design 0033](../design/0033-os-level-task-isolation.md)), `--max-concurrency 1` (one Blender render per GPU at a time), and `--secret-file` (see [reference.md](../reference.md#oxideswarm-worker-flags)). On Windows, `usable_gpu_memory_mb` (`crates/worker/src/gpu.rs`) queries live WDDM local video memory via DXGI `IDXGIAdapter3::QueryVideoMemoryInfo` (`crates/worker/src/wgpu_engine.rs`) and advertises `opt:usable-vram-mb=<MB>` automatically; on machines where `%TEMP%` carries foreign ACEs (`ensure_private_dir`), pass `--sandbox-base-dir` under a private NTFS folder such as `$env:LOCALAPPDATA\OxideSwarm\sandboxes-a`.
+Start each render worker with `--gpu`, `--tag blender`, `--isolation fs` ([design 0033](../design/0033-os-level-task-isolation.md)), `--max-concurrency 1` (one Blender render per GPU at a time), and `--secret-file` (see [reference.md](../reference.md#oxideswarm-worker-flags)). On Windows, `usable_gpu_memory_mb` (`crates/worker/src/gpu.rs`) queries live WDDM local video memory via DXGI `IDXGIAdapter3::QueryVideoMemoryInfo` (`crates/worker/src/wgpu_engine.rs`) and advertises `opt:usable-vram-mb=<MB>` automatically; on machines where `%TEMP%` carries foreign ACEs (`ensure_private_dir`), pass `--sandbox-base-dir` under `$env:LOCALAPPDATA\OxideSwarm\sandboxes\` (for example `$env:LOCALAPPDATA\OxideSwarm\sandboxes\blender-a`).
 
 On the first Windows GPU worker machine (PowerShell):
 
@@ -27,7 +27,7 @@ oxideswarm.exe worker `
   --gpu `
   --max-concurrency 1 `
   --isolation fs `
-  --sandbox-base-dir "$env:LOCALAPPDATA\OxideSwarm\sandboxes-a" `
+  --sandbox-base-dir "$env:LOCALAPPDATA\OxideSwarm\sandboxes\blender-a" `
   --secret-file "$env:USERPROFILE\.oxideswarm\cluster.secret"
 ```
 
@@ -42,7 +42,7 @@ oxideswarm.exe worker `
   --max-concurrency 1 `
   --isolation fs `
   --no-portal `
-  --sandbox-base-dir "$env:LOCALAPPDATA\OxideSwarm\sandboxes-b" `
+  --sandbox-base-dir "$env:LOCALAPPDATA\OxideSwarm\sandboxes\blender-b" `
   --secret-file "$env:USERPROFILE\.oxideswarm\cluster.secret"
 ```
 

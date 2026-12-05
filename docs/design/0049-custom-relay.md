@@ -30,13 +30,13 @@ Before this change, every P2P endpoint bound either `iroh::endpoint::presets::N0
 
 Each role resolves its relay URL in `crates/cli/src/cli_app.rs` (`resolve_relay_url_from`):
 
-1. `--relay-url <URL>` on `oxideswarm master`, `worker`, `submit`, `status`, `workers`, `workspaces`, `result`, `cancel`, `mapreduce`, and `doctor`.
+1. `--relay-url <URL>` on `oxideswarm master`, `worker`, `submit`, `status`, `workers`, `workspaces`, `result`, `cancel`, `mapreduce`, `doctor`, and `mcp`.
 2. `RUSTY_GRID_RELAY_URL` (`crates/core/src/transport.rs`, `RELAY_URL_ENV`).
 3. `rusty-grid.toml` (`crates/cli/src/config.rs`):
    - Master: `[master].relay_url`, falling back to top-level `relay_url`.
    - Worker: `[worker].relay_url`, falling back to top-level `relay_url`.
    - Submit / MapReduce: `[submit].relay_url`, falling back to `[client].relay_url`, then top-level `relay_url`.
-   - Status / Workers / Workspaces / Result / Cancel / Doctor: `[status].relay_url`, falling back to `[client].relay_url`, then `[submit].relay_url`, then top-level `relay_url`.
+   - Status / Workers / Workspaces / Result / Cancel / Doctor / MCP: `[status].relay_url`, falling back to `[client].relay_url`, then `[submit].relay_url`, then top-level `relay_url`.
 4. Default: `None` (`presets::N0`, or `presets::Minimal` when `RUSTY_GRID_P2P_MINIMAL` is enabled).
 
 An empty or whitespace-only `--relay-url` or `RUSTY_GRID_RELAY_URL` is kept as `Some("")` so validation rejects it instead of silently falling back to a lower tier.
@@ -98,3 +98,4 @@ No wire protocol or message layout changes. Nodes that do not pass `--relay-url`
 ## Status log
 
 - 2026-11-09: Implemented `LINK-1` steps 3 and 4 (`--relay-url`, `RUSTY_GRID_RELAY_URL`, `relay_url`, URL validation, custom `RelayMap`, design record, and self-hosted relay guide).
+- 2026-12-02: Wired `--relay-url` and config `status_relay_url()` into `oxideswarm mcp` (`crates/cli/src/mcp.rs`), propagating `with_client_relay_url` across `JoinSet` tool calls and `tokio::spawn` cancel tasks (`agent-mac-ag`).
