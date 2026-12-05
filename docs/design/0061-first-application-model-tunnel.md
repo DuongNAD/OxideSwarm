@@ -354,7 +354,9 @@ Q14 (credits, money or tokens) stays open in the roadmap. This record follows it
 
 ## Trial records
 
-None yet.
+- **2026-12-05 (`APP-1` Part A + Part B over authenticated OxideSwarm P2P, zero SSH):** [benchmarks/model-bringup/2026-12-05-app1-two-machine-p2p-trial.md](../../benchmarks/model-bringup/2026-12-05-app1-two-machine-p2p-trial.md) — Mac Apple M5 (`32 GiB` unified RAM, `llama-server 9430` local comparison) + Windows 11 desktop (`NVIDIA GeForce RTX 5060 Ti 16 GiB`, `llama-server 10840` hosted on `127.0.0.1:18080` inside a grid task) serving `gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf` (`--ctx-size 65536 --parallel 4 --metrics`) with `OpenAI Codex v0.144.1` (`wire_api="responses"`).
+  - **Part A:** RTX 5060 Ti achieved `100.3 -> 268.0 tok/s` (`chat`, `C=1..4`, TTFT `70.9 -> 201.2 ms`, ITL `9.7 -> 13.5 ms`) and `95.4 -> 263.7 tok/s` (`coding`, `C=1..4`, `512/512` tokens, zero KV truncation) vs. Mac M5 local `29.0 -> 55.6 tok/s` (`chat`) and `29.5 -> 60.3 tok/s` (`coding`) — **3.2×–4.8× faster** on the remote GPU. One-shot P2P `oxideswarm submit --wait` added `~1.86–1.98 s` per request of cold iroh handshake + response buffering, quantifying the latency penalty `LLM-9` persistent tunnels eliminate.
+  - **Part B:** `19/19` `/v1/responses` Codex turns over authenticated P2P succeeded with HTTP `200` (`7.6 s`/turn vs. `19.5 s`/turn Mac-local, **2.55× faster**), though the `4B` Q4 model failed multi-line shell patching on both machines (`unittest` 0/3 on both local and remote). Mid-answer `oxideswarm cancel` terminated `llama-server.exe` in `3.05 s` (`WinError 10054` mid-request, `0` orphan processes, VRAM reclaimed `6,835 -> 2,966 MiB`), while Codex entered its own `Reconnecting... 1/5` retry loop (`> 33 s` on HTTP `502`), confirming D4's no-retry tunnel contract.
 
 ## Status log
 
@@ -380,3 +382,4 @@ None yet.
   The check of LIVA `main` (`3057d35c`) that led to it: the desktop build most likely stops at
   start-up (Tokio runtime missing in `build_app_state`, not run on Windows), the Windows CI job has
   never run on that code, and the Cloud provider has no code.
+- 2026-12-05: Recorded the first two-machine `APP-1` Part A + Part B trial (`OpenAI Codex v0.144.1`, Mac Apple M5 client + Windows 11 RTX 5060 Ti server over authenticated OxideSwarm P2P, `gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf`) in "Trial records" and [benchmarks/model-bringup/2026-12-05-app1-two-machine-p2p-trial.md](../../benchmarks/model-bringup/2026-12-05-app1-two-machine-p2p-trial.md).
