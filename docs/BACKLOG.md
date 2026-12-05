@@ -2313,6 +2313,11 @@ Every "Evidence" below was read on 2026-11-17 at `master` `16b2a38`, unless it s
   2 accounts and workflow-permissions skeleton table) and adds it to `docs/README.md`. Confirming
   holders in step 2, granting a second person merge/release rights (step 3), and proof run V3
   (step 4) stay with the owner.
+- **Note (2026-12-03):** Pull request 532 updated `docs/guides/cut-a-release.md` with the `Q108`
+  `release/<X.Y.Z>-q108` branch-pin flow, verified zero-static-secret workflow posture across
+  `ci.yml`/`release.yml`/`scorecard.yml`, and the Proof Run V3 second-releaser handoff checklist;
+  post-`CI-2` (`#540`) `ci required` and PR-vs-tag `release.yml` target selection are also recorded.
+  Steps 2–4 remain owner-gated (item stays `Partial`).
 
 ## Phase 14: public launch
 
