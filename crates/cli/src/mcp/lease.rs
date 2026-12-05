@@ -109,6 +109,22 @@ pub(super) fn validate_task_release_args(
     Ok(())
 }
 
+fn is_link_or_reparse(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 fn ensure_confined_worktree_root(cwd: &Path, raw: Option<&str>) -> Result<PathBuf, String> {
     if let Some(path_str) = raw {
         return confine_mcp_path(cwd, path_str, "worktree_root", true);
@@ -121,9 +137,9 @@ fn ensure_confined_worktree_root(cwd: &Path, raw: Option<&str>) -> Result<PathBu
         cur.push(seg);
         match std::fs::symlink_metadata(&cur) {
             Ok(meta) => {
-                if meta.file_type().is_symlink() {
+                if is_link_or_reparse(&meta) {
                     return Err(format!(
-                        "Default worktree root '{}' traverses a symlink, which is refused",
+                        "Default worktree root '{}' traverses a symlink or reparse point, which is refused",
                         cur.display()
                     ));
                 }
@@ -465,5 +481,30 @@ mod tests {
 
         let res_rel = call_tool(&state, "task_release", &json!({"force": true})).await;
         assert!(res_rel.is_error);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn default_worktree_root_refuses_ntfs_junction() {
+        let outer = tempfile::tempdir().unwrap();
+        let cwd = outer.path().join("repo");
+        let real_wt = cwd.join("real_wt");
+        std::fs::create_dir_all(cwd.join(".oxideswarm")).unwrap();
+        std::fs::create_dir_all(&real_wt).unwrap();
+
+        let wt_junc = cwd.join(".oxideswarm").join("worktrees");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&wt_junc)
+            .arg(&real_wt)
+            .status()
+            .expect("spawn mklink /J");
+        assert!(status.success(), "mklink /J failed");
+
+        let err = ensure_confined_worktree_root(&cwd, None).unwrap_err();
+        assert!(
+            err.contains("symlink") || err.contains("symbolic link") || err.contains("reparse"),
+            "unexpected worktree root junction error: {err}"
+        );
     }
 }

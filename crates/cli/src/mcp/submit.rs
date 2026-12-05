@@ -17,26 +17,50 @@ use super::{
     DEFAULT_MCP_MAX_OUTPUT_BYTES, DEFAULT_WAIT_MARGIN_SECS,
 };
 
+/// Maximum subdirectory nesting depth inspected when validating MCP staged directories.
+const MAX_DIR_TREE_DEPTH: usize = 64;
+
+fn is_link_or_reparse(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 fn reject_symlinks_in_dir_tree(root: &std::path::Path) -> Result<(), String> {
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
         let entries = std::fs::read_dir(&dir)
             .map_err(|e| format!("cannot read directory '{}': {e}", dir.display()))?;
         for entry in entries {
             let entry =
                 entry.map_err(|e| format!("cannot read directory '{}': {e}", dir.display()))?;
             let path = entry.path();
-            let ft = entry
-                .file_type()
+            let meta = std::fs::symlink_metadata(&path)
                 .map_err(|e| format!("cannot inspect '{}': {e}", path.display()))?;
-            if ft.is_symlink() {
+            if is_link_or_reparse(&meta) {
                 return Err(format!(
-                    "'{}' is a symbolic link; symbolic links are refused in MCP submit files",
+                    "'{}' is a symbolic link or reparse point; symbolic links are refused in MCP submit files",
                     path.display()
                 ));
             }
-            if ft.is_dir() {
-                stack.push(path);
+            if meta.is_dir() {
+                if depth >= MAX_DIR_TREE_DEPTH {
+                    return Err(format!(
+                        "directory '{}' exceeds maximum nesting depth of {MAX_DIR_TREE_DEPTH}",
+                        path.display()
+                    ));
+                }
+                stack.push((path, depth + 1));
             }
         }
     }
@@ -107,18 +131,18 @@ pub fn scan_mcp_inputs_in_dir(
         })?;
 
         let mut cur = cwd.to_path_buf();
-        let mut saw_normal = false;
+        let mut normal_parts: Vec<String> = Vec::new();
         for comp in rel_path.components() {
             match comp {
                 Component::CurDir => {}
                 Component::Normal(part) => {
-                    saw_normal = true;
+                    normal_parts.push(part.to_string_lossy().into_owned());
                     cur.push(part);
                     let meta = std::fs::symlink_metadata(&cur)
                         .map_err(|e| format!("'{}': {e}", local.display()))?;
-                    if meta.file_type().is_symlink() {
+                    if is_link_or_reparse(&meta) {
                         return Err(format!(
-                            "'{}' is or traverses a symbolic link ('{}'), which is refused in MCP submit files",
+                            "'{}' is or traverses a symbolic link or reparse point ('{}'), which is refused in MCP submit files",
                             local.display(),
                             cur.display()
                         ));
@@ -135,9 +159,9 @@ pub fn scan_mcp_inputs_in_dir(
 
         let target_meta =
             std::fs::symlink_metadata(&cur).map_err(|e| format!("'{}': {e}", local.display()))?;
-        if target_meta.file_type().is_symlink() {
+        if is_link_or_reparse(&target_meta) {
             return Err(format!(
-                "'{}' is a symbolic link, which is refused in MCP submit files",
+                "'{}' is a symbolic link or reparse point, which is refused in MCP submit files",
                 local.display()
             ));
         }
@@ -156,7 +180,7 @@ pub fn scan_mcp_inputs_in_dir(
 
         let effective_dest = match dest {
             Some(d) => Some(d),
-            None if saw_normal => Some(rel_path.to_string_lossy().replace('\\', "/")),
+            None if !normal_parts.is_empty() => Some(normal_parts.join("/")),
             None => Some(rusty_grid_core::blob::SANDBOX_ROOT.to_string()),
         };
         checked_specs.push((cur, effective_dest));
@@ -209,9 +233,9 @@ pub fn scan_mcp_workspace_in_dir(
                 cur.push(part);
                 let meta = std::fs::symlink_metadata(&cur)
                     .map_err(|e| format!("'{}': {e}", sync_path.display()))?;
-                if meta.file_type().is_symlink() {
+                if is_link_or_reparse(&meta) {
                     return Err(format!(
-                        "'{}' is or traverses a symbolic link ('{}'), which is refused in MCP workspace.sync_dir",
+                        "'{}' is or traverses a symbolic link or reparse point ('{}'), which is refused in MCP workspace.sync_dir",
                         sync_path.display(),
                         cur.display()
                     ));
@@ -228,9 +252,9 @@ pub fn scan_mcp_workspace_in_dir(
 
     let target_meta =
         std::fs::symlink_metadata(&cur).map_err(|e| format!("'{}': {e}", sync_path.display()))?;
-    if target_meta.file_type().is_symlink() {
+    if is_link_or_reparse(&target_meta) {
         return Err(format!(
-            "'{}' is a symbolic link, which is refused in MCP workspace.sync_dir",
+            "'{}' is a symbolic link or reparse point, which is refused in MCP workspace.sync_dir",
             sync_path.display()
         ));
     }
@@ -296,9 +320,9 @@ pub fn prepare_mcp_output_dir_in_dir(
                 cur.push(part);
                 match std::fs::symlink_metadata(&cur) {
                     Ok(meta) => {
-                        if meta.file_type().is_symlink() {
+                        if is_link_or_reparse(&meta) {
                             return Err(format!(
-                                "output_dir '{}' is or traverses a symbolic link ('{}'), which is refused in MCP output_dir",
+                                "output_dir '{}' is or traverses a symbolic link or reparse point ('{}'), which is refused in MCP output_dir",
                                 out_path.display(),
                                 cur.display()
                             ));
@@ -321,7 +345,7 @@ pub fn prepare_mcp_output_dir_in_dir(
                         })?;
                         let meta = std::fs::symlink_metadata(&cur)
                             .map_err(|e| format!("output_dir '{}': {e}", out_path.display()))?;
-                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                        if is_link_or_reparse(&meta) || !meta.is_dir() {
                             return Err(format!(
                                 "output_dir '{}': '{}' is not a regular directory",
                                 out_path.display(),
@@ -343,9 +367,9 @@ pub fn prepare_mcp_output_dir_in_dir(
 
     let target_meta =
         std::fs::symlink_metadata(&cur).map_err(|e| format!("output_dir '{}': {e}", raw))?;
-    if target_meta.file_type().is_symlink() {
+    if is_link_or_reparse(&target_meta) {
         return Err(format!(
-            "output_dir '{}' is a symbolic link, which is refused in MCP output_dir",
+            "output_dir '{}' is a symbolic link or reparse point, which is refused in MCP output_dir",
             out_path.display()
         ));
     }
@@ -400,7 +424,9 @@ fn escaped_char_bytes(ch: char) -> usize {
 }
 
 pub(crate) fn escaped_str_bytes(s: &str) -> usize {
-    s.chars().map(escaped_char_bytes).sum()
+    s.chars()
+        .map(escaped_char_bytes)
+        .fold(0usize, usize::saturating_add)
 }
 
 fn take_head_escaped(s: &str, max_escaped: usize) -> (&str, usize) {
@@ -630,7 +656,7 @@ pub(super) async fn format_completed_task_result_with_start(
     let stdout_truncated = stdout_mcp_truncated || stdout_worker_truncated;
     let stderr_truncated = stderr_mcp_truncated || stderr_worker_truncated;
     let truncated = stdout_truncated || stderr_truncated;
-    let captured_bytes = stdout_captured_bytes + stderr_captured_bytes;
+    let captured_bytes = stdout_captured_bytes.saturating_add(stderr_captured_bytes);
 
     let status_str = if result.is_success() {
         "completed"
@@ -1101,7 +1127,7 @@ pub(super) async fn tool_submit(
         let max_output_bytes = args
             .get("max_output_bytes")
             .and_then(Value::as_u64)
-            .map(|n| n as usize)
+            .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
             .unwrap_or(DEFAULT_MCP_MAX_OUTPUT_BYTES);
         return super::submit_matrix::run_mcp_matrix(
             state,
@@ -1548,5 +1574,104 @@ pub(super) async fn tool_submit(
             }
             Err(e) => ToolCallResult::error(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn mcp_submit_refuses_ntfs_junctions_in_inputs_workspace_and_output_dir() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("cwd");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(cwd.join("sub")).unwrap();
+        std::fs::create_dir_all(cwd.join("real_dir")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(cwd.join("sub").join("inside.txt"), b"ok").unwrap();
+        std::fs::write(cwd.join("real_dir").join("a.txt"), b"inside").unwrap();
+        std::fs::write(outside.join("secret.txt"), b"host-secret").unwrap();
+
+        let mk_junction = |link: &std::path::Path, target: &std::path::Path| {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .status()
+                .expect("spawn mklink /J");
+            assert!(status.success(), "mklink /J failed for {}", link.display());
+        };
+
+        mk_junction(&cwd.join("sub").join("junc_escape"), &outside);
+        mk_junction(&cwd.join("junc_inside"), &cwd.join("real_dir"));
+
+        // 1. Directory input containing an NTFS junction to outside must be rejected.
+        let err_tree = scan_mcp_inputs_in_dir(&cwd, &["sub".to_string()])
+            .err()
+            .expect("directory containing NTFS junction must be rejected");
+        assert!(
+            err_tree.contains("symbolic link") || err_tree.contains("reparse"),
+            "unexpected tree junction error: {err_tree}"
+        );
+
+        // 2. Input path traversing an NTFS junction even to an in-cwd target must be rejected.
+        let err_in = scan_mcp_inputs_in_dir(&cwd, &["junc_inside/a.txt".to_string()])
+            .err()
+            .expect("input path traversing NTFS junction must be rejected");
+        assert!(
+            err_in.contains("symbolic link") || err_in.contains("reparse"),
+            "unexpected input junction error: {err_in}"
+        );
+
+        // 3. Workspace sync_dir pointing through an NTFS junction must be rejected.
+        let err_ws = scan_mcp_workspace_in_dir(
+            &cwd,
+            "junc_inside",
+            crate::blobs::WorkspaceLimits::default(),
+        )
+        .err()
+        .expect("workspace.sync_dir traversing NTFS junction must be rejected");
+        assert!(
+            err_ws.contains("symbolic link") || err_ws.contains("reparse"),
+            "unexpected workspace junction error: {err_ws}"
+        );
+
+        // 4. Output dir traversing an NTFS junction must be rejected.
+        let err_out = prepare_mcp_output_dir_in_dir(&cwd, "junc_inside/nested").unwrap_err();
+        assert!(
+            err_out.contains("symbolic link") || err_out.contains("reparse"),
+            "unexpected output_dir junction error: {err_out}"
+        );
+    }
+
+    #[test]
+    fn reject_symlinks_in_dir_tree_bounds_excessive_nesting_depth() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cur = temp.path().join("r");
+        std::fs::create_dir(&cur).unwrap();
+        for i in 0..70 {
+            cur.push(format!("d{i}"));
+            std::fs::create_dir(&cur).unwrap();
+        }
+        let err = reject_symlinks_in_dir_tree(&temp.path().join("r")).unwrap_err();
+        assert!(
+            err.contains("depth"),
+            "expected depth limit error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn scan_mcp_inputs_normalizes_leading_dot_slash_in_sandbox_dest() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("cwd");
+        std::fs::create_dir_all(cwd.join("sub")).unwrap();
+        std::fs::write(cwd.join("sub").join("inside.txt"), b"hello").unwrap();
+
+        let prepared = scan_mcp_inputs_in_dir(&cwd, &["./sub/./inside.txt".to_string()])
+            .expect("./sub/./inside.txt must normalize to a valid sandbox destination");
+        assert_eq!(prepared.inputs.len(), 1);
+        assert_eq!(prepared.inputs[0].path, "sub/inside.txt");
     }
 }
