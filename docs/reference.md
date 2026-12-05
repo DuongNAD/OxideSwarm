@@ -1171,18 +1171,23 @@ OxideSwarm/
 │   └── autorig/                   # Headless Blender 4.5 LTS auto-rigging driver (`blender_rig.py`)
 ├── scripts/
 │   ├── sync_network/              # Shared-folder reachability probe (not part of the grid)
+│   ├── agent_bridge.py            # Multi-agent hub bridge (heartbeat, mailbox, activity, claims)
 │   ├── agent_node.py              # Lightweight Python agent node client
+│   ├── ci_changes.py              # Docs-only PR path classifier for CI-2 (design 0116)
+│   ├── install.sh / install.ps1   # User-local release installers for macOS/Linux and Windows
 │   └── mode.sh                    # Workflow mode automation script
 ├── packaging/
 │   ├── agent_mesh/                # Agent node launchers (windows / macos / ubuntu / android)
 │   ├── windows/                   # Windows service: ServiceWrapper.cs (csc.exe) or WinSW, installer, verifier
 │   ├── android/                   # Android app project, Termux worker daemon, JNI build script
-│   └── macos/                     # LaunchDaemon installer / verifier / uninstaller
+│   ├── macos/                     # LaunchDaemon installer / verifier / uninstaller
+│   └── usb/                       # USB setup kit builder (make_kit.sh, tools.lock) and kit installers
 ├── crates/
 │   ├── core/                      # [Layer 1] Wire protocol, codec, cluster_auth (secret handshake), discovery, workflow modes
 │   ├── master/                    # [Layer 1] Scheduler, GPU routing, FSM, LRU bounding, Axum dashboard, RBAC auth
 │   ├── worker/                    # [Layer 1] Task runner, process-tree kill, CPU SIMD / wgpu compute, gen3d, autorig, standby portal
 │   ├── cli/                       # [Layer 1] `oxideswarm` / `rusty-grid` / `ox-mode`; connect.rs (client plumbing), secret_cmd.rs
+│   ├── tray/                      # [Layer 1] `oxideswarm-tray` contributor tray app supervising a local worker (`TRAY-1`, `TRAY-4`)
 │   ├── android_bridge/            # [Layer 2] JNI bridge (liboxideworker.so)
 │   └── agent_mesh/                # [Layer 3] Axum WebSocket relay hub & agent client
 └── tests/                         # Integration tests (registered per crate in Cargo.toml) and Python suites
@@ -1201,7 +1206,7 @@ The worker executes two 3D asset pipeline task types (architecture and limits in
 
 ### Tests and verification
 
-`cargo test --workspace` runs the unit, integration and stress tests of every crate, and CI runs it on Linux, macOS and Windows for every pull request. Tests that need the public iroh relays are `#[ignore]` by default and run weekly in the CI job `p2p-wan-relay`. Targets that need the `3d` or `gpu-wgpu` features run in their own CI jobs.
+`cargo test --workspace` runs the unit, integration and stress tests of every crate, and CI runs it on Linux, macOS and Windows for code pull requests and pushes to `master` (documentation-only pull requests run the Ubuntu matrix only via `scripts/ci_changes.py`, gated by `ci required`; `CI-2`, [design 0116](design/0116-cut-macos-ci-load.md)). Tests that need the public iroh relays are `#[ignore]` by default and run weekly in the CI job `p2p-wan-relay`. Targets that need the `3d` or `gpu-wgpu` features run in their own CI jobs.
 
 ```bash
 # Rust unit and integration tests (slow: many stress tests)
