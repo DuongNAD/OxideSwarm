@@ -55,7 +55,9 @@ On the client machine:
 ./target/release/oxideswarm workers --master <MASTER_IP>:8088 --json
 ```
 
-Confirm the worker entry reports `"has_gpu": true`, your `gpu_device_name`, non-zero `vram_mb` (pass `--vram-mb <VRAM_MB>` on workers whose driver/unified memory does not report fixed dedicated VRAM), and `"iso:fs"` in `tags`.
+Confirm the worker entry reports `"has_gpu": true`, your `gpu_device_name`, non-zero `vram_mb` (on Windows, DXGI automatically reports live usable dedicated VRAM and the master exposes `opt:usable-vram-mb=<MB>` in `tags`; pass `--vram-mb <VRAM_MB>` on workers whose driver or unified memory does not report fixed dedicated VRAM), and `"iso:fs"` in `tags`.
+
+To pause GPU tasks while keeping CPU slots active on a shared workstation, toggle `no_gpu_tasks` live via `oxideswarm worker limits set --name <WORKER_NAME> no_gpu_tasks true` (see [contributor-controls.md](contributor-controls.md)) or run the worker under `oxideswarm-tray` so full-screen games automatically pause the worker (`TRAY-4`, [design 0112](../design/0112-tray-app-for-contributors.md)).
 
 ### 3. Submit GPU workloads with `--gpu`, `--vram-mb`, and `--require-isolation`
 
@@ -116,9 +118,18 @@ On the client machine, run the built-in `wgpu` verification task with explicit V
   --wait
 ```
 
-Expected: output includes `Exit Code: 0` and reports the worker GPU matrix-multiply check succeeded against the CPU sample. Confirm with `oxideswarm workers --master <MASTER_IP>:8088 --json` that `"has_gpu": true` and `"iso:fs"` remain healthy with `state:connected`.
+Expected: output includes `Exit Code: 0` and reports the worker GPU matrix-multiply check succeeded against the CPU sample. Confirm with `oxideswarm workers --master <MASTER_IP>:8088 --json` that `"has_gpu": true`, `"opt:usable-vram-mb=<MB>"` (when reported by DXGI), and `"iso:fs"` remain healthy with `state:connected`.
 
 For a recorded two-machine baseline (macOS master to Windows NVIDIA worker running `wgpu`, PyTorch CUDA, and Blender Cycles OptiX), see [benchmarks/gpu-run/README.md](../../benchmarks/gpu-run/README.md).
+
+### Recorded loopback verification (`2026-12-04`, Windows 11, `688ecfeb`)
+
+Verified locally on Windows 11 Pro (`x86_64`, `NVIDIA GeForce RTX 5060 Ti`, release build with `--features gpu-wgpu`, `--isolation fs --gpu --max-concurrency 1 --no-portal`, isolated loopback master and private sandbox base):
+
+- `oxideswarm workers --json` reported `"has_gpu": true`, `"gpu_device_name": "NVIDIA GeForce RTX 5060 Ti"`, `"vram_mb": 15083`, `"has_cuda": true`, `"has_blender": true`, and tags including `"iso:fs"`, `"opt:usable-vram-mb=15083"`, and `"state:connected"`.
+- `oxideswarm submit --type gpu --gpu --vram-mb 512 --require-isolation fs --matrix-dim 512 --wait` exited `0` (`Execution Time: 36ms`, `Backend: Vulkan`, `Status: VERIFIED_OK`, max relative error `1.353e-6` vs tolerance `6.104e-5`).
+- `oxideswarm submit --type gpu --gpu --vram-mb 2048 --require-isolation fs --matrix-dim 2048 --wait` exited `0` (`Execution Time: 23ms`, `FLOPs: 17179869184`, `Status: VERIFIED_OK`, max relative error `2.475e-6` vs tolerance `2.441e-4`).
+- `oxideswarm worker limits set --name <WORKER_NAME> no_gpu_tasks true` succeeded (`state=running`), an `--isolation fs` CPU task (`cmd.exe /d /c echo CPU_OK_UNDER_NO_GPU`) exited `0` while GPU tasks were held back, and `no_gpu_tasks false` restored GPU eligibility cleanly.
 
 ## Troubleshooting
 
