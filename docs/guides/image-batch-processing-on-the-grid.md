@@ -25,7 +25,7 @@ oxideswarm.exe worker `
   --isolation-read-dir "$env:LOCALAPPDATA\Programs\Python\Python313" `
   --max-concurrency 2 `
   --no-portal `
-  --sandbox-base-dir "$env:LOCALAPPDATA\OxideSwarm\img-w1-sandboxes" `
+  --sandbox-base-dir "$env:LOCALAPPDATA\OxideSwarm\sandboxes\img-w1" `
   --secret-file "$env:USERPROFILE\.oxideswarm\cluster.secret"
 ```
 
@@ -39,7 +39,7 @@ oxideswarm.exe worker `
   --isolation-read-dir "$env:LOCALAPPDATA\Programs\Python\Python313" `
   --max-concurrency 2 `
   --no-portal `
-  --sandbox-base-dir "$env:LOCALAPPDATA\OxideSwarm\img-w2-sandboxes" `
+  --sandbox-base-dir "$env:LOCALAPPDATA\OxideSwarm\sandboxes\img-w2" `
   --secret-file "$env:USERPROFILE\.oxideswarm\cluster.secret"
 ```
 

@@ -26,7 +26,7 @@ oxideswarm.exe worker `
   --tag node `
   --isolation fs `
   --max-concurrency 2 `
-  --sandbox-base-dir "$env:LOCALAPPDATA\OxideSwarm\sandboxes-node-w1" `
+  --sandbox-base-dir "$env:LOCALAPPDATA\OxideSwarm\sandboxes\node-w1" `
   --secret-file "$env:USERPROFILE\.oxideswarm\cluster.secret"
 ```
 
@@ -40,7 +40,7 @@ oxideswarm.exe worker `
   --isolation fs `
   --max-concurrency 2 `
   --no-portal `
-  --sandbox-base-dir "$env:LOCALAPPDATA\OxideSwarm\sandboxes-node-w2" `
+  --sandbox-base-dir "$env:LOCALAPPDATA\OxideSwarm\sandboxes\node-w2" `
   --secret-file "$env:USERPROFILE\.oxideswarm\cluster.secret"
 ```
 
