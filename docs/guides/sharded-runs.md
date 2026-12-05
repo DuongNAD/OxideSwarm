@@ -8,7 +8,7 @@ Split a test suite across `N` OxideSwarm workers with `oxideswarm shard`, inject
 
 - A running master and one or more connected workers ([two-machine-cluster.md](two-machine-cluster.md)); set `--max-concurrency <SLOTS>` on each worker so `slots:<n>` reflects how many parallel shards that machine should take.
 - The `oxideswarm` CLI and cluster secret (`~/.oxideswarm/cluster.secret` or `%USERPROFILE%\.oxideswarm\cluster.secret`).
-- For Rust `--build-once`, `cargo` and `cargo-nextest` installed on the worker machines matching each target `(os, arch)`, and a Cargo project containing `Cargo.toml`.
+- For Rust `--build-once`, at least one worker per target `(os, arch)` with standard `cargo` and `rustc` installed (native Cargo mode requires no `cargo-nextest` and shard workers on that `(os, arch)` do not even need `cargo` installed; install `cargo-nextest` on workers only if you want `--build-once-mode nextest`), and a Cargo project containing `Cargo.toml`.
 - Flag and environment-variable summaries are in [docs/reference.md](../reference.md).
 
 ## Steps
@@ -22,7 +22,7 @@ Split a test suite across `N` OxideSwarm workers with `oxideswarm shard`, inject
 
 For 0-based tools (`0..N-1`), compute `IDX0=$((OX_SHARD_INDEX - 1))` inside a `--shell` task or wrapper script. Note that without `--shell`, command arguments after `--` are passed directly to the process without shell variable expansion. On **Windows `--isolation fs`** workers, `--shell` invokes POSIX `sh` (which sits outside AppContainer read paths); omit `--shell` and invoke direct executables (`python`, `node`, `cargo`) or `cmd.exe /c` (expanding `%OX_SHARD_INDEX%` and `%OX_SHARD_TOTAL%`) instead.
 
-### 2. Rust with `cargo nextest` (`--build-once`)
+### 2. Rust build-once (`--build-once` with native `cargo` or `cargo-nextest`)
 
 On the client machine, inside a Cargo workspace root:
 
@@ -34,12 +34,30 @@ On the client machine, inside a Cargo workspace root:
   --junit-out target/shard-junit.xml
 ```
 
-What happens:
+Use `--build-once-mode <auto|cargo|nextest>` to choose the backend (default: `auto`):
 
-1. `oxideswarm shard` checks `ListWorkers` upfront and fails fast if zero eligible workers match.
-2. `scan_build_source` scans `--build-source` (default `.`) using `.gitignore` rules, skipping `.git` and top-level `target/`, and uploads a `TreeManifest` once.
-3. One builder task per distinct `(os, arch)` runs `cargo nextest archive --archive-file <ARCHIVE>` and returns the archive `BlobFile` in `TaskResult::outputs`. If any builder fails, remaining builders are cancelled and no shard tasks are submitted.
-4. Each of the `3` shard tasks receives the source tree and archive `BlobFile` via `Task::inputs` (never `Task::workspace`), runs `cargo nextest run --archive-file <ARCHIVE> --workspace-remap . --partition slice:<M>/<N>`, and merges the per-shard JUnit XML into `target/shard-junit.xml`.
+- **`auto` (default):** uses `cargo-nextest` when eligible workers on an `(os, arch)` advertise `tool:cargo-nextest*`, and automatically falls back to native `cargo` build-once when workers advertise only `tool:cargo`.
+- **`cargo` (native Cargo, zero extra tools):**
+  1. `oxideswarm shard` checks `ListWorkers` upfront, keeps all workers on every `(os, arch)` that has at least one `tool:cargo` builder, and uploads `--build-source` (default `.`, `.gitignore`-filtered, skipping `.git` and top-level `target/`) once as a `TreeManifest`.
+  2. One builder task per `(os, arch)` runs `cargo test --no-run --message-format=json` (plus any build flags passed after `--` before a second `--`), enumerates tests via `<test-bin> --list --format terse`, and returns ONLY the compiled test executables, a pure-`std` runner binary, and `manifest.json` as content-addressed `BlobFile`s. The client downloads only `manifest.json` (never the binaries).
+  3. The client partitions the enumerated tests deterministically round-robin across `N` shards, attaches ONLY the compiled test binaries needed by each shard via `Task::inputs` (never `Task::workspace`), preserves `CARGO_MANIFEST_DIR`, and executes shards on any worker matching `(os, arch)` (even workers without `cargo`).
+  4. Extra Cargo build flags and libtest filters can be passed after `--` separated by a second `--`, for example:
+
+```bash
+./target/release/oxideswarm shard \
+  --master <MASTER_IP>:8088 \
+  --count 4 \
+  --build-once \
+  --build-once-mode cargo \
+  --junit-out target/shard-junit.xml \
+  -- -p my-crate -- integration_
+```
+
+- **`nextest` (`cargo-nextest` archive):**
+  1. One builder task per `(os, arch)` runs `cargo nextest archive --archive-file <ARCHIVE>` and returns the archive `BlobFile` in `TaskResult::outputs`.
+  2. Each shard receives the source tree and archive `BlobFile` via `Task::inputs` (`OXIDESWARM_BUILD_ONCE_ARCHIVE`), runs `cargo nextest run --archive-file <ARCHIVE> --workspace-remap . --partition slice:<M>/<N>`, and merges the per-shard JUnit XML into `target/shard-junit.xml`.
+
+In both modes, if any builder fails, remaining builders are cancelled and no shard tasks are submitted.
 
 To run `cargo nextest` without `--build-once` (for example, inside an existing image or custom command):
 
