@@ -287,6 +287,39 @@ fn run_launchd_cli(cli: &Cli, cfg: &LaunchdConfig) -> Option<ExitCode> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UsbInvitePassphraseMode {
+    ReadPipedStdin,
+    InheritInteractiveTerminal,
+}
+
+fn validate_join_stdin_non_tty(stdin_is_terminal: bool) -> Result<(), String> {
+    if stdin_is_terminal {
+        Err(
+            "refusing to read join credential from an interactive terminal because input would echo in plaintext; pipe stdin (for example `oxideswarm-tray --join-stdin < token.file`) or run interactive `oxideswarm join`"
+                .to_string(),
+        )
+    } else {
+        Ok(())
+    }
+}
+
+fn decide_usb_invite_passphrase_mode(
+    stdin_is_terminal: bool,
+    has_confirm_fingerprint: bool,
+) -> Result<UsbInvitePassphraseMode, String> {
+    if !stdin_is_terminal {
+        Ok(UsbInvitePassphraseMode::ReadPipedStdin)
+    } else if has_confirm_fingerprint {
+        Err(
+            "refusing to read USB kit passphrase from an interactive terminal with `--join-confirm-fingerprint` because input would echo in plaintext; pipe the passphrase on stdin or omit `--join-confirm-fingerprint` to use interactive `oxideswarm join --invite-file`"
+                .to_string(),
+        )
+    } else {
+        Ok(UsbInvitePassphraseMode::InheritInteractiveTerminal)
+    }
+}
+
 fn run_join_cli(
     cli: &Cli,
     join_cfg: &JoinExecConfig,
@@ -327,8 +360,10 @@ fn run_join_cli(
     };
 
     if cli.join_stdin {
-        let res = read_join_token_from_reader(std::io::stdin().lock()).and_then(|(token, _)| {
-            run_join_with_token_and_confirm(join_cfg, &token, &confirm_mode)
+        let res = validate_join_stdin_non_tty(std::io::stdin().is_terminal()).and_then(|()| {
+            read_join_token_from_reader(std::io::stdin().lock()).and_then(|(token, _)| {
+                run_join_with_token_and_confirm(join_cfg, &token, &confirm_mode)
+            })
         });
         return Some(print_join_result(res, cli.json));
     }
@@ -337,20 +372,28 @@ fn run_join_cli(
         let sources = discover_usb_kit_sources(std::slice::from_ref(usb_dir));
         let res = match sources.first() {
             Some(source) => match source.kind {
-                UsbKitSourceKind::EncryptedInviteFile
-                    if cli.join_confirm_fingerprint.is_some()
-                        || !std::io::stdin().is_terminal() =>
-                {
-                    read_passphrase_from_reader(std::io::stdin().lock()).and_then(|pass| {
-                        run_join_from_usb_source_with_confirm(
-                            join_cfg,
-                            source,
-                            Some(&pass),
-                            &confirm_mode,
-                        )
-                    })
+                UsbKitSourceKind::EncryptedInviteFile => decide_usb_invite_passphrase_mode(
+                    std::io::stdin().is_terminal(),
+                    cli.join_confirm_fingerprint.is_some(),
+                )
+                .and_then(|mode| match mode {
+                    UsbInvitePassphraseMode::ReadPipedStdin => {
+                        read_passphrase_from_reader(std::io::stdin().lock()).and_then(|pass| {
+                            run_join_from_usb_source_with_confirm(
+                                join_cfg,
+                                source,
+                                Some(&pass),
+                                &confirm_mode,
+                            )
+                        })
+                    }
+                    UsbInvitePassphraseMode::InheritInteractiveTerminal => {
+                        run_join_from_usb_source_with_confirm(join_cfg, source, None, &confirm_mode)
+                    }
+                }),
+                UsbKitSourceKind::JoinTokenFile => {
+                    run_join_from_usb_source_with_confirm(join_cfg, source, None, &confirm_mode)
                 }
-                _ => run_join_from_usb_source_with_confirm(join_cfg, source, None, &confirm_mode),
             },
             None => Err(format!(
                 "no valid `invite.oxs` or `join.token` found in {}",
@@ -500,5 +543,33 @@ mod tests {
         let mut existing = vec!["--name=already".to_string()];
         forward_control_flags(&mut existing, Some("rig-1"), None);
         assert_eq!(existing, vec!["--name=already"]);
+    }
+
+    #[test]
+    fn join_stdin_and_usb_confirm_fingerprint_refuse_interactive_tty_to_prevent_echo() {
+        assert!(validate_join_stdin_non_tty(false).is_ok());
+        let tty_err = validate_join_stdin_non_tty(true).unwrap_err();
+        assert!(
+            tty_err.contains("interactive terminal") && tty_err.contains("echo"),
+            "unexpected --join-stdin TTY refusal: {tty_err}"
+        );
+
+        assert_eq!(
+            decide_usb_invite_passphrase_mode(false, false).unwrap(),
+            UsbInvitePassphraseMode::ReadPipedStdin
+        );
+        assert_eq!(
+            decide_usb_invite_passphrase_mode(false, true).unwrap(),
+            UsbInvitePassphraseMode::ReadPipedStdin
+        );
+        assert_eq!(
+            decide_usb_invite_passphrase_mode(true, false).unwrap(),
+            UsbInvitePassphraseMode::InheritInteractiveTerminal
+        );
+        let usb_tty_err = decide_usb_invite_passphrase_mode(true, true).unwrap_err();
+        assert!(
+            usb_tty_err.contains("interactive terminal") && usb_tty_err.contains("echo"),
+            "unexpected --join-usb-dir TTY refusal: {usb_tty_err}"
+        );
     }
 }

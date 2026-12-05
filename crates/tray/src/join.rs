@@ -210,11 +210,26 @@ pub struct MembershipStatus {
     pub oxideswarm_home: Option<PathBuf>,
 }
 
+fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_nonempty_regular_file(path: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
     };
-    !meta.file_type().is_symlink() && meta.is_file() && meta.len() > 0
+    !is_symlink_or_reparse_point(&meta) && meta.is_file() && meta.len() > 0
 }
 
 fn worker_args_supply_explicit_auth(worker_args: &[String]) -> bool {
@@ -282,13 +297,13 @@ fn inspect_kit_dir(dir: &Path, out: &mut Vec<UsbKitSource>) {
     let Ok(dir_meta) = fs::symlink_metadata(dir) else {
         return;
     };
-    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+    if is_symlink_or_reparse_point(&dir_meta) || !dir_meta.is_dir() {
         return;
     }
 
     let invite_path = dir.join("invite.oxs");
     if let Ok(meta) = fs::symlink_metadata(&invite_path) {
-        if !meta.file_type().is_symlink()
+        if !is_symlink_or_reparse_point(&meta)
             && meta.is_file()
             && meta.len() > 0
             && meta.len() <= MAX_INVITE_FILE_BYTES
@@ -302,7 +317,7 @@ fn inspect_kit_dir(dir: &Path, out: &mut Vec<UsbKitSource>) {
 
     let token_path = dir.join("join.token");
     if let Ok(meta) = fs::symlink_metadata(&token_path) {
-        if !meta.file_type().is_symlink()
+        if !is_symlink_or_reparse_point(&meta)
             && meta.is_file()
             && meta.len() > 0
             && meta.len() <= MAX_JOIN_TOKEN_BYTES as u64
@@ -328,7 +343,7 @@ pub fn discover_usb_kit_sources(search_roots: &[PathBuf]) -> Vec<UsbKitSource> {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if let Ok(meta) = fs::symlink_metadata(&path) {
-                    if !meta.file_type().is_symlink() && meta.is_dir() {
+                    if !is_symlink_or_reparse_point(&meta) && meta.is_dir() {
                         inspect_kit_dir(&path, &mut found);
                     }
                 }
@@ -377,7 +392,7 @@ pub fn default_usb_mount_roots() -> Vec<PathBuf> {
 pub fn read_join_token_file(path: &Path) -> Result<(RedactedToken, JoinInputKind), String> {
     let meta = fs::symlink_metadata(path)
         .map_err(|e| format!("failed to inspect {}: {e}", path.display()))?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    if is_symlink_or_reparse_point(&meta) || !meta.is_file() {
         return Err(format!(
             "refusing non-regular or symlinked token file {}",
             path.display()
@@ -795,16 +810,7 @@ text returned of result"#;
             return Err("USB kit passphrase prompt was cancelled or unavailable".to_string());
         }
         let mut raw_bytes = out.stdout;
-        let parsed = match String::from_utf8(raw_bytes.clone()) {
-            Ok(mut text) => {
-                let res = RedactedPassphrase::parse(&text);
-                let mut wipe = std::mem::take(&mut text).into_bytes();
-                wipe.fill(0);
-                std::hint::black_box(&wipe);
-                res
-            }
-            Err(_) => Err("USB kit passphrase must be valid UTF-8".to_string()),
-        };
+        let parsed = read_passphrase_from_reader(&raw_bytes[..]);
         raw_bytes.fill(0);
         std::hint::black_box(&raw_bytes);
         parsed.map(Some)
@@ -921,6 +927,14 @@ fn run_streaming_join_child(
                     let reply: &[u8] = if approved { b"y\n" } else { b"n\n" };
                     let _ = stdin.write_all(reply).and_then(|()| stdin.flush());
                 }
+            } else if text.contains("[y/N]:") {
+                decline_note = Some(
+                    "declined join confirmation: child emitted an unrecognized `[y/N]:` prompt without a parseable master key fingerprint"
+                        .to_string(),
+                );
+                if let Some(mut stdin) = child_stdin.take() {
+                    let _ = stdin.write_all(b"n\n").and_then(|()| stdin.flush());
+                }
             }
         }
     }
@@ -1025,7 +1039,7 @@ pub fn run_join_with_invite_file_and_confirm(
             invite_path.display()
         )
     })?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    if is_symlink_or_reparse_point(&meta) || !meta.is_file() {
         return Err(format!(
             "refusing non-regular or symlinked invite file {}",
             invite_path.display()

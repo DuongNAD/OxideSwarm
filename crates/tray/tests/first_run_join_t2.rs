@@ -25,6 +25,26 @@ fn fake_join_helper() {
     if let Ok(args_file) = std::env::var(FAKE_JOIN_ARGS_FILE_ENV) {
         fs::write(args_file, args.join("\n")).expect("write args file");
     }
+    if mode == "v3_confirm_unparseable_prompt" {
+        let stdin = std::io::stdin();
+        let mut reader = stdin.lock();
+        let mut line1 = String::new();
+        let _ = reader.read_line(&mut line1);
+        print!("Unexpected confirmation prompt without fingerprint [y/N]: ");
+        let _ = std::io::stdout().flush();
+        let mut line2 = String::new();
+        let n = reader.read_line(&mut line2).unwrap_or(0);
+        if n > 0 && line2.trim().eq_ignore_ascii_case("y") {
+            let ox_home = PathBuf::from(
+                std::env::var("OXIDESWARM_HOME").expect("OXIDESWARM_HOME must be set"),
+            );
+            fs::create_dir_all(&ox_home).expect("create ox_home");
+            fs::write(ox_home.join("node.key"), "should-not-be-written\n").expect("write node.key");
+            std::process::exit(0);
+        }
+        eprintln!("Unrecognized prompt declined cleanly.");
+        std::process::exit(1);
+    }
     if mode == "v3_confirm_prompt" {
         let stdin = std::io::stdin();
         let mut reader = stdin.lock();
@@ -468,4 +488,33 @@ fn v3_usb_kit_streams_fingerprint_confirmation_when_expected_fingerprint_matches
     .expect("v3 stdin invite confirmation must succeed when fingerprint matches");
     assert_eq!(outcome.kind, JoinInputKind::Invite);
     assert!(detect_membership_in(Some(&ox_home_invite), &[], false).joined);
+}
+
+#[test]
+fn v3_unrecognized_confirmation_prompt_declines_without_deadlock() {
+    let tmp = TempDirGuard::new("oxideswarm_tray_join_v3_unparseable_");
+    let ox_home = tmp.path().join("oxhome");
+    let args_out = tmp.path().join("argv.txt");
+    let stdin_out = tmp.path().join("stdin.txt");
+    let (inv_tok, _) = RedactedToken::parse("oxs1-invite:V3_TEST_SECRET.deadbeef").unwrap();
+    let cfg = fake_join_exec_config(
+        &ox_home,
+        "v3_confirm_unparseable_prompt",
+        &args_out,
+        &stdin_out,
+    );
+    let err = run_join_with_token_and_confirm(
+        &cfg,
+        &inv_tok,
+        &JoinConfirmMode::ExpectedFingerprint("03bb-5a72-005f-b1e0".to_string()),
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("unrecognized `[y/N]:` prompt"),
+        "expected fail-closed unrecognized-prompt error, got: {err}"
+    );
+    assert!(
+        !detect_membership_in(Some(&ox_home), &[], false).joined,
+        "declined unrecognized prompt must not write cluster credentials"
+    );
 }
