@@ -195,3 +195,8 @@ that NET-9b does not add: until a follow-up item does, macOS always answers "can
   hand-back at session start). `doctor` reports a probe refused by a paused worker as a warning.
   `--hold-ends-tasks` and the limit keys other than `no_gpu_tasks` are stored, not enforced: that is
   NET-9b (#481).
+- 2026-12-02: BUG-44: a locally held or idle-paused worker proactively announces its paused/held state on
+  connect and state transitions via `WorkerMessage::TaskResult` with `TaskId(Uuid::nil())` and
+  `Task rejected by worker: paused: <reason>` (zero wire change, Protocol 10); the master calls
+  `refresh_pause_holdback` (`state:paused`) without touching the task queue or escalating refusal backoff,
+  so `doctor` softens to `WARN` immediately without waiting for a pinned probe timeout.
