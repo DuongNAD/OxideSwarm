@@ -1,13 +1,16 @@
 //! Cross-platform tray runner, native menu wiring (`tray-icon` + `muda`), and backend loop.
 
 use crate::control::ControlClient;
-use crate::fullscreen::{probe_fullscreen, FullscreenAction, FullscreenGuard};
+use crate::fullscreen::{
+    probe_fullscreen, FullscreenAction, FullscreenGuard, FULLSCREEN_PAUSE_REASON,
+};
 use crate::launchd::LaunchdConfig;
 use crate::state::{
     check_first_task_notice, derive_view, pause_until_1h_ms, validate_dashboard_url,
     ControlPollState, MenuViewModel, SupervisorPhase,
 };
 use crate::supervisor::{SupervisorConfig, WorkerSupervisor};
+use rusty_grid_worker::control::{WorkerControlState, WorkerLimitsConfig};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -83,6 +86,53 @@ fn current_epoch_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// Returns `true` when disabling the fullscreen guard should immediately resume the worker
+/// because the worker is currently paused by the fullscreen guard (never resumes manual pauses
+/// or automatic contributor-limit holds).
+pub fn should_resume_on_guard_disable(
+    poll_state: &ControlPollState,
+    legacy_fallback: bool,
+) -> bool {
+    if legacy_fallback {
+        return false;
+    }
+    matches!(
+        poll_state,
+        ControlPollState::Connected(snap)
+            if snap.state == WorkerControlState::Paused
+                && snap.reason.as_deref() == Some(FULLSCREEN_PAUSE_REASON)
+    )
+}
+
+/// Returns whether a tray Limits submenu preset choice matches the worker's active limits.
+pub fn limit_choice_is_checked(choice_id: &str, limits: &WorkerLimitsConfig) -> bool {
+    match choice_id {
+        "cpu_none" => limits.local_max_cpu_pct.is_none(),
+        "cpu_25" => limits.local_max_cpu_pct == Some(25),
+        "cpu_50" => limits.local_max_cpu_pct == Some(50),
+        "cpu_75" => limits.local_max_cpu_pct == Some(75),
+        "cpu_90" => limits.local_max_cpu_pct == Some(90),
+        "hours_all" => limits.hours.is_none(),
+        "hours_night" => limits.hours.as_deref() == Some("22:00-07:00"),
+        "hours_offwork" => limits.hours.as_deref() == Some("18:00-08:00"),
+        "hours_day" => limits.hours.as_deref() == Some("09:00-17:00"),
+        "cap_none" => limits.max_task_hours_per_day.is_none(),
+        "cap_2" => limits
+            .max_task_hours_per_day
+            .is_some_and(|h| (h - 2.0).abs() < 1e-6),
+        "cap_4" => limits
+            .max_task_hours_per_day
+            .is_some_and(|h| (h - 4.0).abs() < 1e-6),
+        "cap_8" => limits
+            .max_task_hours_per_day
+            .is_some_and(|h| (h - 8.0).abs() < 1e-6),
+        "cap_12" => limits
+            .max_task_hours_per_day
+            .is_some_and(|h| (h - 12.0).abs() < 1e-6),
+        _ => false,
+    }
 }
 
 /// Runs the tray app until the user quits or an interrupt signal arrives.
@@ -245,6 +295,20 @@ impl<'a> BackendState<'a> {
                 self.guard.enabled = !self.guard.enabled;
                 if !self.guard.enabled {
                     self.guard.reset();
+                    if should_resume_on_guard_disable(&self.poll_state, self.legacy_fallback) {
+                        if let Some(client) = &self.config.control_endpoint {
+                            match client.resume().await {
+                                Ok(snap) => {
+                                    self.poll_state = ControlPollState::Connected(Box::new(snap));
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        "resume after disabling fullscreen guard failed: {err}"
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
             }
             TrayCommand::ToggleLaunchAtLogin => {
@@ -479,7 +543,7 @@ fn run_platform_ui(
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 mod native_ui {
-    use super::TrayCommand;
+    use super::{limit_choice_is_checked, TrayCommand};
     use crate::state::{render_icon_rgba, MenuViewModel, TrayIconState};
     use muda::{CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
     use std::sync::mpsc;
@@ -527,6 +591,7 @@ mod native_ui {
         fullscreen_pause: CheckMenuItem,
         pause_battery: CheckMenuItem,
         pause_metered: CheckMenuItem,
+        limit_choices: Vec<(&'static str, CheckMenuItem)>,
         open_dashboard: MenuItem,
         #[cfg(target_os = "macos")]
         launch_at_login: Option<CheckMenuItem>,
@@ -582,11 +647,41 @@ mod native_ui {
             None,
         );
 
-        let cpu_none = MenuItem::with_id("cpu_none", "No limit", true, None);
-        let cpu_25 = MenuItem::with_id("cpu_25", "25%", true, None);
-        let cpu_50 = MenuItem::with_id("cpu_50", "50%", true, None);
-        let cpu_75 = MenuItem::with_id("cpu_75", "75%", true, None);
-        let cpu_90 = MenuItem::with_id("cpu_90", "90%", true, None);
+        let cpu_none = CheckMenuItem::with_id(
+            "cpu_none",
+            "No limit",
+            initial.limits_enabled,
+            limit_choice_is_checked("cpu_none", &initial.limits),
+            None,
+        );
+        let cpu_25 = CheckMenuItem::with_id(
+            "cpu_25",
+            "25%",
+            initial.limits_enabled,
+            limit_choice_is_checked("cpu_25", &initial.limits),
+            None,
+        );
+        let cpu_50 = CheckMenuItem::with_id(
+            "cpu_50",
+            "50%",
+            initial.limits_enabled,
+            limit_choice_is_checked("cpu_50", &initial.limits),
+            None,
+        );
+        let cpu_75 = CheckMenuItem::with_id(
+            "cpu_75",
+            "75%",
+            initial.limits_enabled,
+            limit_choice_is_checked("cpu_75", &initial.limits),
+            None,
+        );
+        let cpu_90 = CheckMenuItem::with_id(
+            "cpu_90",
+            "90%",
+            initial.limits_enabled,
+            limit_choice_is_checked("cpu_90", &initial.limits),
+            None,
+        );
         let cpu_menu = Submenu::with_items(
             "CPU limit",
             true,
@@ -594,22 +689,93 @@ mod native_ui {
         )
         .map_err(|e| format!("failed to create CPU limit submenu: {e}"))?;
 
-        let h_all = MenuItem::with_id("hours_all", "Always (any hour)", true, None);
-        let h_night = MenuItem::with_id("hours_night", "Overnight (22:00-07:00)", true, None);
-        let h_off = MenuItem::with_id("hours_offwork", "Off-work (18:00-08:00)", true, None);
-        let h_day = MenuItem::with_id("hours_day", "Daytime (09:00-17:00)", true, None);
+        let h_all = CheckMenuItem::with_id(
+            "hours_all",
+            "Always (any hour)",
+            initial.limits_enabled,
+            limit_choice_is_checked("hours_all", &initial.limits),
+            None,
+        );
+        let h_night = CheckMenuItem::with_id(
+            "hours_night",
+            "Overnight (22:00-07:00)",
+            initial.limits_enabled,
+            limit_choice_is_checked("hours_night", &initial.limits),
+            None,
+        );
+        let h_off = CheckMenuItem::with_id(
+            "hours_offwork",
+            "Off-work (18:00-08:00)",
+            initial.limits_enabled,
+            limit_choice_is_checked("hours_offwork", &initial.limits),
+            None,
+        );
+        let h_day = CheckMenuItem::with_id(
+            "hours_day",
+            "Daytime (09:00-17:00)",
+            initial.limits_enabled,
+            limit_choice_is_checked("hours_day", &initial.limits),
+            None,
+        );
         let hours_menu =
             Submenu::with_items("Allowed hours", true, &[&h_all, &h_night, &h_off, &h_day])
                 .map_err(|e| format!("failed to create Allowed hours submenu: {e}"))?;
 
-        let c_none = MenuItem::with_id("cap_none", "Unlimited", true, None);
-        let c_2 = MenuItem::with_id("cap_2", "2 hours/day", true, None);
-        let c_4 = MenuItem::with_id("cap_4", "4 hours/day", true, None);
-        let c_8 = MenuItem::with_id("cap_8", "8 hours/day", true, None);
-        let c_12 = MenuItem::with_id("cap_12", "12 hours/day", true, None);
+        let c_none = CheckMenuItem::with_id(
+            "cap_none",
+            "Unlimited",
+            initial.limits_enabled,
+            limit_choice_is_checked("cap_none", &initial.limits),
+            None,
+        );
+        let c_2 = CheckMenuItem::with_id(
+            "cap_2",
+            "2 hours/day",
+            initial.limits_enabled,
+            limit_choice_is_checked("cap_2", &initial.limits),
+            None,
+        );
+        let c_4 = CheckMenuItem::with_id(
+            "cap_4",
+            "4 hours/day",
+            initial.limits_enabled,
+            limit_choice_is_checked("cap_4", &initial.limits),
+            None,
+        );
+        let c_8 = CheckMenuItem::with_id(
+            "cap_8",
+            "8 hours/day",
+            initial.limits_enabled,
+            limit_choice_is_checked("cap_8", &initial.limits),
+            None,
+        );
+        let c_12 = CheckMenuItem::with_id(
+            "cap_12",
+            "12 hours/day",
+            initial.limits_enabled,
+            limit_choice_is_checked("cap_12", &initial.limits),
+            None,
+        );
         let cap_menu =
             Submenu::with_items("Daily task cap", true, &[&c_none, &c_2, &c_4, &c_8, &c_12])
                 .map_err(|e| format!("failed to create Daily task cap submenu: {e}"))?;
+
+        let limit_choices = vec![
+            ("cpu_none", cpu_none),
+            ("cpu_25", cpu_25),
+            ("cpu_50", cpu_50),
+            ("cpu_75", cpu_75),
+            ("cpu_90", cpu_90),
+            ("hours_all", h_all),
+            ("hours_night", h_night),
+            ("hours_offwork", h_off),
+            ("hours_day", h_day),
+            ("cap_none", c_none),
+            ("cap_2", c_2),
+            ("cap_4", c_4),
+            ("cap_8", c_8),
+            ("cap_12", c_12),
+        ];
 
         let sep_limits = PredefinedMenuItem::separator();
         let limits_submenu = Submenu::with_items(
@@ -680,6 +846,7 @@ mod native_ui {
                 fullscreen_pause,
                 pause_battery,
                 pause_metered,
+                limit_choices,
                 open_dashboard,
                 #[cfg(target_os = "macos")]
                 launch_at_login,
@@ -718,6 +885,10 @@ mod native_ui {
         handles
             .pause_metered
             .set_checked(view.limits.no_tasks_on_metered == Some(true));
+        for (choice_id, item) in &handles.limit_choices {
+            item.set_enabled(view.limits_enabled);
+            item.set_checked(limit_choice_is_checked(choice_id, &view.limits));
+        }
         handles
             .open_dashboard
             .set_enabled(view.dashboard_url.is_some());
@@ -972,5 +1143,104 @@ mod tests {
     async fn unix_shutdown_signal_handler_registers_cleanly() {
         let sig = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate());
         assert!(sig.is_ok(), "SIGTERM handler should register cleanly");
+    }
+
+    #[test]
+    fn should_resume_on_guard_disable_targets_only_fullscreen_pause() {
+        use rusty_grid_worker::control::ControlStatusSnapshot;
+
+        let mk = |state: WorkerControlState, reason: Option<&str>| {
+            ControlPollState::Connected(Box::new(ControlStatusSnapshot {
+                worker_id: uuid::Uuid::nil(),
+                worker_name: "w".to_string(),
+                state,
+                paused_until_epoch_ms: None,
+                reason: reason.map(str::to_string),
+                detail: None,
+                no_gpu_tasks: false,
+                active_tasks: 0,
+                limits: WorkerLimitsConfig::default(),
+                config_path: None,
+                connected: Some(true),
+                link_kind: None,
+                last_error: None,
+                master_addr: None,
+                dashboard_url: None,
+                tasks_started: 0,
+                control_server_error: None,
+            }))
+        };
+
+        let fs_paused = mk(WorkerControlState::Paused, Some(FULLSCREEN_PAUSE_REASON));
+        assert!(should_resume_on_guard_disable(&fs_paused, false));
+        assert!(!should_resume_on_guard_disable(&fs_paused, true));
+
+        let manual = mk(
+            WorkerControlState::Paused,
+            Some("contributor paused worker"),
+        );
+        assert!(!should_resume_on_guard_disable(&manual, false));
+
+        let held = mk(WorkerControlState::Held, Some("on battery"));
+        assert!(!should_resume_on_guard_disable(&held, false));
+
+        let running = mk(WorkerControlState::Running, None);
+        assert!(!should_resume_on_guard_disable(&running, false));
+
+        assert!(!should_resume_on_guard_disable(
+            &ControlPollState::Pending,
+            false
+        ));
+    }
+
+    #[test]
+    fn limit_choice_is_checked_tracks_active_cpu_hours_and_daily_cap() {
+        let mut limits = WorkerLimitsConfig::default();
+        assert!(limit_choice_is_checked("cpu_none", &limits));
+        assert!(!limit_choice_is_checked("cpu_50", &limits));
+        assert!(limit_choice_is_checked("hours_all", &limits));
+        assert!(!limit_choice_is_checked("hours_night", &limits));
+        assert!(limit_choice_is_checked("cap_none", &limits));
+        assert!(!limit_choice_is_checked("cap_4", &limits));
+
+        limits.local_max_cpu_pct = Some(50);
+        limits.hours = Some("22:00-07:00".to_string());
+        limits.max_task_hours_per_day = Some(4.0);
+        assert!(!limit_choice_is_checked("cpu_none", &limits));
+        assert!(limit_choice_is_checked("cpu_50", &limits));
+        assert!(!limit_choice_is_checked("cpu_75", &limits));
+        assert!(!limit_choice_is_checked("hours_all", &limits));
+        assert!(limit_choice_is_checked("hours_night", &limits));
+        assert!(!limit_choice_is_checked("hours_day", &limits));
+        assert!(!limit_choice_is_checked("cap_none", &limits));
+        assert!(limit_choice_is_checked("cap_4", &limits));
+        assert!(!limit_choice_is_checked("cap_8", &limits));
+
+        // Custom values outside preset menu options leave all presets unchecked.
+        limits.local_max_cpu_pct = Some(60);
+        limits.hours = Some("mon-fri 19:00-06:00".to_string());
+        limits.max_task_hours_per_day = Some(3.5);
+        for id in [
+            "cpu_none",
+            "cpu_25",
+            "cpu_50",
+            "cpu_75",
+            "cpu_90",
+            "hours_all",
+            "hours_night",
+            "hours_offwork",
+            "hours_day",
+            "cap_none",
+            "cap_2",
+            "cap_4",
+            "cap_8",
+            "cap_12",
+            "unknown_id",
+        ] {
+            assert!(
+                !limit_choice_is_checked(id, &limits),
+                "{id} should be false"
+            );
+        }
     }
 }

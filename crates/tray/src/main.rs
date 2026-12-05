@@ -139,7 +139,41 @@ fn forward_control_flags(
     }
 }
 
-fn run_status_once(client: Option<&ControlClient>, json_out: bool) -> ExitCode {
+fn build_status_payload(
+    snap: &rusty_grid_worker::control::ControlStatusSnapshot,
+    fullscreen_guard_enabled: bool,
+) -> (oxideswarm_tray::state::MenuViewModel, serde_json::Value) {
+    let view = derive_view(
+        &ControlPollState::Connected(Box::new(snap.clone())),
+        &SupervisorPhase::External,
+        fullscreen_guard_enabled,
+        false,
+    );
+    let mut payload = serde_json::to_value(snap).unwrap_or_default();
+    if let Some(obj) = payload.as_object_mut() {
+        if let Ok(icon_val) = serde_json::to_value(view.icon_state) {
+            obj.insert("icon_state".to_string(), icon_val);
+        }
+        obj.insert(
+            "macos_title".to_string(),
+            serde_json::Value::String(view.macos_title.clone()),
+        );
+        obj.insert(
+            "status_line".to_string(),
+            serde_json::Value::String(view.status_line.clone()),
+        );
+        if let Ok(view_val) = serde_json::to_value(&view) {
+            obj.insert("view".to_string(), view_val);
+        }
+    }
+    (view, payload)
+}
+
+fn run_status_once(
+    client: Option<&ControlClient>,
+    json_out: bool,
+    fullscreen_guard_enabled: bool,
+) -> ExitCode {
     let Some(client) = client else {
         eprintln!("could not resolve local worker control endpoint");
         return ExitCode::from(1);
@@ -156,30 +190,8 @@ fn run_status_once(client: Option<&ControlClient>, json_out: bool) -> ExitCode {
     };
     match rt.block_on(client.poll_status()) {
         Ok(snap) => {
-            let view = derive_view(
-                &ControlPollState::Connected(Box::new(snap.clone())),
-                &SupervisorPhase::External,
-                false,
-                false,
-            );
+            let (view, payload) = build_status_payload(&snap, fullscreen_guard_enabled);
             if json_out {
-                let mut payload = serde_json::to_value(&snap).unwrap_or_default();
-                if let Some(obj) = payload.as_object_mut() {
-                    if let Ok(icon_val) = serde_json::to_value(view.icon_state) {
-                        obj.insert("icon_state".to_string(), icon_val);
-                    }
-                    obj.insert(
-                        "macos_title".to_string(),
-                        serde_json::Value::String(view.macos_title.clone()),
-                    );
-                    obj.insert(
-                        "status_line".to_string(),
-                        serde_json::Value::String(view.status_line.clone()),
-                    );
-                    if let Ok(view_val) = serde_json::to_value(&view) {
-                        obj.insert("view".to_string(), view_val);
-                    }
-                }
                 match serde_json::to_string_pretty(&payload) {
                     Ok(body) => println!("{body}"),
                     Err(err) => {
@@ -281,7 +293,7 @@ fn main() -> ExitCode {
     let client = ControlClient::resolve(cli.control_socket.as_deref(), cli.name.as_deref());
 
     if cli.status {
-        return run_status_once(client.as_ref(), cli.json);
+        return run_status_once(client.as_ref(), cli.json, !cli.no_fullscreen_pause);
     }
 
     let supervisor = if cli.no_spawn {
@@ -341,5 +353,39 @@ mod tests {
         let mut existing = vec!["--name=already".to_string()];
         forward_control_flags(&mut existing, Some("rig-1"), None);
         assert_eq!(existing, vec!["--name=already"]);
+    }
+
+    #[test]
+    fn status_payload_reflects_fullscreen_guard_flag() {
+        use rusty_grid_worker::control::{
+            ControlStatusSnapshot, WorkerControlState, WorkerLimitsConfig,
+        };
+        let snap = ControlStatusSnapshot {
+            worker_id: uuid::Uuid::nil(),
+            worker_name: "win2-tray".to_string(),
+            state: WorkerControlState::Running,
+            paused_until_epoch_ms: None,
+            reason: None,
+            detail: None,
+            no_gpu_tasks: false,
+            active_tasks: 0,
+            limits: WorkerLimitsConfig::default(),
+            config_path: None,
+            connected: Some(true),
+            link_kind: None,
+            last_error: None,
+            master_addr: Some("127.0.0.1:8088".to_string()),
+            dashboard_url: Some("http://127.0.0.1:8080".to_string()),
+            tasks_started: 0,
+            control_server_error: None,
+        };
+
+        let (view_on, payload_on) = build_status_payload(&snap, true);
+        assert!(view_on.fullscreen_guard_enabled);
+        assert_eq!(payload_on["view"]["fullscreen_guard_enabled"], true);
+
+        let (view_off, payload_off) = build_status_payload(&snap, false);
+        assert!(!view_off.fullscreen_guard_enabled);
+        assert_eq!(payload_off["view"]["fullscreen_guard_enabled"], false);
     }
 }
