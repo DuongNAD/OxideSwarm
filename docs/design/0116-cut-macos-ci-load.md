@@ -1,7 +1,7 @@
 # 0116: Cut macOS CI load with docs filtering, release target gating, and script-job folding
 
-Status: Draft
-Created: 2026-12-02    Updated: 2026-12-02
+Status: Implemented (CI-2 merged in pull request 540; cut-a-release.md synced in pull request 557)
+Created: 2026-12-02    Updated: 2026-12-05
 
 ## Summary
 
@@ -100,8 +100,11 @@ Note: `CI-1` closed in pull request 306 (design 0088), so the coordinator's 2026
 
 | ID | Item | Files | Done when | Status |
 |---|---|---|---|---|
-| CI-2 | Cut macOS CI load: docs-only path filter, `release.yml` darwin PR gate, fold `launcher scripts (macos-latest)` into `agent bridge (macos-latest)`, aggregate `ci required` check | `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `scripts/ci_changes.py`, `tests/test_ci_changes.py`, `docs/design/0116-cut-macos-ci-load.md`, `docs/README.md`, `CHANGELOG.md` | `test_ci_changes.py` and existing CI contract tests pass locally, PR CI passes, and branch protection switches to `ci required` | Draft |
+| CI-2 | Cut macOS CI load: docs-only path filter, `release.yml` darwin PR gate, fold `launcher scripts (macos-latest)` into `agent bridge (macos-latest)`, aggregate `ci required` check | `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `scripts/ci_changes.py`, `tests/test_ci_changes.py`, `docs/design/0116-cut-macos-ci-load.md`, `docs/README.md`, `CHANGELOG.md` | `test_ci_changes.py` and existing CI contract tests pass locally, PR CI passes, and branch protection switches to `ci required` | Implemented (PR 540) |
 
 ## Status log
 
 - 2026-12-02: Drafted design 0116 and implemented `CI-2` (`agent-mac-ag`, `DAY_2026-12-03-queue.md` `M1`).
+- 2026-12-05: Status sync on `master` (`0e3f581c`): `CI-2` merged in pull request 540 (`7e4c7eef`), branch
+  protection switched to `ci required`, and `docs/guides/cut-a-release.md` aligned in pull request 557
+  (`0e3f581c`).
