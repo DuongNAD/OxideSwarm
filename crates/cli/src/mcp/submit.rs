@@ -20,6 +20,121 @@ use super::{
 /// Maximum subdirectory nesting depth inspected when validating MCP staged directories.
 const MAX_DIR_TREE_DEPTH: usize = 64;
 
+/// Default upper bound for blob uploads/downloads performed inside MCP `submit`.
+const DEFAULT_MCP_BLOB_TRANSFER_TIMEOUT: Duration = Duration::from_secs(300);
+
+async fn connect_blob_bounded(
+    target_addr: &str,
+    secret: Option<&rusty_grid_core::cluster_auth::ClusterSecret>,
+    ctx: &mut ToolCallContext,
+    task_id: rusty_grid_core::task::TaskId,
+    connect_timeout: Duration,
+    kind: &str,
+) -> Result<crate::blobs::BlobConnection, ToolCallResult> {
+    if ctx.is_cancelled() {
+        ctx.aborted_by_cancel = true;
+        return Err(ToolCallResult::error(format!(
+            "Task {task_id} cancelled by client"
+        )));
+    }
+    let mut cancel_rx = ctx.cancel_rx.clone();
+    let mut cancel_closed = false;
+    let connect_fut = tokio::time::timeout(
+        connect_timeout,
+        crate::blobs::BlobConnection::connect(target_addr, secret),
+    );
+    tokio::pin!(connect_fut);
+    loop {
+        if *cancel_rx.borrow() {
+            ctx.aborted_by_cancel = true;
+            return Err(ToolCallResult::error(format!(
+                "Task {task_id} cancelled by client"
+            )));
+        }
+        tokio::select! {
+            biased;
+            res = cancel_rx.changed(), if !cancel_closed => {
+                if res.is_err() {
+                    cancel_closed = true;
+                    continue;
+                }
+                if *cancel_rx.borrow() {
+                    ctx.aborted_by_cancel = true;
+                    return Err(ToolCallResult::error(format!(
+                        "Task {task_id} cancelled by client"
+                    )));
+                }
+            }
+            res = &mut connect_fut => {
+                return match res {
+                    Ok(Ok(conn)) => Ok(conn),
+                    Ok(Err(e)) => Err(ToolCallResult::error(format!(
+                        "Failed to connect to Master for {kind}: {e}"
+                    ))),
+                    Err(_) => Err(ToolCallResult::error(format!(
+                        "Timed out connecting to Master at {target_addr} for {kind}"
+                    ))),
+                };
+            }
+        }
+    }
+}
+
+async fn upload_blobs_bounded(
+    conn: &crate::blobs::BlobConnection,
+    prepared: &crate::blobs::PreparedInputs,
+    ctx: &mut ToolCallContext,
+    task_id: rusty_grid_core::task::TaskId,
+    upload_deadline: tokio::time::Instant,
+    kind: &str,
+) -> Result<crate::blobs::UploadReport, ToolCallResult> {
+    if ctx.is_cancelled() {
+        ctx.aborted_by_cancel = true;
+        return Err(ToolCallResult::error(format!(
+            "Task {task_id} cancelled by client"
+        )));
+    }
+    let mut cancel_rx = ctx.cancel_rx.clone();
+    let mut cancel_closed = false;
+    let upload_fut =
+        tokio::time::timeout_at(upload_deadline, crate::blobs::upload_inputs(conn, prepared));
+    tokio::pin!(upload_fut);
+    loop {
+        if *cancel_rx.borrow() {
+            ctx.aborted_by_cancel = true;
+            return Err(ToolCallResult::error(format!(
+                "Task {task_id} cancelled by client"
+            )));
+        }
+        tokio::select! {
+            biased;
+            res = cancel_rx.changed(), if !cancel_closed => {
+                if res.is_err() {
+                    cancel_closed = true;
+                    continue;
+                }
+                if *cancel_rx.borrow() {
+                    ctx.aborted_by_cancel = true;
+                    return Err(ToolCallResult::error(format!(
+                        "Task {task_id} cancelled by client"
+                    )));
+                }
+            }
+            res = &mut upload_fut => {
+                return match res {
+                    Ok(Ok(report)) => Ok(report),
+                    Ok(Err(e)) => Err(ToolCallResult::error(format!(
+                        "Failed to upload {kind}: {e}"
+                    ))),
+                    Err(_) => Err(ToolCallResult::error(format!(
+                        "Timed out uploading {kind} to Master"
+                    ))),
+                };
+            }
+        }
+    }
+}
+
 fn is_link_or_reparse(meta: &std::fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
         return true;
@@ -336,13 +451,17 @@ pub fn prepare_mcp_output_dir_in_dir(
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        std::fs::create_dir(&cur).map_err(|e| {
-                            format!(
-                                "output_dir '{}': cannot create directory '{}': {e}",
-                                out_path.display(),
-                                cur.display()
-                            )
-                        })?;
+                        match std::fs::create_dir(&cur) {
+                            Ok(()) => {}
+                            Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {}
+                            Err(ce) => {
+                                return Err(format!(
+                                    "output_dir '{}': cannot create directory '{}': {ce}",
+                                    out_path.display(),
+                                    cur.display()
+                                ));
+                            }
+                        }
                         let meta = std::fs::symlink_metadata(&cur)
                             .map_err(|e| format!("output_dir '{}': {e}", out_path.display()))?;
                         if is_link_or_reparse(&meta) || !meta.is_dir() {
@@ -556,9 +675,19 @@ pub(super) async fn format_completed_task_result_with_start(
                 ))
             }
         };
-        let out_dir = match prepare_mcp_output_dir_in_dir(&cwd, out_dir_str) {
-            Ok(dir) => dir,
-            Err(e) => return ToolCallResult::error(format!("Output directory error: {e}")),
+        let out_dir_owned = out_dir_str.to_string();
+        let out_dir = match tokio::task::spawn_blocking(move || {
+            prepare_mcp_output_dir_in_dir(&cwd, &out_dir_owned)
+        })
+        .await
+        {
+            Ok(Ok(dir)) => dir,
+            Ok(Err(e)) => return ToolCallResult::error(format!("Output directory error: {e}")),
+            Err(e) => {
+                return ToolCallResult::error(format!(
+                    "Output directory preparation task failed: {e}"
+                ))
+            }
         };
         if !result.outputs.is_empty() {
             let target_addr = match state.resolve_target_addr().await {
@@ -583,24 +712,46 @@ pub(super) async fn format_completed_task_result_with_start(
                     ))
                 }
             };
-            let dl_res = crate::blobs::download_outputs(&conn, &result.outputs, &out_dir).await;
+            let dl_res = tokio::time::timeout(
+                DEFAULT_MCP_BLOB_TRANSFER_TIMEOUT,
+                crate::blobs::download_outputs(&conn, &result.outputs, &out_dir),
+            )
+            .await;
             conn.close().await;
             match dl_res {
-                Ok(paths) => saved_outputs = Some(paths),
-                Err(e) => {
+                Ok(Ok(paths)) => saved_outputs = Some(paths),
+                Ok(Err(e)) => {
                     return ToolCallResult::error(format!(
                         "Failed to download output files to '{}': {e}",
+                        out_dir.display()
+                    ))
+                }
+                Err(_) => {
+                    return ToolCallResult::error(format!(
+                        "Timed out downloading output files to '{}'",
                         out_dir.display()
                     ))
                 }
             }
         }
         if !result.artifacts.is_empty() {
-            match save_output_artifacts(&result.artifacts, &out_dir) {
-                Ok(paths) => saved_artifacts = Some(paths),
-                Err(e) => {
+            let artifacts = result.artifacts.clone();
+            let out_dir_clone = out_dir.clone();
+            match tokio::task::spawn_blocking(move || {
+                save_output_artifacts(&artifacts, &out_dir_clone)
+            })
+            .await
+            {
+                Ok(Ok(paths)) => saved_artifacts = Some(paths),
+                Ok(Err(e)) => {
                     return ToolCallResult::error(format!(
                         "Failed to save output artifacts to '{}': {e}",
+                        out_dir.display()
+                    ))
+                }
+                Err(e) => {
+                    return ToolCallResult::error(format!(
+                        "Output artifact save task failed for '{}': {e}",
                         out_dir.display()
                     ))
                 }
@@ -957,8 +1108,19 @@ pub(super) async fn tool_submit(
                 ))
             }
         };
-        if let Err(e) = prepare_mcp_output_dir_in_dir(&cwd, out_dir_str) {
-            return ToolCallResult::error(format!("Output directory error: {e}"));
+        let out_dir_owned = out_dir_str.to_string();
+        match tokio::task::spawn_blocking(move || {
+            prepare_mcp_output_dir_in_dir(&cwd, &out_dir_owned)
+        })
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => return ToolCallResult::error(format!("Output directory error: {e}")),
+            Err(e) => {
+                return ToolCallResult::error(format!(
+                    "Output directory preparation task failed: {e}"
+                ))
+            }
         }
     }
 
@@ -1168,53 +1330,65 @@ pub(super) async fn tool_submit(
 
     let blob_connect_timeout =
         Duration::from_secs(wait_secs.max(1)).min(DEFAULT_MASTER_RPC_TIMEOUT);
+    let upload_timeout = if explicit_wait_secs.is_some() {
+        Duration::from_secs(wait_secs.max(1))
+    } else {
+        Duration::from_secs(wait_secs).max(DEFAULT_MCP_BLOB_TRANSFER_TIMEOUT)
+    };
+    let upload_deadline = crate::matrix::safe_deadline(upload_timeout);
 
     if !prepared_inputs.inputs.is_empty() {
-        let conn = match tokio::time::timeout(
+        let conn = match connect_blob_bounded(
+            &target_addr,
+            state.secret.as_ref(),
+            ctx,
+            task_id,
             blob_connect_timeout,
-            crate::blobs::BlobConnection::connect(&target_addr, state.secret.as_ref()),
+            "input blob upload",
         )
         .await
         {
-            Ok(Ok(c)) => c,
-            Ok(Err(e)) => {
-                return ToolCallResult::error(format!(
-                    "Failed to connect to Master for input blob upload: {e}"
-                ))
-            }
-            Err(_) => {
-                return ToolCallResult::error(format!(
-                    "Timed out connecting to Master at {target_addr} for input blob upload"
-                ))
-            }
+            Ok(c) => c,
+            Err(err_res) => return err_res,
         };
-        let up_res = crate::blobs::upload_inputs(&conn, &prepared_inputs).await;
+        let up_res = upload_blobs_bounded(
+            &conn,
+            &prepared_inputs,
+            ctx,
+            task_id,
+            upload_deadline,
+            "input files",
+        )
+        .await;
         conn.close().await;
-        if let Err(e) = up_res {
-            return ToolCallResult::error(format!("Failed to upload input files: {e}"));
+        if let Err(err_res) = up_res {
+            return err_res;
         }
     }
 
     if let Some(ref uploads) = ws_uploads {
-        let conn = match tokio::time::timeout(
+        let conn = match connect_blob_bounded(
+            &target_addr,
+            state.secret.as_ref(),
+            ctx,
+            task_id,
             blob_connect_timeout,
-            crate::blobs::BlobConnection::connect(&target_addr, state.secret.as_ref()),
+            "workspace blob upload",
         )
         .await
         {
-            Ok(Ok(c)) => c,
-            Ok(Err(e)) => {
-                return ToolCallResult::error(format!(
-                    "Failed to connect to Master for workspace blob upload: {e}"
-                ))
-            }
-            Err(_) => {
-                return ToolCallResult::error(format!(
-                    "Timed out connecting to Master at {target_addr} for workspace blob upload"
-                ))
-            }
+            Ok(c) => c,
+            Err(err_res) => return err_res,
         };
-        let ws_up_res = crate::blobs::upload_inputs(&conn, uploads).await;
+        let ws_up_res = upload_blobs_bounded(
+            &conn,
+            uploads,
+            ctx,
+            task_id,
+            upload_deadline,
+            "workspace files",
+        )
+        .await;
         conn.close().await;
         match ws_up_res {
             Ok(stats) => {
@@ -1222,9 +1396,7 @@ pub(super) async fn tool_submit(
                     meta.uploaded_bytes = stats.bytes;
                 }
             }
-            Err(e) => {
-                return ToolCallResult::error(format!("Failed to upload workspace files: {e}"))
-            }
+            Err(err_res) => return err_res,
         }
     }
 
@@ -1261,6 +1433,7 @@ pub(super) async fn tool_submit(
             .send_msg_with_idle_timeout(&msg, submit_rpc_timeout)
             .await
         {
+            transport.close().await;
             return if matches!(e, rusty_grid_core::protocol::ProtocolError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::TimedOut)
             {
                 ToolCallResult::error(format!(
@@ -1282,6 +1455,7 @@ pub(super) async fn tool_submit(
         let mut cancel_rx = ctx.cancel_rx.clone();
         let mut cancel_closed = false;
         let mut progress_tick = tokio::time::interval(Duration::from_millis(500));
+        progress_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Skip immediate first tick since we already sent progress 0 above.
         progress_tick.tick().await;
         let mut step = 0u64;
@@ -1289,7 +1463,7 @@ pub(super) async fn tool_submit(
         let recv_outcome = loop {
             if *cancel_rx.borrow() {
                 ctx.aborted_by_cancel = true;
-                drop(transport);
+                transport.close().await;
                 let _ = state
                     .request_with_timeout(
                         &ClientMessage::CancelTask { task_id },
@@ -1308,7 +1482,7 @@ pub(super) async fn tool_submit(
                     }
                     if *cancel_rx.borrow() {
                         ctx.aborted_by_cancel = true;
-                        drop(transport);
+                        transport.close().await;
                         let _ = state
                             .request_with_timeout(
                                 &ClientMessage::CancelTask { task_id },
@@ -1325,17 +1499,18 @@ pub(super) async fn tool_submit(
                     break None;
                 }
                 _ = progress_tick.tick() => {
-                    step += 1;
+                    step = step.saturating_add(1);
                     ctx.send_progress(step, None, format!("Waiting for task {task_id}"));
                 }
             }
         };
+        transport.close().await;
 
         match recv_outcome {
             Some(Ok(Some(ClientResponse::TaskCompleted { result, .. }))) => {
                 ctx.send_progress(
-                    step + 1,
-                    Some(step + 1),
+                    step.saturating_add(1),
+                    Some(step.saturating_add(1)),
                     format!("Task {task_id} completed"),
                 );
                 let worker_id = result.worker_id;
@@ -1365,7 +1540,6 @@ pub(super) async fn tool_submit(
             }
             Some(Err(e)) => ToolCallResult::error(format!("Communication error: {e}")),
             None => {
-                drop(transport);
                 let (status_str, state_name) = match state
                     .request_with_timeout(
                         &ClientMessage::GetTaskStatus { task_id },
@@ -1673,5 +1847,91 @@ mod tests {
             .expect("./sub/./inside.txt must normalize to a valid sandbox destination");
         assert_eq!(prepared.inputs.len(), 1);
         assert_eq!(prepared.inputs[0].path, "sub/inside.txt");
+    }
+
+    #[tokio::test]
+    async fn tool_submit_honors_client_cancel_during_stalled_input_blob_upload() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Accept connection and stall forever without answering BlobRequest::Missing.
+        let _staller = tokio::spawn(async move {
+            if let Ok((_sock, _)) = listener.accept().await {
+                std::future::pending::<()>().await;
+            }
+        });
+
+        let state = McpState::new(addr.to_string(), None);
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let mut ctx = ToolCallContext {
+            cancel_rx,
+            ..ToolCallContext::default()
+        };
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = cancel_tx.send(true);
+        });
+
+        let args = json!({
+            "type": "command",
+            "command": "echo",
+            "args": ["hi"],
+            "files": ["Cargo.toml"],
+            "wait": false,
+            "wait_secs": 30
+        });
+        let res =
+            tokio::time::timeout(Duration::from_secs(2), tool_submit(&state, &args, &mut ctx))
+                .await
+                .expect(
+                    "tool_submit must not hang indefinitely when cancelled during stalled upload",
+                );
+        assert!(res.is_error);
+        assert!(ctx.aborted_by_cancel);
+        let ToolContent::Text { text } = &res.content[0];
+        assert!(
+            text.contains("cancelled"),
+            "expected cancellation error, got: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_blobs_bounded_honors_timeout_on_stalled_blob_connection() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _staller = tokio::spawn(async move {
+            if let Ok((_sock, _)) = listener.accept().await {
+                std::future::pending::<()>().await;
+            }
+        });
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let transport = rusty_grid_core::protocol::MessageTransport::new(
+            rusty_grid_core::transport::GridStream::Tcp(stream),
+        );
+        let conn = crate::blobs::BlobConnection::new(transport);
+        let temp = tempfile::tempdir().unwrap();
+        let fpath = temp.path().join("sample.txt");
+        std::fs::write(&fpath, b"hello").unwrap();
+        let prepared = crate::blobs::scan_input_paths(&[(fpath, Some("sample.txt".into()))])
+            .expect("scan sample input");
+
+        let mut ctx = ToolCallContext::default();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(60);
+        let err = upload_blobs_bounded(
+            &conn,
+            &prepared,
+            &mut ctx,
+            rusty_grid_core::task::TaskId::new(),
+            deadline,
+            "input files",
+        )
+        .await
+        .expect_err("stalled blob upload must time out at deadline");
+        conn.close().await;
+        assert!(err.is_error);
+        let ToolContent::Text { text } = &err.content[0];
+        assert!(
+            text.contains("Timed out uploading input files"),
+            "unexpected timeout error: {text}"
+        );
     }
 }
