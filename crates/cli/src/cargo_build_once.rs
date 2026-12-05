@@ -665,6 +665,22 @@ fn compute_rel_manifest_dir(cwd_canon: &Path, manifest_path: &str) -> String {
     }
 }
 
+fn run_output_retry_etxtbsy(cmd: &mut Command) -> std::io::Result<std::process::Output> {
+    let mut attempt = 0u32;
+    loop {
+        match cmd.output() {
+            Ok(out) => return Ok(out),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 5 =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10u64 << attempt));
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 fn cmd_build(cfg_path: &str) -> Result<(), String> {
     let raw = fs::read_to_string(cfg_path).map_err(|e| format!("read {cfg_path}: {e}"))?;
     let cfg = parse_json(&raw)?;
@@ -756,8 +772,7 @@ fn cmd_build(cfg_path: &str) -> Result<(), String> {
             .env("CARGO_MANIFEST_DIR", &work_dir)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let list_out = list_cmd
-            .output()
+        let list_out = run_output_retry_etxtbsy(&mut list_cmd)
             .map_err(|e| format!("run {} --list: {e}", abs_dest.display()))?;
         if !list_out.status.success() {
             return Err(format!(
@@ -878,7 +893,8 @@ fn cmd_run(plan_path: &str) -> Result<bool, String> {
                 .env("CARGO_MANIFEST_DIR", &work_dir)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
-            let out = cmd.output().map_err(|e| format!("exec {}: {e}", exe_path.display()))?;
+            let out = run_output_retry_etxtbsy(&mut cmd)
+                .map_err(|e| format!("exec {}: {e}", exe_path.display()))?;
             let elapsed = started.elapsed().as_secs_f64();
             let per_test = elapsed / (chunk.len().max(1) as f64);
 
