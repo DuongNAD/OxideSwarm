@@ -75,45 +75,88 @@ impl BlobClient {
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire) || self.outbound.is_closed()
     }
-}
 
-impl BlobChannel for BlobClient {
-    async fn call(&self, request: BlobRequest) -> Result<BlobReply, BlobError> {
+    async fn call_with_timeout(
+        &self,
+        request: BlobRequest,
+        timeout: Duration,
+    ) -> Result<BlobReply, BlobError> {
         let _permit =
             self.in_flight.acquire().await.map_err(|_| {
                 BlobError::Transport("the connection to the master ended".to_string())
             })?;
-        if self.closed.load(Ordering::Acquire) {
-            return Err(BlobError::Transport(
-                "the connection to the master ended".to_string(),
-            ));
-        }
         let request_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.pending().insert(request_id, tx);
+        // Check `closed` while holding `pending` so `close()` cannot clear the map between the
+        // check and `insert`, which would otherwise orphan the waiter until timeout.
+        {
+            let mut pending = self.pending();
+            if self.closed.load(Ordering::Acquire) {
+                return Err(BlobError::Transport(
+                    "the connection to the master ended".to_string(),
+                ));
+            }
+            pending.insert(request_id, tx);
+        }
+        let mut guard = PendingGuard {
+            client: self,
+            request_id,
+            active: true,
+        };
+        let deadline = tokio::time::Instant::now() + timeout;
         let message = WorkerMessage::BlobRequest {
             request_id,
             request,
         };
-        if self.outbound.send(message).await.is_err() {
-            self.pending().remove(&request_id);
-            return Err(BlobError::Transport(
-                "the connection to the master ended".to_string(),
-            ));
+        match tokio::time::timeout_at(deadline, self.outbound.send(message)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                return Err(BlobError::Transport(
+                    "the connection to the master ended".to_string(),
+                ));
+            }
+            Err(_) => {
+                return Err(BlobError::Transport(format!(
+                    "sending a blob request to the master timed out after {}s",
+                    timeout.as_secs()
+                )));
+            }
         }
-        match tokio::time::timeout(BLOB_REPLY_TIMEOUT, rx).await {
-            Ok(Ok(reply)) => Ok(reply),
+        match tokio::time::timeout_at(deadline, rx).await {
+            Ok(Ok(reply)) => {
+                guard.active = false;
+                Ok(reply)
+            }
             Ok(Err(_)) => Err(BlobError::Transport(
                 "the connection to the master ended".to_string(),
             )),
-            Err(_) => {
-                self.pending().remove(&request_id);
-                Err(BlobError::Transport(format!(
-                    "the master did not answer a blob request within {}s",
-                    BLOB_REPLY_TIMEOUT.as_secs()
-                )))
-            }
+            Err(_) => Err(BlobError::Transport(format!(
+                "the master did not answer a blob request within {}s",
+                timeout.as_secs()
+            ))),
         }
+    }
+}
+
+/// Removes an in-flight request id from `BlobClient::pending` on drop (cancellation, timeout, or
+/// send failure) so cancelled callers never leak entries in the session map.
+struct PendingGuard<'a> {
+    client: &'a BlobClient,
+    request_id: u64,
+    active: bool,
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.client.pending().remove(&self.request_id);
+        }
+    }
+}
+
+impl BlobChannel for BlobClient {
+    async fn call(&self, request: BlobRequest) -> Result<BlobReply, BlobError> {
+        self.call_with_timeout(request, BLOB_REPLY_TIMEOUT).await
     }
 }
 
@@ -126,17 +169,24 @@ pub async fn fetch_task_inputs(
     cache: &Arc<BlobCache>,
 ) -> Result<CachePin, String> {
     let mut pin = cache.pin([]);
-    let mut top: Vec<(BlobId, u64)> = task
-        .inputs
-        .iter()
-        .map(|input| match input.source {
-            InputSource::File { id, size, .. } => (id, size),
+    let mut top: Vec<(BlobId, u64)> = Vec::with_capacity(task.inputs.len() + 1);
+    for input in &task.inputs {
+        match input.source {
+            InputSource::File { id, size, .. } => top.push((id, size)),
             InputSource::Tree {
                 manifest,
                 manifest_size,
-            } => (manifest, manifest_size),
-        })
-        .collect();
+            } => {
+                if manifest_size > MAX_MANIFEST_BYTES {
+                    return Err(format!(
+                        "input '{}': directory manifest size ({manifest_size} bytes) exceeds limit ({MAX_MANIFEST_BYTES} bytes)",
+                        input.path
+                    ));
+                }
+                top.push((manifest, manifest_size));
+            }
+        }
+    }
     if let Some(ws) = &task.workspace {
         if let Some(WorkspaceSource::Tree {
             manifest,
@@ -243,11 +293,16 @@ async fn fetch_one(
     id: BlobId,
     size: u64,
 ) -> Result<u64, BlobError> {
+    let path = cache.temp_path();
+    let std_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
     let mut tmp = TempPartFile {
-        path: cache.temp_path(),
+        path,
         adopted: false,
     };
-    let mut file = tokio::fs::File::from_std(std::fs::File::create(&tmp.path)?);
+    let mut file = tokio::fs::File::from_std(std_file);
     let bytes = download_blob(client, id, Some(size), &mut file).await?;
     file.sync_all().await?;
     drop(file);
@@ -826,6 +881,90 @@ mod tests {
         assert_eq!(
             remaining_tmp, 0,
             "cancelling a fetch must remove its partial .part file from tmp/"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_call_removes_entry_from_pending_map() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let client = BlobClient::new(tx);
+
+        {
+            let mut fut = Box::pin(client.call(BlobRequest::Missing { ids: vec![] }));
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            let _ = std::future::Future::poll(fut.as_mut(), &mut cx);
+            assert!(
+                rx.try_recv().is_ok(),
+                "request should have been sent onto outbound channel"
+            );
+            // Dropping `fut` cancels the call before any reply arrives.
+        }
+
+        assert!(
+            client.pending().is_empty(),
+            "dropping an in-flight BlobClient::call must remove its pending waiter"
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_input_tree_manifest_rejected_before_downloading() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = BlobCache::open(dir.path(), 1 << 30).unwrap();
+        let blobs = Arc::new(Mutex::new(HashMap::new()));
+        let reads = Arc::new(AtomicU64::new(0));
+        let (tx, rx) = mpsc::channel(16);
+        let client = BlobClient::new(tx);
+        spawn_master(
+            rx,
+            Arc::clone(&client),
+            Arc::clone(&blobs),
+            Arc::clone(&reads),
+        );
+
+        let fake_id = BlobId::of(b"oversized-manifest");
+        let task = task_with(vec![TaskInput::tree(
+            "huge_dir",
+            fake_id,
+            MAX_MANIFEST_BYTES + 1,
+        )]);
+        let err = fetch_task_inputs(&task, Some(&client), &cache)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("exceeds limit"),
+            "expected manifest size limit error, got: {err}"
+        );
+        assert_eq!(
+            reads.load(Ordering::Relaxed),
+            0,
+            "worker must reject oversized input tree manifest before fetching from master"
+        );
+    }
+
+    #[tokio::test]
+    async fn outbound_send_backpressure_respects_timeout_and_cleans_pending() {
+        let (tx, _rx) = mpsc::channel(1);
+        // Fill the outbound queue so the next send blocks until timeout.
+        tx.try_send(WorkerMessage::BlobRequest {
+            request_id: 0,
+            request: BlobRequest::Missing { ids: vec![] },
+        })
+        .unwrap();
+        let client = BlobClient::new(tx);
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.call_with_timeout(
+                BlobRequest::Missing { ids: vec![] },
+                Duration::from_millis(50),
+            ),
+        )
+        .await
+        .expect("call_with_timeout must not hang past its timeout under send backpressure");
+        assert!(outcome.is_err());
+        assert!(
+            client.pending().is_empty(),
+            "timed-out outbound send must clean up its pending waiter"
         );
     }
 }
