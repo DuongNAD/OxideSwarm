@@ -246,6 +246,7 @@ Recounted on 2026-12-03 from the rows with TEAM-1, TEAM-2, and TEAM-3 Implemente
 Recounted on 2026-12-03 from the rows with TEAM-4 Implemented (pull request 484, after pull request 482): 319 items, 221 Implemented, 20 Partial and 78 Planned; 15 open items are In and 83 are Out.
 Recounted on 2026-12-03 from the rows with TEAM-5 Implemented (pull requests 483 and 485, after pull request 484): 319 items, 222 Implemented, 20 Partial and 77 Planned; 15 open items are In and 82 are Out.
 Recounted on 2026-12-04 from the rows with design 0112 (TRAY-1 to TRAY-4, pull request 469, after pull request 485): 323 items, 222 Implemented, 20 Partial and 81 Planned; 15 open items are In and 86 are Out.
+Recounted on 2026-12-04 from the rows with BUG-44 Implemented (pull request 526, after pull request 469): 324 items, 223 Implemented, 20 Partial and 81 Planned; 15 open items are In and 86 are Out.
 "Pull requests" lists them by number, "(open)" marks one
 that is not merged yet, and "(design)" marks a design record that builds nothing.
 "Line" places an open item against the stop line of
@@ -519,6 +520,7 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | BUG-40 | A worker that has only a P2P ticket falls back to TCP `127.0.0.1:8088` when the P2P dial fails | P2 | S |  |  | Implemented |  |  |
 | BUG-42 | Unix worker control socket path exceeds `SUN_LEN` when `TMPDIR` or `OXIDESWARM_HOME` is long | P2 | S |  | agent-mac-ag | Implemented |  |  |
 | BUG-43 | Windows worker with `--local-max-cpu-pct` boots into false `Held("host cpu above limit")` from `< 200 ms` `sysinfo` startup sample and unconsumed cached CPU | P1 | S | NET-9 |  | Implemented |  |  |
+| BUG-44 | Locally held or idle-paused worker stays `state:connected` on master until a task refusal, causing `doctor` to stall and exit 1 | P2 | S |  | agent-mac-ag | Implemented |  |  |
 | LV-4 | An inventory of `unsafe`, with comments, a lint and Miri | P2 | M |  |  | Implemented |  | 324, 330, 336, 337, 340, (design 0058) |
 | LV-15 | Release runbook, secret inventory and a second releaser | P2 | M | LV-5 | Yes | Partial | In | 351, (design 0058) |
 | LV-18 | Fuzz targets for the remaining parsers of untrusted bytes | P1 | M | LV-1 |  | Implemented |  | 326, 335, (design 0058) |
@@ -2312,6 +2314,11 @@ Every "Evidence" below was read on 2026-11-17 at `master` `16b2a38`, unless it s
   2 accounts and workflow-permissions skeleton table) and adds it to `docs/README.md`. Confirming
   holders in step 2, granting a second person merge/release rights (step 3), and proof run V3
   (step 4) stay with the owner.
+- **Note (2026-12-03):** Pull request 532 updated `docs/guides/cut-a-release.md` with the `Q108`
+  `release/<X.Y.Z>-q108` branch-pin flow, verified zero-static-secret workflow posture across
+  `ci.yml`/`release.yml`/`scorecard.yml`, and the Proof Run V3 second-releaser handoff checklist;
+  post-`CI-2` (`#540`) `ci required` and PR-vs-tag `release.yml` target selection are also recorded.
+  Steps 2–4 remain owner-gated (item stays `Partial`).
 
 ## Phase 14: public launch
 
