@@ -7,12 +7,13 @@
 //! test list deterministically across shards, and dispatches each shard with ONLY the test binary
 //! blobs its assigned tests need — with zero wire or master store changes (Protocol 10 / Store v4).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use rusty_grid_core::blob::{validate_blob_path, BlobFile};
+use rusty_grid_core::task::TaskSpec;
 
 /// Maximum accepted size of `.oxideswarm-bo/manifest.json` downloaded from a builder worker.
 pub const MAX_CARGO_BUILD_ONCE_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
@@ -364,6 +365,36 @@ pub fn build_cargo_builder_shell_script(
     }
 }
 
+/// Builds the builder [`TaskSpec`] for native Cargo `--build-once`.
+///
+/// On Windows, uses `cmd.exe /C <script>` directly instead of `TaskSpec::ShellScript` so Git Bash
+/// `sh.exe` neither unescapes `.\<runner>.exe` backslashes nor fails under Windows `--isolation fs`
+/// (AppContainer), where `cmd.exe` in `%SystemRoot%\System32` executes cleanly.
+pub fn build_cargo_builder_task_spec(
+    os: &str,
+    helper_rs_rel: &str,
+    cfg_json_rel: &str,
+    tmp_runner_rel: &str,
+    env: HashMap<String, String>,
+) -> TaskSpec {
+    let script = build_cargo_builder_shell_script(os, helper_rs_rel, cfg_json_rel, tmp_runner_rel);
+    if os.eq_ignore_ascii_case("windows") {
+        TaskSpec::Command {
+            program: "cmd.exe".to_string(),
+            args: vec!["/C".to_string(), script],
+            env,
+            working_dir: None,
+            stdin: None,
+        }
+    } else {
+        TaskSpec::ShellScript {
+            script,
+            interpreter: None,
+            env,
+        }
+    }
+}
+
 /// Pure-`std` cross-platform Rust helper compiled once on the builder worker with `rustc` and
 /// reused as a content-addressed `BlobFile` on shard workers (`build` and `run` subcommands).
 pub const CARGO_BUILD_ONCE_HELPER_RS: &str = r#"
@@ -467,10 +498,14 @@ impl<'a> JParser<'a> {
                         if (0xD800..=0xDBFF).contains(&code) {
                             if self.pos + 6 <= self.bytes.len() && &self.bytes[self.pos..self.pos + 2] == b"\\u" {
                                 let lo_hex = std::str::from_utf8(&self.bytes[self.pos + 2..self.pos + 6]).map_err(|e| e.to_string())?;
-                                self.pos += 6;
                                 let lo = u16::from_str_radix(lo_hex, 16).map_err(|e| e.to_string())?;
-                                let cp = 0x10000 + (((code as u32 - 0xD800) << 10) | (lo as u32 - 0xDC00));
-                                out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                                if (0xDC00..=0xDFFF).contains(&lo) {
+                                    self.pos += 6;
+                                    let cp = 0x10000 + (((code as u32 - 0xD800) << 10) | (lo as u32 - 0xDC00));
+                                    out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                                } else {
+                                    out.push('\u{FFFD}');
+                                }
                             } else {
                                 out.push('\u{FFFD}');
                             }
@@ -947,6 +982,9 @@ fn cmd_run(plan_path: &str) -> Result<bool, String> {
         }
         xml.push_str("  </testsuite>\n</testsuites>\n");
         let dest = join_rel(&cwd, &jpath);
+        if let Some(parent) = dest.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
         fs::write(&dest, xml).map_err(|e| format!("write junit {}: {e}", dest.display()))?;
     }
 
@@ -1086,5 +1124,116 @@ mod tests {
             ".oxideswarm-bo/runner",
         )
         .is_err());
+    }
+
+    #[test]
+    fn build_cargo_builder_task_spec_uses_cmd_exe_on_windows_and_shell_script_on_unix() {
+        let mut env = HashMap::new();
+        env.insert("RUST_BACKTRACE".to_string(), "1".to_string());
+
+        let win_spec = build_cargo_builder_task_spec(
+            "windows",
+            ".oxideswarm-bo-helper.rs",
+            ".oxideswarm-bo-cfg.json",
+            ".oxideswarm-bo-tmp.exe",
+            env.clone(),
+        );
+        match win_spec {
+            TaskSpec::Command {
+                program,
+                args,
+                env: got_env,
+                working_dir,
+                stdin,
+            } => {
+                assert_eq!(program, "cmd.exe");
+                assert_eq!(args.len(), 2);
+                assert_eq!(args[0], "/C");
+                assert!(
+                    args[1].contains(".\\.oxideswarm-bo-tmp.exe build .oxideswarm-bo-cfg.json"),
+                    "unexpected Windows cmd script: {}",
+                    args[1]
+                );
+                assert_eq!(got_env, env);
+                assert!(working_dir.is_none());
+                assert!(stdin.is_none());
+            }
+            other => panic!("Windows builder must use TaskSpec::Command(cmd.exe), got {other:?}"),
+        }
+
+        let unix_spec = build_cargo_builder_task_spec(
+            "linux",
+            ".oxideswarm-bo-helper.rs",
+            ".oxideswarm-bo-cfg.json",
+            ".oxideswarm-bo-tmp",
+            env.clone(),
+        );
+        match unix_spec {
+            TaskSpec::ShellScript {
+                script,
+                interpreter,
+                env: got_env,
+            } => {
+                assert!(interpreter.is_none());
+                assert!(
+                    script.contains("./.oxideswarm-bo-tmp build .oxideswarm-bo-cfg.json"),
+                    "unexpected Unix script: {script}"
+                );
+                assert_eq!(got_env, env);
+            }
+            other => panic!("Unix builder must use TaskSpec::ShellScript, got {other:?}"),
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri: spawns rustc")]
+    fn embedded_helper_jparser_handles_unpaired_high_surrogate_without_underflow() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let src_path = tmp.path().join("helper_jparser_test.rs");
+        let bin_name = if cfg!(windows) {
+            "helper_jparser_test.exe"
+        } else {
+            "helper_jparser_test"
+        };
+        let bin_path = tmp.path().join(bin_name);
+
+        let harness = CARGO_BUILD_ONCE_HELPER_RS
+            .replace("fn main() -> ExitCode {", "fn _orig_main() -> ExitCode {")
+            + r##"
+fn main() {
+    let unpaired = parse_json(r#""\uD800\u0041""#).expect("unpaired high surrogate + ASCII escape");
+    assert_eq!(unpaired.as_str(), Some("\u{FFFD}A"));
+    let two_high = parse_json(r#""\uD800\uD800""#).expect("two high surrogates");
+    assert_eq!(two_high.as_str(), Some("\u{FFFD}\u{FFFD}"));
+    let lone_low = parse_json(r#""\uDC00""#).expect("lone low surrogate");
+    assert_eq!(lone_low.as_str(), Some("\u{FFFD}"));
+    let pair = parse_json(r#""\uD83D\uDE00""#).expect("valid surrogate pair");
+    assert_eq!(pair.as_str(), Some("\u{1F600}"));
+}
+"##;
+        std::fs::write(&src_path, harness).expect("write test harness");
+
+        let mut compile = std::process::Command::new("rustc");
+        compile
+            .args(["--edition=2021", "-A", "warnings"])
+            .arg(&src_path)
+            .arg("-o")
+            .arg(&bin_path);
+        let compile_out =
+            rusty_grid_core::process_spawn::output_std(&mut compile).expect("run rustc");
+        assert!(
+            compile_out.status.success(),
+            "rustc failed: {}",
+            String::from_utf8_lossy(&compile_out.stderr)
+        );
+
+        let mut run = std::process::Command::new(&bin_path);
+        let run_out =
+            rusty_grid_core::process_spawn::output_std(&mut run).expect("run helper test");
+        assert!(
+            run_out.status.success(),
+            "JParser surrogate test failed: {}",
+            String::from_utf8_lossy(&run_out.stderr)
+        );
     }
 }

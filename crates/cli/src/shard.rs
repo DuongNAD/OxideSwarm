@@ -44,10 +44,11 @@ use rusty_grid_core::WorkerCapabilities;
 
 use crate::blobs::{BlobConnection, UploadReport, WorkspaceLimits};
 pub use crate::cargo_build_once::{
-    build_cargo_builder_config_json, build_cargo_builder_shell_script, build_cargo_shard_plan,
-    split_cargo_build_and_test_args, validate_cargo_manifest_and_blobs, BuildOnceBackend,
-    CargoBuildOnceArtifacts, CargoBuildOnceManifest, CargoShardBinaryRun, CargoShardPlan,
-    CargoTestBinaryEntry, ResolvedBuildOnceBackend, CARGO_BUILD_ONCE_HELPER_RS,
+    build_cargo_builder_config_json, build_cargo_builder_shell_script,
+    build_cargo_builder_task_spec, build_cargo_shard_plan, split_cargo_build_and_test_args,
+    validate_cargo_manifest_and_blobs, BuildOnceBackend, CargoBuildOnceArtifacts,
+    CargoBuildOnceManifest, CargoShardBinaryRun, CargoShardPlan, CargoTestBinaryEntry,
+    ResolvedBuildOnceBackend, CARGO_BUILD_ONCE_HELPER_RS,
 };
 use crate::matrix::{listed_as_connected, safe_deadline, worker_matches_cell, CellStatus};
 use crate::mcp::submit::{
@@ -1073,17 +1074,13 @@ where
                     .expect("split_cargo computed when any group is Cargo");
                 let cfg_bytes =
                     build_cargo_builder_config_json(&group.out_dir_rel, &group.runner_rel, split);
-                let script = build_cargo_builder_shell_script(
+                let spec = build_cargo_builder_task_spec(
                     &group.os,
                     &group.helper_rs_rel,
                     &group.build_cfg_rel,
                     &group.tmp_runner_rel,
+                    env.clone(),
                 );
-                let spec = TaskSpec::ShellScript {
-                    script,
-                    interpreter: None,
-                    env: env.clone(),
-                };
                 let manifest_rel = format!("{}/manifest.json", group.out_dir_rel);
                 let bins_glob = format!("{}/bins/*", group.out_dir_rel);
                 let mut t = Task::new(spec, requirements.clone())
