@@ -4,8 +4,9 @@ use crate::control::ControlClient;
 use crate::fullscreen::{probe_fullscreen, FullscreenAction, FullscreenGuard};
 use crate::join::{
     default_usb_mount_roots, detect_membership_in, discover_usb_kit_sources,
-    prompt_hidden_passphrase_dialog, prompt_hidden_token_dialog, run_join_from_usb_source,
-    run_join_with_token, JoinExecConfig, UsbKitSourceKind,
+    prompt_hidden_passphrase_dialog, prompt_hidden_token_dialog,
+    run_join_from_usb_source_with_confirm, run_join_with_token_and_confirm, JoinConfirmMode,
+    JoinExecConfig, UsbKitSourceKind,
 };
 use crate::launchd::LaunchdConfig;
 use crate::state::{
@@ -291,9 +292,14 @@ impl<'a> BackendState<'a> {
                             let res = match source.kind {
                                 UsbKitSourceKind::EncryptedInviteFile => {
                                     match prompt_hidden_passphrase_dialog() {
-                                        Ok(Some(pass)) => {
-                                            Some(run_join_from_usb_source(join_cfg, source, Some(&pass)))
-                                        }
+                                        Ok(Some(pass)) => Some(
+                                            run_join_from_usb_source_with_confirm(
+                                                join_cfg,
+                                                source,
+                                                Some(&pass),
+                                                &JoinConfirmMode::GuiPrompt,
+                                            ),
+                                        ),
                                         Ok(None) => {
                                             tracing::debug!(
                                                 "USB setup kit passphrase dialog cancelled by user"
@@ -303,9 +309,14 @@ impl<'a> BackendState<'a> {
                                         Err(err) => Some(Err(err)),
                                     }
                                 }
-                                UsbKitSourceKind::JoinTokenFile => {
-                                    Some(run_join_from_usb_source(join_cfg, source, None))
-                                }
+                                UsbKitSourceKind::JoinTokenFile => Some(
+                                    run_join_from_usb_source_with_confirm(
+                                        join_cfg,
+                                        source,
+                                        None,
+                                        &JoinConfirmMode::GuiPrompt,
+                                    ),
+                                ),
                             };
                             if let Some(outcome_res) = res {
                                 match outcome_res {
@@ -330,7 +341,11 @@ impl<'a> BackendState<'a> {
             TrayCommand::JoinWithTokenDialog => {
                 if let Some(join_cfg) = &self.config.join {
                     match prompt_hidden_token_dialog() {
-                        Ok(Some((token, _))) => match run_join_with_token(join_cfg, &token) {
+                        Ok(Some((token, _))) => match run_join_with_token_and_confirm(
+                            join_cfg,
+                            &token,
+                            &JoinConfirmMode::GuiPrompt,
+                        ) {
                             Ok(outcome) => {
                                 tracing::info!(
                                     "joined cluster from pasted credential ({:?}): {}",

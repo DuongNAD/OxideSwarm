@@ -7,8 +7,9 @@ use oxideswarm_tray::control::{default_log_dir, resolve_oxideswarm_home, Control
 use oxideswarm_tray::fullscreen::DEFAULT_RESUME_DELAY;
 use oxideswarm_tray::join::{
     default_usb_mount_roots, detect_membership_in, discover_usb_kit_sources,
-    read_join_token_from_reader, run_join_from_usb_source, run_join_with_token, JoinExecConfig,
-    MembershipStatus,
+    read_join_token_from_reader, read_passphrase_from_reader,
+    run_join_from_usb_source_with_confirm, run_join_with_token_and_confirm, JoinConfirmMode,
+    JoinExecConfig, MembershipStatus, UsbKitSourceKind,
 };
 use oxideswarm_tray::launchd::{
     install_and_start as launchd_install, start as launchd_start, status as launchd_status,
@@ -17,6 +18,7 @@ use oxideswarm_tray::launchd::{
 use oxideswarm_tray::platform::{run_app, TrayAppConfig};
 use oxideswarm_tray::state::{derive_view, ControlPollState, SupervisorPhase};
 use oxideswarm_tray::supervisor::SupervisorConfig;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -120,6 +122,10 @@ struct Cli {
     /// Pass `--replace-master` to `oxideswarm join` during `--join-stdin` or `--join-usb-dir`.
     #[arg(long)]
     join_replace_master: bool,
+
+    /// Approve a `--no-approval` v3 invite non-interactively ONLY if the live master fingerprint matches.
+    #[arg(long, value_name = "FINGERPRINT")]
+    join_confirm_fingerprint: Option<String>,
 
     /// Extra arguments forwarded verbatim to `oxideswarm worker ...`.
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -315,16 +321,37 @@ fn run_join_cli(
         return Some(ExitCode::SUCCESS);
     }
 
+    let confirm_mode = match &cli.join_confirm_fingerprint {
+        Some(fp) => JoinConfirmMode::ExpectedFingerprint(fp.clone()),
+        None => JoinConfirmMode::DeclineNonInteractive,
+    };
+
     if cli.join_stdin {
-        let res = read_join_token_from_reader(std::io::stdin().lock())
-            .and_then(|(token, _)| run_join_with_token(join_cfg, &token));
+        let res = read_join_token_from_reader(std::io::stdin().lock()).and_then(|(token, _)| {
+            run_join_with_token_and_confirm(join_cfg, &token, &confirm_mode)
+        });
         return Some(print_join_result(res, cli.json));
     }
 
     if let Some(usb_dir) = &cli.join_usb_dir {
         let sources = discover_usb_kit_sources(std::slice::from_ref(usb_dir));
         let res = match sources.first() {
-            Some(source) => run_join_from_usb_source(join_cfg, source, None),
+            Some(source) => match source.kind {
+                UsbKitSourceKind::EncryptedInviteFile
+                    if cli.join_confirm_fingerprint.is_some()
+                        || !std::io::stdin().is_terminal() =>
+                {
+                    read_passphrase_from_reader(std::io::stdin().lock()).and_then(|pass| {
+                        run_join_from_usb_source_with_confirm(
+                            join_cfg,
+                            source,
+                            Some(&pass),
+                            &confirm_mode,
+                        )
+                    })
+                }
+                _ => run_join_from_usb_source_with_confirm(join_cfg, source, None, &confirm_mode),
+            },
             None => Err(format!(
                 "no valid `invite.oxs` or `join.token` found in {}",
                 usb_dir.display()

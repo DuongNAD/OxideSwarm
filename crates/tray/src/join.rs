@@ -11,6 +11,11 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+
+/// Maximum bytes buffered from a `join` child's stdout or stderr stream.
+const MAX_CHILD_STREAM_BYTES: usize = 128 * 1024;
 
 /// Prefix of an OxideSwarm v2 join token (`crates/cli/src/join.rs`).
 pub const JOIN_TOKEN_PREFIX: &str = "oxs1-join:";
@@ -418,6 +423,221 @@ pub fn read_join_token_from_reader<R: Read>(
     parsed
 }
 
+/// Reads a single newline-terminated USB setup kit passphrase from `reader` without echoing it.
+pub fn read_passphrase_from_reader<R: Read>(mut reader: R) -> Result<RedactedPassphrase, String> {
+    let mut buf = Vec::with_capacity(64);
+    let mut byte = [0u8; 1];
+    while buf.len() <= MAX_PASSPHRASE_BYTES {
+        match reader.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                if byte[0] == b'\n' {
+                    break;
+                }
+                buf.push(byte[0]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                buf.fill(0);
+                std::hint::black_box(&buf);
+                return Err(format!("failed reading USB kit passphrase: {e}"));
+            }
+        }
+    }
+    if buf.len() > MAX_PASSPHRASE_BYTES {
+        buf.fill(0);
+        std::hint::black_box(&buf);
+        return Err(format!(
+            "USB kit passphrase exceeds maximum length of {MAX_PASSPHRASE_BYTES} bytes"
+        ));
+    }
+    while buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    let text = match String::from_utf8(buf) {
+        Ok(s) => s,
+        Err(err) => {
+            let mut raw = err.into_bytes();
+            raw.fill(0);
+            std::hint::black_box(&raw);
+            return Err("USB kit passphrase must be valid UTF-8".to_string());
+        }
+    };
+    let parsed = RedactedPassphrase::parse(&text);
+    let mut wipe = text.into_bytes();
+    wipe.fill(0);
+    std::hint::black_box(&wipe);
+    parsed
+}
+
+/// Parsed OXS-AUTH v3 fingerprint/pairing confirmation prompt emitted by `oxideswarm join`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinConfirmationPrompt {
+    pub fingerprint: String,
+    pub pairing_code: Option<String>,
+    pub pending_id: Option<String>,
+}
+
+/// Policy governing how `oxideswarm-tray` answers an interactive v3 `[y/N]:` confirmation prompt.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum JoinConfirmMode {
+    /// Display a native desktop confirmation alert showing the exact master fingerprint (and any
+    /// 6-digit pairing code / pending ID) with `Cancel` as the default button.
+    GuiPrompt,
+    /// Approve automatically ONLY when the printed `Master key fingerprint` matches this pinned
+    /// value (case-insensitively) and no admin-approval pairing code is required.
+    ExpectedFingerprint(String),
+    /// Decline immediately (`n\n`) without hanging when running non-interactively without a pinned
+    /// fingerprint.
+    #[default]
+    DeclineNonInteractive,
+}
+
+/// Parses an interactive v3 confirmation prompt from accumulated `oxideswarm join` stdout.
+///
+/// Returns `Some` only once the child has emitted `[y/N]:` and a syntactically valid
+/// `Master key fingerprint` (ASCII hex and dashes only).
+pub fn parse_confirmation_prompt(stdout: &str) -> Option<JoinConfirmationPrompt> {
+    if !stdout.contains("[y/N]:") {
+        return None;
+    }
+    let after_fp = stdout.rsplit_once("Master key fingerprint: ")?.1;
+    let fingerprint: String = after_fp
+        .chars()
+        .take_while(|c| c.is_ascii_hexdigit() || *c == '-')
+        .collect();
+    let hex_count = fingerprint
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .count();
+    if fingerprint.is_empty() || fingerprint.len() > 64 || hex_count < 8 {
+        return None;
+    }
+
+    let pairing_code = stdout.rsplit_once("Pairing code: ").and_then(|(_, rest)| {
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        (digits.len() == 6).then_some(digits)
+    });
+
+    let pending_id = stdout
+        .rsplit_once("Pending enrollment ID: ")
+        .and_then(|(_, rest)| {
+            let id: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .collect();
+            (!id.is_empty() && id.len() <= 64).then_some(id)
+        });
+
+    Some(JoinConfirmationPrompt {
+        fingerprint,
+        pairing_code,
+        pending_id,
+    })
+}
+
+/// Shows a native macOS confirmation dialog displaying the validated master key fingerprint (and
+/// optional pairing code / pending ID) before approving an OXS-AUTH v3 enrollment.
+///
+/// Arguments are passed strictly via `osascript` `argv` (never interpolated into script text) and
+/// `Cancel` is the default button so accidental `Return` cannot approve a cluster.
+pub fn prompt_confirmation_dialog(prompt: &JoinConfirmationPrompt) -> Result<bool, String> {
+    #[cfg(target_os = "macos")]
+    {
+        const SCRIPT: &str = r#"on run argv
+set fp to item 1 of argv
+set pairingCode to item 2 of argv
+set pendingId to item 3 of argv
+set msg to "Master key fingerprint: " & fp
+if pairingCode is not "" then
+  set msg to msg & return & "Pairing code: " & pairingCode
+end if
+if pendingId is not "" then
+  set msg to msg & return & "Pending enrollment ID: " & pendingId
+end if
+set msg to msg & return & return & "WARNING: Joining a cluster lets that cluster's master and clients run tasks on this machine. Confirm that this fingerprint matches the cluster you intend to join."
+display dialog msg with title "Confirm OxideSwarm Cluster Fingerprint" buttons {"Cancel", "Trust & Join"} default button "Cancel" cancel button "Cancel"
+return button returned of result
+end run"#;
+        let out = Command::new("osascript")
+            .arg("-e")
+            .arg(SCRIPT)
+            .arg("--")
+            .arg(&prompt.fingerprint)
+            .arg(prompt.pairing_code.as_deref().unwrap_or(""))
+            .arg(prompt.pending_id.as_deref().unwrap_or(""))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|e| format!("failed to launch macOS fingerprint confirmation dialog: {e}"))?;
+        if !out.status.success() {
+            return Ok(false);
+        }
+        let chosen = String::from_utf8_lossy(&out.stdout);
+        Ok(chosen.trim() == "Trust & Join")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = prompt;
+        Err(
+            "interactive GUI fingerprint confirmation dialog is currently available on macOS; use `--join-confirm-fingerprint <FP>` or `oxideswarm join` in a terminal"
+                .to_string(),
+        )
+    }
+}
+
+fn evaluate_confirmation(
+    mode: &JoinConfirmMode,
+    prompt: &JoinConfirmationPrompt,
+) -> (bool, Option<String>) {
+    match mode {
+        JoinConfirmMode::GuiPrompt => match prompt_confirmation_dialog(prompt) {
+            Ok(true) => (true, None),
+            Ok(false) => (
+                false,
+                Some(format!(
+                    "user declined cluster fingerprint confirmation ({})",
+                    prompt.fingerprint
+                )),
+            ),
+            Err(err) => (false, Some(err)),
+        },
+        JoinConfirmMode::ExpectedFingerprint(expected) => {
+            if let Some(code) = &prompt.pairing_code {
+                (
+                    false,
+                    Some(format!(
+                        "invite requires interactive pairing-code approval (pairing code {code}, fingerprint {}); run interactively instead of `--join-confirm-fingerprint`",
+                        prompt.fingerprint
+                    )),
+                )
+            } else if prompt
+                .fingerprint
+                .eq_ignore_ascii_case(expected.trim())
+            {
+                (true, None)
+            } else {
+                (
+                    false,
+                    Some(format!(
+                        "master key fingerprint mismatch: expected `{}`, cluster presented `{}`",
+                        expected.trim(),
+                        prompt.fingerprint
+                    )),
+                )
+            }
+        }
+        JoinConfirmMode::DeclineNonInteractive => (
+            false,
+            Some(format!(
+                "cluster requires confirmation for Master key fingerprint `{}`; re-run with `--join-confirm-fingerprint {}` or run `oxideswarm join` in an interactive terminal",
+                prompt.fingerprint, prompt.fingerprint
+            )),
+        ),
+    }
+}
+
 /// Execution parameters for invoking `oxideswarm join`.
 #[derive(Debug, Clone)]
 pub struct JoinExecConfig {
@@ -457,6 +677,16 @@ pub struct JoinOutcome {
 
 /// Builds the argument list passed to `oxideswarm` for `join`.
 pub fn build_join_args(cfg: &JoinExecConfig, invite_file: Option<&Path>) -> Vec<String> {
+    build_join_args_with_confirm(cfg, invite_file, false)
+}
+
+/// Builds the argument list passed to `oxideswarm` for `join`, optionally enabling
+/// `--confirm-on-stdin` for OXS-AUTH v3 `oxs1-invite:` stdin joins.
+pub fn build_join_args_with_confirm(
+    cfg: &JoinExecConfig,
+    invite_file: Option<&Path>,
+    confirm_on_stdin: bool,
+) -> Vec<String> {
     let mut args = cfg.extra_prefix_args.clone();
     if cfg.prepend_join_subcommand {
         args.push("join".to_string());
@@ -472,6 +702,8 @@ pub fn build_join_args(cfg: &JoinExecConfig, invite_file: Option<&Path>) -> Vec<
         if let Some(path) = invite_file {
             args.push("--invite-file".to_string());
             args.push(path.to_string_lossy().into_owned());
+        } else if confirm_on_stdin {
+            args.push("--confirm-on-stdin".to_string());
         }
     } else if let Some(path) = invite_file {
         args.push("--".to_string());
@@ -481,9 +713,17 @@ pub fn build_join_args(cfg: &JoinExecConfig, invite_file: Option<&Path>) -> Vec<
     args
 }
 
-fn build_join_command(cfg: &JoinExecConfig, invite_file: Option<&Path>) -> Command {
+fn build_join_command(
+    cfg: &JoinExecConfig,
+    invite_file: Option<&Path>,
+    confirm_on_stdin: bool,
+) -> Command {
     let mut cmd = Command::new(&cfg.cli_bin);
-    cmd.args(build_join_args(cfg, invite_file));
+    cmd.args(build_join_args_with_confirm(
+        cfg,
+        invite_file,
+        confirm_on_stdin,
+    ));
     if let Some(home) = &cfg.oxideswarm_home {
         cmd.env("OXIDESWARM_HOME", home);
     }
@@ -578,46 +818,158 @@ text returned of result"#;
     }
 }
 
-/// Runs `oxideswarm join` piping `token` strictly over `stdin`, never argv, and scrubbing any
-/// accidental secret echo from stdout/stderr before returning.
-pub fn run_join_with_token(
-    cfg: &JoinExecConfig,
-    token: &RedactedToken,
-) -> Result<JoinOutcome, String> {
-    let mut cmd = build_join_command(cfg, None);
+fn run_streaming_join_child(
+    mut cmd: Command,
+    secret_line: &str,
+    secret_label: &str,
+    confirm_mode: &JoinConfirmMode,
+    expect_confirmation_stream: bool,
+) -> Result<(std::process::ExitStatus, String, String, Option<String>), String> {
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("failed to launch `{}` for join: {e}", cfg.cli_bin.display()))?;
+        .map_err(|e| format!("failed to launch `{}` for join: {e}", secret_label))?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let mut write_err = None;
+    let mut child_stdin = child.stdin.take();
+    if let Some(stdin) = child_stdin.as_mut() {
         if let Err(err) = stdin
-            .write_all(token.expose_for_stdin().as_bytes())
+            .write_all(secret_line.as_bytes())
             .and_then(|()| stdin.write_all(b"\n"))
             .and_then(|()| stdin.flush())
         {
-            write_err = Some(err);
-        }
-        drop(stdin);
-        if let Some(err) = write_err {
+            drop(child_stdin);
             let _ = child.wait();
             return Err(format!(
-                "failed writing join credential to child stdin: {err}"
+                "failed writing {secret_label} to child stdin: {err}"
             ));
         }
     }
 
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("failed waiting for join child process: {e}"))?;
-    let stdout = scrub_token(&String::from_utf8_lossy(&output.stdout), token);
-    let stderr = scrub_token(&String::from_utf8_lossy(&output.stderr), token);
+    if !expect_confirmation_stream {
+        drop(child_stdin);
+        let output = child
+            .wait_with_output()
+            .map_err(|e| format!("failed waiting for join child process: {e}"))?;
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        return Ok((output.status, stdout, stderr, None));
+    }
 
-    if output.status.success() {
+    let child_stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "join child stdout pipe unavailable".to_string())?;
+    let child_stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "join child stderr pipe unavailable".to_string())?;
+
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    let stdout_handle = thread::spawn(move || {
+        let mut reader = child_stdout;
+        let mut buf = [0u8; 1024];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    });
+
+    let stderr_handle = thread::spawn(move || {
+        let mut reader = child_stderr;
+        let mut collected = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let remaining = MAX_CHILD_STREAM_BYTES.saturating_sub(collected.len());
+                    if remaining > 0 {
+                        collected.extend_from_slice(&buf[..n.min(remaining)]);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        collected
+    });
+
+    let mut stdout_bytes = Vec::new();
+    let mut decline_note: Option<String> = None;
+    for chunk in rx {
+        let remaining = MAX_CHILD_STREAM_BYTES.saturating_sub(stdout_bytes.len());
+        if remaining > 0 {
+            stdout_bytes.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+        }
+        if child_stdin.is_some() {
+            let text = String::from_utf8_lossy(&stdout_bytes);
+            if let Some(prompt) = parse_confirmation_prompt(&text) {
+                let (approved, note) = evaluate_confirmation(confirm_mode, &prompt);
+                decline_note = note;
+                if let Some(mut stdin) = child_stdin.take() {
+                    let reply: &[u8] = if approved { b"y\n" } else { b"n\n" };
+                    let _ = stdin.write_all(reply).and_then(|()| stdin.flush());
+                }
+            }
+        }
+    }
+
+    drop(child_stdin);
+    let _ = stdout_handle.join();
+    let stderr_bytes = stderr_handle.join().unwrap_or_default();
+    let status = child
+        .wait()
+        .map_err(|e| format!("failed waiting for join child process: {e}"))?;
+
+    Ok((
+        status,
+        String::from_utf8_lossy(&stdout_bytes).into_owned(),
+        String::from_utf8_lossy(&stderr_bytes).into_owned(),
+        decline_note,
+    ))
+}
+
+/// Runs `oxideswarm join` piping `token` strictly over `stdin`, never argv, and scrubbing any
+/// accidental secret echo from stdout/stderr before returning.
+pub fn run_join_with_token(
+    cfg: &JoinExecConfig,
+    token: &RedactedToken,
+) -> Result<JoinOutcome, String> {
+    run_join_with_token_and_confirm(cfg, token, &JoinConfirmMode::DeclineNonInteractive)
+}
+
+/// Runs `oxideswarm join` piping `token` strictly over `stdin`, handling interactive OXS-AUTH v3
+/// fingerprint/pairing confirmations according to `confirm_mode`.
+pub fn run_join_with_token_and_confirm(
+    cfg: &JoinExecConfig,
+    token: &RedactedToken,
+    confirm_mode: &JoinConfirmMode,
+) -> Result<JoinOutcome, String> {
+    let is_v3_invite = token.kind() == JoinInputKind::Invite;
+    let cmd = build_join_command(cfg, None, is_v3_invite);
+    let (status, raw_stdout, raw_stderr, decline_note) = run_streaming_join_child(
+        cmd,
+        token.expose_for_stdin(),
+        "join credential",
+        confirm_mode,
+        is_v3_invite,
+    )?;
+
+    let stdout = scrub_token(&raw_stdout, token);
+    let stderr = scrub_token(&raw_stderr, token);
+
+    if status.success() {
         let summary = stdout.trim().to_string();
         Ok(JoinOutcome {
             kind: token.kind(),
@@ -629,12 +981,14 @@ pub fn run_join_with_token(
             },
         })
     } else {
-        let detail = if !stderr.trim().is_empty() {
+        let detail = if let Some(note) = decline_note {
+            note
+        } else if !stderr.trim().is_empty() {
             stderr.trim().to_string()
         } else if !stdout.trim().is_empty() {
             stdout.trim().to_string()
         } else {
-            format!("exit status {}", output.status)
+            format!("exit status {status}")
         };
         Err(format!("oxideswarm join failed: {detail}"))
     }
@@ -643,12 +997,27 @@ pub fn run_join_with_token(
 /// Runs `oxideswarm join --invite-file <path>` for an encrypted USB setup kit `invite.oxs`.
 ///
 /// When `passphrase` is `Some`, it is piped strictly over child `stdin` (never argv) and scrubbed
-/// from any child stdout/stderr output. When `None`, the child inherits `stdin` so interactive or
-/// piped CLI invocations can supply the passphrase directly to `oxideswarm join --invite-file`.
+/// from any child stdout/stderr output. When `None`, the child inherits `stdin`/`stdout`/`stderr`
+/// so an interactive terminal user can enter the passphrase and `[y/N]` confirmation directly.
 pub fn run_join_with_invite_file(
     cfg: &JoinExecConfig,
     invite_path: &Path,
     passphrase: Option<&RedactedPassphrase>,
+) -> Result<JoinOutcome, String> {
+    run_join_with_invite_file_and_confirm(
+        cfg,
+        invite_path,
+        passphrase,
+        &JoinConfirmMode::DeclineNonInteractive,
+    )
+}
+
+/// Runs `oxideswarm join --invite-file <path>` with explicit v3 confirmation handling.
+pub fn run_join_with_invite_file_and_confirm(
+    cfg: &JoinExecConfig,
+    invite_path: &Path,
+    passphrase: Option<&RedactedPassphrase>,
+    confirm_mode: &JoinConfirmMode,
 ) -> Result<JoinOutcome, String> {
     let meta = fs::symlink_metadata(invite_path).map_err(|e| {
         format!(
@@ -670,81 +1039,64 @@ pub fn run_join_with_invite_file(
         ));
     }
 
-    let mut cmd = build_join_command(cfg, Some(invite_path));
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut cmd = build_join_command(cfg, Some(invite_path), false);
 
-    let output = if let Some(pass) = passphrase {
-        cmd.stdin(Stdio::piped());
-        let mut child = cmd.spawn().map_err(|e| {
-            format!(
-                "failed to launch `{}` for USB invite join: {e}",
-                cfg.cli_bin.display()
-            )
-        })?;
-        if let Some(mut stdin) = child.stdin.take() {
-            let mut write_err = None;
-            if let Err(err) = stdin
-                .write_all(pass.expose_for_stdin().as_bytes())
-                .and_then(|()| stdin.write_all(b"\n"))
-                .and_then(|()| stdin.flush())
-            {
-                write_err = Some(err);
-            }
-            drop(stdin);
-            if let Some(err) = write_err {
-                let _ = child.wait();
-                return Err(format!(
-                    "failed writing USB kit passphrase to child stdin: {err}"
-                ));
-            }
-        }
-        child
-            .wait_with_output()
-            .map_err(|e| format!("failed waiting for USB invite join child process: {e}"))?
-    } else {
-        cmd.stdin(Stdio::inherit());
-        cmd.output().map_err(|e| {
-            format!(
-                "failed to launch `{}` for USB invite join: {e}",
-                cfg.cli_bin.display()
-            )
-        })?
-    };
+    if let Some(pass) = passphrase {
+        let (status, raw_stdout, raw_stderr, decline_note) = run_streaming_join_child(
+            cmd,
+            pass.expose_for_stdin(),
+            "USB kit passphrase",
+            confirm_mode,
+            true,
+        )?;
+        let stdout = scrub_passphrase(&raw_stdout, pass).trim().to_string();
+        let stderr = scrub_passphrase(&raw_stderr, pass).trim().to_string();
 
-    let raw_stdout = String::from_utf8_lossy(&output.stdout);
-    let raw_stderr = String::from_utf8_lossy(&output.stderr);
-    let stdout = match passphrase {
-        Some(pass) => scrub_passphrase(&raw_stdout, pass),
-        None => raw_stdout.into_owned(),
-    }
-    .trim()
-    .to_string();
-    let stderr = match passphrase {
-        Some(pass) => scrub_passphrase(&raw_stderr, pass),
-        None => raw_stderr.into_owned(),
-    }
-    .trim()
-    .to_string();
-
-    if output.status.success() {
-        Ok(JoinOutcome {
-            kind: JoinInputKind::Invite,
-            source: format!("usb_invite:{}", invite_path.display()),
-            summary: if stdout.is_empty() {
-                "joined cluster from encrypted USB invite".to_string()
-            } else {
-                stdout
-            },
-        })
-    } else {
-        let detail = if !stderr.is_empty() {
-            stderr
-        } else if !stdout.is_empty() {
-            stdout
+        if status.success() {
+            Ok(JoinOutcome {
+                kind: JoinInputKind::Invite,
+                source: format!("usb_invite:{}", invite_path.display()),
+                summary: if stdout.is_empty() {
+                    "joined cluster from encrypted USB invite".to_string()
+                } else {
+                    stdout
+                },
+            })
         } else {
-            format!("exit status {}", output.status)
-        };
-        Err(format!("oxideswarm join --invite-file failed: {detail}"))
+            let detail = if let Some(note) = decline_note {
+                note
+            } else if !stderr.is_empty() {
+                stderr
+            } else if !stdout.is_empty() {
+                stdout
+            } else {
+                format!("exit status {status}")
+            };
+            Err(format!("oxideswarm join --invite-file failed: {detail}"))
+        }
+    } else {
+        let status = cmd
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .status()
+            .map_err(|e| {
+                format!(
+                    "failed to launch `{}` for USB invite join: {e}",
+                    cfg.cli_bin.display()
+                )
+            })?;
+        if status.success() {
+            Ok(JoinOutcome {
+                kind: JoinInputKind::Invite,
+                source: format!("usb_invite:{}", invite_path.display()),
+                summary: "joined cluster from encrypted USB invite".to_string(),
+            })
+        } else {
+            Err(format!(
+                "oxideswarm join --invite-file failed: exit status {status}"
+            ))
+        }
     }
 }
 
@@ -754,13 +1106,28 @@ pub fn run_join_from_usb_source(
     source: &UsbKitSource,
     passphrase: Option<&RedactedPassphrase>,
 ) -> Result<JoinOutcome, String> {
+    run_join_from_usb_source_with_confirm(
+        cfg,
+        source,
+        passphrase,
+        &JoinConfirmMode::DeclineNonInteractive,
+    )
+}
+
+/// Executes first-run join from a discovered USB kit source with explicit v3 confirmation policy.
+pub fn run_join_from_usb_source_with_confirm(
+    cfg: &JoinExecConfig,
+    source: &UsbKitSource,
+    passphrase: Option<&RedactedPassphrase>,
+    confirm_mode: &JoinConfirmMode,
+) -> Result<JoinOutcome, String> {
     match source.kind {
         UsbKitSourceKind::EncryptedInviteFile => {
-            run_join_with_invite_file(cfg, &source.path, passphrase)
+            run_join_with_invite_file_and_confirm(cfg, &source.path, passphrase, confirm_mode)
         }
         UsbKitSourceKind::JoinTokenFile => {
             let (token, _) = read_join_token_file(&source.path)?;
-            let mut outcome = run_join_with_token(cfg, &token)?;
+            let mut outcome = run_join_with_token_and_confirm(cfg, &token, confirm_mode)?;
             outcome.source = format!("usb_token:{}", source.path.display());
             Ok(outcome)
         }
@@ -826,5 +1193,35 @@ mod tests {
                 "/Volumes/OXS/invite.oxs"
             ]
         );
+        let confirm_args = build_join_args_with_confirm(&cfg, None, true);
+        assert_eq!(
+            confirm_args,
+            vec![
+                "join",
+                "--no-doctor",
+                "--replace-secret",
+                "--replace-master",
+                "--confirm-on-stdin"
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_confirmation_prompt_handles_no_approval_and_pairing_prompts() {
+        assert!(
+            parse_confirmation_prompt("Master key fingerprint: 03bb-5a72-005f-b1e0\n").is_none()
+        );
+
+        let no_approval = "Master key fingerprint: 03bb-5a72-005f-b1e0\nWARNING: ...\nConfirm that this master key fingerprint (03bb-5a72-005f-b1e0) matches the cluster you intend to join [y/N]: ";
+        let parsed = parse_confirmation_prompt(no_approval).expect("parse no-approval prompt");
+        assert_eq!(parsed.fingerprint, "03bb-5a72-005f-b1e0");
+        assert_eq!(parsed.pairing_code, None);
+        assert_eq!(parsed.pending_id, None);
+
+        let approval = "Pairing code: 482910  (Master key fingerprint: 03bb-5a72-005f-b1e0)\nPending enrollment ID: req-abc123 (waiting for admin approval)\nConfirm that the cluster admin's master shows this pairing code and fingerprint [y/N]: ";
+        let parsed = parse_confirmation_prompt(approval).expect("parse approval prompt");
+        assert_eq!(parsed.fingerprint, "03bb-5a72-005f-b1e0");
+        assert_eq!(parsed.pairing_code.as_deref(), Some("482910"));
+        assert_eq!(parsed.pending_id.as_deref(), Some("req-abc123"));
     }
 }

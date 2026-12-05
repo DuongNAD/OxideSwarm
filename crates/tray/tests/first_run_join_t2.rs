@@ -1,12 +1,14 @@
 //! T2 integration tests for first-run join from token, invite, or USB kit (`TRAY-2`/`TRAY-3`, `design 0112` D2.1).
 
 use oxideswarm_tray::join::{
-    detect_membership_in, discover_usb_kit_sources, run_join_from_usb_source, run_join_with_token,
-    JoinExecConfig, JoinInputError, JoinInputKind, RedactedPassphrase, RedactedToken,
-    UsbKitSourceKind, EXPLICIT_AUTH_ENV_VARS, MAX_JOIN_TOKEN_BYTES, MAX_PASSPHRASE_BYTES,
+    detect_membership_in, discover_usb_kit_sources, run_join_from_usb_source,
+    run_join_from_usb_source_with_confirm, run_join_with_token, run_join_with_token_and_confirm,
+    JoinConfirmMode, JoinExecConfig, JoinInputError, JoinInputKind, RedactedPassphrase,
+    RedactedToken, UsbKitSourceKind, EXPLICIT_AUTH_ENV_VARS, MAX_JOIN_TOKEN_BYTES,
+    MAX_PASSPHRASE_BYTES,
 };
 use std::fs;
-use std::io::Read;
+use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 
 const FAKE_JOIN_MODE_ENV: &str = "OXIDESWARM_TRAY_FAKE_JOIN_MODE";
@@ -23,8 +25,43 @@ fn fake_join_helper() {
     if let Ok(args_file) = std::env::var(FAKE_JOIN_ARGS_FILE_ENV) {
         fs::write(args_file, args.join("\n")).expect("write args file");
     }
+    if mode == "v3_confirm_prompt" {
+        let stdin = std::io::stdin();
+        let mut reader = stdin.lock();
+        let mut line1 = String::new();
+        let _ = reader.read_line(&mut line1);
+        if let Ok(stdin_file) = std::env::var(FAKE_JOIN_STDIN_FILE_ENV) {
+            fs::write(stdin_file, &line1).expect("write stdin file");
+        }
+        if line1.trim().is_empty() {
+            eprintln!("Failed to read credential");
+            std::process::exit(1);
+        }
+        println!("Master key fingerprint: 03bb-5a72-005f-b1e0");
+        print!(
+            "Confirm that this master key fingerprint (03bb-5a72-005f-b1e0) matches the cluster you intend to join [y/N]: "
+        );
+        let _ = std::io::stdout().flush();
+        let mut line2 = String::new();
+        let n = reader.read_line(&mut line2).unwrap_or(0);
+        if n > 0 && line2.trim().eq_ignore_ascii_case("y") {
+            let ox_home = PathBuf::from(
+                std::env::var("OXIDESWARM_HOME").expect("OXIDESWARM_HOME must be set"),
+            );
+            fs::create_dir_all(&ox_home).expect("create ox_home");
+            fs::write(ox_home.join("node.key"), "fake-v3-node-key\n").expect("write node.key");
+            println!("Enrolled via v3 confirmation.");
+            std::process::exit(0);
+        }
+        eprintln!("Confirmation declined; nothing was written.");
+        std::process::exit(1);
+    }
     let mut stdin_buf = String::new();
-    let _ = std::io::stdin().read_to_string(&mut stdin_buf);
+    if mode == "invite_file_ok" || mode == "echo_token_and_fail" {
+        let _ = std::io::stdin().lock().read_line(&mut stdin_buf);
+    } else {
+        let _ = std::io::stdin().read_to_string(&mut stdin_buf);
+    }
     if let Ok(stdin_file) = std::env::var(FAKE_JOIN_STDIN_FILE_ENV) {
         fs::write(stdin_file, &stdin_buf).expect("write stdin file");
     }
@@ -361,4 +398,74 @@ fn first_run_join_from_usb_source_handles_join_token_and_invite_oxs() {
         EXPLICIT_AUTH_ENV_VARS,
         &["OXIDESWARM_SECRET", "OXIDESWARM_SECRET_FILE"]
     );
+}
+
+#[test]
+fn v3_usb_kit_streams_fingerprint_confirmation_when_expected_fingerprint_matches() {
+    let tmp = TempDirGuard::new("oxideswarm_tray_join_v3_confirm_");
+    let ox_home_decline = tmp.path().join("oxhome_decline");
+    let ox_home_mismatch = tmp.path().join("oxhome_mismatch");
+    let ox_home_ok = tmp.path().join("oxhome_ok");
+    let ox_home_invite = tmp.path().join("oxhome_invite");
+    let args_out = tmp.path().join("argv.txt");
+    let stdin_out = tmp.path().join("stdin.txt");
+    let kit_dir = tmp.path().join("kit");
+    fs::create_dir_all(&kit_dir).unwrap();
+    fs::write(kit_dir.join("invite.oxs"), b"encrypted-v3-invite").unwrap();
+    let sources = discover_usb_kit_sources(std::slice::from_ref(&kit_dir));
+    let pass = RedactedPassphrase::parse("amber-cedar-v3-pass").unwrap();
+
+    // 1. Default non-interactive mode declines cleanly without hanging and names the fingerprint.
+    let cfg_decline =
+        fake_join_exec_config(&ox_home_decline, "v3_confirm_prompt", &args_out, &stdin_out);
+    let err = run_join_from_usb_source(&cfg_decline, &sources[0], Some(&pass)).unwrap_err();
+    assert!(
+        err.contains("03bb-5a72-005f-b1e0"),
+        "expected observed fingerprint in decline error: {err}"
+    );
+    assert!(!detect_membership_in(Some(&ox_home_decline), &[], false).joined);
+
+    // 2. Wrong pinned fingerprint declines cleanly and writes nothing.
+    let cfg_mismatch = fake_join_exec_config(
+        &ox_home_mismatch,
+        "v3_confirm_prompt",
+        &args_out,
+        &stdin_out,
+    );
+    let err = run_join_from_usb_source_with_confirm(
+        &cfg_mismatch,
+        &sources[0],
+        Some(&pass),
+        &JoinConfirmMode::ExpectedFingerprint("ffff-ffff-ffff-ffff".to_string()),
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("mismatch"),
+        "expected mismatch error, got: {err}"
+    );
+    assert!(!detect_membership_in(Some(&ox_home_mismatch), &[], false).joined);
+
+    // 3. Matching pinned fingerprint approves and completes encrypted USB invite join.
+    let cfg_ok = fake_join_exec_config(&ox_home_ok, "v3_confirm_prompt", &args_out, &stdin_out);
+    run_join_from_usb_source_with_confirm(
+        &cfg_ok,
+        &sources[0],
+        Some(&pass),
+        &JoinConfirmMode::ExpectedFingerprint("03BB-5A72-005F-B1E0".to_string()),
+    )
+    .expect("v3 USB invite confirmation must succeed when fingerprint matches");
+    assert!(detect_membership_in(Some(&ox_home_ok), &[], false).joined);
+
+    // 4. Matching pinned fingerprint also approves piped oxs1-invite:... tokens.
+    let (inv_tok, _) = RedactedToken::parse("oxs1-invite:V3_TEST_SECRET.deadbeef").unwrap();
+    let cfg_inv =
+        fake_join_exec_config(&ox_home_invite, "v3_confirm_prompt", &args_out, &stdin_out);
+    let outcome = run_join_with_token_and_confirm(
+        &cfg_inv,
+        &inv_tok,
+        &JoinConfirmMode::ExpectedFingerprint("03bb-5a72-005f-b1e0".to_string()),
+    )
+    .expect("v3 stdin invite confirmation must succeed when fingerprint matches");
+    assert_eq!(outcome.kind, JoinInputKind::Invite);
+    assert!(detect_membership_in(Some(&ox_home_invite), &[], false).joined);
 }
