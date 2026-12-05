@@ -1,7 +1,7 @@
 # 0112: A tray app for contributors: the worker in the background, its state in view, and a pause at hand
 
-Status: Draft
-Created: 2026-11-26    Updated: 2026-11-26
+Status: Partial (Q102 decided A on 2026-11-27; TRAY-1 Windows + macOS and TRAY-4 Windows + macOS full-screen guards landed on master; Linux tray, TRAY-2, TRAY-3, and GPU on/off toggle remain pending)
+Created: 2026-11-26    Updated: 2026-12-05
 
 ## Summary
 
@@ -31,7 +31,7 @@ face.
   a quarter on battery), `--task-priority below-normal` by default (task processes only), `--isolation`,
   and the master's host CPU threshold. GPU tasks run inside the worker process and do not yield to a game.
   The worker has no pause; the only local stop is ending the process, which ends every task tree.
-- **NET-9** (Planned, [design 0094](0094-road-to-a-shared-research-grid.md)) adds controls the
+- **NET-9** (Implemented in PRs #472, #478, #481, #523; [design 0094](0094-road-to-a-shared-research-grid.md), [design 0113](0113-contributor-controls.md)) adds controls the
   contributor sets and the worker enforces: its own CPU threshold, hours, no task on battery, no task on a
   metered network, and `oxideswarm worker pause` / `resume` that takes no new task and ends running tasks
   within 5 s while the worker stays connected (the tasks go back without a retry charged,
@@ -189,10 +189,10 @@ These numbers are the basis of the decision above.
 
 | ID | Item | Files | Done when | Status |
 |---|---|---|---|---|
-| TRAY-1 | Tray app: start and watch the worker, state, Pause/Resume, Limits, logs, Quit | `crates/tray` (new), `crates/worker` (control channel, with NET-9) | T1, T2 pass | Planned |
+| TRAY-1 | Tray app: start and watch the worker, state, Pause/Resume, Limits, logs, Quit | `crates/tray` (new), `crates/worker` (control channel, with NET-9) | T1, T2 pass | Partial (Windows #494, macOS #535; Linux pending) |
 | TRAY-2 | First run join from token, invite or USB kit; verified updates | `crates/tray`, `crates/cli/src/join.rs` | T2 (join part) passes | Planned |
 | TRAY-3 | Tray in the USB kit and installers, start at logon by default, `--no-tray` | `packaging/usb/*`, installers under `scripts/`, `windows/`, `packaging/` | T3 passes | Planned |
-| TRAY-4 | Pause while a full-screen program runs; GPU on/off | `crates/tray`, `crates/worker` | T1 (detector) and T4 pass | Planned |
+| TRAY-4 | Pause while a full-screen program runs; GPU on/off | `crates/tray`, `crates/worker` | T1 (detector) and T4 pass | Partial (Windows #494 + macOS #535 full-screen guard; GPU toggle & Linux pending) |
 | Q102 | Owner decision: native tray menu (A) or Tauri (B) | this record | The owner answers or accepts A | Done (A, 2026-11-27) |
 
 ## Status log
@@ -207,3 +207,4 @@ These numbers are the basis of the decision above.
   adds; D1.4 names the keys; D4.1 guards the single pause slot; D4.2 is decided (`no_gpu_tasks`). D5 has
   the Q102 spike measurements.
 - 2026-11-27: Q102 decided by the owner: the native tray menu (D5 option A, `tray-icon` and `muda`).
+- 2026-12-05: Synced Status header, Context (`NET-9` implemented in PRs #472, #478, #481, #523), and Work items with `master` and [BACKLOG.md](../BACKLOG.md): `TRAY-1` is `Partial` (Windows tray app in PR #494 `7e39bb6d` and macOS menu-bar tray app + `launchd` agent management in PR #535 `8d43c9ab`, titled `TRAY-2`; Linux tray pending), `TRAY-4` is `Partial` (Windows `SHQueryUserNotificationState` in PR #494 and macOS `CGWindowListCopyWindowInfo` in PR #535; GPU on/off `no_gpu_tasks` toggle and Linux detector pending), while `TRAY-2` (first-run join + verified updates) and `TRAY-3` (USB kit/installer integration + `--no-tray`) remain `Planned` on `master`.
