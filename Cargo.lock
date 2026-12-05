@@ -2895,6 +2895,7 @@ dependencies = [
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
+ "rusty_grid_core",
  "rusty_grid_worker",
  "serde",
  "serde_json",

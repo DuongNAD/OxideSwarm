@@ -137,7 +137,13 @@ pub fn run_app(config: TrayAppConfig) -> Result<(), String> {
 
     let ui_res = run_platform_ui(initial_view, log_dir, cmd_tx.clone(), view_rx);
     let _ = cmd_tx.send(TrayCommand::Quit);
-    let _ = backend_handle.join();
+    let backend_panicked = backend_handle.join().is_err();
+    if backend_panicked {
+        tracing::error!("tray backend thread panicked");
+        if ui_res.is_ok() {
+            return Err("tray backend thread panicked".to_string());
+        }
+    }
     ui_res
 }
 

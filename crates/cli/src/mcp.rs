@@ -94,6 +94,9 @@ pub struct McpArgs {
     )]
     pub master: Option<String>,
 
+    #[arg(long, help = crate::cli_app::RELAY_URL_HELP)]
+    pub relay_url: Option<String>,
+
     #[arg(
         long,
         help = "Continue WITHOUT a cluster secret although the master is remote or auto-discovered"
@@ -244,6 +247,7 @@ const MAX_SUBMITTED_TIMESTAMPS: usize = 4096;
 pub struct McpState {
     pub master_addr: String,
     pub secret: Option<ClusterSecret>,
+    pub relay_url: Option<String>,
     pub workspace_limits: crate::blobs::WorkspaceLimits,
     resolved_master_addr: Mutex<Option<String>>,
     transport: Mutex<Option<MessageTransport<GridStream>>>,
@@ -255,6 +259,7 @@ impl McpState {
         Self {
             master_addr,
             secret,
+            relay_url: None,
             workspace_limits: crate::blobs::WorkspaceLimits::default(),
             resolved_master_addr: Mutex::new(None),
             transport: Mutex::new(None),
@@ -284,6 +289,12 @@ impl McpState {
 
     pub fn with_workspace_limits(mut self, limits: crate::blobs::WorkspaceLimits) -> Self {
         self.workspace_limits = limits;
+        self
+    }
+
+    /// Sets the validated custom iroh relay URL propagated across all spawned MCP tool tasks.
+    pub fn with_relay_url(mut self, relay_url: Option<String>) -> Self {
+        self.relay_url = relay_url;
         self
     }
 
@@ -761,7 +772,7 @@ pub fn available_tools() -> Vec<ToolDefinition> {
                     "args": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Command arguments (or extra cargo nextest run arguments in build_once mode)"
+                        "description": "Command arguments (or extra cargo test / cargo nextest arguments in build_once mode)"
                     },
                     "script": {
                         "type": "string",
@@ -782,7 +793,12 @@ pub fn available_tools() -> Vec<ToolDefinition> {
                     },
                     "build_once": {
                         "type": "boolean",
-                        "description": "Build once per (os, arch) via cargo nextest archive and pass the archive via Task::inputs"
+                        "description": "Build Rust tests once per (os, arch) and pass compiled test binaries or a nextest archive via Task::inputs"
+                    },
+                    "build_once_mode": {
+                        "type": "string",
+                        "enum": ["auto", "cargo", "nextest"],
+                        "description": "Rust build_once backend: 'auto' (default: nextest if advertised, else native cargo), 'cargo', or 'nextest'"
                     },
                     "build_source": {
                         "type": "string",
@@ -1538,6 +1554,7 @@ pub fn validate_tool_arguments(name: &str, args: &Value) -> Result<(), String> {
                 .unwrap_or(false);
             check_opt_bool(obj, "build_once")?;
             check_opt_bool(obj, "fail_fast")?;
+            let build_once_mode = check_opt_str(obj, "build_once_mode")?;
             let build_source = check_opt_str(obj, "build_source")?;
             let raw_type = check_opt_str(obj, "type")?.unwrap_or("command");
             let task_type = raw_type.to_ascii_lowercase();
@@ -1567,6 +1584,10 @@ pub fn validate_tool_arguments(name: &str, args: &Value) -> Result<(), String> {
                             .to_string(),
                     );
                 }
+                if let Some(mode) = build_once_mode {
+                    crate::cargo_build_once::BuildOnceBackend::parse(mode)
+                        .map_err(|e| format!("Property 'build_once_mode': {e}"))?;
+                }
                 if let Some(src) = build_source {
                     if src.trim().is_empty()
                         || std::path::Path::new(src)
@@ -1581,6 +1602,11 @@ pub fn validate_tool_arguments(name: &str, args: &Value) -> Result<(), String> {
             } else {
                 if build_source.is_some() {
                     return Err("Property 'build_source' requires 'build_once: true'".to_string());
+                }
+                if build_once_mode.is_some() {
+                    return Err(
+                        "Property 'build_once_mode' requires 'build_once: true'".to_string()
+                    );
                 }
                 match task_type.as_str() {
                     "command" => {
@@ -2179,27 +2205,33 @@ pub async fn run_stdio_server(state: Arc<McpState>) -> ExitCode {
                             if let Some(task_id) = task_to_cancel {
                                 let state_clone = Arc::clone(&state);
                                 tokio::spawn(async move {
-                                    if !was_in_flight {
-                                        // Post-reply cancel (design 0030): only cancel if the task is
-                                        // still non-terminal on the master.
-                                        let is_active = matches!(
-                                            state_clone
-                                                .request(&ClientMessage::GetTaskStatus {
-                                                    task_id
-                                                })
-                                                .await,
-                                            Ok(ClientResponse::TaskStatusInfo {
-                                                status,
-                                                ..
-                                            }) if !status.is_terminal()
-                                        );
-                                        if !is_active {
-                                            return;
-                                        }
-                                    }
-                                    let _ = state_clone
-                                        .request(&ClientMessage::CancelTask { task_id })
-                                        .await;
+                                    crate::connect::with_client_relay_url(
+                                        state_clone.relay_url.clone(),
+                                        async move {
+                                            if !was_in_flight {
+                                                // Post-reply cancel (design 0030): only cancel if the task is
+                                                // still non-terminal on the master.
+                                                let is_active = matches!(
+                                                    state_clone
+                                                        .request(&ClientMessage::GetTaskStatus {
+                                                            task_id
+                                                        })
+                                                        .await,
+                                                    Ok(ClientResponse::TaskStatusInfo {
+                                                        status,
+                                                        ..
+                                                    }) if !status.is_terminal()
+                                                );
+                                                if !is_active {
+                                                    return;
+                                                }
+                                            }
+                                            let _ = state_clone
+                                                .request(&ClientMessage::CancelTask { task_id })
+                                                .await;
+                                        },
+                                    )
+                                    .await;
                                 });
                             }
                         }
@@ -2307,8 +2339,11 @@ pub async fn run_stdio_server(state: Arc<McpState>) -> ExitCode {
                 let out_tx_clone = out_tx.clone();
 
                 call_tasks.spawn(async move {
-                    let tool_result =
-                        call_tool_with_context(&state_clone, &name, &arguments, &mut ctx).await;
+                    let tool_result = crate::connect::with_client_relay_url(
+                        state_clone.relay_url.clone(),
+                        call_tool_with_context(&state_clone, &name, &arguments, &mut ctx),
+                    )
+                    .await;
                     active_cancels_clone.lock().await.remove(&call_seq);
                     if let Some(ref key) = id_key {
                         if !ctx.is_client_cancelled() && !ctx.aborted_by_cancel {
@@ -2398,6 +2433,17 @@ pub async fn run_mcp(
     secret_opts: SecretOpts,
 ) -> ExitCode {
     let status_cfg = config_file.as_ref().and_then(|c| c.status.clone());
+    let relay_url = match crate::cli_app::resolve_relay_url(
+        args.relay_url.clone(),
+        config_file.as_ref().and_then(|c| c.status_relay_url()),
+        crate::connect::client_p2p_minimal_requested(),
+    ) {
+        Ok(url) => url,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
     let master_addr = normalize_master_addr(&crate::config::resolve_string(
         args.master,
         crate::config::CLIENT_MASTER_ENV_VARS,
@@ -2430,10 +2476,13 @@ pub async fn run_mcp(
             .unwrap_or(crate::blobs::DEFAULT_WORKSPACE_MAX_BYTES),
     };
 
-    let state =
-        Arc::new(McpState::new(master_addr, secret).with_workspace_limits(workspace_limits));
+    let state = Arc::new(
+        McpState::new(master_addr, secret)
+            .with_workspace_limits(workspace_limits)
+            .with_relay_url(relay_url.clone()),
+    );
 
-    run_stdio_server(state).await
+    crate::connect::with_client_relay_url(relay_url, run_stdio_server(state)).await
 }
 
 #[cfg(test)]
@@ -2932,6 +2981,26 @@ mod tests {
         assert!(validate_tool_arguments("shard", &json!({"count": 3})).is_err());
         assert!(validate_tool_arguments("shard", &json!({"count": 3, "command": "echo"})).is_ok());
         assert!(validate_tool_arguments("shard", &json!({"count": 3, "build_once": true})).is_ok());
+        assert!(validate_tool_arguments(
+            "shard",
+            &json!({"count": 3, "build_once": true, "build_once_mode": "cargo"})
+        )
+        .is_ok());
+        assert!(validate_tool_arguments(
+            "shard",
+            &json!({"count": 3, "build_once": true, "build_once_mode": "nextest"})
+        )
+        .is_ok());
+        assert!(validate_tool_arguments(
+            "shard",
+            &json!({"count": 3, "build_once": true, "build_once_mode": "bogus"})
+        )
+        .is_err());
+        assert!(validate_tool_arguments(
+            "shard",
+            &json!({"count": 3, "command": "echo", "build_once_mode": "cargo"})
+        )
+        .is_err());
         assert!(validate_tool_arguments(
             "shard",
             &json!({"count": 3, "build_once": true, "command": "echo"})
@@ -3558,6 +3627,56 @@ mod tests {
                 "{tool} {field} error should mention '{field}' and 'u32', got: {msg}"
             );
         }
+    }
+
+    #[test]
+    fn test_mcp_args_accepts_relay_url_flag() {
+        let cli = crate::cli_app::Cli::try_parse_from([
+            "oxideswarm",
+            "mcp",
+            "--master",
+            "127.0.0.1:8088",
+            "--relay-url",
+            "https://relay.example.com",
+        ])
+        .expect("mcp --relay-url should parse");
+        match cli.command {
+            crate::cli_app::Commands::Mcp(args) => {
+                assert_eq!(args.relay_url.as_deref(), Some("https://relay.example.com"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_run_mcp_refuses_invalid_relay_url_before_stdio() {
+        let args = McpArgs {
+            master: Some("127.0.0.1:8088".to_string()),
+            relay_url: Some("http://insecure-relay.example.com".to_string()),
+            insecure: false,
+            workspace_max_files: None,
+            workspace_max_mb: None,
+        };
+        let code = run_mcp(args, None, SecretOpts::default()).await;
+        assert_eq!(code, ExitCode::FAILURE);
+    }
+
+    #[tokio::test]
+    async fn test_mcp_state_with_relay_url_propagates_across_spawned_task() {
+        let state = Arc::new(
+            McpState::new("127.0.0.1:8088".to_string(), None)
+                .with_relay_url(Some("https://relay.example.com".to_string())),
+        );
+        let mut set: JoinSet<Option<String>> = JoinSet::new();
+        let state_clone = Arc::clone(&state);
+        set.spawn(async move {
+            crate::connect::with_client_relay_url(state_clone.relay_url.clone(), async move {
+                crate::connect::active_client_relay_url()
+            })
+            .await
+        });
+        let seen = set.join_next().await.unwrap().unwrap();
+        assert_eq!(seen.as_deref(), Some("https://relay.example.com"));
     }
 
     #[test]
