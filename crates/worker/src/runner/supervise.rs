@@ -62,6 +62,24 @@ fn prepend_msvc_bin_if_present(augmented: String) -> String {
     augmented
 }
 
+/// Maximum spawn attempts when Linux `execve` transiently returns `ETXTBSY` because a sibling
+/// thread forked while a staged executable blob was still being materialized.
+const ETXTBSY_MAX_SPAWN_ATTEMPTS: u32 = 6;
+
+/// Returns `true` when `err` is a transient Unix `ETXTBSY` ("Text file busy") spawn error.
+fn is_transient_etxtbsy(err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        err.kind() == std::io::ErrorKind::ExecutableFileBusy
+            || err.raw_os_error() == Some(libc::ETXTBSY)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = err;
+        false
+    }
+}
+
 /// Resolves the worker's active `rustup` toolchain name so `RUSTUP_TOOLCHAIN` can be pinned for
 /// `cargo build --offline` tasks, preventing a task's `rust-toolchain.toml` or `rust-toolchain`
 /// file from triggering network access or toolchain installation.
@@ -723,232 +741,263 @@ impl TaskRunner {
             }
         };
 
-        let mut cmd = tokio::process::Command::new(&spawn_program);
-        cmd.args(&spawn_args);
-        cmd.current_dir(&eff_cwd);
+        let build_cmd = || {
+            let mut cmd = tokio::process::Command::new(&spawn_program);
+            cmd.args(&spawn_args);
+            cmd.current_dir(&eff_cwd);
 
-        // A confined task gets an allowlisted environment, not a copy of the worker's: tokens and
-        // credentials in the worker's environment are none of its business (design 0033 D1.4).
-        if self.config.isolation != IsolationLevel::Off {
-            cmd.env_clear();
-            for (name, value) in crate::isolation::inherited_environment(std::env::vars_os()) {
-                cmd.env(name, value);
-            }
-        }
-
-        // The worker's own secrets are none of the task's business. Removed before the task's own
-        // environment is applied, so a task that is handed one explicitly still gets it.
-        for name in SECRET_ENV_VARS {
-            cmd.env_remove(name);
-        }
-
-        cmd.env("PATH", &effective_path);
-
-        // Inject user environment variables (skipping PATH to preserve effective_path)
-        for (k, v) in env {
-            if k != "PATH" {
-                #[cfg(windows)]
-                if self.config.isolation != IsolationLevel::Off
-                    && (k.eq_ignore_ascii_case("RUSTC") || k.eq_ignore_ascii_case("CARGO"))
-                    && (v.contains('~') || v.contains('/'))
-                {
-                    let p = Path::new(v);
-                    if p.exists() && !crate::isolation::windows::is_reparse_point(p) {
-                        cmd.env(k, crate::isolation::windows::normalize_win_path(p));
-                        continue;
-                    }
+            // A confined task gets an allowlisted environment, not a copy of the worker's: tokens and
+            // credentials in the worker's environment are none of its business (design 0033 D1.4).
+            if self.config.isolation != IsolationLevel::Off {
+                cmd.env_clear();
+                for (name, value) in crate::isolation::inherited_environment(std::env::vars_os()) {
+                    cmd.env(name, value);
                 }
-                cmd.env(k, v);
             }
-        }
 
-        // Inject standard framework diagnostics
-        cmd.env("RUSTY_GRID_TASK_ID", task_id.to_string());
-        cmd.env("RUSTY_GRID_WORKER_ID", self.worker_id.to_string());
-        cmd.env(
-            "RUSTY_GRID_SANDBOX_DIR",
-            eff_sandbox_path.to_string_lossy().to_string(),
-        );
-
-        if self.config.isolation != IsolationLevel::Off {
-            let home_and_tmp = eff_extra_writable_dir
-                .as_deref()
-                .unwrap_or(&eff_sandbox_path);
-            let plan =
-                crate::isolation::prepare_environment(&self.config.host_dirs, env, home_and_tmp);
-            for (name, value) in &plan.set {
-                cmd.env(name, value);
-            }
-            for name in &plan.remove {
+            // The worker's own secrets are none of the task's business. Removed before the task's own
+            // environment is applied, so a task that is handed one explicitly still gets it.
+            for name in SECRET_ENV_VARS {
                 cmd.env_remove(name);
             }
-            #[cfg(windows)]
-            if !env.contains_key("LIB") {
-                if let Some((_, msvc_lib)) = crate::isolation::windows::resolve_windows_msvc_env() {
-                    cmd.env("LIB", msvc_lib);
-                }
-            }
-        }
 
-        if let Some(ref ws_ctx) = workspace_ctx {
-            let tmp_str = eff_extra_writable_dir
-                .as_deref()
-                .unwrap_or(ws_ctx.tmp_dir)
-                .to_string_lossy()
-                .to_string();
-            for name in ["TMPDIR", "TEMP", "TMP"] {
-                cmd.env(name, &tmp_str);
-            }
-            for (k, v) in &ws_ctx.task_env {
-                if *k == crate::workspace::ENV_WORKSPACE_DIR {
-                    cmd.env(k, eff_sandbox_path.to_string_lossy().to_string());
-                } else {
+            cmd.env("PATH", &effective_path);
+
+            // Inject user environment variables (skipping PATH to preserve effective_path)
+            for (k, v) in env {
+                if k != "PATH" {
+                    #[cfg(windows)]
+                    if self.config.isolation != IsolationLevel::Off
+                        && (k.eq_ignore_ascii_case("RUSTC") || k.eq_ignore_ascii_case("CARGO"))
+                        && (v.contains('~') || v.contains('/'))
+                    {
+                        let p = Path::new(v);
+                        if p.exists() && !crate::isolation::windows::is_reparse_point(p) {
+                            cmd.env(k, crate::isolation::windows::normalize_win_path(p));
+                            continue;
+                        }
+                    }
                     cmd.env(k, v);
                 }
             }
-        }
 
-        if let Some(ref cp_ctx) = checkpoint_ctx {
-            #[cfg(windows)]
-            let eff_cp_dir = if self.config.isolation != IsolationLevel::Off
-                && cp_ctx.checkpoint_dir.exists()
-                && !crate::isolation::windows::is_reparse_point(&cp_ctx.checkpoint_dir)
-            {
-                crate::isolation::windows::normalize_win_path(&cp_ctx.checkpoint_dir)
-            } else {
-                cp_ctx.checkpoint_dir.clone()
-            };
-            #[cfg(not(windows))]
-            let eff_cp_dir = cp_ctx.checkpoint_dir.clone();
-            cmd.env(CHECKPOINT_ENV_VAR, eff_cp_dir.to_string_lossy().to_string());
-        }
+            // Inject standard framework diagnostics
+            cmd.env("RUSTY_GRID_TASK_ID", task_id.to_string());
+            cmd.env("RUSTY_GRID_WORKER_ID", self.worker_id.to_string());
+            cmd.env(
+                "RUSTY_GRID_SANDBOX_DIR",
+                eff_sandbox_path.to_string_lossy().to_string(),
+            );
 
-        cmd.stdout(std::process::Stdio::piped());
-        cmd.stderr(std::process::Stdio::piped());
-
-        if stdin_data.is_some() {
-            cmd.stdin(std::process::Stdio::piped());
-        } else {
-            cmd.stdin(std::process::Stdio::null());
-        }
-
-        // Last line of defence for the direct child if this future is dropped; the process tree
-        // below takes care of everything else. On Windows, `ProcessTree` owns termination through
-        // `TreeInner::kill_and_release_once` (and falls back to `kill_by_leader` if Job Object
-        // attachment failed) so dropping `child` synchronously does not call `TerminateProcess`
-        // ahead of `MIN_LIVE_KILL_AGE`.
-        #[cfg(not(windows))]
-        cmd.kill_on_drop(true);
-        let mut configured = configure_command(&mut cmd, self.config.process_priority, task_id);
-        // After `configure_command`: the isolation hook (Linux) must run after the process-tree
-        // hook, which forks the lifeline supervisor and joins the cgroup, so that the supervisor
-        // is never restricted (design 0033 D2).
-        if let Some(jail) = &jail {
-            if let Err(e) = crate::isolation::confine_command(jail, &mut cmd) {
-                return isolation_failure(&e);
-            }
-        }
-
-        #[cfg(windows)]
-        if self.config.isolation != IsolationLevel::Off {
-            let level = self.config.isolation;
-            let host_dirs = self.config.host_dirs.clone();
-            let protected_files = self.config.protected_files.clone();
-            let sandbox_base = eff_sandbox_base.clone();
-            let sandbox_dir = eff_sandbox_path.clone();
-            let extra_writable = eff_extra_writable_dir.clone();
-            let ws_root = eff_workspace_root.clone();
-            let run_token = configured.run_token();
-            let std_cmd = cmd.as_std();
-            let prog_for_setup = std_cmd.get_program().to_string_lossy().to_string();
-            let mut cmd_cargo_home: Option<PathBuf> = None;
-            let mut cmd_rustup_home: Option<PathBuf> = None;
-            for (k, v) in std_cmd.get_envs() {
-                if k.eq_ignore_ascii_case("CARGO_HOME") {
-                    cmd_cargo_home = v.map(PathBuf::from);
-                } else if k.eq_ignore_ascii_case("RUSTUP_HOME") {
-                    cmd_rustup_home = v.map(PathBuf::from);
+            if self.config.isolation != IsolationLevel::Off {
+                let home_and_tmp = eff_extra_writable_dir
+                    .as_deref()
+                    .unwrap_or(&eff_sandbox_path);
+                let plan = crate::isolation::prepare_environment(
+                    &self.config.host_dirs,
+                    env,
+                    home_and_tmp,
+                );
+                for (name, value) in &plan.set {
+                    cmd.env(name, value);
+                }
+                for name in &plan.remove {
+                    cmd.env_remove(name);
+                }
+                #[cfg(windows)]
+                if !env.contains_key("LIB") {
+                    if let Some((_, msvc_lib)) =
+                        crate::isolation::windows::resolve_windows_msvc_env()
+                    {
+                        cmd.env("LIB", msvc_lib);
+                    }
                 }
             }
-            let setup_res = tokio::task::spawn_blocking(move || {
-                crate::isolation::windows::prepare_worker_toolchains(
-                    &host_dirs,
-                    &protected_files,
-                    Some(&sandbox_base),
-                )
-                .map_err(|msg| std::io::Error::new(std::io::ErrorKind::PermissionDenied, msg))?;
-                let jail = crate::isolation::Jail {
-                    level,
-                    host: &host_dirs,
-                    protected_files: &protected_files,
-                    sandbox_base: &sandbox_base,
-                    sandbox_dir: &sandbox_dir,
-                    extra_writable_dir: extra_writable.as_deref(),
-                    workspace_root: ws_root.as_deref(),
-                };
-                crate::isolation::windows::WindowsAppContainerGuard::create_blocking(
-                    run_token,
-                    &jail,
-                    &prog_for_setup,
-                    cmd_cargo_home.as_deref(),
-                    cmd_rustup_home.as_deref(),
-                )
-            })
-            .await
-            .unwrap_or_else(|e| {
-                Err(std::io::Error::other(format!(
-                    "AppContainer setup task panicked: {e}"
-                )))
-            });
 
-            match setup_res {
-                Ok(guard) => configured.set_app_container(guard),
+            if let Some(ref ws_ctx) = workspace_ctx {
+                let tmp_str = eff_extra_writable_dir
+                    .as_deref()
+                    .unwrap_or(ws_ctx.tmp_dir)
+                    .to_string_lossy()
+                    .to_string();
+                for name in ["TMPDIR", "TEMP", "TMP"] {
+                    cmd.env(name, &tmp_str);
+                }
+                for (k, v) in &ws_ctx.task_env {
+                    if *k == crate::workspace::ENV_WORKSPACE_DIR {
+                        cmd.env(k, eff_sandbox_path.to_string_lossy().to_string());
+                    } else {
+                        cmd.env(k, v);
+                    }
+                }
+            }
+
+            if let Some(ref cp_ctx) = checkpoint_ctx {
+                #[cfg(windows)]
+                let eff_cp_dir = if self.config.isolation != IsolationLevel::Off
+                    && cp_ctx.checkpoint_dir.exists()
+                    && !crate::isolation::windows::is_reparse_point(&cp_ctx.checkpoint_dir)
+                {
+                    crate::isolation::windows::normalize_win_path(&cp_ctx.checkpoint_dir)
+                } else {
+                    cp_ctx.checkpoint_dir.clone()
+                };
+                #[cfg(not(windows))]
+                let eff_cp_dir = cp_ctx.checkpoint_dir.clone();
+                cmd.env(CHECKPOINT_ENV_VAR, eff_cp_dir.to_string_lossy().to_string());
+            }
+
+            cmd.stdout(std::process::Stdio::piped());
+            cmd.stderr(std::process::Stdio::piped());
+
+            if stdin_data.is_some() {
+                cmd.stdin(std::process::Stdio::piped());
+            } else {
+                cmd.stdin(std::process::Stdio::null());
+            }
+
+            // Last line of defence for the direct child if this future is dropped; the process tree
+            // below takes care of everything else. On Windows, `ProcessTree` owns termination through
+            // `TreeInner::kill_and_release_once` (and falls back to `kill_by_leader` if Job Object
+            // attachment failed) so dropping `child` synchronously does not call `TerminateProcess`
+            // ahead of `MIN_LIVE_KILL_AGE`.
+            #[cfg(not(windows))]
+            cmd.kill_on_drop(true);
+            cmd
+        };
+
+        let mut spawn_attempt = 0u32;
+        let (configured, mut child) = loop {
+            let mut cmd = build_cmd();
+            let mut configured = configure_command(&mut cmd, self.config.process_priority, task_id);
+            // After `configure_command`: the isolation hook (Linux) must run after the process-tree
+            // hook, which forks the lifeline supervisor and joins the cgroup, so that the supervisor
+            // is never restricted (design 0033 D2).
+            if let Some(jail) = &jail {
+                if let Err(e) = crate::isolation::confine_command(jail, &mut cmd) {
+                    return isolation_failure(&e);
+                }
+            }
+
+            #[cfg(windows)]
+            if self.config.isolation != IsolationLevel::Off {
+                let level = self.config.isolation;
+                let host_dirs = self.config.host_dirs.clone();
+                let protected_files = self.config.protected_files.clone();
+                let sandbox_base = eff_sandbox_base.clone();
+                let sandbox_dir = eff_sandbox_path.clone();
+                let extra_writable = eff_extra_writable_dir.clone();
+                let ws_root = eff_workspace_root.clone();
+                let run_token = configured.run_token();
+                let std_cmd = cmd.as_std();
+                let prog_for_setup = std_cmd.get_program().to_string_lossy().to_string();
+                let mut cmd_cargo_home: Option<PathBuf> = None;
+                let mut cmd_rustup_home: Option<PathBuf> = None;
+                for (k, v) in std_cmd.get_envs() {
+                    if k.eq_ignore_ascii_case("CARGO_HOME") {
+                        cmd_cargo_home = v.map(PathBuf::from);
+                    } else if k.eq_ignore_ascii_case("RUSTUP_HOME") {
+                        cmd_rustup_home = v.map(PathBuf::from);
+                    }
+                }
+                let setup_res = tokio::task::spawn_blocking(move || {
+                    crate::isolation::windows::prepare_worker_toolchains(
+                        &host_dirs,
+                        &protected_files,
+                        Some(&sandbox_base),
+                    )
+                    .map_err(|msg| {
+                        std::io::Error::new(std::io::ErrorKind::PermissionDenied, msg)
+                    })?;
+                    let jail = crate::isolation::Jail {
+                        level,
+                        host: &host_dirs,
+                        protected_files: &protected_files,
+                        sandbox_base: &sandbox_base,
+                        sandbox_dir: &sandbox_dir,
+                        extra_writable_dir: extra_writable.as_deref(),
+                        workspace_root: ws_root.as_deref(),
+                    };
+                    crate::isolation::windows::WindowsAppContainerGuard::create_blocking(
+                        run_token,
+                        &jail,
+                        &prog_for_setup,
+                        cmd_cargo_home.as_deref(),
+                        cmd_rustup_home.as_deref(),
+                    )
+                })
+                .await
+                .unwrap_or_else(|e| {
+                    Err(std::io::Error::other(format!(
+                        "AppContainer setup task panicked: {e}"
+                    )))
+                });
+
+                match setup_res {
+                    Ok(guard) => configured.set_app_container(guard),
+                    Err(e) => {
+                        return TaskResult::failure(
+                            self.worker_id,
+                            task_id,
+                            EXIT_CODE_GENERAL_ERROR,
+                            "",
+                            format!("Cannot run '{program}' with --isolation {level}: {e}"),
+                            start_time.elapsed().as_millis() as u64,
+                            Some(format!("Isolation error for '{program}' ({level}): {e}")),
+                        );
+                    }
+                }
+            }
+
+            if let Some(reason) = check_cancelled_now(&mut cancel_rx) {
+                return TaskResult::failure(
+                    self.worker_id,
+                    task_id,
+                    EXIT_CODE_CANCELLED,
+                    "",
+                    "",
+                    start_time.elapsed().as_millis() as u64,
+                    Some(format!("Cancelled: {reason}")),
+                );
+            }
+
+            let spawned = configured.spawn(&mut cmd);
+            // The isolation hook owns descriptors until the command is dropped: do not keep them
+            // for the whole run of the task (or across an ETXTBSY retry).
+            drop(cmd);
+            match spawned {
+                Ok(c) => break (configured, c),
+                Err(e)
+                    if is_transient_etxtbsy(&e)
+                        && spawn_attempt + 1 < ETXTBSY_MAX_SPAWN_ATTEMPTS =>
+                {
+                    drop(configured);
+                    let backoff_ms = 10u64 << spawn_attempt;
+                    debug!(
+                        task_id = %task_id,
+                        program = %program,
+                        attempt = spawn_attempt + 1,
+                        backoff_ms,
+                        "Transient ETXTBSY spawning task executable; retrying"
+                    );
+                    spawn_attempt += 1;
+                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                }
                 Err(e) => {
                     return TaskResult::failure(
                         self.worker_id,
                         task_id,
                         EXIT_CODE_GENERAL_ERROR,
                         "",
-                        format!("Cannot run '{program}' with --isolation {level}: {e}"),
+                        format!(
+                            "Failed to spawn process '{program}' (resolved: '{resolved_program}'): {e}"
+                        ),
                         start_time.elapsed().as_millis() as u64,
-                        Some(format!("Isolation error for '{program}' ({level}): {e}")),
+                        Some(format!(
+                            "Process spawn error for '{program}' (resolved: '{resolved_program}'): {e}"
+                        )),
                     );
                 }
-            }
-        }
-
-        if let Some(reason) = check_cancelled_now(&mut cancel_rx) {
-            return TaskResult::failure(
-                self.worker_id,
-                task_id,
-                EXIT_CODE_CANCELLED,
-                "",
-                "",
-                start_time.elapsed().as_millis() as u64,
-                Some(format!("Cancelled: {reason}")),
-            );
-        }
-
-        let spawned = configured.spawn(&mut cmd);
-        // The isolation hook owns descriptors until the command is dropped: do not keep them for
-        // the whole run of the task.
-        drop(cmd);
-        let mut child = match spawned {
-            Ok(c) => c,
-            Err(e) => {
-                return TaskResult::failure(
-                    self.worker_id,
-                    task_id,
-                    EXIT_CODE_GENERAL_ERROR,
-                    "",
-                    format!(
-                        "Failed to spawn process '{program}' (resolved: '{resolved_program}'): {e}"
-                    ),
-                    start_time.elapsed().as_millis() as u64,
-                    Some(format!(
-                        "Process spawn error for '{program}' (resolved: '{resolved_program}'): {e}"
-                    )),
-                );
             }
         };
 
@@ -1233,6 +1282,27 @@ async fn emit_final_process_checkpoint(checkpoint_ctx: &mut Option<ProcessCheckp
         }
         Err(join_err) => {
             warn!(task_id = %task_id, error = %join_err, "Final checkpoint packing task failed");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transient_etxtbsy_classifier_matches_only_unix_text_file_busy() {
+        let not_found = std::io::Error::new(std::io::ErrorKind::NotFound, "missing");
+        assert!(!is_transient_etxtbsy(&not_found));
+        let denied = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        assert!(!is_transient_etxtbsy(&denied));
+
+        #[cfg(unix)]
+        {
+            let busy = std::io::Error::from_raw_os_error(libc::ETXTBSY);
+            assert!(is_transient_etxtbsy(&busy));
+            let kind_busy = std::io::Error::new(std::io::ErrorKind::ExecutableFileBusy, "busy");
+            assert!(is_transient_etxtbsy(&kind_busy));
         }
     }
 }

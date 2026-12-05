@@ -1567,7 +1567,8 @@ pub async fn run_cli_with(cli: Cli) -> ExitCode {
     exit_code
 }
 
-pub(crate) fn clamp_exit_code_byte(code: i32) -> u8 {
+/// Clamps a nonzero process exit code into `1..=255` so out-of-range codes never wrap to `0`.
+pub fn clamp_exit_code_byte(code: i32) -> u8 {
     if code == 0 {
         0
     } else {
@@ -1575,7 +1576,8 @@ pub(crate) fn clamp_exit_code_byte(code: i32) -> u8 {
     }
 }
 
-pub(crate) fn exit_code_from_i32(code: i32) -> ExitCode {
+/// Converts a signed process exit code into an [`ExitCode`] without wrapping nonzero codes to `0`.
+pub fn exit_code_from_i32(code: i32) -> ExitCode {
     if code == 0 {
         ExitCode::SUCCESS
     } else {

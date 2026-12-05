@@ -649,7 +649,9 @@ function Get-ForeignRights($path, [int]$mask) {
             $holders.Add(@{ sid = $sid; name = (Get-AccountName $sid); inherited = [bool]$r.IsInherited; resolvable = (Test-SidResolvable $sid) })
         }
     }
-    return , $holders
+    # Return object[] (not List[object]) so Windows PowerShell 5.1 @($problem.holders) never
+    # throws System.ArgumentException in PSToObjectArrayBinder (BUG-48).
+    return , $holders.ToArray()
 }
 # Why the worker would refuse $base as its sandbox base, as @{ dir; why; holders }, or $null: a folder
 # on the way to it is a link, belongs to another account or lets another account rename, delete or

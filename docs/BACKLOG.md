@@ -248,6 +248,7 @@ Recounted on 2026-12-03 from the rows with TEAM-5 Implemented (pull requests 483
 Recounted on 2026-12-04 from the rows with design 0112 (TRAY-1 to TRAY-4, pull request 469, after pull request 485): 323 items, 222 Implemented, 20 Partial and 81 Planned; 15 open items are In and 86 are Out.
 Recounted on 2026-12-04 from the rows with BUG-44 Implemented (pull request 526, after pull request 469): 324 items, 223 Implemented, 20 Partial and 81 Planned; 15 open items are In and 86 are Out.
 Recounted on 2026-12-05 from the rows after v0.4.6..0e3f581c status sync (TOOL-1/3/4/5, NET-9, CI-2, BUG-44, BUG-46, TEST-108 Implemented; ADOPT-4, FEAT-9b, R21, TRAY-1, TRAY-4 Partial; TRAY-1..4 In): 327 items, 231 Implemented, 24 Partial and 72 Planned; 19 open items are In and 77 are Out.
+Recounted on 2026-12-05 from the rows after `0e3f581c..f7bbf215` sync (`#535` TRAY-1/TRAY-4 macOS menu-bar/launchd, `#548` LINK-1 MCP relay, `#555`/`#558`/`#561`/`#567`/`#572`/`#574` ADOPT-4 guides, `#562` APP-1/R22, `#576` LLM-14, `#581`–`#583` D5 doc syncs, `#586` D6 `ox-mode` exit code; added `BUG-49`, `BUG-50`, and `BUG-51` Planned In): 330 items, 231 Implemented, 24 Partial and 75 Planned; 22 open items are In and 77 are Out.
 "Pull requests" lists them by number, "(open)" marks one
 that is not merged yet, and "(design)" marks a design record that builds nothing.
 "Line" places an open item against the stop line of
@@ -433,7 +434,7 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | REL-4 | Release workflow and install path | P2 | M | TEST-6 | D4 | Implemented |  | 155 |
 | REL-5 | Contributor and security files | P3 | S | REL-1 |  | Implemented |  | 75 |
 | JOIN-1 | Join a machine with one token | P2 | M |  |  | Partial | Out | 163 |
-| LINK-1 | Show whether each link is direct or relayed | P2 | M |  | Yes | Partial | In | 159 |
+| LINK-1 | Show whether each link is direct or relayed | P2 | M |  | Yes | Partial | In | 159, 173, 548 |
 | BENCH-1 | Publish benchmarks with the scripts that measured them | P2 | M |  |  | Implemented |  | 162, 175, 187, 189 |
 | ENROLL-1 | A key per machine, invites and revocation | P1 | L | JOIN-1 |  | Partial | In | (design 0051), 190, 201, 328 |
 | JOIN-2 | Join on a LAN with a short code | P2 | M | ENROLL-1 |  | Implemented |  | (design 0052), 221 |
@@ -504,7 +505,7 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | ADOPT-1 | A study of first use, in two rounds | P1 | S |  | Yes | Planned | In | study kit ready (PR 393), (design 0059) |
 | ADOPT-2 | Run summary in `submit --wait`, its JSON output and the MCP results | P2 | S |  |  | Implemented |  | 350, (design 0059) |
 | ADOPT-3 | Install scripts and the scripted time to first result | P2 | M | REL-4, ADOPT-1 |  | Implemented |  | 431, (design 0059) |
-| ADOPT-4 | Guides for common jobs, each with a recorded run | P2 | M | ADOPT-1, AX-1, AX-2 |  | Partial | In | 490, 491, 493, 556, (design 0059) |
+| ADOPT-4 | Guides for common jobs, each with a recorded run | P2 | M | ADOPT-1, AX-1, AX-2 |  | Partial | In | 490, 491, 493, 555, 556, 558, 561, 567, 572, 574, (design 0059) |
 | AX-1 | Matrix fan-out in `submit` and in MCP | P1 | M | ADOPT-1 |  | Implemented |  | (design 0056), (design 0101), 0e13d69d, 58c41543, 36a2d647 |
 | AX-2 | Sharded runs, with a build-once mode for Rust | P2 | M | AX-1 |  | Partial | In | (design 0056), (design 0103) |
 | AX-3 | Live output, `logs`, and MCP tasks | P2 | L | PROTO-4 | Q55 | Planned | In | (design 0056) |
@@ -525,6 +526,9 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | BUG-43 | Windows worker with `--local-max-cpu-pct` boots into false `Held("host cpu above limit")` from `< 200 ms` `sysinfo` startup sample and unconsumed cached CPU | P1 | S | NET-9 |  | Implemented |  | 522 |
 | BUG-44 | Locally held or idle-paused worker stays `state:connected` on master until a task refusal, causing `doctor` to stall and exit 1 | P2 | S |  | agent-mac-ag | Implemented |  | 526 |
 | BUG-46 | `VerifyRecord` in `.oxideswarm/verify/<task>.json` drops `base` and `skipped_profiles` needed by `oxideswarm plan pr-body --require-fresh` | P2 | S | TEAM-3, TEAM-5 |  | Implemented |  | 553 |
+| BUG-49 | Tray app (`oxideswarm-tray`) fullscreen toggle leaves fullscreen-paused worker stranded, `--status --json` hardcodes `fullscreen_guard_enabled=false`, and Limits submenu presets lack active checkmarks | P2 | S | TRAY-1, TRAY-4 |  | Planned | In | (design 0112) |
+| BUG-50 | Windows USB installer (`-Encoding ASCII`) and ACL revoke (PS 5.1 ANSI `Get-Content`) corrupt non-ASCII Windows profile paths | P2 | S | TOOL-1 |  | Planned | In | (design 0053), (design 0055), (design 0110) |
+| BUG-51 | Tray app (`oxideswarm-tray`) orphans supervised Windows worker on abnormal exit (no `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object) and swallows backend thread panics | P2 | S | TRAY-1 |  | Planned | In | 587 (open), (design 0112) |
 | LV-4 | An inventory of `unsafe`, with comments, a lint and Miri | P2 | M |  |  | Implemented |  | 324, 330, 336, 337, 340, (design 0058) |
 | LV-15 | Release runbook, secret inventory and a second releaser | P2 | M | LV-5 | Yes | Partial | In | 351, 532, 557, (design 0058) |
 | LV-18 | Fuzz targets for the remaining parsers of untrusted bytes | P1 | M | LV-1 |  | Implemented |  | 326, 335, (design 0058) |
@@ -549,8 +553,8 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | BENCH-8 | Find why the two-machine W1 sweep reached 73 % efficiency, not 85 % | P2 | S | BENCH-3 |  | Implemented |  | 355, (design 0093) |
 | BENCH-9 | Split the per-machine cost of running W1 through the grid into task process time and slot idle time | P2 | S | BENCH-8 | Q93 | Partial | Out | 354, (design 0093) |
 | R21 | Spike: what Mesh-LLM already does of the planned model items | P1 | S |  | Yes | Partial | Out | 546, 550, (design 0064) |
-| APP-1 | Trial: a coding agent on a Mac (LIVA later, Q98), the model on another machine, over an SSH forward | P1 | S |  | Yes | Planned | Out | (design 0061) |
-| R22 | Spike: the concurrency knee of a model server, reached from another machine | P1 | S | APP-1 |  | Partial | Out | 254, (design 0067) |
+| APP-1 | Trial: a coding agent on a Mac (LIVA later, Q98), the model on another machine, over an SSH forward | P1 | S |  | Yes | Planned | Out | 562, (design 0061) |
+| R22 | Spike: the concurrency knee of a model server, reached from another machine | P1 | S | APP-1 |  | Partial | Out | 254, 562, (design 0067) |
 | R14 | Spike: where the time goes from an empty machine to the first token | P2 | S |  | Yes | Planned | Out | (design 0056) |
 | R15 | Spike: the cost of pushing weights through llama.cpp's RPC backend | P2 | S |  | Yes | Planned | Out | (design 0062) |
 | R16 | Spike: whether `ggml-rpc-server` survives a connection through a relay | P2 | S |  | Yes | Planned | Out | (design 0062) |
@@ -560,7 +564,7 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | LLM-1 | Expert routing through local model servers: a guide and a script | P2 | S | R21 |  | Planned | Out | (design 0038) |
 | LLM-15 | Spike: Laya as a fast router in front of the model services, then a decision | P3 | S | R21 |  | Planned | Out | 368 |
 | LLM-9 | Named model services (`worker --serve`) and a client tunnel (`llm connect`) | P1 | L | APP-1 | Q42 | Planned | Out | (design 0061) |
-| LLM-14 | Knee-point admission and interactive versus batch bands for model requests | P2 | M | R22, LLM-9 |  | Planned | Out | (design 0067) |
+| LLM-14 | Knee-point admission and interactive versus batch bands for model requests | P2 | M | R22, LLM-9 |  | Planned | Out | 576, (design 0067) |
 | LLM-6 | OpenAI-compatible gateway (`llm serve`) | P2 | M | LLM-1, LLM-9 |  | Planned | Out | (design 0056) |
 | LLM-3 | Memory-aware placement for model services | P2 | M | FEAT-9b |  | Planned | Out | (design 0038) |
 | LLM-12 | The runner: a model server that takes its model from a stream | P2 | L | R15, R17, LLM-9 | Q45, Q46 | Planned | Out | (design 0062) |
@@ -579,10 +583,10 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | HOST-5 | Headless Linux worker image booted from the USB kit | P2 | L | HOST-1, HOST-3 | Q106, Q107 | Planned | Out | (design 0114) |
 | ECO-9 | Per-participant quotas: running tasks, slots and priority | P2 | L | ENROLL-1 | Q97 (decided 2026-11-19) | Planned | Out | (design 0094) |
 | NET-9 | Contributor controls on each machine: CPU, hours, battery, metered network, a local stop | P2 | M |  | Q97 (decided 2026-11-19) | Implemented |  | 472, 478, 481, 523, (design 0094), (design 0113) |
-| TRAY-1 | Tray app: start and watch the worker, state, Pause/Resume, Limits, logs, Quit | P2 | M | NET-9 | Q102 | Partial | In | 469, 494, (design 0112) |
+| TRAY-1 | Tray app: start and watch the worker, state, Pause/Resume, Limits, logs, Quit | P2 | M | NET-9 | Q102 | Partial | In | 469, 494, 535, (design 0112) |
 | TRAY-2 | Tray app: first-run join from a token, invite or USB kit; verified updates | P2 | M | TRAY-1 |  | Planned | In | 469, (design 0112) |
 | TRAY-3 | Tray app in the USB kit and installers, start at logon by default, `--no-tray` | P2 | S | TRAY-1 |  | Planned | In | 469, (design 0112) |
-| TRAY-4 | Pause while a full-screen program runs; GPU on/off for new tasks | P2 | M | TRAY-1, NET-9 |  | Partial | In | 469, 494, (design 0112) |
+| TRAY-4 | Pause while a full-screen program runs; GPU on/off for new tasks | P2 | M | TRAY-1, NET-9 |  | Partial | In | 469, 494, 535, (design 0112) |
 | NET-10 | Contribution credits per participant, display only | P2 | M | ECO-9 | Q96, Q97 (decided 2026-11-19) | Planned | Out | (design 0094) |
 | APP-6 | Pilot campaign: an Anima Engine sweep on several owners' machines, every result verified | P2 | M | ENROLL-1, APP-4, NET-9, NET-10 | Q94, Q95 (decided 2026-11-19) | Planned | Out | 376, 383 (open), (design 0094) |
 
@@ -1408,8 +1412,9 @@ Each item below needs a design record before code.
   test resolves the relay option to a custom relay map. A live run through a self-hosted relay is
   recorded with its date (steps 1 and 2 done in pull request 159; steps 3 and 4 done in
   [design 0049](design/0049-custom-relay.md) and
-  [docs/guides/self-hosted-relay.md](guides/self-hosted-relay.md); the live relay run is pending
-  for the owner).
+  [docs/guides/self-hosted-relay.md](guides/self-hosted-relay.md); pull request 548 (`b8efc301`)
+  completed `oxideswarm mcp --relay-url` and config `relay_url` propagation; the live relay run is
+  pending for the owner).
 
 ## Phase 6b: machines anywhere
 
@@ -3814,3 +3819,4 @@ Add one dated line per finished item, newest last.
 - 2026-12-03: TEAM-1 (#475), TEAM-2 (#480), and TEAM-3 (#482) Implemented ([design 0111](design/0111-team-plan-leases-and-verify-gate.md): shared `.oxideswarm/plan.toml` + `plan check`/`status` + MCP `plan_snapshot`, git ref task leases + worktrees + `plan check-diff` + MCP `task_claim`/`task_renew`/`task_release`, and fail-closed `oxideswarm verify` gate + MCP `verify`). Index recount: 319 items, 220 Implemented, 20 Partial and 79 Planned; 15 open items are In and 84 are Out.
 - 2026-12-03: TEAM-4 Implemented (`mac/team-4-circuit-breaker`, pull request 484, [design 0111](design/0111-team-plan-leases-and-verify-gate.md)): added lease circuit breaker (trip after 3 consecutive identical verify failures + person notice), `oxideswarm plan unblock`, per-agent hourly verify cap (`--max-verifies-per-hour` / `OXIDESWARM_MAX_VERIFIES_PER_HOUR`), MCP `verify` `remote`/`agent` parameters, and `.oxideswarm/verify` workspace scan exclusion. Index recount: 319 items, 221 Implemented, 20 Partial and 78 Planned; 15 open items are In and 83 are Out.
 - 2026-12-03: TEAM-5 Implemented (`win2/team-5-pr-body-generator` #483 and `win2/team-d7-first-wave-plan` #485, [design 0111](design/0111-team-plan-leases-and-verify-gate.md) D6/D7): added `oxideswarm plan pr-body` / `plan done` and committed `.oxideswarm/plan.toml` with CI verify profiles (`ci-linux`, `ci-macos`, `ci-windows`) and first-wave task graph (`TEAM-1`–`TEAM-5` `done`, `BUG-45`/`LINK-1`/`REL-048` `open`). Index recount: 319 items, 222 Implemented, 20 Partial and 77 Planned; 15 open items are In and 82 are Out.
+- 2026-12-05: Status sync on `origin/master` `f7bbf215` (`win2/docs-batch-2026-12-05`): recorded merged `TRAY-1`/`TRAY-4` macOS menu-bar & `launchd` (#535), `LINK-1` `oxideswarm mcp --relay-url` (#548), `ADOPT-4` workload guides (#555 Blender GPU, #558 ffmpeg, #561 pytest/unittest, #567 CMake/CTest, #572 Pillow, #574 TEAM-1..5), Phase 6 readiness notes (#562 APP-1/R22, #576 LLM-14), D5/E4 doc syncs (#559, #563–#565, #568–#571, #573, #575, #577–#583), and D6 `ox-mode` exit-code clamp (#586); added `BUG-49` (Windows 11 H4 tray field-test fixes: fullscreen toggle resume, `--status --json` guard flag, Limits preset checkmarks), `BUG-50` (Windows USB installer `-Encoding ASCII` and `revoke-isolation-acls.ps1` PS 5.1 ANSI corruption on non-ASCII profile paths), and `BUG-51` (Windows tray supervisor child orphaning on abnormal exit without `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object + swallowed backend thread panics, PR #587 open) as `Planned | In`. Index recount: 330 items, 231 Implemented, 24 Partial and 75 Planned; 22 open items are In and 77 are Out.
