@@ -6,7 +6,6 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
 use rusty_grid_core::error::{GridError, GridResult};
 use rusty_grid_core::task::{CheckpointData, TaskId, TaskResult};
 use uuid::Uuid;
@@ -306,7 +305,7 @@ impl TaskQueue {
         let policy = inner.retry_policy.clone();
 
         let now_instant = Instant::now();
-        let now_epoch = Utc::now().timestamp() as u64;
+        let now_epoch = crate::now_utc_secs();
         let (
             state,
             owner,
@@ -941,7 +940,7 @@ impl TaskQueue {
                 return Ok((ResultDisposition::Late, reporting_live));
             }
 
-            let now_epoch = Utc::now().timestamp() as u64;
+            let now_epoch = crate::now_utc_secs();
             if spec_owner {
                 if let Some(entry) = inner.tasks.get_mut(&task_id) {
                     entry.speculative = None;
@@ -1061,7 +1060,7 @@ impl TaskQueue {
 
             let result =
                 TaskResult::failure(Uuid::nil(), *task_id, 1, "", "", 0, Some(reason.clone()));
-            let now_epoch = Utc::now().timestamp() as u64;
+            let now_epoch = crate::now_utc_secs();
 
             let mut record = None;
             let mut prev_hold_worker = None;
@@ -1150,7 +1149,7 @@ impl TaskQueue {
                 }
             }
 
-            let now_epoch = Utc::now().timestamp() as u64;
+            let now_epoch = crate::now_utc_secs();
             let policy = inner.retry_policy.clone();
 
             let mut affected = Vec::with_capacity(assigned.len());
@@ -1581,7 +1580,7 @@ impl TaskQueue {
         }
 
         let now_instant = Instant::now();
-        let now_epoch = Utc::now().timestamp() as u64;
+        let now_epoch = crate::now_utc_secs();
         let policy = inner.retry_policy.clone();
         let hold_for_resume = !revoked
             && !inner.session_resume_hold.is_zero()
@@ -2075,7 +2074,7 @@ impl TaskQueue {
                 0,
                 cancel_reason.clone(),
             );
-            let now_epoch = Utc::now().timestamp() as u64;
+            let now_epoch = crate::now_utc_secs();
 
             let mut recorded = None;
             let mut record = None;

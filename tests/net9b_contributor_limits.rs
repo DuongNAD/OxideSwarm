@@ -21,7 +21,8 @@ use tempfile::TempDir;
 use tokio::sync::watch;
 use uuid::Uuid;
 
-use rusty_grid_core::placement::STATE_TAG_PREFIX;
+use rusty_grid_cli::doctor::{run_doctor, DoctorOptions, Outcome};
+use rusty_grid_core::placement::{Placement, STATE_TAG_PREFIX};
 use rusty_grid_core::protocol::{ClientMessage, ClientResponse, MessageTransport};
 use rusty_grid_core::task::{Task, TaskRequirements, TaskSpec, TaskStatus};
 use rusty_grid_master::queue::TaskState;
@@ -1130,4 +1131,179 @@ async fn net9b_initial_battery_probe_holds_before_first_task() {
         !ran_marker.exists(),
         "held-on-battery worker must never accept or run a task during startup window"
     );
+}
+
+#[tokio::test]
+async fn bug44_local_hold_and_idle_pause_announce_state_paused_so_doctor_warns() {
+    async fn wait_paused_state(cluster: &Net9bCluster, worker_id: Uuid, want_paused: bool) {
+        let bound = Duration::from_secs(10);
+        let deadline = Instant::now() + bound;
+        while Instant::now() < deadline {
+            if let Ok(workers) = cluster.master.list_workers().await {
+                if workers.iter().any(|w| {
+                    w.worker_id == worker_id
+                        && w.status != WorkerStatus::Disconnected
+                        && w.paused == want_paused
+                }) {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("worker {worker_id} paused={want_paused} not observed on master within {bound:?}");
+    }
+
+    let mut cluster = Net9bCluster::new().await;
+    let dir = ipc_tempdir();
+    let ep_held = unique_endpoint(dir.path(), "bug44_held");
+    let fixed_dt =
+        NaiveDateTime::parse_from_str("2026-11-26 14:00:00", "%Y-%m-%d %H:%M:%S").unwrap();
+
+    let w_held = cluster.spawn_worker(
+        "held-box",
+        1,
+        Some(ep_held.clone()),
+        WorkerLimitsConfig::default(),
+        ProbeHandles {
+            fixed_clock: Some(fixed_dt),
+            ..Default::default()
+        },
+    );
+    let _w_peer = cluster.spawn_worker(
+        "peer-box",
+        1,
+        None,
+        WorkerLimitsConfig::default(),
+        ProbeHandles::default(),
+    );
+    cluster.wait_for_workers(2).await;
+
+    // 1. Trigger a local limit hold (`hours`) with ZERO tasks submitted.
+    let resp = send_control_request(
+        &ep_held,
+        &ControlRequest::LimitsSet {
+            key: "hours".into(),
+            value: "mon-fri 18:00-08:00".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(resp, ControlResponse::Ok { .. }));
+    poll_control_status(&ep_held, |s| s.state == WorkerControlState::Held).await;
+
+    wait_paused_state(&cluster, w_held, true).await;
+    let report = run_doctor(
+        &cluster.addr,
+        None,
+        &DoctorOptions {
+            expect_workers: 2,
+            skip_throughput: true,
+            probe_timeout: Duration::from_secs(5),
+            ..DoctorOptions::default()
+        },
+    )
+    .await;
+    assert!(
+        !report.failed(),
+        "doctor must not fail on locally held worker: {:?}",
+        report.checks
+    );
+    assert!(
+        report.checks.iter().any(|c| {
+            c.outcome == Outcome::Warn
+                && c.worker.as_deref() == Some("held-box")
+                && c.detail.contains("state:paused")
+        }),
+        "doctor must warn on state:paused held worker: {:?}",
+        report.checks
+    );
+
+    // Clearing the holding limit restores eligibility without waiting for hold-back expiry.
+    let resp = send_control_request(
+        &ep_held,
+        &ControlRequest::LimitsSet {
+            key: "hours".into(),
+            value: "none".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(resp, ControlResponse::Ok { .. }));
+    poll_control_status(&ep_held, |s| s.state == WorkerControlState::Running).await;
+    wait_paused_state(&cluster, w_held, false).await;
+
+    let pinned = echo_task("bug44-after-hold-clear").with_placement(&Placement {
+        worker: Some(w_held.to_string()),
+        ..Placement::default()
+    });
+    let tid = cluster.master.submit_task(pinned).await.unwrap();
+    let res = cluster
+        .master
+        .wait_task(tid, Some(WAIT_BOUND))
+        .await
+        .unwrap();
+    assert_eq!(res.exit_code, 0);
+    assert_eq!(res.worker_id, w_held);
+
+    // 2. Manual pause while idle (zero running tasks) must also surface `state:paused` for doctor.
+    let resp = send_control_request(
+        &ep_held,
+        &ControlRequest::Pause {
+            until_epoch_ms: None,
+            reason: Some("idle-pause-check".into()),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(resp, ControlResponse::Ok { .. }));
+    poll_control_status(&ep_held, |s| s.state == WorkerControlState::Paused).await;
+    wait_paused_state(&cluster, w_held, true).await;
+
+    let report = run_doctor(
+        &cluster.addr,
+        None,
+        &DoctorOptions {
+            expect_workers: 2,
+            skip_throughput: true,
+            probe_timeout: Duration::from_secs(5),
+            ..DoctorOptions::default()
+        },
+    )
+    .await;
+    assert!(
+        !report.failed(),
+        "doctor must not fail on idle paused worker: {:?}",
+        report.checks
+    );
+    assert!(report.checks.iter().any(|c| {
+        c.outcome == Outcome::Warn
+            && c.worker.as_deref() == Some("held-box")
+            && c.detail.contains("state:paused")
+    }));
+
+    let resp = send_control_request(&ep_held, &ControlRequest::Resume)
+        .await
+        .unwrap();
+    assert!(matches!(resp, ControlResponse::Ok { .. }));
+    wait_paused_state(&cluster, w_held, false).await;
+
+    // 3. Startup-held worker announces `state:paused` immediately after registration with 0 tasks.
+    let ep_startup = unique_endpoint(dir.path(), "bug44_startup");
+    let batt = Arc::new(AtomicU8::new(1)); // OnBattery
+    let w_startup = cluster.spawn_worker(
+        "startup-held-box",
+        1,
+        Some(ep_startup.clone()),
+        WorkerLimitsConfig {
+            no_tasks_on_battery: Some(true),
+            ..Default::default()
+        },
+        ProbeHandles {
+            battery: Some(batt),
+            ..Default::default()
+        },
+    );
+    cluster.wait_for_workers(3).await;
+    poll_control_status(&ep_startup, |s| s.state == WorkerControlState::Held).await;
+    wait_paused_state(&cluster, w_startup, true).await;
 }

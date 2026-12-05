@@ -1,7 +1,6 @@
 //! Thread-safe worker registry tracking registered worker nodes, capabilities,
 //! operational status, and connection sessions.
 
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -167,6 +166,20 @@ pub struct WorkerInfo {
 }
 
 impl WorkerInfo {
+    /// Live usable GPU memory in MiB for placement and `workers` reporting (design 0067 D2,
+    /// FEAT-9b). For unified-memory GPUs (`opt:unified-vram`), caps `capabilities.vram_mb` at
+    /// `ram_available_mb` when positive.
+    pub fn usable_vram_mb(&self) -> Option<u64> {
+        let cap = self.capabilities.vram_mb?;
+        if rusty_grid_core::placement::has_unified_vram_tag(&self.capabilities.tags)
+            && self.ram_available_mb > 0
+        {
+            Some(cap.min(self.ram_available_mb))
+        } else {
+            Some(cap)
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         worker_id: Uuid,
@@ -534,7 +547,7 @@ impl WorkerRegistry {
         inner.next_session_id += 1;
 
         let now_instant = Instant::now();
-        let now_epoch = Utc::now().timestamp() as u64;
+        let now_epoch = crate::now_utc_secs();
         let mut superseded_session = None;
 
         if let Some(existing) = inner.workers.get_mut(&worker_id) {
@@ -1358,6 +1371,42 @@ impl WorkerRegistry {
             );
         }
         Some(hold)
+    }
+
+    /// Marks or refreshes a connected session's pause hold-back (`60 s`, `state:paused`) in
+    /// response to a proactive pause/limit-hold announcement (`BUG-44`) without escalating the
+    /// consecutive-refusal backoff counter beyond `1`.
+    pub async fn refresh_pause_holdback(
+        &self,
+        worker_id: &Uuid,
+        expected_session: Option<u64>,
+    ) -> Option<Duration> {
+        let now = Instant::now();
+        let mut inner = self.inner.write().await;
+        let entry = inner.workers.get_mut(worker_id)?;
+        if let Some(expected) = expected_session {
+            if entry.session_id != expected {
+                return None;
+            }
+        }
+        let was_paused = entry.paused_until.is_some_and(|u| u > now);
+        entry.consecutive_pause_rejections = entry.consecutive_pause_rejections.max(1);
+        let new_until = now + PAUSE_HOLDBACK_BASE;
+        entry.paused_until = Some(entry.paused_until.map_or(new_until, |u| u.max(new_until)));
+        if was_paused {
+            tracing::debug!(
+                worker_id = %worker_id,
+                hold_secs = PAUSE_HOLDBACK_BASE.as_secs(),
+                "Worker refreshed active pause hold-back window (state:paused)"
+            );
+        } else {
+            tracing::info!(
+                worker_id = %worker_id,
+                hold_secs = PAUSE_HOLDBACK_BASE.as_secs(),
+                "Worker announced local pause or limit hold; holding back from scheduling (state:paused)"
+            );
+        }
+        Some(PAUSE_HOLDBACK_BASE)
     }
 
     /// Holds a worker back from GPU task scheduling (`60 s` doubling to `10 min`) while
@@ -3758,5 +3807,116 @@ mod tests {
         assert_eq!(sched.len(), 1);
         assert!(!sched[0].paused);
         assert!(!sched[0].gpu_paused);
+    }
+
+    #[tokio::test]
+    async fn refresh_pause_holdback_sets_and_extends_without_backoff_escalation() {
+        let registry = WorkerRegistry::new();
+        let w_id = Uuid::new_v4();
+        let caps = WorkerCapabilities::new("bug44-worker", 2, 1024, false, false, None);
+        let addr: std::net::SocketAddr = "127.0.0.1:9001".parse().unwrap();
+        let (tx, _rx) = mpsc::channel(4);
+        let reg = registry
+            .register_session(w_id, caps, ProtocolCapabilities::empty(), addr, tx, None)
+            .await
+            .unwrap();
+
+        // Wrong session must be ignored.
+        assert!(registry
+            .refresh_pause_holdback(&w_id, Some(reg.session_id + 1))
+            .await
+            .is_none());
+        assert!(!registry.list_workers().await[0].paused);
+
+        // First proactive announcement marks `state:paused` without bumping past 1.
+        let hold = registry
+            .refresh_pause_holdback(&w_id, Some(reg.session_id))
+            .await
+            .unwrap();
+        assert_eq!(hold, PAUSE_HOLDBACK_BASE);
+        assert!(registry.list_workers().await[0].paused);
+        assert!(registry.list_schedulable_workers().await.is_empty());
+
+        // Shorten paused_until to 10s, refresh again -> extends back to 60s without doubling.
+        let short_until = Instant::now() + Duration::from_secs(10);
+        {
+            let mut inner = registry.inner.write().await;
+            inner.workers.get_mut(&w_id).unwrap().paused_until = Some(short_until);
+        }
+        let hold2 = registry
+            .refresh_pause_holdback(&w_id, Some(reg.session_id))
+            .await
+            .unwrap();
+        assert_eq!(hold2, PAUSE_HOLDBACK_BASE);
+        assert_eq!(
+            registry
+                .inner
+                .read()
+                .await
+                .workers
+                .get(&w_id)
+                .unwrap()
+                .consecutive_pause_rejections,
+            1
+        );
+        assert!(registry.pause_holdback_remaining(&w_id).await.unwrap() > Duration::from_secs(30));
+
+        // Clearing hold-back restores schedulability.
+        registry.clear_pause_holdback(&w_id, false).await;
+        assert!(!registry.list_workers().await[0].paused);
+        assert_eq!(registry.list_schedulable_workers().await.len(), 1);
+    }
+
+    #[test]
+    fn worker_info_usable_vram_mb_clamps_unified_memory_by_available_ram() {
+        let addr: SocketAddr = "127.0.0.1:9455".parse().unwrap();
+        let mut unified = WorkerInfo::new(
+            Uuid::new_v4(),
+            1,
+            WorkerCapabilities::new("mac", 8, 32_768, true, false, None)
+                .with_vram_mb(Some(21_845))
+                .with_tags(vec![
+                    rusty_grid_core::placement::OPT_UNIFIED_VRAM_TAG.to_string()
+                ]),
+            WorkerStatus::Connected,
+            1000,
+            1000,
+            0,
+            addr.to_string(),
+        );
+        unified.ram_available_mb = 8_192;
+        assert_eq!(unified.usable_vram_mb(), Some(8_192));
+
+        unified.ram_available_mb = 28_000;
+        assert_eq!(unified.usable_vram_mb(), Some(21_845));
+
+        unified.ram_available_mb = 0;
+        assert_eq!(unified.usable_vram_mb(), Some(21_845));
+
+        let mut discrete = WorkerInfo::new(
+            Uuid::new_v4(),
+            1,
+            WorkerCapabilities::new("rtx", 16, 65_536, true, false, None)
+                .with_vram_mb(Some(16_384)),
+            WorkerStatus::Connected,
+            1000,
+            1000,
+            0,
+            addr.to_string(),
+        );
+        discrete.ram_available_mb = 2_048;
+        assert_eq!(discrete.usable_vram_mb(), Some(16_384));
+
+        let no_vram = WorkerInfo::new(
+            Uuid::new_v4(),
+            1,
+            WorkerCapabilities::new("cpu", 4, 8_192, false, false, None),
+            WorkerStatus::Connected,
+            1000,
+            1000,
+            0,
+            addr.to_string(),
+        );
+        assert_eq!(no_vram.usable_vram_mb(), None);
     }
 }

@@ -3799,6 +3799,63 @@ public class Program {
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    @unittest.skipUnless(IS_WINDOWS, "Windows PowerShell USB kit test")
+    def test_windows_usb_bug48_foreign_rights_array_ps51(self):
+        """BUG-48: Get-ForeignRights must return object[] (not List[object]) so Windows PowerShell 5.1
+        @($problem.holders) in Format-SandboxBaseProblem and Get-SandboxBaseFix never throws
+        System.ArgumentException (Argument types do not match)."""
+        install_ps1 = os.path.join(ROOT, "packaging", "usb", "install.ps1")
+        tmp = os.path.realpath(tempfile.mkdtemp(prefix="ox_usb_bug48_"))
+        try:
+            bad_dir = os.path.join(tmp, "foreign_grant_dir")
+            os.makedirs(bad_dir, exist_ok=True)
+            ps_script = "\n".join([
+                "$ErrorActionPreference = 'Stop'",
+                f"$src = Get-Content -LiteralPath '{install_ps1.replace(chr(39), chr(39)*2)}' -Raw",
+                "$errs = $null; $toks = $null",
+                "$ast = [System.Management.Automation.Language.Parser]::ParseInput($src, [ref]$toks, [ref]$errs)",
+                "if ($errs.Count -gt 0) { throw 'parse failed' }",
+                "foreach ($fnAst in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) {",
+                "    if ($fnAst.Name -in @('Get-AccountName', 'Test-SidResolvable', 'Get-ForeignRights', 'Format-SandboxBaseProblem', 'Get-SandboxBaseFix')) {",
+                "        . ([scriptblock]::Create($fnAst.Extent.Text))",
+                "    }",
+                "}",
+                "$UserSid = [Security.Principal.WindowsIdentity]::GetCurrent().User",
+                "$TrustedSids = @($UserSid.Value, 'S-1-5-18', 'S-1-5-32-544')",
+                "$TrustedInstaller = 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'",
+                "$DirWriteRights = 0x2 -bor 0x4 -bor 0x10 -bor 0x40 -bor 0x100 -bor 0x10000 -bor 0x40000 -bor 0x80000 -bor 0x40000000",
+                f"$d = '{bad_dir.replace(chr(39), chr(39)*2)}'",
+                "$item = Get-Item -LiteralPath $d -Force",
+                "$acl = $item.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Access)",
+                "$acl.SetAccessRuleProtection($true, $false)",
+                "$acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($UserSid, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')))",
+                "$acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(([Security.Principal.SecurityIdentifier]'S-1-1-0'), 'Modify', 'ContainerInherit, ObjectInherit', 'None', 'Allow')))",
+                "$item.SetAccessControl($acl)",
+                "$holders = Get-ForeignRights $d $DirWriteRights",
+                "if ($holders.Count -ne 1) { throw \"expected 1 foreign holder, got: $($holders.Count)\" }",
+                "$problem = @{ dir = $d; why = $null; holders = $holders }",
+                "$msg = Format-SandboxBaseProblem $problem",
+                "if ($msg -notmatch 'lets these accounts change it:') { throw \"unexpected message: $msg\" }",
+                "$fix = Get-SandboxBaseFix $problem",
+                "if ($fix -notmatch '/remove:g \"\\*S-1-1-0\"') { throw \"unexpected fix: $fix\" }",
+                "$inh = @(@($problem.holders) | Where-Object { $_.inherited })",
+                "if ($inh.Count -ne 0) { throw \"expected 0 inherited holders, got: $($inh.Count)\" }",
+                "Write-Output 'BUG48_PS51_FOREIGN_RIGHTS_OK'",
+            ])
+            ps_env = {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}
+            res = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", ps_script],
+                env=ps_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout)
+            self.assertIn("BUG48_PS51_FOREIGN_RIGHTS_OK", res.stdout)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
     def test_windows_usb_bug38_static_prompt_and_update_wait(self):
         uninstall_text = read(os.path.join(ROOT, "packaging", "usb", "uninstall.ps1"))
         self.assertIn("in ${InstallRoot}? [y/N]", uninstall_text)
@@ -4221,6 +4278,124 @@ public class Program {
                 ],
                 env=ps_env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30,
             )
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_windows_usb_external_bus_detection_and_cmd_launchers(self):
+        # USB-1 (design 0053): refuse UASP/Thunderbolt/SD/MMC/virtual external disks even when
+        # legacy Win32_DiskDrive.InterfaceType reports SCSI, and exercise the Windows .cmd
+        # launchers as a standard user (no secrets/tokens).
+        install_ps1 = read(os.path.join(ROOT, "packaging", "usb", "install.ps1"))
+        for needle in (
+            "function Test-ExternalDiskReason",
+            "function Get-DriveBusType",
+            "Root\\Microsoft\\Windows\\Storage",
+            "MSFT_Partition",
+            "MSFT_Disk",
+            "MediaType",
+            "BusType",
+        ):
+            self.assertIn(needle, install_ps1)
+
+        if not (IS_WINDOWS and shutil.which("powershell")):
+            return
+
+        ps_env = {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}
+        tmp = os.path.realpath(tempfile.mkdtemp(prefix="ox_win_usb1_bus_"))
+        try:
+            # 1. Unit-test AST-extracted Test-ExternalDiskReason and Get-DriveBusType (non-elevated).
+            src_ps1 = os.path.join(ROOT, "packaging", "usb", "install.ps1").replace("'", "''")
+            driver = os.path.join(tmp, "usb_bus_test.ps1")
+            script = f"""
+$ErrorActionPreference = 'Stop'
+$tokens = $null; $errs = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile('{src_ps1}', [ref]$tokens, [ref]$errs)
+if ($errs -and $errs.Count -gt 0) {{ throw "parse failed: $($errs | Out-String)" }}
+$wanted = @('Test-ExternalDiskReason', 'Get-DriveBusType')
+$funcs = $ast.FindAll({{ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $wanted -contains $n.Name }}, $true)
+if ($funcs.Count -ne $wanted.Count) {{ throw "expected $($wanted.Count) functions, found $($funcs.Count)" }}
+foreach ($fn in $funcs) {{ . ([scriptblock]::Create($fn.Extent.Text)) }}
+
+# UASP USB enclosure reporting SCSI in Win32_DiskDrive.InterfaceType must be refused via Storage BusType=7.
+$r = Test-ExternalDiskReason 'D:\\' 'SCSI' 'Fixed hard disk media' 7
+if (-not $r -or $r -notmatch 'USB') {{ throw "UASP BusType=7 not refused: '$r'" }}
+$r = Test-ExternalDiskReason 'D:\\' 'SCSI' 'Fixed hard disk media' 'USB'
+if (-not $r -or $r -notmatch 'USB') {{ throw "BusType='USB' not refused: '$r'" }}
+
+# Thunderbolt / eSATA external enclosure reporting NVMe/SCSI + External MediaType must be refused.
+$r = Test-ExternalDiskReason 'D:\\' 'SCSI' 'External hard disk media' 17
+if (-not $r -or $r -notmatch 'external') {{ throw "External MediaType not refused: '$r'" }}
+$r = Test-ExternalDiskReason 'D:\\' 'SCSI' 'Removable Media' 11
+if (-not $r -or $r -notmatch 'external|removable') {{ throw "Removable MediaType not refused: '$r'" }}
+
+# Other removable/external/virtual Storage bus types (1394=4, SD=12, MMC=13, FileBackedVirtual=15).
+foreach ($bt in @(4, 12, 13, 15, '1394', 'SD', 'MMC', 'FileBackedVirtual')) {{
+    $r = Test-ExternalDiskReason 'D:\\' 'SCSI' 'Fixed hard disk media' $bt
+    if (-not $r) {{ throw "BusType=$bt was not refused" }}
+}}
+
+# Legacy WMI fallback when Storage BusType is unavailable.
+$r = Test-ExternalDiskReason 'D:\\' 'USB' $null $null
+if (-not $r -or $r -notmatch 'USB') {{ throw "Legacy InterfaceType=USB not refused: '$r'" }}
+
+# Internal fixed disks (NVMe=17, SATA=11, SAS=10, RAID=8, Spaces=16, unknown fallback $null) pass.
+foreach ($bt in @(17, 11, 10, 8, 16, 'NVMe', 'SATA', 'SAS', 'RAID', 'Spaces', $null)) {{
+    $r = Test-ExternalDiskReason 'E:\\' 'SCSI' 'Fixed hard disk media' $bt
+    if ($r) {{ throw "Internal fixed disk BusType=$bt unexpectedly refused: '$r'" }}
+}}
+
+# Live standard-user Storage WMI probe on SystemDrive must not throw.
+$sysDrive = if ($env:SystemDrive) {{ $env:SystemDrive }} else {{ 'C:' }}
+$liveBus = Get-DriveBusType $sysDrive
+Write-Output "LIVE_SYS_BUS=$liveBus"
+Write-Output 'USB_BUS_OK'
+"""
+            with open(driver, "w", encoding="utf-8", newline="\r\n") as f:
+                f.write(script)
+            res = subprocess.run(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", driver],
+                env=ps_env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout)
+            self.assertIn("USB_BUS_OK", res.stdout)
+
+            # 2. Standard-user execution of the three Windows .cmd launchers (choosing N to eject).
+            kit_dir = os.path.join(tmp, "cmd_kit")
+            os.makedirs(kit_dir, exist_ok=True)
+            for name in ("Install OxideSwarm.cmd", "Update OxideSwarm.cmd", "Uninstall OxideSwarm.cmd"):
+                shutil.copyfile(os.path.join(ROOT, "packaging", "usb", name), os.path.join(kit_dir, name))
+            inv_log = os.path.join(tmp, "cmd_invocations.log")
+            for stub_name in ("install.ps1", "uninstall.ps1"):
+                with open(os.path.join(kit_dir, stub_name), "w", encoding="utf-8", newline="\r\n") as f:
+                    f.write(
+                        f"Add-Content -LiteralPath '{inv_log.replace(chr(39), chr(39)*2)}' "
+                        f"-Value ('{stub_name}:' + ($args -join ' '))\r\n"
+                        "$code = if ($env:FAKE_STUB_EXIT) { [int]$env:FAKE_STUB_EXIT } else { 0 }\r\n"
+                        "exit $code\r\n"
+                    )
+
+            cases = [
+                ("Install OxideSwarm.cmd", ["-NoAutostart"], "install.ps1:-NoAutostart", 0),
+                ("Install OxideSwarm.cmd", ["-NoAutostart"], "install.ps1:-NoAutostart", 7),
+                ("Update OxideSwarm.cmd", ["-NoGpu"], "install.ps1:-Update -NoGpu", 0),
+                ("Update OxideSwarm.cmd", ["-NoGpu"], "install.ps1:-Update -NoGpu", 7),
+                ("Uninstall OxideSwarm.cmd", ["-Yes"], "uninstall.ps1:-Yes", 0),
+                ("Uninstall OxideSwarm.cmd", ["-Yes"], "uninstall.ps1:-Yes", 7),
+            ]
+            for cmd_name, extra_args, expected_line, exit_code in cases:
+                if os.path.exists(inv_log):
+                    os.remove(inv_log)
+                cmd_path = os.path.join(kit_dir, cmd_name)
+                run_env = dict(ps_env, FAKE_STUB_EXIT=str(exit_code))
+                proc = subprocess.run(
+                    ["cmd.exe", "/c", cmd_path] + extra_args,
+                    cwd=kit_dir, env=run_env, input="N\r\n\r\n",
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30,
+                )
+                self.assertEqual(proc.returncode, exit_code, f"{cmd_name} rc={proc.returncode} out={proc.stdout}")
+                self.assertIn("Eject the stick", proc.stdout, f"{cmd_name} out={proc.stdout}")
+                self.assertEqual(read(inv_log).strip(), expected_line, f"{cmd_name} log")
+        finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
     def test_windows_ci_feat3_dedup_cannot_drop_step7_or_new_tests(self):

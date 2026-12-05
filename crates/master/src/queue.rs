@@ -301,12 +301,23 @@ impl RetryPolicy {
 
     /// Calculates exponential backoff delay in milliseconds for the given 1-based attempt.
     pub fn calculate_backoff(&self, attempt: u32) -> u64 {
-        if attempt == 0 {
+        if attempt == 0 || self.initial_backoff_ms == 0 {
             return 0;
         }
-        let exp = (attempt - 1) as i32;
-        let factor = self.backoff_multiplier.powi(exp);
-        let delay = (self.initial_backoff_ms as f64 * factor).round() as u64;
+        if attempt == 1 || !self.backoff_multiplier.is_finite() || self.backoff_multiplier <= 0.0 {
+            return self.initial_backoff_ms.min(self.max_backoff_ms);
+        }
+        let exp = i32::try_from(attempt - 1).unwrap_or(i32::MAX);
+        #[allow(clippy::cast_precision_loss)]
+        let raw = (self.initial_backoff_ms as f64) * self.backoff_multiplier.powi(exp);
+        #[allow(clippy::cast_precision_loss)]
+        if !raw.is_finite() || raw >= (self.max_backoff_ms as f64) {
+            return self.max_backoff_ms;
+        }
+        // SAFETY of cast: `raw` is finite, clamped below `max_backoff_ms` (which fits in `u64`),
+        // and `.max(0.0)` guarantees non-negative before converting.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let delay = raw.round().max(0.0) as u64;
         delay.min(self.max_backoff_ms)
     }
 }
@@ -1707,5 +1718,39 @@ impl TaskQueue {
             }
         }
         loads
+    }
+}
+
+#[cfg(test)]
+mod backoff_tests {
+    use super::RetryPolicy;
+
+    #[test]
+    fn test_calculate_backoff_saturates_without_i32_wrap_or_nan() {
+        let policy = RetryPolicy::default();
+        assert_eq!(policy.calculate_backoff(0), 0);
+        assert_eq!(policy.calculate_backoff(1), policy.initial_backoff_ms);
+        assert_eq!(
+            policy.calculate_backoff((i32::MAX as u32) + 2),
+            policy.max_backoff_ms
+        );
+        assert_eq!(policy.calculate_backoff(u32::MAX), policy.max_backoff_ms);
+
+        let zero_initial = RetryPolicy {
+            initial_backoff_ms: 0,
+            ..RetryPolicy::default()
+        };
+        assert_eq!(zero_initial.calculate_backoff(10_000), 0);
+
+        for bad_mult in [f64::NAN, f64::INFINITY, -2.0] {
+            let p = RetryPolicy {
+                backoff_multiplier: bad_mult,
+                ..RetryPolicy::default()
+            };
+            assert_eq!(
+                p.calculate_backoff(2),
+                p.initial_backoff_ms.min(p.max_backoff_ms)
+            );
+        }
     }
 }

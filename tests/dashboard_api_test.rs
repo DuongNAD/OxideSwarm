@@ -47,6 +47,7 @@ async fn spawn_master(auth: AuthConfig) -> (MasterHandle, SocketAddr) {
 fn client() -> reqwest::Client {
     let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
     reqwest::Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(10))
         .build()
         .unwrap()

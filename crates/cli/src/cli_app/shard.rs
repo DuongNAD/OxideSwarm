@@ -9,7 +9,9 @@ use std::time::Duration;
 use clap::Parser;
 use tokio::sync::watch;
 
-use rusty_grid_core::blob::{validate_output_patterns, OutputPattern, TaskInput, SANDBOX_ROOT};
+use rusty_grid_core::blob::{
+    validate_output_patterns, BlobId, OutputPattern, TaskInput, SANDBOX_ROOT,
+};
 use rusty_grid_core::blob_transfer::download_blob;
 use rusty_grid_core::placement::{IsolationLevel, Placement, OPT_REPEATABLE_TAG, REQUIRE_PREFIX};
 use rusty_grid_core::protocol::{ClientMessage, ClientResponse};
@@ -19,6 +21,7 @@ use crate::blobs::{
     download_outputs, scan_inputs, scan_workspace_source, upload_inputs, BlobConnection,
     PreparedInputs, UploadReport, WorkspaceLimits,
 };
+use crate::cargo_build_once::{BuildOnceBackend, MAX_CARGO_BUILD_ONCE_MANIFEST_BYTES};
 use crate::config::{
     resolve_string, resolve_u64, ConfigFile, SecretSection, CLIENT_MASTER_ENV_VARS,
 };
@@ -29,12 +32,12 @@ use crate::connect::{
 use crate::matrix::{resolve_run_wait_secs, safe_deadline, CellStatus};
 use crate::secret_cmd::{client_secret, peer_insecure, SecretOpts};
 use crate::shard::{
-    blob_matches_junit, check_build_once_path_collision, execute_build_once, execute_shards,
-    filter_eligible_workers, junit, normalize_build_once_workers, plan_build_once_groups,
-    scan_build_source, spread_shards_swrr, upload_build_source, validate_build_source,
-    validate_shard_count, BuildOnceOutcome, ShardReport, BUILD_ONCE_NEXTEST_JUNIT_REL,
-    DEFAULT_BUILD_ONCE_TIMEOUT_SECS, DEFAULT_JUNIT_GLOB, DEFAULT_SHARD_OUTPUT_BYTES,
-    DEFAULT_SHARD_TIMEOUT_SECS,
+    blob_matches_junit, check_build_once_path_collision, execute_build_once_with_blobs,
+    execute_shards, filter_eligible_workers_for_build_once, junit,
+    normalize_build_once_workers_with_mode, plan_build_once_groups_with_mode, scan_build_source,
+    spread_shards_swrr, upload_build_source, validate_build_source, validate_shard_count,
+    BuildOnceOutcome, ShardReport, BUILD_ONCE_NEXTEST_JUNIT_REL, DEFAULT_BUILD_ONCE_TIMEOUT_SECS,
+    DEFAULT_JUNIT_GLOB, DEFAULT_SHARD_OUTPUT_BYTES, DEFAULT_SHARD_TIMEOUT_SECS,
 };
 
 use super::{
@@ -54,14 +57,21 @@ pub struct ShardArgs {
 
     #[arg(
         long = "build-once",
-        help = "Build once per (os, arch) with cargo nextest archive and distribute the archive via Task::inputs"
+        help = "Build Rust tests once per (os, arch) and distribute compiled test binaries or a nextest archive via Task::inputs"
     )]
     pub build_once: bool,
 
     #[arg(
+        long = "build-once-mode",
+        value_name = "MODE",
+        help = "Rust --build-once backend: auto (default: nextest if advertised, else native cargo), cargo, or nextest"
+    )]
+    pub build_once_mode: Option<String>,
+
+    #[arg(
         long = "build-source",
         value_name = "DIR",
-        help = "Local Rust project directory to archive in --build-once mode (default: .)"
+        help = "Local Rust project directory to build in --build-once mode (default: .)"
     )]
     pub build_source: Option<PathBuf>,
 
@@ -304,7 +314,7 @@ pub struct ShardArgs {
 
     #[arg(
         last = true,
-        help = "Command and arguments (or extra cargo nextest run arguments in --build-once mode)"
+        help = "Command and arguments (or extra cargo test / cargo nextest arguments in --build-once mode)"
     )]
     pub args: Vec<String>,
 }
@@ -631,7 +641,7 @@ fn build_shard_spec(args: &ShardArgs, env: HashMap<String, String>) -> Result<Ta
         }
         if args.command.is_some() {
             return Err(
-                "--build-once runs `cargo nextest archive` and `cargo nextest run` automatically; pass extra nextest run arguments after `--` instead of `--command`"
+                "--build-once runs the Rust test builder and shard runners automatically; pass extra cargo/nextest arguments after `--` instead of `--command`"
                     .to_string(),
             );
         }
@@ -652,6 +662,9 @@ fn build_shard_spec(args: &ShardArgs, env: HashMap<String, String>) -> Result<Ta
 
     if args.build_source.is_some() {
         return Err("--build-source requires --build-once".to_string());
+    }
+    if args.build_once_mode.is_some() {
+        return Err("--build-once-mode requires --build-once".to_string());
     }
 
     if effective_type == "shell" {
@@ -825,6 +838,14 @@ async fn run_shard_with_secret_inner(
         Err(e) => return emit_cli_error(args.json, &e),
     };
 
+    let build_once_mode = match args.build_once_mode.as_deref() {
+        Some(raw) => match BuildOnceBackend::parse(raw) {
+            Ok(mode) => mode,
+            Err(e) => return emit_cli_error(args.json, &format!("--build-once-mode: {e}")),
+        },
+        None => BuildOnceBackend::Auto,
+    };
+
     if args.build_once {
         let source_dir = args
             .build_source
@@ -975,12 +996,16 @@ async fn run_shard_with_secret_inner(
     };
     transport.close().await;
 
-    let eligible = match filter_eligible_workers(
+    let eligible = match filter_eligible_workers_for_build_once(
         &workers,
         &placement,
         &requirements,
         args.workspace.is_some(),
-        args.build_once,
+        if args.build_once {
+            Some(build_once_mode)
+        } else {
+            None
+        },
     ) {
         Ok(e) => e,
         Err(e) => return emit_cli_error(args.json, &e),
@@ -998,7 +1023,7 @@ async fn run_shard_with_secret_inner(
     }
 
     let (eligible_for_swrr, platform_tools) = if args.build_once {
-        match normalize_build_once_workers(eligible) {
+        match normalize_build_once_workers_with_mode(eligible, build_once_mode) {
             Ok(pair) => pair,
             Err(e) => return emit_cli_error(args.json, &e),
         }
@@ -1206,13 +1231,14 @@ async fn run_shard_with_secret_inner(
 
     if let Some(ref scan) = build_source_scan {
         let manifest_input = TaskInput::tree(SANDBOX_ROOT, scan.manifest_id, scan.manifest_len);
-        let (groups, config_rel_opt) = match plan_build_once_groups(
+        let (groups, config_rel_opt) = match plan_build_once_groups_with_mode(
             &assignments,
             &platform_tools,
             args.worker.as_deref(),
             &scan.manifest,
             &extra_inputs.inputs,
             args.junit_out.is_some(),
+            build_once_mode,
         ) {
             Ok(res) => res,
             Err(e) => return emit_cli_error(args.json, &e),
@@ -1238,18 +1264,44 @@ async fn run_shard_with_secret_inner(
         let build_once_budget =
             shared_deadline.saturating_duration_since(tokio::time::Instant::now());
 
-        let outcomes = match execute_build_once(
+        let dl_addr = Arc::new(master_addr.clone());
+        let dl_secret = Arc::new(secret.clone());
+        let download_blob_bytes = Arc::new(move |blob_id: BlobId, expected_size: u64| {
+            let addr = Arc::clone(&dl_addr);
+            let sec = Arc::clone(&dl_secret);
+            async move {
+                if expected_size > MAX_CARGO_BUILD_ONCE_MANIFEST_BYTES {
+                    return Err(format!(
+                        "cargo build-once manifest size {expected_size} exceeds limit {MAX_CARGO_BUILD_ONCE_MANIFEST_BYTES}"
+                    ));
+                }
+                let conn = BlobConnection::connect(&addr, sec.as_ref().as_ref())
+                    .await
+                    .map_err(|e| {
+                        format!("failed to connect for build-once manifest download: {e}")
+                    })?;
+                let mut buf = Vec::new();
+                let res = download_blob(&conn, blob_id, Some(expected_size), &mut buf).await;
+                conn.close().await;
+                res.map_err(|e| format!("failed to download build-once manifest blob: {e}"))?;
+                Ok(buf)
+            }
+        });
+
+        let outcomes = match execute_build_once_with_blobs(
             &groups,
             &manifest_input,
             &extra_inputs.inputs,
             &placement,
             &requirements,
             &env,
+            &args.args,
             args.repeatable,
             &workers,
             build_once_budget,
             Some(ctrl_c_rx.clone()),
             Arc::clone(&connect),
+            download_blob_bytes,
         )
         .await
         {
@@ -1493,12 +1545,7 @@ async fn run_shard_with_secret_inner(
         println!("{}", report.text());
     }
 
-    let code = report.exit_code();
-    if code == 0 {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(code as u8)
-    }
+    super::exit_code_from_i32(report.exit_code())
 }
 
 #[cfg(all(test, unix))]

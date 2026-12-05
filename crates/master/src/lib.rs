@@ -80,6 +80,34 @@ pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
+/// Converts a signed UNIX epoch second timestamp to `u64`, clamping pre-1970 values to `0`
+/// rather than wrapping around to `u64::MAX`.
+pub(crate) fn clamp_utc_timestamp(ts: i64) -> u64 {
+    u64::try_from(ts).unwrap_or(0)
+}
+
+/// Current UTC epoch seconds clamped to non-negative `u64`.
+pub(crate) fn now_utc_secs() -> u64 {
+    clamp_utc_timestamp(chrono::Utc::now().timestamp())
+}
+
+#[cfg(test)]
+mod timestamp_tests {
+    use super::clamp_utc_timestamp;
+
+    #[test]
+    fn test_clamp_utc_timestamp_handles_negative_and_non_negative_values() {
+        assert_eq!(clamp_utc_timestamp(-5), 0);
+        assert_eq!(clamp_utc_timestamp(i64::MIN), 0);
+        assert_eq!(clamp_utc_timestamp(0), 0);
+        assert_eq!(clamp_utc_timestamp(1_700_000_000), 1_700_000_000);
+        assert_eq!(
+            clamp_utc_timestamp(i64::MAX),
+            u64::try_from(i64::MAX).unwrap()
+        );
+    }
+}
+
 #[cfg(test)]
 mod manifest_tests {
     use std::collections::BTreeSet;
