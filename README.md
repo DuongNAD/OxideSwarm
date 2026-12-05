@@ -16,13 +16,21 @@
 - **Runs builds and tests on your other machines.** `oxideswarm submit --workspace <NAME> -- cargo test`
   syncs the project to a worker and runs it there. The next run sends only the files that changed,
   and the worker reuses its `target/` directory.
-- **Serves coding agents.** `oxideswarm mcp` is a Model Context Protocol server with the tools
-  `status`, `workers`, `submit`, `task_result`, `cancel`, `doctor` and `workspaces`.
+- **Serves coding agents and multi-agent teams.** `oxideswarm mcp` is a Model Context Protocol server
+  with 13 tools (`status`, `workers`, `submit`, `shard`, `task_result`, `cancel`, `doctor`,
+  `workspaces`, `plan_snapshot`, `task_claim`, `task_renew`, `task_release`, and `verify`), backed by
+  a shared `.oxideswarm/plan.toml`, compare-and-swap git lease refs, and a fail-closed verification
+  gate ([design 0111](docs/design/0111-team-plan-leases-and-verify-gate.md)).
 - **Moves files in and out.** `submit --input` sends files and directories, and `--output` brings
   back the files its patterns select. A file the other side already holds is not sent again.
-- **Fans out across a matrix.** `oxideswarm submit --matrix os=macos,windows,linux -- ...` runs one
-  task per cell across matching workers, detects unplaced cells upfront, and returns per-cell
-  outcomes ([flags](docs/reference.md#oxideswarm-submit-flags)).
+- **Fans out matrices and sharded test suites.** `oxideswarm submit --matrix os=macos,windows,linux -- ...`
+  runs one task per cell across matching workers ([flags](docs/reference.md#oxideswarm-submit-flags)),
+  and `oxideswarm shard --count N` distributes sharded runs with 1-based `OX_SHARD_INDEX`/`OX_SHARD_TOTAL`,
+  `--fail-fast`, and JUnit XML merging ([guide](docs/guides/sharded-runs.md)).
+- **Respects contributor machines.** Contributors can pause/resume workers with uncharged task
+  hand-back, set CPU/hours/daily-budget/battery/GPU limits via `oxideswarm worker pause|resume|status|limits`
+  ([guide](docs/guides/contributor-controls.md)), or run the `oxideswarm-tray` desktop tray app
+  ([design 0112](docs/design/0112-tray-app-for-contributors.md)).
 - **Works across networks.** On a LAN, workers connect to the master over TCP. With `master --p2p`,
   machines on other networks connect through NAT or a relay (iroh QUIC), with no router ports to
   open. Traffic beyond loopback is authenticated and encrypted.
@@ -36,7 +44,7 @@ local runs ([record](benchmarks/sweep/results/2026-11-18-w1-two-machines-lan.jso
 
 ## Install
 
-Install the pinned release (`v0.4.7`) for your user with the two-step installer (no `sudo`, no
+Install the pinned release (`v0.4.8`) for your user with the two-step installer (no `sudo`, no
 background service, verifies `SHA256SUMS` before unpacking and `gh attestation verify` when `gh`
 is installed and authenticated; warns and continues after `SHA256SUMS` if `gh` is not logged in):
 
@@ -57,25 +65,25 @@ and `--dry-run` (Windows also accepts `-Version`, `-Dir`, `-Gpu`, `-DryRun`). Se
 `OXIDESWARM_DOWNLOAD_BASE` to override the release download base URL for mirrors or tests.
 
 Or download the archive for your system and `SHA256SUMS` by hand from the
-[Releases page](https://github.com/DuongNAD/OxideSwarm/releases) (the latest is `v0.4.7`),
+[Releases page](https://github.com/DuongNAD/OxideSwarm/releases) (the latest is `v0.4.8`),
 check both, unpack, and put the folder on your `PATH`:
 
 ```bash
 # macOS / Linux (on Linux: sha256sum -c SHA256SUMS --ignore-missing)
 shasum -a 256 -c SHA256SUMS --ignore-missing
-gh attestation verify oxideswarm-0.4.7-aarch64-apple-darwin.tar.gz --repo DuongNAD/OxideSwarm
-tar -xzf oxideswarm-0.4.7-aarch64-apple-darwin.tar.gz
+gh attestation verify oxideswarm-0.4.8-aarch64-apple-darwin.tar.gz --repo DuongNAD/OxideSwarm
+tar -xzf oxideswarm-0.4.8-aarch64-apple-darwin.tar.gz
 ```
 
 ```powershell
 # Windows: compare the hash with its line in SHA256SUMS
-(Get-FileHash .\oxideswarm-0.4.7-x86_64-pc-windows-msvc.zip -Algorithm SHA256).Hash
-gh attestation verify .\oxideswarm-0.4.7-x86_64-pc-windows-msvc.zip --repo DuongNAD/OxideSwarm
-Expand-Archive .\oxideswarm-0.4.7-x86_64-pc-windows-msvc.zip -DestinationPath C:\oxideswarm
+(Get-FileHash .\oxideswarm-0.4.8-x86_64-pc-windows-msvc.zip -Algorithm SHA256).Hash
+gh attestation verify .\oxideswarm-0.4.8-x86_64-pc-windows-msvc.zip --repo DuongNAD/OxideSwarm
+Expand-Archive .\oxideswarm-0.4.8-x86_64-pc-windows-msvc.zip -DestinationPath C:\oxideswarm
 ```
 
 The binaries are not signed. On macOS, a browser download carries a quarantine flag that must be
-removed before the first start: `xattr -dr com.apple.quarantine oxideswarm-0.4.7-aarch64-apple-darwin`
+removed before the first start: `xattr -dr com.apple.quarantine oxideswarm-0.4.8-aarch64-apple-darwin`
 (browser downloads only — verified on macOS Darwin `27.2.0` that binaries fetched via `scripts/install.sh`
 and `curl` carry no `com.apple.quarantine` attribute).
 Targets, the `-gpu` archives, what the attestation proves and the service installers:
@@ -131,15 +139,16 @@ Add `oxideswarm mcp` as a stdio MCP server in Claude Code, Codex or Cursor:
 
 ## Status and limits
 
-- Tested: CI runs the full test suite on macOS, Windows and Linux for every pull request, and live
-  runs between a Mac and a Windows PC are recorded. Intel Macs get a release build but no tests.
+- Tested: CI runs the full test suite on macOS, Windows and Linux for code pull requests (and
+  lightweight Linux hygiene checks for docs-only pull requests, `CI-2`), and live runs between a Mac
+  and a Windows PC are recorded. Intel Macs get a release build but no tests.
 - The release binaries are not signed or notarized.
 - Delivery is at least once: after a worker is lost, a task can run twice. One master, with no
   automatic failover.
 - Anyone who holds the cluster secret can run commands on every worker. No independent security
   review has been published yet.
 - Android: the app does not build yet (AND-1), and the Termux worker has not run on a device.
-- No language model serving yet: release `0.5.0` is Design only.
+- No language model serving yet: release `0.6.0` ([design 0067](docs/design/0067-multi-node-llm-serving-and-admission.md)) is Design only.
 - Built-in GPU compute (`GpuCompute`) is benchmark only (seeded matrix multiplication, no user WGSL
   kernels); user GPU workloads run as `Command` tasks ([docs/guides/gpu-workloads.md](docs/guides/gpu-workloads.md)).
 - Mixed versions: upgrade the master first; it accepts peers one protocol version back.

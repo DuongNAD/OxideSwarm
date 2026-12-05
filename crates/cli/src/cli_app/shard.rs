@@ -1493,12 +1493,7 @@ async fn run_shard_with_secret_inner(
         println!("{}", report.text());
     }
 
-    let code = report.exit_code();
-    if code == 0 {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(code as u8)
-    }
+    super::exit_code_from_i32(report.exit_code())
 }
 
 #[cfg(all(test, unix))]

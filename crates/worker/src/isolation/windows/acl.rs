@@ -40,6 +40,46 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken}
 /// OxideSwarm task AppContainers and worker-owned toolchain directories.
 pub const OXIDESWARM_TOOLCHAIN_CAPABILITY_NAME: &str = "oxideswarm.toolchain";
 
+/// Allocates a `usize`-aligned buffer covering at least `min_bytes` bytes (minimum one word) so
+/// casting the base pointer to pointer-aligned Win32 structs such as `TOKEN_USER`,
+/// `TOKEN_DEFAULT_DACL`, or `PROC_THREAD_ATTRIBUTE_LIST` cannot violate alignment.
+pub(super) fn alloc_aligned_win32_buf(min_bytes: usize) -> Vec<usize> {
+    let word = std::mem::size_of::<usize>();
+    let words = min_bytes.div_ceil(word).max(1);
+    vec![0usize; words]
+}
+
+/// Validates that a Win32 variable-length struct output covers at least `size_of::<T>()` bytes and
+/// does not exceed the backing buffer capacity.
+pub(super) fn checked_win32_struct_len<T>(
+    returned_bytes: u32,
+    buffer_bytes: usize,
+    what: &'static str,
+) -> io::Result<()> {
+    let min_bytes = std::mem::size_of::<T>();
+    let got = returned_bytes as usize;
+    if got < min_bytes || buffer_bytes < min_bytes || got > buffer_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Win32 {what} buffer length {got} out of bounds (min {min_bytes}, cap {buffer_bytes})"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Converts a slice length to `u32` for Win32 `SetEntriesInAclW` / `SECURITY_CAPABILITIES` count
+/// parameters instead of silently truncating via `as u32`.
+pub(super) fn checked_acl_entry_count(len: usize) -> io::Result<u32> {
+    u32::try_from(len).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Win32 ACL/capability entry count exceeds u32::MAX",
+        )
+    })
+}
+
 /// RAII wrapper for a SID allocated from a well-known SID, current process token, SDDL string,
 /// or `DeriveCapabilitySidsFromName`.
 pub struct OwnedSid(Vec<u8>);
@@ -97,37 +137,58 @@ impl OwnedSid {
     }
 
     pub fn current_user() -> io::Result<Self> {
-        let mut token: HANDLE = std::ptr::null_mut();
-        // SAFETY: `GetCurrentProcess()` returns the current process pseudo-handle, and `&mut token`
-        // receives an owned token handle closed below.
-        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        let mut raw_token: HANDLE = std::ptr::null_mut();
+        // SAFETY: `GetCurrentProcess()` returns the current process pseudo-handle, and
+        // `&mut raw_token` receives an owned token handle wrapped in `OwnedHandle` immediately.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) } == 0
+            || raw_token.is_null()
+        {
             return Err(io::Error::last_os_error());
         }
+        let token = OwnedHandle(raw_token);
         let mut needed = 0u32;
-        // SAFETY: `token` is a valid handle from `OpenProcessToken`; null/0 performs the Win32 size query.
+        // SAFETY: `token.0` is a valid handle from `OpenProcessToken`; null/0 performs the Win32 size query.
         unsafe {
-            let _ = GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+            let _ = GetTokenInformation(token.0, TokenUser, std::ptr::null_mut(), 0, &mut needed);
         }
-        let mut buf = vec![0u8; needed as usize];
-        // SAFETY: `buf` holds `needed` writable bytes matching the length parameter passed to `GetTokenInformation`.
+        if needed == 0 {
+            let err = io::Error::last_os_error();
+            return Err(if err.raw_os_error() == Some(0) {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "GetTokenInformation(TokenUser) returned 0 required bytes",
+                )
+            } else {
+                err
+            });
+        }
+        let mut buf = alloc_aligned_win32_buf(needed as usize);
+        let buf_bytes = buf.len() * std::mem::size_of::<usize>();
+        let cap_u32 = u32::try_from(buf_bytes).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "TokenUser buffer size exceeds u32::MAX",
+            )
+        })?;
+        // SAFETY: `buf` is `usize`-aligned and holds `cap_u32` writable bytes matching the length
+        // parameter passed to `GetTokenInformation`.
         let ok = unsafe {
             GetTokenInformation(
-                token,
+                token.0,
                 TokenUser,
                 buf.as_mut_ptr() as *mut _,
-                needed,
+                cap_u32,
                 &mut needed,
             )
         };
-        // SAFETY: `token` was opened by `OpenProcessToken` above and is closed once here.
-        unsafe {
-            CloseHandle(token);
-        }
+        drop(token);
         if ok == 0 {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: `GetTokenInformation(TokenUser)` succeeded, populating `TOKEN_USER` (and its trailing SID)
-        // inside the heap-allocated `buf`.
+        checked_win32_struct_len::<TOKEN_USER>(needed, buf_bytes, "TOKEN_USER")?;
+        // SAFETY: `buf` is `usize`-aligned (satisfying `align_of::<TOKEN_USER>()`) and
+        // `checked_win32_struct_len` verified `needed >= size_of::<TOKEN_USER>()` after
+        // `GetTokenInformation(TokenUser)` succeeded.
         let token_user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
         Self::from_raw_psid(token_user.User.Sid)
     }
@@ -444,18 +505,23 @@ pub(super) fn merge_entries_on_path(path: &Path, entries: &[EXPLICIT_ACCESS_W]) 
         return Err(io::Error::from_raw_os_error(rc as i32));
     }
 
+    let entry_count = match checked_acl_entry_count(entries.len()) {
+        Ok(c) => c,
+        Err(e) => {
+            if !sd.is_null() {
+                // SAFETY: `sd` is freed once here on invalid entry count.
+                unsafe {
+                    LocalFree(sd as HLOCAL);
+                }
+            }
+            return Err(e);
+        }
+    };
     let mut new_dacl: *mut ACL = std::ptr::null_mut();
-    // SAFETY: `entries.as_ptr()` points to `entries.len()` initialized `EXPLICIT_ACCESS_W` values
+    // SAFETY: `entries.as_ptr()` points to `entry_count` initialized `EXPLICIT_ACCESS_W` values
     // borrowing valid SIDs, `old_dacl` is null or inside still-live `sd`, and `new_dacl` receives
     // an ACL freed via `LocalFree` below.
-    let rc = unsafe {
-        SetEntriesInAclW(
-            entries.len() as u32,
-            entries.as_ptr(),
-            old_dacl,
-            &mut new_dacl,
-        )
-    };
+    let rc = unsafe { SetEntriesInAclW(entry_count, entries.as_ptr(), old_dacl, &mut new_dacl) };
     if rc != ERROR_SUCCESS {
         if !sd.is_null() {
             // SAFETY: `sd` is freed once here on `SetEntriesInAclW` failure.
@@ -530,17 +596,22 @@ pub(super) fn merge_entries_on_path_unprotected(
         return Err(io::Error::from_raw_os_error(rc as i32));
     }
 
-    let mut new_dacl: *mut ACL = std::ptr::null_mut();
-    // SAFETY: `entries.as_ptr()` points to `entries.len()` initialized `EXPLICIT_ACCESS_W` values,
-    // `old_dacl` is null or inside live `sd`, and `new_dacl` receives an ACL freed below.
-    let rc = unsafe {
-        SetEntriesInAclW(
-            entries.len() as u32,
-            entries.as_ptr(),
-            old_dacl,
-            &mut new_dacl,
-        )
+    let entry_count = match checked_acl_entry_count(entries.len()) {
+        Ok(c) => c,
+        Err(e) => {
+            if !sd.is_null() {
+                // SAFETY: `sd` is freed once here on invalid entry count.
+                unsafe {
+                    LocalFree(sd as HLOCAL);
+                }
+            }
+            return Err(e);
+        }
     };
+    let mut new_dacl: *mut ACL = std::ptr::null_mut();
+    // SAFETY: `entries.as_ptr()` points to `entry_count` initialized `EXPLICIT_ACCESS_W` values,
+    // `old_dacl` is null or inside live `sd`, and `new_dacl` receives an ACL freed below.
+    let rc = unsafe { SetEntriesInAclW(entry_count, entries.as_ptr(), old_dacl, &mut new_dacl) };
     if rc != ERROR_SUCCESS {
         if !sd.is_null() {
             // SAFETY: `sd` is freed once here on `SetEntriesInAclW` failure.
@@ -578,13 +649,14 @@ pub(super) fn merge_entries_on_path_unprotected(
     Ok(())
 }
 
-/// RAII wrapper closing an owned Win32 `HANDLE` on drop.
+/// RAII wrapper closing an owned Win32 kernel `HANDLE` on drop.
 pub(super) struct OwnedHandle(pub(super) HANDLE);
 
 impl Drop for OwnedHandle {
     fn drop(&mut self) {
         if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
-            // SAFETY: `self.0` is an owned non-null Win32 handle opened by `CreateFileW`.
+            // SAFETY: `self.0` is an owned non-null Win32 kernel handle (e.g., from `CreateFileW`
+            // or `OpenProcessToken`).
             unsafe {
                 let _ = CloseHandle(self.0);
             }
@@ -600,12 +672,18 @@ pub(super) enum ExpectedHandleKind {
 
 fn final_path_from_handle(handle: HANDLE) -> io::Result<PathBuf> {
     let mut buf = vec![0u16; 260];
-    // SAFETY: `handle` is a valid open file/directory handle and `buf` has `buf.len()` writable `u16` elements.
+    let init_len = u32::try_from(buf.len()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path buffer length exceeds u32::MAX",
+        )
+    })?;
+    // SAFETY: `handle` is a valid open file/directory handle and `buf` has `init_len` writable `u16` elements.
     let mut len = unsafe {
         GetFinalPathNameByHandleW(
             handle,
             buf.as_mut_ptr(),
-            buf.len() as u32,
+            init_len,
             FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
         )
     };
@@ -613,13 +691,22 @@ fn final_path_from_handle(handle: HANDLE) -> io::Result<PathBuf> {
         return Err(io::Error::last_os_error());
     }
     if (len as usize) >= buf.len() {
-        buf.resize(len as usize + 1, 0);
-        // SAFETY: `handle` remains open and `buf` was resized to hold `len` UTF-16 code units.
+        let new_len = (len as usize).checked_add(1).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "final path length overflow")
+        })?;
+        let new_len_u32 = u32::try_from(new_len).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "final path length exceeds u32::MAX",
+            )
+        })?;
+        buf.resize(new_len, 0);
+        // SAFETY: `handle` remains open and `buf` was resized to hold `new_len_u32` UTF-16 code units.
         len = unsafe {
             GetFinalPathNameByHandleW(
                 handle,
                 buf.as_mut_ptr(),
-                buf.len() as u32,
+                new_len_u32,
                 FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
             )
         };
@@ -757,12 +844,13 @@ pub(super) fn set_protected_dacl_on_handle(
     handle: HANDLE,
     entries: &[EXPLICIT_ACCESS_W],
 ) -> io::Result<()> {
+    let entry_count = checked_acl_entry_count(entries.len())?;
     let mut new_dacl: *mut ACL = std::ptr::null_mut();
-    // SAFETY: `entries.as_ptr()` points to `entries.len()` initialized `EXPLICIT_ACCESS_W` values
+    // SAFETY: `entries.as_ptr()` points to `entry_count` initialized `EXPLICIT_ACCESS_W` values
     // with null existing ACL, and `new_dacl` receives a `LocalAlloc` ACL freed below.
     let rc = unsafe {
         SetEntriesInAclW(
-            entries.len() as u32,
+            entry_count,
             entries.as_ptr(),
             std::ptr::null(),
             &mut new_dacl,
@@ -770,6 +858,9 @@ pub(super) fn set_protected_dacl_on_handle(
     };
     if rc != ERROR_SUCCESS {
         return Err(io::Error::from_raw_os_error(rc as i32));
+    }
+    if new_dacl.is_null() {
+        return Err(io::Error::other("SetEntriesInAclW succeeded with null ACL"));
     }
     // SAFETY: `handle` is an open object handle with `WRITE_DAC` and `new_dacl` is a live ACL
     // created by `SetEntriesInAclW`.
@@ -1240,4 +1331,42 @@ pub(super) fn record_sddl_restore(
     }
     let line = format!("{prefix}{orig_sddl}");
     record_manifest_line(manifest_path, &line)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn d6_aligned_win32_buf_satisfies_token_struct_alignment_and_rejects_short_len() {
+        for min_bytes in [0usize, 1, 7, 8, 9, 16, 64, 129] {
+            let buf = alloc_aligned_win32_buf(min_bytes);
+            let ptr = buf.as_ptr() as usize;
+            assert_eq!(
+                ptr % std::mem::align_of::<TOKEN_USER>(),
+                0,
+                "buffer must satisfy TOKEN_USER alignment for min_bytes={min_bytes}"
+            );
+            assert!(
+                buf.len() * std::mem::size_of::<usize>()
+                    >= min_bytes.max(std::mem::size_of::<usize>()),
+                "buffer byte length must cover min_bytes={min_bytes}"
+            );
+        }
+
+        let need = std::mem::size_of::<TOKEN_USER>();
+        assert!(checked_win32_struct_len::<TOKEN_USER>(0, need, "TOKEN_USER").is_err());
+        assert!(
+            checked_win32_struct_len::<TOKEN_USER>((need - 1) as u32, need, "TOKEN_USER").is_err()
+        );
+        assert!(
+            checked_win32_struct_len::<TOKEN_USER>(need as u32, need - 1, "TOKEN_USER").is_err()
+        );
+        assert!(checked_win32_struct_len::<TOKEN_USER>(need as u32, need, "TOKEN_USER").is_ok());
+
+        assert_eq!(checked_acl_entry_count(0).unwrap(), 0);
+        assert_eq!(checked_acl_entry_count(4).unwrap(), 4);
+        #[cfg(target_pointer_width = "64")]
+        assert!(checked_acl_entry_count((u32::MAX as usize) + 1).is_err());
+    }
 }

@@ -216,6 +216,12 @@ Worker <WORKER_NAME> (<WORKER_UUID>): state=held (outside allowed hours)
 - Unknown worker (`worker status --name no-such-worker`): exits `1`.
 - Ambiguous bare `worker status` with multiple workers active: exits `1`.
 
+4. Recorded macOS Apple Silicon verification (`2026-12-04`, `master` `688ecfeb`, Darwin `aarch64`, 10 cores, 32768 MB RAM, loopback master with `--secret-file`, private `HOME`/`OXIDESWARM_HOME` at mode `0700`, two named workers `mac048-std` and `mac048-iso --isolation fs` controlled over Unix domain sockets via `--control-socket`):
+
+- Submitting a `--max-retries 0` task on `mac048-std` that spawned a background child sleeper and running `oxideswarm worker pause --control-socket <PATH> --reason "contributor live check pause"` terminated the spawned child process group (`alive=false`), handed the task back uncharged to `mac048-iso`, and completed with `exit_code: 0` in `1.79 s`.
+- `oxideswarm workers --json` reported `state:paused` on `mac048-std`, `oxideswarm worker status --control-socket <PATH> --json` reported `state: "paused"`, and `oxideswarm doctor --expect-workers 2 --skip-gpu` exited `0` (`8 passed, 1 warnings, 0 failed, 1 skipped`, `WARN C2 Workers mac048-std worker is paused (state:paused); skipping active probes`).
+- `oxideswarm worker resume --control-socket <PATH>` cleared `state:paused`, and `oxideswarm worker limits set --control-socket <PATH> local_max_cpu_pct 55` applied live (`Updated limit 'local_max_cpu_pct' (state=running, active_tasks=0)`) with `limits.local_max_cpu_pct: 55` confirmed via `worker status --json` after `2.5 s`.
+
 ## Troubleshooting
 
 | Symptom | Cause | Fix |
