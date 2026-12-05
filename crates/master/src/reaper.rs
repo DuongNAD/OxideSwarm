@@ -145,13 +145,18 @@ pub fn spawn_reaper_with_broadcast(
     >,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        if *shutdown_rx.borrow_and_update() {
+            info!("Reaper loop received shutdown signal before start; terminating");
+            return;
+        }
+        let scan_interval = config.scan_interval.max(Duration::from_millis(1));
         info!(
-            scan_interval_ms = config.scan_interval.as_millis(),
+            scan_interval_ms = scan_interval.as_millis(),
             timeout_secs = config.timeout.as_secs(),
             "Starting Master heartbeat reaper with failover supervision"
         );
 
-        let mut ticker = interval(config.scan_interval);
+        let mut ticker = interval(scan_interval);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
         loop {
@@ -217,7 +222,7 @@ pub fn spawn_reaper_with_broadcast(
                     run_straggler_pass(&registry, &queue, &config).await;
                 }
                 res = shutdown_rx.changed() => {
-                    if res.is_ok() && *shutdown_rx.borrow() {
+                    if res.is_ok() && *shutdown_rx.borrow_and_update() {
                         info!("Reaper loop received shutdown signal; terminating");
                         break;
                     } else if res.is_err() {
@@ -239,13 +244,18 @@ fn spawn_reaper_internal(
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        if *shutdown_rx.borrow_and_update() {
+            info!("Reaper loop received shutdown signal before start; terminating");
+            return;
+        }
+        let scan_interval = config.scan_interval.max(Duration::from_millis(1));
         info!(
-            scan_interval_ms = config.scan_interval.as_millis(),
+            scan_interval_ms = scan_interval.as_millis(),
             timeout_secs = config.timeout.as_secs(),
             "Starting Master heartbeat reaper with failover supervision"
         );
 
-        let mut ticker = interval(config.scan_interval);
+        let mut ticker = interval(scan_interval);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
         loop {
@@ -292,7 +302,7 @@ fn spawn_reaper_internal(
                     run_straggler_pass(&registry, &queue, &config).await;
                 }
                 res = shutdown_rx.changed() => {
-                    if res.is_ok() && *shutdown_rx.borrow() {
+                    if res.is_ok() && *shutdown_rx.borrow_and_update() {
                         info!("Reaper loop received shutdown signal; terminating");
                         break;
                     } else if res.is_err() {
@@ -354,7 +364,7 @@ pub(crate) async fn run_straggler_pass(
     let total_cluster_slots: usize = connected_workers
         .iter()
         .map(|w| effective_worker_limits(&config.scheduler_config, w).1)
-        .sum();
+        .fold(0usize, usize::saturating_add);
     if total_cluster_slots == 0 {
         return;
     }
@@ -455,14 +465,20 @@ pub(crate) async fn run_straggler_pass(
             .min_by(|a, b| {
                 let avg_a = speed_book
                     .get(&a.worker_id, cand.view.task_key)
+                    .filter(|e| e.samples >= 1 && e.avg_ms.is_finite() && e.avg_ms > 0.0)
                     .map_or(f64::INFINITY, |e| e.avg_ms);
                 let avg_b = speed_book
                     .get(&b.worker_id, cand.view.task_key)
+                    .filter(|e| e.samples >= 1 && e.avg_ms.is_finite() && e.avg_ms > 0.0)
                     .map_or(f64::INFINITY, |e| e.avg_ms);
                 let load_a = loads.get(&a.worker_id).map_or(0, |l| l.tasks);
                 let load_b = loads.get(&b.worker_id).map_or(0, |l| l.tasks);
-                let gpu_spill_a = !requires_gpu && a.capabilities.can_execute_gpu();
-                let gpu_spill_b = !requires_gpu && b.capabilities.can_execute_gpu();
+                let gpu_spill_a = config.scheduler_config.preserve_gpu_for_gpu_tasks
+                    && !requires_gpu
+                    && a.capabilities.can_execute_gpu();
+                let gpu_spill_b = config.scheduler_config.preserve_gpu_for_gpu_tasks
+                    && !requires_gpu
+                    && b.capabilities.can_execute_gpu();
                 avg_a
                     .total_cmp(&avg_b)
                     .then_with(|| gpu_spill_a.cmp(&gpu_spill_b))
@@ -502,11 +518,11 @@ pub(crate) async fn run_straggler_pass(
         {
             crate::queue::SpeculativeStartOutcome::Delivered => {
                 let load = loads.entry(target.worker_id).or_default();
-                load.tasks += 1;
-                load.slots += weight;
-                load.unstarted_ram_mb += req.ram_mb;
+                load.tasks = load.tasks.saturating_add(1);
+                load.slots = load.slots.saturating_add(weight);
+                load.unstarted_ram_mb = load.unstarted_ram_mb.saturating_add(req.ram_mb);
                 load.vram_mb = load.vram_mb.saturating_add(req_vram);
-                in_flight_spec_slots += weight;
+                in_flight_spec_slots = in_flight_spec_slots.saturating_add(weight);
                 info!(
                     task_id = %cand.view.task_id,
                     primary_worker_id = %cand.primary_worker_id,
@@ -1897,5 +1913,29 @@ mod tests {
             got_8g.contains(&id_b) && got_8g.contains(&id_h),
             "expected both blender and high-VRAM straggler copies on 8GB Blender worker, got {got_8g:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn e5_reaper_clamps_zero_scan_interval_and_honors_presignalled_shutdown() {
+        // 1. Duration::ZERO scan_interval must not panic inside tokio::time::interval.
+        let registry = WorkerRegistry::new();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let cfg = ReaperConfig::new(Duration::ZERO, Duration::from_secs(10));
+        let handle = spawn_reaper(registry.clone(), cfg, shutdown_rx);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _ = shutdown_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("reaper must shut down cleanly")
+            .expect("zero scan_interval must not panic reaper task");
+
+        // 2. Pre-signalled shutdown (watch already true before spawn) must exit promptly.
+        let (_tx2, rx2) = watch::channel(true);
+        let cfg2 = ReaperConfig::new(Duration::from_secs(60), Duration::from_secs(60));
+        let handle2 = spawn_reaper(registry, cfg2, rx2);
+        tokio::time::timeout(Duration::from_millis(500), handle2)
+            .await
+            .expect("reaper must exit promptly when shutdown_rx is already true")
+            .expect("reaper must not panic");
     }
 }
