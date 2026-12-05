@@ -125,7 +125,7 @@ impl Histogram {
         self.buckets[idx].fetch_add(1, Ordering::Relaxed);
         self.count.fetch_add(1, Ordering::Relaxed);
         let clamped = u64::try_from(nanos).unwrap_or(u64::MAX);
-        self.sum_nanos.fetch_add(clamped, Ordering::Relaxed);
+        saturating_fetch_add(&self.sum_nanos, clamped);
     }
 
     /// Reads an instantaneous snapshot of buckets, count, and sum.
@@ -147,6 +147,13 @@ impl Histogram {
 const RATE_WINDOW_SECS: usize = 60;
 const COUNT_MASK: u64 = 0x00FF_FFFF;
 const EPOCH_SHIFT: u32 = 24;
+const MAX_EPOCH: u64 = (1u64 << (64 - EPOCH_SHIFT)) - 1;
+
+fn saturating_fetch_add(atom: &AtomicU64, delta: u64) {
+    let _ = atom.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+        Some(cur.saturating_add(delta))
+    });
+}
 
 /// Lock-free 60-second sliding-window rate tracker anchored to a monotonic creation `Instant`.
 ///
@@ -190,7 +197,7 @@ impl TaskRateWindow {
     /// Records one completed event at `now`.
     pub fn record_at(&self, now: Instant) {
         let sec = now.saturating_duration_since(self.started_at).as_secs();
-        let epoch = sec.saturating_add(1);
+        let epoch = sec.saturating_add(1).min(MAX_EPOCH);
         let idx = (sec % RATE_WINDOW_SECS as u64) as usize;
         let slot = &self.slots[idx];
 
@@ -221,7 +228,7 @@ impl TaskRateWindow {
     /// Computes the trailing 60-second completion rate relative to `now`.
     pub fn rate_per_sec_at(&self, now: Instant) -> f64 {
         let elapsed = now.saturating_duration_since(self.started_at);
-        let cur_epoch = elapsed.as_secs().saturating_add(1);
+        let cur_epoch = elapsed.as_secs().saturating_add(1).min(MAX_EPOCH);
         let mut total = 0u64;
         for slot in &self.slots {
             let val = slot.load(Ordering::Relaxed);
@@ -765,5 +772,21 @@ mod tests {
         let unhealthy_text =
             render_prometheus_metrics(&stats, &qsnap, &workers, Some(&blob), &store);
         assert!(unhealthy_text.contains("oxideswarm_store_healthy 0"));
+    }
+
+    #[test]
+    fn histogram_observe_saturates_sum_nanos_without_wrapping_to_zero() {
+        let h = Histogram::default();
+        // 0x8000_0000_0000_0000 ns observed twice wraps to 0 under plain fetch_add.
+        let half_plus_one = Duration::from_nanos((u64::MAX / 2) + 1);
+        h.observe(half_plus_one);
+        h.observe(half_plus_one);
+        let snap = h.snapshot();
+        assert_eq!(snap.count, 2);
+        assert!(
+            snap.sum_secs > 1.8e10,
+            "sum_secs must saturate at u64::MAX ns instead of wrapping, got {}",
+            snap.sum_secs
+        );
     }
 }
