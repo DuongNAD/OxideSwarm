@@ -3,8 +3,12 @@
 #![deny(unsafe_code)]
 
 use clap::Parser;
-use oxideswarm_tray::control::{default_log_dir, ControlClient};
+use oxideswarm_tray::control::{default_log_dir, resolve_oxideswarm_home, ControlClient};
 use oxideswarm_tray::fullscreen::DEFAULT_RESUME_DELAY;
+use oxideswarm_tray::launchd::{
+    install_and_start as launchd_install, start as launchd_start, status as launchd_status,
+    stop as launchd_stop, uninstall as launchd_uninstall, LaunchdConfig, DEFAULT_LAUNCHD_LABEL,
+};
 use oxideswarm_tray::platform::{run_app, TrayAppConfig};
 use oxideswarm_tray::state::{derive_view, ControlPollState, SupervisorPhase};
 use oxideswarm_tray::supervisor::SupervisorConfig;
@@ -56,9 +60,37 @@ struct Cli {
     #[arg(long)]
     status: bool,
 
-    /// Print `--status` output as JSON.
+    /// Print `--status` or `--launchd-*` output as JSON.
     #[arg(long)]
     json: bool,
+
+    /// Install per-user macOS LaunchAgent plist and start it via `launchctl`.
+    #[arg(long, group = "launchd_action")]
+    launchd_install: bool,
+
+    /// Stop and remove the per-user macOS LaunchAgent plist.
+    #[arg(long, group = "launchd_action")]
+    launchd_uninstall: bool,
+
+    /// Start or kickstart the installed per-user macOS LaunchAgent.
+    #[arg(long, group = "launchd_action")]
+    launchd_start: bool,
+
+    /// Stop the running per-user macOS LaunchAgent via `launchctl bootout`.
+    #[arg(long, group = "launchd_action")]
+    launchd_stop: bool,
+
+    /// Query installation and `launchctl` status of the macOS LaunchAgent.
+    #[arg(long, group = "launchd_action")]
+    launchd_status: bool,
+
+    /// Custom macOS LaunchAgent label (default: `com.oxideswarm.tray`).
+    #[arg(long, default_value = DEFAULT_LAUNCHD_LABEL, value_name = "LABEL")]
+    launchd_label: String,
+
+    /// Override LaunchAgents directory for `--launchd-*` commands and plist tests.
+    #[arg(long, value_name = "DIR")]
+    launchd_plist_dir: Option<PathBuf>,
 
     /// Extra arguments forwarded verbatim to `oxideswarm worker ...`.
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -124,8 +156,31 @@ fn run_status_once(client: Option<&ControlClient>, json_out: bool) -> ExitCode {
     };
     match rt.block_on(client.poll_status()) {
         Ok(snap) => {
+            let view = derive_view(
+                &ControlPollState::Connected(Box::new(snap.clone())),
+                &SupervisorPhase::External,
+                false,
+                false,
+            );
             if json_out {
-                match serde_json::to_string_pretty(&snap) {
+                let mut payload = serde_json::to_value(&snap).unwrap_or_default();
+                if let Some(obj) = payload.as_object_mut() {
+                    if let Ok(icon_val) = serde_json::to_value(view.icon_state) {
+                        obj.insert("icon_state".to_string(), icon_val);
+                    }
+                    obj.insert(
+                        "macos_title".to_string(),
+                        serde_json::Value::String(view.macos_title.clone()),
+                    );
+                    obj.insert(
+                        "status_line".to_string(),
+                        serde_json::Value::String(view.status_line.clone()),
+                    );
+                    if let Ok(view_val) = serde_json::to_value(&view) {
+                        obj.insert("view".to_string(), view_val);
+                    }
+                }
+                match serde_json::to_string_pretty(&payload) {
                     Ok(body) => println!("{body}"),
                     Err(err) => {
                         eprintln!("failed to serialize status JSON: {err}");
@@ -133,12 +188,6 @@ fn run_status_once(client: Option<&ControlClient>, json_out: bool) -> ExitCode {
                     }
                 }
             } else {
-                let view = derive_view(
-                    &ControlPollState::Connected(Box::new(snap)),
-                    &SupervisorPhase::External,
-                    false,
-                    false,
-                );
                 println!("{}", view.status_line);
                 println!("Endpoint: {}", client.display_target());
             }
@@ -162,6 +211,47 @@ fn run_status_once(client: Option<&ControlClient>, json_out: bool) -> ExitCode {
     }
 }
 
+fn run_launchd_cli(cli: &Cli, cfg: &LaunchdConfig) -> Option<ExitCode> {
+    let res = if cli.launchd_install {
+        Some(launchd_install(cfg))
+    } else if cli.launchd_uninstall {
+        Some(launchd_uninstall(cfg))
+    } else if cli.launchd_start {
+        Some(launchd_start(cfg))
+    } else if cli.launchd_stop {
+        Some(launchd_stop(cfg))
+    } else if cli.launchd_status {
+        Some(launchd_status(cfg))
+    } else {
+        None
+    }?;
+
+    match res {
+        Ok(st) => {
+            if cli.json {
+                match serde_json::to_string_pretty(&st) {
+                    Ok(body) => println!("{body}"),
+                    Err(err) => {
+                        eprintln!("failed to serialize launchd status JSON: {err}");
+                        return Some(ExitCode::from(1));
+                    }
+                }
+            } else {
+                println!("{st:?}");
+            }
+            Some(ExitCode::SUCCESS)
+        }
+        Err(err) => {
+            if cli.json {
+                println!("{}", serde_json::json!({ "error": err }));
+            } else {
+                eprintln!("launchd command failed: {err}");
+            }
+            Some(ExitCode::from(1))
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let _ = tracing_subscriber::fmt()
@@ -170,13 +260,30 @@ fn main() -> ExitCode {
         .try_init();
 
     let cli = Cli::parse();
+    let log_dir = cli.log_dir.clone().unwrap_or_else(default_log_dir);
+    let tray_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("oxideswarm-tray"));
+    let launchd_cfg = LaunchdConfig {
+        label: cli.launchd_label.clone(),
+        tray_bin,
+        worker_bin: cli.worker_bin.clone(),
+        worker_name: cli.name.clone(),
+        control_socket: cli.control_socket.clone(),
+        log_dir: log_dir.clone(),
+        oxideswarm_home: resolve_oxideswarm_home(),
+        worker_args: cli.worker_args.clone(),
+        plist_dir: cli.launchd_plist_dir.clone(),
+    };
+
+    if let Some(code) = run_launchd_cli(&cli, &launchd_cfg) {
+        return code;
+    }
+
     let client = ControlClient::resolve(cli.control_socket.as_deref(), cli.name.as_deref());
 
     if cli.status {
         return run_status_once(client.as_ref(), cli.json);
     }
 
-    let log_dir = cli.log_dir.unwrap_or_else(default_log_dir);
     let supervisor = if cli.no_spawn {
         None
     } else {
@@ -199,6 +306,7 @@ fn main() -> ExitCode {
         poll_interval: Duration::from_millis(cli.poll_interval_ms.max(200)),
         fullscreen_guard_enabled: !cli.no_fullscreen_pause,
         fullscreen_resume_delay: Duration::from_secs(cli.fullscreen_resume_delay_secs),
+        launchd: cfg!(target_os = "macos").then_some(launchd_cfg),
     };
 
     match run_app(app_cfg) {
