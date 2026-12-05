@@ -2,6 +2,7 @@
 
 use crate::control::ControlClient;
 use crate::fullscreen::{probe_fullscreen, FullscreenAction, FullscreenGuard};
+use crate::launchd::LaunchdConfig;
 use crate::state::{
     check_first_task_notice, derive_view, pause_until_1h_ms, validate_dashboard_url,
     ControlPollState, MenuViewModel, SupervisorPhase,
@@ -25,6 +26,7 @@ pub struct TrayAppConfig {
     pub poll_interval: Duration,
     pub fullscreen_guard_enabled: bool,
     pub fullscreen_resume_delay: Duration,
+    pub launchd: Option<LaunchdConfig>,
 }
 
 /// User-initiated command sent from the native tray menu to the backend loop.
@@ -35,6 +37,7 @@ pub enum TrayCommand {
     Resume,
     SetLimit { key: String, value: String },
     ToggleFullscreenGuard,
+    ToggleLaunchAtLogin,
     OpenDashboard,
     OpenLogs,
     CheckUpdates,
@@ -88,7 +91,7 @@ pub fn run_app(config: TrayAppConfig) -> Result<(), String> {
     let (view_tx, view_rx) = mpsc::channel::<MenuViewModel>();
     let log_dir = config.log_dir.clone();
 
-    let initial_view = derive_view(
+    let mut initial_view = derive_view(
         &ControlPollState::Pending,
         if config.supervisor.is_some() {
             &SupervisorPhase::Starting
@@ -98,6 +101,7 @@ pub fn run_app(config: TrayAppConfig) -> Result<(), String> {
         config.fullscreen_guard_enabled,
         false,
     );
+    initial_view.launch_at_login = probe_launch_at_login(config.launchd.as_ref());
 
     let backend_handle = std::thread::Builder::new()
         .name("oxideswarm-tray-backend".to_string())
@@ -122,6 +126,20 @@ pub fn run_app(config: TrayAppConfig) -> Result<(), String> {
     ui_res
 }
 
+fn probe_launch_at_login(cfg: Option<&LaunchdConfig>) -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        let cfg = cfg?;
+        let installed = cfg.plist_path().ok().is_some_and(|p| p.is_file());
+        Some(installed)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = cfg;
+        None
+    }
+}
+
 struct BackendState<'a> {
     config: &'a TrayAppConfig,
     supervisor: Option<WorkerSupervisor>,
@@ -131,6 +149,7 @@ struct BackendState<'a> {
     guard: FullscreenGuard,
     first_task_notified: bool,
     legacy_fallback: bool,
+    launch_at_login: Option<bool>,
     last_view: Option<MenuViewModel>,
 }
 
@@ -153,6 +172,7 @@ impl<'a> BackendState<'a> {
             ),
             first_task_notified: false,
             legacy_fallback: false,
+            launch_at_login: probe_launch_at_login(config.launchd.as_ref()),
             last_view: None,
         }
     }
@@ -220,6 +240,25 @@ impl<'a> BackendState<'a> {
                 if !self.guard.enabled {
                     self.guard.reset();
                 }
+            }
+            TrayCommand::ToggleLaunchAtLogin => {
+                #[cfg(target_os = "macos")]
+                if let Some(cfg) = &self.config.launchd {
+                    let enabled = self.launch_at_login.unwrap_or(false);
+                    let res = if enabled {
+                        crate::launchd::uninstall(cfg).map(|st| {
+                            !matches!(st, crate::launchd::LaunchdStatus::NotInstalled { .. })
+                        })
+                    } else {
+                        crate::launchd::install_and_start(cfg).map(|_| true)
+                    };
+                    match res {
+                        Ok(now_enabled) => self.launch_at_login = Some(now_enabled),
+                        Err(err) => tracing::warn!("failed toggling Start at Login: {err}"),
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                tracing::info!("Start at Login toggle is only available on macOS");
             }
             TrayCommand::OpenDashboard => {
                 let url = self
@@ -334,17 +373,37 @@ impl<'a> BackendState<'a> {
     }
 
     fn push_view(&mut self, view_tx: &mpsc::Sender<MenuViewModel>) {
-        let view = derive_view(
+        let mut view = derive_view(
             &self.poll_state,
             &self.sup_phase,
             self.guard.enabled,
             self.legacy_fallback,
         );
+        view.launch_at_login = self.launch_at_login;
         if self.last_view.as_ref() != Some(&view) {
             self.last_view = Some(view.clone());
             let _ = view_tx.send(view);
         }
     }
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = sigterm.recv() => {}
+                }
+                return;
+            }
+            Err(err) => {
+                tracing::debug!("failed to register SIGTERM handler: {err}");
+            }
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 async fn run_backend_loop(
@@ -369,8 +428,8 @@ async fn run_backend_loop(
                 }
                 state.push_view(&view_tx);
             }
-            _ = tokio::signal::ctrl_c() => {
-                tracing::info!("received interrupt signal; shutting down worker");
+            _ = wait_for_shutdown_signal() => {
+                tracing::info!("received shutdown signal; stopping worker");
                 break;
             }
             _ = interval.tick() => {
@@ -431,6 +490,7 @@ mod native_ui {
     const ID_PAUSE_METERED: &str = "limit_metered";
     const ID_OPEN_DASHBOARD: &str = "open_dashboard";
     const ID_OPEN_LOGS: &str = "open_logs";
+    const ID_LAUNCH_AT_LOGIN: &str = "launch_at_login";
     const ID_CHECK_UPDATES: &str = "check_updates";
     const ID_QUIT: &str = "quit";
 
@@ -462,6 +522,8 @@ mod native_ui {
         pause_battery: CheckMenuItem,
         pause_metered: CheckMenuItem,
         open_dashboard: MenuItem,
+        #[cfg(target_os = "macos")]
+        launch_at_login: Option<CheckMenuItem>,
     }
 
     fn build_icon(state: TrayIconState) -> Result<Icon, String> {
@@ -567,6 +629,10 @@ mod native_ui {
             None,
         );
         let open_logs = MenuItem::with_id(ID_OPEN_LOGS, "Open logs", true, None);
+        #[cfg(target_os = "macos")]
+        let launch_at_login = initial.launch_at_login.map(|checked| {
+            CheckMenuItem::with_id(ID_LAUNCH_AT_LOGIN, "Start at Login", true, checked, None)
+        });
         let check_updates = MenuItem::with_id(ID_CHECK_UPDATES, "Check for updates", true, None);
         let quit = MenuItem::with_id(ID_QUIT, "Quit", true, None);
 
@@ -576,7 +642,7 @@ mod native_ui {
         let sep4 = PredefinedMenuItem::separator();
 
         let menu = Menu::new();
-        let items: [&dyn IsMenuItem; 13] = [
+        let mut items: Vec<&dyn IsMenuItem> = vec![
             &status,
             &sep1,
             &pause_1h,
@@ -587,10 +653,12 @@ mod native_ui {
             &sep3,
             &open_dashboard,
             &open_logs,
-            &check_updates,
-            &sep4,
-            &quit,
         ];
+        #[cfg(target_os = "macos")]
+        if let Some(ref item) = launch_at_login {
+            items.push(item);
+        }
+        items.extend_from_slice(&[&check_updates, &sep4, &quit]);
         menu.append_items(&items)
             .map_err(|e| format!("failed to construct tray menu: {e}"))?;
 
@@ -607,6 +675,8 @@ mod native_ui {
                 pause_battery,
                 pause_metered,
                 open_dashboard,
+                #[cfg(target_os = "macos")]
+                launch_at_login,
             },
         ))
     }
@@ -616,6 +686,7 @@ mod native_ui {
         tray: &TrayIcon,
         view: &MenuViewModel,
         last_icon: &mut TrayIconState,
+        last_title: &mut String,
     ) {
         handles.status.set_text(&view.status_line);
         handles
@@ -644,9 +715,20 @@ mod native_ui {
         handles
             .open_dashboard
             .set_enabled(view.dashboard_url.is_some());
+        #[cfg(target_os = "macos")]
+        if let (Some(item), Some(checked)) = (&handles.launch_at_login, view.launch_at_login) {
+            item.set_checked(checked);
+        }
         if let Err(err) = tray.set_tooltip(Some(&view.tooltip)) {
             tracing::debug!("failed to update tray tooltip: {err}");
         }
+        #[cfg(target_os = "macos")]
+        if *last_title != view.macos_title {
+            tray.set_title(Some(&view.macos_title));
+            *last_title = view.macos_title.clone();
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = last_title;
         if *last_icon != view.icon_state {
             if let Ok(icon) = build_icon(view.icon_state) {
                 if let Err(err) = tray.set_icon(Some(icon)) {
@@ -693,6 +775,7 @@ mod native_ui {
             }),
             ID_OPEN_DASHBOARD => Some(TrayCommand::OpenDashboard),
             ID_OPEN_LOGS => Some(TrayCommand::OpenLogs),
+            ID_LAUNCH_AT_LOGIN => Some(TrayCommand::ToggleLaunchAtLogin),
             ID_CHECK_UPDATES => Some(TrayCommand::CheckUpdates),
             ID_QUIT => Some(TrayCommand::Quit),
             other => LIMIT_CHOICES
@@ -801,15 +884,19 @@ mod native_ui {
 
         let icon = build_icon(initial_view.icon_state)?;
         let (menu, handles) = build_menu(&initial_view)?;
-        let tray = TrayIconBuilder::new()
+        let builder = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
             .with_tooltip(&initial_view.tooltip)
-            .with_icon(icon)
+            .with_icon(icon);
+        #[cfg(target_os = "macos")]
+        let builder = builder.with_title(&initial_view.macos_title);
+        let tray = builder
             .build()
             .map_err(|e| format!("failed to create tray icon: {e}"))?;
 
         let mut current_view = initial_view;
         let mut last_icon = current_view.icon_state;
+        let mut last_title = current_view.macos_title.clone();
         let menu_rx = MenuEvent::receiver();
 
         loop {
@@ -832,7 +919,7 @@ mod native_ui {
             loop {
                 match view_rx.try_recv() {
                     Ok(updated) => {
-                        sync_view(&handles, &tray, &updated, &mut last_icon);
+                        sync_view(&handles, &tray, &updated, &mut last_icon, &mut last_title);
                         current_view = updated;
                     }
                     Err(mpsc::TryRecvError::Empty) => break,
@@ -845,5 +932,39 @@ mod native_ui {
             #[cfg(target_os = "macos")]
             mac_app.pump_events(0.08);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn backend_loop_exits_cleanly_on_quit_command() {
+        let cfg = TrayAppConfig {
+            supervisor: None,
+            control_endpoint: None,
+            log_dir: std::env::temp_dir().join("ox-tray-backend-test"),
+            poll_interval: Duration::from_secs(60),
+            fullscreen_guard_enabled: false,
+            fullscreen_resume_delay: Duration::from_secs(60),
+            launchd: None,
+        };
+        let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel();
+        let (view_tx, _view_rx) = mpsc::channel();
+        cmd_tx.send(TrayCommand::Quit).unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            run_backend_loop(cfg, cmd_rx, view_tx),
+        )
+        .await
+        .expect("backend loop exits promptly on Quit");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_shutdown_signal_handler_registers_cleanly() {
+        let sig = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate());
+        assert!(sig.is_ok(), "SIGTERM handler should register cleanly");
     }
 }
