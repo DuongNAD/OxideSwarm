@@ -2344,35 +2344,75 @@ pub async fn run_stdio_server(state: Arc<McpState>) -> ExitCode {
                 let state_clone = Arc::clone(&state);
                 let out_tx_clone = out_tx.clone();
                 call_tasks.spawn(async move {
-                    let resp = tasks::handle_tasks_get(&state_clone, id, params.as_ref()).await;
+                    let resp = crate::connect::with_client_relay_url(
+                        state_clone.relay_url.clone(),
+                        tasks::handle_tasks_get(&state_clone, id, params.as_ref()),
+                    )
+                    .await;
                     send_response_line(&out_tx_clone, &resp);
                 });
             }
             "tasks/result" => {
+                let id_key = id.as_ref().and_then(request_id_key);
+                if let Some(ref key) = id_key {
+                    let guard = in_flight.lock().await;
+                    if guard.contains_key(key) {
+                        drop(guard);
+                        let resp = JsonRpcResponse::error(
+                            id,
+                            INVALID_REQUEST,
+                            format!("Duplicate in-flight request id: {key}"),
+                            None,
+                        );
+                        send_response_line(&out_tx, &resp);
+                        continue;
+                    }
+                }
                 let (cancel_tx, cancel_rx) = watch::channel(false);
+                let client_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let submitted_task_id = Arc::new(Mutex::new(None));
                 let call_seq = next_call_seq;
                 next_call_seq = next_call_seq.wrapping_add(1);
                 active_cancels
                     .lock()
                     .await
                     .insert(call_seq, cancel_tx.clone());
+                if let Some(ref key) = id_key {
+                    in_flight.lock().await.insert(
+                        key.clone(),
+                        InFlightCall {
+                            cancel_tx: cancel_tx.clone(),
+                            client_cancelled: Arc::clone(&client_cancelled),
+                            submitted_task_id: Arc::clone(&submitted_task_id),
+                        },
+                    );
+                }
                 let mut ctx = ToolCallContext {
                     cancel_tx,
                     cancel_rx,
-                    client_cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    client_cancelled,
                     aborted_by_cancel: false,
-                    submitted_task_id: Arc::new(Mutex::new(None)),
+                    submitted_task_id,
                     progress_token: None,
                     out_tx: Some(out_tx.clone()),
                 };
                 let state_clone = Arc::clone(&state);
+                let in_flight_clone = Arc::clone(&in_flight);
                 let active_cancels_clone = Arc::clone(&active_cancels);
                 let out_tx_clone = out_tx.clone();
                 call_tasks.spawn(async move {
-                    let resp =
-                        tasks::handle_tasks_result(&state_clone, id, params.as_ref(), &mut ctx)
-                            .await;
+                    let resp = crate::connect::with_client_relay_url(
+                        state_clone.relay_url.clone(),
+                        tasks::handle_tasks_result(&state_clone, id, params.as_ref(), &mut ctx),
+                    )
+                    .await;
                     active_cancels_clone.lock().await.remove(&call_seq);
+                    if let Some(ref key) = id_key {
+                        in_flight_clone.lock().await.remove(key);
+                    }
+                    if ctx.is_client_cancelled() || ctx.aborted_by_cancel {
+                        return;
+                    }
                     send_response_line(&out_tx_clone, &resp);
                 });
             }
@@ -2380,7 +2420,11 @@ pub async fn run_stdio_server(state: Arc<McpState>) -> ExitCode {
                 let state_clone = Arc::clone(&state);
                 let out_tx_clone = out_tx.clone();
                 call_tasks.spawn(async move {
-                    let resp = tasks::handle_tasks_cancel(&state_clone, id, params.as_ref()).await;
+                    let resp = crate::connect::with_client_relay_url(
+                        state_clone.relay_url.clone(),
+                        tasks::handle_tasks_cancel(&state_clone, id, params.as_ref()),
+                    )
+                    .await;
                     send_response_line(&out_tx_clone, &resp);
                 });
             }
@@ -2388,7 +2432,11 @@ pub async fn run_stdio_server(state: Arc<McpState>) -> ExitCode {
                 let state_clone = Arc::clone(&state);
                 let out_tx_clone = out_tx.clone();
                 call_tasks.spawn(async move {
-                    let resp = tasks::handle_tasks_list(&state_clone, id).await;
+                    let resp = crate::connect::with_client_relay_url(
+                        state_clone.relay_url.clone(),
+                        tasks::handle_tasks_list(&state_clone, id),
+                    )
+                    .await;
                     send_response_line(&out_tx_clone, &resp);
                 });
             }

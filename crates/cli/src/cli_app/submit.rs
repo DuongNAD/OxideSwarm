@@ -13,7 +13,7 @@ use rusty_grid_core::placement::{
     REQUIRE_PREFIX, STATE_TAG_PREFIX,
 };
 use rusty_grid_core::protocol::{ClientMessage, ClientResponse, MessageTransport};
-use rusty_grid_core::task::{Task, TaskRequirements, TaskSpec};
+use rusty_grid_core::task::{Task, TaskRequirements, TaskSpec, TaskStatus};
 use rusty_grid_core::transport::GridStream;
 use rusty_grid_core::WorkerCapabilities;
 
@@ -1256,7 +1256,7 @@ async fn run_submit_with_secret_inner(
                         let _ = ctrl_c_tx.send(true);
                     }
                 });
-                let deadline = std::time::Instant::now() + Duration::from_secs(wait_secs);
+                let deadline = crate::matrix::safe_std_deadline(Duration::from_secs(wait_secs));
                 let mut emitter = super::logs::LiveChunkEmitter::new(submitted_id, args.json);
                 let stream_res = super::logs::stream_task_output_live(
                     &master_addr,
@@ -1384,13 +1384,41 @@ async fn run_submit_with_secret_inner(
                         }
                         return ExitCode::FAILURE;
                     }
-                    let resp = match transport.send_msg(&get_result_msg).await {
-                        Ok(()) => match transport.recv_msg::<ClientResponse>().await {
-                            Ok(Some(r)) => Ok(r),
-                            Ok(None) => Err(GridError::ConnectionClosed),
-                            Err(e) => Err(GridError::from(e)),
+                    let remaining = deadline.saturating_duration_since(now);
+                    let resp = tokio::select! {
+                        biased;
+                        _ = super::logs::wait_for_signal_true(&mut ctrl_c_rx) => {
+                            continue;
+                        }
+                        res = tokio::time::timeout(remaining, async {
+                            match transport.send_msg(&get_result_msg).await {
+                                Ok(()) => match transport.recv_msg::<ClientResponse>().await {
+                                    Ok(Some(r)) => Ok(r),
+                                    Ok(None) => Err(GridError::ConnectionClosed),
+                                    Err(e) => Err(GridError::from(e)),
+                                },
+                                Err(e) => Err(GridError::from(e)),
+                            }
+                        }) => match res {
+                            Ok(inner) => inner,
+                            Err(_) => {
+                                let msg = format!(
+                                    "Timed out after {wait_secs}s waiting for task {submitted_id} to complete"
+                                );
+                                eprintln!("{msg}");
+                                if args.json {
+                                    println!(
+                                        "{}",
+                                        serde_json::json!({
+                                            "status": "timeout",
+                                            "task_id": submitted_id.to_string(),
+                                            "error": msg,
+                                        })
+                                    );
+                                }
+                                return ExitCode::FAILURE;
+                            }
                         },
-                        Err(e) => Err(GridError::from(e)),
                     };
                     let resp = match resp {
                         Ok(r) => r,
@@ -1399,11 +1427,24 @@ async fn run_submit_with_secret_inner(
                             // over QUIC/P2P); reconnect once before failing `GetTaskResult`.
                             if !reconnected_once {
                                 reconnected_once = true;
-                                if let Ok(fresh) =
-                                    connect_master(&master_addr, secret.as_ref()).await
-                                {
-                                    transport = fresh;
-                                    continue;
+                                let reconnect_rem =
+                                    deadline.saturating_duration_since(std::time::Instant::now());
+                                if !reconnect_rem.is_zero() {
+                                    let reconnect = tokio::select! {
+                                        biased;
+                                        _ = super::logs::wait_for_signal_true(&mut ctrl_c_rx) => None,
+                                        res = tokio::time::timeout(
+                                            reconnect_rem,
+                                            connect_master(&master_addr, secret.as_ref()),
+                                        ) => res.ok().and_then(Result::ok),
+                                    };
+                                    if *ctrl_c_rx.borrow() {
+                                        continue;
+                                    }
+                                    if let Some(fresh) = reconnect {
+                                        transport = fresh;
+                                        continue;
+                                    }
                                 }
                             }
                             return report_master_failure(
@@ -1415,15 +1456,39 @@ async fn run_submit_with_secret_inner(
                         }
                     };
                     match resp {
-                        ClientResponse::TaskStatusInfo { .. } => {
+                        ClientResponse::TaskStatusInfo {
+                            status,
+                            state_name,
+                            error,
+                            ..
+                        } => {
+                            if status.is_terminal() {
+                                if args.json {
+                                    let mut payload = serde_json::json!({
+                                        "status": state_name,
+                                        "task_id": submitted_id.to_string(),
+                                    });
+                                    if let Some(err) = error {
+                                        payload["error"] = serde_json::Value::String(err);
+                                    }
+                                    println!("{payload}");
+                                } else if let Some(err) = error {
+                                    eprintln!("Task {submitted_id} ended ({state_name}): {err}");
+                                } else {
+                                    eprintln!("Task {submitted_id} ended ({state_name})");
+                                }
+                                return if status == TaskStatus::Cancelled {
+                                    ExitCode::from(super::logs::CTRL_C_EXIT_CODE)
+                                } else {
+                                    ExitCode::FAILURE
+                                };
+                            }
                             let sleep_for = Duration::from_millis(50)
                                 .min(deadline.saturating_duration_since(std::time::Instant::now()));
                             tokio::select! {
                                 biased;
-                                res = ctrl_c_rx.changed() => {
-                                    if res.is_ok() && *ctrl_c_rx.borrow() {
-                                        continue;
-                                    }
+                                _ = super::logs::wait_for_signal_true(&mut ctrl_c_rx) => {
+                                    continue;
                                 }
                                 _ = tokio::time::sleep(sleep_for) => {}
                             }

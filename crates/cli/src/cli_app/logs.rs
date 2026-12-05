@@ -1,5 +1,6 @@
 //! Live task output streaming (`oxideswarm logs`) and shared streaming helpers (`AX-3d` / `AX-3e`).
 
+use std::collections::VecDeque;
 use std::io::Write;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -17,6 +18,24 @@ use super::{exchange, resolve_relay_url, LogsArgs};
 
 /// Exit code returned when a streaming command (`submit --follow` or `logs`) is interrupted by `Ctrl+C`.
 pub(crate) const CTRL_C_EXIT_CODE: u8 = 130;
+
+/// Defensive memory cap for one `collect_task_output_snapshot` replay (8 MiB, well above the
+/// master's default per-task ring buffer while bounding memory against misbehaving servers).
+const MAX_SNAPSHOT_ACCUMULATED_BYTES: usize = 8 * 1024 * 1024;
+
+/// Waits until `rx` observes `true`. Ignores `false` updates and pends forever if all senders
+/// drop (`Err`), so `biased` `tokio::select!` loops neither livelock/busy-spin nor drop an
+/// in-flight `recv_msg` future on a non-cancel wakeup or closed sender.
+pub(crate) async fn wait_for_signal_true(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
 
 /// Incremental lossy UTF-8 decoder that buffers trailing incomplete 1..=3 byte sequences across
 /// arbitrary chunk boundaries (e.g. `16 KiB` live output frames) so multi-byte characters split
@@ -408,12 +427,9 @@ pub(crate) async fn stream_task_output_live(
             let remaining = dl.saturating_duration_since(Instant::now());
             tokio::select! {
                 biased;
-                res = ctrl_c_rx.changed() => {
-                    if res.is_ok() && *ctrl_c_rx.borrow() {
-                        outcome.interrupted = true;
-                        break;
-                    }
-                    continue;
+                _ = wait_for_signal_true(&mut ctrl_c_rx) => {
+                    outcome.interrupted = true;
+                    break;
                 }
                 res = tokio::time::timeout(remaining, transport.recv_msg::<ClientResponse>()) => {
                     match res {
@@ -428,12 +444,9 @@ pub(crate) async fn stream_task_output_live(
         } else {
             tokio::select! {
                 biased;
-                res = ctrl_c_rx.changed() => {
-                    if res.is_ok() && *ctrl_c_rx.borrow() {
-                        outcome.interrupted = true;
-                        break;
-                    }
-                    continue;
+                _ = wait_for_signal_true(&mut ctrl_c_rx) => {
+                    outcome.interrupted = true;
+                    break;
                 }
                 inner = transport.recv_msg::<ClientResponse>() => inner,
             }
@@ -499,7 +512,8 @@ pub(crate) async fn collect_task_output_snapshot(
         })
         .await?;
 
-    let mut chunks = Vec::new();
+    let mut chunks: VecDeque<OutputChunkItem> = VecDeque::new();
+    let mut accumulated_bytes: usize = 0;
     let mut outcome = LiveStreamOutcome::default();
     loop {
         match tokio::time::timeout(
@@ -519,13 +533,23 @@ pub(crate) async fn collect_task_output_snapshot(
                 outcome.received_chunks = true;
                 outcome.last_seq = outcome.last_seq.max(seq);
                 outcome.dropped_bytes = outcome.dropped_bytes.max(dropped_bytes);
-                chunks.push(OutputChunkItem {
+                let raw = bytes.as_bytes().to_vec();
+                accumulated_bytes = accumulated_bytes.saturating_add(raw.len());
+                chunks.push_back(OutputChunkItem {
                     stream,
                     seq,
                     attempt,
                     dropped_bytes,
-                    bytes: bytes.as_bytes().to_vec(),
+                    bytes: raw,
                 });
+                while accumulated_bytes > MAX_SNAPSHOT_ACCUMULATED_BYTES && chunks.len() > 1 {
+                    if let Some(evicted) = chunks.pop_front() {
+                        accumulated_bytes = accumulated_bytes.saturating_sub(evicted.bytes.len());
+                        outcome.dropped_bytes = outcome
+                            .dropped_bytes
+                            .saturating_add(evicted.bytes.len() as u64);
+                    }
+                }
             }
             Ok(Ok(Some(ClientResponse::TaskOutputEnd {
                 dropped_bytes,
@@ -552,7 +576,7 @@ pub(crate) async fn collect_task_output_snapshot(
         }
     }
     transport.close().await;
-    Ok((chunks, outcome))
+    Ok((Vec::from(chunks), outcome))
 }
 
 /// Builds a bounded lossy UTF-8 tail excerpt (`max_bytes` and `max_lines`) from buffered live
@@ -789,6 +813,9 @@ async fn run_logs_inner(
                     TaskStatus::Failed
                 });
             }
+            FallbackFetch::TerminalNoResult(status) => {
+                final_status = Some(status);
+            }
             FallbackFetch::NotReady => {}
             FallbackFetch::Interrupted => {
                 emitter.finish_decoders();
@@ -812,8 +839,10 @@ async fn run_logs_inner(
     ExitCode::SUCCESS
 }
 
+#[derive(Debug)]
 enum FallbackFetch {
     Completed(Box<rusty_grid_core::task::TaskResult>),
+    TerminalNoResult(TaskStatus),
     NotReady,
     Interrupted,
     Failed(ExitCode),
@@ -864,18 +893,20 @@ async fn fetch_result_for_logs_fallback(
                 transport.close().await;
                 return FallbackFetch::Completed(Box::new(result));
             }
-            ClientResponse::TaskStatusInfo { .. } => {
+            ClientResponse::TaskStatusInfo { status, .. } => {
+                if status.is_terminal() {
+                    transport.close().await;
+                    return FallbackFetch::TerminalNoResult(status);
+                }
                 if !follow {
                     transport.close().await;
                     return FallbackFetch::NotReady;
                 }
                 tokio::select! {
                     biased;
-                    res = ctrl_c_rx.changed() => {
-                        if res.is_ok() && *ctrl_c_rx.borrow() {
-                            transport.close().await;
-                            return FallbackFetch::Interrupted;
-                        }
+                    _ = wait_for_signal_true(&mut ctrl_c_rx) => {
+                        transport.close().await;
+                        return FallbackFetch::Interrupted;
                     }
                     _ = tokio::time::sleep(Duration::from_millis(100)) => {}
                 }
@@ -901,4 +932,171 @@ fn report_logs_error(json: bool, message: &str) -> ExitCode {
         eprintln!("Error: {message}");
     }
     ExitCode::FAILURE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusty_grid_core::protocol::{MessageTransport, PROTOCOL_VERSION_MIN_COMPATIBLE};
+    use rusty_grid_core::task::Bytes as TaskBytes;
+    use tokio::net::{TcpListener, TcpStream};
+    use uuid::Uuid;
+
+    async fn accept_hello(transport: &mut MessageTransport<TcpStream>) {
+        let hello: ClientMessage = transport.recv_msg().await.unwrap().unwrap();
+        assert!(matches!(hello, ClientMessage::Hello));
+        transport
+            .send_msg(&ClientResponse::Hello {
+                min_compatible_version: PROTOCOL_VERSION_MIN_COMPATIBLE,
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn stream_task_output_live_handles_closed_ctrl_c_and_false_updates_without_livelock() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let task_id = TaskId(Uuid::new_v4());
+
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut transport = MessageTransport::new(sock);
+            accept_hello(&mut transport).await;
+            let req: ClientMessage = transport.recv_msg().await.unwrap().unwrap();
+            assert!(matches!(req, ClientMessage::SubscribeTaskOutput { .. }));
+            // Yield briefly so the client enters the select! loop with a closed/updated receiver.
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            transport
+                .send_msg(&ClientResponse::TaskOutputChunk {
+                    task_id,
+                    stream: OutputStream::Stdout,
+                    seq: 1,
+                    attempt: 1,
+                    dropped_bytes: 0,
+                    bytes: TaskBytes::from_static(b"hello-live\n"),
+                })
+                .await
+                .unwrap();
+            transport
+                .send_msg(&ClientResponse::TaskOutputEnd {
+                    task_id,
+                    dropped_bytes: 0,
+                    terminal_status: Some(TaskStatus::Completed),
+                })
+                .await
+                .unwrap();
+        });
+
+        // Case 1: dropped watch sender must not livelock `stream_task_output_live`.
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        drop(tx);
+        let mut emitter = LiveChunkEmitter::new(task_id, false);
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(3),
+            stream_task_output_live(&addr, None, task_id, None, true, None, rx, &mut emitter),
+        )
+        .await
+        .expect("closed ctrl_c_rx must not livelock stream_task_output_live")
+        .expect("live stream should succeed");
+        server.await.unwrap();
+        assert!(!outcome.interrupted);
+        assert!(outcome.received_chunks);
+        assert_eq!(outcome.last_seq, 1);
+        assert_eq!(outcome.terminal_status, Some(TaskStatus::Completed));
+        assert_eq!(emitter.streamed_stdout_bytes, b"hello-live\n".len());
+    }
+
+    #[tokio::test]
+    async fn stream_task_output_live_ignores_false_watch_send_without_dropping_in_flight_frame() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let task_id = TaskId(Uuid::new_v4());
+        let (tx, rx) = tokio::sync::watch::channel(false);
+
+        let tx_bg = tx.clone();
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut transport = MessageTransport::new(sock);
+            accept_hello(&mut transport).await;
+            let _req: ClientMessage = transport.recv_msg().await.unwrap().unwrap();
+            // Send a non-cancel `false` update while the client is awaiting `recv_msg`.
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            let _ = tx_bg.send(false);
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            transport
+                .send_msg(&ClientResponse::TaskOutputChunk {
+                    task_id,
+                    stream: OutputStream::Stdout,
+                    seq: 1,
+                    attempt: 1,
+                    dropped_bytes: 0,
+                    bytes: TaskBytes::from_static(b"intact-frame\n"),
+                })
+                .await
+                .unwrap();
+            transport
+                .send_msg(&ClientResponse::TaskOutputEnd {
+                    task_id,
+                    dropped_bytes: 0,
+                    terminal_status: Some(TaskStatus::Completed),
+                })
+                .await
+                .unwrap();
+        });
+
+        let mut emitter = LiveChunkEmitter::new(task_id, false);
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(3),
+            stream_task_output_live(&addr, None, task_id, None, true, None, rx, &mut emitter),
+        )
+        .await
+        .expect("false update must not stall stream")
+        .expect("live stream should preserve intact frame");
+        drop(tx);
+        server.await.unwrap();
+        assert!(!outcome.interrupted);
+        assert!(outcome.received_chunks);
+        assert_eq!(outcome.terminal_status, Some(TaskStatus::Completed));
+        assert_eq!(emitter.streamed_stdout_bytes, b"intact-frame\n".len());
+    }
+
+    #[tokio::test]
+    async fn fetch_result_for_logs_fallback_exits_promptly_on_terminal_cancelled_status() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let task_id = TaskId(Uuid::new_v4());
+
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut transport = MessageTransport::new(sock);
+            accept_hello(&mut transport).await;
+            let req: ClientMessage = transport.recv_msg().await.unwrap().unwrap();
+            assert!(matches!(req, ClientMessage::GetTaskResult { .. }));
+            transport
+                .send_msg(&ClientResponse::TaskStatusInfo {
+                    task_id,
+                    status: TaskStatus::Cancelled,
+                    state_name: "cancelled".to_string(),
+                    assigned_worker: None,
+                    error: Some("cancelled by user".to_string()),
+                })
+                .await
+                .unwrap();
+        });
+
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        drop(tx);
+        let res = tokio::time::timeout(
+            Duration::from_secs(3),
+            fetch_result_for_logs_fallback(&addr, None, false, task_id, true, rx),
+        )
+        .await
+        .expect("terminal TaskStatusInfo under follow=true must not hang");
+        server.await.unwrap();
+        assert!(matches!(
+            res,
+            FallbackFetch::TerminalNoResult(TaskStatus::Cancelled)
+        ));
+    }
 }
