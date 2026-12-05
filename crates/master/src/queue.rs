@@ -29,7 +29,7 @@ mod lifecycle;
 mod recovery;
 mod retention;
 mod scheduling;
-pub use scheduling::SpeculativeStartOutcome;
+pub use scheduling::{SpeculativeStartOutcome, SubmitterAllowedCheck};
 
 #[cfg(test)]
 mod recovery_tests;
@@ -1423,6 +1423,14 @@ impl TaskQueueInner {
             return Ok(None);
         };
         let ack = store.append_durable(record)?;
+        Ok(Some(ack))
+    }
+
+    fn append_durable_batch(&self, records: &[&JournalRecord]) -> GridResult<Option<DurableAck>> {
+        let Some(ref store) = self.store else {
+            return Ok(None);
+        };
+        let ack = store.append_durable_batch(records)?;
         Ok(Some(ack))
     }
 

@@ -310,8 +310,15 @@ fn writer_stopped() -> GridError {
 }
 
 enum Cmd {
-    Append { frame: Vec<u8>, ack: Option<Ack> },
-    Compact { image: SnapshotImage, ack: Ack },
+    Append {
+        frame: Vec<u8>,
+        records: u64,
+        ack: Option<Ack>,
+    },
+    Compact {
+        image: SnapshotImage,
+        ack: Ack,
+    },
 }
 
 #[derive(Default)]
@@ -473,7 +480,11 @@ impl TaskStore {
     /// Enqueues `record` without waiting for a sync.
     pub fn append(&self, record: &JournalRecord) -> GridResult<()> {
         let frame = encode_record_frame(record)?;
-        self.send(Cmd::Append { frame, ack: None })
+        self.send(Cmd::Append {
+            frame,
+            records: 1,
+            ack: None,
+        })
     }
 
     /// Enqueues `record` now (fixing its place in the journal) and returns an ack that resolves
@@ -484,6 +495,30 @@ impl TaskStore {
         let (ack, rx) = oneshot::channel();
         self.send(Cmd::Append {
             frame,
+            records: 1,
+            ack: Some(ack),
+        })?;
+        Ok(DurableAck(rx))
+    }
+
+    /// Enqueues every record in `records` atomically (in slice order) and returns an ack that
+    /// resolves once a `sync_data()` covering the whole batch has completed.
+    ///
+    /// Every record is encoded and validated up front before anything is sent to the writer, so an
+    /// encoding or frame-size error (such as [`GridError::FrameTooLarge`]) leaves the journal
+    /// untouched. On the writer thread the concatenated frames are written in a single `write_all`
+    /// call before `sync_data()`, preventing paired records (such as `TaskSubmitted` and
+    /// `TaskSubmitterRecorded`) from splitting across writer loop turns.
+    pub fn append_durable_batch(&self, records: &[&JournalRecord]) -> GridResult<DurableAck> {
+        let mut frames = Vec::new();
+        for record in records {
+            let frame = encode_record_frame(record)?;
+            frames.extend_from_slice(&frame);
+        }
+        let (ack, rx) = oneshot::channel();
+        self.send(Cmd::Append {
+            frame: frames,
+            records: records.len() as u64,
             ack: Some(ack),
         })?;
         Ok(DurableAck(rx))
@@ -612,7 +647,11 @@ impl Writer {
         let mut next = rx.recv().ok();
         while let Some(cmd) = next {
             next = match cmd {
-                Cmd::Append { frame, ack } => self.handle_append(frame, ack, &rx),
+                Cmd::Append {
+                    frame,
+                    records,
+                    ack,
+                } => self.handle_append(frame, records, ack, &rx),
                 Cmd::Compact { image, ack } => {
                     let res = self.check_failed().and_then(|()| self.compact(&image));
                     self.shared
@@ -632,16 +671,20 @@ impl Writer {
         }
     }
 
-    /// Writes one record. When it (or a companion arriving within the window) wants durability,
-    /// syncs once for the whole group. Returns a command read ahead that is not an append.
+    /// Writes one record (or atomic batch of records). When it (or a companion arriving within
+    /// the window) wants durability, syncs once for the whole group. Returns a command read ahead
+    /// that is not an append.
     fn handle_append(
         &mut self,
         frame: Vec<u8>,
+        records: u64,
         ack: Option<Ack>,
         rx: &mpsc::Receiver<Cmd>,
     ) -> Option<Cmd> {
         let mut waiters: Vec<Ack> = Vec::new();
-        let mut result = self.check_failed().and_then(|()| self.write_frame(&frame));
+        let mut result = self
+            .check_failed()
+            .and_then(|()| self.write_frames(&frame, records));
         waiters.extend(ack);
         if waiters.is_empty() {
             if let Err(e) = result {
@@ -650,16 +693,21 @@ impl Writer {
             return rx.recv().ok();
         }
 
-        let mut count = 1usize;
+        let mut count = usize::try_from(records.max(1)).unwrap_or(MAX_GROUP_BATCH);
         let mut deferred = None;
         let deadline = Instant::now() + self.options.group_commit_window;
         while count < MAX_GROUP_BATCH {
             let remaining = deadline.saturating_duration_since(Instant::now());
             match rx.recv_timeout(remaining) {
-                Ok(Cmd::Append { frame, ack }) => {
-                    count += 1;
+                Ok(Cmd::Append {
+                    frame,
+                    records,
+                    ack,
+                }) => {
+                    count = count
+                        .saturating_add(usize::try_from(records.max(1)).unwrap_or(MAX_GROUP_BATCH));
                     if result.is_ok() {
-                        result = self.write_frame(&frame);
+                        result = self.write_frames(&frame, records);
                     }
                     waiters.extend(ack);
                 }
@@ -678,13 +726,15 @@ impl Writer {
         }
     }
 
-    fn write_frame(&mut self, frame: &[u8]) -> GridResult<()> {
-        let path = self.dir.join(JOURNAL_FILE);
-        self.journal
-            .write_all(frame)
-            .map_err(|e| storage_io(&path, "append to", e))?;
-        self.bytes += frame.len() as u64;
-        self.records += 1;
+    fn write_frames(&mut self, frames: &[u8], record_count: u64) -> GridResult<()> {
+        if !frames.is_empty() {
+            let path = self.dir.join(JOURNAL_FILE);
+            self.journal
+                .write_all(frames)
+                .map_err(|e| storage_io(&path, "append to", e))?;
+            self.bytes += frames.len() as u64;
+        }
+        self.records += record_count;
         self.publish_counters();
         Ok(())
     }
@@ -2525,5 +2575,75 @@ mod tests {
                 w4.hashed_bytes
             );
         }
+    }
+
+    #[test]
+    fn append_durable_batch_writes_atomically_and_rejects_oversized_without_orphans() {
+        let dir = tempfile::tempdir().unwrap();
+        let valid_task = submitted("batch-ok", 1);
+        let valid_task_id = match &valid_task {
+            JournalRecord::TaskSubmitted { task, .. } => task.id,
+            _ => unreachable!(),
+        };
+        let valid_sub = JournalRecord::TaskSubmitterRecorded {
+            task_id: valid_task_id,
+            member_id: "aaaa111122223333".into(),
+        };
+
+        let oversized_task = JournalRecord::TaskSubmitted {
+            task: Box::new(Task::new(
+                rusty_grid_core::task::TaskSpec::Command {
+                    program: "echo".into(),
+                    args: vec!["x".repeat(MAX_FRAME_SIZE + 1024)],
+                    env: std::collections::HashMap::new(),
+                    working_dir: None,
+                    stdin: None,
+                },
+                rusty_grid_core::task::TaskRequirements::generic(1, 60),
+            )),
+            priority: 0,
+            sequence: 2,
+            submitted_at_utc: 2,
+        };
+        let oversized_task_id = match &oversized_task {
+            JournalRecord::TaskSubmitted { task, .. } => task.id,
+            _ => unreachable!(),
+        };
+        let orphan_sub = JournalRecord::TaskSubmitterRecorded {
+            task_id: oversized_task_id,
+            member_id: "bbbb444455556666".into(),
+        };
+
+        {
+            let (store, _) = TaskStore::open(dir.path()).unwrap();
+
+            // Oversized first record must fail before sending anything (zero orphan second record).
+            let err1 = store
+                .append_durable_batch(&[&oversized_task, &orphan_sub])
+                .expect_err("oversized first record must fail");
+            assert!(matches!(err1, GridError::FrameTooLarge { .. }));
+            assert_eq!(store.journal_records(), 0);
+            assert_eq!(store.sync_count(), 0);
+
+            // Oversized second record must also fail before sending anything (zero orphan first record).
+            let err2 = store
+                .append_durable_batch(&[&valid_task, &oversized_task])
+                .expect_err("oversized second record must fail");
+            assert!(matches!(err2, GridError::FrameTooLarge { .. }));
+            assert_eq!(store.journal_records(), 0);
+            assert_eq!(store.sync_count(), 0);
+
+            // Valid paired batch writes both frames in one writer command and one sync.
+            store
+                .append_durable_batch(&[&valid_task, &valid_sub])
+                .unwrap()
+                .wait()
+                .unwrap();
+            assert_eq!(store.journal_records(), 2);
+            assert_eq!(store.sync_count(), 1);
+        }
+
+        let (_store, recovered) = TaskStore::open(dir.path()).unwrap();
+        assert_eq!(recovered.records, vec![valid_task, valid_sub]);
     }
 }

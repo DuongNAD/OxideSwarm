@@ -158,10 +158,17 @@ pub(crate) async fn handle_client_connection<S: AsyncRead + AsyncWrite + Unpin +
         .as_ref()
         .map(|store| UploadOwner::new(Arc::clone(store)));
     let submitter_member_id = v3_peer.as_ref().map(|p| p.member_id.clone());
+    let submitter_allowed: Option<crate::queue::SubmitterAllowedCheck> =
+        v3_peer.as_ref().map(|p| {
+            let members = auth_ctx.members.clone();
+            let pk = p.public_key;
+            Arc::new(move || members.get(&pk).is_some_and(|m| m.has_client_role()))
+                as crate::queue::SubmitterAllowedCheck
+        });
     let mapreduce = MapReduceEngine::new(queue.clone(), scheduler_notify.clone(), waiters.clone())
         .with_registry(registry.clone())
         .with_parallelism(mapreduce_parallelism)
-        .with_submitter_member(submitter_member_id.clone());
+        .with_submitter_member(submitter_member_id.clone(), submitter_allowed.clone());
 
     // Blob requests of this connection that are being handled, oldest first. Their replies are
     // sent in that order (the client matches them by position), and no other answer is sent
@@ -285,13 +292,16 @@ pub(crate) async fn handle_client_connection<S: AsyncRead + AsyncWrite + Unpin +
                         0,
                         client_submitter,
                         submitter_member_id.clone(),
+                        submitter_allowed.as_deref(),
                         needs_tree_v2,
                     )
                     .await
                 {
-                    // Validation failure, queue full, or a task id that is already in use: tell the
-                    // client why, keep the connection, and take back the waiter registered above
-                    // (it must never be resolved by the result of another task with the same id).
+                    // Validation failure, queue full, revoked submitter, or a task id that is
+                    // already in use: tell the client why, unpin freshly admitted blobs, and take
+                    // back the waiter registered above (it must never be resolved by the result of
+                    // another task with the same id).
+                    let auth_failed = matches!(e, GridError::AuthFailed(_));
                     drop(rx);
                     prune_closed_waiters(&waiters, &task_id).await;
                     if let (false, Some(store)) = (known, blob_store.as_ref()) {
@@ -302,19 +312,25 @@ pub(crate) async fn handle_client_connection<S: AsyncRead + AsyncWrite + Unpin +
                         message: e.to_string(),
                     };
                     send_client_response(&mut transport, &resp).await?;
+                    if auth_failed {
+                        break;
+                    }
                     continue;
                 }
-                // Race backstop (design 0051 D5): if the submitting member was revoked or lost the
-                // `client` role after the pre-dispatch role check but before this task entered the
-                // queue, cancel it immediately so revocation step 2 never misses an in-flight submit.
+                // Defense-in-depth post-submit check (design 0051 D5): the in-lock check inside
+                // `submit_from_member_with_tree_v2` already serializes admission against
+                // `revoke_member_with_teardown` even if `session.rs` drops this handler mid-await.
+                // If revocation happened right after our queue write lock dropped and this handler
+                // is still alive, cancel, unpin freshly pinned blobs, refuse `TaskSubmitted`, and
+                // close the connection promptly.
                 if let Some(ref peer) = v3_peer {
-                    let still_allowed = auth_ctx
-                        .members
-                        .get(&peer.public_key)
-                        .is_some_and(|m| m.has_client_role());
+                    let still_allowed = submitter_allowed.as_ref().is_none_or(|check| check());
                     if !still_allowed {
                         drop(rx);
                         prune_closed_waiters(&waiters, &task_id).await;
+                        if let (false, Some(store)) = (known, blob_store.as_ref()) {
+                            store.unpin_task(&task_id).await;
+                        }
                         let _ = cancel_task_and_notify(
                             &registry,
                             &queue,
@@ -503,10 +519,14 @@ pub(crate) async fn handle_client_connection<S: AsyncRead + AsyncWrite + Unpin +
                         send_client_response(&mut transport, &resp).await?;
                     }
                     Some(Err(e)) => {
+                        let auth_failed = matches!(e, GridError::AuthFailed(_));
                         let resp = ClientResponse::Error {
                             message: e.to_string(),
                         };
                         send_client_response(&mut transport, &resp).await?;
+                        if auth_failed {
+                            break;
+                        }
                     }
                     None => break,
                 }

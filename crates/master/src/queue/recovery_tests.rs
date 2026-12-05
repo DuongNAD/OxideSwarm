@@ -2718,6 +2718,7 @@ async fn test_submitter_member_id_survives_journal_and_snapshot_and_lists_active
                 0,
                 SubmitterId::Default,
                 Some(member_a.clone()),
+                None,
                 false,
             )
             .await
@@ -2728,6 +2729,7 @@ async fn test_submitter_member_id_survives_journal_and_snapshot_and_lists_active
                 0,
                 SubmitterId::Default,
                 Some(member_a.clone()),
+                None,
                 false,
             )
             .await
@@ -2738,6 +2740,7 @@ async fn test_submitter_member_id_survives_journal_and_snapshot_and_lists_active
                 0,
                 SubmitterId::Default,
                 Some(member_a.clone()),
+                None,
                 false,
             )
             .await
@@ -2748,6 +2751,7 @@ async fn test_submitter_member_id_survives_journal_and_snapshot_and_lists_active
                 0,
                 SubmitterId::Default,
                 Some(member_b.clone()),
+                None,
                 false,
             )
             .await
@@ -2832,4 +2836,154 @@ async fn test_submitter_member_id_survives_journal_and_snapshot_and_lists_active
             vec![t_b_queued]
         );
     }
+}
+
+#[tokio::test]
+async fn test_submit_from_member_propagates_frame_too_large_without_orphan_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let member_id = "aaaa111122223333".to_string();
+    let oversized_arg = "x".repeat(rusty_grid_core::protocol::MAX_FRAME_SIZE + 1024);
+    let task = Task::new(
+        TaskSpec::Command {
+            program: "echo".into(),
+            args: vec![oversized_arg],
+            env: HashMap::new(),
+            working_dir: None,
+            stdin: None,
+        },
+        TaskRequirements::generic(1, 60),
+    );
+    let task_id = task.id;
+
+    {
+        let (store, recovered) = TaskStore::open(dir.path()).unwrap();
+        let queue = TaskQueue::with_retention_limits(
+            RetryPolicy::default(),
+            None,
+            100,
+            128 * 1024 * 1024,
+            128 * 1024 * 1024,
+        );
+        queue
+            .attach_store_and_replay(store, recovered, Duration::ZERO)
+            .await
+            .unwrap();
+
+        let err = queue
+            .submit_from_member_with_tree_v2(
+                task,
+                0,
+                SubmitterId::Default,
+                Some(member_id),
+                None,
+                false,
+            )
+            .await
+            .expect_err("oversized TaskSubmitted must fail rather than writing an orphan TaskSubmitterRecorded");
+        assert!(
+            matches!(err, rusty_grid_core::error::GridError::FrameTooLarge { .. }),
+            "expected FrameTooLarge, got {err:?}"
+        );
+        assert!(
+            queue.get_task(&task_id).await.is_none(),
+            "rejected oversized task must not enter the queue"
+        );
+    }
+
+    let (_store, recovered) = TaskStore::open(dir.path()).unwrap();
+    assert!(
+        recovered.records.is_empty(),
+        "rejected oversized submission must write zero orphan journal records, got {:?}",
+        recovered.records
+    );
+}
+
+#[tokio::test]
+async fn test_submit_from_member_and_slot_reject_revoked_submitter_under_write_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let member_id = "cccc111122223333".to_string();
+    let allowed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let check = {
+        let allowed = Arc::clone(&allowed);
+        move || allowed.load(std::sync::atomic::Ordering::SeqCst)
+    };
+
+    {
+        let (store, recovered) = TaskStore::open(dir.path()).unwrap();
+        // Capacity 1 so we also test fast-fail before QueueFull backoff when the queue is full.
+        let queue = TaskQueue::with_config(RetryPolicy::default(), Some(1));
+        queue
+            .attach_store_and_replay(store, recovered, Duration::ZERO)
+            .await
+            .unwrap();
+
+        let t1 = echo_task("revoked-direct");
+        let t1_id = t1.id;
+        let err1 = queue
+            .submit_from_member_with_tree_v2(
+                t1,
+                0,
+                SubmitterId::Default,
+                Some(member_id.clone()),
+                Some(&check),
+                false,
+            )
+            .await
+            .expect_err("revoked submitter must be rejected under queue write lock");
+        assert!(
+            matches!(err1, rusty_grid_core::error::GridError::AuthFailed(_)),
+            "expected AuthFailed, got {err1:?}"
+        );
+        assert!(queue.get_task(&t1_id).await.is_none());
+
+        let mut slot = Some(echo_task("revoked-slot"));
+        let slot_id = slot.as_ref().unwrap().id;
+        let err2 = queue
+            .try_submit_slot_from_member(
+                &mut slot,
+                SubmitterId::Default,
+                Some(member_id.clone()),
+                Some(&check),
+            )
+            .await
+            .expect_err("revoked slot submitter must be rejected before inserting");
+        assert!(
+            matches!(err2, rusty_grid_core::error::GridError::AuthFailed(_)),
+            "expected AuthFailed, got {err2:?}"
+        );
+        assert!(
+            slot.is_some(),
+            "rejected slot submission must leave task_slot untouched"
+        );
+        assert!(queue.get_task(&slot_id).await.is_none());
+
+        // Fill the queue to capacity 1 with an unrelated task, then verify a revoked slot submitter
+        // still gets AuthFailed immediately instead of QueueFull (no backoff loop).
+        let filler_id = queue.submit(echo_task("filler")).await.unwrap();
+        let err3 = queue
+            .try_submit_slot_from_member(
+                &mut slot,
+                SubmitterId::Default,
+                Some(member_id),
+                Some(&check),
+            )
+            .await
+            .expect_err("revoked slot submitter on full queue must fail fast with AuthFailed");
+        assert!(
+            matches!(err3, rusty_grid_core::error::GridError::AuthFailed(_)),
+            "expected AuthFailed on full queue, got {err3:?}"
+        );
+        assert!(slot.is_some());
+        assert_eq!(queue.stats().await.total, 1);
+        assert!(queue.get_task(&filler_id).await.is_some());
+    }
+
+    // Only the single filler task's TaskSubmitted record should exist in the journal.
+    let (_store, recovered) = TaskStore::open(dir.path()).unwrap();
+    assert_eq!(
+        recovered.records.len(),
+        1,
+        "revoked submissions must write zero journal records, got {:?}",
+        recovered.records
+    );
 }
