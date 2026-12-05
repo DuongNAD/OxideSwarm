@@ -18,7 +18,7 @@ When to use this guide versus the companion guides:
 - A local Cargo workspace containing `Cargo.toml` (with `.gitignore` excluding `/target` so build artifacts are not scanned as source inputs).
 - **Isolation note (`--isolation fs`):**
   - On macOS Seatbelt (`crates/worker/src/isolation/macos.rs::profile`), `--isolation fs` confines writes to the task sandbox while granting read-only access to `RUSTUP_HOME`, `CARGO_HOME` (with `credentials` and `credentials.toml` denied), and standard system/Homebrew toolchains.
-  - On Linux Landlock (`crates/worker/src/isolation/linux.rs`) and Windows AppContainer (`crates/worker/src/isolation/windows.rs`), `--isolation fs` likewise keeps toolchain binaries readable while confining writes to the task sandbox. If your Cargo project depends on crates.io packages not already cached in the builder's `CARGO_HOME`, run under `--isolation fs` (not `--isolation fs+net`) or vendor dependencies in the workspace.
+  - On Linux Landlock (`crates/worker/src/isolation/linux.rs`) and Windows AppContainer (`crates/worker/src/isolation/windows/mod.rs`), `--isolation fs` likewise keeps toolchain binaries readable while confining writes to the task sandbox. If your Cargo project depends on crates.io packages not already cached in the builder's `CARGO_HOME`, run under `--isolation fs` (not `--isolation fs+net`) or vendor dependencies in the workspace.
 - You can practice on a single macOS machine by pointing `--master` at `127.0.0.1:<PORT>`, setting `--discovery-port 0` on the master, and starting two workers with distinct `--name` values, `--no-portal`, and separate mode-`700` `--sandbox-base-dir` paths.
 
 ## Steps
@@ -141,7 +141,7 @@ When a coding agent is connected to `oxideswarm mcp` ([mcp-client-setup.md](mcp-
     "count": 4,
     "build_once": true,
     "build_once_mode": "cargo",
-    "require_isolation": "fs",
+    "isolation": "fs",
     "fail_fast": true,
     "junit_out": "target/shard-junit.xml",
     "args": ["--workspace"]
