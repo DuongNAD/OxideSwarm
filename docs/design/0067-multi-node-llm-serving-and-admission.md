@@ -331,3 +331,10 @@ The owner accepted every recommended default on 2026-11-24. The decisions are al
   `LLM-14` per-request interactive/batch KV admission remain uncovered upstream (`local_kv_reserve_percent`
   documented `partial`, `throughput.priority` `rejected`, and `vram-accounting.md` startup-only). R21
   Part 2 and `R22` remain owner-gated.
+- 2026-12-05: Added Phase 6 `LLM-14` research note
+  ([2026-12-05-llm14-token-budget-admission-note.md](../../benchmarks/model-bringup/2026-12-05-llm14-token-budget-admission-note.md))
+  analyzing the Session 8 (`coding C = 32`) silent KV truncation mode (`requests_deferred == 0`),
+  content-blind declared token-budget reservation (`Q61` + design 0061 `G3`), calibrated
+  `Interactive` vs `Batch` slot/token admission predicates, mapping onto `crates/master/src/`
+  (`fair_share.rs`, `metrics.rs`, `speed.rs`), and a deterministic 5-case verification blueprint.
+  No code or `BACKLOG.md` changes.
