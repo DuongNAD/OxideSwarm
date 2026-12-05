@@ -41,7 +41,9 @@ SCRIPTS_DIR = os.path.join(PROJECT_ROOT, "scripts")
 if SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, SCRIPTS_DIR)
 
-from agent_node import OxideAgentNode  # noqa: E402
+from agent_node import OxideAgentNode, ws_connect_kwargs  # noqa: E402
+
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 TOKEN = "py-mesh-token-0123456789abcdef"
 
@@ -117,7 +119,7 @@ def http_get(url, bearer=None):
     if bearer:
         req.add_header("Authorization", f"Bearer {bearer}")
     try:
-        with urllib.request.urlopen(req, timeout=3.0) as resp:
+        with _NO_PROXY_OPENER.open(req, timeout=3.0) as resp:
             return resp.status, resp.read().decode()
     except urllib.error.HTTPError as e:
         return e.code, e.read().decode()
@@ -196,7 +198,7 @@ async def test_forged_from_is_nacked(url, http):
     marker = os.path.join(tempfile.gettempdir(), f"forged_{uuid.uuid4().hex}")
     try:
         await wait_for_registered_nodes(http, {"py-victim"})
-        async with websockets.connect(url) as ws:
+        async with websockets.connect(url, **ws_connect_kwargs(url)) as ws:
             await ws.send(json.dumps({
                 "version": "1.0", "correlation_id": str(uuid.uuid4()), "type": "NodeRegistration",
                 "from": "py-mallory", "to": "hub", "platform": "linux", "token": TOKEN,
@@ -224,7 +226,7 @@ async def test_forged_from_is_nacked(url, http):
 
 async def test_foreign_origin_is_refused(url):
     try:
-        async with websockets.connect(url, origin="https://evil.example"):
+        async with websockets.connect(url, origin="https://evil.example", **ws_connect_kwargs(url)):
             raise AssertionError("a foreign browser Origin was allowed to open a socket")
     except AssertionError:
         raise

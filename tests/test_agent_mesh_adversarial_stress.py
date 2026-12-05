@@ -35,6 +35,13 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 logger = logging.getLogger("AdversarialStress")
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SCRIPTS_DIR = os.path.join(PROJECT_ROOT, "scripts")
+if SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, SCRIPTS_DIR)
+
+from agent_node import ws_connect_kwargs  # noqa: E402
+
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def find_binary() -> str:
@@ -136,7 +143,7 @@ def check_http_status(http_base: str):
     """Verifies that the HTTP REST status endpoint is responsive."""
     url = f"{http_base}/api/status"
     req = urllib.request.Request(url)
-    with urllib.request.urlopen(req, timeout=3.0) as resp:
+    with _NO_PROXY_OPENER.open(req, timeout=3.0) as resp:
         assert resp.status == 200, f"HTTP status expected 200, got {resp.status}"
         data = json.loads(resp.read().decode())
         assert data.get("status") in ("online", "ok"), f"Expected status 'online' or 'ok', got {data}"
@@ -175,7 +182,7 @@ async def run_stress_client_with_master(ws_url: str, client_id: str, results: di
     """Client sending concurrent legitimate and malformed envelopes against attached hub."""
     node_id = f"stress-client-{client_id}"
     try:
-        async with websockets.connect(ws_url) as ws:
+        async with websockets.connect(ws_url, **ws_connect_kwargs(ws_url)) as ws:
             await register_node(ws, node_id)
 
             # 1. Legitimate grid_status envelope
@@ -369,7 +376,7 @@ async def run_unattached_client(ws_url: str, client_id: str, results: dict):
     """Client sending rapid bursts of grid envelopes to unattached hub."""
     node_id = f"unattached-client-{client_id}"
     try:
-        async with websockets.connect(ws_url) as ws:
+        async with websockets.connect(ws_url, **ws_connect_kwargs(ws_url)) as ws:
             await register_node(ws, node_id)
 
             commands_to_test = [

@@ -302,6 +302,60 @@ async fn test_convergence_python_agent_node_compute() {
     cluster.shutdown().await;
 }
 
+#[tokio::test]
+async fn test_convergence_python_agent_node_ignores_proxy_on_loopback() {
+    let cluster = ConvergenceCluster::spawn(1).await;
+
+    let py_script = [
+        std::path::PathBuf::from("scripts/agent_node.py"),
+        std::path::PathBuf::from("../../scripts/agent_node.py"),
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/agent_node.py"),
+    ]
+    .into_iter()
+    .find(|p| p.exists())
+    .expect("scripts/agent_node.py must exist in repository");
+
+    let python_bin = if cfg!(windows) { "python" } else { "python3" };
+
+    // TEST-109: even when HTTP_PROXY/HTTPS_PROXY/ALL_PROXY point to an unreachable proxy and
+    // NO_PROXY is empty, loopback ws://127.0.0.1 connections from scripts/agent_node.py must
+    // bypass the proxy and succeed.
+    let output = tokio::process::Command::new(python_bin)
+        .arg(&py_script)
+        .arg("--hub")
+        .arg(&cluster.hub_url)
+        .arg("--id")
+        .arg("python-proxy-bypass-agent")
+        .arg("--submit-grid-compute")
+        .arg("matrix_multiply")
+        .arg("--matrix-dim")
+        .arg("16")
+        .env("HTTP_PROXY", "http://127.0.0.1:9")
+        .env("HTTPS_PROXY", "http://127.0.0.1:9")
+        .env("ALL_PROXY", "http://127.0.0.1:9")
+        .env("http_proxy", "http://127.0.0.1:9")
+        .env("https_proxy", "http://127.0.0.1:9")
+        .env("all_proxy", "http://127.0.0.1:9")
+        .env("NO_PROXY", "")
+        .env("no_proxy", "")
+        .output()
+        .await
+        .expect("spawn python agent_node.py");
+
+    let stdout_str = String::from_utf8_lossy(&output.stdout);
+    let stderr_str = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "Python agent_node.py failed under HTTP_PROXY on loopback (TEST-109).\nSTDOUT:\n{stdout_str}\nSTDERR:\n{stderr_str}"
+    );
+    assert!(
+        stdout_str.contains("\"status\": \"success\"") || stdout_str.contains("success"),
+        "Expected success status in Python output: {stdout_str}"
+    );
+
+    cluster.shutdown().await;
+}
+
 // =========================================================================
 // TEST SUITE 4: Rust Agent Querying Grid Cluster Status via Bridge
 // =========================================================================

@@ -38,6 +38,13 @@ logging.basicConfig(
 )
 logger = logging.getLogger("TestSimulation")
 
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SCRIPTS_DIR = os.path.join(PROJECT_ROOT, "scripts")
+if SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, SCRIPTS_DIR)
+
+from agent_node import is_loopback_ws_url, ws_connect_kwargs  # noqa: E402
+
 
 # ==============================================================================
 # 1. In-Process OxideRelay Hub
@@ -263,7 +270,7 @@ class SimulatedAgentNode:
 
     async def connect(self, hub_url):
         """Establish outbound WebSocket connection and register with Hub."""
-        self.ws = await websockets.connect(hub_url)
+        self.ws = await websockets.connect(hub_url, **ws_connect_kwargs(hub_url))
         self.running = True
 
         reg = {
@@ -552,6 +559,21 @@ async def run_simulation_tests():
         assert unknown_res["exit_code"] == 127, f"Expected exit code 127, got {unknown_res['exit_code']}"
         assert unknown_res["status"] == "failed", f"Expected failed status, got {unknown_res['status']}"
         logger.info("✓ Unknown command safely rejected by agent node with exit code 127")
+
+        # Step 8: Loopback proxy-bypass classification (TEST-109)
+        for loop_url in (
+            "ws://127.0.0.1:8080/ws",
+            "ws://localhost:8080/ws",
+            "ws://sub.localhost:8080/ws",
+            "ws://[::1]:8080/ws",
+        ):
+            assert is_loopback_ws_url(loop_url), f"expected loopback for {loop_url}"
+            kwargs = ws_connect_kwargs(loop_url)
+            assert kwargs in ({}, {"proxy": None}), f"unexpected kwargs for {loop_url}: {kwargs}"
+        for remote_url in ("wss://hub.example.com/ws", "ws://10.0.0.5:8080/ws", ""):
+            assert not is_loopback_ws_url(remote_url), f"expected non-loopback for {remote_url}"
+            assert ws_connect_kwargs(remote_url) == {}, f"remote URL must keep proxy defaults: {remote_url}"
+        logger.info("✓ Loopback WebSocket proxy-bypass checks verified (TEST-109)")
 
         logger.info("==================================================================")
         logger.info("  3-NODE MESH SIMULATION SUITE PASSED (100% SUCCESS)              ")

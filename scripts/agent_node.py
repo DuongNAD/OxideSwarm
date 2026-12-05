@@ -20,6 +20,7 @@ import argparse
 import asyncio
 import collections
 import hashlib
+import inspect
 import ipaddress
 import json
 import logging
@@ -322,6 +323,41 @@ def collect_telemetry(platform_tag: str) -> dict:
     }
 
 
+def is_loopback_ws_url(url: str) -> bool:
+    """True when `url` targets a local loopback address (`localhost`, `*.localhost`, `127.0.0.0/8`, `::1`)."""
+    try:
+        parsed = urllib.parse.urlsplit((url or "").strip())
+        host = (parsed.hostname or "").lower()
+    except ValueError:
+        return False
+    if not host:
+        return False
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def ws_connect_kwargs(url: str) -> dict:
+    """Extra kwargs for `websockets.connect`: bypasses env/system proxies on loopback URLs (`TEST-109`).
+
+    `websockets >= 15` honours `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` by default; when `NO_PROXY`
+    does not list `127.0.0.1`/`localhost`, loopback connections would otherwise route through the
+    proxy. Guarded by signature inspection so older `websockets` releases without `proxy=` still work.
+    """
+    if websockets is None or not is_loopback_ws_url(url):
+        return {}
+    try:
+        params = inspect.signature(websockets.connect).parameters
+    except (TypeError, ValueError):
+        return {}
+    if "proxy" in params:
+        return {"proxy": None}
+    return {}
+
+
 def token_sent_in_clear_to_remote_host(hub_url: str, has_token: bool) -> bool:
     """True when a node holding a hub token would send it over ws:// to a host not on loopback.
 
@@ -332,17 +368,11 @@ def token_sent_in_clear_to_remote_host(hub_url: str, has_token: bool) -> bool:
     try:
         parsed = urllib.parse.urlsplit((hub_url or "").strip())
         scheme = parsed.scheme.lower()
-        host = (parsed.hostname or "").lower()
     except ValueError:
         return False
     if scheme != "ws":
         return False
-    if host == "localhost" or host.endswith(".localhost"):
-        return False
-    try:
-        return not ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return True
+    return not is_loopback_ws_url(hub_url)
 
 
 class OxideAgentNode:
@@ -391,6 +421,7 @@ class OxideAgentNode:
             ping_interval=20,
             ping_timeout=10,
             max_size=16 * 1024 * 1024,
+            **ws_connect_kwargs(self.hub_url),
         )
         self.running = True
         self.registration_error = None

@@ -35,6 +35,13 @@ logging.basicConfig(
 logger = logging.getLogger("RapidDisconnect")
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SCRIPTS_DIR = os.path.join(PROJECT_ROOT, "scripts")
+if SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, SCRIPTS_DIR)
+
+from agent_node import ws_connect_kwargs  # noqa: E402
+
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def _find_binary() -> str:
@@ -93,7 +100,7 @@ async def run_rapid_disconnect_stress() -> bool:
         online = False
         for _ in range(30):
             try:
-                with urllib.request.urlopen(hub_health_url, timeout=1.0) as resp:
+                with _NO_PROXY_OPENER.open(hub_health_url, timeout=1.0) as resp:
                     if resp.status == 200:
                         online = True
                         break
@@ -106,7 +113,7 @@ async def run_rapid_disconnect_stress() -> bool:
         async def turbulent_client(idx: int):
             node_id = f"turbulent-node-{idx}"
             try:
-                async with websockets.connect(hub_ws_url, close_timeout=1.0) as ws:
+                async with websockets.connect(hub_ws_url, close_timeout=1.0, **ws_connect_kwargs(hub_ws_url)) as ws:
                     # Register
                     reg = {
                         "version": "1.0",
@@ -150,7 +157,7 @@ async def run_rapid_disconnect_stress() -> bool:
         await asyncio.sleep(0.5)
 
         # Check Rust Hub health after turbulence
-        with urllib.request.urlopen(hub_health_url, timeout=2.0) as resp:
+        with _NO_PROXY_OPENER.open(hub_health_url, timeout=2.0) as resp:
             health_body = json.loads(resp.read().decode())
             assert resp.status == 200, f"Expected 200 OK from health check, got {resp.status}"
             assert health_body.get("status") == "ok", f"Hub health abnormal: {health_body}"
@@ -159,7 +166,7 @@ async def run_rapid_disconnect_stress() -> bool:
         active_nodes = []
         cleanup_deadline = time.time() + 5.0
         while time.time() < cleanup_deadline:
-            with urllib.request.urlopen(hub_nodes_url, timeout=2.0) as resp:
+            with _NO_PROXY_OPENER.open(hub_nodes_url, timeout=2.0) as resp:
                 nodes_body = json.loads(resp.read().decode())
                 active_nodes = nodes_body if isinstance(nodes_body, list) else nodes_body.get("nodes", [])
             if len(active_nodes) == 0:

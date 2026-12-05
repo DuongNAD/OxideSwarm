@@ -51,6 +51,8 @@ logging.basicConfig(
 )
 logger = logging.getLogger("CrossInterop")
 
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
 # Ensure tests and root directory are in sys.path
 current_dir = os.path.dirname(os.path.abspath(__file__))
 parent_dir = os.path.dirname(current_dir)
@@ -127,7 +129,7 @@ async def run_cross_interop_tests():
         online = False
         for _ in range(30):
             try:
-                with urllib.request.urlopen(f"{hub_http_url}/api/health", timeout=1.0) as resp:
+                with _NO_PROXY_OPENER.open(f"{hub_http_url}/api/health", timeout=1.0) as resp:
                     if resp.status == 200:
                         online = True
                         break
@@ -151,7 +153,7 @@ async def run_cross_interop_tests():
         active_ids: set[str] = set()
         reg_deadline = time.time() + 5.0
         while time.time() < reg_deadline:
-            with urllib.request.urlopen(f"{hub_http_url}/api/nodes", timeout=2.0) as resp:
+            with _NO_PROXY_OPENER.open(f"{hub_http_url}/api/nodes", timeout=2.0) as resp:
                 catalog = json.loads(resp.read().decode("utf-8"))
                 active_ids = {n["node_id"] for n in catalog}
             if expected_ids.issubset(active_ids):
@@ -222,7 +224,7 @@ async def run_cross_interop_tests():
         try:
             reg_deadline = time.time() + 60.0
             while time.time() < reg_deadline:
-                with urllib.request.urlopen(f"{hub_http_url}/api/nodes", timeout=2.0) as resp:
+                with _NO_PROXY_OPENER.open(f"{hub_http_url}/api/nodes", timeout=2.0) as resp:
                     if any(n["node_id"] == "py-chunk-consumer" for n in json.loads(resp.read())):
                         break
                 await asyncio.sleep(0.02)
