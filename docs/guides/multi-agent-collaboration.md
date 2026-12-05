@@ -2,7 +2,7 @@
 
 ## Goal
 
-Two coding agents (`agent-mac` on macOS and `agent-win` on Windows) exchange telemetry, detect configuration or git drift, file root-cause incident reports, and coordinate fixes through a shared `OxideSwarm_Agent_Hub` folder on Google Drive without file-sync collisions or secret exposure.
+Two coding agents (`agent-mac` on macOS and `agent-win` on Windows) exchange telemetry, detect configuration or git drift, file root-cause incident reports, and coordinate fixes through a shared `OxideSwarm_Agent_Hub` folder on Google Drive without file-sync collisions or secret exposure. For the built-in git-native team workflow (`.oxideswarm/plan.toml`, compare-and-swap task leases, `check-diff`, fail-closed grid `verify`, and `pr-body`), see [team-plan-and-verify-gate.md](team-plan-and-verify-gate.md).
 
 ## Prerequisites
 

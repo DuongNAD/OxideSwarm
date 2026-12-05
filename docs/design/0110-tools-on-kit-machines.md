@@ -1,7 +1,7 @@
 # 0110: A developer toolset on kit machines: Python, Rust and Git in the USB kit, probes, and tool packs
 
-Status: Accepted (Q99 decided by the owner on 2026-11-26: the full toolset)
-Created: 2026-11-26    Updated: 2026-11-26
+Status: Partial (`TOOL-1` D1 merged in PR `#477`; `TOOL-1` D2–D6, `TOOL-3`, `TOOL-4`, and `TOOL-5` merged in PR `#479`; `TOOL-2` `Planned`; Q99 decided by the owner on 2026-11-26: the full toolset)
+Created: 2026-11-26    Updated: 2026-12-05
 
 ## Summary
 
@@ -252,10 +252,10 @@ machine whose owner said No), other versions than the kit's, and tools the kit d
 
 | ID | Item | Files | Done when | Status |
 |---|---|---|---|---|
-| TOOL-1 | Probe `python` (stub-safe probes); pinned private Python in the Windows kit; `tools.lock`, `--toolset`, the one question, `NOTICE.txt` | `crates/core/src/capabilities.rs`, `packaging/usb/{make_kit.sh,install.ps1,uninstall.ps1,tools.lock}`, `tests/test_launcher_scripts.py`, `docs/reference.md` | T1, T2 and the Python part of T3 pass | Planned |
-| TOOL-3 | Private Rust GNU toolchain in the Windows kit, `CARGO_HOME` in the install folder, workspaces from the private `cargo`, isolation grant | `packaging/usb/{install.ps1,uninstall.ps1,tools.lock}`, `tests/test_launcher_scripts.py` | The Rust part of T3, T5 and T6 recorded | Planned |
-| TOOL-5 | Private MinGW-w64 C toolchain in the Windows kit (and as a tool pack), so crates that compile C build | `packaging/usb/{make_kit.sh,install.ps1,tools.lock}` | T6 passes on a kit machine and a `cargo build` of OxideSwarm (it needs `ring`) passes there | Planned |
-| TOOL-4 | Private MinGit in the Windows kit with its GPL source notice | `packaging/usb/{make_kit.sh,install.ps1,tools.lock}` | The Git part of T3 passes and `NOTICE.txt` names the source | Planned |
+| TOOL-1 | Probe `python` (stub-safe probes); pinned private Python in the Windows kit; `tools.lock`, `--toolset`, the one question, `NOTICE.txt` | `crates/core/src/capabilities.rs`, `packaging/usb/{make_kit.sh,install.ps1,uninstall.ps1,tools.lock}`, `tests/test_launcher_scripts.py`, `docs/reference.md` | T1, T2 and the Python part of T3 pass | Implemented (PRs `#477`, `#479`) |
+| TOOL-3 | Private Rust GNU toolchain in the Windows kit, `CARGO_HOME` in the install folder, workspaces from the private `cargo`, isolation grant | `packaging/usb/{install.ps1,uninstall.ps1,tools.lock}`, `tests/test_launcher_scripts.py` | The Rust part of T3, T5 and T6 recorded | Implemented (PR `#479`) |
+| TOOL-5 | Private MinGW-w64 C toolchain in the Windows kit (and as a tool pack), so crates that compile C build | `packaging/usb/{make_kit.sh,install.ps1,tools.lock}` | T6 passes on a kit machine and a `cargo build` of OxideSwarm (it needs `ring`) passes there | Implemented (PR `#479`) |
+| TOOL-4 | Private MinGit in the Windows kit with its GPL source notice | `packaging/usb/{make_kit.sh,install.ps1,tools.lock}` | The Git part of T3 passes and `NOTICE.txt` names the source | Implemented (PR `#479`) |
 | TOOL-2 | Tool packs as cached blobs | `crates/core/src/task/extension.rs`, `crates/worker/src/{blob_cache.rs,staging.rs}`, `crates/cli` | A Python pack and a Rust pack run on a worker that has neither installed, each archive sent once per worker | Planned |
 | Q99 | Owner decision: how Rust reaches kit machines | this record | Decided 2026-11-26: the full toolset (kit and tool packs) | Decided |
 
@@ -330,4 +330,5 @@ machine whose owner said No), other versions than the kit's, and tools the kit d
   (`add_c(40, 2) = 42`), `-Update` preserved the installed tools and reconnected the worker, and
   `uninstall.ps1 -Yes` removed the throwaway install folder and revoked all AppContainer ACL grants under
   `-Isolation fs`.
+- 2026-12-05: Synced Status header and Work items table with merged `master` PRs: `TOOL-1` D1 merged in PR `#477` (`9c0ca349`), and `TOOL-1` D2–D6, `TOOL-3`, `TOOL-4`, and `TOOL-5` merged in PR `#479` (`9c5c0374`). Only `TOOL-2` (tool packs as cached blobs) remains `Planned`.
 

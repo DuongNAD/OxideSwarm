@@ -8,23 +8,25 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use rusty_grid_core::blob::{OutputPattern, TaskInput, SANDBOX_ROOT};
+use rusty_grid_core::blob::{BlobId, OutputPattern, TaskInput, SANDBOX_ROOT};
 use rusty_grid_core::blob_transfer::download_blob;
 use rusty_grid_core::placement::{IsolationLevel, Placement, OPT_REPEATABLE_TAG, REQUIRE_PREFIX};
 use rusty_grid_core::protocol::{ClientMessage, ClientResponse};
 use rusty_grid_core::task::{StagedFile, Task, TaskRequirements, TaskSpec, WorkspaceRef};
 
 use crate::blobs::{BlobConnection, PreparedInputs, UploadReport};
+use crate::cargo_build_once::{BuildOnceBackend, MAX_CARGO_BUILD_ONCE_MANIFEST_BYTES};
 use crate::connect::{connect_master, save_output_artifacts};
 use crate::matrix::{
     ensure_non_symlink_cell_dir, resolve_run_wait_secs, safe_deadline, CellStatus,
 };
 use crate::shard::{
-    blob_matches_junit, check_build_once_path_collision, execute_build_once, execute_shards,
-    filter_eligible_workers, junit, normalize_build_once_workers, plan_build_once_groups,
-    scan_build_source, spread_shards_swrr, upload_build_source, validate_shard_count,
-    BuildOnceOutcome, JunitSummary, ShardProgressEvent, ShardReport, BUILD_ONCE_NEXTEST_JUNIT_REL,
-    DEFAULT_BUILD_ONCE_TIMEOUT_SECS, DEFAULT_JUNIT_GLOB, DEFAULT_SHARD_TIMEOUT_SECS,
+    blob_matches_junit, check_build_once_path_collision, execute_build_once_with_blobs,
+    execute_shards, filter_eligible_workers_for_build_once, junit,
+    normalize_build_once_workers_with_mode, plan_build_once_groups_with_mode, scan_build_source,
+    spread_shards_swrr, upload_build_source, validate_shard_count, BuildOnceOutcome, JunitSummary,
+    ShardProgressEvent, ShardReport, BUILD_ONCE_NEXTEST_JUNIT_REL, DEFAULT_BUILD_ONCE_TIMEOUT_SECS,
+    DEFAULT_JUNIT_GLOB, DEFAULT_SHARD_TIMEOUT_SECS,
 };
 
 use super::submit::{
@@ -163,6 +165,20 @@ pub(super) async fn tool_shard(
         .get("build_once")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let build_once_mode = match args.get("build_once_mode").and_then(Value::as_str) {
+        Some(raw) => {
+            if !build_once {
+                return ToolCallResult::error(
+                    "Property 'build_once_mode' requires 'build_once: true'",
+                );
+            }
+            match BuildOnceBackend::parse(raw) {
+                Ok(mode) => mode,
+                Err(e) => return ToolCallResult::error(format!("Property 'build_once_mode': {e}")),
+            }
+        }
+        None => BuildOnceBackend::Auto,
+    };
     let fail_fast = args
         .get("fail_fast")
         .and_then(Value::as_bool)
@@ -459,12 +475,16 @@ pub(super) async fn tool_shard(
         Err(e) => return ToolCallResult::error(format!("Failed to list workers: {e}")),
     };
 
-    let eligible = match filter_eligible_workers(
+    let eligible = match filter_eligible_workers_for_build_once(
         &workers,
         &placement,
         &requirements,
         has_workspace,
-        build_once,
+        if build_once {
+            Some(build_once_mode)
+        } else {
+            None
+        },
     ) {
         Ok(e) => e,
         Err(e) => return ToolCallResult::error(e),
@@ -478,7 +498,7 @@ pub(super) async fn tool_shard(
     }
 
     let (eligible_for_swrr, platform_tools) = if build_once {
-        match normalize_build_once_workers(eligible) {
+        match normalize_build_once_workers_with_mode(eligible, build_once_mode) {
             Ok(pair) => pair,
             Err(e) => return ToolCallResult::error(e),
         }
@@ -669,13 +689,14 @@ pub(super) async fn tool_shard(
     if let Some(ref scan) = build_source_scan {
         let manifest_input = TaskInput::tree(SANDBOX_ROOT, scan.manifest_id, scan.manifest_len);
         let user_worker = args.get("worker").and_then(Value::as_str);
-        let (groups, config_rel_opt) = match plan_build_once_groups(
+        let (groups, config_rel_opt) = match plan_build_once_groups_with_mode(
             &assignments,
             &platform_tools,
             user_worker,
             &scan.manifest,
             &extra_inputs.inputs,
             junit_out_path.is_some(),
+            build_once_mode,
         ) {
             Ok(res) => res,
             Err(e) => return ToolCallResult::error(e),
@@ -695,7 +716,7 @@ pub(super) async fn tool_shard(
             0,
             Some(count as u64),
             format!(
-                "Building {} platform archive(s) for {count} shards",
+                "Building {} platform artifact set(s) for {count} shards",
                 groups.len()
             ),
         );
@@ -719,18 +740,52 @@ pub(super) async fn tool_shard(
         let build_once_budget =
             shared_deadline.saturating_duration_since(tokio::time::Instant::now());
 
-        let outcomes = match execute_build_once(
+        let dl_addr = Arc::new(target_addr.clone());
+        let dl_secret = Arc::new(state.secret.clone());
+        let download_blob_bytes = Arc::new(move |blob_id: BlobId, expected_size: u64| {
+            let addr = Arc::clone(&dl_addr);
+            let sec = Arc::clone(&dl_secret);
+            async move {
+                if expected_size > MAX_CARGO_BUILD_ONCE_MANIFEST_BYTES {
+                    return Err(format!(
+                        "cargo build-once manifest size {expected_size} exceeds limit {MAX_CARGO_BUILD_ONCE_MANIFEST_BYTES}"
+                    ));
+                }
+                let conn = tokio::time::timeout(
+                    blob_timeout,
+                    BlobConnection::connect(&addr, sec.as_ref().as_ref()),
+                )
+                .await
+                .map_err(|_| {
+                    format!(
+                        "Timed out connecting to Master at {addr} for build-once manifest download"
+                    )
+                })?
+                .map_err(|e| {
+                    format!("Failed to connect to Master for build-once manifest download: {e}")
+                })?;
+                let mut buf = Vec::new();
+                let res = download_blob(&conn, blob_id, Some(expected_size), &mut buf).await;
+                conn.close().await;
+                res.map_err(|e| format!("Failed to download build-once manifest blob: {e}"))?;
+                Ok(buf)
+            }
+        });
+
+        let outcomes = match execute_build_once_with_blobs(
             &groups,
             &manifest_input,
             &extra_inputs.inputs,
             &placement,
             &requirements,
             &env_for_build,
+            &extra_args,
             repeatable,
             &workers,
             build_once_budget,
             Some(ctx.cancel_rx.clone()),
             Arc::clone(&connect),
+            download_blob_bytes,
         )
         .await
         {
