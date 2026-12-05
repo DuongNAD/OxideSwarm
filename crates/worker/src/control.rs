@@ -606,6 +606,7 @@ pub fn discover_control_worker_name() -> Result<Option<String>, String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControlEvent {
     PauseHandBack { reason: String },
+    HoldAnnounce { reason: String },
     ResumeReconnect,
     LimitsUpdated,
 }
@@ -790,6 +791,30 @@ impl ControlHandle {
                     .unwrap_or_else(|| "contributor paused worker".to_string()),
             )
         } else if inner.held && inner.hold_hand_back_running {
+            Some(
+                inner
+                    .hold_reason
+                    .clone()
+                    .unwrap_or_else(|| "local contributor limit active".to_string()),
+            )
+        } else {
+            None
+        }
+    }
+
+    /// Returns the active manual pause or automatic hold reason, regardless of whether running
+    /// tasks are handed back (`BUG-44`).
+    pub fn active_pause_or_hold_reason(&self) -> Option<String> {
+        let _ = self.check_pause_expiry();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.paused {
+            Some(
+                inner
+                    .pause_reason
+                    .clone()
+                    .unwrap_or_else(|| "contributor paused worker".to_string()),
+            )
+        } else if inner.held {
             Some(
                 inner
                     .hold_reason
@@ -1018,6 +1043,7 @@ impl ControlHandle {
         hand_back_running: bool,
     ) {
         let mut trigger_handback = None;
+        let mut trigger_hold_announce = None;
         let mut trigger_resume = false;
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1046,8 +1072,12 @@ impl ControlHandle {
             } else {
                 None
             };
-            if held && !inner.paused && inner.hold_hand_back_running && !was_hand_back {
-                trigger_handback = inner.hold_reason.clone();
+            if held && !inner.paused {
+                if inner.hold_hand_back_running && !was_hand_back {
+                    trigger_handback = inner.hold_reason.clone();
+                } else if !was_held {
+                    trigger_hold_announce = inner.hold_reason.clone();
+                }
             } else if !held && was_held && !inner.paused {
                 trigger_resume = true;
             }
@@ -1056,6 +1086,10 @@ impl ControlHandle {
             let _ = self
                 .event_tx
                 .send(ControlEvent::PauseHandBack { reason: why });
+        } else if let Some(why) = trigger_hold_announce {
+            let _ = self
+                .event_tx
+                .send(ControlEvent::HoldAnnounce { reason: why });
         } else if trigger_resume {
             let _ = self.event_tx.send(ControlEvent::ResumeReconnect);
         }
@@ -2396,10 +2430,21 @@ mod tests {
             Some("running on battery power".into()),
             false,
         );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            ControlEvent::HoldAnnounce {
+                reason: "on battery".into()
+            }
+        );
         handle.mark_session_pause_rejection();
         let paused = handle.pause(None, Some("break".into())).unwrap();
         assert_eq!(paused.state, WorkerControlState::Paused);
-        let _ = rx.try_recv(); // PauseHandBack
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            ControlEvent::PauseHandBack {
+                reason: "break".into()
+            }
+        );
 
         // Manual resume while held keeps Held state and must not emit ResumeReconnect.
         let resumed = handle.resume();
@@ -2749,14 +2794,23 @@ mod tests {
         let handle = test_handle(WorkerLimitsConfig::default(), None);
         let mut rx = handle.subscribe();
 
-        // 1. CPU hold starts (`hand_back_running = false`) -> no PauseHandBack event.
+        // 1. CPU hold starts (`hand_back_running = false`) -> emits `HoldAnnounce`, not `PauseHandBack`.
         handle.set_held_with_detail(
             true,
             Some("host cpu above limit".into()),
             Some("cpu high".into()),
             false,
         );
-        assert!(rx.try_recv().is_err());
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            ControlEvent::HoldAnnounce {
+                reason: "host cpu above limit".into()
+            }
+        );
+        assert_eq!(
+            handle.active_pause_or_hold_reason().as_deref(),
+            Some("host cpu above limit")
+        );
 
         // 2. While still held, reason transitions to battery with `--hold-ends-tasks` (`true`) ->
         //    MUST emit `ControlEvent::PauseHandBack`.
@@ -2783,12 +2837,18 @@ mod tests {
         assert!(rx.try_recv().is_err());
 
         // 4. Clearing hold emits ResumeReconnect, then holding with `hand_back_running = false`
-        //    and flipping `limits set hold_ends_tasks true` (`hand_back_running = true`) emits PauseHandBack.
+        //    emits `HoldAnnounce` and flipping `limits set hold_ends_tasks true` emits PauseHandBack.
         handle.set_held_with_detail(false, None, None, false);
         assert_eq!(rx.try_recv().unwrap(), ControlEvent::ResumeReconnect);
+        assert!(handle.active_pause_or_hold_reason().is_none());
 
         handle.set_held_with_detail(true, Some("on battery".into()), None, false);
-        assert!(rx.try_recv().is_err());
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            ControlEvent::HoldAnnounce {
+                reason: "on battery".into()
+            }
+        );
         handle.set_held_with_detail(true, Some("on battery".into()), None, true);
         assert_eq!(
             rx.try_recv().unwrap(),
