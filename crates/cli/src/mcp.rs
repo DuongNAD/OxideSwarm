@@ -772,7 +772,7 @@ pub fn available_tools() -> Vec<ToolDefinition> {
                     "args": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Command arguments (or extra cargo nextest run arguments in build_once mode)"
+                        "description": "Command arguments (or extra cargo test / cargo nextest arguments in build_once mode)"
                     },
                     "script": {
                         "type": "string",
@@ -793,7 +793,12 @@ pub fn available_tools() -> Vec<ToolDefinition> {
                     },
                     "build_once": {
                         "type": "boolean",
-                        "description": "Build once per (os, arch) via cargo nextest archive and pass the archive via Task::inputs"
+                        "description": "Build Rust tests once per (os, arch) and pass compiled test binaries or a nextest archive via Task::inputs"
+                    },
+                    "build_once_mode": {
+                        "type": "string",
+                        "enum": ["auto", "cargo", "nextest"],
+                        "description": "Rust build_once backend: 'auto' (default: nextest if advertised, else native cargo), 'cargo', or 'nextest'"
                     },
                     "build_source": {
                         "type": "string",
@@ -1549,6 +1554,7 @@ pub fn validate_tool_arguments(name: &str, args: &Value) -> Result<(), String> {
                 .unwrap_or(false);
             check_opt_bool(obj, "build_once")?;
             check_opt_bool(obj, "fail_fast")?;
+            let build_once_mode = check_opt_str(obj, "build_once_mode")?;
             let build_source = check_opt_str(obj, "build_source")?;
             let raw_type = check_opt_str(obj, "type")?.unwrap_or("command");
             let task_type = raw_type.to_ascii_lowercase();
@@ -1578,6 +1584,10 @@ pub fn validate_tool_arguments(name: &str, args: &Value) -> Result<(), String> {
                             .to_string(),
                     );
                 }
+                if let Some(mode) = build_once_mode {
+                    crate::cargo_build_once::BuildOnceBackend::parse(mode)
+                        .map_err(|e| format!("Property 'build_once_mode': {e}"))?;
+                }
                 if let Some(src) = build_source {
                     if src.trim().is_empty()
                         || std::path::Path::new(src)
@@ -1592,6 +1602,11 @@ pub fn validate_tool_arguments(name: &str, args: &Value) -> Result<(), String> {
             } else {
                 if build_source.is_some() {
                     return Err("Property 'build_source' requires 'build_once: true'".to_string());
+                }
+                if build_once_mode.is_some() {
+                    return Err(
+                        "Property 'build_once_mode' requires 'build_once: true'".to_string()
+                    );
                 }
                 match task_type.as_str() {
                     "command" => {
@@ -2966,6 +2981,26 @@ mod tests {
         assert!(validate_tool_arguments("shard", &json!({"count": 3})).is_err());
         assert!(validate_tool_arguments("shard", &json!({"count": 3, "command": "echo"})).is_ok());
         assert!(validate_tool_arguments("shard", &json!({"count": 3, "build_once": true})).is_ok());
+        assert!(validate_tool_arguments(
+            "shard",
+            &json!({"count": 3, "build_once": true, "build_once_mode": "cargo"})
+        )
+        .is_ok());
+        assert!(validate_tool_arguments(
+            "shard",
+            &json!({"count": 3, "build_once": true, "build_once_mode": "nextest"})
+        )
+        .is_ok());
+        assert!(validate_tool_arguments(
+            "shard",
+            &json!({"count": 3, "build_once": true, "build_once_mode": "bogus"})
+        )
+        .is_err());
+        assert!(validate_tool_arguments(
+            "shard",
+            &json!({"count": 3, "command": "echo", "build_once_mode": "cargo"})
+        )
+        .is_err());
         assert!(validate_tool_arguments(
             "shard",
             &json!({"count": 3, "build_once": true, "command": "echo"})
