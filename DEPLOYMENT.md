@@ -282,7 +282,11 @@ exchange `PROTOCOL_VERSION_CURRENT` (version `11` on the protocol 11 train, `10`
 (`PROTOCOL_VERSION_MIN_COMPATIBLE == PROTOCOL_VERSION_CURRENT - 1`, the window of `docs/design/0083-one-version-window.md`):
 a protocol `11` master serves `0.4.x` (`protocol 10`) workers and clients, which keep working unchanged while you
 upgrade them one at a time (a `ClusterStatus` reply sent to a protocol `10` client folds `cancelled_tasks` into
-`failed_tasks`), and `oxideswarm workers` lists a `protocol 10` worker with the tag `proto:10`. A worker or
+`failed_tasks`, and `protocol 10` workers simply ignore the non-critical `"live-output"` task extension so `oxideswarm logs`
+falls back transparently to `GetTaskResult`), and `oxideswarm workers` lists a `protocol 10` worker with the tag `proto:10`.
+On protocol `11+`, opt-in live output streaming (`oxideswarm submit --follow`, `oxideswarm logs`) uses a separate bounded
+in-memory broker (`--max-live-output-mb`, env `OXIDESWARM_MAX_LIVE_OUTPUT_MB`, default `32 MiB`, `0` disables live buffering)
+accounted **additively** on top of `--max-active-mb` (`256 MiB`) and `--max-retained-mb` (`256 MiB`). A worker or
 client takes from the master only an echo of its own version, so a newer worker or client is still refused by an older
 master (`11` refused by `10`): the window protects a newer master from older peers, never the reverse. A pull request
 that cannot be additive closes the window for its version (`MIN == CURRENT`); the release notes say so. When the master

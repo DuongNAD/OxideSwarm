@@ -693,8 +693,15 @@ pub(super) async fn tool_submit(
         .unwrap_or("command")
         .to_lowercase();
     let verify = VerifyArgs::parse(args);
-    let wait =
-        verify.replicas.is_some() || args.get("wait").and_then(Value::as_bool).unwrap_or(false);
+    let explicit_wait_ms = args.get("wait_ms").and_then(Value::as_u64);
+    let explicit_wait_secs = args.get("wait_secs").and_then(Value::as_u64);
+    let wait = verify.replicas.is_some()
+        || explicit_wait_ms.is_some()
+        || args.get("wait").and_then(Value::as_bool).unwrap_or(false);
+    let live_output = args
+        .get("live_output")
+        .and_then(Value::as_bool)
+        .unwrap_or(wait || explicit_wait_ms.is_some());
 
     // Environment variables
     let mut env_map = HashMap::new();
@@ -873,9 +880,19 @@ pub(super) async fn tool_submit(
         .get("timeout_secs")
         .and_then(Value::as_u64)
         .unwrap_or(default_timeout_secs);
-    let explicit_wait_secs = args.get("wait_secs").and_then(Value::as_u64);
     let wait_secs =
         explicit_wait_secs.unwrap_or_else(|| timeout_secs.saturating_add(DEFAULT_WAIT_MARGIN_SECS));
+    // Q55 bounded wait slice: explicit `wait_ms` (clamped to 120_000 ms), explicit `wait_secs`,
+    // or default `30_000 ms` (capped by `timeout_secs + 5` when the task timeout is shorter).
+    let wait_duration = if let Some(ms) = explicit_wait_ms {
+        Duration::from_millis(ms.min(super::tasks::MAX_Q55_WAIT_MS))
+    } else if let Some(secs) = explicit_wait_secs {
+        Duration::from_secs(secs)
+    } else if wait {
+        Duration::from_millis(super::tasks::DEFAULT_Q55_WAIT_MS).min(Duration::from_secs(wait_secs))
+    } else {
+        Duration::from_secs(wait_secs)
+    };
 
     let mut requirements = TaskRequirements::new(cores, ram_mb, gpu, timeout_secs);
     if let Some(vram) = vram_mb {
@@ -1121,6 +1138,9 @@ pub(super) async fn tool_submit(
         .await;
     }
 
+    if live_output {
+        task = task.with_live_output();
+    }
     let task_id = task.id;
     let verify_template = verify.replicas.map(|_| task.clone());
     *ctx.submitted_task_id.lock().await = Some(task_id);
@@ -1202,9 +1222,9 @@ pub(super) async fn tool_submit(
         }
     }
 
-    let deadline = crate::matrix::safe_deadline(Duration::from_secs(wait_secs));
+    let deadline = crate::matrix::safe_deadline(wait_duration);
     let preflight_timeout =
-        Duration::from_millis(500).min(Duration::from_secs(wait_secs.max(1)) / 2);
+        Duration::from_millis(500).min((wait_duration / 2).max(Duration::from_millis(50)));
     let warning = check_matching_worker_warning(
         state,
         &placement,
@@ -1349,14 +1369,23 @@ pub(super) async fn tool_submit(
                 {
                     Ok(ClientResponse::TaskStatusInfo {
                         status, state_name, ..
-                    }) => (format!("{:?}", status), state_name),
-                    _ => ("Unknown".to_string(), "unknown".to_string()),
+                    }) => {
+                        let s = if status.is_terminal() {
+                            format!("{status:?}")
+                        } else {
+                            "running".to_string()
+                        };
+                        (s, state_name)
+                    }
+                    _ => ("running".to_string(), "unknown".to_string()),
                 };
+                let tail = Box::pin(super::tasks::fetch_q55_tail_for_task(state, task_id)).await;
                 let mut body = json!({
                     "task_id": task_id.to_string(),
                     "status": status_str,
                     "state": state_name,
                     "timed_out": true,
+                    "tail": tail,
                 });
                 if let Some(w) = warning {
                     body["warning"] = Value::String(w);

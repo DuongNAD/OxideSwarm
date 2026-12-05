@@ -118,6 +118,15 @@ pub(super) enum HumanClientMessage {
         #[serde(default = "default_protocol_version")]
         protocol_version: u32,
     },
+    SubscribeTaskOutput {
+        task_id: TaskId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_seq: Option<u64>,
+        #[serde(default)]
+        follow: bool,
+        #[serde(default = "default_protocol_version")]
+        protocol_version: u32,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -208,6 +217,12 @@ pub(super) enum BinaryClientMessage {
     },
     ReleaseWorkerId {
         worker_id: Uuid,
+        protocol_version: u32,
+    },
+    SubscribeTaskOutput {
+        task_id: TaskId,
+        after_seq: Option<u64>,
+        follow: bool,
         protocol_version: u32,
     },
 }
@@ -459,6 +474,16 @@ impl HumanClientMessage {
                 worker_id,
                 protocol_version,
             },
+            ClientMessage::SubscribeTaskOutput {
+                task_id,
+                after_seq,
+                follow,
+            } => HumanClientMessage::SubscribeTaskOutput {
+                task_id,
+                after_seq,
+                follow,
+                protocol_version,
+            },
         }
     }
 
@@ -511,6 +536,9 @@ impl HumanClientMessage {
                 protocol_version, ..
             }
             | Self::ReleaseWorkerId {
+                protocol_version, ..
+            }
+            | Self::SubscribeTaskOutput {
                 protocol_version, ..
             } => *protocol_version,
         }
@@ -613,6 +641,16 @@ impl BinaryClientMessage {
                 worker_id,
                 protocol_version,
             },
+            ClientMessage::SubscribeTaskOutput {
+                task_id,
+                after_seq,
+                follow,
+            } => BinaryClientMessage::SubscribeTaskOutput {
+                task_id,
+                after_seq,
+                follow,
+                protocol_version,
+            },
         }
     }
 
@@ -665,6 +703,9 @@ impl BinaryClientMessage {
                 protocol_version, ..
             }
             | Self::ReleaseWorkerId {
+                protocol_version, ..
+            }
+            | Self::SubscribeTaskOutput {
                 protocol_version, ..
             } => *protocol_version,
         }
@@ -754,6 +795,16 @@ impl From<HumanClientMessage> for ClientMessage {
             HumanClientMessage::ReleaseWorkerId { worker_id, .. } => {
                 ClientMessage::ReleaseWorkerId { worker_id }
             }
+            HumanClientMessage::SubscribeTaskOutput {
+                task_id,
+                after_seq,
+                follow,
+                ..
+            } => ClientMessage::SubscribeTaskOutput {
+                task_id,
+                after_seq,
+                follow,
+            },
         }
     }
 }
@@ -843,6 +894,16 @@ impl From<BinaryClientMessage> for ClientMessage {
             BinaryClientMessage::ReleaseWorkerId { worker_id, .. } => {
                 ClientMessage::ReleaseWorkerId { worker_id }
             }
+            BinaryClientMessage::SubscribeTaskOutput {
+                task_id,
+                after_seq,
+                follow,
+                ..
+            } => ClientMessage::SubscribeTaskOutput {
+                task_id,
+                after_seq,
+                follow,
+            },
         }
     }
 }

@@ -1393,6 +1393,7 @@ impl TaskQueue {
                 entry.started_instant = Some(Instant::now());
                 run_attempt = Some(i64::from(entry.retry_count));
             }
+            inner.output_broker.begin_attempt(*task_id);
             inner.sync_workspace_active(*task_id);
             #[cfg(feature = "otel")]
             if let Some(attempt) = run_attempt {

@@ -13,7 +13,7 @@ use rusty_grid_core::placement::{
     REQUIRE_PREFIX, STATE_TAG_PREFIX,
 };
 use rusty_grid_core::protocol::{ClientMessage, ClientResponse, MessageTransport};
-use rusty_grid_core::task::{Task, TaskRequirements, TaskSpec};
+use rusty_grid_core::task::{Task, TaskRequirements, TaskSpec, TaskStatus};
 use rusty_grid_core::transport::GridStream;
 use rusty_grid_core::WorkerCapabilities;
 
@@ -1215,13 +1215,292 @@ async fn run_submit_with_secret_inner(
     if let Some(ws) = workspace_ref {
         task = task.with_workspace(ws);
     }
+    if args.follow {
+        task = task.with_live_output();
+    }
     let task_id = task.id;
     let verify_template = args.verify.map(|_| task.clone());
-    let wait = args.wait || args.output.is_some() || !output_globs.is_empty() || is_compile;
+    let wait =
+        args.wait || args.follow || args.output.is_some() || !output_globs.is_empty() || is_compile;
     let wait_secs = crate::matrix::resolve_run_wait_secs(args.wait_secs, 1, timeout_secs);
-    let submit_msg = ClientMessage::SubmitTask { task, wait };
 
-    let response = if wait {
+    let mut live_stream_clean = false;
+    let mut live_streamed_stdout_bytes = 0usize;
+    let mut live_streamed_stderr_bytes = 0usize;
+    let response = if args.follow {
+        // Race-free streaming submission (design 0109 D4):
+        // 1. Submit with `wait: false` to obtain `TaskSubmitted { task_id }`.
+        // 2. Open a companion `SubscribeTaskOutput { follow: true }` connection immediately.
+        // 3. Fetch final `GetTaskResult` once the stream ends (or on fallback).
+        // `Ctrl+C` sends best-effort `CancelTask` and exits with code 130.
+        let submit_msg = ClientMessage::SubmitTask { task, wait: false };
+        let initial = match exchange(
+            &mut transport,
+            &master_addr,
+            had_secret,
+            &submit_msg,
+            "Failed to send task to Master",
+        )
+        .await
+        {
+            Ok(response) => response,
+            Err(code) => return code,
+        };
+        match initial {
+            ClientResponse::TaskSubmitted {
+                task_id: submitted_id,
+            } => {
+                let (ctrl_c_tx, mut ctrl_c_rx) = tokio::sync::watch::channel(false);
+                tokio::spawn(async move {
+                    if tokio::signal::ctrl_c().await.is_ok() {
+                        let _ = ctrl_c_tx.send(true);
+                    }
+                });
+                let deadline = crate::matrix::safe_std_deadline(Duration::from_secs(wait_secs));
+                let mut emitter = super::logs::LiveChunkEmitter::new(submitted_id, args.json);
+                let stream_res = super::logs::stream_task_output_live(
+                    &master_addr,
+                    secret.as_ref(),
+                    submitted_id,
+                    None,
+                    true,
+                    Some(deadline),
+                    ctrl_c_rx.clone(),
+                    &mut emitter,
+                )
+                .await;
+
+                match stream_res {
+                    Ok(outcome) => {
+                        if outcome.interrupted {
+                            emitter.finish_decoders();
+                            send_best_effort_cancel(
+                                &mut transport,
+                                &master_addr,
+                                secret.as_ref(),
+                                submitted_id,
+                            )
+                            .await;
+                            if args.json {
+                                println!(
+                                    "{}",
+                                    serde_json::json!({
+                                        "status": "cancelled",
+                                        "task_id": submitted_id.to_string(),
+                                    })
+                                );
+                            } else {
+                                eprintln!(
+                                    "Interrupted; requested cancellation of task {submitted_id}"
+                                );
+                            }
+                            return ExitCode::from(super::logs::CTRL_C_EXIT_CODE);
+                        }
+                        if outcome.timed_out {
+                            emitter.finish_decoders();
+                            let msg = format!(
+                                "Timed out after {wait_secs}s waiting for task {submitted_id} to complete"
+                            );
+                            eprintln!("{msg}");
+                            if args.json {
+                                println!(
+                                    "{}",
+                                    serde_json::json!({
+                                        "status": "timeout",
+                                        "task_id": submitted_id.to_string(),
+                                        "error": msg,
+                                    })
+                                );
+                            }
+                            return ExitCode::FAILURE;
+                        }
+                        if let Some(ref err) = outcome.server_error {
+                            if !args.json {
+                                eprintln!(
+                                    "[oxideswarm] live output unavailable ({err}); waiting for task result"
+                                );
+                            }
+                        } else if outcome.received_chunks
+                            && outcome.dropped_bytes == 0
+                            && outcome.terminal_status.is_some()
+                        {
+                            live_stream_clean = true;
+                        }
+                    }
+                    Err(e) => {
+                        if !args.json {
+                            eprintln!(
+                                "[oxideswarm] live output stream ended ({e}); waiting for task result"
+                            );
+                        }
+                    }
+                }
+                emitter.finish_decoders();
+                live_streamed_stdout_bytes = emitter.streamed_stdout_bytes;
+                live_streamed_stderr_bytes = emitter.streamed_stderr_bytes;
+
+                // Poll `GetTaskResult` until terminal, still honoring `deadline` and `Ctrl+C`.
+                let get_result_msg = ClientMessage::GetTaskResult {
+                    task_id: submitted_id,
+                };
+                let mut reconnected_once = false;
+                loop {
+                    if *ctrl_c_rx.borrow() {
+                        send_best_effort_cancel(
+                            &mut transport,
+                            &master_addr,
+                            secret.as_ref(),
+                            submitted_id,
+                        )
+                        .await;
+                        if args.json {
+                            println!(
+                                "{}",
+                                serde_json::json!({
+                                    "status": "cancelled",
+                                    "task_id": submitted_id.to_string(),
+                                })
+                            );
+                        } else {
+                            eprintln!("Interrupted; requested cancellation of task {submitted_id}");
+                        }
+                        return ExitCode::from(super::logs::CTRL_C_EXIT_CODE);
+                    }
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
+                        let msg = format!(
+                            "Timed out after {wait_secs}s waiting for task {submitted_id} to complete"
+                        );
+                        eprintln!("{msg}");
+                        if args.json {
+                            println!(
+                                "{}",
+                                serde_json::json!({
+                                    "status": "timeout",
+                                    "task_id": submitted_id.to_string(),
+                                    "error": msg,
+                                })
+                            );
+                        }
+                        return ExitCode::FAILURE;
+                    }
+                    let remaining = deadline.saturating_duration_since(now);
+                    let resp = tokio::select! {
+                        biased;
+                        _ = super::logs::wait_for_signal_true(&mut ctrl_c_rx) => {
+                            continue;
+                        }
+                        res = tokio::time::timeout(remaining, async {
+                            match transport.send_msg(&get_result_msg).await {
+                                Ok(()) => match transport.recv_msg::<ClientResponse>().await {
+                                    Ok(Some(r)) => Ok(r),
+                                    Ok(None) => Err(GridError::ConnectionClosed),
+                                    Err(e) => Err(GridError::from(e)),
+                                },
+                                Err(e) => Err(GridError::from(e)),
+                            }
+                        }) => match res {
+                            Ok(inner) => inner,
+                            Err(_) => {
+                                let msg = format!(
+                                    "Timed out after {wait_secs}s waiting for task {submitted_id} to complete"
+                                );
+                                eprintln!("{msg}");
+                                if args.json {
+                                    println!(
+                                        "{}",
+                                        serde_json::json!({
+                                            "status": "timeout",
+                                            "task_id": submitted_id.to_string(),
+                                            "error": msg,
+                                        })
+                                    );
+                                }
+                                return ExitCode::FAILURE;
+                            }
+                        },
+                    };
+                    let resp = match resp {
+                        Ok(r) => r,
+                        Err(e) => {
+                            // A long live stream can let the idle submit socket time out (e.g.
+                            // over QUIC/P2P); reconnect once before failing `GetTaskResult`.
+                            if !reconnected_once {
+                                reconnected_once = true;
+                                let reconnect_rem =
+                                    deadline.saturating_duration_since(std::time::Instant::now());
+                                if !reconnect_rem.is_zero() {
+                                    let reconnect = tokio::select! {
+                                        biased;
+                                        _ = super::logs::wait_for_signal_true(&mut ctrl_c_rx) => None,
+                                        res = tokio::time::timeout(
+                                            reconnect_rem,
+                                            connect_master(&master_addr, secret.as_ref()),
+                                        ) => res.ok().and_then(Result::ok),
+                                    };
+                                    if *ctrl_c_rx.borrow() {
+                                        continue;
+                                    }
+                                    if let Some(fresh) = reconnect {
+                                        transport = fresh;
+                                        continue;
+                                    }
+                                }
+                            }
+                            return report_master_failure(
+                                &master_addr,
+                                had_secret,
+                                "Failed to fetch task result",
+                                &e,
+                            );
+                        }
+                    };
+                    match resp {
+                        ClientResponse::TaskStatusInfo {
+                            status,
+                            state_name,
+                            error,
+                            ..
+                        } => {
+                            if status.is_terminal() {
+                                if args.json {
+                                    let mut payload = serde_json::json!({
+                                        "status": state_name,
+                                        "task_id": submitted_id.to_string(),
+                                    });
+                                    if let Some(err) = error {
+                                        payload["error"] = serde_json::Value::String(err);
+                                    }
+                                    println!("{payload}");
+                                } else if let Some(err) = error {
+                                    eprintln!("Task {submitted_id} ended ({state_name}): {err}");
+                                } else {
+                                    eprintln!("Task {submitted_id} ended ({state_name})");
+                                }
+                                return if status == TaskStatus::Cancelled {
+                                    ExitCode::from(super::logs::CTRL_C_EXIT_CODE)
+                                } else {
+                                    ExitCode::FAILURE
+                                };
+                            }
+                            let sleep_for = Duration::from_millis(50)
+                                .min(deadline.saturating_duration_since(std::time::Instant::now()));
+                            tokio::select! {
+                                biased;
+                                _ = super::logs::wait_for_signal_true(&mut ctrl_c_rx) => {
+                                    continue;
+                                }
+                                _ = tokio::time::sleep(sleep_for) => {}
+                            }
+                        }
+                        terminal_or_err => break terminal_or_err,
+                    }
+                }
+            }
+            other => other,
+        }
+    } else if wait {
+        let submit_msg = ClientMessage::SubmitTask { task, wait };
         if let Err(e) = transport.send_msg(&submit_msg).await {
             return report_master_failure(
                 &master_addr,
@@ -1271,6 +1550,7 @@ async fn run_submit_with_secret_inner(
             }
         }
     } else {
+        let submit_msg = ClientMessage::SubmitTask { task, wait };
         match exchange(
             &mut transport,
             &master_addr,
@@ -1446,7 +1726,11 @@ async fn run_submit_with_secret_inner(
                     }
                     summary.insert_json_fields(obj);
                 }
-                println!("{}", serde_json::to_string_pretty(&value).unwrap());
+                if args.follow {
+                    println!("{}", serde_json::to_string(&value).unwrap());
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&value).unwrap());
+                }
             } else {
                 if result.is_success() {
                     println!("Task {task_id} completed successfully.");
@@ -1493,10 +1777,14 @@ async fn run_submit_with_secret_inner(
                         );
                     }
                 }
-                if !result.stdout.is_empty() {
+                let stdout_streamed_all =
+                    live_stream_clean && live_streamed_stdout_bytes == result.stdout.len();
+                let stderr_streamed_all =
+                    live_stream_clean && live_streamed_stderr_bytes == result.stderr.len();
+                if !stdout_streamed_all && !result.stdout.is_empty() {
                     println!("Stdout:\n{}", result.stdout_str().trim());
                 }
-                if !result.stderr.is_empty() {
+                if !stderr_streamed_all && !result.stderr.is_empty() {
                     eprintln!("Stderr:\n{}", result.stderr_str().trim());
                 }
                 if let Some(ref error) = result.error {
@@ -1542,6 +1830,29 @@ async fn run_submit_with_secret_inner(
             ExitCode::FAILURE
         }
     }
+}
+
+async fn send_best_effort_cancel(
+    transport: &mut MessageTransport<GridStream>,
+    master_addr: &str,
+    secret: Option<&rusty_grid_core::cluster_auth::ClusterSecret>,
+    task_id: rusty_grid_core::task::TaskId,
+) {
+    let cancel_msg = ClientMessage::CancelTask { task_id };
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        if transport.send_msg(&cancel_msg).await.is_ok()
+            && transport.recv_msg::<ClientResponse>().await.is_ok()
+        {
+            return;
+        }
+        if let Ok(mut fresh) = connect_master(master_addr, secret).await {
+            if fresh.send_msg(&cancel_msg).await.is_ok() {
+                let _ = fresh.recv_msg::<ClientResponse>().await;
+            }
+            fresh.close().await;
+        }
+    })
+    .await;
 }
 
 #[allow(clippy::too_many_arguments)]

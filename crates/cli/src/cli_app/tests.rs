@@ -1556,6 +1556,150 @@ async fn test_cli_env_lock_serializes_wire_codec_mutation_and_restores_on_panic(
 }
 
 #[test]
+fn test_ax3_submit_follow_and_logs_flag_validation() {
+    use clap::Parser;
+
+    let ok = Cli::try_parse_from(["oxideswarm", "submit", "--follow", "--", "echo", "hi"])
+        .expect("submit --follow should parse");
+    match ok.command {
+        Commands::Submit(args) => assert!(args.follow),
+        other => panic!("expected Submit, got {other:?}"),
+    }
+
+    assert!(
+        Cli::try_parse_from([
+            "oxideswarm",
+            "submit",
+            "--follow",
+            "--matrix",
+            "os=linux,macos",
+            "--",
+            "echo",
+            "hi",
+        ])
+        .is_err(),
+        "--follow must conflict with --matrix"
+    );
+
+    assert!(
+        Cli::try_parse_from([
+            "oxideswarm",
+            "submit",
+            "--follow",
+            "--verify",
+            "1",
+            "--output",
+            "out.txt",
+            "--",
+            "echo",
+            "hi",
+        ])
+        .is_err(),
+        "--follow must conflict with --verify"
+    );
+
+    let tid = uuid::Uuid::new_v4().to_string();
+    let logs_ok = Cli::try_parse_from(["oxideswarm", "logs", &tid, "-f", "--tail", "25"])
+        .expect("logs -f --tail should parse");
+    match logs_ok.command {
+        Commands::Logs(args) => {
+            assert!(args.follow);
+            assert_eq!(args.tail, Some(25));
+            assert_eq!(args.tail_bytes, None);
+        }
+        other => panic!("expected Logs, got {other:?}"),
+    }
+
+    assert!(
+        Cli::try_parse_from([
+            "oxideswarm",
+            "logs",
+            &tid,
+            "--tail",
+            "10",
+            "--tail-bytes",
+            "128",
+        ])
+        .is_err(),
+        "logs --tail must conflict with --tail-bytes"
+    );
+}
+
+#[tokio::test]
+async fn test_ax3_master_max_live_output_mb_zero_env_and_default() {
+    let _env_guard = crate::test_env_lock::lock_async().await;
+    let _clear_ox = crate::test_env_lock::ScopedEnvVar::remove("OXIDESWARM_MAX_LIVE_OUTPUT_MB");
+    let _clear_rg = crate::test_env_lock::ScopedEnvVar::remove("RUSTY_GRID_MAX_LIVE_OUTPUT_MB");
+
+    let base = rusty_grid_master::ServerConfig::new("127.0.0.1:0".parse().unwrap());
+    let default_cfg = super::master::apply_max_live_output_mb(base.clone(), None, None);
+    assert_eq!(
+        default_cfg.max_live_output_bytes,
+        rusty_grid_master::DEFAULT_GLOBAL_LIVE_BUFFER_BYTES
+    );
+
+    let zero_cfg = super::master::apply_max_live_output_mb(base.clone(), Some(0), Some(64));
+    assert_eq!(zero_cfg.max_live_output_bytes, 0);
+
+    let _set_ox = crate::test_env_lock::ScopedEnvVar::set("OXIDESWARM_MAX_LIVE_OUTPUT_MB", "16");
+    let env_cfg = super::master::apply_max_live_output_mb(base, None, Some(64));
+    assert_eq!(env_cfg.max_live_output_bytes, 16 * 1024 * 1024);
+}
+
+#[test]
+fn test_ax3_streaming_utf8_decoder_and_tail_slicing() {
+    use super::logs::{slice_tail_bytes, slice_tail_lines, OutputChunkItem, StreamingUtf8Decoder};
+    use rusty_grid_core::protocol::OutputStream;
+
+    // Multi-byte UTF-8 split byte-by-byte across chunks must decode losslessly without U+FFFD.
+    let sample = "héllo 🚀 中文\n";
+    let mut dec = StreamingUtf8Decoder::new();
+    let mut out = String::new();
+    for b in sample.as_bytes() {
+        out.push_str(&dec.push(std::slice::from_ref(b)));
+    }
+    out.push_str(&dec.finish());
+    assert_eq!(out, sample);
+
+    // Invalid byte + truncated 4-byte emoji at EOF both turn into U+FFFD cleanly.
+    let mut bad = StreamingUtf8Decoder::new();
+    let mut bad_out = bad.push(&[b'a', 0xFF, b'b', 0xF0, 0x9F]);
+    bad_out.push_str(&bad.finish());
+    assert_eq!(bad_out, "a\u{FFFD}b\u{FFFD}");
+
+    let chunks = vec![
+        OutputChunkItem {
+            stream: OutputStream::Stdout,
+            seq: 1,
+            attempt: 1,
+            dropped_bytes: 0,
+            bytes: b"line1\nli".to_vec(),
+        },
+        OutputChunkItem {
+            stream: OutputStream::Stdout,
+            seq: 2,
+            attempt: 1,
+            dropped_bytes: 0,
+            bytes: b"ne2\nline3\n".to_vec(),
+        },
+    ];
+    let last2: Vec<u8> = slice_tail_lines(&chunks, 2)
+        .into_iter()
+        .flat_map(|c| c.bytes)
+        .collect();
+    assert_eq!(last2, b"line2\nline3\n");
+
+    let last7: Vec<u8> = slice_tail_bytes(&chunks, 7)
+        .into_iter()
+        .flat_map(|c| c.bytes)
+        .collect();
+    assert_eq!(last7, b"\nline3\n");
+
+    assert!(slice_tail_lines(&chunks, 0).is_empty());
+    assert!(slice_tail_bytes(&chunks, 0).is_empty());
+}
+
+#[test]
 fn test_plan_cli_subcommands_parse_cleanly() {
     let check_cli = Cli::try_parse_from([
         "oxideswarm",

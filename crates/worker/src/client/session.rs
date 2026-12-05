@@ -41,6 +41,9 @@ const CONTROL_QUEUE_CAPACITY: usize = 16;
 /// Capacity of the per-session data queue (task progress, results, checkpoints).
 const DATA_QUEUE_CAPACITY: usize = 64;
 
+/// Capacity of the per-session low-priority live-output queue (`TaskOutputChunk`, design 0109 D2).
+const LIVE_SESSION_QUEUE_CAPACITY: usize = 64;
+
 /// How often an active session refreshes its proactive `state:paused` hold-back notice on the
 /// Master while a manual pause or contributor limit hold persists (`BUG-44`).
 const PAUSE_ANNOUNCE_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
@@ -219,31 +222,91 @@ pub(super) async fn lane_writer<W: AsyncWrite + Unpin>(
     mut writer: MessageWriter<W>,
     mut control_rx: mpsc::Receiver<WorkerMessage>,
     mut data_rx: mpsc::Receiver<WorkerMessage>,
+    mut live_rx: mpsc::Receiver<WorkerMessage>,
     lane: &'static str,
     mut closing: watch::Receiver<bool>,
     events: mpsc::Sender<Inbound>,
 ) {
+    let mut deferred_live: std::collections::VecDeque<WorkerMessage> =
+        std::collections::VecDeque::new();
+    let mut flush_first: std::collections::VecDeque<WorkerMessage> =
+        std::collections::VecDeque::new();
+
     loop {
-        let msg = match control_rx.try_recv() {
+        let mut msg = match control_rx.try_recv() {
             Ok(msg) => msg,
             Err(_) => {
                 if *closing.borrow() {
                     return;
                 }
-                tokio::select! {
-                    biased;
-                    Some(msg) = control_rx.recv() => msg,
-                    changed = closing.changed() => {
-                        if changed.is_err() {
-                            return;
+                if let Some(msg) = flush_first.pop_front() {
+                    msg
+                } else {
+                    match data_rx.try_recv() {
+                        Ok(msg) => msg,
+                        Err(_) => {
+                            if let Some(msg) = deferred_live.pop_front() {
+                                msg
+                            } else {
+                                tokio::select! {
+                                    biased;
+                                    Some(msg) = control_rx.recv() => msg,
+                                    changed = closing.changed() => {
+                                        if changed.is_err() {
+                                            return;
+                                        }
+                                        continue;
+                                    }
+                                    Some(msg) = data_rx.recv() => msg,
+                                    Some(msg) = live_rx.recv() => msg,
+                                    else => return,
+                                }
+                            }
                         }
-                        continue;
                     }
-                    Some(msg) = data_rx.recv() => msg,
-                    else => return,
                 }
             }
         };
+
+        // Keep already-queued live output chunks for a finishing task ahead of its own
+        // `TaskResult` so the Master ingests trailing output before marking the task terminal,
+        // while preserving priority over other tasks' queued live output.
+        if let WorkerMessage::TaskResult { task_id, .. } = &msg {
+            let target_id = *task_id;
+            let mut remaining_deferred =
+                std::collections::VecDeque::with_capacity(deferred_live.len());
+            while let Some(item) = deferred_live.pop_front() {
+                if matches!(item, WorkerMessage::TaskOutputChunk { task_id: tid, .. } if tid == target_id)
+                {
+                    flush_first.push_back(item);
+                } else {
+                    remaining_deferred.push_back(item);
+                }
+            }
+            deferred_live = remaining_deferred;
+
+            for _ in 0..LIVE_SESSION_QUEUE_CAPACITY {
+                match live_rx.try_recv() {
+                    Ok(item) => {
+                        if matches!(item, WorkerMessage::TaskOutputChunk { task_id: tid, .. } if tid == target_id)
+                        {
+                            flush_first.push_back(item);
+                        } else {
+                            if deferred_live.len() >= LIVE_SESSION_QUEUE_CAPACITY {
+                                deferred_live.pop_front();
+                            }
+                            deferred_live.push_back(item);
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+
+            if !flush_first.is_empty() {
+                flush_first.push_back(msg);
+                msg = flush_first.pop_front().expect("non-empty flush_first");
+            }
+        }
         if let Err(e) = writer.send_msg(&msg).await {
             if let ProtocolError::FrameTooLarge { size, max } = e {
                 match msg {
@@ -306,6 +369,16 @@ pub(super) async fn lane_writer<W: AsyncWrite + Unpin>(
                         );
                         continue;
                     }
+                    WorkerMessage::TaskOutputChunk { task_id, seq, .. } => {
+                        warn!(
+                            %task_id,
+                            seq,
+                            size,
+                            max,
+                            "Live output chunk exceeds maximum frame size; dropping chunk"
+                        );
+                        continue;
+                    }
                     _ => {}
                 }
             }
@@ -341,8 +414,10 @@ pub(super) fn spawn_lane_reader<R: AsyncRead + Unpin + Send + 'static>(
 pub(super) struct Session {
     pub(super) control_tx: mpsc::Sender<WorkerMessage>,
     pub(super) data_tx: mpsc::Sender<WorkerMessage>,
+    pub(super) live_tx: mpsc::Sender<WorkerMessage>,
     pub(super) control_rx: Option<mpsc::Receiver<WorkerMessage>>,
     pub(super) data_rx: Option<mpsc::Receiver<WorkerMessage>>,
+    pub(super) live_rx: Option<mpsc::Receiver<WorkerMessage>>,
     pub(super) inbound_tx: mpsc::Sender<Inbound>,
     pub(super) inbound_rx: mpsc::Receiver<Inbound>,
     pub(super) closing_tx: watch::Sender<bool>,
@@ -355,13 +430,16 @@ impl Session {
     pub(super) fn new(clock: Arc<IoClock>) -> Self {
         let (control_tx, control_rx) = mpsc::channel(CONTROL_QUEUE_CAPACITY);
         let (data_tx, data_rx) = mpsc::channel(DATA_QUEUE_CAPACITY);
+        let (live_tx, live_rx) = mpsc::channel(LIVE_SESSION_QUEUE_CAPACITY);
         let (inbound_tx, inbound_rx) = mpsc::channel(64);
         let (closing_tx, _) = watch::channel(false);
         Self {
             control_tx,
             data_tx,
+            live_tx,
             control_rx: Some(control_rx),
             data_rx: Some(data_rx),
+            live_rx: Some(live_rx),
             inbound_tx,
             inbound_rx,
             closing_tx,
@@ -373,6 +451,7 @@ impl Session {
 
     /// Starts the reader and writer tasks of one lane. `control` / `data` say which outbound
     /// queues this lane serves: a single TCP stream serves both, a QUIC session one each.
+    /// Live output chunks always ride the `data` lane at strictly lower priority than `data_rx`.
     pub(super) fn attach_lane<W, R>(
         &mut self,
         writer: MessageWriter<W>,
@@ -392,10 +471,15 @@ impl Session {
             .then(|| self.data_rx.take())
             .flatten()
             .unwrap_or_else(closed_queue);
+        let live_rx = data
+            .then(|| self.live_rx.take())
+            .flatten()
+            .unwrap_or_else(closed_queue);
         self.writers.push(tokio::spawn(lane_writer(
             writer,
             control_rx,
             data_rx,
+            live_rx,
             lane,
             self.closing_tx.subscribe(),
             self.inbound_tx.clone(),
@@ -1357,6 +1441,10 @@ impl WorkerClient {
                 .session_data_tx
                 .write()
                 .unwrap_or_else(|e| e.into_inner()) = Some(session.data_tx.clone());
+            *self
+                .session_live_tx
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = Some(session.live_tx.clone());
             self.resume_window_active.store(false, Ordering::Release);
             (cps, res)
         };
@@ -1851,6 +1939,10 @@ impl WorkerClient {
             .session_data_tx
             .write()
             .unwrap_or_else(|e| e.into_inner()) = None;
+        *self
+            .session_live_tx
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
 
         // Cleanly terminate heartbeat task and the lanes
         heartbeat_handle.stop().await;
@@ -1929,6 +2021,7 @@ impl WorkerClient {
         self.master_has_blobs.store(false, Ordering::Release);
         self.current_session_hold_secs.store(0, Ordering::Release);
         self.negotiated_features.store(0, Ordering::Release);
+        self.negotiated_protocol_version.store(0, Ordering::Release);
         let advertised = self.advertised_features();
         let mut capabilities = self.capabilities.clone();
         capabilities.mobile = self.mobile.snapshot();
@@ -2002,6 +2095,8 @@ impl WorkerClient {
                 let negotiated = features & advertised;
                 self.negotiated_features
                     .store(negotiated.bits(), Ordering::Release);
+                self.negotiated_protocol_version
+                    .store(protocol_version, Ordering::Release);
 
                 let takes_telemetry = negotiated.contains(ProtocolCapabilities::MOBILE_TELEMETRY)
                     && master_features::announced(

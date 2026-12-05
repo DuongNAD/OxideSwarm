@@ -147,7 +147,8 @@ pub(super) fn check_v3_client_message_role(
         | ClientMessage::CancelTask { .. }
         | ClientMessage::SubmitMapReduce { .. }
         | ClientMessage::GetTaskResult { .. }
-        | ClientMessage::BlobRequest { .. } => {
+        | ClientMessage::BlobRequest { .. }
+        | ClientMessage::SubscribeTaskOutput { .. } => {
             if member.has_client_role() {
                 Ok(())
             } else {

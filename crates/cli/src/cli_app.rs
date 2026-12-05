@@ -35,6 +35,7 @@ use crate::doctor::{run_doctor, DoctorOptions};
 use crate::mode_cli;
 use crate::secret_cmd::{client_secret, peer_insecure, run_secret, SecretCliArgs, SecretOpts};
 
+pub(crate) mod logs;
 mod mapreduce;
 mod master;
 mod shard;
@@ -149,6 +150,9 @@ pub enum Commands {
 
     /// Fetch the result and outputs of a task by ID
     Result(ResultArgs),
+
+    /// Inspect or follow live stdout/stderr output for a task by ID
+    Logs(LogsArgs),
 
     /// List active worker nodes in the grid
     Workers(WorkersArgs),
@@ -366,6 +370,13 @@ pub struct MasterArgs {
         help = "Megabytes of active (queued, scheduled, running, retrying) task payloads the master queue holds at once (default 256; env RUSTY_GRID_MAX_ACTIVE_MB)"
     )]
     pub max_active_mb: Option<u64>,
+
+    #[arg(
+        long = "max-live-output-mb",
+        value_name = "MB",
+        help = "Megabytes of in-memory live task output the master buffers globally across tasks (default 32; 0 disables live buffering; env OXIDESWARM_MAX_LIVE_OUTPUT_MB)"
+    )]
+    pub max_live_output_mb: Option<u64>,
 
     #[arg(
         long,
@@ -821,6 +832,13 @@ pub struct SubmitArgs {
     #[arg(long, help = "Wait synchronously for task completion and emit result")]
     pub wait: bool,
 
+    #[arg(
+        long,
+        conflicts_with_all = ["matrix", "verify"],
+        help = "Stream live task stdout and stderr while running (implies --wait; Ctrl+C cancels the task; cannot be combined with --matrix or --verify)"
+    )]
+    pub follow: bool,
+
     #[arg(long, help = "Format output as JSON")]
     pub json: bool,
 
@@ -1195,6 +1213,53 @@ pub struct ResultArgs {
 }
 
 #[derive(Parser, Debug, Clone)]
+pub struct LogsArgs {
+    #[arg(
+        value_name = "TASK_ID",
+        help = "Task UUID whose output logs to inspect or stream"
+    )]
+    pub task_id: Uuid,
+
+    #[arg(
+        long,
+        help = "Address of the Master's grid port (default 127.0.0.1:8088); a bare host gets :8088; 'auto' discovers it on the LAN"
+    )]
+    pub master: Option<String>,
+
+    #[arg(long, value_name = "URL", help = RELAY_URL_HELP)]
+    pub relay_url: Option<String>,
+
+    #[arg(
+        short = 'f',
+        long,
+        help = "Follow live output chunks until the task reaches a terminal state (Ctrl+C detaches locally without cancelling the task)"
+    )]
+    pub follow: bool,
+
+    #[arg(
+        long,
+        value_name = "LINES",
+        conflicts_with = "tail_bytes",
+        help = "Show only the last N buffered lines before following (cannot be combined with --tail-bytes)"
+    )]
+    pub tail: Option<usize>,
+
+    #[arg(
+        long = "tail-bytes",
+        value_name = "BYTES",
+        conflicts_with = "tail",
+        help = "Show only the last N buffered bytes before following (cannot be combined with --tail)"
+    )]
+    pub tail_bytes: Option<usize>,
+
+    #[arg(long, help = "Format output as JSON")]
+    pub json: bool,
+
+    #[arg(long, help = INSECURE_PEER_HELP)]
+    pub insecure: bool,
+}
+
+#[derive(Parser, Debug, Clone)]
 pub struct WorkersArgs {
     #[arg(
         long,
@@ -1472,6 +1537,7 @@ pub async fn run_cli_with(cli: Cli) -> ExitCode {
         Commands::Status(args) => tasks::run_status(args, config_file, secret_opts).await,
         Commands::Cancel(args) => run_cancel(args, config_file, secret_opts).await,
         Commands::Result(args) => run_result(args, config_file, secret_opts).await,
+        Commands::Logs(args) => logs::run_logs(args, config_file, secret_opts).await,
         Commands::Workers(args) => tasks::run_workers(args, config_file, secret_opts).await,
         Commands::Workspaces(args) => run_workspaces(args, config_file, secret_opts).await,
         Commands::Mapreduce(args) => mapreduce::run_mapreduce(args, config_file, secret_opts).await,
