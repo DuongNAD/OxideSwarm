@@ -20,7 +20,7 @@ Split a test suite across `N` OxideSwarm workers with `oxideswarm shard`, inject
 - `OX_SHARD_INDEX`: 1-based shard number from `1` to `N` (`1..=OX_SHARD_TOTAL`), matching `cargo nextest`, `jest`, and `pytest-split` directly.
 - `OX_SHARD_TOTAL`: total shard count `N`.
 
-For 0-based tools (`0..N-1`), compute `IDX0=$((OX_SHARD_INDEX - 1))` inside a `--shell` task or wrapper script. Note that without `--shell`, command arguments after `--` are passed directly to `execve` without shell variable expansion.
+For 0-based tools (`0..N-1`), compute `IDX0=$((OX_SHARD_INDEX - 1))` inside a `--shell` task or wrapper script. Note that without `--shell`, command arguments after `--` are passed directly to the process without shell variable expansion. On **Windows `--isolation fs`** workers, `--shell` invokes POSIX `sh` (which sits outside AppContainer read paths); omit `--shell` and invoke direct executables (`python`, `node`, `cargo`) or `cmd.exe /c` (expanding `%OX_SHARD_INDEX%` and `%OX_SHARD_TOTAL%`) instead.
 
 ### 2. Rust with `cargo nextest` (`--build-once`)
 
@@ -125,11 +125,11 @@ go test $PKGS'
 
 - **Slot-aware spreading**: `oxideswarm shard` weights Smooth Weighted Round-Robin by each worker's advertised `slots:<n>` (`worker --max-concurrency <n>`, falling back to `cpu_cores`) and pins each shard to its selected worker so heavy nodes receive proportionally more shards.
 - **Fail fast**: Pass `--fail-fast` to send best-effort `CancelTask` to remaining in-flight shards as soon as any shard fails, times out, or errors.
-- **Per-shard outputs**: Pass `--output-dir <DIR>` with `--output <PATTERN>` to save each shard's files under `<DIR>/shard-01/`, `<DIR>/shard-02/`, and so on. Pre-existing symbolic links at shard output directories are refused.
+- **Per-shard outputs and JUnit merging**: Pass `--output-dir <DIR>` with `--output <PATTERN>` to save each shard's files under `<DIR>/shard-01/`, `<DIR>/shard-02/`, and so on. Pre-existing symbolic links at shard output directories are refused. Passing `--junit-out <FILE>` collects JUnit XML files matching `--junit-glob` (default `**/junit*.xml`, `DEFAULT_JUNIT_GLOB` in `crates/cli/src/shard.rs`) from every shard and writes a single merged report.
 
 ## Verify
 
-On the client machine, run a 3-shard shell check against connected workers:
+On the client machine (macOS or Linux workers), run a 3-shard shell check against connected workers:
 
 ```bash
 ./target/release/oxideswarm shard \
@@ -137,6 +137,15 @@ On the client machine, run a 3-shard shell check against connected workers:
   --count 3 \
   --shell \
   -- 'printf "shard %s of %s\n" "$OX_SHARD_INDEX" "$OX_SHARD_TOTAL"'
+```
+
+On the client machine targeting Windows workers (including `--isolation fs` AppContainer workers), run via `cmd.exe /c` without `--shell`:
+
+```powershell
+.\target\release\oxideswarm.exe shard `
+  --master <MASTER_IP>:8088 `
+  --count 3 `
+  -- cmd.exe /c 'echo shard %OX_SHARD_INDEX% of %OX_SHARD_TOTAL%'
 ```
 
 Expected output:
@@ -158,7 +167,8 @@ Waited: ... s    Sum of task times: ... s
 | Symptom | Cause | Fix |
 |---|---|---|
 | `no connected workers match shard placement` | `ListWorkers` pre-flight found zero eligible workers | Check `oxideswarm workers --json` and adjust `--os`, `--arch`, `--require-tag`, `--require-tool`, or `--cores` |
-| `$OX_SHARD_INDEX` prints literally | `--shell` was omitted, so the client or `execve` did not expand shell variables | Add `--shell` (or `--type shell`) when referencing `$OX_SHARD_INDEX` in command arguments |
+| `$OX_SHARD_INDEX` prints literally | `--shell` was omitted, so the client or child process did not expand shell variables | Add `--shell` (or `--type shell`) on macOS/Linux workers, or pass `-- cmd.exe /c "... %OX_SHARD_INDEX% ..."` on Windows workers |
+| `Cannot run '...\sh.exe' with --isolation fs` | `--shell` invokes POSIX `sh`, which lies outside Windows AppContainer read paths | Omit `--shell` on Windows `--isolation fs` workers and invoke the test runner directly or via `-- cmd.exe /c` |
 | `--workspace cannot be combined with --build-once` | `Task::workspace` forbids `Task::inputs` and serializes onto one worker | Remove `--workspace` when using `--build-once` or multi-worker `--input` sharding |
 | `all shard(s) completed without producing any JUnit XML files` | `--junit-out` was set but shards did not write files matching `--junit-glob` | Pass `--junit-glob <PATTERN>` matching your runner's JUnit output path |
 | `cell output directory '...' is a symbolic link` | A symlink already exists under `--output-dir` or `--junit-out` | Remove the symlink or choose a clean non-symlink directory |
