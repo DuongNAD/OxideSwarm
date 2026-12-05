@@ -58,7 +58,7 @@ Located in `packaging/android/app/`, this is a Kotlin Android application protot
 │  │ OxideWorkerService (Persistent Foreground Service)                 │  │
 │  │ - Ongoing Status Bar Notification (Live task telemetry)            │  │
 │  │ - PowerManager.PARTIAL_WAKE_LOCK ("OxideSwarm::CpuWakeLock")       │  │
-│  │ - WifiManager.WIFI_MODE_FULL_HIGH_PERF ("OxideSwarm::WifiLock")    │  │
+│  │ - WifiManager.WIFI_MODE_FULL_LOW_LATENCY (API 29+, fallback HIGH_PERF)│  │
 │  │ - Android 14+ foregroundServiceType="specialUse|dataSync"          │  │
 │  │ - START_STICKY auto-resurrection on memory normalization           │  │
 │  └────────────────────────────────────────────────────────────────────┘  │
@@ -122,7 +122,7 @@ adb shell am start -n com.oxideswarm.worker/.MainActivity
 ### 2.4 First-Time Configuration Walkthrough
 1. **Grant Notification Permission:** On Android 13+, tap "Allow" when prompted for notification permissions (required for foreground service visibility).
 2. **Exempt from Battery Optimizations:** Tap the **"Disable Battery Optimization"** button. Android will display a system dialog asking to let the app always run in the background. Tap **"Allow"**.
-3. **Configure Coordinator Address:** Enter the master's *cluster* address, IP and port **8088** (e.g. `192.168.1.100:8088`), or a P2P ticket. Not 8080: that is the dashboard.
+3. **Configure Coordinator Address:** Enter the master's *cluster* address, IP and port **8088** (e.g. `<MASTER_IP>:8088`), or a P2P ticket. Not 8080: that is the dashboard.
 4. **Tap "Start Worker":** The worker connects, displays an ongoing status notification, and begins sending RRC-aware adaptive heartbeats (`10 s` while a task is active on cellular, `25 s` when idle on cellular, `60 s` on Wi-Fi/Ethernet, with `3 s` as the non-adaptive fallback default).
 
 > **Cluster secret:** paste the master's secret (hex) into the secret field before tapping Start; a master with a
@@ -176,7 +176,7 @@ For automated test environments, headless mobile clusters, or power users, Oxide
 3. **Tell the worker where the master is and give it the secret** (the installer writes a config with these lines
    commented out; `start_worker.sh` refuses to start without a master):
    ```bash
-   nano ~/.config/oxideswarm/rusty-grid.toml        # master = "192.168.1.100:8088"   (or p2p_ticket = '...')
+   nano ~/.config/oxideswarm/rusty-grid.toml        # master = "<MASTER_IP>:8088"   (or p2p_ticket = '...')
    pkg install -y openssh && mkdir -p ~/.oxideswarm
    scp user@master:~/.oxideswarm/cluster.secret ~/.oxideswarm/cluster.secret && chmod 600 ~/.oxideswarm/cluster.secret
    ```
@@ -254,6 +254,7 @@ adb shell dumpsys deviceidle step deep
 packaging/android/
 ├── README.md                      # This comprehensive guide
 ├── EVALUATION_RUBRIC.md           # 10-point empirical verification rubric
+├── build_android_jni.sh           # Cross-compiles liboxideworker.so via Android NDK
 ├── app/                           # Native Android Foreground Service App
 │   ├── build.gradle.kts           # Root build configuration
 │   ├── settings.gradle.kts        # Root settings configuration
