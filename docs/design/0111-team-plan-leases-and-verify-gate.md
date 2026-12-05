@@ -1,7 +1,7 @@
 # 0111: One project, several coding agents and machines: a shared plan, path leases and a verify gate
 
-Status: Draft
-Created: 2026-11-26    Updated: 2026-11-26
+Status: Partial (TEAM-1 to TEAM-5 implemented in pull requests 475, 480, 482, 483, 484, 485, 486, and 553; TEAM-6 and TEAM-7 wait on protocol 11 in draft pull requests 487 and 488)
+Created: 2026-11-26    Updated: 2026-12-05
 
 ## Summary
 
@@ -120,6 +120,11 @@ notes       = "Keep the JSON field names of design 0040."
    any other task may claim paths that read it; the snapshot flags it.
 4. **`oxideswarm plan check`** validates the file: unknown dependencies, cycles, two open tasks whose
    `owned_paths` overlap, profiles that name unknown tags. A CI job runs it on every pull request.
+5. **Limits (D1.1, 2026-11-29).** The plan is read as a regular file only (a symbolic link, FIFO or device
+   is refused) of at most 256 KiB with at most 200 tasks; the reader checks dependency cycles without
+   recursion, so a hostile file cannot exhaust the stack or memory. A task id is also a git ref component
+   (`refs/oxideswarm/lease/<id>`): it must not contain `..`, end in `.` or `.lock`, or differ from another
+   id only by ASCII case.
 
 ### D2 The snapshot (TEAM-1)
 
@@ -136,6 +141,11 @@ recent merges: #470 T-9, #468 T-7
 ```
 
 An agent calls it when it starts and before it claims; it never needs another agent's messages.
+
+Note of 2026-11-29: the snapshot reads the plan on the base branch (`git show <base>:.oxideswarm/plan.toml`,
+the base being `--base` or the `[project].base` named by the plan) and uses the working-tree file only when
+the base has none (for example before the first plan is merged); the snapshot names the source in
+`plan_source`. Every free-text field is cut at 200 characters and the task list at 200 entries.
 
 ### D3 Task claims and path leases as git refs (TEAM-2)
 
@@ -193,7 +203,24 @@ not:
    libtest or nextest output for tests; at most five per cell, each message at most three lines. Anything
    else stays in the task's full output, which `task_result <task_id>` returns on demand.
 4. **Record.** Each verify is recorded (worker ids, task ids, commit, toolchain) for the pull request table
-   of D6 and renews the lease.
+   of D6 and renews the lease. The file `.oxideswarm/verify/<task>.json` is advisory: whoever can write the
+   worktree can forge it, so the merge flow (TEAM-5) re-verifies and never trusts it.
+5. **Fail closed (review of PR 482).** The gate is a pass/fail check and never degrades to a weaker one:
+   - The base ref is resolved to a commit id with `git rev-parse --verify --end-of-options <ref>^{commit}`;
+     a ref that starts with `-` is refused, and the commit id is what every later git call receives.
+   - The plan is read from the base commit, not from the agent's worktree (the agent controls its own
+     profile commands and `owned_paths`). A worktree plan that differs from the base plan in the task's
+     `owned_paths` or `verify`, or in a profile the run uses, fails the run: merge the plan change first.
+     `--plan` / MCP `plan_path` is an explicit local override and marks the report `plan_source: "explicit"`.
+   - The `owned_paths` check fails when `git diff --name-only <base>...HEAD` or `git status` cannot run.
+   - A subset run (`--profile`, MCP `profiles`) reports `partial: true` and `skipped_profiles`; a task with
+     `verify = []` reports `ok: false`, `reason: "no_verify_profiles"`.
+   - The `commit` label is `<HEAD>` or `<HEAD>+dirty-<manifest id>` where the manifest id is that of the
+     workspace scan that is uploaded, so it names the verified tree.
+   - A client cancellation stops the run. Workspace names carry a short hash of the exact task id, so `T-1`
+     and `t-1` never share a workspace.
+   - Open: `--timeout-secs` is both the per-task timeout and the whole-run deadline (`TODO(BUG-36)`, the
+     wait budget of PR 486). The hourly cap, the breaker and lease renewal are TEAM-4 / TEAM-2.
 
 ### D5 Circuit breaker (TEAM-4)
 
@@ -308,13 +335,13 @@ content-addressed blob store and a journal that survives restarts.
 
 | ID | Item | Files | Done when | Status |
 |---|---|---|---|---|
-| TEAM-1 | Shared plan file, `plan check`, `plan status` / `plan_snapshot` | `crates/cli/src/plan.rs` (new), `crates/cli/src/mcp.rs`, `docs/reference.md` | T1 (plan parts) passes; the snapshot of this repository's first wave fits 30 lines | Planned |
-| TEAM-2 | Task claims and path leases as git refs, worktrees, `plan check-diff` | `crates/cli/src/plan/lease.rs` (new), CI workflow | T2 passes | Planned |
-| TEAM-3 | Verify gate with compact failure JSON | `crates/cli/src/verify_gate.rs` (new), `crates/cli/src/mcp.rs` | T3 (verify part) passes | Planned |
-| TEAM-4 | Circuit breaker and notice to the person | `crates/cli/src/plan/lease.rs`, `scripts/agent_bridge.py` | T3 (breaker part) passes | Planned |
-| TEAM-5 | Merge flow: pull request table, re-verify on the latest base, this project's first wave | `crates/cli`, `.oxideswarm/plan.toml` | T4 recorded | Planned |
-| TEAM-6 | Grid mailbox in the master: send, fetch, ack, long-poll wait, attachments as blobs (protocol 11) | `crates/core/src/protocol.rs`, `crates/master/src/server`, `crates/master/src/store.rs`, `crates/cli/src/mail.rs` (new) | T5 (mailbox part) passes; wire layout files updated | Planned |
-| TEAM-7 | Wake-ups: `mail watch --hook` / `--exec`, MCP `mail_wait`, `agent_bridge.py --backend grid` | `crates/cli/src/mail.rs`, `scripts/agent_bridge.py`, `scripts/agent_bridge_hook.sh` | T5 (wake part) passes; this project runs one week on the grid backend | Planned |
+| TEAM-1 | Shared plan file, `plan check`, `plan status` / `plan_snapshot` | `crates/cli/src/plan.rs` (new), `crates/cli/src/mcp.rs`, `docs/reference.md` | T1 (plan parts) passes; the snapshot of this repository's first wave fits 30 lines | Implemented (PR 475) |
+| TEAM-2 | Task claims and path leases as git refs, worktrees, `plan check-diff` | `crates/cli/src/plan/lease.rs` (new), CI workflow | T2 passes | Implemented (PR 480) |
+| TEAM-3 | Verify gate with compact failure JSON | `crates/cli/src/verify_gate.rs` (new), `crates/cli/src/mcp.rs` | T3 (verify part) passes | Implemented (PRs 482, 486, 553) |
+| TEAM-4 | Circuit breaker and notice to the person | `crates/cli/src/plan/lease.rs`, `scripts/agent_bridge.py` | T3 (breaker part) passes | Implemented (PR 484) |
+| TEAM-5 | Merge flow: pull request table, re-verify on the latest base, this project's first wave | `crates/cli`, `.oxideswarm/plan.toml` | T4 recorded | Implemented (PRs 483, 485) |
+| TEAM-6 | Grid mailbox in the master: send, fetch, ack, long-poll wait, attachments as blobs (protocol 11) | `crates/core/src/protocol.rs`, `crates/master/src/server`, `crates/master/src/store.rs`, `crates/cli/src/mail.rs` (new) | T5 (mailbox part) passes; wire layout files updated | Planned (draft PR 487) |
+| TEAM-7 | Wake-ups: `mail watch --hook` / `--exec`, MCP `mail_wait`, `agent_bridge.py --backend grid` | `crates/cli/src/mail.rs`, `scripts/agent_bridge.py`, `scripts/agent_bridge_hook.sh` | T5 (wake part) passes; this project runs one week on the grid backend | Planned (draft PR 488) |
 | Q100 | Where leases live first: git refs (default) or the master | this record | The owner answers or accepts the default | Open |
 
 ## Status log
@@ -334,4 +361,8 @@ content-addressed blob store and a journal that survives restarts.
 - 2026-11-26: The owner decided Q101 ("Là 0.5.0"): the first release with protocol 11 is `0.5.0`, and it carries
   this record (TEAM-1 to TEAM-7) with bet A of design 0056; language model serving moves to `0.6.0`
   (`docs/ROADMAP.md`). TEAM-1 to TEAM-5 may still ship in `0.4.x` after the stability release.
+- 2026-12-05: Status sync on `master` (`0e3f581c`): `TEAM-1` (PR 475), `TEAM-2` (PR 480), `TEAM-3` (PR 482,
+  with `BUG-36` PR 486 and `BUG-46` PR 553), `TEAM-4` (PR 484), and `TEAM-5` (PRs 483 and 485) are all
+  merged on `master`. `TEAM-6` (draft PR 487) and `TEAM-7` (draft PR 488) remain on the protocol 11 train
+  (`0.5.0`).
 

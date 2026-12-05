@@ -340,6 +340,39 @@ if ($Update) { Write-Host "OxideSwarm USB installer (update)" } else { Write-Hos
 # drive can be pulled out mid-task), and is limited to this user, SYSTEM and Administrators below:
 # a new folder at the root of a data drive otherwise lets every local account change its content.
 $KitDrive = [IO.Path]::GetPathRoot($Kit)
+function Get-DriveBusType($driveLetter) {
+    $dl = if ($driveLetter) { $driveLetter.TrimEnd('\', ':').ToUpperInvariant() } else { '' }
+    if ($dl.Length -ne 1) { return $null }
+    try {
+        $part = @(Get-CimInstance -Namespace 'Root\Microsoft\Windows\Storage' -ClassName MSFT_Partition -ErrorAction SilentlyContinue |
+            Where-Object { $_.DriveLetter -and ([string]$_.DriveLetter).ToUpperInvariant() -eq $dl }) | Select-Object -First 1
+        if ($null -eq $part -or $null -eq $part.DiskNumber) { return $null }
+        $msftDisk = @(Get-CimInstance -Namespace 'Root\Microsoft\Windows\Storage' -ClassName MSFT_Disk -Filter ("Number = " + [int]$part.DiskNumber) -ErrorAction SilentlyContinue) | Select-Object -First 1
+        if ($msftDisk -and $null -ne $msftDisk.BusType) { return $msftDisk.BusType }
+    } catch {}
+    return $null
+}
+function Test-ExternalDiskReason($driveRoot, $interfaceType, $mediaType, $busType) {
+    if ($interfaceType -eq 'USB') {
+        return "drive $driveRoot is on an external USB disk, which can be unplugged while a task runs"
+    }
+    if ($null -ne $busType -and "$busType" -ne '') {
+        $bt = "$busType".Trim()
+        if ($bt -in @('7', 'USB')) {
+            return "drive $driveRoot is on an external USB disk (including UASP), which can be unplugged while a task runs"
+        }
+        if ($bt -in @('4', '1394', '12', 'SD', '13', 'MMC')) {
+            return "drive $driveRoot is on an external removable-bus disk (BusType=$bt), which can be unplugged while a task runs"
+        }
+        if ($bt -in @('15', 'FileBackedVirtual')) {
+            return "drive $driveRoot is on a virtual disk (BusType=$bt), not an internal fixed disk"
+        }
+    }
+    if ($mediaType -and ($mediaType -match 'External|Removable')) {
+        return "drive $driveRoot is on an external disk ($mediaType), which can be unplugged while a task runs"
+    }
+    return $null
+}
 function Test-InstallDrive($root) {
     # $null when $root may hold an install, else the reason it may not.
     if ($root -match '^\\\\') { return "network folders are not supported" }
@@ -351,12 +384,17 @@ function Test-InstallDrive($root) {
     if ($drive.DriveType -ne 'Fixed') { return "drive $driveRoot is a $($drive.DriveType) drive, not a fixed one" }
     if ($drive.DriveFormat -notin @('NTFS', 'ReFS')) { return "drive $driveRoot uses $($drive.DriveFormat), which keeps no permissions (NTFS or ReFS needed)" }
     # A cloud or virtual drive (Google Drive, rclone and the like) sits on no disk partition, and an
-    # external USB disk reports itself as fixed but can be unplugged while a task runs.
+    # external USB/UASP/Thunderbolt disk reports itself as fixed/SCSI but can be unplugged mid-task.
     $letter = $driveRoot.TrimEnd('\')
     $parts = @(Get-CimInstance -Query "ASSOCIATORS OF {Win32_LogicalDisk.DeviceID='$letter'} WHERE AssocClass=Win32_LogicalDiskToPartition" -ErrorAction SilentlyContinue)
     if ($parts.Count -eq 0) { return "drive $driveRoot is not a partition of a local disk (a cloud or virtual drive)" }
     $disk = @(Get-CimInstance -Query ("ASSOCIATORS OF {Win32_DiskPartition.DeviceID='" + $parts[0].DeviceID + "'} WHERE AssocClass=Win32_DiskDriveToDiskPartition") -ErrorAction SilentlyContinue) | Select-Object -First 1
     if ($disk -and $disk.InterfaceType -eq 'USB') { return "drive $driveRoot is on an external USB disk, which can be unplugged while a task runs" }
+    $storageBusType = Get-DriveBusType $letter
+    $iface = if ($disk) { $disk.InterfaceType } else { $null }
+    $media = if ($disk) { $disk.MediaType } else { $null }
+    $extReason = Test-ExternalDiskReason $driveRoot $iface $media $storageBusType
+    if ($extReason) { return $extReason }
     return $null
 }
 # An install folder outside %LOCALAPPDATA% gets a DACL this installer builds itself: protected (no
@@ -611,7 +649,9 @@ function Get-ForeignRights($path, [int]$mask) {
             $holders.Add(@{ sid = $sid; name = (Get-AccountName $sid); inherited = [bool]$r.IsInherited; resolvable = (Test-SidResolvable $sid) })
         }
     }
-    return , $holders
+    # Return object[] (not List[object]) so Windows PowerShell 5.1 @($problem.holders) never
+    # throws System.ArgumentException in PSToObjectArrayBinder (BUG-48).
+    return , $holders.ToArray()
 }
 # Why the worker would refuse $base as its sandbox base, as @{ dir; why; holders }, or $null: a folder
 # on the way to it is a link, belongs to another account or lets another account rename, delete or

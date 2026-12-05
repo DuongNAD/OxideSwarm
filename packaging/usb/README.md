@@ -40,7 +40,7 @@ against `SHA256SUMS` (and an optional online `SHA256SUMS` check).
 ### Legacy v0 kit (`make_kit.sh`)
 
 ```bash
-oxideswarm secret join-token --master <MASTER_IP>:8088 | bash packaging/usb/make_kit.sh /Volumes/<STICK> --version 0.1.0
+oxideswarm secret join-token --master <MASTER_IP>:8088 | bash packaging/usb/make_kit.sh /Volumes/<STICK> --version 0.4.7
 ```
 
 `make_kit.sh` downloads the archives of that release from GitHub and checks them against
@@ -115,20 +115,14 @@ Each installer does the following, without administrator rights:
    a fresh install fails (such as a wrong passphrase). Once the worker has been started, the rollback
    keeps `<folder>/logs` (`worker.log` and `install.log`, readable by the current user only), so the
    error can name a log that still exists; delete that folder when you no longer need it.
-3. It joins the cluster (`oxideswarm join --invite-file invite.oxs --no-doctor` on v1, prompting for
-   the 4-word passphrase and pairing check confirmation) and seeds `worker_id.<name>` from
-   `cluster.secret` or `master_key` in `rusty-grid.toml`.
-4. When `kit.json` includes `worker` (and honors `workspaces` unless overridden by `--workspaces` /
-   `--no-workspaces` / `-Workspaces` / `-NoWorkspaces`), it starts the worker and configures logon
-   autostart (LaunchAgent on macOS, `systemd --user` or `~/.config/autostart` XDG `.desktop` +
-   `start-worker.sh` on Linux, `HKCU Run` on Windows).
-5. When `kit.json` includes `client` (or on legacy v0 kits), it runs `oxideswarm doctor` (skipped on
-   worker-only v1 kits). On uninstall, `--keep-key` / `-KeepKey` (or answering `y` at the prompt)
-   retains `<folder>/home/node.key` so rejoining keeps the same machine identity.
-3. It runs `oxideswarm join` with the token on standard input. The installed worker keeps its state
-   in `<folder>/home` (through `OXIDESWARM_HOME`), so an existing `~/.oxideswarm` is never read or
-   changed.
-4. It starts the worker:
+3. It joins the cluster and keeps the installed state in `<folder>/home` (through `OXIDESWARM_HOME`),
+   so an existing `~/.oxideswarm` is never read or changed:
+   - on **v1 kits**, it runs `oxideswarm join --invite-file invite.oxs --no-doctor` (prompting for the
+     4-word passphrase and pairing check confirmation) and seeds `worker_id.<name>` from
+     `cluster.secret` or `master_key` in `rusty-grid.toml`;
+   - on **legacy v0 kits**, it pipes `join.token` into `oxideswarm join` on standard input and seeds
+     `worker_id.<name>` from `cluster.secret`.
+4. When `kit.json` includes `worker` (or on legacy v0 kits), it starts the worker:
    - with the machine's name and `--no-portal`;
    - with `--max-concurrency` set to the logical processors of the performance cores, at most half
      of all processors and at least 1 (USB-4). Where the core types cannot be read, a machine with a
@@ -137,7 +131,9 @@ Each installer does the following, without administrator rights:
      a value set this way. Measured on 2026-11-10: an Intel Core i7-1355U laptop (2 performance
      cores) ran 2, 4 and 6 concurrent tasks at 2.9 s, 12.5 s and 39.6 s each, so it now gets 4
      slots instead of 6.
-   - with `--workspaces` when `cargo` is on `PATH`;
+   - with `--workspaces` when `kit.json` enables `workspaces` (on v1, unless overridden by
+     `--workspaces` / `--no-workspaces` / `-Workspaces` / `-NoWorkspaces`) or when `cargo` is on
+     `PATH` (on legacy v0);
    - with `--isolation fs` on macOS and Linux (falling back to `off` only when `fs` was the default
      and the host kernel cannot start an isolated worker; an explicit `--isolation fs` or baked `fs`
      in the kit's `isolation` file fails instead of falling back), and `--isolation off` by default
@@ -161,8 +157,12 @@ Each installer does the following, without administrator rights:
    checks every second that the worker still runs. When the worker stops (or is not listed in time),
    the installer prints the last 30 lines of `<folder>/logs/worker.log` under a header, then an error
    with the worker's exit code that names the log, which the rollback keeps.
-6. It adds a start at login: a LaunchAgent, an `HKCU` Run entry, or a `systemd --user` unit.
-7. It runs `oxideswarm doctor`.
+6. When `kit.json` includes `worker` (or on legacy v0 kits), it adds a start at login: a LaunchAgent
+   on macOS, a `systemd --user` unit (or `~/.config/autostart` XDG `.desktop` + `start-worker.sh`)
+   on Linux, or an `HKCU` Run entry on Windows.
+7. When `kit.json` includes `client` (or on legacy v0 kits), it runs `oxideswarm doctor` (skipped on
+   worker-only v1 kits). On uninstall, `--keep-key` / `-KeepKey` (or answering `y` at the prompt)
+   retains `<folder>/home/node.key` so rejoining keeps the same machine identity.
 
 `install.sh --no-autostart` and `install.ps1 -NoAutostart` skip the start at login, as does a
 `no-autostart` file in the kit. `--isolation off|fs` (`-Isolation off|fs` on Windows) overrides the
@@ -221,9 +221,9 @@ the folder in advance (`-Update` still accepts legacy `%LOCALAPPDATA%\OxideSwarm
 fresh installs refuse `%LOCALAPPDATA%\OxideSwarm` and `%LOCALAPPDATA%\oxideswarm\workspaces` so they
 never collide with a non-USB worker's default workspace root). A folder outside `%LOCALAPPDATA%`:
 
-- must be on a fixed NTFS or ReFS drive, not on the kit's drive, not the root of a drive, and new,
-  empty or an earlier install of the kit. FAT and exFAT keep no permissions, and a removable drive
-  can be pulled out while a task runs;
+- must be on an internal fixed NTFS or ReFS drive (not USB/UASP, Thunderbolt/external, FireWire, SD, MMC, or file-backed virtual), not on the kit's drive, not the root of a drive, and new,
+  empty or an earlier install of the kit. FAT and exFAT keep no permissions, and a removable or external
+  drive can be pulled out while a task runs;
 - gets a protected DACL the installer builds itself: full control for the current user, `SYSTEM` and
   `Administrators` only, owned by the current user. A new folder is created with it in one call; an
   existing one must belong to the current user and hold nothing another account owns or has rights
@@ -269,9 +269,9 @@ ticket before it passes the ticket to `oxideswarm`, because PowerShell 5.1 drops
 
 ## Security
 
-- **The token is the cluster secret.** Anyone holding the stick can join the cluster and run work on
-  its workers. Keep the stick with people you trust. If it is lost, change the cluster secret
-  (`docs/SECURITY.md` section 5).
+- **Legacy v0 join tokens carry the cluster secret.** Anyone holding a v0 stick can join the cluster
+  and run work on its workers. Keep the stick with people you trust. If a v0 stick is lost, change
+  the cluster secret (`docs/SECURITY.md` section 5).
 - **Checksums catch damage, and online `SHA256SUMS` catches tampered release archives.** Stick
   checksums detect corrupted copies, and online `SHA256SUMS` comparison catches mismatched archives
   over HTTPS/file (while plain `http://` is refused). Always confirm the master fingerprint and
@@ -286,6 +286,6 @@ ticket before it passes the ticket to `oxideswarm`, because PowerShell 5.1 drops
 `cargo test --locked --test cli_usb_kit_e2e` tests end-to-end `usb create` + `join --invite-file` +
 approval + expiry/use-cap + revocation + privacy. `python3 tests/test_launcher_scripts.py` tests
 `make_kit.sh`, `install.sh`, `uninstall.sh`, `install.ps1`, and `uninstall.ps1` (v0 and v1 flows).
-scripts were run by hand from a stick on Windows 11 on 2026-11-09: `install.ps1` joined the worker, and `uninstall.ps1` stopped it.
+The scripts were run by hand from a stick on Windows 11 on 2026-11-09: `install.ps1` joined the worker, and `uninstall.ps1` stopped it.
 On 2026-11-10, a P2P-only trial kit made with `--no-autostart` passed under Windows PowerShell 5.1
 through `Install OxideSwarm.cmd` with no manual change, and from a stick on macOS.
