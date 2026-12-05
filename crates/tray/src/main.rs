@@ -324,7 +324,7 @@ fn run_join_cli(
     if let Some(usb_dir) = &cli.join_usb_dir {
         let sources = discover_usb_kit_sources(std::slice::from_ref(usb_dir));
         let res = match sources.first() {
-            Some(source) => run_join_from_usb_source(join_cfg, source),
+            Some(source) => run_join_from_usb_source(join_cfg, source, None),
             None => Err(format!(
                 "no valid `invite.oxs` or `join.token` found in {}",
                 usb_dir.display()

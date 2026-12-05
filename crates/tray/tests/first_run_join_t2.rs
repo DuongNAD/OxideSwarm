@@ -2,8 +2,8 @@
 
 use oxideswarm_tray::join::{
     detect_membership_in, discover_usb_kit_sources, run_join_from_usb_source, run_join_with_token,
-    JoinExecConfig, JoinInputError, JoinInputKind, RedactedToken, UsbKitSourceKind,
-    MAX_JOIN_TOKEN_BYTES,
+    JoinExecConfig, JoinInputError, JoinInputKind, RedactedPassphrase, RedactedToken,
+    UsbKitSourceKind, EXPLICIT_AUTH_ENV_VARS, MAX_JOIN_TOKEN_BYTES, MAX_PASSPHRASE_BYTES,
 };
 use std::fs;
 use std::io::Read;
@@ -24,11 +24,9 @@ fn fake_join_helper() {
         fs::write(args_file, args.join("\n")).expect("write args file");
     }
     let mut stdin_buf = String::new();
-    if mode != "invite_file_ok" {
-        let _ = std::io::stdin().read_to_string(&mut stdin_buf);
-        if let Ok(stdin_file) = std::env::var(FAKE_JOIN_STDIN_FILE_ENV) {
-            fs::write(stdin_file, &stdin_buf).expect("write stdin file");
-        }
+    let _ = std::io::stdin().read_to_string(&mut stdin_buf);
+    if let Ok(stdin_file) = std::env::var(FAKE_JOIN_STDIN_FILE_ENV) {
+        fs::write(stdin_file, &stdin_buf).expect("write stdin file");
     }
 
     match mode.as_str() {
@@ -43,6 +41,10 @@ fn fake_join_helper() {
             std::process::exit(0);
         }
         "invite_file_ok" => {
+            if stdin_buf.trim().is_empty() {
+                eprintln!("Failed to read USB kit passphrase: passphrase cannot be empty");
+                std::process::exit(1);
+            }
             let ox_home = PathBuf::from(
                 std::env::var("OXIDESWARM_HOME").expect("OXIDESWARM_HOME must be set"),
             );
@@ -52,7 +54,7 @@ fn fake_join_helper() {
             std::process::exit(0);
         }
         "echo_token_and_fail" => {
-            eprintln!("bad token echoed accidentally: {}", stdin_buf.trim());
+            eprintln!("bad secret echoed accidentally: {}", stdin_buf.trim());
             std::process::exit(2);
         }
         other => {
@@ -308,7 +310,8 @@ fn first_run_join_from_usb_source_handles_join_token_and_invite_oxs() {
     let tok_sources = discover_usb_kit_sources(std::slice::from_ref(&kit_tok_dir));
     assert_eq!(tok_sources.len(), 1);
     let cfg_tok = fake_join_exec_config(&ox_home_1, "write_secret_ok", &args_out, &stdin_out);
-    run_join_from_usb_source(&cfg_tok, &tok_sources[0]).expect("usb join.token should succeed");
+    run_join_from_usb_source(&cfg_tok, &tok_sources[0], None)
+        .expect("usb join.token should succeed");
     assert!(detect_membership_in(Some(&ox_home_1), &[], false).joined);
     assert!(!fs::read_to_string(&args_out)
         .unwrap()
@@ -321,10 +324,41 @@ fn first_run_join_from_usb_source_handles_join_token_and_invite_oxs() {
     let inv_sources = discover_usb_kit_sources(std::slice::from_ref(&kit_inv_dir));
     assert_eq!(inv_sources.len(), 1);
     assert_eq!(inv_sources[0].kind, UsbKitSourceKind::EncryptedInviteFile);
+    let pass_secret = "amber-cedar-falcon-quartz-9988";
+    let pass = RedactedPassphrase::parse(pass_secret).expect("valid passphrase");
+    assert!(!format!("{pass:?}").contains(pass_secret));
     let cfg_inv = fake_join_exec_config(&ox_home_2, "invite_file_ok", &args_out, &stdin_out);
-    run_join_from_usb_source(&cfg_inv, &inv_sources[0]).expect("usb invite.oxs should succeed");
+    run_join_from_usb_source(&cfg_inv, &inv_sources[0], Some(&pass))
+        .expect("usb invite.oxs should succeed");
     assert!(detect_membership_in(Some(&ox_home_2), &[], false).joined);
     let inv_argv = fs::read_to_string(&args_out).unwrap();
     assert!(inv_argv.contains("--invite-file"));
     assert!(inv_argv.contains("invite.oxs"));
+    assert!(
+        !inv_argv.contains(pass_secret),
+        "passphrase leaked into child argv: {inv_argv}"
+    );
+    assert_eq!(fs::read_to_string(&stdin_out).unwrap().trim(), pass_secret);
+
+    // Accidental passphrase echo on stderr must be scrubbed before returning an error.
+    let fail_inv = fake_join_exec_config(&ox_home_2, "echo_token_and_fail", &args_out, &stdin_out);
+    let err = run_join_from_usb_source(&fail_inv, &inv_sources[0], Some(&pass)).unwrap_err();
+    assert!(
+        !err.contains(pass_secret),
+        "passphrase leaked into error message: {err}"
+    );
+    assert!(err.contains("<redacted>"));
+
+    // Passphrase validation rejects empty, multiline, and oversized inputs without echoing.
+    assert!(RedactedPassphrase::parse("").is_err());
+    assert!(RedactedPassphrase::parse("line1\nline2").is_err());
+    let huge = "p".repeat(MAX_PASSPHRASE_BYTES + 1);
+    let huge_err = RedactedPassphrase::parse(&huge).unwrap_err();
+    assert!(!huge_err.contains("pppp"));
+
+    // Explicit auth env var list matches the real CLI (`OXIDESWARM_SECRET[_FILE]`).
+    assert_eq!(
+        EXPLICIT_AUTH_ENV_VARS,
+        &["OXIDESWARM_SECRET", "OXIDESWARM_SECRET_FILE"]
+    );
 }

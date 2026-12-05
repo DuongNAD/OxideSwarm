@@ -4,7 +4,8 @@ use crate::control::ControlClient;
 use crate::fullscreen::{probe_fullscreen, FullscreenAction, FullscreenGuard};
 use crate::join::{
     default_usb_mount_roots, detect_membership_in, discover_usb_kit_sources,
-    prompt_hidden_token_dialog, run_join_from_usb_source, run_join_with_token, JoinExecConfig,
+    prompt_hidden_passphrase_dialog, prompt_hidden_token_dialog, run_join_from_usb_source,
+    run_join_with_token, JoinExecConfig, UsbKitSourceKind,
 };
 use crate::launchd::LaunchdConfig;
 use crate::state::{
@@ -286,17 +287,40 @@ impl<'a> BackendState<'a> {
                     };
                     let sources = discover_usb_kit_sources(&roots);
                     match sources.first() {
-                        Some(source) => match run_join_from_usb_source(join_cfg, source) {
-                            Ok(outcome) => {
-                                tracing::info!(
-                                    "joined cluster from USB kit ({:?}): {}",
-                                    outcome.kind,
-                                    outcome.summary
-                                );
-                                self.activate_after_join();
+                        Some(source) => {
+                            let res = match source.kind {
+                                UsbKitSourceKind::EncryptedInviteFile => {
+                                    match prompt_hidden_passphrase_dialog() {
+                                        Ok(Some(pass)) => {
+                                            Some(run_join_from_usb_source(join_cfg, source, Some(&pass)))
+                                        }
+                                        Ok(None) => {
+                                            tracing::debug!(
+                                                "USB setup kit passphrase dialog cancelled by user"
+                                            );
+                                            None
+                                        }
+                                        Err(err) => Some(Err(err)),
+                                    }
+                                }
+                                UsbKitSourceKind::JoinTokenFile => {
+                                    Some(run_join_from_usb_source(join_cfg, source, None))
+                                }
+                            };
+                            if let Some(outcome_res) = res {
+                                match outcome_res {
+                                    Ok(outcome) => {
+                                        tracing::info!(
+                                            "joined cluster from USB kit ({:?}): {}",
+                                            outcome.kind,
+                                            outcome.summary
+                                        );
+                                        self.activate_after_join();
+                                    }
+                                    Err(err) => tracing::warn!("USB kit join failed: {err}"),
+                                }
                             }
-                            Err(err) => tracing::warn!("USB kit join failed: {err}"),
-                        },
+                        }
                         None => tracing::warn!(
                             "no USB setup kit (`invite.oxs` or `join.token`) found on mounted drives"
                         ),

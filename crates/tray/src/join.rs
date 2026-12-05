@@ -20,6 +20,8 @@ pub const INVITE_TOKEN_PREFIX: &str = "oxs1-invite:";
 pub const MAX_JOIN_TOKEN_BYTES: usize = 8 * 1024;
 /// Maximum accepted size of an encrypted USB setup kit invite (`invite.oxs`).
 pub const MAX_INVITE_FILE_BYTES: u64 = 64 * 1024;
+/// Maximum accepted length of a USB setup kit passphrase (matches `read_invite_passphrase` in `crates/cli/src/join.rs`).
+pub const MAX_PASSPHRASE_BYTES: usize = 1024;
 
 /// Classification of a validated secret join credential.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -124,14 +126,72 @@ impl Drop for RedactedToken {
     }
 }
 
-/// Replaces any accidental occurrence of `token` in text with `<redacted>`.
-pub fn scrub_token(text: &str, token: &RedactedToken) -> String {
-    let secret = token.expose_for_stdin();
+/// In-memory holder for a USB setup kit passphrase that never formats its contents
+/// and zeroes its byte buffer on drop.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RedactedPassphrase {
+    inner: String,
+}
+
+impl RedactedPassphrase {
+    /// Validates and wraps a single-line passphrase (stripping trailing CR/LF).
+    ///
+    /// Error messages never echo any character of the candidate passphrase.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let stripped = raw.trim_end_matches(['\r', '\n']);
+        if stripped.is_empty() {
+            return Err("USB kit passphrase cannot be empty".to_string());
+        }
+        if stripped.len() > MAX_PASSPHRASE_BYTES {
+            return Err(format!(
+                "USB kit passphrase exceeds the {MAX_PASSPHRASE_BYTES}-byte maximum"
+            ));
+        }
+        if stripped.contains('\n') || stripped.contains('\r') {
+            return Err("USB kit passphrase must be a single line".to_string());
+        }
+        Ok(Self {
+            inner: stripped.to_string(),
+        })
+    }
+
+    pub(crate) fn expose_for_stdin(&self) -> &str {
+        &self.inner
+    }
+}
+
+impl fmt::Debug for RedactedPassphrase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RedactedPassphrase")
+            .field("value", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for RedactedPassphrase {
+    fn drop(&mut self) {
+        let mut bytes = std::mem::take(&mut self.inner).into_bytes();
+        bytes.fill(0);
+        std::hint::black_box(&bytes);
+    }
+}
+
+fn scrub_secret(text: &str, secret: &str) -> String {
     if secret.is_empty() {
         text.to_string()
     } else {
         text.replace(secret, "<redacted>")
     }
+}
+
+/// Replaces any accidental occurrence of `token` in text with `<redacted>`.
+pub fn scrub_token(text: &str, token: &RedactedToken) -> String {
+    scrub_secret(text, token.expose_for_stdin())
+}
+
+/// Replaces any accidental occurrence of `passphrase` in text with `<redacted>`.
+pub fn scrub_passphrase(text: &str, passphrase: &RedactedPassphrase) -> String {
+    scrub_secret(text, passphrase.expose_for_stdin())
 }
 
 /// Whether this machine already holds local cluster membership credentials.
@@ -161,8 +221,11 @@ fn worker_args_supply_explicit_auth(worker_args: &[String]) -> bool {
     })
 }
 
+/// Process environment variables recognized by `oxideswarm` as explicit cluster secret overrides.
+pub const EXPLICIT_AUTH_ENV_VARS: &[&str] = &["OXIDESWARM_SECRET", "OXIDESWARM_SECRET_FILE"];
+
 fn env_supplies_explicit_auth() -> bool {
-    ["RUSTY_GRID_SECRET", "RUSTY_GRID_SECRET_FILE"]
+    EXPLICIT_AUTH_ENV_VARS
         .iter()
         .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
 }
@@ -468,6 +531,53 @@ text returned of result"#;
     }
 }
 
+/// Prompts the user on macOS for a USB setup kit passphrase via a hidden-answer native dialog.
+///
+/// The static AppleScript never interpolates runtime values, and stdout is wiped after parsing.
+/// Returns `Ok(None)` when the user cancels the dialog.
+pub fn prompt_hidden_passphrase_dialog() -> Result<Option<RedactedPassphrase>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        const SCRIPT: &str = r#"display dialog "Enter the passphrase to unlock the OxideSwarm USB setup kit (invite.oxs):" default answer "" with title "Unlock USB Setup Kit" with hidden answer buttons {"Cancel", "Unlock"} default button "Unlock"
+text returned of result"#;
+        let out = Command::new("osascript")
+            .args(["-e", SCRIPT])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|e| format!("failed to launch macOS passphrase prompt: {e}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if stderr.contains("-128") || stderr.to_ascii_lowercase().contains("cancel") {
+                return Ok(None);
+            }
+            return Err("USB kit passphrase prompt was cancelled or unavailable".to_string());
+        }
+        let mut raw_bytes = out.stdout;
+        let parsed = match String::from_utf8(raw_bytes.clone()) {
+            Ok(mut text) => {
+                let res = RedactedPassphrase::parse(&text);
+                let mut wipe = std::mem::take(&mut text).into_bytes();
+                wipe.fill(0);
+                std::hint::black_box(&wipe);
+                res
+            }
+            Err(_) => Err("USB kit passphrase must be valid UTF-8".to_string()),
+        };
+        raw_bytes.fill(0);
+        std::hint::black_box(&raw_bytes);
+        parsed.map(Some)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err(
+            "interactive hidden passphrase dialog is currently available on macOS; run `oxideswarm join --invite-file <path>` in a terminal"
+                .to_string(),
+        )
+    }
+}
+
 /// Runs `oxideswarm join` piping `token` strictly over `stdin`, never argv, and scrubbing any
 /// accidental secret echo from stdout/stderr before returning.
 pub fn run_join_with_token(
@@ -531,9 +641,14 @@ pub fn run_join_with_token(
 }
 
 /// Runs `oxideswarm join --invite-file <path>` for an encrypted USB setup kit `invite.oxs`.
+///
+/// When `passphrase` is `Some`, it is piped strictly over child `stdin` (never argv) and scrubbed
+/// from any child stdout/stderr output. When `None`, the child inherits `stdin` so interactive or
+/// piped CLI invocations can supply the passphrase directly to `oxideswarm join --invite-file`.
 pub fn run_join_with_invite_file(
     cfg: &JoinExecConfig,
     invite_path: &Path,
+    passphrase: Option<&RedactedPassphrase>,
 ) -> Result<JoinOutcome, String> {
     let meta = fs::symlink_metadata(invite_path).map_err(|e| {
         format!(
@@ -556,18 +671,60 @@ pub fn run_join_with_invite_file(
     }
 
     let mut cmd = build_join_command(cfg, Some(invite_path));
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
-    let output = cmd.output().map_err(|e| {
-        format!(
-            "failed to launch `{}` for USB invite join: {e}",
-            cfg.cli_bin.display()
-        )
-    })?;
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let output = if let Some(pass) = passphrase {
+        cmd.stdin(Stdio::piped());
+        let mut child = cmd.spawn().map_err(|e| {
+            format!(
+                "failed to launch `{}` for USB invite join: {e}",
+                cfg.cli_bin.display()
+            )
+        })?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let mut write_err = None;
+            if let Err(err) = stdin
+                .write_all(pass.expose_for_stdin().as_bytes())
+                .and_then(|()| stdin.write_all(b"\n"))
+                .and_then(|()| stdin.flush())
+            {
+                write_err = Some(err);
+            }
+            drop(stdin);
+            if let Some(err) = write_err {
+                let _ = child.wait();
+                return Err(format!(
+                    "failed writing USB kit passphrase to child stdin: {err}"
+                ));
+            }
+        }
+        child
+            .wait_with_output()
+            .map_err(|e| format!("failed waiting for USB invite join child process: {e}"))?
+    } else {
+        cmd.stdin(Stdio::inherit());
+        cmd.output().map_err(|e| {
+            format!(
+                "failed to launch `{}` for USB invite join: {e}",
+                cfg.cli_bin.display()
+            )
+        })?
+    };
+
+    let raw_stdout = String::from_utf8_lossy(&output.stdout);
+    let raw_stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = match passphrase {
+        Some(pass) => scrub_passphrase(&raw_stdout, pass),
+        None => raw_stdout.into_owned(),
+    }
+    .trim()
+    .to_string();
+    let stderr = match passphrase {
+        Some(pass) => scrub_passphrase(&raw_stderr, pass),
+        None => raw_stderr.into_owned(),
+    }
+    .trim()
+    .to_string();
 
     if output.status.success() {
         Ok(JoinOutcome {
@@ -595,9 +752,12 @@ pub fn run_join_with_invite_file(
 pub fn run_join_from_usb_source(
     cfg: &JoinExecConfig,
     source: &UsbKitSource,
+    passphrase: Option<&RedactedPassphrase>,
 ) -> Result<JoinOutcome, String> {
     match source.kind {
-        UsbKitSourceKind::EncryptedInviteFile => run_join_with_invite_file(cfg, &source.path),
+        UsbKitSourceKind::EncryptedInviteFile => {
+            run_join_with_invite_file(cfg, &source.path, passphrase)
+        }
         UsbKitSourceKind::JoinTokenFile => {
             let (token, _) = read_join_token_file(&source.path)?;
             let mut outcome = run_join_with_token(cfg, &token)?;
