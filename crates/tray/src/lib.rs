@@ -4,6 +4,7 @@
 
 pub mod control;
 pub mod fullscreen;
+pub mod launchd;
 pub mod platform;
 pub mod state;
 pub mod supervisor;
