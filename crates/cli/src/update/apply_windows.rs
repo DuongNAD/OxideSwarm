@@ -482,6 +482,7 @@ trait WindowsRestartBackend {
     fn query_service(&self, service_name: &str) -> ScServiceState;
     fn restart_service(&self, service_name: &str) -> ServiceRestartOutcome;
     fn state_dir(&self) -> Option<PathBuf>;
+    fn oxctl_ports(&self) -> (String, String);
     fn inspect_tracked_process(&self, pid: u32) -> Option<TrackedProcessInfo>;
     fn run_oxctl(
         &self,
@@ -600,6 +601,20 @@ impl WindowsRestartBackend for OsRestartBackend {
         std::env::var_os("USERPROFILE")
             .filter(|v| !v.is_empty())
             .map(|profile| PathBuf::from(profile).join(".oxideswarm"))
+    }
+
+    fn oxctl_ports(&self) -> (String, String) {
+        let cluster = std::env::var("OXIDESWARM_CLUSTER_PORT")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "8088".to_string());
+        let dashboard = std::env::var("OXIDESWARM_DASHBOARD_PORT")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "8080".to_string());
+        (cluster, dashboard)
     }
 
     fn inspect_tracked_process(&self, pid: u32) -> Option<TrackedProcessInfo> {
@@ -725,18 +740,23 @@ fn maybe_restart_with_backend<B: WindowsRestartBackend>(
         let master_proc = read_live_tracked_role(&run_dir, "master", backend);
         let worker_proc = read_live_tracked_role(&run_dir, "worker", backend);
         let oxctl_path = find_oxctl_script(current_exe);
+        let (cluster_port, dashboard_port) = backend.oxctl_ports();
 
-        let target = if let Some(info) = master_proc {
-            Some(("master", info, worker_proc.is_some()))
+        let target = if let Some(master_info) = master_proc {
+            Some(("master", master_info, worker_proc))
         } else {
-            worker_proc.map(|info| ("worker", info, true))
+            worker_proc.map(|worker_info| ("worker", worker_info, None))
         };
 
-        if let Some((role, info, worker_also_running)) = target {
+        if let Some((role, info, colocated_worker)) = target {
             if let Some(oxctl) = oxctl_path {
-                if let Some(start_args) =
-                    parse_oxctl_restart_args(role, &info.args, worker_also_running)
-                {
+                if let Some(start_args) = parse_oxctl_restart_args(
+                    role,
+                    &info.args,
+                    colocated_worker.as_ref().map(|w| w.args.as_slice()),
+                    &cluster_port,
+                    &dashboard_port,
+                ) {
                     let stop_args = vec!["stop".to_string(), role.to_string()];
                     if backend.run_oxctl(&oxctl, current_exe, &stop_args).is_ok()
                         && backend.run_oxctl(&oxctl, current_exe, &start_args).is_ok()
@@ -828,15 +848,68 @@ fn is_safe_oxctl_param_value(val: &str) -> bool {
             .any(|c| c.is_control() || matches!(c, '"' | '\'' | '`' | '$' | ';' | '|' | '&'))
 }
 
+/// Validates a co-located worker's argv launched by `oxctl.ps1 start master` and extracts its
+/// `-WorkerName` (if set). Returns `None` if the worker carries custom flags (such as `--gpu` or
+/// `--isolation`) or points at a non-local master so we fall back to `ManualHint` instead of
+/// dropping those options.
+fn parse_oxctl_colocated_worker_name(
+    worker_argv: &[String],
+    expected_cluster_port: &str,
+) -> Option<Option<String>> {
+    if worker_argv.len() < 2 || worker_argv[1] != "worker" {
+        return None;
+    }
+    let expected_master = format!("127.0.0.1:{expected_cluster_port}");
+    let mut saw_local_master = false;
+    let mut worker_name: Option<String> = None;
+    let rest = &worker_argv[2..];
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--master" => {
+                let val = rest.get(i + 1)?;
+                if val != &expected_master {
+                    return None;
+                }
+                saw_local_master = true;
+                i += 2;
+            }
+            "--name" => {
+                let val = rest.get(i + 1)?;
+                if !is_safe_oxctl_param_value(val) {
+                    return None;
+                }
+                worker_name = Some(val.clone());
+                i += 2;
+            }
+            "--secret-file" => {
+                let val = rest.get(i + 1)?;
+                if !is_safe_oxctl_param_value(val) {
+                    return None;
+                }
+                i += 2;
+            }
+            _ => return None,
+        }
+    }
+    if !saw_local_master {
+        return None;
+    }
+    Some(worker_name)
+}
+
 /// Reconstructs safe `oxctl.ps1 start <role> ...` arguments from a tracked process's argv.
 ///
-/// Returns `None` whenever unrecognized or custom flags are present so we never silently drop a
-/// user's `-ExtraArgs`, `-MasterAddr`, or custom configuration; the caller then emits an exact
-/// [`RestartAction::ManualHint`].
+/// Returns `None` whenever unrecognized/custom flags, non-matching `OXIDESWARM_CLUSTER_PORT` /
+/// `OXIDESWARM_DASHBOARD_PORT` bindings, or custom co-located worker flags are present so we never
+/// silently drop a user's `-ExtraArgs`, ports, or custom configuration; the caller then emits an
+/// exact [`RestartAction::ManualHint`].
 fn parse_oxctl_restart_args(
     role: &str,
     argv: &[String],
-    worker_also_running: bool,
+    colocated_worker_argv: Option<&[String]>,
+    expected_cluster_port: &str,
+    expected_dashboard_port: &str,
 ) -> Option<Vec<String>> {
     // argv[0] is the executable path; argv[1] must be the subcommand matching `role`.
     if argv.len() < 2 || argv[1] != role {
@@ -894,6 +967,9 @@ fn parse_oxctl_restart_args(
             Some(out)
         }
         "master" => {
+            let expected_listen = format!("0.0.0.0:{expected_cluster_port}");
+            let expected_dash_local = format!("127.0.0.1:{expected_dashboard_port}");
+            let expected_dash_lan = format!("0.0.0.0:{expected_dashboard_port}");
             let mut dashboard_lan = false;
             let mut p2p = false;
             let mut secret_file: Option<String> = None;
@@ -902,18 +978,19 @@ fn parse_oxctl_restart_args(
                 match rest[i].as_str() {
                     "--listen" => {
                         let val = rest.get(i + 1)?;
-                        if !is_safe_oxctl_param_value(val) {
+                        if val != &expected_listen {
                             return None;
                         }
                         i += 2;
                     }
                     "--web-ui-addr" => {
                         let val = rest.get(i + 1)?;
-                        if !is_safe_oxctl_param_value(val) {
-                            return None;
-                        }
-                        if val.starts_with("0.0.0.0:") || val.starts_with("[::]:") {
+                        if val == &expected_dash_lan {
                             dashboard_lan = true;
+                        } else if val == &expected_dash_local {
+                            dashboard_lan = false;
+                        } else {
+                            return None;
                         }
                         i += 2;
                     }
@@ -939,6 +1016,13 @@ fn parse_oxctl_restart_args(
                     _ => return None,
                 }
             }
+            let colocated_worker_name = match colocated_worker_argv {
+                Some(w_argv) => Some(parse_oxctl_colocated_worker_name(
+                    w_argv,
+                    expected_cluster_port,
+                )?),
+                None => None,
+            };
             let mut out = vec!["start".to_string(), "master".to_string()];
             if dashboard_lan {
                 out.push("-DashboardLan".to_string());
@@ -946,8 +1030,13 @@ fn parse_oxctl_restart_args(
             if p2p {
                 out.push("-P2p".to_string());
             }
-            if !worker_also_running {
-                out.push("-NoWorker".to_string());
+            match colocated_worker_name {
+                None => out.push("-NoWorker".to_string()),
+                Some(Some(wname)) => {
+                    out.push("-WorkerName".to_string());
+                    out.push(wname);
+                }
+                Some(None) => {}
             }
             if let Some(s) = secret_file {
                 out.push("-SecretFile".to_string());
@@ -972,6 +1061,7 @@ mod tests {
         service_state: ScServiceState,
         service_outcome: Option<ServiceRestartOutcome>,
         state_dir: Option<PathBuf>,
+        oxctl_ports: Option<(String, String)>,
         processes: HashMap<u32, TrackedProcessInfo>,
         oxctl_calls: RefCell<Vec<Vec<String>>>,
         oxctl_fail: bool,
@@ -990,6 +1080,12 @@ mod tests {
 
         fn state_dir(&self) -> Option<PathBuf> {
             self.state_dir.clone()
+        }
+
+        fn oxctl_ports(&self) -> (String, String) {
+            self.oxctl_ports
+                .clone()
+                .unwrap_or_else(|| ("8088".to_string(), "8080".to_string()))
         }
 
         fn inspect_tracked_process(&self, pid: u32) -> Option<TrackedProcessInfo> {
@@ -1076,7 +1172,7 @@ mod tests {
         .map(String::from)
         .collect();
         assert_eq!(
-            parse_oxctl_restart_args("worker", &worker_argv, true),
+            parse_oxctl_restart_args("worker", &worker_argv, None, "8088", "8080"),
             Some(vec![
                 "start".into(),
                 "worker".into(),
@@ -1093,7 +1189,7 @@ mod tests {
         let mut custom_worker = worker_argv.clone();
         custom_worker.push("--gpu".into());
         assert_eq!(
-            parse_oxctl_restart_args("worker", &custom_worker, true),
+            parse_oxctl_restart_args("worker", &custom_worker, None, "8088", "8080"),
             None
         );
 
@@ -1102,12 +1198,18 @@ mod tests {
             .into_iter()
             .map(String::from)
             .collect();
-        assert_eq!(parse_oxctl_restart_args("worker", &bad_worker, true), None);
+        assert_eq!(
+            parse_oxctl_restart_args("worker", &bad_worker, None, "8088", "8080"),
+            None
+        );
         let dash_worker: Vec<String> = vec!["oxideswarm.exe", "worker", "--name", "-Force"]
             .into_iter()
             .map(String::from)
             .collect();
-        assert_eq!(parse_oxctl_restart_args("worker", &dash_worker, true), None);
+        assert_eq!(
+            parse_oxctl_restart_args("worker", &dash_worker, None, "8088", "8080"),
+            None
+        );
 
         // Master without local worker adds `-NoWorker` and preserves `-DashboardLan` + `-P2p`.
         let master_argv: Vec<String> = vec![
@@ -1125,7 +1227,7 @@ mod tests {
         .map(String::from)
         .collect();
         assert_eq!(
-            parse_oxctl_restart_args("master", &master_argv, false),
+            parse_oxctl_restart_args("master", &master_argv, None, "8088", "8080"),
             Some(vec![
                 "start".into(),
                 "master".into(),
@@ -1133,6 +1235,64 @@ mod tests {
                 "-P2p".into(),
                 "-NoWorker".into(),
             ])
+        );
+
+        // Master on a non-default port when env still expects 8088/8080 must fall back to ManualHint
+        // instead of silently resetting ports back to 8088/8080.
+        let custom_port_master: Vec<String> = vec![
+            "oxideswarm.exe",
+            "master",
+            "--listen",
+            "0.0.0.0:18088",
+            "--web-ui-addr",
+            "127.0.0.1:18080",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(
+            parse_oxctl_restart_args("master", &custom_port_master, None, "8088", "8080"),
+            None
+        );
+        assert_eq!(
+            parse_oxctl_restart_args("master", &custom_port_master, None, "18088", "18080"),
+            Some(vec!["start".into(), "master".into(), "-NoWorker".into()])
+        );
+
+        // Co-located local worker preserves `-WorkerName`, and refuses custom extra flags (`--gpu`).
+        let colocated_ok: Vec<String> = vec![
+            "oxideswarm.exe",
+            "worker",
+            "--master",
+            "127.0.0.1:8088",
+            "--name",
+            "desk-local-w1",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(
+            parse_oxctl_restart_args("master", &master_argv, Some(&colocated_ok), "8088", "8080"),
+            Some(vec![
+                "start".into(),
+                "master".into(),
+                "-DashboardLan".into(),
+                "-P2p".into(),
+                "-WorkerName".into(),
+                "desk-local-w1".into(),
+            ])
+        );
+        let mut colocated_custom = colocated_ok.clone();
+        colocated_custom.push("--gpu".into());
+        assert_eq!(
+            parse_oxctl_restart_args(
+                "master",
+                &master_argv,
+                Some(&colocated_custom),
+                "8088",
+                "8080"
+            ),
+            None
         );
     }
 
