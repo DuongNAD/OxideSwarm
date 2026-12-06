@@ -756,12 +756,21 @@ where
                 "chunked download exceeds limit ({max_bytes} bytes)"
             )));
         }
-        let needed = chunk_size
-            .checked_add(2)
-            .ok_or_else(|| UpdateError::Verify("HTTP chunk size overflow".into()))?;
-        while raw.len() < needed {
+
+        // Stream chunk payload incrementally so large single chunks never buffer unbounded RAM.
+        let mut remaining = chunk_size;
+        while remaining > 0 {
+            if !raw.is_empty() {
+                let take = raw.len().min(remaining);
+                on_chunk(&raw[..take])?;
+                raw.drain(..take);
+                remaining -= take;
+                total += take;
+                continue;
+            }
+            let want = remaining.min(tmp.len());
             let n = stream
-                .read(&mut tmp)
+                .read(&mut tmp[..want])
                 .await
                 .map_err(|e| UpdateError::Network(format!("chunked body read failed: {e}")))?;
             if n == 0 {
@@ -769,14 +778,26 @@ where
                     "unexpected EOF inside HTTP chunk payload".into(),
                 ));
             }
+            on_chunk(&tmp[..n])?;
+            remaining -= n;
+            total += n;
+        }
+        while raw.len() < 2 {
+            let n = stream
+                .read(&mut tmp)
+                .await
+                .map_err(|e| UpdateError::Network(format!("chunked trailer read failed: {e}")))?;
+            if n == 0 {
+                return Err(UpdateError::Network(
+                    "unexpected EOF awaiting CRLF after HTTP chunk".into(),
+                ));
+            }
             raw.extend_from_slice(&tmp[..n]);
         }
-        if &raw[chunk_size..chunk_size + 2] != b"\r\n" {
+        if &raw[..2] != b"\r\n" {
             return Err(UpdateError::Network("missing CRLF after HTTP chunk".into()));
         }
-        on_chunk(&raw[..chunk_size])?;
-        total += chunk_size;
-        raw.drain(..needed);
+        raw.drain(..2);
     }
 }
 

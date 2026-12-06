@@ -477,18 +477,37 @@ fn create_private_staging_dir() -> Result<StagingDir, UpdateError> {
         let _ = write!(&mut hex, "{b:02x}");
     }
     let path = std::env::temp_dir().join(format!("oxideswarm-update-{}-{hex}", std::process::id()));
-    let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .map_err(|e| {
+                UpdateError::General(format!(
+                    "failed creating private staging directory '{}': {e}",
+                    path.display()
+                ))
+            })?;
     }
-    builder.create(&path).map_err(|e| {
-        UpdateError::General(format!(
-            "failed creating private staging directory '{}': {e}",
-            path.display()
-        ))
-    })?;
+    #[cfg(windows)]
+    {
+        rusty_grid_core::private_file::create_private_dir_all(&path).map_err(|e| {
+            UpdateError::General(format!(
+                "failed creating private staging directory '{}': {e}",
+                path.display()
+            ))
+        })?;
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        std::fs::DirBuilder::new().create(&path).map_err(|e| {
+            UpdateError::General(format!(
+                "failed creating private staging directory '{}': {e}",
+                path.display()
+            ))
+        })?;
+    }
     Ok(StagingDir(path))
 }
 
