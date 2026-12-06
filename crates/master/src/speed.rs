@@ -807,4 +807,59 @@ mod tests {
         assert_eq!(format_speed_factor(1.22), "1.22");
         assert_eq!(format_speed_factor(2.0), "2.0");
     }
+
+    #[test]
+    fn speed_book_task_key_non_empty_three_worker_factors_and_format_guards() {
+        // TaskKey::for_task must reflect the task spec (not return a constant default).
+        let t_a = Task::new(
+            TaskSpec::new_command("echo", vec!["alpha".into()]),
+            TaskRequirements::default(),
+        );
+        let t_b = Task::new(
+            TaskSpec::new_command("echo", vec!["beta".into()]),
+            TaskRequirements::default(),
+        );
+        assert_eq!(TaskKey::for_task(&t_a), TaskKey::of(&t_a.spec));
+        assert_ne!(TaskKey::for_task(&t_a), TaskKey::for_task(&t_b));
+
+        // is_empty transitions from true -> false once a sample is stored.
+        let mut sb = SpeedBook::new();
+        assert!(sb.is_empty());
+        let w1 = Uuid::new_v4();
+        let w2 = Uuid::new_v4();
+        let w3 = Uuid::new_v4();
+        let w_zero = Uuid::new_v4();
+        let key = TaskKey::for_task(&t_a);
+        assert!(sb.record_sample(w1, key, 100, 60));
+        assert!(!sb.is_empty());
+        assert!(sb.record_sample(w2, key, 200, 60));
+        assert!(sb.record_sample(w3, key, 400, 60));
+
+        // Three active workers (> 2) must still compute relative speed factors, and any
+        // defensive zero-avg_ms entry must be ignored instead of poisoning fastest_ms.
+        let bucket = Arc::make_mut(sb.buckets.get_mut(&key).unwrap());
+        bucket.workers.insert(
+            w_zero,
+            SpeedEntry {
+                avg_ms: 0.0,
+                samples: 1,
+                last_sample: Instant::now(),
+                seq: 0,
+            },
+        );
+        let active: HashSet<Uuid> = [w1, w2, w3, w_zero].into_iter().collect();
+        let factors = sb.relative_speed_factors(&active);
+        assert_eq!(factors.len(), 3);
+        assert!((factors[&w1] - 1.0).abs() < 1e-9);
+        assert!((factors[&w2] - 2.0).abs() < 1e-9);
+        assert!((factors[&w3] - 4.0).abs() < 1e-9);
+        assert!(!factors.contains_key(&w_zero));
+
+        // format_speed_factor falls back to "1.0" for non-finite and non-positive factors.
+        assert_eq!(format_speed_factor(f64::NAN), "1.0");
+        assert_eq!(format_speed_factor(f64::INFINITY), "1.0");
+        assert_eq!(format_speed_factor(f64::NEG_INFINITY), "1.0");
+        assert_eq!(format_speed_factor(0.0), "1.0");
+        assert_eq!(format_speed_factor(-2.5), "1.0");
+    }
 }
