@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 - Windows AppContainer ACL manifest concurrency (`crates/worker/src/isolation/windows/acl.rs`, `BUG-47`): `record_acl_grant` and `record_sddl_restore` now serialize reads, case-insensitive deduplication, trailing-newline checks, and single-buffer appends to `windows_acl_grants.txt` under an exclusive `File::lock()`, preventing concurrent workers sharing `OXIDESWARM_HOME` from interleaving `writeln!` writes into glued unrevocable paths or duplicate `SDDL|` entries.
+- Core lease & discovery timestamps (`crates/core/src/arbitrage.rs`, `discovery.rs`, `mode.rs`, `D6`): `MasterLeaseTicket::new` and `MasterLeaseTicket::issue` convert `Duration::as_millis()` with `u64::try_from(...).unwrap_or(u64::MAX)` and use `saturating_add` for `expires_at_epoch_ms`; rendezvous auth/lease verification uses `now.saturating_add(max_skew_secs)`; discovery beacons/leases and `ModeExecutionResult::new` clamp `Utc::now().timestamp()` with `u64::try_from(...).unwrap_or(0)` instead of unchecked `i64 as u64`.
 
 ## [0.4.8] - 2026-12-06
 
