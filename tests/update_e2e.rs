@@ -352,3 +352,314 @@ async fn update_cli_binary_check_and_non_interactive_guards() {
         .expect("run oxideswarm update without --yes");
     assert_eq!(out_no_yes.status.code(), Some(1));
 }
+
+#[cfg(windows)]
+fn build_test_windows_exe(version: &str) -> Vec<u8> {
+    let build_dir = tempfile::tempdir().expect("tempdir for test PE helper");
+    let src_path = build_dir.path().join("fake_oxideswarm.rs");
+    let exe_path = build_dir.path().join("fake_oxideswarm.exe");
+    let src = format!(
+        r#"use std::io::{{self, BufRead, Write}};
+fn main() {{
+    let mut args = std::env::args().skip(1);
+    match args.next().as_deref() {{
+        Some("--version") => println!("rusty-grid {version}"),
+        Some("--hold-lock") => {{
+            println!("LOCKED");
+            let _ = io::stdout().flush();
+            let mut line = String::new();
+            let _ = io::stdin().lock().read_line(&mut line);
+        }}
+        _ => println!("rusty-grid {version}"),
+    }}
+}}
+"#
+    );
+    std::fs::write(&src_path, src).expect("write fake helper .rs");
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let out = std::process::Command::new(rustc)
+        .arg(&src_path)
+        .arg("--edition=2021")
+        .arg("-o")
+        .arg(&exe_path)
+        .output()
+        .expect("invoke rustc to build fake Windows PE helper");
+    assert!(
+        out.status.success(),
+        "rustc failed building fake helper: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    std::fs::read(&exe_path).expect("read compiled fake PE helper")
+}
+
+#[cfg(windows)]
+struct HeldLockChild(Option<std::process::Child>);
+
+#[cfg(windows)]
+impl HeldLockChild {
+    fn is_running(&mut self) -> bool {
+        self.0
+            .as_mut()
+            .and_then(|c| c.try_wait().ok())
+            .is_some_and(|st| st.is_none())
+    }
+
+    fn release(mut self) {
+        if let Some(mut child) = self.0.take() {
+            drop(child.stdin.take());
+            let status = child.wait().expect("wait for held child to exit");
+            assert!(status.success(), "held child exited with {status}");
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HeldLockChild {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            drop(child.stdin.take());
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[cfg(windows)]
+fn spawn_holding_lock(exe_path: &std::path::Path) -> HeldLockChild {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let mut child = std::process::Command::new(exe_path)
+        .arg("--hold-lock")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn running Windows exe to hold image lock");
+    let stdout = child.stdout.take().expect("piped stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .expect("read LOCKED readiness marker");
+    assert_eq!(
+        line.trim(),
+        "LOCKED",
+        "helper process did not report LOCKED"
+    );
+    HeldLockChild(Some(child))
+}
+
+#[cfg(windows)]
+fn create_ntfs_junction(link: &std::path::Path, target: &std::path::Path) {
+    let out = std::process::Command::new("cmd.exe")
+        .args(["/C", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()
+        .expect("run cmd.exe mklink /J");
+    assert!(
+        out.status.success(),
+        "mklink /J failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn update_windows_applies_verified_swap_while_running_and_rolls_back_cleanly() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let exe_path = dir.path().join("oxideswarm.exe");
+
+    let v048 = build_test_windows_exe("0.4.8");
+    let v999 = build_test_windows_exe("9.9.9");
+    let v9910 = build_test_windows_exe("9.9.10");
+    std::fs::write(&exe_path, &v048).expect("write initial 0.4.8 PE binary");
+
+    // 1. Lock the running 0.4.8 executable image and verify direct overwrite is blocked by Windows.
+    let mut proc_048 = spawn_holding_lock(&exe_path);
+    assert!(
+        std::fs::write(&exe_path, b"should-fail").is_err(),
+        "running Windows .exe must refuse direct overwrite"
+    );
+
+    let mut cfg1 = FakeReleaseConfig::for_host("9.9.9", v999.clone());
+    cfg1.fault = FaultMode::SameHostRedirect;
+    cfg1.hex_signature = true;
+    let srv1 = FakeReleaseServer::start(cfg1).await;
+
+    let (report1, code1) = run_update_with_options(UpdateOptions {
+        args: base_args(),
+        current_version: "0.4.8".into(),
+        current_exe: Some(exe_path.clone()),
+        base_url_override: Some(srv1.base_url()),
+        pubkey_override: Some(srv1.pubkey()),
+    })
+    .await
+    .expect("Windows swap of actively running .exe should succeed");
+    assert_eq!(code1, 0);
+    assert_eq!(report1.action, "updated");
+
+    let prev_path = dir.path().join("oxideswarm.exe.previous");
+    assert!(prev_path.exists(), ".previous backup must exist");
+    assert_eq!(std::fs::read(&prev_path).unwrap(), v048);
+    assert!(
+        proc_048.is_running(),
+        "original 0.4.8 process should still be alive while running from .previous"
+    );
+
+    let out_999 = std::process::Command::new(&exe_path)
+        .arg("--version")
+        .output()
+        .expect("run updated 9.9.9 binary");
+    assert!(out_999.status.success());
+    assert!(
+        String::from_utf8_lossy(&out_999.stdout).contains("9.9.9"),
+        "expected 9.9.9, got {}",
+        String::from_utf8_lossy(&out_999.stdout)
+    );
+
+    // 2. Double update while BOTH .previous (0.4.8) AND current (9.9.9) are actively running/locked.
+    let mut proc_999 = spawn_holding_lock(&exe_path);
+    let srv2 = FakeReleaseServer::start(FakeReleaseConfig::for_host("9.9.10", v9910.clone())).await;
+    let (report2, code2) = run_update_with_options(UpdateOptions {
+        args: base_args(),
+        current_version: "9.9.9".into(),
+        current_exe: Some(exe_path.clone()),
+        base_url_override: Some(srv2.base_url()),
+        pubkey_override: Some(srv2.pubkey()),
+    })
+    .await
+    .expect("second Windows swap with locked .previous and locked current .exe should succeed");
+    assert_eq!(code2, 0);
+    assert_eq!(report2.action, "updated");
+    assert_eq!(std::fs::read(&prev_path).unwrap(), v999);
+
+    let out_9910 = std::process::Command::new(&exe_path)
+        .arg("--version")
+        .output()
+        .expect("run updated 9.9.10 binary");
+    assert!(out_9910.status.success());
+    assert!(String::from_utf8_lossy(&out_9910.stdout).contains("9.9.10"));
+    assert!(proc_048.is_running());
+    assert!(proc_999.is_running());
+
+    // 3. Rollback while 9.9.10 is actively running/locked must restore 9.9.9 cleanly.
+    let proc_9910 = spawn_holding_lock(&exe_path);
+    let mut rb_args = base_args();
+    rb_args.rollback = true;
+    let (rb_report, rb_code) = run_update_with_options(UpdateOptions {
+        args: rb_args,
+        current_version: "9.9.10".into(),
+        current_exe: Some(exe_path.clone()),
+        base_url_override: None,
+        pubkey_override: None,
+    })
+    .await
+    .expect("Windows rollback of actively running .exe should succeed");
+    assert_eq!(rb_code, 0);
+    assert_eq!(rb_report.action, "rolled_back");
+
+    let out_rb = std::process::Command::new(&exe_path)
+        .arg("--version")
+        .output()
+        .expect("run rolled-back 9.9.9 binary");
+    assert!(out_rb.status.success());
+    assert!(String::from_utf8_lossy(&out_rb.stdout).contains("9.9.9"));
+
+    // Cleanly release all held processes so tempdir cleanup succeeds.
+    proc_048.release();
+    proc_999.release();
+    proc_9910.release();
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn update_windows_refuses_reparse_point_parent_exe_and_previous_backup() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let real_bin_dir = dir.path().join("real-bin");
+    std::fs::create_dir(&real_bin_dir).expect("create real-bin");
+    let real_exe = real_bin_dir.join("oxideswarm.exe");
+
+    let v048 = build_test_windows_exe("0.4.8");
+    let v999 = build_test_windows_exe("9.9.9");
+    std::fs::write(&real_exe, &v048).expect("write real 0.4.8 binary");
+
+    let srv = FakeReleaseServer::start(FakeReleaseConfig::for_host("9.9.9", v999)).await;
+
+    // 1. Parent directory is an NTFS junction (reparse point): must fail closed with exit 21.
+    let junction_dir = dir.path().join("junction-bin");
+    create_ntfs_junction(&junction_dir, &real_bin_dir);
+    let err_parent = run_update_with_options(UpdateOptions {
+        args: base_args(),
+        current_version: "0.4.8".into(),
+        current_exe: Some(junction_dir.join("oxideswarm.exe")),
+        base_url_override: Some(srv.base_url()),
+        pubkey_override: Some(srv.pubkey()),
+    })
+    .await
+    .expect_err("NTFS junction parent dir must be refused");
+    assert_eq!(
+        err_parent.exit_code(),
+        UPDATE_VERIFY_ERROR_EXIT_CODE,
+        "unexpected error for junction parent: {err_parent}"
+    );
+    let _ = std::fs::remove_dir(&junction_dir);
+
+    // 2. `.previous` backup path is an NTFS junction: both update and rollback must fail with exit 21.
+    let dummy_target = dir.path().join("dummy-target");
+    std::fs::create_dir(&dummy_target).expect("create dummy-target");
+    let prev_junction = real_bin_dir.join("oxideswarm.exe.previous");
+    create_ntfs_junction(&prev_junction, &dummy_target);
+
+    let err_prev = run_update_with_options(UpdateOptions {
+        args: base_args(),
+        current_version: "0.4.8".into(),
+        current_exe: Some(real_exe.clone()),
+        base_url_override: Some(srv.base_url()),
+        pubkey_override: Some(srv.pubkey()),
+    })
+    .await
+    .expect_err("NTFS junction .previous must be refused on update");
+    assert_eq!(
+        err_prev.exit_code(),
+        UPDATE_VERIFY_ERROR_EXIT_CODE,
+        "unexpected error for junction .previous: {err_prev}"
+    );
+
+    let mut rb_args = base_args();
+    rb_args.rollback = true;
+    let err_rb_prev = run_update_with_options(UpdateOptions {
+        args: rb_args,
+        current_version: "0.4.8".into(),
+        current_exe: Some(real_exe.clone()),
+        base_url_override: None,
+        pubkey_override: None,
+    })
+    .await
+    .expect_err("NTFS junction .previous must be refused on rollback");
+    assert_eq!(
+        err_rb_prev.exit_code(),
+        UPDATE_VERIFY_ERROR_EXIT_CODE,
+        "unexpected error for junction .previous on rollback: {err_rb_prev}"
+    );
+    let _ = std::fs::remove_dir(&prev_junction);
+
+    // 3. If file symlinks are permitted on this Windows host (Developer Mode / CI runner),
+    // verify symlinked `current_exe` is also refused with exit 21.
+    let sym_exe = real_bin_dir.join("oxideswarm-sym.exe");
+    if std::os::windows::fs::symlink_file(&real_exe, &sym_exe).is_ok() {
+        let err_sym = run_update_with_options(UpdateOptions {
+            args: base_args(),
+            current_version: "0.4.8".into(),
+            current_exe: Some(sym_exe.clone()),
+            base_url_override: Some(srv.base_url()),
+            pubkey_override: Some(srv.pubkey()),
+        })
+        .await
+        .expect_err("file symlink current_exe must be refused");
+        assert_eq!(err_sym.exit_code(), UPDATE_VERIFY_ERROR_EXIT_CODE);
+        let _ = std::fs::remove_file(&sym_exe);
+    }
+}
