@@ -344,7 +344,12 @@ pub fn closest_word(input: &str) -> &'static str {
 }
 
 /// Restricted Damerau-Levenshtein (Optimal String Alignment) distance over byte slices.
+///
+/// Uses three rolling rows of length `min(a.len(), b.len()) + 1`, staying stack-allocated with
+/// zero heap allocations whenever the shorter slice is `<= 16` bytes (always true for every
+/// BIP-39 word in [`WORDS`]).
 fn damerau_levenshtein(a: &[u8], b: &[u8]) -> usize {
+    let (a, b) = if a.len() < b.len() { (b, a) } else { (a, b) };
     let m = a.len();
     let n = b.len();
     if m == 0 {
@@ -353,29 +358,48 @@ fn damerau_levenshtein(a: &[u8], b: &[u8]) -> usize {
     if n == 0 {
         return m;
     }
-    let cols = n + 1;
-    let mut dp = vec![0usize; (m + 1) * cols];
-    for (i, cell) in dp.iter_mut().step_by(cols).enumerate().take(m + 1) {
-        *cell = i;
+    if n <= 16 {
+        let mut prev2 = [0usize; 17];
+        let mut prev1 = [0usize; 17];
+        let mut curr = [0usize; 17];
+        return damerau_levenshtein_rows(a, b, &mut prev2[..=n], &mut prev1[..=n], &mut curr[..=n]);
     }
-    for (j, cell) in dp.iter_mut().enumerate().take(n + 1) {
+    let mut prev2 = vec![0usize; n + 1];
+    let mut prev1 = vec![0usize; n + 1];
+    let mut curr = vec![0usize; n + 1];
+    damerau_levenshtein_rows(a, b, &mut prev2, &mut prev1, &mut curr)
+}
+
+fn damerau_levenshtein_rows(
+    a: &[u8],
+    b: &[u8],
+    prev2: &mut [usize],
+    prev1: &mut [usize],
+    curr: &mut [usize],
+) -> usize {
+    let m = a.len();
+    let n = b.len();
+    for (j, cell) in prev1.iter_mut().enumerate().take(n + 1) {
         *cell = j;
     }
     for i in 1..=m {
+        curr[0] = i;
         for j in 1..=n {
             let cost = usize::from(a[i - 1] != b[j - 1]);
-            let del = dp[(i - 1) * cols + j] + 1;
-            let ins = dp[i * cols + (j - 1)] + 1;
-            let sub = dp[(i - 1) * cols + (j - 1)] + cost;
+            let del = prev1[j] + 1;
+            let ins = curr[j - 1] + 1;
+            let sub = prev1[j - 1] + cost;
             let mut best = del.min(ins).min(sub);
             if i >= 2 && j >= 2 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
-                let trans = dp[(i - 2) * cols + (j - 2)] + 1;
+                let trans = prev2[j - 2] + 1;
                 best = best.min(trans);
             }
-            dp[i * cols + j] = best;
+            curr[j] = best;
         }
+        prev2.copy_from_slice(prev1);
+        prev1.copy_from_slice(curr);
     }
-    dp[m * cols + n]
+    prev1[n]
 }
 
 impl PairCode {
@@ -578,5 +602,16 @@ mod tests {
             assert!(contains_word(code.word1));
             assert!(contains_word(code.word2));
         }
+    }
+
+    #[test]
+    fn damerau_levenshtein_rolling_rows_handles_transpositions_and_long_inputs() {
+        assert_eq!(damerau_levenshtein(b"rokcet", b"rocket"), 1);
+        assert_eq!(damerau_levenshtein(b"ca", b"abc"), 3); // OSA distance, not unconstrained
+        assert_eq!(damerau_levenshtein(b"abcdef", b"abcfed"), 2);
+        let long_a = "x".repeat(256);
+        let long_b = format!("{}y", "x".repeat(255));
+        assert_eq!(damerau_levenshtein(long_a.as_bytes(), long_b.as_bytes()), 1);
+        assert!(contains_word(closest_word(&"a".repeat(512))));
     }
 }
