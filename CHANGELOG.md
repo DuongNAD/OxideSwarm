@@ -5,6 +5,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- Verified remote update core & Unix swap (`UPD-1a`, [design 0118](docs/design/0118-remote-update.md), no wire change): added `oxideswarm update` (`--check`, `--version <VERSION>`, `--yes`, `--rollback`, `--no-restart`, `--json`), strict host-allowlisted HTTPS/loopback client (`OXIDESWARM_UPDATE_BASE_URL`), signature-first ed25519 + SHA-256 verification (failing closed with exit `21` until the project signing key is provisioned per `Q109`/`Q111`, with loopback-only `OXIDESWARM_UPDATE_TEST_PUBKEY`), bounded pure-Rust `.tar.gz`/`.zip` extraction and `5 s` pre-swap `--version` smoke check, macOS/Linux same-filesystem atomic swap + `<exe>.previous` rollback + `launchd`/`systemd` restart (`crates/cli/src/update/apply_unix.rs`), cross-platform Windows swap hook (`apply_windows.rs` for `UPD-1b`), and shared loopback `FakeReleaseServer` (`rusty_grid_cli::update::test_server`) with offline E2E tests (`tests/update_e2e.rs`).
+
 ### Fixed
 - Core lease & discovery timestamps (`crates/core/src/arbitrage.rs`, `discovery.rs`, `mode.rs`, `D6`): `MasterLeaseTicket::new` and `MasterLeaseTicket::issue` convert `Duration::as_millis()` with `u64::try_from(...).unwrap_or(u64::MAX)` and use `saturating_add` for `expires_at_epoch_ms`; rendezvous auth/lease verification uses `now.saturating_add(max_skew_secs)`; discovery beacons/leases and `ModeExecutionResult::new` clamp `Utc::now().timestamp()` with `u64::try_from(...).unwrap_or(0)` instead of unchecked `i64 as u64`.
 

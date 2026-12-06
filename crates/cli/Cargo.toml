@@ -50,6 +50,7 @@ tokio-rustls = { workspace = true }
 rustls-native-certs = { workspace = true }
 url = "2"
 zeroize = "1"
+flate2 = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -244,3 +245,7 @@ path = "../../tests/net9a_contributor_controls.rs"
 [[test]]
 name = "net9b_contributor_limits"
 path = "../../tests/net9b_contributor_limits.rs"
+
+[[test]]
+name = "update_e2e"
+path = "../../tests/update_e2e.rs"
