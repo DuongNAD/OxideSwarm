@@ -82,13 +82,18 @@ The Hub also answers plain HTTP on the same port. When a token is configured, `/
 - **Cluster Status:** `http://127.0.0.1:8090/api/status` (uptime, routed command counts, delivery metrics)
 - **Health Check:** `http://127.0.0.1:8090/api/health`
 
-### Option C: Launching with Master Grid Integration (`--grid-master`)
-Through the embedded `AgentGridBridge`, the hub can run agent tasks on a Master Grid of its own without external shims. `--grid-master ADDR` starts that embedded master on `ADDR`; it does not connect to a master that is already running, so pick a free port:
+### Option C: Launching with Master Grid Integration (`--grid-master` / `--grid-connect`)
+Through `AgentGridBridge`, the hub can bridge agent envelopes to either an embedded Master Grid or an already-running Master ([design 0104](docs/design/0104-mesh3-remote-master-bridge.md)):
+- `--grid-master [ADDR]` (`OXIDE_GRID_MASTER`, defaults to `127.0.0.1:0`): starts an embedded `MasterServer` on `ADDR` (it does not connect to a master that is already running, so pick a free port; set `--max-active-mb <MB>` / `RUSTY_GRID_MAX_ACTIVE_MB` to adjust its queue byte cap).
+- `--grid-connect <HOST:PORT>` (`OXIDE_GRID_CONNECT`, conflicts with `--grid-master`): attaches the hub as a **client** to an already-running Master (`HOST:PORT`, `auto` / `auto:<PORT>`, or an iroh P2P ticket; requires joined `oxideswarm worker` nodes on that Master).
 ```bash
-# Launch Hub with an embedded Master Grid on 127.0.0.1:9088
+# Embedded Master Grid on 127.0.0.1:9088
 ./target/release/agent-mesh hub --listen 0.0.0.0:8090 --token "$OXIDE_MESH_TOKEN" --grid-master 127.0.0.1:9088
+
+# Connect to an already-running Master on 127.0.0.1:8088 (with joined oxideswarm workers)
+./target/release/agent-mesh hub --listen 0.0.0.0:8090 --token "$OXIDE_MESH_TOKEN" --grid-connect 127.0.0.1:8088
 ```
-When `--grid-master` is provided, agent envelopes containing grid actions (`grid_submit`, `grid_compute`, `grid_compile`, `grid_status`) become tasks on that embedded master, whose workers connect to `ADDR` as to any master. A non-loopback `ADDR` needs a cluster secret (`--secret` / `OXIDESWARM_SECRET`, else the default `~/.oxideswarm/cluster.secret`) or an explicit `--insecure`. If omitted, the hub operates in standalone messaging mode and grid commands return `ERR_BRIDGE_NOT_CONFIGURED`.
+When either `--grid-master` or `--grid-connect` is provided, agent envelopes containing grid actions (`grid_submit`, `grid_compute`, `grid_compile`, `grid_status`, `grid_result`, `grid_cancel`, `grid_3d_generate`, `grid_auto_rig`) are routed through `AgentGridBridge`. A non-loopback `--grid-master` or `--grid-connect` target (as well as `auto` or P2P targets) needs a cluster secret (`--secret` / `OXIDESWARM_SECRET`, `--secret-file` / `OXIDESWARM_SECRET_FILE`, else `~/.oxideswarm/cluster.secret`), OXS-AUTH v3 `--master-key` (`RUSTY_GRID_MASTER_KEY`), or an explicit `--insecure`. Use `--relay-url` (`RUSTY_GRID_RELAY_URL`) for custom P2P relays on `--grid-connect`. If neither `--grid-master` nor `--grid-connect` is given, the hub operates in standalone messaging mode and grid commands return `ERR_BRIDGE_NOT_CONFIGURED`.
 
 ---
 
@@ -269,11 +274,11 @@ This app runs the **compute-grid worker** (not the agent-mesh node) in-process v
 - It needs `liboxideworker.so`, built first with `packaging/android/build_android_jni.sh --release`; without it the app has no worker. See [packaging/android/README.md](packaging/android/README.md).
 - It uses an Android Foreground Service with an ongoing notification and holds `PARTIAL_WAKE_LOCK` / `WIFI_MODE_FULL_LOW_LATENCY`.
 - Built-in tasks run inside the app process and are not exposed to the Android 12+ **Phantom Process Killer (PPK)**; command, shell and compile tasks spawn child processes, and those can be killed by it.
-- Supports cluster secret authentication via native JNI configuration (`nativeSetClusterSecret`; note: the Gradle APK project in `packaging/android/app/` does not compile yet, see `AND-1` in [docs/BACKLOG.md](docs/BACKLOG.md)).
+- Supports sandbox-path and cluster-secret configuration via native JNI entry points (`nativeSetSandboxDir` — required before `nativeStartWorker` — and `nativeSetClusterSecret`; note: the Gradle APK project in `packaging/android/app/` does not compile yet, see `AND-1` in [docs/BACKLOG.md](docs/BACKLOG.md)).
 
 ### 3.5 Upgrading a running grid (master and workers)
 `Task`, `TaskResult`, and message frames are encoded positionally with bincode. Workers, clients, and the master
-exchange `PROTOCOL_VERSION_CURRENT` (version 10 in releases `0.4.0` to `0.4.7`, 9 in `0.3.0`). **A master accepts one version back**
+exchange `PROTOCOL_VERSION_CURRENT` (version 10 in releases `0.4.0` to `0.4.8`, 9 in `0.3.0`). **A master accepts one version back**
 (`PROTOCOL_VERSION_MIN_COMPATIBLE == PROTOCOL_VERSION_CURRENT - 1`, the window of `docs/design/0083-one-version-window.md`):
 a `0.4.0` (protocol 10) master serves `0.3.0` (protocol 9) workers and clients, which keep working unchanged while you
 upgrade them one at a time; a task copy sent to a protocol 9 worker has no extension lists (an extension a worker must
@@ -334,7 +339,7 @@ protocol; it never starts the Rust `agent-mesh` binary, so a pass says nothing a
 python3 -c "import websockets; print('Websockets OK')"
 python3 tests/run_mesh_simulation_tests.py
 ```
-It executes 4 suites against the Python reference hub:
+It executes 5 suites against the Python reference hub:
 1. **Suite 1 (`test_agent_mesh_simulation.py`) — 3-node mesh simulation & targeted command routing**:
    - Starts the Python reference hub on loopback and connects 3 simulated nodes (`node-win-1`, `node-mac-2`, `node-android-3`).
    - Queries the node catalog, routes a targeted command from Node 1 to Node 3, asserts Node 2 isolation (0 executions), and checks `DeliveryNack` on nonexistent targets.
@@ -344,6 +349,8 @@ It executes 4 suites against the Python reference hub:
    - Verifies command allowlist (`127` for unadvertised commands), `--no-shell` capability filtering and execution refusal, secret env var stripping (`OXIDESWARM_SECRET`, `OXIDESWARM_SECRET_FILE`, `OXIDE_MESH_TOKEN`), `cwd` and explicit `env`, 1 MiB output capping, non-zero exit code + `stderr` propagation, timeout partial output retention, and subprocess tree termination.
 4. **Suite 4 (`test_challenger_m4_python_tampering.py`) — Python SHA-256 asset tamper detection & burst routing**:
    - Verifies single-bit-flip SHA-256 tamper rejection in `OxideAgentNode.extract_and_verify_asset`, nested output directory creation, and 10-client concurrent correlation routing.
+5. **Suite 5 (`test_agent_mesh_python_node_chunks.py`) — Python node verified chunk delivery ([design 0107](docs/design/0107-mesh2-verified-delivery.md))**:
+   - Verifies multi-chunk reassembly, `chunk_received` flow-control ACKs, single `data_received_verified` receipt, NACK on missing or wrong checksums, and bounded `ChunkReassembler` limits (size, count, bytes, expiry).
 
 ### 4.2 Tests against the Rust hub
 ```bash
@@ -367,14 +374,14 @@ The crate tests cover:
 
 | Subcommand | Flags | Description |
 |---|---|---|
-| `hub` | `--listen <ADDR>`, `--token <TOKEN>`, `--insecure`, `--grid-master [ADDR]` | Starts the WebSocket Relay Hub (default listen `127.0.0.1:8088`; `--grid-master` starts an embedded Master Grid for agent tasks; off loopback it needs a cluster secret or `--insecure`) |
-| `node` | `--hub <URL>`, `--id <NAME>`, `--platform <TAG>`, `--token <TOKEN>`, `--tls-ca <PATH>`, `--no-shell` | Starts an agent node client connected to the Hub |
-| `send` | `--hub <URL>`, `--from <ID>`, `--to <TARGET>`, `--command <CMD>`, `--args <JSON>`, `--timeout-ms <MS>`, `--token <TOKEN>`, `--tls-ca <PATH>` | Sends a command to a specific node and prints execution output |
+| `hub` | `-l`/`--listen <ADDR>`, `--token <TOKEN>`, `--insecure`, `--grid-master [ADDR]`, `--grid-connect <HOST:PORT>`, `--secret <SECRET>`, `--secret-file <PATH>`, `--master-key <HEX>`, `--relay-url <URL>`, `--max-active-mb <MB>` | Starts the WebSocket Relay Hub (default listen `127.0.0.1:8088`; `--grid-master` starts an embedded Master Grid, `--grid-connect` bridges to an already-running Master; off loopback it needs cluster auth or `--insecure`) |
+| `node` (alias `agent`) | `--hub <URL>`, `--id <NAME>`, `--platform <TAG>`, `--token <TOKEN>`, `--tls-ca <PATH>`, `--no-shell`, `--inbox-dir <DIR>`, `--inbox-max-mb <MiB>`, `--inbox-max-files <N>` | Starts an agent node client connected to the Hub; optional `--inbox-dir` persists verified `DataPayload` transfers within the configured MiB/file quotas ([design 0107](docs/design/0107-mesh2-verified-delivery.md)) |
+| `send` | `--hub <URL>`, `--from <ID>`, `--to <TARGET>`, `-c`/`--command <CMD>`, `-a`/`--args <JSON>`, `--timeout-ms <MS>`, `--token <TOKEN>`, `--tls-ca <PATH>` | Sends a command to a specific node and prints execution output |
 | `list` | `--hub <URL>`, `--from <ID>`, `--token <TOKEN>`, `--tls-ca <PATH>` | Prints all currently online nodes registered with the Hub |
-| `data` | `--hub <URL>`, `--from <ID>`, `--to <TARGET>`, `--payload <STR>`, `--token <TOKEN>`, `--tls-ca <PATH>` | Sends a verified data payload to a target node |
+| `data` | `--hub <URL>`, `--from <ID>`, `--to <TARGET>`, `--payload <STR>` / `--payload-file <PATH>`, `--timeout-ms <MS>`, `--token <TOKEN>`, `--tls-ca <PATH>` | Sends a verified data payload (`--payload` UTF-8 text or `--payload-file` raw bytes, `-` for stdin) to a target node |
 
-`--token` reads `OXIDE_MESH_TOKEN` when not given, and `--tls-ca` reads `OXIDE_MESH_TLS_CA` (an empty value means unset). Default hub URL for the client subcommands is `ws://127.0.0.1:8088/ws`
-(add `--hub ws://127.0.0.1:8090/ws` when the hub runs on 8090 as in the examples above).
+`--token` reads `OXIDE_MESH_TOKEN`, `--tls-ca` reads `OXIDE_MESH_TLS_CA` (an empty value means unset), `--grid-master` reads `OXIDE_GRID_MASTER`, `--grid-connect` reads `OXIDE_GRID_CONNECT`, `--secret` / `--secret-file` read `OXIDESWARM_SECRET` / `OXIDESWARM_SECRET_FILE`, `--master-key` reads `RUSTY_GRID_MASTER_KEY`, `--relay-url` reads `RUSTY_GRID_RELAY_URL`, and `--max-active-mb` reads `RUSTY_GRID_MAX_ACTIVE_MB`. Default hub URL for the client subcommands is `ws://127.0.0.1:8088/ws`
+(add `--hub ws://127.0.0.1:8090/ws` when the hub runs on 8090 as in the examples above). Full flag details: [docs/reference.md](docs/reference.md#agent-mesh-cli-subcommands-cratesagent_mesh).
 
 ---
 

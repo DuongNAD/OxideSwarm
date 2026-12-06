@@ -56,7 +56,7 @@ pub(super) const MIB: u64 = 1024 * 1024;
 const INSECURE_PEER_HELP: &str = "Continue WITHOUT a cluster secret although the master is remote, found by 'auto' discovery, or reached through a P2P ticket. The master is then not authenticated: a rogue host can run commands on a worker or receive what a client submits. Without this flag such a connection is refused when no secret is configured.";
 
 /// Help text of `--relay-url` across master, worker, and client commands.
-const RELAY_URL_HELP: &str = "Custom iroh relay URL (https://...) to use instead of n0's public relays (env RUSTY_GRID_RELAY_URL, config relay_url). Cannot be combined with RUSTY_GRID_P2P_MINIMAL.";
+pub(crate) const RELAY_URL_HELP: &str = "Custom iroh relay URL (https://...) to use instead of n0's public relays (env RUSTY_GRID_RELAY_URL, config relay_url). Cannot be combined with RUSTY_GRID_P2P_MINIMAL.";
 
 #[derive(Parser, Debug)]
 #[command(
@@ -179,6 +179,12 @@ pub enum Commands {
 
     /// Workflow modes and presets (test, dev, doc, research)
     Mode(mode_cli::ModeCliArgs),
+
+    /// Validate `.oxideswarm/plan.toml` and view the team wave snapshot
+    Plan(crate::plan::PlanArgs),
+
+    /// Sync the current worktree and run task verification profiles across the grid (TEAM-3)
+    Verify(crate::verify_gate::VerifyGateArgs),
 
     /// Model Context Protocol (MCP) server for external AI coding agents (Claude Desktop, Cline, Cursor)
     Mcp(crate::mcp::McpArgs),
@@ -1481,13 +1487,10 @@ pub async fn run_cli_with(cli: Cli) -> ExitCode {
         Commands::Members(args) => {
             crate::members_cmd::run_members(args, config_file, secret_opts).await
         }
-        Commands::Mode(args) => {
-            let code = mode_cli::run_mode_cli(args).await;
-            if code == 0 {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::from(code as u8)
-            }
+        Commands::Mode(args) => exit_code_from_i32(mode_cli::run_mode_cli(args).await),
+        Commands::Plan(args) => crate::plan::run_plan_command(args),
+        Commands::Verify(args) => {
+            crate::verify_gate::run_verify_command(args, config_file, secret_opts).await
         }
         Commands::Mcp(args) => crate::mcp::run_mcp(args, config_file, secret_opts).await,
         Commands::Rendezvous(args) => {
@@ -1496,6 +1499,24 @@ pub async fn run_cli_with(cli: Cli) -> ExitCode {
     };
     rusty_grid_core::transport::drain_pending_p2p_client_closes().await;
     exit_code
+}
+
+/// Clamps a nonzero process exit code into `1..=255` so out-of-range codes never wrap to `0`.
+pub fn clamp_exit_code_byte(code: i32) -> u8 {
+    if code == 0 {
+        0
+    } else {
+        u8::try_from(code.clamp(1, 255)).unwrap_or(1)
+    }
+}
+
+/// Converts a signed process exit code into an [`ExitCode`] without wrapping nonzero codes to `0`.
+pub fn exit_code_from_i32(code: i32) -> ExitCode {
+    if code == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(clamp_exit_code_byte(code))
+    }
 }
 
 /// Resolve a string option across CLI > Env > Config while keeping the name of the source

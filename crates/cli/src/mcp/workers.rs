@@ -3,7 +3,8 @@
 use serde_json::{json, Value};
 
 use rusty_grid_core::placement::{
-    listed_worker_id, tag_value, ARCH_TAG_PREFIX, OS_TAG_PREFIX, STATE_TAG_PREFIX,
+    listed_usable_vram_mb, listed_worker_id, tag_value, ARCH_TAG_PREFIX, OS_TAG_PREFIX,
+    STATE_TAG_PREFIX,
 };
 use rusty_grid_core::protocol::{ClientMessage, ClientResponse};
 
@@ -61,6 +62,7 @@ pub(super) async fn tool_workers(state: &McpState, args: &Value) -> ToolCallResu
                         "cpu_cores": w.cpu_cores,
                         "ram_mb": w.ram_mb,
                         "vram_mb": w.vram_mb,
+                        "usable_vram_mb": listed_usable_vram_mb(&w.tags),
                         "has_gpu": w.has_gpu,
                         "is_simulated_gpu": w.is_simulated_gpu,
                         "gpu_device_name": w.gpu_device_name,

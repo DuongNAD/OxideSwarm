@@ -53,11 +53,18 @@ pub const EXT_TAG_PREFIX: &str = "ext:";
 /// Prefix of the tag the master adds to a listed worker with the protocol version it registered
 /// with (`proto:9`, design 0083 D4).
 pub const PROTO_TAG_PREFIX: &str = "proto:";
-/// Prefix of opt-in task-behavior tags set by CLI/MCP flags (`opt:repeatable`, design 0060 D3).
+/// Prefix of opt-in task-behavior tags set by CLI/MCP flags (`opt:repeatable`, design 0060 D3),
+/// and worker/master memory-accounting tags (`opt:unified-vram`, `opt:usable-vram-mb=<MB>`, design 0067 D2).
 pub const OPT_TAG_PREFIX: &str = "opt:";
 /// Task tag marking a task safe to re-run speculatively if a running attempt becomes a straggler
 /// (design 0060 D3).
 pub const OPT_REPEATABLE_TAG: &str = "opt:repeatable";
+/// Worker-advertised tag indicating unified GPU/host memory (e.g. Apple Silicon Metal) where
+/// usable GPU memory is bounded by host free RAM (design 0067 D2, FEAT-9b).
+pub const OPT_UNIFIED_VRAM_TAG: &str = "opt:unified-vram";
+/// Prefix of the master-computed tag on `ListWorkers`/`ClusterStatus` carrying live usable GPU
+/// memory in MiB (`opt:usable-vram-mb=<MB>`, design 0067 D2, FEAT-9b).
+pub const OPT_USABLE_VRAM_MB_PREFIX: &str = "opt:usable-vram-mb=";
 /// Prefix of the measured relative speed tag the master adds to listed workers (`speed:1.0`,
 /// design 0060 D4).
 pub const SPEED_TAG_PREFIX: &str = "speed:";
@@ -202,6 +209,17 @@ pub fn tag_value<'a>(tags: &'a [String], prefix: &str) -> Option<&'a str> {
 /// True when `tags` carries [`OPT_REPEATABLE_TAG`] (`opt:repeatable`, design 0060 D3).
 pub fn is_repeatable_tags(tags: &[String]) -> bool {
     tags.iter().any(|t| t == OPT_REPEATABLE_TAG)
+}
+
+/// True when `tags` carries [`OPT_UNIFIED_VRAM_TAG`] (`opt:unified-vram`, design 0067 D2).
+pub fn has_unified_vram_tag(tags: &[String]) -> bool {
+    tags.iter().any(|t| t == OPT_UNIFIED_VRAM_TAG)
+}
+
+/// Parses the master-computed live usable GPU memory in MiB from [`OPT_USABLE_VRAM_MB_PREFIX`]
+/// (`opt:usable-vram-mb=<MB>`), if present and valid.
+pub fn listed_usable_vram_mb(tags: &[String]) -> Option<u64> {
+    tag_value(tags, OPT_USABLE_VRAM_MB_PREFIX).and_then(|v| v.parse::<u64>().ok())
 }
 
 /// Validates bare (non-`require:`) tags on a submitted [`crate::task::Task`].
@@ -879,5 +897,105 @@ mod tests {
         assert_eq!(listed_worker_id(&caps), Some(id));
         assert!(pinned.matches_listed(&caps));
         assert_eq!(tag_value(&caps.tags, OS_TAG_PREFIX), Some("macos"));
+    }
+
+    #[test]
+    fn test_unified_and_usable_vram_tag_helpers_and_user_rejection() {
+        assert!(!has_unified_vram_tag(&tags(&["os:macos"])));
+        assert!(has_unified_vram_tag(&tags(&[
+            "os:macos",
+            OPT_UNIFIED_VRAM_TAG
+        ])));
+
+        assert_eq!(listed_usable_vram_mb(&tags(&["os:macos"])), None);
+        assert_eq!(
+            listed_usable_vram_mb(&tags(&["opt:usable-vram-mb=0"])),
+            Some(0)
+        );
+        assert_eq!(
+            listed_usable_vram_mb(&tags(&["opt:usable-vram-mb=12288"])),
+            Some(12_288)
+        );
+        assert_eq!(
+            listed_usable_vram_mb(&tags(&["opt:usable-vram-mb=invalid"])),
+            None
+        );
+
+        assert!(validate_user_tag(OPT_UNIFIED_VRAM_TAG).is_err());
+        assert!(validate_user_tag("opt:usable-vram-mb=4096").is_err());
+    }
+
+    #[test]
+    fn test_parse_required_rejects_off_and_unknown_levels() {
+        let err_off = IsolationLevel::parse_required("off").unwrap_err();
+        assert!(
+            err_off.contains("a required isolation is fs or fs+net"),
+            "unexpected error for off: {err_off}"
+        );
+        assert!(IsolationLevel::parse_required(" OFF ").is_err());
+        let err_bad = IsolationLevel::parse_required("strict").unwrap_err();
+        assert!(
+            err_bad.contains("unknown isolation level"),
+            "unexpected error for strict: {err_bad}"
+        );
+        assert!(IsolationLevel::parse_required("").is_err());
+        assert_eq!(IsolationLevel::parse_required("fs"), Ok(IsolationLevel::Fs));
+        assert_eq!(
+            IsolationLevel::parse_required(" FS+Net "),
+            Ok(IsolationLevel::FsNet)
+        );
+    }
+
+    #[test]
+    fn test_validate_tool_name_rejects_empty_and_overlong_names() {
+        let err_empty = validate_tool_name("").unwrap_err();
+        assert!(
+            err_empty.contains("cannot be empty"),
+            "unexpected empty error: {err_empty}"
+        );
+
+        let exact = "t".repeat(MAX_USER_TAG_LEN);
+        assert_eq!(validate_tool_name(&exact), Ok(exact));
+
+        let too_long = "t".repeat(MAX_USER_TAG_LEN + 1);
+        let err_len = validate_tool_name(&too_long).unwrap_err();
+        assert!(
+            err_len.contains(&format!("the limit is {MAX_USER_TAG_LEN}")),
+            "unexpected length error: {err_len}"
+        );
+        let err_via_tag =
+            Placement::from_task_tags(&[format!("require:tool={too_long}")]).unwrap_err();
+        assert!(err_via_tag.contains(&format!("the limit is {MAX_USER_TAG_LEN}")));
+
+        assert!(validate_tool_name("bad\\slash").is_err());
+        assert!(validate_tool_name("bad\x07ctrl").is_err());
+        assert_eq!(
+            validate_tool_name("Cargo-Nextest"),
+            Ok("cargo-nextest".to_string())
+        );
+    }
+
+    #[test]
+    fn test_listed_supports_workspaces_and_require_extensions() {
+        let empty_caps = WorkerCapabilities::new("w-empty", 4, 8192, false, false, None);
+        assert!(!listed_supports_workspaces(&empty_caps));
+
+        let mut caps = WorkerCapabilities::new("w-ws", 4, 8192, false, false, None)
+            .with_tags(tags(&["os:windows"]));
+        assert!(!listed_supports_workspaces(&caps));
+        caps.tags.push(FEAT_WORKSPACES_TAG.to_string());
+        assert!(listed_supports_workspaces(&caps));
+
+        let mut p = Placement::default();
+        assert!(p.is_empty());
+        p.require_extensions(&[40_001, 32_770, 40_001]);
+        assert!(!p.is_empty());
+        assert_eq!(p.extensions, vec![32_770, 40_001]);
+        assert_eq!(p.to_string(), "ext=32770, ext=40001");
+
+        // Subsequent calls merge, sort, and deduplicate without losing prior ids.
+        p.require_extensions(&[32_770, 32_768]);
+        assert_eq!(p.extensions, vec![32_768, 32_770, 40_001]);
+        assert_eq!(p.to_string(), "ext=32768, ext=32770, ext=40001");
     }
 }

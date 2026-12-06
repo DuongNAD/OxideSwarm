@@ -154,6 +154,22 @@ All 6 checks passed (`6/6`, 5 D3 item 6 checks plus fault completeness, actual e
 | `5_clean_stop` | `PASS` | `leftover_pids = []`, `leftover_task_trees = []` |
 | `6_fault_injection` | `PASS` | `16/16` planned faults executed cleanly, `0` fault errors |
 
+### `TEST-25` full `24h` Windows loopback soak (`6/6` PASS, 2026-12-05)
+
+Record: [`results/2026-12-05-soak-24h-loopback-windows-amd64-intel-core-i5-14600kf.json`](results/2026-12-05-soak-24h-loopback-windows-amd64-intel-core-i5-14600kf.json).
+`2026-12-04T22:43:53Z` to `2026-12-05T22:44:05Z` (`actual_duration_s = 86,407.5 s` / `24.002 h`), Windows 11 Pro `AMD64`, `Intel(R) Core(TM) i5-14600KF` (`20` logical cores, `48 GB` RAM, NVIDIA GeForce RTX 5060 Ti 16 GB), Windows Defender real-time protection `enabled = true`, release `--features gpu-wgpu` build `rusty-grid 0.4.7` at `688ecfeb50ae07cf49f62d36b3dedfb820f9d39d` (`dirty_tree = false`), loopback (`127.0.0.1`, measured TCP connect RTT `14.383 ms`, seed `20261119`), `--duration 24h --fault-scale 1.0 --load-scale 1.0 --sample-interval 30s --probe-interval 6s --workers 3 --slots 3 --workspaces --max-queue-size 64 --blob-store-mb 4096 --blob-cache-mb 2048` (`worker0` GPU RTX 5060 Ti, `worker1`/`worker2` CPU).
+
+Pre- and post-soak GPU `gemm_bench` (`1024x1024`, RTX 5060 Ti `vram_mb = 15083`) both passed `VERIFIED_OK` (`0.187 s` pre-soak, `0.141 s` post-soak, max relative error `1.845e-6`, `0` non-finite). All 6 D3 checks passed (`all_passed = true`, `6/6` PASS):
+
+| Check | Result | Key Metrics & Resource Summary |
+|---|---|---|
+| `1_accounting` | `PASS` | `78,813` submitted (`43,200` `noop`, `13,613` `probe`, `7,200` `new_input`, `7,200` `reused_input`, `2,880` `output`, `1,840` `queue_burst`, `1,440` `workspace_sync`, `1,440` `cancel`), `78,813` completed (`77,373` `ok`, `1,440` `cancelled`), `0` lost, `0` duplicates, `0` hash mismatches, `0` unexpected outcomes, `0` untracked results, `0` refusals, `0` submit failures, `0` queue record errors; `28` retried/requeued tasks across `114` failover sweeps and `12` master generations |
+| `2_resource_plateau` | `PASS` | `2,829` samples (`30 s` interval), hour-2 mean vs hour-24 mean: `master` `47.82 -> 75.02 MiB` (`<= 79.82 MiB`, handles `220.6 -> 211.4`), `worker0` (GPU) `122.75 -> 115.16 MiB` (`<= 154.75 MiB`, handles `566.3 -> 564.7`), `worker1` `34.55 -> 42.54 MiB` (`<= 66.55 MiB`, handles `317.6 -> 317.0`), `worker2` `36.00 -> 42.32 MiB` (`<= 68.00 MiB`, handles `317.4 -> 318.5`) |
+| `3_disk_and_journal` | `PASS` | `blob_store` peak `4,293,920,867 B` (`<= 4 GiB`), idle `4,265,608,960 B`; worker caches idle `2,086,666,240` / `2,101,346,304` / `2,117,078,312 B` (`<= 2 GiB`); `0` unexpected sandbox entries; `0` tmp leftovers; `12/12` journal compactions succeeded (`exit_code = 0`, shrank to `24 B` each) |
+| `4_probe_p99` | `PASS` | `13,613/13,613` probes ok (`0` failed; all-probe `p50 = 177.68 ms`, `p90 = 236.65 ms`, `p95 = 321.79 ms`, `p99 = 2,262.17 ms` incl. `1,178` fault-window probes); steady-state clean windows: hour 2 (`n = 520`) `p90 = 207.11 ms` / `p99 = 303.35 ms` vs hour 24 (`n = 521`) `p90 = 283.92 ms` / `p99 = 445.78 ms` (`ratio = 1.3709 <= 1.50`, `late_p99 <= 1,000 ms`) |
+| `5_clean_stop` | `PASS` | `leftover_pids = []`, `leftover_task_trees = []` |
+| `6_fault_injection` | `PASS` | `152/152` planned faults executed cleanly (`152` ok, `0` errors) |
+
 ## Remote-worker soak mode (`soak --master-only` and `worker-agent`, D4.3)
 
 For the three-machine 24-hour soak (design 0065 D4.3: one Mac master plus two Windows workers),

@@ -8,23 +8,25 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use rusty_grid_core::blob::{OutputPattern, TaskInput, SANDBOX_ROOT};
+use rusty_grid_core::blob::{BlobId, OutputPattern, TaskInput, SANDBOX_ROOT};
 use rusty_grid_core::blob_transfer::download_blob;
 use rusty_grid_core::placement::{IsolationLevel, Placement, OPT_REPEATABLE_TAG, REQUIRE_PREFIX};
 use rusty_grid_core::protocol::{ClientMessage, ClientResponse};
 use rusty_grid_core::task::{StagedFile, Task, TaskRequirements, TaskSpec, WorkspaceRef};
 
 use crate::blobs::{BlobConnection, PreparedInputs, UploadReport};
+use crate::cargo_build_once::{BuildOnceBackend, MAX_CARGO_BUILD_ONCE_MANIFEST_BYTES};
 use crate::connect::{connect_master, save_output_artifacts};
 use crate::matrix::{
     ensure_non_symlink_cell_dir, resolve_run_wait_secs, safe_deadline, CellStatus,
 };
 use crate::shard::{
-    blob_matches_junit, check_build_once_path_collision, execute_build_once, execute_shards,
-    filter_eligible_workers, junit, normalize_build_once_workers, plan_build_once_groups,
-    scan_build_source, spread_shards_swrr, upload_build_source, validate_shard_count,
-    BuildOnceOutcome, JunitSummary, ShardProgressEvent, ShardReport, BUILD_ONCE_NEXTEST_JUNIT_REL,
-    DEFAULT_BUILD_ONCE_TIMEOUT_SECS, DEFAULT_JUNIT_GLOB, DEFAULT_SHARD_TIMEOUT_SECS,
+    blob_matches_junit, check_build_once_path_collision, execute_build_once_with_blobs,
+    execute_shards, filter_eligible_workers_for_build_once, junit,
+    normalize_build_once_workers_with_mode, plan_build_once_groups_with_mode, scan_build_source,
+    spread_shards_swrr, upload_build_source, validate_shard_count, BuildOnceOutcome, JunitSummary,
+    ShardProgressEvent, ShardReport, BUILD_ONCE_NEXTEST_JUNIT_REL, DEFAULT_BUILD_ONCE_TIMEOUT_SECS,
+    DEFAULT_JUNIT_GLOB, DEFAULT_SHARD_TIMEOUT_SECS,
 };
 
 use super::submit::{
@@ -67,9 +69,9 @@ fn resolve_mcp_confined_dir(cwd: &Path, raw: &str, label: &str) -> Result<PathBu
                 cur.push(part);
                 let meta = std::fs::symlink_metadata(&cur)
                     .map_err(|e| format!("{label} '{trimmed}': {e}"))?;
-                if meta.file_type().is_symlink() {
+                if junit::is_symlink_or_reparse_point(&meta) {
                     return Err(format!(
-                        "{label} '{trimmed}' is or traverses a symbolic link, which is refused"
+                        "{label} '{trimmed}' is or traverses a symbolic link or reparse point, which is refused"
                     ));
                 }
             }
@@ -129,9 +131,9 @@ fn resolve_mcp_confined_junit_out(cwd: &Path, raw: &str) -> Result<PathBuf, Stri
     };
     let target = parent_dir.join(file_name);
     if let Ok(meta) = std::fs::symlink_metadata(&target) {
-        if meta.file_type().is_symlink() {
+        if junit::is_symlink_or_reparse_point(&meta) {
             return Err(format!(
-                "junit_out '{trimmed}' is a symbolic link, which is refused"
+                "junit_out '{trimmed}' is a symbolic link or reparse point, which is refused"
             ));
         }
         if meta.is_dir() {
@@ -139,6 +141,56 @@ fn resolve_mcp_confined_junit_out(cwd: &Path, raw: &str) -> Result<PathBuf, Stri
         }
     }
     Ok(target)
+}
+
+fn parse_optional_string_array(args: &Value, key: &str) -> Result<Vec<String>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for (idx, item) in arr.iter().enumerate() {
+                match item.as_str() {
+                    Some(s) => out.push(s.to_string()),
+                    None => {
+                        return Err(format!("Property '{key}[{idx}]' must be a string"));
+                    }
+                }
+            }
+            Ok(out)
+        }
+        Some(_) => Err(format!("Property '{key}' must be an array of strings")),
+    }
+}
+
+fn parse_optional_string_map(args: &Value, key: &str) -> Result<HashMap<String, String>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(HashMap::new()),
+        Some(Value::Object(map)) => {
+            let mut out = HashMap::with_capacity(map.len());
+            for (k, v) in map {
+                match v.as_str() {
+                    Some(s) => {
+                        out.insert(k.clone(), s.to_string());
+                    }
+                    None => {
+                        return Err(format!("Property '{key}.{k}' must be a string"));
+                    }
+                }
+            }
+            Ok(out)
+        }
+        Some(_) => Err(format!(
+            "Property '{key}' must be an object of string values"
+        )),
+    }
+}
+
+fn parse_optional_str<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(format!("Property '{key}' must be a string")),
+    }
 }
 
 pub(super) async fn tool_shard(
@@ -163,6 +215,20 @@ pub(super) async fn tool_shard(
         .get("build_once")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let build_once_mode = match args.get("build_once_mode").and_then(Value::as_str) {
+        Some(raw) => {
+            if !build_once {
+                return ToolCallResult::error(
+                    "Property 'build_once_mode' requires 'build_once: true'",
+                );
+            }
+            match BuildOnceBackend::parse(raw) {
+                Ok(mode) => mode,
+                Err(e) => return ToolCallResult::error(format!("Property 'build_once_mode': {e}")),
+            }
+        }
+        None => BuildOnceBackend::Auto,
+    };
     let fail_fast = args
         .get("fail_fast")
         .and_then(Value::as_bool)
@@ -174,25 +240,15 @@ pub(super) async fn tool_shard(
         .unwrap_or("command")
         .to_ascii_lowercase();
 
-    let mut env_map = HashMap::new();
-    if let Some(env_val) = args.get("env").and_then(Value::as_object) {
-        for (k, v) in env_val {
-            if let Some(val_str) = v.as_str() {
-                env_map.insert(k.clone(), val_str.to_string());
-            }
-        }
-    }
+    let env_map = match parse_optional_string_map(args, "env") {
+        Ok(map) => map,
+        Err(e) => return ToolCallResult::error(e),
+    };
 
-    let extra_args: Vec<String> = args
-        .get("args")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
+    let extra_args = match parse_optional_string_array(args, "args") {
+        Ok(arr) => arr,
+        Err(e) => return ToolCallResult::error(e),
+    };
 
     let spec = if build_once {
         TaskSpec::Command {
@@ -285,22 +341,29 @@ pub(super) async fn tool_shard(
     if let Some(worker) = args.get("worker").and_then(Value::as_str) {
         placement_tags.push(format!("{REQUIRE_PREFIX}worker={worker}"));
     }
-    if let Some(tags) = args.get("require_tags").and_then(Value::as_array) {
-        for t in tags.iter().filter_map(Value::as_str) {
-            placement_tags.push(format!("{REQUIRE_PREFIX}tag={t}"));
-        }
+    let req_tags = match parse_optional_string_array(args, "require_tags") {
+        Ok(arr) => arr,
+        Err(e) => return ToolCallResult::error(e),
+    };
+    for t in req_tags {
+        placement_tags.push(format!("{REQUIRE_PREFIX}tag={t}"));
     }
-    if let Some(tools) = args.get("tools").and_then(Value::as_array) {
-        for t in tools.iter().filter_map(Value::as_str) {
-            placement_tags.push(format!("{REQUIRE_PREFIX}tool={t}"));
-        }
+    let req_tools = match parse_optional_string_array(args, "tools") {
+        Ok(arr) => arr,
+        Err(e) => return ToolCallResult::error(e),
+    };
+    for t in req_tools {
+        placement_tags.push(format!("{REQUIRE_PREFIX}tool={t}"));
     }
     let placement = match Placement::from_task_tags(&placement_tags) {
         Ok(p) => p,
         Err(e) => return ToolCallResult::error(format!("Invalid placement constraints: {e}")),
     };
 
-    let cores = args.get("cores").and_then(Value::as_u64).unwrap_or(1) as usize;
+    let cores = args
+        .get("cores")
+        .and_then(Value::as_u64)
+        .map_or(1, |n| usize::try_from(n).unwrap_or(usize::MAX));
     let ram_mb = args.get("ram_mb").and_then(Value::as_u64).unwrap_or(0);
     let vram_mb = args
         .get("vram_mb")
@@ -318,10 +381,10 @@ pub(super) async fn tool_shard(
         .unwrap_or(default_timeout)
         .max(1);
     let explicit_wait_secs = args.get("wait_secs").and_then(Value::as_u64);
-    let max_retries = args
-        .get("max_retries")
-        .and_then(Value::as_u64)
-        .and_then(|n| u32::try_from(n).ok());
+    let max_retries = match super::parse_optional_u32(args, "max_retries") {
+        Ok(v) => v,
+        Err(err) => return err,
+    };
     let repeatable = args
         .get("repeatable")
         .and_then(Value::as_bool)
@@ -329,7 +392,7 @@ pub(super) async fn tool_shard(
     let max_output_bytes = args
         .get("max_output_bytes")
         .and_then(Value::as_u64)
-        .map(|n| n as usize)
+        .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
         .unwrap_or(DEFAULT_MCP_MAX_OUTPUT_BYTES);
 
     let requirements = TaskRequirements {
@@ -347,7 +410,11 @@ pub(super) async fn tool_shard(
         Err(e) => return ToolCallResult::error(format!("cannot determine working directory: {e}")),
     };
 
-    let junit_out_path = match args.get("junit_out").and_then(Value::as_str) {
+    let junit_out_raw = match parse_optional_str(args, "junit_out") {
+        Ok(v) => v,
+        Err(e) => return ToolCallResult::error(e),
+    };
+    let junit_out_path = match junit_out_raw {
         Some(raw) => match resolve_mcp_confined_junit_out(&cwd, raw) {
             Ok(p) => Some(p),
             Err(e) => return ToolCallResult::error(e),
@@ -355,7 +422,11 @@ pub(super) async fn tool_shard(
         None => None,
     };
 
-    let base_out_dir = match args.get("output_dir").and_then(Value::as_str) {
+    let out_dir_raw = match parse_optional_str(args, "output_dir") {
+        Ok(v) => v,
+        Err(e) => return ToolCallResult::error(e),
+    };
+    let base_out_dir = match out_dir_raw {
         Some(raw) => match prepare_mcp_output_dir_in_dir(&cwd, raw) {
             Ok(dir) => Some(dir),
             Err(e) => return ToolCallResult::error(format!("Output directory error: {e}")),
@@ -363,19 +434,17 @@ pub(super) async fn tool_shard(
         None => None,
     };
 
-    let user_outputs: Vec<String> = args
-        .get("outputs")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
+    let user_outputs = match parse_optional_string_array(args, "outputs") {
+        Ok(arr) => arr,
+        Err(e) => return ToolCallResult::error(e),
+    };
 
+    let junit_glob_raw = match parse_optional_str(args, "junit_glob") {
+        Ok(v) => v,
+        Err(e) => return ToolCallResult::error(e),
+    };
     let junit_patterns: Vec<OutputPattern> = if junit_out_path.is_some() {
-        if let Some(pat) = args.get("junit_glob").and_then(Value::as_str) {
+        if let Some(pat) = junit_glob_raw {
             match OutputPattern::parse(pat) {
                 Ok(p) => vec![p],
                 Err(e) => return ToolCallResult::error(format!("Invalid junit_glob: {e}")),
@@ -401,11 +470,12 @@ pub(super) async fn tool_shard(
         }
     }
 
+    let build_source_raw = match parse_optional_str(args, "build_source") {
+        Ok(v) => v,
+        Err(e) => return ToolCallResult::error(e),
+    };
     let build_source_dir = if build_once {
-        let raw = args
-            .get("build_source")
-            .and_then(Value::as_str)
-            .unwrap_or(".");
+        let raw = build_source_raw.unwrap_or(".");
         match resolve_mcp_confined_dir(&cwd, raw, "build_source") {
             Ok(dir) => Some(dir),
             Err(e) => return ToolCallResult::error(e),
@@ -414,16 +484,18 @@ pub(super) async fn tool_shard(
         None
     };
 
+    let raw_file_specs = match parse_optional_string_array(args, "files") {
+        Ok(arr) => arr,
+        Err(e) => return ToolCallResult::error(e),
+    };
+
     if ctx.is_cancelled() {
         ctx.aborted_by_cancel = true;
         return ToolCallResult::error("Shard submission cancelled by client");
     }
 
     let has_workspace = args.get("workspace").is_some_and(|v| !v.is_null());
-    let has_raw_files = args
-        .get("files")
-        .and_then(Value::as_array)
-        .is_some_and(|arr| !arr.is_empty());
+    let has_raw_files = !raw_file_specs.is_empty();
     if has_workspace && build_once {
         return ToolCallResult::error(
             "Property 'workspace' cannot be used together with 'build_once'",
@@ -456,12 +528,16 @@ pub(super) async fn tool_shard(
         Err(e) => return ToolCallResult::error(format!("Failed to list workers: {e}")),
     };
 
-    let eligible = match filter_eligible_workers(
+    let eligible = match filter_eligible_workers_for_build_once(
         &workers,
         &placement,
         &requirements,
         has_workspace,
-        build_once,
+        if build_once {
+            Some(build_once_mode)
+        } else {
+            None
+        },
     ) {
         Ok(e) => e,
         Err(e) => return ToolCallResult::error(e),
@@ -475,7 +551,7 @@ pub(super) async fn tool_shard(
     }
 
     let (eligible_for_swrr, platform_tools) = if build_once {
-        match normalize_build_once_workers(eligible) {
+        match normalize_build_once_workers_with_mode(eligible, build_once_mode) {
             Ok(pair) => pair,
             Err(e) => return ToolCallResult::error(e),
         }
@@ -488,19 +564,13 @@ pub(super) async fn tool_shard(
         Err(e) => return ToolCallResult::error(e),
     };
 
-    let extra_inputs: PreparedInputs = match args.get("files").and_then(Value::as_array) {
-        Some(arr) if !arr.is_empty() => {
-            let specs: Vec<String> = arr
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect();
-            match scan_mcp_inputs_in_dir(&cwd, &specs) {
-                Ok(p) => p,
-                Err(e) => return ToolCallResult::error(e),
-            }
+    let extra_inputs: PreparedInputs = if !raw_file_specs.is_empty() {
+        match scan_mcp_inputs_in_dir(&cwd, &raw_file_specs) {
+            Ok(p) => p,
+            Err(e) => return ToolCallResult::error(e),
         }
-        _ => PreparedInputs::default(),
+    } else {
+        PreparedInputs::default()
     };
     if has_workspace && !extra_inputs.inputs.is_empty() {
         return ToolCallResult::error("Property 'workspace' cannot be used together with 'files'");
@@ -666,13 +736,14 @@ pub(super) async fn tool_shard(
     if let Some(ref scan) = build_source_scan {
         let manifest_input = TaskInput::tree(SANDBOX_ROOT, scan.manifest_id, scan.manifest_len);
         let user_worker = args.get("worker").and_then(Value::as_str);
-        let (groups, config_rel_opt) = match plan_build_once_groups(
+        let (groups, config_rel_opt) = match plan_build_once_groups_with_mode(
             &assignments,
             &platform_tools,
             user_worker,
             &scan.manifest,
             &extra_inputs.inputs,
             junit_out_path.is_some(),
+            build_once_mode,
         ) {
             Ok(res) => res,
             Err(e) => return ToolCallResult::error(e),
@@ -692,7 +763,7 @@ pub(super) async fn tool_shard(
             0,
             Some(count as u64),
             format!(
-                "Building {} platform archive(s) for {count} shards",
+                "Building {} platform artifact set(s) for {count} shards",
                 groups.len()
             ),
         );
@@ -716,18 +787,52 @@ pub(super) async fn tool_shard(
         let build_once_budget =
             shared_deadline.saturating_duration_since(tokio::time::Instant::now());
 
-        let outcomes = match execute_build_once(
+        let dl_addr = Arc::new(target_addr.clone());
+        let dl_secret = Arc::new(state.secret.clone());
+        let download_blob_bytes = Arc::new(move |blob_id: BlobId, expected_size: u64| {
+            let addr = Arc::clone(&dl_addr);
+            let sec = Arc::clone(&dl_secret);
+            async move {
+                if expected_size > MAX_CARGO_BUILD_ONCE_MANIFEST_BYTES {
+                    return Err(format!(
+                        "cargo build-once manifest size {expected_size} exceeds limit {MAX_CARGO_BUILD_ONCE_MANIFEST_BYTES}"
+                    ));
+                }
+                let conn = tokio::time::timeout(
+                    blob_timeout,
+                    BlobConnection::connect(&addr, sec.as_ref().as_ref()),
+                )
+                .await
+                .map_err(|_| {
+                    format!(
+                        "Timed out connecting to Master at {addr} for build-once manifest download"
+                    )
+                })?
+                .map_err(|e| {
+                    format!("Failed to connect to Master for build-once manifest download: {e}")
+                })?;
+                let mut buf = Vec::new();
+                let res = download_blob(&conn, blob_id, Some(expected_size), &mut buf).await;
+                conn.close().await;
+                res.map_err(|e| format!("Failed to download build-once manifest blob: {e}"))?;
+                Ok(buf)
+            }
+        });
+
+        let outcomes = match execute_build_once_with_blobs(
             &groups,
             &manifest_input,
             &extra_inputs.inputs,
             &placement,
             &requirements,
             &env_for_build,
+            &extra_args,
             repeatable,
             &workers,
             build_once_budget,
             Some(ctx.cancel_rx.clone()),
             Arc::clone(&connect),
+            download_blob_bytes,
         )
         .await
         {
@@ -818,6 +923,7 @@ pub(super) async fn tool_shard(
         .await
         {
             Ok(Ok(conn)) => {
+                let mut junit_downloaded_bytes = 0u64;
                 for exec in &mut executions {
                     let Some(ref result) = exec.result else {
                         continue;
@@ -851,6 +957,18 @@ pub(super) async fn tool_shard(
                         let mut junit_dl_error: Option<String> = None;
                         for output in &result.outputs {
                             if blob_matches_junit(&output.path, &junit_patterns) {
+                                if let Err(budget_err) = junit::check_junit_blob_budget(
+                                    output.size,
+                                    &mut junit_downloaded_bytes,
+                                ) {
+                                    let msg = format!(
+                                        "Refused JUnit blob '{}': {budget_err}",
+                                        output.path
+                                    );
+                                    junit_dl_error.get_or_insert_with(|| msg.clone());
+                                    exec.download_error.get_or_insert(msg);
+                                    continue;
+                                }
                                 let mut buf = Vec::new();
                                 match download_blob(&conn, output.id, Some(output.size), &mut buf)
                                     .await
@@ -1006,4 +1124,88 @@ pub(super) async fn tool_shard(
     let mut out = ToolCallResult::ok_json(&report.to_json());
     out.is_error = is_error;
     out
+}
+
+#[cfg(test)]
+mod e5_shard_tests {
+    use super::*;
+    use crate::mcp::ToolContent;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn e5_tool_shard_rejects_malformed_env_args_and_outputs_instead_of_dropping() {
+        let state = McpState::new("127.0.0.1:0".to_string(), None);
+        let mut ctx = ToolCallContext::default();
+        for (field, args) in [
+            (
+                "env",
+                json!({"count": 2, "command": "echo", "env": {"FOO": 123}}),
+            ),
+            (
+                "env",
+                json!({"count": 2, "command": "echo", "env": "FOO=1"}),
+            ),
+            (
+                "args",
+                json!({"count": 2, "command": "echo", "args": ["ok", 42]}),
+            ),
+            ("args", json!({"count": 2, "command": "echo", "args": "ok"})),
+            (
+                "outputs",
+                json!({"count": 2, "command": "echo", "outputs": [123]}),
+            ),
+            (
+                "files",
+                json!({"count": 2, "command": "echo", "files": [123]}),
+            ),
+            (
+                "require_tags",
+                json!({"count": 2, "command": "echo", "require_tags": ["ok", 9]}),
+            ),
+            (
+                "tools",
+                json!({"count": 2, "command": "echo", "tools": "cargo"}),
+            ),
+            (
+                "junit_out",
+                json!({"count": 2, "command": "echo", "junit_out": 42}),
+            ),
+            (
+                "output_dir",
+                json!({"count": 2, "command": "echo", "output_dir": true}),
+            ),
+        ] {
+            let res = tool_shard(&state, &args, &mut ctx).await;
+            assert!(res.is_error, "malformed {field} must error");
+            let ToolContent::Text { text } = &res.content[0];
+            assert!(
+                text.contains(field),
+                "expected '{field}' error upfront (before ListWorkers), got: {text}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn e5_resolve_mcp_confined_dir_refuses_windows_junction() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("ws");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let junction = cwd.join("junc");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&outside)
+            .status()
+            .expect("invoke mklink /J");
+        assert!(status.success(), "mklink /J should succeed");
+
+        let err = resolve_mcp_confined_dir(&cwd, "junc", "build_source").unwrap_err();
+        assert!(
+            err.contains("symbolic link") || err.contains("reparse"),
+            "junction must be refused, got: {err}"
+        );
+    }
 }

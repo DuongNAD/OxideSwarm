@@ -17,26 +17,165 @@ use super::{
     DEFAULT_MCP_MAX_OUTPUT_BYTES, DEFAULT_WAIT_MARGIN_SECS,
 };
 
+/// Maximum subdirectory nesting depth inspected when validating MCP staged directories.
+const MAX_DIR_TREE_DEPTH: usize = 64;
+
+/// Default upper bound for blob uploads/downloads performed inside MCP `submit`.
+const DEFAULT_MCP_BLOB_TRANSFER_TIMEOUT: Duration = Duration::from_secs(300);
+
+async fn connect_blob_bounded(
+    target_addr: &str,
+    secret: Option<&rusty_grid_core::cluster_auth::ClusterSecret>,
+    ctx: &mut ToolCallContext,
+    task_id: rusty_grid_core::task::TaskId,
+    connect_timeout: Duration,
+    kind: &str,
+) -> Result<crate::blobs::BlobConnection, ToolCallResult> {
+    if ctx.is_cancelled() {
+        ctx.aborted_by_cancel = true;
+        return Err(ToolCallResult::error(format!(
+            "Task {task_id} cancelled by client"
+        )));
+    }
+    let mut cancel_rx = ctx.cancel_rx.clone();
+    let mut cancel_closed = false;
+    let connect_fut = tokio::time::timeout(
+        connect_timeout,
+        crate::blobs::BlobConnection::connect(target_addr, secret),
+    );
+    tokio::pin!(connect_fut);
+    loop {
+        if *cancel_rx.borrow() {
+            ctx.aborted_by_cancel = true;
+            return Err(ToolCallResult::error(format!(
+                "Task {task_id} cancelled by client"
+            )));
+        }
+        tokio::select! {
+            biased;
+            res = cancel_rx.changed(), if !cancel_closed => {
+                if res.is_err() {
+                    cancel_closed = true;
+                    continue;
+                }
+                if *cancel_rx.borrow() {
+                    ctx.aborted_by_cancel = true;
+                    return Err(ToolCallResult::error(format!(
+                        "Task {task_id} cancelled by client"
+                    )));
+                }
+            }
+            res = &mut connect_fut => {
+                return match res {
+                    Ok(Ok(conn)) => Ok(conn),
+                    Ok(Err(e)) => Err(ToolCallResult::error(format!(
+                        "Failed to connect to Master for {kind}: {e}"
+                    ))),
+                    Err(_) => Err(ToolCallResult::error(format!(
+                        "Timed out connecting to Master at {target_addr} for {kind}"
+                    ))),
+                };
+            }
+        }
+    }
+}
+
+async fn upload_blobs_bounded(
+    conn: &crate::blobs::BlobConnection,
+    prepared: &crate::blobs::PreparedInputs,
+    ctx: &mut ToolCallContext,
+    task_id: rusty_grid_core::task::TaskId,
+    upload_deadline: tokio::time::Instant,
+    kind: &str,
+) -> Result<crate::blobs::UploadReport, ToolCallResult> {
+    if ctx.is_cancelled() {
+        ctx.aborted_by_cancel = true;
+        return Err(ToolCallResult::error(format!(
+            "Task {task_id} cancelled by client"
+        )));
+    }
+    let mut cancel_rx = ctx.cancel_rx.clone();
+    let mut cancel_closed = false;
+    let upload_fut =
+        tokio::time::timeout_at(upload_deadline, crate::blobs::upload_inputs(conn, prepared));
+    tokio::pin!(upload_fut);
+    loop {
+        if *cancel_rx.borrow() {
+            ctx.aborted_by_cancel = true;
+            return Err(ToolCallResult::error(format!(
+                "Task {task_id} cancelled by client"
+            )));
+        }
+        tokio::select! {
+            biased;
+            res = cancel_rx.changed(), if !cancel_closed => {
+                if res.is_err() {
+                    cancel_closed = true;
+                    continue;
+                }
+                if *cancel_rx.borrow() {
+                    ctx.aborted_by_cancel = true;
+                    return Err(ToolCallResult::error(format!(
+                        "Task {task_id} cancelled by client"
+                    )));
+                }
+            }
+            res = &mut upload_fut => {
+                return match res {
+                    Ok(Ok(report)) => Ok(report),
+                    Ok(Err(e)) => Err(ToolCallResult::error(format!(
+                        "Failed to upload {kind}: {e}"
+                    ))),
+                    Err(_) => Err(ToolCallResult::error(format!(
+                        "Timed out uploading {kind} to Master"
+                    ))),
+                };
+            }
+        }
+    }
+}
+
+fn is_link_or_reparse(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 fn reject_symlinks_in_dir_tree(root: &std::path::Path) -> Result<(), String> {
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
         let entries = std::fs::read_dir(&dir)
             .map_err(|e| format!("cannot read directory '{}': {e}", dir.display()))?;
         for entry in entries {
             let entry =
                 entry.map_err(|e| format!("cannot read directory '{}': {e}", dir.display()))?;
             let path = entry.path();
-            let ft = entry
-                .file_type()
+            let meta = std::fs::symlink_metadata(&path)
                 .map_err(|e| format!("cannot inspect '{}': {e}", path.display()))?;
-            if ft.is_symlink() {
+            if is_link_or_reparse(&meta) {
                 return Err(format!(
-                    "'{}' is a symbolic link; symbolic links are refused in MCP submit files",
+                    "'{}' is a symbolic link or reparse point; symbolic links are refused in MCP submit files",
                     path.display()
                 ));
             }
-            if ft.is_dir() {
-                stack.push(path);
+            if meta.is_dir() {
+                if depth >= MAX_DIR_TREE_DEPTH {
+                    return Err(format!(
+                        "directory '{}' exceeds maximum nesting depth of {MAX_DIR_TREE_DEPTH}",
+                        path.display()
+                    ));
+                }
+                stack.push((path, depth + 1));
             }
         }
     }
@@ -107,18 +246,18 @@ pub fn scan_mcp_inputs_in_dir(
         })?;
 
         let mut cur = cwd.to_path_buf();
-        let mut saw_normal = false;
+        let mut normal_parts: Vec<String> = Vec::new();
         for comp in rel_path.components() {
             match comp {
                 Component::CurDir => {}
                 Component::Normal(part) => {
-                    saw_normal = true;
+                    normal_parts.push(part.to_string_lossy().into_owned());
                     cur.push(part);
                     let meta = std::fs::symlink_metadata(&cur)
                         .map_err(|e| format!("'{}': {e}", local.display()))?;
-                    if meta.file_type().is_symlink() {
+                    if is_link_or_reparse(&meta) {
                         return Err(format!(
-                            "'{}' is or traverses a symbolic link ('{}'), which is refused in MCP submit files",
+                            "'{}' is or traverses a symbolic link or reparse point ('{}'), which is refused in MCP submit files",
                             local.display(),
                             cur.display()
                         ));
@@ -135,9 +274,9 @@ pub fn scan_mcp_inputs_in_dir(
 
         let target_meta =
             std::fs::symlink_metadata(&cur).map_err(|e| format!("'{}': {e}", local.display()))?;
-        if target_meta.file_type().is_symlink() {
+        if is_link_or_reparse(&target_meta) {
             return Err(format!(
-                "'{}' is a symbolic link, which is refused in MCP submit files",
+                "'{}' is a symbolic link or reparse point, which is refused in MCP submit files",
                 local.display()
             ));
         }
@@ -156,7 +295,7 @@ pub fn scan_mcp_inputs_in_dir(
 
         let effective_dest = match dest {
             Some(d) => Some(d),
-            None if saw_normal => Some(rel_path.to_string_lossy().replace('\\', "/")),
+            None if !normal_parts.is_empty() => Some(normal_parts.join("/")),
             None => Some(rusty_grid_core::blob::SANDBOX_ROOT.to_string()),
         };
         checked_specs.push((cur, effective_dest));
@@ -209,9 +348,9 @@ pub fn scan_mcp_workspace_in_dir(
                 cur.push(part);
                 let meta = std::fs::symlink_metadata(&cur)
                     .map_err(|e| format!("'{}': {e}", sync_path.display()))?;
-                if meta.file_type().is_symlink() {
+                if is_link_or_reparse(&meta) {
                     return Err(format!(
-                        "'{}' is or traverses a symbolic link ('{}'), which is refused in MCP workspace.sync_dir",
+                        "'{}' is or traverses a symbolic link or reparse point ('{}'), which is refused in MCP workspace.sync_dir",
                         sync_path.display(),
                         cur.display()
                     ));
@@ -228,9 +367,9 @@ pub fn scan_mcp_workspace_in_dir(
 
     let target_meta =
         std::fs::symlink_metadata(&cur).map_err(|e| format!("'{}': {e}", sync_path.display()))?;
-    if target_meta.file_type().is_symlink() {
+    if is_link_or_reparse(&target_meta) {
         return Err(format!(
-            "'{}' is a symbolic link, which is refused in MCP workspace.sync_dir",
+            "'{}' is a symbolic link or reparse point, which is refused in MCP workspace.sync_dir",
             sync_path.display()
         ));
     }
@@ -296,9 +435,9 @@ pub fn prepare_mcp_output_dir_in_dir(
                 cur.push(part);
                 match std::fs::symlink_metadata(&cur) {
                     Ok(meta) => {
-                        if meta.file_type().is_symlink() {
+                        if is_link_or_reparse(&meta) {
                             return Err(format!(
-                                "output_dir '{}' is or traverses a symbolic link ('{}'), which is refused in MCP output_dir",
+                                "output_dir '{}' is or traverses a symbolic link or reparse point ('{}'), which is refused in MCP output_dir",
                                 out_path.display(),
                                 cur.display()
                             ));
@@ -312,16 +451,20 @@ pub fn prepare_mcp_output_dir_in_dir(
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        std::fs::create_dir(&cur).map_err(|e| {
-                            format!(
-                                "output_dir '{}': cannot create directory '{}': {e}",
-                                out_path.display(),
-                                cur.display()
-                            )
-                        })?;
+                        match std::fs::create_dir(&cur) {
+                            Ok(()) => {}
+                            Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {}
+                            Err(ce) => {
+                                return Err(format!(
+                                    "output_dir '{}': cannot create directory '{}': {ce}",
+                                    out_path.display(),
+                                    cur.display()
+                                ));
+                            }
+                        }
                         let meta = std::fs::symlink_metadata(&cur)
                             .map_err(|e| format!("output_dir '{}': {e}", out_path.display()))?;
-                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                        if is_link_or_reparse(&meta) || !meta.is_dir() {
                             return Err(format!(
                                 "output_dir '{}': '{}' is not a regular directory",
                                 out_path.display(),
@@ -343,9 +486,9 @@ pub fn prepare_mcp_output_dir_in_dir(
 
     let target_meta =
         std::fs::symlink_metadata(&cur).map_err(|e| format!("output_dir '{}': {e}", raw))?;
-    if target_meta.file_type().is_symlink() {
+    if is_link_or_reparse(&target_meta) {
         return Err(format!(
-            "output_dir '{}' is a symbolic link, which is refused in MCP output_dir",
+            "output_dir '{}' is a symbolic link or reparse point, which is refused in MCP output_dir",
             out_path.display()
         ));
     }
@@ -400,7 +543,9 @@ fn escaped_char_bytes(ch: char) -> usize {
 }
 
 pub(crate) fn escaped_str_bytes(s: &str) -> usize {
-    s.chars().map(escaped_char_bytes).sum()
+    s.chars()
+        .map(escaped_char_bytes)
+        .fold(0usize, usize::saturating_add)
 }
 
 fn take_head_escaped(s: &str, max_escaped: usize) -> (&str, usize) {
@@ -515,7 +660,7 @@ pub(super) async fn format_completed_task_result_with_start(
     let max_output_bytes = args
         .get("max_output_bytes")
         .and_then(Value::as_u64)
-        .map(|n| n as usize)
+        .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
         .unwrap_or(DEFAULT_MCP_MAX_OUTPUT_BYTES);
 
     let mut saved_outputs: Option<Vec<std::path::PathBuf>> = None;
@@ -530,9 +675,19 @@ pub(super) async fn format_completed_task_result_with_start(
                 ))
             }
         };
-        let out_dir = match prepare_mcp_output_dir_in_dir(&cwd, out_dir_str) {
-            Ok(dir) => dir,
-            Err(e) => return ToolCallResult::error(format!("Output directory error: {e}")),
+        let out_dir_owned = out_dir_str.to_string();
+        let out_dir = match tokio::task::spawn_blocking(move || {
+            prepare_mcp_output_dir_in_dir(&cwd, &out_dir_owned)
+        })
+        .await
+        {
+            Ok(Ok(dir)) => dir,
+            Ok(Err(e)) => return ToolCallResult::error(format!("Output directory error: {e}")),
+            Err(e) => {
+                return ToolCallResult::error(format!(
+                    "Output directory preparation task failed: {e}"
+                ))
+            }
         };
         if !result.outputs.is_empty() {
             let target_addr = match state.resolve_target_addr().await {
@@ -557,24 +712,46 @@ pub(super) async fn format_completed_task_result_with_start(
                     ))
                 }
             };
-            let dl_res = crate::blobs::download_outputs(&conn, &result.outputs, &out_dir).await;
+            let dl_res = tokio::time::timeout(
+                DEFAULT_MCP_BLOB_TRANSFER_TIMEOUT,
+                crate::blobs::download_outputs(&conn, &result.outputs, &out_dir),
+            )
+            .await;
             conn.close().await;
             match dl_res {
-                Ok(paths) => saved_outputs = Some(paths),
-                Err(e) => {
+                Ok(Ok(paths)) => saved_outputs = Some(paths),
+                Ok(Err(e)) => {
                     return ToolCallResult::error(format!(
                         "Failed to download output files to '{}': {e}",
+                        out_dir.display()
+                    ))
+                }
+                Err(_) => {
+                    return ToolCallResult::error(format!(
+                        "Timed out downloading output files to '{}'",
                         out_dir.display()
                     ))
                 }
             }
         }
         if !result.artifacts.is_empty() {
-            match save_output_artifacts(&result.artifacts, &out_dir) {
-                Ok(paths) => saved_artifacts = Some(paths),
-                Err(e) => {
+            let artifacts = result.artifacts.clone();
+            let out_dir_clone = out_dir.clone();
+            match tokio::task::spawn_blocking(move || {
+                save_output_artifacts(&artifacts, &out_dir_clone)
+            })
+            .await
+            {
+                Ok(Ok(paths)) => saved_artifacts = Some(paths),
+                Ok(Err(e)) => {
                     return ToolCallResult::error(format!(
                         "Failed to save output artifacts to '{}': {e}",
+                        out_dir.display()
+                    ))
+                }
+                Err(e) => {
+                    return ToolCallResult::error(format!(
+                        "Output artifact save task failed for '{}': {e}",
                         out_dir.display()
                     ))
                 }
@@ -630,7 +807,7 @@ pub(super) async fn format_completed_task_result_with_start(
     let stdout_truncated = stdout_mcp_truncated || stdout_worker_truncated;
     let stderr_truncated = stderr_mcp_truncated || stderr_worker_truncated;
     let truncated = stdout_truncated || stderr_truncated;
-    let captured_bytes = stdout_captured_bytes + stderr_captured_bytes;
+    let captured_bytes = stdout_captured_bytes.saturating_add(stderr_captured_bytes);
 
     let status_str = if result.is_success() {
         "completed"
@@ -709,11 +886,14 @@ pub(super) async fn tool_submit(
     // Build TaskSpec
     let spec = match task_type.as_str() {
         "gpu" => {
-            let dim = args.get("matrix_dim").and_then(Value::as_u64).unwrap_or(64) as u32;
-            let tile = args
-                .get("work_group_size")
-                .and_then(Value::as_u64)
-                .unwrap_or(16) as u32;
+            let dim = match super::parse_optional_u32(args, "matrix_dim") {
+                Ok(v) => v.unwrap_or(64),
+                Err(err) => return err,
+            };
+            let tile = match super::parse_optional_u32(args, "work_group_size") {
+                Ok(v) => v.unwrap_or(16),
+                Err(err) => return err,
+            };
             TaskSpec::gpu_compute_with_params("matrix_multiply", vec![1, 2, 3, 4], tile, dim)
         }
         "shell" => {
@@ -850,7 +1030,10 @@ pub(super) async fn tool_submit(
     };
 
     // Requirements
-    let cores = args.get("cores").and_then(Value::as_u64).unwrap_or(1) as usize;
+    let cores = args
+        .get("cores")
+        .and_then(Value::as_u64)
+        .map_or(1, |n| usize::try_from(n).unwrap_or(usize::MAX));
     let ram_mb = args.get("ram_mb").and_then(Value::as_u64).unwrap_or(0);
     let vram_mb = args
         .get("vram_mb")
@@ -875,8 +1058,11 @@ pub(super) async fn tool_submit(
     if let Some(vram) = vram_mb {
         requirements = requirements.with_vram_mb(vram);
     }
-    if let Some(retries) = args.get("max_retries").and_then(Value::as_u64) {
-        requirements = requirements.with_max_retries(retries as u32);
+    if let Some(retries) = match super::parse_optional_u32(args, "max_retries") {
+        Ok(v) => v,
+        Err(err) => return err,
+    } {
+        requirements = requirements.with_max_retries(retries);
     }
 
     // Placement
@@ -922,8 +1108,19 @@ pub(super) async fn tool_submit(
                 ))
             }
         };
-        if let Err(e) = prepare_mcp_output_dir_in_dir(&cwd, out_dir_str) {
-            return ToolCallResult::error(format!("Output directory error: {e}"));
+        let out_dir_owned = out_dir_str.to_string();
+        match tokio::task::spawn_blocking(move || {
+            prepare_mcp_output_dir_in_dir(&cwd, &out_dir_owned)
+        })
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => return ToolCallResult::error(format!("Output directory error: {e}")),
+            Err(e) => {
+                return ToolCallResult::error(format!(
+                    "Output directory preparation task failed: {e}"
+                ))
+            }
         }
     }
 
@@ -1092,7 +1289,7 @@ pub(super) async fn tool_submit(
         let max_output_bytes = args
             .get("max_output_bytes")
             .and_then(Value::as_u64)
-            .map(|n| n as usize)
+            .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
             .unwrap_or(DEFAULT_MCP_MAX_OUTPUT_BYTES);
         return super::submit_matrix::run_mcp_matrix(
             state,
@@ -1133,53 +1330,65 @@ pub(super) async fn tool_submit(
 
     let blob_connect_timeout =
         Duration::from_secs(wait_secs.max(1)).min(DEFAULT_MASTER_RPC_TIMEOUT);
+    let upload_timeout = if explicit_wait_secs.is_some() {
+        Duration::from_secs(wait_secs.max(1))
+    } else {
+        Duration::from_secs(wait_secs).max(DEFAULT_MCP_BLOB_TRANSFER_TIMEOUT)
+    };
+    let upload_deadline = crate::matrix::safe_deadline(upload_timeout);
 
     if !prepared_inputs.inputs.is_empty() {
-        let conn = match tokio::time::timeout(
+        let conn = match connect_blob_bounded(
+            &target_addr,
+            state.secret.as_ref(),
+            ctx,
+            task_id,
             blob_connect_timeout,
-            crate::blobs::BlobConnection::connect(&target_addr, state.secret.as_ref()),
+            "input blob upload",
         )
         .await
         {
-            Ok(Ok(c)) => c,
-            Ok(Err(e)) => {
-                return ToolCallResult::error(format!(
-                    "Failed to connect to Master for input blob upload: {e}"
-                ))
-            }
-            Err(_) => {
-                return ToolCallResult::error(format!(
-                    "Timed out connecting to Master at {target_addr} for input blob upload"
-                ))
-            }
+            Ok(c) => c,
+            Err(err_res) => return err_res,
         };
-        let up_res = crate::blobs::upload_inputs(&conn, &prepared_inputs).await;
+        let up_res = upload_blobs_bounded(
+            &conn,
+            &prepared_inputs,
+            ctx,
+            task_id,
+            upload_deadline,
+            "input files",
+        )
+        .await;
         conn.close().await;
-        if let Err(e) = up_res {
-            return ToolCallResult::error(format!("Failed to upload input files: {e}"));
+        if let Err(err_res) = up_res {
+            return err_res;
         }
     }
 
     if let Some(ref uploads) = ws_uploads {
-        let conn = match tokio::time::timeout(
+        let conn = match connect_blob_bounded(
+            &target_addr,
+            state.secret.as_ref(),
+            ctx,
+            task_id,
             blob_connect_timeout,
-            crate::blobs::BlobConnection::connect(&target_addr, state.secret.as_ref()),
+            "workspace blob upload",
         )
         .await
         {
-            Ok(Ok(c)) => c,
-            Ok(Err(e)) => {
-                return ToolCallResult::error(format!(
-                    "Failed to connect to Master for workspace blob upload: {e}"
-                ))
-            }
-            Err(_) => {
-                return ToolCallResult::error(format!(
-                    "Timed out connecting to Master at {target_addr} for workspace blob upload"
-                ))
-            }
+            Ok(c) => c,
+            Err(err_res) => return err_res,
         };
-        let ws_up_res = crate::blobs::upload_inputs(&conn, uploads).await;
+        let ws_up_res = upload_blobs_bounded(
+            &conn,
+            uploads,
+            ctx,
+            task_id,
+            upload_deadline,
+            "workspace files",
+        )
+        .await;
         conn.close().await;
         match ws_up_res {
             Ok(stats) => {
@@ -1187,9 +1396,7 @@ pub(super) async fn tool_submit(
                     meta.uploaded_bytes = stats.bytes;
                 }
             }
-            Err(e) => {
-                return ToolCallResult::error(format!("Failed to upload workspace files: {e}"))
-            }
+            Err(err_res) => return err_res,
         }
     }
 
@@ -1226,6 +1433,7 @@ pub(super) async fn tool_submit(
             .send_msg_with_idle_timeout(&msg, submit_rpc_timeout)
             .await
         {
+            transport.close().await;
             return if matches!(e, rusty_grid_core::protocol::ProtocolError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::TimedOut)
             {
                 ToolCallResult::error(format!(
@@ -1247,6 +1455,7 @@ pub(super) async fn tool_submit(
         let mut cancel_rx = ctx.cancel_rx.clone();
         let mut cancel_closed = false;
         let mut progress_tick = tokio::time::interval(Duration::from_millis(500));
+        progress_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Skip immediate first tick since we already sent progress 0 above.
         progress_tick.tick().await;
         let mut step = 0u64;
@@ -1254,7 +1463,7 @@ pub(super) async fn tool_submit(
         let recv_outcome = loop {
             if *cancel_rx.borrow() {
                 ctx.aborted_by_cancel = true;
-                drop(transport);
+                transport.close().await;
                 let _ = state
                     .request_with_timeout(
                         &ClientMessage::CancelTask { task_id },
@@ -1273,7 +1482,7 @@ pub(super) async fn tool_submit(
                     }
                     if *cancel_rx.borrow() {
                         ctx.aborted_by_cancel = true;
-                        drop(transport);
+                        transport.close().await;
                         let _ = state
                             .request_with_timeout(
                                 &ClientMessage::CancelTask { task_id },
@@ -1290,17 +1499,18 @@ pub(super) async fn tool_submit(
                     break None;
                 }
                 _ = progress_tick.tick() => {
-                    step += 1;
+                    step = step.saturating_add(1);
                     ctx.send_progress(step, None, format!("Waiting for task {task_id}"));
                 }
             }
         };
+        transport.close().await;
 
         match recv_outcome {
             Some(Ok(Some(ClientResponse::TaskCompleted { result, .. }))) => {
                 ctx.send_progress(
-                    step + 1,
-                    Some(step + 1),
+                    step.saturating_add(1),
+                    Some(step.saturating_add(1)),
                     format!("Task {task_id} completed"),
                 );
                 let worker_id = result.worker_id;
@@ -1330,7 +1540,6 @@ pub(super) async fn tool_submit(
             }
             Some(Err(e)) => ToolCallResult::error(format!("Communication error: {e}")),
             None => {
-                drop(transport);
                 let (status_str, state_name) = match state
                     .request_with_timeout(
                         &ClientMessage::GetTaskStatus { task_id },
@@ -1539,5 +1748,190 @@ pub(super) async fn tool_submit(
             }
             Err(e) => ToolCallResult::error(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn mcp_submit_refuses_ntfs_junctions_in_inputs_workspace_and_output_dir() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("cwd");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(cwd.join("sub")).unwrap();
+        std::fs::create_dir_all(cwd.join("real_dir")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(cwd.join("sub").join("inside.txt"), b"ok").unwrap();
+        std::fs::write(cwd.join("real_dir").join("a.txt"), b"inside").unwrap();
+        std::fs::write(outside.join("secret.txt"), b"host-secret").unwrap();
+
+        let mk_junction = |link: &std::path::Path, target: &std::path::Path| {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .status()
+                .expect("spawn mklink /J");
+            assert!(status.success(), "mklink /J failed for {}", link.display());
+        };
+
+        mk_junction(&cwd.join("sub").join("junc_escape"), &outside);
+        mk_junction(&cwd.join("junc_inside"), &cwd.join("real_dir"));
+
+        // 1. Directory input containing an NTFS junction to outside must be rejected.
+        let err_tree = scan_mcp_inputs_in_dir(&cwd, &["sub".to_string()])
+            .err()
+            .expect("directory containing NTFS junction must be rejected");
+        assert!(
+            err_tree.contains("symbolic link") || err_tree.contains("reparse"),
+            "unexpected tree junction error: {err_tree}"
+        );
+
+        // 2. Input path traversing an NTFS junction even to an in-cwd target must be rejected.
+        let err_in = scan_mcp_inputs_in_dir(&cwd, &["junc_inside/a.txt".to_string()])
+            .err()
+            .expect("input path traversing NTFS junction must be rejected");
+        assert!(
+            err_in.contains("symbolic link") || err_in.contains("reparse"),
+            "unexpected input junction error: {err_in}"
+        );
+
+        // 3. Workspace sync_dir pointing through an NTFS junction must be rejected.
+        let err_ws = scan_mcp_workspace_in_dir(
+            &cwd,
+            "junc_inside",
+            crate::blobs::WorkspaceLimits::default(),
+        )
+        .err()
+        .expect("workspace.sync_dir traversing NTFS junction must be rejected");
+        assert!(
+            err_ws.contains("symbolic link") || err_ws.contains("reparse"),
+            "unexpected workspace junction error: {err_ws}"
+        );
+
+        // 4. Output dir traversing an NTFS junction must be rejected.
+        let err_out = prepare_mcp_output_dir_in_dir(&cwd, "junc_inside/nested").unwrap_err();
+        assert!(
+            err_out.contains("symbolic link") || err_out.contains("reparse"),
+            "unexpected output_dir junction error: {err_out}"
+        );
+    }
+
+    #[test]
+    fn reject_symlinks_in_dir_tree_bounds_excessive_nesting_depth() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cur = temp.path().join("r");
+        std::fs::create_dir(&cur).unwrap();
+        for i in 0..70 {
+            cur.push(format!("d{i}"));
+            std::fs::create_dir(&cur).unwrap();
+        }
+        let err = reject_symlinks_in_dir_tree(&temp.path().join("r")).unwrap_err();
+        assert!(
+            err.contains("depth"),
+            "expected depth limit error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn scan_mcp_inputs_normalizes_leading_dot_slash_in_sandbox_dest() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("cwd");
+        std::fs::create_dir_all(cwd.join("sub")).unwrap();
+        std::fs::write(cwd.join("sub").join("inside.txt"), b"hello").unwrap();
+
+        let prepared = scan_mcp_inputs_in_dir(&cwd, &["./sub/./inside.txt".to_string()])
+            .expect("./sub/./inside.txt must normalize to a valid sandbox destination");
+        assert_eq!(prepared.inputs.len(), 1);
+        assert_eq!(prepared.inputs[0].path, "sub/inside.txt");
+    }
+
+    #[tokio::test]
+    async fn tool_submit_honors_client_cancel_during_stalled_input_blob_upload() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Accept connection and stall forever without answering BlobRequest::Missing.
+        let _staller = tokio::spawn(async move {
+            if let Ok((_sock, _)) = listener.accept().await {
+                std::future::pending::<()>().await;
+            }
+        });
+
+        let state = McpState::new(addr.to_string(), None);
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let mut ctx = ToolCallContext {
+            cancel_rx,
+            ..ToolCallContext::default()
+        };
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = cancel_tx.send(true);
+        });
+
+        let args = json!({
+            "type": "command",
+            "command": "echo",
+            "args": ["hi"],
+            "files": ["Cargo.toml"],
+            "wait": false,
+            "wait_secs": 30
+        });
+        let res =
+            tokio::time::timeout(Duration::from_secs(2), tool_submit(&state, &args, &mut ctx))
+                .await
+                .expect(
+                    "tool_submit must not hang indefinitely when cancelled during stalled upload",
+                );
+        assert!(res.is_error);
+        assert!(ctx.aborted_by_cancel);
+        let ToolContent::Text { text } = &res.content[0];
+        assert!(
+            text.contains("cancelled"),
+            "expected cancellation error, got: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_blobs_bounded_honors_timeout_on_stalled_blob_connection() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _staller = tokio::spawn(async move {
+            if let Ok((_sock, _)) = listener.accept().await {
+                std::future::pending::<()>().await;
+            }
+        });
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let transport = rusty_grid_core::protocol::MessageTransport::new(
+            rusty_grid_core::transport::GridStream::Tcp(stream),
+        );
+        let conn = crate::blobs::BlobConnection::new(transport);
+        let temp = tempfile::tempdir().unwrap();
+        let fpath = temp.path().join("sample.txt");
+        std::fs::write(&fpath, b"hello").unwrap();
+        let prepared = crate::blobs::scan_input_paths(&[(fpath, Some("sample.txt".into()))])
+            .expect("scan sample input");
+
+        let mut ctx = ToolCallContext::default();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(60);
+        let err = upload_blobs_bounded(
+            &conn,
+            &prepared,
+            &mut ctx,
+            rusty_grid_core::task::TaskId::new(),
+            deadline,
+            "input files",
+        )
+        .await
+        .expect_err("stalled blob upload must time out at deadline");
+        conn.close().await;
+        assert!(err.is_error);
+        let ToolContent::Text { text } = &err.content[0];
+        assert!(
+            text.contains("Timed out uploading input files"),
+            "unexpected timeout error: {text}"
+        );
     }
 }

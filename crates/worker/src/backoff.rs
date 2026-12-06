@@ -76,14 +76,33 @@ impl ExponentialBackoff {
     pub fn next_delay(&mut self) -> Duration {
         self.attempt = self.attempt.saturating_add(1);
 
-        let exponent = (self.attempt - 1) as i32;
-        let base_ms = (self.config.initial.as_millis() as f64) * self.config.factor.powi(exponent);
-        let capped_ms = base_ms.min(self.config.max.as_millis() as f64);
+        let exponent = i32::try_from(self.attempt - 1).unwrap_or(i32::MAX);
+        let factor = if self.config.factor.is_nan() || self.config.factor < 1.0 {
+            1.0
+        } else {
+            self.config.factor
+        };
+        let max_ms = self.config.max.as_millis() as f64;
+        let capped_ms = if self.config.initial.is_zero() || self.config.max.is_zero() {
+            0.0
+        } else {
+            let base_ms = (self.config.initial.as_millis() as f64) * factor.powi(exponent);
+            if base_ms.is_finite() {
+                base_ms.min(max_ms).max(0.0)
+            } else {
+                max_ms
+            }
+        };
 
         let jitter = Self::random_jitter_fraction(self.config.jitter_ratio);
-        let delay_ms = (capped_ms * (1.0 + jitter)).max(0.0);
+        let delay_ms = capped_ms * (1.0 + jitter);
+        let bounded_ms = if delay_ms.is_finite() && delay_ms >= 0.0 {
+            delay_ms
+        } else {
+            capped_ms
+        };
 
-        Duration::from_millis(delay_ms as u64)
+        Duration::from_millis(bounded_ms as u64)
     }
 
     /// Resets the attempt counter back to 0 (called upon successful handshake).
@@ -127,7 +146,12 @@ impl ExponentialBackoff {
     }
 
     /// Generates a uniform random float in `[-ratio, +ratio]` using `getrandom`.
+    /// Non-finite or non-positive ratios disable jitter (`0.0`); ratios above `1.0` are clamped.
     fn random_jitter_fraction(ratio: f64) -> f64 {
+        if !ratio.is_finite() || ratio <= 0.0 {
+            return 0.0;
+        }
+        let ratio = ratio.min(1.0);
         let mut buf = [0u8; 4];
         if getrandom::fill(&mut buf).is_ok() {
             let val = u32::from_ne_bytes(buf);
@@ -206,5 +230,81 @@ mod tests {
         assert!(ExponentialBackoff::is_retryable_error(&GridError::Io(
             io::Error::new(io::ErrorKind::ConnectionReset, "connection reset")
         )));
+    }
+
+    #[test]
+    fn test_high_attempt_exponent_saturates_instead_of_wrapping_to_zero() {
+        let mut backoff = ExponentialBackoff::new(BackoffConfig {
+            initial: Duration::from_millis(100),
+            max: Duration::from_millis(1000),
+            factor: 2.0,
+            jitter_ratio: 0.0,
+        });
+        backoff.attempt = i32::MAX as u32 + 1;
+        assert_eq!(backoff.next_delay(), Duration::from_millis(1000));
+
+        let mut zero_initial = ExponentialBackoff::new(BackoffConfig {
+            initial: Duration::ZERO,
+            max: Duration::from_millis(1000),
+            factor: 2.0,
+            jitter_ratio: 0.0,
+        });
+        zero_initial.attempt = 2000;
+        assert_eq!(zero_initial.next_delay(), Duration::ZERO);
+    }
+
+    #[test]
+    fn test_non_finite_or_out_of_range_factor_and_jitter_are_bounded() {
+        // NaN jitter must not collapse backoff to 0ms (spin-loop).
+        let mut nan_jitter = ExponentialBackoff::new(BackoffConfig {
+            initial: Duration::from_millis(100),
+            max: Duration::from_millis(1000),
+            factor: 2.0,
+            jitter_ratio: f64::NAN,
+        });
+        assert_eq!(nan_jitter.next_delay(), Duration::from_millis(100));
+
+        // Infinite or huge jitter must be clamped instead of overflowing to u64::MAX ms or 0ms.
+        for bad_jitter in [f64::INFINITY, f64::NEG_INFINITY, 1e300, -0.5] {
+            let mut b = ExponentialBackoff::new(BackoffConfig {
+                initial: Duration::from_millis(100),
+                max: Duration::from_millis(1000),
+                factor: 2.0,
+                jitter_ratio: bad_jitter,
+            });
+            for _ in 0..20 {
+                let d = b.next_delay();
+                assert!(
+                    d <= Duration::from_millis(2000),
+                    "delay {d:?} exceeded 2x max for jitter_ratio={bad_jitter}"
+                );
+                if bad_jitter <= 0.0 || !bad_jitter.is_finite() {
+                    assert!(
+                        d >= Duration::from_millis(100),
+                        "non-finite/negative jitter {bad_jitter} must not collapse delay to {d:?}"
+                    );
+                }
+            }
+        }
+
+        // Negative, NaN, or < 1.0 factor must not produce 0ms delays or shrink below initial.
+        for bad_factor in [f64::NAN, f64::NEG_INFINITY, -2.0, 0.0, 0.5] {
+            let mut b = ExponentialBackoff::new(BackoffConfig {
+                initial: Duration::from_millis(100),
+                max: Duration::from_millis(1000),
+                factor: bad_factor,
+                jitter_ratio: 0.0,
+            });
+            assert_eq!(
+                b.next_delay(),
+                Duration::from_millis(100),
+                "attempt 1 for factor={bad_factor}"
+            );
+            assert_eq!(
+                b.next_delay(),
+                Duration::from_millis(100),
+                "attempt 2 for factor={bad_factor}"
+            );
+        }
     }
 }

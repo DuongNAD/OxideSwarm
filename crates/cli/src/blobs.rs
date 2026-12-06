@@ -13,7 +13,7 @@
 //! * Output files are written to a temporary file, checked against their blob id, and renamed into
 //!   place; a path that would lead through a symbolic link in the destination is refused.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
@@ -21,8 +21,9 @@ use std::time::SystemTime;
 use tokio::sync::Mutex;
 
 use rusty_grid_core::blob::{
-    hash_reader, open_regular_file_nofollow, validate_blob_path, validate_symlink_target,
-    validate_task_inputs, BlobFile, BlobId, BlobSymlink, TaskInput, TreeManifest, SANDBOX_ROOT,
+    fold_blob_path, hash_reader, open_regular_file_nofollow, validate_blob_path,
+    validate_symlink_target, validate_task_inputs, BlobFile, BlobId, BlobSymlink, TaskInput,
+    TreeManifest, SANDBOX_ROOT,
 };
 use rusty_grid_core::blob_transfer::{
     download_blob, for_each_concurrently, missing_blobs, upload_blob, BlobChannel, BlobError,
@@ -242,6 +243,22 @@ fn is_executable(meta: &std::fs::Metadata) -> bool {
     }
 }
 
+fn is_link_or_reparse(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// Hashes the files and directories named by `specs` (`LOCAL[:SANDBOX]`) into task inputs.
 /// Used by CLI `submit --input` (no file-count or byte-size limit; top-level symlinks are
 /// followed while symlinks inside directories are skipped).
@@ -279,7 +296,7 @@ fn scan_input_paths_inner(
         let meta = if nofollow {
             let symlink_meta = std::fs::symlink_metadata(local)
                 .map_err(|e| format!("--input {}: {e}", local.display()))?;
-            if symlink_meta.file_type().is_symlink() {
+            if is_link_or_reparse(&symlink_meta) {
                 return Err(format!(
                     "--input {}: symbolic links are not sent",
                     local.display()
@@ -395,7 +412,7 @@ impl PreparedInputs {
         drop(file);
         let executable = is_executable(&meta);
         self.files += 1;
-        self.bytes += size;
+        self.bytes = self.bytes.saturating_add(size);
         self.blobs.entry(id).or_insert_with(|| LocalBlob {
             size,
             source: LocalSource::File {
@@ -437,23 +454,35 @@ impl PreparedInputs {
                 let file_type = entry
                     .file_type()
                     .map_err(|e| format!("--input {}: {e}", path.display()))?;
-                if file_type.is_dir() {
-                    stack.push((path, rel));
-                } else if file_type.is_file() {
-                    let (id, size, executable) =
-                        self.add_file_from_path_with_mode(&path, limits, true)?;
-                    files.push(BlobFile {
-                        path: rel,
-                        id,
-                        size,
-                        executable,
-                    });
-                } else if file_type.is_symlink() {
+                if file_type.is_symlink() {
                     self.skipped
                         .push(format!("{} (symbolic links are not sent)", path.display()));
                 } else {
-                    self.skipped
-                        .push(format!("{} (not a regular file)", path.display()));
+                    #[cfg(windows)]
+                    if !file_type.is_file() {
+                        let meta = std::fs::symlink_metadata(&path)
+                            .map_err(|e| format!("--input {}: {e}", path.display()))?;
+                        if is_link_or_reparse(&meta) {
+                            self.skipped
+                                .push(format!("{} (symbolic links are not sent)", path.display()));
+                            continue;
+                        }
+                    }
+                    if file_type.is_dir() {
+                        stack.push((path, rel));
+                    } else if file_type.is_file() {
+                        let (id, size, executable) =
+                            self.add_file_from_path_with_mode(&path, limits, true)?;
+                        files.push(BlobFile {
+                            path: rel,
+                            id,
+                            size,
+                            executable,
+                        });
+                    } else {
+                        self.skipped
+                            .push(format!("{} (not a regular file)", path.display()));
+                    }
                 }
             }
         }
@@ -499,7 +528,7 @@ pub struct WorkspaceScan {
 /// 0039 W11). It honours `.gitignore`, `.ignore` and `.git/info/exclude` (also outside a git
 /// repository, and only those found inside `root`: no parent directory and no global excludes, so
 /// the result does not depend on the machine), includes hidden files and empty directories, and
-/// always leaves out `.git`. Relative symbolic links whose target stays inside `root` without
+/// always leaves out `.git` and `.oxideswarm/verify` (local gate state). Relative symbolic links whose target stays inside `root` without
 /// traversing through another link are included in the manifest; links that leave `root`, are
 /// absolute, or traverse through another link, as well as special files, are skipped and listed in
 /// `prepared.skipped`. Fails when a limit of `limits` is exceeded.
@@ -509,7 +538,7 @@ pub fn scan_workspace_source(
 ) -> Result<WorkspaceScan, String> {
     let meta = std::fs::symlink_metadata(root)
         .map_err(|e| format!("workspace source {}: {e}", root.display()))?;
-    if !meta.is_dir() {
+    if is_link_or_reparse(&meta) || !meta.is_dir() {
         return Err(format!(
             "workspace source {}: not a directory",
             root.display()
@@ -519,6 +548,7 @@ pub fn scan_workspace_source(
     let mut files = Vec::new();
     let mut symlinks = Vec::new();
     let mut seen_dirs = Vec::new();
+    let root_for_filter = root.to_path_buf();
     let walker = ignore::WalkBuilder::new(root)
         .hidden(false)
         .parents(false)
@@ -526,7 +556,20 @@ pub fn scan_workspace_source(
         .require_git(false)
         .follow_links(false)
         .sort_by_file_path(|a, b| a.cmp(b))
-        .filter_entry(|e| e.file_name() != ".git")
+        .filter_entry(move |e| {
+            if e.file_name() == ".git" {
+                return false;
+            }
+            if let Ok(rel) = e.path().strip_prefix(&root_for_filter) {
+                let mut comps = rel.components();
+                if matches!(comps.next(), Some(Component::Normal(a)) if a == ".oxideswarm")
+                    && matches!(comps.next(), Some(Component::Normal(b)) if b == "verify")
+                {
+                    return false;
+                }
+            }
+            true
+        })
         .build();
     for entry in walker {
         let entry = entry.map_err(|e| format!("workspace source {}: {e}", root.display()))?;
@@ -562,10 +605,6 @@ pub fn scan_workspace_source(
             prepared.skipped.push(format!("{} ({e})", path.display()));
             continue;
         }
-        if file_type.is_dir() {
-            seen_dirs.push(rel);
-            continue;
-        }
         if file_type.is_symlink() {
             let raw_target = match std::fs::read_link(path) {
                 Ok(t) => t,
@@ -593,6 +632,19 @@ pub fn scan_workspace_source(
                 continue;
             }
             symlinks.push((path.to_path_buf(), BlobSymlink { path: rel, target }));
+            continue;
+        }
+        #[cfg(windows)]
+        if let Ok(sym_meta) = std::fs::symlink_metadata(path) {
+            if is_link_or_reparse(&sym_meta) {
+                prepared
+                    .skipped
+                    .push(format!("{} (symbolic links are not sent)", path.display()));
+                continue;
+            }
+        }
+        if file_type.is_dir() {
+            seen_dirs.push(rel);
             continue;
         }
         if !file_type.is_file() {
@@ -900,11 +952,18 @@ pub async fn upload_inputs<C: BlobChannel>(
     let missing = missing_blobs(channel, &ids)
         .await
         .map_err(|e| e.to_string())?;
-    let uploaded = missing.len();
-    let jobs: Vec<(BlobId, LocalBlob)> = missing
-        .into_iter()
-        .map(|id| (id, prepared.blobs[&id].clone()))
-        .collect();
+    let mut seen = HashSet::with_capacity(missing.len());
+    let mut jobs: Vec<(BlobId, LocalBlob)> = Vec::with_capacity(missing.len());
+    for id in missing {
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(blob) = prepared.blobs.get(&id) else {
+            return Err(format!("master asked to upload unknown blob {id}"));
+        };
+        jobs.push((id, blob.clone()));
+    }
+    let uploaded = jobs.len();
     let bytes = for_each_concurrently(jobs, |(id, blob)| async move {
         match blob.source {
             LocalSource::File { path, fingerprint } => {
@@ -913,6 +972,15 @@ pub async fn upload_inputs<C: BlobChannel>(
                 } else {
                     let f = std::fs::File::open(&path)?;
                     let m = f.metadata()?;
+                    if !m.is_file() {
+                        return Err(BlobError::Io(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "input file '{}' is no longer a regular file",
+                                path.display()
+                            ),
+                        )));
+                    }
                     (f, m)
                 };
                 if !fingerprint.matches(&meta) {
@@ -954,13 +1022,13 @@ pub(crate) fn prepare_destination(root: &Path, rel: &str) -> Result<PathBuf, Str
         dir.push(part);
         loop {
             match std::fs::symlink_metadata(&dir) {
-                Ok(meta) if meta.is_dir() => break,
-                Ok(meta) if meta.file_type().is_symlink() => {
+                Ok(meta) if is_link_or_reparse(&meta) => {
                     return Err(format!(
                         "output '{rel}': '{}' is a symbolic link; refusing to write through it",
                         dir.display()
                     ))
                 }
+                Ok(meta) if meta.is_dir() => break,
                 Ok(_) => {
                     return Err(format!(
                         "output '{rel}': '{}' exists and is not a directory",
@@ -981,7 +1049,7 @@ pub(crate) fn prepare_destination(root: &Path, rel: &str) -> Result<PathBuf, Str
     }
     let target = dir.join(parts[parts.len() - 1]);
     if let Ok(meta) = std::fs::symlink_metadata(&target) {
-        if meta.file_type().is_symlink() {
+        if is_link_or_reparse(&meta) {
             return Err(format!(
                 "output '{rel}': '{}' is a symbolic link; refusing to write through it",
                 target.display()
@@ -997,6 +1065,56 @@ pub(crate) fn prepare_destination(root: &Path, rel: &str) -> Result<PathBuf, Str
     Ok(target)
 }
 
+/// Validates that `outputs` has no invalid paths, case-folded duplicate destinations, or
+/// file-vs-directory prefix conflicts before creating directories or transferring blobs.
+fn validate_output_batch(outputs: &[BlobFile]) -> Result<(), String> {
+    let mut seen_files: HashMap<String, &str> = HashMap::with_capacity(outputs.len());
+    let mut seen_dirs: HashMap<String, &str> = HashMap::new();
+    for output in outputs {
+        let rel = output.path.as_str();
+        validate_blob_path(rel).map_err(|e| format!("output '{rel}': {e}"))?;
+        #[cfg(windows)]
+        rusty_grid_core::task::validate_relative_sandbox_path(rel)
+            .map_err(|e| format!("output '{rel}': {e}"))?;
+
+        let folded = fold_blob_path(rel);
+        if let Some(prev) = seen_files.get(&folded) {
+            return Err(format!(
+                "output '{rel}' conflicts with duplicate output path '{prev}'"
+            ));
+        }
+        if let Some(child) = seen_dirs.get(&folded) {
+            return Err(format!(
+                "output '{rel}' conflicts with directory prefix of output '{child}'"
+            ));
+        }
+        for (pos, _) in rel.match_indices('/') {
+            let parent_folded = fold_blob_path(&rel[..pos]);
+            if let Some(file_path) = seen_files.get(&parent_folded) {
+                return Err(format!(
+                    "output '{rel}' conflicts with output file '{file_path}' as a directory prefix"
+                ));
+            }
+            seen_dirs.entry(parent_folded).or_insert(rel);
+        }
+        seen_files.insert(folded, rel);
+    }
+    Ok(())
+}
+
+struct PartFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl Drop for PartFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// Downloads `outputs` into `dest_dir` (created if needed) and returns where each one went, in
 /// the same order.
 pub async fn download_outputs<C: BlobChannel>(
@@ -1004,6 +1122,7 @@ pub async fn download_outputs<C: BlobChannel>(
     outputs: &[BlobFile],
     dest_dir: &Path,
 ) -> Result<Vec<PathBuf>, String> {
+    validate_output_batch(outputs)?;
     if let Ok(meta) = std::fs::metadata(dest_dir) {
         if !meta.is_dir() {
             return Err(format!(
@@ -1033,20 +1152,38 @@ pub async fn download_outputs<C: BlobChannel>(
             .and_then(|n| n.to_str())
             .unwrap_or("output");
         let tmp = target.with_file_name(format!(".{name}.{}.part", uuid::Uuid::new_v4()));
+        // Declared before the open file handle so dropping this future on cancellation closes
+        // `file` first and then removes `.part` (required on Windows).
+        let mut part_guard = PartFileGuard {
+            path: tmp.clone(),
+            armed: true,
+        };
         let outcome = async {
-            let mut file = tokio::fs::File::create(&tmp).await?;
+            let mut opts = tokio::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                opts.custom_flags(libc::O_NOFOLLOW);
+            }
+            let mut file = opts.open(&tmp).await?;
             let bytes = download_blob(channel, output.id, Some(output.size), &mut file).await?;
+            file.sync_all().await?;
             drop(file);
             rusty_grid_worker::sandbox::set_permissions(
                 &tmp,
                 if output.executable { 0o755 } else { 0o644 },
             )?;
+            // Re-verify the destination chain immediately before rename so a mid-transfer
+            // symlink, reparse point, or directory swap cannot hijack the rename.
+            prepare_destination(dest_dir, &output.path).map_err(|e| {
+                BlobError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+            })?;
             tokio::fs::rename(&tmp, &target).await?;
             Ok::<u64, BlobError>(bytes)
         }
         .await;
-        if outcome.is_err() {
-            let _ = tokio::fs::remove_file(&tmp).await;
+        if outcome.is_ok() {
+            part_guard.armed = false;
         }
         outcome.map_err(|e| match e {
             BlobError::NotFound(id) => BlobError::Refused(format!(
@@ -1634,5 +1771,370 @@ mod tests {
                 scan_folded.prepared.skipped
             );
         }
+
+        #[test]
+        fn scan_workspace_source_excludes_oxideswarm_verify_state_and_keeps_plan() {
+            let dir = tempfile::tempdir().unwrap();
+            let r = dir.path();
+            write(r, ".oxideswarm/plan.toml", "[project]\nbase = \"master\"\n");
+            write(r, "src/lib.rs", "pub fn ok() {}");
+
+            let scan1 = scan_workspace_source(r, WorkspaceLimits::default()).unwrap();
+            assert_eq!(paths(&scan1), vec![".oxideswarm/plan.toml", "src/lib.rs"]);
+
+            write(r, ".oxideswarm/verify/rate_limit.json", "{\"agents\":{}}");
+            write(r, ".oxideswarm/verify/T-1.json", "{\"ok\":true}");
+
+            let scan2 = scan_workspace_source(r, WorkspaceLimits::default()).unwrap();
+            assert_eq!(scan2.manifest_id, scan1.manifest_id);
+            assert_eq!(paths(&scan2), vec![".oxideswarm/plan.toml", "src/lib.rs"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_inputs_rejects_unknown_missing_blob_id_without_panicking() {
+        struct BogusMissingChannel {
+            bogus: BlobId,
+        }
+        impl BlobChannel for BogusMissingChannel {
+            async fn call(&self, request: BlobRequest) -> Result<BlobReply, BlobError> {
+                match request {
+                    BlobRequest::Missing { .. } => Ok(BlobReply::Missing {
+                        ids: vec![self.bogus],
+                    }),
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        let prepared = scan_input_paths(&[(file, Some("a.txt".to_string()))]).unwrap();
+        let bogus = BlobId::of(b"never-scanned");
+        let err = upload_inputs(&BogusMissingChannel { bogus }, &prepared)
+            .await
+            .expect_err("unknown missing blob id must return an error instead of panicking");
+        assert!(err.contains("unknown"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn upload_inputs_deduplicates_repeated_missing_blob_ids() {
+        struct DuplicateMissingChannel {
+            writes: std::sync::atomic::AtomicUsize,
+        }
+        impl BlobChannel for DuplicateMissingChannel {
+            async fn call(&self, request: BlobRequest) -> Result<BlobReply, BlobError> {
+                match request {
+                    BlobRequest::Missing { ids } => {
+                        let mut doubled = ids.clone();
+                        doubled.extend(ids);
+                        Ok(BlobReply::Missing { ids: doubled })
+                    }
+                    BlobRequest::Write {
+                        id,
+                        total_size,
+                        offset,
+                        data,
+                    } => {
+                        self.writes
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let received = offset + data.len() as u64;
+                        Ok(BlobReply::Written {
+                            id,
+                            received,
+                            complete: received >= total_size,
+                        })
+                    }
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        let prepared = scan_input_paths(&[(file, Some("a.txt".to_string()))]).unwrap();
+        let channel = DuplicateMissingChannel {
+            writes: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let report = upload_inputs(&channel, &prepared).await.unwrap();
+        assert_eq!(report.uploaded, 1);
+        assert_eq!(report.bytes, 5);
+        assert_eq!(
+            channel.writes.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "duplicate Missing id must not upload the same blob twice"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ntfs_junctions_are_rejected_across_scan_and_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), b"top-secret").unwrap();
+
+        let make_junction = |link: &Path, target: &Path| -> bool {
+            let out = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output();
+            matches!(out, Ok(o) if o.status.success())
+        };
+
+        // 1. prepare_destination must refuse NTFS junctions both as intermediate dir and leaf.
+        let out = dir.path().join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let junc_out = out.join("reports");
+        if !make_junction(&junc_out, &outside) {
+            return;
+        }
+        let err_dir = prepare_destination(&out, "reports/summary.txt")
+            .expect_err("junction intermediate directory must be refused");
+        assert!(err_dir.contains("symbolic link"), "{err_dir}");
+        let err_leaf =
+            prepare_destination(&out, "reports").expect_err("junction leaf target must be refused");
+        assert!(err_leaf.contains("symbolic link"), "{err_leaf}");
+
+        // 2. MCP bounded scan_input_paths_with_limits must refuse a top-level NTFS junction.
+        let err_top = scan_input_paths_with_limits(
+            &[(junc_out.clone(), Some("reports".to_string()))],
+            InputLimits::default(),
+        )
+        .err()
+        .expect("top-level junction must be refused when nofollow is enabled");
+        assert!(err_top.contains("symbolic links are not sent"), "{err_top}");
+
+        // 3. scan_directory must skip an NTFS junction with symbolic-link reason and never descend.
+        let tree = dir.path().join("tree");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::write(tree.join("ok.txt"), b"ok").unwrap();
+        let tree_junc = tree.join("junc");
+        assert!(make_junction(&tree_junc, &outside));
+        let scanned = scan_inputs(&[format!("{}:tree", tree.display())]).unwrap();
+        assert_eq!(scanned.files, 1);
+        assert_eq!(scanned.skipped.len(), 1, "{:?}", scanned.skipped);
+        assert!(
+            scanned.skipped[0].contains("symbolic links are not sent"),
+            "{:?}",
+            scanned.skipped
+        );
+
+        // 4. scan_workspace_source must refuse junction root and never descend into junction child.
+        let err_ws_root = scan_workspace_source(&junc_out, WorkspaceLimits::default())
+            .err()
+            .expect("junction workspace root must be refused");
+        assert!(
+            err_ws_root.contains("symbolic link") || err_ws_root.contains("not a directory"),
+            "{err_ws_root}"
+        );
+        let ws = scan_workspace_source(&tree, WorkspaceLimits::default()).unwrap();
+        let ws_paths: Vec<&str> = ws
+            .manifest
+            .files()
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect();
+        assert_eq!(ws_paths, vec!["ok.txt"]);
+        assert!(
+            ws.prepared
+                .skipped
+                .iter()
+                .any(|s| s.contains("junc") && s.contains("symbolic link")),
+            "{:?}",
+            ws.prepared.skipped
+        );
+    }
+
+    #[tokio::test]
+    async fn download_outputs_rejects_conflicting_paths_before_downloading() {
+        struct PanicOnReadChannel;
+        impl BlobChannel for PanicOnReadChannel {
+            async fn call(&self, request: BlobRequest) -> Result<BlobReply, BlobError> {
+                panic!("conflicting outputs must fail before issuing blob requests: {request:?}");
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let out_dup = dir.path().join("dup");
+        let dup_outputs = vec![
+            BlobFile {
+                path: "Report.txt".to_string(),
+                id: BlobId::of(b"first"),
+                size: 5,
+                executable: false,
+            },
+            BlobFile {
+                path: "report.txt".to_string(),
+                id: BlobId::of(b"second"),
+                size: 6,
+                executable: false,
+            },
+        ];
+        let dup_err = download_outputs(&PanicOnReadChannel, &dup_outputs, &out_dup)
+            .await
+            .expect_err("case-folded duplicate output paths must be rejected");
+        assert!(
+            dup_err.contains("duplicate") || dup_err.contains("conflict"),
+            "{dup_err}"
+        );
+
+        let out_prefix = dir.path().join("prefix");
+        let prefix_outputs = vec![
+            BlobFile {
+                path: "sub".to_string(),
+                id: BlobId::of(b"file"),
+                size: 4,
+                executable: false,
+            },
+            BlobFile {
+                path: "sub/child.txt".to_string(),
+                id: BlobId::of(b"child"),
+                size: 5,
+                executable: false,
+            },
+        ];
+        let prefix_err = download_outputs(&PanicOnReadChannel, &prefix_outputs, &out_prefix)
+            .await
+            .expect_err("file/directory prefix conflict must be rejected");
+        assert!(
+            prefix_err.contains("conflict") || prefix_err.contains("directory"),
+            "{prefix_err}"
+        );
+        assert!(
+            !out_prefix.join("sub").exists(),
+            "conflicting output batch must not pre-create subdirectories before failing"
+        );
+    }
+
+    #[tokio::test]
+    async fn download_outputs_refuses_destination_swapped_during_transfer() {
+        struct SwapMidDownloadChannel {
+            payload: Vec<u8>,
+            target: PathBuf,
+            victim: PathBuf,
+        }
+        impl BlobChannel for SwapMidDownloadChannel {
+            async fn call(&self, request: BlobRequest) -> Result<BlobReply, BlobError> {
+                match request {
+                    BlobRequest::Read {
+                        id,
+                        offset,
+                        max_len,
+                    } => {
+                        #[cfg(unix)]
+                        {
+                            let _ = std::os::unix::fs::symlink(&self.victim, &self.target);
+                        }
+                        #[cfg(windows)]
+                        {
+                            let _ = std::process::Command::new("cmd")
+                                .args(["/C", "mklink", "/J"])
+                                .arg(&self.target)
+                                .arg(&self.victim)
+                                .status();
+                        }
+                        let start = offset as usize;
+                        let end = (start + max_len as usize).min(self.payload.len());
+                        Ok(BlobReply::Chunk {
+                            id,
+                            total_size: self.payload.len() as u64,
+                            offset,
+                            data: self.payload[start..end].to_vec().into(),
+                        })
+                    }
+                    other => panic!("unexpected blob request: {other:?}"),
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let dest_dir = dir.path().join("out");
+        let victim = dir.path().join("victim");
+        #[cfg(unix)]
+        std::fs::write(&victim, b"untouched").unwrap();
+        #[cfg(windows)]
+        std::fs::create_dir_all(&victim).unwrap();
+
+        let payload = b"downloaded-output".to_vec();
+        let output = BlobFile {
+            path: "result.txt".to_string(),
+            id: BlobId::of(&payload),
+            size: payload.len() as u64,
+            executable: false,
+        };
+        let channel = SwapMidDownloadChannel {
+            payload,
+            target: dest_dir.join("result.txt"),
+            victim: victim.clone(),
+        };
+        let err = download_outputs(&channel, &[output], &dest_dir)
+            .await
+            .expect_err("mid-transfer destination swap to symlink/reparse must be refused");
+        assert!(
+            err.contains("symbolic link") || err.contains("reparse") || err.contains("directory"),
+            "unexpected error: {err}"
+        );
+        // Ensure no stray .part temp files remain.
+        let leftover: Vec<_> = std::fs::read_dir(&dest_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".part"))
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "stray .part files left behind: {leftover:?}"
+        );
+        #[cfg(windows)]
+        let _ = std::fs::remove_dir(dest_dir.join("result.txt"));
+    }
+
+    #[tokio::test]
+    async fn download_outputs_cleans_up_part_file_when_cancelled_mid_transfer() {
+        struct HangingChannel {
+            entered: tokio::sync::Notify,
+        }
+        impl BlobChannel for HangingChannel {
+            async fn call(&self, _request: BlobRequest) -> Result<BlobReply, BlobError> {
+                self.entered.notify_one();
+                std::future::pending::<Result<BlobReply, BlobError>>().await
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let dest_dir = dir.path().join("out");
+        let output = BlobFile {
+            path: "hung.bin".to_string(),
+            id: BlobId::of(b"payload"),
+            size: 7,
+            executable: false,
+        };
+        let channel = HangingChannel {
+            entered: tokio::sync::Notify::new(),
+        };
+        {
+            let outputs = [output];
+            let fut = download_outputs(&channel, &outputs, &dest_dir);
+            tokio::pin!(fut);
+            tokio::select! {
+                _ = &mut fut => panic!("hanging channel must not finish"),
+                _ = channel.entered.notified() => {}
+            }
+            // Drop `fut` mid-transfer while the `.part` file is open.
+        }
+        let leftover: Vec<_> = std::fs::read_dir(&dest_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".part"))
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "dropping download_outputs mid-transfer must remove open .part files: {leftover:?}"
+        );
     }
 }
