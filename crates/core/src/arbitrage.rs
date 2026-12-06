@@ -60,7 +60,7 @@ impl MasterLeaseTicket {
             lease_sequence,
             authority_score,
             issued_at_epoch_ms: now_epoch_ms,
-            expires_at_epoch_ms: now_epoch_ms + LEASE_VALIDITY_DURATION_MS,
+            expires_at_epoch_ms: now_epoch_ms.saturating_add(LEASE_VALIDITY_DURATION_MS),
             signature: Vec::new(),
         }
     }
@@ -75,13 +75,14 @@ impl MasterLeaseTicket {
         validity: Duration,
         secret: &ClusterSecret,
     ) -> Self {
+        let validity_ms = u64::try_from(validity.as_millis()).unwrap_or(u64::MAX);
         let mut ticket = Self {
             cluster_id,
             master_id,
             lease_sequence,
             authority_score,
             issued_at_epoch_ms: now_epoch_ms,
-            expires_at_epoch_ms: now_epoch_ms + validity.as_millis() as u64,
+            expires_at_epoch_ms: now_epoch_ms.saturating_add(validity_ms),
             signature: Vec::new(),
         };
         ticket.sign_with_secret(secret);
@@ -178,5 +179,41 @@ mod tests {
             tampered.verify(Some(&secret), now + 5_000),
             Err(LeaseValidationError::SignatureMismatch)
         );
+    }
+
+    #[test]
+    fn test_master_lease_ticket_new_saturates_near_u64_max() {
+        let ticket = MasterLeaseTicket::new(Uuid::new_v4(), Uuid::new_v4(), 1, 8500, u64::MAX - 10);
+        assert_eq!(ticket.expires_at_epoch_ms, u64::MAX);
+        assert!(ticket.verify(None, u64::MAX - 5).is_ok());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri: ring detects CPU features in C and assembly")]
+    fn test_master_lease_ticket_issue_saturates_large_validity_without_truncation() {
+        let secret = ClusterSecret::generate().unwrap();
+        let cluster_id = Uuid::new_v4();
+        let master_id = Uuid::new_v4();
+        let now = 1_000_000;
+
+        // Case A: u128 millis wraps to 0 when cast via `as u64`.
+        let wrap_validity = Duration::from_millis(u64::MAX) + Duration::from_millis(1);
+        let wrap_ticket =
+            MasterLeaseTicket::issue(cluster_id, master_id, 1, 8500, now, wrap_validity, &secret);
+        assert_eq!(wrap_ticket.expires_at_epoch_ms, u64::MAX);
+        assert!(wrap_ticket.verify(Some(&secret), now).is_ok());
+
+        // Case B: addition overflow when adding max u64 validity to `now`.
+        let max_ticket = MasterLeaseTicket::issue(
+            cluster_id,
+            master_id,
+            2,
+            8500,
+            now,
+            Duration::from_millis(u64::MAX),
+            &secret,
+        );
+        assert_eq!(max_ticket.expires_at_epoch_ms, u64::MAX);
+        assert!(max_ticket.verify(Some(&secret), now).is_ok());
     }
 }
