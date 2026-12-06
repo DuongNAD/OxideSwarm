@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use serde_json::Value;
 
 use super::plan::confine_mcp_path;
-use super::{check_opt_bool, check_opt_str, check_opt_u64, ToolCallResult};
+use super::{check_opt_bool, check_opt_str, check_opt_u32, check_opt_u64, ToolCallResult};
 use crate::plan::lease::{
     claim_task, release_task, renew_task, validate_branch_name, validate_git_token,
     validate_holder, validate_remote_name, validate_ttl_minutes, ClaimOptions, ReleaseOptions,
@@ -85,8 +85,8 @@ pub(super) fn validate_task_renew_args(obj: &serde_json::Map<String, Value>) -> 
     validate_optional_path_prop(obj, "repo_dir")?;
     validate_ttl_prop(obj)?;
     check_opt_bool(obj, "blocked")?;
-    check_opt_u64(obj, "verify_attempts")?;
-    check_opt_u64(obj, "verify_failures")?;
+    check_opt_u32(obj, "verify_attempts")?;
+    check_opt_u32(obj, "verify_failures")?;
     check_opt_str(obj, "last_failure")?;
     check_opt_str(obj, "last_fingerprint")?;
     Ok(())
@@ -109,6 +109,22 @@ pub(super) fn validate_task_release_args(
     Ok(())
 }
 
+fn is_link_or_reparse(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 fn ensure_confined_worktree_root(cwd: &Path, raw: Option<&str>) -> Result<PathBuf, String> {
     if let Some(path_str) = raw {
         return confine_mcp_path(cwd, path_str, "worktree_root", true);
@@ -121,9 +137,9 @@ fn ensure_confined_worktree_root(cwd: &Path, raw: Option<&str>) -> Result<PathBu
         cur.push(seg);
         match std::fs::symlink_metadata(&cur) {
             Ok(meta) => {
-                if meta.file_type().is_symlink() {
+                if is_link_or_reparse(&meta) {
                     return Err(format!(
-                        "Default worktree root '{}' traverses a symlink, which is refused",
+                        "Default worktree root '{}' traverses a symlink or reparse point, which is refused",
                         cur.display()
                     ));
                 }
@@ -135,9 +151,25 @@ fn ensure_confined_worktree_root(cwd: &Path, raw: Option<&str>) -> Result<PathBu
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::create_dir(&cur).map_err(|ce| {
-                    format!("failed to create worktree root '{}': {ce}", cur.display())
+                match std::fs::create_dir(&cur) {
+                    Ok(()) => {}
+                    Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(ce) => {
+                        return Err(format!(
+                            "failed to create worktree root '{}': {ce}",
+                            cur.display()
+                        ));
+                    }
+                }
+                let meta = std::fs::symlink_metadata(&cur).map_err(|me| {
+                    format!("cannot inspect worktree root '{}': {me}", cur.display())
                 })?;
+                if is_link_or_reparse(&meta) || !meta.is_dir() {
+                    return Err(format!(
+                        "Default worktree root '{}' is a symlink, reparse point, or non-directory, which is refused",
+                        cur.display()
+                    ));
+                }
             }
             Err(e) => {
                 return Err(format!(
@@ -424,6 +456,21 @@ mod tests {
     }
 
     #[test]
+    fn validate_task_renew_rejects_u32_overflow_for_verify_counters() {
+        let too_large = u64::from(u32::MAX) + 1;
+        assert!(validate_tool_arguments(
+            "task_renew",
+            &json!({"task_id": "T-1", "holder": "agent-win-2", "verify_attempts": too_large})
+        )
+        .is_err());
+        assert!(validate_tool_arguments(
+            "task_renew",
+            &json!({"task_id": "T-1", "holder": "agent-win-2", "verify_failures": too_large})
+        )
+        .is_err());
+    }
+
+    #[test]
     fn test_mcp_lease_confines_repo_dir_and_worktree_root() {
         let outer = tempfile::tempdir().unwrap();
         let cwd = outer.path().join("workspace");
@@ -465,5 +512,30 @@ mod tests {
 
         let res_rel = call_tool(&state, "task_release", &json!({"force": true})).await;
         assert!(res_rel.is_error);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn default_worktree_root_refuses_ntfs_junction() {
+        let outer = tempfile::tempdir().unwrap();
+        let cwd = outer.path().join("repo");
+        let real_wt = cwd.join("real_wt");
+        std::fs::create_dir_all(cwd.join(".oxideswarm")).unwrap();
+        std::fs::create_dir_all(&real_wt).unwrap();
+
+        let wt_junc = cwd.join(".oxideswarm").join("worktrees");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&wt_junc)
+            .arg(&real_wt)
+            .status()
+            .expect("spawn mklink /J");
+        assert!(status.success(), "mklink /J failed");
+
+        let err = ensure_confined_worktree_root(&cwd, None).unwrap_err();
+        assert!(
+            err.contains("symlink") || err.contains("symbolic link") || err.contains("reparse"),
+            "unexpected worktree root junction error: {err}"
+        );
     }
 }

@@ -26,6 +26,11 @@ const MAX_CONCURRENT_CONTROL_CONNS: usize = 16;
 /// Timeout for reading one JSON-line request on an accepted control connection.
 const CONTROL_STREAM_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Maximum supported horizon for a timed pause (`1` year) to prevent `Instant` addition overflow
+/// across platforms (e.g. `i64` nanoseconds on macOS/Linux) when an IPC client supplies an extreme
+/// `until_epoch_ms` value.
+const MAX_PAUSE_DURATION: Duration = Duration::from_secs(365 * 24 * 3600);
+
 /// Default pause rejection prefix understood by D3 masters (as well as 0.4.x masters via
 /// `"rejected by worker"`).
 pub const PAUSE_REJECTION_PREFIX: &str = "Task rejected by worker: paused: ";
@@ -292,8 +297,9 @@ impl ControlEndpoint {
         }
         #[cfg(windows)]
         {
-            let _ = self;
-            Ok(())
+            match self {
+                ControlEndpoint::NamedPipe(name) => validate_windows_pipe_name(name),
+            }
         }
     }
 
@@ -461,7 +467,48 @@ pub(crate) fn default_unix_socket_path_with(
     Some(unix_socket_path_for_dir(&dir, worker_name))
 }
 
-/// Default Windows named pipe path (`\\.\pipe\oxideswarm-<user>-<worker-name>`).
+/// Maximum Windows named pipe name length in UTF-16 code units enforced by Win32 `CreateNamedPipeW`.
+#[cfg(windows)]
+pub const MAX_WINDOWS_PIPE_NAME_CHARS: usize = 256;
+
+/// Validates a Windows local named pipe endpoint (`\\.\pipe\<name>`, no control characters,
+/// non-empty pipe leaf, `<= 256` UTF-16 code units).
+#[cfg(windows)]
+pub fn validate_windows_pipe_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("Windows control pipe name cannot be empty".to_string());
+    }
+    if name.chars().any(char::is_control) {
+        return Err("Windows control pipe name cannot contain control characters".to_string());
+    }
+    const PREFIX: &str = r"\\.\pipe\";
+    let Some(head) = name.as_bytes().get(..PREFIX.len()) else {
+        return Err(format!(
+            "Windows control pipe name '{name}' must start with '{PREFIX}' and include a non-empty pipe name"
+        ));
+    };
+    if name.len() <= PREFIX.len() || !head.eq_ignore_ascii_case(PREFIX.as_bytes()) {
+        return Err(format!(
+            "Windows control pipe name '{name}' must start with '{PREFIX}' and include a non-empty pipe name"
+        ));
+    }
+    let leaf = &name[PREFIX.len()..];
+    if leaf.trim().is_empty() || leaf.contains('/') || leaf.contains('\\') {
+        return Err(format!(
+            "Windows control pipe leaf '{leaf}' cannot be empty or contain path separators"
+        ));
+    }
+    let utf16_len = name.encode_utf16().count();
+    if utf16_len > MAX_WINDOWS_PIPE_NAME_CHARS {
+        return Err(format!(
+            "Windows control pipe name '{name}' is {utf16_len} UTF-16 code units, exceeding the {MAX_WINDOWS_PIPE_NAME_CHARS} character Windows limit"
+        ));
+    }
+    Ok(())
+}
+
+/// Default Windows named pipe path (`\\.\pipe\oxideswarm-<user>-<worker-name>`), deterministically
+/// hashed if the sanitized name would exceed [`MAX_WINDOWS_PIPE_NAME_CHARS`].
 #[cfg(windows)]
 pub fn default_windows_pipe_name(worker_name: Option<&str>) -> String {
     let user = std::env::var("USERNAME")
@@ -472,11 +519,16 @@ pub fn default_windows_pipe_name(worker_name: Option<&str>) -> String {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("default");
-    format!(
+    let candidate = format!(
         r"\\.\pipe\oxideswarm-{}-{}",
         sanitize_endpoint_segment(&user),
         sanitize_endpoint_segment(worker)
-    )
+    );
+    if candidate.encode_utf16().count() <= MAX_WINDOWS_PIPE_NAME_CHARS {
+        return candidate;
+    }
+    let hash = rusty_grid_core::blob::BlobId::of(candidate.as_bytes()).to_hex();
+    format!(r"\\.\pipe\oxideswarm-{}", &hash[..32])
 }
 
 /// Stands for the unnamed worker's default endpoint (`control.sock`, or the `default` pipe) in the
@@ -986,16 +1038,19 @@ impl ControlHandle {
             if target_ms <= now_ms {
                 return Err("--until timestamp is already in the past".to_string());
             }
-            Some(tokio::time::Instant::now() + Duration::from_millis(target_ms - now_ms))
+            let delta = Duration::from_millis(target_ms - now_ms);
+            if delta > MAX_PAUSE_DURATION {
+                return Err("--until timestamp is too far in the future".to_string());
+            }
+            let deadline = tokio::time::Instant::now()
+                .checked_add(delta)
+                .ok_or_else(|| "--until timestamp is too far in the future".to_string())?;
+            Some(deadline)
         } else {
             None
         };
-        let why = reason
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("contributor paused worker")
-            .to_string();
+        let why = sanitize_single_line_opt(reason, 256)
+            .unwrap_or_else(|| "contributor paused worker".to_string());
         let snapshot = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.paused = true;
@@ -1053,22 +1108,14 @@ impl ControlHandle {
             inner.hold_hand_back_running = held && hand_back_running;
             inner.hold_reason = if held {
                 Some(
-                    reason
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("local contributor limit active")
-                        .to_string(),
+                    sanitize_single_line_opt(reason, 256)
+                        .unwrap_or_else(|| "local contributor limit active".to_string()),
                 )
             } else {
                 None
             };
             inner.hold_detail = if held {
-                detail
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
+                sanitize_single_line_opt(detail, 256)
             } else {
                 None
             };
@@ -1718,13 +1765,16 @@ mod unix_ipc {
             .map_err(|e| format!("failed to serialize control request: {e}"))?;
         payload.push('\n');
         let (reader, mut writer) = tokio::io::split(stream);
-        writer
-            .write_all(payload.as_bytes())
+        tokio::time::timeout(
+            CONTROL_STREAM_IO_TIMEOUT,
+            writer.write_all(payload.as_bytes()),
+        )
+        .await
+        .map_err(|_| "timed out writing worker control request".to_string())?
+        .map_err(|e| format!("failed writing control request: {e}"))?;
+        tokio::time::timeout(CONTROL_STREAM_IO_TIMEOUT, writer.flush())
             .await
-            .map_err(|e| format!("failed writing control request: {e}"))?;
-        writer
-            .flush()
-            .await
+            .map_err(|_| "timed out flushing worker control request".to_string())?
             .map_err(|e| format!("failed flushing control request: {e}"))?;
 
         let mut limited = BufReader::new(tokio::io::AsyncReadExt::take(
@@ -2006,6 +2056,7 @@ mod windows_ipc {
         handle: Arc<ControlHandle>,
         mut shutdown_rx: watch::Receiver<bool>,
     ) -> Result<(), String> {
+        validate_windows_pipe_name(&pipe_name)?;
         let mut server = create_private_pipe_server(&pipe_name, true)?;
         info!(pipe = %pipe_name, "Worker local named-pipe control server listening");
         let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONTROL_CONNS));
@@ -2053,6 +2104,7 @@ mod windows_ipc {
         pipe_name: &str,
         req: &ControlRequest,
     ) -> Result<ControlResponse, String> {
+        validate_windows_pipe_name(pipe_name)?;
         let busy_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         let client = loop {
             match ClientOptions::new().open(pipe_name) {
@@ -3108,5 +3160,63 @@ mod tests {
                 & 0o777,
             0o700
         );
+    }
+
+    #[test]
+    fn pause_with_u64_max_until_returns_error_and_sanitizes_control_chars_in_reason() {
+        let handle = test_handle(WorkerLimitsConfig::default(), None);
+        let err = handle
+            .pause(Some(u64::MAX), Some("too far".into()))
+            .expect_err("u64::MAX until_epoch_ms must return Err instead of panicking");
+        assert!(
+            err.contains("future") || err.contains("range"),
+            "unexpected error: {err}"
+        );
+
+        let snap = handle
+            .pause(None, Some("line1\nline2\x1b[31mred".into()))
+            .expect("pause without until");
+        let reason = snap.reason.as_deref().unwrap_or("");
+        assert!(
+            !reason.chars().any(char::is_control),
+            "pause reason must not retain control chars: {reason:?}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_control_endpoint_validates_prefix_control_chars_and_length() {
+        for bad in [
+            "",
+            "not-a-pipe",
+            "ééééé",
+            r"\\.\pipe\",
+            "\\\\.\\pipe\\bad\0name",
+            "\\\\.\\pipe\\bad\nname",
+            &format!(r"\\.\pipe\{}", "a".repeat(300)),
+        ] {
+            assert!(
+                ControlEndpoint::NamedPipe(bad.to_string())
+                    .validate()
+                    .is_err(),
+                "invalid Windows pipe {bad:?} must be rejected"
+            );
+        }
+
+        assert!(
+            ControlEndpoint::NamedPipe(r"\\.\pipe\café".to_string())
+                .validate()
+                .is_ok(),
+            "valid non-ASCII leaf after ASCII prefix must be accepted"
+        );
+
+        let long_worker = "w".repeat(300);
+        let auto_pipe = default_windows_pipe_name(Some(&long_worker));
+        assert!(
+            auto_pipe.encode_utf16().count() <= 256,
+            "default_windows_pipe_name must stay <= 256 UTF-16 code units: len={}",
+            auto_pipe.encode_utf16().count()
+        );
+        assert!(ControlEndpoint::NamedPipe(auto_pipe).validate().is_ok());
     }
 }
