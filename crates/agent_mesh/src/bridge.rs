@@ -78,41 +78,61 @@ impl AgentGridBridge {
     /// younger than [`GRID_HEALTH_TTL`] is reused, and a stale one is returned while a single
     /// background check refreshes it.
     pub async fn catalog_health(&self) -> bool {
+        struct HealthRefreshGuard {
+            health: Arc<std::sync::Mutex<HealthCache>>,
+            completed: bool,
+        }
+        impl HealthRefreshGuard {
+            fn complete(mut self, ok: bool) {
+                let mut cache = self.health.lock().unwrap_or_else(|e| e.into_inner());
+                cache.last = Some((std::time::Instant::now(), ok));
+                cache.refreshing = false;
+                self.completed = true;
+            }
+        }
+        impl Drop for HealthRefreshGuard {
+            fn drop(&mut self) {
+                if !self.completed {
+                    let mut cache = self.health.lock().unwrap_or_else(|e| e.into_inner());
+                    cache.refreshing = false;
+                }
+            }
+        }
+
         let now = std::time::Instant::now();
-        let (known, refresh) = {
+        let (known, guard) = {
             let mut cache = self.health.lock().unwrap_or_else(|e| e.into_inner());
             let fresh = cache
                 .last
                 .is_some_and(|(at, _)| now.saturating_duration_since(at) < GRID_HEALTH_TTL);
-            let refresh = !fresh && !cache.refreshing;
-            if refresh {
+            let guard = if !fresh && !cache.refreshing {
                 cache.refreshing = true;
-            }
-            (cache.last.map(|(_, ok)| ok), refresh)
+                Some(HealthRefreshGuard {
+                    health: Arc::clone(&self.health),
+                    completed: false,
+                })
+            } else {
+                None
+            };
+            (cache.last.map(|(_, ok)| ok), guard)
         };
-        let update = |health: &std::sync::Mutex<HealthCache>, ok: bool| {
-            let mut cache = health.lock().unwrap_or_else(|e| e.into_inner());
-            cache.last = Some((std::time::Instant::now(), ok));
-            cache.refreshing = false;
-        };
-        match (known, refresh) {
-            (None, true) => {
+        match (known, guard) {
+            (None, Some(guard)) => {
                 let ok = self.backend.health_check().await.is_ok();
-                update(&self.health, ok);
+                guard.complete(ok);
                 ok
             }
-            (Some(ok), true) => {
+            (Some(ok), Some(guard)) => {
                 let backend = Arc::clone(&self.backend);
-                let health = Arc::clone(&self.health);
                 tokio::spawn(async move {
                     let ok = backend.health_check().await.is_ok();
-                    update(&health, ok);
+                    guard.complete(ok);
                 });
                 ok
             }
-            (Some(ok), false) => ok,
+            (Some(ok), None) => ok,
             // Another caller is running the first check: do not wait for it.
-            (None, false) => false,
+            (None, None) => false,
         }
     }
 
@@ -2937,5 +2957,82 @@ mod tests {
                 parse_input_bytes(Some(&bad)).expect_err(&format!("expected error for {bad}"));
             assert!(err.contains("input_data"), "{err}");
         }
+    }
+
+    #[tokio::test]
+    async fn catalog_health_clears_refreshing_flag_when_first_check_future_is_cancelled() {
+        use crate::grid_backend::{
+            BoxGridFuture, GridClusterStatus, GridTaskResult, GridTaskStatus,
+        };
+        use futures::future::BoxFuture;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct HangFirstThenOkBackend {
+            calls: AtomicUsize,
+            gate: Arc<tokio::sync::Notify>,
+        }
+        impl GridBackend for HangFirstThenOkBackend {
+            fn submit_task(&self, _: Task, _: u32) -> BoxGridFuture<'_, TaskId> {
+                Box::pin(async { Err(GridError::Config("unused".into())) })
+            }
+            fn submit_and_wait(
+                &self,
+                _: Task,
+                _: u32,
+                _: Duration,
+            ) -> BoxGridFuture<'_, TaskResult> {
+                Box::pin(async { Err(GridError::Config("unused".into())) })
+            }
+            fn get_task_status(&self, tid: TaskId) -> BoxGridFuture<'_, GridTaskStatus> {
+                Box::pin(async move { Err(GridError::TaskNotFound(tid.0)) })
+            }
+            fn get_task_result(&self, tid: TaskId) -> BoxGridFuture<'_, GridTaskResult> {
+                Box::pin(async move { Err(GridError::TaskNotFound(tid.0)) })
+            }
+            fn wait_task(&self, _: TaskId, _: Duration) -> BoxGridFuture<'_, TaskResult> {
+                Box::pin(async { Err(GridError::Config("unused".into())) })
+            }
+            fn cancel_task(&self, _: TaskId) -> BoxGridFuture<'_, bool> {
+                Box::pin(async { Ok(false) })
+            }
+            fn cluster_status(&self) -> BoxGridFuture<'_, GridClusterStatus> {
+                Box::pin(async { Err(GridError::Config("unused".into())) })
+            }
+            fn list_workers(&self) -> BoxGridFuture<'_, serde_json::Value> {
+                Box::pin(async { Ok(serde_json::json!([])) })
+            }
+            fn health_check(&self) -> BoxGridFuture<'_, ()> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                let gate = Arc::clone(&self.gate);
+                Box::pin(async move {
+                    if n == 0 {
+                        gate.notified().await;
+                    }
+                    Ok(())
+                })
+            }
+            fn close(&self) -> BoxFuture<'_, ()> {
+                Box::pin(async {})
+            }
+        }
+
+        let bridge = AgentGridBridge::with_backend(Arc::new(HangFirstThenOkBackend {
+            calls: AtomicUsize::new(0),
+            gate: Arc::new(tokio::sync::Notify::new()),
+        }));
+
+        // Cancel the initial catalog_health() call mid-await.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(15), bridge.catalog_health())
+                .await
+                .is_err(),
+            "first call should time out while backend health_check waits"
+        );
+
+        // A subsequent call must NOT stay stuck with refreshing=true returning false forever.
+        assert!(
+            bridge.catalog_health().await,
+            "catalog_health must recover after a cancelled initial probe"
+        );
     }
 }

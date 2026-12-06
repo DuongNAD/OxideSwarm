@@ -2,7 +2,6 @@
 //! (design 0080, MAINT-2).
 
 use std::fs;
-use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
@@ -14,7 +13,11 @@ use rusty_grid_core::protocol::{
     ProtocolCapabilities, MAX_FRAME_SIZE, PROTOCOL_VERSION_CURRENT, PROTOCOL_VERSION_MIN_COMPATIBLE,
 };
 
-use super::{execute_single_action, render_execution_result, CLR_BOLD, CLR_RESET};
+use super::{
+    execute_single_action, is_link_or_reparse, prompt_menu_choice, read_bounded_utf8,
+    render_execution_result, resolve_safe_workspace_subpath, write_safe_workspace_file, CLR_BOLD,
+    CLR_RESET, MAX_MODE_TEXT_FILE_BYTES,
+};
 
 /// Resolves the Cargo target directory for `workspace_root`, honouring `CARGO_TARGET_DIR` when set.
 pub fn resolve_cargo_target_dir(workspace_root: &Path) -> PathBuf {
@@ -151,7 +154,7 @@ pub fn verify_documentation(workspace_root: &Path) -> ModeExecutionResult {
 
     for doc_name in &target_docs {
         let doc_path = workspace_root.join(doc_name);
-        if !doc_path.exists() {
+        if fs::symlink_metadata(&doc_path).is_err() {
             all_exist = false;
             issues.push(format!("Missing documentation file: {}", doc_name));
             doc_details.push(serde_json::json!({
@@ -166,7 +169,7 @@ pub fn verify_documentation(workspace_root: &Path) -> ModeExecutionResult {
             continue;
         }
 
-        match fs::read_to_string(&doc_path) {
+        match read_bounded_utf8(&doc_path, MAX_MODE_TEXT_FILE_BYTES) {
             Ok(content) => {
                 let lines_count = content.lines().count();
                 let bytes_count = content.len();
@@ -174,7 +177,9 @@ pub fn verify_documentation(workspace_root: &Path) -> ModeExecutionResult {
                 let mut headings_count = 0usize;
                 let mut doc_links_checked = 0usize;
                 let mut doc_broken_links = 0usize;
-                let doc_parent = doc_path.parent().unwrap_or(workspace_root);
+                let doc_rel_parent = Path::new(doc_name)
+                    .parent()
+                    .unwrap_or_else(|| Path::new(""));
 
                 for (line_idx, l) in content.lines().enumerate() {
                     let trimmed = l.trim_start();
@@ -201,23 +206,37 @@ pub fn verify_documentation(workspace_root: &Path) -> ModeExecutionResult {
                         if rel_path.is_empty() {
                             continue;
                         }
-                        doc_links_checked += 1;
-                        if !doc_parent.join(rel_path).exists() {
-                            doc_broken_links += 1;
-                            issues.push(format!(
-                                "{}:{}: Broken relative link '{}'",
-                                doc_name,
-                                line_idx + 1,
-                                target
-                            ));
+                        doc_links_checked = doc_links_checked.saturating_add(1);
+                        let rel_candidate = doc_rel_parent.join(rel_path);
+                        match resolve_safe_workspace_subpath(workspace_root, &rel_candidate) {
+                            Ok(safe_target) => {
+                                if fs::symlink_metadata(&safe_target).is_err() {
+                                    doc_broken_links = doc_broken_links.saturating_add(1);
+                                    issues.push(format!(
+                                        "{}:{}: Broken relative link '{}'",
+                                        doc_name,
+                                        line_idx + 1,
+                                        target
+                                    ));
+                                }
+                            }
+                            Err(_) => {
+                                doc_broken_links = doc_broken_links.saturating_add(1);
+                                issues.push(format!(
+                                    "{}:{}: Relative link '{}' escapes workspace or traverses link",
+                                    doc_name,
+                                    line_idx + 1,
+                                    target
+                                ));
+                            }
                         }
                     }
                 }
 
-                total_lines += lines_count;
-                total_bytes += bytes_count;
-                total_links_checked += doc_links_checked;
-                total_broken_links += doc_broken_links;
+                total_lines = total_lines.saturating_add(lines_count);
+                total_bytes = total_bytes.saturating_add(bytes_count);
+                total_links_checked = total_links_checked.saturating_add(doc_links_checked);
+                total_broken_links = total_broken_links.saturating_add(doc_broken_links);
 
                 if headings_count == 0 {
                     issues.push(format!("{}: No markdown headings found", doc_name));
@@ -315,7 +334,7 @@ pub fn export_specification(workspace_root: &Path) -> ModeExecutionResult {
     // Inspect workspace crates from Cargo.toml
     let mut crate_rows = Vec::new();
     let root_toml_path = workspace_root.join("Cargo.toml");
-    if let Ok(root_toml_str) = fs::read_to_string(&root_toml_path) {
+    if let Ok(root_toml_str) = read_bounded_utf8(&root_toml_path, MAX_MODE_TEXT_FILE_BYTES) {
         if let Ok(root_toml) = root_toml_str.parse::<toml::Table>() {
             if let Some(members) = root_toml
                 .get("workspace")
@@ -324,17 +343,23 @@ pub fn export_specification(workspace_root: &Path) -> ModeExecutionResult {
             {
                 for member in members {
                     if let Some(member_rel) = member.as_str() {
-                        let member_toml_path = workspace_root.join(member_rel).join("Cargo.toml");
-                        let pkg_name = fs::read_to_string(&member_toml_path)
-                            .ok()
-                            .and_then(|s| s.parse::<toml::Table>().ok())
-                            .and_then(|t| {
-                                t.get("package")
-                                    .and_then(|p| p.get("name"))
-                                    .and_then(|n| n.as_str())
-                                    .map(str::to_string)
-                            })
-                            .unwrap_or_else(|| member_rel.to_string());
+                        let member_toml_rel = Path::new(member_rel).join("Cargo.toml");
+                        let Ok(member_toml_path) =
+                            resolve_safe_workspace_subpath(workspace_root, &member_toml_rel)
+                        else {
+                            continue;
+                        };
+                        let pkg_name =
+                            read_bounded_utf8(&member_toml_path, MAX_MODE_TEXT_FILE_BYTES)
+                                .ok()
+                                .and_then(|s| s.parse::<toml::Table>().ok())
+                                .and_then(|t| {
+                                    t.get("package")
+                                        .and_then(|p| p.get("name"))
+                                        .and_then(|n| n.as_str())
+                                        .map(str::to_string)
+                                })
+                                .unwrap_or_else(|| member_rel.to_string());
                         crate_rows.push(format!("- `{member_rel}` (`{pkg_name}`)"));
                     }
                 }
@@ -344,29 +369,36 @@ pub fn export_specification(workspace_root: &Path) -> ModeExecutionResult {
 
     // Inspect design records in docs/design/
     let mut design_rows = Vec::new();
-    let design_dir = workspace_root.join("docs/design");
-    if let Ok(entries) = fs::read_dir(&design_dir) {
-        let mut paths: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().and_then(|ext| ext.to_str()) == Some("md"))
-            .collect();
-        paths.sort();
-        for p in paths {
-            let file_name = p
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or_default()
-                .to_string();
-            let first_heading = fs::read_to_string(&p)
-                .ok()
-                .and_then(|c| {
-                    c.lines()
-                        .find(|l| l.starts_with("# "))
-                        .map(|l| l.trim_start_matches("# ").trim().to_string())
+    if let Ok(design_dir) = resolve_safe_workspace_subpath(workspace_root, Path::new("docs/design"))
+    {
+        if let Ok(entries) = fs::read_dir(&design_dir) {
+            let mut paths: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.extension().and_then(|ext| ext.to_str()) == Some("md")
+                        && fs::symlink_metadata(p)
+                            .map(|m| !is_link_or_reparse(&m) && m.is_file())
+                            .unwrap_or(false)
                 })
-                .unwrap_or_else(|| file_name.clone());
-            design_rows.push(format!("- `docs/design/{file_name}`: {first_heading}"));
+                .collect();
+            paths.sort();
+            for p in paths {
+                let file_name = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let first_heading = read_bounded_utf8(&p, MAX_MODE_TEXT_FILE_BYTES)
+                    .ok()
+                    .and_then(|c| {
+                        c.lines()
+                            .find(|l| l.starts_with("# "))
+                            .map(|l| l.trim_start_matches("# ").trim().to_string())
+                    })
+                    .unwrap_or_else(|| file_name.clone());
+                design_rows.push(format!("- `docs/design/{file_name}`: {first_heading}"));
+            }
         }
     }
 
@@ -398,16 +430,16 @@ Workspace Root: {}\n\n\
         workspace_root.display()
     );
 
-    let target_dir = workspace_root.join("target/docs");
-    let target_file = target_dir.join("OXIDESWARM_SPECIFICATION.md");
-
-    let write_ok =
-        fs::create_dir_all(&target_dir).and_then(|_| fs::write(&target_file, &spec_markdown));
+    let write_ok = write_safe_workspace_file(
+        workspace_root,
+        Path::new("target/docs/OXIDESWARM_SPECIFICATION.md"),
+        spec_markdown.as_bytes(),
+    );
 
     res.duration_ms = start.elapsed().as_millis() as u64;
 
     match write_ok {
-        Ok(_) => {
+        Ok(target_file) => {
             res.success = true;
             res.exit_code = Some(0);
             res.stdout = format!(
@@ -443,12 +475,10 @@ pub(super) async fn run_doc_menu(workspace_root: &Path) {
     println!("  [2] Export Workspace & Wire Specification Summary");
     println!("  [3] Build Source Documentation (cargo doc --workspace --no-deps)");
     println!("  [0] Back to Main Menu");
-    print!("Select [0-3]: ");
-    io::stdout().flush().unwrap();
-
-    let mut input = String::new();
-    let _ = io::stdin().read_line(&mut input);
-    match input.trim() {
+    let Some(choice) = prompt_menu_choice("Select [0-3]: ") else {
+        return;
+    };
+    match choice.as_str() {
         "1" => {
             let res = execute_single_action(WorkflowMode::Doc, "verify", 5, workspace_root).await;
             render_execution_result(&res);
@@ -502,6 +532,103 @@ mod tests {
             res.stdout.contains("1 broken"),
             "stdout was: {}",
             res.stdout
+        );
+    }
+
+    #[test]
+    fn verify_documentation_rejects_escaped_or_absolute_relative_links() {
+        let outer = tempfile::tempdir().unwrap();
+        let secret_file = outer.path().join("outside.txt");
+        fs::write(&secret_file, "secret").unwrap();
+        let ws = outer.path().join("workspace");
+        fs::create_dir_all(&ws).unwrap();
+        for doc in [
+            "CLAUDE.md",
+            "PROJECT.md",
+            "DEPLOYMENT.md",
+            "ANDROID_ARCHITECTURE.md",
+        ] {
+            fs::write(ws.join(doc), format!("# {doc}\n")).unwrap();
+        }
+        fs::write(
+            ws.join("README.md"),
+            "# OxideSwarm\n\nSee [escape](../outside.txt) for details.\n",
+        )
+        .unwrap();
+
+        let res = verify_documentation(&ws);
+        assert!(
+            !res.success,
+            "verify_documentation must reject parent-traversal links escaping workspace_root"
+        );
+        assert_eq!(res.exit_code, Some(1));
+        assert!(
+            res.stderr.contains("escapes workspace") || res.stderr.contains("Broken relative link"),
+            "stderr was: {}",
+            res.stderr
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn export_specification_refuses_junction_target_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let target = ws.join("target");
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &target.display().to_string(),
+                &outside.display().to_string(),
+            ])
+            .status()
+            .expect("mklink /J");
+        assert!(status.success(), "mklink /J failed");
+
+        let res = export_specification(&ws);
+        assert!(
+            !res.success,
+            "export_specification must refuse junction target/ dir"
+        );
+        assert!(
+            !outside
+                .join("docs")
+                .join("OXIDESWARM_SPECIFICATION.md")
+                .exists(),
+            "must not write through junction into outside dir"
+        );
+    }
+
+    #[test]
+    fn export_specification_does_not_read_workspace_member_outside_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside_crate = tmp.path().join("outside_crate");
+        fs::create_dir_all(&outside_crate).unwrap();
+        fs::write(
+            outside_crate.join("Cargo.toml"),
+            "[package]\nname = \"leaked_outside_pkg\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"../outside_crate\"]\n",
+        )
+        .unwrap();
+
+        let res = export_specification(&ws);
+        assert!(res.success, "export_specification failed: {}", res.stderr);
+        let spec = fs::read_to_string(ws.join("target/docs/OXIDESWARM_SPECIFICATION.md")).unwrap();
+        assert!(
+            !spec.contains("leaked_outside_pkg"),
+            "export_specification must not read Cargo.toml outside workspace_root:\n{spec}"
         );
     }
 }

@@ -536,6 +536,21 @@ fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
     builder.create(path)
 }
 
+fn is_link_or_reparse(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 /// Number and total size of the regular files directly in `dir` (links are not followed).
 fn inbox_usage(dir: &Path) -> std::io::Result<(usize, u64)> {
     let mut files = 0usize;
@@ -546,7 +561,7 @@ fn inbox_usage(dir: &Path) -> std::io::Result<(usize, u64)> {
         let Ok(meta) = entry.metadata() else {
             continue; // removed by a reader in the meantime
         };
-        if meta.is_file() {
+        if meta.is_file() && !is_link_or_reparse(&meta) {
             files = files.saturating_add(1);
             bytes = bytes.saturating_add(meta.len());
         }
@@ -602,10 +617,12 @@ pub fn validate_inbox_dir(
     }
     match std::fs::symlink_metadata(inspect_path) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(
-                    format!("inbox directory '{}' must not be a symlink", path.display()).into(),
-                );
+            if is_link_or_reparse(&meta) {
+                return Err(format!(
+                    "inbox directory '{}' must not be a symlink or reparse point",
+                    path.display()
+                )
+                .into());
             }
             if !meta.is_dir() {
                 return Err(format!(
@@ -644,7 +661,7 @@ pub fn validate_inbox_dir(
             canonical.display()
         )
     })?;
-    if canon_meta.file_type().is_symlink() || !canon_meta.is_dir() {
+    if is_link_or_reparse(&canon_meta) || !canon_meta.is_dir() {
         return Err(format!(
             "canonical inbox directory '{}' is not a valid directory",
             canonical.display()
@@ -691,7 +708,7 @@ pub(crate) fn persist_payload_atomic(
             inbox_dir.display()
         ))
     })?;
-    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+    if is_link_or_reparse(&dir_meta) || !dir_meta.is_dir() {
         return Err(PersistError::failed(format!(
             "inbox directory '{}' is not a real directory",
             inbox_dir.display()
@@ -736,9 +753,14 @@ pub(crate) fn persist_payload_atomic(
     }
 
     if let Ok(existing_meta) = std::fs::symlink_metadata(&final_path) {
-        if existing_meta.file_type().is_symlink() {
+        if is_link_or_reparse(&existing_meta) {
             return Err(PersistError::failed(
-                "refusing to overwrite symlink in inbox directory",
+                "refusing to overwrite symlink or reparse point in inbox directory",
+            ));
+        }
+        if existing_meta.is_dir() {
+            return Err(PersistError::failed(
+                "refusing to overwrite directory in inbox directory",
             ));
         }
     }
@@ -756,7 +778,7 @@ pub(crate) fn persist_payload_atomic(
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     let mut file = options
         .open(&tmp_path)
