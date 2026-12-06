@@ -40,6 +40,9 @@ pub(super) fn attach_workspace_summary(
     let Ok(mut body) = serde_json::from_str::<Value>(text) else {
         return res;
     };
+    let Some(obj) = body.as_object_mut() else {
+        return res;
+    };
     let mut ws_summary = json!({
         "name": meta.name,
         "worker": worker.filter(|w| !w.is_nil()).map(|w| w.to_string()),
@@ -50,7 +53,7 @@ pub(super) fn attach_workspace_summary(
     if !meta.skipped_entries.is_empty() {
         ws_summary["skipped_entries"] = json!(meta.skipped_entries);
     }
-    body["workspace"] = ws_summary;
+    obj.insert("workspace".to_string(), ws_summary);
     ToolCallResult::ok_json(&body)
 }
 
@@ -84,6 +87,7 @@ pub(super) async fn check_matching_worker_warning(
     let any_matches = workers.iter().any(|w| {
         let connected = tag_value(&w.tags, STATE_TAG_PREFIX) != Some("disconnected");
         connected
+            && (!has_workspace || listed_supports_workspaces(w))
             && placement.matches_listed(w)
             && (!requirements.requires_gpu_or_vram() || w.can_execute_gpu())
             && w.cpu_cores >= requirements.cpu_cores
@@ -98,6 +102,8 @@ pub(super) async fn check_matching_worker_warning(
             format!(
                 "Warning: no connected worker matches the placement constraints ({placement}); the task waits in the queue until one does"
             )
+        } else if has_workspace {
+            "Warning: no connected worker matches both the workspace and task resource requirements; the task waits in the queue until one does".to_string()
         } else {
             "Warning: no connected worker matches the task resource requirements; the task waits in the queue until one does".to_string()
         };
@@ -122,7 +128,7 @@ impl<'a> VerifyArgs<'a> {
             replicas: args
                 .get("verify")
                 .and_then(Value::as_u64)
-                .map(|n| n as usize),
+                .map(|n| usize::try_from(n).unwrap_or(usize::MAX)),
             file: args.get("verify_file").and_then(Value::as_str),
             any_system: args
                 .get("verify_any_system")
@@ -183,29 +189,167 @@ pub(super) async fn verify_completed(
 /// Adds the `verify` object to a completed `submit` reply; a mismatch or an error makes the reply
 /// an error result (the CLI's non-zero exit).
 pub(super) fn attach_verify(
-    res: ToolCallResult,
+    mut res: ToolCallResult,
     outcome: Option<Result<crate::verify::Report, String>>,
 ) -> ToolCallResult {
     let Some(outcome) = outcome else {
         return res;
     };
+    let (verify_json, failed) = match &outcome {
+        Ok(report) => (report.to_json(), !report.verified()),
+        Err(e) => (json!({"status": "error", "error": e}), true),
+    };
     let Some(ToolContent::Text { text }) = res.content.first() else {
+        res.is_error = res.is_error || failed;
         return res;
     };
     let Ok(mut body) = serde_json::from_str::<Value>(text) else {
+        res.is_error = res.is_error || failed;
         return res;
     };
-    let failed = match &outcome {
-        Ok(report) => {
-            body["verify"] = report.to_json();
-            !report.verified()
-        }
-        Err(e) => {
-            body["verify"] = json!({"status": "error", "error": e});
-            true
-        }
+    let Some(obj) = body.as_object_mut() else {
+        res.is_error = res.is_error || failed;
+        return res;
     };
+    obj.insert("verify".to_string(), verify_json);
     let mut out = ToolCallResult::ok_json(&body);
     out.is_error = res.is_error || failed;
     out
+}
+
+#[cfg(test)]
+mod e5_submit_support_tests {
+    use super::*;
+    use rusty_grid_core::capabilities::WorkerCapabilities;
+    use rusty_grid_core::placement::FEAT_WORKSPACES_TAG;
+    use rusty_grid_core::protocol::{MessageTransport, PROTOCOL_VERSION_CURRENT};
+    use rusty_grid_core::task::WorkspaceRef;
+    use tokio::net::TcpListener;
+
+    fn sample_worker(name: &str, has_gpu: bool, workspaces: bool) -> WorkerCapabilities {
+        let mut tags = vec![format!("{STATE_TAG_PREFIX}idle")];
+        if workspaces {
+            tags.push(FEAT_WORKSPACES_TAG.to_string());
+        }
+        WorkerCapabilities {
+            name: name.to_string(),
+            cpu_cores: 8,
+            ram_mb: 16_384,
+            has_gpu,
+            is_simulated_gpu: false,
+            gpu_device_name: has_gpu.then(|| "Mock GPU".to_string()),
+            tags,
+            mobile: None,
+            has_blender: false,
+            blender_version: None,
+            vram_mb: has_gpu.then_some(8_192),
+            has_cuda: has_gpu,
+        }
+    }
+
+    #[test]
+    fn e5_attach_workspace_summary_does_not_panic_on_non_object_json() {
+        let meta = WorkspaceSubmitMeta {
+            name: "demo".to_string(),
+            spec: WorkspaceRef {
+                name: "demo".to_string(),
+                source: None,
+            },
+            files: 2,
+            uploaded_bytes: 128,
+            skipped: 0,
+            skipped_entries: Vec::new(),
+        };
+        let out = attach_workspace_summary(ToolCallResult::ok("null"), Some(&meta), None);
+        assert!(!out.is_error);
+        let out_arr = attach_workspace_summary(ToolCallResult::ok("[1, 2, 3]"), Some(&meta), None);
+        assert!(!out_arr.is_error);
+    }
+
+    #[test]
+    fn e5_attach_verify_does_not_panic_on_non_object_json_and_preserves_failure() {
+        let out = attach_verify(
+            ToolCallResult::ok("null"),
+            Some(Err("verify worker disconnected".to_string())),
+        );
+        assert!(
+            out.is_error,
+            "failed verify must mark null JSON result as error without panicking"
+        );
+        let out_arr = attach_verify(
+            ToolCallResult::ok("[1, 2, 3]"),
+            Some(Err("verify worker disconnected".to_string())),
+        );
+        assert!(
+            out_arr.is_error,
+            "failed verify must mark array JSON result as error without panicking"
+        );
+        let out_plain = attach_verify(
+            ToolCallResult::ok("not-json"),
+            Some(Err("verify failed".to_string())),
+        );
+        assert!(
+            out_plain.is_error,
+            "failed verify must mark plain-text result as error"
+        );
+    }
+
+    #[tokio::test]
+    async fn e5_check_matching_worker_warning_requires_same_worker_for_workspace_and_gpu() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let workers = vec![
+            sample_worker("cpu-ws", false, true),
+            sample_worker("gpu-no-ws", true, false),
+        ];
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let mut transport = MessageTransport::new(stream);
+            match transport.recv_msg::<ClientMessage>().await.expect("hello") {
+                Some(ClientMessage::Hello) => {
+                    transport
+                        .send_msg(&ClientResponse::Hello {
+                            min_compatible_version: PROTOCOL_VERSION_CURRENT,
+                        })
+                        .await
+                        .expect("send hello");
+                }
+                other => panic!("expected Hello, got {other:?}"),
+            }
+            match transport
+                .recv_msg::<ClientMessage>()
+                .await
+                .expect("list workers")
+            {
+                Some(ClientMessage::ListWorkers) => {
+                    transport
+                        .send_msg(&ClientResponse::WorkerList { workers })
+                        .await
+                        .expect("send workers");
+                }
+                other => panic!("expected ListWorkers, got {other:?}"),
+            }
+        });
+
+        let state = McpState::new(addr.to_string(), None);
+        let req = TaskRequirements {
+            gpu_required: true,
+            ..Default::default()
+        };
+        let warning = check_matching_worker_warning(
+            &state,
+            &Placement::default(),
+            &req,
+            true,
+            Duration::from_secs(5),
+        )
+        .await;
+        server.await.expect("server");
+
+        assert!(
+            warning.is_some(),
+            "must warn when workspace-capable worker lacks GPU and GPU worker lacks workspace support"
+        );
+    }
 }

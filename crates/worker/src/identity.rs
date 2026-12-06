@@ -12,7 +12,7 @@
 //! * Never fatal: if the file cannot be read or written the worker warns and carries on with an id
 //!   that lives only as long as the process.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -21,6 +21,9 @@ use uuid::Uuid;
 
 /// Environment variable naming the id file (takes precedence over the default location).
 pub const WORKER_ID_FILE_ENV: &str = "RUSTY_GRID_WORKER_ID_FILE";
+
+/// Maximum accepted worker-id file size (a UUID + trailing whitespace is ~37 bytes).
+const MAX_WORKER_ID_FILE_BYTES: u64 = 4096;
 
 /// How long a reader waits for a concurrent writer to finish writing the id.
 const READ_RETRIES: usize = 40;
@@ -90,23 +93,105 @@ fn parse_id(text: &str) -> Option<Uuid> {
     Uuid::parse_str(text.trim()).ok().filter(|id| !id.is_nil())
 }
 
-/// Reads the id stored at `path`, waiting briefly for a concurrent creator to finish writing it.
-fn read_id(path: &Path) -> Option<Uuid> {
+#[cfg(windows)]
+fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn is_reparse_point(_meta: &std::fs::Metadata) -> bool {
+    false
+}
+
+fn is_non_regular_or_link(meta: &std::fs::Metadata) -> bool {
+    meta.file_type().is_symlink() || is_reparse_point(meta) || !meta.file_type().is_file()
+}
+
+/// Opens `path` as a regular file without following symlinks/reparse points or blocking on FIFOs.
+fn open_regular_nofollow_nonblock(path: &Path) -> std::io::Result<std::fs::File> {
+    let lmeta = std::fs::symlink_metadata(path)?;
+    if is_non_regular_or_link(&lmeta) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "worker id path is a symlink, reparse point, or non-regular file",
+        ));
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    let fmeta = file.metadata()?;
+    if !fmeta.file_type().is_file() || is_reparse_point(&fmeta) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "worker id path is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadIdStatus {
+    Valid(Uuid),
+    Missing,
+    Refused,
+    CorruptOrOversized,
+}
+
+fn read_id_checked(path: &Path) -> ReadIdStatus {
     for attempt in 0..READ_RETRIES {
-        match std::fs::read_to_string(path) {
-            Ok(text) => {
-                if let Some(id) = parse_id(&text) {
-                    return Some(id);
+        let file = match open_regular_nofollow_nonblock(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ReadIdStatus::Missing,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => return ReadIdStatus::Refused,
+            #[cfg(unix)]
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return ReadIdStatus::Refused,
+            Err(_) => return ReadIdStatus::Refused,
+        };
+        if file
+            .metadata()
+            .is_ok_and(|m| m.len() > MAX_WORKER_ID_FILE_BYTES)
+        {
+            return ReadIdStatus::CorruptOrOversized;
+        }
+        let mut buf = Vec::with_capacity(64);
+        match file
+            .take(MAX_WORKER_ID_FILE_BYTES.saturating_add(1))
+            .read_to_end(&mut buf)
+        {
+            Ok(_) => {
+                if (buf.len() as u64) > MAX_WORKER_ID_FILE_BYTES {
+                    return ReadIdStatus::CorruptOrOversized;
+                }
+                if let Ok(text) = std::str::from_utf8(&buf) {
+                    if let Some(id) = parse_id(text) {
+                        return ReadIdStatus::Valid(id);
+                    }
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
-            Err(_) => return None,
+            Err(_) => return ReadIdStatus::Refused,
         }
         if attempt + 1 < READ_RETRIES {
             std::thread::sleep(READ_RETRY_DELAY);
         }
     }
-    None
+    ReadIdStatus::CorruptOrOversized
+}
+
+/// Reads the id stored at `path`, waiting briefly for a concurrent creator to finish writing it.
+#[cfg(test)]
+fn read_id(path: &Path) -> Option<Uuid> {
+    match read_id_checked(path) {
+        ReadIdStatus::Valid(id) => Some(id),
+        ReadIdStatus::Missing | ReadIdStatus::Refused | ReadIdStatus::CorruptOrOversized => None,
+    }
 }
 
 #[cfg(unix)]
@@ -147,9 +232,29 @@ fn create_parent_dir(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Replaces a corrupt id file atomically (write a temp file, rename over it).
+/// Replaces a corrupt regular id file atomically (write a unique sibling temp file, rename over it).
+/// Refuses symlinks, Windows reparse points, and non-regular files (such as directories).
 fn replace_corrupt(path: &Path, id: Uuid) -> std::io::Result<()> {
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    let lmeta = std::fs::symlink_metadata(path)?;
+    if is_non_regular_or_link(&lmeta) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to replace symlink, reparse point, or non-regular worker id path",
+        ));
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("worker_id");
+    let tmp_name = format!(
+        ".{file_name}.tmp.{}.{}",
+        std::process::id(),
+        Uuid::new_v4().simple()
+    );
+    let tmp = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    };
     let mut file = create_exclusive(&tmp)?;
     let written = file
         .write_all(id.to_string().as_bytes())
@@ -166,8 +271,13 @@ fn replace_corrupt(path: &Path, id: Uuid) -> std::io::Result<()> {
 /// exist. Returns `None` if the file can neither be read nor written; the caller then warns and
 /// falls back to an id that is not persisted.
 pub fn load_or_create_worker_id(path: &Path) -> Option<Uuid> {
-    if let Some(id) = read_id(path) {
-        return Some(id);
+    match read_id_checked(path) {
+        ReadIdStatus::Valid(id) => return Some(id),
+        ReadIdStatus::Refused => {
+            warn!(path = %path.display(), "Refusing unreadable, non-regular, or symlink worker id path");
+            return None;
+        }
+        ReadIdStatus::Missing | ReadIdStatus::CorruptOrOversized => {}
     }
     if let Err(e) = create_parent_dir(path) {
         warn!(path = %path.display(), error = %e, "Cannot create the worker id directory");
@@ -192,8 +302,13 @@ pub fn load_or_create_worker_id(path: &Path) -> Option<Uuid> {
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             // Another process created it between our read and our create: use its id.
-            if let Some(id) = read_id(path) {
-                return Some(id);
+            match read_id_checked(path) {
+                ReadIdStatus::Valid(id) => return Some(id),
+                ReadIdStatus::Refused => {
+                    warn!(path = %path.display(), "Refusing non-regular or symlink worker id path");
+                    return None;
+                }
+                ReadIdStatus::Missing | ReadIdStatus::CorruptOrOversized => {}
             }
             // Still unreadable after waiting: the file is corrupt (or truncated). Replace it.
             match replace_corrupt(path, fresh) {
@@ -342,5 +457,110 @@ mod tests {
         let other = default_worker_id_path(Some("cpu-2")).unwrap();
         assert_ne!(named, other, "different names must not share an id file");
         assert_eq!(default_worker_id_path(Some("   ")).unwrap(), plain);
+    }
+
+    #[test]
+    fn test_read_id_rejects_oversized_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker_id");
+        let mut oversized = Uuid::new_v4().to_string();
+        oversized.push_str(&" ".repeat(8192));
+        std::fs::write(&path, &oversized).unwrap();
+        assert_eq!(
+            read_id(&path),
+            None,
+            "worker id files larger than the bounded cap must be rejected"
+        );
+    }
+
+    #[test]
+    fn test_replace_corrupt_dotted_names_do_not_collide_concurrently() {
+        let dir = tempfile::tempdir().unwrap();
+        let p1 = dir.path().join("worker_id.gpu.1");
+        let p2 = dir.path().join("worker_id.gpu.2");
+        std::fs::write(&p1, "corrupt-1").unwrap();
+        std::fs::write(&p2, "corrupt-2").unwrap();
+
+        // Repeatedly replace both dotted files in parallel; `with_extension("tmp<pid>")`
+        // maps both `worker_id.gpu.1` and `worker_id.gpu.2` to the exact same temp path
+        // `worker_id.gpu.tmp<pid>` and fails with AlreadyExists under contention.
+        let rounds = 40;
+        let barrier = Arc::new(Barrier::new(2));
+        let (p1_c, b1) = (p1.clone(), Arc::clone(&barrier));
+        let (p2_c, b2) = (p2.clone(), Arc::clone(&barrier));
+        let h1 = std::thread::spawn(move || {
+            for _ in 0..rounds {
+                b1.wait();
+                replace_corrupt(&p1_c, Uuid::new_v4()).expect("replace p1 must not collide");
+            }
+        });
+        let h2 = std::thread::spawn(move || {
+            for _ in 0..rounds {
+                b2.wait();
+                replace_corrupt(&p2_c, Uuid::new_v4()).expect("replace p2 must not collide");
+            }
+        });
+        h1.join().unwrap();
+        h2.join().unwrap();
+
+        assert!(parse_id(&std::fs::read_to_string(&p1).unwrap()).is_some());
+        assert!(parse_id(&std::fs::read_to_string(&p2).unwrap()).is_some());
+        // No leftover temp files in directory.
+        let count = std::fs::read_dir(dir.path()).unwrap().count();
+        assert_eq!(count, 2, "only the two worker_id files should remain");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_load_or_create_refuses_symlink_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real_target");
+        let real_id = Uuid::new_v4();
+        std::fs::write(&target, real_id.to_string()).unwrap();
+        let link = dir.path().join("worker_id");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(
+            load_or_create_worker_id(&link),
+            None,
+            "symlink worker_id must be refused without following or overwriting"
+        );
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            real_id.to_string()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_load_or_create_refuses_windows_junction() {
+        let dir = tempfile::tempdir().unwrap();
+        let target_dir = dir.path().join("target_dir");
+        std::fs::create_dir(&target_dir).unwrap();
+        let junction = dir.path().join("worker_id_junction");
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction.to_string_lossy(),
+                &target_dir.to_string_lossy(),
+            ])
+            .status()
+            .expect("invoke mklink /J");
+        assert!(status.success(), "mklink /J must succeed");
+        assert_eq!(
+            load_or_create_worker_id(&junction),
+            None,
+            "Windows junction must be refused without overwriting"
+        );
+        assert!(
+            replace_corrupt(&junction, Uuid::new_v4()).is_err(),
+            "replace_corrupt must refuse Windows junction"
+        );
+        let _ = std::fs::remove_dir(&junction);
     }
 }

@@ -14,7 +14,7 @@ use crate::blobs::{PreparedInputs, UploadReport};
 use crate::connect::{connect_master, save_output_artifacts};
 use crate::matrix::{
     check_placeability, ensure_non_symlink_cell_dir, execute_matrix, expand_cells,
-    MatrixProgressEvent, MatrixReport, MatrixSpec, DEFAULT_MAX_MATRIX_CELLS,
+    MatrixProgressEvent, MatrixReport, MatrixSpec, DEFAULT_MAX_MATRIX_CELLS, HARD_MAX_MATRIX_CELLS,
 };
 
 use super::submit::prepare_mcp_output_dir_in_dir;
@@ -37,11 +37,17 @@ pub(super) async fn run_mcp_matrix(
     max_output_bytes: usize,
     submit_started: Instant,
 ) -> ToolCallResult {
-    let max_cells = args
-        .get("max_matrix_cells")
-        .and_then(Value::as_u64)
-        .and_then(|n| usize::try_from(n).ok())
-        .unwrap_or(DEFAULT_MAX_MATRIX_CELLS);
+    let max_cells = match args.get("max_matrix_cells") {
+        None | Some(Value::Null) => DEFAULT_MAX_MATRIX_CELLS,
+        Some(v) => match v.as_u64().and_then(|n| usize::try_from(n).ok()) {
+            Some(n) if (1..=HARD_MAX_MATRIX_CELLS).contains(&n) => n,
+            _ => {
+                return ToolCallResult::error(format!(
+                    "Property 'max_matrix_cells' must be an integer between 1 and {HARD_MAX_MATRIX_CELLS}"
+                ));
+            }
+        },
+    };
 
     let spec = match MatrixSpec::parse_mcp_value(matrix_val, max_cells) {
         Ok(s) => s,
@@ -50,6 +56,30 @@ pub(super) async fn run_mcp_matrix(
     let cells = match expand_cells(&spec, base_placement, allow_env_axes) {
         Ok(c) => c,
         Err(e) => return ToolCallResult::error(e),
+    };
+
+    // Validate and prepare `output_dir` upfront before contacting the master or executing tasks.
+    let base_out_dir = match args.get("output_dir") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(out_dir_str)) => {
+            let cwd = match std::env::current_dir() {
+                Ok(dir) => dir,
+                Err(e) => {
+                    return ToolCallResult::error(format!(
+                        "Output directory error: cannot determine working directory: {e}"
+                    ))
+                }
+            };
+            match prepare_mcp_output_dir_in_dir(&cwd, out_dir_str) {
+                Ok(dir) => Some(dir),
+                Err(e) => return ToolCallResult::error(format!("Output directory error: {e}")),
+            }
+        }
+        Some(_) => {
+            return ToolCallResult::error(
+                "Output directory error: property 'output_dir' must be a string",
+            )
+        }
     };
 
     if ctx.is_cancelled() {
@@ -225,20 +255,7 @@ pub(super) async fn run_mcp_matrix(
         return ToolCallResult::error("Matrix submission cancelled by client");
     }
 
-    if let Some(out_dir_str) = args.get("output_dir").and_then(Value::as_str) {
-        let cwd = match std::env::current_dir() {
-            Ok(dir) => dir,
-            Err(e) => {
-                return ToolCallResult::error(format!(
-                    "Output directory error: cannot determine working directory: {e}"
-                ))
-            }
-        };
-        let base_out_dir = match prepare_mcp_output_dir_in_dir(&cwd, out_dir_str) {
-            Ok(dir) => dir,
-            Err(e) => return ToolCallResult::error(format!("Output directory error: {e}")),
-        };
-
+    if let Some(ref base_out_dir) = base_out_dir {
         let any_outputs = executions
             .iter()
             .any(|e| e.result.as_ref().is_some_and(|r| !r.outputs.is_empty()));
@@ -259,7 +276,7 @@ pub(super) async fn run_mcp_matrix(
                             continue;
                         }
                         let cell_dir =
-                            match ensure_non_symlink_cell_dir(&base_out_dir, &exec.cell.slug) {
+                            match ensure_non_symlink_cell_dir(base_out_dir, &exec.cell.slug) {
                                 Ok(dir) => dir,
                                 Err(e) => {
                                     exec.download_error = Some(e);
@@ -296,7 +313,7 @@ pub(super) async fn run_mcp_matrix(
                 continue;
             };
             if !result.artifacts.is_empty() {
-                let cell_dir = match ensure_non_symlink_cell_dir(&base_out_dir, &exec.cell.slug) {
+                let cell_dir = match ensure_non_symlink_cell_dir(base_out_dir, &exec.cell.slug) {
                     Ok(dir) => dir,
                     Err(e) => {
                         exec.download_error.get_or_insert(e);
@@ -374,5 +391,80 @@ mod tests {
         assert!(err.contains("symbolic link"), "unexpected error: {err}");
 
         assert!(ensure_non_symlink_cell_dir(&base_out, "cell-01-b").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod e5_matrix_tests {
+    use super::*;
+    use crate::mcp::ToolContent;
+    use rusty_grid_core::task::{TaskRequirements, TaskSpec};
+
+    fn sample_template() -> Task {
+        Task::new(
+            TaskSpec::Command {
+                program: "echo".to_string(),
+                args: vec!["hi".to_string()],
+                env: Default::default(),
+                working_dir: None,
+                stdin: None,
+            },
+            TaskRequirements::generic(1, 30),
+        )
+    }
+
+    #[tokio::test]
+    async fn e5_run_mcp_matrix_validates_output_dir_and_max_cells_before_dialing_master() {
+        let state = McpState::new("127.0.0.1:0".to_string(), None);
+        let mut ctx = ToolCallContext::default();
+        let matrix_val = json!({"os": ["linux"]});
+
+        // Invalid output_dir must fail upfront before contacting the master.
+        let res = run_mcp_matrix(
+            &state,
+            &json!({"output_dir": "../escape"}),
+            &mut ctx,
+            &matrix_val,
+            sample_template(),
+            &Placement::default(),
+            true,
+            PreparedInputs::default(),
+            None,
+            None,
+            Some(5),
+            4096,
+            Instant::now(),
+        )
+        .await;
+        assert!(res.is_error);
+        let ToolContent::Text { text } = &res.content[0];
+        assert!(
+            text.contains("Output directory error"),
+            "invalid output_dir must be rejected before ListWorkers, got: {text}"
+        );
+
+        // Non-integer max_matrix_cells must fail upfront rather than silently falling back.
+        let res = run_mcp_matrix(
+            &state,
+            &json!({"max_matrix_cells": "huge"}),
+            &mut ctx,
+            &matrix_val,
+            sample_template(),
+            &Placement::default(),
+            true,
+            PreparedInputs::default(),
+            None,
+            None,
+            Some(5),
+            4096,
+            Instant::now(),
+        )
+        .await;
+        assert!(res.is_error);
+        let ToolContent::Text { text } = &res.content[0];
+        assert!(
+            text.contains("max_matrix_cells"),
+            "non-integer max_matrix_cells must fail upfront, got: {text}"
+        );
     }
 }

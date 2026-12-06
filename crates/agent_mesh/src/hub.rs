@@ -473,12 +473,17 @@ impl HubState {
         catalog
     }
 
-    /// Unconditionally drops the registration of `node_id`. Connections clean up with
-    /// `remove_connection` instead, which cannot evict a session another connection took over.
+    /// Unconditionally drops the registration of `node_id` and notifies senders with in-flight
+    /// `DataPayload` transfers awaiting ACK from it. Connections clean up with `remove_connection`
+    /// instead, which cannot evict a session another connection took over.
     pub async fn remove_node(&self, node_id: &str) {
-        let mut nodes = self.nodes.write().await;
-        if nodes.remove(node_id).is_some() {
+        let removed = {
+            let mut nodes = self.nodes.write().await;
+            nodes.remove(node_id).is_some()
+        };
+        if removed {
             info!("Hub: Node disconnected -> '{}'", node_id);
+            self.nack_inflight_data_for(&[node_id.to_string()]).await;
         }
     }
 
@@ -503,7 +508,16 @@ impl HubState {
         for id in &removed {
             info!("Hub: Node disconnected -> '{}'", id);
         }
-        let pending_nacks = self.inflight_data.write().await.take_for_targets(&removed);
+        self.nack_inflight_data_for(&removed).await;
+    }
+
+    /// Drains any in-flight `DataPayload` transfers targeting `targets` and queues
+    /// `ERR_NODE_UNAVAILABLE` NACKs for their senders.
+    async fn nack_inflight_data_for(&self, targets: &[String]) {
+        if targets.is_empty() {
+            return;
+        }
+        let pending_nacks = self.inflight_data.write().await.take_for_targets(targets);
         if !pending_nacks.is_empty() {
             let mut sent_nacks = 0usize;
             for (target, corr_id, sender) in pending_nacks {
@@ -536,12 +550,21 @@ impl HubState {
         self.nodes.read().await.get(node_id).map(|s| s.tx.clone())
     }
 
-    /// Removes `node_id` if its connection is already dead (a phantom entry).
+    /// Removes `node_id` if its connection is already dead (a phantom entry) and emits disconnect
+    /// NACKs for any in-flight `DataPayload` transfers awaiting ACK from it.
     async fn prune_if_dead(&self, node_id: &str) {
-        let mut nodes = self.nodes.write().await;
-        if nodes.get(node_id).is_some_and(|s| s.tx.is_dead()) {
-            nodes.remove(node_id);
+        let pruned = {
+            let mut nodes = self.nodes.write().await;
+            if nodes.get(node_id).is_some_and(|s| s.tx.is_dead()) {
+                nodes.remove(node_id);
+                true
+            } else {
+                false
+            }
+        };
+        if pruned {
             info!("Hub: Pruned dead node entry -> '{}'", node_id);
+            self.nack_inflight_data_for(&[node_id.to_string()]).await;
         }
     }
 }
@@ -712,6 +735,27 @@ fn secrets_equal(a: &str, b: &str) -> bool {
     hmac::verify(&key, a.as_bytes(), expected_tag.as_ref()).is_ok()
 }
 
+/// True when `port` is a valid non-zero TCP/UDP port number (`1..=65535`).
+fn valid_origin_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|p| p > 0)
+}
+
+/// True when `prefix` before `.localhost` consists of one or more valid RFC 1123 DNS labels.
+fn valid_localhost_subdomain_prefix(prefix: &str) -> bool {
+    !prefix.is_empty()
+        && prefix.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+        })
+}
+
 /// True when the `Origin` header value names a loopback host (`localhost`, `127.0.0.0/8`, `::1`).
 /// Anything else - another host, `null`, an unparsable value - is treated as a foreign origin.
 pub fn origin_is_loopback(origin: &str) -> bool {
@@ -724,25 +768,32 @@ pub fn origin_is_loopback(origin: &str) -> bool {
     ) {
         return false;
     }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') {
+    if rest.is_empty() || rest.contains(['/', '?', '#', '@']) {
         return false;
     }
-    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+    let host = if let Some(bracketed) = rest.strip_prefix('[') {
         match bracketed.split_once(']') {
-            Some((h, tail)) if tail.is_empty() || tail.starts_with(':') => h,
-            _ => return false,
+            Some((h, "")) => h,
+            Some((h, tail)) => match tail.strip_prefix(':') {
+                Some(port) if valid_origin_port(port) => h,
+                _ => return false,
+            },
+            None => return false,
         }
     } else {
-        match authority.rsplit_once(':') {
-            Some((h, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => h,
+        match rest.rsplit_once(':') {
+            Some((h, port)) if valid_origin_port(port) => h,
             Some(_) => return false,
-            None => authority,
+            None => rest,
         }
     };
 
-    if host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost") {
+    if host.eq_ignore_ascii_case("localhost") {
         return true;
+    }
+    let lower = host.to_ascii_lowercase();
+    if let Some(prefix) = lower.strip_suffix(".localhost") {
+        return valid_localhost_subdomain_prefix(prefix);
     }
     match host.parse::<IpAddr>() {
         Ok(IpAddr::V4(v4)) => v4.is_loopback(),
@@ -1024,14 +1075,16 @@ impl Connection {
         }
 
         let now = now_ms();
-        let taken = {
+        let (taken, replaced_dead_peer) = {
             let mut nodes = self.state.nodes.write().await;
-            let held_by_live_peer = nodes
-                .get(&from)
-                .is_some_and(|s| s.conn_id != self.id && !s.tx.is_dead());
+            let existing = nodes.get(&from);
+            let held_by_live_peer =
+                existing.is_some_and(|s| s.conn_id != self.id && !s.tx.is_dead());
             if held_by_live_peer {
-                true
+                (true, false)
             } else {
+                let replaced_dead =
+                    existing.is_some_and(|s| s.conn_id != self.id && s.tx.is_dead());
                 // Free, ours already (idempotent re-registration), or left behind by a dead
                 // connection whose cleanup has not run yet: take it.
                 nodes.insert(
@@ -1047,7 +1100,7 @@ impl Connection {
                         conn_id: self.id,
                     },
                 );
-                false
+                (false, replaced_dead)
             }
         };
 
@@ -1063,6 +1116,11 @@ impl Connection {
                 format!("Node id '{reply_to}' is already registered by another live connection."),
             );
             return close_if_first;
+        }
+        if replaced_dead_peer {
+            self.state
+                .nack_inflight_data_for(std::slice::from_ref(&from))
+                .await;
         }
 
         if !self.owns(&from) {
@@ -1260,7 +1318,10 @@ impl Connection {
                                 &from,
                                 &corr_id,
                                 ERR_NODE_NOT_FOUND,
-                                format!("Target node '{}' is not registered with the hub.", to),
+                                format!(
+                                    "Target node '{}' is not registered with the hub.",
+                                    clip(&to)
+                                ),
                             )
                             .await;
                         }
@@ -2158,6 +2219,157 @@ mod tests {
         let after = hub.state().stats.read().await.clone();
         assert_eq!(after.delivered_acks, before.delivered_acks);
         assert_eq!(after.delivered_nacks, before.delivered_nacks);
+
+        sender.close().await;
+        hub.stop().await;
+    }
+
+    #[test]
+    fn test_origin_is_loopback_rejects_malformed_ports_paths_and_labels() {
+        for bad in [
+            "http://[::1]:notaport",
+            "http://[::1]:",
+            "http://[::1]:99999",
+            "http://[::1]:0",
+            "http://localhost:99999",
+            "http://localhost:0",
+            "http://localhost/evil",
+            "http://localhost?evil=1",
+            "http://localhost#frag",
+            "http://.localhost",
+            "http://..localhost",
+            "http://a..localhost",
+            "http://-bad.localhost",
+            "http://bad space.localhost",
+        ] {
+            assert!(
+                !origin_is_loopback(bad),
+                "{bad:?} must be rejected as a malformed or foreign origin"
+            );
+        }
+        for ok in [
+            "http://sub.localhost:8080",
+            "http://a.b-1.localhost",
+            "http://[::1]:65535",
+            "http://127.0.0.1:1",
+        ] {
+            assert!(origin_is_loopback(ok), "{ok:?} must be accepted");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_prune_if_dead_and_remove_node_emit_inflight_data_nacks() {
+        let state = Arc::new(HubState::new());
+        let (sender_outbox, mut sender_rx) = test_outbox(16, 64 * 1024);
+        let (dead_outbox, _dead_rx) = test_outbox(16, 64 * 1024);
+        let (removed_outbox, _removed_rx) = test_outbox(16, 64 * 1024);
+        let now = now_ms();
+
+        {
+            let mut nodes = state.nodes.write().await;
+            nodes.insert(
+                "sender".to_string(),
+                NodeSession {
+                    node_id: "sender".to_string(),
+                    platform: "macos".to_string(),
+                    hostname: "h".to_string(),
+                    capabilities: Value::Null,
+                    connected_at: now,
+                    last_heartbeat: now,
+                    tx: sender_outbox,
+                    conn_id: 1,
+                },
+            );
+            nodes.insert(
+                "dead-target".to_string(),
+                NodeSession {
+                    node_id: "dead-target".to_string(),
+                    platform: "linux".to_string(),
+                    hostname: "h".to_string(),
+                    capabilities: Value::Null,
+                    connected_at: now,
+                    last_heartbeat: now,
+                    tx: dead_outbox.clone(),
+                    conn_id: 2,
+                },
+            );
+            nodes.insert(
+                "removed-target".to_string(),
+                NodeSession {
+                    node_id: "removed-target".to_string(),
+                    platform: "linux".to_string(),
+                    hostname: "h".to_string(),
+                    capabilities: Value::Null,
+                    connected_at: now,
+                    last_heartbeat: now,
+                    tx: removed_outbox,
+                    conn_id: 3,
+                },
+            );
+        }
+
+        {
+            let mut inflight = state.inflight_data.write().await;
+            inflight.record("dead-target", "corr-dead", "sender");
+            inflight.record("removed-target", "corr-removed", "sender");
+        }
+
+        // Simulate slow-consumer kick on dead-target before remove_connection runs.
+        dead_outbox.kick.cancel();
+        state.prune_if_dead("dead-target").await;
+
+        let msg1 = sender_rx
+            .try_recv()
+            .expect("prune_if_dead must emit disconnect DeliveryNack to sender");
+        let text1 = match msg1 {
+            Message::Text(t) => t.to_string(),
+            other => panic!("expected text NACK, got {other:?}"),
+        };
+        assert!(text1.contains("corr-dead"), "{text1}");
+        assert!(text1.contains(ERR_NODE_UNAVAILABLE), "{text1}");
+
+        state.remove_node("removed-target").await;
+        let msg2 = sender_rx
+            .try_recv()
+            .expect("remove_node must emit disconnect DeliveryNack to sender");
+        let text2 = match msg2 {
+            Message::Text(t) => t.to_string(),
+            other => panic!("expected text NACK, got {other:?}"),
+        };
+        assert!(text2.contains("corr-removed"), "{text2}");
+        assert!(text2.contains(ERR_NODE_UNAVAILABLE), "{text2}");
+        assert_eq!(state.inflight_data.read().await.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_command_request_clips_missing_target_in_nack() {
+        use crate::client::AgentMeshClient;
+
+        let hub = AgentMeshHub::new();
+        let port = hub.start("127.0.0.1:0").await.expect("start hub");
+        let ws_url = format!("ws://127.0.0.1:{port}/ws");
+
+        let sender = AgentMeshClient::new(&ws_url, "cmd-clip-sender", "macos");
+        sender.connect().await.unwrap();
+
+        let long_target = format!("{}Z\x07tail", "y".repeat(80));
+        let resp = sender
+            .send_command(&long_target, "ping", Value::Null, Some(3000))
+            .await
+            .expect("missing target should return DeliveryNack");
+        match resp {
+            AgentMeshEnvelope::DeliveryNack {
+                error_code, reason, ..
+            } => {
+                assert_eq!(error_code, ERR_NODE_NOT_FOUND);
+                assert!(!reason.contains("tail"), "reason must be clipped: {reason}");
+                assert!(
+                    !reason.contains('\x07'),
+                    "control chars must be sanitized: {reason}"
+                );
+            }
+            other => panic!("expected DeliveryNack, got {other:?}"),
+        }
 
         sender.close().await;
         hub.stop().await;
