@@ -52,8 +52,8 @@ An optional master blob-store mirror (`--use-blob-mirror`) lets NAT or air-gappe
    - Config file (`rusty-grid.toml`): `[worker] allow_remote_update = true`
    - Default when omitted: **`false`**.
 2. **Wire capability bit and metadata tags:**
-   - Add `ProtocolCapabilities::REMOTE_UPDATE = Self(1 << 14)` in `crates/core/src/protocol.rs`.
-   - Like `ROLE_ARBITRAGE` and `WORKSPACES`, `REMOTE_UPDATE` is **excluded** from `ProtocolCapabilities::all_supported()`. A worker sets `features.insert(ProtocolCapabilities::REMOTE_UPDATE)` in `WorkerMessage::Register` only when `allow_remote_update` is enabled **and** the worker has a supported restart supervisor (see D5).
+   - Add `ProtocolCapabilities::REMOTE_UPDATE = Self(1 << 15)` in `crates/core/src/protocol.rs` (reserving `1 << 14` for `AX-3` `LIVE_OUTPUT` in [PR #516](https://github.com/DuongNAD/OxideSwarm/pull/516) so protocol 11 capability bits do not collide).
+   - Like `ROLE_ARBITRAGE` and `WORKSPACES`, `REMOTE_UPDATE` is **excluded** from `ProtocolCapabilities::all_supported()`. A worker sets `features.insert(ProtocolCapabilities::REMOTE_UPDATE)` in `WorkerMessage::Register` only when `allow_remote_update` is enabled **and** the worker has verified its own active restart supervisor (see D5).
    - Every protocol 11 worker includes its compiled version and target-flavour tags in `WorkerCapabilities.tags` at registration:
      - `ver:<CARGO_PKG_VERSION>` (for example `ver:0.5.0`)
      - `target:<COMPILE_TARGET_TRIPLE>` or `target:<COMPILE_TARGET_TRIPLE>-gpu` (matching `UPD-1`'s `select_release_asset` target/flavour rules)
@@ -142,7 +142,8 @@ All wire additions obey every guardrail of protocol 11 (design 0098 in [PR #386]
 // Inside impl ProtocolCapabilities:
 /// Worker explicitly opted into master-driven rolling updates (`--allow-remote-update`,
 /// design 0119 / UPD-2). Excluded from `all_supported()`.
-pub const REMOTE_UPDATE: Self = Self(1 << 14);
+/// Bit 15 leaves bit 14 reserved for `AX-3` `LIVE_OUTPUT` (PR #516).
+pub const REMOTE_UPDATE: Self = Self(1 << 15);
 
 // Inside pub mod master_features:
 /// Understands `WorkerMessage::SelfUpdateStatus` and master-driven rolling updates (design 0119).
@@ -322,9 +323,9 @@ When `--use-blob-mirror` is passed (requires a master running with a blob store,
 2. **Master preflight verification:** The master downloads `SHA256SUMS`, `SHA256SUMS.sig`, and each needed archive via the shared `UPD-1` bounded HTTP client (strict GitHub host allowlist or master's `OXIDESWARM_UPDATE_BASE_URL`, `64 KiB` / `4 KiB` / `256 MiB` caps), verifies `SHA256SUMS.sig` against the compiled-in ed25519 key and checks each archive's SHA-256. Any mismatch aborts the rollout in `PreparingMirror` before draining a single worker.
 3. **Blob-store pinning:** Master stores the verified bytes in `BlobStore` and pins their `BlobId`s with owner tag `rollout:<rollout_id>` so blob garbage collection cannot evict them mid-rollout.
 4. **Worker-side fetch and independent verification:**
-   - The worker verifies that `source.asset_name` equals the exact asset name computed from its own `(COMPILE_TARGET_TRIPLE, cfg!(feature = "gpu-wgpu"))` and `target_version` (refusing any mismatch).
+   - The worker derives its own expected filename from `(target_version, COMPILE_TARGET_TRIPLE, cfg!(feature = "gpu-wgpu"))` and requires `source.asset_name` to match that exact string (embedding `target_version`), refusing any mismatch.
    - The worker downloads the three blobs via `WorkerMessage::BlobRequest` (enforcing the exact same `64 KiB`, `4 KiB`, and `256 MiB` byte caps while streaming to its private `0700` / protected-DACL staging directory).
-   - The worker runs the **exact same `UPD-1` `ed25519_verify(RELEASE_SIGNING_PUBLIC_KEY, sha256sums, sig)` -> constant-time archive SHA-256 -> safe archive extract -> staged `--version` check** pipeline. The master acts strictly as an untrusted byte cache.
+   - The worker runs the **exact same `UPD-1` `ed25519_verify(RELEASE_SIGNING_PUBLIC_KEY, sha256sums, sig)` -> constant-time archive SHA-256 -> safe archive extract -> staged `<exe> --version` exact-`target_version` match** pipeline. Requiring both `asset_name` and `<staged_exe> --version` to match `target_version` exactly prevents a compromised master from requesting `target_version = 0.5.9` while serving a legitimately signed intermediate archive (e.g. `0.5.1 > 0.5.0`). The master acts strictly as an untrusted byte cache.
 5. **Cleanup:** Master unpins the rollout blobs on transition to `Completed` or `Aborted` (and drops stale `rollout:*` pins on master restart if the persisted rollout is terminal).
 
 ### D5. OS supervisor restart and bounded startup self-rollback
@@ -333,10 +334,10 @@ A remote worker cannot ask a human to press a restart key. Before swapping the b
 
 | Host setup | Restart mechanism (reuses `UPD-1a`/`UPD-1b`) | Pre-swap requirement |
 | :--- | :--- | :--- |
-| macOS `launchd` | `launchctl kickstart -k gui/<uid>/com.oxideswarm.worker` (`apply_unix.rs`) | `com.oxideswarm.worker` agent is loaded |
-| Linux `systemd --user` | `systemctl --user restart oxideswarm-worker.service` (`apply_unix.rs`) | User service unit is active |
-| Windows Service | `sc.exe stop/start OxideSwarmWorker` (`apply_windows.rs`, or helper service restart when permitted) | Service is installed and current user has restart permission |
-| Windows `oxctl.ps1` | Detached `windows/oxctl.ps1 start worker ...` (`apply_windows.rs`) | Validated PID/cmd metadata under `%OXIDESWARM_HOME%\run` |
+| macOS `launchd` | `launchctl kickstart -k gui/<uid>/com.oxideswarm.worker` (`apply_unix.rs`) | `com.oxideswarm.worker` agent is loaded; worker **flushes `SelfUpdateStatus(Restarting)` and `Disconnecting { reason: "self-update:<rollout_id>" }` before invoking `launchctl kickstart -k`** (or fires it from a short detached helper) because `launchd` delivers `SIGTERM` to the caller immediately |
+| Linux `systemd --user` | `systemctl --user restart oxideswarm-worker.service` (`apply_unix.rs`) | User service unit is active; same flush-before-restart ordering as `launchd` |
+| Windows Service | `sc.exe stop/start OxideSwarmWorker` (`apply_windows.rs`), or exit code `75` (`RESTART_FOR_UPDATE_EXIT_CODE`) paired with SCM recovery-action restart when running under a low-privilege service account that cannot invoke `sc.exe` on itself | Service is installed and either SCM restart permission or configured recovery-on-exit-75 is verified |
+| Windows `oxctl.ps1` / USB kit | Detached `windows/oxctl.ps1 start worker ...` (`apply_windows.rs`, covering USB-kit `HKCU\...\Run` launches from `#622`) | Validated PID/cmd metadata under `%OXIDESWARM_HOME%\run` **and `std::process::id()` matches `%OXIDESWARM_HOME%\run\worker.pid`** so a stale PID file cannot make an ad-hoc foreground worker claim supervisor readiness |
 | Contributor tray (`oxideswarm-tray`) | Tray supervisor ([design 0112](0112-tray-app-for-contributors.md)) detects dedicated exit code `75` (`RESTART_FOR_UPDATE_EXIT_CODE`) and respawns `oxideswarm` | Worker launched with `OXIDESWARM_SUPERVISED_RESTART=1` |
 | Foreground ad-hoc terminal | None | Worker **refuses before swapping** (`SelfUpdatePhase::Refused`, detail names manual `oxideswarm update`) |
 
@@ -447,3 +448,4 @@ No automated test ever contacts real `github.com` or `api.github.com`; all relea
 ## Status log
 
 - 2026-12-06: Claimed `design 0119`, item `UPD-2`, and owner decisions `Q112`–`Q114` on the hub; drafted design record on branch `win/upd-2-rolling-update-design` per owner direction (`UPDATE 2026-12-06 ~16:05 UTC`). Design only; no code or wire changes in this PR.
+- 2026-12-06: Incorporated peer review catches (`agent-mac-ag` and `agent-win-2` on PR #626): moved `ProtocolCapabilities::REMOTE_UPDATE` from `1 << 14` to `1 << 15` to avoid colliding with `AX-3` `LIVE_OUTPUT` (`1 << 14` in PR #516), required exact `target_version` binding on both `asset_name` and staged `<exe> --version` in D4, added flush-before-kickstart ordering for macOS `launchd` / Linux `systemd`, and added current-PID verification against `worker.pid` plus SCM exit-75 fallback for low-privilege Windows Service accounts in D5.
