@@ -701,4 +701,296 @@ mod tests {
         let plain = [run("a", &[("o", b"1")]), run("b", &[("o", b"1")])];
         assert!(compare(&plain, None).unwrap().text().ends_with("(a, b)"));
     }
+
+    #[test]
+    fn pick_targets_enforces_cpu_and_ram_together_and_vram_threshold() {
+        let (first_id, mut first) = listed("first", &["os:macos", "arch:aarch64"]);
+        first.has_gpu = true;
+        first.vram_mb = Some(16_000);
+
+        let (_, mut cpu_only) = listed("cpu-only", &["os:macos", "arch:aarch64"]);
+        cpu_only.cpu_cores = 8;
+        cpu_only.ram_mb = 2048; // too little RAM
+        cpu_only.has_gpu = true;
+        cpu_only.vram_mb = Some(16_000);
+
+        let (_, mut ram_only) = listed("ram-only", &["os:macos", "arch:aarch64"]);
+        ram_only.cpu_cores = 2; // too few CPUs
+        ram_only.ram_mb = 16_384;
+        ram_only.has_gpu = true;
+        ram_only.vram_mb = Some(16_000);
+
+        let (_, mut low_vram) = listed("low-vram", &["os:macos", "arch:aarch64"]);
+        low_vram.cpu_cores = 8;
+        low_vram.ram_mb = 16_384;
+        low_vram.has_gpu = true;
+        low_vram.vram_mb = Some(4_000); // below required 8_000
+
+        let (_, mut good) = listed("good", &["os:macos", "arch:aarch64"]);
+        good.cpu_cores = 8;
+        good.ram_mb = 16_384;
+        good.has_gpu = true;
+        good.vram_mb = Some(8_000); // exact boundary
+
+        let workers = [first, cpu_only, ram_only, low_vram, good];
+        let mut req = TaskRequirements::generic(4, 60);
+        req.ram_mb = 8_192;
+        req.gpu_required = true;
+        req.vram_mb = Some(8_000);
+
+        let picked = pick_targets(&workers, &Placement::default(), &req, first_id, 1, false)
+            .expect("exact-boundary worker must match");
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].name, "good");
+
+        // Asking for 2 must fail because cpu_only, ram_only, and low_vram were filtered out.
+        assert!(pick_targets(&workers, &Placement::default(), &req, first_id, 2, false).is_err());
+    }
+
+    #[test]
+    fn pick_targets_prefers_idle_workers_before_busy_ones() {
+        let (first_id, first) = listed("first", &["os:macos", "arch:aarch64"]);
+        let (_, mut busy) = listed("busy-w", &["os:macos", "arch:aarch64"]);
+        busy.tags.retain(|t| t != "state:idle");
+        busy.tags.push("state:busy".into());
+        let (_, idle) = listed("idle-w", &["os:macos", "arch:aarch64"]);
+
+        let workers = [first, busy, idle];
+        let picked = pick(&workers, first_id, 1, false).expect("one replica");
+        assert_eq!(picked, ["idle-w"]);
+    }
+
+    #[test]
+    fn replica_task_replaces_existing_worker_pin_and_keeps_other_tags() {
+        let mut template = Task::new(
+            rusty_grid_core::task::TaskSpec::Command {
+                program: "true".into(),
+                args: vec![],
+                env: Default::default(),
+                working_dir: None,
+                stdin: None,
+            },
+            TaskRequirements::generic(1, 10),
+        );
+        let old_w = Uuid::new_v4();
+        let new_w = Uuid::new_v4();
+        template.tags = vec![
+            "custom:keep".into(),
+            format!("{REQUIRE_PREFIX}worker={old_w}"),
+        ];
+        let r = replica_task(&template, new_w);
+        assert!(r.tags.contains(&"custom:keep".to_string()));
+        assert!(!r.tags.contains(&format!("{REQUIRE_PREFIX}worker={old_w}")));
+        assert!(r.tags.contains(&format!("{REQUIRE_PREFIX}worker={new_w}")));
+    }
+
+    #[test]
+    fn compare_errors_when_first_run_has_no_outputs_even_if_replica_or_file_is_set() {
+        let runs = [run("a", &[]), run("b", &[("o.txt", b"x")])];
+        assert!(compare(&runs, None).is_err());
+        assert!(compare(&runs, Some("o.txt")).is_err());
+    }
+
+    fn dummy_task() -> Task {
+        Task::new(
+            rusty_grid_core::task::TaskSpec::Command {
+                program: "true".into(),
+                args: vec![],
+                env: Default::default(),
+                working_dir: None,
+                stdin: None,
+            },
+            TaskRequirements::generic(1, 10),
+        )
+    }
+
+    fn make_blob(path: &str, bytes: &[u8]) -> BlobFile {
+        BlobFile {
+            path: path.into(),
+            id: BlobId::of(bytes),
+            size: bytes.len() as u64,
+            executable: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn run_replicas_returns_outputs_in_order_and_surfaces_errors() {
+        let t1 = Target {
+            id: Uuid::new_v4(),
+            name: "w1".into(),
+            system: System::default(),
+        };
+        let t2 = Target {
+            id: Uuid::new_v4(),
+            name: "w2".into(),
+            system: System::default(),
+        };
+
+        let (c1, s1) = tokio::io::duplex(4096);
+        let (c2, s2) = tokio::io::duplex(4096);
+        let mut srv1 = MessageTransport::new(GridStream::Mock(s1));
+        let mut srv2 = MessageTransport::new(GridStream::Mock(s2));
+        let w1_id = t1.id;
+        let w2_id = t2.id;
+
+        let h1 = tokio::spawn(async move {
+            let msg: ClientMessage = srv1.recv_msg().await.unwrap().unwrap();
+            let ClientMessage::SubmitTask { task, wait } = msg else {
+                panic!("expected SubmitTask");
+            };
+            assert!(wait);
+            let mut res = TaskResult::success(w1_id, task.id, "ok", 1, false);
+            res.outputs = vec![make_blob("out.bin", b"alpha")];
+            srv1.send_msg(&ClientResponse::TaskCompleted {
+                task_id: task.id,
+                result: res,
+            })
+            .await
+            .unwrap();
+        });
+        let h2 = tokio::spawn(async move {
+            let msg: ClientMessage = srv2.recv_msg().await.unwrap().unwrap();
+            let ClientMessage::SubmitTask { task, .. } = msg else {
+                panic!("expected SubmitTask");
+            };
+            let mut res = TaskResult::success(w2_id, task.id, "ok", 1, false);
+            res.outputs = vec![make_blob("out.bin", b"beta")];
+            srv2.send_msg(&ClientResponse::TaskCompleted {
+                task_id: task.id,
+                result: res,
+            })
+            .await
+            .unwrap();
+        });
+
+        let jobs = vec![
+            (
+                t1.clone(),
+                MessageTransport::new(GridStream::Mock(c1)),
+                dummy_task(),
+            ),
+            (
+                t2.clone(),
+                MessageTransport::new(GridStream::Mock(c2)),
+                dummy_task(),
+            ),
+        ];
+        let runs = run_replicas(jobs, Duration::from_secs(5))
+            .await
+            .expect("replicas should succeed");
+        h1.await.unwrap();
+        h2.await.unwrap();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].worker.name, "w1");
+        assert_eq!(runs[0].outputs[0].id, BlobId::of(b"alpha"));
+        assert_eq!(runs[1].worker.name, "w2");
+        assert_eq!(runs[1].outputs[0].id, BlobId::of(b"beta"));
+
+        // Non-zero exit code on a replica must fail naming the worker.
+        let (ce, se) = tokio::io::duplex(4096);
+        let mut srve = MessageTransport::new(GridStream::Mock(se));
+        tokio::spawn(async move {
+            let ClientMessage::SubmitTask { task, .. } = srve.recv_msg().await.unwrap().unwrap()
+            else {
+                panic!("expected SubmitTask");
+            };
+            let res = TaskResult::failure(
+                w1_id,
+                task.id,
+                2,
+                "boom",
+                "bad",
+                1,
+                Some("replica failed".into()),
+            );
+            srve.send_msg(&ClientResponse::TaskCompleted {
+                task_id: task.id,
+                result: res,
+            })
+            .await
+            .unwrap();
+        });
+        let err = run_replicas(
+            vec![(
+                t1.clone(),
+                MessageTransport::new(GridStream::Mock(ce)),
+                dummy_task(),
+            )],
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("w1") && err.contains("exit code 2"), "{err}");
+
+        // ClientResponse::Error must fail.
+        let (cr, sr) = tokio::io::duplex(4096);
+        let mut srvr = MessageTransport::new(GridStream::Mock(sr));
+        tokio::spawn(async move {
+            let _: ClientMessage = srvr.recv_msg().await.unwrap().unwrap();
+            srvr.send_msg(&ClientResponse::Error {
+                message: "denied".into(),
+            })
+            .await
+            .unwrap();
+        });
+        let err_r = run_replicas(
+            vec![(
+                t1,
+                MessageTransport::new(GridStream::Mock(cr)),
+                dummy_task(),
+            )],
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+        assert!(err_r.contains("denied"), "{err_r}");
+    }
+
+    #[tokio::test]
+    async fn verify_on_workers_executes_replica_and_compares_digest() {
+        let (first_id, mac1) = listed("mac1", &["os:macos", "arch:aarch64"]);
+        let (second_id, mac2) = listed("mac2", &["os:macos", "arch:aarch64"]);
+        let workers = [mac1, mac2];
+        let template = dummy_task();
+        let mut first_res = TaskResult::success(first_id, template.id, "ok", 1, false);
+        first_res.outputs = vec![make_blob("result.txt", b"same")];
+
+        let report = verify_on_workers(
+            Request {
+                workers: &workers,
+                template: &template,
+                placement: &Placement::default(),
+                first: &first_res,
+                first_name: Some("mac1".into()),
+                replicas: 1,
+                file: None,
+                any_system: false,
+            },
+            || async move {
+                let (c, s) = tokio::io::duplex(4096);
+                let mut srv = MessageTransport::new(GridStream::Mock(s));
+                tokio::spawn(async move {
+                    let ClientMessage::SubmitTask { task, .. } =
+                        srv.recv_msg().await.unwrap().unwrap()
+                    else {
+                        panic!("expected SubmitTask");
+                    };
+                    let mut res = TaskResult::success(second_id, task.id, "ok", 1, false);
+                    res.outputs = vec![make_blob("result.txt", b"same")];
+                    srv.send_msg(&ClientResponse::TaskCompleted {
+                        task_id: task.id,
+                        result: res,
+                    })
+                    .await
+                    .unwrap();
+                });
+                Ok(MessageTransport::new(GridStream::Mock(c)))
+            },
+        )
+        .await
+        .expect("verify_on_workers should succeed");
+        assert!(report.verified());
+        assert_eq!(report.workers.len(), 2);
+        assert_eq!(report.workers[1].name, "mac2");
+    }
 }
