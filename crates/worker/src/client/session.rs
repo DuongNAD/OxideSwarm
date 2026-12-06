@@ -427,17 +427,28 @@ impl Session {
 
     /// Ends the session: queues `farewell`, lets the writers flush the control queue (bounded),
     /// then stops every lane task, which closes the sockets.
-    pub(super) async fn close(mut self, farewell: Option<WorkerMessage>) {
+    pub(super) async fn close(self, farewell: Option<WorkerMessage>) {
+        self.close_with_timeout(farewell, FAREWELL_TIMEOUT).await;
+    }
+
+    /// Ends the session using an explicit upper bound for flushing `farewell`.
+    pub(super) async fn close_with_timeout(
+        mut self,
+        farewell: Option<WorkerMessage>,
+        farewell_timeout: Duration,
+    ) {
         if let Some(msg) = farewell {
             let _ = self.control_tx.try_send(msg);
         }
         let _ = self.closing_tx.send(true);
-        let flush = async {
-            for writer in &mut self.writers {
-                let _ = writer.await;
-            }
-        };
-        let _ = tokio::time::timeout(FAREWELL_TIMEOUT, flush).await;
+        if !farewell_timeout.is_zero() {
+            let flush = async {
+                for writer in &mut self.writers {
+                    let _ = writer.await;
+                }
+            };
+            let _ = tokio::time::timeout(farewell_timeout, flush).await;
+        }
         self.stop_lanes();
     }
 }
@@ -1107,11 +1118,18 @@ impl WorkerClient {
     pub(super) async fn connect_and_run(
         &mut self,
         shutdown_rx: &mut watch::Receiver<bool>,
+        power_events_rx: &mut Option<mpsc::Receiver<crate::power::SystemPowerEvent>>,
         backoff: &mut ExponentialBackoff,
     ) -> GridResult<()> {
-        // Discovery, TCP connect / P2P dial and the handshake are all raced against shutdown (and
-        // bounded by `connect_timeout` / `handshake_timeout`), so stopping the worker never has to
-        // wait for an unreachable Master.
+        // Discovery, TCP connect / P2P dial and the handshake are all raced against shutdown and
+        // OS pre-sleep notices (and bounded by `connect_timeout` / `handshake_timeout`), so
+        // stopping or suspending never has to wait for an unreachable Master.
+        enum EstablishSelect {
+            Shutdown,
+            PreSleep(Option<crate::power::PowerAckGuard>),
+            Finished(GridResult<(WorkerStreamMode, String)>),
+        }
+
         let mut deadline = self.resume_deadline;
         let established = {
             let establish_fut = self.establish_stream();
@@ -1125,19 +1143,45 @@ impl WorkerClient {
                 };
                 tokio::select! {
                     biased;
-                    _ = shutdown_requested(shutdown_rx) => break None,
+                    _ = shutdown_requested(shutdown_rx) => break EstablishSelect::Shutdown,
                     _ = resume_wait => {
                         deadline = None;
                         self.expire_resume_window("session-resume grace window expired").await;
                     }
-                    res = &mut establish_fut => break Some(res),
+                    ev = crate::power::recv_power_event(power_events_rx) => {
+                        match ev {
+                            crate::power::SystemPowerEvent::WillSleep { ack } => {
+                                break EstablishSelect::PreSleep(ack);
+                            }
+                            crate::power::SystemPowerEvent::DidWake
+                            | crate::power::SystemPowerEvent::SleepCancelled => {
+                                // Already connecting; continue.
+                            }
+                        }
+                    }
+                    res = &mut establish_fut => break EstablishSelect::Finished(res),
                 }
             }
         };
         self.resume_deadline = deadline;
-        let Some(established) = established else {
-            info!(worker_id = %self.worker_id, "Shutdown requested while connecting to Master");
-            return Ok(());
+        let established = match established {
+            EstablishSelect::Shutdown => {
+                info!(worker_id = %self.worker_id, "Shutdown requested while connecting to Master");
+                return Ok(());
+            }
+            EstablishSelect::PreSleep(ack) => {
+                info!(worker_id = %self.worker_id, "System sleep notice received while connecting to Master; pausing until wake");
+                self.resume_deadline = None;
+                let _ = tokio::time::timeout(
+                    crate::power::PRESLEEP_DRAIN_BUDGET,
+                    self.expire_resume_window(crate::power::SYSTEM_SLEEP_DISCONNECT_REASON),
+                )
+                .await;
+                drop(ack);
+                self.host_sleeping = true;
+                return Err(GridError::ConnectionClosed);
+            }
+            EstablishSelect::Finished(res) => res,
         };
         let (stream_mode, remote_desc) = established?;
         info!(master = %remote_desc, worker_id = %self.worker_id, "Connected to Master; initiating handshake");
@@ -1153,6 +1197,7 @@ impl WorkerClient {
                         clock,
                         backoff,
                         shutdown_rx,
+                        power_events_rx,
                     )
                     .await
                 } else {
@@ -1162,6 +1207,7 @@ impl WorkerClient {
                         clock,
                         backoff,
                         shutdown_rx,
+                        power_events_rx,
                     )
                     .await
                 }
@@ -1178,6 +1224,11 @@ impl WorkerClient {
                 );
 
                 // Cluster authentication + handshake over the dedicated control stream (Tag 0x01)
+                enum HandshakeSelect {
+                    Shutdown,
+                    PreSleep(Option<crate::power::PowerAckGuard>),
+                    Finished(GridResult<Duration>),
+                }
                 let mut deadline = self.resume_deadline;
                 let handshake = {
                     let hs_fut = self.perform_handshake(&mut ctrl_transport);
@@ -1191,24 +1242,47 @@ impl WorkerClient {
                         };
                         tokio::select! {
                             biased;
-                            _ = shutdown_requested(shutdown_rx) => break None,
+                            _ = shutdown_requested(shutdown_rx) => break HandshakeSelect::Shutdown,
                             _ = resume_wait => {
                                 deadline = None;
                                 self.expire_resume_window("session-resume grace window expired").await;
                             }
-                            res = &mut hs_fut => break Some(res),
+                            ev = crate::power::recv_power_event(power_events_rx) => {
+                                match ev {
+                                    crate::power::SystemPowerEvent::WillSleep { ack } => {
+                                        break HandshakeSelect::PreSleep(ack);
+                                    }
+                                    crate::power::SystemPowerEvent::DidWake
+                                    | crate::power::SystemPowerEvent::SleepCancelled => {}
+                                }
+                            }
+                            res = &mut hs_fut => break HandshakeSelect::Finished(res),
                         }
                     }
                 };
                 self.resume_deadline = deadline;
                 let heartbeat_interval = match handshake {
-                    Some(Ok(interval)) => interval,
+                    HandshakeSelect::Finished(Ok(interval)) => interval,
                     outcome => {
                         // The QUIC connection stays cached in `p2p_conn` only while it is in use.
                         *self.p2p_conn.write().await = None;
                         return match outcome {
-                            Some(Err(e)) => Err(e),
-                            _ => {
+                            HandshakeSelect::Finished(Err(e)) => Err(e),
+                            HandshakeSelect::PreSleep(ack) => {
+                                info!(worker_id = %self.worker_id, "System sleep notice received during P2P handshake; pausing until wake");
+                                self.resume_deadline = None;
+                                let _ = tokio::time::timeout(
+                                    crate::power::PRESLEEP_DRAIN_BUDGET,
+                                    self.expire_resume_window(
+                                        crate::power::SYSTEM_SLEEP_DISCONNECT_REASON,
+                                    ),
+                                )
+                                .await;
+                                drop(ack);
+                                self.host_sleeping = true;
+                                Err(GridError::ConnectionClosed)
+                            }
+                            HandshakeSelect::Shutdown | HandshakeSelect::Finished(Ok(_)) => {
                                 info!(worker_id = %self.worker_id, "Shutdown requested during handshake");
                                 Ok(())
                             }
@@ -1242,7 +1316,7 @@ impl WorkerClient {
                 let mut session = Session::new(clock);
                 session.attach_lane(ctrl_writer, ctrl_reader, "control", true, false);
                 session.attach_lane(data_writer, data_reader, "data", false, true);
-                self.run_session(session, heartbeat_interval, shutdown_rx)
+                self.run_session(session, heartbeat_interval, shutdown_rx, power_events_rx)
                     .await
             }
         }
@@ -1257,6 +1331,7 @@ impl WorkerClient {
         clock: Arc<IoClock>,
         backoff: &mut ExponentialBackoff,
         shutdown_rx: &mut watch::Receiver<bool>,
+        power_events_rx: &mut Option<mpsc::Receiver<crate::power::SystemPowerEvent>>,
     ) -> GridResult<()> {
         let mut transport = MessageTransport::with_codec(
             StampedStream::new(stream, Arc::clone(&clock)),
@@ -1264,6 +1339,11 @@ impl WorkerClient {
         );
 
         // Cluster authentication (when a secret is configured) + atomic registration handshake
+        enum HandshakeSelect {
+            Shutdown,
+            PreSleep(Option<crate::power::PowerAckGuard>),
+            Finished(GridResult<Duration>),
+        }
         let mut deadline = self.resume_deadline;
         let handshake = {
             let hs_fut = self.perform_handshake(&mut transport);
@@ -1277,19 +1357,43 @@ impl WorkerClient {
                 };
                 tokio::select! {
                     biased;
-                    _ = shutdown_requested(shutdown_rx) => break None,
+                    _ = shutdown_requested(shutdown_rx) => break HandshakeSelect::Shutdown,
                     _ = resume_wait => {
                         deadline = None;
                         self.expire_resume_window("session-resume grace window expired").await;
                     }
-                    res = &mut hs_fut => break Some(res),
+                    ev = crate::power::recv_power_event(power_events_rx) => {
+                        match ev {
+                            crate::power::SystemPowerEvent::WillSleep { ack } => {
+                                break HandshakeSelect::PreSleep(ack);
+                            }
+                            crate::power::SystemPowerEvent::DidWake
+                            | crate::power::SystemPowerEvent::SleepCancelled => {}
+                        }
+                    }
+                    res = &mut hs_fut => break HandshakeSelect::Finished(res),
                 }
             }
         };
         self.resume_deadline = deadline;
-        let Some(handshake) = handshake else {
-            info!(worker_id = %self.worker_id, "Shutdown requested during handshake");
-            return Ok(());
+        let handshake = match handshake {
+            HandshakeSelect::Shutdown => {
+                info!(worker_id = %self.worker_id, "Shutdown requested during handshake");
+                return Ok(());
+            }
+            HandshakeSelect::PreSleep(ack) => {
+                info!(worker_id = %self.worker_id, "System sleep notice received during handshake; pausing until wake");
+                self.resume_deadline = None;
+                let _ = tokio::time::timeout(
+                    crate::power::PRESLEEP_DRAIN_BUDGET,
+                    self.expire_resume_window(crate::power::SYSTEM_SLEEP_DISCONNECT_REASON),
+                )
+                .await;
+                drop(ack);
+                self.host_sleeping = true;
+                return Err(GridError::ConnectionClosed);
+            }
+            HandshakeSelect::Finished(res) => res,
         };
         let heartbeat_interval = handshake?;
         let _sim_session = self
@@ -1314,7 +1418,7 @@ impl WorkerClient {
         let (writer, reader) = transport.split();
         let mut session = Session::new(clock);
         session.attach_lane(writer, reader, "master", true, true);
-        self.run_session(session, heartbeat_interval, shutdown_rx)
+        self.run_session(session, heartbeat_interval, shutdown_rx, power_events_rx)
             .await
     }
 
@@ -1333,6 +1437,7 @@ impl WorkerClient {
         mut session: Session,
         heartbeat_interval: Duration,
         shutdown_rx: &mut watch::Receiver<bool>,
+        power_events_rx: &mut Option<mpsc::Receiver<crate::power::SystemPowerEvent>>,
     ) -> GridResult<()> {
         let worker_id = self.worker_id;
         if self.current_session_hold_secs.load(Ordering::Acquire) == 0 {
@@ -1453,6 +1558,8 @@ impl WorkerClient {
         limit_eval_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         let mut farewell: Option<WorkerMessage> = None;
+        let mut presleep_ack: Option<crate::power::PowerAckGuard> = None;
+        let mut presleep_hard_deadline: Option<tokio::time::Instant> = None;
         let _outbox_flush_guard = (!buffered_checkpoints.is_empty()
             || !buffered_results.is_empty())
         .then(|| {
@@ -1830,6 +1937,59 @@ impl WorkerClient {
                     }
                 }
 
+                // OS pre-sleep / wake power notifications (`design 0121` D4, `PWR-3`).
+                ev = crate::power::recv_power_event(power_events_rx) => {
+                    match ev {
+                        crate::power::SystemPowerEvent::WillSleep { ack } => {
+                            let hard_deadline = tokio::time::Instant::now()
+                                + crate::power::PRESLEEP_ACK_HARD_DEADLINE;
+                            info!(
+                                worker_id = %worker_id,
+                                "System sleep notice received; draining active tasks and notifying Master"
+                            );
+                            let drain_budget = hard_deadline
+                                .saturating_duration_since(tokio::time::Instant::now())
+                                .min(crate::power::PRESLEEP_DRAIN_BUDGET);
+                            let drained = self.drain_active_tasks_for_shutdown(drain_budget).await;
+                            if drained > 0
+                                || session.data_tx.capacity() < session.data_tx.max_capacity()
+                            {
+                                let flush_budget = hard_deadline
+                                    .saturating_duration_since(tokio::time::Instant::now())
+                                    .min(crate::power::PRESLEEP_FLUSH_BUDGET);
+                                if !flush_budget.is_zero() {
+                                    session.flush_data_queue_briefly(flush_budget).await;
+                                }
+                            }
+                            farewell = Some(WorkerMessage::Disconnecting {
+                                worker_id,
+                                reason: crate::power::SYSTEM_SLEEP_DISCONNECT_REASON.to_string(),
+                            });
+                            presleep_ack = ack;
+                            presleep_hard_deadline = Some(hard_deadline);
+                            self.host_sleeping = true;
+                            break Err(GridError::ConnectionClosed);
+                        }
+                        crate::power::SystemPowerEvent::DidWake => {
+                            info!(
+                                worker_id = %worker_id,
+                                "System wake notice received during active session; dropping stale connection to reconnect immediately"
+                            );
+                            self.host_sleeping = false;
+                            self.power_wake_reconnect_pending
+                                .store(true, Ordering::Release);
+                            break Err(GridError::ConnectionClosed);
+                        }
+                        crate::power::SystemPowerEvent::SleepCancelled => {
+                            debug!(
+                                worker_id = %worker_id,
+                                "System sleep cancelled while session is active; continuing"
+                            );
+                            self.host_sleeping = false;
+                        }
+                    }
+                }
+
                 // External shutdown signal
                 res = shutdown_rx.changed() => {
                     if res.is_ok() && *shutdown_rx.borrow() {
@@ -1873,6 +2033,7 @@ impl WorkerClient {
         if outcome.is_err()
             && !*shutdown_rx.borrow()
             && current_evacuation_reason().is_none()
+            && !self.host_sleeping
             && !self.resume_reconnect_pending.load(Ordering::Acquire)
             && grace > Duration::ZERO
         {
@@ -1887,8 +2048,15 @@ impl WorkerClient {
             .write()
             .unwrap_or_else(|e| e.into_inner()) = None;
 
-        // Cleanly terminate heartbeat task and the lanes
-        heartbeat_handle.stop().await;
+        // Cleanly terminate heartbeat task and the lanes.
+        // On pre-sleep, bound teardown by `presleep_hard_deadline` so `PowerAckGuard` is
+        // always dropped within `PRESLEEP_ACK_HARD_DEADLINE` even on a stalled socket.
+        if let Some(deadline) = presleep_hard_deadline {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let _ = tokio::time::timeout(remaining, heartbeat_handle.stop()).await;
+        } else {
+            heartbeat_handle.stop().await;
+        }
         if let Some(client) = self
             .blob_client
             .write()
@@ -1897,12 +2065,21 @@ impl WorkerClient {
         {
             client.close();
         }
-        session.close(farewell).await;
+        if let Some(deadline) = presleep_hard_deadline {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            session
+                .close_with_timeout(farewell, remaining.min(FAREWELL_TIMEOUT))
+                .await;
+        } else {
+            session.close(farewell).await;
+        }
         #[cfg(feature = "p2p")]
         {
             let mut conn_guard = self.p2p_conn.write().await;
             *conn_guard = None;
         }
+        // Release the OS sleep acknowledgment only after drain + flush + `Disconnecting` close.
+        drop(presleep_ack);
 
         outcome
     }

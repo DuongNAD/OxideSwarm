@@ -1,0 +1,350 @@
+//! OS system sleep/wake notification stream for worker pre-sleep drain (`design 0121` D4, `PWR-3`).
+//!
+//! Subscribes to unprivileged OS power notifications (starting with Windows
+//! `PowerRegisterSuspendResumeNotification`) without changing power plans, wake timers,
+//! or the Protocol 10 wire format. When the host is about to suspend, the worker receives
+//! [`SystemPowerEvent::WillSleep`], drains active tasks within [`PRESLEEP_DRAIN_BUDGET`],
+//! flushes queued checkpoints, sends `WorkerMessage::Disconnecting { reason: "system sleep" }`,
+//! and drops [`PowerAckGuard`] within [`PRESLEEP_ACK_HARD_DEADLINE`] so the OS can suspend
+//! immediately without stalling.
+
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use tokio::sync::mpsc;
+
+// LV-4: Windows `PowerRegisterSuspendResumeNotification` / `PowerUnregisterSuspendResumeNotification`
+// FFI callback registration and teardown.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod windows;
+
+/// Static disconnect reason sent in `WorkerMessage::Disconnecting` before system sleep.
+/// No host power-plan details, battery serial numbers, or user activity data cross the wire.
+pub const SYSTEM_SLEEP_DISCONNECT_REASON: &str = "system sleep";
+
+/// Maximum time allowed for active tasks to emit final checkpoints and exit on pre-sleep notice.
+pub const PRESLEEP_DRAIN_BUDGET: Duration = Duration::from_secs(2);
+
+/// Maximum time spent flushing queued data frames (such as checkpoints) after draining tasks
+/// before sending `WorkerMessage::Disconnecting`.
+pub const PRESLEEP_FLUSH_BUDGET: Duration = Duration::from_millis(500);
+
+/// Hard upper bound before releasing the OS pre-sleep acknowledgment so a stalled master socket
+/// or slow task teardown can never hang OS suspend.
+pub const PRESLEEP_ACK_HARD_DEADLINE: Duration = Duration::from_secs(3);
+
+/// Safety fallback wait while the worker believes the host is sleeping, in case the OS omits
+/// a resume callback.
+pub const SLEEP_WAIT_SAFETY_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Deduplication window for back-to-back OS wake callbacks (such as Windows delivering
+/// `PBT_APMRESUMEAUTOMATIC` followed immediately by `PBT_APMRESUMESUSPEND` on an attended wake).
+pub const RESUME_DEDUP_WINDOW: Duration = Duration::from_secs(5);
+
+/// Capacity of the internal OS power notification channel.
+#[cfg(windows)]
+const POWER_EVENT_CHANNEL_CAPACITY: usize = 16;
+
+/// RAII acknowledgment guard delivered inside [`SystemPowerEvent::WillSleep`].
+///
+/// Dropping this guard notifies the OS power callback thread that pre-sleep drain and farewell
+/// finished (or hit [`PRESLEEP_ACK_HARD_DEADLINE`]) so the OS may proceed with suspend.
+pub struct PowerAckGuard {
+    state: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl PowerAckGuard {
+    /// Creates a paired `(PowerAckGuard, PowerAckWaiter)` for platform listeners and tests.
+    pub fn pair() -> (Self, PowerAckWaiter) {
+        let state = Arc::new((Mutex::new(false), Condvar::new()));
+        (
+            Self {
+                state: Arc::clone(&state),
+            },
+            PowerAckWaiter { state },
+        )
+    }
+
+    /// Explicitly acknowledges pre-sleep cleanup (equivalent to dropping `self`).
+    pub fn acknowledge(self) {}
+}
+
+impl Drop for PowerAckGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.state;
+        let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *done = true;
+        cvar.notify_all();
+    }
+}
+
+impl std::fmt::Debug for PowerAckGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let acknowledged = self.state.0.lock().map(|g| *g).unwrap_or(false);
+        f.debug_struct("PowerAckGuard")
+            .field("acknowledged", &acknowledged)
+            .finish()
+    }
+}
+
+/// Waiter paired with a [`PowerAckGuard`].
+pub struct PowerAckWaiter {
+    state: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl PowerAckWaiter {
+    /// Blocks up to `timeout` waiting for the paired [`PowerAckGuard`] to be dropped.
+    /// Returns `true` if acknowledged before the deadline, or `false` on timeout.
+    pub fn wait_timeout(&self, timeout: Duration) -> bool {
+        let (lock, cvar) = &*self.state;
+        let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if *done {
+            return true;
+        }
+        if timeout.is_zero() {
+            return false;
+        }
+        let deadline = Instant::now() + timeout;
+        while !*done {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return *done;
+            };
+            if remaining.is_zero() {
+                return *done;
+            }
+            let (guard, wait_res) = cvar
+                .wait_timeout(done, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            done = guard;
+            if wait_res.timed_out() {
+                return *done;
+            }
+        }
+        true
+    }
+
+    /// Returns `true` if the paired [`PowerAckGuard`] has already been dropped.
+    pub fn is_acknowledged(&self) -> bool {
+        self.state.0.lock().map(|g| *g).unwrap_or(false)
+    }
+}
+
+/// Cross-platform OS power transition event consumed by [`crate::WorkerClient`].
+#[derive(Debug)]
+pub enum SystemPowerEvent {
+    /// OS is about to suspend; dropping `ack` notifies the OS that cleanup finished.
+    WillSleep { ack: Option<PowerAckGuard> },
+    /// OS cancelled a pending sleep transition before suspending.
+    SleepCancelled,
+    /// OS has resumed from sleep.
+    DidWake,
+}
+
+/// Collapses duplicate OS resume notifications into a single [`SystemPowerEvent::DidWake`].
+///
+/// On Windows, every resume emits `PBT_APMRESUMEAUTOMATIC` (`18`), and attended resumes also
+/// emit `PBT_APMRESUMESUSPEND` (`7`) either milliseconds later or minutes later when the user
+/// first interacts after an unattended wake. Tracking both `woke_since_suspend` and a short
+/// deduplication window guarantees:
+/// - `SUSPEND` -> `RESUMEAUTOMATIC` + `RESUMESUSPEND` produces exactly one `DidWake`;
+/// - `SUSPEND` -> `RESUMEAUTOMATIC` -> (minutes later) `RESUMESUSPEND` does **not** emit a
+///   spurious mid-session wake drop;
+/// - `RESUMEAUTOMATIC` arriving even after a missed suspend still emits `DidWake`;
+/// - `SUSPEND` -> `RESUMESUSPEND` (if `RESUMEAUTOMATIC` was omitted or delayed) still emits
+///   `DidWake` once.
+#[derive(Debug)]
+pub struct ResumeDeduplicator {
+    window: Duration,
+    last_wake: Option<Instant>,
+    woke_since_suspend: bool,
+}
+
+impl ResumeDeduplicator {
+    /// Creates a new deduplicator using `window` to collapse back-to-back wake signals.
+    pub fn new(window: Duration) -> Self {
+        Self {
+            window,
+            last_wake: None,
+            woke_since_suspend: true,
+        }
+    }
+
+    /// Records the start of a new suspend cycle so the next wake is always delivered even after
+    /// a very brief sleep.
+    pub fn record_suspend(&mut self) {
+        self.last_wake = None;
+        self.woke_since_suspend = false;
+    }
+
+    /// Handles an unconditional OS resume notification (e.g. Windows `PBT_APMRESUMEAUTOMATIC`).
+    pub fn should_emit_automatic_wake(&mut self, now: Instant) -> bool {
+        if let Some(prev) = self.last_wake {
+            if now.saturating_duration_since(prev) < self.window {
+                self.woke_since_suspend = true;
+                return false;
+            }
+        }
+        self.last_wake = Some(now);
+        self.woke_since_suspend = true;
+        true
+    }
+
+    /// Handles a user-activity resume notification (e.g. Windows `PBT_APMRESUMESUSPEND`), which
+    /// Windows may deliver arbitrarily late after an unattended `PBT_APMRESUMEAUTOMATIC`.
+    pub fn should_emit_user_wake(&mut self, now: Instant) -> bool {
+        if self.woke_since_suspend {
+            return false;
+        }
+        self.should_emit_automatic_wake(now)
+    }
+}
+
+/// Receives the next [`SystemPowerEvent`] from an optional channel, pending forever when `rx` is
+/// `None` or its sender has been dropped. Cancel-safe for use inside `tokio::select!`.
+pub async fn recv_power_event(
+    rx: &mut Option<mpsc::Receiver<SystemPowerEvent>>,
+) -> SystemPowerEvent {
+    match rx {
+        Some(receiver) => match receiver.recv().await {
+            Some(ev) => ev,
+            None => {
+                *rx = None;
+                std::future::pending().await
+            }
+        },
+        None => std::future::pending().await,
+    }
+}
+
+/// Active OS power-notification subscription. Dropping this handle unregisters the OS listener.
+pub struct SystemPowerMonitor {
+    #[cfg(windows)]
+    _inner: windows::WindowsPowerListener,
+}
+
+impl std::fmt::Debug for SystemPowerMonitor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SystemPowerMonitor").finish_non_exhaustive()
+    }
+}
+
+impl SystemPowerMonitor {
+    /// Starts the platform OS sleep/wake notification listener if supported on this OS.
+    ///
+    /// Returns `Ok(Some((monitor, rx)))` on platforms with a registered listener, `Ok(None)` on
+    /// platforms where no listener is registered yet, or `Err(reason)` if OS registration failed.
+    /// Never requires elevation and never modifies OS power settings.
+    pub fn start() -> Result<Option<(Self, mpsc::Receiver<SystemPowerEvent>)>, String> {
+        #[cfg(windows)]
+        {
+            let (tx, rx) = mpsc::channel(POWER_EVENT_CHANNEL_CAPACITY);
+            let inner = windows::WindowsPowerListener::start(tx)?;
+            Ok(Some((Self { _inner: inner }, rx)))
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(None)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn power_ack_guard_drop_wakes_waiter_immediately() {
+        let (guard, waiter) = PowerAckGuard::pair();
+        assert!(!waiter.is_acknowledged());
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            guard.acknowledge();
+        });
+        let started = Instant::now();
+        assert!(
+            waiter.wait_timeout(Duration::from_secs(2)),
+            "waiter should observe guard drop promptly"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "waiter should not wait for full timeout"
+        );
+        assert!(waiter.is_acknowledged());
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn power_ack_waiter_bounds_wait_when_guard_not_dropped() {
+        let (_guard, waiter) = PowerAckGuard::pair();
+        let started = Instant::now();
+        let acked = waiter.wait_timeout(Duration::from_millis(40));
+        assert!(!acked, "waiter must time out if guard is still held");
+        assert!(
+            started.elapsed() >= Duration::from_millis(30)
+                && started.elapsed() < Duration::from_secs(1),
+            "timeout elapsed={:?}",
+            started.elapsed()
+        );
+        assert!(!waiter.is_acknowledged());
+    }
+
+    #[test]
+    fn resume_deduplicator_collapses_attended_wake_pair() {
+        let mut dedup = ResumeDeduplicator::new(RESUME_DEDUP_WINDOW);
+        let t0 = Instant::now();
+        dedup.record_suspend();
+        assert!(dedup.should_emit_automatic_wake(t0));
+        assert!(
+            !dedup.should_emit_user_wake(t0 + Duration::from_millis(5)),
+            "PBT_APMRESUMESUSPEND right after PBT_APMRESUMEAUTOMATIC must be collapsed"
+        );
+    }
+
+    #[test]
+    fn resume_deduplicator_ignores_late_user_wake_after_unattended_resume() {
+        let mut dedup = ResumeDeduplicator::new(RESUME_DEDUP_WINDOW);
+        let t0 = Instant::now();
+        dedup.record_suspend();
+        assert!(dedup.should_emit_automatic_wake(t0));
+        // User touches keyboard 10 minutes after an unattended wake: must NOT drop active session!
+        assert!(
+            !dedup.should_emit_user_wake(t0 + Duration::from_secs(600)),
+            "late PBT_APMRESUMESUSPEND after unattended wake must not emit spurious DidWake"
+        );
+    }
+
+    #[test]
+    fn resume_deduplicator_handles_reversed_order_and_missed_suspend() {
+        let mut dedup = ResumeDeduplicator::new(RESUME_DEDUP_WINDOW);
+        let t0 = Instant::now();
+
+        // Missed suspend before automatic wake still emits DidWake.
+        assert!(dedup.should_emit_automatic_wake(t0));
+        assert!(!dedup.should_emit_automatic_wake(t0 + Duration::from_secs(1)));
+
+        // New suspend resets dedup even within the 5 s window; reversed RESUMESUSPEND -> RESUMEAUTOMATIC collapses.
+        dedup.record_suspend();
+        assert!(dedup.should_emit_user_wake(t0 + Duration::from_secs(2)));
+        assert!(
+            !dedup.should_emit_automatic_wake(
+                t0 + Duration::from_secs(2) + Duration::from_millis(10)
+            ),
+            "automatic wake right after user wake must collapse into the single DidWake"
+        );
+    }
+
+    #[test]
+    fn system_power_monitor_starts_and_drops_cleanly_without_sleeping_host() {
+        let started = SystemPowerMonitor::start().expect("OS power monitor start should succeed");
+        #[cfg(windows)]
+        {
+            let (monitor, _rx) = started.expect("Windows should register power listener");
+            drop(monitor);
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(started.is_none());
+        }
+    }
+}
