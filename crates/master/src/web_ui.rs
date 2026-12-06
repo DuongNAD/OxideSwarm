@@ -2165,4 +2165,395 @@ mod tests {
             "a task larger than max_active_bytes can never fit and must return 413"
         );
     }
+
+    #[test]
+    fn test_parse_link_from_tags_handles_direct_relay_and_defaults() {
+        assert_eq!(
+            parse_link_from_tags(&["os:linux".into(), "link:Direct:12.5ms".into()]),
+            ("Direct".to_string(), false, Some(12.5))
+        );
+        assert_eq!(
+            parse_link_from_tags(&["link:Relay (DERP):48.0ms".into()]),
+            ("Relay (DERP)".to_string(), true, Some(48.0))
+        );
+        assert_eq!(
+            parse_link_from_tags(&["link:DERP".into()]),
+            ("DERP".to_string(), true, None)
+        );
+        assert_eq!(
+            parse_link_from_tags(&["link:QUIC:bad".into()]),
+            ("QUIC".to_string(), false, None)
+        );
+        assert_eq!(
+            parse_link_from_tags(&["os:windows".into()]),
+            ("TCP/LAN".to_string(), false, None)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_api_discovery_probe_validation_and_signed_beacon() {
+        let mut state = test_state();
+        let secret = rusty_grid_core::ClusterSecret::generate().unwrap();
+        state.cluster_secret = Some(secret.clone());
+        state.server_addr = "127.0.0.1:18088".parse().unwrap();
+        state.dashboard_addr = Some("127.0.0.1:18080".parse().unwrap());
+
+        // Missing nonce -> 400
+        let err = api_discovery_probe(
+            State(state.clone()),
+            Query(DiscoveryProbeQuery { nonce: None }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+
+        // Wrong length -> 400
+        let err = api_discovery_probe(
+            State(state.clone()),
+            Query(DiscoveryProbeQuery {
+                nonce: Some("abcd".into()),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+
+        // Non-hex of right length -> 400
+        let err = api_discovery_probe(
+            State(state.clone()),
+            Query(DiscoveryProbeQuery {
+                nonce: Some("z".repeat(32)),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+
+        // Valid 32-hex nonce -> 200 signed beacon
+        let nonce_hex = "0123456789abcdef0123456789abcdef";
+        let nonce_bytes = hex_decode(nonce_hex).unwrap();
+        let Json(beacon) = api_discovery_probe(
+            State(state.clone()),
+            Query(DiscoveryProbeQuery {
+                nonce: Some(nonce_hex.into()),
+            }),
+        )
+        .await
+        .expect("valid probe must succeed");
+        assert_eq!(beacon.cluster_addr, "127.0.0.1:18088");
+        assert_eq!(beacon.web_ui_url, "http://127.0.0.1:18080");
+        assert!(
+            beacon.verify(&secret, &nonce_bytes),
+            "signed probe beacon must verify with the cluster secret and nonce"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_api_rendezvous_register_validation_hmac_and_ttl() {
+        let mut state = test_state();
+        let secret = rusty_grid_core::ClusterSecret::generate().unwrap();
+        state.cluster_secret = Some(secret.clone());
+
+        // Wrong service name -> 400
+        let mut bad_service = rusty_grid_core::discovery::RendezvousLease::new(
+            "127.0.0.1:8088",
+            "http://127.0.0.1:8080",
+            "m1",
+            None,
+            0,
+            60,
+        );
+        bad_service.service = "OtherService".into();
+        assert_eq!(
+            api_rendezvous_register(State(state.clone()), Json(bad_service))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+
+        // Unspecified cluster_addr -> 400
+        let bad_addr = rusty_grid_core::discovery::RendezvousLease::new(
+            "0.0.0.0:8088",
+            "http://127.0.0.1:8080",
+            "m1",
+            None,
+            0,
+            60,
+        );
+        assert_eq!(
+            api_rendezvous_register(State(state.clone()), Json(bad_addr))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+
+        // Bad web_ui_url scheme -> 400
+        let bad_url = rusty_grid_core::discovery::RendezvousLease::new(
+            "127.0.0.1:8088",
+            "ftp://127.0.0.1:8080",
+            "m1",
+            None,
+            0,
+            60,
+        );
+        assert_eq!(
+            api_rendezvous_register(State(state.clone()), Json(bad_url))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+
+        // Zero TTL -> 400
+        let zero_ttl = rusty_grid_core::discovery::RendezvousLease::new(
+            "127.0.0.1:8088",
+            "http://127.0.0.1:8080",
+            "m1",
+            None,
+            0,
+            0,
+        );
+        assert_eq!(
+            api_rendezvous_register(State(state.clone()), Json(zero_ttl))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+
+        // Unsigned lease when cluster_secret is configured -> 401
+        let unsigned = rusty_grid_core::discovery::RendezvousLease::new(
+            "127.0.0.1:8088",
+            "http://127.0.0.1:8080",
+            "m1",
+            None,
+            0,
+            60,
+        );
+        assert_eq!(
+            api_rendezvous_register(State(state.clone()), Json(unsigned))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Properly signed lease -> 200
+        let mut valid = rusty_grid_core::discovery::RendezvousLease::new(
+            "127.0.0.1:8088",
+            "http://127.0.0.1:8080",
+            "m1",
+            Some("iroh-ticket-xyz".into()),
+            1,
+            60,
+        );
+        valid.sign(&secret);
+        assert_eq!(
+            api_rendezvous_register(State(state.clone()), Json(valid))
+                .await
+                .unwrap(),
+            StatusCode::OK
+        );
+
+        // Without cluster_secret, expired timestamp -> 400
+        state.cluster_secret = None;
+        let mut expired = rusty_grid_core::discovery::RendezvousLease::new(
+            "127.0.0.1:8088",
+            "",
+            "m1",
+            None,
+            0,
+            60,
+        );
+        expired.timestamp = 1;
+        assert_eq!(
+            api_rendezvous_register(State(state), Json(expired))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn test_api_rendezvous_master_empty_expired_and_resigned_redaction() {
+        let mut state = test_state();
+        let secret = rusty_grid_core::ClusterSecret::generate().unwrap();
+        state.cluster_secret = Some(secret.clone());
+
+        // Empty registry -> 404
+        assert_eq!(
+            api_rendezvous_master(
+                State(state.clone()),
+                axum::http::HeaderMap::new(),
+                "/api/rendezvous/master".parse().unwrap(),
+            )
+            .await
+            .unwrap_err(),
+            StatusCode::NOT_FOUND
+        );
+
+        // Signed lease: anonymous read strips p2p_ticket AND re-signs the redacted lease
+        let mut lease = rusty_grid_core::discovery::RendezvousLease::new(
+            "127.0.0.1:8088",
+            "http://127.0.0.1:8080",
+            "m1",
+            Some("hidden-ticket".into()),
+            1,
+            120,
+        );
+        lease.sign(&secret);
+        *state.rendezvous_registry.write().await = Some(lease);
+
+        let Json(redacted) = api_rendezvous_master(
+            State(state.clone()),
+            axum::http::HeaderMap::new(),
+            "/api/rendezvous/master".parse().unwrap(),
+        )
+        .await
+        .expect("anonymous read must succeed");
+        assert_eq!(redacted.p2p_ticket, None);
+        assert!(
+            redacted.verify(&secret, crate::rendezvous::LEASE_CLOCK_SKEW_SECS),
+            "redacted signed lease must be re-signed so verification still succeeds"
+        );
+
+        // Expired lease -> 404
+        if let Some(ref mut stored) = *state.rendezvous_registry.write().await {
+            stored.timestamp = 1;
+        }
+        assert_eq!(
+            api_rendezvous_master(
+                State(state),
+                axum::http::HeaderMap::new(),
+                "/api/rendezvous/master".parse().unwrap(),
+            )
+            .await
+            .unwrap_err(),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn test_api_get_tasks_filters_case_insensitively_and_paginates() {
+        let state = test_state();
+        let mut ids = Vec::new();
+        for i in 0..4 {
+            let task = Task::new(
+                TaskSpec::command("echo", vec![format!("item-{i}")]),
+                TaskRequirements::generic(1, 10),
+            );
+            ids.push(state.queue.submit(task).await.unwrap());
+        }
+        // Cancel the oldest task so we have 3 queued + 1 cancelled.
+        let _ = state.queue.cancel_task(&ids[0], None).await;
+
+        let Json(cancelled) = api_get_tasks(
+            State(state.clone()),
+            Query(TaskQueryParams {
+                state: Some("  Cancelled  ".into()),
+                limit: Some(10),
+                offset: Some(0),
+            }),
+        )
+        .await;
+        assert_eq!(cancelled.len(), 1);
+        assert_eq!(cancelled[0].task_id, ids[0]);
+
+        // Newest-first pagination over queued tasks: [ids[3], ids[2], ids[1]]
+        let Json(page) = api_get_tasks(
+            State(state),
+            Query(TaskQueryParams {
+                state: Some("queued".into()),
+                limit: Some(1),
+                offset: Some(1),
+            }),
+        )
+        .await;
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].task_id, ids[2]);
+    }
+
+    #[tokio::test]
+    async fn test_api_status_populates_worker_roles_links_speed_and_discovery_hosts() {
+        let state = test_state();
+        let (tx1, _rx1) = tokio::sync::mpsc::channel(4);
+        let (tx2, _rx2) = tokio::sync::mpsc::channel(4);
+
+        let mut orch_caps =
+            rusty_grid_core::WorkerCapabilities::new("mac-orch", 12, 32768, false, false, None);
+        orch_caps.tags = vec![
+            "link:Direct:3.5ms".into(),
+            format!("{}1.8", rusty_grid_core::placement::SPEED_TAG_PREFIX),
+        ];
+        state
+            .registry
+            .register(
+                uuid::Uuid::new_v4(),
+                orch_caps,
+                "10.0.0.10:5000".parse().unwrap(),
+                tx1,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let mut gpu_caps = rusty_grid_core::WorkerCapabilities::new(
+            "win-gpu",
+            8,
+            16384,
+            true,
+            false,
+            Some("RTX-Test".into()),
+        );
+        gpu_caps.tags = vec!["link:Relay:22ms".into()];
+        state
+            .registry
+            .register(
+                uuid::Uuid::new_v4(),
+                gpu_caps,
+                "10.0.0.11:5001".parse().unwrap(),
+                tx2,
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Anonymous request omits discovery_hosts
+        let anon_resp = api_status(State(state.clone()), None).await.into_response();
+        assert_eq!(anon_resp.status(), StatusCode::OK);
+        let anon_bytes = axum::body::to_bytes(anon_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let anon_json: serde_json::Value = serde_json::from_slice(&anon_bytes).unwrap();
+        assert!(anon_json.get("discovery_hosts").is_none());
+        let workers = anon_json["workers"].as_array().unwrap();
+        assert_eq!(workers.len(), 2);
+        let orch = workers.iter().find(|w| w["name"] == "mac-orch").unwrap();
+        assert_eq!(orch["role"], "ORCH");
+        assert_eq!(orch["interconnect_type"], "Direct");
+        assert_eq!(orch["is_relayed"], false);
+        assert_eq!(orch["speed_factor"], 1.8);
+        let gpu = workers.iter().find(|w| w["name"] == "win-gpu").unwrap();
+        assert_eq!(gpu["role"], "GPU");
+        assert_eq!(gpu["gpu_device_name"], "RTX-Test");
+        assert_eq!(gpu["is_relayed"], true);
+
+        // Authenticated request includes discovery_hosts
+        let mut scopes = std::collections::HashSet::new();
+        scopes.insert(crate::auth::AuthScope::Observer);
+        let id = Extension(AuthIdentity {
+            name: "obs".into(),
+            scopes,
+            is_bypassed: false,
+        });
+        let auth_resp = api_status(State(state), Some(id)).await.into_response();
+        let auth_bytes = axum::body::to_bytes(auth_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let auth_json: serde_json::Value = serde_json::from_slice(&auth_bytes).unwrap();
+        assert!(auth_json.get("discovery_hosts").is_some());
+    }
 }
