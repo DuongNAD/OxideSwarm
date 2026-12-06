@@ -3758,4 +3758,374 @@ mod tests {
         let _ = stop_tx.send(true);
         let _ = handle.await;
     }
+
+    #[test]
+    fn lane_kind_messages_data_size_estimates_and_pending_data_buffer_caps() {
+        let eof_err = ProtocolError::UnexpectedEof;
+        assert_eq!(LaneKind::Unified.eof_reason(), "TCP connection EOF");
+        assert_eq!(LaneKind::Control.eof_reason(), "Control stream EOF");
+        assert_eq!(LaneKind::Data.eof_reason(), "Data stream EOF");
+        assert!(LaneKind::Unified
+            .error_reason(&eof_err)
+            .starts_with("Inbound socket error:"));
+        assert!(LaneKind::Control
+            .error_reason(&eof_err)
+            .starts_with("Control stream socket error:"));
+        assert!(LaneKind::Data
+            .error_reason(&eof_err)
+            .starts_with("Data stream socket error:"));
+        assert_eq!(LaneKind::Unified.cleanup_reason(), "Connection terminated");
+        assert_eq!(
+            LaneKind::Control.cleanup_reason(),
+            "Multiplexed connection terminated"
+        );
+        assert_eq!(
+            LaneKind::Data.cleanup_reason(),
+            "Multiplexed connection terminated"
+        );
+
+        let id = BlobId::of(b"estimate");
+        assert_eq!(
+            estimate_data_message_bytes(&MasterMessage::BlobReply {
+                request_id: 1,
+                reply: BlobReply::Chunk {
+                    id,
+                    offset: 0,
+                    total_size: 12,
+                    data: rusty_grid_core::task::Bytes::from(vec![0u8; 12]),
+                },
+            }),
+            12
+        );
+        assert_eq!(
+            estimate_data_message_bytes(&MasterMessage::BlobReply {
+                request_id: 2,
+                reply: BlobReply::Missing { ids: vec![id, id] },
+            }),
+            2 * std::mem::size_of::<BlobId>()
+        );
+        assert_eq!(
+            estimate_data_message_bytes(&MasterMessage::BlobReply {
+                request_id: 3,
+                reply: BlobReply::Failed {
+                    message: "denied".into(),
+                },
+            }),
+            6
+        );
+        assert_eq!(
+            estimate_data_message_bytes(&MasterMessage::BlobReply {
+                request_id: 4,
+                reply: BlobReply::Written {
+                    id,
+                    received: 10,
+                    complete: true,
+                },
+            }),
+            ESTIMATED_DATA_MESSAGE_BYTES
+        );
+        assert_eq!(
+            estimate_data_message_bytes(&MasterMessage::BlobReply {
+                request_id: 5,
+                reply: BlobReply::NotFound { id },
+            }),
+            ESTIMATED_DATA_MESSAGE_BYTES
+        );
+        assert_eq!(
+            estimate_data_message_bytes(&MasterMessage::HeartbeatAck { timestamp: 1 }),
+            ESTIMATED_DATA_MESSAGE_BYTES
+        );
+
+        // PendingDataBuffer enforces message-count and byte caps while tracking high-water marks.
+        let stats = Arc::new(RouterBacklogStats::default());
+        let mut buf = PendingDataBuffer::new(Arc::clone(&stats));
+        assert!(buf.is_empty());
+        assert!(!buf.is_at_cap());
+        // An empty buffer accepts even a single oversized message, then marks itself at cap.
+        assert!(buf.fits(MAX_PENDING_DATA_BYTES + 1));
+        buf.push_back(
+            MasterMessage::HeartbeatAck { timestamp: 1 },
+            MAX_PENDING_DATA_BYTES,
+        );
+        assert!(!buf.is_empty());
+        assert!(buf.is_at_cap());
+        assert!(!buf.fits(1));
+        assert_eq!(stats.pending_messages(), 1);
+        assert_eq!(stats.pending_bytes(), MAX_PENDING_DATA_BYTES);
+        assert_eq!(stats.max_pending_messages(), 1);
+        assert_eq!(stats.max_pending_bytes(), MAX_PENDING_DATA_BYTES);
+        assert!(buf.pop_front().is_some());
+        assert!(buf.is_empty());
+        assert_eq!(stats.pending_messages(), 0);
+        assert_eq!(stats.pending_bytes(), 0);
+        assert_eq!(stats.max_pending_bytes(), MAX_PENDING_DATA_BYTES);
+
+        // Message-count cap at MAX_PENDING_DATA_MESSAGES.
+        for i in 0..MAX_PENDING_DATA_MESSAGES {
+            assert!(buf.fits(1));
+            buf.push_back(
+                MasterMessage::HeartbeatAck {
+                    timestamp: i as u64,
+                },
+                1,
+            );
+        }
+        assert!(buf.is_at_cap());
+        assert!(!buf.fits(1));
+        assert_eq!(stats.max_pending_messages(), MAX_PENDING_DATA_MESSAGES);
+    }
+
+    #[tokio::test]
+    async fn session_control_lane_heartbeat_revive_mismatch_claim_role_and_graceful_disconnect() {
+        let (ctrl_worker, ctrl_master) = tokio::io::duplex(64 * 1024);
+        let (_data_worker, data_master) = tokio::io::duplex(64 * 1024);
+
+        let registry = WorkerRegistry::new();
+        let queue = TaskQueue::new();
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let waiters: WaiterMap = Arc::new(RwLock::new(HashMap::new()));
+        let (_stop_tx, stop_rx) = watch::channel(false);
+
+        let handle = spawn_test_multiplexed_session(
+            ctrl_master,
+            data_master,
+            registry.clone(),
+            queue.clone(),
+            Arc::clone(&notify),
+            waiters,
+            stop_rx,
+            None,
+        );
+
+        let mut ctrl = MessageTransport::with_codec(ctrl_worker, WireCodec::Bincode);
+        let worker_id = Uuid::new_v4();
+        ctrl.send_msg(&WorkerMessage::Register {
+            worker_id,
+            capabilities: WorkerCapabilities::new("ctrl-test", 4, 8192, false, false, None),
+            protocol_version: PROTOCOL_VERSION_CURRENT,
+            features: ProtocolCapabilities::empty(),
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            ctrl.recv_msg::<MasterMessage>().await.unwrap(),
+            Some(MasterMessage::RegisterAck { accepted: true, .. })
+        ));
+
+        // Heartbeat with wrong worker_id is ignored (no ack); matching worker_id gets HeartbeatAck.
+        ctrl.send_msg(&WorkerMessage::Heartbeat {
+            worker_id: Uuid::new_v4(),
+            timestamp: 111,
+            active_tasks: 0,
+            cpu_usage_pct: 5.0,
+            ram_available_mb: 4096,
+        })
+        .await
+        .unwrap();
+        ctrl.send_msg(&WorkerMessage::Heartbeat {
+            worker_id,
+            timestamp: 777,
+            active_tasks: 0,
+            cpu_usage_pct: 5.0,
+            ram_available_mb: 4096,
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            ctrl.recv_msg::<MasterMessage>().await.unwrap(),
+            Some(MasterMessage::HeartbeatAck { timestamp: 777 })
+        ));
+
+        // Mark worker Disconnected as if reaped, then send a live Heartbeat -> revives worker!
+        assert!(registry.mark_disconnected(&worker_id).await.unwrap());
+        assert_eq!(
+            registry.get_worker(worker_id).await.unwrap().status,
+            crate::WorkerStatus::Disconnected
+        );
+        ctrl.send_msg(&WorkerMessage::Heartbeat {
+            worker_id,
+            timestamp: 888,
+            active_tasks: 0,
+            cpu_usage_pct: 10.0,
+            ram_available_mb: 4096,
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            ctrl.recv_msg::<MasterMessage>().await.unwrap(),
+            Some(MasterMessage::HeartbeatAck { timestamp: 888 })
+        ));
+        assert_eq!(
+            registry.get_worker(worker_id).await.unwrap().status,
+            crate::WorkerStatus::Connected
+        );
+
+        // ClaimMasterRole receives RoleHandoverAck { accepted: false, .. }.
+        let ticket = MasterLeaseTicket::new(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            1,
+            100,
+            LEASE_VALIDITY_DURATION_MS,
+        );
+        ctrl.send_msg(&WorkerMessage::ClaimMasterRole { ticket })
+            .await
+            .unwrap();
+        assert!(matches!(
+            ctrl.recv_msg::<MasterMessage>().await.unwrap(),
+            Some(MasterMessage::RoleHandoverAck {
+                accepted: false,
+                ..
+            })
+        ));
+
+        // Assign a task to this session, then send Disconnecting -> task is evacuated and session exits.
+        let session_id = registry.get_worker(worker_id).await.unwrap().session_id;
+        let task = rusty_grid_core::task::Task::new(
+            rusty_grid_core::task::TaskSpec::new_command("echo", vec!["evac".into()]),
+            rusty_grid_core::task::TaskRequirements::generic(1, 60),
+        );
+        let task_id = queue.submit(task).await.unwrap();
+        queue
+            .schedule_tasks_batch_in_sessions(&[(task_id, worker_id, session_id)])
+            .await;
+
+        ctrl.send_msg(&WorkerMessage::Disconnecting {
+            worker_id,
+            reason: "planned maintenance".into(),
+        })
+        .await
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("session must exit after Disconnecting")
+            .expect("session task must not panic")
+            .expect("graceful disconnect returns Ok");
+        assert_eq!(
+            registry.get_worker(worker_id).await.unwrap().status,
+            crate::WorkerStatus::Disconnected
+        );
+        let info = queue.get_task(&task_id).await.unwrap();
+        assert!(
+            matches!(info.state, TaskState::Queued | TaskState::Retrying),
+            "evacuated task must return to queue, got {:?}",
+            info.state
+        );
+    }
+
+    #[tokio::test]
+    async fn session_resume_mismatch_disconnects_and_stale_task_triggers_cancel() {
+        // Part A: ResumeSession with mismatched worker_id terminates the session and marks Disconnected.
+        let (ctrl_worker_a, ctrl_master_a) = tokio::io::duplex(64 * 1024);
+        let (_data_worker_a, data_master_a) = tokio::io::duplex(64 * 1024);
+        let registry = WorkerRegistry::new();
+        let queue = TaskQueue::new();
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let waiters: WaiterMap = Arc::new(RwLock::new(HashMap::new()));
+        let (_stop_tx_a, stop_rx_a) = watch::channel(false);
+
+        let handle_a = spawn_test_multiplexed_session(
+            ctrl_master_a,
+            data_master_a,
+            registry.clone(),
+            queue.clone(),
+            Arc::clone(&notify),
+            Arc::clone(&waiters),
+            stop_rx_a,
+            None,
+        );
+
+        let mut ctrl_a = MessageTransport::with_codec(ctrl_worker_a, WireCodec::Bincode);
+        let wid_a = Uuid::new_v4();
+        ctrl_a
+            .send_msg(&WorkerMessage::Register {
+                worker_id: wid_a,
+                capabilities: WorkerCapabilities::new("resume-a", 4, 8192, false, false, None),
+                protocol_version: PROTOCOL_VERSION_CURRENT,
+                features: ProtocolCapabilities::SESSION_RESUME,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            ctrl_a.recv_msg::<MasterMessage>().await.unwrap(),
+            Some(MasterMessage::RegisterAck { accepted: true, .. })
+        ));
+        ctrl_a
+            .send_msg(&WorkerMessage::ResumeSession {
+                worker_id: Uuid::new_v4(),
+                running: Vec::new(),
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), handle_a)
+            .await
+            .expect("session must exit on mismatched ResumeSession worker_id")
+            .expect("session task must not panic")
+            .expect("session closes cleanly");
+        assert_eq!(
+            registry.get_worker(wid_a).await.unwrap().status,
+            crate::WorkerStatus::Disconnected
+        );
+
+        // Part B: ResumeSession reporting an unknown/stale task triggers CancelTask on the data lane.
+        let (ctrl_worker_b, ctrl_master_b) = tokio::io::duplex(64 * 1024);
+        let (data_worker_b, data_master_b) = tokio::io::duplex(64 * 1024);
+        let (stop_tx_b, stop_rx_b) = watch::channel(false);
+
+        let handle_b = spawn_test_multiplexed_session(
+            ctrl_master_b,
+            data_master_b,
+            registry.clone(),
+            queue.clone(),
+            Arc::clone(&notify),
+            waiters,
+            stop_rx_b,
+            None,
+        );
+
+        let mut ctrl_b = MessageTransport::with_codec(ctrl_worker_b, WireCodec::Bincode);
+        let mut data_b = MessageTransport::with_codec(data_worker_b, WireCodec::Bincode);
+        let wid_b = Uuid::new_v4();
+        ctrl_b
+            .send_msg(&WorkerMessage::Register {
+                worker_id: wid_b,
+                capabilities: WorkerCapabilities::new("resume-b", 4, 8192, false, false, None),
+                protocol_version: PROTOCOL_VERSION_CURRENT,
+                features: ProtocolCapabilities::SESSION_RESUME,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            ctrl_b.recv_msg::<MasterMessage>().await.unwrap(),
+            Some(MasterMessage::RegisterAck { accepted: true, .. })
+        ));
+
+        let stale_tid = rusty_grid_core::task::TaskId::new();
+        ctrl_b
+            .send_msg(&WorkerMessage::ResumeSession {
+                worker_id: wid_b,
+                running: vec![stale_tid],
+            })
+            .await
+            .unwrap();
+
+        match tokio::time::timeout(Duration::from_secs(5), data_b.recv_msg::<MasterMessage>())
+            .await
+            .expect("CancelTask for stale resumed task must arrive on data lane")
+            .unwrap()
+        {
+            Some(MasterMessage::CancelTask { task_id, reason }) => {
+                assert_eq!(task_id, stale_tid);
+                assert_eq!(
+                    reason.as_deref(),
+                    Some("Task is no longer assigned to this worker")
+                );
+            }
+            other => panic!("expected CancelTask for stale task, got {other:?}"),
+        }
+
+        let _ = stop_tx_b.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(5), handle_b).await;
+    }
 }
