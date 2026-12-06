@@ -438,23 +438,50 @@ async fn collect_with(
     let deadline = crate::matrix::safe_std_deadline(timeout);
     let mut done: HashMap<TaskId, Collected> = HashMap::new();
     let mut last_state: HashMap<TaskId, String> = HashMap::new();
-    loop {
+    let mut transport_stalled = false;
+    'poll: loop {
         for &task_id in tasks {
             if done.contains_key(&task_id) {
                 continue;
             }
-            match request(transport, &ClientMessage::GetTaskResult { task_id }).await? {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break 'poll;
+            }
+            let resp = match tokio::time::timeout(
+                remaining,
+                request(transport, &ClientMessage::GetTaskResult { task_id }),
+            )
+            .await
+            {
+                Ok(res) => res?,
+                Err(_) => {
+                    transport_stalled = true;
+                    break 'poll;
+                }
+            };
+            match resp {
                 ClientResponse::TaskCompleted { result, .. } => {
                     done.insert(task_id, Collected::Done(Box::new(result)));
                 }
                 ClientResponse::TaskStatusInfo {
-                    state_name, error, ..
+                    status,
+                    state_name,
+                    error,
+                    ..
                 } => {
                     let state = match error {
                         Some(e) => format!("{state_name}: {e}"),
                         None => state_name,
                     };
-                    last_state.insert(task_id, state);
+                    if status.is_terminal() {
+                        done.insert(
+                            task_id,
+                            Collected::Refused(format!("task ended ({state}) without result")),
+                        );
+                    } else {
+                        last_state.insert(task_id, state);
+                    }
                 }
                 ClientResponse::Error { message } => {
                     done.insert(task_id, Collected::Refused(message));
@@ -467,15 +494,28 @@ async fn collect_with(
                 }
             }
         }
-        if done.len() == tasks.len() || Instant::now() >= deadline {
+        if done.len() == tasks.len() {
             break;
         }
-        tokio::time::sleep(poll_interval).await;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        tokio::time::sleep(poll_interval.min(remaining)).await;
     }
     for &task_id in tasks {
         if let std::collections::hash_map::Entry::Vacant(slot) = done.entry(task_id) {
-            // Best effort: a probe that outlived the run must not keep a slot.
-            let _ = request(transport, &ClientMessage::CancelTask { task_id }).await;
+            if !transport_stalled {
+                // Best effort: a probe that outlived the run must not keep a slot.
+                let cancel_res = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    request(transport, &ClientMessage::CancelTask { task_id }),
+                )
+                .await;
+                if cancel_res.is_err() || matches!(cancel_res, Ok(Err(_))) {
+                    transport_stalled = true;
+                }
+            }
             let state = last_state
                 .remove(&task_id)
                 .unwrap_or_else(|| "unknown".to_string());
@@ -1247,10 +1287,10 @@ async fn spread_check(
     }
     let count = options
         .spread_tasks
-        .unwrap_or(SPREAD_TASKS_PER_WORKER * connected.len())
+        .unwrap_or_else(|| SPREAD_TASKS_PER_WORKER.saturating_mul(connected.len()))
         .max(1);
     let started = Instant::now();
-    let mut tasks = Vec::with_capacity(count);
+    let mut tasks = Vec::with_capacity(count.min(1024));
     for _ in 0..count {
         let mut req = TaskRequirements::generic(1, options.probe_timeout.as_secs().max(1))
             .with_max_retries(0);
@@ -1769,12 +1809,14 @@ mod tests {
         let mut client = WorkerClient::new(config);
         let worker_id = client.worker_id();
         let (tx, rx) = watch::channel(false);
-        let worker_handle = tokio::spawn(async move {
-            let _ = client.run(rx).await;
-        });
+        let worker_handle = tokio::spawn(async move { client.run(rx).await });
 
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
+            if worker_handle.is_finished() {
+                let res = worker_handle.await;
+                panic!("worker exited before registering: {res:?}");
+            }
             if let Ok(workers) = master.list_workers().await {
                 if workers
                     .iter()
@@ -1910,6 +1952,94 @@ mod tests {
         assert!(
             detail.contains("8 MiB") && detail.contains("MB/s"),
             "{detail}"
+        );
+    }
+
+    #[tokio::test]
+    async fn collect_with_exits_promptly_on_terminal_status_and_bounds_stalled_request() {
+        use rusty_grid_core::task::TaskStatus;
+        use tokio::net::TcpListener;
+
+        // 1. Terminal TaskStatusInfo without retained TaskResult must exit promptly instead of
+        //    polling until the full 30s timeout expires.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task_id = TaskId::new();
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut transport = MessageTransport::new(sock);
+            let req: ClientMessage = transport.recv_msg().await.unwrap().unwrap();
+            assert!(matches!(req, ClientMessage::GetTaskResult { .. }));
+            transport
+                .send_msg(&ClientResponse::TaskStatusInfo {
+                    task_id,
+                    status: TaskStatus::Cancelled,
+                    state_name: "Cancelled".to_string(),
+                    assigned_worker: None,
+                    error: Some("cancelled by admin".to_string()),
+                })
+                .await
+                .unwrap();
+        });
+
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut client = MessageTransport::new(GridStream::Tcp(stream));
+        let collected = tokio::time::timeout(
+            Duration::from_secs(2),
+            collect_with(
+                &mut client,
+                &[task_id],
+                Duration::from_secs(30),
+                Duration::from_millis(20),
+            ),
+        )
+        .await
+        .expect("terminal TaskStatusInfo must not poll until 30s timeout")
+        .expect("collect_with should return Ok");
+        server.await.unwrap();
+        match collected.get(&task_id) {
+            Some(Collected::Refused(msg)) => {
+                assert!(
+                    msg.contains("Cancelled") && msg.contains("cancelled by admin"),
+                    "unexpected detail: {msg}"
+                );
+            }
+            other => panic!("expected Collected::Refused on terminal status, got {other:?}"),
+        }
+
+        // 2. Stalled GetTaskResult response must be bounded by the probe timeout rather than hang.
+        let stall_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stall_addr = stall_listener.local_addr().unwrap();
+        let stall_task_id = TaskId::new();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let stall_server = tokio::spawn(async move {
+            let (sock, _) = stall_listener.accept().await.unwrap();
+            let mut transport = MessageTransport::new(sock);
+            let _req: Option<ClientMessage> = transport.recv_msg().await.ok().flatten();
+            // Hold connection open without answering until client finishes.
+            let _ = done_rx.await;
+        });
+
+        let stream2 = tokio::net::TcpStream::connect(stall_addr).await.unwrap();
+        let mut client2 = MessageTransport::new(GridStream::Tcp(stream2));
+        let stalled = tokio::time::timeout(
+            Duration::from_secs(2),
+            collect_with(
+                &mut client2,
+                &[stall_task_id],
+                Duration::from_millis(120),
+                Duration::from_millis(20),
+            ),
+        )
+        .await
+        .expect("stalled GetTaskResult must be bounded by probe timeout")
+        .expect("collect_with should report TimedOut cleanly");
+        let _ = done_tx.send(());
+        let _ = stall_server.await;
+        assert!(
+            matches!(stalled.get(&stall_task_id), Some(Collected::TimedOut(_))),
+            "expected Collected::TimedOut on stalled response, got {:?}",
+            stalled.get(&stall_task_id)
         );
     }
 }

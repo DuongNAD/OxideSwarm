@@ -423,13 +423,27 @@ struct PersistedDailyBudget {
     used_ms: u64,
 }
 
+/// Maximum accepted size of a persisted daily task budget JSON file (64 KiB).
+const MAX_PERSISTED_BUDGET_BYTES: u64 = 64 * 1024;
+
 fn check_not_symlink(path: &Path) -> std::io::Result<Option<std::fs::Metadata>> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() {
+            #[cfg(windows)]
+            let is_reparse = {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            };
+            #[cfg(not(windows))]
+            let is_reparse = false;
+            if meta.file_type().is_symlink() || is_reparse {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
-                    format!("refusing symbolic link '{}'", path.display()),
+                    format!(
+                        "refusing symbolic link or reparse point '{}'",
+                        path.display()
+                    ),
                 ));
             }
             Ok(Some(meta))
@@ -439,10 +453,47 @@ fn check_not_symlink(path: &Path) -> std::io::Result<Option<std::fs::Metadata>> 
     }
 }
 
+fn read_persisted_budget_bounded(
+    path: &Path,
+    file: std::fs::File,
+) -> std::io::Result<PersistedDailyBudget> {
+    use std::io::Read;
+    let mut raw = Vec::new();
+    file.take(MAX_PERSISTED_BUDGET_BYTES + 1)
+        .read_to_end(&mut raw)?;
+    if raw.len() as u64 > MAX_PERSISTED_BUDGET_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "budget state '{}' exceeds maximum allowed size of {MAX_PERSISTED_BUDGET_BYTES} bytes",
+                path.display()
+            ),
+        ));
+    }
+    serde_json::from_slice(&raw)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
 fn load_persisted_budget(path: &Path) -> std::io::Result<Option<PersistedDailyBudget>> {
     let Some(meta) = check_not_symlink(path)? else {
         return Ok(None);
     };
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("budget state '{}' is not a regular file", path.display()),
+        ));
+    }
+    if meta.len() > MAX_PERSISTED_BUDGET_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "budget state '{}' ({} bytes) exceeds maximum allowed size of {MAX_PERSISTED_BUDGET_BYTES} bytes",
+                path.display(),
+                meta.len()
+            ),
+        ));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -471,29 +522,24 @@ fn load_persisted_budget(path: &Path) -> std::io::Result<Option<PersistedDailyBu
         let mut opts = std::fs::OpenOptions::new();
         opts.read(true).custom_flags(libc::O_NOFOLLOW);
         let file = opts.open(path)?;
-        let parsed: PersistedDailyBudget = serde_json::from_reader(file)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let parsed = read_persisted_budget_bounded(path, file)?;
         Ok(Some(parsed))
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        let _ = meta;
         rusty_grid_core::private_file::warn_if_readable_by_others(path, "daily task budget state");
         let mut opts = std::fs::OpenOptions::new();
         opts.read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
         let file = opts.open(path)?;
-        let parsed: PersistedDailyBudget = serde_json::from_reader(file)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let parsed = read_persisted_budget_bounded(path, file)?;
         Ok(Some(parsed))
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = meta;
         let file = std::fs::File::open(path)?;
-        let parsed: PersistedDailyBudget = serde_json::from_reader(file)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let parsed = read_persisted_budget_bounded(path, file)?;
         Ok(Some(parsed))
     }
 }
@@ -1095,6 +1141,7 @@ impl CpuAttributionState {
             .iter()
             .filter(|p| self.known_worker_pids.contains(&p.pid))
             .map(|p| p.cpu_usage)
+            .filter(|u| u.is_finite() && *u > 0.0)
             .sum();
         Some(subtract_worker_tree_cpu_pct(
             global_cpu_pct,
@@ -2808,5 +2855,75 @@ mod tests {
             None,
             "must suppress back-to-back refresh within MINIMUM_CPU_UPDATE_INTERVAL"
         );
+    }
+
+    #[test]
+    fn e5_load_persisted_budget_rejects_oversized_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("huge-budget.json");
+        let mut payload = " ".repeat(128 * 1024);
+        payload.push_str(r#"{"day":"2026-12-05","used_ms":1000}"#);
+        std::fs::write(&path, payload).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let err = load_persisted_budget(&path)
+            .expect_err("oversized persisted budget (> 64 KiB) must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn e5_filter_and_subtract_ignores_non_finite_process_cpu_readings() {
+        let t0 = Instant::now();
+        let mut state = CpuAttributionState::new(Duration::ZERO);
+        let procs = [
+            ProcessAttributionSnapshot {
+                pid: 100,
+                parent_pid: None,
+                pgid: None,
+                environ: &[],
+                cpu_usage: 200.0, // 2 full cores on a 4-core box = 50% host CPU
+            },
+            ProcessAttributionSnapshot {
+                pid: 101,
+                parent_pid: Some(100),
+                pgid: None,
+                environ: &[],
+                cpu_usage: f32::NAN,
+            },
+        ];
+        let ext = state
+            .filter_and_subtract(t0, 60.0, 4, None, &[100], &[], &procs)
+            .expect("zero grace must return reading");
+        assert!(
+            (ext - 10.0).abs() < 0.01,
+            "NaN child cpu_usage must not wipe out subtraction of valid worker tree CPU (expected 10%, got {ext})"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn e5_check_not_symlink_refuses_windows_ntfs_junction() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real_target");
+        std::fs::create_dir(&target).unwrap();
+        let junc = dir.path().join("budget_junction");
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junc.to_string_lossy(),
+                &target.to_string_lossy(),
+            ])
+            .status()
+            .expect("mklink /J");
+        assert!(status.success(), "mklink /J failed");
+
+        let err = check_not_symlink(&junc)
+            .expect_err("NTFS junction reparse point must be refused by check_not_symlink");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 }

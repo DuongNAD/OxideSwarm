@@ -1,27 +1,29 @@
 //! `ox-mode test` workflow engine and interactive menu, split out of `mode_cli.rs`
 //! (design 0080, MAINT-2).
 
-use std::io::{self, Write};
 use std::path::Path;
 use std::process::Command;
 use std::time::Instant;
 
 use rusty_grid_core::mode::{ModeExecutionResult, WorkflowMode};
 
-use super::{execute_single_action, extract_count, render_execution_result, CLR_BOLD, CLR_RESET};
+use super::{
+    execute_single_action, extract_count, prompt_menu_choice, render_execution_result, CLR_BOLD,
+    CLR_RESET,
+};
 
 /// Sums `passed;` and `failed;` counts across every `test result:` summary line in `cargo test` output.
 pub fn parse_cargo_test_counts(stdout: &str) -> (usize, usize) {
-    let mut passed_tests = 0;
-    let mut failed_tests = 0;
+    let mut passed_tests: usize = 0;
+    let mut failed_tests: usize = 0;
     for line in stdout.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with("test result:") {
             if let Some(passed) = extract_count(trimmed, "passed;") {
-                passed_tests += passed;
+                passed_tests = passed_tests.saturating_add(passed);
             }
             if let Some(failed) = extract_count(trimmed, "failed;") {
-                failed_tests += failed;
+                failed_tests = failed_tests.saturating_add(failed);
             }
         }
     }
@@ -208,7 +210,7 @@ where
 
     for i in 1..=iters {
         let (ok, elapsed) = run_one(i);
-        total_duration_ms += elapsed;
+        total_duration_ms = total_duration_ms.saturating_add(elapsed);
         if ok {
             pass_count += 1;
         }
@@ -224,7 +226,7 @@ where
     res.exit_code = Some(if res.success { 0 } else { 1 });
 
     let reliability_pct = (pass_count as f64 / iters as f64) * 100.0;
-    let avg_duration_ms = total_duration_ms / iters as u64;
+    let avg_duration_ms = total_duration_ms / u64::try_from(iters).unwrap_or(u64::MAX).max(1);
 
     let mut stdout = format!(
         "=== Flaky Test Detection Summary ===\nTotal Iterations: {}\nPassed: {} / {}\nPass Rate: {:.1}%\nAverage Duration: {} ms\n\nIterative Breakdown:\n",
@@ -279,12 +281,10 @@ pub(super) async fn run_test_menu(workspace_root: &Path) {
     println!("  [3] Flaky Test Detector (5 iterations test loop)");
     println!("  [4] Full Integration & E2E Test Suite (cargo test --workspace)");
     println!("  [0] Back to Main Menu");
-    print!("Select [0-4]: ");
-    io::stdout().flush().unwrap();
-
-    let mut input = String::new();
-    let _ = io::stdin().read_line(&mut input);
-    match input.trim() {
+    let Some(choice) = prompt_menu_choice("Select [0-4]: ") else {
+        return;
+    };
+    match choice.as_str() {
         "1" => {
             println!("Running Quick Unit Tests...");
             let res = execute_single_action(WorkflowMode::Test, "quick", 5, workspace_root).await;
