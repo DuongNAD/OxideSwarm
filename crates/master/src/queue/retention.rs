@@ -414,3 +414,191 @@ impl TaskQueue {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use rusty_grid_core::task::{TaskRequirements, TaskSpec};
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::queue::RetryPolicy;
+    use crate::store::TaskStore;
+
+    fn make_task(label: &str) -> Task {
+        Task::new(
+            TaskSpec::command("echo", vec![label.to_string()]),
+            TaskRequirements::generic(1, 10),
+        )
+    }
+
+    async fn finish_ok(
+        queue: &TaskQueue,
+        worker_id: Uuid,
+        label: &str,
+        payload: Vec<u8>,
+    ) -> TaskId {
+        let tid = queue.submit(make_task(label)).await.unwrap();
+        queue
+            .schedule_tasks_batch_in_sessions(&[(tid, worker_id, 1)])
+            .await;
+        queue
+            .record_result_from(
+                worker_id,
+                Some(1),
+                TaskResult::success(worker_id, tid, payload, 15, false),
+            )
+            .await
+            .unwrap();
+        tid
+    }
+
+    #[tokio::test]
+    async fn cold_spill_status_detail_transparent_read_and_corrupt_file_resilience() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        let (store, recovered) = TaskStore::open(&state_dir).unwrap();
+        let queue = TaskQueue::with_config(RetryPolicy::default(), None);
+        queue
+            .attach_store_and_replay(store, recovered, Duration::ZERO)
+            .await
+            .unwrap();
+
+        // Non-existent task returns None from status detail and result queries.
+        let missing = TaskId::new();
+        assert!(queue.get_status_detail(&missing).await.is_none());
+        assert!(queue.get_result(&missing).await.is_none());
+
+        // Non-terminal task has no exit code or result yet.
+        let queued_id = queue.submit(make_task("still-queued")).await.unwrap();
+        let queued_detail = queue.get_status_detail(&queued_id).await.unwrap();
+        assert_eq!(queued_detail.result_exit_code, None);
+        assert_eq!(queued_detail.result_error, None);
+        assert!(queue.get_result(&queued_id).await.is_none());
+
+        let worker_id = Uuid::new_v4();
+        let mut ids = Vec::new();
+        for i in 0..4 {
+            let tid = finish_ok(&queue, worker_id, &format!("t{i}"), vec![b'x'; 256]).await;
+            ids.push(tid);
+        }
+
+        // Spill older 3 terminal results out of hot RAM, keeping only the newest 1 hot.
+        queue.set_hot_terminal_limits(1, usize::MAX).await;
+        let (hot_tasks, _hot_bytes) = queue.hot_terminal_stats().await;
+        assert_eq!(hot_tasks, 1);
+
+        // get_status_detail reads exit_code from ColdResultSummary without loading cold file.
+        let detail = queue.get_status_detail(&ids[0]).await.unwrap();
+        assert_eq!(detail.result_exit_code, Some(0));
+        assert_eq!(detail.result_error, None);
+        assert_eq!(queue.hot_terminal_stats().await.0, 1);
+
+        // get_result transparently reads the spilled result from cold_results/.
+        let restored = queue.get_result(&ids[0]).await.unwrap();
+        assert_eq!(restored.stdout.0, vec![b'x'; 256]);
+
+        // Corrupt the cold file on disk -> get_result returns None cleanly while get_status_detail
+        // still serves the in-RAM summary.
+        let cold_path = state_dir
+            .join(crate::cold_results::COLD_RESULTS_DIR)
+            .join(format!("{:02x}", ids[0].0.as_bytes()[0]))
+            .join(format!("{}.bin", ids[0].0));
+        std::fs::write(&cold_path, b"corrupted").unwrap();
+        assert!(queue.get_result(&ids[0]).await.is_none());
+        assert_eq!(
+            queue
+                .get_status_detail(&ids[0])
+                .await
+                .unwrap()
+                .result_exit_code,
+            Some(0)
+        );
+    }
+
+    #[tokio::test]
+    async fn eviction_and_byte_limits_unlink_cold_files_and_update_retained_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        let (store, recovered) = TaskStore::open(&state_dir).unwrap();
+        let queue = TaskQueue::with_config(RetryPolicy::default(), None);
+        queue
+            .attach_store_and_replay(store, recovered, Duration::ZERO)
+            .await
+            .unwrap();
+
+        let worker_id = Uuid::new_v4();
+        let mut ids = Vec::new();
+        for i in 0..5 {
+            let tid = finish_ok(&queue, worker_id, &format!("evict-{i}"), vec![b'y'; 512]).await;
+            ids.push(tid);
+        }
+        queue.set_hot_terminal_limits(1, usize::MAX).await;
+
+        let evicted = queue.evict_terminal_tasks(3).await;
+        assert_eq!(evicted, 2);
+        assert!(queue.get_task(&ids[0]).await.is_none());
+        assert!(queue.get_task(&ids[1]).await.is_none());
+        assert!(queue.get_task(&ids[2]).await.is_some());
+
+        // Evicted cold file was unlinked during flush_cold_maintenance.
+        let evicted_cold = state_dir
+            .join(crate::cold_results::COLD_RESULTS_DIR)
+            .join(format!("{:02x}", ids[0].0.as_bytes()[0]))
+            .join(format!("{}.bin", ids[0].0));
+        assert!(!evicted_cold.exists());
+
+        // Dynamic max_terminal_tasks and max_terminal_bytes shrink retention further.
+        let before_bytes = queue.terminal_retained_bytes().await;
+        assert!(before_bytes > 0);
+        queue.set_max_terminal_tasks(2).await;
+        assert!(queue.get_task(&ids[2]).await.is_none());
+        queue.set_max_terminal_bytes(1).await;
+        assert!(queue.terminal_retained_bytes().await < before_bytes);
+    }
+
+    #[tokio::test]
+    async fn recent_tasks_partial_selection_ordering_and_store_metrics_snapshot() {
+        let mem_queue = TaskQueue::new();
+        let mem_store_snap = mem_queue.store_metrics_snapshot().await;
+        assert!(!mem_store_snap.configured);
+        assert!(mem_store_snap.healthy);
+        assert!(mem_queue.store_error().await.is_none());
+
+        let mut ids = Vec::new();
+        for i in 0..10 {
+            let tid = mem_queue
+                .submit(make_task(&format!("p-{i}")))
+                .await
+                .unwrap();
+            ids.push(tid);
+        }
+        assert!(mem_queue.active_retained_bytes().await > 0);
+        assert!(mem_queue.get_task_spec(&ids[0]).await.is_some());
+        assert_eq!(mem_queue.get_retry_history(&ids[0]).await.unwrap().len(), 0);
+        assert_eq!(mem_queue.list_tasks().await.len(), 10);
+
+        // Partial selection path: matching.len() (10) > wanted (2 + 3 = 5) && wanted > 0.
+        let page = mem_queue.recent_tasks(|_| true, 2, 3).await;
+        let page_ids: Vec<TaskId> = page.into_iter().map(|t| t.task_id).collect();
+        assert_eq!(page_ids, vec![ids[7], ids[6], ids[5]]);
+        assert!(mem_queue.recent_tasks(|_| true, 0, 0).await.is_empty());
+
+        // Store-backed queue reports configured=true and journal_records > 0.
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        let (store, recovered) = TaskStore::open(&state_dir).unwrap();
+        let durable = TaskQueue::with_config(RetryPolicy::default(), None);
+        durable
+            .attach_store_and_replay(store, recovered, Duration::ZERO)
+            .await
+            .unwrap();
+        let _ = durable.submit(make_task("durable-1")).await.unwrap();
+        let snap = durable.store_metrics_snapshot().await;
+        assert!(snap.configured);
+        assert!(snap.healthy);
+        assert!(snap.journal_records > 0);
+        assert!(durable.metrics().snapshot().submitted_total >= 1);
+    }
+}
