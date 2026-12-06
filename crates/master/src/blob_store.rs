@@ -829,13 +829,21 @@ impl BlobStore {
 
     /// Drops uploads that received nothing for [`STALE_UPLOAD_AFTER`].
     pub fn sweep_stale_uploads(&self) {
+        self.sweep_stale_uploads_at(Instant::now());
+    }
+
+    fn sweep_stale_uploads_at(&self, now: Instant) {
         let stale: Vec<Upload> = {
             let mut inner = self.lock();
             let keys: Vec<_> = inner
                 .uploads
                 .iter()
                 .filter_map(|(k, slot)| match slot {
-                    UploadSlot::Idle(u) if u.last_chunk.elapsed() > STALE_UPLOAD_AFTER => Some(*k),
+                    UploadSlot::Idle(u)
+                        if now.saturating_duration_since(u.last_chunk) > STALE_UPLOAD_AFTER =>
+                    {
+                        Some(*k)
+                    }
                     _ => None,
                 })
                 .collect();
@@ -1979,7 +1987,8 @@ mod tests {
         }
         assert_eq!(store.stats().uploads, 0);
 
-        // Start another partial upload, backdate last_chunk past STALE_UPLOAD_AFTER, and sweep it.
+        // Start another partial upload, verify a current sweep keeps it, then sweep at a future
+        // instant past STALE_UPLOAD_AFTER (adding to Instant::now() never underflows on fresh VMs).
         assert!(matches!(
             store
                 .handle(
@@ -1999,18 +2008,32 @@ mod tests {
             }
         ));
         assert_eq!(store.stats().uploads, 1);
-        {
-            let mut inner = store.lock();
-            if let Some(UploadSlot::Idle(ref mut upload)) = inner.uploads.get_mut(&(owner, id)) {
-                upload.last_chunk = Instant::now() - STALE_UPLOAD_AFTER - Duration::from_secs(5);
-            } else {
-                panic!("expected idle upload slot");
-            }
-        }
-        store.sweep_stale_uploads();
+        store.sweep_stale_uploads_at(Instant::now());
+        assert_eq!(store.stats().uploads, 1);
+        store.sweep_stale_uploads_at(Instant::now() + STALE_UPLOAD_AFTER + Duration::from_secs(5));
         assert_eq!(store.stats().uploads, 0);
 
-        // Uploading a blob that is already stored short-circuits as complete and cleans up any stale slot.
+        // Start a partial upload, commit the blob via another path, then confirm a duplicate
+        // write short-circuits as complete and cleans up the stale partial upload slot.
+        assert!(matches!(
+            store
+                .handle(
+                    owner,
+                    BlobRequest::Write {
+                        id,
+                        total_size: payload.len() as u64,
+                        offset: 0,
+                        data: Bytes::copy_from_slice(&payload[..4]),
+                    }
+                )
+                .await,
+            BlobReply::Written {
+                received: 4,
+                complete: false,
+                ..
+            }
+        ));
+        assert_eq!(store.stats().uploads, 1);
         let stored_id = store.put(payload).await.unwrap();
         assert_eq!(stored_id, id);
         assert!(matches!(
@@ -2027,6 +2050,7 @@ mod tests {
                 .await,
             BlobReply::Written { complete: true, .. }
         ));
+        assert_eq!(store.stats().uploads, 0);
     }
 
     #[tokio::test]
