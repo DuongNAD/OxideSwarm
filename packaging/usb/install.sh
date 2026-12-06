@@ -7,14 +7,16 @@
 # read or written: the installed worker keeps its state in <install folder>/home.
 #
 #   bash install.sh [--name NAME] [--install-root DIR] [--no-autostart] [--workspaces|--no-workspaces] [--isolation off|fs]
-#                   [--gpu|--no-gpu] [--slots N] [--update]
+#                   [--gpu|--no-gpu] [--slots N] [--update] [--offline]
 #
 # --slots N sets how many tasks the worker runs at once. Without it the installer uses the logical
 # processors of the performance cores, at most half of all processors (USB-4).
 #
-# --update (what "Update OxideSwarm.command" runs) updates an existing install in place: it keeps
-# its folder, name, GPU choice, isolation, cluster membership and start at login, asks nothing,
-# does not join again, and only replaces the binaries and restarts the worker.
+# --update (what "Update OxideSwarm.command" runs) updates an existing install in place: when online,
+# it tries `oxideswarm update` first (ed25519-signed SHA256SUMS, never a downgrade) and falls back
+# to the stick's verified archive when offline or updating a pre-0.4.9 binary (--offline skips the
+# network check). It keeps its folder, name, GPU choice, isolation, cluster membership and start at
+# login, asks nothing, does not join again, and restarts the worker.
 #
 # Compatible with bash 3.2 (macOS /bin/bash).
 set -eu
@@ -26,7 +28,9 @@ AUTOSTART=1
 WORKSPACES=1
 WORKSPACES_EXPLICIT=0
 GPU=""
+GPU_EXPLICIT=0
 UPDATE=0
+OFFLINE=0
 ISOLATION=""
 EXPLICIT_ISOLATION=0
 ISO_SET_BY_FLAG=0
@@ -118,11 +122,17 @@ cleanup_on_exit() {
 }
 trap cleanup_on_exit EXIT
 
-fail() {
+fail_code() {
+  _fc=$1
+  shift
   log_append "ERROR: $*"
   printf 'ERROR: %s\n' "$*" >&2
   rollback_fresh_install
-  exit 1
+  exit "$_fc"
+}
+
+fail() {
+  fail_code 1 "$@"
 }
 
 while [ $# -gt 0 ]; do
@@ -133,8 +143,9 @@ while [ $# -gt 0 ]; do
     --no-workspaces) WORKSPACES=0; WORKSPACES_EXPLICIT=1 ;;
     --workspaces) WORKSPACES=1; WORKSPACES_EXPLICIT=1 ;;
     --update) UPDATE=1 ;;
-    --gpu) [ "$GPU" = 0 ] && fail "--gpu and --no-gpu cannot be used together"; GPU=1 ;;
-    --no-gpu) [ "$GPU" = 1 ] && fail "--gpu and --no-gpu cannot be used together"; GPU=0 ;;
+    --offline) OFFLINE=1 ;;
+    --gpu) [ "$GPU" = 0 ] && fail "--gpu and --no-gpu cannot be used together"; GPU=1; GPU_EXPLICIT=1 ;;
+    --no-gpu) [ "$GPU" = 1 ] && fail "--gpu and --no-gpu cannot be used together"; GPU=0; GPU_EXPLICIT=1 ;;
     --isolation)
       [ $# -ge 2 ] || fail "--isolation needs a value (off or fs)"
       case "$2" in
@@ -226,7 +237,7 @@ if [ -z "$ISOLATION" ]; then
     ISOLATION=fs
   fi
 fi
-[ -f "$KIT_DIR/archives/SHA256SUMS" ] || fail "archives/SHA256SUMS is missing from the kit"
+[ "$UPDATE" = 1 ] || [ -f "$KIT_DIR/archives/SHA256SUMS" ] || fail "archives/SHA256SUMS is missing from the kit"
 
 PLIST="$HOME/Library/LaunchAgents/com.oxideswarm.usb-worker.plist"
 UNIT="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/oxideswarm-usb-worker.service"
@@ -238,6 +249,8 @@ has_autostart() {
     { [ -f "$UNIT" ] && grep -qF "$ROOT/bin/oxideswarm" "$UNIT"; } ||
     { [ -f "$XDG_DESKTOP" ] && grep -qF "$ROOT/start-worker.sh" "$XDG_DESKTOP"; }
 }
+INSTALLED_GPU=""
+EXPLICIT_FLAVOUR_SWITCH=0
 if [ "$UPDATE" = 1 ]; then
   [ -x "$ROOT/bin/oxideswarm" ] || fail "there is no OxideSwarm from a USB kit in $ROOT; run the installer first"
   # Its settings: kit-install.conf (written since the update mode exists), else what is on disk.
@@ -245,7 +258,9 @@ if [ "$UPDATE" = 1 ]; then
     while IFS='=' read -r key value; do
       case "$key" in
         name) [ -n "$NAME" ] || NAME=$value ;;
-        gpu) [ -n "$GPU" ] || case "$value" in 0|1) GPU=$value ;; esac ;;
+        gpu)
+          case "$value" in 0|1) INSTALLED_GPU=$value ;; esac
+          [ -n "$GPU" ] || case "$value" in 0|1) GPU=$value ;; esac ;;
         workspaces) [ "$WORKSPACES_EXPLICIT" = 1 ] || case "$value" in 0|1) WORKSPACES=$value ;; esac ;;
         worker) [ "$IS_V1_KIT" = 1 ] || case "$value" in 0|1) KIT_HAS_WORKER=$value ;; esac ;;
         client) [ "$IS_V1_KIT" = 1 ] || case "$value" in 0|1) KIT_HAS_CLIENT=$value ;; esac ;;
@@ -255,6 +270,9 @@ if [ "$UPDATE" = 1 ]; then
         slots) [ -n "$SLOTS_SET" ] || case "$value" in ''|*[!0-9]*) ;; *) [ "$value" -ge 1 ] && [ "$value" -le 256 ] && SLOTS_SET=$value ;; esac ;;
       esac
     done < "$ROOT/kit-install.conf"
+  fi
+  if [ "$GPU_EXPLICIT" = 1 ] && [ -n "$INSTALLED_GPU" ] && [ "$GPU" != "$INSTALLED_GPU" ]; then
+    EXPLICIT_FLAVOUR_SWITCH=1
   fi
   if [ -z "$NAME" ]; then
     ID_FILE=$(ls -t "$ROOT"/home/worker_id.* 2>/dev/null | head -n 1 || true)
@@ -273,7 +291,7 @@ else
     [ -f "$f" ] && ARCHIVE=$f
   done
 fi
-[ -f "$ARCHIVE" ] || fail "no archive for $TARGET in $KIT_DIR/archives"
+[ "$UPDATE" = 1 ] || [ -f "$ARCHIVE" ] || fail "no archive for $TARGET in $KIT_DIR/archives"
 # A kit made with make_kit.sh --gpu also holds the gpu-wgpu build, which uses this machine's GPU
 # when it finds one. It is installed only when the person at the keyboard agrees (or --gpu).
 GPU_ARCHIVE=""
@@ -284,8 +302,7 @@ else
     [ -f "$f" ] && GPU_ARCHIVE=$f
   done
 fi
-if [ "$GPU" = 1 ] && [ -z "$GPU_ARCHIVE" ]; then
-  [ "$UPDATE" = 1 ] && fail "this install uses the GPU build, which this kit lacks; update from a kit made with make_kit.sh --gpu, or add --no-gpu"
+if [ "$UPDATE" = 0 ] && [ "$GPU" = 1 ] && [ -z "$GPU_ARCHIVE" ]; then
   fail "this kit has no GPU build for $TARGET (make it with make_kit.sh --gpu)"
 fi
 
@@ -307,7 +324,8 @@ if [ -n "$GPU_ARCHIVE" ] && [ "$GPU" = 1 ]; then
 elif [ -n "$GPU_ARCHIVE" ]; then
   say "  gpu:     no (CPU build; run the installer with --gpu to change that)"
 fi
-ARCHIVE_NAME=$(basename "$ARCHIVE")
+ARCHIVE_NAME=""
+[ -n "$ARCHIVE" ] && ARCHIVE_NAME=$(basename "$ARCHIVE")
 
 # 1. Check the archive against the kit's SHA256SUMS (and online release SHA256SUMS when
 #    configured or reachable).
@@ -391,38 +409,59 @@ verify_online_sums() {
   say "  online:  $_v_name matches online SHA256SUMS"
 }
 
-EXPECTED=$(lookup_sum_entry "$KIT_DIR/archives/SHA256SUMS" "$ARCHIVE_NAME")
-[ -n "$EXPECTED" ] || fail "$ARCHIVE_NAME is not listed in SHA256SUMS"
-if command -v shasum >/dev/null 2>&1; then
-  ACTUAL=$(shasum -a 256 "$ARCHIVE" | awk '{print tolower($1)}')
-else
-  ACTUAL=$(sha256sum "$ARCHIVE" | awk '{print tolower($1)}')
-fi
-[ "$EXPECTED" = "$ACTUAL" ] || fail "checksum mismatch for $ARCHIVE_NAME: the copy on the stick is damaged"
-say "  archive: $ARCHIVE_NAME (checksum OK)"
-verify_online_sums "$ARCHIVE_NAME" "$EXPECTED"
-
-# Stop the worker this install's start-at-login entry keeps alive before its binary changes; step 8
-# puts the entry back.
-if has_autostart; then
-  if [ "$OS" = Darwin ]; then
-    launchctl bootout "gui/$(id -u)/com.oxideswarm.usb-worker" 2>/dev/null || true
+verify_stick_archive() {
+  if [ "$GPU" = 1 ] && [ -z "$GPU_ARCHIVE" ]; then
+    [ "$UPDATE" = 1 ] && fail "this install uses the GPU build, which this kit lacks; update from a kit made with make_kit.sh --gpu, or add --no-gpu"
+    fail "this kit has no GPU build for $TARGET (make it with make_kit.sh --gpu)"
+  fi
+  [ -f "$KIT_DIR/archives/SHA256SUMS" ] || fail "archives/SHA256SUMS is missing from the kit"
+  [ -f "$ARCHIVE" ] || fail "no archive for $TARGET in $KIT_DIR/archives"
+  ARCHIVE_NAME=$(basename "$ARCHIVE")
+  EXPECTED=$(lookup_sum_entry "$KIT_DIR/archives/SHA256SUMS" "$ARCHIVE_NAME")
+  [ -n "$EXPECTED" ] || fail "$ARCHIVE_NAME is not listed in SHA256SUMS"
+  if command -v shasum >/dev/null 2>&1; then
+    ACTUAL=$(shasum -a 256 "$ARCHIVE" | awk '{print tolower($1)}')
   else
-    if command -v systemctl >/dev/null 2>&1; then
-      systemctl --user stop oxideswarm-usb-worker.service 2>/dev/null || true
-    fi
-    if [ -f "$ROOT/run/worker.pid" ]; then
-      _old_xdg_pid=$(cat "$ROOT/run/worker.pid" 2>/dev/null || true)
-      if [ -n "$_old_xdg_pid" ]; then
-        case "$(ps -ww -p "$_old_xdg_pid" -o command= 2>/dev/null || true)" in
-          *"$ROOT/bin/oxideswarm "*) kill "$_old_xdg_pid" 2>/dev/null || true ;;
-        esac
+    ACTUAL=$(sha256sum "$ARCHIVE" | awk '{print tolower($1)}')
+  fi
+  [ "$EXPECTED" = "$ACTUAL" ] || fail "checksum mismatch for $ARCHIVE_NAME: the copy on the stick is damaged"
+  say "  archive: $ARCHIVE_NAME (checksum OK)"
+  verify_online_sums "$ARCHIVE_NAME" "$EXPECTED"
+}
+
+if [ "$UPDATE" = 0 ]; then
+  verify_stick_archive
+fi
+
+stop_tracked_worker() {
+  # Stop the worker this install's start-at-login entry or PID file keeps alive.
+  if has_autostart; then
+    if [ "$OS" = Darwin ]; then
+      launchctl bootout "gui/$(id -u)/com.oxideswarm.usb-worker" 2>/dev/null || true
+    else
+      if command -v systemctl >/dev/null 2>&1; then
+        systemctl --user stop oxideswarm-usb-worker.service 2>/dev/null || true
       fi
     fi
   fi
-fi
+  if [ -f "$RUN_DIR/worker.pid" ]; then
+    _old_pid=$(cat "$RUN_DIR/worker.pid" 2>/dev/null || true)
+    # A PID file can outlive a reboot, and its number then names another process: only one that runs
+    # this install's binary is stopped.
+    case "$(ps -ww -p "$_old_pid" -o command= 2>/dev/null || true)" in
+      *"$BIN_DIR/oxideswarm "*) ;;
+      *) _old_pid="" ;;
+    esac
+    if [ -n "$_old_pid" ] && kill -0 "$_old_pid" 2>/dev/null; then
+      say "  stopping the worker started earlier (PID $_old_pid)"
+      kill "$_old_pid" 2>/dev/null || true
+      sleep 2
+    fi
+    rm -f "$RUN_DIR/worker.pid"
+  fi
+}
 
-# 2. Unpack the binaries.
+# 2. Prepare folders and log.
 BIN_DIR="$ROOT/bin"
 STATE="$ROOT/home"
 RUN_DIR="$ROOT/run"
@@ -446,18 +485,79 @@ INSTALL_LOG_ACTIVE="$LOG_DIR/install.log"
   fi
 } >> "$INSTALL_LOG_ACTIVE" 2>/dev/null || true
 chmod 600 "$INSTALL_LOG_ACTIVE" 2>/dev/null || true
-TMP=$(mktemp -d "${TMPDIR:-/tmp}/oxideswarm-usb.XXXXXX")
-tar -xzf "$ARCHIVE" -C "$TMP"
-SRC=$(find "$TMP" -type f -name oxideswarm | head -n 1)
-[ -n "$SRC" ] || fail "the archive holds no oxideswarm binary"
-SRC_DIR=$(dirname "$SRC")
-for b in oxideswarm rusty-grid ox-mode; do
-  if [ -f "$SRC_DIR/$b" ]; then
-    cp "$SRC_DIR/$b" "$BIN_DIR/$b.new"
-    chmod 755 "$BIN_DIR/$b.new"
-    mv -f "$BIN_DIR/$b.new" "$BIN_DIR/$b"
+
+# UPD-1c (design 0118): on --update, try `oxideswarm update` over the network first unless
+# --offline or OXIDESWARM_USB_ONLINE_UPDATE=off is set (or GPU flavour is explicitly switched).
+# Exit codes: 0=up-to-date (JSON), 10=update available, 20=offline/network, 2=pre-0.4.9 binary,
+# 21=verification failure (FAIL CLOSED with exit 21, never fall back to the stick archive).
+UPDATED_ONLINE=0
+ONLINE_ALREADY_CURRENT=0
+ONLINE_OPT_OUT=0
+if [ "$OFFLINE" = 1 ]; then ONLINE_OPT_OUT=1; fi
+case "${OXIDESWARM_USB_ONLINE_UPDATE:-}" in
+  off|OFF|0|none|NONE) ONLINE_OPT_OUT=1 ;;
+esac
+if [ "$UPDATE" = 1 ] && [ "$ONLINE_OPT_OUT" = 0 ] && [ "$EXPLICIT_FLAVOUR_SWITCH" = 0 ]; then
+  _chk_rc=0
+  _chk_out=$(OXIDESWARM_HOME="$STATE" RUST_LOG=off "$BIN_DIR/oxideswarm" update --check --json 2>&1) || _chk_rc=$?
+  case "$_chk_rc" in
+    21)
+      fail_code 21 "online update verification failed (exit 21); refusing to fall back to the stick archive: $_chk_out" ;;
+    0)
+      _chk_trim=$(printf '%s' "$_chk_out" | tr -d ' \t\r\n')
+      case "$_chk_trim" in
+        \{*\"update_available\"*\})
+          UPDATED_ONLINE=1
+          ONLINE_ALREADY_CURRENT=1
+          say "  online:  already up to date" ;;
+        *)
+          say "  online:  installed OxideSwarm did not return update status; falling back to the archive on this stick" ;;
+      esac ;;
+    10)
+      say "  online:  update available; running 'oxideswarm update --yes --no-restart' ..."
+      stop_tracked_worker
+      _app_rc=0
+      _app_out=$(OXIDESWARM_HOME="$STATE" RUST_LOG=off "$BIN_DIR/oxideswarm" update --yes --no-restart 2>&1) || _app_rc=$?
+      case "$_app_rc" in
+        0)
+          UPDATED_ONLINE=1
+          say "  online:  updated via 'oxideswarm update'" ;;
+        21)
+          fail_code 21 "online update verification failed (exit 21); refusing to fall back to the stick archive: $_app_out" ;;
+        20)
+          say "  online:  network error during download (exit 20); falling back to the archive on this stick" ;;
+        2)
+          say "  online:  installed OxideSwarm does not support 'update' (exit 2); falling back to the archive on this stick" ;;
+        *)
+          fail "online update failed (exit $_app_rc): $_app_out" ;;
+      esac ;;
+    20)
+      say "  online:  network unavailable (exit 20); falling back to the archive on this stick" ;;
+    2)
+      say "  online:  installed OxideSwarm does not support 'update' yet (exit 2); falling back to the archive on this stick" ;;
+    *)
+      fail "online update check failed (exit $_chk_rc): $_chk_out" ;;
+  esac
+fi
+
+if [ "$UPDATED_ONLINE" = 0 ]; then
+  if [ "$UPDATE" = 1 ]; then
+    verify_stick_archive
   fi
-done
+  stop_tracked_worker
+  TMP=$(mktemp -d "${TMPDIR:-/tmp}/oxideswarm-usb.XXXXXX")
+  tar -xzf "$ARCHIVE" -C "$TMP"
+  SRC=$(find "$TMP" -type f -name oxideswarm | head -n 1)
+  [ -n "$SRC" ] || fail "the archive holds no oxideswarm binary"
+  SRC_DIR=$(dirname "$SRC")
+  for b in oxideswarm rusty-grid ox-mode; do
+    if [ -f "$SRC_DIR/$b" ]; then
+      cp "$SRC_DIR/$b" "$BIN_DIR/$b.new"
+      chmod 755 "$BIN_DIR/$b.new"
+      mv -f "$BIN_DIR/$b.new" "$BIN_DIR/$b"
+    fi
+  done
+fi
 BIN="$BIN_DIR/oxideswarm"
 "$BIN" --version >/dev/null 2>&1 || fail "the unpacked binary does not run on this machine"
 say "  binary:  $("$BIN" --version)"
@@ -466,23 +566,6 @@ say "  binary:  $("$BIN" --version)"
 # a rusty-grid.toml in the current folder is used.
 export OXIDESWARM_HOME="$STATE"
 cd "$ROOT"
-
-# 3. Stop a worker that an earlier run of this installer started.
-if [ -f "$RUN_DIR/worker.pid" ]; then
-  OLD=$(cat "$RUN_DIR/worker.pid" 2>/dev/null || true)
-  # A PID file can outlive a reboot, and its number then names another process: only one that runs
-  # this install's binary is stopped.
-  case "$(ps -ww -p "$OLD" -o command= 2>/dev/null)" in
-    *"$BIN_DIR/oxideswarm "*) ;;
-    *) OLD="" ;;
-  esac
-  if [ -n "$OLD" ] && kill -0 "$OLD" 2>/dev/null; then
-    say "  stopping the worker started earlier (PID $OLD)"
-    kill "$OLD" 2>/dev/null || true
-    sleep 2
-  fi
-  rm -f "$RUN_DIR/worker.pid"
-fi
 
 # 4. Join: the token (v0) is read from stdin; the encrypted invite (v1) reads the passphrase
 #    and confirmation from stdin directly. An update keeps the existing membership.
@@ -701,38 +784,84 @@ fail_worker_start() {
 }
 
 # 6. Start it now; fall back to --isolation off where the OS cannot confine tasks.
-say ""
-say "Starting worker '$NAME' ..."
-KEEP_LOGS=1
-start_worker
-
-# 7. Wait until the master lists it, watching the worker meanwhile.
-LISTED=0
-wait_until_listed || LISTED=$?
-if [ "$LISTED" = 1 ] && [ "$ISOLATION" != off ] && [ "$EXPLICIT_ISOLATION" = 0 ]; then
-  say "  the worker stopped with --isolation $ISOLATION (exit code $WORKER_EXIT, see $WORKER_LOG); trying --isolation off"
-  ISOLATION=off
+#    When an online check confirmed the installed binary is already up to date and its worker is
+#    still running, keep the running worker without restarting it.
+KEEP_RUNNING_WORKER=0
+AUTOSTART_ALREADY_ACTIVE=0
+if [ "$ONLINE_ALREADY_CURRENT" = 1 ]; then
+  if [ "$AUTOSTART" = 1 ]; then
+    if [ "$OS" = Darwin ] && [ -f "$PLIST" ] && grep -qF "$ROOT/bin/oxideswarm" "$PLIST" \
+      && command -v launchctl >/dev/null 2>&1 \
+      && launchctl print "gui/$(id -u)/com.oxideswarm.usb-worker" >/dev/null 2>&1; then
+      KEEP_RUNNING_WORKER=1
+      AUTOSTART_ALREADY_ACTIVE=1
+      say "  worker '$NAME' already running under LaunchAgent; no restart needed"
+    elif [ "$OS" != Darwin ] && [ -f "$UNIT" ] && grep -qF "$ROOT/bin/oxideswarm" "$UNIT" \
+      && command -v systemctl >/dev/null 2>&1 \
+      && systemctl --user is-active --quiet oxideswarm-usb-worker.service 2>/dev/null; then
+      KEEP_RUNNING_WORKER=1
+      AUTOSTART_ALREADY_ACTIVE=1
+      say "  worker '$NAME' already running under systemd user unit; no restart needed"
+    fi
+  fi
+  if [ "$KEEP_RUNNING_WORKER" = 0 ] && [ -f "$RUN_DIR/worker.pid" ]; then
+    _cur_pid=$(cat "$RUN_DIR/worker.pid" 2>/dev/null || true)
+    if [ -n "$_cur_pid" ] && kill -0 "$_cur_pid" 2>/dev/null; then
+      case "$(ps -ww -p "$_cur_pid" -o command= 2>/dev/null || true)" in
+        *"$BIN_DIR/oxideswarm "*)
+          WORKER_PID=$_cur_pid
+          KEEP_RUNNING_WORKER=1
+          say "  worker '$NAME' already running (PID $WORKER_PID); no restart needed" ;;
+      esac
+    fi
+  fi
+fi
+if [ "$KEEP_RUNNING_WORKER" = 0 ]; then
+  say ""
+  say "Starting worker '$NAME' ..."
+  KEEP_LOGS=1
   start_worker
+
+  # 7. Wait until the master lists it, watching the worker meanwhile.
   LISTED=0
   wait_until_listed || LISTED=$?
+  if [ "$LISTED" = 1 ] && [ "$ISOLATION" != off ] && [ "$EXPLICIT_ISOLATION" = 0 ]; then
+    say "  the worker stopped with --isolation $ISOLATION (exit code $WORKER_EXIT, see $WORKER_LOG); trying --isolation off"
+    ISOLATION=off
+    start_worker
+    LISTED=0
+    wait_until_listed || LISTED=$?
+  fi
+  case "$LISTED" in
+    0) ;;
+    1) fail_worker_start "the worker stopped $WORKER_STOPPED_AFTER s after it started (exit code $WORKER_EXIT)" ;;
+    *) fail_worker_start "the worker ran for 30 s, but the master did not list it" ;;
+  esac
+  say "  connected (isolation: $ISOLATION)"
 fi
-case "$LISTED" in
-  0) ;;
-  1) fail_worker_start "the worker stopped $WORKER_STOPPED_AFTER s after it started (exit code $WORKER_EXIT)" ;;
-  *) fail_worker_start "the worker ran for 30 s, but the master did not list it" ;;
-esac
-say "  connected (isolation: $ISOLATION)"
 fi
 # What an update keeps: the name, the build, the workspace choice and the isolation.
 GPU_USED=0
-if [ "$KIT_HAS_WORKER" = 1 ] && [ -n "$GPU_ARCHIVE" ] && [ "$ARCHIVE" = "$GPU_ARCHIVE" ]; then GPU_USED=1; fi
+if [ "$KIT_HAS_WORKER" = 1 ]; then
+  if [ "$UPDATED_ONLINE" = 1 ]; then
+    [ "$GPU" = 1 ] && GPU_USED=1
+  elif [ -n "$GPU_ARCHIVE" ] && [ "$ARCHIVE" = "$GPU_ARCHIVE" ]; then
+    GPU_USED=1
+  fi
+fi
 printf 'name=%s\ngpu=%s\nworkspaces=%s\nisolation=%s\nslots=%s\nworker=%s\nclient=%s\n' \
   "$NAME" "$GPU_USED" "$WORKSPACES" "$ISOLATION" "$SLOTS_SET" "$KIT_HAS_WORKER" "$KIT_HAS_CLIENT" > "$ROOT/kit-install.conf"
 
 # 8. Start at login. The running worker is handed over to the autostart entry.
 if [ "$KIT_HAS_WORKER" = 1 ]; then
 if [ "$AUTOSTART" = 1 ]; then
-  if [ "$OS" = Darwin ]; then
+  if [ "$AUTOSTART_ALREADY_ACTIVE" = 1 ]; then
+    if [ "$OS" = Darwin ]; then
+      say "  autostart: LaunchAgent com.oxideswarm.usb-worker (already running; untouched)"
+    else
+      say "  autostart: systemd user unit oxideswarm-usb-worker (already running; untouched)"
+    fi
+  elif [ "$OS" = Darwin ]; then
     mkdir -p "$HOME/Library/LaunchAgents"
     {
       printf '<?xml version="1.0" encoding="UTF-8"?>\n'

@@ -35,25 +35,34 @@ pub use mode_cli as mode;
 pub use mode_cli::{run_mode_cli, ModeCliArgs};
 
 /// Process-wide test synchronization and panic-safe environment guards for `rusty_grid_cli` tests
-/// that mutate or depend on `std::env` variables (`TEST-94`).
+/// that mutate or depend on `std::env` variables (`TEST-94`, `TEST-110`).
 #[cfg(test)]
 pub(crate) mod test_env_lock {
     use std::ffi::{OsStr, OsString};
     use std::sync::OnceLock;
-    use tokio::sync::{Mutex, MutexGuard};
+    use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-    static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    static ENV_LOCK: OnceLock<RwLock<()>> = OnceLock::new();
 
-    /// Serializes async unit tests that read or mutate process-wide environment variables.
-    pub(crate) async fn lock_async() -> MutexGuard<'static, ()> {
-        ENV_LOCK.get_or_init(|| Mutex::new(())).lock().await
+    /// Acquires an exclusive lock for async unit tests that mutate process-wide environment
+    /// variables or global test toggles (e.g. `RUSTY_GRID_WIRE_CODEC`).
+    pub(crate) async fn lock_async() -> RwLockWriteGuard<'static, ()> {
+        ENV_LOCK.get_or_init(|| RwLock::new(())).write().await
     }
 
-    /// Serializes synchronous unit tests that read or mutate process-wide environment variables.
+    /// Acquires a shared read lock for async unit tests that depend on process-wide environment
+    /// variables (e.g. `connect_master` reading `RUSTY_GRID_WIRE_CODEC`) without mutating them,
+    /// allowing read-only tests to run in parallel while excluding concurrent mutators (`TEST-110`).
+    pub(crate) async fn lock_read_async() -> RwLockReadGuard<'static, ()> {
+        ENV_LOCK.get_or_init(|| RwLock::new(())).read().await
+    }
+
+    /// Acquires an exclusive lock for synchronous unit tests that mutate process-wide environment
+    /// variables.
     ///
     /// Call only outside an active Tokio runtime; async tests must use [`lock_async`].
-    pub(crate) fn lock_blocking() -> MutexGuard<'static, ()> {
-        ENV_LOCK.get_or_init(|| Mutex::new(())).blocking_lock()
+    pub(crate) fn lock_blocking() -> RwLockWriteGuard<'static, ()> {
+        ENV_LOCK.get_or_init(|| RwLock::new(())).blocking_write()
     }
 
     /// Sets or removes a process-wide environment variable and restores its previous value on drop.

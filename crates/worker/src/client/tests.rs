@@ -4867,3 +4867,238 @@ async fn sync_and_evaluate_limits_consumes_cached_cpu_sample_once() {
         "each new CPU poll must be recorded once"
     );
 }
+
+#[tokio::test]
+async fn bug53_cancel_then_immediate_reassign_waits_for_sandbox_lock_release() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sandbox_base = tmp.path().join("sandboxes");
+    std::fs::create_dir_all(&sandbox_base).expect("create sandbox base");
+
+    let client = WorkerClient::new(
+        WorkerConfig::new("127.0.0.1:0")
+            .with_no_battery(true)
+            .with_no_gpu(true)
+            .with_no_blender(true)
+            .with_no_cuda(true)
+            .with_redirection_portal(false)
+            .with_sandbox_base_dir(sandbox_base.clone()),
+    );
+
+    let task = Task::new(
+        rusty_grid_core::task::TaskSpec::Command {
+            program: if cfg!(windows) { "cmd" } else { "sh" }.into(),
+            args: if cfg!(windows) {
+                vec!["/C".into(), "echo BUG53_OK".into()]
+            } else {
+                vec!["-c".into(), "echo BUG53_OK".into()]
+            },
+            env: Default::default(),
+            working_dir: None,
+            stdin: None,
+        },
+        rusty_grid_core::task::TaskRequirements::default(),
+    );
+    let task_id = task.id;
+
+    // Simulate an active attempt holding a real Sandbox + OS lock file that takes ~120ms to
+    // tear down its child process and drop the sandbox after receiving CancelTask.
+    let sandbox = crate::sandbox::Sandbox::create(&client.runner.config().sandbox_config, task_id)
+        .await
+        .expect("initial sandbox create");
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<String>();
+    let suppress_result = Arc::new(AtomicBool::new(false));
+    let join = tokio::spawn(async move {
+        let _sandbox = sandbox;
+        let _ = cancel_rx.await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        // `_sandbox` drops here, releasing `.locks/<task_id>.lock` and removing `<task_id>`.
+    });
+    let abort_handle = join.abort_handle();
+    client.active_task_table.write().await.insert(
+        task_id,
+        TaskExecutionHandle {
+            task_id,
+            cancel_tx: Some(cancel_tx),
+            abort_handle,
+            child_pid: Arc::new(AtomicU32::new(0)),
+            started_at_epoch_sec: 0,
+            attempt: 1,
+            suppress_result,
+            join: Some(join),
+        },
+    );
+
+    // Master sends CancelTask("Task is no longer assigned to this worker") immediately followed
+    // by re-assigning the same task_id (reproduces the 16:43 reconnect/sleep frame order).
+    client
+        .handle_cancel_task(
+            task_id,
+            Some("Task is no longer assigned to this worker".to_string()),
+        )
+        .await;
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    client.handle_assign_task(task, tx).await;
+
+    let mut final_result = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
+            Ok(Some(WorkerMessage::TaskResult {
+                exit_code,
+                stdout,
+                stderr,
+                error,
+                ..
+            })) => {
+                final_result = Some((exit_code, stdout, stderr, error));
+                break;
+            }
+            Ok(Some(_)) => continue,
+            _ => break,
+        }
+    }
+    let (exit_code, stdout, stderr, error) =
+        final_result.expect("expected TaskResult for re-assigned task");
+    let stdout_s = String::from_utf8_lossy(&stdout.0);
+    let stderr_s = String::from_utf8_lossy(&stderr.0);
+    assert_eq!(
+        exit_code, 0,
+        "BUG-53(a): re-assigned task must wait for cancelled run's sandbox teardown instead of failing with AlreadyExists; stderr={stderr_s:?} err={error:?}"
+    );
+    assert!(
+        stdout_s.contains("BUG53_OK"),
+        "expected BUG53_OK in stdout, got {stdout_s:?}"
+    );
+}
+
+#[tokio::test]
+async fn bug53_stale_assignment_cancel_for_finished_task_does_not_block_reassign() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sandbox_base = tmp.path().join("sandboxes");
+    std::fs::create_dir_all(&sandbox_base).expect("create sandbox base");
+
+    let client = WorkerClient::new(
+        WorkerConfig::new("127.0.0.1:0")
+            .with_no_battery(true)
+            .with_no_gpu(true)
+            .with_no_blender(true)
+            .with_no_cuda(true)
+            .with_redirection_portal(false)
+            .with_sandbox_base_dir(sandbox_base),
+    );
+
+    let task = Task::new(
+        rusty_grid_core::task::TaskSpec::Command {
+            program: if cfg!(windows) { "cmd" } else { "sh" }.into(),
+            args: if cfg!(windows) {
+                vec!["/C".into(), "echo BUG53_STALE_OK".into()]
+            } else {
+                vec!["-c".into(), "echo BUG53_STALE_OK".into()]
+            },
+            env: Default::default(),
+            working_dir: None,
+            stdin: None,
+        },
+        rusty_grid_core::task::TaskRequirements::default(),
+    );
+    let task_id = task.id;
+
+    // A stale-assignment eviction arriving after the previous attempt already exited must NOT
+    // poison `cancelled_unseen` and reject the master's subsequent re-assignment.
+    client
+        .handle_cancel_task(
+            task_id,
+            Some("Task is no longer assigned to this worker".to_string()),
+        )
+        .await;
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    client.handle_assign_task(task, tx).await;
+
+    let mut final_result = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
+            Ok(Some(WorkerMessage::TaskResult {
+                exit_code,
+                stdout,
+                error,
+                ..
+            })) => {
+                final_result = Some((exit_code, stdout, error));
+                break;
+            }
+            Ok(Some(_)) => continue,
+            _ => break,
+        }
+    }
+    let (exit_code, stdout, error) =
+        final_result.expect("expected TaskResult for re-assigned task");
+    let stdout_s = String::from_utf8_lossy(&stdout.0);
+    assert_eq!(
+        exit_code, 0,
+        "BUG-53(a): stale-assignment cancel must not block subsequent AssignTask; err={error:?}"
+    );
+    assert!(
+        stdout_s.contains("BUG53_STALE_OK"),
+        "expected BUG53_STALE_OK in stdout, got {stdout_s:?}"
+    );
+}
+
+#[tokio::test]
+async fn bug53_prestart_sandbox_already_exists_is_retryable_worker_refusal() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sandbox_base = tmp.path().join("sandboxes");
+    std::fs::create_dir_all(&sandbox_base).expect("create sandbox base");
+
+    let cfg = crate::runner::RunnerConfig {
+        sandbox_config: crate::sandbox::SandboxConfig::new(sandbox_base.clone()),
+        ..Default::default()
+    };
+    let runner = crate::runner::TaskRunner::new(
+        Uuid::new_v4(),
+        rusty_grid_core::capabilities::WorkerCapabilities::default(),
+        cfg,
+    );
+
+    let task = Task::new(
+        rusty_grid_core::task::TaskSpec::Command {
+            program: if cfg!(windows) { "cmd" } else { "sh" }.into(),
+            args: if cfg!(windows) {
+                vec!["/C".into(), "echo NEVER_STARTED".into()]
+            } else {
+                vec!["-c".into(), "echo NEVER_STARTED".into()]
+            },
+            env: Default::default(),
+            working_dir: None,
+            stdin: None,
+        },
+        rusty_grid_core::task::TaskRequirements::default(),
+    );
+
+    // Hold the sandbox directory + lock so `Sandbox::create` returns `SandboxError::AlreadyExists`.
+    let _held = crate::sandbox::Sandbox::create(&runner.config().sandbox_config, task.id)
+        .await
+        .expect("hold sandbox");
+
+    let res = runner.execute_task(&task, None, None).await;
+    assert_eq!(
+        res.execution_time_ms, 0,
+        "BUG-53(c): pre-start sandbox refusal must report execution_time_ms=0 so master classifies it as a worker refusal"
+    );
+    assert!(
+        res.stdout.0.is_empty(),
+        "pre-start refusal must have empty stdout"
+    );
+    let err_lower = res.error.as_deref().unwrap_or("").to_ascii_lowercase();
+    assert!(
+        err_lower.contains("rejected by worker"),
+        "BUG-53(c): SandboxError::AlreadyExists must produce a retryable worker refusal, got {:?}",
+        res.error
+    );
+    assert!(
+        rusty_grid_master::is_worker_rejection(&res),
+        "BUG-53(c): master classify_worker_rejection must classify SandboxError::AlreadyExists as retryable worker refusal"
+    );
+}
