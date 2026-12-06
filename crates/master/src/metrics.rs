@@ -789,4 +789,130 @@ mod tests {
             snap.sum_secs
         );
     }
+
+    #[test]
+    fn histogram_handles_non_positive_non_finite_bounds_and_exact_edges() {
+        static BOUNDS: &[f64] = &[-1.0, f64::NAN, 0.01, 0.1];
+        let h = Histogram::new(BOUNDS);
+        // Zero duration fits the sanitized 0-ns slot (index 0).
+        h.observe(Duration::ZERO);
+        // Exact upper bound (10 ms == 0.01s) lands in index 2 (inclusive <=).
+        h.observe(Duration::from_millis(10));
+        // 1 ns past 10 ms lands in index 3 (0.1s).
+        h.observe(Duration::from_nanos(10_000_001));
+        // Past last bound lands in overflow index 4.
+        h.observe(Duration::from_secs(1));
+
+        let snap = h.snapshot();
+        assert_eq!(snap.count, 4);
+        assert_eq!(snap.bucket_counts, vec![1, 0, 1, 1, 1]);
+    }
+
+    #[test]
+    fn task_rate_window_ignores_stale_epochs_clamps_subsecond_and_expires_at_60s() {
+        let start = Instant::now();
+        let w = TaskRateWindow::with_started_at(start);
+        assert_eq!(w.started_at(), start);
+        assert_eq!(w.rate_per_sec_at(start), 0.0);
+
+        // Sub-second elapsed clamps denominator to 1.0s.
+        w.record_at(start + Duration::from_millis(100));
+        w.record_at(start + Duration::from_millis(200));
+        let r_sub = w.rate_per_sec_at(start + Duration::from_millis(250));
+        assert!((r_sub - 2.0).abs() < 1e-6, "got {r_sub}");
+
+        // Exact 59s elapsed still includes second-0 slot (cur_epoch - epoch == 59 < 60).
+        let r59 = w.rate_per_sec_at(start + Duration::from_secs(59));
+        assert!((r59 - (2.0 / 59.0)).abs() < 1e-6, "got {r59}");
+
+        // Exact 60s elapsed excludes second-0 slot (cur_epoch - epoch == 60).
+        let r60 = w.rate_per_sec_at(start + Duration::from_secs(60));
+        assert_eq!(r60, 0.0, "second-0 slot must expire at exactly +60s");
+
+        // Advance slot 0 to epoch 61 (+60s), then attempt an out-of-order stale write at second 0.
+        w.record_at(start + Duration::from_secs(60));
+        w.record_at(start); // stale epoch must be ignored without overwriting slot 0
+        let r_after_stale = w.rate_per_sec_at(start + Duration::from_secs(60));
+        assert!(
+            (r_after_stale - (1.0 / 60.0)).abs() < 1e-6,
+            "stale write must not alter advanced ring slot, got {r_after_stale}"
+        );
+    }
+
+    #[test]
+    fn queue_metrics_counts_only_terminal_states_and_routes_failed_cancelled() {
+        let qm = QueueMetrics::new();
+        qm.record_terminal(TaskState::Queued);
+        qm.record_terminal(TaskState::Scheduled);
+        qm.record_terminal(TaskState::Running);
+        qm.record_terminal(TaskState::Retrying);
+        let snap0 = qm.snapshot();
+        assert_eq!(snap0.completed_total, 0);
+        assert_eq!(snap0.failed_total, 0);
+        assert_eq!(snap0.cancelled_total, 0);
+
+        qm.record_terminal(TaskState::Failed);
+        qm.record_terminal(TaskState::Failed);
+        qm.record_terminal(TaskState::Cancelled);
+        let snap1 = qm.snapshot();
+        assert_eq!(snap1.completed_total, 0);
+        assert_eq!(snap1.failed_total, 2);
+        assert_eq!(snap1.cancelled_total, 1);
+    }
+
+    #[test]
+    fn worker_metric_sample_and_other_link_series_and_store_error_override() {
+        let mut caps =
+            rusty_grid_core::WorkerCapabilities::new("edge-worker", 4, 8192, false, false, None);
+        caps.tags = vec!["link:custom-tunnel".into()];
+        let info = WorkerInfo {
+            worker_id: uuid::Uuid::new_v4(),
+            session_id: 1,
+            capabilities: caps,
+            status: WorkerStatus::Disconnected,
+            active_tasks: 0,
+            last_heartbeat_timestamp: 0,
+            registered_timestamp: 0,
+            remote_addr: "127.0.0.1:5000".parse().unwrap(),
+            cpu_usage_pct: 0.0,
+            ram_available_mb: 8192,
+            features: rusty_grid_core::protocol::ProtocolCapabilities::empty(),
+            mobile_status: None,
+            paused: false,
+            gpu_paused: false,
+        };
+
+        let inferred = WorkerMetricSample::from_worker_info(&info, None);
+        assert_eq!(inferred.status, WorkerStatus::Disconnected);
+        assert_eq!(inferred.link, WorkerLinkKind::Other);
+
+        let overridden =
+            WorkerMetricSample::from_worker_info(&info, Some(WorkerLinkKind::QuicDirect));
+        assert_eq!(overridden.link, WorkerLinkKind::QuicDirect);
+
+        let qsnap = QueueMetrics::new().snapshot();
+        let stats = QueueStats {
+            store_error: Some("disk full".into()),
+            ..Default::default()
+        };
+        let store = StoreMetricsSnapshot::default(); // configured=false, healthy=true
+
+        // Without any `Other` worker, `link="other"` must be omitted completely.
+        let no_other = render_prometheus_metrics(&stats, &qsnap, &[overridden], None, &store);
+        assert!(!no_other.contains("link=\"other\""));
+        assert!(
+            no_other.contains("oxideswarm_workers{state=\"disconnected\",link=\"quic_direct\"} 1")
+        );
+        assert!(no_other.contains("oxideswarm_blob_store_objects 0"));
+        assert!(no_other.contains("oxideswarm_store_configured 0"));
+        assert!(
+            no_other.contains("oxideswarm_store_healthy 0"),
+            "queue store_error must force oxideswarm_store_healthy to 0 even when store.healthy=true"
+        );
+
+        // With an `Other` worker, `link="other"` series is emitted for all statuses.
+        let with_other = render_prometheus_metrics(&stats, &qsnap, &[inferred], None, &store);
+        assert!(with_other.contains("oxideswarm_workers{state=\"disconnected\",link=\"other\"} 1"));
+        assert!(with_other.contains("oxideswarm_workers{state=\"connected\",link=\"other\"} 0"));
+    }
 }
