@@ -520,4 +520,153 @@ mod tests {
         let found = store.lookup(None, None).await.unwrap();
         assert_eq!(found.cluster_addr, "127.0.0.1:8088");
     }
+
+    #[test]
+    fn test_is_routable_or_loopback_cluster_addr_filters_invalid_and_special_ips() {
+        assert!(is_routable_or_loopback_cluster_addr("127.0.0.1:8088"));
+        assert!(is_routable_or_loopback_cluster_addr("[::1]:8088"));
+        assert!(is_routable_or_loopback_cluster_addr("192.168.1.5:18088"));
+        assert!(is_routable_or_loopback_cluster_addr("master.local:8088"));
+
+        assert!(!is_routable_or_loopback_cluster_addr("0.0.0.0:8088"));
+        assert!(!is_routable_or_loopback_cluster_addr("[::]:8088"));
+        assert!(!is_routable_or_loopback_cluster_addr("224.0.0.1:8088"));
+        assert!(!is_routable_or_loopback_cluster_addr(
+            "255.255.255.255:8088"
+        ));
+        assert!(!is_routable_or_loopback_cluster_addr("no-port-here"));
+    }
+
+    #[tokio::test]
+    async fn test_store_validation_cluster_secret_mode_renewal_and_expiry_sweep() {
+        let sec = secret(0x55);
+        let wrong_sec = secret(0x66);
+        let store = KeyedRendezvousStore::new(KeyedRendezvousConfig {
+            max_leases: 1,
+            max_ttl_secs: 120,
+            allow_unsigned: false,
+            cluster_secret: Some(sec.clone()),
+        });
+        assert!(store.is_empty().await);
+        assert_eq!(store.len().await, 0);
+        assert_eq!(store.config().max_leases, 1);
+        assert_eq!(
+            KeyedRendezvousStore::read_auth_header_name(),
+            RENDEZVOUS_READ_AUTH_HEADER
+        );
+
+        // Wrong service name -> 400
+        let mut bad_svc = signed_lease(&sec, "127.0.0.1:8088", None, 60);
+        bad_svc.service = "Wrong".into();
+        assert_eq!(store.register(bad_svc).await.unwrap_err().0, 400);
+
+        // Unroutable cluster_addr -> 400
+        let bad_addr = signed_lease(&sec, "0.0.0.0:8088", None, 60);
+        assert_eq!(store.register(bad_addr).await.unwrap_err().0, 400);
+
+        // Invalid web_ui_url -> 400
+        let mut bad_url = signed_lease(&sec, "127.0.0.1:8088", None, 60);
+        bad_url.web_ui_url = "ftp://127.0.0.1:8080".into();
+        assert_eq!(store.register(bad_url).await.unwrap_err().0, 400);
+
+        // Zero TTL -> 400
+        let zero_ttl = signed_lease(&sec, "127.0.0.1:8088", None, 0);
+        assert_eq!(store.register(zero_ttl).await.unwrap_err().0, 400);
+
+        // Invalid lease_key -> 400
+        let mut bad_key = signed_lease(&sec, "127.0.0.1:8088", None, 60);
+        bad_key.lease_key = Some("not valid key!".into());
+        assert_eq!(store.register(bad_key).await.unwrap_err().0, 400);
+
+        // Wrong cluster secret HMAC -> 401
+        let wrong_hmac = signed_lease(&wrong_sec, "127.0.0.1:8088", None, 60);
+        assert_eq!(store.register(wrong_hmac).await.unwrap_err().0, 401);
+
+        // Valid cluster secret lease registers and supports renewal at max_leases == 1.
+        let lease1 = signed_lease(&sec, "127.0.0.1:8088", Some("t1"), 60);
+        store.register(lease1).await.unwrap();
+        assert_eq!(store.len().await, 1);
+        let lease2 = signed_lease(&sec, "127.0.0.1:9099", Some("t2"), 60);
+        store.register(lease2).await.unwrap();
+        assert_eq!(store.len().await, 1);
+
+        // Invalid lookup key -> 400; missing key falls back to derived key from cluster_secret.
+        assert_eq!(store.lookup(Some("bad key!"), None).await, Err(400));
+        let key_hex = derive_rendezvous_key(&sec);
+        let auth = sign_rendezvous_read_auth(&sec, &key_hex, crate::now_utc_secs());
+        let found = store.lookup(None, Some(&auth)).await.unwrap();
+        assert_eq!(found.cluster_addr, "127.0.0.1:9099");
+
+        // Force lease expiry and confirm lookup sweeps the expired slot and returns 404.
+        {
+            let mut guard = store.leases.write().await;
+            if let Some(entry) = guard.get_mut(&key_hex) {
+                entry.timestamp = 1;
+            }
+        }
+        assert_eq!(store.lookup(None, Some(&auth)).await, Err(404));
+        assert!(store.is_empty().await);
+
+        // Unsigned store rejects expired or far-future timestamps with 400, and keyless lookup
+        // without allow_unsigned/cluster_secret returns 404.
+        let strict_store = KeyedRendezvousStore::new(KeyedRendezvousConfig::default());
+        assert_eq!(strict_store.lookup(None, None).await, Err(404));
+
+        let open_store = KeyedRendezvousStore::new(KeyedRendezvousConfig {
+            allow_unsigned: true,
+            ..Default::default()
+        });
+        let mut stale = RendezvousLease::new("127.0.0.1:8088", "", "m", None, 0, 60);
+        stale.timestamp = 1;
+        assert_eq!(open_store.register(stale).await.unwrap_err().0, 400);
+    }
+
+    #[cfg(feature = "dashboard")]
+    #[tokio::test]
+    async fn test_spawn_rendezvous_server_roundtrip_auth_and_shutdown() {
+        let handle = spawn_rendezvous_server(
+            "127.0.0.1:0".parse().unwrap(),
+            KeyedRendezvousConfig::default(),
+        )
+        .await
+        .expect("spawn standalone rendezvous server");
+        let addr = handle.local_addr();
+
+        let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let sec = secret(0x77);
+        let key_hex = derive_rendezvous_key(&sec);
+        let lease = signed_lease(&sec, "10.0.0.7:8088", Some("ticket-77"), 60);
+
+        let reg_resp = client
+            .post(format!("http://{addr}/api/rendezvous/register"))
+            .json(&lease)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reg_resp.status(), reqwest::StatusCode::OK);
+
+        // Unauthenticated GET returns 401.
+        let unauth = client
+            .get(format!("http://{addr}/api/rendezvous/master?key={key_hex}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // Authenticated GET returns 200 with the stored lease.
+        let auth_hdr = sign_rendezvous_read_auth(&sec, &key_hex, crate::now_utc_secs());
+        let ok_resp = client
+            .get(format!("http://{addr}/api/rendezvous/master?key={key_hex}"))
+            .header(RENDEZVOUS_READ_AUTH_HEADER, auth_hdr)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), reqwest::StatusCode::OK);
+        let got: RendezvousLease = ok_resp.json().await.unwrap();
+        assert_eq!(got.cluster_addr, "10.0.0.7:8088");
+        assert_eq!(got.p2p_ticket.as_deref(), Some("ticket-77"));
+
+        handle.shutdown().await;
+    }
 }
