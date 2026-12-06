@@ -2137,4 +2137,252 @@ mod tests {
             "dropping download_outputs mid-transfer must remove open .part files: {leftover:?}"
         );
     }
+
+    #[test]
+    fn default_input_and_workspace_byte_limits_match_documented_sizes() {
+        assert_eq!(DEFAULT_MAX_INPUT_BYTES, 268_435_456);
+        assert_eq!(DEFAULT_WORKSPACE_MAX_BYTES, 2_147_483_648);
+        assert_eq!(InputLimits::default().max_bytes, 268_435_456);
+        assert_eq!(WorkspaceLimits::default().max_bytes, 2_147_483_648);
+    }
+
+    #[test]
+    fn file_fingerprint_detects_inode_and_size_changes_and_has_blob_distinguishes_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.bin");
+        let b = dir.path().join("b.bin");
+        std::fs::write(&a, b"12345").unwrap();
+        std::fs::write(&b, b"12345").unwrap();
+
+        let meta_a = std::fs::metadata(&a).unwrap();
+        let meta_b = std::fs::metadata(&b).unwrap();
+        let fp_a = FileFingerprint::from_metadata(&meta_a, false);
+        assert!(fp_a.matches(&meta_a));
+        #[cfg(unix)]
+        {
+            assert!(
+                !fp_a.matches(&meta_b),
+                "different inode on same device must not match"
+            );
+            let mut diff_dev = fp_a.clone();
+            diff_dev.dev = diff_dev.dev.wrapping_add(1);
+            assert!(
+                !diff_dev.matches(&meta_a),
+                "different dev with identical ino/len/mtime must not match"
+            );
+            let mut diff_ino = fp_a.clone();
+            diff_ino.ino = diff_ino.ino.wrapping_add(1);
+            assert!(
+                !diff_ino.matches(&meta_a),
+                "different ino with identical dev/len/mtime must not match"
+            );
+        }
+
+        // Single-field length and mtime mismatches must each independently invalidate match.
+        let mut diff_len = fp_a.clone();
+        diff_len.len = diff_len.len.wrapping_add(1);
+        assert!(
+            !diff_len.matches(&meta_a),
+            "different length with identical mtime must not match"
+        );
+        let mut diff_mtime = fp_a.clone();
+        diff_mtime.modified = Some(std::time::UNIX_EPOCH);
+        assert!(
+            !diff_mtime.matches(&meta_a),
+            "different mtime with identical length must not match"
+        );
+
+        // Overwrite `a` in place with a different length (same inode on Unix).
+        std::fs::write(&a, b"123456789").unwrap();
+        let meta_a2 = std::fs::metadata(&a).unwrap();
+        assert!(
+            !fp_a.matches(&meta_a2),
+            "length change must invalidate match"
+        );
+
+        // Verify `PreparedInputs::has_blob` returns true only for staged blobs.
+        let prepared = scan_inputs(&[a.to_string_lossy().into_owned()]).unwrap();
+        assert!(prepared.has_blob(&BlobId::of(b"123456789")));
+        assert!(!prepared.has_blob(&BlobId::of(b"never-staged")));
+    }
+
+    #[test]
+    fn default_destination_rejects_invalid_last_component_for_files() {
+        // Backslash in filename is rejected by `validate_blob_path` on Unix and triggers fallback.
+        let bad = Path::new("/abs/dir/bad\\name");
+        assert!(default_destination(bad, false).is_err());
+        assert_eq!(default_destination(bad, true).unwrap(), SANDBOX_ROOT);
+    }
+
+    #[test]
+    fn input_and_workspace_limits_accept_exact_byte_boundary_and_reject_one_byte_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("exact.bin");
+        std::fs::write(&f, b"0123456789").unwrap(); // 10 bytes
+
+        let exact = InputLimits {
+            max_files: 1,
+            max_bytes: 10,
+        };
+        let ok = scan_input_paths_with_limits(&[(f.clone(), None)], exact).unwrap();
+        assert_eq!(ok.bytes, 10);
+
+        let too_small = InputLimits {
+            max_files: 1,
+            max_bytes: 9,
+        };
+        assert!(scan_input_paths_with_limits(&[(f, None)], too_small).is_err());
+
+        // Workspace scan exact byte boundary (10 bytes == max_bytes).
+        let ws_dir = tempfile::tempdir().unwrap();
+        std::fs::write(ws_dir.path().join("a.txt"), b"12345").unwrap();
+        std::fs::write(ws_dir.path().join("b.txt"), b"67890").unwrap();
+        let ws_ok = scan_workspace_source(
+            ws_dir.path(),
+            WorkspaceLimits {
+                max_files: 2,
+                max_bytes: 10,
+            },
+        )
+        .unwrap();
+        assert_eq!(ws_ok.prepared.bytes, 10);
+        assert!(scan_workspace_source(
+            ws_dir.path(),
+            WorkspaceLimits {
+                max_files: 2,
+                max_bytes: 9,
+            },
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn prepare_destination_handles_existing_dir_and_rejects_file_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        // Pre-existing regular directory along parent path must be accepted cleanly.
+        let sub = dir.path().join("existing_sub");
+        std::fs::create_dir(&sub).unwrap();
+        let ok_target = prepare_destination(dir.path(), "existing_sub/out.bin").unwrap();
+        assert_eq!(ok_target, sub.join("out.bin"));
+
+        // Pre-existing regular file along parent path must fail.
+        let file_parent = dir.path().join("file_parent");
+        std::fs::write(&file_parent, b"not-a-dir").unwrap();
+        let err = prepare_destination(dir.path(), "file_parent/out.bin").unwrap_err();
+        assert!(err.contains("not a directory"), "{err}");
+
+        // Root itself being a regular file triggers non-NotFound error on symlink_metadata.
+        let err_root = prepare_destination(&file_parent, "a/b.bin").unwrap_err();
+        assert!(err_root.contains("output 'a/b.bin'"), "{err_root}");
+    }
+
+    #[tokio::test]
+    async fn download_outputs_accepts_existing_dir_and_rejects_regular_file_dest_dir() {
+        struct EmptyChannel;
+        impl BlobChannel for EmptyChannel {
+            async fn call(&self, _request: BlobRequest) -> Result<BlobReply, BlobError> {
+                unreachable!("no blobs requested")
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let file_dest = dir.path().join("not_a_dir");
+        std::fs::write(&file_dest, b"x").unwrap();
+        let err = download_outputs(&EmptyChannel, &[], &file_dest)
+            .await
+            .unwrap_err();
+        assert!(err.contains("not a directory"), "{err}");
+
+        let real_dir = dir.path().join("real_dir");
+        std::fs::create_dir(&real_dir).unwrap();
+        let res = download_outputs(&EmptyChannel, &[], &real_dir)
+            .await
+            .expect("existing directory must succeed");
+        assert!(res.is_empty());
+    }
+
+    #[tokio::test]
+    async fn blob_connection_roundtrips_breaks_on_eof_aborts_on_drop_and_send_guard_arms() {
+        // 1. Happy roundtrip through `BlobConnection` + `run_blob_reader`, then EOF triggers `break_with`.
+        let (c, s) = tokio::io::duplex(8192);
+        let conn = BlobConnection::new(MessageTransport::new(GridStream::Mock(c)));
+        let mut srv = MessageTransport::new(GridStream::Mock(s));
+        let want_id = BlobId::of(b"probe");
+
+        let server_task = tokio::spawn(async move {
+            let ClientMessage::BlobRequest { request } = srv.recv_msg().await.unwrap().unwrap()
+            else {
+                panic!("expected BlobRequest");
+            };
+            let BlobRequest::Missing { ids } = request else {
+                panic!("expected Missing");
+            };
+            srv.send_msg(&ClientResponse::BlobReply {
+                reply: BlobReply::Missing { ids },
+            })
+            .await
+            .unwrap();
+            // Wait for the second request, then drop server stream without replying (triggers EOF).
+            let _: Option<ClientMessage> = srv.recv_msg().await.unwrap();
+            drop(srv);
+        });
+
+        let reply = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            conn.call(BlobRequest::Missing { ids: vec![want_id] }),
+        )
+        .await
+        .expect("first blob call must not hang")
+        .expect("first blob call should succeed");
+        assert_eq!(reply, BlobReply::Missing { ids: vec![want_id] });
+
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            conn.call(BlobRequest::Missing { ids: vec![want_id] }),
+        )
+        .await
+        .expect("EOF must wake pending blob call via break_with")
+        .unwrap_err();
+        assert!(matches!(err, BlobError::Transport(_)), "{err:?}");
+        server_task.await.unwrap();
+
+        // Subsequent call must observe `pipeline.broken` set by `break_with`.
+        let err2 = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            conn.call(BlobRequest::Missing { ids: vec![want_id] }),
+        )
+        .await
+        .expect("subsequent call on broken pipeline must fail promptly")
+        .unwrap_err();
+        assert!(matches!(err2, BlobError::Transport(_)), "{err2:?}");
+
+        // 2. `close()` shuts down cleanly; `Drop` aborts reader task.
+        conn.close().await;
+
+        let (c2, s2) = tokio::io::duplex(4096);
+        let conn2 = BlobConnection::new(MessageTransport::new(GridStream::Mock(c2)));
+        let mut srv2 = MessageTransport::new(GridStream::Mock(s2));
+        drop(conn2);
+        // Once `conn2` is dropped, reader + writer halves drop so server sees EOF promptly.
+        let eof = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            srv2.recv_msg::<ClientMessage>(),
+        )
+        .await
+        .expect("server must observe EOF after BlobConnection drop");
+        assert!(matches!(eof, Ok(None) | Err(_)));
+
+        // 3. `SendGuard::drop` breaks pipeline when dropped while armed.
+        let p = SharedPipeline::default();
+        {
+            let _guard = SendGuard {
+                pipeline: &p,
+                armed: true,
+            };
+        }
+        assert!(
+            lock_pipeline(&p).broken.is_some(),
+            "armed SendGuard::drop must mark pipeline broken"
+        );
+    }
 }
