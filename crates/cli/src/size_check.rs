@@ -9,10 +9,18 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use rusty_grid_core::mode::{ModeExecutionResult, WorkflowMode};
+
+/// Maximum directory nesting depth scanned by [`measure_workspace`].
+const MAX_WALK_DEPTH: usize = 64;
+/// Maximum `.rs` file size read when counting production lines (16 MiB).
+const MAX_SOURCE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum allowlist file size read by [`run_size_check`] (1 MiB).
+const MAX_ALLOWLIST_BYTES: u64 = 1024 * 1024;
 
 /// A file whose production part is longer than this fails unless it is allowlisted.
 pub const MAX_PRODUCTION_LINES: usize = 3000;
@@ -118,7 +126,52 @@ pub fn evaluate(measured: &[(String, usize)], allowlist: &BTreeMap<String, usize
     report
 }
 
-fn walk(dir: &Path, root: &Path, out: &mut Vec<(String, usize)>) {
+fn is_link_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn read_bounded_utf8(path: &Path, max_bytes: u64) -> io::Result<String> {
+    let meta = fs::symlink_metadata(path)?;
+    if is_link_or_reparse(&meta) || !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("not a plain regular file: {}", path.display()),
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file {} exceeds {} byte limit", path.display(), max_bytes),
+        ));
+    }
+    let file = fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file {} exceeded {} byte limit", path.display(), max_bytes),
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+fn walk(dir: &Path, root: &Path, depth: usize, out: &mut Vec<(String, usize)>) {
+    if depth > MAX_WALK_DEPTH {
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -131,18 +184,24 @@ fn walk(dir: &Path, root: &Path, out: &mut Vec<(String, usize)>) {
         if ty.is_symlink() {
             continue;
         }
-        if ty.is_dir() {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if is_link_or_reparse(&meta) {
+            continue;
+        }
+        if meta.is_dir() {
             if name.starts_with('.') || SKIPPED_DIRS.contains(&name.as_str()) {
                 continue;
             }
-            walk(&path, root, out);
-        } else if name.ends_with(".rs") {
+            walk(&path, root, depth + 1, out);
+        } else if meta.is_file() && name.ends_with(".rs") {
             let rel: PathBuf = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
             let rel = rel.to_string_lossy().replace('\\', "/");
             if is_test_only_file(&rel) {
                 continue;
             }
-            if let Ok(src) = fs::read_to_string(&path) {
+            if let Ok(src) = read_bounded_utf8(&path, MAX_SOURCE_FILE_BYTES) {
                 out.push((rel, production_lines(&src)));
             }
         }
@@ -153,7 +212,7 @@ fn walk(dir: &Path, root: &Path, out: &mut Vec<(String, usize)>) {
 /// `node_modules/` and hidden directories).
 pub fn measure_workspace(root: &Path) -> Vec<(String, usize)> {
     let mut out = Vec::new();
-    walk(root, root, &mut out);
+    walk(root, root, 0, &mut out);
     out
 }
 
@@ -162,18 +221,19 @@ pub fn run_size_check(workspace_root: &Path) -> ModeExecutionResult {
     let start = Instant::now();
     let mut res = ModeExecutionResult::new(WorkflowMode::Test, "size");
 
-    let allowlist = match fs::read_to_string(workspace_root.join(ALLOWLIST_PATH))
-        .map_err(|e| format!("cannot read {ALLOWLIST_PATH}: {e}"))
-        .and_then(|t| parse_allowlist(&t))
-    {
-        Ok(a) => a,
-        Err(e) => {
-            res.exit_code = Some(1);
-            res.stderr = format!("{e}\n");
-            res.duration_ms = start.elapsed().as_millis() as u64;
-            return res;
-        }
-    };
+    let allowlist =
+        match read_bounded_utf8(&workspace_root.join(ALLOWLIST_PATH), MAX_ALLOWLIST_BYTES)
+            .map_err(|e| format!("cannot read {ALLOWLIST_PATH}: {e}"))
+            .and_then(|t| parse_allowlist(&t))
+        {
+            Ok(a) => a,
+            Err(e) => {
+                res.exit_code = Some(1);
+                res.stderr = format!("{e}\n");
+                res.duration_ms = start.elapsed().as_millis() as u64;
+                return res;
+            }
+        };
 
     let mut measured = measure_workspace(workspace_root);
     measured.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -302,5 +362,40 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let res = run_size_check(&root);
         assert!(res.success, "{}\n{}", res.stdout, res.stderr);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn measure_workspace_skips_windows_junction_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("escaped.rs"), "fn a() {}\n").unwrap();
+
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("inside.rs"), "fn b() {}\n").unwrap();
+        let junc = ws.join("linked");
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junc.display().to_string(),
+                &outside.display().to_string(),
+            ])
+            .status()
+            .expect("mklink /J");
+        assert!(status.success(), "mklink /J failed");
+
+        let measured = measure_workspace(&ws);
+        assert!(
+            measured.iter().any(|(p, _)| p == "inside.rs"),
+            "expected inside.rs to be measured, got: {measured:?}"
+        );
+        assert!(
+            !measured.iter().any(|(p, _)| p.contains("escaped.rs")),
+            "measure_workspace must not traverse Windows junction into outside dir, got: {measured:?}"
+        );
     }
 }

@@ -386,9 +386,9 @@ fn validate_junit_out_path(path: &Path) -> Result<(), String> {
         ));
     }
     if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
+        if junit::is_symlink_or_reparse_point(&meta) {
             return Err(format!(
-                "--junit-out '{}': path is a symbolic link, which is refused",
+                "--junit-out '{}': path is a symbolic link or reparse point, which is refused",
                 path.display()
             ));
         }
@@ -421,9 +421,9 @@ fn validate_junit_out_path(path: &Path) -> Result<(), String> {
                 match std::fs::symlink_metadata(&cur) {
                     Ok(meta) => {
                         let is_macos_root_alias = is_macos_root_alias_path(&cur);
-                        if meta.file_type().is_symlink() && !is_macos_root_alias {
+                        if junit::is_symlink_or_reparse_point(&meta) && !is_macos_root_alias {
                             return Err(format!(
-                                "--junit-out '{}': parent '{}' is a symbolic link, which is refused",
+                                "--junit-out '{}': parent '{}' is a symbolic link or reparse point, which is refused",
                                 path.display(),
                                 cur.display()
                             ));
@@ -477,9 +477,9 @@ fn validate_output_dir_path(path: &Path) -> Result<(), String> {
         match std::fs::symlink_metadata(&cur) {
             Ok(meta) => {
                 let is_macos_root_alias = is_macos_root_alias_path(&cur);
-                if meta.file_type().is_symlink() && !is_macos_root_alias {
+                if junit::is_symlink_or_reparse_point(&meta) && !is_macos_root_alias {
                     return Err(format!(
-                        "--output-dir '{}': path component '{}' is a symbolic link, which is refused",
+                        "--output-dir '{}': path component '{}' is a symbolic link or reparse point, which is refused",
                         path.display(),
                         cur.display()
                     ));
@@ -516,9 +516,9 @@ fn ensure_non_symlink_dir_segment(
         match std::fs::symlink_metadata(cur) {
             Ok(meta) => {
                 let is_macos_root_alias = is_macos_root_alias_path(cur);
-                if meta.file_type().is_symlink() && !is_macos_root_alias {
+                if junit::is_symlink_or_reparse_point(&meta) && !is_macos_root_alias {
                     return Err(format!(
-                        "{label} '{}': path component '{}' is a symbolic link, which is refused",
+                        "{label} '{}': path component '{}' is a symbolic link or reparse point, which is refused",
                         display_path.display(),
                         cur.display()
                     ));
@@ -541,7 +541,7 @@ fn ensure_non_symlink_dir_segment(
                             cur.display()
                         )
                     })?;
-                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                    if junit::is_symlink_or_reparse_point(&meta) || !meta.is_dir() {
                         return Err(format!(
                             "{label} '{}': '{}' is not a regular directory",
                             display_path.display(),
@@ -1357,6 +1357,7 @@ async fn run_shard_with_secret_inner(
     if any_outputs && (download_to_disk || args.junit_out.is_some()) {
         match BlobConnection::connect(&master_addr, secret.as_ref()).await {
             Ok(conn) => {
+                let mut junit_downloaded_bytes = 0u64;
                 for exec in &mut executions {
                     let Some(ref result) = exec.result else {
                         continue;
@@ -1386,6 +1387,18 @@ async fn run_shard_with_secret_inner(
                         let mut junit_dl_error: Option<String> = None;
                         for output in &result.outputs {
                             if blob_matches_junit(&output.path, &junit_patterns) {
+                                if let Err(budget_err) = junit::check_junit_blob_budget(
+                                    output.size,
+                                    &mut junit_downloaded_bytes,
+                                ) {
+                                    let msg = format!(
+                                        "Refused JUnit blob '{}': {budget_err}",
+                                        output.path
+                                    );
+                                    junit_dl_error.get_or_insert_with(|| msg.clone());
+                                    exec.download_error.get_or_insert(msg);
+                                    continue;
+                                }
                                 let mut buf = Vec::new();
                                 match download_blob(&conn, output.id, Some(output.size), &mut buf)
                                     .await
@@ -1589,5 +1602,43 @@ mod tests {
         let err_cell =
             ensure_non_symlink_shard_output_dir(Some(&bad_cell_base), "shard-01").unwrap_err();
         assert!(err_cell.contains("symbolic link"), "{err_cell}");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod e5_win_shard_path_tests {
+    use super::*;
+
+    #[test]
+    fn e5_cli_shard_paths_refuse_windows_junction() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let junc = tmp.path().join("junc");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junc)
+            .arg(&outside)
+            .status()
+            .expect("invoke mklink /J");
+        assert!(status.success(), "mklink /J should succeed");
+
+        let err_out = validate_output_dir_path(&junc).unwrap_err();
+        assert!(
+            err_out.contains("symbolic link") || err_out.contains("reparse"),
+            "{err_out}"
+        );
+
+        let err_junit = validate_junit_out_path(&junc.join("report.xml")).unwrap_err();
+        assert!(
+            err_junit.contains("symbolic link") || err_junit.contains("reparse"),
+            "{err_junit}"
+        );
+
+        let err_cell = ensure_non_symlink_shard_output_dir(Some(tmp.path()), "junc").unwrap_err();
+        assert!(
+            err_cell.contains("symbolic link") || err_cell.contains("reparse"),
+            "{err_cell}"
+        );
     }
 }

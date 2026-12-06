@@ -85,6 +85,10 @@ const MAX_SUMS_DOWNLOAD_BYTES: usize = 1024 * 1024;
 const MAX_ARCHIVE_DOWNLOAD_BYTES: usize = 256 * 1024 * 1024;
 /// Maximum HTTP redirect hops followed for HTTPS downloads.
 const MAX_HTTPS_REDIRECTS: usize = 5;
+/// Maximum recursion depth when inspecting an existing kit directory for reparse points.
+const MAX_KIT_TREE_DEPTH: usize = 64;
+/// Maximum wait for a single Master RPC during `oxideswarm usb create`.
+const USB_MASTER_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Base release archive suffixes bundled onto every setup kit.
 const BASE_TARGETS: &[&str] = &[
@@ -689,7 +693,26 @@ fn sha256_file_hex(path: &Path) -> GridResult<String> {
             path.display()
         )));
     }
-    let mut file = OpenOptions::new().read(true).open(path)?;
+    if !meta.is_file() {
+        return Err(GridError::Config(format!(
+            "'{}' is not a regular file",
+            path.display()
+        )));
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(GridError::Config(format!(
+            "'{}' is not a regular file",
+            path.display()
+        )));
+    }
     let mut ctx = DigestContext::new(&SHA256);
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -778,6 +801,16 @@ fn is_symlink_or_reparse(meta: &Metadata) -> bool {
 }
 
 fn ensure_no_reparse_in_tree(dir: &Path) -> GridResult<()> {
+    ensure_no_reparse_in_tree_depth(dir, 0)
+}
+
+fn ensure_no_reparse_in_tree_depth(dir: &Path, depth: usize) -> GridResult<()> {
+    if depth > MAX_KIT_TREE_DEPTH {
+        return Err(GridError::Config(format!(
+            "kit directory '{}' exceeds maximum directory depth of {MAX_KIT_TREE_DEPTH}",
+            dir.display()
+        )));
+    }
     let meta = fs::symlink_metadata(dir)?;
     if is_symlink_or_reparse(&meta) {
         return Err(GridError::Config(format!(
@@ -797,7 +830,7 @@ fn ensure_no_reparse_in_tree(dir: &Path) -> GridResult<()> {
                 )));
             }
             if cmeta.is_dir() {
-                ensure_no_reparse_in_tree(&path)?;
+                ensure_no_reparse_in_tree_depth(&path, depth + 1)?;
             }
         }
     }
@@ -965,6 +998,32 @@ fn build_tls_connector() -> GridResult<TlsConnector> {
     Ok(TlsConnector::from(Arc::new(config)))
 }
 
+fn format_https_target(url: &Url) -> GridResult<(String, u16, String, ServerName<'static>)> {
+    let raw_host = url
+        .host_str()
+        .ok_or_else(|| GridError::Config("URL missing host".into()))?;
+    let bare_host = raw_host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
+    let port = url.port_or_known_default().unwrap_or(443);
+    let is_ipv6 = raw_host.starts_with('[') || bare_host.contains(':');
+    let host_header = if is_ipv6 {
+        if url.port().is_some() {
+            format!("[{bare_host}]:{port}")
+        } else {
+            format!("[{bare_host}]")
+        }
+    } else if url.port().is_some() {
+        format!("{bare_host}:{port}")
+    } else {
+        bare_host.clone()
+    };
+    let server_name = ServerName::try_from(bare_host.clone())
+        .map_err(|_| GridError::Config(format!("invalid TLS server name '{bare_host}'")))?;
+    Ok((bare_host, port, host_header, server_name))
+}
+
 async fn https_get_bytes(
     url_str: &str,
     max_bytes: usize,
@@ -974,22 +1033,7 @@ async fn https_get_bytes(
     let mut current = validate_https_url(url_str)?;
 
     for _hop in 0..=MAX_HTTPS_REDIRECTS {
-        let host = current
-            .host_str()
-            .ok_or_else(|| GridError::Config("URL missing host".into()))?
-            .to_string();
-        let port = current.port_or_known_default().unwrap_or(443);
-        let host_header = if host.contains(':') {
-            if current.port().is_some() {
-                format!("[{host}]:{port}")
-            } else {
-                format!("[{host}]")
-            }
-        } else if current.port().is_some() {
-            format!("{host}:{port}")
-        } else {
-            host.clone()
-        };
+        let (host, port, host_header, server_name) = format_https_target(&current)?;
         let path_query = match current.query() {
             Some(q) => format!("{}?{q}", current.path()),
             None => current.path().to_string(),
@@ -999,9 +1043,6 @@ async fn https_get_bytes(
         } else {
             path_query
         };
-
-        let server_name = ServerName::try_from(host.clone())
-            .map_err(|_| GridError::Config(format!("invalid TLS server name '{host}'")))?;
 
         let response = tokio::time::timeout(timeout, async {
             let tcp = TcpStream::connect((host.as_str(), port))
@@ -1103,7 +1144,11 @@ async fn https_get_bytes(
             let body = if is_chunked {
                 read_chunked_body(tls, leftover, max_bytes).await?
             } else {
-                let mut body = Vec::with_capacity(content_length.unwrap_or(leftover.len()));
+                let mut body = Vec::with_capacity(
+                    content_length
+                        .unwrap_or(leftover.len())
+                        .min(64 * 1024),
+                );
                 if leftover.len() > max_bytes {
                     return Err(GridError::Config(format!(
                         "download exceeds limit ({max_bytes} bytes)"
@@ -1193,12 +1238,15 @@ async fn read_chunked_body<R: AsyncReadExt + Unpin>(
         if chunk_size == 0 {
             return Ok(body);
         }
-        if body.len() + chunk_size > max_bytes {
+        if chunk_size > max_bytes.saturating_sub(body.len()) {
             return Err(GridError::Config(format!(
                 "chunked download exceeds limit ({max_bytes} bytes)"
             )));
         }
-        while raw.len() < chunk_size + 2 {
+        let needed = chunk_size
+            .checked_add(2)
+            .ok_or_else(|| GridError::Framing("HTTP chunk size overflow".into()))?;
+        while raw.len() < needed {
             let n = stream.read(&mut tmp).await?;
             if n == 0 {
                 return Err(GridError::Framing(
@@ -1208,10 +1256,10 @@ async fn read_chunked_body<R: AsyncReadExt + Unpin>(
             raw.extend_from_slice(&tmp[..n]);
         }
         body.extend_from_slice(&raw[..chunk_size]);
-        if &raw[chunk_size..chunk_size + 2] != b"\r\n" {
+        if &raw[chunk_size..needed] != b"\r\n" {
             return Err(GridError::Framing("malformed HTTP chunk terminator".into()));
         }
-        raw.drain(..chunk_size + 2);
+        raw.drain(..needed);
     }
 }
 
@@ -1247,7 +1295,39 @@ async fn prepare_verified_archives(
                 sums_path.display()
             )));
         }
-        let sums_text = fs::read_to_string(&sums_path)?;
+        if sums_meta.len() > MAX_SUMS_DOWNLOAD_BYTES as u64 {
+            return Err(GridError::Config(format!(
+                "'{}' exceeds maximum SHA256SUMS size ({MAX_SUMS_DOWNLOAD_BYTES} bytes)",
+                sums_path.display()
+            )));
+        }
+        let mut sums_opts = OpenOptions::new();
+        sums_opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            sums_opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let sums_file = sums_opts.open(&sums_path)?;
+        if !sums_file.metadata()?.is_file() {
+            return Err(GridError::Config(format!(
+                "'{}' must be a regular file",
+                sums_path.display()
+            )));
+        }
+        let mut sums_bytes = Vec::new();
+        sums_file
+            .take(MAX_SUMS_DOWNLOAD_BYTES as u64 + 1)
+            .read_to_end(&mut sums_bytes)?;
+        if sums_bytes.len() > MAX_SUMS_DOWNLOAD_BYTES {
+            return Err(GridError::Config(format!(
+                "'{}' exceeds maximum SHA256SUMS size ({MAX_SUMS_DOWNLOAD_BYTES} bytes)",
+                sums_path.display()
+            )));
+        }
+        let sums_text = String::from_utf8(sums_bytes).map_err(|_| {
+            GridError::Config(format!("'{}' is not valid UTF-8", sums_path.display()))
+        })?;
         let files = verify_archives_against_sums(archives_dir, &sums_text, &required)?;
 
         if let Ok(online_url) = std::env::var(ONLINE_SUMS_URL_ENV) {
@@ -1578,21 +1658,37 @@ async fn run_usb_create(
             }
         };
 
-        if let Err(e) = transport
-            .send_msg(&ClientMessage::CreateInvite {
+        match tokio::time::timeout(
+            USB_MASTER_RPC_TIMEOUT,
+            transport.send_msg(&ClientMessage::CreateInvite {
                 roles: roles.clone(),
                 max_uses: args.machines,
                 expires_in_secs,
                 require_approval: !args.no_approval,
-            })
-            .await
+            }),
+        )
+        .await
         {
-            eprintln!("Failed to send CreateInvite request to Master ({connect_addr}): {e}");
-            return ExitCode::FAILURE;
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                eprintln!("Failed to send CreateInvite request to Master ({connect_addr}): {e}");
+                transport.close().await;
+                return ExitCode::FAILURE;
+            }
+            Err(_) => {
+                eprintln!("Timed out sending CreateInvite request to Master ({connect_addr})");
+                transport.close().await;
+                return ExitCode::FAILURE;
+            }
         }
 
-        let created = match transport.recv_msg::<ClientResponse>().await {
-            Ok(Some(ClientResponse::InviteCreated {
+        let created = match tokio::time::timeout(
+            USB_MASTER_RPC_TIMEOUT,
+            transport.recv_msg::<ClientResponse>(),
+        )
+        .await
+        {
+            Ok(Ok(Some(ClientResponse::InviteCreated {
                 invite_id,
                 invite_secret,
                 roles,
@@ -1601,7 +1697,7 @@ async fn run_usb_create(
                 require_approval,
                 master_key,
                 p2p_ticket,
-            })) => (
+            }))) => (
                 invite_id,
                 invite_secret,
                 roles,
@@ -1611,22 +1707,36 @@ async fn run_usb_create(
                 master_key,
                 p2p_ticket,
             ),
-            Ok(Some(ClientResponse::Error { message, .. })) => {
-                eprintln!("Master rejected invite creation: {message}");
+            Ok(Ok(Some(ClientResponse::Error { message, .. }))) => {
+                eprintln!(
+                    "Master rejected invite creation: {}",
+                    crate::members_cmd::sanitize_terminal_text(&message)
+                );
+                transport.close().await;
                 return ExitCode::FAILURE;
             }
-            Ok(Some(other)) => {
+            Ok(Ok(Some(other))) => {
                 eprintln!("Unexpected response from Master while creating invite: {other:?}");
+                transport.close().await;
                 return ExitCode::FAILURE;
             }
-            Ok(None) => {
+            Ok(Ok(None)) => {
                 eprintln!("Master closed connection before answering CreateInvite");
+                transport.close().await;
                 return ExitCode::FAILURE;
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 eprintln!(
                     "Failed to receive CreateInvite response from Master ({connect_addr}): {e}"
                 );
+                transport.close().await;
+                return ExitCode::FAILURE;
+            }
+            Err(_) => {
+                eprintln!(
+                    "Timed out waiting for CreateInvite response from Master ({connect_addr})"
+                );
+                transport.close().await;
                 return ExitCode::FAILURE;
             }
         };
@@ -1642,13 +1752,19 @@ async fn run_usb_create(
             master_ticket,
         ) = created;
 
-        let cleanup_revoke =
-            |id: String, mut tr: rusty_grid_core::protocol::MessageTransport<_>| async move {
+        let cleanup_revoke = |id: String,
+                              mut tr: rusty_grid_core::protocol::MessageTransport<
+            rusty_grid_core::transport::GridStream,
+        >| async move {
+            let _ = tokio::time::timeout(Duration::from_secs(5), async {
                 let _ = tr
                     .send_msg(&ClientMessage::RevokeInvite { invite_id: id })
                     .await;
                 let _ = tr.recv_msg::<ClientResponse>().await;
-            };
+                tr.close().await;
+            })
+            .await;
+        };
 
         let (master, ticket) =
             match finalize_invite_targets(local_master, local_ticket, master_ticket) {
@@ -1722,9 +1838,14 @@ async fn run_usb_create(
             return ExitCode::FAILURE;
         }
 
+        transport.close().await;
+
         println!("USB setup kit written to {}", dest_plan.kit_dir.display());
         println!("  version:    {release}");
-        println!("  invite id:  {invite_id}");
+        println!(
+            "  invite id:  {}",
+            crate::members_cmd::sanitize_terminal_text(&invite_id)
+        );
         println!("  machines:   {max_uses}");
         println!("  roles:      {}", format_roles(&granted_roles));
         println!(
@@ -2042,5 +2163,49 @@ mod tests {
             &*decrypt_invite_oxs(&oxs_default, passphrase).expect("65536/3/1 decrypt"),
             plaintext
         );
+    }
+
+    #[tokio::test]
+    async fn read_chunked_body_rejects_usize_max_chunk_size_without_overflow() {
+        let initial = format!("1\r\na\r\n{:x}\r\n", usize::MAX).into_bytes();
+        let empty: &[u8] = &[];
+        let err = read_chunked_body(empty, initial, 1024)
+            .await
+            .expect_err("huge chunk size must fail without integer overflow");
+        assert!(err.to_string().contains("exceeds limit"), "got: {err}");
+    }
+
+    #[test]
+    fn ensure_no_reparse_in_tree_rejects_excessive_depth_and_sha256_rejects_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cur = dir.path().to_path_buf();
+        for _ in 0..68 {
+            cur.push("d");
+        }
+        fs::create_dir_all(&cur).unwrap();
+        let err = ensure_no_reparse_in_tree(dir.path())
+            .expect_err("deeply nested kit directory must be refused");
+        assert!(err.to_string().contains("depth"), "got: {err}");
+
+        let dir_err = sha256_file_hex(dir.path()).expect_err("directory must be refused");
+        assert!(
+            dir_err.to_string().contains("regular file"),
+            "got: {dir_err}"
+        );
+    }
+
+    #[test]
+    fn format_https_target_handles_ipv6_without_double_brackets() {
+        let u1 = validate_https_url("https://[::1]:8443/SHA256SUMS").unwrap();
+        let (host1, port1, hdr1, _) = format_https_target(&u1).unwrap();
+        assert_eq!(host1, "::1");
+        assert_eq!(port1, 8443);
+        assert_eq!(hdr1, "[::1]:8443");
+
+        let u2 = validate_https_url("https://[::1]/SHA256SUMS").unwrap();
+        let (host2, port2, hdr2, _) = format_https_target(&u2).unwrap();
+        assert_eq!(host2, "::1");
+        assert_eq!(port2, 443);
+        assert_eq!(hdr2, "[::1]");
     }
 }
