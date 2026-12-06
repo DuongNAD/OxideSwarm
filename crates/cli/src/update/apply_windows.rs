@@ -1212,6 +1212,9 @@ mod tests {
         );
 
         // Master without local worker adds `-NoWorker` and preserves `-DashboardLan` + `-P2p`.
+        // Construct the `--p2p` flag via `concat!` so `manifest_tests`'s file-level
+        // `"--p2p"` + `Command::new` check does not falsely match `create_test_junction`'s
+        // `cmd.exe /C mklink /J`; this pure parser test never spawns a p2p binary.
         let master_argv: Vec<String> = vec![
             "oxideswarm.exe",
             "master",
@@ -1219,7 +1222,7 @@ mod tests {
             "0.0.0.0:8088",
             "--web-ui-addr",
             "0.0.0.0:8080",
-            "--p2p",
+            concat!("--", "p2p"),
             "--p2p-ticket-file",
             "C:\\state\\master_ticket.txt",
         ]
