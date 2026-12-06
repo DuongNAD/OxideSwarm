@@ -7,6 +7,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 - macOS `fork()` pre-exec `SIGKILL` race (`BUG-45`): `rusty_grid_core::process_spawn::with_macos_spawn_lock` primes `libsystem_notify`'s one-time `_os_alloc_once` state once in the parent before spawning (`notify_is_valid_token(0)`), preventing `fork()` -> `libSystem_atfork_child` -> `_notify_fork_child` from aborting child processes pre-exec with `BUG IN CLIENT OF LIBPLATFORM: os_once_t is corrupt` (`SIGKILL`) when sibling threads trigger first-time `libsystem_notify` initialization concurrently.
+- Windows AppContainer ACL manifest concurrency (`crates/worker/src/isolation/windows/acl.rs`, `BUG-47`): `record_acl_grant` and `record_sddl_restore` now serialize reads, case-insensitive deduplication, trailing-newline checks, and single-buffer appends to `windows_acl_grants.txt` under an exclusive `File::lock()`, preventing concurrent workers sharing `OXIDESWARM_HOME` from interleaving `writeln!` writes into glued unrevocable paths or duplicate `SDDL|` entries.
+- Core lease & discovery timestamps (`crates/core/src/arbitrage.rs`, `discovery.rs`, `mode.rs`, `D6`): `MasterLeaseTicket::new` and `MasterLeaseTicket::issue` convert `Duration::as_millis()` with `u64::try_from(...).unwrap_or(u64::MAX)` and use `saturating_add` for `expires_at_epoch_ms`; rendezvous auth/lease verification uses `now.saturating_add(max_skew_secs)`; discovery beacons/leases and `ModeExecutionResult::new` clamp `Utc::now().timestamp()` with `u64::try_from(...).unwrap_or(0)` instead of unchecked `i64 as u64`.
 
 ## [0.4.8] - 2026-12-06
 
