@@ -1916,4 +1916,269 @@ mod tests {
             "expected 1 KiB cap error, got: {err}"
         );
     }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri: ring detects CPU features in C and assembly")]
+    fn invite_checksum_public_key_and_keypair_eq_edge_cases() {
+        // invite_payload_check_hex must equal the first 16 lowercase hex chars of SHA-256(payload).
+        let digest_a = ring::digest::digest(&ring::digest::SHA256, b"test-payload-a");
+        let expected_a = hex_encode(&digest_a.as_ref()[..8]);
+        assert_eq!(invite_payload_check_hex("test-payload-a"), expected_a);
+        assert_ne!(
+            invite_payload_check_hex("test-payload-a"),
+            invite_payload_check_hex("test-payload-b")
+        );
+
+        // PublicKey::from_hex, Debug, and Display.
+        let kp1 = keypair(80);
+        let pk = *kp1.public_key();
+        let pk_hex = pk.to_hex();
+        assert_eq!(PublicKey::from_hex(&format!("  {pk_hex}  ")).unwrap(), pk);
+        let short_err = PublicKey::from_hex("aabb").unwrap_err();
+        assert!(short_err.to_string().contains("32 bytes"), "{short_err}");
+        assert_eq!(format!("{pk:?}"), format!("PublicKey({pk_hex})"));
+        assert_eq!(pk.to_string(), pk_hex);
+
+        // NodeKeypair::eq must compare both private keys and derived public keys.
+        let kp1_dup = NodeKeypair::from_private_bytes(*kp1.private_bytes()).unwrap();
+        let kp2 = keypair(81);
+        assert_eq!(kp1, kp1_dup);
+        assert_ne!(kp1, kp2);
+
+        // Two distinct raw 32-byte private keys that clamp to the same X25519 scalar share the
+        // same public key, yet NodeKeypair::eq must still return false (&& rather than ||).
+        let mut raw_a = [0x11u8; KEY_LEN];
+        raw_a[0] = 0x00;
+        raw_a[31] = 0x40;
+        let mut raw_b = raw_a;
+        raw_b[0] = 0x01;
+        let clamped_a = NodeKeypair::from_private_bytes(raw_a).unwrap();
+        let clamped_b = NodeKeypair::from_private_bytes(raw_b).unwrap();
+        assert_eq!(clamped_a.public_key(), clamped_b.public_key());
+        assert_ne!(clamped_a, clamped_b);
+
+        // RedactedBytes32 hex round-trip and rejection of malformed inputs.
+        let rb = RedactedBytes32([0xab; KEY_LEN]);
+        let rb_hex = rb.to_hex();
+        assert_eq!(rb_hex, "ab".repeat(KEY_LEN));
+        assert_eq!(
+            RedactedBytes32::from_hex(&format!("  {rb_hex}\n")),
+            Some(rb)
+        );
+        assert_eq!(RedactedBytes32::from_hex("aabb"), None);
+        assert_eq!(RedactedBytes32::from_hex("zzzz"), None);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri: ring detects CPU features in C and assembly")]
+    fn keypair_file_comments_overwrite_and_missing_parent_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let kp1 = keypair(82);
+        let kp2 = keypair(83);
+
+        // load_file skips comment lines and blank lines before the hex key line.
+        let commented = dir.path().join("commented.key");
+        let content = format!("# OxideSwarm node key\n\n  {}  \n", kp1.private_hex());
+        std::fs::write(&commented, content).unwrap();
+        assert_eq!(NodeKeypair::load_file(&commented).unwrap(), kp1);
+
+        // save_file(overwrite=false) creates new files and refuses to overwrite existing ones;
+        // save_file(overwrite=true) atomically replaces an existing key file.
+        let key_path = dir.path().join("node.key");
+        kp1.save_file(&key_path, false).unwrap();
+        let refuse_err = kp2.save_file(&key_path, false).unwrap_err();
+        assert!(
+            refuse_err
+                .to_string()
+                .contains("refusing to overwrite existing key file"),
+            "{refuse_err}"
+        );
+        assert_eq!(NodeKeypair::load_file(&key_path).unwrap(), kp1);
+
+        kp2.save_file(&key_path, true).unwrap();
+        assert_eq!(NodeKeypair::load_file(&key_path).unwrap(), kp2);
+
+        // load_or_generate_file surfaces save_file's directory creation error directly when the
+        // path does not exist (instead of falling into load_file).
+        let blocker = dir.path().join("not_a_dir");
+        std::fs::write(&blocker, b"file").unwrap();
+        let dir_err = NodeKeypair::load_or_generate_file(&blocker.join("node.key")).unwrap_err();
+        assert!(
+            dir_err.to_string().contains("cannot create directory"),
+            "{dir_err}"
+        );
+    }
+
+    #[test]
+    fn default_and_explicit_key_paths_resolve_expected_filenames() {
+        let custom = Path::new("custom_state_dir");
+        assert_eq!(
+            node_key_path(Some(custom)),
+            Some(custom.join(NODE_KEY_FILE_NAME))
+        );
+        assert_eq!(
+            master_noise_key_path(Some(custom)),
+            Some(custom.join(MASTER_NOISE_KEY_FILE_NAME))
+        );
+
+        let has_env_home = std::env::var_os("OXIDESWARM_HOME")
+            .filter(|s| !s.is_empty())
+            .is_some()
+            || std::env::var_os("USERPROFILE")
+                .or_else(|| std::env::var_os("HOME"))
+                .filter(|s| !s.is_empty())
+                .is_some();
+        if has_env_home {
+            let default_dir = default_oxideswarm_dir().expect("default dir from env");
+            assert!(!default_dir.as_os_str().is_empty());
+            let expected_node = default_dir.join(NODE_KEY_FILE_NAME);
+            let expected_master = default_dir.join(MASTER_NOISE_KEY_FILE_NAME);
+            assert_eq!(default_node_key_path(), Some(expected_node.clone()));
+            assert_eq!(node_key_path(None), Some(expected_node));
+            assert_eq!(master_noise_key_path(None), Some(expected_master));
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri: ring detects CPU features in C and assembly")]
+    fn member_roles_entries_and_control_format_char_predicates() {
+        assert_eq!(MemberRole::Worker.as_str(), "worker");
+        assert_eq!(MemberRole::Client.as_str(), "client");
+        assert_eq!(MemberRole::Admin.as_str(), "admin");
+        assert_eq!(MemberRole::Worker.to_string(), "worker");
+        assert_eq!(MemberRole::Client.to_string(), "client");
+        assert_eq!(MemberRole::Admin.to_string(), "admin");
+
+        let pk = *keypair(84).public_key();
+        // Omitting `roles` in JSON falls back to default_member_roles() = [Worker].
+        let raw_json = format!(r#"{{"public_key":"{}"}}"#, pk.to_hex());
+        let defaulted: MemberEntry = serde_json::from_str(&raw_json).unwrap();
+        assert_eq!(defaulted.roles, vec![MemberRole::Worker]);
+        assert_eq!(defaulted.effective_id(), pk.member_id());
+
+        let none = MemberEntry::new("none", pk, []);
+        assert!(!none.has_any_role());
+        assert!(!none.has_worker_role());
+        assert!(!none.has_client_role());
+        assert!(!none.has_admin_role());
+
+        let worker = MemberEntry::new("w", pk, [MemberRole::Worker]);
+        assert!(worker.has_any_role());
+        assert!(worker.has_worker_role());
+        assert!(!worker.has_client_role());
+        assert!(!worker.has_admin_role());
+
+        let client = MemberEntry::new("c", pk, [MemberRole::Client]);
+        assert!(client.has_any_role());
+        assert!(!client.has_worker_role());
+        assert!(client.has_client_role());
+        assert!(!client.has_admin_role());
+
+        // Per design 0051 D3, admin implies client but not worker.
+        let admin = MemberEntry::new("a", pk, [MemberRole::Admin]);
+        assert!(admin.has_any_role());
+        assert!(!admin.has_worker_role());
+        assert!(admin.has_client_role());
+        assert!(admin.has_admin_role());
+
+        assert!(!is_control_or_format_char('a'));
+        assert!(is_control_or_format_char('\x07'));
+        assert!(is_control_or_format_char('\u{202E}'));
+        assert!(is_control_or_format_char('\u{FEFF}'));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri: ring detects CPU features in C and assembly")]
+    fn pairing_code_derivation_and_verification_edge_cases() {
+        let hash = [0x5Au8; KEY_LEN];
+        let mut ctx = digest::Context::new(&digest::SHA256);
+        ctx.update(LABEL_PAIRING_CODE);
+        ctx.update(&hash);
+        let d = ctx.finish();
+        let b = d.as_ref();
+        let expected_num = u32::from_be_bytes([b[0], b[1], b[2], b[3]]) % 1_000_000;
+        let expected = format!("{expected_num:06}");
+        assert_eq!(derive_pairing_code(&hash).as_str(), expected);
+
+        assert!(verify_pairing_code("123456", "123456"));
+        assert!(verify_pairing_code(" 123456 ", " 123-456 "));
+        assert!(!verify_pairing_code("123456", "123457"));
+        assert!(!verify_pairing_code("12345", "123456"));
+        assert!(!verify_pairing_code("123456", "12345"));
+        assert!(!verify_pairing_code("12345a", "12345a"));
+        assert!(!verify_pairing_code("123456", "12345a"));
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "Miri: ring detects CPU features in C and assembly")]
+    async fn parse_v3_hello_and_server_handshake_from_hello_boundaries() {
+        assert_eq!(
+            parse_v3_hello_body(&[AUTH_VERSION_V3, 0, 0, 0, 10, 0x01]),
+            Some((10, HandshakePurpose::Member))
+        );
+        assert_eq!(parse_v3_hello_body(&[0x02, 0, 0, 0, 10, 0x01]), None);
+        assert_eq!(parse_v3_hello_body(&[AUTH_VERSION_V3, 0, 0, 0]), None);
+
+        let master_kp = keypair(85);
+        let worker_kp = keypair(86);
+
+        // Over-limit hello_frame (> PRE_AUTH_MAX_FRAME) fails with the pre-auth limit message.
+        let (_c1, mut s1) = pair();
+        let over_hello = vec![0u8; PRE_AUTH_MAX_FRAME + 1];
+        let over_err = v3_server_handshake_from_hello(&mut s1, &over_hello, &master_kp, |_| true)
+            .await
+            .unwrap_err();
+        assert!(
+            over_err.to_string().contains("pre-authentication limit"),
+            "{over_err}"
+        );
+
+        // Exact PRE_AUTH_MAX_FRAME length passes the size check and fails at frame validation.
+        let (_c2, mut s2) = pair();
+        let exact_hello = vec![0u8; PRE_AUTH_MAX_FRAME];
+        let exact_err = v3_server_handshake_from_hello(&mut s2, &exact_hello, &master_kp, |_| true)
+            .await
+            .unwrap_err();
+        assert!(
+            exact_err
+                .to_string()
+                .contains("first frame was not an authentication HELLO"),
+            "{exact_err}"
+        );
+
+        // Valid HELLO followed by an empty KIND_NOISE_MSG1 frame fails before Noise decryption.
+        let (mut c3, mut s3) = pair();
+        let valid_hello = build_v3_hello_frame(PROTOCOL_VERSION_CURRENT, HandshakePurpose::Member);
+        let empty_msg1 = auth_frame(KIND_NOISE_MSG1, &[]);
+        c3.send_raw_frame(empty_msg1).await.unwrap();
+        let msg1_err = v3_server_handshake_from_hello(&mut s3, &valid_hello, &master_kp, |_| true)
+            .await
+            .unwrap_err();
+        assert!(
+            msg1_err
+                .to_string()
+                .contains("expected Noise IK message 1 frame"),
+            "{msg1_err}"
+        );
+
+        // PendingV3Session::Debug prints the struct name, peer pubkey, and redacted secrets.
+        let (mut c4, mut s4) = pair();
+        let master_pub = *master_kp.public_key();
+        let worker_pub = *worker_kp.public_key();
+        let (c_res, s_res) = tokio::join!(
+            v3_client_handshake(&mut c4, &worker_kp, &master_pub, HandshakePurpose::Member),
+            v3_server_handshake(&mut s4, &master_kp, |pk| *pk == worker_pub)
+        );
+        c_res.unwrap();
+        let pending = s_res.unwrap();
+        let dbg = format!("{pending:?}");
+        assert!(dbg.contains("PendingV3Session"), "{dbg}");
+        assert!(dbg.contains("<redacted>"), "{dbg}");
+        assert!(dbg.contains(&worker_kp.public_key_hex()), "{dbg}");
+        assert!(!dbg.contains(&hex_encode(pending.session_key())), "{dbg}");
+        assert!(
+            !dbg.contains(&hex_encode(pending.handshake_hash())),
+            "{dbg}"
+        );
+    }
 }
