@@ -32,6 +32,92 @@ pub const DEFAULT_OUTPUT_LIMIT_BYTES: u64 = 1024 * 1024 * 1024;
 pub const DEFAULT_MAX_OUTPUT_FILES: usize = 10_000;
 /// Directory entries a collection walk may visit before it gives up.
 const MAX_WALK_ENTRIES: usize = 1_000_000;
+/// Maximum directory nesting depth below the sandbox root during output collection.
+const MAX_WALK_DEPTH: usize = 64;
+
+fn is_link_or_reparse(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_dir_entry_link_or_reparse(
+    entry: &std::fs::DirEntry,
+    file_type: &std::fs::FileType,
+) -> Result<bool, std::io::Error> {
+    if file_type.is_symlink() {
+        return Ok(true);
+    }
+    #[cfg(windows)]
+    {
+        let meta = std::fs::symlink_metadata(entry.path())?;
+        Ok(is_link_or_reparse(&meta))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = entry;
+        Ok(false)
+    }
+}
+
+/// Ensures every parent directory of `rel` inside `root` is a real directory (never a symbolic
+/// link or Windows reparse point/junction), creating missing directories one component at a time.
+fn ensure_safe_parent_dirs(root: &Path, rel: &str) -> Result<(), String> {
+    let parts: Vec<&str> = rel.split('/').collect();
+    if parts.len() <= 1 {
+        return Ok(());
+    }
+    let mut cur = root.to_path_buf();
+    for part in &parts[..parts.len() - 1] {
+        cur.push(part);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if is_link_or_reparse(&meta) {
+                    return Err(format!(
+                        "input '{rel}' traverses a symbolic link or reparse point (refusing to write outside sandbox)"
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(format!(
+                        "input '{rel}' collides with another input or a file the task already has"
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::create_dir(&cur) {
+                    Ok(()) => {}
+                    Err(create_err) if create_err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(create_err) => {
+                        return Err(format!(
+                            "input '{rel}': cannot create its directory: {create_err}"
+                        ));
+                    }
+                }
+                let meta = std::fs::symlink_metadata(&cur).map_err(|meta_err| {
+                    format!("input '{rel}': cannot verify its directory: {meta_err}")
+                })?;
+                if is_link_or_reparse(&meta) || !meta.is_dir() {
+                    return Err(format!(
+                        "input '{rel}' traverses a symbolic link or non-directory component"
+                    ));
+                }
+            }
+            Err(e) => {
+                return Err(format!("input '{rel}': cannot inspect its directory: {e}"));
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Caps on what output patterns may bring back from one task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,9 +185,13 @@ fn place(
     cache: &BlobCache,
 ) -> Result<(), String> {
     let dest = sandbox_path(root, rel).map_err(|e| format!("input '{rel}': {e}"))?;
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("input '{rel}': cannot create its directory: {e}"))?;
+    ensure_safe_parent_dirs(root, rel)?;
+    if let Ok(meta) = std::fs::symlink_metadata(&dest) {
+        if is_link_or_reparse(&meta) {
+            return Err(format!(
+                "input '{rel}' targets a symbolic link or reparse point"
+            ));
+        }
     }
     cache.materialize(id, &dest, executable).map_err(|e| {
         if e.kind() == std::io::ErrorKind::AlreadyExists {
@@ -212,7 +302,7 @@ fn collect_outputs_inner(
             for part in &parts[..parts.len() - 1] {
                 ancestor.push(part);
                 if let Ok(meta) = std::fs::symlink_metadata(&ancestor) {
-                    if meta.file_type().is_symlink() {
+                    if is_link_or_reparse(&meta) {
                         if pattern.is_literal() {
                             return Err(format!(
                                 "output '{}' traverses a symbolic link (symbolic links are never returned)",
@@ -241,7 +331,7 @@ fn collect_outputs_inner(
                 return Err(format!("cannot read output '{}': {e}", pattern.as_str()));
             }
         };
-        if meta.file_type().is_symlink() {
+        if is_link_or_reparse(&meta) {
             if pattern.is_literal() {
                 return Err(format!(
                     "output '{}' is not a regular file or directory (symbolic links are never returned)",
@@ -321,12 +411,11 @@ fn describe_sandbox_root(root: &Path) -> String {
             .map(|c| if c.is_control() { '?' } else { c })
             .take(MAX_ROOT_NAME_CHARS)
             .collect();
-        match entry.file_type() {
-            Ok(t) if t.is_dir() => name.push('/'),
-            Ok(t) if t.is_symlink() => name.push_str(" (symbolic link)"),
-            Ok(_) => {
-                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                name.push_str(&format!(" ({} B)", size));
+        match std::fs::symlink_metadata(entry.path()) {
+            Ok(m) if is_link_or_reparse(&m) => name.push_str(" (symbolic link)"),
+            Ok(m) if m.is_dir() => name.push('/'),
+            Ok(m) => {
+                name.push_str(&format!(" ({} B)", m.len()));
             }
             Err(_) => {}
         }
@@ -434,8 +523,8 @@ fn walk(
     found: &mut BTreeMap<String, Found>,
     visited: &mut usize,
 ) -> Result<(), String> {
-    let mut stack = vec![(dir.to_path_buf(), rel_dir.to_string(), true)];
-    while let Some((dir, rel_dir, dir_utf8)) = stack.pop() {
+    let mut stack = vec![(dir.to_path_buf(), rel_dir.to_string(), true, 0usize)];
+    while let Some((dir, rel_dir, dir_utf8, depth)) = stack.pop() {
         let entries = std::fs::read_dir(&dir)
             .map_err(|e| format!("cannot read output directory '{rel_dir}': {e}"))?;
         for entry in entries {
@@ -450,6 +539,11 @@ fn walk(
             let file_type = entry
                 .file_type()
                 .map_err(|e| format!("cannot read output '{}': {e}", entry.path().display()))?;
+            if is_dir_entry_link_or_reparse(&entry, &file_type)
+                .map_err(|e| format!("cannot inspect output '{}': {e}", entry.path().display()))?
+            {
+                continue;
+            }
             let file_name = entry.file_name();
             let name_utf8 = file_name.to_str().is_some();
             let lossy_name = file_name.to_string_lossy();
@@ -463,7 +557,12 @@ fn walk(
                 continue;
             }
             if file_type.is_dir() {
-                stack.push((entry.path(), rel, entry_utf8));
+                if depth >= MAX_WALK_DEPTH {
+                    return Err(format!(
+                        "output directory '{rel}' exceeds maximum nesting depth of {MAX_WALK_DEPTH}"
+                    ));
+                }
+                stack.push((entry.path(), rel, entry_utf8, depth + 1));
             } else if file_type.is_file() && pattern.selects(&rel) {
                 check_selected_entry_path(&rel, entry_utf8)?;
                 let size = entry
@@ -1299,5 +1398,105 @@ mod tests {
             );
             assert!(desc.contains("visible.txt"), "{desc}");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ntfs_junctions_are_never_followed_for_outputs_or_inputs() {
+        let (dir, sandbox, cache) = setup();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), b"host secret").unwrap();
+
+        write(&sandbox, "out/real.txt", b"real");
+
+        let mk_junction = |link: &Path, target: &Path| {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .status()
+                .expect("cmd mklink /J");
+            assert!(status.success(), "mklink /J failed for {}", link.display());
+        };
+
+        mk_junction(&sandbox.join("out").join("escape"), &outside);
+        mk_junction(&sandbox.join("junc_dir"), &outside);
+
+        // 1. Directory walk under `out` must skip the NTFS junction and never exfiltrate outside/secret.txt.
+        let outputs = collect_outputs(
+            &sandbox,
+            &["out".to_string()],
+            &cache,
+            OutputLimits::default(),
+            false,
+        )
+        .unwrap();
+        let paths: Vec<&str> = outputs.iter().map(|o| o.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            ["out/real.txt"],
+            "NTFS junction inside output directory must never be walked"
+        );
+
+        // 2. Literal output through an NTFS junction ancestor must fail.
+        let err_ancestor = collect_outputs(
+            &sandbox,
+            &["junc_dir/secret.txt".to_string()],
+            &cache,
+            OutputLimits::default(),
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err_ancestor.contains("symbolic link") || err_ancestor.contains("reparse"),
+            "unexpected ancestor error: {err_ancestor}"
+        );
+
+        // 3. Literal output naming the NTFS junction directory itself must fail.
+        let err_dir = collect_outputs(
+            &sandbox,
+            &["junc_dir".to_string()],
+            &cache,
+            OutputLimits::default(),
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err_dir.contains("symbolic link") || err_dir.contains("reparse"),
+            "unexpected junction dir error: {err_dir}"
+        );
+
+        // 4. Materializing an input through a pre-existing NTFS junction directory must fail and never write outside.
+        let payload = cache_blob(&cache, dir.path(), b"pwn");
+        let mat_err = materialize_inputs(
+            &sandbox,
+            &[TaskInput::file("junc_dir/pwn.txt", payload, 3, false)],
+            &cache,
+        )
+        .unwrap_err();
+        assert!(
+            !outside.join("pwn.txt").exists(),
+            "materialize_inputs must never write through an NTFS junction (err={mat_err})"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn materialize_inputs_refuses_preexisting_symlink_parent_directory() {
+        let (dir, sandbox, cache) = setup();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, sandbox.join("sym_dir")).unwrap();
+
+        let payload = cache_blob(&cache, dir.path(), b"pwn");
+        let err = materialize_inputs(
+            &sandbox,
+            &[TaskInput::file("sym_dir/pwn.txt", payload, 3, false)],
+            &cache,
+        )
+        .unwrap_err();
+        assert!(err.contains("symbolic link"), "{err}");
+        assert!(!outside.join("pwn.txt").exists());
     }
 }

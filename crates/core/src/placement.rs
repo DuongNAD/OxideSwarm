@@ -924,4 +924,78 @@ mod tests {
         assert!(validate_user_tag(OPT_UNIFIED_VRAM_TAG).is_err());
         assert!(validate_user_tag("opt:usable-vram-mb=4096").is_err());
     }
+
+    #[test]
+    fn test_parse_required_rejects_off_and_unknown_levels() {
+        let err_off = IsolationLevel::parse_required("off").unwrap_err();
+        assert!(
+            err_off.contains("a required isolation is fs or fs+net"),
+            "unexpected error for off: {err_off}"
+        );
+        assert!(IsolationLevel::parse_required(" OFF ").is_err());
+        let err_bad = IsolationLevel::parse_required("strict").unwrap_err();
+        assert!(
+            err_bad.contains("unknown isolation level"),
+            "unexpected error for strict: {err_bad}"
+        );
+        assert!(IsolationLevel::parse_required("").is_err());
+        assert_eq!(IsolationLevel::parse_required("fs"), Ok(IsolationLevel::Fs));
+        assert_eq!(
+            IsolationLevel::parse_required(" FS+Net "),
+            Ok(IsolationLevel::FsNet)
+        );
+    }
+
+    #[test]
+    fn test_validate_tool_name_rejects_empty_and_overlong_names() {
+        let err_empty = validate_tool_name("").unwrap_err();
+        assert!(
+            err_empty.contains("cannot be empty"),
+            "unexpected empty error: {err_empty}"
+        );
+
+        let exact = "t".repeat(MAX_USER_TAG_LEN);
+        assert_eq!(validate_tool_name(&exact), Ok(exact));
+
+        let too_long = "t".repeat(MAX_USER_TAG_LEN + 1);
+        let err_len = validate_tool_name(&too_long).unwrap_err();
+        assert!(
+            err_len.contains(&format!("the limit is {MAX_USER_TAG_LEN}")),
+            "unexpected length error: {err_len}"
+        );
+        let err_via_tag =
+            Placement::from_task_tags(&[format!("require:tool={too_long}")]).unwrap_err();
+        assert!(err_via_tag.contains(&format!("the limit is {MAX_USER_TAG_LEN}")));
+
+        assert!(validate_tool_name("bad\\slash").is_err());
+        assert!(validate_tool_name("bad\x07ctrl").is_err());
+        assert_eq!(
+            validate_tool_name("Cargo-Nextest"),
+            Ok("cargo-nextest".to_string())
+        );
+    }
+
+    #[test]
+    fn test_listed_supports_workspaces_and_require_extensions() {
+        let empty_caps = WorkerCapabilities::new("w-empty", 4, 8192, false, false, None);
+        assert!(!listed_supports_workspaces(&empty_caps));
+
+        let mut caps = WorkerCapabilities::new("w-ws", 4, 8192, false, false, None)
+            .with_tags(tags(&["os:windows"]));
+        assert!(!listed_supports_workspaces(&caps));
+        caps.tags.push(FEAT_WORKSPACES_TAG.to_string());
+        assert!(listed_supports_workspaces(&caps));
+
+        let mut p = Placement::default();
+        assert!(p.is_empty());
+        p.require_extensions(&[40_001, 32_770, 40_001]);
+        assert!(!p.is_empty());
+        assert_eq!(p.extensions, vec![32_770, 40_001]);
+        assert_eq!(p.to_string(), "ext=32770, ext=40001");
+
+        // Subsequent calls merge, sort, and deduplicate without losing prior ids.
+        p.require_extensions(&[32_770, 32_768]);
+        assert_eq!(p.extensions, vec![32_768, 32_770, 40_001]);
+        assert_eq!(p.to_string(), "ext=32768, ext=32770, ext=40001");
+    }
 }

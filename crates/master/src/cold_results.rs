@@ -41,6 +41,8 @@ const FORMAT_VERSION: u32 = 1;
 const HEADER_LEN: usize = 8 + 4 + 4 + 32;
 /// Defensive ceiling matching the largest TaskResult frame the wire layer can deliver (256 MiB).
 const MAX_COLD_PAYLOAD_BYTES: usize = 256 * 1024 * 1024;
+/// Maximum total cold file size on disk (`HEADER_LEN + MAX_COLD_PAYLOAD_BYTES`).
+const MAX_COLD_FILE_BYTES: u64 = (HEADER_LEN + MAX_COLD_PAYLOAD_BYTES) as u64;
 /// Maximum concurrent worker threads used by [`ColdResultStore::put_batch`] for staging/fsync.
 const PUT_BATCH_PARALLEL_THRESHOLD: usize = 4;
 const PUT_BATCH_MAX_WORKERS: usize = 8;
@@ -73,16 +75,22 @@ impl ColdResultSummary {
 
 /// Computes the byte size charged to a [`TaskResult`] alone (matching `queue::retained_bytes`).
 pub(crate) fn task_result_bytes(r: &TaskResult) -> usize {
-    r.stdout.0.len()
-        + r.stderr.0.len()
-        + r.error.as_ref().map_or(0, String::len)
-        + r.device_name.as_ref().map_or(0, String::len)
-        + r.asset_bytes.as_ref().map_or(0, |b| b.0.len())
-        + r.artifacts
-            .iter()
-            .map(|a| a.path.len() + a.data.len())
-            .sum::<usize>()
-        + r.outputs.iter().map(|o| o.path.len() + 48).sum::<usize>()
+    let artifacts_bytes = r.artifacts.iter().fold(0usize, |acc, a| {
+        acc.saturating_add(a.path.len())
+            .saturating_add(a.data.len())
+    });
+    let outputs_bytes = r.outputs.iter().fold(0usize, |acc, o| {
+        acc.saturating_add(o.path.len()).saturating_add(48)
+    });
+    r.stdout
+        .0
+        .len()
+        .saturating_add(r.stderr.0.len())
+        .saturating_add(r.error.as_ref().map_or(0, String::len))
+        .saturating_add(r.device_name.as_ref().map_or(0, String::len))
+        .saturating_add(r.asset_bytes.as_ref().map_or(0, |b| b.0.len()))
+        .saturating_add(artifacts_bytes)
+        .saturating_add(outputs_bytes)
 }
 
 /// Sharded file store for cold terminal [`TaskResult`] records under `<state_dir>/cold_results`.
@@ -354,10 +362,32 @@ impl ColdResultStore {
                 path.display()
             )));
         }
-        let mut file = File::open(&path).map_err(|e| storage_io(&path, "open", e))?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)
+        if !meta.is_file() {
+            return Err(GridError::Storage(format!(
+                "cold result {} is not a regular file; refusing to read",
+                path.display()
+            )));
+        }
+        if meta.len() > MAX_COLD_FILE_BYTES {
+            return Err(GridError::Storage(format!(
+                "cold result {} ({} bytes) exceeds maximum size of {} bytes",
+                path.display(),
+                meta.len(),
+                MAX_COLD_FILE_BYTES
+            )));
+        }
+        let file = open_regular_nofollow(&path).map_err(|e| storage_io(&path, "open", e))?;
+        let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+        file.take(MAX_COLD_FILE_BYTES.saturating_add(1))
+            .read_to_end(&mut bytes)
             .map_err(|e| storage_io(&path, "read", e))?;
+        if (bytes.len() as u64) > MAX_COLD_FILE_BYTES {
+            return Err(GridError::Storage(format!(
+                "cold result {} exceeds maximum size of {} bytes",
+                path.display(),
+                MAX_COLD_FILE_BYTES
+            )));
+        }
         if bytes.len() < HEADER_LEN || &bytes[..8] != MAGIC {
             return Err(GridError::Storage(format!(
                 "cold result {} has bad magic header",
@@ -423,10 +453,7 @@ impl ColdResultStore {
         };
         for shard_entry in shards.flatten() {
             let shard_path = shard_entry.path();
-            if shard_entry
-                .file_type()
-                .map_or(true, |ft| ft.is_symlink() || !ft.is_dir())
-            {
+            if !is_plain_shard_dir(&shard_path) {
                 continue;
             }
             let Ok(files) = std::fs::read_dir(&shard_path) else {
@@ -461,13 +488,11 @@ fn cleanup_leftover_temps(root: &Path) {
         return;
     };
     for shard_entry in shards.flatten() {
-        if shard_entry
-            .file_type()
-            .map_or(true, |ft| ft.is_symlink() || !ft.is_dir())
-        {
+        let shard_path = shard_entry.path();
+        if !is_plain_shard_dir(&shard_path) {
             continue;
         }
-        let Ok(files) = std::fs::read_dir(shard_entry.path()) else {
+        let Ok(files) = std::fs::read_dir(&shard_path) else {
             continue;
         };
         for file_entry in files.flatten() {
@@ -519,14 +544,45 @@ fn existing_matches(path: &Path, header: &[u8; HEADER_LEN], payload: &[u8]) -> b
     if meta.len() != expected_len as u64 {
         return false;
     }
-    let Ok(mut file) = File::open(path) else {
+    let Ok(file) = open_regular_nofollow(path) else {
         return false;
     };
     let mut buf = Vec::with_capacity(expected_len);
-    if file.read_to_end(&mut buf).is_err() || buf.len() != expected_len {
+    if file
+        .take((expected_len as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .is_err()
+        || buf.len() != expected_len
+    {
         return false;
     }
     buf[..HEADER_LEN] == *header && buf[HEADER_LEN..] == *payload
+}
+
+fn open_regular_nofollow(path: &Path) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+fn is_plain_shard_dir(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta.is_dir() && !meta.file_type().is_symlink() && !is_reparse_point(&meta),
+        Err(_) => false,
+    }
 }
 
 fn create_private_file_io(path: &Path) -> std::io::Result<File> {
@@ -649,5 +705,64 @@ mod tests {
             "only the corrupted file should be rewritten"
         );
         assert_eq!(store.get(&items[0].0).unwrap().as_ref(), Some(&items[0].1));
+    }
+
+    #[test]
+    fn get_rejects_oversized_and_non_regular_cold_entries_before_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ColdResultStore::open(dir.path()).unwrap();
+
+        // 1. Directory occupying a cold result path must be rejected before File::open/read.
+        let dir_id = TaskId::new();
+        let dir_path = store.path_for(&dir_id);
+        std::fs::create_dir_all(&dir_path).unwrap();
+        let err = store.get(&dir_id).unwrap_err();
+        assert!(
+            err.to_string().contains("not a regular file"),
+            "expected non-regular rejection, got: {err}"
+        );
+
+        // 2. Sparse oversized file (> HEADER_LEN + MAX_COLD_PAYLOAD_BYTES) must be rejected
+        //    from metadata before reading into RAM.
+        let big_id = TaskId::new();
+        let big_path = store.path_for(&big_id);
+        std::fs::create_dir_all(big_path.parent().unwrap()).unwrap();
+        let f = File::create(&big_path).unwrap();
+        f.set_len((HEADER_LEN + MAX_COLD_PAYLOAD_BYTES + 4096) as u64)
+            .unwrap();
+        drop(f);
+        let err = store.get(&big_id).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds maximum size"),
+            "expected oversized rejection before read, got: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retain_only_and_open_skip_symlink_shard_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let victim_id = TaskId::new();
+        let victim_bin = outside.path().join(format!("{}.bin", victim_id.0));
+        let victim_tmp = outside.path().join(format!("{}.tmp.0", victim_id.0));
+        std::fs::write(&victim_bin, b"keep-bin").unwrap();
+        std::fs::write(&victim_tmp, b"keep-tmp").unwrap();
+
+        let cold_root = dir.path().join(COLD_RESULTS_DIR);
+        std::fs::create_dir_all(&cold_root).unwrap();
+        std::os::unix::fs::symlink(outside.path(), cold_root.join("aa")).unwrap();
+
+        let store = ColdResultStore::open(dir.path()).unwrap();
+        store.retain_only(&HashSet::new());
+
+        assert!(
+            victim_bin.exists(),
+            "retain_only must not follow symlink shard dir"
+        );
+        assert!(
+            victim_tmp.exists(),
+            "cleanup_leftover_temps must not follow symlink shard dir"
+        );
     }
 }

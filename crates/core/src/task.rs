@@ -3977,4 +3977,317 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn test_bytes_accessors_traits_and_serde_visitors() {
+        use serde::de::value::{BytesDeserializer, Error as ValueError};
+        use serde::de::{Deserializer, Visitor};
+        use std::borrow::Borrow;
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let b = Bytes::from("hello");
+        let b2 = Bytes::from("world");
+        let non_utf8 = Bytes::from(vec![0xffu8, 0x80]);
+
+        assert_eq!(b.as_slice(), b"hello");
+        assert_eq!(b.clone().into_bytes(), bytes::Bytes::from_static(b"hello"));
+        assert_eq!(b.inner(), &bytes::Bytes::from_static(b"hello"));
+
+        let deref_str: &str = &b;
+        assert_eq!(deref_str, "hello");
+        let as_u8: &[u8] = b.as_ref();
+        assert_eq!(as_u8, b"hello");
+        let as_str: &str = b.as_ref();
+        assert_eq!(as_str, "hello");
+        let borrowed: &[u8] = Borrow::<[u8]>::borrow(&b);
+        assert_eq!(borrowed, b"hello");
+
+        assert_eq!(format!("{b:?}"), "\"hello\"");
+        assert!(format!("{non_utf8:?}").contains("ff"));
+
+        assert_eq!(Bytes::from(bytes::Bytes::from_static(b"abc")), "abc");
+        assert_eq!(
+            bytes::Bytes::from(Bytes::from("abc")),
+            bytes::Bytes::from_static(b"abc")
+        );
+        assert_eq!(Bytes::from(String::from("abc")), "abc");
+        assert_eq!(Bytes::from(&b"abc"[..]), "abc");
+
+        assert_eq!(b, Bytes::from("hello"));
+        assert_ne!(b, b2);
+        assert!(<str as PartialEq<Bytes>>::eq("hello", &b));
+        assert!(!<str as PartialEq<Bytes>>::eq("world", &b));
+
+        assert_eq!(b[0], b'h');
+        assert_eq!(b[4], b'o');
+
+        let from_u8: Bytes = [1u8, 2, 3].into_iter().collect();
+        assert_eq!(from_u8.as_slice(), &[1, 2, 3]);
+        let from_ref_u8: Bytes = [4u8, 5].iter().collect();
+        assert_eq!(from_ref_u8.as_slice(), &[4, 5]);
+        let from_i32: Bytes = [65i32, 66].into_iter().collect();
+        assert_eq!(from_i32.as_slice(), b"AB");
+
+        let hash_of = |v: &Bytes| {
+            let mut h = DefaultHasher::new();
+            v.hash(&mut h);
+            h.finish()
+        };
+        assert_ne!(hash_of(&b), hash_of(&b2));
+
+        let json_err = serde_json::from_str::<Bytes>("true")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            json_err.contains("a byte array, slice, or string"),
+            "unexpected BytesVisitor expecting message: {json_err}"
+        );
+
+        let via_visit_bytes =
+            bytes_serde::deserialize(BytesDeserializer::<ValueError>::new(b"raw")).unwrap();
+        assert_eq!(via_visit_bytes.as_slice(), b"raw");
+
+        struct BadOptionDeserializer;
+        impl<'de> Deserializer<'de> for BadOptionDeserializer {
+            type Error = ValueError;
+
+            fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+                visitor.visit_u64(1)
+            }
+
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf option unit unit_struct newtype_struct seq tuple
+                tuple_struct map struct enum identifier ignored_any
+            }
+        }
+        let opt_err = opt_bytes_serde::deserialize(BadOptionDeserializer)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            opt_err.contains("an optional byte sequence, string, or array"),
+            "unexpected OptBytesVisitor expecting message: {opt_err}"
+        );
+    }
+
+    #[test]
+    fn test_task_id_requirements_and_engine3d_helpers() {
+        let uuid = Uuid::new_v4();
+        let id = TaskId::from_uuid(uuid);
+        assert_eq!(id.as_uuid(), &uuid);
+        assert_eq!(id.into_uuid(), uuid);
+        assert_eq!(uuid.to_string().parse::<TaskId>().unwrap(), id);
+        assert!("not-a-uuid".parse::<TaskId>().is_err());
+
+        let req = TaskRequirements::generic(4, 90);
+        assert_eq!(req.cpu_cores, 4);
+        assert_eq!(req.ram_mb, 512);
+        assert_eq!(req.timeout_secs, 90);
+        assert!(!req.gpu_required);
+        assert!(req.validate().is_ok());
+
+        let bad_req = TaskRequirements::generic(1, 0);
+        assert!(bad_req
+            .validate()
+            .unwrap_err()
+            .contains("timeout_secs must be greater than 0"));
+
+        assert!(Engine3D::Auto.is_cpu_capable());
+        assert!(Engine3D::Sdf.is_cpu_capable());
+        assert!(Engine3D::Sdf.is_procedural());
+        assert!(!Engine3D::Auto.is_procedural());
+        assert!(!Engine3D::TripoSr.is_procedural());
+        assert!(Engine3D::TripoSr.requires_python());
+        assert!(Engine3D::Trellis.requires_python());
+        assert!(!Engine3D::Auto.requires_python());
+        assert!(!Engine3D::Sdf.requires_python());
+
+        assert_eq!(format!("{}", Engine3D::TripoSr), "triposr");
+        assert_eq!(Engine3D::try_from("sdf").unwrap(), Engine3D::Sdf);
+        assert!(Engine3D::try_from("bogus").is_err());
+        assert_eq!(
+            Engine3D::try_from("triposr".to_string()).unwrap(),
+            Engine3D::TripoSr
+        );
+        assert!(Engine3D::try_from("bogus".to_string()).is_err());
+        assert_eq!(String::from(&Engine3D::Trellis), "trellis");
+        assert_eq!(
+            serde_json::from_str::<Engine3D>(r#""sdf""#).unwrap(),
+            Engine3D::Sdf
+        );
+
+        let gen = Generative3DSpec::new_prompt("cube").with_engine("sdf");
+        assert_eq!(gen.engine(), Engine3D::Sdf);
+
+        let gpu_builtin = TaskSpec::BuiltinTest {
+            test_name: "hash_compute".to_string(),
+            iterations: 10,
+            duration_ms: 0,
+            should_fail: false,
+            require_gpu: true,
+        };
+        assert!(gpu_builtin.requires_gpu());
+    }
+
+    #[test]
+    fn test_size_constants_and_validate_relative_sandbox_path() {
+        assert_eq!(MAX_STAGED_FILE_BYTES, 33_554_432);
+        assert_eq!(MAX_AGGREGATE_STAGED_BYTES, 33_554_432);
+        assert_eq!(MAX_OUTPUT_ARTIFACT_BYTES, 10_485_760);
+        assert_eq!(MAX_AGGREGATE_ARTIFACT_BYTES, 33_554_432);
+
+        assert_eq!(
+            validate_relative_sandbox_path("data\\sub//./file.txt").unwrap(),
+            "data/sub/file.txt"
+        );
+        // Leading '/' or '\' must fail as an absolute path before the colon check.
+        assert!(validate_relative_sandbox_path("/a:b")
+            .unwrap_err()
+            .contains("Absolute paths are prohibited"));
+        assert!(validate_relative_sandbox_path("\\a:b")
+            .unwrap_err()
+            .contains("Absolute paths are prohibited"));
+        assert!(validate_relative_sandbox_path("../escape").is_err());
+        assert!(validate_relative_sandbox_path("sub/CON.txt").is_err());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri: ring detects CPU features in C and assembly")]
+    fn test_sha256_hex_staged_file_and_output_artifact() {
+        let expected_hex = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let digest = sha256_digest(b"abc");
+        assert_eq!(hex_encode(&digest), expected_hex);
+
+        let sf = StagedFile::new("in/a.bin", b"abc".as_slice(), false);
+        assert!(sf.verify_checksum());
+        assert_eq!(sf.sha256_hex(), expected_hex);
+
+        let mut sf_bad_size = sf.clone();
+        sf_bad_size.size += 1;
+        assert!(!sf_bad_size.verify_checksum());
+
+        let mut sf_bad_hash = sf.clone();
+        sf_bad_hash.sha256[0] ^= 0xff;
+        assert!(!sf_bad_hash.verify_checksum());
+
+        let oa = OutputArtifact::new("out/b.bin", b"abc".as_slice());
+        assert!(oa.verify_checksum());
+        assert_eq!(oa.sha256_hex(), expected_hex);
+        assert_eq!(oa.content().as_slice(), b"abc");
+
+        let mut oa_bad_size = oa.clone();
+        oa_bad_size.size += 1;
+        assert!(!oa_bad_size.verify_checksum());
+
+        let mut oa_bad_hash = oa.clone();
+        oa_bad_hash.sha256[0] ^= 0xff;
+        assert!(!oa_bad_hash.verify_checksum());
+    }
+
+    #[test]
+    fn test_workspace_validate_task_helpers_result_and_status() {
+        let exact_ws = WorkspaceRef::new("ws-max").with_tree(
+            crate::blob::BlobId([1; 32]),
+            crate::blob::MAX_MANIFEST_BYTES,
+        );
+        assert!(exact_ws.validate().is_ok());
+
+        let over_ws = WorkspaceRef::new("ws-over").with_tree(
+            crate::blob::BlobId([1; 32]),
+            crate::blob::MAX_MANIFEST_BYTES + 1,
+        );
+        assert!(over_ws.validate().is_err());
+
+        let base = command_task();
+        assert!(!base.uses_blobs());
+        assert!(!base.is_repeatable());
+
+        let with_input = command_task().with_input(crate::blob::TaskInput::file(
+            "a.txt",
+            crate::blob::BlobId([2; 32]),
+            1,
+            false,
+        ));
+        assert!(with_input.uses_blobs());
+
+        let with_glob = command_task().with_output_glob("out/*.txt");
+        assert!(with_glob.uses_blobs());
+
+        let mut repeatable = command_task().with_tags(vec![
+            crate::placement::OPT_REPEATABLE_TAG.to_string(),
+            "require:os=linux".to_string(),
+        ]);
+        assert!(repeatable.is_repeatable());
+        assert_eq!(repeatable.placement().unwrap().os.as_deref(), Some("linux"));
+
+        repeatable.update_checkpoint(CheckpointData::new(7, b"cp".as_slice()));
+        assert_eq!(repeatable.latest_checkpoint.as_ref().unwrap().sequence, 7);
+
+        let wid = Uuid::new_v4();
+        let tid = TaskId::new();
+        let mut ok_res = TaskResult::success(wid, tid, "ok", 5, false);
+        assert!(ok_res.is_success());
+        ok_res.set_asset_bytes(Some(Bytes::from("glb")));
+        assert_eq!(ok_res.asset_bytes(), Some(&Bytes::from("glb")));
+        ok_res.set_asset_bytes(None);
+        assert_eq!(ok_res.asset_bytes(), None);
+
+        let err_zero = TaskResult::failure(wid, tid, 0, "", "", 1, Some("framework err".into()));
+        assert!(!err_zero.is_success());
+        let nonzero_no_err = TaskResult::failure(wid, tid, 1, "", "", 1, None);
+        assert!(!nonzero_no_err.is_success());
+
+        assert!(!TaskStatus::Queued.is_terminal());
+        assert!(TaskStatus::Completed.is_terminal());
+        assert!(TaskStatus::Assigned.is_active());
+        assert!(TaskStatus::Running.is_active());
+        assert!(!TaskStatus::Queued.is_active());
+        assert!(!TaskStatus::Completed.is_active());
+        assert_eq!(TaskStatus::Running.to_string(), "Running");
+        assert_eq!(TaskStatus::TimedOut.to_string(), "TimedOut");
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri: 32 MiB allocation is slow under Miri")]
+    fn test_task_validate_staged_file_size_boundaries() {
+        let buf_32m = Bytes::from(vec![0u8; MAX_STAGED_FILE_BYTES]);
+        let make_staged = |path: &str, data: Bytes| StagedFile {
+            path: path.to_string(),
+            size: data.len() as u64,
+            sha256: [0u8; 32],
+            executable: false,
+            data,
+        };
+
+        let exact_single =
+            command_task().with_staged_file(make_staged("exact.bin", buf_32m.clone()));
+        assert_eq!(exact_single.validate(), Ok(()));
+
+        let over_single = command_task().with_staged_file(make_staged(
+            "over.bin",
+            Bytes::from(vec![0u8; MAX_STAGED_FILE_BYTES + 1]),
+        ));
+        assert!(over_single
+            .validate()
+            .unwrap_err()
+            .contains("single file limit"));
+
+        let half = buf_32m.slice(0..(MAX_STAGED_FILE_BYTES / 2));
+        let exact_agg = command_task().with_staged_files(vec![
+            make_staged("a.bin", half.clone()),
+            make_staged("b.bin", half.clone()),
+        ]);
+        assert_eq!(exact_agg.validate(), Ok(()));
+
+        let over_agg = command_task().with_staged_files(vec![
+            make_staged("a.bin", half.clone()),
+            make_staged("b.bin", half),
+            make_staged("c.bin", buf_32m.slice(0..1)),
+        ]);
+        assert!(over_agg
+            .validate()
+            .unwrap_err()
+            .contains("Aggregate staged files size exceeds"));
+    }
 }
