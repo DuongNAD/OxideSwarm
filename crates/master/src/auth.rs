@@ -1171,4 +1171,144 @@ mod tests {
             assert_eq!(state, DevBypass::Off);
         }
     }
+
+    #[test]
+    fn test_auth_scope_display_api_token_redacted_debug_origin_and_identity() {
+        assert_eq!(AuthScope::Observer.to_string(), "observer");
+        assert_eq!(AuthScope::Worker.to_string(), "worker");
+        assert_eq!(AuthScope::Submitter.to_string(), "submitter");
+        assert_eq!(AuthScope::Admin.to_string(), "admin");
+
+        let secret_val = "oxs-super-secret-token-value";
+        let tok = ApiToken {
+            token: secret_val.to_string(),
+            name: "ops-reader".to_string(),
+            scopes: [AuthScope::Observer].into_iter().collect(),
+        };
+        let dbg = format!("{tok:?}");
+        assert!(dbg.contains("<redacted>"), "got {dbg}");
+        assert!(dbg.contains("ops-reader"), "got {dbg}");
+        assert!(!dbg.contains(secret_val), "token leaked in Debug: {dbg}");
+
+        let cfg = AuthConfig::new().with_allowed_origin("https://ops.example.com");
+        assert_eq!(cfg.allowed_origins, vec!["https://ops.example.com"]);
+
+        let observer = AuthIdentity {
+            name: "obs".to_string(),
+            scopes: [AuthScope::Observer].into_iter().collect(),
+            is_bypassed: false,
+        };
+        assert!(observer.has_scope(AuthScope::Observer));
+        assert!(!observer.has_scope(AuthScope::Admin));
+    }
+
+    #[cfg(feature = "dashboard")]
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "Miri: ring detects CPU features in C and assembly")]
+    async fn test_rbac_auth_and_security_headers_middleware_and_origin_authority_guard() {
+        use axum::{
+            http::{header, StatusCode},
+            middleware::{from_fn, from_fn_with_state},
+            routing::{get, post},
+            Router,
+        };
+        use std::sync::Arc;
+
+        // 1. An IPv6 bracketed authority with a path suffix tricks naive host extraction into
+        //    seeing "::1", so `is_same_loopback_origin` must reject any '/' in the authority.
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(header::HOST, "[::1]/evil".parse().unwrap());
+        headers.insert(header::ORIGIN, "http://[::1]/evil".parse().unwrap());
+        let uri: axum::http::Uri = "/api/status".parse().unwrap();
+        let err =
+            dev_bypass_allowed(&AuthConfig::dev(), Some(loopback()), &headers, &uri).unwrap_err();
+        assert_eq!(err, "cross-origin request");
+
+        let spawn_app = |cfg: AuthConfig| async move {
+            let app = Router::new()
+                .route("/api/status", get(|| async { "ok" }))
+                .route("/api/tasks", post(|| async { "submitted" }))
+                .layer(from_fn_with_state(Arc::new(cfg), rbac_auth_middleware))
+                .layer(from_fn(security_headers_middleware));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            (format!("http://{addr}"), handle)
+        };
+
+        let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 2. When auth is disabled, requests pass through with hardening headers attached.
+        let mut disabled = strict_auth();
+        disabled.enabled = false;
+        let (base_dis, h_dis) = spawn_app(disabled).await;
+        let resp = client
+            .get(format!("{base_dis}/api/status"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get("x-content-type-options").unwrap(),
+            "nosniff"
+        );
+        assert_eq!(resp.headers().get("x-frame-options").unwrap(), "DENY");
+        assert_eq!(
+            resp.headers().get("referrer-policy").unwrap(),
+            "no-referrer"
+        );
+        h_dis.abort();
+
+        // 3. Enabled auth enforces 401 (with WWW-Authenticate), 403 on insufficient scope,
+        //    and 200 on authorized requests while always emitting hardening headers.
+        let enabled = strict_auth().with_token("obs-tok", "reader", &[AuthScope::Observer]);
+        let (base, h_en) = spawn_app(enabled).await;
+
+        let missing = client
+            .get(format!("{base}/api/status"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            missing.headers().get("www-authenticate").unwrap(),
+            "Bearer realm=\"OxideSwarm\""
+        );
+        assert_eq!(missing.headers().get("x-frame-options").unwrap(), "DENY");
+
+        let wrong = client
+            .get(format!("{base}/api/status"))
+            .header("authorization", "Bearer wrong-tok")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+        assert!(wrong
+            .headers()
+            .get("www-authenticate")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("invalid_token"));
+
+        let ok = client
+            .get(format!("{base}/api/status"))
+            .header("authorization", "Bearer obs-tok")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+
+        let forbidden = client
+            .post(format!("{base}/api/tasks"))
+            .header("authorization", "Bearer obs-tok")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+        h_en.abort();
+    }
 }
