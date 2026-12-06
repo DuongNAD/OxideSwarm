@@ -29,7 +29,7 @@ mod lifecycle;
 mod recovery;
 mod retention;
 mod scheduling;
-pub use scheduling::SpeculativeStartOutcome;
+pub use scheduling::{SpeculativeStartOutcome, SubmitterAllowedCheck};
 
 #[cfg(test)]
 mod recovery_tests;
@@ -414,6 +414,9 @@ pub struct TaskEntry {
     pub error_message: Option<String>,
     /// Fair-share submitter identity (not persisted across restarts).
     pub submitter: SubmitterId,
+    /// Enrolled OXS-AUTH v3 member ID that submitted this task, if authenticated as a v3 member
+    /// (`ENROLL-1c` step 2, design 0051 D5; persisted in journal and snapshot).
+    pub submitter_member_id: Option<String>,
     /// Compact metadata retained in RAM after the full `TaskResult` spills to `cold_results/`.
     pub cold_result: Option<ColdResultSummary>,
     /// True when the task's input trees or workspace source tree require `oxideswarm-tree/2`
@@ -1378,6 +1381,7 @@ impl TaskQueueInner {
                 result: entry.result.clone(),
                 error_message: entry.error_message.clone(),
                 cold_result: entry.cold_result.clone(),
+                submitter_member_id: entry.submitter_member_id.clone(),
             })
             .collect();
         tasks.sort_unstable_by_key(|e| e.sequence);
@@ -1419,6 +1423,14 @@ impl TaskQueueInner {
             return Ok(None);
         };
         let ack = store.append_durable(record)?;
+        Ok(Some(ack))
+    }
+
+    fn append_durable_batch(&self, records: &[&JournalRecord]) -> GridResult<Option<DurableAck>> {
+        let Some(ref store) = self.store else {
+            return Ok(None);
+        };
+        let ack = store.append_durable_batch(records)?;
         Ok(Some(ack))
     }
 

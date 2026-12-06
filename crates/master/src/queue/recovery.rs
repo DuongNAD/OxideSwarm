@@ -389,6 +389,7 @@ impl TaskQueue {
                             result: None,
                             cold_result: None,
                             error_message: None,
+                            submitter_member_id: None,
                         },
                     );
                 }
@@ -514,6 +515,11 @@ impl TaskQueue {
                     persisted.remove(&task_id);
                     terminal_timestamps.remove(&task_id);
                     terminal_order_vec.retain(|id| *id != task_id);
+                }
+                JournalRecord::TaskSubmitterRecorded { task_id, member_id } => {
+                    if let Some(entry) = persisted.get_mut(&task_id) {
+                        entry.submitter_member_id = Some(member_id);
+                    }
                 }
             }
         }
@@ -650,6 +656,7 @@ impl TaskQueue {
                     result: p.result,
                     error_message: p.error_message,
                     submitter: SubmitterId::Default,
+                    submitter_member_id: p.submitter_member_id,
                     cold_result: p.cold_result,
                     requires_tree_v2,
                     speculative: None,

@@ -732,3 +732,232 @@ fn revoke_closes_quic_worker_lanes_and_p2p_client_streams() {
         other => panic!("ClusterStatus answered {other:?}"),
     }
 }
+
+/// A short built-in task that completes quickly once scheduled.
+fn short_task() -> Task {
+    Task::new(
+        TaskSpec::BuiltinTest {
+            test_name: "quick".into(),
+            iterations: 1,
+            duration_ms: 10,
+            should_fail: false,
+            require_gpu: false,
+        },
+        TaskRequirements::new(1, 64, false, 60),
+    )
+}
+
+#[test]
+fn revoke_cancels_tasks_submitted_by_revoked_member_and_keeps_others() {
+    let rt = Runtime::new().unwrap();
+    let revoked = Member::new();
+    let kept = Member::new();
+    let mut cluster = Cluster::start(&[("revoked", &revoked), ("kept", &kept)], false);
+    let addr = cluster.addr.clone();
+    let master_pub = cluster.master_pub;
+
+    let mut kept_conn = connect_as(&rt, &kept, master_pub, &addr);
+    let mut revoked_conn = connect_as(&rt, &revoked, master_pub, &addr);
+
+    // One 1-core worker belonging to `kept` holds at most one 1-core task at a time.
+    cluster.spawn_worker(&kept, "worker-kept-solo", false);
+    let mut kept_wid = None;
+    assert!(
+        wait_for(BOUND, || {
+            kept_wid = live_worker_id(&rt, &mut kept_conn, "worker-kept-solo").map(|w| w.0);
+            kept_wid.is_some()
+        }),
+        "kept worker did not register:\n{}",
+        cluster.logs()
+    );
+    let kept_wid = kept_wid.unwrap();
+
+    // 1. Revoked member submits a long-running task; wait until it is Running on kept's worker.
+    let running_task = long_task();
+    let running_id = running_task.id;
+    match request(
+        &rt,
+        &mut revoked_conn,
+        &ClientMessage::SubmitTask {
+            task: running_task,
+            wait: false,
+        },
+    ) {
+        ClientResponse::TaskSubmitted { task_id } => assert_eq!(task_id, running_id),
+        other => panic!("unexpected SubmitTask reply for running_task: {other:?}"),
+    }
+    assert!(
+        wait_for(BOUND, || {
+            task_status(&rt, &mut kept_conn, running_id) == (TaskStatus::Running, Some(kept_wid))
+        }),
+        "revoked member's running_task did not start on kept worker:\n{}",
+        cluster.logs()
+    );
+
+    // 2. Revoked member submits a second task that must wait in Queued behind running_task.
+    let queued_task = long_task();
+    let queued_id = queued_task.id;
+    match request(
+        &rt,
+        &mut revoked_conn,
+        &ClientMessage::SubmitTask {
+            task: queued_task,
+            wait: false,
+        },
+    ) {
+        ClientResponse::TaskSubmitted { task_id } => assert_eq!(task_id, queued_id),
+        other => panic!("unexpected SubmitTask reply for queued_task: {other:?}"),
+    }
+    assert_eq!(
+        task_status(&rt, &mut kept_conn, queued_id).0,
+        TaskStatus::Queued,
+        "revoked member's second task must be Queued while worker-kept-solo is busy"
+    );
+
+    // 3. Kept member submits a short task queued behind both of revoked's tasks.
+    let kept_task = short_task();
+    let kept_id = kept_task.id;
+    match request(
+        &rt,
+        &mut kept_conn,
+        &ClientMessage::SubmitTask {
+            task: kept_task,
+            wait: false,
+        },
+    ) {
+        ClientResponse::TaskSubmitted { task_id } => assert_eq!(task_id, kept_id),
+        other => panic!("unexpected SubmitTask reply for kept_task: {other:?}"),
+    }
+
+    // 4. Admin revokes `revoked`: its running and queued tasks must both be Cancelled, freeing
+    //    `worker-kept-solo` so `kept`'s task runs and completes.
+    let _stdout = cluster.revoke(&revoked);
+
+    assert!(
+        wait_for(BOUND, || {
+            task_status(&rt, &mut kept_conn, running_id).0 == TaskStatus::Cancelled
+        }),
+        "revoked member's running task was not cancelled (status={:?}):\n{}",
+        task_status(&rt, &mut kept_conn, running_id),
+        cluster.logs()
+    );
+    assert!(
+        wait_for(BOUND, || {
+            task_status(&rt, &mut kept_conn, queued_id).0 == TaskStatus::Cancelled
+        }),
+        "revoked member's queued task was not cancelled (status={:?}):\n{}",
+        task_status(&rt, &mut kept_conn, queued_id),
+        cluster.logs()
+    );
+    assert!(
+        wait_for(BOUND, || {
+            task_status(&rt, &mut kept_conn, kept_id).0 == TaskStatus::Completed
+        }),
+        "kept member's task did not complete after revoked member's tasks were cancelled (status={:?}):\n{}",
+        task_status(&rt, &mut kept_conn, kept_id),
+        cluster.logs()
+    );
+}
+
+#[test]
+fn revoke_cancels_revoked_members_own_task_on_its_own_worker_instead_of_requeuing() {
+    let rt = Runtime::new().unwrap();
+    let revoked = Member::new();
+    let kept = Member::new();
+    let mut cluster = Cluster::start(&[("revoked", &revoked), ("kept", &kept)], false);
+    let addr = cluster.addr.clone();
+    let master_pub = cluster.master_pub;
+
+    let mut kept_conn = connect_as(&rt, &kept, master_pub, &addr);
+    let mut revoked_conn = connect_as(&rt, &revoked, master_pub, &addr);
+
+    // 1. Start only `revoked`'s worker first so `revoked`'s task lands on its own worker.
+    cluster.spawn_worker(&revoked, "worker-revoked-self", false);
+    let mut revoked_wid = None;
+    assert!(
+        wait_for(BOUND, || {
+            revoked_wid = live_worker_id(&rt, &mut kept_conn, "worker-revoked-self").map(|w| w.0);
+            revoked_wid.is_some()
+        }),
+        "revoked worker did not register:\n{}",
+        cluster.logs()
+    );
+    let revoked_wid = revoked_wid.unwrap();
+
+    let self_task = long_task();
+    let self_task_id = self_task.id;
+    match request(
+        &rt,
+        &mut revoked_conn,
+        &ClientMessage::SubmitTask {
+            task: self_task,
+            wait: false,
+        },
+    ) {
+        ClientResponse::TaskSubmitted { task_id } => assert_eq!(task_id, self_task_id),
+        other => panic!("unexpected SubmitTask reply: {other:?}"),
+    }
+    assert!(
+        wait_for(BOUND, || {
+            task_status(&rt, &mut kept_conn, self_task_id)
+                == (TaskStatus::Running, Some(revoked_wid))
+        }),
+        "revoked member's task did not start on its own worker:\n{}",
+        cluster.logs()
+    );
+
+    // 2. Now register an idle `kept` worker. If worker-requeue (step 3) ran before
+    //    submitter-cancel (step 2), `self_task` would migrate onto `worker-kept-idle` instead of
+    //    being cancelled.
+    cluster.spawn_worker(&kept, "worker-kept-idle", false);
+    let mut kept_wid = None;
+    assert!(
+        wait_for(BOUND, || {
+            kept_wid = live_worker_id(&rt, &mut kept_conn, "worker-kept-idle").map(|w| w.0);
+            kept_wid.is_some()
+        }),
+        "kept worker did not register:\n{}",
+        cluster.logs()
+    );
+    let kept_wid = kept_wid.unwrap();
+
+    // 3. Revoke `revoked`: `self_task` must end Cancelled, never assigned to `kept_wid`, and
+    //    `worker-kept-idle` must remain immediately free to complete a fresh task from `kept`.
+    let _stdout = cluster.revoke(&revoked);
+    assert!(
+        wait_for(BOUND, || {
+            task_status(&rt, &mut kept_conn, self_task_id).0 == TaskStatus::Cancelled
+        }),
+        "revoked member's own task on its own worker was not cancelled (status={:?}):\n{}",
+        task_status(&rt, &mut kept_conn, self_task_id),
+        cluster.logs()
+    );
+    assert_ne!(
+        task_status(&rt, &mut kept_conn, self_task_id).1,
+        Some(kept_wid),
+        "revoked member's task must never be requeued onto the kept worker:\n{}",
+        cluster.logs()
+    );
+
+    let kept_task = short_task();
+    let kept_id = kept_task.id;
+    match request(
+        &rt,
+        &mut kept_conn,
+        &ClientMessage::SubmitTask {
+            task: kept_task,
+            wait: false,
+        },
+    ) {
+        ClientResponse::TaskSubmitted { task_id } => assert_eq!(task_id, kept_id),
+        other => panic!("unexpected SubmitTask reply for kept_task: {other:?}"),
+    }
+    assert!(
+        wait_for(BOUND, || {
+            task_status(&rt, &mut kept_conn, kept_id).0 == TaskStatus::Completed
+        }),
+        "kept worker was not free to run kept's task (status={:?}):\n{}",
+        task_status(&rt, &mut kept_conn, kept_id),
+        cluster.logs()
+    );
+}

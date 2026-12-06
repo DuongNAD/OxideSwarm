@@ -35,6 +35,15 @@ pub enum SpeculativeStartOutcome {
     DeliveryFailed,
 }
 
+/// Admission predicate evaluated under the queue write lock right before a task is journaled and
+/// inserted into `TaskQueueInner::tasks`.
+///
+/// OXS-AUTH v3 client handlers pass a check on `MemberStore` (`has_client_role()`) so revocation
+/// and admission serialize strictly on `TaskQueueInner`'s lock (see `ENROLL-1c` step 2, design
+/// 0051 D5): returning `false` rejects the submission with [`GridError::AuthFailed`] without
+/// touching the journal or queue.
+pub type SubmitterAllowedCheck = Arc<dyn Fn() -> bool + Send + Sync>;
+
 impl TaskQueue {
     // --- Task Submission ---
 
@@ -72,22 +81,42 @@ impl TaskQueue {
     ///
     /// When the queue is full (`QueueFull` or `QueueByteLimitExceeded`), `task_slot` is left
     /// untouched so the caller can retry after backoff without ever cloning the task payload.
+    #[cfg(test)]
     pub(crate) async fn try_submit_slot(&self, task_slot: &mut Option<Task>) -> GridResult<TaskId> {
-        self.try_submit_slot_from(task_slot, SubmitterId::Default)
+        self.try_submit_slot_from_member(task_slot, SubmitterId::Default, None, None)
             .await
     }
 
-    /// Like [`try_submit_slot`](Self::try_submit_slot), associating the task with `submitter` for
-    /// multi-client fair-share scheduling.
-    pub(crate) async fn try_submit_slot_from(
+    /// Attempts to submit the task in `task_slot` with priority 0, taking ownership from
+    /// `task_slot` (`*task_slot = None`) only if the task is accepted into the queue, while
+    /// associating the task with `submitter` for multi-client fair-share scheduling and optionally
+    /// attributing it to an enrolled OXS-AUTH v3 `submitter_member_id` for revocation cancellation
+    /// (`ENROLL-1c` step 2).
+    ///
+    /// When `submitter_still_allowed` is `Some`, it is evaluated before the room pre-check (to
+    /// fail fast instead of retrying while the queue is full) and again inside the queue write
+    /// lock right before journaling and insertion, returning [`GridError::AuthFailed`] if `false`.
+    ///
+    /// When the queue is full (`QueueFull` or `QueueByteLimitExceeded`), `task_slot` is left
+    /// untouched so the caller can retry after backoff without ever cloning the task payload.
+    pub(crate) async fn try_submit_slot_from_member(
         &self,
         task_slot: &mut Option<Task>,
         submitter: SubmitterId,
+        submitter_member_id: Option<String>,
+        submitter_still_allowed: Option<&(dyn Fn() -> bool + Send + Sync)>,
     ) -> GridResult<TaskId> {
         let task_ref = task_slot
             .as_ref()
             .ok_or_else(|| GridError::Config("task_slot is empty".into()))?;
         task_ref.validate().map_err(GridError::Config)?;
+        if let Some(check) = submitter_still_allowed {
+            if !check() {
+                return Err(GridError::AuthFailed(
+                    "member is no longer enrolled with client role".into(),
+                ));
+            }
+        }
         let entry_bytes = task_active_bytes(task_ref);
 
         self.check_room(entry_bytes).await?;
@@ -99,6 +128,14 @@ impl TaskQueue {
                 return Err(GridError::Storage(
                     "task store is closed (master shutting down)".into(),
                 ));
+            }
+
+            if let Some(check) = submitter_still_allowed {
+                if !check() {
+                    return Err(GridError::AuthFailed(
+                        "member is no longer enrolled with client role".into(),
+                    ));
+                }
             }
 
             let task_ref = task_slot.as_ref().expect("task_slot checked above");
@@ -139,7 +176,15 @@ impl TaskQueue {
                     sequence,
                     submitted_at_utc: now_epoch,
                 };
-                inner.append_durable(&record)?
+                if let Some(ref member_id) = submitter_member_id {
+                    let sub_rec = JournalRecord::TaskSubmitterRecorded {
+                        task_id: task_ref.id,
+                        member_id: member_id.clone(),
+                    };
+                    inner.append_durable_batch(&[&record, &sub_rec])?
+                } else {
+                    inner.append_durable(&record)?
+                }
             } else {
                 None
             };
@@ -156,6 +201,7 @@ impl TaskQueue {
                 priority: 0,
                 sequence,
                 submitter,
+                submitter_member_id,
                 state: TaskState::Queued,
                 assigned_worker_id: None,
                 submitted_at_utc: now_epoch,
@@ -281,6 +327,35 @@ impl TaskQueue {
         submitter: SubmitterId,
         requires_tree_v2: bool,
     ) -> GridResult<TaskId> {
+        self.submit_from_member_with_tree_v2(
+            task,
+            priority,
+            submitter,
+            None,
+            None,
+            requires_tree_v2,
+        )
+        .await
+    }
+
+    /// Submits a task with explicit `priority`, `submitter` fair-share attribution, optional
+    /// enrolled OXS-AUTH v3 `submitter_member_id` (for `ENROLL-1c` revocation cancellation),
+    /// optional in-lock `submitter_still_allowed` membership check, and pre-checked
+    /// `requires_tree_v2` feature requirement.
+    ///
+    /// When `submitter_still_allowed` is `Some`, it is evaluated inside the queue write lock right
+    /// before journaling and insertion so revocation (`MemberStore` write followed by
+    /// `active_task_ids_by_submitter` read lock) and submission serialize without races even if the
+    /// client connection handler is cancelled while awaiting `DurableAck`.
+    pub async fn submit_from_member_with_tree_v2(
+        &self,
+        task: Task,
+        priority: u32,
+        submitter: SubmitterId,
+        submitter_member_id: Option<String>,
+        submitter_still_allowed: Option<&(dyn Fn() -> bool + Send + Sync)>,
+        requires_tree_v2: bool,
+    ) -> GridResult<TaskId> {
         task.validate().map_err(GridError::Config)?;
         #[cfg(feature = "otel")]
         let requires_gpu = task.requirements.gpu_required || task.spec.requires_gpu();
@@ -292,6 +367,14 @@ impl TaskQueue {
                 return Err(GridError::Storage(
                     "task store is closed (master shutting down)".into(),
                 ));
+            }
+
+            if let Some(check) = submitter_still_allowed {
+                if !check() {
+                    return Err(GridError::AuthFailed(
+                        "member is no longer enrolled with client role".into(),
+                    ));
+                }
             }
 
             if let Some(existing) = inner.tasks.get(&task.id) {
@@ -332,7 +415,15 @@ impl TaskQueue {
                     sequence,
                     submitted_at_utc: now_epoch,
                 };
-                inner.append_durable(&record)?
+                if let Some(ref member_id) = submitter_member_id {
+                    let sub_rec = JournalRecord::TaskSubmitterRecorded {
+                        task_id: task.id,
+                        member_id: member_id.clone(),
+                    };
+                    inner.append_durable_batch(&[&record, &sub_rec])?
+                } else {
+                    inner.append_durable(&record)?
+                }
             } else {
                 None
             };
@@ -347,6 +438,7 @@ impl TaskQueue {
                 priority,
                 sequence,
                 submitter,
+                submitter_member_id,
                 state: TaskState::Queued,
                 assigned_worker_id: None,
                 submitted_at_utc: now_epoch,
