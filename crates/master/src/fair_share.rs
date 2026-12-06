@@ -335,4 +335,184 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn set_weight_only_clamps_front_and_active_submitter_count_tracks_ring() {
+        let mut fq = FairShareQueues::default();
+        let a = SubmitterId::Client(Uuid::new_v4());
+        let b = SubmitterId::Client(Uuid::new_v4());
+
+        assert_eq!(fq.active_submitter_count(), 0);
+        fq.set_weight(a, 4);
+        fq.set_weight(b, 4);
+        for seq in 0..5 {
+            fq.insert(a, key(0, seq));
+        }
+        assert_eq!(fq.active_submitter_count(), 1);
+        for seq in 10..12 {
+            fq.insert(b, key(0, seq));
+        }
+        assert_eq!(fq.active_submitter_count(), 2);
+
+        // Changing non-front submitter `b` must not clamp `a`'s active head_remaining (4).
+        fq.set_weight(b, 1);
+        let mut cursor = FairWalkCursor::default();
+        let seqs: Vec<(u64, SubmitterId)> = fq
+            .walk(&mut cursor, 5)
+            .into_iter()
+            .map(|(k, s)| (k.sequence, s))
+            .collect();
+        assert_eq!(seqs, vec![(0, a), (1, a), (2, a), (3, a), (10, b)]);
+
+        // Changing front submitter `a` clamps head_remaining down to 2.
+        fq.set_weight(a, 2);
+        let mut cursor2 = FairWalkCursor::default();
+        let seqs2: Vec<(u64, SubmitterId)> = fq
+            .walk(&mut cursor2, 4)
+            .into_iter()
+            .map(|(k, s)| (k.sequence, s))
+            .collect();
+        assert_eq!(seqs2, vec![(0, a), (1, a), (10, b), (2, a)]);
+    }
+
+    #[test]
+    fn remove_handles_direct_fallback_partial_and_front_eviction() {
+        let mut fq = FairShareQueues::default();
+        let a = SubmitterId::Client(Uuid::new_v4());
+        let b = SubmitterId::Client(Uuid::new_v4());
+        let c = SubmitterId::Client(Uuid::new_v4());
+
+        fq.set_weight(a, 3);
+        fq.set_weight(b, 2);
+        fq.set_weight(c, 1);
+
+        let ka1 = key(0, 1);
+        let kb1 = key(0, 10);
+        let kb2 = key(0, 11);
+        let kb3 = key(0, 12);
+        let kc1 = key(0, 20);
+        let missing = key(0, 999);
+
+        fq.insert(a, ka1);
+        fq.insert(b, kb1);
+        fq.insert(b, kb2);
+        fq.insert(b, kb3);
+        fq.insert(c, kc1);
+        assert_eq!(fq.active_submitter_count(), 3);
+
+        // Removing an absent key returns false and leaves ring intact.
+        assert!(!fq.remove(a, &missing));
+        assert_eq!(fq.active_submitter_count(), 3);
+
+        // Removing one of b's multiple keys leaves b active in the ring.
+        assert!(fq.remove(b, &kb3));
+        assert_eq!(fq.active_submitter_count(), 3);
+
+        // Fallback scan removes c's key even when hinted with submitter a.
+        assert!(fq.remove(a, &kc1));
+        assert_eq!(fq.active_submitter_count(), 2);
+
+        // Re-insert c, then remove front submitter a's sole key: head_remaining must reset to
+        // new front b's weight (2), not keep a's old head_remaining (3).
+        let kb4 = key(0, 13);
+        fq.insert(b, kb4);
+        fq.insert(c, kc1);
+        assert_eq!(fq.active_submitter_count(), 3);
+        assert!(fq.remove(a, &ka1));
+        assert_eq!(fq.active_submitter_count(), 2);
+
+        let mut cursor = FairWalkCursor::default();
+        let walked: Vec<(u64, SubmitterId)> = fq
+            .walk(&mut cursor, 4)
+            .into_iter()
+            .map(|(k, s)| (k.sequence, s))
+            .collect();
+        assert_eq!(walked, vec![(10, b), (11, b), (20, c), (13, b)]);
+    }
+
+    #[test]
+    fn on_scheduled_decrements_rotates_and_ignores_non_front() {
+        let mut fq = FairShareQueues::default();
+        let a = SubmitterId::Client(Uuid::new_v4());
+        let b = SubmitterId::Client(Uuid::new_v4());
+        fq.set_weight(a, 3);
+        fq.set_weight(b, 1);
+
+        for seq in 0..4 {
+            fq.insert(a, key(0, seq));
+        }
+        for seq in 10..12 {
+            fq.insert(b, key(0, seq));
+        }
+
+        // Scheduling non-front submitter b must not alter front a's quantum (3).
+        fq.on_scheduled(b);
+        let mut c0 = FairWalkCursor::default();
+        let w0: Vec<SubmitterId> = fq.walk(&mut c0, 4).into_iter().map(|(_, s)| s).collect();
+        assert_eq!(w0, vec![a, a, a, b]);
+
+        // First on_scheduled(a): head_remaining 3 -> 2 (yields 2 a's before b).
+        fq.on_scheduled(a);
+        let mut c1 = FairWalkCursor::default();
+        let w1: Vec<SubmitterId> = fq.walk(&mut c1, 4).into_iter().map(|(_, s)| s).collect();
+        assert_eq!(w1, vec![a, a, b, a]);
+
+        // Second on_scheduled(a): head_remaining 2 -> 1 (yields 1 a before b).
+        fq.on_scheduled(a);
+        let mut c2 = FairWalkCursor::default();
+        let w2: Vec<SubmitterId> = fq.walk(&mut c2, 4).into_iter().map(|(_, s)| s).collect();
+        assert_eq!(w2, vec![a, b, a, a]);
+
+        // Third on_scheduled(a): head_remaining == 1 rotates a behind b (yields b first).
+        fq.on_scheduled(a);
+        let mut c3 = FairWalkCursor::default();
+        let w3: Vec<SubmitterId> = fq.walk(&mut c3, 4).into_iter().map(|(_, s)| s).collect();
+        assert_eq!(w3, vec![b, a, a, a]);
+    }
+
+    #[test]
+    fn clear_preserves_weights_and_walk_enforces_exact_limit_and_zero_limit() {
+        let mut fq = FairShareQueues::default();
+        let a = SubmitterId::Client(Uuid::new_v4());
+        let b = SubmitterId::Client(Uuid::new_v4());
+        fq.set_weight(a, 3);
+        fq.set_weight(b, 1);
+        for seq in 0..4 {
+            fq.insert(a, key(0, seq));
+        }
+
+        // limit == 0 returns immediately without initializing cursor (subsequent insert is visible).
+        let mut cursor = FairWalkCursor::default();
+        assert!(fq.walk(&mut cursor, 0).is_empty());
+        fq.insert(b, key(0, 10));
+        let page1 = fq.walk(&mut cursor, 2);
+        assert_eq!(page1.len(), 2);
+        let page2 = fq.walk(&mut cursor, 2);
+        assert_eq!(page2.len(), 2);
+        assert_eq!(
+            page2
+                .iter()
+                .map(|(k, s)| (k.sequence, *s))
+                .collect::<Vec<_>>(),
+            vec![(2, a), (10, b)]
+        );
+
+        // clear_entries_preserving_weights empties active ring but retains configured weights.
+        fq.clear_entries_preserving_weights();
+        assert_eq!(fq.active_submitter_count(), 0);
+        let mut empty_cursor = FairWalkCursor::default();
+        assert!(fq.walk(&mut empty_cursor, 4).is_empty());
+
+        for seq in 0..4 {
+            fq.insert(a, key(0, seq));
+        }
+        fq.insert(b, key(0, 10));
+        let mut fresh_cursor = FairWalkCursor::default();
+        let after_clear: Vec<SubmitterId> = fq
+            .walk(&mut fresh_cursor, 4)
+            .into_iter()
+            .map(|(_, s)| s)
+            .collect();
+        assert_eq!(after_clear, vec![a, a, a, b]);
+    }
 }
