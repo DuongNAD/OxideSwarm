@@ -970,9 +970,12 @@ class UsbKitTests(unittest.TestCase):
         self.assertIn("$ticket.Replace('\"', '\\\"')", text)
         self.assertIn("$checkArgs = @('--master', $ticketArg)", text)
         start = text.index("Start-Process -FilePath 'wscript.exe'")
-        quiet = text.index("$env:RUST_LOG = 'off'")
+        quiet = text.index("$env:RUST_LOG = 'off'", start)
         listing = text.index("workers --json @checkArgs")
         self.assertTrue(start < quiet < listing, "RUST_LOG=off must be set after the worker starts and before the checks")
+        # Invoke-OxideSwarmCaptured also silences RUST_LOG around update probes and restores it in finally.
+        self.assertIn("$prevRustLog = $env:RUST_LOG", text)
+        self.assertIn("$env:RUST_LOG = $prevRustLog", text)
 
     def test_trial_kit_adds_no_autostart_and_caps_concurrency(self):
         # A kit for someone else's machine (make_kit.sh --no-autostart) must not add a start at
