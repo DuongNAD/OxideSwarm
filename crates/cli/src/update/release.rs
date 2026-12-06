@@ -1,0 +1,880 @@
+//! Release metadata lookup, SemVer comparison, and strict HTTP/HTTPS fetching (`UPD-1`, `design 0118`).
+
+use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::io::Write as _;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ring::digest::{Context, SHA256};
+use serde::Deserialize;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio_rustls::rustls::pki_types::ServerName;
+use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+use tokio_rustls::TlsConnector;
+use url::Url;
+
+use super::UpdateError;
+
+/// Default GitHub Releases API base URL for OxideSwarm.
+pub const DEFAULT_API_BASE_URL: &str = "https://api.github.com/repos/DuongNAD/OxideSwarm";
+
+/// Allowlisted GitHub hosts for release metadata and asset redirects.
+pub const ALLOWED_GITHUB_HOSTS: &[&str] = &[
+    "api.github.com",
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "github-releases.githubusercontent.com",
+];
+
+/// Maximum number of HTTP redirects followed per request.
+pub const MAX_REDIRECTS: usize = 5;
+/// TCP + TLS connection timeout.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Total timeout for metadata / checksum / signature fetches.
+pub const METADATA_TIMEOUT: Duration = Duration::from_secs(30);
+/// Total timeout for release archive downloads.
+pub const ARCHIVE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Maximum release metadata JSON payload size (1 MiB).
+pub const MAX_RELEASE_JSON_BYTES: usize = 1024 * 1024;
+/// Maximum `SHA256SUMS` payload size (64 KiB).
+pub const MAX_SHA256SUMS_BYTES: usize = 64 * 1024;
+/// Maximum `SHA256SUMS.sig` payload size (4 KiB).
+pub const MAX_SIG_BYTES: usize = 4 * 1024;
+/// Maximum release archive download size (256 MiB).
+pub const MAX_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
+
+/// Parsed SemVer 2.0.0 version (ignoring `+build` metadata for precedence).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SemVer {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+    pub pre: Vec<PreId>,
+}
+
+/// Pre-release identifier per SemVer 2.0.0 §11.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreId {
+    Numeric(u64),
+    AlphaNum(String),
+}
+
+impl Ord for PreId {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (PreId::Numeric(a), PreId::Numeric(b)) => a.cmp(b),
+            (PreId::Numeric(_), PreId::AlphaNum(_)) => Ordering::Less,
+            (PreId::AlphaNum(_), PreId::Numeric(_)) => Ordering::Greater,
+            (PreId::AlphaNum(a), PreId::AlphaNum(b)) => a.cmp(b),
+        }
+    }
+}
+
+impl PartialOrd for PreId {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (self.major, self.minor, self.patch)
+            .cmp(&(other.major, other.minor, other.patch))
+            .then_with(|| match (self.pre.is_empty(), other.pre.is_empty()) {
+                (true, true) => Ordering::Equal,
+                (true, false) => Ordering::Greater,
+                (false, true) => Ordering::Less,
+                (false, false) => self.pre.cmp(&other.pre),
+            })
+    }
+}
+
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl SemVer {
+    /// Parses a version string such as `"0.4.8"`, `"v0.4.9"`, or `"0.5.0-rc.1"`.
+    pub fn parse(raw: &str) -> Result<Self, UpdateError> {
+        let trimmed = raw.trim();
+        let without_v = trimmed.strip_prefix('v').unwrap_or(trimmed);
+        let core_and_pre = without_v.split('+').next().unwrap_or("");
+        let (core, pre_str) = match core_and_pre.split_once('-') {
+            Some((c, p)) => (c, Some(p)),
+            None => (core_and_pre, None),
+        };
+        let parts: Vec<&str> = core.split('.').collect();
+        if parts.len() != 3 {
+            return Err(UpdateError::Verify(format!(
+                "invalid SemVer version '{raw}': expected MAJOR.MINOR.PATCH"
+            )));
+        }
+        let major = parse_numeric_part(parts[0], raw)?;
+        let minor = parse_numeric_part(parts[1], raw)?;
+        let patch = parse_numeric_part(parts[2], raw)?;
+        let mut pre = Vec::new();
+        if let Some(p) = pre_str {
+            if p.is_empty() {
+                return Err(UpdateError::Verify(format!(
+                    "invalid SemVer version '{raw}': empty pre-release"
+                )));
+            }
+            for seg in p.split('.') {
+                if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                    return Err(UpdateError::Verify(format!(
+                        "invalid SemVer pre-release identifier '{seg}' in '{raw}'"
+                    )));
+                }
+                if seg.bytes().all(|b| b.is_ascii_digit()) {
+                    let n = seg.parse::<u64>().map_err(|_| {
+                        UpdateError::Verify(format!("invalid numeric pre-release in '{raw}'"))
+                    })?;
+                    pre.push(PreId::Numeric(n));
+                } else {
+                    pre.push(PreId::AlphaNum(seg.to_string()));
+                }
+            }
+        }
+        Ok(Self {
+            major,
+            minor,
+            patch,
+            pre,
+        })
+    }
+
+    /// Canonical version string without leading `v`.
+    pub fn normalized(&self) -> String {
+        if self.pre.is_empty() {
+            format!("{}.{}.{}", self.major, self.minor, self.patch)
+        } else {
+            let pre_s: Vec<String> = self
+                .pre
+                .iter()
+                .map(|id| match id {
+                    PreId::Numeric(n) => n.to_string(),
+                    PreId::AlphaNum(s) => s.clone(),
+                })
+                .collect();
+            format!(
+                "{}.{}.{}-{}",
+                self.major,
+                self.minor,
+                self.patch,
+                pre_s.join(".")
+            )
+        }
+    }
+}
+
+fn parse_numeric_part(part: &str, raw: &str) -> Result<u64, UpdateError> {
+    if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(UpdateError::Verify(format!(
+            "invalid SemVer numeric component '{part}' in '{raw}'"
+        )));
+    }
+    part.parse::<u64>().map_err(|_| {
+        UpdateError::Verify(format!(
+            "SemVer numeric component overflow '{part}' in '{raw}'"
+        ))
+    })
+}
+
+/// Returns `true` when `host` is a loopback address (`127.0.0.1`, `::1`, `[::1]`, or `localhost`).
+pub fn is_loopback_host(host: &str) -> bool {
+    let bare = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    bare == "127.0.0.1" || bare == "::1" || bare == "localhost"
+}
+
+/// Network and redirect security policy for release fetches (`design 0118` D3).
+#[derive(Debug, Clone)]
+pub struct UpdateHttpPolicy {
+    base_url: Url,
+    custom_base: bool,
+    loopback_base: bool,
+}
+
+impl UpdateHttpPolicy {
+    /// Builds a validated policy from an optional base URL override.
+    pub fn from_override(base_url_override: Option<&str>) -> Result<Self, UpdateError> {
+        let (raw, custom_base) = match base_url_override.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => (s, true),
+            None => (DEFAULT_API_BASE_URL, false),
+        };
+        let parsed = Url::parse(raw)
+            .map_err(|e| UpdateError::Verify(format!("invalid update base URL '{raw}': {e}")))?;
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(UpdateError::Verify(
+                "update base URL must not contain embedded credentials".into(),
+            ));
+        }
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| UpdateError::Verify(format!("update base URL '{raw}' has no host")))?;
+        let loopback_base = is_loopback_host(host);
+        match parsed.scheme() {
+            "https" => {}
+            "http" if loopback_base => {}
+            other => {
+                return Err(UpdateError::Verify(format!(
+                    "update base URL must use https:// (got '{other}://' for non-loopback host '{host}')"
+                )));
+            }
+        }
+        Ok(Self {
+            base_url: parsed,
+            custom_base,
+            loopback_base,
+        })
+    }
+
+    pub fn is_custom_base(&self) -> bool {
+        self.custom_base
+    }
+
+    pub fn is_loopback_base(&self) -> bool {
+        self.loopback_base
+    }
+
+    /// Builds the release lookup URL (`/releases/latest` or `/releases/tags/v<ver>`).
+    pub fn release_endpoint(&self, requested_version: Option<&SemVer>) -> String {
+        let base = self.base_url.as_str().trim_end_matches('/');
+        match requested_version {
+            Some(v) => format!("{base}/releases/tags/v{}", v.normalized()),
+            None => format!("{base}/releases/latest"),
+        }
+    }
+
+    /// Enforces D3 URL & redirect host allowlist and forbids HTTPS -> HTTP downgrades.
+    pub fn validate_url(&self, next: &Url, prev_was_https: bool) -> Result<(), UpdateError> {
+        if !next.username().is_empty() || next.password().is_some() {
+            return Err(UpdateError::Verify(
+                "refusing URL with embedded credentials".into(),
+            ));
+        }
+        let scheme = next.scheme();
+        if prev_was_https && scheme != "https" {
+            return Err(UpdateError::Verify(format!(
+                "refusing redirect downgrade from https to '{scheme}'"
+            )));
+        }
+        let host = next
+            .host_str()
+            .ok_or_else(|| UpdateError::Verify(format!("URL '{next}' has no host")))?;
+        let next_port = next.port_or_known_default();
+        let base_host = self.base_url.host_str().unwrap_or("");
+        let base_port = self.base_url.port_or_known_default();
+        let matches_base = scheme == self.base_url.scheme()
+            && host.eq_ignore_ascii_case(base_host)
+            && next_port == base_port;
+
+        if self.loopback_base {
+            // Loopback test/mirror mode stays strictly pinned to the exact loopback origin.
+            if !matches_base {
+                return Err(UpdateError::Verify(format!(
+                    "refusing cross-host redirect/URL '{next}' outside configured loopback origin '{}'",
+                    self.base_url
+                )));
+            }
+            return Ok(());
+        }
+
+        if scheme != "https" {
+            return Err(UpdateError::Verify(format!(
+                "refusing non-HTTPS URL '{next}'"
+            )));
+        }
+        let host_lower = host.to_ascii_lowercase();
+        let allowed_github = ALLOWED_GITHUB_HOSTS.contains(&host_lower.as_str());
+        if !(allowed_github || matches_base) {
+            return Err(UpdateError::Verify(format!(
+                "refusing URL/redirect to non-allowlisted host '{host}'"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Subset of the GitHub Release API response used by `oxideswarm update`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ReleaseMetadata {
+    pub tag_name: String,
+    #[serde(default)]
+    pub html_url: String,
+    #[serde(default)]
+    pub assets: Vec<ReleaseAsset>,
+}
+
+/// Single asset entry inside a GitHub Release response.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ReleaseAsset {
+    pub name: String,
+    pub browser_download_url: String,
+}
+
+impl ReleaseMetadata {
+    pub fn find_asset(&self, name: &str) -> Option<&ReleaseAsset> {
+        self.assets.iter().find(|a| a.name == name)
+    }
+}
+
+/// Computes the expected GitHub Release archive name for `(version, target_triple, gpu)`.
+pub fn expected_asset_name(
+    version: &str,
+    target_triple: &str,
+    gpu: bool,
+) -> Result<String, UpdateError> {
+    let ext = match target_triple {
+        "aarch64-apple-darwin" | "x86_64-apple-darwin" | "x86_64-unknown-linux-gnu" => "tar.gz",
+        "x86_64-pc-windows-msvc" => "zip",
+        other => {
+            return Err(UpdateError::General(format!(
+                "unsupported platform target '{other}' for automatic release lookup"
+            )));
+        }
+    };
+    let gpu_suffix = if gpu { "-gpu" } else { "" };
+    Ok(format!(
+        "oxideswarm-{version}-{target_triple}{gpu_suffix}.{ext}"
+    ))
+}
+
+/// Expected executable filename inside the release archive.
+pub fn expected_exe_name(target_triple: &str) -> &'static str {
+    if target_triple.contains("windows") {
+        "oxideswarm.exe"
+    } else {
+        "oxideswarm"
+    }
+}
+
+/// Fetches a bounded byte buffer over HTTPS (or loopback HTTP).
+///
+/// When `missing_404_is_verify` is `true`, an HTTP 404 is returned as [`UpdateError::Verify`]
+/// (used for mandatory `SHA256SUMS` / `SHA256SUMS.sig` assets).
+pub async fn fetch_bytes(
+    policy: &UpdateHttpPolicy,
+    url_str: &str,
+    max_bytes: usize,
+    timeout: Duration,
+    accept: &str,
+    missing_404_is_verify: bool,
+) -> Result<Vec<u8>, UpdateError> {
+    let mut buf = Vec::new();
+    fetch_into_sink(
+        policy,
+        url_str,
+        max_bytes,
+        timeout,
+        accept,
+        missing_404_is_verify,
+        |chunk| {
+            buf.extend_from_slice(chunk);
+            Ok(())
+        },
+    )
+    .await?;
+    Ok(buf)
+}
+
+/// Streams a bounded asset directly into `dest_path` while computing its SHA-256 digest.
+pub async fn download_to_file_and_hash(
+    policy: &UpdateHttpPolicy,
+    url_str: &str,
+    dest_path: &Path,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<[u8; 32], UpdateError> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest_path)
+        .map_err(|e| {
+            UpdateError::General(format!(
+                "failed to create staging file '{}': {e}",
+                dest_path.display()
+            ))
+        })?;
+    let mut hasher = Context::new(&SHA256);
+    fetch_into_sink(
+        policy,
+        url_str,
+        max_bytes,
+        timeout,
+        "application/octet-stream, */*",
+        false,
+        |chunk| {
+            hasher.update(chunk);
+            file.write_all(chunk).map_err(|e| {
+                UpdateError::General(format!(
+                    "failed writing staging file '{}': {e}",
+                    dest_path.display()
+                ))
+            })
+        },
+    )
+    .await?;
+    file.flush().map_err(|e| {
+        UpdateError::General(format!(
+            "failed flushing staging file '{}': {e}",
+            dest_path.display()
+        ))
+    })?;
+    let digest = hasher.finish();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(digest.as_ref());
+    Ok(out)
+}
+
+enum HopOutcome {
+    Complete,
+    Redirect(String),
+}
+
+async fn fetch_into_sink<F>(
+    policy: &UpdateHttpPolicy,
+    url_str: &str,
+    max_bytes: usize,
+    timeout: Duration,
+    accept: &str,
+    missing_404_is_verify: bool,
+    mut on_chunk: F,
+) -> Result<(), UpdateError>
+where
+    F: FnMut(&[u8]) -> Result<(), UpdateError>,
+{
+    let mut current = Url::parse(url_str)
+        .map_err(|e| UpdateError::Verify(format!("invalid download URL '{url_str}': {e}")))?;
+    policy.validate_url(&current, false)?;
+    let mut connector: Option<TlsConnector> = None;
+
+    for _hop in 0..=MAX_REDIRECTS {
+        let was_https = current.scheme() == "https";
+        let (host, port, host_header) = format_http_target(&current)?;
+        let path_query = match current.query() {
+            Some(q) => format!("{}?{q}", current.path()),
+            None => current.path().to_string(),
+        };
+        let path_query = if path_query.is_empty() {
+            "/".to_string()
+        } else {
+            path_query
+        };
+
+        let req = format!(
+            "GET {path_query} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: oxideswarm-cli/{}\r\nAccept: {accept}\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
+            env!("CARGO_PKG_VERSION")
+        );
+
+        let hop_res = tokio::time::timeout(timeout, async {
+            let tcp =
+                tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((host.as_str(), port)))
+                    .await
+                    .map_err(|_| {
+                        UpdateError::Network(format!("timed out connecting to {host}:{port}"))
+                    })?
+                    .map_err(|e| {
+                        UpdateError::Network(format!("TCP connect to {host}:{port} failed: {e}"))
+                    })?;
+
+            if was_https {
+                let tls_conn = match connector.as_ref() {
+                    Some(c) => c,
+                    None => {
+                        connector = Some(build_tls_connector()?);
+                        connector.as_ref().expect("connector initialized")
+                    }
+                };
+                let server_name = ServerName::try_from(host.clone()).map_err(|_| {
+                    UpdateError::Verify(format!("invalid TLS server name '{host}'"))
+                })?;
+                let tls = tokio::time::timeout(CONNECT_TIMEOUT, tls_conn.connect(server_name, tcp))
+                    .await
+                    .map_err(|_| {
+                        UpdateError::Network(format!("TLS handshake timed out with {host}:{port}"))
+                    })?
+                    .map_err(|e| {
+                        UpdateError::Network(format!(
+                            "TLS handshake with {host}:{port} failed: {e}"
+                        ))
+                    })?;
+                exchange_http(
+                    tls,
+                    &req,
+                    &current,
+                    max_bytes,
+                    missing_404_is_verify,
+                    &mut on_chunk,
+                )
+                .await
+            } else {
+                exchange_http(
+                    tcp,
+                    &req,
+                    &current,
+                    max_bytes,
+                    missing_404_is_verify,
+                    &mut on_chunk,
+                )
+                .await
+            }
+        })
+        .await
+        .map_err(|_| {
+            UpdateError::Network(format!(
+                "timed out after {}s fetching {current}",
+                timeout.as_secs()
+            ))
+        })??;
+
+        match hop_res {
+            HopOutcome::Complete => return Ok(()),
+            HopOutcome::Redirect(location) => {
+                let next = current.join(&location).map_err(|e| {
+                    UpdateError::Verify(format!("invalid redirect Location '{location}': {e}"))
+                })?;
+                policy.validate_url(&next, was_https)?;
+                current = next;
+            }
+        }
+    }
+
+    Err(UpdateError::Verify(format!(
+        "exceeded {MAX_REDIRECTS} HTTP redirects fetching {url_str}"
+    )))
+}
+
+async fn exchange_http<S, F>(
+    mut stream: S,
+    req: &str,
+    url: &Url,
+    max_bytes: usize,
+    missing_404_is_verify: bool,
+    on_chunk: &mut F,
+) -> Result<HopOutcome, UpdateError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: FnMut(&[u8]) -> Result<(), UpdateError>,
+{
+    stream
+        .write_all(req.as_bytes())
+        .await
+        .map_err(|e| UpdateError::Network(format!("HTTP write to {url} failed: {e}")))?;
+    stream
+        .flush()
+        .await
+        .map_err(|e| UpdateError::Network(format!("HTTP flush to {url} failed: {e}")))?;
+
+    let mut head_buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 8192];
+    let header_end;
+    loop {
+        if let Some(pos) = head_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = pos;
+            break;
+        }
+        if head_buf.len() >= 64 * 1024 {
+            return Err(UpdateError::Verify(
+                "HTTP response headers too large".into(),
+            ));
+        }
+        let n = stream
+            .read(&mut chunk)
+            .await
+            .map_err(|e| UpdateError::Network(format!("HTTP read from {url} failed: {e}")))?;
+        if n == 0 {
+            return Err(UpdateError::Network(format!(
+                "connection closed by {url} before HTTP headers completed"
+            )));
+        }
+        head_buf.extend_from_slice(&chunk[..n]);
+    }
+
+    let leftover = head_buf.split_off(header_end + 4);
+    let head_str = std::str::from_utf8(&head_buf[..header_end])
+        .map_err(|_| UpdateError::Network("HTTP headers are not valid UTF-8".into()))?;
+    let mut lines = head_str.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    let status_code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| {
+            UpdateError::Network(format!("malformed HTTP status line '{status_line}'"))
+        })?;
+
+    let mut headers: HashMap<String, String> = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers
+                .entry(k.trim().to_ascii_lowercase())
+                .and_modify(|existing| {
+                    existing.push_str(", ");
+                    existing.push_str(v.trim());
+                })
+                .or_insert_with(|| v.trim().to_string());
+        }
+    }
+
+    if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
+        let location = headers.get("location").ok_or_else(|| {
+            UpdateError::Verify(format!(
+                "HTTP {status_code} redirect without Location header"
+            ))
+        })?;
+        return Ok(HopOutcome::Redirect(location.clone()));
+    }
+
+    if status_code == 404 && missing_404_is_verify {
+        return Err(UpdateError::Verify(format!(
+            "required verification file missing at {url} (HTTP 404)"
+        )));
+    }
+    if status_code != 200 {
+        return Err(UpdateError::Network(format!(
+            "HTTP GET {url} returned HTTP {status_code}"
+        )));
+    }
+
+    let is_chunked = headers
+        .get("transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+    let content_length = headers
+        .get("content-length")
+        .map(|v| {
+            v.parse::<usize>()
+                .map_err(|_| UpdateError::Verify(format!("invalid Content-Length '{v}'")))
+        })
+        .transpose()?;
+
+    if let Some(len) = content_length {
+        if len > max_bytes {
+            return Err(UpdateError::Verify(format!(
+                "download Content-Length {len} bytes exceeds limit ({max_bytes} bytes)"
+            )));
+        }
+    }
+
+    if is_chunked {
+        stream_chunked_body(stream, leftover, max_bytes, on_chunk).await?;
+    } else {
+        let mut total = 0usize;
+        if !leftover.is_empty() {
+            if leftover.len() > max_bytes {
+                return Err(UpdateError::Verify(format!(
+                    "download exceeds limit ({max_bytes} bytes)"
+                )));
+            }
+            on_chunk(&leftover)?;
+            total += leftover.len();
+        }
+        loop {
+            let n = stream.read(&mut chunk).await.map_err(|e| {
+                UpdateError::Network(format!("HTTP body read from {url} failed: {e}"))
+            })?;
+            if n == 0 {
+                break;
+            }
+            if total.saturating_add(n) > max_bytes {
+                return Err(UpdateError::Verify(format!(
+                    "download exceeds limit ({max_bytes} bytes)"
+                )));
+            }
+            on_chunk(&chunk[..n])?;
+            total += n;
+        }
+        if let Some(expected) = content_length {
+            if total != expected {
+                return Err(UpdateError::Network(format!(
+                    "truncated download from {url}: got {total} bytes, expected {expected}"
+                )));
+            }
+        }
+    }
+
+    Ok(HopOutcome::Complete)
+}
+
+async fn stream_chunked_body<R, F>(
+    mut stream: R,
+    initial: Vec<u8>,
+    max_bytes: usize,
+    on_chunk: &mut F,
+) -> Result<(), UpdateError>
+where
+    R: AsyncRead + Unpin,
+    F: FnMut(&[u8]) -> Result<(), UpdateError>,
+{
+    let mut raw = initial;
+    let mut total = 0usize;
+    let mut tmp = [0u8; 8192];
+
+    loop {
+        let line_end = loop {
+            if let Some(pos) = raw.windows(2).position(|w| w == b"\r\n") {
+                break pos;
+            }
+            if raw.len() > 4096 {
+                return Err(UpdateError::Network(
+                    "HTTP chunk header line too long".into(),
+                ));
+            }
+            let n = stream
+                .read(&mut tmp)
+                .await
+                .map_err(|e| UpdateError::Network(format!("chunked read failed: {e}")))?;
+            if n == 0 {
+                return Err(UpdateError::Network(
+                    "unexpected EOF in chunked HTTP response".into(),
+                ));
+            }
+            raw.extend_from_slice(&tmp[..n]);
+        };
+
+        let size_line = std::str::from_utf8(&raw[..line_end])
+            .map_err(|_| UpdateError::Network("invalid UTF-8 in chunk size line".into()))?;
+        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_size = usize::from_str_radix(hex_part, 16)
+            .map_err(|_| UpdateError::Network(format!("malformed HTTP chunk size '{hex_part}'")))?;
+        raw.drain(..line_end + 2);
+
+        if chunk_size == 0 {
+            return Ok(());
+        }
+        if chunk_size > max_bytes.saturating_sub(total) {
+            return Err(UpdateError::Verify(format!(
+                "chunked download exceeds limit ({max_bytes} bytes)"
+            )));
+        }
+        let needed = chunk_size
+            .checked_add(2)
+            .ok_or_else(|| UpdateError::Verify("HTTP chunk size overflow".into()))?;
+        while raw.len() < needed {
+            let n = stream
+                .read(&mut tmp)
+                .await
+                .map_err(|e| UpdateError::Network(format!("chunked body read failed: {e}")))?;
+            if n == 0 {
+                return Err(UpdateError::Network(
+                    "unexpected EOF inside HTTP chunk payload".into(),
+                ));
+            }
+            raw.extend_from_slice(&tmp[..n]);
+        }
+        if &raw[chunk_size..chunk_size + 2] != b"\r\n" {
+            return Err(UpdateError::Network("missing CRLF after HTTP chunk".into()));
+        }
+        on_chunk(&raw[..chunk_size])?;
+        total += chunk_size;
+        raw.drain(..needed);
+    }
+}
+
+fn build_tls_connector() -> Result<TlsConnector, UpdateError> {
+    let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+    let cert_res = rustls_native_certs::load_native_certs();
+    let mut store = RootCertStore::empty();
+    for cert in cert_res.certs {
+        let _ = store.add(cert);
+    }
+    if store.is_empty() {
+        let detail = cert_res
+            .errors
+            .into_iter()
+            .next()
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "no native CA roots found".to_string());
+        return Err(UpdateError::Network(format!(
+            "failed to load system TLS root certificates: {detail}"
+        )));
+    }
+    let config = ClientConfig::builder()
+        .with_root_certificates(store)
+        .with_no_client_auth();
+    Ok(TlsConnector::from(Arc::new(config)))
+}
+
+fn format_http_target(url: &Url) -> Result<(String, u16, String), UpdateError> {
+    let raw_host = url
+        .host_str()
+        .ok_or_else(|| UpdateError::Verify("URL missing host".into()))?;
+    let bare_host = raw_host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
+    let default_port = if url.scheme() == "https" { 443 } else { 80 };
+    let port = url.port_or_known_default().unwrap_or(default_port);
+    let is_ipv6 = raw_host.starts_with('[') || bare_host.contains(':');
+    let host_header = if is_ipv6 {
+        if url.port().is_some() {
+            format!("[{bare_host}]:{port}")
+        } else {
+            format!("[{bare_host}]")
+        }
+    } else if url.port().is_some() {
+        format!("{bare_host}:{port}")
+    } else {
+        bare_host.clone()
+    };
+    Ok((bare_host, port, host_header))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semver_ordering_and_downgrade_detection() {
+        let v047 = SemVer::parse("0.4.7").unwrap();
+        let v048 = SemVer::parse("v0.4.8").unwrap();
+        let v049_rc1 = SemVer::parse("0.4.9-rc.1").unwrap();
+        let v049 = SemVer::parse("0.4.9").unwrap();
+        assert!(v047 < v048);
+        assert!(v048 < v049_rc1);
+        assert!(v049_rc1 < v049);
+        assert_eq!(SemVer::parse("0.4.8+meta").unwrap(), v048);
+    }
+
+    #[test]
+    fn policy_blocks_non_loopback_http_and_cross_host_redirects() {
+        assert!(UpdateHttpPolicy::from_override(Some("http://example.com")).is_err());
+        let p = UpdateHttpPolicy::from_override(None).unwrap();
+        assert!(p
+            .validate_url(
+                &Url::parse("https://objects.githubusercontent.com/a").unwrap(),
+                true
+            )
+            .is_ok());
+        assert!(p
+            .validate_url(
+                &Url::parse("http://objects.githubusercontent.com/a").unwrap(),
+                true
+            )
+            .is_err());
+        assert!(p
+            .validate_url(&Url::parse("https://evil.example/a").unwrap(), true)
+            .is_err());
+    }
+
+    #[test]
+    fn asset_name_matches_target_and_gpu_flavour() {
+        assert_eq!(
+            expected_asset_name("0.4.9", "aarch64-apple-darwin", true).unwrap(),
+            "oxideswarm-0.4.9-aarch64-apple-darwin-gpu.tar.gz"
+        );
+        assert_eq!(
+            expected_asset_name("0.4.9", "x86_64-pc-windows-msvc", false).unwrap(),
+            "oxideswarm-0.4.9-x86_64-pc-windows-msvc.zip"
+        );
+    }
+}
