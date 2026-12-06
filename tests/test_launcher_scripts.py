@@ -778,6 +778,19 @@ case "$1" in
     fi
     exit 0 ;;
   doctor) echo "Summary: fake"; exit 0 ;;
+  update)
+    shift
+    is_check=0
+    for _a in "$@"; do [ "$_a" = "--check" ] && is_check=1; done
+    if [ "$is_check" = 1 ]; then
+      if [ -n "${FAKE_UPDATE_CHECK_OUT:-}" ]; then printf '%s\\n' "$FAKE_UPDATE_CHECK_OUT"; fi
+      exit "${FAKE_UPDATE_CHECK_EXIT:-2}"
+    fi
+    if [ -n "${FAKE_UPDATE_APPLY_MARKER:-}" ] && [ "${FAKE_UPDATE_APPLY_EXIT:-0}" = 0 ]; then
+      printf '%s\\n' "$FAKE_UPDATE_APPLY_MARKER" > "$OXIDESWARM_HOME/fake_online_version"
+    fi
+    if [ -n "${FAKE_UPDATE_APPLY_OUT:-}" ]; then printf '%s\\n' "$FAKE_UPDATE_APPLY_OUT"; fi
+    exit "${FAKE_UPDATE_APPLY_EXIT:-2}" ;;
 esac
 exit 0
 """
@@ -1210,6 +1223,99 @@ class UsbKitTests(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("lacks", res.stdout)
         self.assertEqual(self.update("--no-gpu").returncode, 0)
+
+    def test_upd1c_online_update_and_fallback_and_fail_closed(self):
+        # UPD-1c (design 0118): Update OxideSwarm.command / install.sh --update calls
+        # `oxideswarm update --check --json` first, runs `oxideswarm update --yes --no-restart`
+        # when exit 10 is returned, falls back to the stick archive on offline (20) or legacy (2),
+        # and FAILS CLOSED (exit 21) on verification failure without falling back.
+        self.assertEqual(self.make_kit(extra=["--gpu"]).returncode, 0)
+        root, res = self.install("--gpu", "--slots", "3")
+        self.assertEqual(res.returncode, 0, res.stdout)
+        kit = os.path.join(self.stick, "OxideSwarm")
+        install_sh = os.path.join(kit, "install.sh")
+        pid_file = os.path.join(root, "run", "worker.pid")
+        pid0 = int(read(pid_file).strip())
+
+        def run_upd(extra_args=(), env_extra=None):
+            env = dict(self.env())
+            if env_extra:
+                env.update(env_extra)
+            return subprocess.run(
+                ["bash", install_sh, "--update", "--install-root", root, "--no-autostart"] + list(extra_args),
+                env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, timeout=90,
+            )
+
+        # 1. Already up to date (exit 0 + JSON): zero downtime, does not unpack stick archive.
+        open(self.args_log, "w").close()
+        r_cur = run_upd(env_extra={
+            "FAKE_UPDATE_CHECK_EXIT": "0",
+            "FAKE_UPDATE_CHECK_OUT": '{"running":"9.9.9","latest":"9.9.9","update_available":false}',
+        })
+        self.assertEqual(r_cur.returncode, 0, r_cur.stdout)
+        self.assertIn("already up to date", r_cur.stdout.lower())
+        self.assertNotIn("checksum OK", r_cur.stdout)
+        calls_cur = [c for c in read(self.args_log).splitlines() if c.strip()]
+        self.assertTrue(any(c.startswith("update --check --json") for c in calls_cur), calls_cur)
+        self.assertFalse(any("--yes" in c for c in calls_cur), calls_cur)
+        self.assertEqual(int(read(pid_file).strip()), pid0, "up-to-date check must not restart healthy worker")
+
+        # 2. Update available (exit 10 -> apply exit 0): stops worker, applies online, skips stick archive, preserves gpu=1 & slots=3.
+        open(self.args_log, "w").close()
+        r_on = run_upd(env_extra={
+            "FAKE_UPDATE_CHECK_EXIT": "10",
+            "FAKE_UPDATE_CHECK_OUT": '{"running":"9.9.9","latest":"9.9.10","update_available":true}',
+            "FAKE_UPDATE_APPLY_EXIT": "0",
+            "FAKE_UPDATE_APPLY_MARKER": "online-9.9.10",
+        })
+        self.assertEqual(r_on.returncode, 0, r_on.stdout)
+        self.assertNotIn("checksum OK", r_on.stdout)
+        self.assertEqual(read(os.path.join(root, "home", "fake_online_version")).strip(), "online-9.9.10")
+        calls_on = [c for c in read(self.args_log).splitlines() if c.strip()]
+        self.assertTrue(any("update --yes --no-restart" in c for c in calls_on), calls_on)
+        pid1 = int(read(pid_file).strip())
+        self.assertNotEqual(pid1, pid0)
+        self.assertIn("gpu=1", read(os.path.join(root, "kit-install.conf")))
+        self.assertIn("slots=3", read(os.path.join(root, "kit-install.conf")))
+
+        # 3. Verification failure (exit 21 on --check and on apply): FAIL CLOSED with exit 21, never fall back!
+        for label, extra in (
+            ("check_21", {"FAKE_UPDATE_CHECK_EXIT": "21", "FAKE_UPDATE_CHECK_OUT": "bad ed25519 signature"}),
+            ("apply_21", {"FAKE_UPDATE_CHECK_EXIT": "10", "FAKE_UPDATE_APPLY_EXIT": "21", "FAKE_UPDATE_APPLY_OUT": "sha256 mismatch"}),
+        ):
+            open(self.args_log, "w").close()
+            r_v = run_upd(env_extra=extra)
+            self.assertEqual(r_v.returncode, 21, f"{label}: {r_v.stdout}")
+            self.assertIn("verification failed", r_v.stdout.lower(), label)
+            self.assertNotIn("checksum OK", r_v.stdout, f"{label} must never fall back to stick archive")
+
+        # 4. Network offline (exit 20) and legacy pre-0.4.9 binary (exit 2): cleanly fall back to stick archive.
+        for code in ("20", "2"):
+            open(self.args_log, "w").close()
+            r_fb = run_upd(env_extra={"FAKE_UPDATE_CHECK_EXIT": code})
+            self.assertEqual(r_fb.returncode, 0, f"code={code}: {r_fb.stdout}")
+            self.assertIn("falling back to the archive on this stick", r_fb.stdout.lower())
+            self.assertIn("checksum OK", r_fb.stdout)
+
+        # 5. Network drop mid-download (--check 10, apply 20): cleanly falls back to stick archive.
+        open(self.args_log, "w").close()
+        r_drop = run_upd(env_extra={"FAKE_UPDATE_CHECK_EXIT": "10", "FAKE_UPDATE_APPLY_EXIT": "20"})
+        self.assertEqual(r_drop.returncode, 0, r_drop.stdout)
+        self.assertIn("falling back to the archive on this stick", r_drop.stdout.lower())
+        self.assertIn("checksum OK", r_drop.stdout)
+
+        # 6. --offline and OXIDESWARM_USB_ONLINE_UPDATE=off skip `oxideswarm update` completely.
+        for label, extra_args, extra_env in (
+            ("flag", ["--offline"], {"FAKE_UPDATE_CHECK_EXIT": "21"}),
+            ("env", [], {"OXIDESWARM_USB_ONLINE_UPDATE": "off", "FAKE_UPDATE_CHECK_EXIT": "21"}),
+        ):
+            open(self.args_log, "w").close()
+            r_off = run_upd(extra_args=extra_args, env_extra=extra_env)
+            self.assertEqual(r_off.returncode, 0, f"{label}: {r_off.stdout}")
+            calls_off = [c for c in read(self.args_log).splitlines() if c.strip()]
+            self.assertFalse(any(c.startswith("update") for c in calls_off), (label, calls_off))
+            self.assertIn("checksum OK", r_off.stdout)
 
     def install_as(self, machine, name, root_name="install-root"):
         root = os.path.join(self.tmp, root_name)
@@ -4277,6 +4383,347 @@ public class Program {
                     f"Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name '{test_run_val}' -ErrorAction SilentlyContinue; Remove-Item -Path '{test_pointer_key}' -Recurse -Force -ErrorAction SilentlyContinue",
                 ],
                 env=ps_env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30,
+            )
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_upd1c_usb_kit_network_update_static_contract(self):
+        # UPD-1c (design 0118): Update OxideSwarm.cmd / .command delegate to install.ps1 -Update /
+        # install.sh --update which try `oxideswarm update` over the network first, fall back to
+        # the stick archive on offline (20) or pre-0.4.9 binary (2), and FAIL CLOSED (21) on
+        # verification failure.
+        ps1 = read(os.path.join(ROOT, "packaging", "usb", "install.ps1"))
+        sh = read(os.path.join(ROOT, "packaging", "usb", "install.sh"))
+        cmd = read(os.path.join(ROOT, "packaging", "usb", "Update OxideSwarm.cmd"))
+        command = read(os.path.join(ROOT, "packaging", "usb", "Update OxideSwarm.command"))
+        kit_readme = read(os.path.join(ROOT, "packaging", "usb", "KIT_README.txt"))
+        usb_readme = read(os.path.join(ROOT, "packaging", "usb", "README.md"))
+
+        for needle in (
+            "[switch]$Offline",
+            "OXIDESWARM_USB_ONLINE_UPDATE",
+            "'update', '--check', '--json'",
+            "'update', '--yes', '--no-restart'",
+            "refusing to fall back to the stick archive",
+            "falling back to the archive on this stick",
+        ):
+            self.assertIn(needle, ps1, f"install.ps1 missing {needle!r}")
+
+        for needle in (
+            "--offline)",
+            "OXIDESWARM_USB_ONLINE_UPDATE",
+            "update --check --json",
+            "update --yes --no-restart",
+            "refusing to fall back to the stick archive",
+            "falling back to the archive on this stick",
+        ):
+            self.assertIn(needle, sh, f"install.sh missing {needle!r}")
+
+        self.assertIn("oxideswarm update", cmd.lower())
+        self.assertIn("oxideswarm update", command.lower())
+        self.assertIn("oxideswarm update", kit_readme.lower())
+        self.assertIn("oxideswarm update", usb_readme.lower())
+
+        if not IS_WINDOWS and shutil.which("bash"):
+            chk = subprocess.run(
+                ["bash", "-n", os.path.join(ROOT, "packaging", "usb", "install.sh")],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=15,
+            )
+            self.assertEqual(chk.returncode, 0, chk.stdout)
+
+    @unittest.skipUnless(IS_WINDOWS, "Windows PowerShell USB kit UPD-1c live test")
+    def test_upd1c_windows_usb_kit_online_update_fallback_and_fail_closed_live(self):
+        # UPD-1c live Windows test: zero network calls, private LOCALAPPDATA/HOME/HKCU test keys.
+        tmp = os.path.realpath(tempfile.mkdtemp(prefix="ox_usb_upd1c_"))
+        tmp_home = os.path.join(tmp, "home")
+        tmp_localappdata = os.path.join(tmp, "localappdata")
+        tmp_appdata = os.path.join(tmp, "appdata")
+        tmp_temp = os.path.join(tmp, "tmp")
+        for d in (tmp_home, tmp_localappdata, tmp_appdata, tmp_temp):
+            os.makedirs(d, exist_ok=True)
+        suffix = f"Upd1c_{os.getpid()}"
+        test_run_val = f"OxideSwarmUsbWorkerUpd1cTest{suffix}"
+        test_pointer_key = f"HKCU:\\Software\\OxideSwarm\\UsbKitUpd1cTest{suffix}"
+        pids_log = os.path.join(tmp, "worker_pids.log")
+        args_log = os.path.join(tmp, "args.log")
+        base_env = {
+            k: v for k, v in os.environ.items()
+            if k.upper() not in ("PSMODULEPATH", "OXIDESWARM_HOME", "OXIDESWARM_USB_ONLINE_UPDATE")
+        }
+        base_env.update(
+            USERPROFILE=tmp_home,
+            HOME=tmp_home,
+            LOCALAPPDATA=tmp_localappdata,
+            APPDATA=tmp_appdata,
+            TEMP=tmp_temp,
+            TMP=tmp_temp,
+            OXIDESWARM_USB_RUN_VALUE=test_run_val,
+            OXIDESWARM_USB_POINTER_KEY=test_pointer_key,
+            OXIDESWARM_USB_ONLINE_SUMS_URL="off",
+            FAKE_OXIDE_PIDS_LOG=pids_log,
+            FAKE_ARGS_LOG=args_log,
+            FAKE_WORKER_NAME="upd1c-win-worker",
+        )
+        root = os.path.join(tmp_localappdata, "OxideSwarm-USB")
+        try:
+            kit_dir = os.path.join(tmp, "kit")
+            os.makedirs(os.path.join(kit_dir, "archives"), exist_ok=True)
+            for name in ("install.ps1", "uninstall.ps1", "Update OxideSwarm.cmd"):
+                shutil.copyfile(os.path.join(ROOT, "packaging", "usb", name), os.path.join(kit_dir, name))
+            shutil.copyfile(
+                os.path.join(ROOT, "windows", "revoke-isolation-acls.ps1"),
+                os.path.join(kit_dir, "revoke-isolation-acls.ps1"),
+            )
+            with open(os.path.join(kit_dir, "invite.oxs"), "wb") as f:
+                f.write(b"OXSINV01fake-encrypted-payload")
+            with open(os.path.join(kit_dir, "isolation"), "w", encoding="utf-8") as f:
+                f.write("off\n")
+            with open(os.path.join(kit_dir, "kit.json"), "w", encoding="utf-8") as mf:
+                json.dump({
+                    "kit_format": 1,
+                    "version": "9.9.9",
+                    "created_at": 1700000000,
+                    "expires_at": 1900000000,
+                    "machines": 2,
+                    "roles": ["worker"],
+                    "workspaces": False,
+                    "gpu": False,
+                    "require_approval": True,
+                    "invite_id": "0123456789abcdef0123456789abcdef",
+                }, mf)
+
+            def build_fake_exe(out_path, ver_label):
+                cs_path = out_path + ".cs"
+                code = r"""
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Threading;
+public class Program {
+    public static int Main(string[] args) {
+        string argsLog = Environment.GetEnvironmentVariable("FAKE_ARGS_LOG");
+        if (!string.IsNullOrEmpty(argsLog)) {
+            try { File.AppendAllText(argsLog, string.Join(" ", args) + Environment.NewLine); } catch {}
+        }
+        string oxHome = Environment.GetEnvironmentVariable("OXIDESWARM_HOME");
+        if (string.IsNullOrEmpty(oxHome)) {
+            oxHome = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".oxideswarm");
+        }
+        if (args.Length > 0 && args[0] == "--version") {
+            string verFile = Path.Combine(oxHome, "fake_online_ver.txt");
+            if (File.Exists(verFile)) {
+                Console.WriteLine(File.ReadAllText(verFile).Trim());
+            } else {
+                Console.WriteLine("__VER_LABEL__");
+            }
+            return 0;
+        }
+        if (args.Length > 0 && args[0] == "join") {
+            Directory.CreateDirectory(oxHome);
+            File.WriteAllText(Path.Combine(oxHome, "node.key"), "fake-node-key\n");
+            File.WriteAllText(Path.Combine(oxHome, "rusty-grid.toml"), "[worker]\nmaster_key = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'\n");
+            return 0;
+        }
+        if (args.Length > 0 && args[0] == "worker") {
+            string pidsLog = Environment.GetEnvironmentVariable("FAKE_OXIDE_PIDS_LOG");
+            if (!string.IsNullOrEmpty(pidsLog)) {
+                try { File.AppendAllText(pidsLog, Process.GetCurrentProcess().Id.ToString() + Environment.NewLine); } catch {}
+            }
+            Thread.Sleep(60000);
+            return 0;
+        }
+        if (args.Length > 0 && args[0] == "workers") {
+            string wname = Environment.GetEnvironmentVariable("FAKE_WORKER_NAME") ?? "upd1c-win-worker";
+            Console.WriteLine("[{\"name\":\"" + wname + "\",\"tags\":[\"state:connected\"]}]");
+            return 0;
+        }
+        if (args.Length > 0 && args[0] == "update") {
+            bool isCheck = false;
+            foreach (string a in args) { if (a == "--check") isCheck = true; }
+            if (isCheck) {
+                string outTxt = Environment.GetEnvironmentVariable("FAKE_UPDATE_CHECK_OUT");
+                if (!string.IsNullOrEmpty(outTxt)) Console.WriteLine(outTxt);
+                string codeStr = Environment.GetEnvironmentVariable("FAKE_UPDATE_CHECK_EXIT") ?? "2";
+                return int.Parse(codeStr);
+            } else {
+                string codeStr = Environment.GetEnvironmentVariable("FAKE_UPDATE_APPLY_EXIT") ?? "2";
+                int rc = int.Parse(codeStr);
+                string outTxt = Environment.GetEnvironmentVariable("FAKE_UPDATE_APPLY_OUT");
+                if (!string.IsNullOrEmpty(outTxt)) Console.WriteLine(outTxt);
+                if (rc == 0) {
+                    string marker = Environment.GetEnvironmentVariable("FAKE_UPDATE_APPLY_VER");
+                    if (!string.IsNullOrEmpty(marker)) {
+                        Directory.CreateDirectory(oxHome);
+                        File.WriteAllText(Path.Combine(oxHome, "fake_online_ver.txt"), marker);
+                    }
+                }
+                return rc;
+            }
+        }
+        return 0;
+    }
+}
+""".replace("__VER_LABEL__", ver_label)
+                with open(cs_path, "w", encoding="utf-8") as cf:
+                    cf.write(code)
+                cres = subprocess.run(
+                    ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+                     f"Add-Type -Path '{cs_path}' -OutputAssembly '{out_path}' -OutputType ConsoleApplication"],
+                    env=base_env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, timeout=30,
+                )
+                self.assertEqual(cres.returncode, 0, cres.stdout)
+
+            v1_exe = os.path.join(tmp, "oxideswarm_v1.exe")
+            v2_stick_exe = os.path.join(tmp, "oxideswarm_v2_stick.exe")
+            build_fake_exe(v1_exe, "oxideswarm 0.4.9-v1")
+            build_fake_exe(v2_stick_exe, "oxideswarm 0.4.10-stick")
+
+            def write_stick_archive(exe_path):
+                zip_name = "oxideswarm-9.9.9-x86_64-pc-windows-msvc.zip"
+                zip_path = os.path.join(kit_dir, "archives", zip_name)
+                with zipfile.ZipFile(zip_path, "w") as zf:
+                    zf.write(exe_path, "oxideswarm.exe")
+                zip_sha = hashlib.sha256(read_bytes(zip_path)).hexdigest()
+                with open(os.path.join(kit_dir, "archives", "SHA256SUMS"), "w", encoding="utf-8") as sf:
+                    sf.write(f"{zip_sha}  {zip_name}\n")
+
+            write_stick_archive(v1_exe)
+            install_ps1 = os.path.join(kit_dir, "install.ps1")
+            pid_file = os.path.join(root, "run", "worker.pid")
+            ver_marker = os.path.join(root, "home", "fake_online_ver.txt")
+
+            # Install v1 initially.
+            r_inst = subprocess.run(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", install_ps1,
+                 "-Name", "upd1c-win-worker", "-InstallRoot", root, "-Slots", "2", "-NoAutostart"],
+                env=base_env, input="correct horse battery staple\r\ny\r\n",
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=90,
+            )
+            self.assertEqual(r_inst.returncode, 0, r_inst.stdout)
+            pid0 = read(pid_file).strip()
+            self.assertTrue(pid0.isdigit(), pid0)
+
+            # Put v2-stick on the stick for fallback scenarios.
+            write_stick_archive(v2_stick_exe)
+
+            def run_ps_upd(extra_args=(), env_extra=None):
+                e = dict(base_env)
+                if env_extra:
+                    e.update(env_extra)
+                return subprocess.run(
+                    ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", install_ps1,
+                     "-InstallRoot", root, "-Update", "-NoAutostart"] + list(extra_args),
+                    env=e, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, timeout=90,
+                )
+
+            # 1. Already up to date (exit 0 + JSON): zero downtime, stick archive NOT unpacked.
+            open(args_log, "w").close()
+            r1 = run_ps_upd(env_extra={
+                "FAKE_UPDATE_CHECK_EXIT": "0",
+                "FAKE_UPDATE_CHECK_OUT": '{"running":"0.4.9","latest":"0.4.9","update_available":false}',
+            })
+            self.assertEqual(r1.returncode, 0, r1.stdout)
+            self.assertIn("already up to date", r1.stdout.lower())
+            self.assertNotIn("checksum OK", r1.stdout)
+            self.assertEqual(read(pid_file).strip(), pid0, "up-to-date online check must keep running worker PID")
+
+            # 2. Update available online (exit 10 -> apply exit 0): replaces via `oxideswarm update`, skips stick archive, restarts worker.
+            open(args_log, "w").close()
+            r2 = run_ps_upd(env_extra={
+                "FAKE_UPDATE_CHECK_EXIT": "10",
+                "FAKE_UPDATE_CHECK_OUT": '{"running":"0.4.9","latest":"0.4.10","update_available":true}',
+                "FAKE_UPDATE_APPLY_EXIT": "0",
+                "FAKE_UPDATE_APPLY_VER": "oxideswarm 0.4.10-online",
+            })
+            self.assertEqual(r2.returncode, 0, r2.stdout)
+            self.assertNotIn("checksum OK", r2.stdout)
+            self.assertIn("oxideswarm 0.4.10-online", r2.stdout)
+            calls2 = [c for c in read(args_log).splitlines() if c.strip()]
+            self.assertTrue(any("update --check --json" in c for c in calls2), calls2)
+            self.assertTrue(any("update --yes --no-restart" in c for c in calls2), calls2)
+            pid1 = read(pid_file).strip()
+            self.assertTrue(pid1.isdigit() and pid1 != pid0, (pid0, pid1))
+            self.assertIn("slots=2", read(os.path.join(root, "kit-install.txt")))
+
+            # 3. Verification failure (exit 21 on check and on apply): FAIL CLOSED with exit 21, never fall back to stick!
+            if os.path.exists(ver_marker):
+                os.remove(ver_marker)
+            for label, extra in (
+                ("check_21", {"FAKE_UPDATE_CHECK_EXIT": "21", "FAKE_UPDATE_CHECK_OUT": "bad ed25519 signature"}),
+                ("apply_21", {"FAKE_UPDATE_CHECK_EXIT": "10", "FAKE_UPDATE_APPLY_EXIT": "21", "FAKE_UPDATE_APPLY_OUT": "hash mismatch"}),
+            ):
+                r_fail = run_ps_upd(env_extra=extra)
+                self.assertEqual(r_fail.returncode, 21, f"{label}: {r_fail.stdout}")
+                self.assertIn("refusing to fall back to the stick archive", r_fail.stdout.lower(), label)
+                self.assertNotIn("checksum OK", r_fail.stdout, f"{label} must not unpack stick archive")
+                # Binary must still be v1, NOT replaced by v2-stick.
+                vchk = subprocess.run(
+                    [os.path.join(root, "bin", "oxideswarm.exe"), "--version"],
+                    env=dict(base_env, OXIDESWARM_HOME=os.path.join(root, "home")),
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=15,
+                )
+                self.assertIn("0.4.9-v1", vchk.stdout, label)
+
+            # 4. Offline (exit 20) and legacy pre-0.4.9 binary (exit 2) and download drop (10 -> 20): fall back to stick archive.
+            for label, extra in (
+                ("offline_20", {"FAKE_UPDATE_CHECK_EXIT": "20"}),
+                ("legacy_2", {"FAKE_UPDATE_CHECK_EXIT": "2"}),
+                ("drop_10_20", {"FAKE_UPDATE_CHECK_EXIT": "10", "FAKE_UPDATE_APPLY_EXIT": "20"}),
+            ):
+                r_fb = run_ps_upd(env_extra=extra)
+                self.assertEqual(r_fb.returncode, 0, f"{label}: {r_fb.stdout}")
+                self.assertIn("falling back to the archive on this stick", r_fb.stdout.lower(), label)
+                self.assertIn("checksum OK", r_fb.stdout, label)
+                self.assertIn("0.4.10-stick", r_fb.stdout, label)
+
+            # 5. -Offline and OXIDESWARM_USB_ONLINE_UPDATE=off bypass `oxideswarm update` completely.
+            for label, extra_args, extra_env in (
+                ("flag", ["-Offline"], {"FAKE_UPDATE_CHECK_EXIT": "21"}),
+                ("env", [], {"OXIDESWARM_USB_ONLINE_UPDATE": "off", "FAKE_UPDATE_CHECK_EXIT": "21"}),
+            ):
+                open(args_log, "w").close()
+                r_off = run_ps_upd(extra_args=extra_args, env_extra=extra_env)
+                self.assertEqual(r_off.returncode, 0, f"{label}: {r_off.stdout}")
+                calls_off = [c for c in read(args_log).splitlines() if c.strip()]
+                self.assertFalse(any(c.startswith("update") for c in calls_off), (label, calls_off))
+                self.assertIn("checksum OK", r_off.stdout, label)
+
+            # 6. `Update OxideSwarm.cmd` launcher propagates both exit 0 (online up-to-date) and exit 21 (fail closed).
+            upd_cmd = os.path.join(kit_dir, "Update OxideSwarm.cmd")
+            for label, expected_rc, extra_env in (
+                ("cmd_ok", 0, {
+                    "FAKE_UPDATE_CHECK_EXIT": "0",
+                    "FAKE_UPDATE_CHECK_OUT": '{"running":"0.4.10","latest":"0.4.10","update_available":false}',
+                }),
+                ("cmd_fail_closed_21", 21, {
+                    "FAKE_UPDATE_CHECK_EXIT": "21",
+                    "FAKE_UPDATE_CHECK_OUT": "ed25519 signature mismatch",
+                }),
+            ):
+                e = dict(base_env)
+                e.update(extra_env)
+                r_cmd = subprocess.run(
+                    ["cmd.exe", "/c", upd_cmd, "-InstallRoot", root, "-NoAutostart"],
+                    env=e, input="N\r\n\r\n",
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=90,
+                )
+                self.assertEqual(r_cmd.returncode, expected_rc, f"{label}: {r_cmd.stdout}")
+        finally:
+            for pid_candidate in (pids_log, os.path.join(root, "run", "worker.pid")):
+                if os.path.isfile(pid_candidate):
+                    for line in read(pid_candidate).splitlines():
+                        if line.strip().isdigit():
+                            subprocess.run(
+                                ["powershell", "-NoProfile", "-Command",
+                                 f"Stop-Process -Id {line.strip()} -Force -ErrorAction SilentlyContinue"],
+                                env=base_env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, timeout=30,
+                            )
+            subprocess.run(
+                ["powershell", "-NoProfile", "-Command",
+                 f"Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name '{test_run_val}' -ErrorAction SilentlyContinue; Remove-Item -Path '{test_pointer_key}' -Recurse -Force -ErrorAction SilentlyContinue"],
+                env=base_env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30,
             )
             shutil.rmtree(tmp, ignore_errors=True)
 

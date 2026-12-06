@@ -13,12 +13,14 @@
 # except with -Isolation fs in %LOCALAPPDATA% (%TEMP%\oxideswarm-usb\sandboxes). Outside %LOCALAPPDATA%,
 # the installer limits the install folder to this user, SYSTEM and Administrators.
 #
-# -Update (what "Update OxideSwarm.cmd" runs) updates an existing install in place: it keeps its
-# folder, name, GPU choice, isolation, cluster membership and start at logon, asks nothing, does
-# not join again, and only replaces the binaries and restarts the worker.
+# -Update (what "Update OxideSwarm.cmd" runs) updates an existing install in place: when online,
+# it tries `oxideswarm update` first (ed25519-signed SHA256SUMS, never a downgrade) and falls back
+# to the stick's verified archive when offline or updating a pre-0.4.9 binary (-Offline skips the
+# network check). It keeps its folder, name, GPU choice, isolation, cluster membership and start at
+# logon, asks nothing, does not join again, and restarts the worker.
 #
 #   powershell -ExecutionPolicy Bypass -File install.ps1 [-Name NAME] [-InstallRoot DIR] [-NoAutostart] [-Workspaces | -NoWorkspaces] [-Isolation off|fs]
-#                                                 [-Gpu | -NoGpu] [-Tools | -NoTools] [-Slots N] [-Update]
+#                                                 [-Gpu | -NoGpu] [-Tools | -NoTools] [-Slots N] [-Update] [-Offline]
 #
 # -Slots N sets how many tasks the worker runs at once. Without it the installer uses the logical
 # processors of the performance cores, at most half of all processors (USB-4).
@@ -34,6 +36,7 @@ param(
     [switch]$Tools,
     [switch]$NoTools,
     [switch]$Update,
+    [switch]$Offline,
     [int]$Slots = 0,
     [ValidateSet('off', 'fs')]
     [string]$Isolation = ""
@@ -132,11 +135,14 @@ function Rollback-FreshInstall {
         }
     } catch {}
 }
-function Fail($msg) {
+function FailWithCode([int]$code, $msg) {
     Write-LogRecord "ERROR: $msg"
     Rollback-FreshInstall
     Write-Host "ERROR: $msg" -ForegroundColor Red
-    exit 1
+    exit $code
+}
+function Fail($msg) {
+    FailWithCode 1 $msg
 }
 if ($Workspaces -and $NoWorkspaces) { Fail "cannot specify both -Workspaces and -NoWorkspaces" }
 if ($Tools -and $NoTools) { Fail "cannot specify both -Tools and -NoTools" }
@@ -257,16 +263,16 @@ $Sums = Join-Path $Kit 'archives\SHA256SUMS'
 if (-not $IsV1Kit) {
     if (-not $Update -and -not (Test-Path $TokenFile)) { Fail "join.token (or invite.oxs) is missing from the kit" }
 }
-if (-not (Test-Path $Sums)) { Fail "archives\SHA256SUMS is missing from the kit" }
+if (-not $Update -and -not (Test-Path $Sums)) { Fail "archives\SHA256SUMS is missing from the kit" }
 $Archive = $null
 if ($IsV1Kit -and $kitVersion) {
     $exactArch = Join-Path $Kit "archives\oxideswarm-$kitVersion-$Target.zip"
     if (Test-Path -LiteralPath $exactArch) { $Archive = Get-Item -LiteralPath $exactArch }
 }
-if (-not $Archive) {
-    $Archive = Get-ChildItem (Join-Path $Kit 'archives') -Filter "oxideswarm-*-$Target.zip" | Select-Object -First 1
+if (-not $Archive -and (Test-Path -LiteralPath (Join-Path $Kit 'archives'))) {
+    $Archive = Get-ChildItem (Join-Path $Kit 'archives') -Filter "oxideswarm-*-$Target.zip" -ErrorAction SilentlyContinue | Select-Object -First 1
 }
-if (-not $Archive) { Fail "no archive for $Target in the kit" }
+if (-not $Update -and -not $Archive) { Fail "no archive for $Target in the kit" }
 # A kit made with make_kit.sh --gpu also holds the gpu-wgpu build, which uses this machine's GPU
 # when it finds one. It is installed only when the person at the keyboard agrees (or -Gpu).
 $GpuArchive = $null
@@ -274,9 +280,10 @@ if ($IsV1Kit -and $kitVersion) {
     $exactGpu = Join-Path $Kit "archives\oxideswarm-$kitVersion-$Target-gpu.zip"
     if (Test-Path -LiteralPath $exactGpu) { $GpuArchive = Get-Item -LiteralPath $exactGpu }
 }
-if (-not $GpuArchive) {
-    $GpuArchive = Get-ChildItem (Join-Path $Kit 'archives') -Filter "oxideswarm-*-$Target-gpu.zip" | Select-Object -First 1
+if (-not $GpuArchive -and (Test-Path -LiteralPath (Join-Path $Kit 'archives'))) {
+    $GpuArchive = Get-ChildItem (Join-Path $Kit 'archives') -Filter "oxideswarm-*-$Target-gpu.zip" -ErrorAction SilentlyContinue | Select-Object -First 1
 }
+$explicitFlavourSwitch = $false
 if ($Update) {
     # The install to update: -InstallRoot, else the one the installer recorded, else the default
     # (%LOCALAPPDATA%\OxideSwarm-USB), falling back to legacy %LOCALAPPDATA%\OxideSwarm.
@@ -303,6 +310,9 @@ if ($Update) {
         }
         if ($Name -notmatch '^[A-Za-z0-9_.-]+$') { $Name = "" }
     }
+    $installedGpu = ($settings.ContainsKey('gpu') -and $settings['gpu'] -eq '1')
+    if ($PSBoundParameters.ContainsKey('Gpu') -and -not $installedGpu) { $explicitFlavourSwitch = $true }
+    if ($PSBoundParameters.ContainsKey('NoGpu') -and $installedGpu) { $explicitFlavourSwitch = $true }
     if (-not $Gpu -and -not $NoGpu -and $settings.ContainsKey('gpu')) { if ($settings['gpu'] -eq '1') { $Gpu = $true } else { $NoGpu = $true } }
     if (-not $Tools -and -not $NoTools -and $settings.ContainsKey('tools')) { if ($settings['tools'] -eq '1') { $Tools = $true } else { $NoTools = $true } }
     if ($settings['workspaces'] -eq '0') { $useWorkspaces = $false }
@@ -328,8 +338,7 @@ if ($Update) {
     }
 }
 if ($Gpu -and $NoGpu) { Fail "-Gpu and -NoGpu cannot be used together" }
-if ($Gpu -and -not $GpuArchive) {
-    if ($Update) { Fail "this install uses the GPU build, which this kit lacks; update from a kit made with make_kit.sh --gpu, or add -NoGpu" }
+if (-not $Update -and $Gpu -and -not $GpuArchive) {
     Fail "this kit has no GPU build for $Target (make it with make_kit.sh --gpu)"
 }
 
@@ -785,7 +794,7 @@ if (-not $Update -and (
 if ($NoWorkspaces) { $useWorkspaces = $false }
 elseif ($Workspaces) { $useWorkspaces = $true }
 $UserProfileFull = if ($env:USERPROFILE) { [IO.Path]::GetFullPath($env:USERPROFILE).TrimEnd('\') } else { '' }
-$archivePredatesIsolatedWs = ($kitVersion -and $kitVersion -match '\b0\.1\.[01](\b|-)') -or ($Archive.Name -match '^oxideswarm-0\.1\.[01](-|\.)')
+$archivePredatesIsolatedWs = ($kitVersion -and $kitVersion -match '\b0\.1\.[01](\b|-)') -or ($Archive -and $Archive.Name -match '^oxideswarm-0\.1\.[01](-|\.)')
 if ($KitHasWorker -and $Isolation -eq 'fs' -and $useWorkspaces -and (-not $archivePredatesIsolatedWs) -and ($Workspaces -or ($Tools -and ($kitToolset -contains 'rust')) -or [bool](Get-Command cargo -ErrorAction SilentlyContinue)) -and $UserProfileFull) {
     $plannedWsRoot = if ([string]::Equals($InstallRoot, $LegacyDefaultRoot, [StringComparison]::OrdinalIgnoreCase)) { Join-Path $InstallRoot 'usb-kit\workspaces' } else { Join-Path $InstallRoot 'workspaces' }
     $inUserProfile = [string]::Equals($plannedWsRoot, $UserProfileFull, [StringComparison]::OrdinalIgnoreCase) -or $plannedWsRoot.StartsWith($UserProfileFull + '\', [StringComparison]::OrdinalIgnoreCase)
@@ -974,15 +983,33 @@ function Verify-OnlineSums([string]$fileName, [string]$localExpected) {
     Say "  online:  $fileName matches online SHA256SUMS"
 }
 
-$sumLines = Get-Content $Sums
-$expected = Lookup-SumEntry $sumLines $Archive.Name
-if (-not $expected) { Fail "$($Archive.Name) is not listed in SHA256SUMS" }
-$actual = (Get-FileHash $Archive.FullName -Algorithm SHA256).Hash.ToLower()
-if ($expected -ne $actual) { Fail "checksum mismatch for $($Archive.Name): the copy on the stick is damaged" }
-Say "  archive: $($Archive.Name) (checksum OK)"
-Verify-OnlineSums $Archive.Name $expected
+function Verify-StickArchive {
+    if ($Gpu -and -not $GpuArchive) {
+        if ($Update) { Fail "this install uses the GPU build, which this kit lacks; update from a kit made with make_kit.sh --gpu, or add -NoGpu" }
+        Fail "this kit has no GPU build for $Target (make it with make_kit.sh --gpu)"
+    }
+    if (-not (Test-Path $Sums)) { Fail "archives\SHA256SUMS is missing from the kit" }
+    if (-not $Archive) { Fail "no archive for $Target in the kit" }
+    $script:StickSumLines = Get-Content $Sums
+    $expected = Lookup-SumEntry $script:StickSumLines $Archive.Name
+    if (-not $expected) { Fail "$($Archive.Name) is not listed in SHA256SUMS" }
+    $actual = (Get-FileHash $Archive.FullName -Algorithm SHA256).Hash.ToLower()
+    if ($expected -ne $actual) { Fail "checksum mismatch for $($Archive.Name): the copy on the stick is damaged" }
+    Say "  archive: $($Archive.Name) (checksum OK)"
+    Verify-OnlineSums $Archive.Name $expected
+}
+
+$script:StickSumLines = $null
+if (-not $Update) {
+    Verify-StickArchive
+}
 
 if ($selectedToolEntries.Count -gt 0) {
+    if (-not $script:StickSumLines) {
+        if (-not (Test-Path $Sums)) { Fail "archives\SHA256SUMS is missing from the kit" }
+        $script:StickSumLines = Get-Content $Sums
+    }
+    $sumLines = $script:StickSumLines
     foreach ($te in $selectedToolEntries) {
         $toolPath = Join-Path $Kit ("tools\" + $te.FileName)
         if (-not (Test-Path -LiteralPath $toolPath)) { Fail "tool archive missing on stick: tools\$($te.FileName)" }
@@ -1105,30 +1132,28 @@ $script:InstallLogPath = Join-Path $LogDir 'install.log'
 Write-LogRecord ("=== OxideSwarm USB installer run ({0}) ===" -f ([DateTime]::UtcNow.ToString('o')))
 foreach ($pendingLine in $script:PendingLogLines) { Write-LogRecord $pendingLine }
 $script:PendingLogLines.Clear()
-$Tmp = Join-Path ([IO.Path]::GetTempPath()) ("oxideswarm-usb-" + [guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $Tmp | Out-Null
-try {
-    Expand-Archive -Path $Archive.FullName -DestinationPath $Tmp -Force
-    $src = Get-ChildItem $Tmp -Recurse -Filter 'oxideswarm.exe' | Select-Object -First 1
-    if (-not $src) { Fail "the archive holds no oxideswarm.exe" }
+$stopWaitMs = 15000
+if (-not [string]::IsNullOrWhiteSpace($env:OXIDESWARM_USB_STOP_WAIT_MS)) {
+    $parsedStop = 0
+    if ([int]::TryParse($env:OXIDESWARM_USB_STOP_WAIT_MS, [ref]$parsedStop) -and $parsedStop -ge 0) {
+        $stopWaitMs = $parsedStop
+    }
+}
+$copyWaitMs = 15000
+if (-not [string]::IsNullOrWhiteSpace($env:OXIDESWARM_USB_COPY_WAIT_MS)) {
+    $parsedCopy = 0
+    if ([int]::TryParse($env:OXIDESWARM_USB_COPY_WAIT_MS, [ref]$parsedCopy) -and $parsedCopy -ge 0) {
+        $copyWaitMs = $parsedCopy
+    }
+}
+$pidFile = Join-Path $RunDir 'worker.pid'
+$installedExe = Join-Path $Bin 'oxideswarm.exe'
+$script:TrackedWorkerStopped = $false
 
+function Stop-TrackedUsbWorker {
+    if ($script:TrackedWorkerStopped) { return }
     # 3. Stop a worker that an earlier run of this installer started (by its PID, never by name).
-    $stopWaitMs = 15000
-    if (-not [string]::IsNullOrWhiteSpace($env:OXIDESWARM_USB_STOP_WAIT_MS)) {
-        $parsedStop = 0
-        if ([int]::TryParse($env:OXIDESWARM_USB_STOP_WAIT_MS, [ref]$parsedStop) -and $parsedStop -ge 0) {
-            $stopWaitMs = $parsedStop
-        }
-    }
-    $copyWaitMs = 15000
-    if (-not [string]::IsNullOrWhiteSpace($env:OXIDESWARM_USB_COPY_WAIT_MS)) {
-        $parsedCopy = 0
-        if ([int]::TryParse($env:OXIDESWARM_USB_COPY_WAIT_MS, [ref]$parsedCopy) -and $parsedCopy -ge 0) {
-            $copyWaitMs = $parsedCopy
-        }
-    }
     $stoppedPids = New-Object System.Collections.Generic.List[int]
-    $pidFile = Join-Path $RunDir 'worker.pid'
     if (Test-Path $pidFile) {
         $oldRaw = (Get-Content $pidFile -ErrorAction SilentlyContinue | Out-String).Trim()
         $oldPid = 0
@@ -1143,7 +1168,6 @@ try {
     }
     # A worker started at logon by an earlier install has no PID file entry: match it by the exact
     # path of this install's binary, never by process name.
-    $installedExe = Join-Path $Bin 'oxideswarm.exe'
     $cimProcs = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.ExecutablePath -eq $installedExe })
     foreach ($cp in $cimProcs) {
         $cpid = [int]$cp.ProcessId
@@ -1175,51 +1199,137 @@ try {
     if (Test-Path $pidFile) {
         Remove-Item $pidFile -Force -ErrorAction SilentlyContinue
     }
-    foreach ($b in @('oxideswarm.exe', 'rusty-grid.exe', 'ox-mode.exe')) {
-        $f = Join-Path $src.DirectoryName $b
-        if (Test-Path $f) {
-            $dst = Join-Path $Bin $b
-            $copyDeadline = [DateTime]::UtcNow.AddMilliseconds($copyWaitMs)
-            while ($true) {
-                try {
-                    Copy-Item -LiteralPath $f -Destination $dst -Force -ErrorAction Stop
-                    break
-                } catch {
-                    $ex = $_.Exception
-                    $msg = $ex.Message
-                    $isLock = ($ex -is [System.IO.IOException]) -or
-                              ($ex -is [System.UnauthorizedAccessException]) -or
-                              ($ex.InnerException -is [System.IO.IOException]) -or
-                              ($msg -match 'being used by another process|user-mapped section|access is denied|sharing violation')
-                    if (-not $isLock) {
-                        Fail "could not replace ${dst}: $msg"
+    $script:TrackedWorkerStopped = $true
+}
+
+function Invoke-OxideSwarmCaptured([string]$exePath, [string[]]$argList) {
+    $prevHome = $env:OXIDESWARM_HOME
+    $prevRustLog = $env:RUST_LOG
+    $prevEap = $ErrorActionPreference
+    $env:OXIDESWARM_HOME = $State
+    $env:RUST_LOG = 'off'
+    $ErrorActionPreference = 'Continue'
+    try {
+        $global:LASTEXITCODE = 0
+        $outText = (& $exePath @argList 2>&1 | ForEach-Object { "$_" }) -join "`n"
+        $rc = $LASTEXITCODE
+        return @{ ExitCode = [int]$rc; Output = $outText.Trim() }
+    } finally {
+        $ErrorActionPreference = $prevEap
+        if ($null -eq $prevHome) { Remove-Item Env:\OXIDESWARM_HOME -ErrorAction SilentlyContinue } else { $env:OXIDESWARM_HOME = $prevHome }
+        if ($null -eq $prevRustLog) { Remove-Item Env:\RUST_LOG -ErrorAction SilentlyContinue } else { $env:RUST_LOG = $prevRustLog }
+    }
+}
+
+$updatedOnline = $false
+$onlineAlreadyCurrent = $false
+$onlineOptOut = $Offline -or ($env:OXIDESWARM_USB_ONLINE_UPDATE -and ($env:OXIDESWARM_USB_ONLINE_UPDATE.Trim() -match '^(?i)(off|0|none)$'))
+if ($Update -and -not $onlineOptOut -and -not $explicitFlavourSwitch) {
+    # UPD-1c (design 0118): probe `oxideswarm update --check --json` while the worker still runs.
+    # Exit codes: 0=up-to-date (JSON), 10=update available, 20=offline/network, 2=pre-0.4.9 binary,
+    # 21=verification failure (FAIL CLOSED, never fall back to stick archive).
+    $checkRes = Invoke-OxideSwarmCaptured $installedExe @('update', '--check', '--json')
+    if ($checkRes.ExitCode -eq 21) {
+        FailWithCode 21 "online update verification failed (exit 21); refusing to fall back to the stick archive: $($checkRes.Output)"
+    } elseif ($checkRes.ExitCode -eq 0) {
+        $trimOut = $checkRes.Output.Trim()
+        if ($trimOut.StartsWith('{') -and $trimOut.EndsWith('}')) {
+            $updatedOnline = $true
+            $onlineAlreadyCurrent = $true
+            Say "  online:  already up to date"
+        } else {
+            Say "  online:  installed OxideSwarm did not return update status; falling back to the archive on this stick"
+        }
+    } elseif ($checkRes.ExitCode -eq 10) {
+        Say "  online:  update available; running 'oxideswarm update --yes --no-restart' ..."
+        Stop-TrackedUsbWorker
+        $applyRes = Invoke-OxideSwarmCaptured $installedExe @('update', '--yes', '--no-restart')
+        if ($applyRes.ExitCode -eq 0) {
+            $updatedOnline = $true
+            Say "  online:  updated via 'oxideswarm update'"
+        } elseif ($applyRes.ExitCode -eq 21) {
+            FailWithCode 21 "online update verification failed (exit 21); refusing to fall back to the stick archive: $($applyRes.Output)"
+        } elseif ($applyRes.ExitCode -eq 20) {
+            Say "  online:  network error during download (exit 20); falling back to the archive on this stick"
+        } elseif ($applyRes.ExitCode -eq 2) {
+            Say "  online:  installed OxideSwarm does not support 'update' (exit 2); falling back to the archive on this stick"
+        } else {
+            Fail "online update failed (exit $($applyRes.ExitCode)): $($applyRes.Output)"
+        }
+    } elseif ($checkRes.ExitCode -eq 20) {
+        Say "  online:  network unavailable (exit 20); falling back to the archive on this stick"
+    } elseif ($checkRes.ExitCode -eq 2) {
+        Say "  online:  installed OxideSwarm does not support 'update' yet (exit 2); falling back to the archive on this stick"
+    } else {
+        Fail "online update check failed (exit $($checkRes.ExitCode)): $($checkRes.Output)"
+    }
+}
+
+if (-not $updatedOnline) {
+    if ($Update) {
+        Verify-StickArchive
+    }
+    $Tmp = Join-Path ([IO.Path]::GetTempPath()) ("oxideswarm-usb-" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $Tmp | Out-Null
+    try {
+        Expand-Archive -Path $Archive.FullName -DestinationPath $Tmp -Force
+        $src = Get-ChildItem $Tmp -Recurse -Filter 'oxideswarm.exe' | Select-Object -First 1
+        if (-not $src) { Fail "the archive holds no oxideswarm.exe" }
+
+        Stop-TrackedUsbWorker
+        foreach ($b in @('oxideswarm.exe', 'rusty-grid.exe', 'ox-mode.exe')) {
+            $f = Join-Path $src.DirectoryName $b
+            if (Test-Path $f) {
+                $dst = Join-Path $Bin $b
+                $copyDeadline = [DateTime]::UtcNow.AddMilliseconds($copyWaitMs)
+                while ($true) {
+                    try {
+                        Copy-Item -LiteralPath $f -Destination $dst -Force -ErrorAction Stop
+                        break
+                    } catch {
+                        $ex = $_.Exception
+                        $msg = $ex.Message
+                        $isLock = ($ex -is [System.IO.IOException]) -or
+                                  ($ex -is [System.UnauthorizedAccessException]) -or
+                                  ($ex.InnerException -is [System.IO.IOException]) -or
+                                  ($msg -match 'being used by another process|user-mapped section|access is denied|sharing violation')
+                        if (-not $isLock) {
+                            Fail "could not replace ${dst}: $msg"
+                        }
+                        if ([DateTime]::UtcNow -ge $copyDeadline) {
+                            $waitSecs = [Math]::Round($copyWaitMs / 1000.0, 1)
+                            Fail "could not replace $dst after waiting ${waitSecs}s (file still in use): $msg"
+                        }
+                        Start-Sleep -Milliseconds 250
                     }
-                    if ([DateTime]::UtcNow -ge $copyDeadline) {
-                        $waitSecs = [Math]::Round($copyWaitMs / 1000.0, 1)
-                        Fail "could not replace $dst after waiting ${waitSecs}s (file still in use): $msg"
-                    }
-                    Start-Sleep -Milliseconds 250
                 }
             }
         }
-    }
-    foreach ($revCand in @(
-        (Join-Path $Kit 'revoke-isolation-acls.ps1'),
-        (Join-Path $Kit '..\..\windows\revoke-isolation-acls.ps1')
-    )) {
-        if (Test-Path -LiteralPath $revCand) {
-            Copy-Item -LiteralPath $revCand -Destination (Join-Path $InstallRoot 'revoke-isolation-acls.ps1') -Force
-            break
+        foreach ($revCand in @(
+            (Join-Path $Kit 'revoke-isolation-acls.ps1'),
+            (Join-Path $Kit '..\..\windows\revoke-isolation-acls.ps1')
+        )) {
+            if (Test-Path -LiteralPath $revCand) {
+                Copy-Item -LiteralPath $revCand -Destination (Join-Path $InstallRoot 'revoke-isolation-acls.ps1') -Force
+                break
+            }
         }
+    } catch {
+        Fail "failed while unpacking $($Archive.Name): $_"
+    } finally {
+        Remove-Item -Recurse -Force $Tmp -ErrorAction SilentlyContinue
     }
-} catch {
-    Fail "failed while unpacking $($Archive.Name): $_"
-} finally {
-    Remove-Item -Recurse -Force $Tmp -ErrorAction SilentlyContinue
 }
 $Exe = Join-Path $Bin 'oxideswarm.exe'
-$version = & $Exe --version
-if ($LASTEXITCODE -ne 0) { Fail "the unpacked binary does not run on this machine" }
+$prevVerHome = $env:OXIDESWARM_HOME
+$env:OXIDESWARM_HOME = $State
+try {
+    $version = & $Exe --version
+    $verCode = $LASTEXITCODE
+} finally {
+    if ($null -eq $prevVerHome) { Remove-Item Env:\OXIDESWARM_HOME -ErrorAction SilentlyContinue } else { $env:OXIDESWARM_HOME = $prevVerHome }
+}
+if ($verCode -ne 0) { Fail "the unpacked binary does not run on this machine" }
 Write-Host "  binary:  $version"
 
 $EnvCargoHome = $null
@@ -1847,23 +1957,39 @@ function Get-WorkerExitCode {
 }
 
 # 6. Start it now through the same hidden launcher, so that closing this window does not stop it.
-Write-Host ""
-Write-Host "Starting worker '$Name' ..."
-$script:KeepLogs = $true
-$startClock = [Diagnostics.Stopwatch]::StartNew()
-Start-Process -FilePath 'wscript.exe' -ArgumentList ('"' + $vbs + '"') | Out-Null
+#    When an online check confirmed the installed binary is already up to date and its worker is
+#    still running, keep the running worker without restarting it.
 $workerPid = $null
 $workerProc = $null
-for ($i = 0; $i -lt 10 -and -not $workerPid; $i++) {
-    Start-Sleep -Seconds 1
-    $workerPid = Get-CimInstance Win32_Process |
-        Where-Object { $_.ExecutablePath -eq $Exe -and $_.CommandLine -match '(?:oxideswarm|rusty-grid)(?:\.exe)?["'']?\s+(worker)(\s|$)' } |
-        Select-Object -First 1 -ExpandProperty ProcessId
+$startClock = [Diagnostics.Stopwatch]::StartNew()
+if ($onlineAlreadyCurrent -and (Test-Path $pidFile)) {
+    $curRaw = (Get-Content $pidFile -ErrorAction SilentlyContinue | Out-String).Trim()
+    $curPid = 0
+    if ([int]::TryParse($curRaw, [ref]$curPid) -and $curPid -gt 0) {
+        $curProc = Get-Process -Id $curPid -ErrorAction SilentlyContinue
+        if ($curProc -and $curProc.Path -and $curProc.Path -like "$Bin*") {
+            $workerPid = $curPid
+            try { $workerProc = $curProc; $null = $workerProc.Handle } catch { $workerProc = $null }
+            Say "  worker '$Name' already running (PID $workerPid); no restart needed"
+        }
+    }
 }
-if (-not $workerPid) { Fail-WorkerStart "the worker did not start within 10 s" }
-$workerPid | Set-Content $pidFile
-# A handle held from now on lets the installer read the worker's exit code after it ends.
-try { $workerProc = Get-Process -Id $workerPid -ErrorAction Stop; $null = $workerProc.Handle } catch { $workerProc = $null }
+if (-not $workerPid) {
+    Write-Host ""
+    Write-Host "Starting worker '$Name' ..."
+    $script:KeepLogs = $true
+    Start-Process -FilePath 'wscript.exe' -ArgumentList ('"' + $vbs + '"') | Out-Null
+    for ($i = 0; $i -lt 10 -and -not $workerPid; $i++) {
+        Start-Sleep -Seconds 1
+        $workerPid = Get-CimInstance Win32_Process |
+            Where-Object { $_.ExecutablePath -eq $Exe -and $_.CommandLine -match '(?:oxideswarm|rusty-grid)(?:\.exe)?["'']?\s+(worker)(\s|$)' } |
+            Select-Object -First 1 -ExpandProperty ProcessId
+    }
+    if (-not $workerPid) { Fail-WorkerStart "the worker did not start within 10 s" }
+    $workerPid | Set-Content $pidFile
+    # A handle held from now on lets the installer read the worker's exit code after it ends.
+    try { $workerProc = Get-Process -Id $workerPid -ErrorAction Stop; $null = $workerProc.Handle } catch { $workerProc = $null }
+}
 
 # 7. Wait until the master lists it, and check every second that the worker still runs (BUG-31: one
 # check 3 s after the start missed a worker that stopped after about 6 s). The listing runs in a
@@ -1918,7 +2044,15 @@ if ($Update -and $oldToolDirsToClean.Count -gt 0) {
 }
 }
 # What an update keeps: the name, the build, the workspace choice, roles, tools and isolation.
-$builtWithGpu = if ($KitHasWorker -and $GpuArchive -and $Archive.FullName -eq $GpuArchive.FullName) { '1' } else { '0' }
+$builtWithGpu = if ($KitHasWorker) {
+    if ($updatedOnline) {
+        if ($Gpu) { '1' } else { '0' }
+    } elseif ($GpuArchive -and $Archive -and $Archive.FullName -eq $GpuArchive.FullName) {
+        '1'
+    } else {
+        '0'
+    }
+} else { '0' }
 $withWorkspaces = if ($useWorkspaces) { '1' } else { '0' }
 $withTools = if ($useTools) { '1' } else { '0' }
 $withWorkerRole = if ($KitHasWorker) { '1' } else { '0' }
