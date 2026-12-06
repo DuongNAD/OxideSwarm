@@ -890,4 +890,214 @@ mod tests {
         assert!(!json.contains("top-secret-hex"));
         assert!(!json.contains("cluster_secret"));
     }
+
+    #[test]
+    fn otlp_config_path_appending_service_name_bounds_and_env_precedence() {
+        // Empty URL rejected.
+        assert!(OtlpConfig::parse_base_endpoint("   ", "svc").is_err());
+
+        // Empty env returns Ok(None).
+        assert!(OtlpConfig::from_env_with(|_| None).unwrap().is_none());
+
+        // Base endpoint with subpath appends /v1/traces once and preserves query.
+        let cfg_sub =
+            OtlpConfig::parse_base_endpoint("http://127.0.0.1:4318/collector/?k=v", "   ").unwrap();
+        assert_eq!(cfg_sub.target_path_and_query(), "/collector/v1/traces?k=v");
+        assert_eq!(cfg_sub.service_name(), "oxideswarm-master");
+
+        // Base endpoint already ending in /v1/traces does not double-append.
+        let cfg_already =
+            OtlpConfig::parse_base_endpoint("http://127.0.0.1:4318/v1/traces/", "a".repeat(200))
+                .unwrap();
+        assert_eq!(cfg_already.target_path_and_query(), "/v1/traces/");
+        assert_eq!(cfg_already.service_name().chars().count(), 128);
+
+        // OTEL_EXPORTER_OTLP_TRACES_ENDPOINT takes precedence over OTEL_EXPORTER_OTLP_ENDPOINT.
+        let env: HashMap<&str, &str> = [
+            (
+                "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+                "http://127.0.0.1:4318/traces-override",
+            ),
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4318/base"),
+        ]
+        .into_iter()
+        .collect();
+        let cfg = OtlpConfig::from_env_with(|k| env.get(k).map(|s| (*s).to_string()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(cfg.target_path_and_query(), "/traces-override");
+        let dbg = format!("{cfg:?}");
+        assert!(dbg.contains("OtlpConfig") && dbg.contains("/traces-override"));
+    }
+
+    #[test]
+    fn captured_span_data_handles_missing_task_id_non_uuid_and_error_outcomes() {
+        // Without task_id, span is dropped.
+        let empty = CapturedSpanData::new("submit");
+        assert!(empty.into_otlp_span().is_none());
+
+        // Non-UUID task_id still produces deterministic non-zero 32-hex trace_id & 16-hex parent.
+        let mut d1 = CapturedSpanData::new("result");
+        d1.apply_field_str("task_id", "non-uuid-task-42");
+        d1.apply_field_str("worker_id", &"w".repeat(150));
+        d1.apply_field_str("verdict", "placed");
+        d1.apply_field_str("outcome", "failed");
+        d1.priority = Some(5);
+        d1.requires_gpu = Some(true);
+        d1.exit_code = Some(137);
+        d1.attempt = Some(2);
+        let s1 = d1.into_otlp_span().unwrap();
+        assert_eq!(s1.trace_id.len(), 32);
+        assert_eq!(s1.parent_span_id.len(), 16);
+        assert_eq!(s1.status.code, 2, "failed outcome must set ERROR status=2");
+
+        let mut d2 = CapturedSpanData::new("result");
+        d2.apply_field_str("task_id", "non-uuid-task-42");
+        d2.apply_field_str("outcome", "completed");
+        let s2 = d2.into_otlp_span().unwrap();
+        assert_eq!(s1.trace_id, s2.trace_id);
+        assert_eq!(s1.parent_span_id, s2.parent_span_id);
+        assert_eq!(s2.status.code, 1, "completed outcome must set OK status=1");
+
+        // Verify worker_id was truncated to 128 chars.
+        let wid = s1
+            .attributes
+            .iter()
+            .find(|a| a.key == "worker_id")
+            .expect("worker_id attribute");
+        match &wid.value {
+            OtlpAttrValue::String(v) => assert_eq!(v.len(), 128),
+            other => panic!("unexpected worker_id value: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn otlp_layer_and_exporter_deliver_allowlisted_spans_and_filter_secrets() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let collector = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&buf[..pos]);
+                    let content_len = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if buf.len() >= pos + 4 + content_len {
+                        break;
+                    }
+                }
+            }
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .await;
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+
+        let cfg =
+            OtlpConfig::parse_base_endpoint(&format!("http://{addr}"), "test-otlp-svc").unwrap();
+        let (layer, handle) = start_otlp_exporter(cfg);
+        let subscriber = tracing_subscriber::registry().with(layer.clone());
+        let tid = Uuid::new_v4();
+
+        tracing::subscriber::with_default(subscriber, || {
+            // Allowlisted target + name, dynamic on_record update, plus disallowed secret fields.
+            let span = tracing::info_span!(
+                target: "oxideswarm::otel",
+                "submit",
+                task_id = %tid,
+                priority = 3u64,
+                requires_gpu = true,
+                outcome = tracing::field::Empty,
+                command = "secret-cmd-never-export",
+                bearer_token = "tok-never-export"
+            );
+            span.record("outcome", "accepted");
+            drop(span);
+
+            // Disallowed span name on oxideswarm::otel target -> ignored.
+            let ignored_name = tracing::info_span!(
+                target: "oxideswarm::otel",
+                "internal_debug",
+                task_id = %tid
+            );
+            drop(ignored_name);
+
+            // Disallowed target with allowed span name -> ignored.
+            let ignored_target = tracing::info_span!(
+                target: "oxideswarm::other",
+                "submit",
+                task_id = %tid
+            );
+            drop(ignored_target);
+        });
+
+        handle.flush().await;
+        assert_eq!(handle.dropped_spans(), 0);
+        assert_eq!(layer.dropped_spans(), 0);
+        handle.shutdown().await;
+
+        let raw_http = collector.await.unwrap();
+        assert!(raw_http.starts_with("POST /v1/traces HTTP/1.1\r\n"));
+        let (_, body) = raw_http.split_once("\r\n\r\n").unwrap();
+        let json: serde_json::Value = serde_json::from_str(body).unwrap();
+        let spans = json["resourceSpans"][0]["scopeSpans"][0]["spans"]
+            .as_array()
+            .unwrap();
+        assert_eq!(spans.len(), 1, "only allowlisted lifecycle span exported");
+        assert_eq!(spans[0]["name"], "submit");
+        assert!(!body.contains("secret-cmd-never-export"));
+        assert!(!body.contains("tok-never-export"));
+        assert!(!body.contains("internal_debug"));
+        assert!(body.contains("test-otlp-svc"));
+        assert!(body.contains("accepted"));
+    }
+
+    #[tokio::test]
+    async fn write_and_check_http_status_handles_2xx_and_error_codes() {
+        let (mut client, mut server) = tokio::io::duplex(512);
+        let srv = tokio::spawn(async move {
+            let mut req = [0u8; 64];
+            let _ = server.read(&mut req).await;
+            let _ = server.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await;
+        });
+        assert!(
+            write_and_check_http_status(&mut client, b"POST / HTTP/1.1\r\n\r\n")
+                .await
+                .is_ok()
+        );
+        srv.await.unwrap();
+
+        let (mut client2, mut server2) = tokio::io::duplex(512);
+        let srv2 = tokio::spawn(async move {
+            let mut req = [0u8; 64];
+            let _ = server2.read(&mut req).await;
+            let _ = server2
+                .write_all(b"HTTP/1.1 503 Service Unavailable\r\n\r\n")
+                .await;
+        });
+        let err = write_and_check_http_status(&mut client2, b"POST / HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap_err();
+        assert!(err.contains("503"), "unexpected err: {err}");
+        srv2.await.unwrap();
+    }
 }
