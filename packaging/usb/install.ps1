@@ -1233,7 +1233,7 @@ if ($Update -and -not $onlineOptOut -and -not $explicitFlavourSwitch) {
         FailWithCode 21 "online update verification failed (exit 21); refusing to fall back to the stick archive: $($checkRes.Output)"
     } elseif ($checkRes.ExitCode -eq 0) {
         $trimOut = $checkRes.Output.Trim()
-        if ($trimOut.StartsWith('{') -and $trimOut.EndsWith('}')) {
+        if ($trimOut.StartsWith('{') -and $trimOut.EndsWith('}') -and $trimOut.Contains('"update_available"')) {
             $updatedOnline = $true
             $onlineAlreadyCurrent = $true
             Say "  online:  already up to date"
@@ -1962,14 +1962,29 @@ function Get-WorkerExitCode {
 $workerPid = $null
 $workerProc = $null
 $startClock = [Diagnostics.Stopwatch]::StartNew()
-if ($onlineAlreadyCurrent -and (Test-Path $pidFile)) {
-    $curRaw = (Get-Content $pidFile -ErrorAction SilentlyContinue | Out-String).Trim()
-    $curPid = 0
-    if ([int]::TryParse($curRaw, [ref]$curPid) -and $curPid -gt 0) {
-        $curProc = Get-Process -Id $curPid -ErrorAction SilentlyContinue
-        if ($curProc -and $curProc.Path -and $curProc.Path -like "$Bin*") {
-            $workerPid = $curPid
-            try { $workerProc = $curProc; $null = $workerProc.Handle } catch { $workerProc = $null }
+if ($onlineAlreadyCurrent) {
+    if (Test-Path $pidFile) {
+        $curRaw = (Get-Content $pidFile -ErrorAction SilentlyContinue | Out-String).Trim()
+        $curPid = 0
+        if ([int]::TryParse($curRaw, [ref]$curPid) -and $curPid -gt 0) {
+            $curProc = Get-Process -Id $curPid -ErrorAction SilentlyContinue
+            if ($curProc -and $curProc.Path -and $curProc.Path -like "$Bin*") {
+                $workerPid = $curPid
+                try { $workerProc = $curProc; $null = $workerProc.Handle } catch { $workerProc = $null }
+                Say "  worker '$Name' already running (PID $workerPid); no restart needed"
+            }
+        }
+    }
+    if (-not $workerPid) {
+        # A worker launched at logon via HKCU Run is not tracked in worker.pid after reboot;
+        # adopt that live worker process instead of spawning a duplicate concurrent worker.
+        $livePid = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+            Where-Object { $_.ExecutablePath -eq $Exe -and $_.CommandLine -match '(?:oxideswarm|rusty-grid)(?:\.exe)?["'']?\s+(worker)(\s|$)' } |
+            Select-Object -First 1 -ExpandProperty ProcessId
+        if ($livePid) {
+            $workerPid = [int]$livePid
+            $workerPid | Set-Content $pidFile
+            try { $workerProc = Get-Process -Id $workerPid -ErrorAction Stop; $null = $workerProc.Handle } catch { $workerProc = $null }
             Say "  worker '$Name' already running (PID $workerPid); no restart needed"
         }
     }

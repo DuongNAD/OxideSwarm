@@ -1264,6 +1264,67 @@ class UsbKitTests(unittest.TestCase):
         self.assertFalse(any("--yes" in c for c in calls_cur), calls_cur)
         self.assertEqual(int(read(pid_file).strip()), pid0, "up-to-date check must not restart healthy worker")
 
+        # 1b. Already up to date under active LaunchAgent / systemd user unit (no worker.pid):
+        #     must NOT spawn a duplicate nohup worker or bounce the running autostart service.
+        stub_bin = os.path.join(self.tmp, "upd1c_autostart_stub_bin")
+        os.makedirs(stub_bin, exist_ok=True)
+        autostart_log = os.path.join(self.tmp, "upd1c_autostart.log")
+        open(autostart_log, "w").close()
+        if sys.platform == "darwin":
+            unit_path = os.path.join(self.home, "Library", "LaunchAgents", "com.oxideswarm.usb-worker.plist")
+            os.makedirs(os.path.dirname(unit_path), exist_ok=True)
+            with open(unit_path, "w", encoding="utf-8") as uf:
+                uf.write(f"<string>{root}/bin/oxideswarm</string>\n")
+            stub_path = os.path.join(stub_bin, "launchctl")
+            with open(stub_path, "w", encoding="utf-8", newline="\n") as sf:
+                sf.write(
+                    "#!/bin/sh\n"
+                    f"printf 'launchctl %s\\n' \"$*\" >> '{autostart_log}'\n"
+                    "if [ \"$1\" = print ]; then exit 0; fi\n"
+                    "exit 99\n"
+                )
+            os.chmod(stub_path, 0o755)
+        else:
+            unit_path = os.path.join(self.home, ".config", "systemd", "user", "oxideswarm-usb-worker.service")
+            os.makedirs(os.path.dirname(unit_path), exist_ok=True)
+            with open(unit_path, "w", encoding="utf-8") as uf:
+                uf.write(f"ExecStart={root}/bin/oxideswarm worker\n")
+            stub_path = os.path.join(stub_bin, "systemctl")
+            with open(stub_path, "w", encoding="utf-8", newline="\n") as sf:
+                sf.write(
+                    "#!/bin/sh\n"
+                    f"printf 'systemctl %s\\n' \"$*\" >> '{autostart_log}'\n"
+                    "case \"$*\" in\n"
+                    "  *is-active*|*show-environment*) exit 0 ;;\n"
+                    "  *) exit 99 ;;\n"
+                    "esac\n"
+                )
+            os.chmod(stub_path, 0o755)
+        os.remove(pid_file)
+        try:
+            open(self.args_log, "w").close()
+            env_as = dict(self.env())
+            env_as["PATH"] = stub_bin + os.pathsep + env_as.get("PATH", "")
+            env_as["FAKE_UPDATE_CHECK_EXIT"] = "0"
+            env_as["FAKE_UPDATE_CHECK_OUT"] = '{"running":"9.9.9","latest":"9.9.9","update_available":false}'
+            r_as = subprocess.run(
+                ["bash", install_sh, "--update", "--install-root", root],
+                env=env_as, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, timeout=90,
+            )
+            self.assertEqual(r_as.returncode, 0, r_as.stdout)
+            self.assertIn("already running", r_as.stdout.lower())
+            self.assertIn("untouched", r_as.stdout.lower())
+            calls_as = [c for c in read(self.args_log).splitlines() if c.strip()]
+            self.assertFalse(any(c.startswith("worker ") for c in calls_as), calls_as)
+            as_ops = [c for c in read(autostart_log).splitlines() if c.strip()]
+            self.assertFalse(any(("bootout" in c or "bootstrap" in c or "enable" in c) for c in as_ops), as_ops)
+        finally:
+            if os.path.exists(unit_path):
+                os.remove(unit_path)
+            with open(pid_file, "w", encoding="utf-8") as pf:
+                pf.write(f"{pid0}\n")
+
         # 2. Update available (exit 10 -> apply exit 0): stops worker, applies online, skips stick archive, preserves gpu=1 & slots=3.
         open(self.args_log, "w").close()
         r_on = run_upd(env_extra={
@@ -1293,13 +1354,18 @@ class UsbKitTests(unittest.TestCase):
             self.assertIn("verification failed", r_v.stdout.lower(), label)
             self.assertNotIn("checksum OK", r_v.stdout, f"{label} must never fall back to stick archive")
 
-        # 4. Network offline (exit 20) and legacy pre-0.4.9 binary (exit 2): cleanly fall back to stick archive.
-        for code in ("20", "2"):
+        # 4. Network offline (exit 20), legacy pre-0.4.9 binary (exit 2), and unrelated exit-0 JSON
+        #    without "update_available": cleanly fall back to stick archive.
+        for label, extra in (
+            ("offline_20", {"FAKE_UPDATE_CHECK_EXIT": "20"}),
+            ("legacy_2", {"FAKE_UPDATE_CHECK_EXIT": "2"}),
+            ("non_report_json", {"FAKE_UPDATE_CHECK_EXIT": "0", "FAKE_UPDATE_CHECK_OUT": '{"note":"unrelated"}'}),
+        ):
             open(self.args_log, "w").close()
-            r_fb = run_upd(env_extra={"FAKE_UPDATE_CHECK_EXIT": code})
-            self.assertEqual(r_fb.returncode, 0, f"code={code}: {r_fb.stdout}")
-            self.assertIn("falling back to the archive on this stick", r_fb.stdout.lower())
-            self.assertIn("checksum OK", r_fb.stdout)
+            r_fb = run_upd(env_extra=extra)
+            self.assertEqual(r_fb.returncode, 0, f"{label}: {r_fb.stdout}")
+            self.assertIn("falling back to the archive on this stick", r_fb.stdout.lower(), label)
+            self.assertIn("checksum OK", r_fb.stdout, label)
 
         # 5. Network drop mid-download (--check 10, apply 20): cleanly falls back to stick archive.
         open(self.args_log, "w").close()
@@ -4406,8 +4472,10 @@ public class Program {
             "OXIDESWARM_USB_ONLINE_UPDATE",
             "'update', '--check', '--json'",
             "'update', '--yes', '--no-restart'",
+            '"update_available"',
             "refusing to fall back to the stick archive",
             "falling back to the archive on this stick",
+            "$livePid = Get-CimInstance Win32_Process",
         ):
             self.assertIn(needle, ps1, f"install.ps1 missing {needle!r}")
 
@@ -4416,6 +4484,10 @@ public class Program {
             "OXIDESWARM_USB_ONLINE_UPDATE",
             "update --check --json",
             "update --yes --no-restart",
+            '\\"update_available\\"',
+            "AUTOSTART_ALREADY_ACTIVE=1",
+            "launchctl print",
+            "is-active --quiet oxideswarm-usb-worker.service",
             "refusing to fall back to the stick archive",
             "falling back to the archive on this stick",
         ):
@@ -4631,6 +4703,20 @@ public class Program {
             self.assertNotIn("checksum OK", r1.stdout)
             self.assertEqual(read(pid_file).strip(), pid0, "up-to-date online check must keep running worker PID")
 
+            # 1b. Post-reboot logon worker without worker.pid: must adopt live Win32_Process PID
+            #     instead of spawning a second concurrent worker.
+            pids_before_1b = [p for p in read(pids_log).splitlines() if p.strip()]
+            os.remove(pid_file)
+            r1b = run_ps_upd(env_extra={
+                "FAKE_UPDATE_CHECK_EXIT": "0",
+                "FAKE_UPDATE_CHECK_OUT": '{"running":"0.4.9","latest":"0.4.9","update_available":false}',
+            })
+            self.assertEqual(r1b.returncode, 0, r1b.stdout)
+            self.assertIn("already running", r1b.stdout.lower())
+            self.assertEqual(read(pid_file).strip(), pid0, "must adopt live logon worker PID when worker.pid is missing")
+            pids_after_1b = [p for p in read(pids_log).splitlines() if p.strip()]
+            self.assertEqual(pids_after_1b, pids_before_1b, "must not spawn a duplicate worker")
+
             # 2. Update available online (exit 10 -> apply exit 0): replaces via `oxideswarm update`, skips stick archive, restarts worker.
             open(args_log, "w").close()
             r2 = run_ps_upd(env_extra={
@@ -4668,11 +4754,13 @@ public class Program {
                 )
                 self.assertIn("0.4.9-v1", vchk.stdout, label)
 
-            # 4. Offline (exit 20) and legacy pre-0.4.9 binary (exit 2) and download drop (10 -> 20): fall back to stick archive.
+            # 4. Offline (exit 20), legacy pre-0.4.9 binary (exit 2), download drop (10 -> 20), and
+            #    unrelated exit-0 JSON without "update_available": fall back to stick archive.
             for label, extra in (
                 ("offline_20", {"FAKE_UPDATE_CHECK_EXIT": "20"}),
                 ("legacy_2", {"FAKE_UPDATE_CHECK_EXIT": "2"}),
                 ("drop_10_20", {"FAKE_UPDATE_CHECK_EXIT": "10", "FAKE_UPDATE_APPLY_EXIT": "20"}),
+                ("non_report_json", {"FAKE_UPDATE_CHECK_EXIT": "0", "FAKE_UPDATE_CHECK_OUT": '{"status":"unrelated"}'}),
             ):
                 r_fb = run_ps_upd(env_extra=extra)
                 self.assertEqual(r_fb.returncode, 0, f"{label}: {r_fb.stdout}")

@@ -506,7 +506,7 @@ if [ "$UPDATE" = 1 ] && [ "$ONLINE_OPT_OUT" = 0 ] && [ "$EXPLICIT_FLAVOUR_SWITCH
     0)
       _chk_trim=$(printf '%s' "$_chk_out" | tr -d ' \t\r\n')
       case "$_chk_trim" in
-        \{*\})
+        \{*\"update_available\"*\})
           UPDATED_ONLINE=1
           ONLINE_ALREADY_CURRENT=1
           say "  online:  already up to date" ;;
@@ -787,15 +787,33 @@ fail_worker_start() {
 #    When an online check confirmed the installed binary is already up to date and its worker is
 #    still running, keep the running worker without restarting it.
 KEEP_RUNNING_WORKER=0
-if [ "$ONLINE_ALREADY_CURRENT" = 1 ] && [ -f "$RUN_DIR/worker.pid" ]; then
-  _cur_pid=$(cat "$RUN_DIR/worker.pid" 2>/dev/null || true)
-  if [ -n "$_cur_pid" ] && kill -0 "$_cur_pid" 2>/dev/null; then
-    case "$(ps -ww -p "$_cur_pid" -o command= 2>/dev/null || true)" in
-      *"$BIN_DIR/oxideswarm "*)
-        WORKER_PID=$_cur_pid
-        KEEP_RUNNING_WORKER=1
-        say "  worker '$NAME' already running (PID $WORKER_PID); no restart needed" ;;
-    esac
+AUTOSTART_ALREADY_ACTIVE=0
+if [ "$ONLINE_ALREADY_CURRENT" = 1 ]; then
+  if [ "$AUTOSTART" = 1 ]; then
+    if [ "$OS" = Darwin ] && [ -f "$PLIST" ] && grep -qF "$ROOT/bin/oxideswarm" "$PLIST" \
+      && command -v launchctl >/dev/null 2>&1 \
+      && launchctl print "gui/$(id -u)/com.oxideswarm.usb-worker" >/dev/null 2>&1; then
+      KEEP_RUNNING_WORKER=1
+      AUTOSTART_ALREADY_ACTIVE=1
+      say "  worker '$NAME' already running under LaunchAgent; no restart needed"
+    elif [ "$OS" != Darwin ] && [ -f "$UNIT" ] && grep -qF "$ROOT/bin/oxideswarm" "$UNIT" \
+      && command -v systemctl >/dev/null 2>&1 \
+      && systemctl --user is-active --quiet oxideswarm-usb-worker.service 2>/dev/null; then
+      KEEP_RUNNING_WORKER=1
+      AUTOSTART_ALREADY_ACTIVE=1
+      say "  worker '$NAME' already running under systemd user unit; no restart needed"
+    fi
+  fi
+  if [ "$KEEP_RUNNING_WORKER" = 0 ] && [ -f "$RUN_DIR/worker.pid" ]; then
+    _cur_pid=$(cat "$RUN_DIR/worker.pid" 2>/dev/null || true)
+    if [ -n "$_cur_pid" ] && kill -0 "$_cur_pid" 2>/dev/null; then
+      case "$(ps -ww -p "$_cur_pid" -o command= 2>/dev/null || true)" in
+        *"$BIN_DIR/oxideswarm "*)
+          WORKER_PID=$_cur_pid
+          KEEP_RUNNING_WORKER=1
+          say "  worker '$NAME' already running (PID $WORKER_PID); no restart needed" ;;
+      esac
+    fi
   fi
 fi
 if [ "$KEEP_RUNNING_WORKER" = 0 ]; then
@@ -837,7 +855,13 @@ printf 'name=%s\ngpu=%s\nworkspaces=%s\nisolation=%s\nslots=%s\nworker=%s\nclien
 # 8. Start at login. The running worker is handed over to the autostart entry.
 if [ "$KIT_HAS_WORKER" = 1 ]; then
 if [ "$AUTOSTART" = 1 ]; then
-  if [ "$OS" = Darwin ]; then
+  if [ "$AUTOSTART_ALREADY_ACTIVE" = 1 ]; then
+    if [ "$OS" = Darwin ]; then
+      say "  autostart: LaunchAgent com.oxideswarm.usb-worker (already running; untouched)"
+    else
+      say "  autostart: systemd user unit oxideswarm-usb-worker (already running; untouched)"
+    fi
+  elif [ "$OS" = Darwin ]; then
     mkdir -p "$HOME/Library/LaunchAgents"
     {
       printf '<?xml version="1.0" encoding="UTF-8"?>\n'
