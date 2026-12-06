@@ -1150,4 +1150,399 @@ mod tests {
             .map_or_else(Vec::new, |m| m.iter_ones().collect());
         assert_eq!(cpu_mask, vec![0]);
     }
+
+    #[test]
+    fn bitset_boundary_lengths_contains_and_or_assign_edge_cases() {
+        // Exact multiple-of-64 filled bitset exercises rem == 0 vs rem != 0 and % vs /.
+        let f64 = BitSet::filled(64);
+        assert_eq!(
+            f64.iter_ones().collect::<Vec<_>>(),
+            (0..64).collect::<Vec<_>>()
+        );
+        let f130 = BitSet::filled(130);
+        assert_eq!(f130.iter_ones().count(), 130);
+
+        // Out-of-bounds set/clear/contains at idx == len must be safe no-ops / false.
+        let mut b = BitSet::new(64);
+        assert!(!b.contains(0));
+        assert!(!b.contains(64));
+        b.set(64);
+        b.clear(64);
+        assert!(b.is_empty());
+        let mut b3 = BitSet::new(3);
+        b3.set(3);
+        assert!(b3.is_empty());
+        b3.set(1);
+        assert!(b3.contains(1));
+        assert!(!b3.contains(0));
+
+        // and_assign zeroes trailing words when self has more words than other.
+        let mut wide = BitSet::filled(130);
+        let narrow = BitSet::filled(10);
+        wide.and_assign(&narrow);
+        assert_eq!(
+            wide.iter_ones().collect::<Vec<_>>(),
+            (0..10).collect::<Vec<_>>()
+        );
+
+        // or_assign unions disjoint bits.
+        let mut x = BitSet::new(10);
+        x.set(1);
+        let mut y = BitSet::new(10);
+        y.set(7);
+        x.or_assign(&y);
+        assert_eq!(x.iter_ones().collect::<Vec<_>>(), vec![1, 7]);
+    }
+
+    #[test]
+    fn attr_index_known_features_connection_blender_placement_and_gpu_fits() {
+        assert_eq!(
+            KNOWN_FEATURES,
+            ProtocolCapabilities::FILE_STAGING
+                | ProtocolCapabilities::BLOB_TRANSFER
+                | ProtocolCapabilities::THREE_D
+                | ProtocolCapabilities::WORKSPACES
+                | ProtocolCapabilities::TREE_V2
+        );
+
+        let mut w_conn = make_worker(
+            Uuid::new_v4(),
+            "conn-gpu",
+            8,
+            16384,
+            true,
+            false,
+            vec!["os:linux".into()],
+            ProtocolCapabilities::FILE_STAGING,
+        );
+        w_conn.capabilities.has_blender = true;
+        w_conn.capabilities.vram_mb = Some(8192);
+
+        let mut w_paused = make_worker(
+            Uuid::new_v4(),
+            "paused",
+            4,
+            8192,
+            false,
+            false,
+            vec!["os:linux".into()],
+            ProtocolCapabilities::empty(),
+        );
+        w_paused.paused = true;
+
+        let mut w_disc = make_worker(
+            Uuid::new_v4(),
+            "disc",
+            4,
+            8192,
+            false,
+            false,
+            vec!["os:linux".into()],
+            ProtocolCapabilities::empty(),
+        );
+        w_disc.status = WorkerStatus::Disconnected;
+
+        let workers = vec![w_conn, w_paused, w_disc];
+        let attrs = WorkerAttrIndex::build(&workers, false);
+        assert!(attrs.connected.contains(0));
+        assert!(!attrs.connected.contains(1));
+        assert!(!attrs.connected.contains(2));
+
+        // any_has_blender and any_matches_placement (empty vs non-empty, matching vs missing).
+        assert!(attrs.any_has_blender());
+        assert!(attrs.any_matches_placement(&Placement::default()));
+        let p_linux = Placement::from_task_tags(&["require:os=linux".into()]).unwrap();
+        let p_missing = Placement::from_task_tags(&["require:os=solaris".into()]).unwrap();
+        assert!(attrs.any_matches_placement(&p_linux));
+        assert!(!attrs.any_matches_placement(&p_missing));
+
+        let no_blender_workers = vec![workers[1].clone()];
+        let no_blender_attrs = WorkerAttrIndex::build(&no_blender_workers, false);
+        assert!(!no_blender_attrs.any_has_blender());
+
+        let empty_attrs = WorkerAttrIndex::build(&[], false);
+        assert!(!empty_attrs.any_matches_placement(&Placement::default()));
+        assert!(!empty_attrs.any_has_features(&[], ProtocolCapabilities::empty()));
+        assert!(attrs.any_has_features(&workers, ProtocolCapabilities::empty()));
+
+        // Unknown feature bits (not in KNOWN_FEATURES) must fall back to per-worker check.
+        assert!(!attrs.any_has_features(&workers, ProtocolCapabilities::SESSION_RESUME));
+        assert!(!attrs.any_has_features(&workers, ProtocolCapabilities(!KNOWN_FEATURES.0)));
+
+        // any_gpu_fits exercises empty/matching/missing placements and blender/VRAM filters.
+        let req_gpu = TaskRequirements::gpu(60);
+        assert!(attrs.any_gpu_fits(&workers, &req_gpu, 4096, true, &Placement::default()));
+        assert!(attrs.any_gpu_fits(&workers, &req_gpu, 4096, true, &p_linux));
+        assert!(!attrs.any_gpu_fits(&workers, &req_gpu, 4096, true, &p_missing));
+        assert!(!attrs.any_gpu_fits(&workers, &req_gpu, 16384, true, &p_linux));
+        assert!(!no_blender_attrs.any_gpu_fits(&no_blender_workers, &req_gpu, 0, false, &p_linux));
+    }
+
+    #[test]
+    fn worker_index_masks_seat_mutations_mobile_buckets_and_avoided() {
+        // 4 seats covering mobile buckets 0..4, plus seats exercising remaining_slots == 0,
+        // host_busy with initial_load == 0 vs > 0, and disconnected status.
+        let ids: Vec<Uuid> = (0..7).map(|_| Uuid::new_v4()).collect();
+        let mut workers: Vec<WorkerInfo> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| {
+                make_worker(
+                    id,
+                    &format!("w-{i}"),
+                    8,
+                    16384,
+                    i == 0,
+                    false,
+                    vec!["os:linux".into()],
+                    ProtocolCapabilities::FILE_STAGING,
+                )
+            })
+            .collect();
+        workers[6].status = WorkerStatus::Disconnected;
+
+        let meta = vec![
+            SeatStaticMeta {
+                host_busy: false,
+                is_gpu: true,
+                is_real_gpu: true,
+                initial_load: 0,
+            }, // 0: bucket 0
+            SeatStaticMeta {
+                host_busy: false,
+                is_gpu: false,
+                is_real_gpu: false,
+                initial_load: 0,
+            }, // 1: bucket 1
+            SeatStaticMeta {
+                host_busy: false,
+                is_gpu: false,
+                is_real_gpu: false,
+                initial_load: 0,
+            }, // 2: bucket 2
+            SeatStaticMeta {
+                host_busy: false,
+                is_gpu: false,
+                is_real_gpu: false,
+                initial_load: 0,
+            }, // 3: bucket 3
+            SeatStaticMeta {
+                host_busy: true,
+                is_gpu: false,
+                is_real_gpu: false,
+                initial_load: 0,
+            }, // 4: busy load 0
+            SeatStaticMeta {
+                host_busy: true,
+                is_gpu: false,
+                is_real_gpu: false,
+                initial_load: 2,
+            }, // 5: busy load 2
+            SeatStaticMeta {
+                host_busy: false,
+                is_gpu: false,
+                is_real_gpu: false,
+                initial_load: 0,
+            }, // 6: disconnected
+        ];
+        // Seat 1 has remaining_slots == 0 so it is unblocked but NOT free.
+        let remaining = vec![4, 0, 4, 4, 4, 4, 4];
+        let mobile = vec![
+            [true, false, false, false], // seat 0: only bucket 0 (cores<=1, !heavy)
+            [false, true, false, false], // seat 1: only bucket 1 (cores>1, !heavy)
+            [false, false, true, false], // seat 2: only bucket 2 (cores<=1, heavy)
+            [false, false, false, true], // seat 3: only bucket 3 (cores>1, heavy)
+            [true; 4],
+            [true; 4],
+            [true; 4],
+        ];
+
+        let mut idx = WorkerIndex::build(&workers, meta, &remaining, &mobile);
+        let any_caps = CapRequirements {
+            requires_gpu: false,
+            requires_blender: false,
+            required_features: ProtocolCapabilities::empty(),
+        };
+        let gpu_caps = CapRequirements {
+            requires_gpu: true,
+            requires_blender: false,
+            required_features: ProtocolCapabilities::empty(),
+        };
+        let p_empty = Placement::default();
+        let p_linux = Placement::from_task_tags(&["require:os=linux".into()]).unwrap();
+        let p_missing = Placement::from_task_tags(&["require:os=solaris".into()]).unwrap();
+
+        // Verify all 4 mobile buckets + cpu_cores boundary (0, 1 vs 2) and remaining_slots == 0.
+        assert_eq!(WorkerIndex::mobile_bucket(0, false), 0);
+        assert_eq!(WorkerIndex::mobile_bucket(1, false), 0);
+        assert_eq!(WorkerIndex::mobile_bucket(2, false), 1);
+        assert_eq!(WorkerIndex::mobile_bucket(1, true), 2);
+        assert_eq!(WorkerIndex::mobile_bucket(2, true), 3);
+
+        assert_eq!(
+            idx.free_candidate_mask(&p_empty, any_caps, 1, false, &[])
+                .unwrap()
+                .iter_ones()
+                .collect::<Vec<_>>(),
+            vec![0]
+        );
+        // Seat 1 has 0 remaining slots -> absent from free_candidate_mask, present in unblocked.
+        assert!(idx
+            .free_candidate_mask(&p_empty, any_caps, 2, false, &[])
+            .is_none());
+        assert_eq!(
+            idx.unblocked_static_mask(&p_linux, any_caps, 2, false, &[])
+                .unwrap()
+                .iter_ones()
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
+        assert!(idx
+            .unblocked_static_mask(&p_missing, any_caps, 2, false, &[])
+            .is_none());
+        assert!(idx
+            .unblocked_static_mask(&p_linux, gpu_caps, 2, false, &[])
+            .is_none());
+        assert!(idx
+            .unblocked_static_mask(&p_linux, any_caps, 2, false, &[ids[1]])
+            .is_none());
+
+        // matching_static_mask includes seat 5 (host_busy && initial_load > 0) but excludes seat 4 (load == 0).
+        assert_eq!(
+            idx.matching_static_mask(&p_linux, any_caps, 1, false, &[])
+                .unwrap()
+                .iter_ones()
+                .collect::<Vec<_>>(),
+            vec![0, 5]
+        );
+        assert_eq!(
+            idx.matching_static_mask(&p_linux, any_caps, 1, false, &[ids[0]])
+                .unwrap()
+                .iter_ones()
+                .collect::<Vec<_>>(),
+            vec![5]
+        );
+        assert!(idx
+            .matching_static_mask(&p_missing, any_caps, 1, false, &[])
+            .is_none());
+        assert_eq!(
+            idx.matching_static_mask(&p_linux, gpu_caps, 1, false, &[])
+                .unwrap()
+                .iter_ones()
+                .collect::<Vec<_>>(),
+            vec![0]
+        );
+        assert!(idx
+            .matching_static_mask(&p_linux, gpu_caps, 2, false, &[])
+            .is_none());
+
+        // free_candidate_mask clear_avoided excludes avoided worker id.
+        assert!(idx
+            .free_candidate_mask(&p_empty, any_caps, 1, false, &[ids[0]])
+            .is_none());
+
+        // sync_seat_free exercises every guard independently (reserved, !has_free, host_busy, !connected).
+        idx.sync_seat_free(1, true, false);
+        assert_eq!(
+            idx.free_candidate_mask(&p_empty, any_caps, 2, false, &[])
+                .unwrap()
+                .iter_ones()
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
+        idx.sync_seat_free(1, false, false);
+        assert!(idx
+            .free_candidate_mask(&p_empty, any_caps, 2, false, &[])
+            .is_none());
+        idx.sync_seat_free(1, true, true);
+        assert!(idx
+            .free_candidate_mask(&p_empty, any_caps, 2, false, &[])
+            .is_none());
+        idx.sync_seat_free(5, true, false); // host_busy == true -> stays cleared
+        assert!(!idx.free_slots_mask.contains(5));
+        idx.sync_seat_free(6, true, false); // disconnected -> stays cleared
+        assert!(!idx.free_slots_mask.contains(6));
+
+        // set_seat_reserved clears both free_slots_mask and unblocked_mask.
+        idx.set_seat_reserved(0);
+        assert!(idx
+            .free_candidate_mask(&p_empty, any_caps, 1, false, &[])
+            .is_none());
+        assert!(idx
+            .unblocked_static_mask(&p_empty, any_caps, 1, false, &[])
+            .is_none());
+    }
+
+    #[test]
+    fn registered_index_and_statically_fits_caps_cover_all_guards() {
+        let mut w_blender = make_worker(
+            Uuid::new_v4(),
+            "reg-box",
+            2,
+            1024,
+            false,
+            false,
+            vec!["os:linux".into()],
+            ProtocolCapabilities::FILE_STAGING | ProtocolCapabilities::SESSION_RESUME,
+        );
+        w_blender.capabilities.has_blender = true;
+        let workers = vec![w_blender];
+
+        let reg = RegisteredIndex::build(&workers);
+        let empty_reg = RegisteredIndex::build(&[]);
+        assert!(reg.any_has_blender());
+        assert!(!empty_reg.any_has_blender());
+
+        let p_linux = Placement::from_task_tags(&["require:os=linux".into()]).unwrap();
+        let p_missing = Placement::from_task_tags(&["require:os=solaris".into()]).unwrap();
+        assert!(reg.any_matches_placement(&p_linux));
+        assert!(!reg.any_matches_placement(&p_missing));
+
+        let ack_caps = CapRequirements {
+            requires_gpu: false,
+            requires_blender: false,
+            required_features: ProtocolCapabilities::SESSION_RESUME,
+        };
+        let missing_feat_caps = CapRequirements {
+            requires_gpu: false,
+            requires_blender: false,
+            required_features: ProtocolCapabilities::WORKSPACES,
+        };
+        let small_req = TaskRequirements::new(2, 1024, false, 60);
+        let too_many_cores = TaskRequirements::new(4, 0, false, 60);
+        let too_much_ram = TaskRequirements::new(0, 2048, false, 60);
+
+        assert!(!empty_reg.any_fits_all(
+            &[],
+            &small_req,
+            0,
+            &Placement::default(),
+            CapRequirements::default()
+        ));
+        assert!(reg.any_fits_all(&workers, &small_req, 0, &p_linux, ack_caps));
+        assert!(!reg.any_fits_all(&workers, &small_req, 0, &p_missing, ack_caps));
+        assert!(!reg.any_fits_all(&workers, &too_many_cores, 0, &p_linux, ack_caps));
+        assert!(!reg.any_fits_all(&workers, &small_req, 0, &p_linux, missing_feat_caps));
+        assert!(!reg.any_fits_all(
+            &workers,
+            &small_req,
+            0,
+            &p_linux,
+            CapRequirements {
+                requires_gpu: false,
+                requires_blender: false,
+                required_features: ProtocolCapabilities(!KNOWN_FEATURES.0),
+            }
+        ));
+
+        // Direct CPU and RAM zero vs exceeding checks in statically_fits_caps_with_vram.
+        let caps = &workers[0].capabilities;
+        assert!(statically_fits_caps_with_vram(
+            &TaskRequirements::new(0, 0, false, 60),
+            0,
+            caps
+        ));
+        assert!(!statically_fits_caps_with_vram(&too_many_cores, 0, caps));
+        assert!(!statically_fits_caps_with_vram(&too_much_ram, 0, caps));
+    }
 }
