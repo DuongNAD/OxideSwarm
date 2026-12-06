@@ -201,3 +201,155 @@ pub struct TaskQueryParams {
     /// Optional number of (newest) matching tasks to skip, for paging.
     pub offset: Option<usize>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::queue::TaskState;
+    use crate::registry::WorkerStatus;
+
+    #[test]
+    fn worker_summary_dto_deserializes_from_both_map_and_worker_array() {
+        // Object form with missing keys defaults omitted fields to 0 and ignores unknown fields.
+        let from_map: WorkerSummaryDto =
+            serde_json::from_str(r#"{"total": 5, "busy": 2, "extra": "ignored"}"#).unwrap();
+        assert_eq!(
+            from_map,
+            WorkerSummaryDto {
+                total: 5,
+                connected: 0,
+                busy: 2,
+                disconnected: 0,
+            }
+        );
+
+        // Sequence form (from `/api/status`) aggregates counts case-insensitively by status.
+        let from_seq: WorkerSummaryDto = serde_json::from_str(
+            r#"[
+                {"status": "Connected"},
+                {"status": "BUSY"},
+                {"status": "Disconnected"},
+                {"status": "reaped"},
+                {"name": "missing-status-defaults-connected"}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            from_seq,
+            WorkerSummaryDto {
+                total: 5,
+                connected: 2,
+                busy: 1,
+                disconnected: 2,
+            }
+        );
+
+        // Invalid scalar type triggers visitor expecting message.
+        let err = serde_json::from_str::<WorkerSummaryDto>("42").unwrap_err();
+        assert!(err.to_string().contains("worker summary"));
+    }
+
+    #[test]
+    fn dashboard_stream_message_event_names_and_cluster_status_serialization() {
+        let status = ClusterStatusDto {
+            version: "0.4.8".into(),
+            uptime_secs: 120,
+            master_addr: "127.0.0.1:8088".into(),
+            dashboard_addr: Some("127.0.0.1:8080".into()),
+            workers: WorkerSummaryDto {
+                total: 1,
+                connected: 1,
+                busy: 0,
+                disconnected: 0,
+            },
+            tasks: QueueStats::default(),
+            p2p_ticket: None,
+            store_error: None,
+        };
+        let status_json = serde_json::to_string(&status).unwrap();
+        assert!(
+            !status_json.contains("store_error"),
+            "None store_error must be omitted from serialized JSON"
+        );
+        let roundtrip: ClusterStatusDto = serde_json::from_str(&status_json).unwrap();
+        assert_eq!(roundtrip, status);
+
+        let wid = Uuid::new_v4();
+        let worker_info = WorkerInfo {
+            worker_id: wid,
+            session_id: 1,
+            capabilities: rusty_grid_core::WorkerCapabilities::new(
+                "w1", 4, 8192, false, false, None,
+            ),
+            status: WorkerStatus::Connected,
+            active_tasks: 0,
+            last_heartbeat_timestamp: 100,
+            registered_timestamp: 90,
+            remote_addr: "127.0.0.1:5000".parse().unwrap(),
+            cpu_usage_pct: 12.5,
+            ram_available_mb: 4096,
+            features: rusty_grid_core::protocol::ProtocolCapabilities::empty(),
+            mobile_status: None,
+            paused: false,
+            gpu_paused: false,
+        };
+        let task_info = TaskInfo {
+            task_id: rusty_grid_core::task::TaskId::new(),
+            state: TaskState::Queued,
+            priority: 0,
+            gpu_required: false,
+            assigned_worker_id: None,
+            retry_count: 0,
+            failover_count: 0,
+            evacuation_count: 0,
+            submitted_at_utc: 100,
+            execution_time_ms: None,
+            exit_code: None,
+            error_message: None,
+        };
+        let snapshot = ClusterSnapshotDto {
+            timestamp_utc: 100,
+            uptime_secs: 120,
+            version: "0.4.8".into(),
+            status,
+            workers: vec![worker_info.clone()],
+            tasks: vec![task_info.clone()],
+        };
+
+        assert_eq!(
+            DashboardStreamMessage::Snapshot(snapshot).event_name(),
+            "snapshot"
+        );
+        assert_eq!(
+            DashboardStreamMessage::WorkerRegistered(worker_info).event_name(),
+            "worker_registered"
+        );
+        assert_eq!(
+            DashboardStreamMessage::WorkerHeartbeat {
+                worker_id: wid,
+                cpu_usage_pct: 5.0,
+                ram_available_mb: 4096,
+                active_tasks: 1,
+                timestamp: 101,
+            }
+            .event_name(),
+            "worker_heartbeat"
+        );
+        assert_eq!(
+            DashboardStreamMessage::WorkerDisconnected {
+                worker_id: wid,
+                reason: "eof".into(),
+            }
+            .event_name(),
+            "worker_disconnected"
+        );
+        assert_eq!(
+            DashboardStreamMessage::TaskUpdated(task_info).event_name(),
+            "task_updated"
+        );
+        assert_eq!(
+            DashboardStreamMessage::StatsUpdated(QueueStats::default()).event_name(),
+            "stats_updated"
+        );
+    }
+}
