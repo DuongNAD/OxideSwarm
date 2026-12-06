@@ -1279,26 +1279,48 @@ pub(super) fn remove_sid_aces_from_path(path: &Path, target_sid: PSID) -> io::Re
     Ok(())
 }
 
-fn record_manifest_line(manifest_path: Option<&Path>, line: &str) -> io::Result<()> {
+/// Appends `line` (terminated by `\n`) to `manifest_path` under an exclusive OS file lock
+/// (`File::lock`), reading the current file contents while locked so concurrent workers sharing
+/// `OXIDESWARM_HOME` cannot duplicate entries or interleave partial `writeln!` buffers.
+fn append_manifest_line_if_absent<F>(
+    manifest_path: Option<&Path>,
+    line: &str,
+    already_present: F,
+) -> io::Result<()>
+where
+    F: Fn(&str) -> bool,
+{
     let Some(manifest) = manifest_path else {
         return Ok(());
     };
     if let Some(parent) = manifest.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let existing = std::fs::read_to_string(manifest).unwrap_or_default();
-    if existing
-        .lines()
-        .any(|l| l.trim().eq_ignore_ascii_case(line))
-    {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(manifest)?;
+    file.lock()?;
+    let mut existing = String::new();
+    file.read_to_string(&mut existing)?;
+    if existing.lines().any(already_present) {
+        let _ = file.unlock();
         return Ok(());
     }
-    use std::io::Write;
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(manifest)?;
-    writeln!(file, "{line}")?;
+    let needs_leading_newline = !existing.is_empty() && !existing.ends_with('\n');
+    let mut payload = String::with_capacity(line.len() + usize::from(needs_leading_newline) + 1);
+    if needs_leading_newline {
+        payload.push('\n');
+    }
+    payload.push_str(line);
+    payload.push('\n');
+    file.seek(SeekFrom::End(0))?;
+    file.write_all(payload.as_bytes())?;
+    file.flush()?;
+    let _ = file.unlock();
     Ok(())
 }
 
@@ -1308,7 +1330,9 @@ pub(super) fn record_acl_grant(
 ) -> io::Result<()> {
     let norm = normalize_win_path(granted_path);
     let line = norm.to_string_lossy().into_owned();
-    record_manifest_line(manifest_path, &line)
+    append_manifest_line_if_absent(manifest_path, &line, |existing| {
+        existing.trim().eq_ignore_ascii_case(&line)
+    })
 }
 
 pub(super) fn record_sddl_restore(
@@ -1316,21 +1340,16 @@ pub(super) fn record_sddl_restore(
     target_path: &Path,
     orig_sddl: &str,
 ) -> io::Result<()> {
-    let Some(manifest) = manifest_path else {
-        return Ok(());
-    };
     let norm = normalize_win_path(target_path);
     let prefix = format!("SDDL|{}|", norm.to_string_lossy());
-    let existing = std::fs::read_to_string(manifest).unwrap_or_default();
-    if existing.lines().any(|l| {
-        l.trim()
-            .to_ascii_lowercase()
-            .starts_with(&prefix.to_ascii_lowercase())
-    }) {
-        return Ok(());
-    }
+    let prefix_lower = prefix.to_ascii_lowercase();
     let line = format!("{prefix}{orig_sddl}");
-    record_manifest_line(manifest_path, &line)
+    append_manifest_line_if_absent(manifest_path, &line, |existing| {
+        existing
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with(&prefix_lower)
+    })
 }
 
 #[cfg(test)]
@@ -1368,5 +1387,126 @@ mod tests {
         assert_eq!(checked_acl_entry_count(4).unwrap(), 4);
         #[cfg(target_pointer_width = "64")]
         assert!(checked_acl_entry_count((u32::MAX as usize) + 1).is_err());
+    }
+
+    #[test]
+    fn bug47_concurrent_record_manifest_writes_never_interleave_or_duplicate() {
+        use std::collections::HashSet;
+        use std::sync::{Arc, Barrier};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let manifest = tmp.path().join("windows_acl_grants.txt");
+        let threads = 8usize;
+        let per_thread_paths = 25usize;
+        let per_thread_sddl = 10usize;
+        let shared_path = tmp.path().join("shared_toolchain");
+        let shared_sddl_path = tmp.path().join("shared_sandbox");
+
+        let barrier = Arc::new(Barrier::new(threads));
+        let mut handles = Vec::with_capacity(threads);
+        for tid in 0..threads {
+            let manifest = manifest.clone();
+            let base = tmp.path().to_path_buf();
+            let shared_path = shared_path.clone();
+            let shared_sddl_path = shared_sddl_path.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                record_acl_grant(Some(&manifest), &shared_path).expect("record shared path");
+                record_sddl_restore(Some(&manifest), &shared_sddl_path, "D:PAI(A;;FA;;;SY)")
+                    .expect("record shared sddl");
+                for i in 0..per_thread_paths {
+                    let p = base.join(format!("worker_{tid}_grant_{i:02}"));
+                    record_acl_grant(Some(&manifest), &p).expect("record unique grant");
+                }
+                for i in 0..per_thread_sddl {
+                    let p = base.join(format!("worker_{tid}_sddl_{i:02}"));
+                    record_sddl_restore(Some(&manifest), &p, "D:PAI(A;;FA;;;BA)")
+                        .expect("record unique sddl");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("worker thread panicked");
+        }
+
+        let content = std::fs::read_to_string(&manifest).expect("read manifest");
+        let lines: Vec<&str> = content.lines().collect();
+
+        let mut expected_lines: HashSet<String> = HashSet::new();
+        expected_lines.insert(
+            normalize_win_path(&shared_path)
+                .to_string_lossy()
+                .to_ascii_lowercase(),
+        );
+        expected_lines.insert(format!(
+            "sddl|{}|d:pai(a;;fa;;;sy)",
+            normalize_win_path(&shared_sddl_path)
+                .to_string_lossy()
+                .to_ascii_lowercase()
+        ));
+        for tid in 0..threads {
+            for i in 0..per_thread_paths {
+                let p = tmp.path().join(format!("worker_{tid}_grant_{i:02}"));
+                expected_lines.insert(
+                    normalize_win_path(&p)
+                        .to_string_lossy()
+                        .to_ascii_lowercase(),
+                );
+            }
+            for i in 0..per_thread_sddl {
+                let p = tmp.path().join(format!("worker_{tid}_sddl_{i:02}"));
+                expected_lines.insert(format!(
+                    "sddl|{}|d:pai(a;;fa;;;ba)",
+                    normalize_win_path(&p)
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                ));
+            }
+        }
+
+        let mut seen: HashSet<String> = HashSet::new();
+        for raw in &lines {
+            let lower = raw.trim().to_ascii_lowercase();
+            assert!(
+                expected_lines.contains(&lower),
+                "corrupted or unexpected manifest line (possible interleaved write): {raw:?}"
+            );
+            assert!(
+                seen.insert(lower),
+                "duplicate manifest entry written under concurrency: {raw:?}"
+            );
+        }
+        assert_eq!(
+            seen.len(),
+            expected_lines.len(),
+            "missing manifest entries: expected {}, got {}",
+            expected_lines.len(),
+            seen.len()
+        );
+    }
+
+    #[test]
+    fn bug47_record_manifest_preserves_newline_boundary_on_unterminated_file() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let manifest = tmp.path().join("windows_acl_grants.txt");
+        let existing_path = tmp.path().join("existing_dir");
+        let new_path = tmp.path().join("new_dir");
+        let existing_norm = normalize_win_path(&existing_path)
+            .to_string_lossy()
+            .into_owned();
+        let new_norm = normalize_win_path(&new_path).to_string_lossy().into_owned();
+
+        // Pre-populate without a trailing newline.
+        std::fs::write(&manifest, &existing_norm).expect("seed manifest");
+        record_acl_grant(Some(&manifest), &new_path).expect("record new grant");
+
+        let content = std::fs::read_to_string(&manifest).expect("read manifest");
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(
+            lines,
+            vec![existing_norm.as_str(), new_norm.as_str()],
+            "new grant must start on its own line even when existing manifest lacked trailing LF"
+        );
     }
 }

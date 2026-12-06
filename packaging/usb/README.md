@@ -194,7 +194,7 @@ Windows.
 ### Update a machine
 
 Double-click `Update OxideSwarm.command` (macOS) or `Update OxideSwarm.cmd` (Windows), or run
-`bash install.sh --update` on Linux, from a stick that carries the newer kit. The update:
+`bash install.sh --update` on Linux, from a stick that carries a kit. The update:
 
 - finds the install (`--install-root`, else on Windows the folder recorded in
   `HKCU\Software\OxideSwarm\UsbKit`, else `%LOCALAPPDATA%\OxideSwarm-USB` falling back to legacy `%LOCALAPPDATA%\OxideSwarm`) and stops if there is none;
@@ -203,8 +203,20 @@ Double-click `Update OxideSwarm.command` (macOS) or `Update OxideSwarm.cmd` (Win
   from its `home/worker_id.<name>` file and, without a terminal, the plain build is kept;
 - keeps the start at login as it is, and does not join again: the state in `<folder>/home` (cluster
   secret, worker id) stays;
-- stops the worker (and its LaunchAgent or systemd unit), replaces the binaries after the same
-  checksum check, starts it again and waits until the master lists it. It does not run the doctor.
+- unless `--offline` (`-Offline` on Windows) or `OXIDESWARM_USB_ONLINE_UPDATE=off` is set (or an
+  explicit `--gpu`/`--no-gpu` flavour switch is requested), first probes `oxideswarm update --check --json`
+  over the network:
+  - exit `0` (already up to date): keeps the running worker without downtime;
+  - exit `10` (newer release available): stops the worker, runs `oxideswarm update --yes --no-restart`
+    (verifying the ed25519 signature over `SHA256SUMS`, archive hash, and no downgrade), starts the
+    worker again and waits until the master lists it;
+  - exit `20` (offline/network error) or exit `2` (pre-0.4.9 binary without `update`): falls back to
+    unpacking the stick's verified archive;
+  - exit `21` (signature, checksum, downgrade, redirect, or size-cap verification failure): **fails
+    closed with exit code `21`** and refuses to fall back to the stick archive;
+- when falling back to the stick, stops the worker (and its LaunchAgent or systemd unit), replaces
+  the binaries after the same checksum check, starts it again and waits until the master lists it.
+  It does not run the doctor.
 
 An install that uses the GPU build is not updated from a kit without one, unless `--no-gpu`
 (`-NoGpu`) asks for the plain build.
