@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use serde_json::Value;
 
 use super::plan::confine_mcp_path;
-use super::{check_opt_bool, check_opt_str, check_opt_u64, ToolCallResult};
+use super::{check_opt_bool, check_opt_str, check_opt_u32, check_opt_u64, ToolCallResult};
 use crate::plan::lease::{
     claim_task, release_task, renew_task, validate_branch_name, validate_git_token,
     validate_holder, validate_remote_name, validate_ttl_minutes, ClaimOptions, ReleaseOptions,
@@ -85,8 +85,8 @@ pub(super) fn validate_task_renew_args(obj: &serde_json::Map<String, Value>) -> 
     validate_optional_path_prop(obj, "repo_dir")?;
     validate_ttl_prop(obj)?;
     check_opt_bool(obj, "blocked")?;
-    check_opt_u64(obj, "verify_attempts")?;
-    check_opt_u64(obj, "verify_failures")?;
+    check_opt_u32(obj, "verify_attempts")?;
+    check_opt_u32(obj, "verify_failures")?;
     check_opt_str(obj, "last_failure")?;
     check_opt_str(obj, "last_fingerprint")?;
     Ok(())
@@ -151,9 +151,25 @@ fn ensure_confined_worktree_root(cwd: &Path, raw: Option<&str>) -> Result<PathBu
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::create_dir(&cur).map_err(|ce| {
-                    format!("failed to create worktree root '{}': {ce}", cur.display())
+                match std::fs::create_dir(&cur) {
+                    Ok(()) => {}
+                    Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(ce) => {
+                        return Err(format!(
+                            "failed to create worktree root '{}': {ce}",
+                            cur.display()
+                        ));
+                    }
+                }
+                let meta = std::fs::symlink_metadata(&cur).map_err(|me| {
+                    format!("cannot inspect worktree root '{}': {me}", cur.display())
                 })?;
+                if is_link_or_reparse(&meta) || !meta.is_dir() {
+                    return Err(format!(
+                        "Default worktree root '{}' is a symlink, reparse point, or non-directory, which is refused",
+                        cur.display()
+                    ));
+                }
             }
             Err(e) => {
                 return Err(format!(
@@ -437,6 +453,21 @@ mod tests {
         )
         .is_ok());
         assert!(validate_tool_arguments("task_release", &json!({"task_id": "bad/id"})).is_err());
+    }
+
+    #[test]
+    fn validate_task_renew_rejects_u32_overflow_for_verify_counters() {
+        let too_large = u64::from(u32::MAX) + 1;
+        assert!(validate_tool_arguments(
+            "task_renew",
+            &json!({"task_id": "T-1", "holder": "agent-win-2", "verify_attempts": too_large})
+        )
+        .is_err());
+        assert!(validate_tool_arguments(
+            "task_renew",
+            &json!({"task_id": "T-1", "holder": "agent-win-2", "verify_failures": too_large})
+        )
+        .is_err());
     }
 
     #[test]
