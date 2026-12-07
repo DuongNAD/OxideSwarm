@@ -3601,6 +3601,7 @@ dependencies = [
  "bytes",
  "chrono",
  "clap",
+ "flate2",
  "futures",
  "ignore",
  "libc",

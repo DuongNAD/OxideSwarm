@@ -14,10 +14,14 @@ use super::path::{
 use super::spawn::ensure_process_token_default_dacl_grants_current_user;
 use super::PREPARE_LOCK;
 use crate::isolation::{acl_grant_manifest_path, HostDirs};
+use std::collections::HashSet;
 use std::io;
 use std::os::windows::fs::MetadataExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Security::Authorization::{DENY_ACCESS, GRANT_ACCESS, SET_ACCESS};
 use windows_sys::Win32::Security::{
@@ -67,7 +71,12 @@ fn grant_rx_non_inherited(path: &Path, sid: PSID, manifest_path: Option<&Path>) 
 /// child's DACL is left untouched (preserving N6 single-root-ACE inheritance). If any existing
 /// child did not inherit `(RX)` (e.g. due to a protected DACL or non-auto-inheriting parent),
 /// merges `(RX)` with `UNPROTECTED_DACL_SECURITY_INFORMATION`.
+#[cfg(test)]
+static DESCENDANT_WALK_COUNT: AtomicUsize = AtomicUsize::new(0);
+
 fn ensure_descendants_grant_rx(root: &Path, sid: PSID, user_sid: PSID) -> io::Result<()> {
+    #[cfg(test)]
+    DESCENDANT_WALK_COUNT.fetch_add(1, Ordering::SeqCst);
     let inherit = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
     let check_mask = FILE_READ_ATTRIBUTES | FILE_TRAVERSE | FILE_READ_DATA;
     let rx_mask = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE | SYNCHRONIZE;
@@ -103,10 +112,68 @@ fn ensure_descendants_grant_rx(root: &Path, sid: PSID, user_sid: PSID) -> io::Re
     Ok(())
 }
 
+/// Normalized lowercase directory roots whose existing descendants have already been verified
+/// (and repaired where protected DACLs blocked inheritance) by [`ensure_descendants_grant_rx`]
+/// in this process. Steady-state per-task `prepare_worker_toolchains` calls still check the root
+/// directory's on-disk DACL in $O(1)$ (`has_sid && has_user`) and immediately re-walk descendants
+/// whenever the root ACE is missing/revoked or after in-process revocation (BUG-52).
+static VERIFIED_RX_DESCENDANTS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+const MAX_VERIFIED_RX_DESCENDANTS: usize = 1024;
+
+fn verified_rx_descendants() -> &'static Mutex<HashSet<String>> {
+    VERIFIED_RX_DESCENDANTS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn verified_rx_key(path: &Path) -> String {
+    normalize_win_path(path)
+        .to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .to_ascii_lowercase()
+}
+
+fn is_rx_descendants_verified(path: &Path) -> bool {
+    let key = verified_rx_key(path);
+    let set = verified_rx_descendants()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    set.contains(&key)
+}
+
+fn mark_rx_descendants_verified(path: &Path) {
+    let key = verified_rx_key(path);
+    let mut set = verified_rx_descendants()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if set.len() >= MAX_VERIFIED_RX_DESCENDANTS {
+        set.clear();
+    }
+    set.insert(key);
+}
+
+fn invalidate_rx_descendants_verified(path: &Path) {
+    let key = verified_rx_key(path);
+    let prefix = format!("{key}\\");
+    let mut set = verified_rx_descendants()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    set.retain(|existing| {
+        if existing == &key || existing.starts_with(&prefix) {
+            return false;
+        }
+        let existing_prefix = format!("{existing}\\");
+        !key.starts_with(&existing_prefix)
+    });
+}
+
 /// Sets a single inheritable read+execute ACE (`OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE`)
 /// on `path` itself and lets Win32 `SetNamedSecurityInfoW` propagate `(I)(OI)(CI)(RX)` to
 /// descendants, then verifies via [`ensure_descendants_grant_rx`] that every existing
 /// file and subdirectory under `path` actually received `(RX)` (N6).
+///
+/// Once a directory root has been verified in this process and its on-disk root DACL still
+/// grants `(OI)(CI)(RX)` to both `sid` and the current user, steady-state per-task calls skip
+/// re-walking the directory tree in $O(1)$ (BUG-52). Any missing/revoked root ACE or in-process
+/// revocation invalidates the entry and triggers a full descendant verification pass.
 fn grant_rx_recursive(path: &Path, sid: PSID, manifest_path: Option<&Path>) -> io::Result<()> {
     if !path.exists() || is_reparse_point(path) {
         return Ok(());
@@ -117,7 +184,8 @@ fn grant_rx_recursive(path: &Path, sid: PSID, manifest_path: Option<&Path>) -> i
     let has_sid = dacl_already_grants_sid_with_flags(path, sid, check_mask, inherit);
     let has_user =
         dacl_already_grants_sid_with_flags(path, user_sid.as_psid(), check_mask, inherit);
-    if !has_sid || !has_user {
+    let needs_root_grant = !has_sid || !has_user;
+    if needs_root_grant {
         record_acl_grant(manifest_path, path)?;
         let rx_mask = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE | SYNCHRONIZE;
         let mut entries = Vec::with_capacity(2);
@@ -134,8 +202,9 @@ fn grant_rx_recursive(path: &Path, sid: PSID, manifest_path: Option<&Path>) -> i
         }
         merge_entries_on_path_unprotected(path, &entries)?;
     }
-    if path.is_dir() {
+    if path.is_dir() && (needs_root_grant || !is_rx_descendants_verified(path)) {
         ensure_descendants_grant_rx(path, sid, user_sid.as_psid())?;
+        mark_rx_descendants_verified(path);
     }
     Ok(())
 }
@@ -1254,6 +1323,7 @@ pub fn prepare_worker_toolchains(
 /// and any descendants that still carry an explicit `oxideswarm.toolchain` ACE, skipping
 /// reparse points (N4, N6).
 pub fn revoke_toolchain_sid_on_tree(path: &Path, toolchain_sid: PSID) -> io::Result<()> {
+    invalidate_rx_descendants_verified(path);
     if !path.exists() || is_reparse_point(path) {
         return Ok(());
     }
@@ -1314,6 +1384,7 @@ pub fn revoke_oxideswarm_toolchain_acls(manifest_path: &Path) -> io::Result<Vec<
         }
     }
     for (p, orig_sddl) in sddl_restores {
+        invalidate_rx_descendants_verified(&p);
         if p.exists() {
             restore_path_dacl_sddl(&p, &orig_sddl)?;
             if !revoked.contains(&p) {
@@ -1322,4 +1393,204 @@ pub fn revoke_oxideswarm_toolchain_acls(manifest_path: &Path) -> io::Result<Vec<
         }
     }
     Ok(revoked)
+}
+
+#[cfg(test)]
+mod bug52_tests {
+    use super::*;
+    use crate::isolation::HostDirs;
+
+    static BUG52_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    /// BUG-52 regression: `prepare_worker_toolchains` runs on every task launch (`supervise.rs`).
+    /// The first call must walk descendants (`ensure_descendants_grant_rx`) to repair any
+    /// non-inheriting child DACLs, but subsequent steady-state calls when the root still carries
+    /// `(OI)(CI)(RX)` must be O(1) (zero descendant walks). After revocation strips the root ACE,
+    /// the next call must re-grant the root and walk descendants again.
+    #[test]
+    fn test_bug52_grant_rx_recursive_skips_repeat_descendant_walk_until_revoked() {
+        let _serial = BUG52_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let runtime_dir = tmp.path().join("py_runtime");
+        let sub_dir = runtime_dir.join("Lib");
+        std::fs::create_dir_all(&sub_dir).expect("create runtime dir");
+        let child_file = sub_dir.join("site.py");
+        std::fs::write(&child_file, "# sample\n").expect("write child");
+
+        // Give `sub_dir` a protected owner-only DACL (inheritable to `child_file`) so neither
+        // `sub_dir` nor `child_file` inherits from `runtime_dir` and both genuinely require
+        // `ensure_descendants_grant_rx` to repair them.
+        let user_sid = OwnedSid::current_user().expect("user_sid");
+        let owner_only = [explicit_access(
+            user_sid.as_psid(),
+            FILE_ALL_ACCESS,
+            SET_ACCESS,
+            OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+        )];
+        super::super::acl::set_protected_dacl_on_path(&sub_dir, &owner_only)
+            .expect("protect sub_dir DACL");
+
+        let mut host = HostDirs::from_home(tmp.path().join("empty_home"), None, None);
+        host.extra_read_only_dirs = vec![runtime_dir.clone()];
+        let manifest = tmp.path().join("acl_manifest.txt");
+
+        // Serialize against any concurrent toolchain test using PREPARE_LOCK indirectly via
+        // direct `grant_rx_recursive` under `PREPARE_LOCK` and verify `prepare_worker_toolchains`.
+        let tc_sid = OwnedSid::oxideswarm_toolchain().expect("toolchain sid");
+        let check_mask = FILE_READ_ATTRIBUTES | FILE_TRAVERSE | FILE_READ_DATA;
+
+        {
+            let _lock = PREPARE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let before1 = DESCENDANT_WALK_COUNT.load(Ordering::SeqCst);
+            grant_rx_recursive(&runtime_dir, tc_sid.as_psid(), Some(&manifest))
+                .expect("first grant_rx_recursive");
+            let after1 = DESCENDANT_WALK_COUNT.load(Ordering::SeqCst);
+            assert_eq!(
+                after1 - before1,
+                1,
+                "first grant_rx_recursive must walk descendants once to repair protected children"
+            );
+            assert!(
+                dacl_already_grants_sid(&child_file, tc_sid.as_psid(), check_mask),
+                "protected child must be granted (RX) on initial walk"
+            );
+
+            // Second steady-state call (same root, root ACE still intact): must NOT re-walk!
+            let before2 = DESCENDANT_WALK_COUNT.load(Ordering::SeqCst);
+            grant_rx_recursive(&runtime_dir, tc_sid.as_psid(), Some(&manifest))
+                .expect("second grant_rx_recursive");
+            let after2 = DESCENDANT_WALK_COUNT.load(Ordering::SeqCst);
+            assert_eq!(
+                after2 - before2,
+                0,
+                "BUG-52: steady-state grant_rx_recursive must not re-walk descendants on every task"
+            );
+
+            // Revoke ACLs and verify a subsequent call re-walks and re-grants descendants.
+            revoke_toolchain_sid_on_tree(&runtime_dir, tc_sid.as_psid())
+                .expect("revoke_toolchain_sid_on_tree");
+            assert!(
+                !dacl_already_grants_sid(&runtime_dir, tc_sid.as_psid(), check_mask),
+                "root ACE must be revoked"
+            );
+            let before3 = DESCENDANT_WALK_COUNT.load(Ordering::SeqCst);
+            grant_rx_recursive(&runtime_dir, tc_sid.as_psid(), Some(&manifest))
+                .expect("third grant_rx_recursive after revoke");
+            let after3 = DESCENDANT_WALK_COUNT.load(Ordering::SeqCst);
+            assert_eq!(
+                after3 - before3,
+                1,
+                "after revocation, grant_rx_recursive must re-grant root and re-walk descendants"
+            );
+            assert!(
+                dacl_already_grants_sid(&child_file, tc_sid.as_psid(), check_mask),
+                "child must regain (RX) after re-grant"
+            );
+
+            // Cleanup ACLs on tempdir before drop.
+            let _ = revoke_toolchain_sid_on_tree(&runtime_dir, tc_sid.as_psid());
+        }
+        let _ = host;
+    }
+
+    /// BUG-52 out-of-process revocation safety: even if an external tool (e.g.
+    /// `revoke-isolation-acls.ps1` or `icacls`) strips the root ACE without touching this
+    /// process's verified set, the on-disk root DACL check (`has_sid`) detects it and forces a
+    /// full root re-grant plus descendant walk on the next call.
+    #[test]
+    fn test_bug52_external_root_ace_removal_forces_descendant_rewalk() {
+        let _serial = BUG52_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let runtime_dir = tmp.path().join("ext_runtime");
+        let sub_dir = runtime_dir.join("bin");
+        std::fs::create_dir_all(&sub_dir).expect("create runtime dir");
+        let child_file = sub_dir.join("tool.exe");
+        std::fs::write(&child_file, b"stub").expect("write child");
+
+        let tc_sid = OwnedSid::oxideswarm_toolchain().expect("toolchain sid");
+        let check_mask = FILE_READ_ATTRIBUTES | FILE_TRAVERSE | FILE_READ_DATA;
+
+        let _lock = PREPARE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        grant_rx_recursive(&runtime_dir, tc_sid.as_psid(), None).expect("initial grant");
+        assert!(is_rx_descendants_verified(&runtime_dir));
+
+        // Simulate out-of-process root ACE removal (bypasses `revoke_toolchain_sid_on_tree`
+        // so `VERIFIED_RX_DESCENDANTS` still contains `runtime_dir`).
+        remove_sid_aces_from_path(&runtime_dir, tc_sid.as_psid()).expect("strip root ACE");
+        assert!(!dacl_already_grants_sid(
+            &runtime_dir,
+            tc_sid.as_psid(),
+            check_mask
+        ));
+        assert!(is_rx_descendants_verified(&runtime_dir));
+
+        let before = DESCENDANT_WALK_COUNT.load(Ordering::SeqCst);
+        grant_rx_recursive(&runtime_dir, tc_sid.as_psid(), None).expect("re-grant after strip");
+        let after = DESCENDANT_WALK_COUNT.load(Ordering::SeqCst);
+        assert_eq!(
+            after - before,
+            1,
+            "missing on-disk root ACE must re-walk descendants even if path was previously verified"
+        );
+        assert!(dacl_already_grants_sid(
+            &runtime_dir,
+            tc_sid.as_psid(),
+            check_mask
+        ));
+        assert!(dacl_already_grants_sid(
+            &child_file,
+            tc_sid.as_psid(),
+            check_mask
+        ));
+
+        let _ = revoke_toolchain_sid_on_tree(&runtime_dir, tc_sid.as_psid());
+    }
+
+    /// BUG-52 end-to-end `prepare_worker_toolchains` + `revoke_oxideswarm_toolchain_acls` +
+    /// parent/child invalidation coverage.
+    #[test]
+    fn test_bug52_prepare_worker_toolchains_skips_repeat_walk_and_manifest_revoke_invalidates() {
+        let _serial = BUG52_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let empty_home = tmp.path().join("empty_home");
+        std::fs::create_dir_all(&empty_home).expect("create home");
+        let runtime_dir = tmp.path().join("py_e2e");
+        let nested = runtime_dir.join("Lib").join("site-packages");
+        std::fs::create_dir_all(&nested).expect("create nested");
+        let leaf = nested.join("mod.py");
+        std::fs::write(&leaf, "x = 1\n").expect("write leaf");
+
+        let mut host = HostDirs::from_home(empty_home, None, None);
+        host.extra_read_only_dirs = vec![runtime_dir.clone()];
+
+        // First call walks descendants once.
+        let before1 = DESCENDANT_WALK_COUNT.load(Ordering::SeqCst);
+        prepare_worker_toolchains(&host, &[], None).expect("first prepare_worker_toolchains");
+        let after1 = DESCENDANT_WALK_COUNT.load(Ordering::SeqCst);
+        assert!(
+            after1 > before1,
+            "initial prepare_worker_toolchains must walk extra_read_only_dirs"
+        );
+        assert!(is_rx_descendants_verified(&runtime_dir));
+
+        // Second call (steady-state task spawn) must perform 0 descendant walks.
+        let before2 = DESCENDANT_WALK_COUNT.load(Ordering::SeqCst);
+        prepare_worker_toolchains(&host, &[], None).expect("second prepare_worker_toolchains");
+        let after2 = DESCENDANT_WALK_COUNT.load(Ordering::SeqCst);
+        assert_eq!(
+            after2 - before2,
+            0,
+            "steady-state prepare_worker_toolchains must not re-walk verified extra_read_only_dirs"
+        );
+
+        // Parent invalidation must evict child entries, and child invalidation must evict parent.
+        mark_rx_descendants_verified(&nested);
+        invalidate_rx_descendants_verified(&runtime_dir);
+        assert!(!is_rx_descendants_verified(&runtime_dir));
+        assert!(!is_rx_descendants_verified(&nested));
+
+        // Cleanup via manifest revocation.
+        let manifest = acl_grant_manifest_path(&host);
+        let _ = revoke_oxideswarm_toolchain_acls(&manifest);
+    }
 }

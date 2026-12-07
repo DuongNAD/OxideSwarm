@@ -208,6 +208,40 @@ pub fn read_token(reader: impl Read) -> GridResult<String> {
     clean_token(&text)
 }
 
+/// Reads a single newline-terminated join credential line bounded by [`MAX_TOKEN_BYTES`], leaving
+/// any subsequent confirmation line (`[y/N]`) unread on `reader` (used by `--confirm-on-stdin`).
+pub fn read_token_line(mut reader: impl Read) -> GridResult<String> {
+    let max_bytes = usize::try_from(MAX_TOKEN_BYTES).unwrap_or(usize::MAX);
+    let mut raw = zeroize::Zeroizing::new(Vec::with_capacity(256));
+    let mut byte = [0u8; 1];
+    while raw.len() <= max_bytes {
+        match reader.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                if byte[0] == b'\n' {
+                    break;
+                }
+                raw.push(byte[0]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(GridError::Config(format!(
+                    "cannot read the join token from standard input: {e}"
+                )));
+            }
+        }
+    }
+    if raw.len() > max_bytes {
+        return Err(GridError::Config(format!(
+            "join token is too long (maximum {MAX_TOKEN_BYTES} bytes)"
+        )));
+    }
+    let text = String::from_utf8(raw.to_vec()).map_err(|_| {
+        GridError::Config("cannot read the join token from standard input: invalid UTF-8".into())
+    })?;
+    clean_token(&text)
+}
+
 /// Switches the terminal behind a file descriptor (Unix) or console handle (Windows) to no-echo
 /// and restores the previous mode when dropped. [`EchoOff::stdin`] also restores it when the
 /// process is interrupted (SIGINT, SIGTERM, SIGHUP on Unix; Ctrl-C, Ctrl-Break and closing the
@@ -898,6 +932,13 @@ pub struct JoinArgs {
     )]
     pub no_doctor: bool,
 
+    #[arg(
+        long,
+        conflicts_with_all = ["code", "pair_host", "invite_file"],
+        help = "Read the join credential as the first line on stdin and the [y/N] confirmation as the second line (used by interactive desktop wrappers such as oxideswarm-tray)"
+    )]
+    pub confirm_on_stdin: bool,
+
     /// Catches a token typed as an argument so that it can be refused without being echoed back
     /// (clap would print an unexpected argument in its error message).
     #[arg(hide = true, num_args = 0.., value_name = "TOKEN")]
@@ -922,10 +963,12 @@ pub async fn run_join(
     }
     let stdin = std::io::stdin();
     let stdin_is_terminal = stdin.is_terminal();
-    let read = if stdin_is_terminal {
-        read_token_hidden()
+    let (read, confirm_via_stdin) = if stdin_is_terminal {
+        (read_token_hidden(), true)
+    } else if args.confirm_on_stdin {
+        (read_token_line(stdin.lock()), true)
     } else {
-        read_token(stdin.lock())
+        (read_token(stdin.lock()), false)
     };
     let text = match read {
         Ok(text) => text,
@@ -935,7 +978,7 @@ pub async fn run_join(
         }
     };
     if text.starts_with(crate::members_cmd::INVITE_PREFIX) || text.starts_with("oxs1-invite") {
-        return run_join_invite(args, secret_opts, config, text, stdin_is_terminal).await;
+        return run_join_invite(args, secret_opts, config, text, confirm_via_stdin).await;
     }
     let token = match JoinToken::decode(&text) {
         Ok(token) => token,
@@ -2447,5 +2490,33 @@ mod tests {
             "127.0.0.1:8088"
         ])
         .is_err());
+
+        // `--confirm-on-stdin` parses cleanly and conflicts with `--invite-file` and `--code`.
+        let with_confirm = JoinArgs::try_parse_from(["join", "--confirm-on-stdin"]).unwrap();
+        assert!(with_confirm.confirm_on_stdin);
+        assert!(JoinArgs::try_parse_from([
+            "join",
+            "--confirm-on-stdin",
+            "--invite-file",
+            "invite.oxs"
+        ])
+        .is_err());
+        assert!(JoinArgs::try_parse_from([
+            "join",
+            "--confirm-on-stdin",
+            "--code",
+            "7-rocket-violin"
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn read_token_line_stops_at_newline_leaving_confirmation_line_unread() {
+        let mut cursor = std::io::Cursor::new(b"oxs1-invite:abc.123\ny\n".to_vec());
+        let line1 = read_token_line(&mut cursor).expect("line 1 token");
+        assert_eq!(line1, "oxs1-invite:abc.123");
+        let mut rest = String::new();
+        cursor.read_to_string(&mut rest).unwrap();
+        assert_eq!(rest, "y\n");
     }
 }

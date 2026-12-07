@@ -327,6 +327,15 @@ older one that the master does not support its version), and a refused worker re
 both sides run the same release.
 The Agent Mesh hub in this guide uses its own JSON envelopes and is unaffected.
 
+#### Updating a machine (`oxideswarm update`, `UPD-1`)
+
+Starting in the `0.4.9` line ([docs/design/0118-remote-update.md](docs/design/0118-remote-update.md)), each machine can check for and apply verified releases manually with `oxideswarm update`:
+
+- **Check without modifying disk:** `oxideswarm update --check` (exits `0` if up to date, `10` if a newer release is available, `20` on offline/network errors, `21` on verification/downgrade errors).
+- **Apply a verified update:** `oxideswarm update` (or `--yes` non-interactively; `--version <X.Y.Z>` pins a higher version; downgrades are always refused). OxideSwarm verifies the ed25519 signature over `SHA256SUMS.sig` against its compiled-in project verifying key before downloading the archive, verifies the archive SHA-256 (and `gh attestation verify` when `gh` is available on real GitHub), runs a `<staged_exe> --version` smoke check, atomically replaces the binary while keeping `<exe>.previous`, and restarts detected `launchd`/`systemd` services unless `--no-restart` is passed.
+- **Roll back cleanly offline:** `oxideswarm update --rollback` restores `<exe>.previous` without network access.
+- **Rolling cluster order:** still upgrade the **master first**, then workers one by one (`oxideswarm worker pause`, swap, restart). Nothing updates automatically in the background.
+
 ---
 
 ## 4. Testing & Verification
