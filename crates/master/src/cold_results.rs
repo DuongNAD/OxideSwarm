@@ -765,4 +765,176 @@ mod tests {
             "cleanup_leftover_temps must not follow symlink shard dir"
         );
     }
+
+    #[test]
+    fn task_result_bytes_and_summary_account_for_all_fields() {
+        let tid = TaskId::new();
+        let mut r = TaskResult::success(Uuid::new_v4(), tid, b"12345".to_vec(), 99, true);
+        r.stderr = Bytes::from_static(b"err");
+        r.error = Some("boom".into());
+        r.device_name = Some("gpu0".into());
+        r.asset_bytes = Some(Bytes::from(vec![0u8; 10]));
+        r.artifacts = vec![OutputArtifact::new("a.bin", vec![1, 2, 3])];
+        let bid = BlobId::of(b"output-blob");
+        r.outputs = vec![rusty_grid_core::blob::BlobFile {
+            path: "out/file.dat".into(),
+            id: bid,
+            size: 11,
+            executable: false,
+        }];
+
+        let expected = 5 + 3 + 4 + 4 + 10 + (5 + 3) + ("out/file.dat".len() + 48);
+        assert_eq!(task_result_bytes(&r), expected);
+
+        let summary = ColdResultSummary::from_result(&r, expected);
+        assert_eq!(summary.execution_time_ms, 99);
+        assert_eq!(summary.exit_code, r.exit_code);
+        assert_eq!(summary.result_bytes, expected);
+        assert_eq!(summary.error.as_deref(), Some("boom"));
+        assert_eq!(summary.output_blob_ids, vec![bid]);
+    }
+
+    #[test]
+    fn get_rejects_short_bad_magic_bad_version_bad_length_and_bad_bincode() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ColdResultStore::open(dir.path()).unwrap();
+        let id = TaskId::new();
+        let res = TaskResult::success(Uuid::new_v4(), id, b"ok".to_vec(), 1, false);
+        store.put(&id, &res).unwrap();
+        let path = store.path_for(&id);
+
+        // 1. Shorter than HEADER_LEN -> bad magic header.
+        std::fs::write(&path, b"SHORT").unwrap();
+        assert!(store.get(&id).unwrap_err().to_string().contains("magic"));
+
+        // 2. Wrong magic -> bad magic header.
+        let mut bad_magic = vec![0u8; HEADER_LEN + 4];
+        bad_magic[..8].copy_from_slice(b"BADMAGIC");
+        std::fs::write(&path, &bad_magic).unwrap();
+        assert!(store.get(&id).unwrap_err().to_string().contains("magic"));
+
+        // 3. Unsupported version -> unsupported version.
+        let mut bad_ver = vec![0u8; HEADER_LEN + 4];
+        bad_ver[..8].copy_from_slice(MAGIC);
+        bad_ver[8..12].copy_from_slice(&99u32.to_le_bytes());
+        std::fs::write(&path, &bad_ver).unwrap();
+        assert!(store.get(&id).unwrap_err().to_string().contains("version"));
+
+        // 4. Declared payload_len mismatch -> truncated or mismatched length.
+        let mut bad_len = vec![0u8; HEADER_LEN + 4];
+        bad_len[..8].copy_from_slice(MAGIC);
+        bad_len[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
+        bad_len[12..16].copy_from_slice(&100u32.to_le_bytes());
+        std::fs::write(&path, &bad_len).unwrap();
+        assert!(store.get(&id).unwrap_err().to_string().contains("length"));
+
+        // 5. Valid header + valid BLAKE3 over invalid bincode payload -> decode error.
+        let garbage = b"\xff\xff\xff\xff";
+        let mut bad_bincode = vec![0u8; HEADER_LEN + garbage.len()];
+        bad_bincode[..8].copy_from_slice(MAGIC);
+        bad_bincode[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
+        bad_bincode[12..16].copy_from_slice(&(garbage.len() as u32).to_le_bytes());
+        bad_bincode[16..48].copy_from_slice(blake3::hash(garbage).as_bytes());
+        bad_bincode[HEADER_LEN..].copy_from_slice(garbage);
+        std::fs::write(&path, &bad_bincode).unwrap();
+        assert!(store.get(&id).unwrap_err().to_string().contains("bincode"));
+    }
+
+    #[test]
+    fn open_and_retain_only_clean_leftover_temps_and_small_put_batch_recovers_missing_shard() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ColdResultStore::open(dir.path()).unwrap();
+
+        // Empty batch returns empty immediately.
+        assert!(store.put_batch(Vec::new()).is_empty());
+
+        // Small sequential batch (< PUT_BATCH_PARALLEL_THRESHOLD).
+        let id1 = TaskId::new();
+        let id2 = TaskId::new();
+        let r1 = TaskResult::success(Uuid::new_v4(), id1, b"small-1".to_vec(), 3, false);
+        let r2 = TaskResult::success(Uuid::new_v4(), id2, b"small-2".to_vec(), 4, false);
+        let s1 = ColdResultSummary::from_result(&r1, task_result_bytes(&r1));
+        let s2 = ColdResultSummary::from_result(&r2, task_result_bytes(&r2));
+        let done = store.put_batch(vec![(id1, r1.clone(), s1), (id2, r2.clone(), s2)]);
+        assert_eq!(done.len(), 2);
+        let writes_after_batch = store.temp_write_count();
+
+        // Idempotent put skips temp write completely.
+        store.put(&id1, &r1).unwrap();
+        assert_eq!(store.temp_write_count(), writes_after_batch);
+
+        // Drop a leftover .tmp.* file and non-UUID file inside id1's shard dir, then re-open.
+        let shard_dir = store.path_for(&id1).parent().unwrap().to_path_buf();
+        let stale_tmp = shard_dir.join(format!("{}.tmp.999", id1.0));
+        let unrelated = shard_dir.join("notes.txt");
+        std::fs::write(&stale_tmp, b"partial").unwrap();
+        std::fs::write(&unrelated, b"keep").unwrap();
+
+        let reopened = ColdResultStore::open(dir.path()).unwrap();
+        assert!(!stale_tmp.exists(), "open must sweep leftover .tmp.* files");
+        assert!(unrelated.exists(), "open must preserve unrelated files");
+        assert_eq!(reopened.get(&id1).unwrap().as_ref(), Some(&r1));
+
+        // retain_only also sweeps new .tmp.* files and removes evicted UUID .bin files only.
+        let stale_tmp2 = shard_dir.join(format!("{}.tmp.1000", id2.0));
+        std::fs::write(&stale_tmp2, b"partial2").unwrap();
+        let mut live = HashSet::new();
+        live.insert(id1);
+        reopened.retain_only(&live);
+        assert!(!stale_tmp2.exists());
+        assert!(unrelated.exists());
+        assert!(reopened.contains(&id1));
+        assert!(!reopened.contains(&id2));
+
+        // Removing a previously prepared shard dir triggers NotFound recovery in write_staged_no_dir_sync.
+        let id3 = TaskId(Uuid::from_bytes({
+            let mut b = *id1.0.as_bytes();
+            b[15] ^= 0x01; // same shard byte [0], distinct task id
+            b
+        }));
+        let r3 = TaskResult::success(Uuid::new_v4(), id3, b"recovered".to_vec(), 9, false);
+        std::fs::remove_dir_all(&shard_dir).unwrap();
+        reopened.put(&id3, &r3).unwrap();
+        assert_eq!(reopened.get(&id3).unwrap().as_ref(), Some(&r3));
+    }
+
+    #[test]
+    fn put_batch_skips_blocked_shard_and_preserves_siblings_and_non_uuid_bins() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ColdResultStore::open(dir.path()).unwrap();
+
+        let blocked_id = TaskId(Uuid::from_bytes([0xaa; 16]));
+        let good_id = TaskId(Uuid::from_bytes([0xbb; 16]));
+        // Occupy shard directory "aa" with a regular file so prepare_dir fails for blocked_id.
+        let blocked_shard = dir.path().join(COLD_RESULTS_DIR).join("aa");
+        std::fs::write(&blocked_shard, b"not-a-directory").unwrap();
+
+        let wid = Uuid::new_v4();
+        let r_bad = TaskResult::success(wid, blocked_id, b"blocked".to_vec(), 1, false);
+        let r_good = TaskResult::success(wid, good_id, b"ok".to_vec(), 2, false);
+        let s_bad = ColdResultSummary::from_result(&r_bad, task_result_bytes(&r_bad));
+        let s_good = ColdResultSummary::from_result(&r_good, task_result_bytes(&r_good));
+
+        let done = store.put_batch(vec![
+            (blocked_id, r_bad, s_bad),
+            (good_id, r_good.clone(), s_good),
+        ]);
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].0, good_id);
+        assert!(!store.contains(&blocked_id));
+        assert_eq!(store.get(&good_id).unwrap().as_ref(), Some(&r_good));
+
+        // Directory at a .bin path must report contains() == false.
+        let dir_entry_id = TaskId(Uuid::from_bytes([0xcc; 16]));
+        std::fs::create_dir_all(store.path_for(&dir_entry_id)).unwrap();
+        assert!(!store.contains(&dir_entry_id));
+
+        // Non-UUID .bin files inside a shard directory are untouched by retain_only.
+        let good_shard = store.path_for(&good_id).parent().unwrap().to_path_buf();
+        let non_uuid_bin = good_shard.join("not-a-uuid.bin");
+        std::fs::write(&non_uuid_bin, b"keep").unwrap();
+        store.retain_only(&HashSet::new());
+        assert!(!store.contains(&good_id));
+        assert!(non_uuid_bin.exists());
+    }
 }

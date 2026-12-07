@@ -66,6 +66,7 @@ impl PauseReasonKind {
 #[serde(tag = "phase", rename_all = "snake_case")]
 pub enum SupervisorPhase {
     External,
+    NotJoined,
     Starting,
     Running {
         pid: u32,
@@ -104,6 +105,7 @@ pub struct MenuViewModel {
     pub fullscreen_guard_enabled: bool,
     pub legacy_fallback: bool,
     pub launch_at_login: Option<bool>,
+    pub not_joined: bool,
 }
 
 /// Concise macOS menu-bar title badge rendered next to the tray icon (`design 0112` G2).
@@ -218,6 +220,26 @@ pub fn derive_view(
     legacy_fallback: bool,
 ) -> MenuViewModel {
     match sup {
+        SupervisorPhase::NotJoined => {
+            let icon_state = TrayIconState::Disconnected;
+            return MenuViewModel {
+                icon_state,
+                macos_title: macos_menubar_title(icon_state, 0),
+                status_line: "Status: Not joined to a cluster".to_string(),
+                tooltip: "OxideSwarm — Not joined to a cluster".to_string(),
+                pause_1h_enabled: false,
+                pause_indef_enabled: false,
+                pause_label_suffix: "",
+                resume_enabled: false,
+                limits_enabled: false,
+                limits: WorkerLimitsConfig::default(),
+                dashboard_url: None,
+                fullscreen_guard_enabled,
+                legacy_fallback: false,
+                launch_at_login: None,
+                not_joined: true,
+            };
+        }
         SupervisorPhase::StoppedByUser => {
             let icon_state = TrayIconState::Paused;
             return MenuViewModel {
@@ -239,6 +261,7 @@ pub fn derive_view(
                 fullscreen_guard_enabled,
                 legacy_fallback,
                 launch_at_login: None,
+                not_joined: false,
             };
         }
         SupervisorPhase::Backoff {
@@ -267,6 +290,7 @@ pub fn derive_view(
                 fullscreen_guard_enabled,
                 legacy_fallback,
                 launch_at_login: None,
+                not_joined: false,
             };
         }
         SupervisorPhase::Starting => {
@@ -286,6 +310,7 @@ pub fn derive_view(
                 fullscreen_guard_enabled,
                 legacy_fallback,
                 launch_at_login: None,
+                not_joined: false,
             };
         }
         SupervisorPhase::External | SupervisorPhase::Running { .. } => {}
@@ -313,6 +338,7 @@ pub fn derive_view(
                 fullscreen_guard_enabled,
                 legacy_fallback,
                 launch_at_login: None,
+                not_joined: false,
             }
         }
         ControlPollState::Unavailable(err) => {
@@ -347,6 +373,7 @@ pub fn derive_view(
                 fullscreen_guard_enabled,
                 legacy_fallback,
                 launch_at_login: None,
+                not_joined: false,
             }
         }
         ControlPollState::Connected(snap) => derive_connected_view(snap, fullscreen_guard_enabled),
@@ -431,6 +458,7 @@ fn derive_connected_view(
         fullscreen_guard_enabled,
         legacy_fallback: false,
         launch_at_login: None,
+        not_joined: false,
     }
 }
 
@@ -740,5 +768,21 @@ mod tests {
         assert_eq!(macos_menubar_title(TrayIconState::Paused, 0), " Paused");
         assert_eq!(macos_menubar_title(TrayIconState::Disconnected, 0), " !");
         assert_eq!(macos_menubar_title(TrayIconState::Error, 0), " !");
+    }
+
+    #[test]
+    fn derive_view_handles_not_joined_first_run_state() {
+        let view = derive_view(
+            &ControlPollState::Pending,
+            &SupervisorPhase::NotJoined,
+            true,
+            false,
+        );
+        assert!(view.not_joined);
+        assert_eq!(view.icon_state, TrayIconState::Disconnected);
+        assert_eq!(view.status_line, "Status: Not joined to a cluster");
+        assert!(!view.pause_1h_enabled);
+        assert!(!view.resume_enabled);
+        assert!(!view.limits_enabled);
     }
 }
