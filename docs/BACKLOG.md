@@ -133,6 +133,7 @@ The defaults let work continue. The owner can overrule any of them before the it
 | Q102 | Tray app toolkit: a native tray menu with the dashboard in the browser, or a Tauri window? | Decided by the owner on 2026-11-27: the native tray menu (`tray-icon`, `muda`), with the dashboard in the browser ([design 0112](design/0112-tray-app-for-contributors.md) D5; Tauri was measured at 18 times the binary size and 10 times the crates) | TRAY-1 |
 | Q104 | Build an OxideSwarm operating system or bare-metal kernel to run local models faster? | Decided by the owner on 2026-11-27: no; reopen only if HOST-1 shows a gap above 25 % that a tuned headless Linux does not close ([design 0114](design/0114-llm-worker-host.md)) | HOST-1 |
 | Q105 | Write an inference engine of our own? | Decided by the owner on 2026-11-27: no; run upstream engines through `LLM-12`, custom kernels only as ordinary tasks ([design 0114](design/0114-llm-worker-host.md)) | LLM-12, HOST-3 |
+| Q115 | Should `PWR-4` ("keep awake while working") default to on while on mains power, off on battery, with a tray toggle `"Keep awake while working"` (decided alongside the tray's contributor controls: pause, limits)? | Decided by the owner on 2026-12-07: keep awake only while a task runs and only on mains power; never on battery; never blocks lid-close or a user's own sleep; tray toggle `"Keep awake while working"`, default **on** ([design 0121](design/0121-worker-sleep-resilience.md) D5) | PWR-4 |
 
 ## Index
 
@@ -250,6 +251,11 @@ Recounted on 2026-12-04 from the rows with BUG-44 Implemented (pull request 526,
 Recounted on 2026-12-05 from the rows after v0.4.6..0e3f581c status sync (TOOL-1/3/4/5, NET-9, CI-2, BUG-44, BUG-46, TEST-108 Implemented; ADOPT-4, FEAT-9b, R21, TRAY-1, TRAY-4 Partial; TRAY-1..4 In): 327 items, 231 Implemented, 24 Partial and 72 Planned; 19 open items are In and 77 are Out.
 Recounted on 2026-12-05 from the rows after `0e3f581c..f7bbf215` sync (`#535` TRAY-1/TRAY-4 macOS menu-bar/launchd, `#548` LINK-1 MCP relay, `#555`/`#558`/`#561`/`#567`/`#572`/`#574` ADOPT-4 guides, `#562` APP-1/R22, `#576` LLM-14, `#581`–`#583` D5 doc syncs, `#586` D6 `ox-mode` exit code; added `BUG-49`, `BUG-50`, and `BUG-51` Planned In): 330 items, 231 Implemented, 24 Partial and 75 Planned; 22 open items are In and 77 are Out.
 Recounted on 2026-12-06 from the rows after `f7bbf215..dfaf88de` sync (`#584`/`#590` AX-2 Implemented, `#585` BUG-48 added Implemented, `#587` BUG-51 Implemented, `#590` APP-1 Partial, `#535` TRAY-3 macOS launchd Partial and `#594` TRAY-2 open, `#588`/`#590` ADOPT-4 guides, `#592` BUG-49 open, `#611` TEST-25 24h soak): 331 items, 234 Implemented, 25 Partial and 72 Planned; 20 open items are In and 77 are Out.
+Recounted on 2026-12-06 from the rows with `UPD-1` added (`Partial | In`, [design 0118](design/0118-remote-update.md), `UPD-1a` core/Unix): 332 items, 234 Implemented, 26 Partial and 72 Planned; 21 open items are In and 77 are Out.
+Recounted on 2026-12-07 from the rows with `PWR-1` to `PWR-4` added (`Planned | In`, [design 0121](design/0121-worker-sleep-resilience.md), `Q115` decided 2026-12-07): 336 items, 234 Implemented, 26 Partial and 76 Planned; 25 open items are In and 77 are Out.
+Recounted on 2026-12-07 from the rows with pull request 544 (`BUG-45` Implemented, after pull request 627): 337 items, 235 Implemented, 26 Partial and 76 Planned; 25 open items are In and 77 are Out.
+Recounted on 2026-12-07 from the rows after `93664f53..7310e90c` sync (`#635` PWR-1 and `#636` PWR-2 Implemented, `#594` TRAY-2 first-run join Partial, `#622`/`#623`/`#624` UPD-1a/1b/1c linked, `#591` BUG-47, `#629` BUG-52, `#628` BUG-53, and `#633` TEST-110 added Implemented; `#637` PWR-3 open): 341 items, 241 Implemented, 27 Partial and 73 Planned; 23 open items are In and 77 are Out.
+Recounted on 2026-12-07 from the rows after adding `CI-3` Planned In ([design 0120](design/0120-tiered-macos-ci.md)): 342 items, 241 Implemented, 27 Partial and 74 Planned; 24 open items are In and 77 are Out.
 "Pull requests" lists them by number, "(open)" marks one
 that is not merged yet, and "(design)" marks a design record that builds nothing.
 "Line" places an open item against the stop line of
@@ -380,6 +386,7 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | TEST-105 | Windows: 8 `e2e_opaque_suite` speed-calibration and repeatable-straggler tests flake under parallel load | P2 | S |  |  | Implemented |  | 525 |
 | TEST-106 | Endurance soak: probe and output `submit --wait` omit `--wait-secs` and time out at `65 s` during simultaneous `worker_kill` + `link_cut` + `queue_burst` | P2 | S | BUG-36, TEST-25 |  | Implemented |  | 537 |
 | TEST-108 | Loopback `reqwest` test clients inherit `HTTP_PROXY` when `NO_PROXY` is unset, failing local `cargo test` and `oxideswarm verify` runs | P2 | S |  |  | Implemented |  | 554 |
+| TEST-110 | Guard MCP and CLI `connect_master` tests with `RwLock` `test_env_lock` against `RUSTY_GRID_WIRE_CODEC` env-var race | P2 | S |  |  | Implemented |  | 633 |
 | DOC-1 | Correct false status claims | P1 | M | INT-4 |  | Implemented |  | 60 |
 | DOC-2 | Remove unbacked performance numbers | P1 | S | INT-4 |  | Implemented |  | 61 |
 | DOC-3 | Align design records with the code | P1 | M | INT-4 |  | Implemented |  | 68 |
@@ -501,6 +508,7 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | CLI-2 | Add a flag to move or disable the UDP discovery beacon | P3 | S |  |  | Implemented |  | 275 |
 | CI-1 | Keep runs for pushes on `master` from ending red or cancelled without a failing test | P1 | S |  |  | Implemented |  | (design 0088; PR 306) |
 | CI-2 | Cut macOS CI load with fail-closed docs-only filter, PR Darwin release gate, folded macOS launcher scripts, and aggregate `ci required` check | P2 | S | CI-1 |  | Implemented |  | 540, (design 0116) |
+| CI-3 | Tiered macOS CI: reduced macOS PR set (`clippy`, `--lib`, Seatbelt `test_feat3_os_isolation`, `sec5`, `agent-bridge`/launchers), full `workspace-test` + `gpu-wgpu` on `master`/`release/*`/`workflow_dispatch`, preserving `ci required` | P1 | S | CI-2 |  | Planned | In | (design 0120) |
 | MAINT-2 | Bring the last three files under the size cap | P2 | M | MAINT-1 |  | Implemented |  | 323, 325, 331, (design 0088) |
 | DOC-11 | Make the backlog show open work first | P2 | S |  |  | Implemented |  | 322, (design 0088) |
 | ADOPT-1 | A study of first use, in two rounds | P1 | S |  | Yes | Planned | In | study kit ready (PR 393), (design 0059) |
@@ -526,11 +534,15 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | BUG-42 | Unix worker control socket path exceeds `SUN_LEN` when `TMPDIR` or `OXIDESWARM_HOME` is long | P2 | S |  | agent-mac-ag | Implemented |  | 524 |
 | BUG-43 | Windows worker with `--local-max-cpu-pct` boots into false `Held("host cpu above limit")` from `< 200 ms` `sysinfo` startup sample and unconsumed cached CPU | P1 | S | NET-9 |  | Implemented |  | 522 |
 | BUG-44 | Locally held or idle-paused worker stays `state:connected` on master until a task refusal, causing `doctor` to stall and exit 1 | P2 | S |  | agent-mac-ag | Implemented |  | 526 |
+| BUG-45 | macOS: `pre_exec` `fork()` aborts child pre-exec with `SIGKILL` when racing `libsystem_notify` `_os_alloc_once` | P1 | S | BUG-35 | agent-mac-ag | Implemented |  | 544 |
 | BUG-46 | `VerifyRecord` in `.oxideswarm/verify/<task>.json` drops `base` and `skipped_profiles` needed by `oxideswarm plan pr-body --require-fresh` | P2 | S | TEAM-3, TEAM-5 |  | Implemented |  | 553 |
+| BUG-47 | Windows AppContainer ACL manifest (`windows_acl_grants.txt`) concurrent write race across tasks | P1 | S | FEAT-3 |  | Implemented |  | 591 |
 | BUG-48 | Windows USB installer `Get-ForeignRights` unwraps single-element array in PowerShell 5.1 | P2 | S | TOOL-1 |  | Implemented |  | 585 |
 | BUG-49 | Tray app (`oxideswarm-tray`) fullscreen toggle leaves fullscreen-paused worker stranded, `--status --json` hardcodes `fullscreen_guard_enabled=false`, and Limits submenu presets lack active checkmarks | P2 | S | TRAY-1, TRAY-4 |  | Planned | In | 592 (open), (design 0112) |
 | BUG-50 | Windows USB installer (`-Encoding ASCII`) and ACL revoke (PS 5.1 ANSI `Get-Content`) corrupt non-ASCII Windows profile paths | P2 | S | TOOL-1 |  | Planned | In | (design 0053), (design 0055), (design 0110) |
 | BUG-51 | Tray app (`oxideswarm-tray`) orphans supervised Windows worker on abnormal exit (no `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object) and swallows backend thread panics | P2 | S | TRAY-1 |  | Implemented |  | 587, (design 0112) |
+| BUG-52 | Windows `--isolation fs` `ensure_descendants_grant_rx` walks full directory tree on every task spawn (~8.5 s/task) | P1 | S | FEAT-3e |  | Implemented |  | 629 |
+| BUG-53 | Worker `CancelTask` vs re-assigned `AssignTask` races on `sandboxes/<task_id>` after sleep/reconnect and drops same-worker re-adoption | P1 | M | FEAT-1 |  | Implemented |  | 628, (design 0121) |
 | LV-4 | An inventory of `unsafe`, with comments, a lint and Miri | P2 | M |  |  | Implemented |  | 324, 330, 336, 337, 340, (design 0058) |
 | LV-15 | Release runbook, secret inventory and a second releaser | P2 | M | LV-5 | Yes | Partial | In | 351, 532, 557, (design 0058) |
 | LV-18 | Fuzz targets for the remaining parsers of untrusted bytes | P1 | M | LV-1 |  | Implemented |  | 326, 335, (design 0058) |
@@ -586,11 +598,16 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | ECO-9 | Per-participant quotas: running tasks, slots and priority | P2 | L | ENROLL-1 | Q97 (decided 2026-11-19) | Planned | Out | (design 0094) |
 | NET-9 | Contributor controls on each machine: CPU, hours, battery, metered network, a local stop | P2 | M |  | Q97 (decided 2026-11-19) | Implemented |  | 472, 478, 481, 523, (design 0094), (design 0113) |
 | TRAY-1 | Tray app: start and watch the worker, state, Pause/Resume, Limits, logs, Quit | P2 | M | NET-9 | Q102 | Partial | In | 469, 494, 535, (design 0112) |
-| TRAY-2 | Tray app: first-run join from a token, invite or USB kit; verified updates | P2 | M | TRAY-1 |  | Planned | In | 469, 594 (open), (design 0112) |
+| TRAY-2 | Tray app: first-run join from a token, invite or USB kit; verified updates | P2 | M | TRAY-1 |  | Partial | In | 469, 594, (design 0112) |
 | TRAY-3 | Tray app in the USB kit and installers, start at logon by default, `--no-tray` | P2 | S | TRAY-1 |  | Partial | In | 469, 535, (design 0112) |
 | TRAY-4 | Pause while a full-screen program runs; GPU on/off for new tasks | P2 | M | TRAY-1, NET-9 |  | Partial | In | 469, 494, 535, (design 0112) |
 | NET-10 | Contribution credits per participant, display only | P2 | M | ECO-9 | Q96, Q97 (decided 2026-11-19) | Planned | Out | (design 0094) |
 | APP-6 | Pilot campaign: an Anima Engine sweep on several owners' machines, every result verified | P2 | M | ENROLL-1, APP-4, NET-9, NET-10 | Q94, Q95 (decided 2026-11-19) | Planned | Out | 376, 383 (open), (design 0094) |
+| UPD-1 | Verified remote update (`oxideswarm update` check, ed25519 + SHA-256 verification, atomic swap, `--rollback`, USB kit online-first fallback) | P1 | L |  | Q109, Q110, Q111 | Partial | In | 622, 623, 624, (design 0118) |
+| PWR-1 | Cross-platform sleep simulation harness (`SIGSTOP`/`SIGCONT` + Windows suspend + black-hole TCP proxy) and mid-task E2E tests | P1 | M |  |  | Implemented |  | 635, (design 0121) |
+| PWR-2 | Worker wake detection (`SystemTime` vs `Instant` jump > 2x heartbeat interval -> immediate reconnect, grace adjustment, `Register` log) | P1 | S |  |  | Implemented |  | 636, (design 0121) |
+| PWR-3 | OS pre-sleep notice (Windows/macOS/Linux suspend signal -> drain/checkpoint + `Disconnecting { reason: "system sleep" }` + resume reconnect, no wire change) | P1 | M |  |  | Planned | In | 637 (open), (design 0121) |
+| PWR-4 | Keep awake while working (prevent idle sleep only while `active_tasks > 0` on mains power; off on battery; tray toggle default on) | P2 | S | PWR-3, TRAY-1 | Q115 (decided 2026-12-07) | Planned | In | (design 0121) |
 
 ## Phase 0: integrate open work
 
@@ -3246,6 +3263,34 @@ The owner decided Q94 to Q97 on 2026-11-19 at the recommended answers ("Approve 
   Anima Engine's rule `QĐ-OXS` (2026-11-19). `driver.py` stages a `windows/...` runner as
   `run_esel1_experiment.exe`. Steps 2 and 3 remain **Planned** (step 3 waits for `NET-9` and `NET-10`).
 
+### PWR-1: Cross-platform sleep simulation harness and mid-task E2E tests
+
+- **Evidence:** Observed on 2026-12-06 (`16:38Z -> 16:43Z`, `318 s`) on a Windows 11 laptop (`dell-w1`, `0.4.8 @ 93664f53`) entering Modern Standby (`Kernel-Power 506/507`) mid-task: worker reconnected in `2.6 s` with the same PID, but task `d7dace4c` failed terminally (`Exit Code: 1`, `4 ms`) from `BUG-53`. Agents and CI cannot put hosts to sleep (Rule `O-R5`).
+- **Problem:** No automated test freezes both a worker and its task process tree while black-holing the TCP link (no FIN/RST) to verify exact-once task completion across `30 s` and `5 min` sleeps.
+- **Do:** Follow D2 of [design 0121](design/0121-worker-sleep-resilience.md): build `BlackHoleTcpProxy` + `ProcessTreeFreezer` (Unix `SIGSTOP`/`SIGCONT`, Windows thread/process suspend, RAII thaw on drop) and add mid-task freeze E2E tests in `tests/worker_sleep_resilience_e2e.rs`.
+- **Done when:** E2E tests verify exact-once completion, zero terminal failure, zero duplicate results accepted, and clean same-PID/UUID worker rejoin without restart on Linux, macOS, and Windows CI.
+
+### PWR-2: Worker wake detection (`SystemTime` vs `Instant`)
+
+- **Evidence:** `IoClock` (`crates/worker/src/heartbeat.rs:225`) uses `std::time::Instant`, which does not advance during system sleep on macOS (`CLOCK_UPTIME_RAW`) and Linux (`CLOCK_MONOTONIC`).
+- **Problem:** After waking from sleep on macOS or Linux, a worker trusts a dead socket until `dead_after` (`4 × heartbeat_interval`) or TCP keepalive fires and grants an unadjusted `session_resume` grace window.
+- **Do:** Follow D3 of [design 0121](design/0121-worker-sleep-resilience.md): add `WakeDetector` comparing `SystemTime` against `Instant` on every watchdog/heartbeat tick; on a jump `> 2 × heartbeat_interval`, drop the stale connection, adjust resume grace by the jump, reconnect without backoff, and log the wake jump with the next `Register` (no wire change).
+- **Done when:** Deterministic fake-clock unit tests and session reconnect tests pass across all three OSes.
+
+### PWR-3: OS pre-sleep notice (Windows, macOS, Linux)
+
+- **Evidence:** Desktop workers ignore OS suspend signals (`PowerRegisterSuspendResumeNotification` on Windows, `IORegisterForSystemPower` on macOS, logind `PrepareForSleep` on Linux), forcing the master to wait for heartbeat timeout before requeuing work and skipping `drain_active_tasks_for_shutdown` (`crates/worker/src/client/tasks.rs:1223`).
+- **Problem:** A sleeping laptop disappears silently instead of flushing checkpoints and sending the existing `WorkerMessage::Disconnecting { reason: "system sleep" }`.
+- **Do:** Follow D4 of [design 0121](design/0121-worker-sleep-resilience.md): add `crates/worker/src/power.rs` with unprivileged Windows, macOS, and Linux suspend/resume listeners, `<= 3 s` bounded pre-sleep task drain + `Disconnecting { reason: "system sleep" }` (no wire change), sleep reconnect pause, and immediate reconnect on wake.
+- **Done when:** Synthetic power-event session tests and unprivileged OS listener register/drop smoke tests pass on Windows (`agent-win`), macOS (`agent-mac-ag`), and Linux with zero elevation and zero power-setting mutations.
+
+### PWR-4: Keep awake while working (`Q115` decided 2026-12-07)
+
+- **Evidence:** Contributor laptops on AC power still enter idle sleep mid-task because the worker holds no OS idle-sleep assertion while `active_tasks > 0`.
+- **Problem:** Long builds or sweeps are interrupted by idle sleep even when the laptop is plugged in, while keep-awake must never block lid-close/user sleep or drain battery.
+- **Do:** Follow D5 of [design 0121](design/0121-worker-sleep-resilience.md) per owner decision `Q115` (2026-12-07): keep awake only while a task runs and only on mains power, never on battery, never blocking lid-close or explicit user sleep, with a tray toggle `"Keep awake while working"` (default **on**).
+- **Done when:** OS idle-sleep assertions (`SetThreadExecutionState` without `ES_DISPLAY_REQUIRED`, `IOPMAssertionCreateWithName`, logind `Inhibit("idle")`) acquire only while `active_tasks > 0` on mains power and release on idle/battery/exit, and unit tests + tray toggle pass.
+
 ## Status log
 
 Add one dated line per finished item, newest last.
@@ -3843,3 +3888,6 @@ Add one dated line per finished item, newest last.
 - 2026-12-05: TEST-25 full `24 h` (`86,407.5 s`) Windows 11 loopback soak record (`win/docs-batch-2026-12-05`): committed `benchmarks/endurance/results/2026-12-05-soak-24h-loopback-windows-amd64-intel-core-i5-14600kf.json` on `master` `688ecfeb` (`release --features gpu-wgpu`, 3 workers incl. RTX 5060 Ti `worker0`, `all_passed: true`, `6/6` D3 checks PASS: `78,813/78,813` tasks, `0` lost/duplicates/errors, `13,613/13,613` probes ok with clean hour-2 vs hour-24 `p90` `207.11 -> 283.92 ms` [ratio `1.3709`], `12/12` compactions to `24 B`, `152/152` faults ok, `0` leftovers) and updated `benchmarks/endurance/README.md`, `docs/design/0065-large-transfer-and-long-run-tests.md`, and `docs/BACKLOG.md`; `TEST-25` stays `Partial | Out` pending an uninterrupted `24 h` 3-machine LAN TCP rerun (Q57). Index recount: 330 items, 231 Implemented, 24 Partial and 75 Planned; 22 open items are In and 77 are Out.
 - 2026-12-06: Release 0.4.8 prepared (no wire change: protocol 10, store format 4, synced to `origin/master` `dfaf88de`, merged in `#536` at `93664f53` and pinned on `release/0.4.8-q108`): shared team plan, leases, and verify gate (`TEAM-1` to `TEAM-5` #475/#480/#482/#483/#484/#485), native Cargo `--build-once` (`AX-2` #584), usable VRAM (`FEAT-9b` #512/#514), Windows and macOS contributor tray apps (`TRAY-1`/`TRAY-4` #494, `TRAY-2` #535, `BUG-51` #587), Windows USB external-bus check (`USB-1` #541), MCP custom relay (`LINK-1` #548), proactive hold status (`BUG-44` #526), verify record persistence (`BUG-46` #553), PowerShell 5.1 USB foreign-rights fix (`BUG-48` #585), `CI-2` (#540), `D6` & E5 safety/reliability hardening (#528/#529/#531/#533/#534/#538/#539/#543/#586/#589/#593/#595/#597–#610), `TEST-104`/`TEST-106`/`TEST-108` + `TEST-25` 24 h Windows soak record (#611), dependency updates (#507–#510), and `ADOPT-4`/`D5`/`H3`/`LV-5`/`LV-14`/`LV-15`/`R21`/Phase 6 docs (#588, #590 et al.).
 - 2026-12-06: Status sync on `origin/master` `9cf17e34` (`win2/docs-batch-2026-12-06`, V3/V4): marked `AX-2` **Implemented** (#584 native Cargo `--build-once` workspace build & shard distribution + #590 `docs/guides/rust-workspace-build-once.md` live macOS M5 record alongside the 2026-11-24 3-worker R2/M1 record), added `BUG-48` **Implemented** (#585 PowerShell 5.1 `Get-ForeignRights` array return), marked `BUG-51` **Implemented** (#587 Windows tray kill-on-close Job Object & backend panic surfacing), marked `APP-1` **Partial | Out** (#590 two-machine P2P coding-agent + RTX model server trial; LIVA follow-up remains under Q98), marked `TRAY-3` **Partial | In** (#535 macOS `launchd` logon agent management, while USB kit/installer tray registration & `--no-tray` remain; first-run join `TRAY-2` is open in #594 `[C]`), linked #588/#590 under `ADOPT-4`, #592 (open) under `BUG-49`, and #611 under `TEST-25`, and noted E5 reliability hardening PRs (#589, #593, #595, #597–#610) merged on `master`. Index recount: 331 items, 234 Implemented, 25 Partial and 72 Planned; 20 open items are In and 77 are Out.
+- 2026-12-06: `UPD-1` added as `Partial | In` (`mac/upd-1a-remote-update-core`, [design 0118](design/0118-remote-update.md)): added `oxideswarm update` (`--check`, `--version`, `--yes`, `--rollback`, `--no-restart`, `--json`), strict host-allowlisted HTTPS/loopback client, signature-first ed25519 + SHA-256 verification (fail-closed placeholder key until owner key custody `Q109`/`Q111`), pure safe-Rust `.tar.gz`/`.zip` extraction with pre-swap `--version` smoke check, macOS/Linux atomic swap/rollback (`apply_unix.rs`), Windows `apply_windows.rs` contract hook for `UPD-1b`, and shared loopback `FakeReleaseServer` (`update::test_server`) with offline E2E tests (`tests/update_e2e.rs`). Index recount: 332 items, 234 Implemented, 26 Partial and 72 Planned; 21 open items are In and 77 are Out.
+- 2026-12-07: Added `PWR-1` to `PWR-4` (`Planned | In`, [design 0121](design/0121-worker-sleep-resilience.md), `Q115` decided by the owner on 2026-12-07, `mac/pwr-design-0121` PR `#627`): sleep simulation harness (`PWR-1`, PR `#635` open), wall-clock vs monotonic wake detection (`PWR-2`), OS pre-sleep `Disconnecting` notices (`PWR-3`, zero wire change), and keep-awake-while-working (`PWR-4`: on only while a task runs on mains power, off on battery, never blocks lid-close/user sleep, tray toggle default on). Index recount: 336 items, 234 Implemented, 26 Partial and 76 Planned; 25 open items are In and 77 are Out.
+- 2026-12-07: Status sync on `origin/master` `7310e90c` (`agent-win-2/docs-batch-2026-12-07`, V4): marked `PWR-1` **Implemented** (#635 cross-platform sleep simulation harness), marked `PWR-2` **Implemented** (#636 wall-clock vs monotonic wake detection), moved `TRAY-2` to **Partial | In** (#594 first-run join from token/invite/USB kit merged; tray verified-updates UI remains), linked `#622` (`UPD-1c`), `#623` (`UPD-1a`), and `#624` (`UPD-1b`) under `UPD-1` (stays `Partial | In` pending `release.yml` signing & owner ed25519 key custody `Q109`/`Q110`), linked `#637` (open) under `PWR-3`, added `BUG-47` (#591), `BUG-52` (#629), `BUG-53` (#628), and `TEST-110` (#633) as **Implemented**, recorded `0.4.8` Q108 3/3 green in `docs/ROADMAP.md`, and added the draft `TRIAL-1` one-week friend trial guide (`docs/guides/friend-trial-049.md`). Index recount: 341 items, 241 Implemented, 27 Partial and 73 Planned; 23 open items are In and 77 are Out.
