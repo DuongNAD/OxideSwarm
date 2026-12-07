@@ -1631,3 +1631,346 @@ async fn handle_worker_disconnect_internal(
     )
     .await;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blob_store::BlobStoreConfig;
+    use bytes::Bytes;
+    use rusty_grid_core::blob::{BlobFile, BlobId, TaskInput, TreeManifest};
+    use rusty_grid_core::task::{TaskRequirements, TaskSpec, WorkspaceRef, WorkspaceSource};
+    use std::collections::HashMap;
+    use tokio::sync::{oneshot, RwLock};
+
+    fn test_blob_store() -> (tempfile::TempDir, Arc<BlobStore>) {
+        let dir = tempfile::tempdir().expect("tempdir for blob store");
+        let store =
+            Arc::new(BlobStore::open(&BlobStoreConfig::new(dir.path(), 4 << 20)).expect("open"));
+        (dir, store)
+    }
+
+    fn base_task() -> Task {
+        Task::new(
+            TaskSpec::new_command("echo", vec!["hi".into()]),
+            TaskRequirements::generic(1, 30),
+        )
+    }
+
+    #[tokio::test]
+    async fn admit_blob_task_refuses_missing_store_invalid_paths_missing_blobs_and_pins_trees() {
+        // 1. Plain task without blobs or workspace source passes even without a blob store.
+        let plain = base_task();
+        assert!(!admit_blob_task(None, &plain).await.unwrap());
+
+        // 2. Task with output patterns or input files fails closed when no blob store is configured.
+        let mut with_out = base_task();
+        with_out.outputs = vec!["out.bin".into()];
+        let err = admit_blob_task(None, &with_out).await.unwrap_err();
+        assert!(err.contains(NO_BLOB_STORE), "{err}");
+
+        let (_dir, store) = test_blob_store();
+
+        // 3. Invalid input path (directory traversal) is refused by task.validate().
+        let mut traversal = base_task();
+        traversal.inputs = vec![TaskInput::file("../escape.txt", BlobId::of(b"x"), 1, false)];
+        let err = admit_blob_task(Some(&store), &traversal).await.unwrap_err();
+        assert!(!err.is_empty(), "expected path traversal validation error");
+        assert!(store.pinned_tasks().is_empty());
+
+        // 4. Missing input blob is refused before pinning.
+        let mut missing_blob = base_task();
+        missing_blob.inputs = vec![TaskInput::file(
+            "input.txt",
+            BlobId::of(b"never-uploaded"),
+            14,
+            false,
+        )];
+        let err = admit_blob_task(Some(&store), &missing_blob)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("missing") || err.contains("not in"),
+            "unexpected error: {err}"
+        );
+        assert!(store.pinned_tasks().is_empty());
+
+        // 5. Output-only task (no inputs) passes without pinning any input ids.
+        assert!(!admit_blob_task(Some(&store), &with_out).await.unwrap());
+        assert!(store.pinned_tasks().is_empty());
+
+        // 6. Uploaded file input is admitted and pinned until unpin_task.
+        let payload = b"admit-blob-payload";
+        let file_id = store.put(payload).await.unwrap();
+        let mut ok_file_task = base_task();
+        ok_file_task.inputs = vec![TaskInput::file(
+            "input.bin",
+            file_id,
+            payload.len() as u64,
+            false,
+        )];
+        assert!(!admit_blob_task(Some(&store), &ok_file_task).await.unwrap());
+        assert_eq!(store.stats().pinned_blobs, 1);
+        store.unpin_task(&ok_file_task.id).await;
+        assert_eq!(store.stats().pinned_blobs, 0);
+
+        // 7. Workspace tree with missing manifest blob fails closed.
+        let mut bad_ws = base_task();
+        bad_ws.workspace = Some(WorkspaceRef {
+            name: "ws-missing".into(),
+            source: Some(WorkspaceSource::Tree {
+                manifest: BlobId::of(b"missing-manifest"),
+                manifest_size: 16,
+            }),
+        });
+        assert!(admit_blob_task(Some(&store), &bad_ws).await.is_err());
+
+        // 8. Workspace v2 tree manifest (empty_dirs triggers TREE_V2) returns Ok(true) and pins
+        //    both the manifest blob and referenced file blob.
+        let tree = TreeManifest::with_entries(
+            vec![BlobFile {
+                path: "src/main.rs".into(),
+                id: file_id,
+                size: payload.len() as u64,
+                executable: false,
+            }],
+            Vec::new(),
+            vec!["empty_sub".into()],
+        )
+        .unwrap();
+        assert!(tree.is_v2());
+        let manifest_bytes = tree.encode();
+        let manifest_id = store.put(&manifest_bytes).await.unwrap();
+        let mut v2_ws = base_task();
+        v2_ws.workspace = Some(WorkspaceRef {
+            name: "ws-v2".into(),
+            source: Some(WorkspaceSource::Tree {
+                manifest: manifest_id,
+                manifest_size: manifest_bytes.len() as u64,
+            }),
+        });
+        assert!(admit_blob_task(Some(&store), &v2_ws).await.unwrap());
+        assert_eq!(store.stats().pinned_blobs, 2);
+        store.unpin_task(&v2_ws.id).await;
+        assert_eq!(store.stats().pinned_blobs, 0);
+    }
+
+    #[tokio::test]
+    async fn pin_result_outputs_enforces_store_presence_and_reports_missing_outputs() {
+        let (_dir, store) = test_blob_store();
+        let wid = Uuid::new_v4();
+        let tid = TaskId::new();
+
+        // Empty outputs -> Ok(None) even when no store exists.
+        let empty = TaskResult::success(wid, tid, 0, "", "", 1);
+        assert!(pin_result_outputs(None, &empty).unwrap().is_none());
+
+        // Outputs present without a blob store -> Err naming NO_BLOB_STORE.
+        let present_id = store.put(b"artifact-1").await.unwrap();
+        let mut res_no_store = TaskResult::success(wid, tid, 0, "", "", 1);
+        res_no_store.outputs.push(BlobFile {
+            path: "a.bin".into(),
+            id: present_id,
+            size: 10,
+            executable: false,
+        });
+        let err = pin_result_outputs(None, &res_no_store).unwrap_err();
+        assert!(err.contains(NO_BLOB_STORE), "{err}");
+
+        // Partial outputs (1 present, 1 missing) -> Err naming the missing file and count, with
+        // no leaked pins.
+        let missing_id = BlobId::of(b"not-uploaded-output");
+        let mut res_missing = TaskResult::success(wid, tid, 0, "", "", 1);
+        res_missing.outputs.push(BlobFile {
+            path: "present.bin".into(),
+            id: present_id,
+            size: 10,
+            executable: false,
+        });
+        res_missing.outputs.push(BlobFile {
+            path: "missing.bin".into(),
+            id: missing_id,
+            size: 19,
+            executable: false,
+        });
+        let err = pin_result_outputs(Some(&store), &res_missing).unwrap_err();
+        assert!(err.contains("missing.bin"), "{err}");
+        assert!(err.contains("1 of 2 outputs missing"), "{err}");
+        assert_eq!(store.stats().pinned_blobs, 0);
+
+        // All outputs present -> pinned until OutputPinGuard drops.
+        let mut res_ok = TaskResult::success(wid, tid, 0, "", "", 1);
+        res_ok.outputs.push(BlobFile {
+            path: "present.bin".into(),
+            id: present_id,
+            size: 10,
+            executable: false,
+        });
+        let guard = pin_result_outputs(Some(&store), &res_ok)
+            .unwrap()
+            .expect("pin guard");
+        assert_eq!(store.stats().pinned_blobs, 1);
+        drop(guard);
+        assert_eq!(store.stats().pinned_blobs, 0);
+    }
+
+    #[tokio::test]
+    async fn blob_pipeline_upload_owner_and_worker_blob_service_paths() {
+        // 1. serve_worker_blob_request refuses cleanly when blob service is absent.
+        let (tx, mut rx) = mpsc::channel(4);
+        serve_worker_blob_request(None, &tx, 42, BlobRequest::Have { ids: vec![] }).await;
+        match rx.recv().await {
+            Some(MasterMessage::BlobReply {
+                request_id: 42,
+                reply: BlobReply::Failed { message },
+            }) => assert!(message.contains(NO_BLOB_STORE), "{message}"),
+            other => panic!("expected Failed BlobReply, got {other:?}"),
+        }
+
+        // 2. BlobPipeline enforces MAX_IN_FLIGHT_REQUESTS backpressure and FIFO ordering.
+        let mut pipe = BlobPipeline::default();
+        assert!(pipe.is_empty());
+        assert!(!pipe.is_full());
+        for i in 0..MAX_IN_FLIGHT_REQUESTS {
+            pipe.push_ready(BlobReply::Failed {
+                message: format!("req-{i}"),
+            });
+        }
+        assert!(pipe.is_full());
+        assert_eq!(pipe.len(), MAX_IN_FLIGHT_REQUESTS);
+        for i in 0..MAX_IN_FLIGHT_REQUESTS {
+            match pipe.next_reply().await {
+                BlobReply::Failed { message } => assert_eq!(message, format!("req-{i}")),
+                other => panic!("expected req-{i}, got {other:?}"),
+            }
+        }
+        assert!(pipe.is_empty());
+
+        // 3. UploadOwner::drop aborts unfinished uploads and cleans temp files.
+        let (dir, store) = test_blob_store();
+        let partial_id = BlobId::of(b"0123456789");
+        {
+            let owner = UploadOwner::new(Arc::clone(&store));
+            let reply = store
+                .handle(
+                    owner.owner,
+                    BlobRequest::Write {
+                        id: partial_id,
+                        total_size: 10,
+                        offset: 0,
+                        data: Bytes::from_static(b"01234"),
+                    },
+                )
+                .await;
+            assert!(matches!(reply, BlobReply::Ack { received: 5 }), "{reply:?}");
+            assert_eq!(
+                std::fs::read_dir(dir.path().join("tmp")).unwrap().count(),
+                1
+            );
+        }
+        assert_eq!(
+            std::fs::read_dir(dir.path().join("tmp")).unwrap().count(),
+            0,
+            "dropping UploadOwner must remove unfinished upload temp files"
+        );
+
+        // 4. BlobService answers requests through the channel and handles missing blob reads.
+        let (reply_tx, mut reply_rx) = mpsc::channel(4);
+        let svc = BlobService::spawn(Arc::clone(&store), reply_tx);
+        serve_worker_blob_request(
+            Some(&svc),
+            &tx,
+            7,
+            BlobRequest::Read {
+                id: partial_id,
+                offset: 0,
+                len: 10,
+            },
+        )
+        .await;
+        match reply_rx.recv().await {
+            Some(MasterMessage::BlobReply {
+                request_id: 7,
+                reply: BlobReply::Failed { .. },
+            }) => {}
+            other => panic!("expected Failed reply for unstored blob, got {other:?}"),
+        }
+
+        // 5. feature_announcement reflects blob store and session resume hold flags.
+        let bare = feature_announcement(None, 0);
+        assert!(!bare.contains("blobs"), "{bare}");
+        assert!(!bare.contains("session_resume"), "{bare}");
+        let full = feature_announcement(Some(&store), 45);
+        assert!(full.contains("blobs"), "{full}");
+        assert!(full.contains("session_resume=45"), "{full}");
+    }
+
+    #[tokio::test]
+    async fn waiter_pruning_terminal_synthesis_and_cancel_task_notify_paths() {
+        let queue = TaskQueue::new();
+        let registry = WorkerRegistry::new();
+        let notify = tokio::sync::Notify::new();
+        let waiters: WaiterMap = Arc::new(RwLock::new(HashMap::new()));
+
+        // Unknown task cancel returns TaskNotFound.
+        let missing = TaskId::new();
+        assert!(
+            cancel_task_and_notify(&registry, &queue, &notify, &waiters, missing, "bye")
+                .await
+                .is_err()
+        );
+
+        // Enqueue a task, attach one closed waiter and one live waiter, prune closed waiter.
+        let task = base_task();
+        let tid = task.id;
+        queue.enqueue(task).await.unwrap();
+        assert!(terminal_result(&queue, &tid, None).await.is_none());
+
+        let (closed_tx, closed_rx) = oneshot::channel();
+        drop(closed_rx);
+        let (live_tx, live_rx) = oneshot::channel();
+        waiters.write().await.insert(tid, vec![closed_tx, live_tx]);
+        prune_closed_waiters(&waiters, &tid).await;
+        assert_eq!(waiters.read().await.get(&tid).unwrap().len(), 1);
+
+        // Cancel wakes the live waiter with exit code 130; a second cancel is a no-op Ok(false).
+        assert!(cancel_task_and_notify(
+            &registry,
+            &queue,
+            &notify,
+            &waiters,
+            tid,
+            "revoked submitter"
+        )
+        .await
+        .unwrap());
+        let res = live_rx.await.expect("live waiter resolved");
+        assert_eq!(res.exit_code, 130);
+        assert!(
+            res.error_message
+                .as_deref()
+                .unwrap_or("")
+                .contains("revoked submitter"),
+            "{res:?}"
+        );
+        assert!(
+            !cancel_task_and_notify(&registry, &queue, &notify, &waiters, tid, "again")
+                .await
+                .unwrap()
+        );
+
+        // terminal_result synthesizes exit 130 for Cancelled task even when no explicit result
+        // was stored.
+        let synth = terminal_result(&queue, &tid, None)
+            .await
+            .expect("cancelled task is terminal");
+        assert_eq!(synth.exit_code, 130);
+
+        // Pruning a key whose only waiter is closed removes the map entry completely.
+        let orphan_tid = TaskId::new();
+        let (dead_tx, dead_rx) = oneshot::channel();
+        drop(dead_rx);
+        waiters.write().await.insert(orphan_tid, vec![dead_tx]);
+        prune_closed_waiters(&waiters, &orphan_tid).await;
+        assert!(!waiters.read().await.contains_key(&orphan_tid));
+    }
+}
