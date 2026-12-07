@@ -26,6 +26,7 @@ pub mod isolation;
 // LV-4: cfg(windows) INetworkCostManager COM and GetSystemPowerStatus queries for contributor limits (design 0113 D1).
 #[allow(unsafe_code)]
 pub mod limits;
+pub mod power;
 // LV-4: cfg(windows) Job Objects / snapshots and cfg(unix) setsid/killpg/proc_pidinfo process-tree supervision.
 #[allow(unsafe_code)]
 pub mod process_tree;
@@ -69,6 +70,11 @@ pub use limits::{
     MeteredNetworkProbe, MeteredStatus, SystemBatteryProbe, SystemHostCpuProbe, SystemLocalClock,
     SystemMeteredNetworkProbe, WorkerLimits, CPU_AVERAGE_WINDOW, LIMITS_EVAL_INTERVAL,
     NO_GPU_TASKS_REJECTION_MESSAGE, PAUSE_REJECTION_PREFIX,
+};
+pub use power::{
+    PowerAckGuard, PowerAckWaiter, ResumeDeduplicator, SystemPowerEvent, SystemPowerMonitor,
+    PRESLEEP_ACK_HARD_DEADLINE, PRESLEEP_DRAIN_BUDGET, PRESLEEP_FLUSH_BUDGET, RESUME_DEDUP_WINDOW,
+    SLEEP_WAIT_SAFETY_TIMEOUT, SYSTEM_SLEEP_DISCONNECT_REASON,
 };
 pub use process_tree::{terminate_all_task_process_trees, ProcessPriority};
 pub use runner::{

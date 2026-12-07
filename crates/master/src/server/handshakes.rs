@@ -1037,3 +1037,765 @@ pub(super) async fn spawn_master_rendezvous_registration(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusty_grid_core::arbitrage::MasterLeaseTicket;
+    use rusty_grid_core::capabilities::WorkerCapabilities;
+    use rusty_grid_core::cluster_auth::client_handshake;
+    use rusty_grid_core::noise_auth::{
+        v3_client_handshake, MemberEntry, MemberRole, RedactedBytes32,
+    };
+    use rusty_grid_core::TaskId;
+    use uuid::Uuid;
+
+    fn sample_register(worker_id: Uuid) -> WorkerMessage {
+        WorkerMessage::Register {
+            worker_id,
+            capabilities: WorkerCapabilities::default(),
+            protocol_version: PROTOCOL_VERSION_CURRENT,
+            features: ProtocolCapabilities::empty(),
+        }
+    }
+
+    #[test]
+    fn ensure_v3_key_persisted_validates_config_persists_keys_and_rejects_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        // 1. Missing master_noise_key fails.
+        let err = MasterAuthContext::default()
+            .ensure_v3_key_persisted()
+            .unwrap_err();
+        assert!(err.to_string().contains("no OXS-AUTH v3 key"));
+
+        // 2. Ephemeral without state dir fails.
+        let kp1 = NodeKeypair::generate().unwrap();
+        let ephemeral_ctx = MasterAuthContext {
+            master_noise_key: Some(kp1.clone()),
+            ephemeral_without_state_dir: true,
+            ..Default::default()
+        };
+        let err = ephemeral_ctx.ensure_v3_key_persisted().unwrap_err();
+        assert!(err.to_string().contains("--ephemeral-key"));
+
+        // 3. Members store has save path but master_noise_key_path is None fails.
+        let store_with_path = MemberStore::new();
+        store_with_path.set_save_path(Some(state_dir.join("members.json")));
+        let missing_key_path_ctx = MasterAuthContext {
+            master_noise_key: Some(kp1.clone()),
+            members: Arc::new(store_with_path),
+            ..Default::default()
+        };
+        assert!(missing_key_path_ctx.ensure_v3_key_persisted().is_err());
+
+        // 4. First persistence saves master_noise.key, sets members save path, and enrolls local-host admin.
+        let key_path = state_dir.join("master_noise.key");
+        let node_key_path = state_dir.join("node.key");
+        let ctx = MasterAuthContext {
+            master_noise_key: Some(kp1.clone()),
+            master_noise_key_path: Some(key_path.clone()),
+            local_node_key_path: Some(node_key_path.clone()),
+            ..Default::default()
+        };
+        let pub_key = ctx.ensure_v3_key_persisted().unwrap();
+        assert_eq!(pub_key, *kp1.public_key());
+        assert!(key_path.is_file());
+        assert!(node_key_path.is_file());
+        assert!(ctx.members.has_save_path());
+        let host_kp = NodeKeypair::load_file(&node_key_path).unwrap();
+        let host_member = ctx.members.get(host_kp.public_key()).unwrap();
+        assert!(host_member.has_admin_role());
+
+        // 5. Idempotent second call with the same key succeeds.
+        assert_eq!(ctx.ensure_v3_key_persisted().unwrap(), *kp1.public_key());
+
+        // 6. Different in-memory key vs persisted key on disk is refused.
+        let kp2 = NodeKeypair::generate().unwrap();
+        let mismatch_ctx = MasterAuthContext {
+            master_noise_key: Some(kp2),
+            master_noise_key_path: Some(key_path),
+            ..Default::default()
+        };
+        let err = mismatch_ctx.ensure_v3_key_persisted().unwrap_err();
+        assert!(err.to_string().contains("different public key"));
+    }
+
+    #[test]
+    fn check_v3_client_message_role_enforces_status_client_admin_and_enroll_rules() {
+        let kp_unknown = NodeKeypair::generate().unwrap();
+        let kp_empty = NodeKeypair::generate().unwrap();
+        let kp_worker = NodeKeypair::generate().unwrap();
+        let kp_client = NodeKeypair::generate().unwrap();
+        let kp_admin = NodeKeypair::generate().unwrap();
+
+        let store = MemberStore::from_entries(vec![
+            MemberEntry::new("empty", *kp_empty.public_key(), vec![]),
+            MemberEntry::new("worker", *kp_worker.public_key(), vec![MemberRole::Worker]),
+            MemberEntry::new("client", *kp_client.public_key(), vec![MemberRole::Client]),
+            MemberEntry::new("admin", *kp_admin.public_key(), vec![MemberRole::Admin]),
+        ]);
+        let ctx = MasterAuthContext {
+            members: Arc::new(store),
+            ..Default::default()
+        };
+
+        // Un-enrolled key is refused on every command.
+        let (_, reason) =
+            check_v3_client_message_role(&ctx, kp_unknown.public_key(), &ClientMessage::Hello)
+                .unwrap_err();
+        assert!(reason.contains("no longer enrolled"));
+
+        // Member with no roles is refused even for read-only ClusterStatus.
+        let (_, reason) = check_v3_client_message_role(
+            &ctx,
+            kp_empty.public_key(),
+            &ClientMessage::ClusterStatus,
+        )
+        .unwrap_err();
+        assert!(reason.contains("no roles"));
+
+        // Worker-only member: status commands allowed, client/admin/enroll refused.
+        assert!(check_v3_client_message_role(
+            &ctx,
+            kp_worker.public_key(),
+            &ClientMessage::ListWorkers
+        )
+        .is_ok());
+        let (_, reason) = check_v3_client_message_role(
+            &ctx,
+            kp_worker.public_key(),
+            &ClientMessage::GetTaskStatus {
+                task_id: TaskId::new(),
+            },
+        )
+        .unwrap_err();
+        assert!(reason.contains("client role"));
+        let (_, reason) =
+            check_v3_client_message_role(&ctx, kp_worker.public_key(), &ClientMessage::ListMembers)
+                .unwrap_err();
+        assert!(reason.contains("admin role"));
+        let (_, reason) = check_v3_client_message_role(
+            &ctx,
+            kp_worker.public_key(),
+            &ClientMessage::Enroll {
+                invite_id: "inv".into(),
+                proof: RedactedBytes32([0u8; 32]),
+                name: "n".into(),
+                os: "linux".into(),
+                arch: "x86_64".into(),
+            },
+        )
+        .unwrap_err();
+        assert!(reason.contains("enroll handshake"));
+
+        // Client-only member: task commands allowed, admin commands refused.
+        assert!(check_v3_client_message_role(
+            &ctx,
+            kp_client.public_key(),
+            &ClientMessage::CancelTask {
+                task_id: TaskId::new(),
+            }
+        )
+        .is_ok());
+        assert!(check_v3_client_message_role(
+            &ctx,
+            kp_client.public_key(),
+            &ClientMessage::ListInvites
+        )
+        .is_err());
+
+        // Admin-only member: status, client, and admin commands allowed; Enroll still refused.
+        assert!(check_v3_client_message_role(
+            &ctx,
+            kp_admin.public_key(),
+            &ClientMessage::ListInvites
+        )
+        .is_ok());
+        assert!(check_v3_client_message_role(
+            &ctx,
+            kp_admin.public_key(),
+            &ClientMessage::GetTaskResult {
+                task_id: TaskId::new(),
+            }
+        )
+        .is_ok());
+    }
+
+    #[tokio::test]
+    async fn authenticate_and_read_first_message_handles_open_v2_and_mode_mismatches() {
+        let timeout = Duration::from_secs(5);
+
+        // 1. Open mode accepts plaintext ClientMessage::ClusterStatus.
+        let (server_io, client_io) = tokio::io::duplex(4096);
+        let mut server_t = MessageTransport::with_codec(server_io, WireCodec::Bincode);
+        let mut client_t = MessageTransport::with_codec(client_io, WireCodec::Bincode);
+        let open_ctx = MasterAuthContext::default();
+        let client_fut = async {
+            client_t
+                .send_msg(&InboundMessage::Client(ClientMessage::ClusterStatus))
+                .await
+                .unwrap();
+        };
+        let (srv_res, _) = tokio::join!(
+            authenticate_and_read_first_message(
+                &mut server_t,
+                "127.0.0.1:1",
+                None,
+                &open_ctx,
+                timeout,
+                "test"
+            ),
+            client_fut
+        );
+        let (msg, codec, v3_peer) = srv_res.unwrap();
+        assert!(matches!(
+            msg,
+            InboundMessage::Client(ClientMessage::ClusterStatus)
+        ));
+        assert_eq!(codec, WireCodec::Bincode);
+        assert!(v3_peer.is_none());
+
+        // 2. Open mode rejects peer sending OXS-AUTH v2 HELLO with REJECT_NO_SECRET.
+        let secret = ClusterSecret::generate().unwrap();
+        let (server_io, client_io) = tokio::io::duplex(4096);
+        let mut server_t = MessageTransport::with_codec(server_io, WireCodec::Bincode);
+        let mut client_t = MessageTransport::with_codec(client_io, WireCodec::Bincode);
+        let (srv_res, cli_res) = tokio::join!(
+            authenticate_and_read_first_message(
+                &mut server_t,
+                "127.0.0.1:2",
+                None,
+                &open_ctx,
+                timeout,
+                "test"
+            ),
+            client_handshake(&mut client_t, &secret)
+        );
+        assert!(matches!(srv_res, Err(GridError::AuthFailed(_))));
+        assert!(cli_res
+            .unwrap_err()
+            .to_string()
+            .contains("no cluster secret configured"));
+
+        // 3. Open mode returns ConnectionClosed on immediate EOF.
+        let (server_io, client_io) = tokio::io::duplex(256);
+        drop(client_io);
+        let mut server_t = MessageTransport::with_codec(server_io, WireCodec::Bincode);
+        let err = authenticate_and_read_first_message(
+            &mut server_t,
+            "127.0.0.1:3",
+            None,
+            &open_ctx,
+            timeout,
+            "test",
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, GridError::ConnectionClosed));
+
+        // 4. Secret mode authenticates valid v2 peer and decrypts first message.
+        let secret_ctx = MasterAuthContext {
+            auth_mode: AuthMode::Secret,
+            ..Default::default()
+        };
+        let (server_io, client_io) = tokio::io::duplex(4096);
+        let mut server_t = MessageTransport::with_codec(server_io, WireCodec::Bincode);
+        let mut client_t = MessageTransport::with_codec(client_io, WireCodec::Bincode);
+        let (srv_res, cli_res) = tokio::join!(
+            authenticate_and_read_first_message(
+                &mut server_t,
+                "127.0.0.1:4",
+                Some(&secret),
+                &secret_ctx,
+                timeout,
+                "test"
+            ),
+            async {
+                let key = client_handshake(&mut client_t, &secret).await?;
+                client_t.enable_encryption(&key, EndpointRole::Client);
+                client_t
+                    .send_msg(&InboundMessage::Client(ClientMessage::Hello))
+                    .await?;
+                Ok::<(), GridError>(())
+            }
+        );
+        cli_res.unwrap();
+        let (msg, _, v3_peer) = srv_res.unwrap();
+        assert!(matches!(msg, InboundMessage::Client(ClientMessage::Hello)));
+        assert!(v3_peer.is_none());
+
+        // 5. Secret mode rejects v3 HELLO, and oversized pre-auth frame gets REJECT_AUTH_REQUIRED.
+        let master_kp = NodeKeypair::generate().unwrap();
+        let peer_kp = NodeKeypair::generate().unwrap();
+        let (server_io, client_io) = tokio::io::duplex(4096);
+        let mut server_t = MessageTransport::with_codec(server_io, WireCodec::Bincode);
+        let mut client_t = MessageTransport::with_codec(client_io, WireCodec::Bincode);
+        let (srv_res, cli_res) = tokio::join!(
+            authenticate_and_read_first_message(
+                &mut server_t,
+                "127.0.0.1:5",
+                Some(&secret),
+                &secret_ctx,
+                timeout,
+                "test"
+            ),
+            v3_client_handshake(
+                &mut client_t,
+                &peer_kp,
+                master_kp.public_key(),
+                HandshakePurpose::Member
+            )
+        );
+        assert!(matches!(srv_res, Err(GridError::AuthFailed(_))));
+        assert!(cli_res.is_err());
+
+        let (server_io, client_io) = tokio::io::duplex(8192);
+        let mut server_t = MessageTransport::with_codec(server_io, WireCodec::Bincode);
+        let mut client_t = MessageTransport::with_codec(client_io, WireCodec::Bincode);
+        let oversized = vec![b'x'; 1024 + 64];
+        let (srv_res, _) = tokio::join!(
+            authenticate_and_read_first_message(
+                &mut server_t,
+                "127.0.0.1:6",
+                Some(&secret),
+                &secret_ctx,
+                timeout,
+                "test"
+            ),
+            async {
+                let _ = client_t.send_raw_frame(oversized.into()).await;
+                let _ = client_t.recv_raw_frame().await;
+            }
+        );
+        assert!(srv_res.is_err());
+
+        // 6. Members-only mode rejects v2 HELLO with REJECT_MEMBERS_ONLY and missing master key with AuthFailed.
+        let members_only_no_key = MasterAuthContext {
+            auth_mode: AuthMode::Members,
+            ..Default::default()
+        };
+        let (server_io, client_io) = tokio::io::duplex(4096);
+        let mut server_t = MessageTransport::with_codec(server_io, WireCodec::Bincode);
+        let mut client_t = MessageTransport::with_codec(client_io, WireCodec::Bincode);
+        let (srv_res, cli_res) = tokio::join!(
+            authenticate_and_read_first_message(
+                &mut server_t,
+                "127.0.0.1:7",
+                Some(&secret),
+                &members_only_no_key,
+                timeout,
+                "test"
+            ),
+            client_handshake(&mut client_t, &secret)
+        );
+        assert!(matches!(srv_res, Err(GridError::AuthFailed(_))));
+        assert!(cli_res
+            .unwrap_err()
+            .to_string()
+            .contains(REJECT_MEMBERS_ONLY));
+
+        let (server_io, client_io) = tokio::io::duplex(4096);
+        let mut server_t = MessageTransport::with_codec(server_io, WireCodec::Bincode);
+        let mut client_t = MessageTransport::with_codec(client_io, WireCodec::Bincode);
+        let (srv_res, _) = tokio::join!(
+            authenticate_and_read_first_message(
+                &mut server_t,
+                "127.0.0.1:8",
+                None,
+                &members_only_no_key,
+                timeout,
+                "test"
+            ),
+            v3_client_handshake(
+                &mut client_t,
+                &peer_kp,
+                master_kp.public_key(),
+                HandshakePurpose::Member
+            )
+        );
+        assert!(matches!(srv_res, Err(GridError::AuthFailed(_))));
+
+        // 7. Members-only mode rejects plaintext non-HELLO frame with REJECT_AUTH_REQUIRED.
+        let (server_io, client_io) = tokio::io::duplex(4096);
+        let mut server_t = MessageTransport::with_codec(server_io, WireCodec::Bincode);
+        let mut client_t = MessageTransport::with_codec(client_io, WireCodec::Bincode);
+        let (srv_res, _) = tokio::join!(
+            authenticate_and_read_first_message(
+                &mut server_t,
+                "127.0.0.1:9",
+                None,
+                &members_only_no_key,
+                timeout,
+                "test"
+            ),
+            async {
+                let _ = client_t
+                    .send_msg(&InboundMessage::Client(ClientMessage::Hello))
+                    .await;
+                let _ = client_t.recv_raw_frame().await;
+            }
+        );
+        assert!(srv_res.is_err());
+    }
+
+    #[tokio::test]
+    async fn authenticate_v3_enforces_enroll_purpose_roles_and_worker_id_ownership() {
+        let timeout = Duration::from_secs(5);
+        let master_kp = NodeKeypair::generate().unwrap();
+        let worker_kp = NodeKeypair::generate().unwrap();
+        let other_worker_kp = NodeKeypair::generate().unwrap();
+        let client_kp = NodeKeypair::generate().unwrap();
+        let enrollee_kp = NodeKeypair::generate().unwrap();
+
+        let store = MemberStore::from_entries(vec![
+            MemberEntry::new("w1", *worker_kp.public_key(), vec![MemberRole::Worker]),
+            MemberEntry::new(
+                "w2",
+                *other_worker_kp.public_key(),
+                vec![MemberRole::Worker],
+            ),
+            MemberEntry::new("c1", *client_kp.public_key(), vec![MemberRole::Client]),
+        ]);
+        let claimed_wid = Uuid::new_v4();
+        store
+            .claim_worker_id(claimed_wid, &other_worker_kp.member_id())
+            .unwrap();
+
+        let ctx = MasterAuthContext {
+            auth_mode: AuthMode::Members,
+            master_noise_key: Some(master_kp.clone()),
+            members: Arc::new(store),
+            ..Default::default()
+        };
+
+        // 1. Enroll handshake sending non-Enroll first message is rejected.
+        let (server_io, client_io) = tokio::io::duplex(8192);
+        let mut server_t = MessageTransport::with_codec(server_io, WireCodec::Bincode);
+        let mut client_t = MessageTransport::with_codec(client_io, WireCodec::Bincode);
+        let (srv_res, cli_res) = tokio::join!(
+            authenticate_and_read_first_message(
+                &mut server_t,
+                "127.0.0.1:10",
+                None,
+                &ctx,
+                timeout,
+                "test"
+            ),
+            async {
+                let key = v3_client_handshake(
+                    &mut client_t,
+                    &enrollee_kp,
+                    master_kp.public_key(),
+                    HandshakePurpose::Enroll,
+                )
+                .await?;
+                client_t.enable_encryption(&key, EndpointRole::Client);
+                client_t
+                    .send_msg(&InboundMessage::Client(ClientMessage::ClusterStatus))
+                    .await?;
+                Ok::<(), GridError>(())
+            }
+        );
+        cli_res.unwrap();
+        let err = srv_res.unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("enroll handshake may only send ClientMessage::Enroll"));
+
+        // 2. Enroll handshake sending ClientMessage::Enroll succeeds.
+        let (server_io, client_io) = tokio::io::duplex(8192);
+        let mut server_t = MessageTransport::with_codec(server_io, WireCodec::Bincode);
+        let mut client_t = MessageTransport::with_codec(client_io, WireCodec::Bincode);
+        let (srv_res, cli_res) = tokio::join!(
+            authenticate_and_read_first_message(
+                &mut server_t,
+                "127.0.0.1:11",
+                None,
+                &ctx,
+                timeout,
+                "test"
+            ),
+            async {
+                let key = v3_client_handshake(
+                    &mut client_t,
+                    &enrollee_kp,
+                    master_kp.public_key(),
+                    HandshakePurpose::Enroll,
+                )
+                .await?;
+                client_t.enable_encryption(&key, EndpointRole::Client);
+                client_t
+                    .send_msg(&InboundMessage::Client(ClientMessage::Enroll {
+                        invite_id: "inv-1".into(),
+                        proof: RedactedBytes32([7u8; 32]),
+                        name: "new-box".into(),
+                        os: "windows".into(),
+                        arch: "x86_64".into(),
+                    }))
+                    .await?;
+                Ok::<(), GridError>(())
+            }
+        );
+        cli_res.unwrap();
+        let (msg, _, peer) = srv_res.unwrap();
+        assert!(matches!(
+            msg,
+            InboundMessage::Client(ClientMessage::Enroll { .. })
+        ));
+        assert_eq!(peer.unwrap().purpose, HandshakePurpose::Enroll);
+
+        // 3. Client-only member sending WorkerMessage::Register receives RegisterAck{accepted:false}.
+        let (server_io, client_io) = tokio::io::duplex(8192);
+        let mut server_t = MessageTransport::with_codec(server_io, WireCodec::Bincode);
+        let mut client_t = MessageTransport::with_codec(client_io, WireCodec::Json);
+        let reg_wid = Uuid::new_v4();
+        let (srv_res, ack_res) = tokio::join!(
+            authenticate_and_read_first_message(
+                &mut server_t,
+                "127.0.0.1:12",
+                None,
+                &ctx,
+                timeout,
+                "test"
+            ),
+            async {
+                let key = v3_client_handshake(
+                    &mut client_t,
+                    &client_kp,
+                    master_kp.public_key(),
+                    HandshakePurpose::Member,
+                )
+                .await?;
+                client_t.enable_encryption(&key, EndpointRole::Client);
+                client_t
+                    .send_msg(&InboundMessage::Worker(sample_register(reg_wid)))
+                    .await?;
+                Ok::<Option<MasterMessage>, GridError>(client_t.recv_msg().await?)
+            }
+        );
+        assert!(matches!(srv_res, Err(GridError::AuthFailed(_))));
+        match ack_res.unwrap().unwrap() {
+            MasterMessage::RegisterAck {
+                accepted, message, ..
+            } => {
+                assert!(!accepted);
+                assert!(message.unwrap().contains("worker role"));
+            }
+            other => panic!("expected RegisterAck refusal, got {other:?}"),
+        }
+
+        // 4. Client-only member sending non-Register WorkerMessage is rejected.
+        let (server_io, client_io) = tokio::io::duplex(8192);
+        let mut server_t = MessageTransport::with_codec(server_io, WireCodec::Bincode);
+        let mut client_t = MessageTransport::with_codec(client_io, WireCodec::Bincode);
+        let (srv_res, cli_res) = tokio::join!(
+            authenticate_and_read_first_message(
+                &mut server_t,
+                "127.0.0.1:13",
+                None,
+                &ctx,
+                timeout,
+                "test"
+            ),
+            async {
+                let key = v3_client_handshake(
+                    &mut client_t,
+                    &client_kp,
+                    master_kp.public_key(),
+                    HandshakePurpose::Member,
+                )
+                .await?;
+                client_t.enable_encryption(&key, EndpointRole::Client);
+                client_t
+                    .send_msg(&InboundMessage::Worker(WorkerMessage::Disconnecting {
+                        worker_id: Uuid::new_v4(),
+                        reason: "test".into(),
+                    }))
+                    .await?;
+                Ok::<(), GridError>(())
+            }
+        );
+        cli_res.unwrap();
+        assert!(matches!(srv_res, Err(GridError::AuthFailed(_))));
+
+        // 5. Worker-only member trying to hijack another member's worker_id gets RegisterAck refusal.
+        let (server_io, client_io) = tokio::io::duplex(8192);
+        let mut server_t = MessageTransport::with_codec(server_io, WireCodec::Bincode);
+        let mut client_t = MessageTransport::with_codec(client_io, WireCodec::Json);
+        let (srv_res, ack_res) = tokio::join!(
+            authenticate_and_read_first_message(
+                &mut server_t,
+                "127.0.0.1:14",
+                None,
+                &ctx,
+                timeout,
+                "test"
+            ),
+            async {
+                let key = v3_client_handshake(
+                    &mut client_t,
+                    &worker_kp,
+                    master_kp.public_key(),
+                    HandshakePurpose::Member,
+                )
+                .await?;
+                client_t.enable_encryption(&key, EndpointRole::Client);
+                client_t
+                    .send_msg(&InboundMessage::Worker(sample_register(claimed_wid)))
+                    .await?;
+                Ok::<Option<MasterMessage>, GridError>(client_t.recv_msg().await?)
+            }
+        );
+        assert!(srv_res.is_err());
+        match ack_res.unwrap().unwrap() {
+            MasterMessage::RegisterAck { accepted, .. } => assert!(!accepted),
+            other => panic!("expected RegisterAck refusal, got {other:?}"),
+        }
+
+        // 6. Worker-only member sending admin ClientMessage gets ClientResponse::Error.
+        let (server_io, client_io) = tokio::io::duplex(8192);
+        let mut server_t = MessageTransport::with_codec(server_io, WireCodec::Bincode);
+        let mut client_t = MessageTransport::with_codec(client_io, WireCodec::Json);
+        let (srv_res, resp_res) = tokio::join!(
+            authenticate_and_read_first_message(
+                &mut server_t,
+                "127.0.0.1:15",
+                None,
+                &ctx,
+                timeout,
+                "test"
+            ),
+            async {
+                let key = v3_client_handshake(
+                    &mut client_t,
+                    &worker_kp,
+                    master_kp.public_key(),
+                    HandshakePurpose::Member,
+                )
+                .await?;
+                client_t.enable_encryption(&key, EndpointRole::Client);
+                client_t
+                    .send_msg(&InboundMessage::Client(ClientMessage::ListMembers))
+                    .await?;
+                Ok::<Option<ClientResponse>, GridError>(client_t.recv_msg().await?)
+            }
+        );
+        assert!(matches!(srv_res, Err(GridError::AuthFailed(_))));
+        match resp_res.unwrap().unwrap() {
+            ClientResponse::Error { message } => {
+                assert!(message.contains("admin role"));
+            }
+            other => panic!("expected ClientResponse::Error, got {other:?}"),
+        }
+
+        // 7. Worker-only member registering an unowned worker_id succeeds and updates last_seen.
+        let (server_io, client_io) = tokio::io::duplex(8192);
+        let mut server_t = MessageTransport::with_codec(server_io, WireCodec::Bincode);
+        let mut client_t = MessageTransport::with_codec(client_io, WireCodec::Bincode);
+        let free_wid = Uuid::new_v4();
+        let (srv_res, cli_res) = tokio::join!(
+            authenticate_and_read_first_message(
+                &mut server_t,
+                "127.0.0.1:16",
+                None,
+                &ctx,
+                timeout,
+                "test"
+            ),
+            async {
+                let key = v3_client_handshake(
+                    &mut client_t,
+                    &worker_kp,
+                    master_kp.public_key(),
+                    HandshakePurpose::Member,
+                )
+                .await?;
+                client_t.enable_encryption(&key, EndpointRole::Client);
+                client_t
+                    .send_msg(&InboundMessage::Worker(sample_register(free_wid)))
+                    .await?;
+                Ok::<(), GridError>(())
+            }
+        );
+        cli_res.unwrap();
+        let (msg, _, auth_peer) = srv_res.unwrap();
+        assert!(matches!(
+            msg,
+            InboundMessage::Worker(WorkerMessage::Register { worker_id, .. }) if worker_id == free_wid
+        ));
+        assert_eq!(auth_peer.unwrap().member_id, worker_kp.member_id());
+        assert!(ctx
+            .members
+            .get(worker_kp.public_key())
+            .unwrap()
+            .last_seen
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn reject_master_role_claim_abort_on_drop_and_refusal_drain() {
+        let ticket = MasterLeaseTicket {
+            cluster_id: Uuid::new_v4(),
+            master_id: Uuid::new_v4(),
+            lease_sequence: 4,
+            authority_score: 3000,
+            issued_at_epoch_ms: 1000,
+            expires_at_epoch_ms: 2000,
+            signature: vec![0u8; 32],
+        };
+        match reject_master_role_claim(&ticket) {
+            MasterMessage::RoleHandoverAck {
+                accepted,
+                reason,
+                task_queue_snapshot,
+                connected_workers,
+            } => {
+                assert!(!accepted);
+                assert!(reason.unwrap().contains("not supported"));
+                assert!(task_queue_snapshot.is_empty());
+                assert!(connected_workers.is_empty());
+            }
+            other => panic!("expected RoleHandoverAck, got {other:?}"),
+        }
+
+        // AbortOnDrop cancels its spawned task on drop.
+        let handle = tokio::spawn(std::future::pending::<()>());
+        let guard = AbortOnDrop(handle.abort_handle());
+        drop(guard);
+        assert!(handle.await.unwrap_err().is_cancelled());
+
+        // send_refusal_and_drain delivers the refusal frame and shuts down cleanly.
+        let (server_io, client_io) = tokio::io::duplex(4096);
+        let mut server_t = MessageTransport::with_codec(server_io, WireCodec::Bincode);
+        let mut client_t = MessageTransport::with_codec(client_io, WireCodec::Bincode);
+        let refusal = reject_master_role_claim(&ticket);
+        let ((), received) = tokio::join!(
+            send_refusal_and_drain(
+                &mut server_t,
+                &refusal,
+                #[cfg(feature = "p2p")]
+                None,
+            ),
+            async {
+                let msg: Option<MasterMessage> = client_t.recv_msg().await.unwrap();
+                drop(client_t);
+                msg
+            }
+        );
+        assert_eq!(received, Some(refusal));
+
+        // drain_refusal_stream completes cleanly when peer drops.
+        let (server_io, client_io) = tokio::io::duplex(256);
+        let mut server_t = MessageTransport::with_codec(server_io, WireCodec::Bincode);
+        drop(client_io);
+        drain_refusal_stream(
+            &mut server_t,
+            #[cfg(feature = "p2p")]
+            None,
+        )
+        .await;
+    }
+}
