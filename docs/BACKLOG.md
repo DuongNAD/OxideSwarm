@@ -257,6 +257,7 @@ Recounted on 2026-12-07 from the rows with pull request 544 (`BUG-45` Implemente
 Recounted on 2026-12-07 from the rows after `93664f53..7310e90c` sync (`#635` PWR-1 and `#636` PWR-2 Implemented, `#594` TRAY-2 first-run join Partial, `#622`/`#623`/`#624` UPD-1a/1b/1c linked, `#591` BUG-47, `#629` BUG-52, `#628` BUG-53, and `#633` TEST-110 added Implemented; `#637` PWR-3 open): 341 items, 241 Implemented, 27 Partial and 73 Planned; 23 open items are In and 77 are Out.
 Recounted on 2026-12-07 from the rows after adding `CI-3` Planned In ([design 0120](design/0120-tiered-macos-ci.md)): 342 items, 241 Implemented, 27 Partial and 74 Planned; 24 open items are In and 77 are Out.
 Recounted on 2026-12-07 from the rows with `BUG-50` Implemented (`win/bug-50-ps1-unicode-encoding`): 342 items, 242 Implemented, 27 Partial and 73 Planned; 23 open items are In and 77 are Out.
+Recounted on 2026-12-07 from the rows after adding `TEST-112` Planned In (`rv158_probe_result_during_master_shutdown_is_lost_and_task_reruns` rare race): 343 items, 242 Implemented, 27 Partial and 74 Planned; 24 open items are In and 77 are Out.
 "Pull requests" lists them by number, "(open)" marks one
 that is not merged yet, and "(design)" marks a design record that builds nothing.
 "Line" places an open item against the stop line of
@@ -388,6 +389,7 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | TEST-106 | Endurance soak: probe and output `submit --wait` omit `--wait-secs` and time out at `65 s` during simultaneous `worker_kill` + `link_cut` + `queue_burst` | P2 | S | BUG-36, TEST-25 |  | Implemented |  | 537 |
 | TEST-108 | Loopback `reqwest` test clients inherit `HTTP_PROXY` when `NO_PROXY` is unset, failing local `cargo test` and `oxideswarm verify` runs | P2 | S |  |  | Implemented |  | 554 |
 | TEST-110 | Guard MCP and CLI `connect_master` tests with `RwLock` `test_env_lock` against `RUSTY_GRID_WIRE_CODEC` env-var race | P2 | S |  |  | Implemented |  | 633 |
+| TEST-112 | Rare race in `master_restart_recovery::rv158_probe_result_during_master_shutdown_is_lost_and_task_reruns` (`runs=2` in 1/12 rounds on `ubuntu-latest`) | P2 | S |  |  | Planned | In |  |
 | DOC-1 | Correct false status claims | P1 | M | INT-4 |  | Implemented |  | 60 |
 | DOC-2 | Remove unbacked performance numbers | P1 | S | INT-4 |  | Implemented |  | 61 |
 | DOC-3 | Align design records with the code | P1 | M | INT-4 |  | Implemented |  | 68 |
@@ -1285,6 +1287,52 @@ The standard in `docs/README.md` requires "only what the code does". These items
   next `20` `workspace tests (windows-latest)` jobs on `master` pass. (Steps 1–2 and `50/50` under busy loops
   done on `2026-12-01`; stays `Partial | In` pending `20` passing `workspace tests (windows-latest)` jobs on
   `master` after merge.)
+
+### TEST-112: Rare race in `master_restart_recovery::rv158_probe_result_during_master_shutdown_is_lost_and_task_reruns` (`runs=2` in 1/12 rounds)
+
+- **Evidence:** PR `#386` (`ba2431e8`), CI run `47822294993` attempt 1, job `workspace tests (ubuntu-latest)`
+  (`146639701392`, `2026-12-07T13:04:18Z`, claimed via `agent_bridge.py claim`:
+  `claims/item/TEST-112__win__20261207T132701434699Z__924c737e.json`; unrelated to `#386` and absent from the
+  prior 25 failed CI runs). Exact CI log excerpt:
+  ```text
+  RV158 P3 round=0 delay_ms=0 runs=2 state=Completed retry=0 failover=0 evacuation=0
+  RV158 P3 round=0 ran twice (task bb5d7ce7-f256-4495-9829-ce17ed48e7ca, worker 76a06ea5-6e9d-449c-9d83-a034456d48ab); marker:
+  run
+  run
+  RV158 P3 log: 2026-12-07T13:04:08.969498Z  INFO rusty_grid_master::session: Worker successfully registered with master worker_id=76a06ea5-6e9d-449c-9d83-a034456d48ab session_id=1 remote=127.0.0.1:53634
+  RV158 P3 log: 2026-12-07T13:04:08.969762Z  INFO rusty_grid_worker::client::session: Worker successfully registered with Master worker_id=76a06ea5-6e9d-449c-9d83-a034456d48ab heartbeat_interval_secs=3
+  RV158 P3 log: 2026-12-07T13:04:09.038911Z DEBUG rusty_grid_worker::sandbox: Sandbox destroyed task_id=bb5d7ce7-f256-4495-9829-ce17ed48e7ca
+  RV158 P3 log: 2026-12-07T13:04:09.123407Z  INFO rusty_grid_worker::client::session: Worker successfully registered with Master worker_id=76a06ea5-6e9d-449c-9d83-a034456d48ab heartbeat_interval_secs=3
+  RV158 P3 log: 2026-12-07T13:04:12.265595Z  INFO rusty_grid_master::session: Worker successfully registered with master worker_id=76a06ea5-6e9d-449c-9d83-a034456d48ab session_id=1 remote=127.0.0.1:58216
+  RV158 P3 log: 2026-12-07T13:04:12.265914Z  INFO rusty_grid_worker::client::session: Worker successfully registered with Master worker_id=76a06ea5-6e9d-449c-9d83-a034456d48ab heartbeat_interval_secs=3
+  RV158 P3 log: 2026-12-07T13:04:12.272904Z DEBUG rusty_grid_worker::sandbox: Sandbox destroyed task_id=bb5d7ce7-f256-4495-9829-ce17ed48e7ca
+  RV158 P3: rounds=12 ran_twice=1
+  thread 'rv158_probe_result_during_master_shutdown_is_lost_and_task_reruns' panicked at crates/master/../../tests/master_restart_recovery.rs:1165:5:
+  assertion `left == right` failed: task ran twice in 1/12 rounds (left: 1, right: 0)
+  ```
+- **Problem:** Root-caused (`2026-12-07`, explaining both `TEST-41` and `TEST-112`, including why both occurred
+  exclusively on `round=0` and never in single-test stress loops): after `master1.shutdown()` releases
+  ephemeral port `P`, `rv158` sleeps `200 ms` before calling `spawn_rebound_master(master_addr)`. During that
+  `200 ms` gap on `round=0`, sibling parallel test
+  `test_master_restart_recovers_completed_queued_uncharged_running_and_fails_zero_retry_running` (on another
+  OS thread invisible to `rv158`'s thread-local `LogSink`) binds `127.0.0.1:0` with
+  `with_session_resume_hold(Duration::ZERO)` and receives OS-reused port `P`. At `+84 ms`
+  (`13:04:09.123407Z`, matching `backoff.initial = 80 ms`), `rv158`'s unauthenticated `w1` reconnects to port
+  `P`, receives `RegisterAck { accepted: true, hold_secs: 0 }`, and runs
+  `crates/worker/src/client/session.rs:1470` (`expire_resume_window("reconnected to a Master with
+  session-resume disabled")` -> `outbox.clear()`), wiping its buffered `TaskResult`. The sibling master runs
+  its `3_000 ms` `t_run_retryable` task while `rv158`'s `spawn_rebound_master` retries `EADDRINUSE` for
+  `3.14 s` (`13:04:09.123Z` -> `13:04:12.265Z`); once `master2` finally binds port `P`, `w1` reconnects with
+  an empty outbox and `master2` re-dispatches the task (`runs=2`, `retry=0`, `failover=0`, `evacuation=0`).
+- **Do:**
+  1. Reproduce with a failing-first regression test where a foreign `session_resume_hold = 0` master occupies
+     `master_addr` during the shutdown-to-rebind gap (`test_112_foreign_zero_hold_master_during_restart_gap_must_not_wipe_resume_outbox`).
+  2. Reserve restarting tests' ephemeral ports across shutdown-to-rebind gaps (`RebindPortGuard` + serialized
+     `127.0.0.1:0` allocation across all tests in `tests/master_restart_recovery.rs`, including the child CLI
+     process) and isolate in-process master/worker pairs with unique per-test/per-round `ClusterSecret`s.
+- **Done when:** Both regression tests (`RebindPortGuard` port reservation and `ClusterSecret` outbox
+  preservation against a foreign `hold=0` master) pass alongside `master_restart_recovery` `10/10` x2 locally
+  and in CI.
 
 ### AND-1: Make the Android app build
 
@@ -3895,3 +3943,4 @@ Add one dated line per finished item, newest last.
 - 2026-12-07: Added `PWR-1` to `PWR-4` (`Planned | In`, [design 0121](design/0121-worker-sleep-resilience.md), `Q115` decided by the owner on 2026-12-07, `mac/pwr-design-0121` PR `#627`): sleep simulation harness (`PWR-1`, PR `#635` open), wall-clock vs monotonic wake detection (`PWR-2`), OS pre-sleep `Disconnecting` notices (`PWR-3`, zero wire change), and keep-awake-while-working (`PWR-4`: on only while a task runs on mains power, off on battery, never blocks lid-close/user sleep, tray toggle default on). Index recount: 336 items, 234 Implemented, 26 Partial and 76 Planned; 25 open items are In and 77 are Out.
 - 2026-12-07: Status sync on `origin/master` `7310e90c` (`agent-win-2/docs-batch-2026-12-07`, V4): marked `PWR-1` **Implemented** (#635 cross-platform sleep simulation harness), marked `PWR-2` **Implemented** (#636 wall-clock vs monotonic wake detection), moved `TRAY-2` to **Partial | In** (#594 first-run join from token/invite/USB kit merged; tray verified-updates UI remains), linked `#622` (`UPD-1c`), `#623` (`UPD-1a`), and `#624` (`UPD-1b`) under `UPD-1` (stays `Partial | In` pending `release.yml` signing & owner ed25519 key custody `Q109`/`Q110`), linked `#637` (open) under `PWR-3`, added `BUG-47` (#591), `BUG-52` (#629), `BUG-53` (#628), and `TEST-110` (#633) as **Implemented**, recorded `0.4.8` Q108 3/3 green in `docs/ROADMAP.md`, and added the draft `TRIAL-1` one-week friend trial guide (`docs/guides/friend-trial-049.md`). Index recount: 341 items, 241 Implemented, 27 Partial and 73 Planned; 23 open items are In and 77 are Out.
 - 2026-12-07: `BUG-50` Implemented (`win/bug-50-ps1-unicode-encoding`): replaced `-Encoding ASCII` with UTF-8 without BOM (`Write-Utf8NoBomLines` / `Append-Utf8NoBomLine` / `Read-Utf8Lines`), UTF-16LE (`-Encoding Unicode`) for the WSH `.vbs` launcher, and `Push-Location` for `tar.exe` in `packaging/usb/install.ps1`, and switched `windows/revoke-isolation-acls.ps1` to explicit UTF-8 `ReadAllLines`, plus live PowerShell 5.1 regression tests (`Bug50WindowsPs1UnicodeEncodingTest` in `tests/test_launcher_scripts.py`). Index recount: 342 items, 242 Implemented, 27 Partial and 73 Planned; 23 open items are In and 77 are Out.
+- 2026-12-07: Added `TEST-112` (`Planned | In`, `claims/item/TEST-112__win__20261207T132701434699Z__924c737e.json`): rare `runs=2` race in `tests/master_restart_recovery.rs:1165` (`rv158_probe_result_during_master_shutdown_is_lost_and_task_reruns`) observed in CI run `47822294993` attempt 1 (`workspace tests (ubuntu-latest)` `146639701392`, unrelated to `#386`) with full log excerpt preserved in the item. Index recount: 343 items, 242 Implemented, 27 Partial and 74 Planned; 24 open items are In and 77 are Out.
