@@ -1509,4 +1509,279 @@ mod tests {
             "new grant must start on its own line even when existing manifest lacked trailing LF"
         );
     }
+
+    #[test]
+    fn test_owned_sid_well_known_custom_capability_and_invalid_string() {
+        let sys = OwnedSid::from_well_known(windows_sys::Win32::Security::WinLocalSystemSid)
+            .expect("LocalSystem SID");
+        assert_eq!(sys.to_sid_string().expect("sys str"), "S-1-5-18");
+
+        let admins =
+            OwnedSid::from_well_known(windows_sys::Win32::Security::WinBuiltinAdministratorsSid)
+                .expect("Administrators SID");
+        assert_eq!(admins.to_sid_string().expect("admins str"), "S-1-5-32-544");
+
+        let parsed = OwnedSid::from_sid_string("S-1-5-18").expect("parse S-1-5-18");
+        assert_eq!(parsed.to_sid_string().expect("roundtrip"), "S-1-5-18");
+        assert!(
+            OwnedSid::from_sid_string("NOT-A-VALID-SID").is_err(),
+            "malformed SID string must be rejected"
+        );
+        assert!(
+            OwnedSid::from_sid_string("").is_err(),
+            "empty SID string must be rejected"
+        );
+
+        let user = OwnedSid::current_user().expect("current user SID");
+        let user_str = user.to_sid_string().expect("user str");
+        assert!(
+            user_str.starts_with("S-1-5-"),
+            "unexpected current user SID: {user_str}"
+        );
+
+        let tc = OwnedSid::oxideswarm_toolchain().expect("toolchain capability SID");
+        let tc_str = tc.to_sid_string().expect("tc str");
+        assert_eq!(
+            tc_str,
+            oxideswarm_toolchain_sid_string().expect("helper str")
+        );
+        assert!(
+            tc_str.starts_with("S-1-15-3-"),
+            "custom capability SID must start with S-1-15-3-: {tc_str}"
+        );
+        let other = OwnedSid::capability_from_name("oxideswarm.other.test.cap")
+            .expect("other capability SID");
+        assert_ne!(
+            tc_str,
+            other.to_sid_string().expect("other str"),
+            "distinct capability names must derive distinct SIDs"
+        );
+    }
+
+    #[test]
+    fn test_open_verified_dacl_handle_enforces_kind_reparse_ancestor_and_hardlink_guards() {
+        use std::process::Command;
+
+        let expect_open_err =
+            |res: io::Result<Option<(OwnedHandle, BY_HANDLE_FILE_INFORMATION)>>,
+             msg: &str|
+             -> io::Error {
+                match res {
+                    Err(e) => e,
+                    Ok(_) => panic!("{msg}"),
+                }
+            };
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("real_dir");
+        let nested_in_target = dir.join("child_dir");
+        let file = tmp.path().join("single.txt");
+        let hardlink = tmp.path().join("second_link.txt");
+        let missing = tmp.path().join("does_not_exist");
+        let junction = tmp.path().join("dir_junction");
+        std::fs::create_dir_all(&nested_in_target).expect("mkdir nested");
+        std::fs::write(&file, b"payload").expect("write single.txt");
+        std::fs::hard_link(&file, &hardlink).expect("create hard link");
+
+        // Missing path: allow_missing=true -> Ok(None), allow_missing=false -> Err(NotFound).
+        assert!(open_verified_dacl_handle(
+            &missing,
+            ExpectedHandleKind::SingleLinkFile {
+                allow_missing: true
+            }
+        )
+        .expect("allow_missing file")
+        .is_none());
+        let err_missing = expect_open_err(
+            open_verified_dacl_handle(
+                &missing,
+                ExpectedHandleKind::Directory {
+                    allow_missing: false,
+                },
+            ),
+            "missing dir with allow_missing=false must fail",
+        );
+        assert_eq!(err_missing.kind(), io::ErrorKind::NotFound);
+
+        // Kind mismatch: directory opened as file, file opened as directory.
+        let err_dir_as_file = expect_open_err(
+            open_verified_dacl_handle(
+                &dir,
+                ExpectedHandleKind::SingleLinkFile {
+                    allow_missing: false,
+                },
+            ),
+            "directory must be refused for SingleLinkFile",
+        );
+        assert_eq!(err_dir_as_file.kind(), io::ErrorKind::PermissionDenied);
+        assert!(err_dir_as_file
+            .to_string()
+            .contains("file DACL on directory"));
+
+        let err_file_as_dir = expect_open_err(
+            open_verified_dacl_handle(
+                &file,
+                ExpectedHandleKind::Directory {
+                    allow_missing: false,
+                },
+            ),
+            "file must be refused for Directory",
+        );
+        assert_eq!(err_file_as_dir.kind(), io::ErrorKind::PermissionDenied);
+        assert!(err_file_as_dir
+            .to_string()
+            .contains("directory DACL on non-directory"));
+
+        // Hard-linked file (nlink == 2) must be refused.
+        let err_hardlink = expect_open_err(
+            open_verified_dacl_handle(
+                &file,
+                ExpectedHandleKind::SingleLinkFile {
+                    allow_missing: false,
+                },
+            ),
+            "hard-linked file must be refused",
+        );
+        assert_eq!(err_hardlink.kind(), io::ErrorKind::PermissionDenied);
+        assert!(err_hardlink.to_string().contains("hard links"));
+
+        // Removing the second link restores nlink == 1 so SingleLinkFile succeeds.
+        std::fs::remove_file(&hardlink).expect("remove hardlink");
+        let single_ok = open_verified_dacl_handle(
+            &file,
+            ExpectedHandleKind::SingleLinkFile {
+                allow_missing: false,
+            },
+        )
+        .expect("single-link file must succeed")
+        .expect("handle present");
+        assert_eq!(single_ok.1.nNumberOfLinks, 1);
+        drop(single_ok);
+
+        // Direct NTFS junction AND child traversed through a junction must both be refused.
+        let sys_root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let out = Command::new(sys_root.join("System32").join("cmd.exe"))
+            .args([
+                OsStr::new("/C"),
+                OsStr::new("mklink"),
+                OsStr::new("/J"),
+                junction.as_os_str(),
+                dir.as_os_str(),
+            ])
+            .output()
+            .expect("spawn mklink /J");
+        assert!(out.status.success(), "mklink /J failed: {}", out.status);
+
+        let err_junction = expect_open_err(
+            open_verified_dacl_handle(
+                &junction,
+                ExpectedHandleKind::Directory {
+                    allow_missing: false,
+                },
+            ),
+            "direct NTFS junction must be refused",
+        );
+        let err_ancestor = expect_open_err(
+            open_verified_dacl_handle(
+                &junction.join("child_dir"),
+                ExpectedHandleKind::Directory {
+                    allow_missing: false,
+                },
+            ),
+            "path traversing ancestor junction must be refused",
+        );
+        let _ = std::fs::remove_dir(&junction);
+
+        assert_eq!(err_junction.kind(), io::ErrorKind::PermissionDenied);
+        assert!(err_junction.to_string().contains("reparse point"));
+        assert_eq!(err_ancestor.kind(), io::ErrorKind::PermissionDenied);
+        assert!(err_ancestor
+            .to_string()
+            .contains("ancestor symlink or junction"));
+    }
+
+    #[test]
+    fn test_protected_dacl_grant_remove_and_sddl_restore_roundtrip() {
+        use windows_sys::Win32::Security::Authorization::SET_ACCESS;
+        use windows_sys::Win32::Security::{
+            WinBuiltinAdministratorsSid, WinLocalSystemSid, CONTAINER_INHERIT_ACE,
+            OBJECT_INHERIT_ACE,
+        };
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ALL_ACCESS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+        };
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let target_dir = tmp.path().join("dacl_box");
+        std::fs::create_dir(&target_dir).expect("mkdir target_dir");
+
+        let user = OwnedSid::current_user().expect("user");
+        let sys = OwnedSid::from_well_known(WinLocalSystemSid).expect("sys");
+        let admins = OwnedSid::from_well_known(WinBuiltinAdministratorsSid).expect("admins");
+        let tc = OwnedSid::oxideswarm_toolchain().expect("toolchain");
+        let inherit = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+        let rx_mask = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+
+        let entries = [
+            explicit_access(user.as_psid(), FILE_ALL_ACCESS, SET_ACCESS, inherit),
+            explicit_access(sys.as_psid(), FILE_ALL_ACCESS, SET_ACCESS, inherit),
+            explicit_access(admins.as_psid(), FILE_ALL_ACCESS, SET_ACCESS, inherit),
+            explicit_access(tc.as_psid(), rx_mask, SET_ACCESS, inherit),
+        ];
+        set_protected_dacl_on_path(&target_dir, &entries).expect("set protected DACL");
+
+        assert!(dacl_already_grants_sid(
+            &target_dir,
+            tc.as_psid(),
+            FILE_GENERIC_READ
+        ));
+        assert!(!dacl_already_denies_sid(
+            &target_dir,
+            tc.as_psid(),
+            FILE_GENERIC_WRITE
+        ));
+
+        let saved_sddl = get_path_dacl_sddl(&target_dir).expect("read SDDL");
+        assert!(
+            saved_sddl.starts_with("D:"),
+            "unexpected DACL SDDL: {saved_sddl}"
+        );
+
+        // Removing the toolchain SID strips its ACE cleanly.
+        remove_sid_aces_from_path(&target_dir, tc.as_psid()).expect("remove toolchain ACE");
+        assert!(!dacl_already_grants_sid(
+            &target_dir,
+            tc.as_psid(),
+            FILE_GENERIC_READ
+        ));
+
+        // Invalid SDDL must fail cleanly without corrupting state; saved SDDL restores the grant.
+        assert!(restore_path_dacl_sddl(&target_dir, "NOT-VALID-SDDL").is_err());
+        assert!(!dacl_already_grants_sid(
+            &target_dir,
+            tc.as_psid(),
+            FILE_GENERIC_READ
+        ));
+
+        restore_path_dacl_sddl(&target_dir, &saved_sddl).expect("restore saved SDDL");
+        assert!(dacl_already_grants_sid(
+            &target_dir,
+            tc.as_psid(),
+            FILE_GENERIC_READ
+        ));
+
+        // Missing single-link file helper is a clean no-op.
+        let absent_file = tmp.path().join("absent_single_file.txt");
+        set_protected_dacl_on_single_link_file_if_exists(&absent_file, &entries)
+            .expect("absent file must be Ok(())");
+    }
+
+    #[test]
+    fn test_record_manifest_none_is_noop() {
+        let dummy = Path::new(r"C:\nonexistent\oxideswarm_test");
+        record_acl_grant(None, dummy).expect("None manifest grant is no-op");
+        record_sddl_restore(None, dummy, "D:PAI").expect("None manifest sddl is no-op");
+    }
 }
