@@ -1493,4 +1493,285 @@ mod tests {
         assert!(InviteArgs::try_parse_from(["invite", "--code", "--uses", "2"]).is_err());
         assert!(InviteArgs::try_parse_from(["invite", "--code", "--json"]).is_err());
     }
+
+    fn sign_raw_invite_json(json: &[u8]) -> String {
+        let text = URL_SAFE_NO_PAD.encode(json);
+        let check = invite_payload_check_hex(&text);
+        format!("{INVITE_PREFIX}{text}.{check}")
+    }
+
+    #[test]
+    fn invite_token_decode_rejects_structural_and_semantic_invalid_payloads() {
+        let inv = sample_invite();
+        let valid_mk = inv.master_key.to_hex();
+        let valid_id = inv.invite_id.clone();
+        let valid_secret = inv.invite_secret.to_hex();
+
+        // Structural / checksum failures -> NotAnInvite or Corrupt.
+        assert_eq!(
+            InviteToken::decode("not-an-invite").unwrap_err(),
+            InviteTokenError::NotAnInvite
+        );
+        assert_eq!(
+            InviteToken::decode(&format!("{INVITE_PREFIX}nodot")).unwrap_err(),
+            InviteTokenError::Corrupt
+        );
+        assert_eq!(
+            InviteToken::decode(&format!("{INVITE_PREFIX}.0123456789abcdef")).unwrap_err(),
+            InviteTokenError::Corrupt
+        );
+        assert_eq!(
+            InviteToken::decode(&format!("{INVITE_PREFIX}abc.short")).unwrap_err(),
+            InviteTokenError::Corrupt
+        );
+        // Valid checksum over invalid base64 or non-JSON bytes -> Corrupt.
+        let bad_b64 = "!!!not-base64!!!";
+        let bad_b64_token = format!(
+            "{INVITE_PREFIX}{bad_b64}.{}",
+            invite_payload_check_hex(bad_b64)
+        );
+        assert_eq!(
+            InviteToken::decode(&bad_b64_token).unwrap_err(),
+            InviteTokenError::Corrupt
+        );
+        assert_eq!(
+            InviteToken::decode(&sign_raw_invite_json(b"{not-json")).unwrap_err(),
+            InviteTokenError::Corrupt
+        );
+
+        // Uppercase checksum & uppercase invite_id normalize cleanly; omitted `ap` defaults to true.
+        let omitted_ap_json = serde_json::json!({
+            "m": "10.0.0.2:8088",
+            "mk": valid_mk,
+            "id": valid_id.to_ascii_uppercase(),
+            "s": valid_secret,
+            "exp": 1_900_000_000u64,
+            "r": ["worker"]
+        });
+        let text = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&omitted_ap_json).unwrap());
+        let upper_check = invite_payload_check_hex(&text).to_ascii_uppercase();
+        let decoded = InviteToken::decode(&format!("{INVITE_PREFIX}{text}.{upper_check}")).unwrap();
+        assert_eq!(decoded.invite_id, valid_id);
+        assert!(
+            decoded.require_approval,
+            "omitted `ap` must fail closed to require_approval=true"
+        );
+
+        // Semantic field validation errors -> exact InviteTokenError::Invalid variants.
+        let cases: &[(&str, serde_json::Value, &str)] = &[
+            (
+                "bad mk",
+                serde_json::json!({"m":"10.0.0.2:8088","mk":"zz","id":valid_id,"s":valid_secret,"exp":1,"r":["worker"]}),
+                "master key is malformed",
+            ),
+            (
+                "bad secret",
+                serde_json::json!({"m":"10.0.0.2:8088","mk":valid_mk,"id":valid_id,"s":"short","exp":1,"r":["worker"]}),
+                "invite secret is malformed",
+            ),
+            (
+                "short id",
+                serde_json::json!({"m":"10.0.0.2:8088","mk":valid_mk,"id":"abcd","s":valid_secret,"exp":1,"r":["worker"]}),
+                "invite id is malformed",
+            ),
+            (
+                "non-hex id",
+                serde_json::json!({"m":"10.0.0.2:8088","mk":valid_mk,"id":"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz","s":valid_secret,"exp":1,"r":["worker"]}),
+                "invite id is malformed",
+            ),
+            (
+                "empty roles",
+                serde_json::json!({"m":"10.0.0.2:8088","mk":valid_mk,"id":valid_id,"s":valid_secret,"exp":1,"r":[]}),
+                "invite grants no roles",
+            ),
+            (
+                "neither master nor ticket",
+                serde_json::json!({"mk":valid_mk,"id":valid_id,"s":valid_secret,"exp":1,"r":["worker"]}),
+                "it has neither a master address nor a P2P ticket",
+            ),
+            (
+                "whitespace master",
+                serde_json::json!({"m":"10.0.0.2:8088 evil","mk":valid_mk,"id":valid_id,"s":valid_secret,"exp":1,"r":["worker"]}),
+                "the master address is malformed",
+            ),
+            (
+                "oversized master",
+                serde_json::json!({"m":"x".repeat(MAX_FIELD_LEN + 1),"mk":valid_mk,"id":valid_id,"s":valid_secret,"exp":1,"r":["worker"]}),
+                "the master address is malformed",
+            ),
+            (
+                "empty ticket",
+                serde_json::json!({"t":"","mk":valid_mk,"id":valid_id,"s":valid_secret,"exp":1,"r":["worker"]}),
+                "the P2P ticket is malformed",
+            ),
+            (
+                "whitespace ticket",
+                serde_json::json!({"t":"node1 bad","mk":valid_mk,"id":valid_id,"s":valid_secret,"exp":1,"r":["worker"]}),
+                "the P2P ticket is malformed",
+            ),
+        ];
+        for (label, payload, expected_reason) in cases {
+            let token = sign_raw_invite_json(&serde_json::to_vec(payload).unwrap());
+            let err = InviteToken::decode(&token).unwrap_err();
+            assert_eq!(
+                err,
+                InviteTokenError::Invalid(expected_reason),
+                "case {label}"
+            );
+            let rendered = err.to_string();
+            assert!(rendered.contains(expected_reason), "{label}: {rendered}");
+            assert!(
+                !rendered.contains(&valid_secret),
+                "Display must never leak invite secret"
+            );
+        }
+        assert!(InviteTokenError::NotAnInvite
+            .to_string()
+            .contains(INVITE_PREFIX));
+        assert!(InviteTokenError::Corrupt.to_string().contains("checksum"));
+    }
+
+    #[test]
+    fn sanitize_field_ok_format_roles_and_duration_overflow_bounds() {
+        assert_eq!(
+            sanitize_terminal_text("ok\x1b[31m-name\0\r\n\u{202E}safe"),
+            "ok[31m-namesafe"
+        );
+        assert!(field_ok(&"a".repeat(MAX_FIELD_LEN)));
+        assert!(!field_ok(""));
+        assert!(!field_ok(&"a".repeat(MAX_FIELD_LEN + 1)));
+        assert!(!field_ok("host\tname"));
+        assert!(!field_ok("host\nname"));
+
+        assert_eq!(parse_duration_secs("2S").unwrap(), 2);
+        assert_eq!(parse_duration_secs("3M").unwrap(), 180);
+        assert_eq!(parse_duration_secs("4H").unwrap(), 14_400);
+        assert_eq!(parse_duration_secs("5D").unwrap(), 432_000);
+        assert!(parse_duration_secs("   ").unwrap_err().contains("empty"));
+        assert!(parse_duration_secs("0")
+            .unwrap_err()
+            .contains("at least 1s"));
+        assert!(parse_duration_secs("0d")
+            .unwrap_err()
+            .contains("at least 1s"));
+        assert!(parse_duration_secs("18446744073709551615h")
+            .unwrap_err()
+            .contains("overflows u64 seconds"));
+        assert!(parse_duration_secs("1000000000000000000d")
+            .unwrap_err()
+            .contains("overflows u64 seconds"));
+
+        assert!(parse_roles_csv(" , , ")
+            .unwrap_err()
+            .contains("at least one role"));
+        let roles = parse_roles_csv("admin, worker, admin, client").unwrap();
+        assert_eq!(format_roles(&roles), "admin,worker,client");
+    }
+
+    #[test]
+    fn resolve_local_and_finalize_invite_targets_error_paths() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Malformed inline --p2p-ticket.
+        let bad_ticket_args = InviteArgs::try_parse_from([
+            "invite",
+            "--master",
+            "10.0.0.5:8088",
+            "--p2p-ticket",
+            "bad ticket with space",
+        ])
+        .unwrap();
+        assert!(matches!(
+            resolve_local_invite_targets(&bad_ticket_args, None),
+            Err(GridError::Config(msg)) if msg.contains("--p2p-ticket is empty or malformed")
+        ));
+
+        // Missing --p2p-ticket-file.
+        let missing_path = dir.path().join("missing.ticket");
+        let missing_args = InviteArgs::try_parse_from([
+            "invite",
+            "--master",
+            "10.0.0.5:8088",
+            "--p2p-ticket-file",
+            missing_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        assert!(matches!(
+            resolve_local_invite_targets(&missing_args, None),
+            Err(GridError::Config(msg)) if msg.contains("cannot read P2P ticket file")
+        ));
+
+        // Empty / whitespace --p2p-ticket-file.
+        let empty_file = dir.path().join("empty.ticket");
+        std::fs::write(&empty_file, "  \n\t ").unwrap();
+        let empty_args = InviteArgs::try_parse_from([
+            "invite",
+            "--master",
+            "10.0.0.5:8088",
+            "--p2p-ticket-file",
+            empty_file.to_str().unwrap(),
+        ])
+        .unwrap();
+        assert!(matches!(
+            resolve_local_invite_targets(&empty_args, None),
+            Err(GridError::Config(msg)) if msg.contains("is empty or malformed")
+        ));
+
+        // Valid --p2p-ticket-file trims cleanly.
+        let good_file = dir.path().join("good.ticket");
+        std::fs::write(&good_file, "  node1validticket\n").unwrap();
+        let good_args = InviteArgs::try_parse_from([
+            "invite",
+            "--master",
+            "10.0.0.5:8088",
+            "--p2p-ticket-file",
+            good_file.to_str().unwrap(),
+        ])
+        .unwrap();
+        assert_eq!(
+            resolve_local_invite_targets(&good_args, None).unwrap(),
+            (
+                Some("10.0.0.5:8088".into()),
+                Some("node1validticket".into())
+            )
+        );
+
+        // --master auto / auto:label and whitespace addresses are refused.
+        for bad_auto in ["auto", "AUTO", "auto:lab"] {
+            let auto_args = InviteArgs::try_parse_from(["invite", "--master", bad_auto]).unwrap();
+            assert!(matches!(
+                resolve_local_invite_targets(&auto_args, None),
+                Err(GridError::Config(msg)) if msg.contains("not 'auto'")
+            ));
+        }
+        let bad_master_args =
+            InviteArgs::try_parse_from(["invite", "--master", "10.0.0.5 :8088"]).unwrap();
+        assert!(matches!(
+            resolve_local_invite_targets(&bad_master_args, None),
+            Err(GridError::Config(msg)) if msg.contains("--master address is malformed")
+        ));
+
+        // finalize_invite_targets requires at least one concrete target and filters bad master tickets.
+        assert!(matches!(
+            finalize_invite_targets(None, None, None),
+            Err(GridError::Config(msg)) if msg.contains("no address to put in the invite")
+        ));
+        assert!(matches!(
+            finalize_invite_targets(None, None, Some("  has space  ".into())),
+            Err(GridError::Config(msg)) if msg.contains("no address to put in the invite")
+        ));
+        assert_eq!(
+            finalize_invite_targets(None, None, Some("  node1masterticket \n".into())).unwrap(),
+            (None, Some("node1masterticket".into()))
+        );
+        assert_eq!(
+            finalize_invite_targets(
+                Some("10.0.0.5:8088".into()),
+                Some("local-ticket".into()),
+                Some("master-ticket".into()),
+            )
+            .unwrap(),
+            (Some("10.0.0.5:8088".into()), Some("local-ticket".into()))
+        );
+    }
 }
