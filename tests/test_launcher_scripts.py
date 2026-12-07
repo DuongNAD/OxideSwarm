@@ -117,8 +117,15 @@ def wait_until(predicate, timeout=10.0, step=0.1):
 
 
 def read(path):
-    with open(path, "r", encoding="utf-8", errors="replace") as f:
-        return f.read()
+    with open(path, "rb") as f:
+        raw = f.read()
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text = raw.decode("utf-16", errors="replace")
+    elif raw.startswith(b"\xef\xbb\xbf"):
+        text = raw[3:].decode("utf-8", errors="replace")
+    else:
+        text = raw.decode("utf-8", errors="replace")
+    return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def read_bytes(path):
@@ -6176,6 +6183,301 @@ class InstallPs1Tests(unittest.TestCase):
             text = read(os.path.join(dest, b))
             self.assertIn("MARKER_V2", text)
             self.assertNotIn("MARKER_V1", text)
+
+
+class Bug50WindowsPs1UnicodeEncodingTest(unittest.TestCase):
+    """BUG-50: Windows USB installer and revoke-isolation-acls.ps1 must preserve non-ASCII paths."""
+
+    def test_static_ps1_avoids_ascii_and_ansi_path_corruption(self):
+        revoke_ps1 = read(os.path.join(ROOT, "windows", "revoke-isolation-acls.ps1"))
+        inst_ps1 = read(os.path.join(ROOT, "packaging", "usb", "install.ps1"))
+
+        # revoke-isolation-acls.ps1 must never decode windows_acl_grants.txt with PS 5.1 default ANSI.
+        self.assertNotIn(
+            "foreach ($line in Get-Content -LiteralPath $ManifestPath)",
+            revoke_ps1,
+            "revoke-isolation-acls.ps1 must read UTF-8 explicitly so non-ASCII paths are not corrupted in PS 5.1",
+        )
+        self.assertIn("UTF8Encoding", revoke_ps1)
+
+        # install.ps1 must not write path-bearing files with -Encoding ASCII.
+        self.assertNotIn("Add-Content -LiteralPath $GrantLog -Value $ToolsDir -Encoding ASCII", inst_ps1)
+        self.assertNotIn("$vbsLines | Set-Content -Path $vbs -Encoding ASCII", inst_ps1)
+        self.assertNotIn("Set-Content -LiteralPath (Join-Path $PrivateCargoHome 'config.toml') -Encoding ASCII", inst_ps1)
+        self.assertNotIn("Set-Content -Path (Join-Path $InstallRoot 'kit-install.txt') -Encoding ASCII", inst_ps1)
+        self.assertIn("$vbsLines | Set-Content -LiteralPath $vbs -Encoding Unicode", inst_ps1)
+
+    @unittest.skipUnless(IS_WINDOWS and shutil.which("powershell"), "Windows PowerShell 5.1 runtime check")
+    def test_revoke_isolation_acls_reads_non_ascii_utf8_manifest(self):
+        tmp = os.path.realpath(tempfile.mkdtemp(prefix="ox_bug50_revoke_"))
+        try:
+            unicode_dir = os.path.join(tmp, "Nguy\u1ec5n_Jos\u00e9_\u65e5\u672c\u8a9e")
+            tools_dir = os.path.join(unicode_dir, "tools")
+            os.makedirs(tools_dir, exist_ok=True)
+            manifest = os.path.join(unicode_dir, "windows_acl_grants.txt")
+            # Pure UTF-8 without BOM, identical to Rust crates/worker/src/isolation/windows/acl.rs.
+            with open(manifest, "wb") as f:
+                f.write((tools_dir + "\n").encode("utf-8"))
+
+            res = subprocess.run(
+                [
+                    "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                    "-File", os.path.join(ROOT, "windows", "revoke-isolation-acls.ps1"),
+                    "-ManifestPath", manifest, "-DryRun",
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=30,
+            )
+            out = res.stdout.decode("utf-8", errors="replace")
+            self.assertEqual(res.returncode, 0, out)
+            self.assertNotIn("Skipping missing path:", out, out)
+            self.assertIn("[DryRun] icacls", out, out)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    @unittest.skipUnless(IS_WINDOWS and shutil.which("powershell"), "Windows PowerShell 5.1 runtime check")
+    def test_usb_installer_preserves_non_ascii_profile_paths(self):
+        tmp = os.path.realpath(tempfile.mkdtemp(prefix="ox_bug50_usb_"))
+        user_dir = os.path.join(tmp, "Nguy\u1ec5n_Jos\u00e9_\u65e5\u672c\u8a9e")
+        tmp_home = os.path.join(user_dir, "home")
+        tmp_localappdata = os.path.join(tmp_home, "AppData", "Local")
+        tmp_appdata = os.path.join(tmp_home, "AppData", "Roaming")
+        # Keep TEMP ASCII so .NET Framework 4.x csc.exe (PowerShell 5.1 Add-Type) can emit its
+        # scratch DLL while USERPROFILE, LOCALAPPDATA, InstallRoot, and worker name are non-ASCII.
+        tmp_temp = os.path.join(tmp, "Temp")
+        for d in (tmp_home, tmp_localappdata, tmp_appdata, tmp_temp):
+            os.makedirs(d, exist_ok=True)
+        test_run_val = f"OxideSwarmBug50Test_{os.getpid()}"
+        test_pointer_key = rf"HKCU:\Software\OxideSwarm\Bug50Test_{os.getpid()}"
+        pids_log = os.path.join(tmp, "spawned.pids")
+        args_log = os.path.join(tmp, "oxide_args.log")
+
+        sys_root = os.environ.get("SystemRoot", r"C:\Windows")
+        stripped_path = os.pathsep.join([
+            os.path.join(sys_root, "System32"),
+            sys_root,
+            os.path.join(sys_root, "System32", "Wbem"),
+            os.path.join(sys_root, "System32", "WindowsPowerShell", "v1.0"),
+        ])
+        ps_env = {
+            k: v for k, v in os.environ.items()
+            if k.upper() not in ("PSMODULEPATH", "OXIDESWARM_HOME", "CARGO_HOME", "RUSTUP_HOME", "PATH")
+        }
+        ps_env.update(
+            PATH=stripped_path,
+            USERPROFILE=tmp_home,
+            HOME=tmp_home,
+            LOCALAPPDATA=tmp_localappdata,
+            APPDATA=tmp_appdata,
+            TEMP=tmp_temp,
+            TMP=tmp_temp,
+            OXIDESWARM_USB_RUN_VALUE=test_run_val,
+            OXIDESWARM_USB_POINTER_KEY=test_pointer_key,
+            OXIDESWARM_USB_ONLINE_SUMS_URL="off",
+            OXIDESWARM_REVOKE_WORKER_SCOPE_ROOT=tmp,
+            FAKE_OXIDE_PIDS_LOG=pids_log,
+            FAKE_ARGS_LOG=args_log,
+        )
+
+        worker_name = "bug50-worker"
+        try:
+            hello_bin = os.path.join(tmp, "fake_hello.exe")
+            hello_cs = os.path.join(tmp, "FakeHello.cs")
+            with open(hello_cs, "w", encoding="utf-8") as f:
+                f.write('using System;\npublic class Program { public static int Main() { Console.WriteLine("oxideswarm-tool-check-ok"); return 0; } }\n')
+            ps_env["FAKE_HELLO_EXE"] = hello_bin
+            subprocess.run(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+                 f"Add-Type -Path '{hello_cs}' -OutputAssembly '{hello_bin}' -OutputType ConsoleApplication"],
+                env=ps_env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30, check=True,
+            )
+
+            fake_exe = os.path.join(tmp, "oxideswarm.exe")
+            cs_file = os.path.join(tmp, "FakeOxideBug50.cs")
+            cs_code = r"""
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Text;
+using System.Threading;
+public class Program {
+    public static int Main(string[] args) {
+        string argsLog = Environment.GetEnvironmentVariable("FAKE_ARGS_LOG");
+        if (!string.IsNullOrEmpty(argsLog)) {
+            try { File.AppendAllText(argsLog, string.Join(" ", args) + Environment.NewLine, new UTF8Encoding(false)); } catch {}
+        }
+        if (args.Length > 0 && args[0] == "--version") {
+            Console.WriteLine("oxideswarm 9.9.9");
+            return 0;
+        }
+        if (args.Length > 0 && args[0] == "join") {
+            Console.In.ReadToEnd();
+            return 0;
+        }
+        if (args.Length > 0 && args[0] == "worker") {
+            string pidsLog = Environment.GetEnvironmentVariable("FAKE_OXIDE_PIDS_LOG");
+            if (!string.IsNullOrEmpty(pidsLog)) {
+                try { File.AppendAllText(pidsLog, Process.GetCurrentProcess().Id.ToString() + Environment.NewLine); } catch {}
+            }
+            Thread.Sleep(60000);
+            return 0;
+        }
+        if (args.Length > 0 && args[0] == "workers") {
+            Console.WriteLine("[{\"name\":\"bug50-worker\",\"tags\":[\"state:connected\",\"tool:rustc\",\"tool:cargo\"]}]");
+            return 0;
+        }
+        if (args.Length > 0 && args[0] == "doctor") {
+            Console.WriteLine("doctor ok");
+            return 0;
+        }
+        if (args.Length > 0 && args[0] == "submit") {
+            string outAsset = null;
+            for (int i = 1; i < args.Length - 1; i++) {
+                if (args[i] == "--output-asset") { outAsset = args[i + 1]; break; }
+            }
+            if (!string.IsNullOrEmpty(outAsset)) {
+                string helloSrc = Environment.GetEnvironmentVariable("FAKE_HELLO_EXE");
+                Directory.CreateDirectory(Path.GetDirectoryName(outAsset));
+                File.Copy(helloSrc, outAsset, true);
+            }
+            Console.WriteLine("ok");
+            return 0;
+        }
+        return 0;
+    }
+}
+"""
+            with open(cs_file, "w", encoding="utf-8") as f:
+                f.write(cs_code)
+            subprocess.run(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+                 f"Add-Type -Path '{cs_file}' -OutputAssembly '{fake_exe}' -OutputType ConsoleApplication"],
+                env=ps_env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30, check=True,
+            )
+
+            kit_dir = os.path.join(tmp, "kit")
+            os.makedirs(os.path.join(kit_dir, "archives"), exist_ok=True)
+            os.makedirs(os.path.join(kit_dir, "tools", "check", "cc-check", "c"), exist_ok=True)
+            os.makedirs(os.path.join(kit_dir, "tools", "check", "cc-check", "src"), exist_ok=True)
+            for name in ("install.ps1", "uninstall.ps1"):
+                shutil.copyfile(os.path.join(ROOT, "packaging", "usb", name), os.path.join(kit_dir, name))
+            shutil.copyfile(os.path.join(ROOT, "windows", "revoke-isolation-acls.ps1"), os.path.join(kit_dir, "revoke-isolation-acls.ps1"))
+            for check_rel in (
+                os.path.join("tools", "check", "hello.rs"),
+                os.path.join("tools", "check", "cc-check", "Cargo.toml"),
+                os.path.join("tools", "check", "cc-check", "build.rs"),
+                os.path.join("tools", "check", "cc-check", "c", "add.c"),
+                os.path.join("tools", "check", "cc-check", "src", "main.rs"),
+            ):
+                shutil.copyfile(os.path.join(ROOT, "packaging", "usb", check_rel), os.path.join(kit_dir, check_rel))
+            with open(os.path.join(kit_dir, "join.token"), "w", encoding="utf-8") as f:
+                f.write("oxs1-join:example-token-for-bug50\n")
+            with open(os.path.join(kit_dir, "no-autostart"), "w", encoding="utf-8") as f:
+                f.write("trial\n")
+            with open(os.path.join(kit_dir, "tools", "NOTICE.txt"), "w", encoding="utf-8") as f:
+                f.write("Rust MIT/Apache-2.0\n")
+
+            zip_name = "oxideswarm-9.9.9-x86_64-pc-windows-msvc.zip"
+            zip_path = os.path.join(kit_dir, "archives", zip_name)
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.write(fake_exe, "oxideswarm.exe")
+            sum_lines = [f"{hashlib.sha256(read_bytes(zip_path)).hexdigest()}  {zip_name}"]
+            rust_ver = "1.96.0"
+            t_defs = [
+                ("rust", "rustc", rust_ver, f"rustc-{rust_ver}-x86_64-pc-windows-gnu.tar.xz", _make_tar_xz_root_bytes(f"rustc-{rust_ver}-x86_64-pc-windows-gnu", {"components": b"rustc\n", "rustc/manifest.in": b"file:bin/rustc.exe\n", "rustc/bin/rustc.exe": b"MZrustc"})),
+                ("rust", "rust-std", rust_ver, f"rust-std-{rust_ver}-x86_64-pc-windows-gnu.tar.xz", _make_tar_xz_root_bytes(f"rust-std-{rust_ver}-x86_64-pc-windows-gnu", {"components": b"rust-std\n", "rust-std/manifest.in": b"dir:lib/rustlib/x86_64-pc-windows-gnu/lib\n", "rust-std/lib/rustlib/x86_64-pc-windows-gnu/lib/libstd.rlib": b"RLIB"})),
+                ("rust", "cargo", rust_ver, f"cargo-{rust_ver}-x86_64-pc-windows-gnu.tar.xz", _make_tar_xz_root_bytes(f"cargo-{rust_ver}-x86_64-pc-windows-gnu", {"components": b"cargo\n", "cargo/manifest.in": b"file:bin/cargo.exe\n", "cargo/bin/cargo.exe": b"MZcargo"})),
+                ("rust", "rust-mingw", rust_ver, f"rust-mingw-{rust_ver}-x86_64-pc-windows-gnu.tar.xz", _make_tar_xz_root_bytes(f"rust-mingw-{rust_ver}-x86_64-pc-windows-gnu", {"components": b"rust-mingw\n", "rust-mingw/manifest.in": b"dir:lib/rustlib/x86_64-pc-windows-gnu/bin/self-contained\n", "rust-mingw/lib/rustlib/x86_64-pc-windows-gnu/bin/self-contained/x86_64-w64-mingw32-gcc.exe": b"MZld"})),
+            ]
+            t_lock_lines = []
+            for tool, comp, ver, fname, data in t_defs:
+                fp = os.path.join(kit_dir, "tools", fname)
+                with open(fp, "wb") as f:
+                    f.write(data)
+                h = hashlib.sha256(data).hexdigest()
+                t_lock_lines.append(f"{tool}\t{comp}\t{ver}\t{fname}\t{h}\thttps://example.invalid/{fname}")
+                sum_lines.append(f"{h}  tools/{fname}")
+            with open(os.path.join(kit_dir, "tools", "tools.lock"), "w", encoding="utf-8", newline="\n") as f:
+                f.write("\n".join(t_lock_lines) + "\n")
+            with open(os.path.join(kit_dir, "archives", "SHA256SUMS"), "w", encoding="utf-8", newline="\n") as f:
+                f.write("\n".join(sum_lines) + "\n")
+            with open(os.path.join(kit_dir, "kit.json"), "w", encoding="utf-8") as f:
+                json.dump({"kit_format": 0, "version": "9.9.9", "roles": ["worker", "client"], "workspaces": True, "gpu": False, "toolset": ["rust"]}, f)
+
+            inst_root = os.path.join(tmp_localappdata, "OxideSwarm-USB")
+            res = subprocess.run(
+                [
+                    "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                    "-File", os.path.join(kit_dir, "install.ps1"),
+                    "-InstallRoot", inst_root, "-Name", worker_name, "-Tools", "-Isolation", "fs",
+                ],
+                env=ps_env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=90,
+            )
+            out = res.stdout.decode("utf-8", errors="replace")
+            self.assertEqual(res.returncode, 0, out)
+
+            # 1. windows_acl_grants.txt must be pure UTF-8 (no BOM) with exact non-ASCII tools path.
+            grant_path = os.path.join(inst_root, "home", "windows_acl_grants.txt")
+            grant_raw = read_bytes(grant_path)
+            self.assertFalse(grant_raw.startswith(b"\xef\xbb\xbf"), "windows_acl_grants.txt must be UTF-8 without BOM")
+            grant_text = grant_raw.decode("utf-8")
+            expected_tools = os.path.join(inst_root, "tools")
+            self.assertIn(expected_tools, grant_text)
+            self.assertNotIn("?", grant_text)
+
+            # 2. cargo-home/config.toml must be pure UTF-8 (no BOM) with exact non-ASCII linker path.
+            cargo_cfg_path = os.path.join(inst_root, "cargo-home", "config.toml")
+            cargo_raw = read_bytes(cargo_cfg_path)
+            self.assertFalse(cargo_raw.startswith(b"\xef\xbb\xbf"), "cargo-home/config.toml must be UTF-8 without BOM")
+            cargo_text = cargo_raw.decode("utf-8")
+            self.assertIn(expected_tools.replace("\\", "/"), cargo_text)
+            self.assertNotIn("?", cargo_text)
+
+            # 3. kit-install.txt must be pure UTF-8 (no BOM) preserving non-ASCII worker name.
+            kit_conf_path = os.path.join(inst_root, "kit-install.txt")
+            kit_raw = read_bytes(kit_conf_path)
+            self.assertFalse(kit_raw.startswith(b"\xef\xbb\xbf"), "kit-install.txt must be UTF-8 without BOM")
+            self.assertIn(f"name={worker_name}", kit_raw.decode("utf-8"))
+
+            # 4. start-worker.vbs must be UTF-16LE with BOM (required by WSH) preserving all non-ASCII paths.
+            vbs_path = os.path.join(inst_root, "start-worker.vbs")
+            vbs_raw = read_bytes(vbs_path)
+            self.assertTrue(vbs_raw.startswith(b"\xff\xfe"), "start-worker.vbs must use UTF-16LE with BOM for WSH Unicode paths")
+            vbs_text = vbs_raw.decode("utf-16")
+            self.assertIn(inst_root, vbs_text)
+            self.assertIn(expected_tools, vbs_text)
+            self.assertNotIn("?", vbs_text)
+
+            # 5. Uninstall must revoke the non-ASCII grant path cleanly and delete inst_root.
+            res_un = subprocess.run(
+                [
+                    "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                    "-File", os.path.join(kit_dir, "uninstall.ps1"),
+                    "-InstallRoot", inst_root, "-Yes",
+                ],
+                env=ps_env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60,
+            )
+            un_out = res_un.stdout.decode("utf-8", errors="replace")
+            self.assertEqual(res_un.returncode, 0, un_out)
+            self.assertNotIn("Skipping missing path:", un_out, un_out)
+            self.assertFalse(os.path.exists(inst_root))
+        finally:
+            if os.path.isfile(pids_log):
+                for line in read(pids_log).splitlines():
+                    ps = line.strip()
+                    if ps.isdigit():
+                        subprocess.run(
+                            ["powershell", "-NoProfile", "-Command", f"Stop-Process -Id {ps} -Force -ErrorAction SilentlyContinue"],
+                            env=ps_env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
+                        )
+            subprocess.run(
+                ["powershell", "-NoProfile", "-Command",
+                 f"Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name '{test_run_val}' -ErrorAction SilentlyContinue; Remove-Item -Path '{test_pointer_key}' -Recurse -Force -ErrorAction SilentlyContinue"],
+                env=ps_env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
+            )
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":
