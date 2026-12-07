@@ -67,6 +67,13 @@ gpu-wgpu = ["rusty_grid_worker/gpu-wgpu"]
 # Opt-in OpenTelemetry OTLP/HTTP trace export (`OTEL_EXPORTER_OTLP_*`).
 otel = ["rusty_grid_master/otel"]
 
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Threading",
+] }
+
 [dev-dependencies]
 rusty_grid_master = { workspace = true, features = ["test-hooks"] }
 tempfile = "3"
@@ -232,6 +239,10 @@ path = "../../tests/cli_usb_kit_e2e.rs"
 [[test]]
 name = "verify_e2e"
 path = "../../tests/verify_e2e.rs"
+
+[[test]]
+name = "worker_sleep_resilience_e2e"
+path = "../../tests/worker_sleep_resilience_e2e.rs"
 
 [[test]]
 name = "team3_verify_gate_e2e"
