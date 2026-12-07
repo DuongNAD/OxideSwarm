@@ -19,11 +19,13 @@ on:
     tags: ['v*']
     paths:
       - '.github/workflows/release.yml'
+      - 'scripts/sign_release_checksums.py'
       - 'Cargo.toml'
       - 'Cargo.lock'
   pull_request:
     paths:
       - '.github/workflows/release.yml'
+      - 'scripts/sign_release_checksums.py'
       - 'Cargo.toml'
       - 'Cargo.lock'
   workflow_dispatch:
@@ -159,6 +161,7 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: archives
@@ -169,6 +172,8 @@ jobs:
           sha256sum oxideswarm-* > SHA256SUMS
           cat SHA256SUMS
           sha256sum -c SHA256SUMS
+      - name: Self-test ed25519 release signing helper (ephemeral key)
+        run: python3 scripts/sign_release_checksums.py --self-test
       # One signed SLSA build provenance attestation whose subjects are all archives. A pull request
       # from a fork gets no id-token, so the step is skipped there.
       - name: Attest build provenance
@@ -183,10 +188,48 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  # UPD-1 (design 0118, Q109/Q111): signs SHA256SUMS into SHA256SUMS.sig on pushed `v*` tags only,
+  # gated behind the owner-approved `release-signing` GitHub Actions environment so no pull request
+  # or non-tag push can ever access `RELEASE_SIGNING_ED25519_KEY`. Cross-checks the generated
+  # signature against `RELEASE_SIGNING_PUBLIC_KEY` in `crates/cli/src/update/verify.rs` before
+  # `publish` creates the GitHub Release (fails closed once the public key is provisioned; skips
+  # cleanly while the placeholder `[0u8; 32]` sentinel is still present).
+  sign:
+    name: Sign SHA256SUMS (ed25519)
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: checksums
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release-signing
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: SHA256SUMS
+          path: archives
+      - name: Sign SHA256SUMS with RELEASE_SIGNING_ED25519_KEY
+        env:
+          RELEASE_SIGNING_ED25519_KEY: ${{ secrets.RELEASE_SIGNING_ED25519_KEY }}
+        run: |
+          python3 scripts/sign_release_checksums.py sign \
+            --sums archives/SHA256SUMS \
+            --out archives/SHA256SUMS.sig \
+            --verify-source crates/cli/src/update/verify.rs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: SHA256SUMS.sig
+          path: archives/SHA256SUMS.sig
+          # Safe only while RELEASE_SIGNING_PUBLIC_KEY is [0u8; 32]; once configured, the sign
+          # step above fails closed with exit 21 if SHA256SUMS.sig was not written and verified.
+          if-no-files-found: ignore
+          retention-days: 14
+
   publish:
     name: GitHub release
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [build, checksums]
+    needs: [build, checksums, sign]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
