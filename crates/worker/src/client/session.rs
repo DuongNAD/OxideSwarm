@@ -487,6 +487,7 @@ impl WorkerClient {
         let battery_probe = self.battery_probe.clone();
         let metered_probe = Arc::clone(&self.metered_probe);
         let cpu_probe = self.cpu_probe.clone();
+        let keep_awake = Arc::clone(&self.keep_awake);
         let interval = self
             .config
             .limit_eval_interval
@@ -520,6 +521,8 @@ impl WorkerClient {
             let mut last_battery_poll: Option<tokio::time::Instant> = None;
             let mut last_metered_poll: Option<tokio::time::Instant> = None;
             let mut last_cpu_poll: Option<tokio::time::Instant> = None;
+            let mut last_keep_awake_poll: Option<tokio::time::Instant> = None;
+            let mut keep_awake_inflight: Option<tokio::task::JoinHandle<()>> = None;
             let mut tick = tokio::time::interval(step_interval);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -573,6 +576,20 @@ impl WorkerClient {
                             notify.notify_one();
                         }));
                     }
+                }
+
+                if lim.keep_awake
+                    && keep_awake_inflight
+                        .as_ref()
+                        .is_none_or(tokio::task::JoinHandle::is_finished)
+                    && last_keep_awake_poll.is_none_or(|t| now_tokio.duration_since(t) >= interval)
+                {
+                    last_keep_awake_poll = Some(now_tokio);
+                    let ka = Arc::clone(&keep_awake);
+                    keep_awake_inflight = Some(tokio::spawn(async move {
+                        let _ =
+                            tokio::task::spawn_blocking(move || ka.refresh_power_source()).await;
+                    }));
                 }
 
                 if need_metered
@@ -717,6 +734,9 @@ impl WorkerClient {
             if let Some(h) = cpu_inflight.take() {
                 h.abort();
             }
+            if let Some(h) = keep_awake_inflight.take() {
+                h.abort();
+            }
             if let Some(handle) = persist_inflight.take() {
                 let _ = handle.await;
             }
@@ -741,6 +761,9 @@ impl WorkerClient {
         let prev_needs = self.limits_probe_needs();
         if sync_from_control {
             let latest = crate::limits::WorkerLimits::from_control_config(&self.control.limits());
+            let ka = Arc::clone(&self.keep_awake);
+            let ka_enabled = latest.keep_awake;
+            let _ = tokio::task::spawn_blocking(move || ka.set_enabled(ka_enabled)).await;
             if let Ok(mut eval) = self.limits_evaluator.lock() {
                 if let Err(err) = eval.update_limits(latest) {
                     warn!(error = %err, "Failed to apply updated contributor limits");
@@ -1171,6 +1194,7 @@ impl WorkerClient {
             }
             EstablishSelect::PreSleep(ack) => {
                 info!(worker_id = %self.worker_id, "System sleep notice received while connecting to Master; pausing until wake");
+                self.keep_awake.set_suspended(true);
                 self.resume_deadline = None;
                 let _ = tokio::time::timeout(
                     crate::power::PRESLEEP_DRAIN_BUDGET,
@@ -1270,6 +1294,7 @@ impl WorkerClient {
                             HandshakeSelect::Finished(Err(e)) => Err(e),
                             HandshakeSelect::PreSleep(ack) => {
                                 info!(worker_id = %self.worker_id, "System sleep notice received during P2P handshake; pausing until wake");
+                                self.keep_awake.set_suspended(true);
                                 self.resume_deadline = None;
                                 let _ = tokio::time::timeout(
                                     crate::power::PRESLEEP_DRAIN_BUDGET,
@@ -1383,6 +1408,7 @@ impl WorkerClient {
             }
             HandshakeSelect::PreSleep(ack) => {
                 info!(worker_id = %self.worker_id, "System sleep notice received during handshake; pausing until wake");
+                self.keep_awake.set_suspended(true);
                 self.resume_deadline = None;
                 let _ = tokio::time::timeout(
                     crate::power::PRESLEEP_DRAIN_BUDGET,
@@ -1943,6 +1969,7 @@ impl WorkerClient {
                         crate::power::SystemPowerEvent::WillSleep { ack } => {
                             let hard_deadline = tokio::time::Instant::now()
                                 + crate::power::PRESLEEP_ACK_HARD_DEADLINE;
+                            self.keep_awake.set_suspended(true);
                             info!(
                                 worker_id = %worker_id,
                                 "System sleep notice received; draining active tasks and notifying Master"
@@ -1976,6 +2003,8 @@ impl WorkerClient {
                                 "System wake notice received during active session; dropping stale connection to reconnect immediately"
                             );
                             self.host_sleeping = false;
+                            let ka = Arc::clone(&self.keep_awake);
+                            drop(tokio::task::spawn_blocking(move || ka.set_suspended(false)));
                             self.power_wake_reconnect_pending
                                 .store(true, Ordering::Release);
                             break Err(GridError::ConnectionClosed);
@@ -1986,6 +2015,8 @@ impl WorkerClient {
                                 "System sleep cancelled while session is active; continuing"
                             );
                             self.host_sleeping = false;
+                            let ka = Arc::clone(&self.keep_awake);
+                            drop(tokio::task::spawn_blocking(move || ka.set_suspended(false)));
                         }
                     }
                 }

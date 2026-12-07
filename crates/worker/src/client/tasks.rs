@@ -278,11 +278,13 @@ pub(super) async fn remove_active(table: &ActiveTaskTable, task_id: TaskId, atte
     }
 }
 
-/// RAII guard ensuring active task counter is decremented, output pins are released, and table entry is pruned on completion or abort.
+/// RAII guard ensuring active task counter is decremented, keep-awake assertion is updated,
+/// output pins are released, and table entry is pruned on completion or abort.
 pub(super) struct ActiveTaskGuard {
     pub(super) task_id: TaskId,
     pub(super) attempt: u64,
     pub(super) heartbeat_tracker: Arc<HeartbeatTracker>,
+    pub(super) keep_awake: Arc<crate::power::KeepAwakeController>,
     pub(super) active_task_table: ActiveTaskTable,
     pub(super) runner: Option<Arc<TaskRunner>>,
     pub(super) _permit: OwnedSemaphorePermit,
@@ -291,6 +293,8 @@ pub(super) struct ActiveTaskGuard {
 impl Drop for ActiveTaskGuard {
     fn drop(&mut self) {
         self.heartbeat_tracker.decrement_active_tasks();
+        self.keep_awake
+            .sync_active_tasks(&self.heartbeat_tracker.active_tasks, false);
         if let Some(ref runner) = self.runner {
             runner.release_task_outputs(self.task_id);
         }
@@ -601,6 +605,7 @@ impl WorkerClient {
         let suppress_result = Arc::new(AtomicBool::new(false));
 
         let tracker = Arc::clone(&self.heartbeat_tracker);
+        let keep_awake = Arc::clone(&self.keep_awake);
         let table = Arc::clone(&self.active_task_table);
         let semaphore = Arc::clone(&self.concurrency_semaphore);
         let runner = Arc::clone(&self.runner);
@@ -671,12 +676,22 @@ impl WorkerClient {
                 task_id,
                 attempt,
                 heartbeat_tracker: Arc::clone(&tracker),
+                keep_awake: Arc::clone(&keep_awake),
                 active_task_table: Arc::clone(&table),
                 runner: Some(Arc::clone(&runner)),
                 _permit: permit,
             };
 
             tracker.increment_active_tasks();
+            let ka = Arc::clone(&keep_awake);
+            let active_counter = Arc::clone(&tracker.active_tasks);
+            // Probe power source & acquire keep-awake asynchronously on the blocking pool so task
+            // startup and `TaskProgress::Running` never wait on an OS power probe (`pmset`/WMI).
+            // `sync_active_tasks` re-reads the live atomic counter under lock, so a fast finish or
+            // cancel before the probe completes can never leak keep-awake while idle.
+            drop(tokio::task::spawn_blocking(move || {
+                ka.sync_active_tasks(&active_counter, true);
+            }));
             control.record_task_started();
 
             let progress = WorkerMessage::TaskProgress {

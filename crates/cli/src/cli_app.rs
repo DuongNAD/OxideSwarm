@@ -645,6 +645,20 @@ pub struct WorkerArgs {
 
     #[arg(
         long,
+        conflicts_with = "no_keep_awake",
+        help = "Keep the machine awake while tasks run on mains power (default on; never on battery; env RUSTY_GRID_KEEP_AWAKE)"
+    )]
+    pub keep_awake: bool,
+
+    #[arg(
+        long,
+        conflicts_with = "keep_awake",
+        help = "Disable keep-awake-while-working so idle sleep is never suppressed during tasks (env RUSTY_GRID_KEEP_AWAKE=false)"
+    )]
+    pub no_keep_awake: bool,
+
+    #[arg(
+        long,
         value_name = "PCT",
         help = "Hold new tasks while 30 s average host CPU % exceeds PCT (1..=100; env RUSTY_GRID_LOCAL_MAX_CPU_PCT)"
     )]
