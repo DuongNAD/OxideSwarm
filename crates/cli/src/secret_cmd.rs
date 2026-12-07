@@ -1485,3 +1485,456 @@ mod tests {
         assert!(err.contains("--insecure"), "{err}");
     }
 }
+
+#[cfg(test)]
+mod v11_security_error_path_tests {
+    use super::*;
+    use crate::config::{MasterFileConfig, WorkerFileConfig};
+    use std::collections::HashMap;
+
+    const HEX_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const HEX_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const HEX_C: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    const HEX_D: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+
+    fn env_of(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        move |name| map.get(name).cloned()
+    }
+
+    #[test]
+    fn resolve_master_key_with_rejects_blank_and_malformed_sources_without_fallthrough() {
+        let opts = SecretOpts::default();
+        let valid_cfg = ConfigFile {
+            master_key: Some(HEX_C.into()),
+            ..Default::default()
+        };
+        let valid_env = env_of(&[(ENV_MASTER_KEY, HEX_B)]);
+        let empty_env = env_of(&[]);
+
+        // Blank `--master-key` must fail closed and never fall through to env/config.
+        for blank in ["", "   \t "] {
+            let err = opts
+                .resolve_master_key_with(
+                    Some(blank),
+                    Some(&valid_cfg),
+                    SecretSection::Worker,
+                    &valid_env,
+                )
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("--master-key is set but empty"),
+                "{err}"
+            );
+        }
+
+        // Malformed `--master-key` must fail closed and never fall through to env/config.
+        let err = opts
+            .resolve_master_key_with(
+                Some("not-hex"),
+                Some(&valid_cfg),
+                SecretSection::Worker,
+                &valid_env,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("--master-key:"), "{err}");
+
+        // Blank `RUSTY_GRID_MASTER_KEY` must fail closed and never fall through to config.
+        let blank_env = env_of(&[(ENV_MASTER_KEY, "   \t ")]);
+        let err = opts
+            .resolve_master_key_with(None, Some(&valid_cfg), SecretSection::Worker, &blank_env)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(&format!("{ENV_MASTER_KEY} is set but empty")),
+            "{err}"
+        );
+
+        // Malformed `RUSTY_GRID_MASTER_KEY` must fail closed and never fall through to config.
+        let bad_env = env_of(&[(ENV_MASTER_KEY, "zzzz")]);
+        let err = opts
+            .resolve_master_key_with(None, Some(&valid_cfg), SecretSection::Worker, &bad_env)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains(&format!("{ENV_MASTER_KEY}:")),
+            "{err}"
+        );
+
+        // Malformed top-level and section config `master_key` report the config key name.
+        for bad_cfg in [
+            ConfigFile {
+                master_key: Some("short".into()),
+                ..Default::default()
+            },
+            ConfigFile {
+                master_key: Some(HEX_C.into()),
+                worker: Some(WorkerFileConfig {
+                    master_key: Some("bad-section-key".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ] {
+            let err = opts
+                .resolve_master_key_with(None, Some(&bad_cfg), SecretSection::Worker, &empty_env)
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("config file key 'master_key':"),
+                "{err}"
+            );
+        }
+
+        // Blank section `master_key` is treated as unset by `ConfigFile` and falls back to the
+        // top-level `master_key`.
+        let blank_section_cfg = ConfigFile {
+            master_key: Some(HEX_C.into()),
+            worker: Some(WorkerFileConfig {
+                master_key: Some("   ".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            opts.resolve_master_key_with(
+                None,
+                Some(&blank_section_cfg),
+                SecretSection::Worker,
+                &empty_env,
+            )
+            .unwrap(),
+            Some(PublicKey::from_hex(HEX_C).unwrap())
+        );
+
+        // Valid hex padded with surrounding whitespace trims cleanly for both flag and env.
+        assert_eq!(
+            opts.resolve_master_key_with(
+                Some(&format!("  {HEX_A}\n")),
+                None,
+                SecretSection::Submit,
+                &empty_env,
+            )
+            .unwrap(),
+            Some(PublicKey::from_hex(HEX_A).unwrap())
+        );
+        let padded_env = env_of(&[(ENV_MASTER_KEY, &format!("\t{HEX_B} "))]);
+        assert_eq!(
+            opts.resolve_master_key_with(None, None, SecretSection::Submit, &padded_env)
+                .unwrap(),
+            Some(PublicKey::from_hex(HEX_B).unwrap())
+        );
+    }
+
+    #[test]
+    fn build_join_token_rejects_missing_wildcard_port_zero_and_unreadable_ticket_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = ClusterSecret::from_hex(HEX_A).unwrap();
+        let empty_args = JoinTokenArgs {
+            master: None,
+            p2p_ticket: None,
+            p2p_ticket_file: None,
+        };
+
+        // 1. Neither address nor ticket -> refused.
+        let err = build_join_token(&empty_args, secret.clone(), None).unwrap_err();
+        assert!(
+            err.to_string().contains("no address to put in the token"),
+            "{err}"
+        );
+
+        // 2. Unspecified wildcard / port-0 / unparseable `[master] listen` must never be emitted.
+        for bad_listen in ["0.0.0.0:8088", "[::]:8088", "192.168.1.5:0", "not-a-socket"] {
+            let cfg = ConfigFile {
+                master: Some(MasterFileConfig {
+                    listen: Some(bad_listen.into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let err = build_join_token(&empty_args, secret.clone(), Some(&cfg)).unwrap_err();
+            assert!(
+                err.to_string().contains("no address to put in the token"),
+                "{bad_listen}: {err}"
+            );
+        }
+
+        // 3. Explicit `--p2p-ticket-file` that cannot be read fails closed even with `--master`.
+        let missing_ticket = dir.path().join("missing.ticket");
+        let args = JoinTokenArgs {
+            master: Some("192.168.1.5:8088".into()),
+            p2p_ticket: None,
+            p2p_ticket_file: Some(missing_ticket.clone()),
+        };
+        let err = build_join_token(&args, secret.clone(), None).unwrap_err();
+        assert!(
+            err.to_string().contains("cannot read P2P ticket file"),
+            "{err}"
+        );
+
+        // 4. Blank `--p2p-ticket` or blank ticket file are ignored -> refused without `--master`.
+        let blank_ticket_file = dir.path().join("blank.ticket");
+        std::fs::write(&blank_ticket_file, "   \r\n\t ").unwrap();
+        for blank_args in [
+            JoinTokenArgs {
+                master: None,
+                p2p_ticket: Some("   ".into()),
+                p2p_ticket_file: None,
+            },
+            JoinTokenArgs {
+                master: None,
+                p2p_ticket: None,
+                p2p_ticket_file: Some(blank_ticket_file),
+            },
+        ] {
+            let err = build_join_token(&blank_args, secret.clone(), None).unwrap_err();
+            assert!(
+                err.to_string().contains("no address to put in the token"),
+                "{err}"
+            );
+        }
+
+        // 5. Precedence and normalization: `--master` normalizes default port, `--p2p-ticket` beats
+        // `--p2p-ticket-file` beats `[master] p2p_ticket_file`, and `[master] listen` is used when
+        // concrete and non-zero.
+        let arg_ticket_file = dir.path().join("arg.ticket");
+        std::fs::write(&arg_ticket_file, "  arg-file-ticket\n").unwrap();
+        let cfg_ticket_file = dir.path().join("cfg.ticket");
+        std::fs::write(&cfg_ticket_file, "  cfg-file-ticket\n").unwrap();
+        let cfg = ConfigFile {
+            master: Some(MasterFileConfig {
+                listen: Some("192.168.1.5:9090".into()),
+                p2p_ticket_file: Some(cfg_ticket_file.display().to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let from_cfg = build_join_token(&empty_args, secret.clone(), Some(&cfg)).unwrap();
+        assert_eq!(from_cfg.master.as_deref(), Some("192.168.1.5:9090"));
+        assert_eq!(from_cfg.ticket.as_deref(), Some("cfg-file-ticket"));
+        assert_eq!(from_cfg.secret, secret);
+
+        let from_file = build_join_token(
+            &JoinTokenArgs {
+                master: Some("192.168.1.9".into()),
+                p2p_ticket: None,
+                p2p_ticket_file: Some(arg_ticket_file.clone()),
+            },
+            secret.clone(),
+            Some(&cfg),
+        )
+        .unwrap();
+        assert_eq!(from_file.master.as_deref(), Some("192.168.1.9:8088"));
+        assert_eq!(from_file.ticket.as_deref(), Some("arg-file-ticket"));
+
+        let from_inline = build_join_token(
+            &JoinTokenArgs {
+                master: Some("  ".into()),
+                p2p_ticket: Some("  inline-ticket  ".into()),
+                p2p_ticket_file: Some(arg_ticket_file),
+            },
+            secret.clone(),
+            Some(&cfg),
+        )
+        .unwrap();
+        assert_eq!(from_inline.master, None);
+        assert_eq!(from_inline.ticket.as_deref(), Some("inline-ticket"));
+
+        // Unreadable config `p2p_ticket_file` falls back when a concrete listen addr is present.
+        let cfg_missing_ticket = ConfigFile {
+            master: Some(MasterFileConfig {
+                listen: Some("10.0.0.5:8088".into()),
+                p2p_ticket_file: Some(missing_ticket.display().to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let fallback = build_join_token(&empty_args, secret, Some(&cfg_missing_ticket)).unwrap();
+        assert_eq!(fallback.master.as_deref(), Some("10.0.0.5:8088"));
+        assert_eq!(fallback.ticket, None);
+    }
+
+    #[test]
+    fn decide_peer_credential_and_decide_master_secret_cover_v3_p2p_and_race_error_paths() {
+        let node_ticket = format!("node1{}", "a".repeat(40));
+        let json_ticket = r#"{"node_id":"abc"}"#;
+
+        // 1. OXS-AUTH v3 credential (`has_credential = true`) authenticates remote/auto/P2P peers.
+        for addr in [
+            "10.0.0.7:8088",
+            "auto",
+            "",
+            node_ticket.as_str(),
+            json_ticket,
+        ] {
+            assert_eq!(
+                decide_peer_credential(true, addr, false, false, PeerRole::Client).unwrap(),
+                PeerSecretOutcome::Authenticated
+            );
+        }
+
+        // 2. Inline P2P ticket strings in `master_addr` trigger P2P fail-closed refusal even when
+        // `via_p2p_ticket` is `false`.
+        for ticket in [node_ticket.as_str(), json_ticket] {
+            let err =
+                decide_peer_credential(false, ticket, false, false, PeerRole::Worker).unwrap_err();
+            assert!(matches!(err, GridError::AuthRequired(_)), "{err:?}");
+            assert_eq!(err.exit_code(), i32::from(AUTH_EXIT_CODE));
+            assert!(err.to_string().contains("P2P ticket"), "{err}");
+        }
+
+        // 3. `decide_master_secret` race branch: if `default_path` already holds a valid secret on
+        // disk when exposed, it returns `Configured` without overwriting the existing secret.
+        let dir = tempfile::tempdir().unwrap();
+        let existing_path = dir.path().join("cluster.secret");
+        let existing_secret = ClusterSecret::from_hex(HEX_D).unwrap();
+        existing_secret.save_file(&existing_path, false).unwrap();
+        let out = decide_master_secret(None, true, false, Some(existing_path.clone())).unwrap();
+        assert!(matches!(out, MasterSecretOutcome::Configured(ref s) if s == &existing_secret));
+        assert_eq!(
+            ClusterSecret::load_file(&existing_path).unwrap(),
+            existing_secret
+        );
+
+        // 4. `decide_master_secret` never overwrites a corrupt existing file at `default_path`.
+        let corrupt_path = dir.path().join("corrupt.secret");
+        std::fs::write(&corrupt_path, "not-valid-hex\n").unwrap();
+        assert!(decide_master_secret(None, true, false, Some(corrupt_path.clone())).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&corrupt_path).unwrap(),
+            "not-valid-hex\n"
+        );
+    }
+
+    #[test]
+    fn resolve_with_config_secret_file_errors_protect_sections_and_announce_master() {
+        let dir = tempfile::tempdir().unwrap();
+        let default_file = dir.path().join("default.secret");
+        std::fs::write(&default_file, format!("{HEX_A}\n")).unwrap();
+        let none = SecretOpts::default();
+
+        // 1. Missing config `secret_file` explains how to create it and does not fall through.
+        let missing = dir.path().join("missing-cfg.secret");
+        let cfg_missing = ConfigFile {
+            secret_file: Some(missing.display().to_string()),
+            ..Default::default()
+        };
+        let err = none
+            .resolve_with(
+                Some(&cfg_missing),
+                SecretSection::Worker,
+                env_of(&[]),
+                Some(default_file.clone()),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("does not exist"), "{err}");
+        assert!(err.contains("oxideswarm secret generate --out"), "{err}");
+
+        // 2. Corrupt config `secret_file` returns parse error (not "does not exist") without
+        // falling through to `default_file`.
+        let corrupt = dir.path().join("corrupt-cfg.secret");
+        std::fs::write(&corrupt, "bad-hex-value\n").unwrap();
+        let cfg_corrupt = ConfigFile {
+            worker: Some(WorkerFileConfig {
+                secret_file: Some(corrupt.display().to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let err = none
+            .resolve_with(
+                Some(&cfg_corrupt),
+                SecretSection::Worker,
+                env_of(&[]),
+                Some(default_file.clone()),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("does not exist"), "{err}");
+
+        // 3. Config `secret_file` with surrounding whitespace trims and loads cleanly.
+        let valid_cfg_file = dir.path().join("valid-cfg.secret");
+        std::fs::write(&valid_cfg_file, format!("{HEX_B}\n")).unwrap();
+        let cfg_padded = ConfigFile {
+            master: Some(MasterFileConfig {
+                secret_file: Some(format!("  {}  ", valid_cfg_file.display())),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            none.resolve_with(
+                Some(&cfg_padded),
+                SecretSection::Master,
+                env_of(&[]),
+                Some(default_file),
+            )
+            .unwrap(),
+            Some(ClusterSecret::from_hex(HEX_B).unwrap())
+        );
+
+        // 4. `secret_files_to_protect` collects both `[worker]` and `[master]` `secret_file` keys,
+        // ignores whitespace-only `ENV_SECRET_FILE`, and deduplicates entries.
+        let sec_cfg = ConfigFile {
+            worker: Some(WorkerFileConfig {
+                secret_file: Some("  /x/worker.secret  ".into()),
+                ..Default::default()
+            }),
+            master: Some(MasterFileConfig {
+                secret_file: Some("/x/master.secret".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let opts = SecretOpts {
+            value: None,
+            file: Some(PathBuf::from("/x/worker.secret")),
+        };
+        let protected =
+            secret_files_to_protect(&opts, Some(&sec_cfg), env_of(&[(ENV_SECRET_FILE, "   ")]));
+        assert!(protected.contains(&PathBuf::from("/x/worker.secret")));
+        assert!(protected.contains(&PathBuf::from("/x/master.secret")));
+        assert_eq!(
+            protected
+                .iter()
+                .filter(|p| *p == Path::new("/x/worker.secret"))
+                .count(),
+            1,
+            "duplicate secret paths must be deduplicated"
+        );
+        assert!(
+            !protected.contains(&PathBuf::from("   ")),
+            "whitespace-only ENV_SECRET_FILE must not be added"
+        );
+
+        // 5. `announce_master_secret` covers all outcomes without panicking.
+        let secret = ClusterSecret::from_hex(HEX_C).unwrap();
+        announce_master_secret(
+            &MasterSecretOutcome::Configured(secret.clone()),
+            "0.0.0.0:8088",
+            false,
+        );
+        announce_master_secret(
+            &MasterSecretOutcome::Configured(secret.clone()),
+            "0.0.0.0:8088",
+            true,
+        );
+        announce_master_secret(
+            &MasterSecretOutcome::Generated {
+                secret,
+                path: dir.path().join("gen.secret"),
+            },
+            "0.0.0.0:8088",
+            false,
+        );
+        announce_master_secret(
+            &MasterSecretOutcome::OpenLoopbackOnly,
+            "127.0.0.1:8088",
+            false,
+        );
+        announce_master_secret(&MasterSecretOutcome::OpenInsecure, "0.0.0.0:8088", true);
+    }
+}
