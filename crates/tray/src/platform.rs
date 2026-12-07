@@ -687,6 +687,7 @@ mod native_ui {
     const ID_FULLSCREEN_PAUSE: &str = "limit_fullscreen_pause";
     const ID_PAUSE_BATTERY: &str = "limit_battery";
     const ID_PAUSE_METERED: &str = "limit_metered";
+    const ID_KEEP_AWAKE: &str = "limit_keep_awake";
     const ID_OPEN_DASHBOARD: &str = "open_dashboard";
     const ID_OPEN_LOGS: &str = "open_logs";
     const ID_JOIN_USB: &str = "join_usb_kit";
@@ -723,6 +724,7 @@ mod native_ui {
         pause_battery: CheckMenuItem,
         pause_metered: CheckMenuItem,
         limit_choices: Vec<(&'static str, CheckMenuItem)>,
+        keep_awake: CheckMenuItem,
         open_dashboard: MenuItem,
         join_usb: MenuItem,
         #[cfg(target_os = "macos")]
@@ -778,6 +780,13 @@ mod native_ui {
             "Pause on metered network",
             initial.limits_enabled,
             initial.limits.no_tasks_on_metered == Some(true),
+            None,
+        );
+        let keep_awake = CheckMenuItem::with_id(
+            ID_KEEP_AWAKE,
+            "Keep awake while working",
+            initial.limits_enabled,
+            initial.limits.keep_awake,
             None,
         );
 
@@ -921,6 +930,7 @@ mod native_ui {
                 &sep_limits,
                 &pause_battery,
                 &pause_metered,
+                &keep_awake,
                 &cpu_menu,
                 &hours_menu,
                 &cap_menu,
@@ -992,6 +1002,7 @@ mod native_ui {
                 pause_battery,
                 pause_metered,
                 limit_choices,
+                keep_awake,
                 open_dashboard,
                 join_usb,
                 #[cfg(target_os = "macos")]
@@ -1037,6 +1048,8 @@ mod native_ui {
             item.set_enabled(view.limits_enabled);
             item.set_checked(limit_choice_is_checked(choice_id, &view.limits));
         }
+        handles.keep_awake.set_enabled(view.limits_enabled);
+        handles.keep_awake.set_checked(view.limits.keep_awake);
         handles
             .open_dashboard
             .set_enabled(view.dashboard_url.is_some());
@@ -1068,7 +1081,7 @@ mod native_ui {
         }
     }
 
-    fn map_menu_event(id: &str, current: &MenuViewModel) -> Option<TrayCommand> {
+    pub(super) fn map_menu_event(id: &str, current: &MenuViewModel) -> Option<TrayCommand> {
         match id {
             ID_PAUSE_1H => Some(TrayCommand::PauseFor1h),
             ID_PAUSE_INDEF => Some(TrayCommand::PauseUntilResume),
@@ -1095,6 +1108,15 @@ mod native_ui {
             ID_PAUSE_METERED => Some(TrayCommand::SetLimit {
                 key: "no_tasks_on_metered".to_string(),
                 value: if current.limits.no_tasks_on_metered == Some(true) {
+                    "false"
+                } else {
+                    "true"
+                }
+                .to_string(),
+            }),
+            ID_KEEP_AWAKE => Some(TrayCommand::SetLimit {
+                key: "keep_awake".to_string(),
+                value: if current.limits.keep_awake {
                     "false"
                 } else {
                     "true"
@@ -1292,6 +1314,34 @@ mod tests {
         )
         .await
         .expect("backend loop exits promptly on Quit");
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[test]
+    fn tray_keep_awake_menu_item_defaults_on_and_toggles_limit() {
+        let mut view = derive_view(
+            &ControlPollState::Pending,
+            &SupervisorPhase::Starting,
+            true,
+            false,
+        );
+        assert!(view.limits.keep_awake, "PWR-4 Q115: keep_awake defaults on");
+        assert_eq!(
+            native_ui::map_menu_event("limit_keep_awake", &view),
+            Some(TrayCommand::SetLimit {
+                key: "keep_awake".to_string(),
+                value: "false".to_string(),
+            })
+        );
+
+        view.limits.keep_awake = false;
+        assert_eq!(
+            native_ui::map_menu_event("limit_keep_awake", &view),
+            Some(TrayCommand::SetLimit {
+                key: "keep_awake".to_string(),
+                value: "true".to_string(),
+            })
+        );
     }
 
     #[cfg(unix)]

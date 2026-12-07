@@ -13,11 +13,18 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 
+mod keep_awake;
+
 // LV-4: Windows `PowerRegisterSuspendResumeNotification` / `PowerUnregisterSuspendResumeNotification`
-// FFI callback registration and teardown.
+// and `SetThreadExecutionState` / `GetSystemPowerStatus` FFI calls.
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod windows;
+
+pub use keep_awake::{
+    classify_windows_power_source, KeepAwakeBackend, KeepAwakeController, NoopKeepAwakeBackend,
+    PowerSource, PowerSourceProbe, SystemPowerSourceProbe,
+};
 
 /// Static disconnect reason sent in `WorkerMessage::Disconnecting` before system sleep.
 /// No host power-plan details, battery serial numbers, or user activity data cross the wire.

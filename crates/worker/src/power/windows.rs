@@ -12,13 +12,16 @@ use tokio::sync::mpsc;
 use tracing::{debug, warn};
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HANDLE};
 use windows_sys::Win32::System::Power::{
-    PowerRegisterSuspendResumeNotification, PowerUnregisterSuspendResumeNotification,
-    DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, HPOWERNOTIFY,
+    GetSystemPowerStatus, PowerRegisterSuspendResumeNotification,
+    PowerUnregisterSuspendResumeNotification, SetThreadExecutionState,
+    DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, ES_CONTINUOUS, ES_SYSTEM_REQUIRED, HPOWERNOTIFY,
+    SYSTEM_POWER_STATUS,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DEVICE_NOTIFY_CALLBACK, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND,
 };
 
+use super::keep_awake::{classify_windows_power_source, KeepAwakeBackend, PowerSource};
 use super::{PowerAckGuard, ResumeDeduplicator, SystemPowerEvent, RESUME_DEDUP_WINDOW};
 
 /// Bounded wait inside the Win32 `DEVICE_NOTIFY_CALLBACK_ROUTINE` on `PBT_APMSUSPEND`
@@ -186,9 +189,120 @@ impl Drop for WindowsPowerListener {
     }
 }
 
+/// Queries Windows AC/battery state for `PWR-4` keep-awake gating (`GetSystemPowerStatus`).
+pub(super) fn query_windows_power_source() -> PowerSource {
+    // SAFETY: `SYSTEM_POWER_STATUS` is plain integer data safe to zero-initialize before passing
+    // its pointer to Win32 `GetSystemPowerStatus`.
+    let mut status: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
+    // SAFETY: `status` points to valid initialized stack storage.
+    let ok = unsafe { GetSystemPowerStatus(&mut status) };
+    if ok == 0 {
+        return PowerSource::Unknown;
+    }
+    classify_windows_power_source(status.ACLineStatus, status.BatteryFlag)
+}
+
+type KeepAwakeCommand = (bool, std::sync::mpsc::SyncSender<Result<(), String>>);
+
+/// Windows idle-sleep assertion backend (`design 0121` D5, `PWR-4`).
+///
+/// Win32 `SetThreadExecutionState` is thread-affine: continuous flags remain attached to the OS
+/// thread that set them until that same thread clears them (or exits). Running all calls on a
+/// single dedicated thread guarantees that `ES_CONTINUOUS | ES_SYSTEM_REQUIRED` is always cleared
+/// cleanly on the same thread when tasks finish, on battery switch, on pre-sleep, or in `Drop`.
+///
+/// Never sets `ES_DISPLAY_REQUIRED` or `ES_AWAYMODE_REQUIRED`, never modifies OS power plans or
+/// wake timers (`O-R5`), and never blocks lid-close or user-initiated sleep.
+pub(super) struct WindowsKeepAwakeBackend {
+    tx: Mutex<Option<std::sync::mpsc::SyncSender<KeepAwakeCommand>>>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl WindowsKeepAwakeBackend {
+    pub(super) fn start() -> Result<Self, String> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<KeepAwakeCommand>(8);
+        let thread = std::thread::Builder::new()
+            .name("oxideswarm-keep-awake".to_string())
+            .spawn(move || {
+                let mut currently_active = false;
+                while let Ok((active, reply)) = rx.recv() {
+                    let flags = if active {
+                        ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+                    } else {
+                        ES_CONTINUOUS
+                    };
+                    // SAFETY: `SetThreadExecutionState` is a thread-safe Win32 call taking only
+                    // bitflag values; we exclusively use `ES_CONTINUOUS` and `ES_SYSTEM_REQUIRED`
+                    // (never `ES_DISPLAY_REQUIRED`) on this dedicated thread.
+                    let prev = unsafe { SetThreadExecutionState(flags) };
+                    let res = if prev == 0 {
+                        Err("SetThreadExecutionState returned 0".to_string())
+                    } else {
+                        currently_active = active;
+                        Ok(())
+                    };
+                    let _ = reply.send(res);
+                }
+                if currently_active {
+                    // SAFETY: Clear this thread's continuous execution-state request before exit.
+                    unsafe {
+                        SetThreadExecutionState(ES_CONTINUOUS);
+                    }
+                }
+            })
+            .map_err(|e| format!("failed to spawn keep-awake thread: {e}"))?;
+
+        Ok(Self {
+            tx: Mutex::new(Some(tx)),
+            thread: Mutex::new(Some(thread)),
+        })
+    }
+}
+
+impl KeepAwakeBackend for WindowsKeepAwakeBackend {
+    fn set_active(&self, active: bool) -> Result<(), String> {
+        let tx = {
+            let guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .as_ref()
+                .cloned()
+                .ok_or_else(|| "keep-awake backend has been shut down".to_string())?
+        };
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        tx.send((active, reply_tx))
+            .map_err(|_| "keep-awake thread exited unexpectedly".to_string())?;
+        reply_rx
+            .recv()
+            .map_err(|_| "keep-awake thread dropped reply channel".to_string())?
+    }
+}
+
+impl Drop for WindowsKeepAwakeBackend {
+    fn drop(&mut self) {
+        self.tx.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(handle) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_keep_awake_backend_sets_and_clears_execution_state_cleanly() {
+        let backend = WindowsKeepAwakeBackend::start().expect("keep-awake thread starts");
+        backend
+            .set_active(true)
+            .expect("SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) succeeds");
+        backend
+            .set_active(false)
+            .expect("SetThreadExecutionState(ES_CONTINUOUS) succeeds");
+        // Re-enable and drop directly to verify Drop clears and joins cleanly without hanging.
+        backend.set_active(true).expect("re-enable succeeds");
+        drop(backend);
+    }
 
     #[test]
     fn windows_callback_dispatches_suspend_and_deduplicates_resume() {
