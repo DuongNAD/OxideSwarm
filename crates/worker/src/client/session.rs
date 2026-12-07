@@ -24,7 +24,10 @@ use rusty_grid_core::task::{TaskId, TaskResult};
 
 use crate::backoff::ExponentialBackoff;
 use crate::blob_client::{upload_task_outputs, BlobClient};
-use crate::heartbeat::{current_epoch_secs, spawn_adaptive_heartbeat_task, IoClock, StampedStream};
+use crate::heartbeat::{
+    current_epoch_secs, spawn_adaptive_heartbeat_task, IoClock, StampedStream, WakeDetector,
+    WAKE_JUMP_HEARTBEAT_FACTOR,
+};
 use crate::runner::EXIT_CODE_GENERAL_ERROR;
 
 use super::tasks::BufferedTaskResult;
@@ -1375,6 +1378,8 @@ impl WorkerClient {
 
         let mut dead_after =
             self.dead_peer_timeout(self.current_keepalive_interval(heartbeat_interval));
+        let mut wake_detector = WakeDetector::new(Arc::clone(&self.wake_clock));
+        let mut detected_wake_jump: Option<Duration> = None;
         let mut watchdog = tokio::time::interval(
             (dead_after / 8).clamp(Duration::from_millis(25), Duration::from_secs(1)),
         );
@@ -1588,11 +1593,36 @@ impl WorkerClient {
                     }
                 }
 
-                // Dead-peer watchdog: nothing received for `dead_after` (and no frame upload making
-                // progress) means the Master is gone even though the socket still accepts writes.
+                // Dead-peer watchdog + PWR-2 wake detector:
+                // 1) If wall-clock jumped more than 2x the effective heartbeat interval ahead of
+                //    `Instant`, the host resumed from sleep on a platform whose monotonic clock
+                //    pauses during suspend (macOS/Linux): drop the stale connection and reconnect
+                //    immediately instead of waiting for `dead_after`.
+                // 2) Otherwise, nothing received for `dead_after` (and no frame upload making
+                //    progress) means the Master is gone even though the socket still accepts writes.
                 _ = watchdog.tick() => {
-                    dead_after = dead_after
-                        .max(self.dead_peer_timeout(self.current_keepalive_interval(heartbeat_interval)));
+                    let effective_hb = self.current_keepalive_interval(heartbeat_interval);
+                    if let Some(jump) = wake_detector.observe(effective_hb) {
+                        let threshold = effective_hb.saturating_mul(WAKE_JUMP_HEARTBEAT_FACTOR);
+                        warn!(
+                            worker_id = %worker_id,
+                            wake_jump_secs = jump.as_secs_f32(),
+                            threshold_secs = threshold.as_secs_f32(),
+                            heartbeat_interval_secs = effective_hb.as_secs(),
+                            "Detected system wake from sleep (wall-clock jumped ahead of monotonic clock); dropping stale connection to reconnect immediately"
+                        );
+                        detected_wake_jump = Some(jump);
+                        *self
+                            .pending_wake_jump
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(jump);
+                        self.wake_reconnect_pending.store(true, Ordering::Release);
+                        break Err(GridError::HeartbeatTimeout {
+                            worker_id,
+                            last_seen_secs: jump.as_secs(),
+                        });
+                    }
+                    dead_after = dead_after.max(self.dead_peer_timeout(effective_hb));
                     let silence = session.clock.silence();
                     if silence > dead_after {
                         warn!(
@@ -1834,7 +1864,12 @@ impl WorkerClient {
             }
         };
 
-        let grace = self.effective_resume_grace();
+        // Subtract any detected sleep duration (`PWR-2`) from the session-resume grace window so a
+        // worker waking after the Master already expired its hold window cancels stale runs cleanly
+        // before reconnecting instead of keeping them alive for a full fresh grace window.
+        let grace = self
+            .effective_resume_grace()
+            .saturating_sub(detected_wake_jump.unwrap_or(Duration::ZERO));
         if outcome.is_err()
             && !*shutdown_rx.borrow()
             && current_evacuation_reason().is_none()
@@ -2053,11 +2088,28 @@ impl WorkerClient {
                     })?;
                 }
 
-                info!(
-                    worker_id = %self.worker_id,
-                    heartbeat_interval_secs = interval.as_secs(),
-                    "Worker successfully registered with Master"
-                );
+                let wake_jump = self
+                    .pending_wake_jump
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                if let Some(jump) = wake_jump {
+                    let jump_ms = jump.as_millis().min(u64::MAX as u128).max(1) as u64;
+                    self.last_reported_wake_jump_ms
+                        .store(jump_ms, Ordering::Release);
+                    info!(
+                        worker_id = %self.worker_id,
+                        heartbeat_interval_secs = interval.as_secs(),
+                        wake_jump_secs = jump.as_secs_f32(),
+                        "Worker successfully registered with Master after detected system wake"
+                    );
+                } else {
+                    info!(
+                        worker_id = %self.worker_id,
+                        heartbeat_interval_secs = interval.as_secs(),
+                        "Worker successfully registered with Master"
+                    );
+                }
 
                 Ok(interval)
             }

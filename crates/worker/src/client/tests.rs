@@ -5102,3 +5102,312 @@ async fn bug53_prestart_sandbox_already_exists_is_retryable_worker_refusal() {
         "BUG-53(c): master classify_worker_rejection must classify SandboxError::AlreadyExists as retryable worker refusal"
     );
 }
+
+struct FakeWakeClock {
+    inner: std::sync::Mutex<(std::time::SystemTime, std::time::Instant)>,
+    reads: AtomicUsize,
+    read_notify: tokio::sync::Notify,
+}
+
+impl FakeWakeClock {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: std::sync::Mutex::new((std::time::SystemTime::now(), std::time::Instant::now())),
+            reads: AtomicUsize::new(0),
+            read_notify: tokio::sync::Notify::new(),
+        })
+    }
+
+    fn read_count(&self) -> usize {
+        self.reads.load(Ordering::Acquire)
+    }
+
+    async fn wait_for_reads(&self, min_reads: usize) {
+        while self.reads.load(Ordering::Acquire) < min_reads {
+            let notified = self.read_notify.notified();
+            if self.reads.load(Ordering::Acquire) >= min_reads {
+                break;
+            }
+            notified.await;
+        }
+    }
+
+    fn jump_wall(&self, delta: Duration) {
+        let mut g = self.inner.lock().unwrap();
+        g.0 += delta;
+    }
+}
+
+impl crate::heartbeat::WakeClock for FakeWakeClock {
+    fn now_wall(&self) -> std::time::SystemTime {
+        self.reads.fetch_add(1, Ordering::AcqRel);
+        self.read_notify.notify_waiters();
+        self.inner.lock().unwrap().0
+    }
+
+    fn now_mono(&self) -> std::time::Instant {
+        self.inner.lock().unwrap().1
+    }
+}
+
+#[tokio::test]
+async fn test_pwr2_wake_jump_drops_dead_session_reconnects_immediately_and_records_jump() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let (conn1_reg_tx, conn1_reg_rx) = oneshot::channel::<Uuid>();
+    let (conn2_reg_tx, conn2_reg_rx) = oneshot::channel::<Uuid>();
+    let master_task = tokio::spawn(async move {
+        // Connection 1: accept Register, send RegisterAck(hb=5s -> dead_after=20s), then keep
+        // the TCP socket open and silent (no FIN/RST) like a dead post-sleep link.
+        let (sock1, _) = listener.accept().await.unwrap();
+        let mut t1 = MessageTransport::new(sock1);
+        let wid1 = match t1.recv_msg::<WorkerMessage>().await.unwrap().unwrap() {
+            WorkerMessage::Register { worker_id, .. } => worker_id,
+            other => panic!("expected Register on conn1, got {other:?}"),
+        };
+        t1.send_msg(&MasterMessage::RegisterAck {
+            accepted: true,
+            worker_id: wid1,
+            heartbeat_interval_secs: 5,
+            message: None,
+            protocol_version: PROTOCOL_VERSION_CURRENT,
+            features: ProtocolCapabilities::all_supported(),
+        })
+        .await
+        .unwrap();
+        let _ = conn1_reg_tx.send(wid1);
+
+        // Connection 2: worker must drop the dead socket via PWR-2 WakeDetector and reconnect
+        // immediately despite the 60 s initial backoff configured on the worker.
+        let (sock2, _) = listener.accept().await.unwrap();
+        let mut t2 = MessageTransport::new(sock2);
+        let wid2 = match t2.recv_msg::<WorkerMessage>().await.unwrap().unwrap() {
+            WorkerMessage::Register { worker_id, .. } => worker_id,
+            other => panic!("expected Register on conn2, got {other:?}"),
+        };
+        t2.send_msg(&MasterMessage::RegisterAck {
+            accepted: true,
+            worker_id: wid2,
+            heartbeat_interval_secs: 5,
+            message: None,
+            protocol_version: PROTOCOL_VERSION_CURRENT,
+            features: ProtocolCapabilities::all_supported(),
+        })
+        .await
+        .unwrap();
+        let _ = conn2_reg_tx.send(wid2);
+        // Keep t1 & t2 alive until dropped at end of test.
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        drop((t1, t2));
+    });
+
+    let fake_clock = FakeWakeClock::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut client = WorkerClient::new(
+        WorkerConfig::new(addr.to_string())
+            .with_no_battery(true)
+            .with_no_gpu(true)
+            .with_no_blender(true)
+            .with_no_cuda(true)
+            .with_redirection_portal(false)
+            .with_sandbox_base_dir(tmp.path().join("sb"))
+            .with_session_resume_grace_cap(Some(Duration::ZERO))
+            .with_wake_clock(Some(
+                Arc::clone(&fake_clock) as Arc<dyn crate::heartbeat::WakeClock>
+            )),
+    );
+    // 60 s backoff proves wake reconnect bypassed exponential backoff structurally.
+    client.set_backoff_config(BackoffConfig::new(
+        Duration::from_secs(60),
+        Duration::from_secs(60),
+        2.0,
+        0.0,
+    ));
+    let expected_wid = client.worker_id();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let worker_task = tokio::spawn(async move {
+        let res = client.run(shutdown_rx).await;
+        (res, client.last_wake_jump())
+    });
+
+    let wid1 = tokio::time::timeout(TEST_WAIT_TIMEOUT, conn1_reg_rx)
+        .await
+        .expect("conn1 Register")
+        .unwrap();
+    assert_eq!(wid1, expected_wid);
+    tokio::time::timeout(TEST_WAIT_TIMEOUT, fake_clock.wait_for_reads(1))
+        .await
+        .expect("WakeDetector anchored on conn1");
+
+    // Simulate 25 s system sleep (wall advances 25 s, monotonic stays frozen; > 2 * 5 s = 10 s).
+    fake_clock.jump_wall(Duration::from_secs(25));
+
+    // Must reconnect strictly before dead_after (20 s) and backoff (60 s).
+    let wid2 = tokio::time::timeout(Duration::from_secs(15), conn2_reg_rx)
+        .await
+        .expect("PWR-2 must drop dead session and reconnect immediately without waiting for dead_after or 60 s backoff")
+        .unwrap();
+    assert_eq!(wid2, expected_wid);
+    // Wait until conn2 finishes `perform_handshake` (recording the wake jump) and enters
+    // `run_session` (which calls `WakeDetector::new` -> one more clock read).
+    let reads_before_conn2_session = fake_clock.read_count();
+    tokio::time::timeout(
+        TEST_WAIT_TIMEOUT,
+        fake_clock.wait_for_reads(reads_before_conn2_session + 1),
+    )
+    .await
+    .expect("conn2 entered run_session after RegisterAck");
+
+    let _ = shutdown_tx.send(true);
+    let (run_res, last_jump) = tokio::time::timeout(TEST_WAIT_TIMEOUT, worker_task)
+        .await
+        .expect("worker shutdown")
+        .unwrap();
+    assert!(run_res.is_ok(), "worker run ended with error: {run_res:?}");
+    assert_eq!(
+        last_jump,
+        Some(Duration::from_secs(25)),
+        "next Register must record the detected 25 s wake jump"
+    );
+    master_task.abort();
+}
+
+#[tokio::test]
+async fn test_pwr2_wake_jump_subtracts_sleep_from_session_resume_grace() {
+    // Subcase A (short sleep = 6s < 19s grace): running task is preserved in ResumeSession.
+    // Subcase B (long sleep = 120s > 19s grace): stale task is cancelled before ResumeSession.
+    for (jump_secs, expect_task_preserved) in [(6u64, true), (120u64, false)] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (conn1_ready_tx, conn1_ready_rx) = oneshot::channel::<()>();
+        let (conn2_resume_tx, conn2_resume_rx) = oneshot::channel::<Vec<TaskId>>();
+        let master_task = tokio::spawn(async move {
+            // heartbeat=2s (dead_after=8s, 2*hb=4s); session-resume=30 -> grace = 30 - 8 - 3 = 19s.
+            let sr = master_features::session_resume_feature(30);
+            let ack_msg = Some(master_features::announcement(&[sr.as_str()]));
+            let (sock1, _) = listener.accept().await.unwrap();
+            let mut t1 = MessageTransport::new(sock1);
+            let wid = match t1.recv_msg::<WorkerMessage>().await.unwrap().unwrap() {
+                WorkerMessage::Register { worker_id, .. } => worker_id,
+                other => panic!("expected Register on conn1, got {other:?}"),
+            };
+            t1.send_msg(&MasterMessage::RegisterAck {
+                accepted: true,
+                worker_id: wid,
+                heartbeat_interval_secs: 2,
+                message: ack_msg.clone(),
+                protocol_version: PROTOCOL_VERSION_CURRENT,
+                features: ProtocolCapabilities::all_supported(),
+            })
+            .await
+            .unwrap();
+            match t1.recv_msg::<WorkerMessage>().await.unwrap().unwrap() {
+                WorkerMessage::ResumeSession { .. } => {}
+                other => panic!("expected ResumeSession on conn1, got {other:?}"),
+            }
+            let _ = conn1_ready_tx.send(());
+
+            // Connection 2 after wake jump: read Register + ResumeSession.
+            let (sock2, _) = listener.accept().await.unwrap();
+            let mut t2 = MessageTransport::new(sock2);
+            let _ = t2.recv_msg::<WorkerMessage>().await.unwrap().unwrap();
+            t2.send_msg(&MasterMessage::RegisterAck {
+                accepted: true,
+                worker_id: wid,
+                heartbeat_interval_secs: 2,
+                message: ack_msg,
+                protocol_version: PROTOCOL_VERSION_CURRENT,
+                features: ProtocolCapabilities::all_supported(),
+            })
+            .await
+            .unwrap();
+            let running = match t2.recv_msg::<WorkerMessage>().await.unwrap().unwrap() {
+                WorkerMessage::ResumeSession { running, .. } => running,
+                other => panic!("expected ResumeSession on conn2, got {other:?}"),
+            };
+            let _ = conn2_resume_tx.send(running);
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            drop((t1, t2));
+        });
+
+        let fake_clock = FakeWakeClock::new();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut client = WorkerClient::new(
+            WorkerConfig::new(addr.to_string())
+                .with_no_battery(true)
+                .with_no_gpu(true)
+                .with_no_blender(true)
+                .with_no_cuda(true)
+                .with_redirection_portal(false)
+                .with_sandbox_base_dir(tmp.path().join("sb"))
+                .with_wake_clock(Some(
+                    Arc::clone(&fake_clock) as Arc<dyn crate::heartbeat::WakeClock>
+                )),
+        );
+        client.set_backoff_config(BackoffConfig::new(
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            2.0,
+            0.0,
+        ));
+        let active_table = Arc::clone(client.active_task_table());
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let worker_task = tokio::spawn(async move { client.run(shutdown_rx).await });
+
+        tokio::time::timeout(TEST_WAIT_TIMEOUT, conn1_ready_rx)
+            .await
+            .expect("conn1 ready")
+            .unwrap();
+        tokio::time::timeout(TEST_WAIT_TIMEOUT, fake_clock.wait_for_reads(1))
+            .await
+            .expect("WakeDetector anchored on conn1");
+
+        // Register a mock running task before simulating sleep.
+        let tid = TaskId::new();
+        let (cancel_tx, cancel_rx) = oneshot::channel::<String>();
+        let join = tokio::spawn(async move {
+            let _ = cancel_rx.await;
+        });
+        let abort_handle = join.abort_handle();
+        active_table.write().await.insert(
+            tid,
+            TaskExecutionHandle {
+                task_id: tid,
+                cancel_tx: Some(cancel_tx),
+                abort_handle,
+                child_pid: Arc::new(AtomicU32::new(0)),
+                started_at_epoch_sec: 0,
+                attempt: 1,
+                suppress_result: Arc::new(AtomicBool::new(false)),
+                join: Some(join),
+            },
+        );
+
+        fake_clock.jump_wall(Duration::from_secs(jump_secs));
+
+        let resumed = tokio::time::timeout(Duration::from_secs(15), conn2_resume_rx)
+            .await
+            .expect("conn2 ResumeSession")
+            .unwrap();
+        if expect_task_preserved {
+            assert_eq!(
+                resumed,
+                vec![tid],
+                "short sleep ({jump_secs}s < 19s grace) must keep running task for ResumeSession"
+            );
+        } else {
+            assert!(
+                resumed.is_empty(),
+                "long sleep ({jump_secs}s > 19s grace) must cancel stale task before reconnect, got {resumed:?}"
+            );
+        }
+
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(TEST_WAIT_TIMEOUT, worker_task).await;
+        master_task.abort();
+    }
+}
