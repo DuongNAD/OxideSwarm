@@ -685,9 +685,13 @@ impl WorkerClient {
             tracker.increment_active_tasks();
             let ka = Arc::clone(&keep_awake);
             let active_counter = Arc::clone(&tracker.active_tasks);
-            let _ =
-                tokio::task::spawn_blocking(move || ka.sync_active_tasks(&active_counter, true))
-                    .await;
+            // Probe power source & acquire keep-awake asynchronously on the blocking pool so task
+            // startup and `TaskProgress::Running` never wait on an OS power probe (`pmset`/WMI).
+            // `sync_active_tasks` re-reads the live atomic counter under lock, so a fast finish or
+            // cancel before the probe completes can never leak keep-awake while idle.
+            drop(tokio::task::spawn_blocking(move || {
+                ka.sync_active_tasks(&active_counter, true);
+            }));
             control.record_task_started();
 
             let progress = WorkerMessage::TaskProgress {

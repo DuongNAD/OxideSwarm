@@ -1074,26 +1074,33 @@ fn process_alive(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
-/// Waits for the `Running` progress message of `task_id`.
-async fn wait_running(rx: &mut mpsc::Receiver<WorkerMessage>, task_id: TaskId) {
+/// Waits for the `Running` progress message of every task in `task_ids`, regardless of arrival
+/// order.
+async fn wait_all_running(rx: &mut mpsc::Receiver<WorkerMessage>, task_ids: &[TaskId]) {
+    let mut remaining: std::collections::HashSet<TaskId> = task_ids.iter().copied().collect();
     let deadline = tokio::time::Instant::now() + TEST_WAIT_TIMEOUT;
     let mut seen = Vec::new();
-    loop {
+    while !remaining.is_empty() {
         match tokio::time::timeout_at(deadline, rx.recv()).await {
             Ok(Some(WorkerMessage::TaskProgress {
                 task_id: id,
                 status: TaskStatus::Running,
                 ..
-            })) if id == task_id => return,
+            })) if remaining.remove(&id) => {}
             Ok(Some(msg)) => seen.push(msg.variant_name()),
             Ok(None) => panic!(
-                "worker channel closed while waiting for task {task_id} Running progress (seen: {seen:?})"
+                "worker channel closed while waiting for tasks {remaining:?} Running progress (seen: {seen:?})"
             ),
             Err(_) => panic!(
-                "waited up to {TEST_WAIT_TIMEOUT:?} for task {task_id} to report Running (seen: {seen:?})"
+                "waited up to {TEST_WAIT_TIMEOUT:?} for tasks {remaining:?} to report Running (seen: {seen:?})"
             ),
         }
     }
+}
+
+/// Waits for the `Running` progress message of `task_id`.
+async fn wait_running(rx: &mut mpsc::Receiver<WorkerMessage>, task_id: TaskId) {
+    wait_all_running(rx, &[task_id]).await;
 }
 
 fn test_client(dir: &std::path::Path, cores: usize) -> WorkerClient {
@@ -1244,9 +1251,7 @@ async fn test_cancel_all_active_tasks_kills_processes_and_sends_nothing() {
         ids.push(task.id);
         client.handle_assign_task(task, tx.clone()).await;
     }
-    for id in &ids {
-        wait_running(&mut rx, *id).await;
-    }
+    wait_all_running(&mut rx, &ids).await;
     for id in &ids {
         // The `Running` report precedes the spawn of the child by a moment.
         let mut pid = 0;
@@ -5926,7 +5931,9 @@ async fn pwr3_did_wake_while_connected_drops_stale_session_and_reconnects_immedi
         .await
         .unwrap();
 
-    let rejoin_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    // 15 s stays well below the 30 s backoff (proving immediate wake reconnect) while absorbing
+    // busy CI runner scheduling jitter.
+    let rejoin_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     while proxy.accept_count() < 2
         || !master
             .list_workers()
@@ -6011,8 +6018,9 @@ async fn pwr3_will_sleep_safety_timeout_resumes_when_wake_notice_omitted() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
-    // Never send `DidWake`; safety timeout (250 ms) must resume reconnects automatically.
-    let rejoin_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    // Never send `DidWake`; safety timeout (250 ms) must resume reconnects automatically
+    // (15 s stays well below the 30 s backoff while absorbing busy CI runner scheduling jitter).
+    let rejoin_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     while proxy.accept_count() < 2
         || !master
             .list_workers()

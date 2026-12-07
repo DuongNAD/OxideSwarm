@@ -2004,8 +2004,7 @@ impl WorkerClient {
                             );
                             self.host_sleeping = false;
                             let ka = Arc::clone(&self.keep_awake);
-                            let _ = tokio::task::spawn_blocking(move || ka.set_suspended(false))
-                                .await;
+                            drop(tokio::task::spawn_blocking(move || ka.set_suspended(false)));
                             self.power_wake_reconnect_pending
                                 .store(true, Ordering::Release);
                             break Err(GridError::ConnectionClosed);
@@ -2017,8 +2016,7 @@ impl WorkerClient {
                             );
                             self.host_sleeping = false;
                             let ka = Arc::clone(&self.keep_awake);
-                            let _ = tokio::task::spawn_blocking(move || ka.set_suspended(false))
-                                .await;
+                            drop(tokio::task::spawn_blocking(move || ka.set_suspended(false)));
                         }
                     }
                 }
