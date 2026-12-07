@@ -191,6 +191,32 @@ fn read_dbus_signature(data: &[u8], pos: &mut usize) -> io::Result<String> {
     Ok(s)
 }
 
+/// Properly aligned ancillary-data buffer for `SCM_RIGHTS` control messages (`man 3 cmsg`
+/// requires `struct cmsghdr` alignment before dereferencing `*mut libc::cmsghdr` via
+/// `CMSG_FIRSTHDR` / `CMSG_NXTHDR`).
+#[repr(C)]
+struct AlignedCmsgBuf<const N: usize> {
+    _align: [libc::cmsghdr; 0],
+    bytes: [u8; N],
+}
+
+impl<const N: usize> AlignedCmsgBuf<N> {
+    fn zeroed() -> Self {
+        Self {
+            _align: [],
+            bytes: [0u8; N],
+        }
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.bytes.as_mut_ptr()
+    }
+
+    const fn len(&self) -> usize {
+        N
+    }
+}
+
 /// Receives at least 1 byte (up to `buf.len()`) along with any `SCM_RIGHTS` file descriptors from
 /// `fd`, immediately wrapping received raw FDs in [`OwnedFd`] so nothing leaks on error.
 fn recv_some_with_fds(fd: RawFd, buf: &mut [u8], fds_out: &mut Vec<OwnedFd>) -> io::Result<usize> {
@@ -198,8 +224,9 @@ fn recv_some_with_fds(fd: RawFd, buf: &mut [u8], fds_out: &mut Vec<OwnedFd>) -> 
         iov_base: buf.as_mut_ptr().cast(),
         iov_len: buf.len(),
     };
-    // Room for up to 16 passed file descriptors in ancillary control data.
-    let mut cmsg_space = [0u8; 256];
+    // Room for up to 16 passed file descriptors in ancillary control data, aligned to
+    // `libc::cmsghdr` (avoiding misaligned `*mut libc::cmsghdr` dereference UB).
+    let mut cmsg_space = AlignedCmsgBuf::<256>::zeroed();
     // SAFETY: `msghdr` is a plain C struct; zero-initialization sets platform-specific padding
     // fields cleanly before populating `msg_iov` and `msg_control`.
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
@@ -783,8 +810,12 @@ mod tests {
         };
         // SAFETY: `CMSG_SPACE` computes exact aligned ancillary buffer size for one `RawFd`.
         let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) as usize };
-        let mut cmsg_buf = vec![0u8; space];
-        // SAFETY: `msghdr` zero-initialized before setting valid stack pointers.
+        let mut cmsg_buf = AlignedCmsgBuf::<64>::zeroed();
+        assert!(
+            space <= cmsg_buf.len(),
+            "CMSG_SPACE({space}) exceeded AlignedCmsgBuf::<64>"
+        );
+        // SAFETY: `msghdr` zero-initialized before setting valid aligned stack pointers.
         let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
         msg.msg_iov = &mut iov;
         msg.msg_iovlen = 1;
@@ -794,9 +825,10 @@ mod tests {
         {
             msg.msg_controllen = space as _;
         }
-        // SAFETY: `cmsg_buf` has size `CMSG_SPACE(sizeof(RawFd))`; populating single `SCM_RIGHTS`.
+        // SAFETY: `cmsg_buf` is aligned to `libc::cmsghdr` and has size `>= CMSG_SPACE(sizeof(RawFd))`.
         unsafe {
             let cmsg = libc::CMSG_FIRSTHDR(&msg);
+            assert!(!cmsg.is_null(), "CMSG_FIRSTHDR returned null");
             (*cmsg).cmsg_level = libc::SOL_SOCKET;
             (*cmsg).cmsg_type = libc::SCM_RIGHTS;
             #[allow(clippy::unnecessary_cast)]
@@ -1192,5 +1224,16 @@ mod tests {
             Duration::from_secs(1)
         )
         .is_none());
+    }
+
+    #[test]
+    fn linux_cmsg_buffer_satisfies_cmsghdr_alignment() {
+        let required = std::mem::align_of::<libc::cmsghdr>();
+        assert!(std::mem::align_of::<AlignedCmsgBuf<256>>() >= required);
+        assert!(std::mem::align_of::<AlignedCmsgBuf<64>>() >= required);
+        let mut recv_buf = AlignedCmsgBuf::<256>::zeroed();
+        let mut send_buf = AlignedCmsgBuf::<64>::zeroed();
+        assert_eq!(recv_buf.as_mut_ptr() as usize % required, 0);
+        assert_eq!(send_buf.as_mut_ptr() as usize % required, 0);
     }
 }
