@@ -151,8 +151,9 @@ foreach ($p in $Paths) {
 }
 
 if (Test-Path -LiteralPath $ManifestPath) {
-    foreach ($line in Get-Content -LiteralPath $ManifestPath) {
-        $trimmed = $line.Trim()
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    foreach ($rawLine in [System.IO.File]::ReadAllLines($ManifestPath, $utf8NoBom)) {
+        $trimmed = $rawLine.TrimStart([char]0xFEFF).Trim()
         if ([string]::IsNullOrWhiteSpace($trimmed)) {
             continue
         }
