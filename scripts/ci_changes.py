@@ -8,6 +8,7 @@ import sys
 
 ALL_OS = ["ubuntu-latest", "macos-latest", "windows-latest"]
 UNIX_OS = ["ubuntu-latest", "macos-latest"]
+PR_WORKSPACE_OS = ["ubuntu-latest", "windows-latest"]
 DOCS_ONLY_OS = ["ubuntu-latest"]
 
 
@@ -37,18 +38,36 @@ def is_docs_only(paths) -> bool:
 
 
 def compute_outputs(event_name: str, paths) -> dict[str, str]:
-    """Compute GitHub Actions outputs (`docs_only`, `os_all`, `os_unix`)."""
-    docs = event_name == "pull_request" and is_docs_only(paths)
-    if docs:
+    """Compute GitHub Actions outputs (`docs_only`, `os_all`, `os_unix`, `os_workspace`, `macos_tier`).
+
+    - Docs-only `pull_request`: Linux only (`macos_tier=none`).
+    - Code `pull_request` (including ambiguous/empty diffs, fail-closed): full Linux & Windows
+      matrices plus the reduced macOS set (`os_workspace` omits `macos-latest`, `macos_tier=pr-reduced`).
+    - Any non-PR event (`push` on `master` or `release/*`, `workflow_dispatch`, etc.): full
+      three-OS matrix everywhere (`os_workspace=ALL_OS`, `macos_tier=full`).
+    """
+    if event_name == "pull_request":
+        if is_docs_only(paths):
+            return {
+                "docs_only": "true",
+                "os_all": json.dumps(DOCS_ONLY_OS),
+                "os_unix": json.dumps(DOCS_ONLY_OS),
+                "os_workspace": json.dumps(DOCS_ONLY_OS),
+                "macos_tier": "none",
+            }
         return {
-            "docs_only": "true",
-            "os_all": json.dumps(DOCS_ONLY_OS),
-            "os_unix": json.dumps(DOCS_ONLY_OS),
+            "docs_only": "false",
+            "os_all": json.dumps(ALL_OS),
+            "os_unix": json.dumps(UNIX_OS),
+            "os_workspace": json.dumps(PR_WORKSPACE_OS),
+            "macos_tier": "pr-reduced",
         }
     return {
         "docs_only": "false",
         "os_all": json.dumps(ALL_OS),
         "os_unix": json.dumps(UNIX_OS),
+        "os_workspace": json.dumps(ALL_OS),
+        "macos_tier": "full",
     }
 
 
@@ -92,7 +111,10 @@ def main(argv: list[str] | None = None) -> int:
                 fh.write(f"{key}={value}\n")
 
     count = 0 if paths is None else len(paths)
-    print(f"event={event_name or '<unset>'} changed_paths={count} docs_only={outputs['docs_only']}")
+    print(
+        f"event={event_name or '<unset>'} changed_paths={count} "
+        f"docs_only={outputs['docs_only']} macos_tier={outputs['macos_tier']}"
+    )
     return 0
 
 

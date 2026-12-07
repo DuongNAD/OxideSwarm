@@ -72,9 +72,11 @@ pub use limits::{
     NO_GPU_TASKS_REJECTION_MESSAGE, PAUSE_REJECTION_PREFIX,
 };
 pub use power::{
-    PowerAckGuard, PowerAckWaiter, ResumeDeduplicator, SystemPowerEvent, SystemPowerMonitor,
-    PRESLEEP_ACK_HARD_DEADLINE, PRESLEEP_DRAIN_BUDGET, PRESLEEP_FLUSH_BUDGET, RESUME_DEDUP_WINDOW,
-    SLEEP_WAIT_SAFETY_TIMEOUT, SYSTEM_SLEEP_DISCONNECT_REASON,
+    classify_windows_power_source, KeepAwakeBackend, KeepAwakeController, NoopKeepAwakeBackend,
+    PowerAckGuard, PowerAckWaiter, PowerSource, PowerSourceProbe, ResumeDeduplicator,
+    SystemPowerEvent, SystemPowerMonitor, SystemPowerSourceProbe, PRESLEEP_ACK_HARD_DEADLINE,
+    PRESLEEP_DRAIN_BUDGET, PRESLEEP_FLUSH_BUDGET, RESUME_DEDUP_WINDOW, SLEEP_WAIT_SAFETY_TIMEOUT,
+    SYSTEM_SLEEP_DISCONNECT_REASON,
 };
 pub use process_tree::{terminate_all_task_process_trees, ProcessPriority};
 pub use runner::{

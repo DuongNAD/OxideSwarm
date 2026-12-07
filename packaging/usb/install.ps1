@@ -45,6 +45,36 @@ $ErrorActionPreference = 'Stop'
 $Kit = $PSScriptRoot
 $script:PendingLogLines = New-Object 'System.Collections.Generic.List[string]'
 $script:InstallLogPath = $null
+$script:Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+function Read-Utf8Lines([string]$path) {
+    $lines = [System.IO.File]::ReadAllLines($path, $script:Utf8NoBom)
+    if ($lines.Length -gt 0) {
+        $lines[0] = $lines[0].TrimStart([char]0xFEFF)
+    }
+    return ,$lines
+}
+function Write-Utf8NoBomLines([string]$path, [string[]]$lines) {
+    $parent = Split-Path -Parent $path
+    if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+        New-Item -ItemType Directory -Force -Path $parent | Out-Null
+    }
+    $text = ($lines -join "`r`n") + "`r`n"
+    [System.IO.File]::WriteAllText($path, $text, $script:Utf8NoBom)
+}
+function Append-Utf8NoBomLine([string]$path, [string]$line) {
+    $parent = Split-Path -Parent $path
+    if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+        New-Item -ItemType Directory -Force -Path $parent | Out-Null
+    }
+    $prefix = ''
+    if (Test-Path -LiteralPath $path) {
+        $bytes = [System.IO.File]::ReadAllBytes($path)
+        if ($bytes.Length -gt 0 -and $bytes[$bytes.Length - 1] -ne 10) {
+            $prefix = "`n"
+        }
+    }
+    [System.IO.File]::AppendAllText($path, ($prefix + $line + "`n"), $script:Utf8NoBom)
+}
 $script:RollbackArmed = $false
 $script:CreatedPointer = $false
 $script:CreatedRunEntry = $false
@@ -177,7 +207,7 @@ $useWorkspaces = $true
 $kitToolset = @()
 if ($IsV1Kit -and -not (Test-Path -LiteralPath $KitJson)) { Fail "kit.json is missing from this v1 kit" }
 if (Test-Path -LiteralPath $KitJson) {
-    try { $kitMeta = Get-Content -Raw -LiteralPath $KitJson | ConvertFrom-Json }
+    try { $kitMeta = Get-Content -Raw -LiteralPath $KitJson -Encoding UTF8 | ConvertFrom-Json }
     catch { Fail "invalid kit.json: $_" }
     if ($IsV1Kit) {
         if ($kitMeta.kit_format -ne 1) { Fail "unsupported kit_format '$($kitMeta.kit_format)' in kit.json (expected 1)" }
@@ -209,7 +239,7 @@ $kitToolEntries = @()
 if ($kitToolset.Count -gt 0) {
     if (-not (Test-Path -LiteralPath $KitToolsLock)) { Fail "tools\tools.lock is missing from this toolset kit" }
     if (-not (Test-Path -LiteralPath $KitNoticeFile)) { Fail "tools\NOTICE.txt is missing from this toolset kit" }
-    foreach ($lockLine in (Get-Content -LiteralPath $KitToolsLock)) {
+    foreach ($lockLine in (Read-Utf8Lines $KitToolsLock)) {
         $trimmedLine = $lockLine.Trim()
         if (-not $trimmedLine -or $trimmedLine.StartsWith('#')) { continue }
         $cols = $trimmedLine -split "`t"
@@ -301,7 +331,7 @@ if ($Update) {
     # Its settings: kit-install.txt (written since the update mode exists), else what is on disk.
     $settings = @{}
     $conf = Join-Path $InstallRoot 'kit-install.txt'
-    if (Test-Path $conf) { foreach ($l in Get-Content $conf) { if ($l -match '^(\w+)=(.*)$') { $settings[$Matches[1]] = $Matches[2].Trim() } } }
+    if (Test-Path -LiteralPath $conf) { foreach ($l in (Read-Utf8Lines $conf)) { if ($l -match '^(\w+)=(.*)$') { $settings[$Matches[1]] = $Matches[2].Trim() } } }
     if (-not $Name) {
         if ($settings['name']) { $Name = $settings['name'] }
         else {
@@ -1347,11 +1377,24 @@ function Expand-ToolArchive([string]$archivePath, [string]$destDir) {
         Expand-Archive -LiteralPath $archivePath -DestinationPath $destDir -Force
     } elseif ($archivePath -match '\.(tar\.xz|tar\.gz|tgz|txz|tar)$') {
         $global:LASTEXITCODE = 0
-        & tar.exe -xf $archivePath -C $destDir
+        # Use Push-Location instead of `-C $destDir`: Windows bsdtar parses argv via the ANSI
+        # codepage and fails to chdir into non-ASCII profile paths, whereas SetCurrentDirectoryW
+        # preserves full Unicode (BUG-50).
+        Push-Location -LiteralPath $destDir
+        try {
+            & tar.exe -xf $archivePath
+        } finally {
+            Pop-Location
+        }
         if ($LASTEXITCODE -ne 0) { Fail "tar.exe failed to extract $archivePath (exit $LASTEXITCODE)" }
     } elseif ($archivePath -match '\.7z(\.exe)?$') {
         $global:LASTEXITCODE = 0
-        & tar.exe -xf $archivePath -C $destDir 2>$null
+        Push-Location -LiteralPath $destDir
+        try {
+            & tar.exe -xf $archivePath 2>$null
+        } finally {
+            Pop-Location
+        }
         if ($LASTEXITCODE -ne 0) {
             if ($archivePath -match '\.7z\.exe$') {
                 $p7 = Start-Process -FilePath $archivePath -ArgumentList @('-y', "-o$destDir") -Wait -WindowStyle Hidden -PassThru
@@ -1397,12 +1440,12 @@ function Copy-RelPathChecked([string]$srcBase, [string]$dstBase, [string]$relPat
 function Merge-RustComponentPackage([string]$pkgRoot, [string]$rustDest) {
     $compFile = Join-Path $pkgRoot 'components'
     if (Test-Path -LiteralPath $compFile) {
-        $components = @(Get-Content -LiteralPath $compFile | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        $components = @(Read-Utf8Lines $compFile | ForEach-Object { $_.Trim() } | Where-Object { $_ })
         foreach ($comp in $components) {
             $compDir = Join-Path $pkgRoot $comp
             $manifestIn = Join-Path $compDir 'manifest.in'
             if (Test-Path -LiteralPath $manifestIn) {
-                foreach ($line in (Get-Content -LiteralPath $manifestIn)) {
+                foreach ($line in (Read-Utf8Lines $manifestIn)) {
                     $m = $line.Trim()
                     if (-not $m) { continue }
                     if ($m.StartsWith('file:')) {
@@ -1595,9 +1638,9 @@ if ($selectedToolEntries.Count -gt 0) {
     New-Item -ItemType Directory -Force -Path $ToolsDir | Out-Null
     # Grant (OI)(CI)(RX) on tools\ before creating tool trees so newly extracted files inherit it.
     if ($Isolation -eq 'fs') {
-        $existingGrants = if (Test-Path -LiteralPath $GrantLog) { @(Get-Content -LiteralPath $GrantLog) } else { @() }
+        $existingGrants = if (Test-Path -LiteralPath $GrantLog) { @(Read-Utf8Lines $GrantLog) } else { @() }
         if ($existingGrants -notcontains $ToolsDir) {
-            Add-Content -LiteralPath $GrantLog -Value $ToolsDir -Encoding ASCII
+            Append-Utf8NoBomLine $GrantLog $ToolsDir
         }
         $gErr = [OxideSwarmToolchainAcl]::GrantToolchainRx($ToolsDir, $toolchainCapSid, $true)
         if ($gErr) { Fail "could not grant isolation ACL on ${ToolsDir}: $gErr" }
@@ -1694,7 +1737,7 @@ Set-Location $InstallRoot
 if (-not $Update) {
     Write-Host ""
     Write-Host "Joining the cluster ..."
-    if (-not $IsV1Kit) { Get-Content -Raw $TokenFile | & $Exe join --no-doctor }
+    if (-not $IsV1Kit) { Get-Content -Raw -LiteralPath $TokenFile -Encoding UTF8 | & $Exe join --no-doctor }
     else { & $Exe join --invite-file $InviteFile --no-doctor }
     if ($LASTEXITCODE -ne 0) { Fail "join failed (see the message above); nothing was started" }
 }
@@ -1711,9 +1754,9 @@ if (-not ($pointerFull -and -not [string]::Equals($pointerFull, $InstallRoot, [S
 # client checks below must use that ticket too. A ticket is an address, not a credential.
 $ticket = $null
 $cfg = Join-Path $State 'rusty-grid.toml'
-if (Test-Path $cfg) {
+if (Test-Path -LiteralPath $cfg) {
     $inWorker = $false
-    foreach ($line in Get-Content $cfg) {
+    foreach ($line in (Read-Utf8Lines $cfg)) {
         if ($line -match '^\[') { $inWorker = ($line -match '^\[worker\]\s*$') }
         elseif ($inWorker -and $line -match '^\s*p2p_ticket\s*=\s*(.+?)\s*$') {
             $v = $Matches[1]
@@ -1760,7 +1803,7 @@ if (-not (Test-Path $idFile) -or (Get-Item $idFile).Length -eq 0) {
             if ((Test-Path -LiteralPath $masterKeyFile) -and (Get-Item -LiteralPath $masterKeyFile).Length -gt 0) {
                 $masterKeySeed = (Get-Content -Raw -LiteralPath $masterKeyFile).Trim()
             } elseif (Test-Path -LiteralPath $cfg) {
-                foreach ($line in Get-Content -LiteralPath $cfg) {
+                foreach ($line in (Read-Utf8Lines $cfg)) {
                     if ($line -match '^\s*master_key\s*=\s*(.+?)\s*(?:#.*)?$') {
                         $v = $Matches[1].Trim()
                         if (($v.StartsWith("'") -and $v.EndsWith("'")) -or ($v.StartsWith('"') -and $v.EndsWith('"'))) { $v = $v.Substring(1, $v.Length - 2) }
@@ -1895,9 +1938,10 @@ if ($hasPrivateCargo) {
     if (-not (Test-Path -LiteralPath $PrivateCargoHome)) {
         New-Item -ItemType Directory -Force -Path $PrivateCargoHome | Out-Null
     }
-    # Write cargo-home\config.toml too so AppContainer tasks (--isolation fs, which filter unknown
-    # CARGO_* env vars) still bind Rust's self-contained GNU linker cleanly.
-    Set-Content -LiteralPath (Join-Path $PrivateCargoHome 'config.toml') -Encoding ASCII -Value @(
+    # Write cargo-home\config.toml as UTF-8 without BOM so AppContainer tasks (--isolation fs,
+    # which filter unknown CARGO_* env vars) still bind Rust's self-contained GNU linker cleanly
+    # even under non-ASCII Windows profile paths (BUG-50).
+    Write-Utf8NoBomLines (Join-Path $PrivateCargoHome 'config.toml') @(
         '# Generated by OxideSwarm USB installer (design 0110)',
         '[target.x86_64-pc-windows-gnu]',
         ('linker = "' + $gnuLinkerToml + '"')
@@ -1931,7 +1975,9 @@ if ($toolPathList.Count -gt 0) {
 }
 $vbsLines.Add('sh.CurrentDirectory = "' + $InstallRoot + '"')
 $vbsLines.Add('sh.Run "' + $cmdLine.Replace('"', '""') + '", 0, False')
-$vbsLines | Set-Content -Path $vbs -Encoding ASCII
+# Windows Script Host (wscript.exe) requires UTF-16LE with BOM (`-Encoding Unicode`) to preserve
+# non-ASCII Windows profile paths; ASCII replaces them with `?` and UTF-8 is misread as ANSI (BUG-50).
+$vbsLines | Set-Content -LiteralPath $vbs -Encoding Unicode
 
 # A failed start (BUG-31): the end of the worker's log under a header, then the error. The rollback
 # keeps <install folder>\logs ($script:KeepLogs), so the file the error names still exists.
@@ -2073,7 +2119,7 @@ $withTools = if ($useTools) { '1' } else { '0' }
 $withWorkerRole = if ($KitHasWorker) { '1' } else { '0' }
 $withClientRole = if ($KitHasClient) { '1' } else { '0' }
 $recordedSlots = if ($KitHasWorker -and $slotsSet -ge 1) { "$slotsSet" } else { '' }
-Set-Content -Path (Join-Path $InstallRoot 'kit-install.txt') -Encoding ASCII -Value @(
+Write-Utf8NoBomLines (Join-Path $InstallRoot 'kit-install.txt') @(
     "name=$Name",
     "gpu=$builtWithGpu",
     "workspaces=$withWorkspaces",

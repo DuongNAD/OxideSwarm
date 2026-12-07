@@ -396,6 +396,14 @@ pub struct WorkerConfig {
     /// (`design 0121` D4, `PWR-3`). Enabled by default for real workers; disabled by
     /// [`Self::simulated`] and [`WorkerClient::for_testing`].
     pub enable_os_power_monitor: bool,
+    /// Enable the OS idle-sleep assertion (`PWR-4`, `design 0121` D5, `Q115`) so real workers
+    /// prevent idle sleep while tasks run on mains power (never on battery). Enabled by default
+    /// for real workers; disabled by [`Self::simulated`] and [`WorkerClient::for_testing`].
+    pub enable_os_keep_awake: bool,
+    /// Optional explicit keep-awake controller override (for tests; overrides
+    /// `enable_os_keep_awake`).
+    #[doc(hidden)]
+    pub keep_awake_controller: Option<Arc<crate::power::KeepAwakeController>>,
 }
 
 impl std::fmt::Debug for WorkerConfig {
@@ -480,6 +488,8 @@ impl WorkerConfig {
             daily_budget_path: None,
             daily_budget_dir: None,
             enable_os_power_monitor: true,
+            enable_os_keep_awake: true,
+            keep_awake_controller: None,
         }
     }
 
@@ -878,6 +888,22 @@ impl WorkerConfig {
         self
     }
 
+    /// Enables or disables the OS keep-awake idle-sleep assertion backend (`design 0121` D5).
+    pub fn with_os_keep_awake(mut self, enable: bool) -> Self {
+        self.enable_os_keep_awake = enable;
+        self
+    }
+
+    /// Injects a custom [`crate::power::KeepAwakeController`] (used by `PWR-4` tests).
+    #[doc(hidden)]
+    pub fn with_keep_awake_controller(
+        mut self,
+        controller: Arc<crate::power::KeepAwakeController>,
+    ) -> Self {
+        self.keep_awake_controller = Some(controller);
+        self
+    }
+
     /// Builds a baseline simulated worker config with host hardware probes and portals disabled.
     pub fn simulated(
         master_addr: impl Into<String>,
@@ -895,6 +921,7 @@ impl WorkerConfig {
             .with_no_blender(true)
             .with_no_cuda(true)
             .with_os_power_monitor(false)
+            .with_os_keep_awake(false)
             .with_fake_runner(fake_runner);
         config.enable_redirection_portal = false;
         if let Some(link) = simulated_link {
@@ -1056,6 +1083,8 @@ pub struct WorkerClient {
     power_wake_reconnect_pending: AtomicBool,
     /// Safety fallback timeout while `host_sleeping == true` in case the OS omits a wake notice.
     sleep_wait_safety_timeout: Duration,
+    /// Keep-awake-while-working assertion controller (`design 0121` D5, `PWR-4`, `Q115`).
+    pub(super) keep_awake: Arc<crate::power::KeepAwakeController>,
     /// Stateful D1 limits evaluator (30 s CPU averager + daily task-hours budget + weekly hours).
     limits_evaluator: Arc<std::sync::Mutex<crate::limits::LimitsEvaluator>>,
     /// Wakes `run_session` after completed tasks record daily runtime or background probes refresh.
@@ -1451,6 +1480,19 @@ impl WorkerClient {
             );
         }
 
+        let keep_awake = if let Some(ctrl) = config.keep_awake_controller.clone() {
+            ctrl.set_enabled(effective_control_limits.keep_awake);
+            ctrl
+        } else if config.enable_os_keep_awake {
+            Arc::new(crate::power::KeepAwakeController::system(
+                effective_control_limits.keep_awake,
+            ))
+        } else {
+            Arc::new(crate::power::KeepAwakeController::noop(
+                effective_control_limits.keep_awake,
+            ))
+        };
+
         let control = crate::control::ControlHandle::new(
             worker_id,
             capabilities.name.clone(),
@@ -1504,6 +1546,7 @@ impl WorkerClient {
             host_sleeping: false,
             power_wake_reconnect_pending: AtomicBool::new(false),
             sleep_wait_safety_timeout: crate::power::SLEEP_WAIT_SAFETY_TIMEOUT,
+            keep_awake,
             limits_evaluator: Arc::new(std::sync::Mutex::new(limits_evaluator)),
             limits_reeval_notify: Arc::new(tokio::sync::Notify::new()),
             probe_refresh_notify: Arc::new(tokio::sync::Notify::new()),
@@ -1600,7 +1643,8 @@ impl WorkerClient {
             .with_no_gpu(!simulate_gpu)
             .with_no_blender(true)
             .with_no_cuda(true)
-            .with_os_power_monitor(false);
+            .with_os_power_monitor(false)
+            .with_os_keep_awake(false);
         config.enable_redirection_portal = false;
         if let Some(n) = name {
             config = config.with_name(n);
@@ -1795,6 +1839,7 @@ impl WorkerClient {
                             "Shutdown signal received while waiting for system wake"
                         );
                         self.host_sleeping = false;
+                        self.keep_awake.release();
                         return true;
                     }
                 }
@@ -1806,6 +1851,9 @@ impl WorkerClient {
                                 "System wake notice received; reconnecting immediately"
                             );
                             self.host_sleeping = false;
+                            let ka = Arc::clone(&self.keep_awake);
+                            let _ = tokio::task::spawn_blocking(move || ka.set_suspended(false))
+                                .await;
                             backoff.reset();
                             return false;
                         }
@@ -1815,6 +1863,9 @@ impl WorkerClient {
                                 "System sleep cancelled; reconnecting immediately"
                             );
                             self.host_sleeping = false;
+                            let ka = Arc::clone(&self.keep_awake);
+                            let _ = tokio::task::spawn_blocking(move || ka.set_suspended(false))
+                                .await;
                             backoff.reset();
                             return false;
                         }
@@ -1831,6 +1882,8 @@ impl WorkerClient {
                         "No system wake notice received within safety timeout; resuming reconnect loop"
                     );
                     self.host_sleeping = false;
+                    let ka = Arc::clone(&self.keep_awake);
+                    let _ = tokio::task::spawn_blocking(move || ka.set_suspended(false)).await;
                     backoff.reset();
                     return false;
                 }
@@ -2344,6 +2397,7 @@ impl WorkerClient {
                                             worker_id = %self.worker_id,
                                             "System sleep notice received during reconnect backoff; pausing until wake"
                                         );
+                                        self.keep_awake.set_suspended(true);
                                         self.resume_deadline = None;
                                         let _ = tokio::time::timeout(
                                             crate::power::PRESLEEP_DRAIN_BUDGET,
@@ -2363,6 +2417,11 @@ impl WorkerClient {
                                             "System wake notice received during reconnect backoff; reconnecting immediately"
                                         );
                                         self.host_sleeping = false;
+                                        let ka = Arc::clone(&self.keep_awake);
+                                        let _ = tokio::task::spawn_blocking(move || {
+                                            ka.set_suspended(false)
+                                        })
+                                        .await;
                                         backoff.reset();
                                         break;
                                     }
@@ -2378,6 +2437,7 @@ impl WorkerClient {
             }
         }
 
+        self.keep_awake.release();
         let _ = power_monitor.take();
         drop(power_events_rx);
 
