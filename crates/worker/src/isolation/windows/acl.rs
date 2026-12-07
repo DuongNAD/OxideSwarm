@@ -1509,4 +1509,222 @@ mod tests {
             "new grant must start on its own line even when existing manifest lacked trailing LF"
         );
     }
+
+    fn create_ntfs_junction_for_acl_test(link: &Path, target: &Path) {
+        let out = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &link.to_string_lossy(),
+                &target.to_string_lossy(),
+            ])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("spawn cmd mklink /J");
+        assert!(
+            out.status.success(),
+            "mklink /J failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn owned_sid_roundtrips_well_known_user_capability_and_rejects_invalid() {
+        let user = OwnedSid::current_user().expect("current_user SID");
+        let user_str = user.to_sid_string().expect("user SID string");
+        assert!(user_str.starts_with("S-1-5-"));
+        let reparsed = OwnedSid::from_sid_string(&user_str).expect("reparse user SID");
+        assert_eq!(reparsed.to_sid_string().unwrap(), user_str);
+
+        let tc = OwnedSid::oxideswarm_toolchain().expect("toolchain capability SID");
+        let tc_str = tc.to_sid_string().expect("toolchain SID string");
+        assert_eq!(tc_str, oxideswarm_toolchain_sid_string().unwrap());
+        assert!(tc_str.starts_with("S-1-15-3-"));
+
+        let custom = OwnedSid::capability_from_name("oxideswarm.v11.testcap")
+            .expect("custom capability SID");
+        assert_ne!(custom.to_sid_string().unwrap(), tc_str);
+
+        assert!(OwnedSid::from_sid_string("NOT-A-VALID-SID").is_err());
+        assert!(OwnedSid::from_sid_string("").is_err());
+    }
+
+    #[test]
+    fn open_verified_dacl_handle_refuses_junctions_ancestor_junctions_hardlinks_and_kind_mismatch()
+    {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let real_dir = tmp.path().join("real_dir");
+        std::fs::create_dir(&real_dir).expect("mkdir real_dir");
+        let reg_file = real_dir.join("single.txt");
+        std::fs::write(&reg_file, b"hello").expect("write single.txt");
+
+        // 1. Missing path honors allow_missing.
+        let missing = tmp.path().join("missing_entry");
+        assert!(open_verified_dacl_handle(
+            &missing,
+            ExpectedHandleKind::Directory {
+                allow_missing: true
+            }
+        )
+        .unwrap()
+        .is_none());
+        assert!(open_verified_dacl_handle(
+            &missing,
+            ExpectedHandleKind::Directory {
+                allow_missing: false
+            }
+        )
+        .is_err());
+        assert!(open_verified_dacl_handle(
+            &missing,
+            ExpectedHandleKind::SingleLinkFile {
+                allow_missing: true
+            }
+        )
+        .unwrap()
+        .is_none());
+
+        // 2. Kind mismatches (file as directory, directory as file) are refused.
+        let err_f_as_d = open_verified_dacl_handle(
+            &reg_file,
+            ExpectedHandleKind::Directory {
+                allow_missing: false,
+            },
+        )
+        .err()
+        .expect("file opened as directory must fail");
+        assert_eq!(err_f_as_d.kind(), io::ErrorKind::PermissionDenied);
+        let err_d_as_f = open_verified_dacl_handle(
+            &real_dir,
+            ExpectedHandleKind::SingleLinkFile {
+                allow_missing: false,
+            },
+        )
+        .err()
+        .expect("directory opened as single-link file must fail");
+        assert_eq!(err_d_as_f.kind(), io::ErrorKind::PermissionDenied);
+
+        // 3. Hard-linked file (nNumberOfLinks == 2) is refused (SEC-17).
+        let hard_link = real_dir.join("hardlink.txt");
+        std::fs::hard_link(&reg_file, &hard_link).expect("create hard link");
+        let err_hl = open_verified_dacl_handle(
+            &hard_link,
+            ExpectedHandleKind::SingleLinkFile {
+                allow_missing: false,
+            },
+        )
+        .err()
+        .expect("hard-linked file must be refused");
+        assert_eq!(err_hl.kind(), io::ErrorKind::PermissionDenied);
+        std::fs::remove_file(&hard_link).expect("remove hard link");
+
+        // After removing the second link, nNumberOfLinks returns to 1 and open succeeds.
+        assert!(open_verified_dacl_handle(
+            &reg_file,
+            ExpectedHandleKind::SingleLinkFile {
+                allow_missing: false
+            }
+        )
+        .unwrap()
+        .is_some());
+
+        // 4. Direct NTFS junction and file behind an NTFS junction ancestor are both refused.
+        let junc = tmp.path().join("junc_dir");
+        create_ntfs_junction_for_acl_test(&junc, &real_dir);
+        let err_junc = open_verified_dacl_handle(
+            &junc,
+            ExpectedHandleKind::Directory {
+                allow_missing: false,
+            },
+        )
+        .err()
+        .expect("NTFS junction must be refused");
+        assert_eq!(err_junc.kind(), io::ErrorKind::PermissionDenied);
+
+        let via_junc_file = junc.join("single.txt");
+        let err_anc = open_verified_dacl_handle(
+            &via_junc_file,
+            ExpectedHandleKind::SingleLinkFile {
+                allow_missing: false,
+            },
+        )
+        .err()
+        .expect("file behind NTFS junction ancestor must be refused");
+        assert_eq!(err_anc.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn dacl_sddl_grant_check_remove_and_restore_roundtrip() {
+        use windows_sys::Win32::Security::Authorization::SET_ACCESS;
+        use windows_sys::Win32::Security::SUB_CONTAINERS_AND_OBJECTS_INHERIT;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_EXECUTE, FILE_GENERIC_READ};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let target = tmp.path().join("acl_target");
+        std::fs::create_dir(&target).expect("mkdir acl_target");
+
+        let orig_sddl = get_path_dacl_sddl(&target).expect("read original SDDL");
+        assert!(
+            orig_sddl.starts_with("D:"),
+            "unexpected DACL SDDL: {orig_sddl}"
+        );
+
+        let cap = OwnedSid::capability_from_name("oxideswarm.v11.acl_roundtrip_test")
+            .expect("derive test capability SID");
+        assert!(!dacl_already_grants_sid(
+            &target,
+            cap.as_psid(),
+            FILE_GENERIC_READ | FILE_GENERIC_EXECUTE
+        ));
+
+        // Grant RX to the isolated capability SID on our temp subdir, verify detected, then remove.
+        let ea = [explicit_access(
+            cap.as_psid(),
+            FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
+            SET_ACCESS,
+            SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+        )];
+        merge_entries_on_path_unprotected(&target, &ea).expect("grant test capability SID");
+        assert!(dacl_already_grants_sid(
+            &target,
+            cap.as_psid(),
+            FILE_GENERIC_READ | FILE_GENERIC_EXECUTE
+        ));
+
+        remove_sid_aces_from_path(&target, cap.as_psid()).expect("remove test capability SID");
+        assert!(!dacl_already_grants_sid(
+            &target,
+            cap.as_psid(),
+            FILE_GENERIC_READ | FILE_GENERIC_EXECUTE
+        ));
+
+        // Restoring original SDDL succeeds; invalid SDDL on a real directory fails closed,
+        // while an NTFS junction is skipped early (Ok(()) without parsing SDDL or modifying target).
+        restore_path_dacl_sddl(&target, &orig_sddl).expect("restore original SDDL");
+        assert!(restore_path_dacl_sddl(&target, "NOT_A_VALID_SDDL").is_err());
+
+        let junc = tmp.path().join("acl_junc");
+        create_ntfs_junction_for_acl_test(&junc, &target);
+        restore_path_dacl_sddl(&junc, "NOT_A_VALID_SDDL")
+            .expect("reparse point must be skipped before SDDL parsing or DACL writes");
+        assert_eq!(get_path_dacl_sddl(&target).unwrap(), orig_sddl);
+    }
+
+    #[test]
+    fn record_manifest_none_is_noop_and_sddl_preserves_first_snapshot() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let p = tmp.path().join("sb");
+        record_acl_grant(None, &p).expect("None manifest grant is no-op");
+        record_sddl_restore(None, &p, "D:PAI(A;;FA;;;SY)").expect("None manifest sddl is no-op");
+
+        let manifest = tmp.path().join("windows_acl_grants.txt");
+        record_sddl_restore(Some(&manifest), &p, "D:PAI(A;;FA;;;FIRST)").expect("first sddl");
+        record_sddl_restore(Some(&manifest), &p, "D:PAI(A;;FA;;;SECOND)").expect("second sddl");
+
+        let content = std::fs::read_to_string(&manifest).expect("read manifest");
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].ends_with("|D:PAI(A;;FA;;;FIRST)"));
+    }
 }

@@ -415,3 +415,240 @@ pub(in crate::isolation) fn resolve_program(
     }
     Ok(None)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn create_ntfs_junction(link: &Path, target: &Path) {
+        let out = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &link.to_string_lossy(),
+                &target.to_string_lossy(),
+            ])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("spawn cmd mklink /J");
+        assert!(
+            out.status.success(),
+            "mklink /J failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn strip_verbatim_and_lexical_dots_clamp_at_root() {
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\C:\OxideSwarm\sb")),
+            PathBuf::from(r"C:\OxideSwarm\sb")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share\dir")),
+            PathBuf::from(r"\\server\share\dir")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"C:\plain\path")),
+            PathBuf::from(r"C:\plain\path")
+        );
+
+        assert_eq!(
+            lexically_resolve_dots(Path::new(r"C:\a\b\..\c\.\d")),
+            PathBuf::from(r"C:\a\c\d")
+        );
+        // Traversal must never pop Prefix or RootDir.
+        assert_eq!(
+            lexically_resolve_dots(Path::new(r"C:\sandbox\..\..\..\..\Windows\System32")),
+            PathBuf::from(r"C:\Windows\System32")
+        );
+        assert_eq!(
+            lexically_resolve_dots(Path::new(r"a\b\..\c")),
+            PathBuf::from(r"a\c")
+        );
+    }
+
+    #[test]
+    fn components_ci_eq_matches_case_insensitively_and_rejects_mismatches() {
+        assert!(components_ci_eq(
+            Path::new(r"C:\Users\Alice\Work"),
+            Path::new(r"c:\users\ALICE\work")
+        ));
+        assert!(!components_ci_eq(
+            Path::new(r"C:\Users\Alice"),
+            Path::new(r"C:\Users\Alice\Extra")
+        ));
+        assert!(!components_ci_eq(
+            Path::new(r"C:\Users\Alice"),
+            Path::new(r"C:\Users\Bob")
+        ));
+    }
+
+    #[test]
+    fn normalize_and_reparse_detection_distinguish_ntfs_junctions_from_lexical_paths() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let real_target = tmp.path().join("real_target");
+        std::fs::create_dir(&real_target).expect("mkdir real_target");
+        let junction = tmp.path().join("junc_link");
+        create_ntfs_junction(&junction, &real_target);
+
+        assert!(!is_reparse_point(&real_target));
+        assert!(is_reparse_point(&junction));
+        assert!(!is_reparse_point(&tmp.path().join("does_not_exist")));
+
+        // `normalize_win_path` resolves the junction to its canonical target without `\\?\`,
+        // while `expected_lexical_long_path` preserves the lexical junction path without following it.
+        let norm_junc = normalize_win_path(&junction);
+        let norm_target = normalize_win_path(&real_target);
+        assert!(components_ci_eq(&norm_junc, &norm_target));
+        assert!(!norm_junc.to_string_lossy().starts_with(r"\\?\"));
+
+        let lex_junc = expected_lexical_long_path(&junction);
+        assert!(
+            !components_ci_eq(&lex_junc, &norm_target),
+            "expected_lexical_long_path must not follow NTFS junction ({} vs {})",
+            lex_junc.display(),
+            norm_target.display()
+        );
+
+        // Non-existent nested suffix with `..` resolves cleanly against the canonical ancestor.
+        let nonexist = real_target.join("sub").join("..").join("leaf.txt");
+        let norm_nonexist = normalize_win_path(&nonexist);
+        assert!(components_ci_eq(
+            &norm_nonexist,
+            &norm_target.join("leaf.txt")
+        ));
+    }
+
+    #[test]
+    fn path_starts_with_ci_blocks_sibling_prefix_traversal_and_junction_escapes() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sandbox = tmp.path().join("sandbox");
+        let sibling_evil = tmp.path().join("sandbox_evil");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(sandbox.join("sub")).expect("mkdir sandbox/sub");
+        std::fs::create_dir_all(&sibling_evil).expect("mkdir sibling_evil");
+        std::fs::create_dir_all(&outside).expect("mkdir outside");
+
+        assert!(!path_starts_with_ci(Path::new(""), &sandbox));
+        assert!(!path_starts_with_ci(&sandbox, Path::new("")));
+
+        // Case-insensitive child inside sandbox passes.
+        let upper_child = PathBuf::from(
+            sandbox
+                .join("SUB")
+                .join("file.txt")
+                .to_string_lossy()
+                .to_ascii_uppercase(),
+        );
+        assert!(path_starts_with_ci(&upper_child, &sandbox));
+
+        // Sibling sharing the same string prefix must fail component-wise check.
+        assert!(!path_starts_with_ci(&sibling_evil.join("x"), &sandbox));
+
+        // Dot-dot traversal escaping sandbox must fail.
+        assert!(!path_starts_with_ci(
+            &sandbox.join("sub").join("..").join("..").join("outside"),
+            &sandbox
+        ));
+
+        // NTFS junction inside sandbox targeting an outside directory must fail.
+        let escape_junc = sandbox.join("escape_link");
+        create_ntfs_junction(&escape_junc, &outside);
+        assert!(
+            !path_starts_with_ci(&escape_junc.join("secret.txt"), &sandbox),
+            "junction inside sandbox pointing outside must not satisfy path_starts_with_ci"
+        );
+    }
+
+    #[test]
+    fn worker_profile_prefix_is_deterministic_case_insensitive_and_distinct() {
+        let p_upper = Path::new(r"C:\OxideSwarm\SandboxA");
+        let p_lower = Path::new(r"c:\oxideswarm\sandboxa");
+        let p_other = Path::new(r"C:\OxideSwarm\SandboxB");
+
+        let pref_a = worker_profile_prefix(p_upper);
+        let pref_a_lower = worker_profile_prefix(p_lower);
+        let pref_b = worker_profile_prefix(p_other);
+
+        assert!(pref_a.starts_with("oxideswarm.task."));
+        assert_eq!(pref_a.len(), "oxideswarm.task.".len() + 8);
+        assert!(pref_a["oxideswarm.task.".len()..]
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(pref_a, pref_a_lower);
+        assert_ne!(pref_a, pref_b);
+    }
+
+    #[test]
+    fn resolve_program_enforces_sandbox_boundaries_and_resolves_windows_executables() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sandbox = tmp.path().join("sandbox");
+        let sub = sandbox.join("sub");
+        let bin_dir = tmp.path().join("bin");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&sub).expect("mkdir sub");
+        std::fs::create_dir_all(&bin_dir).expect("mkdir bin");
+        std::fs::create_dir_all(&outside).expect("mkdir outside");
+
+        let in_sandbox_cmd = sub.join("run.cmd");
+        std::fs::write(&in_sandbox_cmd, b"@echo ok\r\n").expect("write run.cmd");
+        let non_exec = sub.join("notes.txt");
+        std::fs::write(&non_exec, b"not executable").expect("write notes.txt");
+        let path_tool = bin_dir.join("mytool.cmd");
+        std::fs::write(&path_tool, b"@echo tool\r\n").expect("write mytool.cmd");
+        let outside_cmd = outside.join("escape.cmd");
+        std::fs::write(&outside_cmd, b"@echo escape\r\n").expect("write escape.cmd");
+
+        // Relative traversal escaping sandbox_dir is refused with Err.
+        assert!(resolve_program(r"..\..\outside\escape.cmd", "", &sub, &sandbox).is_err());
+        assert!(resolve_program("/bin/../outside/escape.cmd", "", &sub, &sandbox).is_err());
+
+        // Relative executable inside sandbox_dir resolves cleanly.
+        let found_rel = resolve_program(r".\run.cmd", "", &sub, &sandbox)
+            .expect("relative in-sandbox command should not error")
+            .expect("run.cmd should resolve");
+        assert!(components_ci_eq(
+            Path::new(&found_rel),
+            &normalize_win_path(&in_sandbox_cmd)
+        ));
+
+        // Non-executable text file inside sandbox_dir returns Ok(None).
+        assert_eq!(
+            resolve_program(r".\notes.txt", "", &sub, &sandbox).unwrap(),
+            None
+        );
+
+        // Bare command resolves via search_path with `.cmd` extension fallback.
+        let found_path = resolve_program("mytool", &bin_dir.to_string_lossy(), &sub, &sandbox)
+            .expect("PATH lookup should not error")
+            .expect("mytool.cmd should resolve on search_path");
+        assert!(components_ci_eq(
+            Path::new(&found_path),
+            &normalize_win_path(&path_tool)
+        ));
+
+        // Missing bare command returns Ok(None).
+        assert_eq!(
+            resolve_program(
+                "definitely_missing_bin_xyz",
+                &bin_dir.to_string_lossy(),
+                &sub,
+                &sandbox
+            )
+            .unwrap(),
+            None
+        );
+
+        // Absolute valid executable path resolves.
+        let found_abs = resolve_program(&path_tool.to_string_lossy(), "", &sub, &sandbox)
+            .expect("abs path should not error")
+            .expect("abs path should resolve");
+        assert!(components_ci_eq(
+            Path::new(&found_abs),
+            &normalize_win_path(&path_tool)
+        ));
+    }
+}
