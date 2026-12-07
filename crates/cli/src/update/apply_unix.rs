@@ -240,3 +240,169 @@ fn current_uid_string() -> Option<String> {
         Some(s)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    #[test]
+    fn ensure_not_symlink_distinguishes_regular_missing_symlink_and_enotdir() {
+        let dir = tempfile::tempdir().unwrap();
+        let regular = dir.path().join("bin");
+        fs::write(&regular, b"regular").unwrap();
+        let link = dir.path().join("link");
+        symlink(&regular, &link).unwrap();
+        let missing = dir.path().join("does-not-exist");
+        // Using a regular file as a parent directory triggers ENOTDIR (non-NotFound error)
+        // reliably on both macOS and Linux, even when running as root.
+        let not_a_dir_child = regular.join("child");
+
+        assert!(ensure_not_symlink(&regular).is_ok());
+        assert!(ensure_not_symlink(&missing).is_ok());
+
+        match ensure_not_symlink(&link) {
+            Err(UpdateError::Verify(msg)) => assert!(msg.contains("symlink"), "{msg}"),
+            other => panic!("expected Verify error for symlink, got {other:?}"),
+        }
+        match ensure_not_symlink(&not_a_dir_child) {
+            Err(UpdateError::General(msg)) => assert!(msg.contains("failed inspecting"), "{msg}"),
+            other => panic!("expected General error for ENOTDIR, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ensure_regular_file_rejects_symlinks_directories_and_missing_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let regular = dir.path().join("bin");
+        fs::write(&regular, b"ok").unwrap();
+        let link = dir.path().join("link");
+        symlink(&regular, &link).unwrap();
+        let subdir = dir.path().join("subdir");
+        fs::create_dir(&subdir).unwrap();
+        let missing = dir.path().join("missing");
+
+        assert!(ensure_regular_file(&regular, "exe").is_ok());
+        assert!(matches!(
+            ensure_regular_file(&link, "exe"),
+            Err(UpdateError::Verify(_))
+        ));
+        assert!(matches!(
+            ensure_regular_file(&subdir, "exe"),
+            Err(UpdateError::General(ref m)) if m.contains("not a regular file")
+        ));
+        assert!(matches!(
+            ensure_regular_file(&missing, "exe"),
+            Err(UpdateError::General(_))
+        ));
+    }
+
+    #[test]
+    fn write_sibling_temp_copies_bytes_sets_executable_mode_and_refuses_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("staged");
+        fs::write(&src, b"new-binary-bytes").unwrap();
+        let tmp = write_sibling_temp(dir.path(), "unit", &src).unwrap();
+        assert_eq!(tmp.parent(), Some(dir.path()));
+        assert_eq!(fs::read(&tmp).unwrap(), b"new-binary-bytes");
+        let mode = fs::metadata(&tmp).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+
+        let link = dir.path().join("staged-link");
+        symlink(&src, &link).unwrap();
+        assert!(write_sibling_temp(dir.path(), "unit-link", &link).is_err());
+    }
+
+    #[test]
+    fn apply_and_rollback_binary_swap_round_trip_and_enforce_safety_guards() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir.path().join("oxideswarm");
+        let staged = dir.path().join("staged-oxideswarm");
+        fs::write(&current, b"v1-binary").unwrap();
+        fs::write(&staged, b"v2-binary").unwrap();
+
+        // Rollback before any previous backup exists must fail cleanly.
+        assert!(matches!(
+            rollback_binary_swap(&current, true),
+            Err(UpdateError::General(ref m)) if m.contains("no previous binary backup")
+        ));
+
+        // Refuse symlink current_exe and symlink parent directory.
+        let cur_link = dir.path().join("oxideswarm-link");
+        symlink(&current, &cur_link).unwrap();
+        assert!(matches!(
+            apply_binary_swap(&cur_link, &staged, true),
+            Err(UpdateError::Verify(_))
+        ));
+        let dir_link = dir.path().join("parent-link");
+        let real_sub = dir.path().join("real-sub");
+        fs::create_dir(&real_sub).unwrap();
+        fs::write(real_sub.join("oxideswarm"), b"sub-v1").unwrap();
+        symlink(&real_sub, &dir_link).unwrap();
+        assert!(matches!(
+            apply_binary_swap(&dir_link.join("oxideswarm"), &staged, true),
+            Err(UpdateError::Verify(_))
+        ));
+
+        // Refuse symlink staged executable.
+        let staged_link = dir.path().join("staged-link");
+        symlink(&staged, &staged_link).unwrap();
+        assert!(matches!(
+            apply_binary_swap(&current, &staged_link, true),
+            Err(UpdateError::Verify(_))
+        ));
+
+        // Refuse symlink at <exe>.previous destination.
+        let prev = previous_exe_path(&current);
+        symlink(&staged, &prev).unwrap();
+        assert!(matches!(
+            apply_binary_swap(&current, &staged, true),
+            Err(UpdateError::Verify(_))
+        ));
+        fs::remove_file(&prev).unwrap();
+
+        // Real atomic swap with no_restart = true.
+        let swapped = apply_binary_swap(&current, &staged, true).unwrap();
+        assert_eq!(swapped.installed_path, current);
+        assert_eq!(swapped.previous_path, prev);
+        assert_eq!(swapped.restart, RestartAction::Skipped);
+        assert_eq!(fs::read(&current).unwrap(), b"v2-binary");
+        assert_eq!(fs::read(&prev).unwrap(), b"v1-binary");
+        assert_eq!(
+            fs::metadata(&current).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+
+        // No leftover sibling `.tmp` files in target directory.
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+
+        // Atomic rollback restores v1-binary with 0o755 mode.
+        let rolled = rollback_binary_swap(&current, true).unwrap();
+        assert_eq!(rolled.installed_path, current);
+        assert_eq!(rolled.previous_path, prev);
+        assert_eq!(rolled.restart, RestartAction::Skipped);
+        assert_eq!(fs::read(&current).unwrap(), b"v1-binary");
+        assert_eq!(
+            fs::metadata(&current).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn current_uid_string_matches_id_command_digits() {
+        let expected = String::from_utf8(Command::new("id").arg("-u").output().unwrap().stdout)
+            .unwrap()
+            .trim()
+            .to_string();
+        let actual = current_uid_string().expect("macOS `id -u` should return numeric uid");
+        assert!(!actual.is_empty());
+        assert!(actual.bytes().all(|b| b.is_ascii_digit()));
+        assert_eq!(actual, expected);
+    }
+}
