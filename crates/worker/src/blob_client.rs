@@ -968,3 +968,333 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod v11_security_error_path_tests {
+    use super::*;
+    use rusty_grid_core::blob::{BlobFile, TaskInput};
+    use rusty_grid_core::task::{TaskRequirements, TaskSpec, WorkspaceRef};
+    use uuid::Uuid;
+
+    fn spawn_mock_master(
+        mut requests: mpsc::Receiver<WorkerMessage>,
+        client: Arc<BlobClient>,
+        blobs: Arc<Mutex<HashMap<BlobId, Vec<u8>>>>,
+        reads: Arc<AtomicU64>,
+    ) {
+        tokio::spawn(async move {
+            while let Some(WorkerMessage::BlobRequest {
+                request_id,
+                request,
+            }) = requests.recv().await
+            {
+                let reply = match request {
+                    BlobRequest::Missing { ids } => {
+                        let map = blobs.lock().unwrap();
+                        BlobReply::Missing {
+                            ids: ids.into_iter().filter(|id| !map.contains_key(id)).collect(),
+                        }
+                    }
+                    BlobRequest::Read {
+                        id,
+                        offset,
+                        max_len,
+                    } => {
+                        reads.fetch_add(1, Ordering::Relaxed);
+                        match blobs.lock().unwrap().get(&id) {
+                            Some(data) => {
+                                let end = (offset as usize + max_len as usize).min(data.len());
+                                BlobReply::Chunk {
+                                    id,
+                                    offset,
+                                    total_size: data.len() as u64,
+                                    data: data[offset as usize..end].to_vec().into(),
+                                }
+                            }
+                            None => BlobReply::NotFound { id },
+                        }
+                    }
+                    BlobRequest::Write { id, total_size, .. } => BlobReply::Written {
+                        id,
+                        received: total_size,
+                        complete: true,
+                    },
+                };
+                client.deliver(request_id, reply);
+            }
+        });
+    }
+
+    fn base_task() -> Task {
+        Task::new(
+            TaskSpec::command("true", vec![]),
+            TaskRequirements::generic(1, 10),
+        )
+    }
+
+    #[tokio::test]
+    async fn workspace_tree_manifest_rejects_oversized_and_corrupt_and_fetches_valid_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = BlobCache::open(dir.path(), 1 << 30).unwrap();
+        let blobs = Arc::new(Mutex::new(HashMap::new()));
+        let reads = Arc::new(AtomicU64::new(0));
+        let (tx, rx) = mpsc::channel(16);
+        let client = BlobClient::new(tx);
+        spawn_mock_master(
+            rx,
+            Arc::clone(&client),
+            Arc::clone(&blobs),
+            Arc::clone(&reads),
+        );
+
+        // 1. Oversized workspace tree manifest is rejected before any network read.
+        let mut big_task = base_task();
+        big_task.workspace = Some(WorkspaceRef {
+            name: "ws-big".into(),
+            source: Some(WorkspaceSource::Tree {
+                manifest: BlobId::of(b"ws-oversized"),
+                manifest_size: MAX_MANIFEST_BYTES + 1,
+            }),
+        });
+        let err = fetch_task_inputs(&big_task, Some(&client), &cache)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("workspace 'ws-big'") && err.contains("exceeds limit"),
+            "{err}"
+        );
+        assert_eq!(reads.load(Ordering::Relaxed), 0);
+
+        // 2. Corrupt workspace tree manifest blob fails decoding with workspace context.
+        let bad_manifest_bytes = b"not-a-valid-tree-manifest".to_vec();
+        let bad_manifest_id = BlobId::of(&bad_manifest_bytes);
+        blobs
+            .lock()
+            .unwrap()
+            .insert(bad_manifest_id, bad_manifest_bytes.clone());
+        let mut corrupt_task = base_task();
+        corrupt_task.workspace = Some(WorkspaceRef {
+            name: "ws-bad".into(),
+            source: Some(WorkspaceSource::Tree {
+                manifest: bad_manifest_id,
+                manifest_size: bad_manifest_bytes.len() as u64,
+            }),
+        });
+        let err = fetch_task_inputs(&corrupt_task, Some(&client), &cache)
+            .await
+            .unwrap_err();
+        assert!(err.contains("workspace 'ws-bad':"), "{err}");
+
+        // 3. Valid workspace tree fetches manifest and referenced files into cache.
+        let f1 = b"alpha-workspace".to_vec();
+        let f2 = b"beta-workspace".to_vec();
+        let id1 = BlobId::of(&f1);
+        let id2 = BlobId::of(&f2);
+        let manifest = TreeManifest::new(vec![
+            BlobFile {
+                path: "src/a.txt".into(),
+                id: id1,
+                size: f1.len() as u64,
+                executable: false,
+            },
+            BlobFile {
+                path: "src/b.txt".into(),
+                id: id2,
+                size: f2.len() as u64,
+                executable: false,
+            },
+        ])
+        .unwrap();
+        let manifest_bytes = manifest.encode();
+        let manifest_id = BlobId::of(&manifest_bytes);
+        {
+            let mut map = blobs.lock().unwrap();
+            map.insert(manifest_id, manifest_bytes.clone());
+            map.insert(id1, f1);
+            map.insert(id2, f2);
+        }
+        let mut good_task = base_task();
+        good_task.workspace = Some(WorkspaceRef {
+            name: "ws-ok".into(),
+            source: Some(WorkspaceSource::Tree {
+                manifest: manifest_id,
+                manifest_size: manifest_bytes.len() as u64,
+            }),
+        });
+        let _pin = fetch_task_inputs(&good_task, Some(&client), &cache)
+            .await
+            .unwrap();
+        assert!(cache.contains(&manifest_id));
+        assert!(cache.contains(&id1));
+        assert!(cache.contains(&id2));
+    }
+
+    #[tokio::test]
+    async fn fetch_task_inputs_rejects_corrupt_input_manifest_and_missing_client_dedups_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = BlobCache::open(dir.path(), 1 << 30).unwrap();
+
+        // 1. Corrupt input tree manifest already in cache fails with input context.
+        let bad_file = dir.path().join("bad-manifest.bin");
+        let bad_bytes = b"corrupt-manifest-payload";
+        std::fs::write(&bad_file, bad_bytes).unwrap();
+        let (bad_id, bad_size) = cache.insert_file(&bad_file, false).unwrap();
+        let bad_task = base_task().with_inputs(vec![TaskInput::tree("bad_tree", bad_id, bad_size)]);
+        let err = fetch_task_inputs(&bad_task, None, &cache)
+            .await
+            .unwrap_err();
+        assert!(err.contains("input 'bad_tree':"), "{err}");
+
+        // 2. Missing blobs with `client = None` fail closed and deduplicate repeated BlobIds.
+        let m1 = BlobId::of(b"missing-1");
+        let m2 = BlobId::of(b"missing-2");
+        let missing_task = base_task().with_inputs(vec![
+            TaskInput::file("a.bin", m1, 9, false),
+            TaskInput::file("a_dup.bin", m1, 9, false),
+            TaskInput::file("b.bin", m2, 9, false),
+        ]);
+        let err = fetch_task_inputs(&missing_task, None, &cache)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("2 input blobs are not in this worker's cache")
+                && err.contains("not connected to a master with a blob store"),
+            "{err}"
+        );
+
+        // 3. Cached file inputs succeed with `client = None`.
+        let ok_file = dir.path().join("cached.bin");
+        std::fs::write(&ok_file, b"already-here").unwrap();
+        let (ok_id, ok_size) = cache.insert_file(&ok_file, false).unwrap();
+        let cached_task =
+            base_task().with_inputs(vec![TaskInput::file("cached.bin", ok_id, ok_size, false)]);
+        let _pin = fetch_task_inputs(&cached_task, None, &cache).await.unwrap();
+        assert!(cache.contains(&ok_id));
+    }
+
+    #[tokio::test]
+    async fn upload_task_outputs_covers_empty_implicit_no_client_missing_cache_and_fail_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = BlobCache::open(dir.path(), 1 << 30).unwrap();
+
+        // 1. Empty outputs return early without touching exit_code/error even when client is None.
+        let task_no_globs = base_task();
+        let mut res_empty =
+            TaskResult::success(Uuid::new_v4(), task_no_globs.id, String::new(), 1, false);
+        upload_task_outputs(&task_no_globs, &mut res_empty, None, &cache).await;
+        assert_eq!(res_empty.exit_code, 0);
+        assert!(res_empty.error.is_none());
+
+        // 2. Implicit outputs (`output_globs` empty) with `client = None` drop outputs with a
+        // stderr note without failing the task.
+        let out_id = BlobId::of(b"implicit-artifact");
+        let mut res_implicit =
+            TaskResult::success(Uuid::new_v4(), task_no_globs.id, String::new(), 1, false);
+        res_implicit.outputs.push(BlobFile {
+            path: "out.bin".into(),
+            id: out_id,
+            size: 17,
+            executable: false,
+        });
+        upload_task_outputs(&task_no_globs, &mut res_implicit, None, &cache).await;
+        assert!(res_implicit.outputs.is_empty());
+        assert_eq!(res_implicit.exit_code, 0);
+        assert!(res_implicit.error.is_none());
+        assert!(
+            res_implicit
+                .stderr
+                .contains("1 output files were not returned: the master has no blob store"),
+            "{}",
+            res_implicit.stderr
+        );
+
+        // 3. Output blob missing from worker cache fails the task with cache-size hint and clears
+        // `result.outputs`.
+        let blobs = Arc::new(Mutex::new(HashMap::new()));
+        let reads = Arc::new(AtomicU64::new(0));
+        let (tx, rx) = mpsc::channel(16);
+        let client = BlobClient::new(tx);
+        spawn_mock_master(rx, Arc::clone(&client), blobs, reads);
+
+        let missing_out_id = BlobId::of(b"evicted-before-upload");
+        let mut res_missing =
+            TaskResult::success(Uuid::new_v4(), task_no_globs.id, String::new(), 1, false);
+        res_missing.outputs.push(BlobFile {
+            path: "gone.bin".into(),
+            id: missing_out_id,
+            size: 21,
+            executable: false,
+        });
+        upload_task_outputs(&task_no_globs, &mut res_missing, Some(&client), &cache).await;
+        assert!(res_missing.outputs.is_empty());
+        assert_eq!(res_missing.exit_code, EXIT_CODE_GENERAL_ERROR);
+        let err_msg = res_missing.error.as_deref().unwrap_or("");
+        assert!(
+            err_msg.contains("is no longer in the worker's cache")
+                && err_msg.contains("worker --blob-cache-mb"),
+            "{err_msg}"
+        );
+
+        // 4. `fail()` preserves an existing non-zero exit code and joins onto existing `error`.
+        let mut res_prior =
+            TaskResult::success(Uuid::new_v4(), task_no_globs.id, String::new(), 1, false);
+        res_prior.exit_code = 42;
+        res_prior.error = Some("prior failure".into());
+        fail(&mut res_prior, "upload failure".into());
+        assert_eq!(res_prior.exit_code, 42);
+        assert_eq!(
+            res_prior.error.as_deref(),
+            Some("prior failure; upload failure")
+        );
+    }
+
+    #[tokio::test]
+    async fn blob_client_deliver_unknown_is_closed_reply_timeout_and_dropped_outbound() {
+        // 1. Unknown request id returns `false`; `is_closed()` reflects `close()`.
+        let (tx, mut rx) = mpsc::channel(4);
+        let client = BlobClient::new(tx);
+        assert!(!client.deliver(999, BlobReply::Missing { ids: vec![] }));
+        assert!(!client.is_closed());
+
+        // 2. Reply timeout: request is accepted by outbound receiver, but no reply arrives.
+        let drain = tokio::spawn(async move {
+            let _ = rx.recv().await;
+            // Hold `rx` open past the 50ms timeout so it times out instead of closing.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+        let err = client
+            .call_with_timeout(
+                BlobRequest::Missing { ids: vec![] },
+                Duration::from_millis(50),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, BlobError::Transport(m) if m.contains("did not answer a blob request")),
+            "{err}"
+        );
+        assert!(
+            client.pending().is_empty(),
+            "reply timeout must clean up its pending waiter"
+        );
+        drain.abort();
+
+        client.close();
+        assert!(client.is_closed());
+
+        // 3. Dropped outbound receiver flips `is_closed()` and fails `call_with_timeout` cleanly.
+        let (tx2, rx2) = mpsc::channel(4);
+        let client2 = BlobClient::new(tx2);
+        drop(rx2);
+        assert!(client2.is_closed());
+        let err = client2
+            .call_with_timeout(BlobRequest::Missing { ids: vec![] }, Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, BlobError::Transport(m) if m.contains("the connection to the master ended")),
+            "{err}"
+        );
+        assert!(client2.pending().is_empty());
+    }
+}
