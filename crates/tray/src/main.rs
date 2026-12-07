@@ -5,6 +5,12 @@
 use clap::Parser;
 use oxideswarm_tray::control::{default_log_dir, resolve_oxideswarm_home, ControlClient};
 use oxideswarm_tray::fullscreen::DEFAULT_RESUME_DELAY;
+use oxideswarm_tray::join::{
+    default_usb_mount_roots, detect_membership_in, discover_usb_kit_sources,
+    read_join_token_from_reader, read_passphrase_from_reader,
+    run_join_from_usb_source_with_confirm, run_join_with_token_and_confirm, JoinConfirmMode,
+    JoinExecConfig, MembershipStatus, UsbKitSourceKind,
+};
 use oxideswarm_tray::launchd::{
     install_and_start as launchd_install, start as launchd_start, status as launchd_status,
     stop as launchd_stop, uninstall as launchd_uninstall, LaunchdConfig, DEFAULT_LAUNCHD_LABEL,
@@ -12,6 +18,7 @@ use oxideswarm_tray::launchd::{
 use oxideswarm_tray::platform::{run_app, TrayAppConfig};
 use oxideswarm_tray::state::{derive_view, ControlPollState, SupervisorPhase};
 use oxideswarm_tray::supervisor::SupervisorConfig;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -60,7 +67,7 @@ struct Cli {
     #[arg(long)]
     status: bool,
 
-    /// Print `--status` or `--launchd-*` output as JSON.
+    /// Print `--status`, `--launchd-*`, `--membership-status`, or `--join-*` output as JSON.
     #[arg(long)]
     json: bool,
 
@@ -91,6 +98,34 @@ struct Cli {
     /// Override LaunchAgents directory for `--launchd-*` commands and plist tests.
     #[arg(long, value_name = "DIR")]
     launchd_plist_dir: Option<PathBuf>,
+
+    /// Check whether this machine holds local cluster membership credentials and discovered USB kits.
+    #[arg(long, group = "join_action")]
+    membership_status: bool,
+
+    /// Read a join token or invite from standard input and run `oxideswarm join` (never logged).
+    #[arg(long, group = "join_action")]
+    join_stdin: bool,
+
+    /// Scan `<DIR>` for an OxideSwarm USB setup kit (`invite.oxs` or `join.token`) and join.
+    #[arg(long, value_name = "DIR", group = "join_action")]
+    join_usb_dir: Option<PathBuf>,
+
+    /// Pass `--no-doctor` to `oxideswarm join` during `--join-stdin` or `--join-usb-dir`.
+    #[arg(long)]
+    join_no_doctor: bool,
+
+    /// Pass `--replace-secret` to `oxideswarm join` during `--join-stdin` or `--join-usb-dir`.
+    #[arg(long)]
+    join_replace_secret: bool,
+
+    /// Pass `--replace-master` to `oxideswarm join` during `--join-stdin` or `--join-usb-dir`.
+    #[arg(long)]
+    join_replace_master: bool,
+
+    /// Approve a `--no-approval` v3 invite non-interactively ONLY if the live master fingerprint matches.
+    #[arg(long, value_name = "FINGERPRINT")]
+    join_confirm_fingerprint: Option<String>,
 
     /// Extra arguments forwarded verbatim to `oxideswarm worker ...`.
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -139,7 +174,41 @@ fn forward_control_flags(
     }
 }
 
-fn run_status_once(client: Option<&ControlClient>, json_out: bool) -> ExitCode {
+fn build_status_payload(
+    snap: &rusty_grid_worker::control::ControlStatusSnapshot,
+    fullscreen_guard_enabled: bool,
+) -> (oxideswarm_tray::state::MenuViewModel, serde_json::Value) {
+    let view = derive_view(
+        &ControlPollState::Connected(Box::new(snap.clone())),
+        &SupervisorPhase::External,
+        fullscreen_guard_enabled,
+        false,
+    );
+    let mut payload = serde_json::to_value(snap).unwrap_or_default();
+    if let Some(obj) = payload.as_object_mut() {
+        if let Ok(icon_val) = serde_json::to_value(view.icon_state) {
+            obj.insert("icon_state".to_string(), icon_val);
+        }
+        obj.insert(
+            "macos_title".to_string(),
+            serde_json::Value::String(view.macos_title.clone()),
+        );
+        obj.insert(
+            "status_line".to_string(),
+            serde_json::Value::String(view.status_line.clone()),
+        );
+        if let Ok(view_val) = serde_json::to_value(&view) {
+            obj.insert("view".to_string(), view_val);
+        }
+    }
+    (view, payload)
+}
+
+fn run_status_once(
+    client: Option<&ControlClient>,
+    json_out: bool,
+    fullscreen_guard_enabled: bool,
+) -> ExitCode {
     let Some(client) = client else {
         eprintln!("could not resolve local worker control endpoint");
         return ExitCode::from(1);
@@ -156,30 +225,8 @@ fn run_status_once(client: Option<&ControlClient>, json_out: bool) -> ExitCode {
     };
     match rt.block_on(client.poll_status()) {
         Ok(snap) => {
-            let view = derive_view(
-                &ControlPollState::Connected(Box::new(snap.clone())),
-                &SupervisorPhase::External,
-                false,
-                false,
-            );
+            let (view, payload) = build_status_payload(&snap, fullscreen_guard_enabled);
             if json_out {
-                let mut payload = serde_json::to_value(&snap).unwrap_or_default();
-                if let Some(obj) = payload.as_object_mut() {
-                    if let Ok(icon_val) = serde_json::to_value(view.icon_state) {
-                        obj.insert("icon_state".to_string(), icon_val);
-                    }
-                    obj.insert(
-                        "macos_title".to_string(),
-                        serde_json::Value::String(view.macos_title.clone()),
-                    );
-                    obj.insert(
-                        "status_line".to_string(),
-                        serde_json::Value::String(view.status_line.clone()),
-                    );
-                    if let Ok(view_val) = serde_json::to_value(&view) {
-                        obj.insert("view".to_string(), view_val);
-                    }
-                }
                 match serde_json::to_string_pretty(&payload) {
                     Ok(body) => println!("{body}"),
                     Err(err) => {
@@ -252,6 +299,155 @@ fn run_launchd_cli(cli: &Cli, cfg: &LaunchdConfig) -> Option<ExitCode> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UsbInvitePassphraseMode {
+    ReadPipedStdin,
+    InheritInteractiveTerminal,
+}
+
+fn validate_join_stdin_non_tty(stdin_is_terminal: bool) -> Result<(), String> {
+    if stdin_is_terminal {
+        Err(
+            "refusing to read join credential from an interactive terminal because input would echo in plaintext; pipe stdin (for example `oxideswarm-tray --join-stdin < token.file`) or run interactive `oxideswarm join`"
+                .to_string(),
+        )
+    } else {
+        Ok(())
+    }
+}
+
+fn decide_usb_invite_passphrase_mode(
+    stdin_is_terminal: bool,
+    has_confirm_fingerprint: bool,
+) -> Result<UsbInvitePassphraseMode, String> {
+    if !stdin_is_terminal {
+        Ok(UsbInvitePassphraseMode::ReadPipedStdin)
+    } else if has_confirm_fingerprint {
+        Err(
+            "refusing to read USB kit passphrase from an interactive terminal with `--join-confirm-fingerprint` because input would echo in plaintext; pipe the passphrase on stdin or omit `--join-confirm-fingerprint` to use interactive `oxideswarm join --invite-file`"
+                .to_string(),
+        )
+    } else {
+        Ok(UsbInvitePassphraseMode::InheritInteractiveTerminal)
+    }
+}
+
+fn run_join_cli(
+    cli: &Cli,
+    join_cfg: &JoinExecConfig,
+    membership: &MembershipStatus,
+) -> Option<ExitCode> {
+    if cli.membership_status {
+        let usb_roots = default_usb_mount_roots();
+        let usb_sources = discover_usb_kit_sources(&usb_roots);
+        if cli.json {
+            let payload = serde_json::json!({
+                "membership": membership,
+                "usb_sources": usb_sources,
+            });
+            match serde_json::to_string_pretty(&payload) {
+                Ok(body) => println!("{body}"),
+                Err(err) => {
+                    eprintln!("failed to serialize membership status JSON: {err}");
+                    return Some(ExitCode::from(1));
+                }
+            }
+        } else {
+            println!(
+                "Joined: {} (cluster.secret={}, node.key={}, config={}, override={})",
+                membership.joined,
+                membership.has_cluster_secret,
+                membership.has_node_key,
+                membership.has_config,
+                membership.explicit_worker_override
+            );
+            println!("USB kit sources found: {}", usb_sources.len());
+        }
+        return Some(ExitCode::SUCCESS);
+    }
+
+    let confirm_mode = match &cli.join_confirm_fingerprint {
+        Some(fp) => JoinConfirmMode::ExpectedFingerprint(fp.clone()),
+        None => JoinConfirmMode::DeclineNonInteractive,
+    };
+
+    if cli.join_stdin {
+        let res = validate_join_stdin_non_tty(std::io::stdin().is_terminal()).and_then(|()| {
+            read_join_token_from_reader(std::io::stdin().lock()).and_then(|(token, _)| {
+                run_join_with_token_and_confirm(join_cfg, &token, &confirm_mode)
+            })
+        });
+        return Some(print_join_result(res, cli.json));
+    }
+
+    if let Some(usb_dir) = &cli.join_usb_dir {
+        let sources = discover_usb_kit_sources(std::slice::from_ref(usb_dir));
+        let res = match sources.first() {
+            Some(source) => match source.kind {
+                UsbKitSourceKind::EncryptedInviteFile => decide_usb_invite_passphrase_mode(
+                    std::io::stdin().is_terminal(),
+                    cli.join_confirm_fingerprint.is_some(),
+                )
+                .and_then(|mode| match mode {
+                    UsbInvitePassphraseMode::ReadPipedStdin => {
+                        read_passphrase_from_reader(std::io::stdin().lock()).and_then(|pass| {
+                            run_join_from_usb_source_with_confirm(
+                                join_cfg,
+                                source,
+                                Some(&pass),
+                                &confirm_mode,
+                            )
+                        })
+                    }
+                    UsbInvitePassphraseMode::InheritInteractiveTerminal => {
+                        run_join_from_usb_source_with_confirm(join_cfg, source, None, &confirm_mode)
+                    }
+                }),
+                UsbKitSourceKind::JoinTokenFile => {
+                    run_join_from_usb_source_with_confirm(join_cfg, source, None, &confirm_mode)
+                }
+            },
+            None => Err(format!(
+                "no valid `invite.oxs` or `join.token` found in {}",
+                usb_dir.display()
+            )),
+        };
+        return Some(print_join_result(res, cli.json));
+    }
+
+    None
+}
+
+fn print_join_result(
+    res: Result<oxideswarm_tray::join::JoinOutcome, String>,
+    json_out: bool,
+) -> ExitCode {
+    match res {
+        Ok(outcome) => {
+            if json_out {
+                match serde_json::to_string_pretty(&outcome) {
+                    Ok(body) => println!("{body}"),
+                    Err(err) => {
+                        eprintln!("failed to serialize join result JSON: {err}");
+                        return ExitCode::from(1);
+                    }
+                }
+            } else {
+                println!("{} ({:?})", outcome.summary, outcome.kind);
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            if json_out {
+                println!("{}", serde_json::json!({ "error": err }));
+            } else {
+                eprintln!("{err}");
+            }
+            ExitCode::from(1)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let _ = tracing_subscriber::fmt()
@@ -262,6 +458,18 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let log_dir = cli.log_dir.clone().unwrap_or_else(default_log_dir);
     let tray_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("oxideswarm-tray"));
+    let ox_home = resolve_oxideswarm_home();
+    let worker_bin_resolved = cli
+        .worker_bin
+        .clone()
+        .unwrap_or_else(resolve_default_worker_bin);
+    let mut join_cfg = JoinExecConfig::for_cli(worker_bin_resolved.clone(), ox_home.clone());
+    join_cfg.no_doctor = cli.join_no_doctor;
+    join_cfg.replace_secret = cli.join_replace_secret;
+    join_cfg.replace_master = cli.join_replace_master;
+
+    let membership = detect_membership_in(ox_home.as_deref(), &cli.worker_args, true);
+
     let launchd_cfg = LaunchdConfig {
         label: cli.launchd_label.clone(),
         tray_bin,
@@ -269,7 +477,7 @@ fn main() -> ExitCode {
         worker_name: cli.name.clone(),
         control_socket: cli.control_socket.clone(),
         log_dir: log_dir.clone(),
-        oxideswarm_home: resolve_oxideswarm_home(),
+        oxideswarm_home: ox_home,
         worker_args: cli.worker_args.clone(),
         plist_dir: cli.launchd_plist_dir.clone(),
     };
@@ -278,23 +486,26 @@ fn main() -> ExitCode {
         return code;
     }
 
+    if let Some(code) = run_join_cli(&cli, &join_cfg, &membership) {
+        return code;
+    }
+
     let client = ControlClient::resolve(cli.control_socket.as_deref(), cli.name.as_deref());
 
     if cli.status {
-        return run_status_once(client.as_ref(), cli.json);
+        return run_status_once(client.as_ref(), cli.json, !cli.no_fullscreen_pause);
     }
 
     let supervisor = if cli.no_spawn {
         None
     } else {
-        let bin = cli.worker_bin.unwrap_or_else(resolve_default_worker_bin);
         let mut args = cli.worker_args;
         forward_control_flags(
             &mut args,
             cli.name.as_deref(),
             cli.control_socket.as_deref(),
         );
-        let mut cfg = SupervisorConfig::new(bin, args);
+        let mut cfg = SupervisorConfig::new(worker_bin_resolved, args);
         cfg.log_file = Some(log_dir.join("worker.log"));
         Some(cfg)
     };
@@ -307,6 +518,9 @@ fn main() -> ExitCode {
         fullscreen_guard_enabled: !cli.no_fullscreen_pause,
         fullscreen_resume_delay: Duration::from_secs(cli.fullscreen_resume_delay_secs),
         launchd: cfg!(target_os = "macos").then_some(launchd_cfg),
+        join: Some(join_cfg),
+        usb_search_roots: Vec::new(),
+        initial_joined: membership.joined,
     };
 
     match run_app(app_cfg) {
@@ -341,5 +555,67 @@ mod tests {
         let mut existing = vec!["--name=already".to_string()];
         forward_control_flags(&mut existing, Some("rig-1"), None);
         assert_eq!(existing, vec!["--name=already"]);
+    }
+
+    #[test]
+    fn status_payload_reflects_fullscreen_guard_flag() {
+        use rusty_grid_worker::control::{
+            ControlStatusSnapshot, WorkerControlState, WorkerLimitsConfig,
+        };
+        let snap = ControlStatusSnapshot {
+            worker_id: uuid::Uuid::nil(),
+            worker_name: "win2-tray".to_string(),
+            state: WorkerControlState::Running,
+            paused_until_epoch_ms: None,
+            reason: None,
+            detail: None,
+            no_gpu_tasks: false,
+            active_tasks: 0,
+            limits: WorkerLimitsConfig::default(),
+            config_path: None,
+            connected: Some(true),
+            link_kind: None,
+            last_error: None,
+            master_addr: Some("127.0.0.1:8088".to_string()),
+            dashboard_url: Some("http://127.0.0.1:8080".to_string()),
+            tasks_started: 0,
+            control_server_error: None,
+        };
+
+        let (view_on, payload_on) = build_status_payload(&snap, true);
+        assert!(view_on.fullscreen_guard_enabled);
+        assert_eq!(payload_on["view"]["fullscreen_guard_enabled"], true);
+
+        let (view_off, payload_off) = build_status_payload(&snap, false);
+        assert!(!view_off.fullscreen_guard_enabled);
+        assert_eq!(payload_off["view"]["fullscreen_guard_enabled"], false);
+    }
+
+    #[test]
+    fn join_stdin_and_usb_confirm_fingerprint_refuse_interactive_tty_to_prevent_echo() {
+        assert!(validate_join_stdin_non_tty(false).is_ok());
+        let tty_err = validate_join_stdin_non_tty(true).unwrap_err();
+        assert!(
+            tty_err.contains("interactive terminal") && tty_err.contains("echo"),
+            "unexpected --join-stdin TTY refusal: {tty_err}"
+        );
+
+        assert_eq!(
+            decide_usb_invite_passphrase_mode(false, false).unwrap(),
+            UsbInvitePassphraseMode::ReadPipedStdin
+        );
+        assert_eq!(
+            decide_usb_invite_passphrase_mode(false, true).unwrap(),
+            UsbInvitePassphraseMode::ReadPipedStdin
+        );
+        assert_eq!(
+            decide_usb_invite_passphrase_mode(true, false).unwrap(),
+            UsbInvitePassphraseMode::InheritInteractiveTerminal
+        );
+        let usb_tty_err = decide_usb_invite_passphrase_mode(true, true).unwrap_err();
+        assert!(
+            usb_tty_err.contains("interactive terminal") && usb_tty_err.contains("echo"),
+            "unexpected --join-usb-dir TTY refusal: {usb_tty_err}"
+        );
     }
 }
