@@ -383,6 +383,9 @@ pub struct WorkerConfig {
     pub cpu_probe: Option<Arc<dyn crate::limits::HostCpuProbe>>,
     /// Optional local wall-clock override (for tests; defaults to [`crate::limits::SystemLocalClock`]).
     pub local_clock: Option<Arc<dyn crate::limits::LocalClock>>,
+    /// Optional wake-detection clock override (for tests; defaults to [`crate::heartbeat::SystemWakeClock`]).
+    #[doc(hidden)]
+    pub wake_clock: Option<Arc<dyn crate::heartbeat::WakeClock>>,
     /// Optional private state file path to persist daily task-hours usage across restarts.
     pub daily_budget_path: Option<PathBuf>,
     /// Optional directory where the daily budget file (`daily-budget.<name>.json` for a named worker,
@@ -468,6 +471,7 @@ impl WorkerConfig {
             metered_probe: None,
             cpu_probe: None,
             local_clock: None,
+            wake_clock: None,
             daily_budget_path: None,
             daily_budget_dir: None,
         }
@@ -842,6 +846,13 @@ impl WorkerConfig {
         self
     }
 
+    /// Injects a custom [`crate::heartbeat::WakeClock`] (used by `PWR-2` wake-detection tests).
+    #[doc(hidden)]
+    pub fn with_wake_clock(mut self, clock: Option<Arc<dyn crate::heartbeat::WakeClock>>) -> Self {
+        self.wake_clock = clock;
+        self
+    }
+
     /// Sets the private state file path for persisting daily contributor task-hours across restarts.
     pub fn with_daily_budget_path(mut self, path: Option<PathBuf>) -> Self {
         self.daily_budget_path = path;
@@ -1014,6 +1025,15 @@ pub struct WorkerClient {
     initial_limits_error: Option<String>,
     /// Set by `run_session` when a pause-resume asks for an immediate reconnect without backoff.
     resume_reconnect_pending: AtomicBool,
+    /// Set by `run_session` when `WakeDetector` (`PWR-2`) detects a wall-clock jump > 2x heartbeat
+    /// interval so `WorkerClient::run` drops backoff and reconnects immediately.
+    wake_reconnect_pending: AtomicBool,
+    /// Pending detected wake jump to report on the next successful `Register` log (`PWR-2`).
+    pending_wake_jump: std::sync::Mutex<Option<Duration>>,
+    /// Most recently reported wake jump duration in milliseconds (`0` if none reported yet).
+    last_reported_wake_jump_ms: AtomicU64,
+    /// Clock source for [`crate::heartbeat::WakeDetector`] (`PWR-2`).
+    wake_clock: Arc<dyn crate::heartbeat::WakeClock>,
     /// Stateful D1 limits evaluator (30 s CPU averager + daily task-hours budget + weekly hours).
     limits_evaluator: Arc<std::sync::Mutex<crate::limits::LimitsEvaluator>>,
     /// Wakes `run_session` after completed tasks record daily runtime or background probes refresh.
@@ -1353,6 +1373,10 @@ impl WorkerClient {
             .local_clock
             .clone()
             .unwrap_or_else(|| Arc::new(crate::limits::SystemLocalClock));
+        let wake_clock: Arc<dyn crate::heartbeat::WakeClock> = config
+            .wake_clock
+            .clone()
+            .unwrap_or_else(|| Arc::new(crate::heartbeat::SystemWakeClock));
         let battery_probe = config.battery_probe.clone().or_else(|| {
             (!config.no_battery).then(|| {
                 Arc::new(crate::limits::SystemBatteryProbe) as Arc<dyn crate::limits::BatteryProbe>
@@ -1450,6 +1474,10 @@ impl WorkerClient {
             control,
             initial_limits_error,
             resume_reconnect_pending: AtomicBool::new(false),
+            wake_reconnect_pending: AtomicBool::new(false),
+            pending_wake_jump: std::sync::Mutex::new(None),
+            last_reported_wake_jump_ms: AtomicU64::new(0),
+            wake_clock,
             limits_evaluator: Arc::new(std::sync::Mutex::new(limits_evaluator)),
             limits_reeval_notify: Arc::new(tokio::sync::Notify::new()),
             probe_refresh_notify: Arc::new(tokio::sync::Notify::new()),
@@ -1722,6 +1750,12 @@ impl WorkerClient {
         &self.backoff_config
     }
 
+    /// Returns the most recently reported system wake jump (`PWR-2`), if any.
+    pub fn last_wake_jump(&self) -> Option<Duration> {
+        let ms = self.last_reported_wake_jump_ms.load(Ordering::Acquire);
+        (ms > 0).then(|| Duration::from_millis(ms))
+    }
+
     /// How long the Master may stay silent before the connection is declared dead.
     fn dead_peer_timeout(&self, heartbeat_interval: Duration) -> Duration {
         self.config.dead_peer_timeout.unwrap_or_else(|| {
@@ -1978,6 +2012,7 @@ impl WorkerClient {
             self.master_shutdown_announced = false;
             self.resume_reconnect_pending
                 .store(false, Ordering::Release);
+            self.wake_reconnect_pending.store(false, Ordering::Release);
             let outcome = self.connect_and_run(&mut shutdown_rx, &mut backoff).await;
 
             let is_shutdown = *shutdown_rx.borrow();
@@ -2022,6 +2057,16 @@ impl WorkerClient {
                         info!(
                             worker_id = %self.worker_id,
                             "Worker resumed; reconnecting immediately to clear hold-back"
+                        );
+                        backoff.reset();
+                        continue;
+                    }
+
+                    if self.wake_reconnect_pending.swap(false, Ordering::AcqRel) {
+                        self.control.set_disconnected(None);
+                        info!(
+                            worker_id = %self.worker_id,
+                            "Worker detected system wake; reconnecting immediately without backoff"
                         );
                         backoff.reset();
                         continue;

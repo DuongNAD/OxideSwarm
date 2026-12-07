@@ -23,6 +23,111 @@ pub fn current_epoch_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Multiplier over the effective heartbeat interval above which a wall-clock jump ahead of the
+/// monotonic clock is treated as resuming from system sleep (`PWR-2`, design 0121 D3).
+pub const WAKE_JUMP_HEARTBEAT_FACTOR: u32 = 2;
+
+/// Clock source supplying both wall-clock (`SystemTime`) and monotonic (`Instant`) readings for
+/// [`WakeDetector`]. Injectable so tests can simulate system sleep deterministically without
+/// changing host clocks or sleeping the machine.
+pub trait WakeClock: Send + Sync {
+    fn now_wall(&self) -> SystemTime;
+    fn now_mono(&self) -> Instant;
+}
+
+/// Default [`WakeClock`] backed by `SystemTime::now()` and `Instant::now()`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemWakeClock;
+
+impl WakeClock for SystemWakeClock {
+    fn now_wall(&self) -> SystemTime {
+        SystemTime::now()
+    }
+
+    fn now_mono(&self) -> Instant {
+        Instant::now()
+    }
+}
+
+/// Detects system wake from sleep on platforms where `Instant` pauses during suspend (macOS
+/// `CLOCK_UPTIME_RAW`, Linux `CLOCK_MONOTONIC`) by comparing wall-clock (`SystemTime`) progress
+/// against monotonic (`Instant`) progress (`PWR-2`, design 0121 D3).
+///
+/// Whenever `wall_elapsed - mono_elapsed > WAKE_JUMP_HEARTBEAT_FACTOR * heartbeat_interval`,
+/// [`Self::observe`] returns `Some(jump)` so the worker drops its dead socket and reconnects
+/// immediately without waiting for `IoClock` or TCP keepalive timeouts.
+pub struct WakeDetector {
+    clock: Arc<dyn WakeClock>,
+    last_wall: SystemTime,
+    last_mono: Instant,
+}
+
+impl std::fmt::Debug for WakeDetector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WakeDetector")
+            .field("last_wall", &self.last_wall)
+            .field("last_mono", &self.last_mono)
+            .finish()
+    }
+}
+
+impl WakeDetector {
+    /// Creates a detector anchored at the clock's current `(SystemTime, Instant)` pair.
+    pub fn new(clock: Arc<dyn WakeClock>) -> Self {
+        let last_wall = clock.now_wall();
+        let last_mono = clock.now_mono();
+        Self {
+            clock,
+            last_wall,
+            last_mono,
+        }
+    }
+
+    /// Creates a detector anchored at explicit initial `(wall, mono)` readings (primarily for
+    /// deterministic unit tests).
+    pub fn with_initial(wall: SystemTime, mono: Instant) -> Self {
+        Self {
+            clock: Arc::new(SystemWakeClock),
+            last_wall: wall,
+            last_mono: mono,
+        }
+    }
+
+    /// Samples the configured [`WakeClock`] and checks whether wall-clock time jumped more than
+    /// `WAKE_JUMP_HEARTBEAT_FACTOR * heartbeat_interval` ahead of monotonic time since the
+    /// previous observation.
+    pub fn observe(&mut self, heartbeat_interval: Duration) -> Option<Duration> {
+        let wall = self.clock.now_wall();
+        let mono = self.clock.now_mono();
+        self.observe_at(wall, mono, heartbeat_interval)
+    }
+
+    /// Pure comparison against explicit `(wall, mono)` readings.
+    ///
+    /// Backward wall-clock steps (NTP/DST adjustments) clamp to `Duration::ZERO`, reset the
+    /// anchor cleanly, and never trigger a wake event. A zero `heartbeat_interval` never triggers.
+    pub fn observe_at(
+        &mut self,
+        wall: SystemTime,
+        mono: Instant,
+        heartbeat_interval: Duration,
+    ) -> Option<Duration> {
+        let mono_elapsed = mono.saturating_duration_since(self.last_mono);
+        let wall_elapsed = wall
+            .duration_since(self.last_wall)
+            .unwrap_or(Duration::ZERO);
+        self.last_wall = wall;
+        self.last_mono = mono;
+
+        let threshold = heartbeat_interval.saturating_mul(WAKE_JUMP_HEARTBEAT_FACTOR);
+        if threshold.is_zero() {
+            return None;
+        }
+        let jump = wall_elapsed.saturating_sub(mono_elapsed);
+        (jump > threshold).then_some(jump)
+    }
+}
+
 /// Lock-free metrics and telemetry for worker heartbeat tracking.
 #[derive(Debug, Default)]
 pub struct HeartbeatTracker {
@@ -1112,5 +1217,79 @@ mod tests {
         ));
 
         hb.stop().await;
+    }
+
+    #[test]
+    fn test_pwr2_wake_detector_thresholds_and_clock_anomalies() {
+        let wall0 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let mono0 = Instant::now();
+        let hb = Duration::from_secs(5);
+        let mut detector = WakeDetector::with_initial(wall0, mono0);
+
+        // 1. Normal tick (wall + 5s, mono + 5s): jump = 0 -> None.
+        let wall1 = wall0 + Duration::from_secs(5);
+        let mono1 = mono0 + Duration::from_secs(5);
+        assert_eq!(detector.observe_at(wall1, mono1, hb), None);
+
+        // 2. Small forward NTP drift (wall + 10s, mono + 1s): jump = 9s <= 2*5s -> None.
+        let wall2 = wall1 + Duration::from_secs(10);
+        let mono2 = mono1 + Duration::from_secs(1);
+        assert_eq!(detector.observe_at(wall2, mono2, hb), None);
+
+        // 3. Exact 2x boundary (wall + 11s, mono + 1s): jump = 10s == 2*5s -> None (strictly >).
+        let wall3 = wall2 + Duration::from_secs(11);
+        let mono3 = mono2 + Duration::from_secs(1);
+        assert_eq!(detector.observe_at(wall3, mono3, hb), None);
+
+        // 4. Strictly over 2x boundary (wall + 11.001s, mono + 1s): jump = 10.001s > 10s -> Some.
+        let wall4 = wall3 + Duration::from_millis(11_001);
+        let mono4 = mono3 + Duration::from_secs(1);
+        assert_eq!(
+            detector.observe_at(wall4, mono4, hb),
+            Some(Duration::from_millis(10_001))
+        );
+
+        // 5. Subsequent normal tick after wake -> None (anchor updated on wake).
+        let wall5 = wall4 + Duration::from_secs(1);
+        let mono5 = mono4 + Duration::from_secs(1);
+        assert_eq!(detector.observe_at(wall5, mono5, hb), None);
+
+        // 6. Backward NTP/DST wall jump -> None, and next normal tick stays None.
+        let wall6 = wall5 - Duration::from_secs(300);
+        let mono6 = mono5 + Duration::from_secs(1);
+        assert_eq!(detector.observe_at(wall6, mono6, hb), None);
+        assert_eq!(
+            detector.observe_at(wall6 + Duration::from_secs(1), mono6 + Duration::from_secs(1), hb),
+            None
+        );
+
+        // 7. Equal advance on both clocks (Windows QPC across sleep) -> jump = 0 -> None.
+        let wall7 = wall6 + Duration::from_secs(1) + Duration::from_secs(300);
+        let mono7 = mono6 + Duration::from_secs(1) + Duration::from_secs(300);
+        assert_eq!(detector.observe_at(wall7, mono7, hb), None);
+
+        // 8. Adaptive keepalive scaling (60 s interval -> threshold 120 s).
+        let wall8 = wall7 + Duration::from_secs(91);
+        let mono8 = mono7 + Duration::from_secs(1);
+        assert_eq!(
+            detector.observe_at(wall8, mono8, Duration::from_secs(60)),
+            None
+        );
+        let wall9 = wall8 + Duration::from_secs(122);
+        let mono9 = mono8 + Duration::from_secs(1);
+        assert_eq!(
+            detector.observe_at(wall9, mono9, Duration::from_secs(60)),
+            Some(Duration::from_secs(121))
+        );
+
+        // 9. Zero heartbeat interval never false-triggers.
+        assert_eq!(
+            detector.observe_at(
+                wall9 + Duration::from_secs(30),
+                mono9,
+                Duration::ZERO
+            ),
+            None
+        );
     }
 }
