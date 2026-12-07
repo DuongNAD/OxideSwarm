@@ -2374,4 +2374,433 @@ mod tests {
         assert_eq!(clamp_unix_timestamp(1_700_000_000), 1_700_000_000);
         assert_eq!(clamp_unix_timestamp(i64::MAX), i64::MAX as u64);
     }
+
+    #[test]
+    fn test_is_valid_lease_key_and_is_valid_host_exact_boundaries() {
+        assert!(is_valid_lease_key("a"));
+        assert!(is_valid_lease_key("slot-01_ABC"));
+        assert!(is_valid_lease_key(&"k".repeat(64)));
+        assert!(!is_valid_lease_key(""));
+        assert!(!is_valid_lease_key(&"k".repeat(65)));
+        assert!(!is_valid_lease_key("bad space"));
+        assert!(!is_valid_lease_key("bad/path"));
+        assert!(!is_valid_lease_key("bad?query"));
+        assert!(!is_valid_lease_key("bad.dot"));
+
+        // Exact 253-byte DNS hostname (four labels <= 63) is valid; 254 bytes and empty are not.
+        let host_253 = format!(
+            "{}.{}.{}.{}",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(61)
+        );
+        assert_eq!(host_253.len(), 253);
+        assert!(is_valid_host(&host_253));
+        let host_254 = format!("{host_253}e");
+        assert_eq!(host_254.len(), 254);
+        assert!(!is_valid_host(&host_254));
+        assert!(!is_valid_host(""));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri: ring detects CPU features in C and assembly")]
+    fn test_read_auth_payload_and_rendezvous_lease_security_boundaries() {
+        let p_a = read_auth_payload("keyA", "100");
+        let p_b = read_auth_payload("keyB", "100");
+        let p_t = read_auth_payload("keyA", "101");
+        assert!(p_a.starts_with(RENDEZVOUS_READ_AUTH_LABEL));
+        assert_ne!(p_a, p_b);
+        assert_ne!(p_a, p_t);
+
+        let secret = ClusterSecret::generate().unwrap();
+        let key = derive_rendezvous_key(&secret);
+        let now = now_unix_secs();
+
+        // Cross-key signature must fail verification even when signed by the same secret.
+        let wrong_slot_hdr = sign_rendezvous_read_auth(&secret, "different-slot", now);
+        assert!(!verify_rendezvous_read_auth(&key, &wrong_slot_hdr, 30));
+
+        // Future timestamp beyond max_skew fails; exact u64::MAX boundary succeeds deterministically.
+        let future_hdr = sign_rendezvous_read_auth(&secret, &key, now.saturating_add(120));
+        assert!(!verify_rendezvous_read_auth(&key, &future_hdr, 30));
+        let max_hdr = sign_rendezvous_read_auth(&secret, &key, u64::MAX);
+        assert!(verify_rendezvous_read_auth(&key, &max_hdr, u64::MAX));
+
+        // RendezvousLease::verify and verify_key_signature reject zero TTL, wrong service,
+        // far-future timestamp, and bad web_ui_url, while accepting empty web_ui_url and u64::MAX skew.
+        let mut lease = RendezvousLease::new("192.168.1.100:8088", "", "host-alpha", None, 1, 60);
+        lease.sign(&secret);
+        assert!(lease.verify(&secret, 30));
+        assert!(lease.verify_key_signature(30));
+
+        let mut zero_ttl = lease.clone();
+        zero_ttl.ttl_secs = 0;
+        zero_ttl.sign(&secret);
+        assert!(!zero_ttl.verify(&secret, 30));
+        assert!(!zero_ttl.verify_key_signature(30));
+
+        let mut bad_service = lease.clone();
+        bad_service.service = "other-service".to_string();
+        bad_service.sign(&secret);
+        assert!(!bad_service.verify(&secret, 30));
+        assert!(!bad_service.verify_key_signature(30));
+
+        let mut future_lease = lease.clone();
+        future_lease.timestamp = now.saturating_add(120);
+        future_lease.sign(&secret);
+        assert!(!future_lease.verify(&secret, 30));
+        assert!(!future_lease.verify_key_signature(30));
+
+        let mut max_ts_lease = lease.clone();
+        max_ts_lease.timestamp = u64::MAX;
+        max_ts_lease.sign(&secret);
+        assert!(max_ts_lease.verify(&secret, u64::MAX));
+        assert!(max_ts_lease.verify_key_signature(u64::MAX));
+
+        let mut bad_ui = lease.clone();
+        bad_ui.web_ui_url = "ftp://evil.example".to_string();
+        bad_ui.sign(&secret);
+        assert!(!bad_ui.verify_key_signature(30));
+    }
+
+    #[test]
+    fn test_parse_rendezvous_url_formatters_and_usable_cluster_addr() {
+        for bad in [
+            "http://host\x07:80",
+            "http://host name:80",
+            "http://host:80?x=1",
+            "http://host:80#frag",
+            "http:///path",
+            "http://user@host:80",
+        ] {
+            assert!(
+                parse_rendezvous_url(bad).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+
+        assert_eq!(format_connect_addr("127.0.0.1", 8080), "127.0.0.1:8080");
+        assert_eq!(format_connect_addr("::1", 8080), "[::1]:8080");
+
+        assert_eq!(format_host_header("127.0.0.1", 80), "127.0.0.1");
+        assert_eq!(format_host_header("127.0.0.1", 8080), "127.0.0.1:8080");
+        assert_eq!(format_host_header("::1", 80), "[::1]");
+        assert_eq!(format_host_header("::1", 8080), "[::1]:8080");
+
+        assert!(is_usable_rendezvous_cluster_addr("10.0.0.5:8088"));
+        assert!(is_usable_rendezvous_cluster_addr("master.lan:8088"));
+        assert!(!is_usable_rendezvous_cluster_addr("no-port"));
+        assert!(!is_usable_rendezvous_cluster_addr("bad host:8088"));
+        assert!(!is_usable_rendezvous_cluster_addr("224.0.0.1:8088"));
+        assert!(!is_usable_rendezvous_cluster_addr("0.0.0.0:8088"));
+        assert!(!is_usable_rendezvous_cluster_addr("[::]:8088"));
+        assert!(!is_usable_rendezvous_cluster_addr("255.255.255.255:8088"));
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "Miri: opens a network socket")]
+    async fn test_probe_http_candidate_with_secret_enforces_hmac_status_and_size_bounds() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let secret = ClusterSecret::generate().unwrap();
+        let wrong_secret = ClusterSecret::generate().unwrap();
+
+        // Invalid host is rejected immediately before connecting.
+        assert!(probe_http_candidate_with_secret(
+            "bad host",
+            8080,
+            Duration::from_secs(1),
+            Some(&secret)
+        )
+        .await
+        .is_none());
+
+        let spawn_stub = |status_line: &'static str,
+                          signer: ClusterSecret,
+                          split_write: bool,
+                          oversize: bool| async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut req_buf = [0u8; 2048];
+                let n = sock.read(&mut req_buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let nonce_hex = req
+                    .split("nonce=")
+                    .nth(1)
+                    .and_then(|s| s.split([' ', '&', '\r', '\n']).next())
+                    .unwrap_or("");
+                let nonce = hex_decode(nonce_hex).unwrap_or_default();
+
+                if oversize {
+                    let head = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n";
+                    let _ = sock.write_all(head).await;
+                    let garbage = vec![b'x'; 20_000];
+                    let _ = sock.write_all(&garbage).await;
+                    let _ = sock.flush().await;
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    return;
+                }
+
+                let mut beacon = MasterBeacon::new(
+                    "127.0.0.1:8088",
+                    format!("http://127.0.0.1:{port}"),
+                    "stub-master",
+                    2,
+                );
+                beacon.sign(&signer, &nonce);
+                let body = serde_json::to_string(&beacon).unwrap();
+                let headers = format!(
+                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                if split_write {
+                    let _ = sock.write_all(headers.as_bytes()).await;
+                    let _ = sock.flush().await;
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    let _ = sock.write_all(body.as_bytes()).await;
+                    let _ = sock.flush().await;
+                    // Keep socket open briefly to confirm early break on complete JSON body.
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                } else {
+                    let _ = sock.write_all(format!("{headers}{body}").as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+            port
+        };
+
+        // 1. Valid HTTP/1.1 200 signed with matching secret (split headers/body) succeeds.
+        let p_ok = spawn_stub("HTTP/1.1 200 OK", secret.clone(), true, false).await;
+        let b_ok = probe_http_candidate_with_secret(
+            "127.0.0.1",
+            p_ok,
+            Duration::from_secs(3),
+            Some(&secret),
+        )
+        .await
+        .expect("valid signed HTTP/1.1 probe must succeed");
+        assert_eq!(b_ok.hostname, "stub-master");
+
+        // 2. Valid HTTP/1.0 200 signed with matching secret also succeeds.
+        let p_10 = spawn_stub("HTTP/1.0 200 OK", secret.clone(), false, false).await;
+        assert!(probe_http_candidate_with_secret(
+            "127.0.0.1",
+            p_10,
+            Duration::from_secs(3),
+            Some(&secret)
+        )
+        .await
+        .is_some());
+
+        // 3. Wrong secret signature MUST be rejected.
+        let p_bad_sig = spawn_stub("HTTP/1.1 200 OK", wrong_secret, false, false).await;
+        assert!(probe_http_candidate_with_secret(
+            "127.0.0.1",
+            p_bad_sig,
+            Duration::from_secs(3),
+            Some(&secret)
+        )
+        .await
+        .is_none());
+
+        // 4. Non-200 HTTP status carrying a validly signed beacon MUST be rejected.
+        let p_403 = spawn_stub("HTTP/1.1 403 Forbidden", secret.clone(), false, false).await;
+        assert!(probe_http_candidate_with_secret(
+            "127.0.0.1",
+            p_403,
+            Duration::from_secs(3),
+            Some(&secret)
+        )
+        .await
+        .is_none());
+
+        // 5. Oversized (> 16 KiB) response terminates cleanly and returns None.
+        let p_big = spawn_stub("HTTP/1.1 200 OK", secret.clone(), false, true).await;
+        assert!(probe_http_candidate_with_secret(
+            "127.0.0.1",
+            p_big,
+            Duration::from_secs(3),
+            Some(&secret)
+        )
+        .await
+        .is_none());
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "Miri: opens a network socket")]
+    async fn test_rendezvous_register_and_discover_roundtrip_and_security_rejections() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let secret = ClusterSecret::generate().unwrap();
+        let wrong_secret = ClusterSecret::generate().unwrap();
+        let expected_key = derive_rendezvous_key(&secret);
+
+        let mut valid_lease = RendezvousLease::new(
+            "10.0.0.10:8088",
+            "http://10.0.0.10:8080",
+            "rv-master",
+            None,
+            3,
+            120,
+        );
+        valid_lease.sign(&secret);
+
+        // 1. register_rendezvous_lease accepts HTTP/1.1 200 and HTTP/1.0 200, rejects 401.
+        for (status_line, expect_ok) in [
+            ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", true),
+            ("HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok", true),
+            (
+                "HTTP/1.1 401 Unauthorized\r\nContent-Length: 3\r\n\r\nbad",
+                false,
+            ),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let resp = status_line.to_string();
+            let srv = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req_buf = [0u8; 4096];
+                let n = sock.read(&mut req_buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]).to_string();
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                sock.flush().await.unwrap();
+                req
+            });
+            let url = format!("http://127.0.0.1:{port}/grid");
+            let res = register_rendezvous_lease(&url, &valid_lease).await;
+            let req = srv.await.unwrap();
+            assert!(req.starts_with("POST /grid/api/rendezvous/register HTTP/1.1\r\n"));
+            assert_eq!(res.is_ok(), expect_ok, "status={status_line}, res={res:?}");
+        }
+
+        // Helper for discover_master_rendezvous stub responses.
+        let run_discover = |status_line: &'static str,
+                            body: String,
+                            split_write: bool,
+                            check_auth_key: Option<String>,
+                            sec: Option<ClusterSecret>| async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let srv = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req_buf = [0u8; 4096];
+                let n = sock.read(&mut req_buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]).to_string();
+                if let Some(key) = check_auth_key {
+                    let hdr = req
+                        .lines()
+                        .find_map(|l| l.strip_prefix("X-OxideSwarm-Lease-Auth:"))
+                        .expect("expected X-OxideSwarm-Lease-Auth header");
+                    assert!(
+                        verify_rendezvous_read_auth(&key, hdr.trim(), 30),
+                        "request read-auth header must verify"
+                    );
+                }
+                let headers = format!(
+                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                if split_write {
+                    let _ = sock.write_all(headers.as_bytes()).await;
+                    let _ = sock.flush().await;
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    let _ = sock.write_all(body.as_bytes()).await;
+                    let _ = sock.flush().await;
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                } else {
+                    let _ = sock.write_all(format!("{headers}{body}").as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+            let url = format!("http://127.0.0.1:{port}");
+            let out = discover_master_rendezvous(&url, sec.as_ref(), Duration::from_secs(3)).await;
+            let _ = srv.await;
+            out
+        };
+
+        // 2. Valid signed lease over HTTP/1.1 200 (split write) & HTTP/1.0 200 succeeds.
+        let valid_json = serde_json::to_string(&valid_lease).unwrap();
+        let found = run_discover(
+            "HTTP/1.1 200 OK",
+            valid_json.clone(),
+            true,
+            Some(expected_key.clone()),
+            Some(secret.clone()),
+        )
+        .await
+        .expect("valid rendezvous lease must succeed");
+        assert_eq!(found.cluster_addr, "10.0.0.10:8088");
+        assert!(run_discover(
+            "HTTP/1.0 200 OK",
+            valid_json.clone(),
+            false,
+            None,
+            Some(secret.clone())
+        )
+        .await
+        .is_some());
+
+        // 3. Wrong secret signature MUST be rejected.
+        let mut wrong_sig_lease = valid_lease.clone();
+        wrong_sig_lease.sign(&wrong_secret);
+        assert!(run_discover(
+            "HTTP/1.1 200 OK",
+            serde_json::to_string(&wrong_sig_lease).unwrap(),
+            false,
+            None,
+            Some(secret.clone())
+        )
+        .await
+        .is_none());
+
+        // 4. Non-200 status, wrong service, unusable cluster_addr, and >16KiB body MUST be rejected.
+        assert!(run_discover(
+            "HTTP/1.1 500 Internal Server Error",
+            valid_json.clone(),
+            false,
+            None,
+            Some(secret.clone())
+        )
+        .await
+        .is_none());
+
+        let mut bad_svc = valid_lease.clone();
+        bad_svc.service = "wrong-svc".to_string();
+        assert!(run_discover(
+            "HTTP/1.1 200 OK",
+            serde_json::to_string(&bad_svc).unwrap(),
+            false,
+            None,
+            None
+        )
+        .await
+        .is_none());
+
+        let mut bad_addr = valid_lease.clone();
+        bad_addr.cluster_addr = "255.255.255.255:8088".to_string();
+        assert!(run_discover(
+            "HTTP/1.1 200 OK",
+            serde_json::to_string(&bad_addr).unwrap(),
+            false,
+            None,
+            None
+        )
+        .await
+        .is_none());
+
+        assert!(run_discover(
+            "HTTP/1.1 200 OK",
+            "x".repeat(20_000),
+            false,
+            None,
+            Some(secret.clone())
+        )
+        .await
+        .is_none());
+    }
 }
