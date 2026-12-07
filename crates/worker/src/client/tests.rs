@@ -1074,26 +1074,33 @@ fn process_alive(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
-/// Waits for the `Running` progress message of `task_id`.
-async fn wait_running(rx: &mut mpsc::Receiver<WorkerMessage>, task_id: TaskId) {
+/// Waits for the `Running` progress message of every task in `task_ids`, regardless of arrival
+/// order.
+async fn wait_all_running(rx: &mut mpsc::Receiver<WorkerMessage>, task_ids: &[TaskId]) {
+    let mut remaining: std::collections::HashSet<TaskId> = task_ids.iter().copied().collect();
     let deadline = tokio::time::Instant::now() + TEST_WAIT_TIMEOUT;
     let mut seen = Vec::new();
-    loop {
+    while !remaining.is_empty() {
         match tokio::time::timeout_at(deadline, rx.recv()).await {
             Ok(Some(WorkerMessage::TaskProgress {
                 task_id: id,
                 status: TaskStatus::Running,
                 ..
-            })) if id == task_id => return,
+            })) if remaining.remove(&id) => {}
             Ok(Some(msg)) => seen.push(msg.variant_name()),
             Ok(None) => panic!(
-                "worker channel closed while waiting for task {task_id} Running progress (seen: {seen:?})"
+                "worker channel closed while waiting for tasks {remaining:?} Running progress (seen: {seen:?})"
             ),
             Err(_) => panic!(
-                "waited up to {TEST_WAIT_TIMEOUT:?} for task {task_id} to report Running (seen: {seen:?})"
+                "waited up to {TEST_WAIT_TIMEOUT:?} for tasks {remaining:?} to report Running (seen: {seen:?})"
             ),
         }
     }
+}
+
+/// Waits for the `Running` progress message of `task_id`.
+async fn wait_running(rx: &mut mpsc::Receiver<WorkerMessage>, task_id: TaskId) {
+    wait_all_running(rx, &[task_id]).await;
 }
 
 fn test_client(dir: &std::path::Path, cores: usize) -> WorkerClient {
@@ -1209,6 +1216,7 @@ async fn test_cleanup_of_an_old_run_never_removes_the_entry_of_a_newer_one() {
         task_id,
         attempt: 1,
         heartbeat_tracker: Arc::new(HeartbeatTracker::new(Arc::new(AtomicUsize::new(1)))),
+        keep_awake: Arc::new(crate::power::KeepAwakeController::noop(true)),
         active_task_table: Arc::clone(&table),
         runner: None,
         _permit: permit,
@@ -1243,9 +1251,7 @@ async fn test_cancel_all_active_tasks_kills_processes_and_sends_nothing() {
         ids.push(task.id);
         client.handle_assign_task(task, tx.clone()).await;
     }
-    for id in &ids {
-        wait_running(&mut rx, *id).await;
-    }
+    wait_all_running(&mut rx, &ids).await;
     for id in &ids {
         // The `Running` report precedes the spawn of the child by a moment.
         let mut pid = 0;
@@ -4689,6 +4695,7 @@ fn invalid_initial_limits_reset_control_handle_to_defaults() {
         no_tasks_on_metered: Some(true),
         no_gpu_tasks: true,
         hold_ends_tasks: true,
+        keep_awake: false,
     };
     let client = WorkerClient::new(
         WorkerConfig::new("127.0.0.1:0")
@@ -5814,14 +5821,19 @@ async fn pwr3_will_sleep_then_sleep_cancelled_reconnects_immediately() {
         jitter_ratio: 0.0,
     });
     let worker_id = worker.worker_id();
+    let control = worker.control_handle();
     let (stop_tx, stop_rx) = watch::channel(false);
     let handle = tokio::spawn(async move { worker.run(stop_rx).await });
 
+    // Wait for BOTH master registration AND worker-side `set_connected(true)` (strictly after
+    // `HandshakeSelect` exits) so `DidWake` is delivered to `run_session` rather than swallowed
+    // during handshake (TEST-113 diagnosis by agent-mac-ag).
     let reg_deadline = tokio::time::Instant::now() + TEST_WAIT_TIMEOUT;
     while !master
         .list_workers()
         .await
         .is_ok_and(|w| pwr3_worker_is_online(&w, worker_id))
+        || control.snapshot().connected != Some(true)
     {
         assert!(tokio::time::Instant::now() < reg_deadline);
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -5904,14 +5916,19 @@ async fn pwr3_did_wake_while_connected_drops_stale_session_and_reconnects_immedi
         jitter_ratio: 0.0,
     });
     let worker_id = worker.worker_id();
+    let control = worker.control_handle();
     let (stop_tx, stop_rx) = watch::channel(false);
     let handle = tokio::spawn(async move { worker.run(stop_rx).await });
 
+    // Wait for BOTH master registration AND worker-side `set_connected(true)` (strictly after
+    // `HandshakeSelect` exits) so `DidWake` is delivered to `run_session` rather than swallowed
+    // during handshake (TEST-113 diagnosis by agent-mac-ag).
     let reg_deadline = tokio::time::Instant::now() + TEST_WAIT_TIMEOUT;
     while !master
         .list_workers()
         .await
         .is_ok_and(|w| pwr3_worker_is_online(&w, worker_id))
+        || control.snapshot().connected != Some(true)
     {
         assert!(tokio::time::Instant::now() < reg_deadline);
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -5924,7 +5941,9 @@ async fn pwr3_did_wake_while_connected_drops_stale_session_and_reconnects_immedi
         .await
         .unwrap();
 
-    let rejoin_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    // 15 s stays well below the 30 s backoff (proving immediate wake reconnect) while absorbing
+    // busy CI runner scheduling jitter.
+    let rejoin_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     while proxy.accept_count() < 2
         || !master
             .list_workers()
@@ -5984,14 +6003,19 @@ async fn pwr3_will_sleep_safety_timeout_resumes_when_wake_notice_omitted() {
         jitter_ratio: 0.0,
     });
     let worker_id = worker.worker_id();
+    let control = worker.control_handle();
     let (stop_tx, stop_rx) = watch::channel(false);
     let handle = tokio::spawn(async move { worker.run(stop_rx).await });
 
+    // Wait for BOTH master registration AND worker-side `set_connected(true)` (strictly after
+    // `HandshakeSelect` exits) so `DidWake` is delivered to `run_session` rather than swallowed
+    // during handshake (TEST-113 diagnosis by agent-mac-ag).
     let reg_deadline = tokio::time::Instant::now() + TEST_WAIT_TIMEOUT;
     while !master
         .list_workers()
         .await
         .is_ok_and(|w| pwr3_worker_is_online(&w, worker_id))
+        || control.snapshot().connected != Some(true)
     {
         assert!(tokio::time::Instant::now() < reg_deadline);
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -6009,8 +6033,9 @@ async fn pwr3_will_sleep_safety_timeout_resumes_when_wake_notice_omitted() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
-    // Never send `DidWake`; safety timeout (250 ms) must resume reconnects automatically.
-    let rejoin_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    // Never send `DidWake`; safety timeout (250 ms) must resume reconnects automatically
+    // (15 s stays well below the 30 s backoff while absorbing busy CI runner scheduling jitter).
+    let rejoin_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     while proxy.accept_count() < 2
         || !master
             .list_workers()
@@ -6278,7 +6303,16 @@ async fn pwr3_will_sleep_flushes_final_checkpoint_before_disconnecting_and_resum
     }
 
     // Verify wire ordering: at least one `Checkpoint` arrived strictly before `Disconnecting`.
-    let order = proxy_a.frame_order();
+    // Wait briefly for the async TCP proxy task to finish reading the `Disconnecting` frame
+    // that Worker A flushed to its socket right before dropping `PowerAckGuard`.
+    let proxy_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let order = loop {
+        let snapshot = proxy_a.frame_order();
+        if snapshot.contains(&"disconnecting") || tokio::time::Instant::now() >= proxy_deadline {
+            break snapshot;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
     let cp_pos = order
         .iter()
         .position(|&k| k == "checkpoint")
@@ -6309,5 +6343,210 @@ async fn pwr3_will_sleep_flushes_final_checkpoint_before_disconnecting_and_resum
     let _ = stop_b_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(5), handle_a).await;
     let _ = tokio::time::timeout(Duration::from_secs(5), handle_b).await;
+    let _ = master.shutdown();
+}
+
+#[tokio::test]
+async fn pwr4_keep_awake_holds_while_working_on_mains_and_releases_on_idle_battery_and_toggle() {
+    use rusty_grid_master::reaper::ReaperConfig;
+    use rusty_grid_master::scheduler::SchedulerConfig;
+    use rusty_grid_master::server::{MasterServer, ServerConfig, DEFAULT_MASTER_MAX_BATCH_SIZE};
+    use std::sync::atomic::AtomicU8;
+
+    struct RecordingBackend {
+        events: std::sync::Mutex<Vec<bool>>,
+    }
+    impl RecordingBackend {
+        fn new() -> Self {
+            Self {
+                events: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+        fn snapshot(&self) -> Vec<bool> {
+            self.events.lock().unwrap().clone()
+        }
+    }
+    impl crate::power::KeepAwakeBackend for RecordingBackend {
+        fn set_active(&self, active: bool) -> Result<(), String> {
+            self.events.lock().unwrap().push(active);
+            Ok(())
+        }
+    }
+
+    struct SwitchableProbe {
+        /// 0 = Mains, 1 = OnBattery
+        mode: AtomicU8,
+    }
+    impl SwitchableProbe {
+        fn new(src: crate::power::PowerSource) -> Self {
+            Self {
+                mode: AtomicU8::new(usize::from(src == crate::power::PowerSource::OnBattery) as u8),
+            }
+        }
+        fn set(&self, src: crate::power::PowerSource) {
+            self.mode.store(
+                usize::from(src == crate::power::PowerSource::OnBattery) as u8,
+                Ordering::Release,
+            );
+        }
+    }
+    impl crate::power::PowerSourceProbe for SwitchableProbe {
+        fn probe_power_source(&self) -> crate::power::PowerSource {
+            if self.mode.load(Ordering::Acquire) == 0 {
+                crate::power::PowerSource::Mains
+            } else {
+                crate::power::PowerSource::OnBattery
+            }
+        }
+    }
+
+    let master = MasterServer::spawn_with_config(
+        ServerConfig::new("127.0.0.1:0".parse().unwrap()).with_heartbeat_interval(5),
+        SchedulerConfig::default()
+            .with_max_batch_size(DEFAULT_MASTER_MAX_BATCH_SIZE)
+            .without_host_cpu_backpressure(),
+        ReaperConfig::default(),
+    )
+    .await
+    .expect("spawn master");
+
+    let backend = Arc::new(RecordingBackend::new());
+    let probe = Arc::new(SwitchableProbe::new(crate::power::PowerSource::Mains));
+    let keep_awake = Arc::new(crate::power::KeepAwakeController::new(
+        true,
+        backend.clone(),
+        probe.clone(),
+    ));
+    let dir = tempfile::tempdir().unwrap();
+
+    let mut worker = WorkerClient::new(
+        WorkerConfig::new(master.server_addr().to_string())
+            .with_name("pwr4-keep-awake-worker")
+            .with_cores(1)
+            .with_sandbox_base_dir(dir.path())
+            .with_redirection_portal(false)
+            .with_no_battery(true)
+            .with_no_gpu(true)
+            .with_no_blender(true)
+            .with_no_cuda(true)
+            .with_os_power_monitor(false)
+            .with_os_keep_awake(false)
+            .with_limit_eval_interval(Duration::from_millis(60))
+            .with_keep_awake_controller(Arc::clone(&keep_awake))
+            .with_fake_runner(crate::sim::FakeRunnerConfig {
+                execution_delay: Duration::from_millis(350),
+                ..Default::default()
+            }),
+    );
+    let worker_id = worker.worker_id();
+    let control = worker.control_handle();
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let handle = tokio::spawn(async move { worker.run(stop_rx).await });
+
+    let reg_deadline = tokio::time::Instant::now() + TEST_WAIT_TIMEOUT;
+    while !master
+        .list_workers()
+        .await
+        .is_ok_and(|w| pwr3_worker_is_online(&w, worker_id))
+    {
+        assert!(tokio::time::Instant::now() < reg_deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // 1. Idle on mains -> must NOT hold assertion.
+    assert!(!keep_awake.is_held());
+    assert!(backend.snapshot().is_empty());
+
+    // 2. Run a task on mains -> assertion acquired while active, released once idle.
+    let make_sim_task = || {
+        Task::new(
+            rusty_grid_core::task::TaskSpec::BuiltinTest {
+                test_name: "sleep".into(),
+                iterations: 1,
+                duration_ms: 10,
+                require_gpu: false,
+                should_fail: false,
+            },
+            rusty_grid_core::task::TaskRequirements::default(),
+        )
+    };
+    let task1 = make_sim_task();
+    let t1_id = master.submit_task(task1).await.expect("submit task1");
+    let hold_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !keep_awake.is_held() {
+        assert!(
+            tokio::time::Instant::now() < hold_deadline,
+            "keep-awake assertion was not acquired while task1 ran on mains"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let res1 = master
+        .wait_task(t1_id, Some(Duration::from_secs(10)))
+        .await
+        .expect("task1 finished");
+    assert_eq!(res1.exit_code, 0);
+    let release_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while keep_awake.is_held() {
+        assert!(
+            tokio::time::Instant::now() < release_deadline,
+            "keep-awake assertion was not released after task1 finished"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(backend.snapshot(), vec![true, false]);
+
+    // 3. Switch to battery -> running a task must NEVER acquire assertion (Q115).
+    probe.set(crate::power::PowerSource::OnBattery);
+    let task2 = make_sim_task();
+    let t2_id = master.submit_task(task2).await.expect("submit task2");
+    let res2 = master
+        .wait_task(t2_id, Some(Duration::from_secs(10)))
+        .await
+        .expect("task2 finished");
+    assert_eq!(res2.exit_code, 0);
+    assert!(!keep_awake.is_held());
+    assert_eq!(
+        backend.snapshot(),
+        vec![true, false],
+        "keep-awake must never acquire while on battery"
+    );
+
+    // 4. Back on mains, run task, toggle keep_awake=false live via ControlHandle -> releases mid-task.
+    probe.set(crate::power::PowerSource::Mains);
+    let task3 = make_sim_task();
+    let t3_id = master.submit_task(task3).await.expect("submit task3");
+    let hold3_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !keep_awake.is_held() {
+        assert!(
+            tokio::time::Instant::now() < hold3_deadline,
+            "keep-awake assertion was not acquired for task3 on mains"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let resp = control.handle_request(crate::control::ControlRequest::LimitsSet {
+        key: "keep_awake".into(),
+        value: "false".into(),
+    });
+    assert!(matches!(
+        resp,
+        crate::control::ControlResponse::Ok { ref snapshot, .. } if !snapshot.limits.keep_awake
+    ));
+    let rel3_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while keep_awake.is_held() {
+        assert!(
+            tokio::time::Instant::now() < rel3_deadline,
+            "keep-awake assertion was not released promptly after live limits set keep_awake=false"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let res3 = master
+        .wait_task(t3_id, Some(Duration::from_secs(10)))
+        .await
+        .expect("task3 finished");
+    assert_eq!(res3.exit_code, 0);
+    assert_eq!(backend.snapshot(), vec![true, false, true, false]);
+
+    let _ = stop_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
     let _ = master.shutdown();
 }

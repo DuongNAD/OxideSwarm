@@ -46,8 +46,12 @@ pub fn format_limit_rejection(reason: &str) -> String {
     }
 }
 
-/// Contributor-configurable worker limits (`design 0113` D1).
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+fn default_keep_awake() -> bool {
+    true
+}
+
+/// Contributor-configurable worker limits (`design 0113` D1, `design 0121` D5 `PWR-4`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WorkerLimits {
     /// Hold new tasks when 30 s average host CPU % exceeds this threshold (`1..=100`).
     #[serde(default)]
@@ -70,6 +74,24 @@ pub struct WorkerLimits {
     /// Also hand back already-running tasks when an automatic limit triggers hold.
     #[serde(default)]
     pub hold_ends_tasks: bool,
+    /// Prevent idle system sleep while a task runs on mains power (`PWR-4`, `Q115`, default `true`).
+    #[serde(default = "default_keep_awake")]
+    pub keep_awake: bool,
+}
+
+impl Default for WorkerLimits {
+    fn default() -> Self {
+        Self {
+            local_max_cpu_pct: None,
+            hours: None,
+            max_task_hours_per_day: None,
+            no_tasks_on_battery: false,
+            no_tasks_on_metered: false,
+            no_gpu_tasks: false,
+            hold_ends_tasks: false,
+            keep_awake: true,
+        }
+    }
 }
 
 impl WorkerLimits {
@@ -83,6 +105,7 @@ impl WorkerLimits {
             no_tasks_on_metered: cfg.no_tasks_on_metered.unwrap_or(false),
             no_gpu_tasks: cfg.no_gpu_tasks,
             hold_ends_tasks: cfg.hold_ends_tasks,
+            keep_awake: cfg.keep_awake,
         }
     }
 
@@ -2108,6 +2131,7 @@ mod tests {
             no_tasks_on_metered: true,
             no_gpu_tasks: true,
             hold_ends_tasks: false,
+            keep_awake: true,
         };
         let mut eval = LimitsEvaluator::new(limits, day).unwrap();
 
