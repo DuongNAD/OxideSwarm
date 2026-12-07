@@ -11,6 +11,7 @@
 //!   guaranteed to release the OS assertion on idle, battery transition, pre-sleep, shutdown, or
 //!   [`Drop`].
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tracing::{debug, warn};
@@ -219,6 +220,31 @@ impl KeepAwakeController {
         self.reconcile_locked(&mut guard);
     }
 
+    /// Synchronizes the controller with a live atomic active-task counter so concurrent task
+    /// starts, cancellations, and [`Drop`] guards cannot overwrite newer transitions with a stale
+    /// snapshot.
+    ///
+    /// When `allow_probe` is `true` (used on task start from a blocking pool thread), probes the
+    /// host power source outside the mutex whenever active work exists and the assertion is not
+    /// currently held. When `allow_probe` is `false` (used in synchronous `Drop` guards), never
+    /// invokes the OS power probe.
+    pub fn sync_active_tasks(&self, counter: &AtomicUsize, allow_probe: bool) {
+        let need_probe = allow_probe && {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            counter.load(Ordering::SeqCst) > 0
+                && guard.enabled
+                && !guard.suspended
+                && (guard.active_tasks == 0 || !guard.held)
+        };
+        let probed = need_probe.then(|| self.probe.probe_power_source());
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.active_tasks = counter.load(Ordering::SeqCst);
+        if let Some(src) = probed {
+            guard.power_source = src;
+        }
+        self.reconcile_locked(&mut guard);
+    }
+
     /// Explicitly sets the observed [`PowerSource`] and reconciles the assertion.
     pub fn set_power_source(&self, source: PowerSource) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -315,7 +341,7 @@ impl Drop for KeepAwakeController {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::atomic::AtomicU8;
 
     struct RecordingBackend {
         transitions: Mutex<Vec<bool>>,
@@ -491,5 +517,120 @@ mod tests {
         ctrl.set_active_tasks(0);
         assert!(!ctrl.is_held());
         drop(ctrl);
+    }
+
+    #[test]
+    fn sync_active_tasks_never_leaks_assertion_when_task_cancels_during_probe() {
+        use std::sync::Barrier;
+
+        struct BlockingMainsProbe {
+            entered: Arc<Barrier>,
+            release: Arc<Barrier>,
+        }
+
+        impl PowerSourceProbe for BlockingMainsProbe {
+            fn probe_power_source(&self) -> PowerSource {
+                self.entered.wait();
+                self.release.wait();
+                PowerSource::Mains
+            }
+        }
+
+        let backend = Arc::new(RecordingBackend::new());
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let probe = Arc::new(BlockingMainsProbe {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        });
+        let ctrl = Arc::new(KeepAwakeController::new(true, backend.clone(), probe));
+        let counter = Arc::new(AtomicUsize::new(1));
+
+        let ctrl_t = Arc::clone(&ctrl);
+        let counter_t = Arc::clone(&counter);
+        let handle = std::thread::spawn(move || {
+            ctrl_t.sync_active_tasks(&counter_t, true);
+        });
+
+        // Wait until the task-start sync is mid-probe, then cancel/drop the task to 0.
+        entered.wait();
+        counter.store(0, Ordering::SeqCst);
+        ctrl.sync_active_tasks(&counter, false);
+        release.wait();
+
+        handle.join().expect("sync thread joined");
+        assert!(
+            !ctrl.is_held(),
+            "keep-awake must not leak when task cancels while power probe is in flight"
+        );
+        assert!(
+            backend.history().is_empty(),
+            "backend must never acquire keep-awake after counter dropped to 0, got {:?}",
+            backend.history()
+        );
+    }
+
+    #[test]
+    fn sync_active_tasks_drop_racing_new_task_never_drops_assertion_and_probes_when_unheld() {
+        struct CountingMainsProbe {
+            calls: AtomicUsize,
+        }
+
+        impl PowerSourceProbe for CountingMainsProbe {
+            fn probe_power_source(&self) -> PowerSource {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                PowerSource::Mains
+            }
+        }
+
+        // Case 1: Drop from Task A runs after Task B already incremented counter back to 1.
+        let backend = Arc::new(RecordingBackend::new());
+        let probe = Arc::new(CountingMainsProbe {
+            calls: AtomicUsize::new(0),
+        });
+        let ctrl = KeepAwakeController::new(true, backend.clone(), probe.clone());
+        let counter = AtomicUsize::new(1);
+
+        ctrl.sync_active_tasks(&counter, true);
+        assert!(ctrl.is_held());
+        assert_eq!(backend.history(), vec![true]);
+        assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
+
+        // Task A decrements (1 -> 0), Task B increments (0 -> 1), then Task A's Drop syncs.
+        counter.store(1, Ordering::SeqCst);
+        ctrl.sync_active_tasks(&counter, false);
+        assert!(ctrl.is_held());
+        assert_eq!(backend.history(), vec![true]);
+        assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
+
+        // Case 2: Fresh controller where Drop (`allow_probe=false`) runs while Task B is active
+        // (counter=1) before Task B's `allow_probe=true` runs. Drop must NOT probe, and Task B
+        // must still probe and acquire keep-awake.
+        let backend2 = Arc::new(RecordingBackend::new());
+        let probe2 = Arc::new(CountingMainsProbe {
+            calls: AtomicUsize::new(0),
+        });
+        let ctrl2 = KeepAwakeController::new(true, backend2.clone(), probe2.clone());
+        let counter2 = AtomicUsize::new(1);
+
+        ctrl2.sync_active_tasks(&counter2, false);
+        assert_eq!(
+            probe2.calls.load(Ordering::SeqCst),
+            0,
+            "allow_probe=false (Drop path) must never invoke OS power probe"
+        );
+        assert!(!ctrl2.is_held());
+
+        ctrl2.sync_active_tasks(&counter2, true);
+        assert_eq!(probe2.calls.load(Ordering::SeqCst), 1);
+        assert!(ctrl2.is_held());
+        assert_eq!(backend2.history(), vec![true]);
+
+        // Task B finishes -> releases immediately without probing.
+        counter2.store(0, Ordering::SeqCst);
+        ctrl2.sync_active_tasks(&counter2, false);
+        assert!(!ctrl2.is_held());
+        assert_eq!(backend2.history(), vec![true, false]);
+        assert_eq!(probe2.calls.load(Ordering::SeqCst), 1);
     }
 }

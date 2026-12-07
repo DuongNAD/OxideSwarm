@@ -293,8 +293,8 @@ pub(super) struct ActiveTaskGuard {
 impl Drop for ActiveTaskGuard {
     fn drop(&mut self) {
         self.heartbeat_tracker.decrement_active_tasks();
-        let remaining = self.heartbeat_tracker.active_tasks.load(Ordering::Acquire);
-        self.keep_awake.set_active_tasks(remaining);
+        self.keep_awake
+            .sync_active_tasks(&self.heartbeat_tracker.active_tasks, false);
         if let Some(ref runner) = self.runner {
             runner.release_task_outputs(self.task_id);
         }
@@ -683,9 +683,11 @@ impl WorkerClient {
             };
 
             tracker.increment_active_tasks();
-            let active_now = tracker.active_tasks.load(Ordering::Acquire);
             let ka = Arc::clone(&keep_awake);
-            let _ = tokio::task::spawn_blocking(move || ka.set_active_tasks(active_now)).await;
+            let active_counter = Arc::clone(&tracker.active_tasks);
+            let _ =
+                tokio::task::spawn_blocking(move || ka.sync_active_tasks(&active_counter, true))
+                    .await;
             control.record_task_started();
 
             let progress = WorkerMessage::TaskProgress {
