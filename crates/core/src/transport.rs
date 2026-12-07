@@ -1035,4 +1035,335 @@ mod tests {
         );
         assert!(p2p_endpoint_builder(true, Some("https://relay.example.com")).is_err());
     }
+
+    struct TrackingWriter {
+        written: Vec<u8>,
+        flushes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        shutdowns: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        fail_flush: bool,
+        fail_shutdown: bool,
+    }
+
+    impl AsyncWrite for TrackingWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.written.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.flushes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fail_flush {
+                Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "injected flush error",
+                )))
+            } else {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.shutdowns
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fail_shutdown {
+                Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "injected shutdown error",
+                )))
+            } else {
+                Poll::Ready(Ok(()))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_bistream_and_split_forward_flush_shutdown_and_accessors() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::AsyncWriteExt;
+
+        let flushes = Arc::new(AtomicUsize::new(0));
+        let shutdowns = Arc::new(AtomicUsize::new(0));
+        let (r_in, _w_unused) = tokio::io::duplex(64);
+        let writer = TrackingWriter {
+            written: Vec::new(),
+            flushes: flushes.clone(),
+            shutdowns: shutdowns.clone(),
+            fail_flush: false,
+            fail_shutdown: false,
+        };
+        let mut bi = BiStream::new(r_in, writer);
+        #[cfg(feature = "p2p")]
+        assert!(bi.p2p_guard().is_none());
+        bi.write_all(b"abc").await.unwrap();
+        bi.flush().await.unwrap();
+        bi.shutdown().await.unwrap();
+        assert_eq!(bi.writer().written, b"abc");
+        let _ = bi.reader();
+        assert_eq!(flushes.load(Ordering::SeqCst), 1);
+        assert_eq!(shutdowns.load(Ordering::SeqCst), 1);
+
+        // Verify BiStream propagates flush and shutdown errors instead of returning Ok(()).
+        let (r_err, _w_err) = tokio::io::duplex(64);
+        let mut bi_err = BiStream::new(
+            r_err,
+            TrackingWriter {
+                written: Vec::new(),
+                flushes: flushes.clone(),
+                shutdowns: shutdowns.clone(),
+                fail_flush: true,
+                fail_shutdown: true,
+            },
+        );
+        assert_eq!(
+            bi_err.flush().await.unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(
+            bi_err.shutdown().await.unwrap_err().kind(),
+            io::ErrorKind::ConnectionReset
+        );
+
+        // Verify BiStreamWriteHalf forwards flush/shutdown/inner/inner_mut and errors.
+        let (r_split, _w_split) = tokio::io::duplex(64);
+        let bi_split = BiStream::new(
+            r_split,
+            TrackingWriter {
+                written: Vec::new(),
+                flushes: flushes.clone(),
+                shutdowns: shutdowns.clone(),
+                fail_flush: false,
+                fail_shutdown: false,
+            },
+        );
+        let (mut r_half, mut w_half) = bi_split.into_split();
+        let _ = r_half.inner();
+        let _ = r_half.inner_mut();
+        w_half.write_all(b"xyz").await.unwrap();
+        w_half.flush().await.unwrap();
+        w_half.shutdown().await.unwrap();
+        assert_eq!(w_half.inner().written, b"xyz");
+        w_half.inner_mut().fail_flush = true;
+        w_half.inner_mut().fail_shutdown = true;
+        assert_eq!(
+            w_half.flush().await.unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(
+            w_half.shutdown().await.unwrap_err().kind(),
+            io::ErrorKind::ConnectionReset
+        );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "Miri: opens a network socket")]
+    async fn test_gridstream_tcp_and_mock_read_write_flush_shutdown() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, accepted) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let mut client = GridStream::Tcp(client.unwrap());
+        let mut server = GridStream::Tcp(accepted.unwrap().0);
+        #[cfg(feature = "p2p")]
+        {
+            assert!(client.p2p_guard().is_none());
+            assert!(server.p2p_guard().is_none());
+        }
+
+        client.write_all(b"ping-tcp").await.unwrap();
+        client.flush().await.unwrap();
+        client.shutdown().await.unwrap();
+
+        let mut received = Vec::new();
+        server.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received, b"ping-tcp");
+        client.close().await;
+        server.close().await;
+
+        let (m1, m2) = tokio::io::duplex(256);
+        let mut gs1 = GridStream::Mock(m1);
+        let mut gs2 = GridStream::Mock(m2);
+        #[cfg(feature = "p2p")]
+        assert!(gs1.p2p_guard().is_none());
+        gs1.write_all(b"mock-eof").await.unwrap();
+        gs1.flush().await.unwrap();
+        gs1.shutdown().await.unwrap();
+        let mut mock_out = Vec::new();
+        gs2.read_to_end(&mut mock_out).await.unwrap();
+        assert_eq!(mock_out, b"mock-eof");
+        gs1.close().await;
+    }
+
+    #[cfg(feature = "p2p")]
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "Miri: opens a network socket")]
+    async fn test_p2p_guard_close_path_inspection_and_drain_pending_closes() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let server_ep = bind_p2p_endpoint(true).await.unwrap();
+        let addr = server_ep.addr();
+        let server_ep_clone = server_ep.clone();
+        let server_task = tokio::spawn(async move {
+            let incoming = server_ep_clone.accept().await.unwrap();
+            let conn = incoming.await.unwrap();
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+            let mut tag = [0u8; 1];
+            recv.read_exact(&mut tag).await.unwrap();
+            assert_eq!(tag[0], STREAM_CLIENT);
+            let mut payload = [0u8; 4];
+            recv.read_exact(&mut payload).await.unwrap();
+            assert_eq!(&payload, b"ping");
+            send.write_all(b"pong").await.unwrap();
+            send.flush().await.unwrap();
+            conn
+        });
+
+        let mut stream = connect_p2p_client_stream(addr, Duration::from_secs(5), true)
+            .await
+            .unwrap();
+        let guard = stream
+            .p2p_guard()
+            .expect("GridStream::P2p must retain P2pClientGuard");
+        assert!(!guard.endpoint.is_closed());
+
+        stream.write_all(b"ping").await.unwrap();
+        stream.flush().await.unwrap();
+        let mut reply = [0u8; 4];
+        stream.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"pong");
+
+        let server_conn = server_task.await.unwrap();
+        let path_info =
+            inspect_connection_paths(&server_conn).expect("active QUIC connection has a path");
+        assert!(path_info.is_ip, "loopback QUIC path must be IP");
+        assert!(!path_info.is_relay, "minimal preset must not use relay");
+        assert!(
+            path_info.connection_type.starts_with("Direct P2P (QUIC:"),
+            "unexpected connection_type: {}",
+            path_info.connection_type
+        );
+        assert!(!path_info.remote_addr.is_empty());
+        assert!(
+            path_info.rtt_ms > 1e-4 && path_info.rtt_ms < 500.0,
+            "rtt_ms must be scaled in milliseconds, got {}",
+            path_info.rtt_ms
+        );
+
+        // Explicit GridStream::close() closes the underlying client endpoint and is idempotent.
+        stream.close().await;
+        assert!(
+            guard.endpoint.is_closed(),
+            "GridStream::close must close P2pClientGuard endpoint"
+        );
+        guard.close().await;
+        drop(stream);
+
+        // Dropping GridStream::P2p without calling .close() must still trigger Drop -> start_close
+        // and close the ephemeral endpoint once drain_pending_p2p_client_closes() finishes.
+        let server_ep_drop = server_ep.clone();
+        let drop_accept = tokio::spawn(async move {
+            let incoming = server_ep_drop.accept().await.unwrap();
+            let conn = incoming.await.unwrap();
+            let (_send, mut recv) = conn.accept_bi().await.unwrap();
+            let mut tag = [0u8; 1];
+            recv.read_exact(&mut tag).await.unwrap();
+            assert_eq!(tag[0], STREAM_CLIENT);
+            conn
+        });
+        let drop_stream = connect_p2p_client_stream(server_ep.addr(), Duration::from_secs(5), true)
+            .await
+            .unwrap();
+        let drop_ep = drop_stream
+            .p2p_guard()
+            .expect("drop_stream must carry P2pClientGuard")
+            .endpoint
+            .clone();
+        assert!(!drop_ep.is_closed());
+        let drop_server_conn = drop_accept.await.unwrap();
+        drop(drop_stream);
+        drain_pending_p2p_client_closes().await;
+        assert!(
+            drop_ep.is_closed(),
+            "dropping GridStream::P2p must close its P2pClientGuard endpoint via Drop"
+        );
+        drop(drop_server_conn);
+
+        // Verify register_pending_p2p_client_close keeps unfinished handles (and prunes finished
+        // ones) when a later handle is registered, and drain_pending_p2p_client_closes awaits it.
+        let ran = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let ran_clone = ran.clone();
+        let notify_clone = notify.clone();
+        let pending = tokio::spawn(async move {
+            notify_clone.notified().await;
+            ran_clone.store(true, Ordering::SeqCst);
+        });
+        register_pending_p2p_client_close(pending);
+
+        let finished = tokio::spawn(async {});
+        while !finished.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        register_pending_p2p_client_close(finished);
+
+        let notify_wake = notify.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            notify_wake.notify_one();
+        });
+        drain_pending_p2p_client_closes().await;
+        assert!(
+            ran.load(Ordering::SeqCst),
+            "drain_pending_p2p_client_closes must await registered pending tasks"
+        );
+
+        // open_p2p_tagged_stream fails cleanly on a closed connection and names the label.
+        server_conn.close(0u32.into(), b"test close");
+        let open_err = open_p2p_tagged_stream(&server_conn, STREAM_DATA, "data-lane")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            open_err.contains("data-lane"),
+            "expected stream label in error, got: {open_err}"
+        );
+        server_ep.close().await;
+    }
+
+    #[cfg(feature = "p2p")]
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "Miri: opens a network socket")]
+    async fn test_validate_relay_url_edge_cases_and_invalid_relay_connect_refusal() {
+        // '@' inside a path segment is not authority credentials.
+        let path_at = validate_relay_url("https://relay.example.com/team@org").unwrap();
+        assert_eq!(path_at.host_str(), Some("relay.example.com"));
+
+        // Scheme-less user@host must be rejected as credentials without echoing the username.
+        let err = validate_relay_url("secretuser@relay.example.com")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("credentials"), "got: {err}");
+        assert!(!err.contains("secretuser"), "must not echo user: {err}");
+
+        // Invalid custom relay URL is rejected before touching the network.
+        let ep = bind_p2p_endpoint(true).await.unwrap();
+        let dummy_addr = ep.addr();
+        let cfg_err = connect_p2p_client_stream_with_relay(
+            dummy_addr,
+            Duration::from_secs(1),
+            false,
+            Some("http://insecure.example.com"),
+        )
+        .await;
+        assert!(matches!(cfg_err, Err(crate::GridError::Config(_))));
+        ep.close().await;
+    }
 }
