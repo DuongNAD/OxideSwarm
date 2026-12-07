@@ -1259,7 +1259,11 @@ mod tests {
         let mono6 = mono5 + Duration::from_secs(1);
         assert_eq!(detector.observe_at(wall6, mono6, hb), None);
         assert_eq!(
-            detector.observe_at(wall6 + Duration::from_secs(1), mono6 + Duration::from_secs(1), hb),
+            detector.observe_at(
+                wall6 + Duration::from_secs(1),
+                mono6 + Duration::from_secs(1),
+                hb
+            ),
             None
         );
 
@@ -1284,11 +1288,7 @@ mod tests {
 
         // 9. Zero heartbeat interval never false-triggers.
         assert_eq!(
-            detector.observe_at(
-                wall9 + Duration::from_secs(30),
-                mono9,
-                Duration::ZERO
-            ),
+            detector.observe_at(wall9 + Duration::from_secs(30), mono9, Duration::ZERO),
             None
         );
     }
