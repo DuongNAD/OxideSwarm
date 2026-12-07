@@ -18,6 +18,7 @@ use oxideswarm_tray::launchd::{
 use oxideswarm_tray::platform::{run_app, TrayAppConfig};
 use oxideswarm_tray::state::{derive_view, ControlPollState, SupervisorPhase};
 use oxideswarm_tray::supervisor::SupervisorConfig;
+use oxideswarm_tray::update::{apply_verified_update, check_for_updates, UpdateExecConfig};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -67,7 +68,7 @@ struct Cli {
     #[arg(long)]
     status: bool,
 
-    /// Print `--status`, `--launchd-*`, `--membership-status`, or `--join-*` output as JSON.
+    /// Print `--status`, `--launchd-*`, `--membership-status`, `--join-*`, or `--*-update*` output as JSON.
     #[arg(long)]
     json: bool,
 
@@ -126,6 +127,18 @@ struct Cli {
     /// Approve a `--no-approval` v3 invite non-interactively ONLY if the live master fingerprint matches.
     #[arg(long, value_name = "FINGERPRINT")]
     join_confirm_fingerprint: Option<String>,
+
+    /// Check for a newer verified OxideSwarm release without downloading (`oxideswarm update --check`).
+    #[arg(long, group = "update_action")]
+    check_updates: bool,
+
+    /// Download, verify (`SHA256SUMS.sig` + SHA-256), and swap to a newer release via `oxideswarm update`.
+    #[arg(long, group = "update_action")]
+    apply_update: bool,
+
+    /// Target release version passed to `--apply-update` (never downgrades).
+    #[arg(long, value_name = "VERSION")]
+    update_version: Option<String>,
 
     /// Extra arguments forwarded verbatim to `oxideswarm worker ...`.
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -436,6 +449,44 @@ fn print_join_result(
     }
 }
 
+fn run_update_cli(cli: &Cli, update_cfg: &UpdateExecConfig) -> Option<ExitCode> {
+    if cli.check_updates {
+        let outcome = check_for_updates(update_cfg);
+        let code = ExitCode::from(outcome.exit_code());
+        if cli.json {
+            match serde_json::to_string_pretty(&outcome) {
+                Ok(text) => println!("{text}"),
+                Err(err) => {
+                    eprintln!("failed to serialize update check outcome: {err}");
+                    return Some(ExitCode::from(1));
+                }
+            }
+        } else {
+            println!("{}", outcome.summary());
+        }
+        return Some(code);
+    }
+
+    if cli.apply_update {
+        let outcome = apply_verified_update(update_cfg, cli.update_version.as_deref());
+        let code = ExitCode::from(outcome.exit_code());
+        if cli.json {
+            match serde_json::to_string_pretty(&outcome) {
+                Ok(text) => println!("{text}"),
+                Err(err) => {
+                    eprintln!("failed to serialize update apply outcome: {err}");
+                    return Some(ExitCode::from(1));
+                }
+            }
+        } else {
+            println!("{}", outcome.summary());
+        }
+        return Some(code);
+    }
+
+    None
+}
+
 fn main() -> ExitCode {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let _ = tracing_subscriber::fmt()
@@ -455,6 +506,7 @@ fn main() -> ExitCode {
     join_cfg.no_doctor = cli.join_no_doctor;
     join_cfg.replace_secret = cli.join_replace_secret;
     join_cfg.replace_master = cli.join_replace_master;
+    let update_cfg = UpdateExecConfig::for_cli(worker_bin_resolved.clone(), ox_home.clone());
 
     let membership = detect_membership_in(ox_home.as_deref(), &cli.worker_args, true);
 
@@ -475,6 +527,10 @@ fn main() -> ExitCode {
     }
 
     if let Some(code) = run_join_cli(&cli, &join_cfg, &membership) {
+        return code;
+    }
+
+    if let Some(code) = run_update_cli(&cli, &update_cfg) {
         return code;
     }
 
@@ -507,6 +563,7 @@ fn main() -> ExitCode {
         fullscreen_resume_delay: Duration::from_secs(cli.fullscreen_resume_delay_secs),
         launchd: cfg!(target_os = "macos").then_some(launchd_cfg),
         join: Some(join_cfg),
+        update: Some(update_cfg),
         usb_search_roots: Vec::new(),
         initial_joined: membership.joined,
     };
@@ -570,6 +627,29 @@ mod tests {
         assert!(
             usb_tty_err.contains("interactive terminal") && usb_tty_err.contains("echo"),
             "unexpected --join-usb-dir TTY refusal: {usb_tty_err}"
+        );
+    }
+
+    #[test]
+    fn tray_update_cli_flags_parse_and_conflict_cleanly() {
+        let check = Cli::try_parse_from(["oxideswarm-tray", "--check-updates", "--json"]).unwrap();
+        assert!(check.check_updates);
+        assert!(check.json);
+
+        let apply = Cli::try_parse_from([
+            "oxideswarm-tray",
+            "--apply-update",
+            "--update-version",
+            "0.4.9",
+            "--json",
+        ])
+        .unwrap();
+        assert!(apply.apply_update);
+        assert_eq!(apply.update_version.as_deref(), Some("0.4.9"));
+
+        assert!(
+            Cli::try_parse_from(["oxideswarm-tray", "--check-updates", "--apply-update"]).is_err(),
+            "--check-updates and --apply-update must be mutually exclusive"
         );
     }
 }

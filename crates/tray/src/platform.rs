@@ -14,9 +14,14 @@ use crate::state::{
     ControlPollState, MenuViewModel, SupervisorPhase,
 };
 use crate::supervisor::{SupervisorConfig, WorkerSupervisor};
+use crate::update::{
+    apply_verified_update, check_for_updates, prompt_confirm_update, show_update_notice,
+    UpdateApplyOutcome, UpdateCheckOutcome, UpdateExecConfig,
+};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc as tokio_mpsc;
 
@@ -34,6 +39,7 @@ pub struct TrayAppConfig {
     pub fullscreen_resume_delay: Duration,
     pub launchd: Option<LaunchdConfig>,
     pub join: Option<JoinExecConfig>,
+    pub update: Option<UpdateExecConfig>,
     pub usb_search_roots: Vec<PathBuf>,
     pub initial_joined: bool,
 }
@@ -52,6 +58,7 @@ pub enum TrayCommand {
     OpenDashboard,
     OpenLogs,
     CheckUpdates,
+    RestartAfterUpdate { target_version: String },
     Quit,
 }
 
@@ -118,6 +125,7 @@ pub fn run_app(config: TrayAppConfig) -> Result<(), String> {
     );
     initial_view.launch_at_login = probe_launch_at_login(config.launchd.as_ref());
 
+    let backend_cmd_tx = cmd_tx.clone();
     let backend_handle = std::thread::Builder::new()
         .name("oxideswarm-tray-backend".to_string())
         .spawn(move || {
@@ -131,7 +139,7 @@ pub fn run_app(config: TrayAppConfig) -> Result<(), String> {
                     return;
                 }
             };
-            rt.block_on(run_backend_loop(config, cmd_rx, view_tx));
+            rt.block_on(run_backend_loop(config, backend_cmd_tx, cmd_rx, view_tx));
         })
         .map_err(|e| format!("failed to spawn tray backend thread: {e}"))?;
 
@@ -163,6 +171,8 @@ fn probe_launch_at_login(cfg: Option<&LaunchdConfig>) -> Option<bool> {
 
 struct BackendState<'a> {
     config: &'a TrayAppConfig,
+    cmd_tx: tokio_mpsc::UnboundedSender<TrayCommand>,
+    update_in_flight: Arc<AtomicBool>,
     supervisor: Option<WorkerSupervisor>,
     sup_phase: SupervisorPhase,
     sup_running_since: Option<Instant>,
@@ -175,7 +185,11 @@ struct BackendState<'a> {
 }
 
 impl<'a> BackendState<'a> {
-    fn new(config: &'a TrayAppConfig, supervisor: Option<WorkerSupervisor>) -> Self {
+    fn new(
+        config: &'a TrayAppConfig,
+        cmd_tx: tokio_mpsc::UnboundedSender<TrayCommand>,
+        supervisor: Option<WorkerSupervisor>,
+    ) -> Self {
         let sup_phase = if supervisor.is_some() {
             if config.initial_joined {
                 SupervisorPhase::Starting
@@ -187,6 +201,8 @@ impl<'a> BackendState<'a> {
         };
         Self {
             config,
+            cmd_tx,
+            update_in_flight: Arc::new(AtomicBool::new(false)),
             supervisor,
             sup_phase,
             sup_running_since: None,
@@ -384,8 +400,47 @@ impl<'a> BackendState<'a> {
                 }
             }
             TrayCommand::CheckUpdates => {
-                if let Err(err) = open_url(RELEASES_URL) {
+                if let Some(upd_cfg) = self.config.update.clone() {
+                    if self
+                        .update_in_flight
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_err()
+                    {
+                        tracing::info!("update check already in progress");
+                    } else {
+                        let in_flight = Arc::clone(&self.update_in_flight);
+                        let cmd_tx = self.cmd_tx.clone();
+                        tokio::task::spawn_blocking(move || {
+                            struct ResetGuard(Arc<AtomicBool>);
+                            impl Drop for ResetGuard {
+                                fn drop(&mut self) {
+                                    self.0.store(false, Ordering::Release);
+                                }
+                            }
+                            let _reset = ResetGuard(in_flight);
+                            run_interactive_update_flow(&upd_cfg, &cmd_tx);
+                        });
+                    }
+                } else if let Err(err) = open_url(RELEASES_URL) {
                     tracing::warn!("{err}");
+                }
+            }
+            TrayCommand::RestartAfterUpdate { target_version } => {
+                tracing::info!(
+                    version = %target_version,
+                    "restarting supervised worker after verified update"
+                );
+                if self.sup_phase != SupervisorPhase::StoppedByUser
+                    && self.sup_phase != SupervisorPhase::NotJoined
+                {
+                    if let Some(sup) = self.supervisor.as_mut() {
+                        sup.stop_and_wait().await;
+                        sup.start_if_stopped();
+                        self.sup_phase = sup.step(Instant::now());
+                        self.sup_running_since =
+                            matches!(self.sup_phase, SupervisorPhase::Running { .. })
+                                .then(Instant::now);
+                    }
                 }
             }
         }
@@ -522,6 +577,58 @@ impl<'a> BackendState<'a> {
     }
 }
 
+fn run_interactive_update_flow(
+    cfg: &UpdateExecConfig,
+    cmd_tx: &tokio_mpsc::UnboundedSender<TrayCommand>,
+) {
+    match check_for_updates(cfg) {
+        UpdateCheckOutcome::UpToDate { message, .. } => {
+            show_update_notice("OxideSwarm Up to Date", &message, false);
+        }
+        UpdateCheckOutcome::Available {
+            current_version,
+            target_version,
+            asset_name,
+            ..
+        } => {
+            if !prompt_confirm_update(&current_version, &target_version, asset_name.as_deref()) {
+                tracing::info!(
+                    target_version = %target_version,
+                    "user declined verified update download"
+                );
+                return;
+            }
+            match apply_verified_update(cfg, Some(&target_version)) {
+                UpdateApplyOutcome::Applied {
+                    target_version,
+                    message,
+                    ..
+                } => {
+                    let _ = cmd_tx.send(TrayCommand::RestartAfterUpdate { target_version });
+                    show_update_notice("OxideSwarm Updated", &message, false);
+                }
+                UpdateApplyOutcome::UpToDate { message, .. } => {
+                    show_update_notice("OxideSwarm Up to Date", &message, false);
+                }
+                UpdateApplyOutcome::VerifyFailed { message } => {
+                    show_update_notice("Update Verification Failed", &message, true);
+                }
+                UpdateApplyOutcome::NetworkError { message }
+                | UpdateApplyOutcome::Failed { message, .. } => {
+                    show_update_notice("OxideSwarm Update Failed", &message, true);
+                }
+            }
+        }
+        UpdateCheckOutcome::VerifyFailed { message } => {
+            show_update_notice("Update Verification Failed", &message, true);
+        }
+        UpdateCheckOutcome::NetworkError { message }
+        | UpdateCheckOutcome::Failed { message, .. } => {
+            show_update_notice("Update Check Failed", &message, true);
+        }
+    }
+}
+
 async fn wait_for_shutdown_signal() {
     #[cfg(unix)]
     {
@@ -543,11 +650,12 @@ async fn wait_for_shutdown_signal() {
 
 async fn run_backend_loop(
     config: TrayAppConfig,
+    cmd_tx: tokio_mpsc::UnboundedSender<TrayCommand>,
     mut cmd_rx: tokio_mpsc::UnboundedReceiver<TrayCommand>,
     view_tx: mpsc::Sender<MenuViewModel>,
 ) {
     let supervisor = config.supervisor.clone().map(WorkerSupervisor::new);
-    let mut state = BackendState::new(&config, supervisor);
+    let mut state = BackendState::new(&config, cmd_tx, supervisor);
     let mut interval = tokio::time::interval(config.poll_interval);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -1109,15 +1217,21 @@ mod tests {
             fullscreen_resume_delay: Duration::from_secs(60),
             launchd: None,
             join: None,
+            update: None,
             usb_search_roots: Vec::new(),
             initial_joined: true,
         };
         let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel();
         let (view_tx, _view_rx) = mpsc::channel();
+        cmd_tx
+            .send(TrayCommand::RestartAfterUpdate {
+                target_version: "0.4.9".to_string(),
+            })
+            .unwrap();
         cmd_tx.send(TrayCommand::Quit).unwrap();
         tokio::time::timeout(
             Duration::from_secs(2),
-            run_backend_loop(cfg, cmd_rx, view_tx),
+            run_backend_loop(cfg, cmd_tx, cmd_rx, view_tx),
         )
         .await
         .expect("backend loop exits promptly on Quit");
