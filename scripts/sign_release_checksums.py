@@ -73,7 +73,8 @@ def parse_compiled_public_key(verify_rs: Path) -> bytes:
     if not m_array:
         raise ValueError(f"could not locate RELEASE_SIGNING_PUBLIC_KEY in {verify_rs}")
 
-    raw_items = [tok.strip() for tok in m_array.group(1).split(",") if tok.strip()]
+    body = re.sub(r"//[^\n]*", "", m_array.group(1))
+    raw_items = [tok.strip() for tok in body.split(",") if tok.strip()]
     if len(raw_items) != 32:
         raise ValueError(
             f"RELEASE_SIGNING_PUBLIC_KEY in {verify_rs} has {len(raw_items)} elements (expected 32)"
@@ -281,6 +282,17 @@ def cmd_sign(args: argparse.Namespace) -> int:
         if not verify_bytes_with_pubkey(sums_bytes, sig_64, compiled_pub):
             print("error: self-verification of SHA256SUMS.sig failed!", file=sys.stderr)
             return 21
+    elif compiled_pub is not None and compiled_pub == ZERO_PUBKEY:
+        print(
+            f"warning: {args.verify_source} still holds the [0u8; 32] placeholder "
+            "RELEASE_SIGNING_PUBLIC_KEY while a signing key was supplied; binaries built from "
+            "this tree will still reject self-updates until the real 32-byte public key is "
+            "compiled into verify.rs.",
+            file=sys.stderr,
+        )
+        if not verify_bytes_with_pubkey(sums_bytes, sig_64, derived_pub):
+            print("error: self-verification against derived public key failed!", file=sys.stderr)
+            return 21
     elif not verify_bytes_with_pubkey(sums_bytes, sig_64, derived_pub):
         print("error: self-verification against derived public key failed!", file=sys.stderr)
         return 21
@@ -351,7 +363,10 @@ def run_self_test() -> int:
         configured_rs = td_path / "verify_real.rs"
         arr_literal = ", ".join(f"0x{b:02x}" for b in pub_a)
         configured_rs.write_text(
-            f"pub const RELEASE_SIGNING_PUBLIC_KEY: [u8; 32] = [{arr_literal}];\n",
+            f"pub const RELEASE_SIGNING_PUBLIC_KEY: [u8; 32] = [\n"
+            f"    // inline comment inside key literal\n"
+            f"    {arr_literal},\n"
+            f"];\n",
             encoding="utf-8",
         )
         assert parse_compiled_public_key(configured_rs) == pub_a
@@ -432,6 +447,8 @@ def print_owner_ceremony() -> int:
      Create GitHub environment `release-signing` requiring owner review on `v*` tags,
      and store the PEM contents as environment secret `RELEASE_SIGNING_ED25519_KEY`.
    - Option B (strictly offline signing at tag time):
+     Note: stock macOS `/usr/bin/openssl` is LibreSSL (no `ED25519` support); on macOS use
+     OpenSSL 3.x (e.g. `brew install openssl@3` and ensure its `bin` is first on `PATH`).
      Download `SHA256SUMS` from the release, run:
        python3 scripts/sign_release_checksums.py sign \\
          --sums SHA256SUMS --out SHA256SUMS.sig \\
