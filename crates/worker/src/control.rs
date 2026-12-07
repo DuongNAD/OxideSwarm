@@ -38,8 +38,12 @@ pub const PAUSE_REJECTION_PREFIX: &str = "Task rejected by worker: paused: ";
 /// Rejection error/stderr text emitted when `--no-gpu-tasks` is enabled on this worker.
 pub const NO_GPU_TASKS_REJECTION_MESSAGE: &str = "Task rejected by worker: no gpu tasks";
 
-/// Contributor-configurable worker limits (`design 0113` D1/D2).
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+fn default_keep_awake() -> bool {
+    true
+}
+
+/// Contributor-configurable worker limits (`design 0113` D1/D2, `design 0121` D5 `PWR-4`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WorkerLimitsConfig {
     #[serde(default)]
     pub local_max_cpu_pct: Option<u8>,
@@ -55,6 +59,25 @@ pub struct WorkerLimitsConfig {
     pub no_gpu_tasks: bool,
     #[serde(default)]
     pub hold_ends_tasks: bool,
+    /// Prevent idle system sleep while at least one task is running on mains power (`PWR-4`,
+    /// `Q115`, default `true`). Never holds on battery and never blocks lid-close or user sleep.
+    #[serde(default = "default_keep_awake")]
+    pub keep_awake: bool,
+}
+
+impl Default for WorkerLimitsConfig {
+    fn default() -> Self {
+        Self {
+            local_max_cpu_pct: None,
+            hours: None,
+            max_task_hours_per_day: None,
+            no_tasks_on_battery: None,
+            no_tasks_on_metered: None,
+            no_gpu_tasks: false,
+            hold_ends_tasks: false,
+            keep_awake: true,
+        }
+    }
 }
 
 impl WorkerLimitsConfig {
@@ -126,9 +149,12 @@ impl WorkerLimitsConfig {
             "hold_ends_tasks" => {
                 self.hold_ends_tasks = parse_bool_flag(val, "hold_ends_tasks")?;
             }
+            "keep_awake" => {
+                self.keep_awake = parse_bool_flag(val, "keep_awake")?;
+            }
             _ => {
                 return Err(format!(
-                    "unknown worker limit key '{key}' (expected one of: local_max_cpu_pct, hours, max_task_hours_per_day, no_tasks_on_battery, no_tasks_on_metered, no_gpu_tasks, hold_ends_tasks)"
+                    "unknown worker limit key '{key}' (expected one of: local_max_cpu_pct, hours, max_task_hours_per_day, no_tasks_on_battery, no_tasks_on_metered, no_gpu_tasks, hold_ends_tasks, keep_awake)"
                 ));
             }
         }
@@ -2592,6 +2618,46 @@ mod tests {
             ControlResponse::Limits { limits, .. } => assert!(!limits.hold_ends_tasks),
             other => panic!("expected LimitsGet after setting false, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn limits_set_and_get_keep_awake_defaults_true_and_round_trips() {
+        let handle = test_handle(WorkerLimitsConfig::default(), None);
+
+        match handle.handle_request(ControlRequest::LimitsGet) {
+            ControlResponse::Limits { limits, .. } => assert!(limits.keep_awake),
+            other => panic!("expected LimitsGet response, got {other:?}"),
+        }
+
+        let set_false = handle.handle_request(ControlRequest::LimitsSet {
+            key: "keep-awake".into(),
+            value: "false".into(),
+        });
+        assert!(
+            matches!(set_false, ControlResponse::Ok { ref snapshot, .. } if !snapshot.limits.keep_awake),
+            "expected Ok setting keep-awake=false, got {set_false:?}"
+        );
+        match handle.handle_request(ControlRequest::LimitsGet) {
+            ControlResponse::Limits { limits, .. } => assert!(!limits.keep_awake),
+            other => panic!("expected LimitsGet after setting false, got {other:?}"),
+        }
+
+        let set_true = handle.handle_request(ControlRequest::LimitsSet {
+            key: "keep_awake".into(),
+            value: "true".into(),
+        });
+        assert!(
+            matches!(set_true, ControlResponse::Ok { ref snapshot, .. } if snapshot.limits.keep_awake),
+            "expected Ok setting keep_awake=true, got {set_true:?}"
+        );
+        match handle.handle_request(ControlRequest::LimitsGet) {
+            ControlResponse::Limits { limits, .. } => assert!(limits.keep_awake),
+            other => panic!("expected LimitsGet after setting true, got {other:?}"),
+        }
+
+        // Older persisted JSON missing `keep_awake` defaults to true (Q115).
+        let legacy: WorkerLimitsConfig = serde_json::from_str("{}").unwrap();
+        assert!(legacy.keep_awake);
     }
 
     #[cfg(unix)]
