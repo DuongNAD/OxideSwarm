@@ -2012,6 +2012,134 @@ mod tests {
         );
         assert!(!file_cmd.contains("/remove:g"), "{file_cmd}");
     }
+
+    #[test]
+    fn sensitive_dir_ancestor_and_drive_root_masks_flag_every_required_bit() {
+        let sensitive_bits = [
+            0x0000_0001u32, // FILE_READ_DATA
+            0x0000_0002,    // FILE_WRITE_DATA
+            0x0000_0004,    // FILE_APPEND_DATA
+            0x0004_0000,    // WRITE_DAC
+            0x0008_0000,    // WRITE_OWNER
+            0x1000_0000,    // GENERIC_ALL
+            0x4000_0000,    // GENERIC_WRITE
+            0x8000_0000,    // GENERIC_READ
+        ];
+        for bit in sensitive_bits {
+            assert_eq!(
+                open_grants(&[ace(SID_USERS, bit)], ME),
+                vec![SID_USERS.to_string()],
+                "SENSITIVE_MASK must flag bit {bit:#010x}"
+            );
+        }
+        assert!(open_grants(&[ace(SID_USERS, 0x2000_0000)], ME).is_empty()); // GENERIC_EXECUTE only
+        assert!(open_grants(&[ace(SID_USERS, 0x0000_0008)], ME).is_empty()); // FILE_READ_EA only
+
+        let dir_write_bits = [
+            0x0000_0002u32, // FILE_ADD_FILE
+            0x0000_0004,    // FILE_ADD_SUBDIRECTORY
+            0x0000_0010,    // FILE_WRITE_EA
+            0x0000_0040,    // FILE_DELETE_CHILD
+            0x0000_0100,    // FILE_WRITE_ATTRIBUTES
+            0x0001_0000,    // DELETE
+            0x0004_0000,    // WRITE_DAC
+            0x0008_0000,    // WRITE_OWNER
+            0x1000_0000,    // GENERIC_ALL
+            0x4000_0000,    // GENERIC_WRITE
+        ];
+        for bit in dir_write_bits {
+            assert_ne!(
+                DIR_WRITE_MASK & bit,
+                0,
+                "DIR_WRITE_MASK must contain {bit:#010x}"
+            );
+            assert_eq!(
+                dir_open_grants(&[ace(SID_USERS, bit)], ME),
+                vec![SID_USERS.to_string()],
+                "DIR_SENSITIVE_MASK must flag dir write bit {bit:#010x}"
+            );
+        }
+        for bit in [0x0000_0001u32, 0x8000_0000] {
+            assert_ne!(
+                DIR_READ_MASK & bit,
+                0,
+                "DIR_READ_MASK must contain {bit:#010x}"
+            );
+            assert_eq!(
+                dir_open_grants(&[ace(SID_USERS, bit)], ME),
+                vec![SID_USERS.to_string()],
+                "DIR_SENSITIVE_MASK must flag dir read bit {bit:#010x}"
+            );
+        }
+        assert!(dir_open_grants(&[ace(SID_USERS, 0x0010_00A0)], ME).is_empty()); // traverse-only
+
+        let ancestor_bits = [
+            0x0000_0040u32, // FILE_DELETE_CHILD
+            0x0001_0000,    // DELETE
+            0x0004_0000,    // WRITE_DAC
+            0x0008_0000,    // WRITE_OWNER
+            0x1000_0000,    // GENERIC_ALL
+        ];
+        for bit in ancestor_bits {
+            assert_eq!(
+                ancestor_unsafe_grants(&[ace(SID_USERS, bit)], ME, ANCESTOR_RENAME_MASK),
+                vec![SID_USERS.to_string()],
+                "ANCESTOR_RENAME_MASK must flag bit {bit:#010x}"
+            );
+        }
+
+        let drive_root_bits = [
+            0x0000_0040u32, // FILE_DELETE_CHILD
+            0x0004_0000,    // WRITE_DAC
+            0x0008_0000,    // WRITE_OWNER
+            0x1000_0000,    // GENERIC_ALL
+        ];
+        for bit in drive_root_bits {
+            assert_eq!(
+                ancestor_unsafe_grants(&[ace(SID_USERS, bit)], ME, DRIVE_ROOT_UNSAFE_MASK),
+                vec![SID_USERS.to_string()],
+                "DRIVE_ROOT_UNSAFE_MASK must flag bit {bit:#010x}"
+            );
+        }
+        assert!(
+            ancestor_unsafe_grants(&[ace(SID_USERS, 0x0001_0000)], ME, DRIVE_ROOT_UNSAFE_MASK)
+                .is_empty(),
+            "DRIVE_ROOT_UNSAFE_MASK must exclude plain DELETE on drive root"
+        );
+    }
+
+    #[test]
+    fn ancestor_unsafe_grants_allows_owner_rights_and_creator_owner_case_insensitively() {
+        let aces = [
+            ace(ME, ANCESTOR_RENAME_MASK),
+            ace(
+                &SID_CREATOR_OWNER.to_ascii_lowercase(),
+                ANCESTOR_RENAME_MASK,
+            ),
+            ace(&SID_OWNER_RIGHTS.to_ascii_lowercase(), ANCESTOR_RENAME_MASK),
+            ace(SID_USERS, ANCESTOR_RENAME_MASK),
+        ];
+        assert_eq!(
+            ancestor_unsafe_grants(&aces, ME, ANCESTOR_RENAME_MASK),
+            vec![SID_USERS.to_string()]
+        );
+    }
+
+    #[test]
+    fn claim_warning_for_path_deduplicates_per_process() {
+        let uniq = uuid::Uuid::new_v4();
+        let p1 = std::env::temp_dir().join(format!("ox-claim-warn-a-{uniq}"));
+        let p2 = std::env::temp_dir().join(format!("ox-claim-warn-b-{uniq}"));
+        assert!(claim_warning_for_path(&p1), "first claim must return true");
+        assert!(
+            !claim_warning_for_path(&p1),
+            "second claim for same path must return false"
+        );
+        assert!(
+            claim_warning_for_path(&p2),
+            "distinct path must independently return true"
+        );
+    }
 }
 
 #[cfg(all(test, windows))]
