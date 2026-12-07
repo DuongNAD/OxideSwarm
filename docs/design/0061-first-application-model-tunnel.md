@@ -1,7 +1,7 @@
 # 0061: A first application for the model track: trial, client tunnel and usage records
 
 Status: Draft (plan; builds nothing; the owner decided Q40 on 2026-11-11; Q41 was decided on 2026-11-24 at its default; Q42 is open; Q43 was closed by Q96 of design 0094 on 2026-11-19: display only; Q98 decided on 2026-11-24: the trial uses a coding agent while LIVA is on hold)
-Created: 2026-11-11    Updated: 2026-11-24
+Created: 2026-11-11    Updated: 2026-12-07
 
 ## Summary
 
@@ -44,8 +44,12 @@ Three statements of 2026-11-11, paraphrased from Vietnamese:
 4. **Bulk data already has a path of its own.** Blobs move in 4 MiB chunks and a `BlobService`
    (`crates/master/src/server.rs`) answers them off the inbound loop, on the QUIC data stream. A
    tunnel can follow that pattern.
-5. **Clients are not told apart.** Every client holds the same cluster secret. A key per machine
-   is ENROLL-1 ([design 0051](0051-machine-identity-and-invites.md)), which is not merged.
+5. **Per-machine identity (`ENROLL-1`) is now landed.** `ENROLL-1a` and `ENROLL-1b` (member keys,
+   signed invites, and enrollment registry) shipped on the `0.4.8` line, with `ENROLL-1c`
+   revocation task cancellation staged (`#596`), `FEAT-9b` usable-VRAM tagging landed
+   (`opt:usable-vram-mb`), and `AX-3` live output staged on the protocol 11 train (`#516`).
+   Client-to-worker byte tunneling (`LLM-9`) remains unbuilt and starts after protocol 11 (`#386`)
+   merges.
 6. **The model plan.** LLM-1 is a guide: a prompt goes to the worker whose tag names the model.
    LLM-4 is a tunnel between a head node and `ggml-rpc-server` processes. LLM-6 is a gateway
    whose first version returns each reply whole (design 0056). None is built.
@@ -234,6 +238,53 @@ the model file, loading it, and the first token. It can run in the same sitting 
   Because it carries bytes, a streamed reply, an audio upload and an image request pass without
   a route written for each.
 
+#### D4.1 Refinements from the 2026-12-06 `llama.cpp` RPC spike ([design 0122](0122-llama-cpp-rpc-server-spike.md))
+
+The live multi-machine spike in [design 0122](0122-llama-cpp-rpc-server-spike.md) (RTX 5060 Ti
+worker + Apple M5 client, `6/6` `llama-bench` runs) confirmed that single-GPU whole-model serving
+beats cross-LAN layer splitting whenever a model fits in one worker's usable VRAM (`opt:usable-vram-mb`,
+`FEAT-9b`), and turned four operational gaps observed during the spike into explicit `LLM-9`
+requirements:
+
+1. **Loopback-only bind enforcement.** Upstream `llama-server` and `ggml-rpc-server` perform no
+   authentication or transport encryption (CVE-2026-34159 class risk). Both worker `--serve`
+   registration (`--serve <NAME>=<ADDR>`) and client `--listen` validation must parse the socket
+   address and fail closed unless `IpAddr::is_loopback()` (`127.0.0.1` or `::1`). Non-loopback
+   targets (`0.0.0.0`, LAN IPs, hostnames) are rejected at startup.
+2. **Dedicated AEAD tunnel stream.** Tunnel traffic travels on its own authenticated byte stream —
+   `STREAM_TUNNEL = 0x04` on iroh QUIC (separate from `STREAM_CONTROL = 0x01`, `STREAM_DATA = 0x02`,
+   and `STREAM_CLIENT = 0x03` in `crates/core/src/transport.rs`) and a dedicated connection type
+   after the Noise/AEAD cluster handshake (`crates/core/src/noise_auth.rs`) on TCP — so large
+   prompt/tensor payloads never starve heartbeats or task dispatch, while preserving per-member
+   ACLs and revocation (`ENROLL-1`).
+3. **Structured ready-port event (ephemeral port `0`, no static-port polling).** During the spike,
+   the caller had to pick a static TCP port and poll for readiness (`0.86 s` loopback, `10.42 s`
+   under soak queue load). Managed model services and `--serve <NAME>=127.0.0.1:0` wrappers emit a
+   structured ready-port event (`ServiceReady { service, bound_port }`, integrating with `AX-3`
+   live output on `#516`) once the loopback socket binds; the master advertises `serve:<NAME>` as
+   routable only after readiness, eliminating port collisions and blind retry sleeps.
+4. **Renewable `HOST-3` service lease and process profile.** Standard batch grid tasks require a
+   finite `--timeout-secs` and launch at `BelowNormal` priority (`crates/worker/src/process_tree.rs`).
+   Hosted model services (`llama-server` under `LLM-9`, overflow `ggml-rpc-server` pools under
+   `LLM-4`) instead use a renewable service lease — kept alive while healthy and torn down within
+   `< 2 s` via Windows Job Object / Unix process group on `cancel`, member revocation, `PWR-3`
+   pre-sleep, or lease expiry — paired with the opt-in `HOST-3` process profile
+   ([design 0114](0114-llm-worker-host.md): normal/high priority, optional core pinning and huge
+   pages) so decode latency is not throttled by batch-job defaults.
+
+#### D4.2 PR-sized implementation split for `LLM-9` (starts after protocol 11 `#386` ships)
+
+No new `docs/BACKLOG.md` items are created; `LLM-9` (Size `L`) lands in five sequential,
+independently reviewable PRs once the protocol 11 train (`#386`) is merged to `master`:
+
+| Step | Scope | Primary files | Gate / Done when |
+| :--- | :--- | :--- | :--- |
+| `LLM-9a` `[C]` | Protocol 11+ tunnel contract & reserved `serve:` tag: `ProtocolCapabilities::SERVICE_TUNNEL` (next free bit after `AX-3` `LIVE_OUTPUT`), `STREAM_TUNNEL = 0x04`, tunnel open/ready/accept/reject/close variants in both mirror enums + 4 `From` impls, `"serve:"` in `RESERVED_TAG_PREFIXES`, loopback-only address validator | `crates/core/src/protocol.rs`, `crates/core/src/transport.rs`, `crates/core/src/placement.rs` | Wire round-trip, mixed-version refusal (worker without `SERVICE_TUNNEL`), reserved `serve:` tag rejection, and non-loopback rejection unit tests pass |
+| `LLM-9b` | Worker `--serve` registry, loopback connector & `ServiceReady` event: repeatable `--serve <NAME>=<LOOPBACK_ADDR>` (including `:0` ready-port binding), `--max-tunnels` cap, reverse AEAD tunnel dialer to master, clean drain/close on `PWR-3` pre-sleep, pause, or shutdown | `crates/worker/src/client/`, `crates/worker/src/control.rs`, `crates/cli/src/cli_app.rs` | Worker without `--serve` refuses all tunnels; loopback-only bind enforced; `ServiceReady` gates advertisement; pre-sleep/shutdown closes open tunnels cleanly |
+| `LLM-9c` `[C]` | Master tunnel broker, placement, caps & revocation: least-loaded worker selection matching `serve:<NAME>` + `require:*` constraints (respecting `opt:usable-vram-mb`), bounded bidirectional AEAD splice, global/per-worker/per-member caps, idle timeout, and immediate teardown on `ENROLL-1c` revocation (no mid-stream retry) | `crates/master/src/server/`, `crates/master/src/registry.rs`, `crates/master/src/scheduler.rs` | Integration tests pass for chunked streaming, cap exhaustion, idle close, mid-stream worker drop (client closes, no retry), and live member revocation |
+| `LLM-9d` | Client CLI `oxideswarm llm connect` & end-to-end streaming verification: loopback-only local listener (`--listen 127.0.0.1:<PORT>`, supporting `:0` with structured ready-port output), chunked HTTP/SSE and raw TCP (`LLM-4` `ggml-rpc-server` reuse) tests, `docs/reference.md` and `docs/SECURITY.md` (`fs+net` isolation note) | `crates/cli/src/`, `docs/reference.md`, `docs/SECURITY.md` | Unchanged OpenAI-compatible client streams tokens end-to-end on Windows, macOS, and Linux over both TCP and iroh P2P; non-loopback `--listen` refused |
+| `LLM-9e` | Renewable service lease & `HOST-3` process-profile hook: replace fixed batch `--timeout-secs` and `BelowNormal` priority for opted-in model services with renewable leases and `HOST-3` priority/affinity ([design 0114](0114-llm-worker-host.md)), preserving `< 2 s` Job Object / process-group teardown | `crates/worker/src/process_tree.rs`, `crates/worker/src/client/`, `crates/master/src/` | Service lease renewal + expiry/cancel/pre-sleep `< 2 s` cleanup tests pass; follow-up `APP-1` Part B run over `LLM-9` recorded in "Trial records" |
+
 ### D5 Usage records (LLM-10)
 
 - The master writes one record when a tunnel closes: the tunnel id, the service name, the worker
@@ -383,3 +434,4 @@ Q14 (credits, money or tokens) stays open in the roadmap. This record follows it
   start-up (Tokio runtime missing in `build_app_state`, not run on Windows), the Windows CI job has
   never run on that code, and the Cloud provider has no code.
 - 2026-12-05: Recorded the first two-machine `APP-1` Part A + Part B trial (`OpenAI Codex v0.144.1`, Mac Apple M5 client + Windows 11 RTX 5060 Ti server over authenticated OxideSwarm P2P, `gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf`) in "Trial records" and [benchmarks/model-bringup/2026-12-05-app1-two-machine-p2p-trial.md](../../benchmarks/model-bringup/2026-12-05-app1-two-machine-p2p-trial.md).
+- 2026-12-07: Refreshed `D4` (`D4.1`, `D4.2`) for the `0.6.0` plan with empirical findings from [design 0122](0122-llama-cpp-rpc-server-spike.md) (loopback-only bind enforcement, dedicated `STREAM_TUNNEL` AEAD stream, structured `ServiceReady` ready-port event, and `HOST-3` renewable service lease) and split `LLM-9` into five PR-sized steps (`LLM-9a`..`LLM-9e`) starting after protocol 11 (`#386`) merges. Zero product code; zero new `BACKLOG.md` items.
