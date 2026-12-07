@@ -707,11 +707,18 @@ impl SandboxError {
         )
     }
 
-    /// True when `Sandbox::create` failed in a way that is about the worker's base rather than the
-    /// task: the base refusals above, or an I/O error making the lock directory or the task
-    /// directory under it (a base whose parent is gone, a full or read-only disk).
+    /// True when `Sandbox::create` failed in a way that is about the worker's pre-start
+    /// infrastructure rather than the task: base directory refusals, an I/O error making the
+    /// lock or task directory, an existing/locked sandbox directory (`AlreadyExists`), or a
+    /// permission error before the task process starts (`BUG-53`).
     pub fn is_create_refusal(&self) -> bool {
-        self.is_base_failure() || matches!(self, SandboxError::Io { .. })
+        self.is_base_failure()
+            || matches!(
+                self,
+                SandboxError::Io { .. }
+                    | SandboxError::AlreadyExists { .. }
+                    | SandboxError::Permission { .. }
+            )
     }
 }
 

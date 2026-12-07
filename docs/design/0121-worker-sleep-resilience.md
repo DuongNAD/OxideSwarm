@@ -1,11 +1,11 @@
 # 0121: Worker Sleep Resilience, Wake Detection, Pre-Sleep Notice, and Keep-Awake (PWR-1 to PWR-4)
 
-Status: Draft (`PWR-1`, `PWR-2`, `PWR-3`, `PWR-4`; owner question `Q115` open for `PWR-4`)
-Created: 2026-12-06    Updated: 2026-12-06
+Status: Accepted (`PWR-1`, `PWR-2`, `PWR-3`, `PWR-4`; owner decided `Q115` on 2026-12-07)
+Created: 2026-12-06    Updated: 2026-12-07
 
 ## Summary
 
-Makes contributor laptops safe to put to sleep mid-task so every running task finishes **exactly once** (on that machine or another) with no terminal failure visible to the user, without changing the Protocol 10 wire format, requiring elevation, or altering OS power settings. Covers four coordinated work items on top of `BUG-53`: a cross-platform sleep simulation harness (`PWR-1`), wall-clock vs monotonic wake detection (`PWR-2`), OS pre-sleep `Disconnecting` notices (`PWR-3`), and an opt-in keep-awake-while-working design (`PWR-4`, gated on owner question `Q115`).
+Makes contributor laptops safe to put to sleep mid-task so every running task finishes **exactly once** (on that machine or another) with no terminal failure visible to the user, without changing the Protocol 10 wire format, requiring elevation, or altering OS power settings. Covers four coordinated work items on top of `BUG-53` (merged in PR `#628`): a cross-platform sleep simulation harness (`PWR-1`), wall-clock vs monotonic wake detection (`PWR-2`), OS pre-sleep `Disconnecting` notices (`PWR-3`), and an opt-in keep-awake-while-working assertion (`PWR-4`, `Q115` decided by the owner on 2026-12-07: on only while a task runs on mains power, never on battery, tray toggle `"Keep awake while working"` default on).
 
 ## Context
 
@@ -29,7 +29,7 @@ Auditing the worker lifecycle (`crates/worker/src/heartbeat.rs`, `crates/worker/
 - **G2.** Provide a cross-platform, deterministic sleep-simulation harness (`PWR-1`) that runs in Linux, macOS, and Windows CI without sleeping the host, without elevation, and without leaking frozen processes.
 - **G3.** Detect system wake on macOS and Linux (and any OS where `SystemTime` jumps ahead of `Instant`) within one watchdog/heartbeat tick (`PWR-2`), immediately drop the stale connection, adjust session-resume grace by the slept duration, reconnect without backoff, and log the wake jump with the next `Register`.
 - **G4.** React to OS pre-sleep notifications on Windows, macOS, and Linux (`PWR-3`) by draining/checkpointing active tasks within a strict bounded time budget (`<= 3 s`), sending the existing `WorkerMessage::Disconnecting { worker_id, reason: "system sleep" }`, pausing reconnects while asleep, and reconnecting immediately on resume—with **zero wire changes**.
-- **G5.** Specify an unprivileged, mains-only "keep awake while working" assertion (`PWR-4`) that never blocks lid-close or explicit user sleep, stays off on battery, and waits for owner approval of `Q115` before code lands.
+- **G5.** Provide an unprivileged, mains-only "keep awake while working" assertion (`PWR-4`, decided in `Q115` on 2026-12-07) that runs only while a task is executing on mains power, stays off on battery, never blocks lid-close or explicit user sleep, and exposes a tray toggle `"Keep awake while working"` (default **on**).
 
 ## Non-goals
 
@@ -40,9 +40,9 @@ Auditing the worker lifecycle (`crates/worker/src/heartbeat.rs`, `crates/worker/
 
 ## Design
 
-### D1. Prerequisite foundation (`BUG-53`, tracked separately)
+### D1. Prerequisite foundation (`BUG-53`, merged in PR `#628` `4edbe3ca`)
 
-`PWR-1`..`PWR-4` assume `BUG-53` lands first (`agent-win-2`):
+`PWR-1`..`PWR-4` build on `BUG-53` (`agent-win-2`, merged in `#628` at `4edbe3ca`):
 
 1. `handle_cancel_task` (`crates/worker/src/client/tasks.rs`) keeps the active run tracked until its child process tree and sandbox are torn down, and `AssignTask` waits for `retire_previous_run`.
 2. On `ResumeSession`, the master re-adopts a task that is still running on the reconnecting worker instead of sending `CancelTask` + `AssignTask` back to the same worker.
@@ -60,7 +60,7 @@ A test-only harness module (exposed under `tests/` helper code and/or a `#[doc(h
 2. **`ProcessTreeFreezer` (worker + task process trees):**
    - Freezes the spawned `oxideswarm worker` child process **and every descendant process** (including task process groups / Job Object members) for the simulated sleep duration, then thaws all of them:
      - **Unix (Linux, macOS):** discovers descendant PIDs/PGIDs rooted at the worker PID (via `/proc` on Linux; `ps -eo pid=,ppid=,pgid=` on macOS) plus the worker PID itself; sends `SIGSTOP` to each task process group (`kill(-pgid, SIGSTOP)`) and to the worker PID (`kill(pid, SIGSTOP)`), and reverses with `SIGCONT` on thaw.
-     - **Windows:** opens the worker process and its descendant tree via `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS | TH32CS_SNAPTHREAD)` (or suspends the worker's Job Object / `NtSuspendProcess` / `SuspendThread` on every thread belonging to the worker PID and its descendants), and resumes every suspended thread/process on thaw.
+     - **Windows:** opens the worker process and its descendant tree via two-pass `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS | TH32CS_SNAPTHREAD)` + `SuspendThread` on every thread belonging to the worker PID and its descendants (suspending the worker first, then running a second snapshot pass so any child spawned mid-freeze is also caught without double-suspending already-frozen threads), and resumes every suspended thread on thaw. (Windows `Instant`/QPC keeps advancing across `SuspendThread`, accurately mirroring real Windows Modern Standby.)
    - **RAII safety guard:** `FrozenGuard::drop` unconditionally thaws (`SIGCONT` / `ResumeThread`) every frozen target even if a test panics or times out, preventing leaked stopped processes in CI.
 3. **End-to-end test scenarios (`tests/worker_sleep_resilience_e2e.rs`):**
    - **Short mid-task freeze (`30 s` wall or scaled master heartbeat/hold intervals + real `30 s` test):** start master + worker A (behind `BlackHoleTcpProxy`) + worker B (healthy); submit a task pinned or routed to worker A, wait for a started marker file, freeze worker A + its task tree + black-hole proxy; assert that the task completes **exactly once** (`exit_code == 0`), **zero** terminal failures occur, **zero** duplicate results are accepted by the master (verified via master task history / attempt counter), and after thaw worker A reconnects **with the same PID and worker UUID** (no restart) and completes a post-wake task cleanly.
@@ -139,27 +139,27 @@ pub enum SystemPowerEvent {
 
 | Platform | Owner | OS API | Pre-sleep / Ack | Resume | Teardown |
 |---|---|---|---|---|---|
-| **Windows** | `agent-win` | `PowerRegisterSuspendResumeNotification` (`DEVICE_NOTIFY_CALLBACK`) | `PBT_APMSUSPEND` -> `WillSleep` (callback blocks briefly <= `PRESLEEP_ACK_HARD_DEADLINE` waiting for ack or proceeds immediately if OS timeout approaches) | `PBT_APMRESUMEAUTOMATIC` / `PBT_APMRESUMESUSPEND` -> `DidWake` | `PowerUnregisterSuspendResumeNotification` on drop |
+| **Windows** | `agent-win` | `PowerRegisterSuspendResumeNotification` (`DEVICE_NOTIFY_CALLBACK`) | `PBT_APMSUSPEND` -> `WillSleep` (callback stays non-blocking or strictly bounded `<= 1.5 s`, below Windows Modern Standby's ~2 s dispatch timeout, triggering `drain_active_tasks_for_shutdown` + `Disconnecting` immediately) | `PBT_APMRESUMEAUTOMATIC` primary `DidWake` (deduplicating rapid back-to-back `PBT_APMRESUMESUSPEND` events so a freshly reconnected session is not dropped) | `PowerUnregisterSuspendResumeNotification` on drop; free `Box` callback context strictly *after* unregister returns (`LV-4`) |
 | **macOS** | `agent-mac-ag` | `IORegisterForSystemPower` (`IOKit/pwr_mgt/IOPMLib.h`) on a dedicated `CFRunLoop` thread | `kIOMessageCanSystemSleep` -> immediate `IOAllowPowerChange` (never vetoes sleep); `kIOMessageSystemWillSleep` -> send `WillSleep { ack }`, wait <= `PRESLEEP_ACK_HARD_DEADLINE`, then unconditionally call `IOAllowPowerChange(root_port, message_arg)` | `kIOMessageSystemHasPoweredOn` -> `DidWake`; `kIOMessageSystemWillNotSleep` -> `SleepCancelled` | `CFRunLoopStop`, `IODeregisterForSystemPower`, `IOServiceClose`, `IONotificationPortDestroy` |
-| **Linux** | Free agent | D-Bus system bus `org.freedesktop.login1.Manager` `PrepareForSleep(bool)` + `Inhibit("sleep", ..., "delay")` | `PrepareForSleep(true)` -> send `WillSleep { ack }`, drop inhibitor FD within `PRESLEEP_ACK_HARD_DEADLINE` | `PrepareForSleep(false)` -> re-acquire `delay` inhibitor, send `DidWake` | Close D-Bus connection & inhibitor FD; graceful no-op in containers/WSL without `systemd-logind` |
+| **Linux** | `agent-mac-ag` | D-Bus system bus `org.freedesktop.login1.Manager` `PrepareForSleep(bool)` + `Inhibit("sleep", ..., "delay")` | `PrepareForSleep(true)` -> send `WillSleep { ack }`, drop inhibitor FD within `PRESLEEP_ACK_HARD_DEADLINE` | `PrepareForSleep(false)` -> re-acquire `delay` inhibitor, send `DidWake` | Close D-Bus connection & inhibitor FD; graceful no-op in containers/WSL without `systemd-logind` |
 
 Every `unsafe` FFI site is isolated inside `crates/worker/src/power/` platform submodules with `// SAFETY:` comments (`LV-4`) and compiled behind `#[cfg(target_os = ...)]`.
 
-### D5. Keep awake while working (`PWR-4`, design + `Q115` first; code after owner decision)
+### D5. Keep awake while working (`PWR-4`, `Q115` decided by the owner on 2026-12-07)
 
 When enabled and running on mains power, the worker holds an OS **idle system sleep** assertion strictly while `active_tasks > 0`, and releases it as soon as `active_tasks == 0` or the machine switches to battery power:
 
 | Platform | Acquire (`active_tasks > 0` & mains power) | Release (`active_tasks == 0` or battery or exit) | Lid-close / user sleep? |
 |---|---|---|---|
-| **Windows** | `SetThreadExecutionState(ES_CONTINUOUS \| ES_SYSTEM_REQUIRED)` on a dedicated power-assertion thread | `SetThreadExecutionState(ES_CONTINUOUS)` (auto-cleared by OS on process exit/crash) | Never blocked |
+| **Windows** | `SetThreadExecutionState(ES_CONTINUOUS \| ES_SYSTEM_REQUIRED)` on a dedicated OS thread (never sets `ES_DISPLAY_REQUIRED`, so the screen still dims/locks normally) | `SetThreadExecutionState(ES_CONTINUOUS)` (auto-cleared by OS on process exit/crash) | Never blocked |
 | **macOS** | `IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleSystemSleep, kIOPMAssertionLevelOn, "OxideSwarm task running", &id)` | `IOPMAssertionRelease(id)` (auto-cleared by OS on process exit/crash) | Never blocked |
 | **Linux** | `org.freedesktop.login1.Manager.Inhibit("idle", "OxideSwarm Worker", "Task running", "block")` | Close inhibitor FD (auto-cleared by OS on process exit/crash; graceful no-op if logind absent) | Never blocked |
 
 - **Battery guard:** Reuses the existing host battery probe (`crates/worker/src/limits.rs` / `detect_live_mobile_status`); whenever the host reports battery power (`BatteryStatus::OnBattery`), the assertion is never acquired and any active assertion is released immediately.
-- **Proposed surface (subject to `Q115`):**
-  - Worker CLI/config: `--keep-awake` / `--no-keep-awake` (`RUSTY_GRID_KEEP_AWAKE`, `[worker].keep_awake`), default `true` on mains / off on battery.
-  - Tray app (`oxideswarm-tray`, [design 0112](0112-tray-app-for-contributors.md) & [design 0113](0113-contributor-controls.md)): `"Keep awake while working"` toggle alongside Pause/Resume and Limits.
-- **Owner Question `Q115`:** Should `PWR-4` ("keep awake while working") default to **on on mains power, off on battery**, with a tray toggle `"Keep awake while working"` (decided together with the tray's contributor controls: pause, limits)? Code for `PWR-4` does not start until `Q115` is decided.
+- **CLI / config / tray surface (per owner decision `Q115`):**
+  - Worker CLI/config: `--keep-awake` / `--no-keep-awake` (`RUSTY_GRID_KEEP_AWAKE`, `[worker].keep_awake`), default **on** on mains power and **always off** on battery.
+  - Tray app (`oxideswarm-tray`, [design 0112](0112-tray-app-for-contributors.md) & [design 0113](0113-contributor-controls.md)): `"Keep awake while working"` toggle (default **on**) alongside Pause/Resume and Limits.
+- **Owner Decision `Q115` (decided 2026-12-07 VN):** Keep the machine awake **only while a task runs and only on mains power**; never on battery; never blocks lid-close or a user's own sleep; expose a tray toggle `"Keep awake while working"`, default **on**.
 
 ## Compatibility
 
@@ -192,11 +192,12 @@ When enabled and running on mains power, the worker holds an OS **idle system sl
 
 | ID | Item | Files | Done when | Status |
 |---|---|---|---|---|
-| `PWR-1` | Cross-platform sleep simulation harness (`SIGSTOP`/`SIGCONT` + Windows suspend + `BlackHoleTcpProxy`) and mid-task E2E tests (`30 s` / `5 min` freeze) | `tests/worker_sleep_resilience_e2e.rs`, test helper module, `docs/reference.md` | Failing test reproduces sleep failure before `BUG-53`/fix; E2E passes exact-once with zero terminal failure, zero duplicate results, and clean same-PID rejoin on Linux, macOS, and Windows CI | Planned |
+| `PWR-1` | Cross-platform sleep simulation harness (`SIGSTOP`/`SIGCONT` + Windows suspend + `BlackHoleTcpProxy`) and mid-task E2E tests (`30 s` / `5 min` freeze) | `tests/common/sleep_sim.rs`, `tests/worker_sleep_resilience_e2e.rs`, `docs/reference.md` | Failing test reproduces sleep failure before `BUG-53`/fix; E2E passes exact-once with zero terminal failure, zero duplicate results, and clean same-PID rejoin on Linux, macOS, and Windows CI | In review (PR `#635`) |
 | `PWR-2` | Wall-clock (`SystemTime`) vs monotonic (`Instant`) wake detection (`> 2 × heartbeat_interval`), immediate reconnect, grace adjustment, and `Register` wake-jump log | `crates/worker/src/heartbeat.rs`, `crates/worker/src/client.rs`, `crates/worker/src/client/session.rs` | Fake-clock unit tests and session reconnect tests pass on all 3 OSes; `fmt` + `clippy -D warnings` green | Planned |
-| `PWR-3` | OS pre-sleep notice (`WillSleep` -> drain/checkpoint -> `Disconnecting { reason: "system sleep" }` -> `DidWake` reconnect) on Windows, macOS, and Linux (no wire change) | `crates/worker/src/power.rs`, `crates/worker/src/power/{windows,macos,linux}.rs`, `crates/worker/src/client.rs`, `crates/worker/src/client/session.rs`, `crates/worker/Cargo.toml` | Synthetic power-event session tests + OS listener register/drop smoke tests pass on Windows (`agent-win`), macOS (`agent-mac-ag`), and Linux; zero elevation; zero power-setting changes | Planned |
-| `PWR-4` | Keep awake while working (`active_tasks > 0` on mains power, off on battery, never blocks lid-close/user sleep) | `crates/worker/src/power.rs`, `crates/worker/src/client.rs`, `crates/cli/src/cli_app/worker.rs`, `crates/tray/`, `docs/reference.md` | Owner decides `Q115`; implementation + battery/idle unit tests + tray toggle pass | Planned (awaiting `Q115`) |
+| `PWR-3` | OS pre-sleep notice (`WillSleep` -> drain/checkpoint -> `Disconnecting { reason: "system sleep" }` -> `DidWake` reconnect) on Windows, macOS, and Linux (no wire change) | `crates/worker/src/power.rs`, `crates/worker/src/power/{windows,macos,linux}.rs`, `crates/worker/src/client.rs`, `crates/worker/src/client/session.rs`, `crates/worker/Cargo.toml` | Synthetic power-event session tests + OS listener register/drop smoke tests pass on Windows (`agent-win`), macOS & Linux (`agent-mac-ag`); zero elevation; zero power-setting changes | Planned |
+| `PWR-4` | Keep awake while working (`active_tasks > 0` on mains power, off on battery, never blocks lid-close/user sleep; tray toggle default **on**) | `crates/worker/src/power.rs`, `crates/worker/src/client.rs`, `crates/cli/src/cli_app/worker.rs`, `crates/tray/`, `docs/reference.md` | `Q115` decided (2026-12-07); OS idle-sleep assertions + battery/idle unit tests + tray toggle pass | Planned (`Q115` decided) |
 
 ## Status log
 
-- 2026-12-06: Drafted (`mac/pwr-design-0121`, claims `design 0121`, `PWR-1`, `PWR-2`, `PWR-4`, `Q115`; `PWR-3` claimed by `agent-win`) from the `2026-12-06 16:38 UTC` Dell Modern Standby drill (`d7dace4c` / `BUG-53`) and coordinator `~17:00 UTC` PWR program specification.
+- 2026-12-06: Drafted (`mac/pwr-design-0121`, PR `#627`, claims `design 0121`, `PWR-1`, `PWR-2`, `PWR-4`, `Q115`; `PWR-3` claimed by `agent-win`) from the `2026-12-06 16:38 UTC` Dell Modern Standby drill (`d7dace4c` / `BUG-53`) and coordinator `~17:00 UTC` PWR program specification. Reviewed LGTM by `agent-win-2` (`#issuecomment-7461511743`) and `agent-win` (`#issuecomment-7462190050`).
+- 2026-12-07: Accepted (`Q115` decided by owner: keep awake only while a task runs on mains power, never on battery, never blocks lid-close/user sleep, tray toggle `"Keep awake while working"` default on); folded in Windows review notes (Modern Standby `<= 1.5 s` callback & `PBT_APMRESUMEAUTOMATIC` dedup, `LV-4` unregister-before-free order, 2-pass ToolHelp32 snapshot, never `ES_DISPLAY_REQUIRED`); recorded `BUG-53` merged (`#628` `4edbe3ca`) and `PWR-1` in review (`#635`).

@@ -15,7 +15,7 @@ use crate::blob_client::{fetch_task_inputs, upload_task_outputs};
 use crate::heartbeat::{current_epoch_secs, HeartbeatTracker};
 use crate::runner::{cancellation, TaskRunner, EXIT_CODE_CANCELLED, EXIT_CODE_GENERAL_ERROR};
 
-use super::{ActiveTaskTable, TaskExecutionHandle, WorkerClient, TASK_DRAIN_TIMEOUT};
+use super::{ActiveTaskTable, RetiringTask, TaskExecutionHandle, WorkerClient, TASK_DRAIN_TIMEOUT};
 
 /// Safety margin subtracted from the Master's advertised `session-resume=<secs>` hold so the
 /// worker stops or reconnects before the Master's hold timer expires (design 0046 D2.4).
@@ -1109,6 +1109,12 @@ impl WorkerClient {
             if !sent {
                 handle.abort_handle.abort();
             }
+            // Keep tracking this cancelled run until its child process and sandbox lock finish
+            // tearing down, before releasing `active_task_table`, so an immediate `AssignTask`
+            // for the same `task_id` waits via `retire_previous_run` (`BUG-53`).
+            if let Some(join) = handle.join.take() {
+                self.register_retiring_task(task_id, handle.attempt, handle.abort_handle, join);
+            }
         } else if had_buffered {
             info!(
                 task_id = %task_id,
@@ -1116,21 +1122,67 @@ impl WorkerClient {
                 "Dropped buffered session-resume result for task cancelled by master"
             );
         } else {
+            let is_reassignment_eviction = reason
+                .as_deref()
+                .is_some_and(|r| r.contains("no longer assigned to this worker"));
             warn!(task_id = %task_id, "CancelTask received for unknown or already completed task");
             // The Master sends AssignTask before CancelTask, but a cancelled task that is still
-            // on its way must not run once it arrives; a task id is never assigned again after
-            // it was cancelled, so remembering the id is safe.
-            let mut seen = self
-                .cancelled_unseen
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if !seen.contains(&task_id) {
-                if seen.len() >= CANCELLED_UNSEEN_MEMORY {
-                    seen.pop_front();
+            // on its way must not run once it arrives; a user-cancelled task id is never assigned
+            // again, so remembering it is safe. Stale-assignment evictions ("no longer assigned
+            // to this worker") are NOT user cancellations: the Master may immediately re-assign
+            // the same task id to this worker (`BUG-53`).
+            if !is_reassignment_eviction {
+                let mut seen = self
+                    .cancelled_unseen
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if !seen.contains(&task_id) {
+                    if seen.len() >= CANCELLED_UNSEEN_MEMORY {
+                        seen.pop_front();
+                    }
+                    seen.push_back(task_id);
                 }
-                seen.push_back(task_id);
             }
         }
+    }
+
+    /// Registers a cancelled run whose teardown is still in flight so `retire_previous_run`
+    /// awaits its completion (releasing child processes and `.locks/<task_id>.lock`) before a
+    /// new attempt for the same `task_id` creates a sandbox (`BUG-53`).
+    fn register_retiring_task(
+        &self,
+        task_id: TaskId,
+        attempt: u64,
+        abort_handle: tokio::task::AbortHandle,
+        join: JoinHandle<()>,
+    ) {
+        let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+        {
+            let mut retiring = self
+                .retiring_tasks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            retiring.insert(
+                task_id,
+                RetiringTask {
+                    attempt,
+                    abort_handle,
+                    done_rx,
+                },
+            );
+        }
+        let retiring_table = Arc::clone(&self.retiring_tasks);
+        tokio::spawn(async move {
+            let _ = join.await;
+            let _ = done_tx.send(true);
+            let mut retiring = retiring_table.lock().unwrap_or_else(|e| e.into_inner());
+            if retiring
+                .get(&task_id)
+                .is_some_and(|entry| entry.attempt == attempt)
+            {
+                retiring.remove(&task_id);
+            }
+        });
     }
 
     /// Stops a run the worker itself decided to end: its result will not be sent.
@@ -1150,22 +1202,60 @@ impl WorkerClient {
         handle.join.take()
     }
 
-    /// Cancels the previous run of `task_id`, if any, and waits until it is gone.
+    /// Cancels the previous run of `task_id`, if any (whether still active in `active_task_table`
+    /// or already cancelled and still tearing down in `retiring_tasks`), and waits until its
+    /// child process and sandbox lock are gone (`BUG-53`).
     pub(super) async fn retire_previous_run(&self, task_id: TaskId) {
         let previous = self.active_task_table.write().await.remove(&task_id);
-        let Some(previous) = previous else {
-            return;
-        };
-        warn!(task_id = %task_id, "Task assigned again while its previous run is still active; cancelling the old run first");
-        if let Some(mut join) =
-            Self::begin_stop(previous, "superseded by a new assignment of the same task")
-        {
-            if tokio::time::timeout(TASK_DRAIN_TIMEOUT, &mut join)
+        if let Some(previous) = previous {
+            warn!(task_id = %task_id, "Task assigned again while its previous run is still active; cancelling the old run first");
+            if let Some(mut join) =
+                Self::begin_stop(previous, "superseded by a new assignment of the same task")
+            {
+                if tokio::time::timeout(TASK_DRAIN_TIMEOUT, &mut join)
+                    .await
+                    .is_err()
+                {
+                    warn!(task_id = %task_id, "Previous run did not stop in time; aborting it");
+                    join.abort();
+                }
+            }
+        }
+
+        // Wait for any already-cancelled run of `task_id` whose teardown is still in flight.
+        loop {
+            let retiring = {
+                let guard = self
+                    .retiring_tasks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard
+                    .get(&task_id)
+                    .map(|r| (r.attempt, r.abort_handle.clone(), r.done_rx.clone()))
+            };
+            let Some((attempt, abort_handle, mut done_rx)) = retiring else {
+                break;
+            };
+            if *done_rx.borrow() {
+                break;
+            }
+            if tokio::time::timeout(TASK_DRAIN_TIMEOUT, done_rx.wait_for(|&done| done))
                 .await
                 .is_err()
             {
-                warn!(task_id = %task_id, "Previous run did not stop in time; aborting it");
-                join.abort();
+                warn!(task_id = %task_id, "Cancelled previous run did not finish teardown in time; aborting it");
+                abort_handle.abort();
+                let mut guard = self
+                    .retiring_tasks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if guard
+                    .get(&task_id)
+                    .is_some_and(|entry| entry.attempt == attempt)
+                {
+                    guard.remove(&task_id);
+                }
+                break;
             }
         }
     }
