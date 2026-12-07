@@ -808,6 +808,31 @@ if ($KitHasWorker -and $Isolation -eq 'fs' -and $useWorkspaces -and (-not $archi
 $script:PreexistingRoot = Test-Path -LiteralPath $InstallRoot
 $freshInstall = (-not $Update) -and (-not (Test-Path -LiteralPath (Join-Path $InstallRoot 'bin\oxideswarm.exe'))) -and (-not (Test-Path -LiteralPath (Join-Path $InstallRoot 'home\node.key'))) -and (-not (Test-Path -LiteralPath (Join-Path $InstallRoot 'home\cluster.secret')))
 $PrivateRoot = $InstallRoot.StartsWith($LocalAppDataFull + '\', [StringComparison]::OrdinalIgnoreCase)
+# BUG-54: under -Isolation fs outside %LOCALAPPDATA%, $SandboxBase is <InstallRoot>\work, which
+# validate_sandbox_base_safe refuses inside %USERPROFILE% except under .oxideswarm\sandboxes,
+# AppData\Local\oxideswarm\sandboxes, or a strict subdirectory of %TEMP% / AppData\Local\Temp.
+# Fail before creating InstallRoot or running `oxideswarm join` so no invite use is burned.
+if ($KitHasWorker -and $Isolation -eq 'fs' -and -not $PrivateRoot -and $UserProfileFull) {
+    $plannedSandbox = [IO.Path]::GetFullPath((Join-Path $InstallRoot 'work')).TrimEnd('\')
+    $sbInProfile = [string]::Equals($plannedSandbox, $UserProfileFull, [StringComparison]::OrdinalIgnoreCase) -or $plannedSandbox.StartsWith($UserProfileFull + '\', [StringComparison]::OrdinalIgnoreCase)
+    if ($sbInProfile) {
+        $allowedOxSb = Join-Path $UserProfileFull '.oxideswarm\sandboxes'
+        $allowedLocalOxSb = Join-Path $UserProfileFull 'AppData\Local\oxideswarm\sandboxes'
+        $homeTempSb = Join-Path $UserProfileFull 'AppData\Local\Temp'
+        $envTempSb = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
+        $envTempInProfile = $envTempSb -and $envTempSb.StartsWith($UserProfileFull + '\', [StringComparison]::OrdinalIgnoreCase)
+        $sbAllowedInProfile =
+            [string]::Equals($plannedSandbox, $allowedOxSb, [StringComparison]::OrdinalIgnoreCase) -or
+            $plannedSandbox.StartsWith($allowedOxSb + '\', [StringComparison]::OrdinalIgnoreCase) -or
+            [string]::Equals($plannedSandbox, $allowedLocalOxSb, [StringComparison]::OrdinalIgnoreCase) -or
+            $plannedSandbox.StartsWith($allowedLocalOxSb + '\', [StringComparison]::OrdinalIgnoreCase) -or
+            $plannedSandbox.StartsWith($homeTempSb + '\', [StringComparison]::OrdinalIgnoreCase) -or
+            ($envTempInProfile -and $plannedSandbox.StartsWith($envTempSb + '\', [StringComparison]::OrdinalIgnoreCase))
+        if (-not $sbAllowedInProfile) {
+            Fail "cannot use ${InstallRoot} with -Isolation fs: under -Isolation fs the worker refuses task folders inside $UserProfileFull ($plannedSandbox); omit -InstallRoot to use $DefaultRoot, choose a folder outside $UserProfileFull, or pass -Isolation off"
+        }
+    }
+}
 if (-not $PrivateRoot) {
     if ([IO.Path]::GetPathRoot($InstallRoot + '\').TrimEnd('\') -eq $InstallRoot) { Fail "choose a folder such as $InstallRoot\OxideSwarm-USB, not the root of a drive" }
     if (-not $Update) {
