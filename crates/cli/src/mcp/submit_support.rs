@@ -296,6 +296,7 @@ mod e5_submit_support_tests {
 
     #[tokio::test]
     async fn e5_check_matching_worker_warning_requires_same_worker_for_workspace_and_gpu() {
+        let _env_guard = crate::test_env_lock::lock_read_async().await;
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local_addr");
         let workers = vec![

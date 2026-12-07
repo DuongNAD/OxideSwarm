@@ -267,6 +267,7 @@ mod tests {
 
     #[tokio::test]
     async fn tool_task_result_wait_returns_immediately_on_terminal_status_info() {
+        let _env_guard = crate::test_env_lock::lock_read_async().await;
         let secret = ClusterSecret::generate().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -329,5 +330,39 @@ mod tests {
         assert_eq!(body["state"], "cancelled");
         assert_eq!(body["timed_out"], false);
         assert_eq!(body["error"], "cancelled by user");
+    }
+
+    #[tokio::test]
+    async fn test110_lock_read_async_excludes_concurrent_wire_codec_mutation() {
+        // Reproduces the CI race between a writer setting `RUSTY_GRID_WIRE_CODEC=xml` under
+        // `test_env_lock::lock_async()` and an MCP/client test resolving the wire codec under
+        // `test_env_lock::lock_read_async()` (`TEST-110`).
+        for _ in 0..20 {
+            let writer = tokio::spawn(async {
+                let _write = crate::test_env_lock::lock_async().await;
+                let _xml = crate::test_env_lock::ScopedEnvVar::set("RUSTY_GRID_WIRE_CODEC", "xml");
+                tokio::task::yield_now().await;
+            });
+            let reader_a = tokio::spawn(async {
+                let _read = crate::test_env_lock::lock_read_async().await;
+                let codec = crate::connect::resolve_client_wire_codec();
+                assert!(
+                    codec.is_ok(),
+                    "read-locked caller must never observe transient invalid RUSTY_GRID_WIRE_CODEC=xml: {codec:?}"
+                );
+            });
+            let reader_b = tokio::spawn(async {
+                let _read = crate::test_env_lock::lock_read_async().await;
+                let codec = crate::connect::resolve_client_wire_codec();
+                assert!(
+                    codec.is_ok(),
+                    "concurrent read-locked caller must never observe invalid RUSTY_GRID_WIRE_CODEC=xml: {codec:?}"
+                );
+            });
+            let (w, a, b) = tokio::join!(writer, reader_a, reader_b);
+            w.unwrap();
+            a.unwrap();
+            b.unwrap();
+        }
     }
 }
