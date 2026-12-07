@@ -2378,7 +2378,7 @@ impl WorkerClient {
             }
         }
 
-        drop(power_monitor.take());
+        let _ = power_monitor.take();
         drop(power_events_rx);
 
         let _ = control_shutdown_tx.send(true);

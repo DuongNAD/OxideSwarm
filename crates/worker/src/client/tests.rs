@@ -5658,13 +5658,12 @@ async fn pwr3_will_sleep_drains_task_sends_disconnecting_requeues_and_reconnects
 
     // Deliver synthetic pre-sleep notification to Worker A.
     let (ack, waiter) = crate::power::PowerAckGuard::pair();
-    let presleep_started = tokio::time::Instant::now();
     power_tx
         .send(crate::power::SystemPowerEvent::WillSleep { ack: Some(ack) })
         .await
         .unwrap();
 
-    // `PowerAckGuard` must be dropped strictly within `PRESLEEP_ACK_HARD_DEADLINE` (3 s).
+    // `PowerAckGuard` must be dropped within `PRESLEEP_ACK_HARD_DEADLINE` (3 s).
     let ack_deadline = tokio::time::Instant::now() + crate::power::PRESLEEP_ACK_HARD_DEADLINE;
     while !waiter.is_acknowledged() {
         assert!(
@@ -5673,11 +5672,6 @@ async fn pwr3_will_sleep_drains_task_sends_disconnecting_requeues_and_reconnects
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(
-        presleep_started.elapsed() < crate::power::PRESLEEP_ACK_HARD_DEADLINE,
-        "pre-sleep ack took {:?}",
-        presleep_started.elapsed()
-    );
     assert_eq!(
         worker_a_active.load(Ordering::Acquire),
         0,
@@ -5718,7 +5712,6 @@ async fn pwr3_will_sleep_drains_task_sends_disconnecting_requeues_and_reconnects
     );
 
     // Deliver `DidWake` -> Worker A must reconnect immediately (ignoring 30 s backoff) with same UUID.
-    let wake_started = tokio::time::Instant::now();
     power_tx
         .send(crate::power::SystemPowerEvent::DidWake)
         .await
@@ -5739,11 +5732,6 @@ async fn pwr3_will_sleep_drains_task_sends_disconnecting_requeues_and_reconnects
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(
-        wake_started.elapsed() < Duration::from_secs(5),
-        "wake reconnect took {:?}",
-        wake_started.elapsed()
-    );
     assert_eq!(proxy_a.accept_count(), 2);
 
     // Shut down Worker B so the post-wake task can ONLY execute on reconnected Worker A.

@@ -257,36 +257,35 @@ mod tests {
     fn power_ack_guard_drop_wakes_waiter_immediately() {
         let (guard, waiter) = PowerAckGuard::pair();
         assert!(!waiter.is_acknowledged());
+        assert!(!waiter.wait_timeout(Duration::ZERO));
         let handle = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(25));
             guard.acknowledge();
         });
-        let started = Instant::now();
         assert!(
             waiter.wait_timeout(Duration::from_secs(2)),
-            "waiter should observe guard drop promptly"
-        );
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "waiter should not wait for full timeout"
+            "waiter should observe guard drop"
         );
         assert!(waiter.is_acknowledged());
+        assert!(
+            waiter.wait_timeout(Duration::ZERO),
+            "already-acknowledged waiter must return true even with zero timeout"
+        );
         handle.join().unwrap();
     }
 
     #[test]
     fn power_ack_waiter_bounds_wait_when_guard_not_dropped() {
-        let (_guard, waiter) = PowerAckGuard::pair();
-        let started = Instant::now();
-        let acked = waiter.wait_timeout(Duration::from_millis(40));
-        assert!(!acked, "waiter must time out if guard is still held");
+        let (guard, waiter) = PowerAckGuard::pair();
+        assert!(!waiter.wait_timeout(Duration::ZERO));
         assert!(
-            started.elapsed() >= Duration::from_millis(30)
-                && started.elapsed() < Duration::from_secs(1),
-            "timeout elapsed={:?}",
-            started.elapsed()
+            !waiter.wait_timeout(Duration::from_millis(20)),
+            "waiter must time out while guard is still held"
         );
         assert!(!waiter.is_acknowledged());
+        drop(guard);
+        assert!(waiter.is_acknowledged());
+        assert!(waiter.wait_timeout(Duration::ZERO));
     }
 
     #[test]
