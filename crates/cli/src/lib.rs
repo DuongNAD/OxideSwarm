@@ -23,6 +23,7 @@ pub mod run_summary;
 pub mod secret_cmd;
 pub mod shard;
 pub mod size_check;
+pub mod update;
 pub mod usb_kit;
 pub mod verify;
 pub mod verify_gate;
