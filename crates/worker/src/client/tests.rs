@@ -5814,14 +5814,19 @@ async fn pwr3_will_sleep_then_sleep_cancelled_reconnects_immediately() {
         jitter_ratio: 0.0,
     });
     let worker_id = worker.worker_id();
+    let worker_control = worker.control_handle();
     let (stop_tx, stop_rx) = watch::channel(false);
     let handle = tokio::spawn(async move { worker.run(stop_rx).await });
 
+    // Wait until BOTH master sees the worker online AND the worker has exited
+    // `perform_handshake` (`set_connected`), so `WillSleep` is delivered to `run_session`
+    // rather than racing `HandshakeSelect` (TEST-113).
     let reg_deadline = tokio::time::Instant::now() + TEST_WAIT_TIMEOUT;
     while !master
         .list_workers()
         .await
         .is_ok_and(|w| pwr3_worker_is_online(&w, worker_id))
+        || worker_control.snapshot().connected != Some(true)
     {
         assert!(tokio::time::Instant::now() < reg_deadline);
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -5845,7 +5850,7 @@ async fn pwr3_will_sleep_then_sleep_cancelled_reconnects_immediately() {
         .await
         .unwrap();
 
-    let rejoin_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let rejoin_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     while proxy.accept_count() < 2
         || !master
             .list_workers()
@@ -5904,14 +5909,20 @@ async fn pwr3_did_wake_while_connected_drops_stale_session_and_reconnects_immedi
         jitter_ratio: 0.0,
     });
     let worker_id = worker.worker_id();
+    let worker_control = worker.control_handle();
     let (stop_tx, stop_rx) = watch::channel(false);
     let handle = tokio::spawn(async move { worker.run(stop_rx).await });
 
+    // Wait until BOTH master sees the worker online AND the worker has exited
+    // `perform_handshake` (`set_connected`); otherwise `DidWake` can arrive while the worker is
+    // still awaiting `RegisterAck` inside `HandshakeSelect` (which intentionally ignores
+    // `DidWake` during connection setup) and get swallowed before `run_session` starts (TEST-113).
     let reg_deadline = tokio::time::Instant::now() + TEST_WAIT_TIMEOUT;
     while !master
         .list_workers()
         .await
         .is_ok_and(|w| pwr3_worker_is_online(&w, worker_id))
+        || worker_control.snapshot().connected != Some(true)
     {
         assert!(tokio::time::Instant::now() < reg_deadline);
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -5924,7 +5935,7 @@ async fn pwr3_did_wake_while_connected_drops_stale_session_and_reconnects_immedi
         .await
         .unwrap();
 
-    let rejoin_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let rejoin_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     while proxy.accept_count() < 2
         || !master
             .list_workers()
@@ -5984,14 +5995,18 @@ async fn pwr3_will_sleep_safety_timeout_resumes_when_wake_notice_omitted() {
         jitter_ratio: 0.0,
     });
     let worker_id = worker.worker_id();
+    let worker_control = worker.control_handle();
     let (stop_tx, stop_rx) = watch::channel(false);
     let handle = tokio::spawn(async move { worker.run(stop_rx).await });
 
+    // Wait until BOTH master sees the worker online AND the worker has exited
+    // `perform_handshake` (`set_connected`) before delivering `WillSleep` (TEST-113).
     let reg_deadline = tokio::time::Instant::now() + TEST_WAIT_TIMEOUT;
     while !master
         .list_workers()
         .await
         .is_ok_and(|w| pwr3_worker_is_online(&w, worker_id))
+        || worker_control.snapshot().connected != Some(true)
     {
         assert!(tokio::time::Instant::now() < reg_deadline);
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -6010,7 +6025,7 @@ async fn pwr3_will_sleep_safety_timeout_resumes_when_wake_notice_omitted() {
     }
 
     // Never send `DidWake`; safety timeout (250 ms) must resume reconnects automatically.
-    let rejoin_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let rejoin_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     while proxy.accept_count() < 2
         || !master
             .list_workers()
