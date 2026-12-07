@@ -50,6 +50,18 @@ pub trait PowerSourceProbe: Send + Sync {
     fn probe_power_source(&self) -> PowerSource;
 }
 
+/// No-op power-source probe returning [`PowerSource::Unknown`] without issuing any OS syscalls or
+/// subprocess invocations (used in unit tests and on platforms whose keep-awake backend is
+/// [`NoopKeepAwakeBackend`]).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopPowerSourceProbe;
+
+impl PowerSourceProbe for NoopPowerSourceProbe {
+    fn probe_power_source(&self) -> PowerSource {
+        PowerSource::Unknown
+    }
+}
+
 /// Live OS power-source probe (`GetSystemPowerStatus` on Windows; `detect_live_mobile_status` on
 /// Unix, treating battery-less desktop/server hosts as [`PowerSource::Mains`]).
 #[derive(Debug, Default, Clone, Copy)]
@@ -155,36 +167,37 @@ impl KeepAwakeController {
     }
 
     /// Creates a controller wired to the host's live OS idle-sleep assertion backend (when
-    /// implemented for this OS) and live [`SystemPowerSourceProbe`].
+    /// implemented for this OS) and matching [`PowerSourceProbe`]. On platforms whose OS assertion
+    /// backend is still a no-op (or if backend initialization fails), pairs
+    /// [`NoopKeepAwakeBackend`] with [`NoopPowerSourceProbe`] so task starts never incur needless
+    /// OS power-source probes (e.g. `pmset -g batt` on macOS).
     pub fn system(enabled: bool) -> Self {
-        let backend: Arc<dyn KeepAwakeBackend> = {
-            #[cfg(windows)]
-            {
-                match super::windows::WindowsKeepAwakeBackend::start() {
-                    Ok(b) => Arc::new(b),
-                    Err(err) => {
-                        warn!(
-                            error = %err,
-                            "Failed to start Windows keep-awake assertion thread; falling back to no-op"
-                        );
-                        Arc::new(NoopKeepAwakeBackend)
-                    }
+        #[cfg(windows)]
+        {
+            match super::windows::WindowsKeepAwakeBackend::start() {
+                Ok(b) => Self::new(enabled, Arc::new(b), Arc::new(SystemPowerSourceProbe)),
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        "Failed to start Windows keep-awake assertion thread; falling back to no-op"
+                    );
+                    Self::noop(enabled)
                 }
             }
-            #[cfg(not(windows))]
-            {
-                Arc::new(NoopKeepAwakeBackend)
-            }
-        };
-        Self::new(enabled, backend, Arc::new(SystemPowerSourceProbe))
+        }
+        #[cfg(not(windows))]
+        {
+            Self::noop(enabled)
+        }
     }
 
-    /// Creates a no-op controller that never touches OS sleep assertions (default for unit tests).
+    /// Creates a no-op controller that never touches OS sleep assertions or OS power probes
+    /// (default for unit tests and platforms without a registered OS assertion backend).
     pub fn noop(enabled: bool) -> Self {
         Self::new(
             enabled,
             Arc::new(NoopKeepAwakeBackend),
-            Arc::new(SystemPowerSourceProbe),
+            Arc::new(NoopPowerSourceProbe),
         )
     }
 
@@ -502,6 +515,22 @@ mod tests {
             // Dropping `ctrl` while held MUST release the backend assertion.
         }
         assert_eq!(backend.history(), vec![true, false, true, false]);
+    }
+
+    #[test]
+    fn noop_keep_awake_controller_fails_closed_without_os_probe() {
+        assert_eq!(
+            NoopPowerSourceProbe.probe_power_source(),
+            PowerSource::Unknown
+        );
+        let ctrl = KeepAwakeController::noop(true);
+        assert!(ctrl.is_enabled());
+        ctrl.set_active_tasks(1);
+        assert!(
+            !ctrl.is_held(),
+            "NoopPowerSourceProbe returns Unknown so noop controller must never hold automatically"
+        );
+        ctrl.set_active_tasks(0);
     }
 
     #[test]

@@ -6288,7 +6288,16 @@ async fn pwr3_will_sleep_flushes_final_checkpoint_before_disconnecting_and_resum
     }
 
     // Verify wire ordering: at least one `Checkpoint` arrived strictly before `Disconnecting`.
-    let order = proxy_a.frame_order();
+    // Wait briefly for the async TCP proxy task to finish reading the `Disconnecting` frame
+    // that Worker A flushed to its socket right before dropping `PowerAckGuard`.
+    let proxy_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let order = loop {
+        let snapshot = proxy_a.frame_order();
+        if snapshot.contains(&"disconnecting") || tokio::time::Instant::now() >= proxy_deadline {
+            break snapshot;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
     let cp_pos = order
         .iter()
         .position(|&k| k == "checkpoint")
