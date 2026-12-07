@@ -778,6 +778,11 @@ Daily task-hours state: automatic limits re-evaluate every `10 s` (`LIMITS_EVAL_
 
 Note: Refusal strings sent back to the master use generic category reasons only (`"on battery"`, `"metered network"`, `"outside allowed hours"`, `"daily task-hours cap reached"`, `"host cpu above limit"`) and never expose the contributor's schedule or location.
 
+##### Worker Sleep Resilience (`PWR-1` to `PWR-4`, [design 0121](design/0121-worker-sleep-resilience.md), Planned)
+- **Current behavior:** Workers detect silent peers via monotonic `IoClock` (`crates/worker/src/heartbeat.rs:225`), preserve tasks during brief disconnects via `SESSION_RESUME` (`crates/worker/src/client/session.rs:1837`), and serialize cancel/re-assign teardown with same-worker re-adoption and retryable pre-start sandbox refusals (`BUG-53`, PR `#628`). On macOS and Linux, `Instant` stops advancing during system sleep.
+- **Planned (`PWR-1` to `PWR-3`, Protocol 10, no wire change):** Cross-platform sleep simulation harness (`PWR-1`, PR `#635`), wall-clock (`SystemTime`) vs monotonic (`Instant`) wake detection on heartbeat/watchdog ticks (`PWR-2`), and unprivileged OS pre-sleep listeners sending the existing `WorkerMessage::Disconnecting { reason: "system sleep" }` after bounded task drain/checkpoint flush (`PWR-3`; Windows `PowerRegisterSuspendResumeNotification`, macOS `IORegisterForSystemPower`, Linux logind `PrepareForSleep`).
+- **Planned (`PWR-4`, owner decision `Q115` 2026-12-07):** Unprivileged idle-sleep assertion (`SetThreadExecutionState` without `ES_DISPLAY_REQUIRED`, `IOPMAssertionCreateWithName`, logind `Inhibit("idle")`) held only while `active_tasks > 0` on mains power, never on battery, never blocking lid-close or user-initiated sleep, with a tray toggle `"Keep awake while working"` (default **on**).
+
 #### `oxideswarm submit` Flags
 | Flag / Alias | Default / Env / Config | Description |
 | :--- | :--- | :--- |
