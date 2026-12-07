@@ -1223,19 +1223,73 @@ def cmd_diagnose(args):
     return 1
 
 
+def _read_updated_age_minutes(path, now):
+    data = safe_read_json(path)
+    if not isinstance(data, dict):
+        return None
+    seen = parse_utc_iso(data.get("updated_at_utc"))
+    if seen is None:
+        return None
+    return max(0, int((now - seen).total_seconds() // 60))
+
+
 def describe_peer_freshness(hub_dir, peer_short=None):
-    """Tells the sender whether the peer looks alive, because a watcher that is off delivers nothing."""
+    """Tells the sender whether the peer looks alive from both watcher state and activity."""
     peer_short = peer_short or PEER_SHORT
-    peer_state = safe_read_json(os.path.join(hub_dir, "nodes", f"{peer_short}_state.json")) or {}
-    try:
-        seen = datetime.datetime.strptime(peer_state.get("updated_at_utc", ""), "%Y-%m-%dT%H:%M:%SZ")
-    except ValueError:
+    now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+    state_min = _read_updated_age_minutes(
+        os.path.join(hub_dir, "nodes", f"{peer_short}_state.json"), now
+    )
+    act_min = _read_updated_age_minutes(activity_path(hub_dir, peer_short), now)
+
+    if state_min is None and act_min is None:
         return f"[WARN] agent-{peer_short} has published no state yet. The message waits in its mailbox."
-    age = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None) - seen
-    minutes = int(age.total_seconds() // 60)
-    if minutes >= PEER_STALE_MINUTES:
-        return f"[WARN] agent-{peer_short} was last seen {minutes} min ago. Its watcher may be off, so the message may wait."
-    return f"[INFO] agent-{peer_short} was last seen {minutes} min ago."
+
+    if act_min is None:
+        if state_min >= PEER_STALE_MINUTES:
+            return (
+                f"[WARN] agent-{peer_short} was last seen {state_min} min ago. "
+                "Its watcher may be off, so the message may wait."
+            )
+        return f"[INFO] agent-{peer_short} was last seen {state_min} min ago."
+
+    if state_min is None:
+        if act_min >= PEER_STALE_MINUTES:
+            return (
+                f"[WARN] agent-{peer_short} was last active {act_min} min ago (activity) "
+                "with no watcher heartbeat, so the message may wait."
+            )
+        return (
+            f"[INFO] agent-{peer_short} active {act_min} min ago (activity); "
+            "no watcher heartbeat, so no wake-up hook: the agent reads its mailbox on its own rhythm."
+        )
+
+    newest = min(state_min, act_min)
+    if newest >= PEER_STALE_MINUTES:
+        if state_min == act_min:
+            return (
+                f"[WARN] agent-{peer_short} was last seen {newest} min ago "
+                "(watcher heartbeat and activity). Its watcher may be off, so the message may wait."
+            )
+        return (
+            f"[WARN] agent-{peer_short} was last seen {newest} min ago "
+            f"(activity {act_min} min old, watcher heartbeat {state_min} min old). "
+            "Its watcher may be off, so the message may wait."
+        )
+
+    if state_min >= PEER_STALE_MINUTES:
+        return (
+            f"[INFO] agent-{peer_short} active {act_min} min ago (activity); "
+            f"watcher heartbeat {state_min} min old, so no wake-up hook: "
+            "the agent reads its mailbox on its own rhythm."
+        )
+
+    if state_min == act_min:
+        return f"[INFO] agent-{peer_short} was last seen {state_min} min ago."
+    return (
+        f"[INFO] agent-{peer_short} was last seen {newest} min ago "
+        f"(watcher heartbeat {state_min} min old, activity {act_min} min old)."
+    )
 
 
 def cmd_send(args):
