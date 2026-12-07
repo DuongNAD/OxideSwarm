@@ -106,6 +106,18 @@ pub struct TaskExecutionHandle {
 /// Thread-safe registry of active tasks executing on the worker.
 pub type ActiveTaskTable = Arc<RwLock<HashMap<TaskId, TaskExecutionHandle>>>;
 
+/// Tracks a cancelled run whose child process and sandbox teardown are still finishing
+/// asynchronously so a subsequent `AssignTask` for the same `TaskId` waits for teardown
+/// before creating a new sandbox (`BUG-53`).
+pub(super) struct RetiringTask {
+    pub(super) attempt: u64,
+    pub(super) abort_handle: tokio::task::AbortHandle,
+    pub(super) done_rx: tokio::sync::watch::Receiver<bool>,
+}
+
+/// Thread-safe registry of cancelled runs whose teardown is still in flight (`BUG-53`).
+pub(super) type RetiringTaskTable = Arc<std::sync::Mutex<HashMap<TaskId, RetiringTask>>>;
+
 /// Protocol capabilities advertised by this worker build.
 ///
 /// [`ProtocolCapabilities::THREE_D`] is advertised only when `rusty_grid_worker` is compiled with
@@ -950,6 +962,7 @@ pub struct WorkerClient {
     backoff_config: BackoffConfig,
     runner: Arc<TaskRunner>,
     active_task_table: ActiveTaskTable,
+    retiring_tasks: RetiringTaskTable,
     concurrency_semaphore: Arc<Semaphore>,
     master_beacon: Arc<RwLock<Option<rusty_grid_core::discovery::MasterBeacon>>>,
     /// Live battery / thermal state; `capabilities.mobile` is only the snapshot taken at startup.
@@ -1033,6 +1046,11 @@ pub struct WorkerClient {
 /// process trees and sandboxes clean up off the runtime thread before falling back to `abort()`.
 impl Drop for WorkerClient {
     fn drop(&mut self) {
+        if let Ok(mut retiring) = self.retiring_tasks.lock() {
+            for (_, entry) in retiring.drain() {
+                entry.abort_handle.abort();
+            }
+        }
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
             if let Ok(mut lock) = self.active_task_table.try_write() {
                 for (_, handle) in lock.drain() {
@@ -1279,6 +1297,7 @@ impl WorkerClient {
             .with_fake_runner(config.fake_runner.clone());
         let runner = Arc::new(TaskRunner::new(worker_id, capabilities.clone(), runner_cfg));
         let active_task_table = Arc::new(RwLock::new(HashMap::new()));
+        let retiring_tasks = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let concurrency_semaphore = Arc::new(Semaphore::new(concurrency_permits));
 
         let initial_beacon = if config.p2p_ticket.is_none()
@@ -1405,6 +1424,7 @@ impl WorkerClient {
             backoff_config: BackoffConfig::default(),
             runner,
             active_task_table,
+            retiring_tasks,
             concurrency_semaphore,
             master_beacon,
             mobile,

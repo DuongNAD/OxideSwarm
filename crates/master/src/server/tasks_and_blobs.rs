@@ -746,7 +746,10 @@ async fn apply_task_result_inner(
                 .record_gpu_pause_holdback(&worker_id, session_id)
                 .await;
         }
-        Some(crate::queue::WorkerRejectionKind::Generic) => {
+        Some(
+            crate::queue::WorkerRejectionKind::Generic
+            | crate::queue::WorkerRejectionKind::PreStartInfrastructure,
+        ) => {
             let _ = registry.record_rejection(&worker_id, session_id).await;
         }
         None if outcome.disposition != ResultDisposition::Late => {

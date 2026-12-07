@@ -404,6 +404,7 @@ impl TaskQueue {
                 entry.assigned_session_live = None;
                 entry.started_instant = Some(now_instant);
                 entry.adoptable_by = None;
+                entry.readoptable_by = None;
                 entry.fail_if_not_adopted = false;
                 entry.pending_failover_charge = false;
                 entry.pending_failover_reason = None;
@@ -627,10 +628,18 @@ impl TaskQueue {
                                 | crate::queue::WorkerRejectionKind::NoGpuTasks
                         )
                     );
-                if is_contributor_pause || (rejected && policy.retry_on_worker_disconnect) {
+                let is_prestart_infra = rejected
+                    && matches!(
+                        rejection_kind,
+                        Some(crate::queue::WorkerRejectionKind::PreStartInfrastructure)
+                    );
+                if is_contributor_pause
+                    || is_prestart_infra
+                    || (rejected && policy.retry_on_worker_disconnect)
+                {
                     if is_contributor_pause
                         || (entry.rejection_count < MAX_WORKER_REJECTIONS_PER_TASK
-                            && policy.failover_budget(entry).0)
+                            && (is_prestart_infra || policy.failover_budget(entry).0))
                     {
                         // The worker refused to run it: that is the worker's problem, not the task's.
                         // Hand the task to somebody else without charging its execution retry
@@ -1068,6 +1077,7 @@ impl TaskQueue {
                 prev_hold_worker = entry.adoptable_by.map(|(w, _)| w);
                 entry.state = TaskState::Failed;
                 entry.adoptable_by = None;
+                entry.readoptable_by = None;
                 entry.fail_if_not_adopted = false;
                 entry.pending_failover_charge = false;
                 entry.pending_failover_reason = None;
@@ -1691,6 +1701,7 @@ impl TaskQueue {
                 entry.started_instant = None;
                 entry.retry_after_instant = None;
                 entry.adoptable_by = Some((*worker_id, hold_until));
+                entry.readoptable_by = None;
                 entry.fail_if_not_adopted = zero_retries;
                 entry.pending_failover_charge = true;
                 entry.pending_failover_reason = Some(reason.to_string());
@@ -1855,6 +1866,7 @@ impl TaskQueue {
                     Some(*worker_id),
                     fail_if_not_adopted,
                     pending_failover_charge,
+                    false,
                     now_epoch,
                 );
                 records.extend(record);
@@ -1872,9 +1884,13 @@ impl TaskQueue {
             }
 
             // A queued or retrying task whose last failed attempt ran on this worker still
-            // carries the checkpoint that attempt left (or an older one it resumed from).
+            // carries the checkpoint that attempt left (or an older one it resumed from),
+            // and a revoked worker must never re-adopt any previously expired hold (`BUG-53`).
             let mut retried_on_worker = Vec::new();
             for (tid, entry) in inner.tasks.iter_mut() {
+                if entry.readoptable_by == Some(*worker_id) {
+                    entry.readoptable_by = None;
+                }
                 if matches!(entry.state, TaskState::Queued | TaskState::Retrying)
                     && entry.adoptable_by.is_none()
                     && entry
@@ -2100,6 +2116,7 @@ impl TaskQueue {
                 prev_hold_worker = entry.adoptable_by.map(|(w, _)| w);
                 entry.state = TaskState::Cancelled;
                 entry.adoptable_by = None;
+                entry.readoptable_by = None;
                 entry.fail_if_not_adopted = false;
                 entry.pending_failover_charge = false;
                 entry.pending_failover_reason = None;

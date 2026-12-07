@@ -1851,6 +1851,7 @@ mod tests {
 
     #[tokio::test]
     async fn tool_submit_honors_client_cancel_during_stalled_input_blob_upload() {
+        let _env_guard = crate::test_env_lock::lock_read_async().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         // Accept connection and stall forever without answering BlobRequest::Missing.

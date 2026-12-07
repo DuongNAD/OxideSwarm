@@ -397,6 +397,11 @@ pub struct TaskEntry {
     /// When set (`Some((worker_id, hold_until))`), this `Queued` task is held for `worker_id` to
     /// resume via `WorkerMessage::ResumeSession` until `hold_until` expires.
     pub adoptable_by: Option<(Uuid, Instant)>,
+    /// Set when an `adoptable_by` hold for `worker_id` expires while the task remains unassigned
+    /// `Queued`, allowing `worker_id` to re-adopt its still-running attempt on reconnect instead
+    /// of triggering `CancelTask` followed by re-`AssignTask` (`BUG-53`). Cleared on adoption,
+    /// scheduling, revocation, omission from `ResumeSession`, or any terminal transition.
+    pub readoptable_by: Option<Uuid>,
     /// True when a task was `Running` with effective `max_retries == 0` before a master restart
     /// (or worker disconnect hold) and must transition to `TaskState::Failed` if not adopted
     /// before `adoptable_by` expires.
@@ -756,8 +761,13 @@ pub enum ResultDisposition {
 /// Sub-kind of a worker-side task refusal (`design 0113` D2 & D3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkerRejectionKind {
-    /// Generic worker refusal (low battery, insufficient capabilities, sandbox base unusable).
+    /// Generic worker refusal (low battery, insufficient capabilities).
     Generic,
+    /// Pre-start worker sandbox/infrastructure refusal before the task process launched
+    /// (`Task rejected by worker: sandbox ...`, `BUG-53`). Requeued up to
+    /// [`MAX_WORKER_REJECTIONS_PER_TASK`] even when `max_retries == 0` because the task never
+    /// started running.
+    PreStartInfrastructure,
     /// Worker is locally paused by its contributor (`Task rejected by worker: paused: <reason>`).
     Paused,
     /// Worker is running with `--no-gpu-tasks` (`Task rejected by worker: no gpu tasks`).
@@ -847,6 +857,8 @@ pub fn classify_worker_rejection(result: &TaskResult) -> Option<WorkerRejectionK
         Some(WorkerRejectionKind::Paused)
     } else if text.contains("rejected by worker: no gpu tasks") {
         Some(WorkerRejectionKind::NoGpuTasks)
+    } else if text.contains("rejected by worker: sandbox") {
+        Some(WorkerRejectionKind::PreStartInfrastructure)
     } else if WORKER_REJECTION_MARKERS.iter().any(|m| text.contains(m)) {
         Some(WorkerRejectionKind::Generic)
     } else {
@@ -1132,6 +1144,7 @@ fn mark_entry_scheduled(
     entry.assigned_session_live = None;
     entry.resumed_from_checkpoint = entry.task.latest_checkpoint.is_some();
     entry.adoptable_by = None;
+    entry.readoptable_by = None;
     entry.fail_if_not_adopted = false;
     entry.pending_failover_charge = false;
     entry.pending_failover_reason = None;

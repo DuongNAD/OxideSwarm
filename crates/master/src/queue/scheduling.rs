@@ -219,6 +219,7 @@ impl TaskQueue {
                 assigned_session_live: None,
                 resumed_from_checkpoint: false,
                 adoptable_by: None,
+                readoptable_by: None,
                 fail_if_not_adopted: false,
                 pending_failover_charge: false,
                 pending_failover_reason: None,
@@ -456,6 +457,7 @@ impl TaskQueue {
                 assigned_session_live: None,
                 resumed_from_checkpoint: false,
                 adoptable_by: None,
+                readoptable_by: None,
                 fail_if_not_adopted: false,
                 pending_failover_charge: false,
                 pending_failover_reason: None,
@@ -925,6 +927,7 @@ impl TaskQueue {
             entry.retry_count += 1;
             entry.failover_count += 1;
             entry.adoptable_by = None;
+            entry.readoptable_by = None;
             entry.fail_if_not_adopted = false;
             entry.pending_failover_charge = false;
             let attempt = RetryAttempt {
