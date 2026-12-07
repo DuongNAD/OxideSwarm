@@ -15,9 +15,9 @@ use crate::fair_share::SubmitterId;
 use crate::store::{DurableAck, JournalRecord, PersistedTaskEntry, Recovered, TaskStore};
 
 use super::{
-    is_worker_rejection, retained_bytes, task_has_tree_input, AdoptionOutcome, QueueOrderKey,
-    RetryAttempt, TaskEntry, TaskQueue, TaskQueueInner, TaskState, MAX_SESSION_RESUME_WORKERS,
-    UNRESUMED_ZERO_RETRY_ERROR,
+    is_worker_rejection, retained_bytes, task_has_tree_input, AdoptionOutcome, DelayedRetryKey,
+    QueueOrderKey, RetryAttempt, TaskEntry, TaskQueue, TaskQueueInner, TaskState,
+    MAX_SESSION_RESUME_WORKERS, UNRESUMED_ZERO_RETRY_ERROR,
 };
 
 impl TaskQueue {
@@ -155,6 +155,7 @@ impl TaskQueue {
             entry.assigned_session = None;
             entry.assigned_session_live = None;
             entry.adoptable_by = None;
+            entry.readoptable_by = None;
             entry.fail_if_not_adopted = false;
             entry.pending_failover_charge = false;
             entry.pending_failover_reason = None;
@@ -184,12 +185,16 @@ impl TaskQueue {
 
     /// Releases a held task that was either omitted from `ResumeSession` or whose `adoptable_by`
     /// deadline expired, returning `(optional_journal_record, became_failed, released_to_ready)`.
+    /// When `allow_readopt` is true (expired hold, not omitted or revoked), records
+    /// `readoptable_by = last_worker_id` so the same worker can still re-adopt its running
+    /// attempt if the task remains unassigned `Queued` when it reconnects (`BUG-53`).
     pub(super) fn release_unadopted_task(
         inner: &mut TaskQueueInner,
         task_id: TaskId,
         last_worker_id: Option<Uuid>,
         fail_if_not_adopted: bool,
         pending_failover_charge: bool,
+        allow_readopt: bool,
         now_epoch: u64,
     ) -> (Option<JournalRecord>, bool, bool) {
         if pending_failover_charge {
@@ -215,6 +220,7 @@ impl TaskQueue {
                     entry.retry_count += 1;
                     entry.failover_count += 1;
                     entry.adoptable_by = None;
+                    entry.readoptable_by = if allow_readopt { last_worker_id } else { None };
                     entry.fail_if_not_adopted = false;
                     entry.pending_failover_charge = false;
                     entry.queued_instant = Instant::now();
@@ -268,6 +274,7 @@ impl TaskQueue {
                     entry.assigned_session = None;
                     entry.assigned_session_live = None;
                     entry.adoptable_by = None;
+                    entry.readoptable_by = None;
                     entry.fail_if_not_adopted = false;
                     entry.pending_failover_charge = false;
                     let err_msg = format!(
@@ -314,6 +321,7 @@ impl TaskQueue {
             (record, failed, false)
         } else if let Some(entry) = inner.tasks.get_mut(&task_id) {
             entry.adoptable_by = None;
+            entry.readoptable_by = if allow_readopt { last_worker_id } else { None };
             entry.pending_failover_charge = false;
             entry.pending_failover_reason = None;
             entry.queued_instant = Instant::now();
@@ -643,6 +651,7 @@ impl TaskQueue {
                     assigned_session_live: None,
                     resumed_from_checkpoint: false,
                     adoptable_by,
+                    readoptable_by: None,
                     fail_if_not_adopted,
                     pending_failover_charge: false,
                     pending_failover_reason: None,
@@ -865,8 +874,29 @@ impl TaskQueue {
         }
     }
 
-    /// Re-attaches tasks held in their `adoptable_by` window for `worker_id` when that worker
-    /// reconnects on `session_id` and reports `running` (design 0046 D1 / D2.5).
+    /// True when a `Queued` task whose `adoptable_by` hold already expired is still unassigned
+    /// and belongs to `worker_id` (not omitted from `ResumeSession` and not revoked), so
+    /// re-adopting `worker_id`'s still-running attempt avoids a redundant Cancel+Assign cycle
+    /// (`BUG-53`). Never adopts tasks marked `fail_if_not_adopted`, tasks claimed by another
+    /// worker, tasks avoiding `worker_id`, or tasks belonging to a revoked worker.
+    fn can_readopt_requeued_for_worker(entry: &TaskEntry, worker_id: Uuid) -> bool {
+        if entry.state != TaskState::Queued
+            || entry.fail_if_not_adopted
+            || entry.assigned_worker_id.is_some()
+            || entry.speculative.is_some()
+            || entry.avoid_workers.contains(&worker_id)
+        {
+            return false;
+        }
+        if let Some((held_w, _)) = entry.adoptable_by {
+            return held_w == worker_id;
+        }
+        entry.readoptable_by == Some(worker_id)
+    }
+
+    /// Re-attaches tasks held in their `adoptable_by` window for `worker_id` (or still `Queued`
+    /// unassigned after an earlier disconnect/hold expiry on `worker_id`, `BUG-53`) when that
+    /// worker reconnects on `session_id` and reports `running` (design 0046 D1 / D2.5).
     pub async fn adopt_session_tasks(
         &self,
         worker_id: Uuid,
@@ -896,27 +926,36 @@ impl TaskQueue {
                 }
                 let can_adopt = inner.tasks.get(&task_id).is_some_and(|entry| {
                     entry.state == TaskState::Queued
-                        && entry
+                        && (entry
                             .adoptable_by
                             .is_some_and(|(w, until)| w == worker_id && now < until)
+                            || Self::can_readopt_requeued_for_worker(entry, worker_id))
                 });
                 if can_adopt {
-                    let (priority, sequence) = {
+                    let (priority, sequence, retry_after) = {
                         let entry = inner.tasks.get(&task_id).expect("checked above");
-                        (entry.priority, entry.sequence)
+                        (entry.priority, entry.sequence, entry.retry_after_instant)
                     };
                     inner.remove_ready(&QueueOrderKey {
                         priority_rev: Reverse(priority),
                         sequence,
                         task_id,
                     });
+                    if let Some(ra) = retry_after {
+                        inner.delayed_retries.remove(&DelayedRetryKey {
+                            retry_after: ra,
+                            task_id,
+                        });
+                    }
                     if let Some(entry) = inner.tasks.get_mut(&task_id) {
                         entry.state = TaskState::Running;
                         entry.assigned_worker_id = Some(worker_id);
                         entry.assigned_session = Some(session_id);
                         entry.assigned_session_live = None;
                         entry.started_instant = Some(now);
+                        entry.retry_after_instant = None;
                         entry.adoptable_by = None;
+                        entry.readoptable_by = None;
                         entry.fail_if_not_adopted = false;
                         entry.pending_failover_charge = false;
                         entry.pending_failover_reason = None;
@@ -979,6 +1018,7 @@ impl TaskQueue {
                     Some(worker_id),
                     fail_if_not_adopted,
                     pending_failover_charge,
+                    false,
                     now_epoch,
                 );
                 if let Some(rec) = record {
@@ -1102,6 +1142,7 @@ impl TaskQueue {
                     last_worker,
                     fail_if_not_adopted,
                     pending_failover_charge,
+                    true,
                     now_epoch,
                 );
                 if let Some(rec) = record {
