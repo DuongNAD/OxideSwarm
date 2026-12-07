@@ -3175,6 +3175,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_mcp3_status_reports_no_workers_and_total_tasks_against_workerless_master() {
+        let _env_guard = crate::test_env_lock::lock_read_async().await;
         use rusty_grid_master::reaper::ReaperConfig;
         use rusty_grid_master::scheduler::SchedulerConfig;
         use rusty_grid_master::server::{MasterServer, ServerConfig};
@@ -3229,6 +3230,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_submit_tools_argument_validates_and_adds_require_tool_placement() {
+        let _env_guard = crate::test_env_lock::lock_read_async().await;
         assert_eq!(
             validate_tool_arguments(
                 "submit",
@@ -3402,6 +3404,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_submit_vram_mb_argument_validates_sets_requirements_and_warns() {
+        let _env_guard = crate::test_env_lock::lock_read_async().await;
         assert_eq!(
             validate_tool_arguments("submit", &json!({"command": "echo", "vram_mb": 4096})),
             Ok(())
@@ -3484,6 +3487,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_submit_repeatable_argument_validates_and_attaches_opt_repeatable_tag() {
+        let _env_guard = crate::test_env_lock::lock_read_async().await;
         assert_eq!(
             validate_tool_arguments("submit", &json!({"command": "echo", "repeatable": true})),
             Ok(())

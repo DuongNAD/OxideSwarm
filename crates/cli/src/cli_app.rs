@@ -191,6 +191,9 @@ pub enum Commands {
 
     /// Standalone HTTP rendezvous registry for cross-subnet discovery
     Rendezvous(crate::rendezvous_cmd::RendezvousArgs),
+
+    /// Check for, verify, apply, or roll back OxideSwarm releases (UPD-1, design 0118)
+    Update(crate::update::UpdateArgs),
 }
 
 #[derive(Parser, Debug, Clone)]
@@ -1496,6 +1499,7 @@ pub async fn run_cli_with(cli: Cli) -> ExitCode {
         Commands::Rendezvous(args) => {
             crate::rendezvous_cmd::run_rendezvous(args, secret_opts).await
         }
+        Commands::Update(args) => crate::update::run_update(args).await,
     };
     rusty_grid_core::transport::drain_pending_p2p_client_closes().await;
     exit_code

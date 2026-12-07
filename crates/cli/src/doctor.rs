@@ -1780,6 +1780,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_bug41_relayed_worker_c8_uses_smaller_probe_and_warns_with_rate() {
+        let _env_guard = crate::test_env_lock::lock_read_async().await;
         use rusty_grid_master::reaper::ReaperConfig;
         use rusty_grid_master::registry::WorkerStatus;
         use rusty_grid_master::scheduler::SchedulerConfig;

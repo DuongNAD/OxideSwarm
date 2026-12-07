@@ -1,7 +1,8 @@
 @echo off
 rem Double-click on Windows: updates the OxideSwarm worker this stick installed, in place.
-rem Keeps its folder, name, GPU choice and cluster membership; nothing is asked. Then offers to
-rem eject the stick.
+rem Tries `oxideswarm update` over the network first, and falls back to this stick's verified
+rem archive when offline or updating a pre-0.4.9 binary. Keeps its folder, name, GPU choice and
+rem cluster membership; nothing is asked. Then offers to eject the stick.
 setlocal
 set PSModulePath=
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0install.ps1" -Update %*
