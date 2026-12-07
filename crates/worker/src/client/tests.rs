@@ -5821,14 +5821,19 @@ async fn pwr3_will_sleep_then_sleep_cancelled_reconnects_immediately() {
         jitter_ratio: 0.0,
     });
     let worker_id = worker.worker_id();
+    let control = worker.control_handle();
     let (stop_tx, stop_rx) = watch::channel(false);
     let handle = tokio::spawn(async move { worker.run(stop_rx).await });
 
+    // Wait for BOTH master registration AND worker-side `set_connected(true)` (strictly after
+    // `HandshakeSelect` exits) so `DidWake` is delivered to `run_session` rather than swallowed
+    // during handshake (TEST-113 diagnosis by agent-mac-ag).
     let reg_deadline = tokio::time::Instant::now() + TEST_WAIT_TIMEOUT;
     while !master
         .list_workers()
         .await
         .is_ok_and(|w| pwr3_worker_is_online(&w, worker_id))
+        || control.snapshot().connected != Some(true)
     {
         assert!(tokio::time::Instant::now() < reg_deadline);
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -5911,14 +5916,19 @@ async fn pwr3_did_wake_while_connected_drops_stale_session_and_reconnects_immedi
         jitter_ratio: 0.0,
     });
     let worker_id = worker.worker_id();
+    let control = worker.control_handle();
     let (stop_tx, stop_rx) = watch::channel(false);
     let handle = tokio::spawn(async move { worker.run(stop_rx).await });
 
+    // Wait for BOTH master registration AND worker-side `set_connected(true)` (strictly after
+    // `HandshakeSelect` exits) so `DidWake` is delivered to `run_session` rather than swallowed
+    // during handshake (TEST-113 diagnosis by agent-mac-ag).
     let reg_deadline = tokio::time::Instant::now() + TEST_WAIT_TIMEOUT;
     while !master
         .list_workers()
         .await
         .is_ok_and(|w| pwr3_worker_is_online(&w, worker_id))
+        || control.snapshot().connected != Some(true)
     {
         assert!(tokio::time::Instant::now() < reg_deadline);
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -5993,14 +6003,19 @@ async fn pwr3_will_sleep_safety_timeout_resumes_when_wake_notice_omitted() {
         jitter_ratio: 0.0,
     });
     let worker_id = worker.worker_id();
+    let control = worker.control_handle();
     let (stop_tx, stop_rx) = watch::channel(false);
     let handle = tokio::spawn(async move { worker.run(stop_rx).await });
 
+    // Wait for BOTH master registration AND worker-side `set_connected(true)` (strictly after
+    // `HandshakeSelect` exits) so `DidWake` is delivered to `run_session` rather than swallowed
+    // during handshake (TEST-113 diagnosis by agent-mac-ag).
     let reg_deadline = tokio::time::Instant::now() + TEST_WAIT_TIMEOUT;
     while !master
         .list_workers()
         .await
         .is_ok_and(|w| pwr3_worker_is_online(&w, worker_id))
+        || control.snapshot().connected != Some(true)
     {
         assert!(tokio::time::Instant::now() < reg_deadline);
         tokio::time::sleep(Duration::from_millis(20)).await;
