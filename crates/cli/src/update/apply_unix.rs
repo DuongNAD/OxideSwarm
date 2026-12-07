@@ -396,6 +396,8 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn current_uid_string_matches_id_command_digits() {
+        // Hold `test_env_lock` so parallel tests mutating `PATH` cannot hide `/usr/bin/id`.
+        let _env = crate::test_env_lock::lock_blocking();
         let expected = String::from_utf8(Command::new("id").arg("-u").output().unwrap().stdout)
             .unwrap()
             .trim()

@@ -516,7 +516,6 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             let _env = crate::test_env_lock::lock_async().await;
-            let saved_path = std::env::var_os("PATH");
             let dir = tempfile::tempdir().unwrap();
             let gh_bin = dir.path().join("gh");
             let prod = UpdateHttpPolicy::from_override(None).unwrap();
@@ -525,7 +524,7 @@ mod tests {
                 std::fs::set_permissions(&gh_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
             };
 
-            std::env::set_var("PATH", dir.path());
+            let _path_guard = crate::test_env_lock::ScopedEnvVar::set("PATH", dir.path());
 
             // 1. `gh` exits 0 -> returns Some("gh attestation verified").
             write_fake_gh("#!/bin/sh\nexit 0\n");
@@ -571,11 +570,6 @@ mod tests {
                     .unwrap(),
                 None
             );
-
-            match saved_path {
-                Some(v) => std::env::set_var("PATH", v),
-                None => std::env::remove_var("PATH"),
-            }
         }
     }
 }
