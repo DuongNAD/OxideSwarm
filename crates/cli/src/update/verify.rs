@@ -519,9 +519,16 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let gh_bin = dir.path().join("gh");
             let prod = UpdateHttpPolicy::from_override(None).unwrap();
+            let seq = std::cell::Cell::new(0u32);
             let write_fake_gh = |script: &str| {
-                std::fs::write(&gh_bin, script).unwrap();
-                std::fs::set_permissions(&gh_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+                // Stage to a fresh sibling file and rename into place so Linux never
+                // observes ETXTBSY when replacing an executable that just ran.
+                let n = seq.get();
+                seq.set(n + 1);
+                let tmp = dir.path().join(format!("gh.tmp.{n}"));
+                std::fs::write(&tmp, script).unwrap();
+                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+                std::fs::rename(&tmp, &gh_bin).unwrap();
             };
 
             let _path_guard = crate::test_env_lock::ScopedEnvVar::set("PATH", dir.path());

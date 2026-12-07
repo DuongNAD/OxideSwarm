@@ -938,10 +938,13 @@ mod tests {
             Err(UpdateError::Verify(ref m)) if m.contains("did not match expected version")
         ));
 
-        // Non-zero exit code rejected.
-        std::fs::write(&script, "#!/bin/sh\necho boom >&2\nexit 1\n").unwrap();
+        // Non-zero exit code rejected (distinct file avoids in-place overwrite of an
+        // already-executed script on Linux).
+        let fail_script = dir.path().join("fake-oxideswarm-fail");
+        std::fs::write(&fail_script, "#!/bin/sh\necho boom >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&fail_script, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(matches!(
-            smoke_check_binary(&script, "0.4.9").await,
+            smoke_check_binary(&fail_script, "0.4.9").await,
             Err(UpdateError::Verify(ref m)) if m.contains("exited with")
         ));
 
