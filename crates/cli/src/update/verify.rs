@@ -286,6 +286,17 @@ fn hex_nibble(b: u8) -> Result<u8, UpdateError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ring::rand::SystemRandom;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+
+    fn hex_lower(bytes: &[u8]) -> String {
+        let mut s = String::with_capacity(bytes.len() * 2);
+        for b in bytes {
+            use std::fmt::Write as _;
+            let _ = write!(&mut s, "{b:02x}");
+        }
+        s
+    }
 
     #[test]
     fn non_loopback_rejects_test_pubkey_override() {
@@ -293,6 +304,208 @@ mod tests {
         let err = resolve_verifying_key(&p, Some([7u8; 32])).unwrap_err();
         assert_eq!(
             err.exit_code(),
+            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+        );
+    }
+
+    #[test]
+    fn resolve_verifying_key_loopback_and_production_fail_closed() {
+        let loopback = UpdateHttpPolicy::from_override(Some("http://127.0.0.1:18080")).unwrap();
+        // Loopback accepts non-zero explicit test key.
+        let key = [0x42u8; 32];
+        assert_eq!(resolve_verifying_key(&loopback, Some(key)).unwrap(), key);
+
+        // Loopback refuses all-zero explicit key.
+        let zero_err = resolve_verifying_key(&loopback, Some([0u8; 32])).unwrap_err();
+        assert_eq!(
+            zero_err.exit_code(),
+            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+        );
+        assert!(zero_err.to_string().contains("all-zero"));
+
+        // Non-loopback production policy with all-zero compiled key fails closed.
+        let prod = UpdateHttpPolicy::from_override(None).unwrap();
+        let prod_err = resolve_verifying_key(&prod, None).unwrap_err();
+        assert_eq!(
+            prod_err.exit_code(),
+            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+        );
+        assert!(prod_err.to_string().contains("Q109/Q111"));
+    }
+
+    #[test]
+    fn decode_32_byte_key_accepts_hex_and_base64_and_rejects_invalid() {
+        let expected = [0xabu8; 32];
+        let hex_lo = hex_lower(&expected);
+        let hex_hi = hex_lo.to_ascii_uppercase();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(expected);
+
+        assert_eq!(decode_32_byte_key(&hex_lo).unwrap(), expected);
+        assert_eq!(decode_32_byte_key(&hex_hi).unwrap(), expected);
+        assert_eq!(decode_32_byte_key(&b64).unwrap(), expected);
+
+        // Wrong decoded byte length in base64 (16 bytes instead of 32).
+        let short_b64 = base64::engine::general_purpose::STANDARD.encode([1u8; 16]);
+        let err = decode_32_byte_key(&short_b64).unwrap_err();
+        assert_eq!(
+            err.exit_code(),
+            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+        );
+
+        // 64-char non-hex string that is also invalid base64.
+        let bad = format!("{}!", "g".repeat(63));
+        assert_eq!(
+            decode_32_byte_key(&bad).unwrap_err().exit_code(),
+            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+        );
+    }
+
+    #[test]
+    fn decode_ed25519_signature_formats_and_rejections() {
+        let mut raw = [0u8; 64];
+        for (i, b) in raw.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(3).wrapping_add(1);
+        }
+        assert_eq!(decode_ed25519_signature(&raw).unwrap(), raw);
+
+        let hex_with_ws = format!("  {}\r\n", hex_lower(&raw).to_ascii_uppercase());
+        assert_eq!(
+            decode_ed25519_signature(hex_with_ws.as_bytes()).unwrap(),
+            raw
+        );
+
+        let b64_with_ws = format!(
+            "\n{}\n",
+            base64::engine::general_purpose::STANDARD.encode(raw)
+        );
+        assert_eq!(
+            decode_ed25519_signature(b64_with_ws.as_bytes()).unwrap(),
+            raw
+        );
+
+        // Non-UTF-8 buffer of length != 64 fails closed.
+        let bad_utf8 = vec![0xffu8; 63];
+        assert_eq!(
+            decode_ed25519_signature(&bad_utf8).unwrap_err().exit_code(),
+            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+        );
+
+        // Valid base64 decoding to 32 bytes (not 64) fails closed.
+        let b64_short = base64::engine::general_purpose::STANDARD.encode([9u8; 32]);
+        assert_eq!(
+            decode_ed25519_signature(b64_short.as_bytes())
+                .unwrap_err()
+                .exit_code(),
+            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+        );
+
+        // Invalid ASCII / garbage text fails closed.
+        assert_eq!(
+            decode_ed25519_signature(b"not-a-signature!!!")
+                .unwrap_err()
+                .exit_code(),
+            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+        );
+    }
+
+    #[test]
+    fn ed25519_signature_verification_roundtrips_and_rejects_tampering() {
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let mut pubkey = [0u8; 32];
+        pubkey.copy_from_slice(kp.public_key().as_ref());
+
+        let sums =
+            b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  oxideswarm.zip\n";
+        let sig_raw = kp.sign(sums);
+        let sig_hex = format!("{}\n", hex_lower(sig_raw.as_ref()));
+        let sig_b64 = base64::engine::general_purpose::STANDARD.encode(sig_raw.as_ref());
+
+        verify_sha256sums_signature(&pubkey, sums, sig_raw.as_ref()).unwrap();
+        verify_sha256sums_signature(&pubkey, sums, sig_hex.as_bytes()).unwrap();
+        verify_sha256sums_signature(&pubkey, sums, sig_b64.as_bytes()).unwrap();
+
+        // Single-bit message tamper must fail.
+        let mut tampered_sums = sums.to_vec();
+        tampered_sums[0] ^= 0x01;
+        assert_eq!(
+            verify_sha256sums_signature(&pubkey, &tampered_sums, sig_raw.as_ref())
+                .unwrap_err()
+                .exit_code(),
+            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+        );
+
+        // Single-bit signature tamper must fail.
+        let mut tampered_sig = sig_raw.as_ref().to_vec();
+        tampered_sig[63] ^= 0x80;
+        assert_eq!(
+            verify_sha256sums_signature(&pubkey, sums, &tampered_sig)
+                .unwrap_err()
+                .exit_code(),
+            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+        );
+
+        // Wrong verifying key must fail.
+        let mut wrong_key = pubkey;
+        wrong_key[0] ^= 0xff;
+        assert_eq!(
+            verify_sha256sums_signature(&wrong_key, sums, sig_raw.as_ref())
+                .unwrap_err()
+                .exit_code(),
+            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+        );
+    }
+
+    #[test]
+    fn sums_parser_handles_comments_prefixes_duplicates_and_rejects_malformed() {
+        let digest = [0x1au8; 32];
+        let hex = hex_lower(&digest);
+        let upper = hex.to_ascii_uppercase();
+
+        // Comments, blank lines, lines without whitespace, binary `*` and `./` prefixes,
+        // and identical duplicate entries all parse cleanly.
+        let valid = format!(
+            "\n# SHA256SUMS\nmalformed-without-space\n{hex}  ./other.tar.gz\n{hex} *./pkg.zip\n{upper}  pkg.zip\n"
+        );
+        assert_eq!(
+            lookup_expected_sha256(valid.as_bytes(), "pkg.zip").unwrap(),
+            digest
+        );
+        assert_eq!(
+            lookup_expected_sha256(valid.as_bytes(), "other.tar.gz").unwrap(),
+            digest
+        );
+
+        // Missing asset returns verify error.
+        assert_eq!(
+            lookup_expected_sha256(valid.as_bytes(), "missing.zip")
+                .unwrap_err()
+                .exit_code(),
+            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+        );
+
+        // Non-UTF-8 SHA256SUMS returns verify error.
+        assert_eq!(
+            lookup_expected_sha256(&[0xff, 0xfe], "pkg.zip")
+                .unwrap_err()
+                .exit_code(),
+            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+        );
+
+        // Short hash (63 chars) or non-hex hash returns verify error.
+        let short = format!("{}  pkg.zip\n", "a".repeat(63));
+        assert_eq!(
+            lookup_expected_sha256(short.as_bytes(), "pkg.zip")
+                .unwrap_err()
+                .exit_code(),
+            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+        );
+        let non_hex = format!("{}g  pkg.zip\n", "a".repeat(63));
+        assert_eq!(
+            lookup_expected_sha256(non_hex.as_bytes(), "pkg.zip")
+                .unwrap_err()
+                .exit_code(),
             crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
         );
     }
@@ -307,5 +520,30 @@ mod tests {
             err.exit_code(),
             crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
         );
+    }
+
+    #[test]
+    fn verify_sha256_equal_detects_single_bit_flips_at_boundaries() {
+        let expected = [0x5au8; 32];
+        verify_sha256_equal(&expected, &expected, "pkg.zip").unwrap();
+
+        for idx in [0usize, 15, 31] {
+            let mut actual = expected;
+            actual[idx] ^= 0x01;
+            let err = verify_sha256_equal(&expected, &actual, "pkg.zip").unwrap_err();
+            assert_eq!(
+                err.exit_code(),
+                crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+            );
+        }
+    }
+
+    #[test]
+    fn hex_decode_rejects_odd_length_and_invalid_nibbles() {
+        assert_eq!(hex_decode("09afAF").unwrap(), vec![0x09, 0xaf, 0xaf]);
+        assert!(hex_decode("abc").is_err());
+        assert!(hex_decode("0g").is_err());
+        assert!(hex_decode("/0").is_err());
+        assert!(hex_decode(":0").is_err());
     }
 }

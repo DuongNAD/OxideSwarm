@@ -655,17 +655,150 @@ fn skip_tar_padding<R: Read>(reader: &mut R, size: u64) -> Result<(), UpdateErro
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::update::test_server::{pack_tar_gz_entries, pack_zip_entries};
+    use crate::update::test_server::{
+        pack_tar_gz_entries, pack_zip_entries, pack_zip_symlink_entry,
+    };
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+
+    fn make_raw_tar_header(name: &str, size: u64, typeflag: u8) -> [u8; 512] {
+        let mut header = [0u8; 512];
+        let nb = name.as_bytes();
+        let nlen = nb.len().min(100);
+        header[0..nlen].copy_from_slice(&nb[..nlen]);
+        let mode_s = format!("{:07o}\0", 0o755u32);
+        header[100..108].copy_from_slice(mode_s.as_bytes());
+        let size_s = format!("{size:011o}\0");
+        header[124..136].copy_from_slice(size_s.as_bytes());
+        header[148..156].fill(b' ');
+        header[156] = typeflag;
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+        let chksum: u32 = header.iter().map(|&b| u32::from(b)).sum();
+        let chk_s = format!("{chksum:06o}\0 ");
+        header[148..156].copy_from_slice(chk_s.as_bytes());
+        header
+    }
+
+    fn gzip_bytes(raw: &[u8]) -> Vec<u8> {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(raw).unwrap();
+        enc.finish().unwrap()
+    }
+
+    fn pack_stored_zip(
+        entries: &[(&str, &[u8])],
+        method_override: u16,
+        uncomp_override: Option<u32>,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for (name, data) in entries {
+            let local_offset = out.len() as u32;
+            let mut crc: u32 = 0xffff_ffff;
+            for &b in *data {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+                }
+            }
+            let crc = !crc;
+            let uncomp = uncomp_override.unwrap_or(data.len() as u32);
+            let name_b = name.as_bytes();
+
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&method_override.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&uncomp.to_le_bytes());
+            out.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_b);
+            out.extend_from_slice(data);
+
+            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&method_override.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            central.extend_from_slice(&uncomp.to_le_bytes());
+            central.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&local_offset.to_le_bytes());
+            central.extend_from_slice(name_b);
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = central.len() as u32;
+        out.extend_from_slice(&central);
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
 
     #[test]
     fn path_validation_blocks_traversal_and_absolute_paths() {
-        assert!(validate_archive_entry_path("../evil").is_err());
-        assert!(validate_archive_entry_path("a/../../evil").is_err());
-        assert!(validate_archive_entry_path("/etc/passwd").is_err());
-        assert!(validate_archive_entry_path("C:\\Windows\\evil.exe").is_err());
+        for bad in [
+            "",
+            "a\0b",
+            "../evil",
+            "a/../../evil",
+            "a\\..\\evil",
+            "/etc/passwd",
+            "\\Windows\\System32\\evil.exe",
+            "C:\\Windows\\evil.exe",
+            "d:relative.exe",
+            ".",
+            "././",
+        ] {
+            assert_eq!(
+                validate_archive_entry_path(bad).unwrap_err().exit_code(),
+                crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE,
+                "expected refusal for '{bad}'"
+            );
+        }
         assert_eq!(
-            validate_archive_entry_path("oxideswarm-0.4.9/oxideswarm").unwrap(),
+            validate_archive_entry_path("./oxideswarm-0.4.9/oxideswarm").unwrap(),
             PathBuf::from("oxideswarm-0.4.9/oxideswarm")
+        );
+        assert!(is_target_exe_path(Path::new("oxideswarm"), "oxideswarm"));
+        assert!(is_target_exe_path(
+            Path::new("oxideswarm-0.4.9/oxideswarm"),
+            "oxideswarm"
+        ));
+        assert!(!is_target_exe_path(
+            Path::new("a/b/oxideswarm"),
+            "oxideswarm"
+        ));
+    }
+
+    #[test]
+    fn extract_verified_binary_rejects_unsupported_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        let dummy = dir.path().join("pkg.rar");
+        std::fs::write(&dummy, b"not-supported").unwrap();
+        let err = extract_verified_binary(&dummy, "pkg.rar", dir.path(), "oxideswarm").unwrap_err();
+        assert_eq!(
+            err.exit_code(),
+            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
         );
     }
 
@@ -675,7 +808,10 @@ mod tests {
         let good_zip = dir.path().join("good.zip");
         std::fs::write(
             &good_zip,
-            pack_zip_entries(&[("oxideswarm.exe", b"MZ-test")]),
+            pack_zip_entries(&[
+                ("oxideswarm-0.4.9/README.txt", b"hello"),
+                ("oxideswarm-0.4.9/oxideswarm.exe", b"MZ-test"),
+            ]),
         )
         .unwrap();
         let out_dir = dir.path().join("out");
@@ -690,6 +826,122 @@ mod tests {
             extract_verified_binary(&bad_zip, "bad.zip", &out_dir, "oxideswarm.exe").unwrap_err();
         assert_eq!(
             err.exit_code(),
+            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+        );
+    }
+
+    #[test]
+    fn zip_security_rejects_symlinks_duplicates_crc_mismatch_and_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let out_dir = dir.path().join("out");
+        std::fs::create_dir(&out_dir).unwrap();
+
+        // 1. Too small / no EOCD.
+        let tiny = dir.path().join("tiny.zip");
+        std::fs::write(&tiny, b"PK").unwrap();
+        assert_eq!(
+            extract_verified_binary(&tiny, "tiny.zip", &out_dir, "oxideswarm.exe")
+                .unwrap_err()
+                .exit_code(),
+            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+        );
+
+        // 2. Unix symlink external attribute in zip.
+        let sym = dir.path().join("sym.zip");
+        std::fs::write(
+            &sym,
+            pack_zip_symlink_entry("oxideswarm.exe", b"/etc/passwd"),
+        )
+        .unwrap();
+        assert_eq!(
+            extract_verified_binary(&sym, "sym.zip", &out_dir, "oxideswarm.exe")
+                .unwrap_err()
+                .exit_code(),
+            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+        );
+
+        // 3. Duplicate target executable entries.
+        let dup = dir.path().join("dup.zip");
+        std::fs::write(
+            &dup,
+            pack_zip_entries(&[("a/oxideswarm.exe", b"one"), ("b/oxideswarm.exe", b"two")]),
+        )
+        .unwrap();
+        assert_eq!(
+            extract_verified_binary(&dup, "dup.zip", &out_dir, "oxideswarm.exe")
+                .unwrap_err()
+                .exit_code(),
+            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+        );
+
+        // 4. Missing target executable.
+        let missing = dir.path().join("missing.zip");
+        std::fs::write(&missing, pack_zip_entries(&[("README.txt", b"hi")])).unwrap();
+        assert_eq!(
+            extract_verified_binary(&missing, "missing.zip", &out_dir, "oxideswarm.exe")
+                .unwrap_err()
+                .exit_code(),
+            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+        );
+
+        // 5. Stored method (0) works, unsupported method (99) fails, oversized declared size fails.
+        let stored_ok = dir.path().join("stored.zip");
+        std::fs::write(
+            &stored_ok,
+            pack_stored_zip(&[("oxideswarm.exe", b"MZ-stored")], 0, None),
+        )
+        .unwrap();
+        let stored_out = dir.path().join("out_stored");
+        std::fs::create_dir(&stored_out).unwrap();
+        let p = extract_verified_binary(&stored_ok, "stored.zip", &stored_out, "oxideswarm.exe")
+            .unwrap();
+        assert_eq!(std::fs::read(p).unwrap(), b"MZ-stored");
+
+        let bad_method = dir.path().join("method99.zip");
+        std::fs::write(
+            &bad_method,
+            pack_stored_zip(&[("oxideswarm.exe", b"MZ")], 99, None),
+        )
+        .unwrap();
+        let out_m = dir.path().join("out_m");
+        std::fs::create_dir(&out_m).unwrap();
+        assert_eq!(
+            extract_verified_binary(&bad_method, "method99.zip", &out_m, "oxideswarm.exe")
+                .unwrap_err()
+                .exit_code(),
+            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+        );
+
+        // 6. Declared uncompressed size > MAX_EXTRACTED_FILE_BYTES refused before reading payload.
+        let too_big = dir.path().join("toobig.zip");
+        std::fs::write(
+            &too_big,
+            pack_stored_zip(
+                &[("oxideswarm.exe", b"MZ")],
+                0,
+                Some((MAX_EXTRACTED_FILE_BYTES + 1) as u32),
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            extract_verified_binary(&too_big, "toobig.zip", &out_dir, "oxideswarm.exe")
+                .unwrap_err()
+                .exit_code(),
+            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+        );
+
+        // 7. Corrupted CRC-32 on stored payload fails closed.
+        let mut bad_crc_bytes = pack_stored_zip(&[("oxideswarm.exe", b"MZ-good-crc")], 0, None);
+        // Flip one byte inside the stored payload ("MZ-good-crc" sits right after 30 + 14 = 44 bytes).
+        bad_crc_bytes[44] ^= 0x01;
+        let bad_crc = dir.path().join("badcrc.zip");
+        std::fs::write(&bad_crc, &bad_crc_bytes).unwrap();
+        let out_crc = dir.path().join("out_crc");
+        std::fs::create_dir(&out_crc).unwrap();
+        assert_eq!(
+            extract_verified_binary(&bad_crc, "badcrc.zip", &out_crc, "oxideswarm.exe")
+                .unwrap_err()
+                .exit_code(),
             crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
         );
     }
@@ -711,5 +963,125 @@ mod tests {
             err.exit_code(),
             crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
         );
+    }
+
+    #[test]
+    fn tar_gz_security_rejects_hardlinks_devices_duplicates_bad_checksum_pax_and_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let out_dir = dir.path().join("out");
+        std::fs::create_dir(&out_dir).unwrap();
+
+        // 1. Valid wrapper directory + dir entry + sibling skipped file extracts cleanly.
+        let good = dir.path().join("good.tar.gz");
+        std::fs::write(
+            &good,
+            pack_tar_gz_entries(&[
+                ("oxideswarm-0.4.9", b"", b'5', 0o755),
+                ("oxideswarm-0.4.9/LICENSE", b"MIT", b'0', 0o644),
+                ("oxideswarm-0.4.9/oxideswarm", b"ELF-ok", b'0', 0o755),
+            ]),
+        )
+        .unwrap();
+        let out_good = dir.path().join("out_good");
+        std::fs::create_dir(&out_good).unwrap();
+        let extracted =
+            extract_verified_binary(&good, "good.tar.gz", &out_good, "oxideswarm").unwrap();
+        assert_eq!(std::fs::read(extracted).unwrap(), b"ELF-ok");
+
+        // 2. Hardlink (`1`) and FIFO (`6`) refused unconditionally.
+        for (name, flag) in [("hardlink.tar.gz", b'1'), ("fifo.tar.gz", b'6')] {
+            let p = dir.path().join(name);
+            std::fs::write(&p, pack_tar_gz_entries(&[("oxideswarm", b"", flag, 0o644)])).unwrap();
+            assert_eq!(
+                extract_verified_binary(&p, name, &out_dir, "oxideswarm")
+                    .unwrap_err()
+                    .exit_code(),
+                crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE,
+                "expected refusal for {name}"
+            );
+        }
+
+        // 3. Duplicate target executable refused.
+        let dup = dir.path().join("dup.tar.gz");
+        std::fs::write(
+            &dup,
+            pack_tar_gz_entries(&[
+                ("a/oxideswarm", b"one", b'0', 0o755),
+                ("b/oxideswarm", b"two", b'0', 0o755),
+            ]),
+        )
+        .unwrap();
+        let out_dup = dir.path().join("out_dup");
+        std::fs::create_dir(&out_dup).unwrap();
+        assert_eq!(
+            extract_verified_binary(&dup, "dup.tar.gz", &out_dup, "oxideswarm")
+                .unwrap_err()
+                .exit_code(),
+            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+        );
+
+        // 4. Corrupted tar header checksum refused.
+        let mut raw_tar = make_raw_tar_header("oxideswarm", 0, b'0').to_vec();
+        raw_tar[0] = b'X'; // corrupt without updating checksum
+        raw_tar.resize(raw_tar.len() + 1024, 0);
+        let bad_chk = dir.path().join("badchk.tar.gz");
+        std::fs::write(&bad_chk, gzip_bytes(&raw_tar)).unwrap();
+        assert_eq!(
+            extract_verified_binary(&bad_chk, "badchk.tar.gz", &out_dir, "oxideswarm")
+                .unwrap_err()
+                .exit_code(),
+            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+        );
+
+        // 5. Declared size > MAX_EXTRACTED_FILE_BYTES refused on header alone.
+        let mut big_tar =
+            make_raw_tar_header("oxideswarm", MAX_EXTRACTED_FILE_BYTES + 1, b'0').to_vec();
+        big_tar.resize(big_tar.len() + 1024, 0);
+        let big_p = dir.path().join("big.tar.gz");
+        std::fs::write(&big_p, gzip_bytes(&big_tar)).unwrap();
+        assert_eq!(
+            extract_verified_binary(&big_p, "big.tar.gz", &out_dir, "oxideswarm")
+                .unwrap_err()
+                .exit_code(),
+            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+        );
+
+        // 6. Entry count > MAX_ARCHIVE_ENTRIES refused.
+        let mut many_tar = Vec::new();
+        for i in 0..=MAX_ARCHIVE_ENTRIES {
+            let h = make_raw_tar_header(&format!("f{i}.txt"), 0, b'0');
+            many_tar.extend_from_slice(&h);
+        }
+        many_tar.resize(many_tar.len() + 1024, 0);
+        let many_p = dir.path().join("many.tar.gz");
+        std::fs::write(&many_p, gzip_bytes(&many_tar)).unwrap();
+        assert_eq!(
+            extract_verified_binary(&many_p, "many.tar.gz", &out_dir, "oxideswarm")
+                .unwrap_err()
+                .exit_code(),
+            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+        );
+
+        // 7. PAX extended header carrying path traversal is refused.
+        let pax_payload = b"19 path=../evil\n";
+        let mut pax_tar =
+            make_raw_tar_header("PaxHeader/oxideswarm", pax_payload.len() as u64, b'x').to_vec();
+        pax_tar.extend_from_slice(pax_payload);
+        pax_tar.resize(pax_tar.len() + (512 - pax_payload.len()), 0);
+        pax_tar.extend_from_slice(&make_raw_tar_header("oxideswarm", 0, b'0'));
+        pax_tar.resize(pax_tar.len() + 1024, 0);
+        let pax_p = dir.path().join("pax_bad.tar.gz");
+        std::fs::write(&pax_p, gzip_bytes(&pax_tar)).unwrap();
+        assert_eq!(
+            extract_verified_binary(&pax_p, "pax_bad.tar.gz", &out_dir, "oxideswarm")
+                .unwrap_err()
+                .exit_code(),
+            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+        );
+
+        // 8. Base-256 tar size parsing and invalid octal guard.
+        let b256 = [0x80u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x00];
+        assert_eq!(parse_tar_size(&b256).unwrap(), 256);
+        assert!(parse_tar_octal(b"999\0").is_err());
     }
 }

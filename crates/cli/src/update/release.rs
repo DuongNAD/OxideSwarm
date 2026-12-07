@@ -854,48 +854,389 @@ fn format_http_target(url: &Url) -> Result<(String, u16, String), UpdateError> {
 mod tests {
     use super::*;
 
+    async fn run_mock_http(
+        raw_response: &'static [u8],
+        max_bytes: usize,
+        missing_404_is_verify: bool,
+    ) -> Result<(Option<String>, Vec<u8>), UpdateError> {
+        let (client, mut server) = tokio::io::duplex(64 * 1024);
+        let writer = tokio::spawn(async move {
+            let mut req_sink = [0u8; 1024];
+            let _ = server.read(&mut req_sink).await;
+            let _ = server.write_all(raw_response).await;
+            let _ = server.shutdown().await;
+        });
+        let url = Url::parse("http://127.0.0.1:18080/test").unwrap();
+        let mut body = Vec::new();
+        let res = exchange_http(
+            client,
+            "GET /test HTTP/1.1\r\nHost: 127.0.0.1:18080\r\nConnection: close\r\n\r\n",
+            &url,
+            max_bytes,
+            missing_404_is_verify,
+            &mut |chunk| {
+                body.extend_from_slice(chunk);
+                Ok(())
+            },
+        )
+        .await;
+        let _ = writer.await;
+        res.map(|outcome| {
+            let redir = match outcome {
+                HopOutcome::Complete => None,
+                HopOutcome::Redirect(loc) => Some(loc),
+            };
+            (redir, body)
+        })
+    }
+
     #[test]
     fn semver_ordering_and_downgrade_detection() {
         let v047 = SemVer::parse("0.4.7").unwrap();
         let v048 = SemVer::parse("v0.4.8").unwrap();
         let v049_rc1 = SemVer::parse("0.4.9-rc.1").unwrap();
+        let v049_rc2 = SemVer::parse("0.4.9-rc.2").unwrap();
+        let v049_rc10 = SemVer::parse("0.4.9-rc.10").unwrap();
         let v049 = SemVer::parse("0.4.9").unwrap();
         assert!(v047 < v048);
         assert!(v048 < v049_rc1);
-        assert!(v049_rc1 < v049);
+        assert!(v049_rc1 < v049_rc2);
+        assert!(v049_rc2 < v049_rc10);
+        assert!(v049_rc10 < v049);
         assert_eq!(SemVer::parse("0.4.8+meta").unwrap(), v048);
+
+        // Numeric pre-release identifiers sort below alphanumeric identifiers (SemVer 2.0.0 §11).
+        let num_pre = SemVer::parse("1.0.0-1").unwrap();
+        let alpha_pre = SemVer::parse("1.0.0-alpha").unwrap();
+        let alpha_dot_1 = SemVer::parse("1.0.0-alpha.1").unwrap();
+        let beta_pre = SemVer::parse("1.0.0-beta").unwrap();
+        assert!(num_pre < alpha_pre);
+        assert!(alpha_pre < alpha_dot_1);
+        assert!(alpha_dot_1 < beta_pre);
+        assert_eq!(v049_rc10.normalized(), "0.4.9-rc.10");
+        assert_eq!(v048.normalized(), "0.4.8");
+    }
+
+    #[test]
+    fn semver_parse_rejects_malformed_versions() {
+        for bad in [
+            "",
+            "1.2",
+            "1.2.3.4",
+            "a.0.0",
+            "1.b.0",
+            "1.2.-1",
+            "1.2.3-",
+            "1.2.3-alpha..1",
+            "1.2.3-alpha_1",
+            "99999999999999999999999999999.0.0",
+        ] {
+            let err = SemVer::parse(bad).unwrap_err();
+            assert_eq!(
+                err.exit_code(),
+                crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE,
+                "expected Verify error for '{bad}'"
+            );
+        }
+    }
+
+    #[test]
+    fn is_loopback_host_only_matches_exact_loopback_literals() {
+        for ok in ["127.0.0.1", "::1", "[::1]", "localhost", "LOCALHOST"] {
+            assert!(is_loopback_host(ok), "expected loopback for '{ok}'");
+        }
+        for bad in [
+            "127.0.0.2",
+            "0.0.0.0",
+            "localhost.evil.example",
+            "127.0.0.1.evil.example",
+            "[::2]",
+            "api.github.com",
+        ] {
+            assert!(!is_loopback_host(bad), "expected non-loopback for '{bad}'");
+        }
     }
 
     #[test]
     fn policy_blocks_non_loopback_http_and_cross_host_redirects() {
         assert!(UpdateHttpPolicy::from_override(Some("http://example.com")).is_err());
+        assert!(UpdateHttpPolicy::from_override(Some("file:///etc/passwd")).is_err());
+        assert!(UpdateHttpPolicy::from_override(Some("ftp://github.com/a")).is_err());
+        assert!(UpdateHttpPolicy::from_override(Some("https://user:pass@github.com")).is_err());
+        assert!(UpdateHttpPolicy::from_override(Some("http://user@127.0.0.1:8080")).is_err());
+
         let p = UpdateHttpPolicy::from_override(None).unwrap();
+        assert!(!p.is_custom_base());
+        assert!(!p.is_loopback_base());
+        for host in ALLOWED_GITHUB_HOSTS {
+            let u = Url::parse(&format!("https://{host}/release/asset")).unwrap();
+            assert!(p.validate_url(&u, true).is_ok(), "allowlisted host {host}");
+        }
+        // Case-insensitive allowlist matching.
         assert!(p
             .validate_url(
-                &Url::parse("https://objects.githubusercontent.com/a").unwrap(),
+                &Url::parse("https://OBJECTS.GITHUBUSERCONTENT.COM/a").unwrap(),
                 true
             )
             .is_ok());
-        assert!(p
+        // Downgrade, lookalike host, and embedded credentials on redirect must fail.
+        for bad in [
+            "http://objects.githubusercontent.com/a",
+            "https://evil.example/a",
+            "https://github.com.evil.example/a",
+            "https://user:pass@objects.githubusercontent.com/a",
+        ] {
+            assert_eq!(
+                p.validate_url(&Url::parse(bad).unwrap(), true)
+                    .unwrap_err()
+                    .exit_code(),
+                crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE,
+                "expected refusal for '{bad}'"
+            );
+        }
+    }
+
+    #[test]
+    fn loopback_and_custom_https_policies_pin_origin_and_ports() {
+        let lp = UpdateHttpPolicy::from_override(Some("http://127.0.0.1:18080/")).unwrap();
+        assert!(lp.is_custom_base());
+        assert!(lp.is_loopback_base());
+        assert_eq!(
+            lp.release_endpoint(None),
+            "http://127.0.0.1:18080/releases/latest"
+        );
+        assert_eq!(
+            lp.release_endpoint(Some(&SemVer::parse("v0.4.9").unwrap())),
+            "http://127.0.0.1:18080/releases/tags/v0.4.9"
+        );
+        assert!(lp
             .validate_url(
-                &Url::parse("http://objects.githubusercontent.com/a").unwrap(),
+                &Url::parse("http://127.0.0.1:18080/assets/a").unwrap(),
+                false
+            )
+            .is_ok());
+        // Different port, different loopback spelling, scheme change, or external host must fail.
+        for bad in [
+            "http://127.0.0.1:18081/assets/a",
+            "http://localhost:18080/assets/a",
+            "https://127.0.0.1:18080/assets/a",
+            "https://github.com/DuongNAD/OxideSwarm",
+        ] {
+            assert_eq!(
+                lp.validate_url(&Url::parse(bad).unwrap(), false)
+                    .unwrap_err()
+                    .exit_code(),
+                crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE,
+                "loopback must refuse '{bad}'"
+            );
+        }
+
+        let mirror =
+            UpdateHttpPolicy::from_override(Some("https://mirror.internal.example:8443/ox"))
+                .unwrap();
+        assert!(mirror.is_custom_base());
+        assert!(!mirror.is_loopback_base());
+        assert!(mirror
+            .validate_url(
+                &Url::parse("https://mirror.internal.example:8443/ox/a").unwrap(),
+                true
+            )
+            .is_ok());
+        assert!(mirror
+            .validate_url(
+                &Url::parse("https://mirror.internal.example:9443/ox/a").unwrap(),
                 true
             )
             .is_err());
-        assert!(p
-            .validate_url(&Url::parse("https://evil.example/a").unwrap(), true)
+        assert!(mirror
+            .validate_url(
+                &Url::parse("http://mirror.internal.example:8443/ox/a").unwrap(),
+                true
+            )
             .is_err());
     }
 
     #[test]
-    fn asset_name_matches_target_and_gpu_flavour() {
+    fn asset_name_and_http_target_formatting() {
         assert_eq!(
             expected_asset_name("0.4.9", "aarch64-apple-darwin", true).unwrap(),
             "oxideswarm-0.4.9-aarch64-apple-darwin-gpu.tar.gz"
         );
         assert_eq!(
+            expected_asset_name("0.4.9", "x86_64-apple-darwin", false).unwrap(),
+            "oxideswarm-0.4.9-x86_64-apple-darwin.tar.gz"
+        );
+        assert_eq!(
+            expected_asset_name("0.4.9", "x86_64-unknown-linux-gnu", true).unwrap(),
+            "oxideswarm-0.4.9-x86_64-unknown-linux-gnu-gpu.tar.gz"
+        );
+        assert_eq!(
             expected_asset_name("0.4.9", "x86_64-pc-windows-msvc", false).unwrap(),
             "oxideswarm-0.4.9-x86_64-pc-windows-msvc.zip"
+        );
+        assert!(expected_asset_name("0.4.9", "riscv64gc-unknown-linux-gnu", false).is_err());
+        assert_eq!(
+            expected_exe_name("x86_64-pc-windows-msvc"),
+            "oxideswarm.exe"
+        );
+        assert_eq!(expected_exe_name("x86_64-unknown-linux-gnu"), "oxideswarm");
+
+        assert_eq!(
+            format_http_target(&Url::parse("http://[::1]:18080/x").unwrap()).unwrap(),
+            ("::1".to_string(), 18080, "[::1]:18080".to_string())
+        );
+        assert_eq!(
+            format_http_target(&Url::parse("https://[::1]/x").unwrap()).unwrap(),
+            ("::1".to_string(), 443, "[::1]".to_string())
+        );
+        assert_eq!(
+            format_http_target(&Url::parse("https://api.github.com/x").unwrap()).unwrap(),
+            (
+                "api.github.com".to_string(),
+                443,
+                "api.github.com".to_string()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn exchange_http_handles_redirects_status_codes_and_size_caps() {
+        // Redirect with Location returns HopOutcome::Redirect.
+        let (outcome, _) = run_mock_http(
+            b"HTTP/1.1 302 Found\r\nLocation: /next/asset.zip\r\nContent-Length: 0\r\n\r\n",
+            1024,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.as_deref(), Some("/next/asset.zip"));
+
+        // Redirect without Location fails with Verify exit 21.
+        let err = run_mock_http(
+            b"HTTP/1.1 301 Moved\r\nContent-Length: 0\r\n\r\n",
+            1024,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err.exit_code(),
+            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+        );
+
+        // 404 maps to Verify when missing_404_is_verify=true, Network when false.
+        let err_404_verify = run_mock_http(b"HTTP/1.1 404 Not Found\r\n\r\n", 1024, true)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err_404_verify.exit_code(),
+            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+        );
+        let err_404_net = run_mock_http(b"HTTP/1.1 404 Not Found\r\n\r\n", 1024, false)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err_404_net.exit_code(),
+            crate::update::UPDATE_NETWORK_ERROR_EXIT_CODE
+        );
+
+        // Content-Length above max_bytes or malformed fails with Verify.
+        let err_cl_big = run_mock_http(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5000\r\n\r\nhi",
+            100,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err_cl_big.exit_code(),
+            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+        );
+        let err_cl_bad = run_mock_http(
+            b"HTTP/1.1 200 OK\r\nContent-Length: notanumber\r\n\r\nhi",
+            100,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err_cl_bad.exit_code(),
+            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+        );
+
+        // Body exceeding max_bytes without Content-Length fails with Verify.
+        let err_body_big = run_mock_http(b"HTTP/1.1 200 OK\r\n\r\n0123456789abcdef", 8, false)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err_body_big.exit_code(),
+            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+        );
+
+        // Truncated Content-Length body fails with Network.
+        let err_trunc = run_mock_http(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n1234",
+            100,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err_trunc.exit_code(),
+            crate::update::UPDATE_NETWORK_ERROR_EXIT_CODE
+        );
+    }
+
+    #[tokio::test]
+    async fn exchange_http_chunked_encoding_reassembly_and_rejection() {
+        // Multi-chunk body with chunk extension reassembles cleanly.
+        let (outcome, body) = run_mock_http(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\n\r\n",
+            64,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, None);
+        assert_eq!(body, b"hello world");
+
+        // Chunk exceeding max_bytes fails with Verify exit 21.
+        let err_big = run_mock_http(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\na\r\n0123456789\r\n0\r\n\r\n",
+            8,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err_big.exit_code(),
+            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+        );
+
+        // Malformed hex chunk size fails with Network.
+        let err_hex = run_mock_http(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n",
+            64,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err_hex.exit_code(),
+            crate::update::UPDATE_NETWORK_ERROR_EXIT_CODE
+        );
+
+        // Missing CRLF trailer after chunk payload fails with Network.
+        let err_crlf = run_mock_http(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabcXX0\r\n\r\n",
+            64,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err_crlf.exit_code(),
+            crate::update::UPDATE_NETWORK_ERROR_EXIT_CODE
         );
     }
 }
