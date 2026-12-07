@@ -1636,16 +1636,14 @@ async fn handle_worker_disconnect_internal(
 mod tests {
     use super::*;
     use crate::blob_store::BlobStoreConfig;
-    use bytes::Bytes;
     use rusty_grid_core::blob::{BlobFile, BlobId, TaskInput, TreeManifest};
-    use rusty_grid_core::task::{TaskRequirements, TaskSpec, WorkspaceRef, WorkspaceSource};
+    use rusty_grid_core::task::{Bytes, TaskRequirements, TaskSpec, WorkspaceRef, WorkspaceSource};
     use std::collections::HashMap;
     use tokio::sync::{oneshot, RwLock};
 
     fn test_blob_store() -> (tempfile::TempDir, Arc<BlobStore>) {
         let dir = tempfile::tempdir().expect("tempdir for blob store");
-        let store =
-            Arc::new(BlobStore::open(&BlobStoreConfig::new(dir.path(), 4 << 20)).expect("open"));
+        let store = BlobStore::open(&BlobStoreConfig::new(dir.path(), 4 << 20)).expect("open");
         (dir, store)
     }
 
@@ -1664,7 +1662,7 @@ mod tests {
 
         // 2. Task with output patterns or input files fails closed when no blob store is configured.
         let mut with_out = base_task();
-        with_out.outputs = vec!["out.bin".into()];
+        with_out.output_globs = vec!["out.bin".into()];
         let err = admit_blob_task(None, &with_out).await.unwrap_err();
         assert!(err.contains(NO_BLOB_STORE), "{err}");
 
@@ -1688,10 +1686,7 @@ mod tests {
         let err = admit_blob_task(Some(&store), &missing_blob)
             .await
             .unwrap_err();
-        assert!(
-            err.contains("missing") || err.contains("not in"),
-            "unexpected error: {err}"
-        );
+        assert!(err.contains("not on the master"), "unexpected error: {err}");
         assert!(store.pinned_tasks().is_empty());
 
         // 5. Output-only task (no inputs) passes without pinning any input ids.
@@ -1761,25 +1756,28 @@ mod tests {
         let tid = TaskId::new();
 
         // Empty outputs -> Ok(None) even when no store exists.
-        let empty = TaskResult::success(wid, tid, 0, "", "", 1);
+        let empty = TaskResult::success(wid, tid, "", 1, false);
         assert!(pin_result_outputs(None, &empty).unwrap().is_none());
 
         // Outputs present without a blob store -> Err naming NO_BLOB_STORE.
         let present_id = store.put(b"artifact-1").await.unwrap();
-        let mut res_no_store = TaskResult::success(wid, tid, 0, "", "", 1);
+        let mut res_no_store = TaskResult::success(wid, tid, "", 1, false);
         res_no_store.outputs.push(BlobFile {
             path: "a.bin".into(),
             id: present_id,
             size: 10,
             executable: false,
         });
-        let err = pin_result_outputs(None, &res_no_store).unwrap_err();
+        let err = match pin_result_outputs(None, &res_no_store) {
+            Err(e) => e,
+            Ok(_) => panic!("expected missing-store error"),
+        };
         assert!(err.contains(NO_BLOB_STORE), "{err}");
 
         // Partial outputs (1 present, 1 missing) -> Err naming the missing file and count, with
         // no leaked pins.
         let missing_id = BlobId::of(b"not-uploaded-output");
-        let mut res_missing = TaskResult::success(wid, tid, 0, "", "", 1);
+        let mut res_missing = TaskResult::success(wid, tid, "", 1, false);
         res_missing.outputs.push(BlobFile {
             path: "present.bin".into(),
             id: present_id,
@@ -1792,13 +1790,16 @@ mod tests {
             size: 19,
             executable: false,
         });
-        let err = pin_result_outputs(Some(&store), &res_missing).unwrap_err();
+        let err = match pin_result_outputs(Some(&store), &res_missing) {
+            Err(e) => e,
+            Ok(_) => panic!("expected missing-output error"),
+        };
         assert!(err.contains("missing.bin"), "{err}");
         assert!(err.contains("1 of 2 outputs missing"), "{err}");
         assert_eq!(store.stats().pinned_blobs, 0);
 
         // All outputs present -> pinned until OutputPinGuard drops.
-        let mut res_ok = TaskResult::success(wid, tid, 0, "", "", 1);
+        let mut res_ok = TaskResult::success(wid, tid, "", 1, false);
         res_ok.outputs.push(BlobFile {
             path: "present.bin".into(),
             id: present_id,
@@ -1817,7 +1818,7 @@ mod tests {
     async fn blob_pipeline_upload_owner_and_worker_blob_service_paths() {
         // 1. serve_worker_blob_request refuses cleanly when blob service is absent.
         let (tx, mut rx) = mpsc::channel(4);
-        serve_worker_blob_request(None, &tx, 42, BlobRequest::Have { ids: vec![] }).await;
+        serve_worker_blob_request(None, &tx, 42, BlobRequest::Missing { ids: vec![] }).await;
         match rx.recv().await {
             Some(MasterMessage::BlobReply {
                 request_id: 42,
@@ -1857,11 +1858,21 @@ mod tests {
                         id: partial_id,
                         total_size: 10,
                         offset: 0,
-                        data: Bytes::from_static(b"01234"),
+                        data: Bytes::from(&b"01234"[..]),
                     },
                 )
                 .await;
-            assert!(matches!(reply, BlobReply::Ack { received: 5 }), "{reply:?}");
+            assert!(
+                matches!(
+                    reply,
+                    BlobReply::Written {
+                        received: 5,
+                        complete: false,
+                        ..
+                    }
+                ),
+                "{reply:?}"
+            );
             assert_eq!(
                 std::fs::read_dir(dir.path().join("tmp")).unwrap().count(),
                 1
@@ -1883,25 +1894,25 @@ mod tests {
             BlobRequest::Read {
                 id: partial_id,
                 offset: 0,
-                len: 10,
+                max_len: 10,
             },
         )
         .await;
         match reply_rx.recv().await {
             Some(MasterMessage::BlobReply {
                 request_id: 7,
-                reply: BlobReply::Failed { .. },
-            }) => {}
-            other => panic!("expected Failed reply for unstored blob, got {other:?}"),
+                reply: BlobReply::NotFound { id },
+            }) => assert_eq!(id, partial_id),
+            other => panic!("expected NotFound reply for unstored blob, got {other:?}"),
         }
 
         // 5. feature_announcement reflects blob store and session resume hold flags.
         let bare = feature_announcement(None, 0);
         assert!(!bare.contains("blobs"), "{bare}");
-        assert!(!bare.contains("session_resume"), "{bare}");
+        assert!(!bare.contains("session-resume"), "{bare}");
         let full = feature_announcement(Some(&store), 45);
         assert!(full.contains("blobs"), "{full}");
-        assert!(full.contains("session_resume=45"), "{full}");
+        assert!(full.contains("session-resume=45"), "{full}");
     }
 
     #[tokio::test]
@@ -1922,7 +1933,7 @@ mod tests {
         // Enqueue a task, attach one closed waiter and one live waiter, prune closed waiter.
         let task = base_task();
         let tid = task.id;
-        queue.enqueue(task).await.unwrap();
+        queue.submit(task).await.unwrap();
         assert!(terminal_result(&queue, &tid, None).await.is_none());
 
         let (closed_tx, closed_rx) = oneshot::channel();
@@ -1946,7 +1957,7 @@ mod tests {
         let res = live_rx.await.expect("live waiter resolved");
         assert_eq!(res.exit_code, 130);
         assert!(
-            res.error_message
+            res.error
                 .as_deref()
                 .unwrap_or("")
                 .contains("revoked submitter"),
