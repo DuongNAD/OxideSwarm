@@ -30,7 +30,7 @@ writing standard in [docs/README.md](README.md#writing-standard)).
 
 Use the two-step installer scripts (`scripts/install.sh` on macOS/Linux, `scripts/install.ps1` on
 Windows), download the archives by hand from the
-[Releases page](https://github.com/DuongNAD/OxideSwarm/releases) (the latest is `v0.4.7`), or
+[Releases page](https://github.com/DuongNAD/OxideSwarm/releases) (the latest is `v0.4.8`), or
 [build from source](#build-from-source).
 
 `scripts/install.sh` (bash 3.2 compatible) and `scripts/install.ps1` (Windows PowerShell) install
@@ -38,13 +38,13 @@ Windows), download the archives by hand from the
 service setup, no daemon start, and no edits to `~/.oxideswarm` / `%USERPROFILE%\.oxideswarm`):
 
 ```bash
-# macOS / Linux (defaults: --version 0.4.7, --dir "$HOME/.local/bin")
+# macOS / Linux (defaults: --version 0.4.8, --dir "$HOME/.local/bin")
 curl -fsSLO https://raw.githubusercontent.com/DuongNAD/OxideSwarm/master/scripts/install.sh
 bash install.sh [--version <VERSION>] [--dir <DIR>] [--gpu] [--dry-run]
 ```
 
 ```powershell
-# Windows (defaults: --version 0.4.7, --dir "$env:LOCALAPPDATA\OxideSwarm\bin")
+# Windows (defaults: --version 0.4.8, --dir "$env:LOCALAPPDATA\OxideSwarm\bin")
 Invoke-WebRequest -UseBasicParsing -Uri https://raw.githubusercontent.com/DuongNAD/OxideSwarm/master/scripts/install.ps1 -OutFile install.ps1
 powershell -ExecutionPolicy Bypass -File .\install.ps1 [--version <VERSION>] [--dir <DIR>] [--gpu] [--dry-run]
 # PowerShell flag names (-Version, -Dir, -Gpu, -DryRun, -Help) are also accepted.
@@ -70,21 +70,21 @@ installer scripts for that system under `scripts/`. `SHA256SUMS` lists every arc
 ```bash
 # macOS / Linux: verify, unpack, put the binaries on PATH (the file names below are an example)
 shasum -a 256 -c SHA256SUMS --ignore-missing      # Linux: sha256sum -c SHA256SUMS --ignore-missing
-gh attestation verify oxideswarm-0.4.7-aarch64-apple-darwin.tar.gz --repo DuongNAD/OxideSwarm   # build provenance, see below
-tar -xzf oxideswarm-0.4.7-aarch64-apple-darwin.tar.gz
+gh attestation verify oxideswarm-0.4.8-aarch64-apple-darwin.tar.gz --repo DuongNAD/OxideSwarm   # build provenance, see below
+tar -xzf oxideswarm-0.4.8-aarch64-apple-darwin.tar.gz
 # The binaries are not signed or notarized: a browser download is quarantined and Gatekeeper refuses to run it.
-xattr -dr com.apple.quarantine oxideswarm-0.4.7-aarch64-apple-darwin      # macOS only
-sudo install -m 755 oxideswarm-0.4.7-aarch64-apple-darwin/{oxideswarm,rusty-grid,ox-mode} /usr/local/bin/
+xattr -dr com.apple.quarantine oxideswarm-0.4.8-aarch64-apple-darwin      # macOS only
+sudo install -m 755 oxideswarm-0.4.8-aarch64-apple-darwin/{oxideswarm,rusty-grid,ox-mode} /usr/local/bin/
 oxideswarm --help
 ```
 
 ```powershell
 # Windows: compare the hash with the SHA256SUMS line, unpack, add the folder to PATH
-(Get-FileHash .\oxideswarm-0.4.7-x86_64-pc-windows-msvc.zip -Algorithm SHA256).Hash
-gh attestation verify .\oxideswarm-0.4.7-x86_64-pc-windows-msvc.zip --repo DuongNAD/OxideSwarm
-Expand-Archive .\oxideswarm-0.4.7-x86_64-pc-windows-msvc.zip -DestinationPath C:\oxideswarm
+(Get-FileHash .\oxideswarm-0.4.8-x86_64-pc-windows-msvc.zip -Algorithm SHA256).Hash
+gh attestation verify .\oxideswarm-0.4.8-x86_64-pc-windows-msvc.zip --repo DuongNAD/OxideSwarm
+Expand-Archive .\oxideswarm-0.4.8-x86_64-pc-windows-msvc.zip -DestinationPath C:\oxideswarm
 $user = [Environment]::GetEnvironmentVariable('Path', 'User')
-[Environment]::SetEnvironmentVariable('Path', "$user;C:\oxideswarm\oxideswarm-0.4.7-x86_64-pc-windows-msvc", 'User')   # then open a new terminal
+[Environment]::SetEnvironmentVariable('Path', "$user;C:\oxideswarm\oxideswarm-0.4.8-x86_64-pc-windows-msvc", 'User')   # then open a new terminal
 ```
 
 `gh attestation verify <ARCHIVE> --repo DuongNAD/OxideSwarm` ([GitHub CLI](https://cli.github.com/)) checks the
@@ -413,7 +413,7 @@ Each archive has a `-gpu` variant built with `--features gpu-wgpu`.
 
 ## Status and limits
 
-OxideSwarm `0.4.7` covers the user story above. What it does not do yet:
+OxideSwarm `0.4.8` covers the user story above. What it does not do yet:
 
 | Limit | Effect | Planned work |
 |---|---|---|
@@ -879,6 +879,7 @@ Note: Refusal strings sent back to the master use generic category reasons only 
 | `oxideswarm worker status` | `--control-socket <PATH>`, `--name <NAME>`, `--json` | Query the local `running`/`held`/`paused` state, generic `reason`, local limit `detail` (`ControlStatusSnapshot.detail`, printed as `detail=...`), pause deadline (`paused_until_epoch_ms`), active task count, configured limits, config path, and any control-server error over the local control endpoint (`crates/worker/src/control.rs`, `crates/cli/src/cli_app/worker.rs`, [design 0113](design/0113-contributor-controls.md) D2). Accepts `--name` / `--control-socket` before or after the subcommand; exits `0` on success or `1` on discovery, IPC, or `ControlResponse::Error` failures (also with `--json`, never `6`) |
 | `oxideswarm worker limits get` | `--control-socket <PATH>`, `--name <NAME>`, `--json` | Print the running local worker's active contributor limits configuration and resolved `config_path` (`crates/cli/src/cli_app/worker.rs`, [design 0113](design/0113-contributor-controls.md) D2). Exits `0` on success or `1` on discovery, IPC, or `ControlResponse::Error` failures (also with `--json`, never `6`) |
 | `oxideswarm worker limits set` | `<KEY> <VALUE>`, `--control-socket <PATH>`, `--name <NAME>`, `--json` | Validate a contributor limit key (case-insensitive; `-` normalized to `_`: `local_max_cpu_pct` `1..=100`, `hours` `[<day>[-<day>] ]HH:MM-HH:MM[; ...]` supporting comma-separated days and wrap-around ranges while rejecting trailing `;` per `HoursSchedule::parse`, `max_task_hours_per_day` in `(0, 24]`, `no_tasks_on_battery`, `no_tasks_on_metered`, `no_gpu_tasks`, `hold_ends_tasks`), clear optional keys with `none`\|`unset`\|`null`\|`""` (`no_gpu_tasks` and `hold_ends_tasks` accept booleans `true\|1\|yes\|on` / `false\|0\|no\|off` only), and atomically persist under `[worker]` in `--config` / `RUSTY_GRID_CONFIG` / `$OXIDESWARM_HOME/rusty-grid.toml` / `~/.oxideswarm/rusty-grid.toml` (mode `0600` on Unix; in-memory state rolls back if persistence fails; `crates/worker/src/control.rs`, `crates/cli/src/cli_app/worker.rs`). All seven keys take effect immediately on update (`ControlEvent::LimitsUpdated`), re-evaluated every `10 s` and on task completion. Exits `0` on success or `1` on validation, persistence, discovery, or IPC error (also with `--json`, never `6`) ([design 0113](design/0113-contributor-controls.md) D1/D2) |
+| `oxideswarm update` | `--check`, `--version <VERSION>`, `--yes`, `--rollback`, `--no-restart`, `--json` | Manually check for, cryptographically verify, and apply an OxideSwarm release update or roll back to `<exe>.previous` (`UPD-1`, [design 0118](design/0118-remote-update.md)). Never runs automatically and always refuses downgrades (`target < current`, even with `--version`). Verifies the compiled-in project ed25519 key over `SHA256SUMS.sig` first (fail-closed until configured per `Q109`/`Q111`), then streams and checks the archive SHA-256 (plus optional `gh attestation verify` on real GitHub), extracts safely in pure Rust (refusing `..`, absolute paths, symlinks, and oversized payloads), runs a `5 s` `<staged_exe> --version` smoke check, swaps atomically while keeping `<exe>.previous`, and restarts detected `launchd`/`systemd` services unless `--no-restart` is set. Exit codes: `0` (up to date / updated / rolled back), `1` (general error, declined prompt, non-TTY without `--yes`, or missing `.previous`), `2` (CLI parse error), `10` (`--check` found a newer release), `20` (network/DNS/connect/timeout/HTTP 5xx — safe offline fallback), `21` (signature/hash/downgrade/redirect/size-cap/archive verification failure — fail closed) |
 
 #### `agent-mesh` CLI Subcommands (`crates/agent_mesh`)
 | Subcommand | Flags | Description |
@@ -1111,6 +1112,8 @@ $$\text{CLI Flags} > \text{Environment Variables} > \text{Configuration File (\t
 | `OXIDESWARM_DOWNLOAD_BASE` | Install Scripts | Download base URL override for `scripts/install.sh` and `scripts/install.ps1` (default: `https://github.com/DuongNAD/OxideSwarm/releases/download`; [design 0059](design/0059-first-users.md)) |
 | `OXIDESWARM_USB_DOWNLOAD_BASE_URL` | USB Setup Kit (Tests) | Internal test override for the HTTPS release download base URL used by `oxideswarm usb create --download` (default: `https://github.com/DuongNAD/OxideSwarm/releases/download`; [design 0053](design/0053-usb-setup-kit.md)) |
 | `OXIDESWARM_USB_ONLINE_SUMS_URL` | USB Setup Kit (Tests) | Internal test override for the HTTPS `SHA256SUMS` verification URL used by `oxideswarm usb create` (`off` disables online verification; [design 0053](design/0053-usb-setup-kit.md)) |
+| `OXIDESWARM_UPDATE_BASE_URL` | Remote Update (`oxideswarm update`) | Override the GitHub Releases API base URL (default: `https://api.github.com/repos/DuongNAD/OxideSwarm`) for a private HTTPS mirror or loopback test server (`http://` permitted strictly on loopback `127.0.0.1`, `[::1]`, or `localhost`; [design 0118](design/0118-remote-update.md)) |
+| `OXIDESWARM_UPDATE_TEST_PUBKEY` | Remote Update (Tests) | Ephemeral 32-byte ed25519 verifying key (64-char hex or base64) accepted **only** when `OXIDESWARM_UPDATE_BASE_URL` targets loopback; refused with exit `21` for any non-loopback base URL ([design 0118](design/0118-remote-update.md)) |
 | `OXIDESWARM_TOOLS_LOCK` | USB Setup Kit | Override path to the SHA-256-pinned developer toolset lock file read by `packaging/usb/make_kit.sh --toolset` (default: `packaging/usb/tools.lock`; [design 0110](design/0110-tools-on-kit-machines.md)) |
 | `OXIDESWARM_TOOLS_CACHE` | USB Setup Kit | Local download cache directory for `packaging/usb/make_kit.sh --toolset` when `--tools-dir` is unset (default: `${XDG_CACHE_HOME:-$HOME/.cache}/oxideswarm/usb-tools`; [design 0110](design/0110-tools-on-kit-machines.md)) |
 | `OXIDESWARM_TOOLS_NOTICE_FILE` | USB Setup Kit | Explicit notice file copied into `<KIT>/tools/NOTICE.txt` by `packaging/usb/make_kit.sh --toolset` instead of generating default licence notices ([design 0110](design/0110-tools-on-kit-machines.md)) |

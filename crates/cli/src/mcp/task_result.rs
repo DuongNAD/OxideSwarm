@@ -70,20 +70,27 @@ pub(super) async fn tool_task_result(
             }
 
             let msg = ClientMessage::GetTaskResult { task_id };
-            let send_res = tokio::select! {
-                biased;
-                res = cancel_rx.changed(), if !cancel_closed => {
-                    if res.is_err() {
-                        cancel_closed = true;
-                        continue;
+            let send_res = {
+                let mut send_fut =
+                    std::pin::pin!(tokio::time::timeout_at(deadline, transport.send_msg(&msg)));
+                loop {
+                    tokio::select! {
+                        biased;
+                        res = cancel_rx.changed(), if !cancel_closed => {
+                            if res.is_err() {
+                                cancel_closed = true;
+                                continue;
+                            }
+                            if *cancel_rx.borrow() {
+                                ctx.aborted_by_cancel = true;
+                                return ToolCallResult::error(format!("Wait for task {task_id} cancelled"));
+                            }
+                        }
+                        res = &mut send_fut => {
+                            break res;
+                        }
                     }
-                    if *cancel_rx.borrow() {
-                        ctx.aborted_by_cancel = true;
-                        return ToolCallResult::error(format!("Wait for task {task_id} cancelled"));
-                    }
-                    continue;
                 }
-                res = tokio::time::timeout_at(deadline, transport.send_msg(&msg)) => res,
             };
             match send_res {
                 Ok(Ok(())) => {}
@@ -100,20 +107,29 @@ pub(super) async fn tool_task_result(
                 }
             }
 
-            let recv_res = tokio::select! {
-                biased;
-                res = cancel_rx.changed(), if !cancel_closed => {
-                    if res.is_err() {
-                        cancel_closed = true;
-                        continue;
+            let recv_res = {
+                let mut recv_fut = std::pin::pin!(tokio::time::timeout_at(
+                    deadline,
+                    transport.recv_msg::<ClientResponse>()
+                ));
+                loop {
+                    tokio::select! {
+                        biased;
+                        res = cancel_rx.changed(), if !cancel_closed => {
+                            if res.is_err() {
+                                cancel_closed = true;
+                                continue;
+                            }
+                            if *cancel_rx.borrow() {
+                                ctx.aborted_by_cancel = true;
+                                return ToolCallResult::error(format!("Wait for task {task_id} cancelled"));
+                            }
+                        }
+                        res = &mut recv_fut => {
+                            break res;
+                        }
                     }
-                    if *cancel_rx.borrow() {
-                        ctx.aborted_by_cancel = true;
-                        return ToolCallResult::error(format!("Wait for task {task_id} cancelled"));
-                    }
-                    continue;
                 }
-                res = tokio::time::timeout_at(deadline, transport.recv_msg::<ClientResponse>()) => res,
             };
 
             let resp = match recv_res {
@@ -145,20 +161,31 @@ pub(super) async fn tool_task_result(
                     task_id: tid,
                     status,
                     state_name,
+                    assigned_worker,
                     error,
-                    ..
                 })) => {
+                    if status.is_terminal() {
+                        return ToolCallResult::ok_json(&json!({
+                            "task_id": tid.to_string(),
+                            "status": format!("{:?}", status),
+                            "state": state_name,
+                            "assigned_worker": assigned_worker,
+                            "error": error,
+                            "timed_out": status == rusty_grid_core::task::TaskStatus::TimedOut,
+                        }));
+                    }
                     let now = tokio::time::Instant::now();
                     if now >= deadline {
                         return ToolCallResult::ok_json(&json!({
                             "task_id": tid.to_string(),
                             "status": format!("{:?}", status),
                             "state": state_name,
+                            "assigned_worker": assigned_worker,
                             "error": error,
                             "timed_out": true,
                         }));
                     }
-                    step += 1;
+                    step = step.saturating_add(1);
                     ctx.send_progress(step, None, format!("Task {task_id} state: {state_name}"));
                     let sleep_until = (now + Duration::from_millis(150)).min(deadline);
                     tokio::select! {
@@ -177,6 +204,7 @@ pub(super) async fn tool_task_result(
                                     "task_id": tid.to_string(),
                                     "status": format!("{:?}", status),
                                     "state": state_name,
+                                    "assigned_worker": assigned_worker,
                                     "error": error,
                                     "timed_out": true,
                                 }));
@@ -224,6 +252,117 @@ pub(super) async fn tool_task_result(
             Ok(ClientResponse::Error { message }) => ToolCallResult::error(message),
             Ok(other) => ToolCallResult::error(format!("Unexpected Master response: {other:?}")),
             Err(e) => ToolCallResult::error(e),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusty_grid_core::cluster_auth::{server_handshake, ClusterSecret};
+    use rusty_grid_core::protocol::{
+        EndpointRole, MessageTransport, PROTOCOL_VERSION_MIN_COMPATIBLE,
+    };
+    use rusty_grid_core::task::TaskStatus;
+
+    #[tokio::test]
+    async fn tool_task_result_wait_returns_immediately_on_terminal_status_info() {
+        let _env_guard = crate::test_env_lock::lock_read_async().await;
+        let secret = ClusterSecret::generate().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let expected_tid = TaskId::new();
+        let srv_secret = secret.clone();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut transport = MessageTransport::new(stream);
+            let session_key = server_handshake(&mut transport, &srv_secret).await.unwrap();
+            transport.enable_encryption(&session_key, EndpointRole::Server);
+
+            loop {
+                match transport.recv_msg::<ClientMessage>().await.unwrap() {
+                    Some(ClientMessage::Hello) => {
+                        transport
+                            .send_msg(&ClientResponse::Hello {
+                                min_compatible_version: PROTOCOL_VERSION_MIN_COMPATIBLE,
+                            })
+                            .await
+                            .unwrap();
+                    }
+                    Some(ClientMessage::GetTaskResult { task_id }) => {
+                        transport
+                            .send_msg(&ClientResponse::TaskStatusInfo {
+                                task_id,
+                                status: TaskStatus::Cancelled,
+                                state_name: "cancelled".to_string(),
+                                assigned_worker: None,
+                                error: Some("cancelled by user".to_string()),
+                            })
+                            .await
+                            .unwrap();
+                    }
+                    _ => break,
+                }
+            }
+        });
+
+        let state = McpState::new(addr.to_string(), Some(secret));
+        let mut ctx = ToolCallContext::default();
+        let args = json!({
+            "task_id": expected_tid.to_string(),
+            "wait": true,
+            "wait_secs": 30,
+        });
+
+        let res = tokio::time::timeout(
+            Duration::from_secs(3),
+            tool_task_result(&state, &args, &mut ctx),
+        )
+        .await
+        .expect("tool_task_result(wait=true) must return promptly on terminal TaskStatusInfo instead of polling until wait_secs");
+        server.abort();
+
+        assert!(!res.is_error, "unexpected error result: {res:?}");
+        let crate::mcp::ToolContent::Text { text } = &res.content[0];
+        let body: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(body["status"], "Cancelled");
+        assert_eq!(body["state"], "cancelled");
+        assert_eq!(body["timed_out"], false);
+        assert_eq!(body["error"], "cancelled by user");
+    }
+
+    #[tokio::test]
+    async fn test110_lock_read_async_excludes_concurrent_wire_codec_mutation() {
+        // Reproduces the CI race between a writer setting `RUSTY_GRID_WIRE_CODEC=xml` under
+        // `test_env_lock::lock_async()` and an MCP/client test resolving the wire codec under
+        // `test_env_lock::lock_read_async()` (`TEST-110`).
+        for _ in 0..20 {
+            let writer = tokio::spawn(async {
+                let _write = crate::test_env_lock::lock_async().await;
+                let _xml = crate::test_env_lock::ScopedEnvVar::set("RUSTY_GRID_WIRE_CODEC", "xml");
+                tokio::task::yield_now().await;
+            });
+            let reader_a = tokio::spawn(async {
+                let _read = crate::test_env_lock::lock_read_async().await;
+                let codec = crate::connect::resolve_client_wire_codec();
+                assert!(
+                    codec.is_ok(),
+                    "read-locked caller must never observe transient invalid RUSTY_GRID_WIRE_CODEC=xml: {codec:?}"
+                );
+            });
+            let reader_b = tokio::spawn(async {
+                let _read = crate::test_env_lock::lock_read_async().await;
+                let codec = crate::connect::resolve_client_wire_codec();
+                assert!(
+                    codec.is_ok(),
+                    "concurrent read-locked caller must never observe invalid RUSTY_GRID_WIRE_CODEC=xml: {codec:?}"
+                );
+            });
+            let (w, a, b) = tokio::join!(writer, reader_a, reader_b);
+            w.unwrap();
+            a.unwrap();
+            b.unwrap();
         }
     }
 }

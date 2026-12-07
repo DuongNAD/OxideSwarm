@@ -605,10 +605,6 @@ pub fn scan_workspace_source(
             prepared.skipped.push(format!("{} ({e})", path.display()));
             continue;
         }
-        if file_type.is_dir() {
-            seen_dirs.push(rel);
-            continue;
-        }
         if file_type.is_symlink() {
             let raw_target = match std::fs::read_link(path) {
                 Ok(t) => t,
@@ -636,6 +632,19 @@ pub fn scan_workspace_source(
                 continue;
             }
             symlinks.push((path.to_path_buf(), BlobSymlink { path: rel, target }));
+            continue;
+        }
+        #[cfg(windows)]
+        if let Ok(sym_meta) = std::fs::symlink_metadata(path) {
+            if is_link_or_reparse(&sym_meta) {
+                prepared
+                    .skipped
+                    .push(format!("{} (symbolic links are not sent)", path.display()));
+                continue;
+            }
+        }
+        if file_type.is_dir() {
+            seen_dirs.push(rel);
             continue;
         }
         if !file_type.is_file() {
@@ -1093,6 +1102,19 @@ fn validate_output_batch(outputs: &[BlobFile]) -> Result<(), String> {
     Ok(())
 }
 
+struct PartFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl Drop for PartFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// Downloads `outputs` into `dest_dir` (created if needed) and returns where each one went, in
 /// the same order.
 pub async fn download_outputs<C: BlobChannel>(
@@ -1130,6 +1152,12 @@ pub async fn download_outputs<C: BlobChannel>(
             .and_then(|n| n.to_str())
             .unwrap_or("output");
         let tmp = target.with_file_name(format!(".{name}.{}.part", uuid::Uuid::new_v4()));
+        // Declared before the open file handle so dropping this future on cancellation closes
+        // `file` first and then removes `.part` (required on Windows).
+        let mut part_guard = PartFileGuard {
+            path: tmp.clone(),
+            armed: true,
+        };
         let outcome = async {
             let mut opts = tokio::fs::OpenOptions::new();
             opts.write(true).create_new(true);
@@ -1139,17 +1167,23 @@ pub async fn download_outputs<C: BlobChannel>(
             }
             let mut file = opts.open(&tmp).await?;
             let bytes = download_blob(channel, output.id, Some(output.size), &mut file).await?;
+            file.sync_all().await?;
             drop(file);
             rusty_grid_worker::sandbox::set_permissions(
                 &tmp,
                 if output.executable { 0o755 } else { 0o644 },
             )?;
+            // Re-verify the destination chain immediately before rename so a mid-transfer
+            // symlink, reparse point, or directory swap cannot hijack the rename.
+            prepare_destination(dest_dir, &output.path).map_err(|e| {
+                BlobError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+            })?;
             tokio::fs::rename(&tmp, &target).await?;
             Ok::<u64, BlobError>(bytes)
         }
         .await;
-        if outcome.is_err() {
-            let _ = tokio::fs::remove_file(&tmp).await;
+        if outcome.is_ok() {
+            part_guard.armed = false;
         }
         outcome.map_err(|e| match e {
             BlobError::NotFound(id) => BlobError::Refused(format!(
@@ -1973,6 +2007,134 @@ mod tests {
         assert!(
             !out_prefix.join("sub").exists(),
             "conflicting output batch must not pre-create subdirectories before failing"
+        );
+    }
+
+    #[tokio::test]
+    async fn download_outputs_refuses_destination_swapped_during_transfer() {
+        struct SwapMidDownloadChannel {
+            payload: Vec<u8>,
+            target: PathBuf,
+            victim: PathBuf,
+        }
+        impl BlobChannel for SwapMidDownloadChannel {
+            async fn call(&self, request: BlobRequest) -> Result<BlobReply, BlobError> {
+                match request {
+                    BlobRequest::Read {
+                        id,
+                        offset,
+                        max_len,
+                    } => {
+                        #[cfg(unix)]
+                        {
+                            let _ = std::os::unix::fs::symlink(&self.victim, &self.target);
+                        }
+                        #[cfg(windows)]
+                        {
+                            let _ = std::process::Command::new("cmd")
+                                .args(["/C", "mklink", "/J"])
+                                .arg(&self.target)
+                                .arg(&self.victim)
+                                .status();
+                        }
+                        let start = offset as usize;
+                        let end = (start + max_len as usize).min(self.payload.len());
+                        Ok(BlobReply::Chunk {
+                            id,
+                            total_size: self.payload.len() as u64,
+                            offset,
+                            data: self.payload[start..end].to_vec().into(),
+                        })
+                    }
+                    other => panic!("unexpected blob request: {other:?}"),
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let dest_dir = dir.path().join("out");
+        let victim = dir.path().join("victim");
+        #[cfg(unix)]
+        std::fs::write(&victim, b"untouched").unwrap();
+        #[cfg(windows)]
+        std::fs::create_dir_all(&victim).unwrap();
+
+        let payload = b"downloaded-output".to_vec();
+        let output = BlobFile {
+            path: "result.txt".to_string(),
+            id: BlobId::of(&payload),
+            size: payload.len() as u64,
+            executable: false,
+        };
+        let channel = SwapMidDownloadChannel {
+            payload,
+            target: dest_dir.join("result.txt"),
+            victim: victim.clone(),
+        };
+        let err = download_outputs(&channel, &[output], &dest_dir)
+            .await
+            .expect_err("mid-transfer destination swap to symlink/reparse must be refused");
+        assert!(
+            err.contains("symbolic link") || err.contains("reparse") || err.contains("directory"),
+            "unexpected error: {err}"
+        );
+        // Ensure no stray .part temp files remain.
+        let leftover: Vec<_> = std::fs::read_dir(&dest_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".part"))
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "stray .part files left behind: {leftover:?}"
+        );
+        #[cfg(windows)]
+        let _ = std::fs::remove_dir(dest_dir.join("result.txt"));
+    }
+
+    #[tokio::test]
+    async fn download_outputs_cleans_up_part_file_when_cancelled_mid_transfer() {
+        struct HangingChannel {
+            entered: tokio::sync::Notify,
+        }
+        impl BlobChannel for HangingChannel {
+            async fn call(&self, _request: BlobRequest) -> Result<BlobReply, BlobError> {
+                self.entered.notify_one();
+                std::future::pending::<Result<BlobReply, BlobError>>().await
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let dest_dir = dir.path().join("out");
+        let output = BlobFile {
+            path: "hung.bin".to_string(),
+            id: BlobId::of(b"payload"),
+            size: 7,
+            executable: false,
+        };
+        let channel = HangingChannel {
+            entered: tokio::sync::Notify::new(),
+        };
+        {
+            let outputs = [output];
+            let fut = download_outputs(&channel, &outputs, &dest_dir);
+            tokio::pin!(fut);
+            tokio::select! {
+                _ = &mut fut => panic!("hanging channel must not finish"),
+                _ = channel.entered.notified() => {}
+            }
+            // Drop `fut` mid-transfer while the `.part` file is open.
+        }
+        let leftover: Vec<_> = std::fs::read_dir(&dest_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".part"))
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "dropping download_outputs mid-transfer must remove open .part files: {leftover:?}"
         );
     }
 }

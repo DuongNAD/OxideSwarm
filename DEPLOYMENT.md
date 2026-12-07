@@ -278,7 +278,7 @@ This app runs the **compute-grid worker** (not the agent-mesh node) in-process v
 
 ### 3.5 Upgrading a running grid (master and workers)
 `Task`, `TaskResult`, and message frames are encoded positionally with bincode. Workers, clients, and the master
-exchange `PROTOCOL_VERSION_CURRENT` (version 10 in releases `0.4.0` to `0.4.7`, 9 in `0.3.0`). **A master accepts one version back**
+exchange `PROTOCOL_VERSION_CURRENT` (version 10 in releases `0.4.0` to `0.4.8`, 9 in `0.3.0`). **A master accepts one version back**
 (`PROTOCOL_VERSION_MIN_COMPATIBLE == PROTOCOL_VERSION_CURRENT - 1`, the window of `docs/design/0083-one-version-window.md`):
 a `0.4.0` (protocol 10) master serves `0.3.0` (protocol 9) workers and clients, which keep working unchanged while you
 upgrade them one at a time; a task copy sent to a protocol 9 worker has no extension lists (an extension a worker must
@@ -326,6 +326,15 @@ during the handshake (the newer side reports that the master speaks another clus
 older one that the master does not support its version), and a refused worker retries at most every 30 s until
 both sides run the same release.
 The Agent Mesh hub in this guide uses its own JSON envelopes and is unaffected.
+
+#### Updating a machine (`oxideswarm update`, `UPD-1`)
+
+Starting in the `0.4.9` line ([docs/design/0118-remote-update.md](docs/design/0118-remote-update.md)), each machine can check for and apply verified releases manually with `oxideswarm update`:
+
+- **Check without modifying disk:** `oxideswarm update --check` (exits `0` if up to date, `10` if a newer release is available, `20` on offline/network errors, `21` on verification/downgrade errors).
+- **Apply a verified update:** `oxideswarm update` (or `--yes` non-interactively; `--version <X.Y.Z>` pins a higher version; downgrades are always refused). OxideSwarm verifies the ed25519 signature over `SHA256SUMS.sig` against its compiled-in project verifying key before downloading the archive, verifies the archive SHA-256 (and `gh attestation verify` when `gh` is available on real GitHub), runs a `<staged_exe> --version` smoke check, atomically replaces the binary while keeping `<exe>.previous`, and restarts detected `launchd`/`systemd` services unless `--no-restart` is passed.
+- **Roll back cleanly offline:** `oxideswarm update --rollback` restores `<exe>.previous` without network access.
+- **Rolling cluster order:** still upgrade the **master first**, then workers one by one (`oxideswarm worker pause`, swap, restart). Nothing updates automatically in the background.
 
 ---
 

@@ -80,6 +80,9 @@ pub const VERIFY_RATE_WINDOW_SECS: i64 = 3600;
 /// File name under `.oxideswarm/verify/` storing per-agent verify timestamps.
 pub const VERIFY_RATE_LIMIT_FILE: &str = "rate_limit.json";
 
+/// Defensive upper bound on `.oxideswarm/verify/rate_limit.json` size (1 MiB).
+const MAX_VERIFY_RATE_LEDGER_BYTES: u64 = 1024 * 1024;
+
 /// Environment variable overriding [`DEFAULT_MAX_VERIFIES_PER_HOUR`].
 pub const MAX_VERIFIES_PER_HOUR_ENV: &str = "OXIDESWARM_MAX_VERIFIES_PER_HOUR";
 
@@ -1281,7 +1284,7 @@ fn shard_matrix_cells(
         })
         .collect();
 
-    let mut out = Vec::with_capacity(cells.len() * count);
+    let mut out = Vec::with_capacity(cells.len().saturating_mul(count));
     let mut seq = 0usize;
     for cell in cells {
         let targets = spread_shards_swrr(count, &eligible, &cell.placement).unwrap_or_default();
@@ -1387,10 +1390,39 @@ fn cell_axis_val(cell: &MatrixCell, key: &str) -> Option<String> {
         .map(|(_, v)| v.clone())
 }
 
+fn is_link_or_reparse(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn write_atomic_new_file(tmp: &Path, body: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut f = opts.open(tmp)?;
+    f.write_all(body)?;
+    f.sync_all()
+}
+
 fn ensure_verify_dir(repo_dir: &Path) -> Result<PathBuf, String> {
     let dot_ox = repo_dir.join(".oxideswarm");
     match std::fs::symlink_metadata(&dot_ox) {
-        Ok(m) if m.file_type().is_symlink() => {
+        Ok(m) if is_link_or_reparse(&m) => {
             return Err(format!("refusing symlinked dir {}", dot_ox.display()));
         }
         Ok(m) if !m.is_dir() => {
@@ -1408,7 +1440,7 @@ fn ensure_verify_dir(repo_dir: &Path) -> Result<PathBuf, String> {
     }
     let dir = dot_ox.join("verify");
     match std::fs::symlink_metadata(&dir) {
-        Ok(m) if m.file_type().is_symlink() => {
+        Ok(m) if is_link_or_reparse(&m) => {
             return Err(format!("refusing symlinked verify dir {}", dir.display()));
         }
         Ok(m) if !m.is_dir() => {
@@ -1432,9 +1464,15 @@ fn write_verify_record(repo_dir: &Path, record: &VerifyRecord) -> Result<(), Str
     let safe_task = sanitize_record_filename(&record.task);
     let dest = dir.join(format!("{safe_task}.json"));
     if let Ok(meta) = std::fs::symlink_metadata(&dest) {
-        if meta.file_type().is_symlink() {
+        if is_link_or_reparse(&meta) {
             return Err(format!(
                 "refusing symlinked verify record {}",
+                dest.display()
+            ));
+        }
+        if meta.is_dir() {
+            return Err(format!(
+                "verify record destination {} exists and is a directory",
                 dest.display()
             ));
         }
@@ -1442,7 +1480,10 @@ fn write_verify_record(repo_dir: &Path, record: &VerifyRecord) -> Result<(), Str
     let tmp = dir.join(format!(".{safe_task}.json.tmp.{}", Uuid::new_v4()));
     let body = serde_json::to_string_pretty(record)
         .map_err(|e| format!("serialize verify record: {e}"))?;
-    std::fs::write(&tmp, body).map_err(|e| format!("write temp verify record: {e}"))?;
+    write_atomic_new_file(&tmp, body.as_bytes()).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("write temp verify record: {e}")
+    })?;
     std::fs::rename(&tmp, &dest).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         format!("replace verify record {}: {e}", dest.display())
@@ -1471,6 +1512,7 @@ pub fn check_and_record_verify_rate_at(
     max_per_hour: usize,
     now_utc: DateTime<Utc>,
 ) -> Result<VerifyRateStatus, String> {
+    use std::io::Read;
     if max_per_hour == 0 {
         return Err("max_verifies_per_hour must be at least 1".to_string());
     }
@@ -1484,15 +1526,43 @@ pub fn check_and_record_verify_rate_at(
     let dir = ensure_verify_dir(repo_dir)?;
     let path = dir.join(VERIFY_RATE_LIMIT_FILE);
     let mut ledger = match std::fs::symlink_metadata(&path) {
-        Ok(m) if m.file_type().is_symlink() => {
+        Ok(m) if is_link_or_reparse(&m) => {
             return Err(format!(
                 "refusing symlinked verify rate ledger {}",
                 path.display()
             ));
         }
+        Ok(m) if !m.is_file() => {
+            return Err(format!(
+                "verify rate ledger {} is not a regular file",
+                path.display()
+            ));
+        }
+        Ok(m) if m.len() > MAX_VERIFY_RATE_LEDGER_BYTES => {
+            return Err(format!(
+                "verify rate ledger {} exceeds maximum size limit of {MAX_VERIFY_RATE_LEDGER_BYTES} bytes",
+                path.display()
+            ));
+        }
         Ok(_) => {
-            let raw = std::fs::read_to_string(&path)
+            let file = std::fs::File::open(&path)
                 .map_err(|e| format!("read verify rate ledger {}: {e}", path.display()))?;
+            let mut buf = Vec::new();
+            file.take(MAX_VERIFY_RATE_LEDGER_BYTES.saturating_add(1))
+                .read_to_end(&mut buf)
+                .map_err(|e| format!("read verify rate ledger {}: {e}", path.display()))?;
+            if (buf.len() as u64) > MAX_VERIFY_RATE_LEDGER_BYTES {
+                return Err(format!(
+                    "verify rate ledger {} exceeds maximum size limit of {MAX_VERIFY_RATE_LEDGER_BYTES} bytes",
+                    path.display()
+                ));
+            }
+            let raw = String::from_utf8(buf).map_err(|e| {
+                format!(
+                    "verify rate ledger {} is not valid UTF-8: {e}",
+                    path.display()
+                )
+            })?;
             serde_json::from_str::<VerifyRateLedger>(&raw).unwrap_or_default()
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => VerifyRateLedger::default(),
@@ -1505,7 +1575,7 @@ pub fn check_and_record_verify_rate_at(
     };
 
     let now_ts = now_utc.timestamp();
-    let cutoff = now_ts - VERIFY_RATE_WINDOW_SECS;
+    let cutoff = now_ts.saturating_sub(VERIFY_RATE_WINDOW_SECS);
     for timestamps in ledger.agents.values_mut() {
         timestamps.retain(|&ts| ts > cutoff && ts <= now_ts);
     }
@@ -1514,7 +1584,10 @@ pub fn check_and_record_verify_rate_at(
     let entries = ledger.agents.entry(agent.to_string()).or_default();
     if entries.len() >= max_per_hour {
         let oldest = *entries.iter().min().unwrap_or(&now_ts);
-        let retry_secs = (oldest + VERIFY_RATE_WINDOW_SECS - now_ts).max(1);
+        let retry_secs = oldest
+            .saturating_add(VERIFY_RATE_WINDOW_SECS)
+            .saturating_sub(now_ts)
+            .max(1);
         return Err(format!(
             "verify rate limit exceeded for agent '{agent}' ({}/{} in the last hour); retry in {retry_secs}s",
             entries.len(),
@@ -1527,7 +1600,10 @@ pub fn check_and_record_verify_rate_at(
     let tmp = dir.join(format!(".rate_limit.json.tmp.{}", Uuid::new_v4()));
     let body = serde_json::to_string_pretty(&ledger)
         .map_err(|e| format!("serialize verify rate ledger: {e}"))?;
-    std::fs::write(&tmp, body).map_err(|e| format!("write temp rate ledger: {e}"))?;
+    write_atomic_new_file(&tmp, body.as_bytes()).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("write temp rate ledger: {e}")
+    })?;
     std::fs::rename(&tmp, &path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         format!("replace verify rate ledger {}: {e}", path.display())
@@ -2088,9 +2164,18 @@ pub async fn run_verify_gate_with_options_cancellable(
     }
 
     if any_placeable {
-        let conn = BlobConnection::connect(master_addr, secret.as_ref())
-            .await
-            .map_err(|e| format!("Failed to connect for workspace upload: {e}"))?;
+        let connect_timeout = timeout
+            .min(Duration::from_secs(30))
+            .max(Duration::from_secs(1));
+        let conn = tokio::time::timeout(
+            connect_timeout,
+            BlobConnection::connect(master_addr, secret.as_ref()),
+        )
+        .await
+        .map_err(|_| {
+            format!("Timed out connecting to Master at {master_addr} for workspace upload")
+        })?
+        .map_err(|e| format!("Failed to connect for workspace upload: {e}"))?;
         let up_res = upload_inputs(&conn, &scan.prepared).await;
         conn.close().await;
         up_res.map_err(|e| format!("Failed uploading workspace blobs: {e}"))?;
@@ -3013,6 +3098,56 @@ boom expected true
         assert_eq!(
             parse_porcelain_z_paths(raw),
             vec!["dir/\u{e9}.txt".to_string(), "src/a b.rs".to_string()]
+        );
+    }
+
+    #[test]
+    fn verify_rate_ledger_and_record_reject_oversized_and_directory_targets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let verify_dir = tmp.path().join(".oxideswarm").join("verify");
+        std::fs::create_dir_all(&verify_dir).unwrap();
+
+        // 1. Oversized rate_limit.json (> 1 MiB) must be refused instead of reading unboundedly.
+        let oversized = vec![b' '; 1024 * 1024 + 64];
+        std::fs::write(verify_dir.join(VERIFY_RATE_LIMIT_FILE), &oversized).unwrap();
+        let err = check_and_record_verify_rate_at(tmp.path(), "agent-a", 5, Utc::now())
+            .expect_err("oversized rate_limit.json must be rejected");
+        assert!(
+            err.contains("limit") || err.contains("too large") || err.contains("exceeds"),
+            "unexpected oversized ledger error: {err}"
+        );
+
+        // 2. Directory at rate_limit.json must be refused cleanly.
+        std::fs::remove_file(verify_dir.join(VERIFY_RATE_LIMIT_FILE)).unwrap();
+        std::fs::create_dir(verify_dir.join(VERIFY_RATE_LIMIT_FILE)).unwrap();
+        let err_dir = check_and_record_verify_rate_at(tmp.path(), "agent-a", 5, Utc::now())
+            .expect_err("directory at rate_limit.json must be rejected");
+        assert!(
+            err_dir.contains("not a regular file") || err_dir.contains("directory"),
+            "unexpected dir ledger error: {err_dir}"
+        );
+
+        // 3. Directory at <task>.json must be rejected by write_verify_record before writing temp.
+        std::fs::create_dir(verify_dir.join("T-DIR.json")).unwrap();
+        let rec = VerifyRecord {
+            task: "T-DIR".to_string(),
+            commit: "abc1234".to_string(),
+            base: None,
+            ok: true,
+            blocked: false,
+            timestamp_utc: Utc::now().to_rfc3339(),
+            first_fingerprint: None,
+            cells: Vec::new(),
+            partial: false,
+            skipped_profiles: Vec::new(),
+            reason: None,
+            plan_source: "base".to_string(),
+        };
+        let err_rec = write_verify_record(tmp.path(), &rec)
+            .expect_err("directory at verify record destination must be rejected");
+        assert!(
+            err_rec.contains("directory") || err_rec.contains("not a regular file"),
+            "unexpected dir record error: {err_rec}"
         );
     }
 }

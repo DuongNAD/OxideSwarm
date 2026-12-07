@@ -9,9 +9,14 @@ use rusty_grid_core::task::TaskId;
 
 use crate::config::{resolve_string, ConfigFile, SecretSection, CLIENT_MASTER_ENV_VARS};
 use crate::connect::{connect_master, report_master_failure, DEFAULT_MASTER_ADDR};
+use crate::members_cmd::sanitize_terminal_text;
 use crate::secret_cmd::{client_secret, peer_insecure, SecretOpts};
 
 use super::{exchange, resolve_relay_url, CancelArgs, ResultArgs, StatusArgs, WorkersArgs};
+
+const BLOB_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const BLOB_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+const TRANSPORT_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(super) async fn run_status(
     args: StatusArgs,
@@ -72,10 +77,10 @@ async fn run_status_inner(
     };
     let had_secret = secret.is_some();
 
-    if let Some(task_uuid) = args.task_id {
+    let code = if let Some(task_uuid) = args.task_id {
         let task_id = TaskId(task_uuid);
         let msg = ClientMessage::GetTaskStatus { task_id };
-        let response = match exchange(
+        match exchange(
             &mut transport,
             &master_addr,
             had_secret,
@@ -84,17 +89,14 @@ async fn run_status_inner(
         )
         .await
         {
-            Ok(response) => response,
-            Err(code) => return code,
-        };
-        match response {
-            ClientResponse::TaskStatusInfo {
+            Err(code) => code,
+            Ok(ClientResponse::TaskStatusInfo {
                 task_id,
                 status,
                 state_name,
                 assigned_worker,
                 error,
-            } => {
+            }) => {
                 if args.json {
                     println!(
                         "{}",
@@ -109,28 +111,28 @@ async fn run_status_inner(
                 } else {
                     println!("Task ID:        {task_id}");
                     println!("Status:         {:?}", status);
-                    println!("State:          {state_name}");
+                    println!("State:          {}", sanitize_terminal_text(&state_name));
                     if let Some(w) = assigned_worker {
                         println!("Worker:         {w}");
                     }
                     if let Some(err) = error {
-                        println!("Error:          {err}");
+                        println!("Error:          {}", sanitize_terminal_text(&err));
                     }
                 }
                 ExitCode::SUCCESS
             }
-            ClientResponse::Error { message } => {
-                eprintln!("Error: {message}");
+            Ok(ClientResponse::Error { message }) => {
+                eprintln!("Error: {}", sanitize_terminal_text(&message));
                 ExitCode::FAILURE
             }
-            other => {
+            Ok(other) => {
                 eprintln!("Unexpected response: {other:?}");
                 ExitCode::FAILURE
             }
         }
     } else if args.workers {
         let msg = ClientMessage::ListWorkers;
-        let response = match exchange(
+        match exchange(
             &mut transport,
             &master_addr,
             had_secret,
@@ -139,17 +141,15 @@ async fn run_status_inner(
         )
         .await
         {
-            Ok(response) => response,
-            Err(code) => return code,
-        };
-        match response {
-            ClientResponse::WorkerList { workers } => {
+            Err(code) => code,
+            Ok(ClientResponse::WorkerList { workers }) => {
                 if args.json {
                     let enriched_workers: Vec<serde_json::Value> =
                         workers.iter().map(enrich_listed_worker_json).collect();
                     println!(
                         "{}",
-                        serde_json::to_string_pretty(&enriched_workers).unwrap()
+                        serde_json::to_string_pretty(&enriched_workers)
+                            .unwrap_or_else(|_| "[]".to_string())
                     );
                 } else {
                     let connected = workers.iter().filter(|w| worker_is_connected(w)).count();
@@ -160,15 +160,17 @@ async fn run_status_inner(
                     );
                     for w in &workers {
                         let state = match worker_state(w) {
-                            Some(state) if state != "connected" => format!(" [{state}]"),
+                            Some(state) if state != "connected" => {
+                                format!(" [{}]", sanitize_terminal_text(state))
+                            }
                             _ => String::new(),
                         };
                         let speed_suffix = parse_worker_speed_str(w)
-                            .map(|s| format!(", Speed: {s}x"))
+                            .map(|s| format!(", Speed: {}x", sanitize_terminal_text(s)))
                             .unwrap_or_default();
                         println!(
                             "- Worker [{}] (Cores: {}, RAM: {}MB, GPU: {}, Simulated: {}{}){}",
-                            w.name,
+                            sanitize_terminal_text(&w.name),
                             w.cpu_cores,
                             w.ram_mb,
                             w.has_gpu,
@@ -177,20 +179,20 @@ async fn run_status_inner(
                             state,
                         );
                         if let Some(link) = parse_worker_link(w) {
-                            println!("  └─ {}", link);
+                            println!("  └─ {}", sanitize_terminal_text(&link));
                         }
                     }
                 }
                 ExitCode::SUCCESS
             }
-            other => {
+            Ok(other) => {
                 eprintln!("Unexpected response: {other:?}");
                 ExitCode::FAILURE
             }
         }
     } else {
         let msg = ClientMessage::ClusterStatus;
-        let response = match exchange(
+        match exchange(
             &mut transport,
             &master_addr,
             had_secret,
@@ -199,11 +201,8 @@ async fn run_status_inner(
         )
         .await
         {
-            Ok(response) => response,
-            Err(code) => return code,
-        };
-        match response {
-            ClientResponse::ClusterStatus {
+            Err(code) => code,
+            Ok(ClientResponse::ClusterStatus {
                 total_tasks,
                 pending_tasks,
                 running_tasks,
@@ -213,7 +212,7 @@ async fn run_status_inner(
                 max_active_bytes,
                 store_error,
                 workers,
-            } => {
+            }) => {
                 if args.json {
                     let enriched_workers: Vec<serde_json::Value> =
                         workers.iter().map(enrich_listed_worker_json).collect();
@@ -254,33 +253,39 @@ async fn run_status_inner(
                     if let Some(ref err) = store_error {
                         println!(
                             "Task Store Error: {} (durability is gone until restart)",
-                            err
+                            sanitize_terminal_text(err)
                         );
                     }
                     if !workers.is_empty() {
                         println!("\nWorkers:");
                         for w in &workers {
                             let speed_suffix = parse_worker_speed_str(w)
-                                .map(|s| format!(", Speed: {s}x"))
+                                .map(|s| format!(", Speed: {}x", sanitize_terminal_text(s)))
                                 .unwrap_or_default();
                             println!(
                                 "  • [{}] (Cores: {}, RAM: {}MB, GPU: {}{})",
-                                w.name, w.cpu_cores, w.ram_mb, w.has_gpu, speed_suffix
+                                sanitize_terminal_text(&w.name),
+                                w.cpu_cores,
+                                w.ram_mb,
+                                w.has_gpu,
+                                speed_suffix
                             );
                             if let Some(link) = parse_worker_link(w) {
-                                println!("    └─ {}", link);
+                                println!("    └─ {}", sanitize_terminal_text(&link));
                             }
                         }
                     }
                 }
                 ExitCode::SUCCESS
             }
-            other => {
+            Ok(other) => {
                 eprintln!("Unexpected response: {other:?}");
                 ExitCode::FAILURE
             }
         }
-    }
+    };
+    let _ = tokio::time::timeout(TRANSPORT_CLOSE_TIMEOUT, transport.close()).await;
+    code
 }
 
 pub async fn run_cancel(
@@ -343,7 +348,7 @@ async fn run_cancel_inner(
     let had_secret = secret.is_some();
     let task_id = TaskId(args.task_id);
     let msg = ClientMessage::CancelTask { task_id };
-    let response = match exchange(
+    let code = match exchange(
         &mut transport,
         &master_addr,
         had_secret,
@@ -352,12 +357,8 @@ async fn run_cancel_inner(
     )
     .await
     {
-        Ok(response) => response,
-        Err(code) => return code,
-    };
-
-    match response {
-        ClientResponse::TaskCancelled { task_id, success } => {
+        Err(code) => code,
+        Ok(ClientResponse::TaskCancelled { task_id, success }) => {
             if args.json {
                 println!(
                     "{}",
@@ -377,19 +378,21 @@ async fn run_cancel_inner(
                 ExitCode::FAILURE
             }
         }
-        ClientResponse::Error { message } => {
+        Ok(ClientResponse::Error { message }) => {
             if args.json {
                 println!("{}", serde_json::json!({ "error": message }));
             } else {
-                eprintln!("Error: {message}");
+                eprintln!("Error: {}", sanitize_terminal_text(&message));
             }
             ExitCode::FAILURE
         }
-        other => {
+        Ok(other) => {
             eprintln!("Unexpected response: {other:?}");
             ExitCode::FAILURE
         }
-    }
+    };
+    let _ = tokio::time::timeout(TRANSPORT_CLOSE_TIMEOUT, transport.close()).await;
+    code
 }
 
 pub async fn run_result(
@@ -453,7 +456,7 @@ async fn run_result_inner(
     let task_id = TaskId(args.task_id);
     let msg = ClientMessage::GetTaskResult { task_id };
 
-    loop {
+    let code = loop {
         let response = match exchange(
             &mut transport,
             &master_addr,
@@ -464,7 +467,7 @@ async fn run_result_inner(
         .await
         {
             Ok(response) => response,
-            Err(code) => return code,
+            Err(code) => break code,
         };
 
         match response {
@@ -474,22 +477,38 @@ async fn run_result_inner(
                 let saved_outputs = if result.outputs.is_empty() {
                     None
                 } else {
-                    let downloaded =
-                        match crate::blobs::BlobConnection::connect(&master_addr, secret.as_ref())
-                            .await
-                        {
-                            Ok(connection) => {
-                                let res = crate::blobs::download_outputs(
+                    let downloaded = match tokio::time::timeout(
+                        BLOB_CONNECT_TIMEOUT,
+                        crate::blobs::BlobConnection::connect(&master_addr, secret.as_ref()),
+                    )
+                    .await
+                    {
+                        Ok(Ok(connection)) => {
+                            let res = match tokio::time::timeout(
+                                BLOB_DOWNLOAD_TIMEOUT,
+                                crate::blobs::download_outputs(
                                     &connection,
                                     &result.outputs,
                                     output_dir,
-                                )
-                                .await;
-                                connection.close().await;
-                                res
-                            }
-                            Err(e) => Err(e.to_string()),
-                        };
+                                ),
+                            )
+                            .await
+                            {
+                                Ok(r) => r,
+                                Err(_) => Err(format!(
+                                    "timed out downloading output files after {}s",
+                                    BLOB_DOWNLOAD_TIMEOUT.as_secs()
+                                )),
+                            };
+                            connection.close().await;
+                            res
+                        }
+                        Ok(Err(e)) => Err(e.to_string()),
+                        Err(_) => Err(format!(
+                            "timed out connecting to Master for output download after {}s",
+                            BLOB_CONNECT_TIMEOUT.as_secs()
+                        )),
+                    };
                     match downloaded {
                         Ok(saved) => Some(saved),
                         Err(e) => {
@@ -534,7 +553,10 @@ async fn run_result_inner(
                             obj.insert("output_download_error".to_string(), serde_json::json!(err));
                         }
                     }
-                    println!("{}", serde_json::to_string_pretty(&value).unwrap());
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string())
+                    );
                 } else {
                     if result.is_success() {
                         println!("Task {task_id} completed successfully.");
@@ -557,7 +579,7 @@ async fn run_result_inner(
                         for (artifact, path) in result.artifacts.iter().zip(saved.iter()) {
                             println!(
                                 "  - {} ({} bytes, sha256: {}) -> {}",
-                                artifact.path,
+                                sanitize_terminal_text(&artifact.path),
                                 artifact.size,
                                 artifact.sha256_hex(),
                                 path.display()
@@ -573,7 +595,7 @@ async fn run_result_inner(
                         for (output, path) in result.outputs.iter().zip(saved.iter()) {
                             println!(
                                 "  - {} ({} bytes, blake3: {}) -> {}",
-                                output.path,
+                                sanitize_terminal_text(&output.path),
                                 output.size,
                                 output.id.short(),
                                 path.display()
@@ -587,18 +609,24 @@ async fn run_result_inner(
                         eprintln!("Stderr:\n{}", result.stderr_str().trim());
                     }
                     if let Some(ref err) = result.error {
-                        eprintln!("Error: {err}");
+                        eprintln!("Error: {}", sanitize_terminal_text(err));
                     }
                 }
                 if let Some(err) = output_download_error {
-                    eprintln!("Downloading the output files failed: {err}");
-                    return ExitCode::FAILURE;
+                    eprintln!(
+                        "Downloading the output files failed: {}",
+                        sanitize_terminal_text(&err)
+                    );
+                    break ExitCode::FAILURE;
                 }
                 if let Some(err) = artifact_save_error {
-                    eprintln!("Failed to save output artifacts: {err}");
-                    return ExitCode::FAILURE;
+                    eprintln!(
+                        "Failed to save output artifacts: {}",
+                        sanitize_terminal_text(&err)
+                    );
+                    break ExitCode::FAILURE;
                 }
-                return if result.is_success() {
+                break if result.is_success() {
                     ExitCode::SUCCESS
                 } else {
                     let code = u8::try_from(result.exit_code.clamp(1, 255)).unwrap_or(1);
@@ -612,12 +640,7 @@ async fn run_result_inner(
                 assigned_worker,
                 error,
             } => {
-                let is_terminal = matches!(
-                    status,
-                    rusty_grid_core::TaskStatus::Completed
-                        | rusty_grid_core::TaskStatus::Failed
-                        | rusty_grid_core::TaskStatus::Cancelled
-                );
+                let is_terminal = status.is_terminal();
                 if args.wait && !is_terminal {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     continue;
@@ -636,15 +659,15 @@ async fn run_result_inner(
                 } else {
                     println!("Task ID:        {task_id}");
                     println!("Status:         {:?}", status);
-                    println!("State:          {state_name}");
+                    println!("State:          {}", sanitize_terminal_text(&state_name));
                     if let Some(w) = assigned_worker {
                         println!("Worker:         {w}");
                     }
                     if let Some(err) = error {
-                        eprintln!("Error:          {err}");
+                        eprintln!("Error:          {}", sanitize_terminal_text(&err));
                     }
                 }
-                return if status == rusty_grid_core::TaskStatus::Completed {
+                break if status == rusty_grid_core::TaskStatus::Completed {
                     ExitCode::SUCCESS
                 } else if !is_terminal {
                     ExitCode::from(3)
@@ -656,16 +679,18 @@ async fn run_result_inner(
                 if args.json {
                     println!("{}", serde_json::json!({ "error": message }));
                 } else {
-                    eprintln!("Error: {message}");
+                    eprintln!("Error: {}", sanitize_terminal_text(&message));
                 }
-                return ExitCode::FAILURE;
+                break ExitCode::FAILURE;
             }
             other => {
                 eprintln!("Unexpected response: {other:?}");
-                return ExitCode::FAILURE;
+                break ExitCode::FAILURE;
             }
         }
-    }
+    };
+    let _ = tokio::time::timeout(TRANSPORT_CLOSE_TIMEOUT, transport.close()).await;
+    code
 }
 
 /// The `state:` tag the master adds to each worker in `ListWorkers` and `ClusterStatus`
@@ -742,4 +767,81 @@ pub(super) async fn run_workers(
         insecure: args.insecure,
     };
     run_status(status_args, config_file, secret_opts).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusty_grid_core::cluster_auth::{server_handshake, ClusterSecret};
+    use rusty_grid_core::protocol::{
+        EndpointRole, MessageTransport, PROTOCOL_VERSION_MIN_COMPATIBLE,
+    };
+    use rusty_grid_core::TaskStatus;
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn run_result_wait_stops_promptly_on_timed_out_terminal_status() {
+        let secret = ClusterSecret::generate().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let secret_file = dir.path().join("cluster.secret");
+        secret.save_file(&secret_file, true).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_secret = secret.clone();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut transport = MessageTransport::new(stream);
+            let session_key = server_handshake(&mut transport, &srv_secret).await.unwrap();
+            transport.enable_encryption(&session_key, EndpointRole::Server);
+
+            while let Ok(Some(msg)) = transport.recv_msg::<ClientMessage>().await {
+                match msg {
+                    ClientMessage::Hello => {
+                        let _ = transport
+                            .send_msg(&ClientResponse::Hello {
+                                min_compatible_version: PROTOCOL_VERSION_MIN_COMPATIBLE,
+                            })
+                            .await;
+                    }
+                    ClientMessage::GetTaskResult { task_id } => {
+                        let _ = transport
+                            .send_msg(&ClientResponse::TaskStatusInfo {
+                                task_id,
+                                status: TaskStatus::TimedOut,
+                                state_name: "timed_out".to_string(),
+                                assigned_worker: None,
+                                error: Some("task exceeded timeout".to_string()),
+                            })
+                            .await;
+                    }
+                    _ => break,
+                }
+            }
+        });
+
+        let args = ResultArgs {
+            task_id: Uuid::new_v4(),
+            master: Some(addr.to_string()),
+            relay_url: None,
+            wait: true,
+            json: true,
+            output_dir: None,
+            insecure: false,
+        };
+        let secret_opts = SecretOpts {
+            value: None,
+            file: Some(secret_file),
+        };
+
+        let code = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_result(args, None, secret_opts),
+        )
+        .await
+        .expect("run_result --wait must exit promptly on TaskStatus::TimedOut instead of polling forever");
+        server.abort();
+        assert_eq!(code, ExitCode::FAILURE);
+    }
 }

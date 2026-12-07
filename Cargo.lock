@@ -80,7 +80,7 @@ dependencies = [
 
 [[package]]
 name = "agent_mesh"
-version = "0.4.7"
+version = "0.4.8"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -2888,7 +2888,7 @@ dependencies = [
 
 [[package]]
 name = "oxideswarm_tray"
-version = "0.4.7"
+version = "0.4.8"
 dependencies = [
  "clap",
  "muda",
@@ -3578,7 +3578,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rusty_grid_android_bridge"
-version = "0.4.7"
+version = "0.4.8"
 dependencies = [
  "jni 0.22.4",
  "rusty_grid_core",
@@ -3593,7 +3593,7 @@ dependencies = [
 
 [[package]]
 name = "rusty_grid_cli"
-version = "0.4.7"
+version = "0.4.8"
 dependencies = [
  "agent_mesh",
  "argon2",
@@ -3601,6 +3601,7 @@ dependencies = [
  "bytes",
  "chrono",
  "clap",
+ "flate2",
  "futures",
  "ignore",
  "libc",
@@ -3628,7 +3629,7 @@ dependencies = [
 
 [[package]]
 name = "rusty_grid_core"
-version = "0.4.7"
+version = "0.4.8"
 dependencies = [
  "bincode",
  "blake3",
@@ -3655,7 +3656,7 @@ dependencies = [
 
 [[package]]
 name = "rusty_grid_master"
-version = "0.4.7"
+version = "0.4.8"
 dependencies = [
  "axum",
  "bincode",
@@ -3687,7 +3688,7 @@ dependencies = [
 
 [[package]]
 name = "rusty_grid_worker"
-version = "0.4.7"
+version = "0.4.8"
 dependencies = [
  "bytemuck",
  "chrono",
