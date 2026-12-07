@@ -571,4 +571,363 @@ mod tests {
         assert!(normalize_fingerprint("short").is_err());
         assert!(normalize_fingerprint("zzzz123456789012").is_err());
     }
+
+    #[test]
+    fn actor_error_mapping_field_bounds_and_master_addr_resolution() {
+        let mut scopes = HashSet::new();
+        scopes.insert(crate::auth::AuthScope::Admin);
+        let bypassed = Some(Extension(AuthIdentity {
+            name: "ignored".into(),
+            scopes: scopes.clone(),
+            is_bypassed: true,
+        }));
+        let named = Some(Extension(AuthIdentity {
+            name: "ops-admin".into(),
+            scopes,
+            is_bypassed: false,
+        }));
+        assert_eq!(actor(&None), "unknown");
+        assert_eq!(actor(&bypassed), "local");
+        assert_eq!(actor(&named), "ops-admin");
+
+        assert_eq!(
+            map_member_store_error(GridError::Config("no member: deadbeef".into()), "no member")
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            map_member_store_error(GridError::Config("invalid name".into()), "no member").status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            map_member_store_error(GridError::Storage("disk io".into()), "no member").status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+
+        assert!(!field_ok(""));
+        assert!(field_ok(&"a".repeat(MAX_FIELD_LEN)));
+        assert!(!field_ok(&"a".repeat(MAX_FIELD_LEN + 1)));
+        assert!(!field_ok("host with space"));
+        assert!(!field_ok("host\nnewline"));
+
+        let explicit_addr: SocketAddr = "127.0.0.1:18088".parse().unwrap();
+        assert_eq!(
+            resolve_invite_master_addr(explicit_addr, Some("  10.0.0.5:8088  ")).unwrap(),
+            Some("10.0.0.5:8088".into())
+        );
+        assert_eq!(
+            resolve_invite_master_addr(explicit_addr, Some("   ")).unwrap(),
+            Some("127.0.0.1:18088".into())
+        );
+        assert!(resolve_invite_master_addr(explicit_addr, Some("bad addr")).is_err());
+
+        let unspec: SocketAddr = "0.0.0.0:18088".parse().unwrap();
+        let resolved = resolve_invite_master_addr(unspec, None).unwrap().unwrap();
+        let parsed: SocketAddr = resolved.parse().unwrap();
+        assert_eq!(parsed.port(), 18088);
+        assert!(!parsed.ip().is_unspecified());
+    }
+
+    async fn response_json(resp: Response) -> (StatusCode, serde_json::Value) {
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let val = serde_json::from_slice(&bytes).unwrap();
+        (status, val)
+    }
+
+    fn members_test_state(
+        auth_mode: crate::server::AuthMode,
+        members: crate::server::MemberStore,
+        with_master_key: bool,
+    ) -> WebUiState {
+        let mut state = super::super::create_web_ui_state(
+            crate::registry::WorkerRegistry::new(),
+            crate::queue::TaskQueue::new(),
+            std::sync::Arc::new(tokio::sync::Notify::new()),
+            None,
+            None,
+        );
+        state.server_addr = "127.0.0.1:18088".parse().unwrap();
+        state.auth_ctx = crate::server::MasterAuthContext {
+            auth_mode,
+            master_noise_key: with_master_key
+                .then(|| rusty_grid_core::noise_auth::NodeKeypair::generate().unwrap()),
+            members: std::sync::Arc::new(members),
+            ..Default::default()
+        };
+        state
+    }
+
+    #[tokio::test]
+    async fn api_create_list_and_revoke_invite_validation_and_roundtrip() {
+        let mut json_headers = HeaderMap::new();
+        json_headers.insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("application/json; charset=utf-8"),
+        );
+
+        let state = members_test_state(
+            crate::server::AuthMode::Both,
+            crate::server::MemberStore::new(),
+            true,
+        );
+
+        // 1. Non-JSON content-type with non-empty body -> 400.
+        let mut text_headers = HeaderMap::new();
+        text_headers.insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("text/plain"),
+        );
+        let (st, _) = response_json(
+            api_create_invite(
+                State(state.clone()),
+                None,
+                text_headers,
+                Bytes::from_static(b"{}"),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // 2. Unknown field triggers deny_unknown_fields -> 400.
+        let (st, _) = response_json(
+            api_create_invite(
+                State(state.clone()),
+                None,
+                json_headers.clone(),
+                Bytes::from_static(br#"{"unexpected": 1}"#),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // 3. Empty roles list -> 400.
+        let (st, body) = response_json(
+            api_create_invite(
+                State(state.clone()),
+                None,
+                json_headers.clone(),
+                Bytes::from_static(br#"{"roles": []}"#),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert!(body["message"]
+            .as_str()
+            .unwrap()
+            .contains("at least one role"));
+
+        // 4. Invalid master_addr with whitespace -> 400.
+        let (st, _) = response_json(
+            api_create_invite(
+                State(state.clone()),
+                None,
+                json_headers.clone(),
+                Bytes::from_static(br#"{"master_addr": "bad host:8088"}"#),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // 5. Invalid p2p_ticket on state -> 400.
+        let mut bad_ticket_state = state.clone();
+        bad_ticket_state.p2p_ticket = Some("ticket with space".into());
+        let (st, _) = response_json(
+            api_create_invite(
+                State(bad_ticket_state),
+                None,
+                HeaderMap::new(),
+                Bytes::from_static(b"   "),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // 6. --auth secret mode refuses invite creation -> 400.
+        let secret_only = members_test_state(
+            crate::server::AuthMode::Secret,
+            crate::server::MemberStore::new(),
+            true,
+        );
+        let (st, body) = response_json(
+            api_create_invite(
+                State(secret_only),
+                None,
+                HeaderMap::new(),
+                Bytes::from_static(b""),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert!(body["message"].as_str().unwrap().contains("--auth secret"));
+
+        // 7. Duplicate roles are deduplicated and invite carries valid prefix + check hex.
+        let (st, created) = response_json(
+            api_create_invite(
+                State(state.clone()),
+                None,
+                json_headers,
+                Bytes::from_static(br#"{"roles": ["worker", "worker", "client"], "max_uses": 2}"#),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let invite_str = created["invite"].as_str().unwrap();
+        let invite_id = created["invite_id"].as_str().unwrap().to_string();
+        assert!(invite_str.starts_with(INVITE_PREFIX));
+        let (encoded, check) = invite_str
+            .strip_prefix(INVITE_PREFIX)
+            .unwrap()
+            .split_once('.')
+            .unwrap();
+        assert_eq!(check, invite_payload_check_hex(encoded));
+        assert_eq!(created["roles"].as_array().unwrap().len(), 2);
+        assert_eq!(created["max_uses"], 2);
+        assert_eq!(created["require_approval"], true);
+
+        // 8. api_list_invites returns summary without leaking invite secret or raw invite token.
+        let (st, list) = response_json(api_list_invites(State(state.clone())).await).await;
+        assert_eq!(st, StatusCode::OK);
+        let list_text = list.to_string();
+        assert!(list_text.contains(&invite_id));
+        assert!(!list_text.contains(INVITE_PREFIX));
+
+        // 9. api_revoke_invite revokes existing invite (200) and returns 404 for unknown id.
+        let (st, revoked) = response_json(
+            api_revoke_invite(State(state.clone()), Path(invite_id.clone()), None).await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(revoked["revoked"], invite_id);
+
+        let (st, _) =
+            response_json(api_revoke_invite(State(state), Path("deadbeef".into()), None).await)
+                .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn api_member_handlers_validate_and_handle_rename_revoke_and_not_found() {
+        let peer_kp = rusty_grid_core::noise_auth::NodeKeypair::generate().unwrap();
+        let entry = MemberEntry::new("alpha-box", *peer_kp.public_key(), vec![MemberRole::Worker]);
+        let member_id = entry.id.clone();
+        let state = members_test_state(
+            crate::server::AuthMode::Both,
+            crate::server::MemberStore::from_entries(vec![entry]),
+            true,
+        );
+
+        // 1. GET /api/members exposes member fingerprint & auth_mode.
+        let (st, listed) = response_json(api_get_members(State(state.clone())).await).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(listed["auth_mode"], "both");
+        assert!(listed["master_fingerprint"].as_str().is_some());
+        assert_eq!(listed["members"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["members"][0]["id"], member_id);
+
+        // 2. Approve rejects malformed pairing_code (400), malformed fingerprint (400), and missing pending (404).
+        let (st, _) = response_json(
+            api_approve_member(
+                State(state.clone()),
+                Path("pending-1".into()),
+                None,
+                Ok(Json(ApproveMemberPayload {
+                    pairing_code: "123".into(),
+                    fingerprint: None,
+                })),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        let (st, _) = response_json(
+            api_approve_member(
+                State(state.clone()),
+                Path("pending-1".into()),
+                None,
+                Ok(Json(ApproveMemberPayload {
+                    pairing_code: "123-456".into(),
+                    fingerprint: Some("not-hex!".into()),
+                })),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        let (st, _) = response_json(
+            api_approve_member(
+                State(state.clone()),
+                Path("pending-missing".into()),
+                None,
+                Ok(Json(ApproveMemberPayload {
+                    pairing_code: "123456".into(),
+                    fingerprint: Some("0123-4567-89ab-cdef".into()),
+                })),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+
+        // 3. Reject missing pending -> 404.
+        let (st, _) = response_json(
+            api_reject_member(State(state.clone()), Path("pending-missing".into()), None).await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+
+        // 4. Rename existing member -> 200; rename missing member -> 404.
+        let (st, renamed) = response_json(
+            api_rename_member(
+                State(state.clone()),
+                Path(member_id.clone()),
+                None,
+                Ok(Json(RenameMemberPayload {
+                    name: "beta-box".into(),
+                })),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(renamed["name"], "beta-box");
+
+        let (st, _) = response_json(
+            api_rename_member(
+                State(state.clone()),
+                Path("missing-member".into()),
+                None,
+                Ok(Json(RenameMemberPayload {
+                    name: "gamma".into(),
+                })),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+
+        // 5. Revoke existing member -> 200; second revoke -> 404.
+        let (st, revoked) = response_json(
+            api_revoke_member(State(state.clone()), Path(member_id.clone()), None).await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(revoked["member_id"], member_id);
+        assert_eq!(revoked["name"], "beta-box");
+
+        let (st, _) =
+            response_json(api_revoke_member(State(state), Path(member_id), None).await).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+    }
 }
