@@ -15,6 +15,19 @@ use tokio::sync::mpsc;
 
 mod keep_awake;
 
+// LV-4: macOS `IOKit` / `CoreFoundation` FFI for `IORegisterForSystemPower` and
+// `IOAllowPowerChange`.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+mod macos;
+
+// LV-4: Linux `systemd-logind` D-Bus `SCM_RIGHTS` FD-passing and `poll(2)` / `pipe2(2)` syscalls.
+// Compiled on all Unix targets under `#[cfg(test)]` so the D-Bus wire codec and FakeLogindBus
+// tests also run on macOS CI.
+#[cfg(any(target_os = "linux", all(unix, test)))]
+#[allow(unsafe_code)]
+mod linux;
+
 // LV-4: Windows `PowerRegisterSuspendResumeNotification` / `PowerUnregisterSuspendResumeNotification`
 // and `SetThreadExecutionState` / `GetSystemPowerStatus` FFI calls.
 #[cfg(windows)]
@@ -50,7 +63,7 @@ pub const SLEEP_WAIT_SAFETY_TIMEOUT: Duration = Duration::from_secs(60);
 pub const RESUME_DEDUP_WINDOW: Duration = Duration::from_secs(5);
 
 /// Capacity of the internal OS power notification channel.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 const POWER_EVENT_CHANNEL_CAPACITY: usize = 16;
 
 /// RAII acknowledgment guard delivered inside [`SystemPowerEvent::WillSleep`].
@@ -228,6 +241,10 @@ pub async fn recv_power_event(
 pub struct SystemPowerMonitor {
     #[cfg(windows)]
     _inner: windows::WindowsPowerListener,
+    #[cfg(target_os = "macos")]
+    _inner: macos::MacOsPowerMonitor,
+    #[cfg(target_os = "linux")]
+    _inner: linux::LinuxLogindPowerMonitor,
 }
 
 impl std::fmt::Debug for SystemPowerMonitor {
@@ -240,8 +257,9 @@ impl SystemPowerMonitor {
     /// Starts the platform OS sleep/wake notification listener if supported on this OS.
     ///
     /// Returns `Ok(Some((monitor, rx)))` on platforms with a registered listener, `Ok(None)` on
-    /// platforms where no listener is registered yet, or `Err(reason)` if OS registration failed.
-    /// Never requires elevation and never modifies OS power settings.
+    /// platforms where no listener is available (such as Linux containers without `systemd-logind`
+    /// or unsupported OSes), or `Err(reason)` if OS registration failed. Never requires elevation
+    /// and never modifies OS power settings.
     pub fn start() -> Result<Option<(Self, mpsc::Receiver<SystemPowerEvent>)>, String> {
         #[cfg(windows)]
         {
@@ -249,7 +267,21 @@ impl SystemPowerMonitor {
             let inner = windows::WindowsPowerListener::start(tx)?;
             Ok(Some((Self { _inner: inner }, rx)))
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        {
+            let (tx, rx) = mpsc::channel(POWER_EVENT_CHANNEL_CAPACITY);
+            let inner = macos::MacOsPowerMonitor::start(tx)?;
+            Ok(Some((Self { _inner: inner }, rx)))
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let (tx, rx) = mpsc::channel(POWER_EVENT_CHANNEL_CAPACITY);
+            match linux::LinuxLogindPowerMonitor::start(tx) {
+                Some(inner) => Ok(Some((Self { _inner: inner }, rx))),
+                None => Ok(None),
+            }
+        }
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
         {
             Ok(None)
         }
@@ -343,12 +375,18 @@ mod tests {
     #[test]
     fn system_power_monitor_starts_and_drops_cleanly_without_sleeping_host() {
         let started = SystemPowerMonitor::start().expect("OS power monitor start should succeed");
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
-            let (monitor, _rx) = started.expect("Windows should register power listener");
+            let (monitor, _rx) = started.expect("OS should register power listener");
             drop(monitor);
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            // On Linux hosts with systemd-logind this registers; in minimal containers it degrades
+            // cleanly to `Ok(None)`.
+            drop(started);
+        }
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
         {
             assert!(started.is_none());
         }

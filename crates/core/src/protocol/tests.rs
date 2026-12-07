@@ -994,9 +994,9 @@ fn test_result_ack_reason_format_parse_and_rejections() {
 }
 
 #[test]
-fn test_deserialize_message_as_v9_and_legacy_client_response_errors() {
-    // v9 decoder rejects accepted RegisterAck stamped with protocol_version != 9.
-    let ack_v10 = MasterMessage::RegisterAck {
+fn test_deserialize_message_as_v10_and_legacy_client_response_errors() {
+    // v10 decoder rejects accepted RegisterAck stamped with protocol_version != 10.
+    let ack_v11 = MasterMessage::RegisterAck {
         accepted: true,
         worker_id: Uuid::new_v4(),
         heartbeat_interval_secs: 5,
@@ -1004,47 +1004,47 @@ fn test_deserialize_message_as_v9_and_legacy_client_response_errors() {
         protocol_version: PROTOCOL_VERSION_CURRENT,
         features: ProtocolCapabilities::all_supported(),
     };
-    let ack_json = serialize_message(&ack_v10, WireCodec::Json).unwrap();
-    match deserialize_message_as_v9::<MasterMessage>(&ack_json) {
+    let ack_json = serialize_message(&ack_v11, WireCodec::Json).unwrap();
+    match deserialize_message_as_v10::<MasterMessage>(&ack_json) {
         Err(ProtocolError::IncompatibleVersion {
             peer_version,
             current_version,
             min_compatible_version,
         }) => {
             assert_eq!(peer_version, PROTOCOL_VERSION_CURRENT);
-            assert_eq!(current_version, 9);
-            assert_eq!(min_compatible_version, 9);
+            assert_eq!(current_version, 10);
+            assert_eq!(min_compatible_version, 10);
         }
         other => {
-            panic!("expected IncompatibleVersion for v10 RegisterAck on v9 peer, got {other:?}")
+            panic!("expected IncompatibleVersion for v11 RegisterAck on v10 peer, got {other:?}")
         }
     }
 
-    // v9 decoder rejects JSON non-error ClientResponse stamped != 9, invalid tag, and empty bytes.
+    // v10 decoder rejects JSON non-error ClientResponse stamped != 10, invalid tag, and empty bytes.
     let resp = ClientResponse::TaskSubmitted {
         task_id: TaskId::new(),
     };
-    let resp_json_v10 = serialize_message(&resp, WireCodec::Json).unwrap();
+    let resp_json_v11 = serialize_message(&resp, WireCodec::Json).unwrap();
     assert!(matches!(
-        deserialize_message_as_v9::<ClientResponse>(&resp_json_v10),
+        deserialize_message_as_v10::<ClientResponse>(&resp_json_v11),
         Err(ProtocolError::IncompatibleVersion {
             peer_version: PROTOCOL_VERSION_CURRENT,
-            current_version: 9,
-            min_compatible_version: 9,
+            current_version: 10,
+            min_compatible_version: 10,
         })
     ));
-    let resp_json_v9 = serialize_client_response_with_version(&resp, 9, WireCodec::Json).unwrap();
-    let (decoded_v9, codec_v9) =
-        deserialize_message_as_v9::<ClientResponse>(&resp_json_v9).unwrap();
-    assert_eq!(codec_v9, WireCodec::Json);
-    assert_eq!(decoded_v9, resp);
+    let resp_json_v10 = serialize_client_response_with_version(&resp, 10, WireCodec::Json).unwrap();
+    let (decoded_v10, codec_v10) =
+        deserialize_message_as_v10::<ClientResponse>(&resp_json_v10).unwrap();
+    assert_eq!(codec_v10, WireCodec::Json);
+    assert_eq!(decoded_v10, resp);
 
     assert!(matches!(
-        deserialize_message_as_v9::<ClientResponse>(&[0xFF, 0x00]),
+        deserialize_message_as_v10::<ClientResponse>(&[0xFF, 0x00]),
         Err(ProtocolError::InvalidFormatTag(0xFF))
     ));
     assert!(matches!(
-        deserialize_message_as_v9::<ClientResponse>(&[]),
+        deserialize_message_as_v10::<ClientResponse>(&[]),
         Err(ProtocolError::UnexpectedEof)
     ));
 
@@ -1564,10 +1564,10 @@ fn test_protocol_constants_capabilities_and_variant_name() {
 }
 
 #[test]
-fn test_default_codec_and_v9_bincode_and_error_roundtrips() {
+fn test_default_codec_and_v10_bincode_and_error_roundtrips() {
     assert_eq!(default_codec().max_frame_length(), MAX_FRAME_SIZE);
 
-    let ack_v10 = MasterMessage::RegisterAck {
+    let ack_v11 = MasterMessage::RegisterAck {
         accepted: true,
         worker_id: Uuid::new_v4(),
         heartbeat_interval_secs: 5,
@@ -1575,62 +1575,63 @@ fn test_default_codec_and_v9_bincode_and_error_roundtrips() {
         protocol_version: PROTOCOL_VERSION_CURRENT,
         features: ProtocolCapabilities::all_supported(),
     };
-    let bincode_v9 = serialize_message_for_peer(&ack_v10, WireCodec::Bincode, 9).unwrap();
-    let (decoded_ack, codec) = deserialize_message_as_v9::<MasterMessage>(&bincode_v9).unwrap();
+    let bincode_v10 = serialize_message_for_peer(&ack_v11, WireCodec::Bincode, 10).unwrap();
+    let (decoded_ack, codec) = deserialize_message_as_v10::<MasterMessage>(&bincode_v10).unwrap();
     assert_eq!(codec, WireCodec::Bincode);
     assert!(matches!(
         decoded_ack,
         MasterMessage::RegisterAck {
             accepted: true,
-            protocol_version: 9,
+            protocol_version: 10,
             ..
         }
     ));
 
-    let bincode_v10 =
-        serialize_message_for_peer(&ack_v10, WireCodec::Bincode, PROTOCOL_VERSION_CURRENT).unwrap();
+    let bincode_v11 =
+        serialize_message_for_peer(&ack_v11, WireCodec::Bincode, PROTOCOL_VERSION_CURRENT).unwrap();
     assert!(matches!(
-        deserialize_message_as_v9::<MasterMessage>(&bincode_v10),
+        deserialize_message_as_v10::<MasterMessage>(&bincode_v11),
         Err(ProtocolError::IncompatibleVersion {
             peer_version: PROTOCOL_VERSION_CURRENT,
             ..
         })
     ));
 
-    // v9 Bincode AssignTask uses LegacyV9Task (without extensions), requiring the bincode v9 arm.
+    // v10 Bincode AssignTask roundtrips cleanly through serialize_message_for_peer(..., 10).
     let assign = MasterMessage::AssignTask {
         task: Task::new(
-            crate::task::TaskSpec::new_command("echo", vec!["v9".to_string()]),
+            crate::task::TaskSpec::new_command("echo", vec!["v10".to_string()]),
             crate::task::TaskRequirements::generic(1, 60),
         ),
     };
-    let assign_v9_bin = serialize_message_for_peer(&assign, WireCodec::Bincode, 9).unwrap();
+    let assign_v10_bin = serialize_message_for_peer(&assign, WireCodec::Bincode, 10).unwrap();
     let (decoded_assign, assign_codec) =
-        deserialize_message_as_v9::<MasterMessage>(&assign_v9_bin).unwrap();
+        deserialize_message_as_v10::<MasterMessage>(&assign_v10_bin).unwrap();
     assert_eq!(assign_codec, WireCodec::Bincode);
     assert_eq!(decoded_assign, assign);
 
-    // ClientResponse::Error stamped v10 must still be accepted by v9 peers (both codecs).
+    // ClientResponse::Error stamped v11 must still be accepted by v10 peers (both codecs).
     let err_resp = ClientResponse::Error {
         message: "server error".into(),
     };
     for wire in [WireCodec::Bincode, WireCodec::Json] {
         let frame = serialize_message(&err_resp, wire).unwrap();
-        let (decoded, got_codec) = deserialize_message_as_v9::<ClientResponse>(&frame).unwrap();
+        let (decoded, got_codec) = deserialize_message_as_v10::<ClientResponse>(&frame).unwrap();
         assert_eq!(got_codec, wire);
         assert_eq!(decoded, err_resp);
     }
 
-    // Non-Error ClientResponse adapted for v9 decodes cleanly on v9 peers in both codecs.
+    // Non-Error ClientResponse adapted for v10 decodes cleanly on v10 peers in both codecs.
     let ok_resp = ClientResponse::TaskSubmitted {
         task_id: TaskId::new(),
     };
-    let ok_v9_bin = serialize_message_for_peer(&ok_resp, WireCodec::Bincode, 9).unwrap();
-    let (decoded_ok, got_codec) = deserialize_message_as_v9::<ClientResponse>(&ok_v9_bin).unwrap();
+    let ok_v10_bin = serialize_message_for_peer(&ok_resp, WireCodec::Bincode, 10).unwrap();
+    let (decoded_ok, got_codec) =
+        deserialize_message_as_v10::<ClientResponse>(&ok_v10_bin).unwrap();
     assert_eq!(got_codec, WireCodec::Bincode);
     assert_eq!(decoded_ok, ok_resp);
 
-    // Messages outside MasterMessage/ClientResponse pass through deserialize_message_as_v9.
+    // Messages outside MasterMessage/ClientResponse pass through deserialize_message_as_v10.
     let hb = WorkerMessage::Heartbeat {
         worker_id: Uuid::new_v4(),
         active_tasks: 0,
@@ -1639,7 +1640,7 @@ fn test_default_codec_and_v9_bincode_and_error_roundtrips() {
         timestamp: 1,
     };
     let hb_frame = serialize_message(&hb, WireCodec::Bincode).unwrap();
-    let (decoded_hb, hb_codec) = deserialize_message_as_v9::<WorkerMessage>(&hb_frame).unwrap();
+    let (decoded_hb, hb_codec) = deserialize_message_as_v10::<WorkerMessage>(&hb_frame).unwrap();
     assert_eq!(hb_codec, WireCodec::Bincode);
     assert_eq!(decoded_hb, hb);
 }
@@ -1787,12 +1788,12 @@ async fn test_transport_reader_writer_accessors_peek_buffers_and_prefill() {
 
     writer.set_codec(WireCodec::Json);
     assert_eq!(writer.codec(), WireCodec::Json);
-    writer.set_peer_version(9);
-    assert_eq!(writer.peer_version(), 9);
+    writer.set_peer_version(10);
+    assert_eq!(writer.peer_version(), 10);
 
-    let v9_status =
-        serialize_v9_client_message(&ClientMessage::ClusterStatus, WireCodec::Json).unwrap();
-    writer.send_raw_frame(v9_status).await.unwrap();
+    let v10_status =
+        serialize_v10_client_message(&ClientMessage::ClusterStatus, WireCodec::Json).unwrap();
+    writer.send_raw_frame(v10_status).await.unwrap();
     let (got_msg, got_codec) = reader
         .recv_msg_with_codec::<ClientMessage>()
         .await
@@ -1801,7 +1802,7 @@ async fn test_transport_reader_writer_accessors_peek_buffers_and_prefill() {
     assert_eq!(got_msg, ClientMessage::ClusterStatus);
     assert_eq!(got_codec, WireCodec::Json);
     assert_eq!(reader.last_detected_codec(), Some(WireCodec::Json));
-    assert_eq!(reader.last_peer_version(), Some(9));
+    assert_eq!(reader.last_peer_version(), Some(10));
 
     writer
         .send_raw_frame(Bytes::from_static(b"raw-frame-xyz"))
@@ -1898,30 +1899,30 @@ async fn test_max_frame_size_exact_boundaries_and_overflow() {
         ));
     }
 
-    // 3. serialize_message_for_peer (v9 Bincode MasterMessage) exact boundary and +1.
+    // 3. serialize_message_for_peer (v10 Bincode MasterMessage) exact boundary and +1.
     let tid = TaskId::new();
     let empty_cancel = MasterMessage::CancelTask {
         task_id: tid,
         reason: Some(String::new()),
     };
-    let v9_overhead = serialize_message_for_peer(&empty_cancel, WireCodec::Bincode, 9)
+    let v10_overhead = serialize_message_for_peer(&empty_cancel, WireCodec::Bincode, 10)
         .unwrap()
         .len();
     let exact_cancel = MasterMessage::CancelTask {
         task_id: tid,
-        reason: Some("b".repeat(MAX_FRAME_SIZE - v9_overhead)),
+        reason: Some("b".repeat(MAX_FRAME_SIZE - v10_overhead)),
     };
-    let exact_v9 = serialize_message_for_peer(&exact_cancel, WireCodec::Bincode, 9).unwrap();
-    assert_eq!(exact_v9.len(), MAX_FRAME_SIZE);
-    drop(exact_v9);
+    let exact_v10 = serialize_message_for_peer(&exact_cancel, WireCodec::Bincode, 10).unwrap();
+    assert_eq!(exact_v10.len(), MAX_FRAME_SIZE);
+    drop(exact_v10);
     drop(exact_cancel);
 
     let over_cancel = MasterMessage::CancelTask {
         task_id: tid,
-        reason: Some("b".repeat(MAX_FRAME_SIZE - v9_overhead + 1)),
+        reason: Some("b".repeat(MAX_FRAME_SIZE - v10_overhead + 1)),
     };
     assert!(matches!(
-        serialize_message_for_peer(&over_cancel, WireCodec::Bincode, 9),
+        serialize_message_for_peer(&over_cancel, WireCodec::Bincode, 10),
         Err(ProtocolError::FrameTooLarge {
             max: MAX_FRAME_SIZE,
             ..
