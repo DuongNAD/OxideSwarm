@@ -18,6 +18,11 @@ use oxideswarm_tray::launchd::{
 use oxideswarm_tray::platform::{run_app, TrayAppConfig};
 use oxideswarm_tray::state::{derive_view, ControlPollState, SupervisorPhase};
 use oxideswarm_tray::supervisor::SupervisorConfig;
+use oxideswarm_tray::update::{
+    run_update_apply, run_update_check, TrayUpdateApplyOutcome, TrayUpdateCheckOutcome,
+    UpdateExecConfig, UPDATE_AVAILABLE_EXIT_CODE, UPDATE_NETWORK_ERROR_EXIT_CODE,
+    UPDATE_VERIFY_ERROR_EXIT_CODE,
+};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -126,6 +131,14 @@ struct Cli {
     /// Approve a `--no-approval` v3 invite non-interactively ONLY if the live master fingerprint matches.
     #[arg(long, value_name = "FINGERPRINT")]
     join_confirm_fingerprint: Option<String>,
+
+    /// Check for a newer verified release via `oxideswarm update --check --json` (read-only), then exit.
+    #[arg(long, group = "update_action")]
+    check_update: bool,
+
+    /// Download, verify (`SHA256SUMS.sig` + SHA-256), and install release `<VERSION>` via `oxideswarm update --yes --no-restart`, then exit.
+    #[arg(long, value_name = "VERSION", group = "update_action")]
+    apply_update: Option<String>,
 
     /// Extra arguments forwarded verbatim to `oxideswarm worker ...`.
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -448,6 +461,92 @@ fn print_join_result(
     }
 }
 
+fn run_update_cli(cli: &Cli, cfg: &UpdateExecConfig) -> Option<ExitCode> {
+    if cli.check_update {
+        return Some(match run_update_check(cfg) {
+            Ok(outcome) => {
+                if cli.json {
+                    match serde_json::to_string_pretty(&outcome) {
+                        Ok(s) => println!("{s}"),
+                        Err(err) => {
+                            eprintln!("failed to serialize update check outcome: {err}");
+                            return Some(ExitCode::from(1));
+                        }
+                    }
+                } else {
+                    match &outcome {
+                        TrayUpdateCheckOutcome::UpToDate { message, .. }
+                        | TrayUpdateCheckOutcome::UpdateAvailable { message, .. } => {
+                            println!("{message}");
+                        }
+                        TrayUpdateCheckOutcome::NetworkUnavailable(msg)
+                        | TrayUpdateCheckOutcome::VerificationRefused(msg) => {
+                            eprintln!("{msg}");
+                        }
+                    }
+                }
+                match outcome {
+                    TrayUpdateCheckOutcome::UpToDate { .. } => ExitCode::SUCCESS,
+                    TrayUpdateCheckOutcome::UpdateAvailable { .. } => {
+                        ExitCode::from(UPDATE_AVAILABLE_EXIT_CODE as u8)
+                    }
+                    TrayUpdateCheckOutcome::NetworkUnavailable(_) => {
+                        ExitCode::from(UPDATE_NETWORK_ERROR_EXIT_CODE as u8)
+                    }
+                    TrayUpdateCheckOutcome::VerificationRefused(_) => {
+                        ExitCode::from(UPDATE_VERIFY_ERROR_EXIT_CODE as u8)
+                    }
+                }
+            }
+            Err(err) => {
+                eprintln!("update check failed: {err}");
+                ExitCode::from(1)
+            }
+        });
+    }
+    if let Some(target_version) = &cli.apply_update {
+        return Some(match run_update_apply(cfg, target_version) {
+            Ok(outcome) => {
+                if cli.json {
+                    match serde_json::to_string_pretty(&outcome) {
+                        Ok(s) => println!("{s}"),
+                        Err(err) => {
+                            eprintln!("failed to serialize update apply outcome: {err}");
+                            return Some(ExitCode::from(1));
+                        }
+                    }
+                } else {
+                    match &outcome {
+                        TrayUpdateApplyOutcome::Applied { message, .. }
+                        | TrayUpdateApplyOutcome::AlreadyUpToDate { message, .. } => {
+                            println!("{message}");
+                        }
+                        TrayUpdateApplyOutcome::NetworkUnavailable(msg)
+                        | TrayUpdateApplyOutcome::VerificationRefused(msg) => {
+                            eprintln!("{msg}");
+                        }
+                    }
+                }
+                match outcome {
+                    TrayUpdateApplyOutcome::Applied { .. }
+                    | TrayUpdateApplyOutcome::AlreadyUpToDate { .. } => ExitCode::SUCCESS,
+                    TrayUpdateApplyOutcome::NetworkUnavailable(_) => {
+                        ExitCode::from(UPDATE_NETWORK_ERROR_EXIT_CODE as u8)
+                    }
+                    TrayUpdateApplyOutcome::VerificationRefused(_) => {
+                        ExitCode::from(UPDATE_VERIFY_ERROR_EXIT_CODE as u8)
+                    }
+                }
+            }
+            Err(err) => {
+                eprintln!("update apply failed: {err}");
+                ExitCode::from(1)
+            }
+        });
+    }
+    None
+}
+
 fn main() -> ExitCode {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let _ = tracing_subscriber::fmt()
@@ -467,6 +566,7 @@ fn main() -> ExitCode {
     join_cfg.no_doctor = cli.join_no_doctor;
     join_cfg.replace_secret = cli.join_replace_secret;
     join_cfg.replace_master = cli.join_replace_master;
+    let update_cfg = UpdateExecConfig::new(worker_bin_resolved.clone());
 
     let membership = detect_membership_in(ox_home.as_deref(), &cli.worker_args, true);
 
@@ -487,6 +587,10 @@ fn main() -> ExitCode {
     }
 
     if let Some(code) = run_join_cli(&cli, &join_cfg, &membership) {
+        return code;
+    }
+
+    if let Some(code) = run_update_cli(&cli, &update_cfg) {
         return code;
     }
 
@@ -519,6 +623,7 @@ fn main() -> ExitCode {
         fullscreen_resume_delay: Duration::from_secs(cli.fullscreen_resume_delay_secs),
         launchd: cfg!(target_os = "macos").then_some(launchd_cfg),
         join: Some(join_cfg),
+        update: Some(update_cfg),
         usb_search_roots: Vec::new(),
         initial_joined: membership.joined,
     };

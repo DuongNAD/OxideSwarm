@@ -106,6 +106,8 @@ pub struct MenuViewModel {
     pub legacy_fallback: bool,
     pub launch_at_login: Option<bool>,
     pub not_joined: bool,
+    pub update_label: String,
+    pub update_enabled: bool,
 }
 
 /// Concise macOS menu-bar title badge rendered next to the tray icon (`design 0112` G2).
@@ -238,6 +240,8 @@ pub fn derive_view(
                 legacy_fallback: false,
                 launch_at_login: None,
                 not_joined: true,
+                update_label: "Check for updates...".to_string(),
+                update_enabled: true,
             };
         }
         SupervisorPhase::StoppedByUser => {
@@ -262,6 +266,8 @@ pub fn derive_view(
                 legacy_fallback,
                 launch_at_login: None,
                 not_joined: false,
+                update_label: "Check for updates...".to_string(),
+                update_enabled: true,
             };
         }
         SupervisorPhase::Backoff {
@@ -291,6 +297,8 @@ pub fn derive_view(
                 legacy_fallback,
                 launch_at_login: None,
                 not_joined: false,
+                update_label: "Check for updates...".to_string(),
+                update_enabled: true,
             };
         }
         SupervisorPhase::Starting => {
@@ -311,6 +319,8 @@ pub fn derive_view(
                 legacy_fallback,
                 launch_at_login: None,
                 not_joined: false,
+                update_label: "Check for updates...".to_string(),
+                update_enabled: true,
             };
         }
         SupervisorPhase::External | SupervisorPhase::Running { .. } => {}
@@ -339,6 +349,8 @@ pub fn derive_view(
                 legacy_fallback,
                 launch_at_login: None,
                 not_joined: false,
+                update_label: "Check for updates...".to_string(),
+                update_enabled: true,
             }
         }
         ControlPollState::Unavailable(err) => {
@@ -374,6 +386,8 @@ pub fn derive_view(
                 legacy_fallback,
                 launch_at_login: None,
                 not_joined: false,
+                update_label: "Check for updates...".to_string(),
+                update_enabled: true,
             }
         }
         ControlPollState::Connected(snap) => derive_connected_view(snap, fullscreen_guard_enabled),
@@ -459,6 +473,8 @@ fn derive_connected_view(
         legacy_fallback: false,
         launch_at_login: None,
         not_joined: false,
+        update_label: "Check for updates...".to_string(),
+        update_enabled: true,
     }
 }
 

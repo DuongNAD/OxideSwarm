@@ -9,3 +9,4 @@ pub mod launchd;
 pub mod platform;
 pub mod state;
 pub mod supervisor;
+pub mod update;

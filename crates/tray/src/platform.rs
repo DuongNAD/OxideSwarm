@@ -16,6 +16,10 @@ use crate::state::{
     ControlPollState, MenuViewModel, SupervisorPhase,
 };
 use crate::supervisor::{SupervisorConfig, WorkerSupervisor};
+use crate::update::{
+    run_update_apply, run_update_check, TrayUpdateApplyOutcome, TrayUpdateCheckOutcome,
+    TrayUpdateState, UpdateExecConfig,
+};
 use rusty_grid_worker::control::{WorkerControlState, WorkerLimitsConfig};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -37,6 +41,7 @@ pub struct TrayAppConfig {
     pub fullscreen_resume_delay: Duration,
     pub launchd: Option<LaunchdConfig>,
     pub join: Option<JoinExecConfig>,
+    pub update: Option<UpdateExecConfig>,
     pub usb_search_roots: Vec<PathBuf>,
     pub initial_joined: bool,
 }
@@ -221,6 +226,7 @@ struct BackendState<'a> {
     first_task_notified: bool,
     legacy_fallback: bool,
     launch_at_login: Option<bool>,
+    update_state: TrayUpdateState,
     last_view: Option<MenuViewModel>,
 }
 
@@ -248,6 +254,7 @@ impl<'a> BackendState<'a> {
             first_task_notified: false,
             legacy_fallback: false,
             launch_at_login: probe_launch_at_login(config.launchd.as_ref()),
+            update_state: TrayUpdateState::Idle,
             last_view: None,
         }
     }
@@ -448,7 +455,112 @@ impl<'a> BackendState<'a> {
                 }
             }
             TrayCommand::CheckUpdates => {
-                if let Err(err) = open_url(RELEASES_URL) {
+                if let Some(update_cfg) = self.config.update.clone() {
+                    if let Some(target_ver) = self
+                        .update_state
+                        .pending_install_version()
+                        .map(str::to_string)
+                    {
+                        self.update_state = TrayUpdateState::Installing {
+                            target_version: target_ver.clone(),
+                        };
+                        let res = tokio::task::spawn_blocking(move || {
+                            run_update_apply(&update_cfg, &target_ver)
+                        })
+                        .await;
+                        match res {
+                            Ok(Ok(TrayUpdateApplyOutcome::Applied {
+                                target_version,
+                                message,
+                                ..
+                            })) => {
+                                tracing::info!("tray update applied: {message}");
+                                self.update_state = TrayUpdateState::Installed { target_version };
+                                // Cleanly restart the supervised worker on the newly verified binary.
+                                if let Some(sup) = self.supervisor.as_mut() {
+                                    sup.stop_and_wait().await;
+                                    self.sup_running_since = None;
+                                    if self.sup_phase != SupervisorPhase::NotJoined
+                                        && self.sup_phase != SupervisorPhase::StoppedByUser
+                                    {
+                                        sup.start_if_stopped();
+                                        self.sup_phase = sup.step(Instant::now());
+                                        if matches!(self.sup_phase, SupervisorPhase::Running { .. })
+                                        {
+                                            self.sup_running_since = Some(Instant::now());
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(Ok(TrayUpdateApplyOutcome::AlreadyUpToDate {
+                                current_version,
+                                message,
+                            })) => {
+                                tracing::info!("tray update apply: {message}");
+                                self.update_state = TrayUpdateState::UpToDate { current_version };
+                            }
+                            Ok(Ok(TrayUpdateApplyOutcome::NetworkUnavailable(msg))) => {
+                                tracing::warn!("tray update network error: {msg}");
+                                self.update_state = TrayUpdateState::Error(msg);
+                            }
+                            Ok(Ok(TrayUpdateApplyOutcome::VerificationRefused(msg))) => {
+                                tracing::error!("tray update verification refused: {msg}");
+                                self.update_state = TrayUpdateState::Error(msg);
+                            }
+                            Ok(Err(err)) => {
+                                tracing::warn!("tray update apply failed: {err}");
+                                self.update_state = TrayUpdateState::Error(err);
+                            }
+                            Err(err) => {
+                                tracing::warn!("tray update task failed: {err}");
+                                self.update_state = TrayUpdateState::Error(err.to_string());
+                            }
+                        }
+                    } else {
+                        self.update_state = TrayUpdateState::Checking;
+                        let res =
+                            tokio::task::spawn_blocking(move || run_update_check(&update_cfg))
+                                .await;
+                        match res {
+                            Ok(Ok(TrayUpdateCheckOutcome::UpToDate {
+                                current_version,
+                                message,
+                            })) => {
+                                tracing::info!("tray update check: {message}");
+                                self.update_state = TrayUpdateState::UpToDate { current_version };
+                            }
+                            Ok(Ok(TrayUpdateCheckOutcome::UpdateAvailable {
+                                current_version,
+                                target_version,
+                                asset_name,
+                                message,
+                            })) => {
+                                tracing::info!("tray update check: {message}");
+                                self.update_state = TrayUpdateState::Available {
+                                    current_version,
+                                    target_version,
+                                    asset_name,
+                                };
+                            }
+                            Ok(Ok(TrayUpdateCheckOutcome::NetworkUnavailable(msg))) => {
+                                tracing::warn!("tray update check network error: {msg}");
+                                self.update_state = TrayUpdateState::Error(msg);
+                            }
+                            Ok(Ok(TrayUpdateCheckOutcome::VerificationRefused(msg))) => {
+                                tracing::error!("tray update check verification refused: {msg}");
+                                self.update_state = TrayUpdateState::Error(msg);
+                            }
+                            Ok(Err(err)) => {
+                                tracing::warn!("tray update check failed: {err}");
+                                self.update_state = TrayUpdateState::Error(err);
+                            }
+                            Err(err) => {
+                                tracing::warn!("tray update check task failed: {err}");
+                                self.update_state = TrayUpdateState::Error(err.to_string());
+                            }
+                        }
+                    }
+                } else if let Err(err) = open_url(RELEASES_URL) {
                     tracing::warn!("{err}");
                 }
             }
@@ -579,6 +691,8 @@ impl<'a> BackendState<'a> {
             self.legacy_fallback,
         );
         view.launch_at_login = self.launch_at_login;
+        view.update_label = self.update_state.menu_label();
+        view.update_enabled = self.update_state.is_clickable();
         if self.last_view.as_ref() != Some(&view) {
             self.last_view = Some(view.clone());
             let _ = view_tx.send(view);
@@ -729,6 +843,7 @@ mod native_ui {
         join_token: MenuItem,
         #[cfg(target_os = "macos")]
         launch_at_login: Option<CheckMenuItem>,
+        check_updates: MenuItem,
     }
 
     fn build_icon(state: TrayIconState) -> Result<Icon, String> {
@@ -998,6 +1113,7 @@ mod native_ui {
                 join_token,
                 #[cfg(target_os = "macos")]
                 launch_at_login,
+                check_updates,
             },
         ))
     }
@@ -1047,6 +1163,8 @@ mod native_ui {
         if let (Some(item), Some(checked)) = (&handles.launch_at_login, view.launch_at_login) {
             item.set_checked(checked);
         }
+        handles.check_updates.set_text(&view.update_label);
+        handles.check_updates.set_enabled(view.update_enabled);
         if let Err(err) = tray.set_tooltip(Some(&view.tooltip)) {
             tracing::debug!("failed to update tray tooltip: {err}");
         }
@@ -1280,6 +1398,7 @@ mod tests {
             fullscreen_resume_delay: Duration::from_secs(60),
             launchd: None,
             join: None,
+            update: None,
             usb_search_roots: Vec::new(),
             initial_joined: true,
         };
