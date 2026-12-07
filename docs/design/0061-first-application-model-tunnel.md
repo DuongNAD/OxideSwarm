@@ -48,8 +48,8 @@ Three statements of 2026-11-11, paraphrased from Vietnamese:
    signed invites, and enrollment registry) shipped on the `0.4.8` line, with `ENROLL-1c`
    revocation task cancellation staged (`#596`), `FEAT-9b` usable-VRAM tagging landed
    (`opt:usable-vram-mb`), and `AX-3` live output staged on the protocol 11 train (`#516`).
-   Client-to-worker byte tunneling (`LLM-9`) remains unbuilt and starts after protocol 11 (`#386`)
-   merges.
+   Client-to-worker byte tunneling (`LLM-9`) remains unbuilt and starts after `v0.4.9` is tagged on
+   the merged protocol 11 train (`#386`, `0076 D1`).
 6. **The model plan.** LLM-1 is a guide: a prompt goes to the worker whose tag names the model.
    LLM-4 is a tunnel between a head node and `ggml-rpc-server` processes. LLM-6 is a gateway
    whose first version returns each reply whole (design 0056). None is built.
@@ -272,10 +272,11 @@ requirements:
    ([design 0114](0114-llm-worker-host.md): normal/high priority, optional core pinning and huge
    pages) so decode latency is not throttled by batch-job defaults.
 
-#### D4.2 PR-sized implementation split for `LLM-9` (starts after protocol 11 `#386` ships)
+#### D4.2 PR-sized implementation split for `LLM-9` (starts after `v0.4.9` tags protocol 11 `#386`)
 
 No new `docs/BACKLOG.md` items are created; `LLM-9` (Size `L`) lands in five sequential,
-independently reviewable PRs once the protocol 11 train (`#386`) is merged to `master`:
+independently reviewable PRs once `v0.4.9` is tagged on the merged protocol 11 train (`#386`,
+[design 0076](0076-protocol-compatibility-and-release-train.md) D1):
 
 | Step | Scope | Primary files | Gate / Done when |
 | :--- | :--- | :--- | :--- |
@@ -434,4 +435,4 @@ Q14 (credits, money or tokens) stays open in the roadmap. This record follows it
   start-up (Tokio runtime missing in `build_app_state`, not run on Windows), the Windows CI job has
   never run on that code, and the Cloud provider has no code.
 - 2026-12-05: Recorded the first two-machine `APP-1` Part A + Part B trial (`OpenAI Codex v0.144.1`, Mac Apple M5 client + Windows 11 RTX 5060 Ti server over authenticated OxideSwarm P2P, `gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf`) in "Trial records" and [benchmarks/model-bringup/2026-12-05-app1-two-machine-p2p-trial.md](../../benchmarks/model-bringup/2026-12-05-app1-two-machine-p2p-trial.md).
-- 2026-12-07: Refreshed `D4` (`D4.1`, `D4.2`) for the `0.6.0` plan with empirical findings from [design 0122](0122-llama-cpp-rpc-server-spike.md) (loopback-only bind enforcement, dedicated `STREAM_TUNNEL` AEAD stream, structured `ServiceReady` ready-port event, and `HOST-3` renewable service lease) and split `LLM-9` into five PR-sized steps (`LLM-9a`..`LLM-9e`) starting after protocol 11 (`#386`) merges. Zero product code; zero new `BACKLOG.md` items.
+- 2026-12-07: Refreshed `D4` (`D4.1`, `D4.2`) for the `0.6.0` plan with empirical findings from [design 0122](0122-llama-cpp-rpc-server-spike.md) (loopback-only bind enforcement, dedicated `STREAM_TUNNEL` AEAD stream, structured `ServiceReady` ready-port event, and `HOST-3` renewable service lease) and split `LLM-9` into five PR-sized steps (`LLM-9a`..`LLM-9e`) starting after `v0.4.9` is tagged on the merged protocol 11 train (`#386`). Zero product code; zero new `BACKLOG.md` items.
