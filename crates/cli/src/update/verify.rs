@@ -1,5 +1,6 @@
 //! Cryptographic verification of release checksums and archives (`UPD-1`, `design 0118`).
 
+use std::ffi::OsStr;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
@@ -195,10 +196,18 @@ pub async fn maybe_verify_gh_attestation(
     policy: &UpdateHttpPolicy,
     archive_path: &Path,
 ) -> Result<Option<String>, UpdateError> {
+    maybe_verify_gh_attestation_with(OsStr::new("gh"), policy, archive_path).await
+}
+
+async fn maybe_verify_gh_attestation_with(
+    gh_program: &OsStr,
+    policy: &UpdateHttpPolicy,
+    archive_path: &Path,
+) -> Result<Option<String>, UpdateError> {
     if policy.is_custom_base() {
         return Ok(None);
     }
-    let child = match tokio::process::Command::new("gh")
+    let child = match tokio::process::Command::new(gh_program)
         .args(["attestation", "verify"])
         .arg(archive_path)
         .args(["--repo", "DuongNAD/OxideSwarm"])
@@ -515,7 +524,6 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _env = crate::test_env_lock::lock_async().await;
             let dir = tempfile::tempdir().unwrap();
             let gh_bin = dir.path().join("gh");
             let prod = UpdateHttpPolicy::from_override(None).unwrap();
@@ -531,15 +539,20 @@ mod tests {
                 std::fs::rename(&tmp, &gh_bin).unwrap();
             };
 
-            let _path_guard = crate::test_env_lock::ScopedEnvVar::set("PATH", dir.path());
+            // Pass the fake `gh` path directly instead of mutating process-wide `PATH`
+            // (TEST-114: replacing `PATH` races parallel tests that invoke `git` or `id`).
 
             // 1. `gh` exits 0 -> returns Some("gh attestation verified").
             write_fake_gh("#!/bin/sh\nexit 0\n");
             assert_eq!(
-                maybe_verify_gh_attestation(&prod, Path::new("pkg.tar.gz"))
-                    .await
-                    .unwrap()
-                    .as_deref(),
+                maybe_verify_gh_attestation_with(
+                    gh_bin.as_os_str(),
+                    &prod,
+                    Path::new("pkg.tar.gz")
+                )
+                .await
+                .unwrap()
+                .as_deref(),
                 Some("gh attestation verified")
             );
 
@@ -551,9 +564,13 @@ mod tests {
             ] {
                 write_fake_gh(&format!("#!/bin/sh\necho '{msg}' >&2\nexit 1\n"));
                 assert_eq!(
-                    maybe_verify_gh_attestation(&prod, Path::new("pkg.tar.gz"))
-                        .await
-                        .unwrap(),
+                    maybe_verify_gh_attestation_with(
+                        gh_bin.as_os_str(),
+                        &prod,
+                        Path::new("pkg.tar.gz")
+                    )
+                    .await
+                    .unwrap(),
                     None,
                     "expected soft skip for stderr: {msg}"
                 );
@@ -561,9 +578,13 @@ mod tests {
 
             // 3. Explicit verification failure -> returns Err(UpdateError::Verify).
             write_fake_gh("#!/bin/sh\necho 'digest mismatch in attestation' >&2\nexit 1\n");
-            let err = maybe_verify_gh_attestation(&prod, Path::new("pkg.tar.gz"))
-                .await
-                .unwrap_err();
+            let err = maybe_verify_gh_attestation_with(
+                gh_bin.as_os_str(),
+                &prod,
+                Path::new("pkg.tar.gz"),
+            )
+            .await
+            .unwrap_err();
             assert_eq!(
                 err.exit_code(),
                 crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
@@ -572,9 +593,13 @@ mod tests {
             // 4. Missing `gh` binary -> Ok(None).
             std::fs::remove_file(&gh_bin).unwrap();
             assert_eq!(
-                maybe_verify_gh_attestation(&prod, Path::new("pkg.tar.gz"))
-                    .await
-                    .unwrap(),
+                maybe_verify_gh_attestation_with(
+                    gh_bin.as_os_str(),
+                    &prod,
+                    Path::new("pkg.tar.gz")
+                )
+                .await
+                .unwrap(),
                 None
             );
         }
