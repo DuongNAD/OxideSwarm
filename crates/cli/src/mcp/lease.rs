@@ -538,4 +538,99 @@ mod tests {
             "unexpected worktree root junction error: {err}"
         );
     }
+
+    #[test]
+    fn ensure_confined_worktree_root_enforces_dir_symlink_and_stat_error_checks() {
+        let outer = tempfile::tempdir().unwrap();
+        let cwd = outer.path().join("repo");
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        // 1. Fresh cwd creates `<cwd>/.oxideswarm/worktrees` and succeeds again once present.
+        let expected = cwd.join(".oxideswarm").join("worktrees");
+        let created = ensure_confined_worktree_root(&cwd, None).expect("create default root");
+        assert_eq!(created, expected);
+        assert!(expected.is_dir());
+        let existing_meta = std::fs::symlink_metadata(&expected).unwrap();
+        assert!(
+            !is_link_or_reparse(&existing_meta),
+            "regular directory must not be flagged as symlink/reparse"
+        );
+        let reused = ensure_confined_worktree_root(&cwd, None).expect("reuse existing root");
+        assert_eq!(reused, expected);
+
+        // 2. Explicit relative worktree_root stays confined inside cwd.
+        std::fs::create_dir_all(cwd.join("custom").join("wt")).unwrap();
+        let explicit = ensure_confined_worktree_root(&cwd, Some("custom/wt"))
+            .expect("confined relative worktree_root");
+        assert!(explicit.ends_with(Path::new("custom").join("wt")));
+
+        // 3. Regular file blocking `.oxideswarm` or `.oxideswarm/worktrees` is refused.
+        let file_block = outer.path().join("file-block");
+        std::fs::create_dir_all(&file_block).unwrap();
+        std::fs::write(file_block.join(".oxideswarm"), b"not-a-dir").unwrap();
+        let err = ensure_confined_worktree_root(&file_block, None).unwrap_err();
+        assert!(err.contains("exists and is not a directory"), "{err}");
+
+        let wt_file_block = outer.path().join("wt-file-block");
+        std::fs::create_dir_all(wt_file_block.join(".oxideswarm")).unwrap();
+        std::fs::write(
+            wt_file_block.join(".oxideswarm").join("worktrees"),
+            b"not-a-dir",
+        )
+        .unwrap();
+        let err = ensure_confined_worktree_root(&wt_file_block, None).unwrap_err();
+        assert!(err.contains("exists and is not a directory"), "{err}");
+
+        // 4. Unix symlink traversal and non-NotFound stat errors are refused.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let outside = outer.path().join("outside-target");
+            std::fs::create_dir_all(&outside).unwrap();
+
+            let sym_repo = outer.path().join("sym-repo");
+            std::fs::create_dir_all(&sym_repo).unwrap();
+            let sym_dot = sym_repo.join(".oxideswarm");
+            std::os::unix::fs::symlink(&outside, &sym_dot).unwrap();
+            let sym_meta = std::fs::symlink_metadata(&sym_dot).unwrap();
+            assert!(
+                is_link_or_reparse(&sym_meta),
+                "symlink must be flagged by is_link_or_reparse"
+            );
+            let err = ensure_confined_worktree_root(&sym_repo, None).unwrap_err();
+            assert!(
+                err.contains("traverses a symlink or reparse point"),
+                "{err}"
+            );
+
+            let sym_wt_repo = outer.path().join("sym-wt-repo");
+            std::fs::create_dir_all(sym_wt_repo.join(".oxideswarm")).unwrap();
+            std::os::unix::fs::symlink(&outside, sym_wt_repo.join(".oxideswarm").join("worktrees"))
+                .unwrap();
+            let err = ensure_confined_worktree_root(&sym_wt_repo, None).unwrap_err();
+            assert!(
+                err.contains("traverses a symlink or reparse point"),
+                "{err}"
+            );
+
+            // Unsearchable cwd produces PermissionDenied (non-NotFound) on symlink_metadata.
+            let no_search = outer.path().join("no-search");
+            std::fs::create_dir_all(&no_search).unwrap();
+            std::fs::set_permissions(&no_search, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let non_not_found = matches!(
+                std::fs::symlink_metadata(no_search.join(".oxideswarm")),
+                Err(ref e) if e.kind() != std::io::ErrorKind::NotFound
+            );
+            let stat_res = ensure_confined_worktree_root(&no_search, None);
+            std::fs::set_permissions(&no_search, std::fs::Permissions::from_mode(0o700)).unwrap();
+            if non_not_found {
+                let err = stat_res.unwrap_err();
+                assert!(
+                    err.contains("cannot inspect worktree root"),
+                    "expected non-NotFound stat error, got: {err}"
+                );
+            }
+        }
+    }
 }
