@@ -1672,18 +1672,18 @@ fn f3_t1_release_skew_writes_github_step_summary() {
 }
 
 #[test]
-fn f3_t1_protocol_rs_defines_10_to_11_window() {
+fn f3_t1_protocol_rs_defines_11_to_12_window() {
     let p = fs::read_to_string(root().join("crates/core/src/protocol.rs")).unwrap();
-    assert_eq!(const_u32(&p, "PROTOCOL_VERSION_CURRENT"), Some(11));
-    assert_eq!(const_u32(&p, "PROTOCOL_VERSION_MIN_COMPATIBLE"), Some(10));
+    assert_eq!(const_u32(&p, "PROTOCOL_VERSION_CURRENT"), Some(12));
+    assert_eq!(const_u32(&p, "PROTOCOL_VERSION_MIN_COMPATIBLE"), Some(11));
 }
 
 #[test]
-fn f3_t1_ci_workflow_pins_v030_and_newest_release() {
+fn f3_t1_ci_workflow_pins_previous_protocol_and_newest_release() {
     let ci = fs::read_to_string(root().join(".github/workflows/ci.yml")).unwrap();
     assert!(
         ci.contains("release-skew:")
-            && ci.contains("v0.3.0")
+            && ci.contains("PREVIOUS_PROTOCOL_RELEASE: v0.4.9")
             && ci.contains("gh release view")
             && ci.contains("release_skew.py")
     );
@@ -1777,9 +1777,9 @@ fn f3_t2_version_error_format_and_classifier() {
 #[test]
 fn f3_t2_proto5_p9_p10_asymmetry_in_ci_expectations() {
     let ci = fs::read_to_string(root().join(".github/workflows/ci.yml")).unwrap();
-    assert!(ci.contains("v0.3.0") && ci.contains("release-skew"));
+    assert!(ci.contains("PREVIOUS_PROTOCOL_RELEASE: v0.4.9") && ci.contains("release-skew"));
     let h = home();
-    let s = "import sys; sys.path.insert(0, 'scripts'); import release_skew as rs; assert rs.expected_verdicts((9, 9), (10, 9)) == [rs.REFUSED, rs.WORKS, rs.WORKS]";
+    let s = "import sys; sys.path.insert(0, 'scripts'); import release_skew as rs; assert rs.expected_verdicts((9, 9), (10, 9)) == [rs.REFUSED, rs.WORKS, rs.WORKS] and rs.expected_verdicts((11, 10), (12, 11)) == [rs.REFUSED, rs.WORKS, rs.WORKS]";
     py_ok(h.path(), &["-c", s]);
 }
 
@@ -2917,7 +2917,7 @@ fn t3_f2_f3_m2_citation_and_skew_ci_contract() {
     let h = home();
     assert!(root().join("CITATION.cff").is_file());
     let ci = fs::read_to_string(root().join(".github/workflows/ci.yml")).unwrap();
-    assert!(ci.contains("v0.3.0") && ci.contains("release-skew"));
+    assert!(ci.contains("PREVIOUS_PROTOCOL_RELEASE: v0.4.9") && ci.contains("release-skew"));
     py_ok(h.path(), &["tests/test_m1_challenger_hygiene.py"]);
     py_ok(h.path(), &["tests/test_release_skew.py"]);
 }
@@ -3129,5 +3129,5 @@ fn s5b_release_readiness_m2_citation_and_skew_pin_e2e() {
         "CITATION.cff must name the workspace version {version}"
     );
     let ci = fs::read_to_string(root().join(".github/workflows/ci.yml")).unwrap();
-    assert!(ci.contains("v0.3.0") && ci.contains("release-skew"));
+    assert!(ci.contains("PREVIOUS_PROTOCOL_RELEASE: v0.4.9") && ci.contains("release-skew"));
 }

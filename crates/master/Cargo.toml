@@ -200,5 +200,5 @@ required-features = ["dashboard"]
 
 
 [[test]]
-name = "window_v10_peers"
-path = "../../tests/window_v10_peers.rs"
+name = "window_v11_peers"
+path = "../../tests/window_v11_peers.rs"

@@ -358,7 +358,7 @@ class ReleaseSkewCiWorkflowTests(unittest.TestCase):
                 msg=f"expected 40-hex pinned SHA + tag comment in {uline}",
             )
 
-        self.assertIn("PREVIOUS_PROTOCOL_RELEASE: v0.3.0", block)
+        self.assertIn("PREVIOUS_PROTOCOL_RELEASE: v0.4.9", block)
         self.assertIn("release-dl/${tag}", block)
         self.assertIn("release-bin/${tag}", block)
         self.assertIn("--release-protocol-rs", block)

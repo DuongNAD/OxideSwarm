@@ -728,7 +728,7 @@ fn v5_submit_task_frame(wait: bool) -> Vec<u8> {
 
 #[test]
 fn test_protocol_6_hello_round_trips_in_both_codecs_and_is_appended_last() {
-    assert_eq!(PROTOCOL_VERSION_CURRENT, 11);
+    assert_eq!(PROTOCOL_VERSION_CURRENT, 12);
     assert_eq!(
         PROTOCOL_VERSION_MIN_COMPATIBLE,
         PROTOCOL_VERSION_CURRENT - 1
@@ -1234,11 +1234,11 @@ fn test_extension_json_form_is_hex_and_extensions_may_be_omitted() {
     assert!(back.extensions.is_empty() && back.requirements.extensions.is_empty());
 }
 
-/// A v9 client's `SubmitTask` is now below `PROTOCOL_VERSION_MIN_COMPATIBLE` (10) in protocol 11
-/// and is refused cleanly as `IncompatibleVersion(9)` via [`LegacyV9BinaryClientMessage`]. A v10
-/// `SubmitTask` shares the protocol 11 layout and decodes with stamp 10.
+/// A v9 client's `SubmitTask` is below `PROTOCOL_VERSION_MIN_COMPATIBLE` (11) in protocol 12
+/// and is refused cleanly as `IncompatibleVersion(9)` via [`LegacyV9BinaryClientMessage`]. A v11
+/// `SubmitTask` shares the protocol 12 layout and decodes with stamp 11.
 #[test]
-fn decode_v9_submit_task_is_refused_and_v10_is_accepted() {
+fn decode_v9_submit_task_is_refused_and_v11_is_accepted() {
     let task = sample_workspace_task();
     for wait in [false, true] {
         let frame = v9_submit_task_frame(&task, 9, wait);
@@ -1262,22 +1262,22 @@ fn decode_v9_submit_task_is_refused_and_v10_is_accepted() {
             other => panic!("expected InboundMessage IncompatibleVersion(9), got {other:?}"),
         }
 
-        // A v10 `SubmitTask` carries extensions and is decoded directly with stamp 10.
-        let v10_task = sample_extensions_task();
-        let v10_msg = ClientMessage::SubmitTask {
-            task: v10_task.clone(),
+        // A v11 `SubmitTask` carries extensions and is decoded directly with stamp 11.
+        let v11_task = sample_extensions_task();
+        let v11_msg = ClientMessage::SubmitTask {
+            task: v11_task.clone(),
             wait,
         };
-        let encoded = serialize_v10_client_message(&v10_msg, WireCodec::Bincode).unwrap();
+        let encoded = serialize_v11_client_message(&v11_msg, WireCodec::Bincode).unwrap();
         let (msg, codec, stamp) =
             deserialize_message_with_version::<ClientMessage>(&encoded).unwrap();
         assert_eq!(codec, WireCodec::Bincode);
-        assert_eq!(stamp, Some(10));
-        assert_eq!(msg, v10_msg);
+        assert_eq!(stamp, Some(11));
+        assert_eq!(msg, v11_msg);
         let (inbound, _, stamp) =
             deserialize_message_with_version::<InboundMessage>(&encoded).unwrap();
-        assert_eq!(stamp, Some(10));
-        assert_eq!(inbound, InboundMessage::Client(v10_msg));
+        assert_eq!(stamp, Some(11));
+        assert_eq!(inbound, InboundMessage::Client(v11_msg));
     }
 }
 
@@ -1320,11 +1320,11 @@ fn submit_task_frames_contradicting_their_stamp_are_refused() {
         task: task.clone(),
         wait: false,
     };
-    let ok_v10 = serialize_client_message_with_version(&msg, 10, WireCodec::Bincode).unwrap();
-    assert!(deserialize_message::<ClientMessage>(&ok_v10).is_ok());
     let ok_v11 = serialize_client_message_with_version(&msg, 11, WireCodec::Bincode).unwrap();
     assert!(deserialize_message::<ClientMessage>(&ok_v11).is_ok());
-    for lying_stamp in [10u32, 11u32] {
+    let ok_v12 = serialize_client_message_with_version(&msg, 12, WireCodec::Bincode).unwrap();
+    assert!(deserialize_message::<ClientMessage>(&ok_v12).is_ok());
+    for lying_stamp in [11u32, 12u32] {
         let v9_lying = v9_submit_task_frame(&task, lying_stamp, false);
         assert!(matches!(
             deserialize_message::<ClientMessage>(&v9_lying),
@@ -1334,9 +1334,9 @@ fn submit_task_frames_contradicting_their_stamp_are_refused() {
 }
 
 /// A v9 JSON client's `SubmitTask` (without `extensions`) is refused as `IncompatibleVersion(9)`,
-/// while a v10 JSON client's `SubmitTask` is accepted with stamp 10.
+/// while a v11 JSON client's `SubmitTask` is accepted with stamp 11.
 #[test]
-fn v9_json_submit_task_is_refused_and_v10_is_accepted() {
+fn v9_json_submit_task_is_refused_and_v11_is_accepted() {
     let task = sample_workspace_task();
     let mut task_val = serde_json::to_value(&task).unwrap();
     task_val.as_object_mut().unwrap().remove("extensions");
@@ -1359,7 +1359,7 @@ fn v9_json_submit_task_is_refused_and_v10_is_accepted() {
         other => panic!("expected IncompatibleVersion(9), got {other:?}"),
     }
 
-    let v10_frame = serialize_v10_client_message(
+    let v11_frame = serialize_v11_client_message(
         &ClientMessage::SubmitTask {
             task: task.clone(),
             wait: true,
@@ -1368,9 +1368,9 @@ fn v9_json_submit_task_is_refused_and_v10_is_accepted() {
     )
     .unwrap();
     let (msg, codec, stamp) =
-        deserialize_message_with_version::<ClientMessage>(&v10_frame).unwrap();
+        deserialize_message_with_version::<ClientMessage>(&v11_frame).unwrap();
     assert_eq!(codec, WireCodec::Json);
-    assert_eq!(stamp, Some(10));
+    assert_eq!(stamp, Some(11));
     assert_eq!(msg, ClientMessage::SubmitTask { task, wait: true });
 }
 
@@ -1445,7 +1445,7 @@ fn test_protocol_11_cluster_status_cancelled_tasks_round_trips_in_both_codecs() 
 }
 
 #[test]
-fn test_protocol_11_cluster_status_for_v10_peer_folds_cancelled_into_failed() {
+fn test_protocol_12_cluster_status_for_v11_peer_preserves_cancelled_and_refuses_v10() {
     let resp = ClientResponse::ClusterStatus {
         total_tasks: 4,
         pending_tasks: 0,
@@ -1460,45 +1460,44 @@ fn test_protocol_11_cluster_status_for_v10_peer_folds_cancelled_into_failed() {
     };
 
     for codec in [WireCodec::Bincode, WireCodec::Json] {
-        let frame = serialize_message_for_peer(&resp, codec, 10).unwrap();
+        let frame = serialize_message_for_peer(&resp, codec, 11).unwrap();
         if codec == WireCodec::Json {
             let val: serde_json::Value = serde_json::from_slice(&frame[1..]).unwrap();
-            assert!(
-                val.as_object()
-                    .is_some_and(|m| !m.contains_key("cancelled_tasks")),
-                "v10 JSON payload must omit cancelled_tasks: {val}"
-            );
-            assert_eq!(val["failed_tasks"], 2);
-            assert_eq!(val["protocol_version"], 10);
+            assert_eq!(val["failed_tasks"], 1);
+            assert_eq!(val["cancelled_tasks"], 1);
+            assert_eq!(val["protocol_version"], 11);
         }
-        let (v10_decoded, detected) = deserialize_message_as_v10::<ClientResponse>(&frame).unwrap();
+        let (v11_decoded, detected) = deserialize_message_as_v11::<ClientResponse>(&frame).unwrap();
         assert_eq!(detected, codec);
-        assert_eq!(v10_decoded, resp.for_peer(10));
-        match v10_decoded {
+        assert_eq!(v11_decoded, resp.for_peer(11));
+        match v11_decoded {
             ClientResponse::ClusterStatus {
                 failed_tasks,
                 cancelled_tasks,
                 ..
             } => {
-                assert_eq!(failed_tasks, 2, "{codec:?}: v10 sees failed + cancelled");
-                assert_eq!(cancelled_tasks, 0);
+                assert_eq!(failed_tasks, 1, "{codec:?}: v11 preserves failed count");
+                assert_eq!(
+                    cancelled_tasks, 1,
+                    "{codec:?}: v11 preserves cancelled count"
+                );
             }
             other => panic!("expected ClusterStatus, got {other:?}"),
         }
-        // A v11 client refuses the stamp-10 frame cleanly as IncompatibleVersion(10).
+        // A v12 client refuses the stamp-11 frame cleanly as IncompatibleVersion(11).
         assert!(matches!(
             deserialize_message::<ClientResponse>(&frame),
             Err(ProtocolError::IncompatibleVersion {
-                peer_version: 10,
-                current_version: 11,
-                min_compatible_version: 10,
+                peer_version: 11,
+                current_version: 12,
+                min_compatible_version: 11,
             })
         ));
     }
 }
 
 #[test]
-fn test_v10_cluster_status_at_v11_client_is_refused_as_version_10() {
+fn test_v10_cluster_status_at_v12_client_is_refused_as_version_10() {
     let legacy = LegacyV10BinaryClientResponse::ClusterStatus {
         total_tasks: 2,
         pending_tasks: 0,

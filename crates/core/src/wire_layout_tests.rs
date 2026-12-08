@@ -64,6 +64,12 @@ const UPDATE_ENV: &str = "UPDATE_WIRE_LAYOUT";
 const WIRE_LAYOUT_BASELINE_REF_ENV: &str = "WIRE_LAYOUT_BASELINE_REF";
 /// Dedicated ref fetched by CI before running the wire-layout baseline check.
 const CI_WIRE_LAYOUT_BASELINE_REF: &str = "refs/remotes/ci/wire-layout-base";
+/// Optional git ref pointing to the latest `v*` release tag (used in CI where shallow checkouts
+/// do not fetch tags, so design 0076 D1 rule 3 can detect an unreleased protocol bump on the base
+/// branch and compare against the release tag instead).
+const WIRE_LAYOUT_RELEASE_TAG_REF_ENV: &str = "WIRE_LAYOUT_RELEASE_TAG_REF";
+/// Dedicated ref fetched by CI holding the latest `v*` release tag.
+const CI_WIRE_LAYOUT_RELEASE_TAG_REF: &str = "refs/remotes/ci/wire-layout-release";
 /// The command that rewrites [`WIRE_LAYOUT_FILE`], for a POSIX shell and for PowerShell.
 const REGENERATE: &str =
     "    UPDATE_WIRE_LAYOUT=1 cargo test -p rusty_grid_core --lib wire_layout\n    \
@@ -1359,6 +1365,26 @@ fn validate_wire_layout_update_from_existing(
     current_min_compatible: u32,
     current: &BTreeMap<String, String>,
 ) -> Result<(), String> {
+    validate_wire_layout_update_from_existing_with_release_tag(
+        existing_text,
+        current_version,
+        current_min_compatible,
+        current,
+        None,
+    )
+}
+
+/// Like [`validate_wire_layout_update_from_existing`], but when `existing_text` already carries an
+/// unreleased protocol bump above `release_tag` (design 0076 D1 rule 3: multiple PRs sharing one
+/// unreleased protocol train before the release tag), validates the update against `release_tag`
+/// rather than forcing a redundant second bump.
+fn validate_wire_layout_update_from_existing_with_release_tag(
+    existing_text: Result<String, std::io::Error>,
+    current_version: u32,
+    current_min_compatible: u32,
+    current: &BTreeMap<String, String>,
+    release_tag: Option<(&str, &str)>,
+) -> Result<(), String> {
     let existing_text = existing_text.map_err(|e| {
         format!(
             "cannot update {WIRE_LAYOUT_FILE}: existing file is missing or unreadable ({e}); \
@@ -1372,15 +1398,75 @@ fn validate_wire_layout_update_from_existing(
             "cannot update {WIRE_LAYOUT_FILE}: existing file contains no recorded message encodings"
         ));
     }
+    let (effective_source, effective_text) =
+        select_effective_baseline(WIRE_LAYOUT_FILE, &existing_text, release_tag)?;
+    let (effective_ver, effective_min, effective_layout) = if effective_source == WIRE_LAYOUT_FILE {
+        (recorded_ver, recorded_min, recorded_layout)
+    } else {
+        let (ver, min) = parse_baseline_versions(effective_text, effective_source)?;
+        let layout = parse_wire_layout_from(effective_text, effective_source);
+        (ver, min, layout)
+    };
     verify_version_bump_for_layout_change(
-        WIRE_LAYOUT_FILE,
-        recorded_ver,
-        recorded_min,
-        &recorded_layout,
+        effective_source,
+        effective_ver,
+        effective_min,
+        &effective_layout,
         current_version,
         current_min_compatible,
         current,
     )
+}
+
+fn parse_baseline_versions(text: &str, source: &str) -> Result<(u32, u32), String> {
+    let has_headers = text
+        .lines()
+        .any(|l| l.trim().starts_with("# protocol_version"));
+    if has_headers {
+        try_parse_wire_layout_versions_from(text, source)
+    } else {
+        Ok((2, 2))
+    }
+}
+
+/// Parses a strictly numeric semver release tag (`v<major>.<minor>.<patch>`).
+fn parse_release_tag_semver(tag: &str) -> Option<(u64, u64, u64)> {
+    let rest = tag.trim().strip_prefix('v')?;
+    let mut parts = rest.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+/// Picks the highest semver `v<major>.<minor>.<patch>` tag from `tags`.
+fn latest_release_tag_from_list<'a>(tags: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    tags.into_iter()
+        .filter_map(|tag| parse_release_tag_semver(tag).map(|ver| (ver, tag.trim())))
+        .max_by_key(|(ver, _)| *ver)
+        .map(|(_, tag)| tag)
+}
+
+/// Design 0076 D1 rule 3: when the base branch already carries an unreleased protocol bump above
+/// the latest `v*` release tag (`base_ver > tag_ver`), compare against that release tag instead of
+/// the base branch so follow-on PRs sharing the same unreleased protocol train pass without
+/// burning extra protocol versions.
+fn select_effective_baseline<'a>(
+    base_spec: &'a str,
+    base_text: &'a str,
+    release_tag: Option<(&'a str, &'a str)>,
+) -> Result<(&'a str, &'a str), String> {
+    let (base_ver, _) = parse_baseline_versions(base_text, base_spec)?;
+    if let Some((tag_spec, tag_text)) = release_tag {
+        let (tag_ver, _) = parse_baseline_versions(tag_text, tag_spec)?;
+        if base_ver > tag_ver {
+            return Ok((tag_spec, tag_text));
+        }
+    }
+    Ok((base_spec, base_text))
 }
 
 /// Compares the working tree's [`WIRE_LAYOUT_FILE`] against `baseline_source` (for example
@@ -1685,11 +1771,17 @@ fn bincode_encoding_matches_the_recorded_wire_layout() {
 
     let path = wire_layout_path();
     if std::env::var_os(UPDATE_ENV).is_some_and(|value| value == "1") {
-        if let Err(reason) = validate_wire_layout_update_from_existing(
-            std::fs::read_to_string(&path),
+        let existing_text = std::fs::read_to_string(&path);
+        let release_tag_baseline =
+            read_release_tag_wire_layout(Path::new(env!("CARGO_MANIFEST_DIR")));
+        if let Err(reason) = validate_wire_layout_update_from_existing_with_release_tag(
+            existing_text,
             PROTOCOL_VERSION_CURRENT,
             PROTOCOL_VERSION_MIN_COMPATIBLE,
             &current,
+            release_tag_baseline
+                .as_ref()
+                .map(|(spec, text)| (spec.as_str(), text.as_str())),
         ) {
             panic!("{reason}");
         }
@@ -1917,6 +2009,146 @@ fn changed_task_layout_fails_without_version_bump() {
         Some("origin/master".to_string())
     );
     assert_eq!(select_wire_layout_baseline_ref(None, false, false), None);
+
+    // 7. Design 0076 D1 rule 3: release-tag baseline selection and semver tag sorting.
+    assert_eq!(
+        latest_release_tag_from_list(["v0.4.8", "v0.4.10", "v0.4.9", "v0.5.0-rc1", "notes"]),
+        Some("v0.4.10")
+    );
+    assert_eq!(latest_release_tag_from_list(["not-a-tag", "v1.2"]), None);
+
+    let make_layout = |ver: u32, min: u32, body: &BTreeMap<String, String>| -> String {
+        let mut out = String::from(HEADER);
+        writeln!(&mut out, "# protocol_version: {ver}").unwrap();
+        writeln!(&mut out, "# protocol_version_min_compatible: {min}").unwrap();
+        out.push('\n');
+        for (key, hex) in body {
+            writeln!(&mut out, "{key} {hex}").unwrap();
+        }
+        out
+    };
+
+    let tag_v11 = make_layout(11, 10, &baseline);
+    let base_v11 = make_layout(11, 10, &baseline);
+    let base_v12 = make_layout(12, 11, &baseline);
+    let pr2_v12_mutated = make_layout(12, 11, &mutated);
+    let pr_v11_mutated = make_layout(11, 10, &mutated);
+    let tag_v12 = make_layout(12, 11, &baseline);
+
+    // 7a. Released state (base 11 == release tag 11): baseline stays origin/master, so an
+    // unbumped wire change at 11 fails.
+    let (eff_spec, eff_text) = select_effective_baseline(
+        "origin/master:wire_layout.txt",
+        &base_v11,
+        Some(("v0.4.9:wire_layout.txt", &tag_v11)),
+    )
+    .unwrap();
+    assert_eq!(eff_spec, "origin/master:wire_layout.txt");
+    assert!(verify_wire_layout_file_against_baseline(&pr_v11_mutated, eff_text, eff_spec).is_err());
+
+    // 7b. Unreleased Protocol 12 train (base 12 > release tag v0.4.9 at 11): effective baseline
+    // switches to v0.4.9, so a second PR modifying the wire layout at Protocol 12 passes!
+    let (eff_spec, eff_text) = select_effective_baseline(
+        "origin/master:wire_layout.txt",
+        &base_v12,
+        Some(("v0.4.9:wire_layout.txt", &tag_v11)),
+    )
+    .unwrap();
+    assert_eq!(eff_spec, "v0.4.9:wire_layout.txt");
+    verify_wire_layout_file_against_baseline(&pr2_v12_mutated, eff_text, eff_spec)
+        .expect("second PR sharing unreleased protocol 12 train must pass against v0.4.9");
+    // Regressing back to 11 still fails closed against v0.4.9.
+    assert!(verify_wire_layout_file_against_baseline(&pr_v11_mutated, eff_text, eff_spec).is_err());
+    // UPDATE_WIRE_LAYOUT=1 also succeeds on the second PR in the unreleased Protocol 12 train.
+    validate_wire_layout_update_from_existing_with_release_tag(
+        Ok(base_v12.clone()),
+        12,
+        11,
+        &mutated,
+        Some(("v0.4.9:wire_layout.txt", &tag_v11)),
+    )
+    .expect("UPDATE_WIRE_LAYOUT=1 must allow follow-on PRs in the unreleased protocol 12 train");
+
+    // 7c. Once v0.5.0 is tagged at Protocol 12 (base 12 == tag 12), the baseline returns to
+    // origin/master and a further wire edit at 12 is refused until bumped to 13.
+    let (eff_spec, eff_text) = select_effective_baseline(
+        "origin/master:wire_layout.txt",
+        &base_v12,
+        Some(("v0.5.0:wire_layout.txt", &tag_v12)),
+    )
+    .unwrap();
+    assert_eq!(eff_spec, "origin/master:wire_layout.txt");
+    assert!(
+        verify_wire_layout_file_against_baseline(&pr2_v12_mutated, eff_text, eff_spec).is_err()
+    );
+    assert!(validate_wire_layout_update_from_existing_with_release_tag(
+        Ok(base_v12),
+        12,
+        11,
+        &mutated,
+        Some(("v0.5.0:wire_layout.txt", &tag_v12)),
+    )
+    .is_err());
+
+    // 7d. Missing release tag falls back fail-closed to base_spec.
+    let (eff_spec, _) =
+        select_effective_baseline("origin/master:wire_layout.txt", &base_v11, None).unwrap();
+    assert_eq!(eff_spec, "origin/master:wire_layout.txt");
+}
+
+fn git_show_wire_layout(manifest_dir: &Path, git_ref: &str) -> Option<(String, String)> {
+    let spec = format!("{git_ref}:crates/core/{WIRE_LAYOUT_FILE}");
+    let output = std::process::Command::new("git")
+        .current_dir(manifest_dir)
+        .args(["show", &spec])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    Some((spec, text))
+}
+
+fn resolve_wire_layout_release_tag_ref(manifest_dir: &Path) -> Option<String> {
+    if let Ok(env_ref) = std::env::var(WIRE_LAYOUT_RELEASE_TAG_REF_ENV) {
+        let trimmed = env_ref.trim();
+        if !trimmed.is_empty() {
+            assert!(
+                git_ref_exists(manifest_dir, trimmed),
+                "{WIRE_LAYOUT_RELEASE_TAG_REF_ENV}={trimmed} does not exist in git"
+            );
+            return Some(trimmed.to_string());
+        }
+    }
+    if git_ref_exists(manifest_dir, CI_WIRE_LAYOUT_RELEASE_TAG_REF) {
+        return Some(CI_WIRE_LAYOUT_RELEASE_TAG_REF.to_string());
+    }
+    let output = std::process::Command::new("git")
+        .current_dir(manifest_dir)
+        .args(["tag", "--list", "v*"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8(output.stdout).ok()?;
+    let mut semver_tags: Vec<((u64, u64, u64), &str)> = stdout
+        .lines()
+        .filter_map(|line| parse_release_tag_semver(line).map(|ver| (ver, line.trim())))
+        .collect();
+    semver_tags.sort_by_key(|b| std::cmp::Reverse(b.0));
+    for (_, tag) in semver_tags {
+        if git_show_wire_layout(manifest_dir, tag).is_some() {
+            return Some(tag.to_string());
+        }
+    }
+    None
+}
+
+fn read_release_tag_wire_layout(manifest_dir: &Path) -> Option<(String, String)> {
+    let tag_ref = resolve_wire_layout_release_tag_ref(manifest_dir)?;
+    git_show_wire_layout(manifest_dir, &tag_ref)
 }
 
 fn git_ref_exists(manifest_dir: &Path, git_ref: &str) -> bool {
@@ -1981,8 +2213,17 @@ fn check_wire_layout_against_git_baseline(current_text: &str) {
     );
     let baseline_text =
         String::from_utf8(output.stdout).expect("baseline wire_layout.txt is UTF-8");
+    let release_tag = read_release_tag_wire_layout(manifest_dir);
+    let (effective_spec, effective_text) = select_effective_baseline(
+        &baseline_spec,
+        &baseline_text,
+        release_tag
+            .as_ref()
+            .map(|(spec, text)| (spec.as_str(), text.as_str())),
+    )
+    .unwrap_or_else(|reason| panic!("{reason}"));
     if let Err(reason) =
-        verify_wire_layout_file_against_baseline(current_text, &baseline_text, &baseline_spec)
+        verify_wire_layout_file_against_baseline(current_text, effective_text, effective_spec)
     {
         panic!("{reason}");
     }

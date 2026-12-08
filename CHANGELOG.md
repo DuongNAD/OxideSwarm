@@ -5,6 +5,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Wire change (protocol 12)
+- Bumped `PROTOCOL_VERSION_CURRENT` to `12` and `PROTOCOL_VERSION_MIN_COMPATIBLE` to `11` ([design 0123](docs/design/0123-protocol-12-train.md)), promoting release `v0.4.9`'s wire layout to `crates/core/tests/data/wire_layout_previous.txt` and opening the shared protocol `12` train for the `0.5.0` wire pull requests (`#516` `AX-3`, `#412` `CACHE-1`, `#487` `TEAM-6`, `#488` `TEAM-7`). Implemented the `design 0076 D1` rule 3 release-tag baseline check in `crates/core/src/wire_layout_tests.rs` and `.github/workflows/ci.yml` so follow-on protocol `12` PRs stacked onto an unreleased protocol `12` base branch compare against the latest `vX.Y.Z` release tag (`v0.4.9`) instead of requiring a new protocol version per PR. `0.4.0`–`0.4.8` (`protocol 10`) peers are now refused outside the `11..=12` window; operators must upgrade `proto:10` peers to `0.4.9` (`proto:11`) first, then upgrade and restart the master before rolling `proto:11` workers and clients (`DEPLOYMENT.md` section 3.5).
+
 ### Added
 - macOS and Linux worker keep-awake while working and power-source probes (`PWR-4`, [design 0121](docs/design/0121-worker-sleep-resilience.md) D5, `Q115`, no wire change): wired `MacOsKeepAwakeBackend` (`IOPMAssertionCreateWithName(PreventUserIdleSystemSleep)`, never blocking lid-close or user sleep) + in-process IOKit `IOPSGetProvidingPowerSourceType` probe (`crates/worker/src/power/macos.rs`) and `LinuxLogindKeepAwakeBackend` (`systemd-logind` `Inhibit("idle", ..., "block")` over D-Bus Unix socket) + `/sys/class/power_supply` classifier ignoring peripheral `scope=Device` batteries and unused USB-C controllers (`crates/worker/src/power/linux.rs`) into `KeepAwakeController::system()` and `SystemPowerSourceProbe`.
 
