@@ -5184,3 +5184,599 @@ mod non_member_claim_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod v11_security_error_path_tests {
+    use super::*;
+    use rusty_grid_core::noise_auth::{compute_enroll_proof, NodeKeypair};
+
+    #[test]
+    fn create_invite_rejects_empty_roles_zero_uses_zero_expiry_and_unsafe_admin() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemberStore::new().with_save_path(dir.path().join(MEMBERS_FILE_NAME));
+
+        let err = store.create_invite(vec![], 1, 300, true).unwrap_err();
+        assert!(
+            matches!(&err, GridError::Config(msg) if msg.contains("at least one role")),
+            "expected empty roles error, got {err:?}"
+        );
+
+        let err = store
+            .create_invite(vec![MemberRole::Worker], 0, 300, true)
+            .unwrap_err();
+        assert!(
+            matches!(&err, GridError::Config(msg) if msg.contains("--uses must be at least 1")),
+            "expected zero uses error, got {err:?}"
+        );
+
+        let err = store
+            .create_invite(vec![MemberRole::Worker], 1, 0, true)
+            .unwrap_err();
+        assert!(
+            matches!(&err, GridError::Config(msg) if msg.contains("--expires must be greater than 0")),
+            "expected zero expiry error, got {err:?}"
+        );
+
+        let err = store
+            .create_invite(vec![MemberRole::Admin], 1, 300, false)
+            .unwrap_err();
+        assert!(
+            matches!(&err, GridError::Config(msg) if msg.contains("must require approval and have --uses 1")),
+            "expected admin require_approval error, got {err:?}"
+        );
+
+        let err = store
+            .create_invite(vec![MemberRole::Admin], 2, 300, true)
+            .unwrap_err();
+        assert!(
+            matches!(&err, GridError::Config(msg) if msg.contains("must require approval and have --uses 1")),
+            "expected admin max_uses=1 error, got {err:?}"
+        );
+
+        assert!(store.list_invites().is_empty());
+        assert_eq!(store.persist_count(), 0);
+    }
+
+    #[test]
+    fn validate_member_name_and_target_resolution_error_paths() {
+        for bad in ["alice\0", "alice\nbob", "alice\tbob", "alice\u{202E}bob"] {
+            let err = validate_member_name(bad).unwrap_err();
+            assert!(
+                matches!(&err, GridError::Config(msg) if msg.contains("control or format characters")),
+                "expected control/format rejection for {bad:?}, got {err:?}"
+            );
+        }
+        for blank in ["", "     "] {
+            let err = validate_member_name(blank).unwrap_err();
+            assert!(
+                matches!(&err, GridError::Config(msg) if msg.contains("member name cannot be empty")),
+                "expected empty name rejection for {blank:?}, got {err:?}"
+            );
+        }
+        let over_limit = "a".repeat(MAX_MEMBER_NAME_CHARS + 1);
+        let err = validate_member_name(&over_limit).unwrap_err();
+        assert!(
+            matches!(&err, GridError::Config(msg) if msg.contains("cannot exceed")),
+            "expected length-limit rejection, got {err:?}"
+        );
+        let at_limit = format!("  {}  ", "b".repeat(MAX_MEMBER_NAME_CHARS));
+        assert_eq!(
+            validate_member_name(&at_limit).unwrap(),
+            "b".repeat(MAX_MEMBER_NAME_CHARS)
+        );
+
+        let kp_a = NodeKeypair::generate().unwrap();
+        let kp_b = NodeKeypair::generate().unwrap();
+        let store = MemberStore::from_entries(vec![
+            MemberEntry::new("shared-name", *kp_a.public_key(), vec![MemberRole::Worker]),
+            MemberEntry::new("shared-name", *kp_b.public_key(), vec![MemberRole::Worker]),
+        ]);
+
+        assert!(matches!(
+            store.revoke_invite("   "),
+            Err(GridError::Config(msg)) if msg.contains("target cannot be empty")
+        ));
+        assert!(matches!(
+            store.reject_pending(""),
+            Err(GridError::Config(msg)) if msg.contains("target cannot be empty")
+        ));
+        assert!(matches!(
+            store.rename_member("  ", "new-name"),
+            Err(GridError::Config(msg)) if msg.contains("target cannot be empty")
+        ));
+        assert!(matches!(
+            store.revoke_member("\t"),
+            Err(GridError::Config(msg)) if msg.contains("target cannot be empty")
+        ));
+
+        assert!(matches!(
+            store.rename_member("shared-name", "renamed"),
+            Err(GridError::Config(msg)) if msg.contains("ambiguous member name")
+        ));
+        assert!(matches!(
+            store.revoke_member("shared-name"),
+            Err(GridError::Config(msg)) if msg.contains("ambiguous member name")
+        ));
+        assert_eq!(store.len(), 2, "ambiguous target must not mutate members");
+
+        assert!(matches!(
+            store.revoke_invite("deadbeef"),
+            Err(GridError::Config(msg)) if msg.contains("no invite matching ID")
+        ));
+        assert!(matches!(
+            store.reject_pending("deadbeef"),
+            Err(GridError::Config(msg)) if msg.contains("no pending enrollment matching ID")
+        ));
+        assert!(matches!(
+            store.revoke_member("missing-member"),
+            Err(GridError::Config(msg)) if msg.contains("no member matching")
+        ));
+    }
+
+    #[test]
+    fn approve_pending_checks_master_fingerprint_and_post_queue_invalidation() {
+        let store = MemberStore::new();
+        let invite = store
+            .create_invite(vec![MemberRole::Worker], 3, 600, true)
+            .unwrap();
+        let master_fp = "abcd-1234-ef56-7890";
+
+        let submit_pending = |kp: &NodeKeypair, hs: [u8; KEY_LEN], inv: &InviteRecord| {
+            let proof = compute_enroll_proof(&inv.invite_secret.0, &hs);
+            match store
+                .handle_enroll_request(
+                    *kp.public_key(),
+                    &hs,
+                    master_fp,
+                    "127.0.0.1:41000",
+                    &inv.invite_id,
+                    &proof,
+                    "joiner".into(),
+                    "linux".into(),
+                    "x86_64".into(),
+                )
+                .unwrap()
+            {
+                EnrollOutcome::Pending {
+                    pending_id,
+                    decision_rx,
+                } => (pending_id, derive_pairing_code(&hs), decision_rx),
+                _ => panic!("expected Pending enrollment outcome"),
+            }
+        };
+
+        // 1. Master fingerprint mismatch fails without dropping pending; case/dash-insensitive match succeeds.
+        let kp_fp = NodeKeypair::generate().unwrap();
+        let (pid_fp, code_fp, mut rx_fp) = submit_pending(&kp_fp, [0x11; KEY_LEN], &invite);
+        let err = store
+            .approve_pending(
+                &pid_fp,
+                &format!("{}@0000-0000-0000-0000", code_fp.as_str()),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&err, GridError::Config(msg) if msg.contains("master key fingerprint mismatch")),
+            "expected fingerprint mismatch error, got {err:?}"
+        );
+        assert!(
+            store.list_pending().iter().any(|p| p.pending_id == pid_fp),
+            "fingerprint typo must keep pending request alive for retry"
+        );
+        let approved = store
+            .approve_pending(&pid_fp, &format!("{}@ABCD1234EF567890", code_fp.as_str()))
+            .unwrap();
+        assert_eq!(approved.id, kp_fp.member_id());
+        assert!(matches!(
+            rx_fp.try_recv().unwrap(),
+            PendingDecision::Approved { .. }
+        ));
+
+        // 2. Public key revoked while request is pending.
+        let kp_rev = NodeKeypair::generate().unwrap();
+        let (pid_rev, code_rev, mut rx_rev) = submit_pending(&kp_rev, [0x22; KEY_LEN], &invite);
+        {
+            let mut guard = store.inner.write().unwrap_or_else(|e| e.into_inner());
+            guard.state.revoked_keys.insert(*kp_rev.public_key());
+        }
+        let err = store
+            .approve_pending(&pid_rev, code_rev.as_str())
+            .unwrap_err();
+        assert!(
+            matches!(&err, GridError::Config(msg) if msg.contains("public key has been revoked")),
+            "expected revoked-key approval error, got {err:?}"
+        );
+        assert!(matches!(
+            rx_rev.try_recv().unwrap(),
+            PendingDecision::Rejected { ref message } if message == GENERIC_ENROLL_REJECT_MESSAGE
+        ));
+        assert!(!store.contains(kp_rev.public_key()));
+
+        // 3. Invite removed while request is pending.
+        let inv_gone = store
+            .create_invite(vec![MemberRole::Worker], 1, 600, true)
+            .unwrap();
+        let kp_gone = NodeKeypair::generate().unwrap();
+        let (pid_gone, code_gone, mut rx_gone) =
+            submit_pending(&kp_gone, [0x33; KEY_LEN], &inv_gone);
+        {
+            let mut guard = store.inner.write().unwrap_or_else(|e| e.into_inner());
+            guard
+                .state
+                .invites
+                .retain(|i| i.invite_id != inv_gone.invite_id);
+        }
+        let err = store
+            .approve_pending(&pid_gone, code_gone.as_str())
+            .unwrap_err();
+        assert!(
+            matches!(&err, GridError::Config(msg) if msg.contains("invite for this request no longer exists")),
+            "expected missing-invite approval error, got {err:?}"
+        );
+        assert!(matches!(
+            rx_gone.try_recv().unwrap(),
+            PendingDecision::Rejected { ref message } if message == GENERIC_ENROLL_REJECT_MESSAGE
+        ));
+
+        // 4. Invite marked revoked directly while request is pending.
+        let inv_rev = store
+            .create_invite(vec![MemberRole::Worker], 1, 600, true)
+            .unwrap();
+        let kp_inv_rev = NodeKeypair::generate().unwrap();
+        let (pid_inv_rev, code_inv_rev, mut rx_inv_rev) =
+            submit_pending(&kp_inv_rev, [0x44; KEY_LEN], &inv_rev);
+        {
+            let mut guard = store.inner.write().unwrap_or_else(|e| e.into_inner());
+            guard
+                .state
+                .invites
+                .iter_mut()
+                .find(|i| i.invite_id == inv_rev.invite_id)
+                .unwrap()
+                .revoked = true;
+        }
+        let err = store
+            .approve_pending(&pid_inv_rev, code_inv_rev.as_str())
+            .unwrap_err();
+        assert!(
+            matches!(&err, GridError::Config(msg) if msg.contains("invite for this request has been revoked")),
+            "expected revoked-invite approval error, got {err:?}"
+        );
+        assert!(matches!(
+            rx_inv_rev.try_recv().unwrap(),
+            PendingDecision::Rejected { ref message } if message == GENERIC_ENROLL_REJECT_MESSAGE
+        ));
+
+        // 5. Invite expired while request is pending.
+        let inv_exp = store
+            .create_invite(vec![MemberRole::Worker], 1, 600, true)
+            .unwrap();
+        let kp_exp = NodeKeypair::generate().unwrap();
+        let (pid_exp, code_exp, mut rx_exp) = submit_pending(&kp_exp, [0x55; KEY_LEN], &inv_exp);
+        {
+            let mut guard = store.inner.write().unwrap_or_else(|e| e.into_inner());
+            guard
+                .state
+                .invites
+                .iter_mut()
+                .find(|i| i.invite_id == inv_exp.invite_id)
+                .unwrap()
+                .expires_at = 0;
+        }
+        let err = store
+            .approve_pending(&pid_exp, code_exp.as_str())
+            .unwrap_err();
+        assert!(
+            matches!(&err, GridError::Config(msg) if msg.contains("invite for this request has expired")),
+            "expected expired-invite approval error, got {err:?}"
+        );
+        assert!(matches!(
+            rx_exp.try_recv().unwrap(),
+            PendingDecision::Rejected { ref message } if message == GENERIC_ENROLL_REJECT_MESSAGE
+        ));
+
+        // 6. Invite uses exhausted while a second pending request is queued.
+        let inv_one = store
+            .create_invite(vec![MemberRole::Worker], 1, 600, true)
+            .unwrap();
+        let kp_first = NodeKeypair::generate().unwrap();
+        let kp_second = NodeKeypair::generate().unwrap();
+        let (pid_first, code_first, mut rx_first) =
+            submit_pending(&kp_first, [0x66; KEY_LEN], &inv_one);
+        let (pid_second, code_second, mut rx_second) =
+            submit_pending(&kp_second, [0x77; KEY_LEN], &inv_one);
+        store
+            .approve_pending(&pid_first, code_first.as_str())
+            .unwrap();
+        assert!(matches!(
+            rx_first.try_recv().unwrap(),
+            PendingDecision::Approved { .. }
+        ));
+        let err = store
+            .approve_pending(&pid_second, code_second.as_str())
+            .unwrap_err();
+        assert!(
+            matches!(&err, GridError::Config(msg) if msg.contains("no remaining uses")),
+            "expected exhausted-invite approval error, got {err:?}"
+        );
+        assert!(matches!(
+            rx_second.try_recv().unwrap(),
+            PendingDecision::Rejected { ref message } if message == GENERIC_ENROLL_REJECT_MESSAGE
+        ));
+        assert!(!store.contains(kp_second.public_key()));
+    }
+
+    #[test]
+    fn handle_enroll_request_rejects_unknown_invite_bad_name_and_no_approval_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemberStore::new().with_save_path(dir.path().join(MEMBERS_FILE_NAME));
+        let kp = NodeKeypair::generate().unwrap();
+        let hs = [0x91; KEY_LEN];
+
+        // Unknown invite_id fails with generic wire message and zero persists.
+        let outcome = store
+            .handle_enroll_request(
+                *kp.public_key(),
+                &hs,
+                "fp",
+                "127.0.0.1:42000",
+                "00000000000000000000000000000000",
+                &RedactedBytes32([0u8; KEY_LEN]),
+                "node".into(),
+                "windows".into(),
+                "x86_64".into(),
+            )
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            EnrollOutcome::Rejected { ref wire_message, .. }
+                if wire_message == GENERIC_ENROLL_REJECT_MESSAGE
+        ));
+        assert_eq!(store.persist_count(), 0);
+
+        // --no-approval invite: bad proof fails without persisting; valid proof approves and persists.
+        let no_app = store
+            .create_invite(vec![MemberRole::Worker], 1, 600, false)
+            .unwrap();
+        let persists_after_create = store.persist_count();
+        let bad_proof = RedactedBytes32([0xFF; KEY_LEN]);
+        let rejected = store
+            .handle_enroll_request(
+                *kp.public_key(),
+                &hs,
+                "fp",
+                "127.0.0.1:42001",
+                &no_app.invite_id,
+                &bad_proof,
+                "node".into(),
+                "windows".into(),
+                "x86_64".into(),
+            )
+            .unwrap();
+        assert!(matches!(
+            rejected,
+            EnrollOutcome::Rejected { ref wire_message, .. }
+                if wire_message == GENERIC_ENROLL_REJECT_MESSAGE
+        ));
+        assert_eq!(
+            store.persist_count(),
+            persists_after_create,
+            "rejected --no-approval attempt must not touch disk"
+        );
+
+        let good_proof = compute_enroll_proof(&no_app.invite_secret.0, &hs);
+        let bad_name = store
+            .handle_enroll_request(
+                *kp.public_key(),
+                &hs,
+                "fp",
+                "127.0.0.1:42001",
+                &no_app.invite_id,
+                &good_proof,
+                "bad\u{202E}name".into(),
+                "windows".into(),
+                "x86_64".into(),
+            )
+            .unwrap();
+        assert!(matches!(
+            bad_name,
+            EnrollOutcome::Rejected { ref wire_message, .. }
+                if wire_message.contains("enrollment rejected:")
+        ));
+        assert_eq!(store.persist_count(), persists_after_create);
+
+        // Blank candidate name defaults to member_id and immediately approves.
+        let approved = store
+            .handle_enroll_request(
+                *kp.public_key(),
+                &hs,
+                "fp",
+                "127.0.0.1:42001",
+                &no_app.invite_id,
+                &good_proof,
+                "   ".into(),
+                "windows".into(),
+                "x86_64".into(),
+            )
+            .unwrap();
+        assert!(matches!(
+            approved,
+            EnrollOutcome::ImmediateApproved { ref member_id, .. }
+                if *member_id == kp.member_id()
+        ));
+        assert_eq!(store.get(kp.public_key()).unwrap().name, kp.member_id());
+        assert_eq!(store.persist_count(), persists_after_create + 1);
+
+        // revoke_invite rejects any pending enrollment waiting on that invite.
+        let app_inv = store
+            .create_invite(vec![MemberRole::Client], 2, 600, true)
+            .unwrap();
+        let kp_wait = NodeKeypair::generate().unwrap();
+        let hs_wait = [0x92; KEY_LEN];
+        let proof_wait = compute_enroll_proof(&app_inv.invite_secret.0, &hs_wait);
+        let mut rx_wait = match store
+            .handle_enroll_request(
+                *kp_wait.public_key(),
+                &hs_wait,
+                "fp",
+                "127.0.0.1:42002",
+                &app_inv.invite_id,
+                &proof_wait,
+                "waiter".into(),
+                "macos".into(),
+                "aarch64".into(),
+            )
+            .unwrap()
+        {
+            EnrollOutcome::Pending { decision_rx, .. } => decision_rx,
+            _ => panic!("expected Pending enrollment outcome"),
+        };
+        assert_eq!(store.list_pending().len(), 1);
+        store.revoke_invite(&app_inv.invite_id[..8]).unwrap();
+        assert!(store.list_pending().is_empty());
+        assert!(matches!(
+            rx_wait.try_recv().unwrap(),
+            PendingDecision::Rejected { ref message } if message == GENERIC_ENROLL_REJECT_MESSAGE
+        ));
+    }
+
+    #[test]
+    fn load_errors_revoked_host_admin_guard_and_worker_claim_bounds() {
+        // Malformed JSON and unreadable (directory) path fail cleanly with GridError::Config.
+        let err = MemberStore::from_json_str("{not json", Path::new("members.json")).unwrap_err();
+        assert!(
+            matches!(&err, GridError::Config(msg) if msg.contains("invalid members file")),
+            "expected malformed JSON error, got {err:?}"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let err = MemberStore::load_file(dir.path()).unwrap_err();
+        assert!(
+            matches!(&err, GridError::Config(msg) if msg.contains("failed to read members file")),
+            "expected directory read error, got {err:?}"
+        );
+
+        // ensure_local_host_admin skips revoked host keys, upgrades non-admin hosts, and honours persist=false.
+        let host_kp = NodeKeypair::generate().unwrap();
+        let member_kp = NodeKeypair::generate().unwrap();
+        let revoked_store = MemberStore::new();
+        {
+            let mut guard = revoked_store
+                .inner
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.state.revoked_keys.insert(*host_kp.public_key());
+        }
+        revoked_store
+            .ensure_local_host_admin(*host_kp.public_key(), "host", false)
+            .unwrap();
+        assert!(!revoked_store.contains(host_kp.public_key()));
+
+        let upgrade_store = MemberStore::from_entries(vec![MemberEntry::new(
+            "host-worker",
+            *host_kp.public_key(),
+            vec![MemberRole::Worker],
+        )])
+        .with_save_path(dir.path().join(MEMBERS_FILE_NAME));
+        assert!(upgrade_store.has_save_path());
+        upgrade_store
+            .ensure_local_host_admin(*host_kp.public_key(), "host-worker", false)
+            .unwrap();
+        assert!(
+            !upgrade_store.has_save_path(),
+            "persist=false must clear save_path"
+        );
+        assert!(upgrade_store
+            .get(host_kp.public_key())
+            .unwrap()
+            .roles
+            .contains(&MemberRole::Admin));
+
+        let host_only = MemberStore::new();
+        host_only
+            .ensure_local_host_admin(*host_kp.public_key(), "   ", false)
+            .unwrap();
+        assert!(!host_only.has_non_host_members());
+        assert_eq!(
+            host_only.get(host_kp.public_key()).unwrap().name,
+            LOCAL_HOST_INVITE_TAG
+        );
+        host_only.touch_last_seen(host_kp.public_key());
+        assert!(host_only
+            .get(host_kp.public_key())
+            .unwrap()
+            .last_seen
+            .is_some());
+
+        // release_worker_id rejects unknown claim when had_registry_claim=false, accepts when true.
+        let unknown_wid = Uuid::new_v4();
+        assert!(matches!(
+            host_only.release_worker_id(unknown_wid, false),
+            Err(GridError::Config(msg)) if msg.contains("no worker_id claim found")
+        ));
+        host_only.release_worker_id(unknown_wid, true).unwrap();
+
+        // check_worker_id_owner & claim_v2_worker_id_deferred guards + 1024-entry v2 eviction.
+        let claim_store = MemberStore::from_entries(vec![MemberEntry::new(
+            "m1",
+            *member_kp.public_key(),
+            vec![MemberRole::Worker],
+        )])
+        .with_auth_mode(AuthMode::Both);
+        assert!(claim_store.has_non_host_members());
+
+        let v3_wid = Uuid::new_v4();
+        claim_store
+            .claim_worker_id(v3_wid, &member_kp.member_id())
+            .unwrap();
+        // Unauthenticated peer (is_v2_secret=false) can NEVER take over a v3 claim even when non-live.
+        assert!(matches!(
+            claim_store.claim_v2_worker_id_deferred(v3_wid, false, |_| false),
+            Err(GridError::AuthFailed(msg)) if msg.contains("unauthenticated peer")
+        ));
+        // Authenticated v2 peer cannot take over a live v3 claim.
+        assert!(matches!(
+            claim_store.claim_v2_worker_id_deferred(v3_wid, true, |_| true),
+            Err(GridError::AuthFailed(msg)) if msg.contains("v2 peer")
+        ));
+
+        // v2 ownership blocks v3 member in AuthMode::Both, but not in AuthMode::Members.
+        let v2_wid = Uuid::new_v4();
+        claim_store
+            .claim_v2_worker_id(v2_wid, true, |_| false)
+            .unwrap();
+        assert!(matches!(
+            claim_store.check_worker_id_owner(v2_wid, Some(&member_kp.member_id())),
+            Err(GridError::AuthFailed(msg)) if msg.contains("v2 peer")
+        ));
+        claim_store.set_auth_mode(AuthMode::Members);
+        claim_store
+            .check_worker_id_owner(v2_wid, Some(&member_kp.member_id()))
+            .unwrap();
+
+        // Saturate MAX_PERSISTED_V2_WORKERS (1024) and verify oldest non-live v2 entry is evicted while live survives.
+        let oldest_non_live = v2_wid;
+        let live_v2 = Uuid::new_v4();
+        claim_store
+            .claim_v2_worker_id(live_v2, true, |_| false)
+            .unwrap();
+        for _ in 0..1022 {
+            claim_store
+                .claim_v2_worker_id(Uuid::new_v4(), true, |_| false)
+                .unwrap();
+        }
+        let overflow_v2 = Uuid::new_v4();
+        claim_store
+            .claim_v2_worker_id(overflow_v2, true, |w| *w == live_v2)
+            .unwrap();
+        let guard = claim_store.inner.read().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(guard.state.v2_worker_seq.len(), 1024);
+        assert!(
+            !guard.state.v2_worker_seq.contains_key(&oldest_non_live),
+            "oldest non-live v2 worker should be evicted at cap"
+        );
+        assert!(
+            guard.state.v2_worker_seq.contains_key(&live_v2),
+            "live v2 worker must not be evicted"
+        );
+        assert!(guard.state.v2_worker_seq.contains_key(&overflow_v2));
+    }
+}
