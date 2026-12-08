@@ -414,9 +414,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      # PROTO-5 (design 0083): pinned release one protocol back (protocol 9 while CURRENT=10, MIN=9).
+      # PROTO-5 (design 0083): pinned release one protocol back (protocol 11 while CURRENT=12, MIN=11).
       # Move this pin at each wire change.
-      PREVIOUS_PROTOCOL_RELEASE: v0.3.0
+      PREVIOUS_PROTOCOL_RELEASE: v0.4.9
     permissions:
       contents: read
     steps:
