@@ -429,3 +429,187 @@ pub(super) async fn probe(level: IsolationLevel, sandbox_base: &Path) -> Result<
     let _ = std::fs::remove_dir_all(&probe_dir);
     outcome
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::isolation::HostDirs;
+
+    fn extract_defines(args: &[String]) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i + 1 < args.len() {
+            if args[i] == "-D" {
+                if let Some((k, v)) = args[i + 1].split_once('=') {
+                    out.push((k.to_string(), v.to_string()));
+                }
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn profile_omits_ancestor_metadata_block_when_ancestors_is_zero() {
+        let p0 = profile(IsolationLevel::Fs, false, 0, 0, 0, 0);
+        assert!(
+            !p0.contains("file-read-metadata"),
+            "ancestors == 0 must not emit empty (allow file-read-metadata): {p0}"
+        );
+        let p1 = profile(IsolationLevel::Fs, false, 1, 0, 0, 0);
+        assert!(p1.contains("(allow file-read-metadata\n    (literal (param \"ANCESTOR_0\"))\n)"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_host_directory_helpers_return_non_empty_existing_absolute_paths() {
+        let home = account_home().expect("getpwuid_r should resolve account home on macOS");
+        assert!(home.is_absolute() && !home.as_os_str().is_empty() && home.exists());
+
+        let tmp = user_temp_dir().expect("DARWIN_USER_TEMP_DIR should resolve on macOS");
+        assert!(tmp.is_absolute() && !tmp.as_os_str().is_empty() && tmp.exists());
+
+        let cache = user_cache_dir().expect("DARWIN_USER_CACHE_DIR should resolve on macOS");
+        assert!(cache.is_absolute() && !cache.as_os_str().is_empty() && cache.exists());
+    }
+
+    #[test]
+    fn arguments_dedupes_denied_protected_and_ancestors_and_excludes_uncovered_and_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let base = dir.path().join("sandboxes");
+        let sb = base.join("task-1");
+        let ws = dir.path().join("workspaces");
+        let sec_a = dir.path().join("secret-a");
+        let sec_b = dir.path().join("secret-b");
+        // Synthetic paths under `/opt` are never covered by `USER_HOME`, `SANDBOX_BASE`,
+        // `DARWIN_USER_TEMP_DIR`, or `/private/tmp`.
+        let ext_rustup = PathBuf::from("/opt/oxideswarm-uncovered-test/rustup");
+        let ext_cargo = PathBuf::from("/opt/oxideswarm-uncovered-test/cargo");
+        for d in [&home, &sb, &ws] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(&sec_a, b"a").unwrap();
+        std::fs::write(&sec_b, b"b").unwrap();
+
+        let host = HostDirs {
+            user_home: home.clone(),
+            rustup_home: ext_rustup.clone(),
+            cargo_home: ext_cargo.clone(),
+            extra_read_only_dirs: Vec::new(),
+        };
+
+        // 1. Distinct workspace_root + duplicate protected files + uncovered rustup/cargo ancestors.
+        let jail = Jail {
+            level: IsolationLevel::Fs,
+            host: &host,
+            protected_files: &[sec_a.clone(), sec_a.clone(), sec_b.clone()],
+            sandbox_base: &base,
+            sandbox_dir: &sb,
+            extra_writable_dir: None,
+            workspace_root: Some(&ws),
+        };
+        let defs = extract_defines(&arguments(&jail));
+        let denied_vals: Vec<&str> = defs
+            .iter()
+            .filter(|(k, _)| k.starts_with("DENIED_"))
+            .map(|(_, v)| v.as_str())
+            .collect();
+        let c_home = canonical(&home).to_string_lossy().into_owned();
+        let c_base = canonical(&base).to_string_lossy().into_owned();
+        let c_ws = canonical(&ws).to_string_lossy().into_owned();
+        assert!(denied_vals.contains(&c_ws.as_str()), "{denied_vals:?}");
+        assert!(!denied_vals.contains(&c_home.as_str()), "{denied_vals:?}");
+        assert!(!denied_vals.contains(&c_base.as_str()), "{denied_vals:?}");
+        // Every DENIED_* entry must be unique.
+        let unique_denied: std::collections::HashSet<_> = denied_vals.iter().copied().collect();
+        assert_eq!(unique_denied.len(), denied_vals.len(), "{denied_vals:?}");
+
+        // Duplicate protected file appears once; distinct files both appear.
+        let prot_vals: Vec<&str> = defs
+            .iter()
+            .filter(|(k, _)| k.starts_with("PROTECTED_"))
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(prot_vals.len(), 2, "{prot_vals:?}");
+        assert_eq!(prot_vals[0], canonical(&sec_a).to_string_lossy());
+        assert_eq!(prot_vals[1], canonical(&sec_b).to_string_lossy());
+
+        // `base` is an ancestor of `sb` and must appear in ANCESTOR_* exactly once;
+        // uncovered `opt_tools` must NOT be added to ANCESTOR_*.
+        let anc_vals: Vec<&str> = defs
+            .iter()
+            .filter(|(k, _)| k.starts_with("ANCESTOR_"))
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(
+            anc_vals.iter().filter(|&&v| v == c_base).count(),
+            1,
+            "base should appear exactly once in ANCESTOR_*: {anc_vals:?}"
+        );
+        assert!(
+            !anc_vals.contains(&"/opt/oxideswarm-uncovered-test") && !anc_vals.contains(&"/opt"),
+            "uncovered ancestor must not be granted file-read-metadata: {anc_vals:?}"
+        );
+
+        // 2. workspace_root equal to `home`, `base`, or `/private/tmp` must not duplicate in DENIED_*.
+        for dup_ws in [&home, &base, &PathBuf::from("/private/tmp")] {
+            let dup_jail = Jail {
+                workspace_root: Some(dup_ws),
+                ..jail
+            };
+            let d_vals: Vec<String> = extract_defines(&arguments(&dup_jail))
+                .into_iter()
+                .filter(|(k, _)| k.starts_with("DENIED_"))
+                .map(|(_, v)| v)
+                .collect();
+            let uniq: std::collections::HashSet<_> = d_vals.iter().collect();
+            assert_eq!(
+                uniq.len(),
+                d_vals.len(),
+                "duplicate DENIED_* for {dup_ws:?}"
+            );
+            assert!(!d_vals.contains(&c_home));
+            assert!(!d_vals.contains(&c_base));
+        }
+
+        // 3. When sandbox_dir is outside `base`, `base` is still added to ANCESTOR_* once;
+        // and even if `home` is `/`, `/` is never added to ANCESTOR_*.
+        let root_host = HostDirs {
+            user_home: PathBuf::from("/"),
+            rustup_home: ext_rustup,
+            cargo_home: ext_cargo,
+            extra_read_only_dirs: Vec::new(),
+        };
+        let outside_sb = dir.path().join("outside-sb");
+        std::fs::create_dir_all(&outside_sb).unwrap();
+        let root_jail = Jail {
+            level: IsolationLevel::Fs,
+            host: &root_host,
+            protected_files: &[],
+            sandbox_base: &base,
+            sandbox_dir: &outside_sb,
+            extra_writable_dir: None,
+            workspace_root: None,
+        };
+        let root_ancs: Vec<String> = extract_defines(&arguments(&root_jail))
+            .into_iter()
+            .filter(|(k, _)| k.starts_with("ANCESTOR_"))
+            .map(|(_, v)| v)
+            .collect();
+        assert!(root_ancs.contains(&c_base), "{root_ancs:?}");
+        assert!(!root_ancs.iter().any(|v| v == "/"), "{root_ancs:?}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn probe_fails_when_sandbox_base_cannot_hold_probe_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_not_dir = dir.path().join("not-a-dir");
+        std::fs::write(&file_not_dir, b"x").unwrap();
+        let err = probe(IsolationLevel::Fs, &file_not_dir).await.unwrap_err();
+        assert!(err.contains("cannot create the probe directory"), "{err}");
+    }
+}
