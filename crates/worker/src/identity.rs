@@ -563,4 +563,85 @@ mod tests {
         );
         let _ = std::fs::remove_dir(&junction);
     }
+
+    #[test]
+    fn test_home_dir_and_default_worker_id_path_resolve_when_env_present() {
+        let expected_home = ["HOME", "USERPROFILE"]
+            .iter()
+            .filter_map(std::env::var_os)
+            .find(|v| !v.is_empty())
+            .map(PathBuf::from);
+        if let Some(expected) = expected_home {
+            let resolved = home_dir().expect("home_dir must return Some when HOME/USERPROFILE set");
+            assert!(!resolved.as_os_str().is_empty());
+            assert_eq!(resolved, expected);
+
+            let default_path = default_worker_id_path(None)
+                .expect("default_worker_id_path must return Some when home env is set");
+            assert!(!default_path.as_os_str().is_empty());
+        }
+    }
+
+    #[test]
+    fn test_is_non_regular_or_link_read_id_checked_and_replace_corrupt_refusals() {
+        let dir = tempfile::tempdir().unwrap();
+        let regular = dir.path().join("regular_id");
+        let subdir = dir.path().join("dir_id");
+        let missing = dir.path().join("missing_id");
+        let valid_id = Uuid::new_v4();
+        std::fs::write(&regular, valid_id.to_string()).unwrap();
+        std::fs::create_dir(&subdir).unwrap();
+
+        assert!(
+            !is_non_regular_or_link(&std::fs::symlink_metadata(&regular).unwrap()),
+            "regular file must be accepted"
+        );
+        assert!(
+            is_non_regular_or_link(&std::fs::symlink_metadata(&subdir).unwrap()),
+            "directory must be classified as non-regular"
+        );
+        assert_eq!(read_id_checked(&missing), ReadIdStatus::Missing);
+        assert_eq!(read_id_checked(&regular), ReadIdStatus::Valid(valid_id));
+        assert_eq!(read_id_checked(&subdir), ReadIdStatus::Refused);
+        let err_dir = replace_corrupt(&subdir, Uuid::new_v4())
+            .expect_err("replace_corrupt must refuse a directory");
+        assert_eq!(err_dir.kind(), std::io::ErrorKind::InvalidInput);
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("symlink_id");
+            std::os::unix::fs::symlink(&regular, &link).unwrap();
+            assert!(
+                is_non_regular_or_link(&std::fs::symlink_metadata(&link).unwrap()),
+                "symlink must be classified as non-regular/link"
+            );
+            assert_eq!(read_id_checked(&link), ReadIdStatus::Refused);
+            let err_link = replace_corrupt(&link, Uuid::new_v4())
+                .expect_err("replace_corrupt must refuse a symlink");
+            assert_eq!(err_link.kind(), std::io::ErrorKind::InvalidInput);
+        }
+    }
+
+    #[test]
+    fn test_read_id_checked_exact_max_bytes_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = Uuid::new_v4();
+        let id_str = id.to_string();
+
+        // Exact cap (4096 bytes) must be accepted.
+        let at_cap = dir.path().join("at_cap");
+        let mut exact_content = id_str.clone();
+        exact_content.push_str(&" ".repeat((MAX_WORKER_ID_FILE_BYTES as usize) - id_str.len()));
+        assert_eq!(exact_content.len() as u64, MAX_WORKER_ID_FILE_BYTES);
+        std::fs::write(&at_cap, &exact_content).unwrap();
+        assert_eq!(read_id_checked(&at_cap), ReadIdStatus::Valid(id));
+
+        // Cap + 1 (4097 bytes) must be rejected as CorruptOrOversized.
+        let over_cap = dir.path().join("over_cap");
+        let mut over_content = exact_content;
+        over_content.push(' ');
+        assert_eq!(over_content.len() as u64, MAX_WORKER_ID_FILE_BYTES + 1);
+        std::fs::write(&over_cap, &over_content).unwrap();
+        assert_eq!(read_id_checked(&over_cap), ReadIdStatus::CorruptOrOversized);
+    }
 }
