@@ -1570,4 +1570,673 @@ mod tests {
             other => panic!("expected default ManualHint for recycled PID, got {other:?}"),
         }
     }
+
+    #[test]
+    fn apply_and_rollback_refuse_junction_and_directory_on_parent_and_previous() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = MockRestartBackend::default();
+
+        // 1. NTFS junction as `current_exe.parent()` must fail closed with exit 21 on both apply
+        //    and rollback without touching files in the real directory.
+        let real_bin_dir = dir.path().join("real-bin");
+        fs::create_dir(&real_bin_dir).unwrap();
+        let real_exe = real_bin_dir.join("oxideswarm.exe");
+        let real_prev = previous_exe_path(&real_exe);
+        fs::write(&real_exe, b"real-current").unwrap();
+        fs::write(&real_prev, b"real-previous").unwrap();
+        let staged = dir.path().join("staged.exe");
+        fs::write(&staged, b"new-staged").unwrap();
+
+        let junction_parent = dir.path().join("bin-junction");
+        create_test_junction(&junction_parent, &real_bin_dir);
+        let exe_via_junction = junction_parent.join("oxideswarm.exe");
+
+        let err_apply_parent = apply_binary_swap_with_hooks(
+            &exe_via_junction,
+            &staged,
+            true,
+            |s, d| fs::rename(s, d),
+            &backend,
+        )
+        .unwrap_err();
+        assert_eq!(err_apply_parent.exit_code(), UPDATE_VERIFY_ERROR_EXIT_CODE);
+
+        let err_rb_parent = rollback_binary_swap_with_hooks(
+            &exe_via_junction,
+            true,
+            |s, d| fs::rename(s, d),
+            &backend,
+        )
+        .unwrap_err();
+        assert_eq!(err_rb_parent.exit_code(), UPDATE_VERIFY_ERROR_EXIT_CODE);
+        assert_eq!(fs::read(&real_exe).unwrap(), b"real-current");
+        let _ = fs::remove_dir(&junction_parent);
+
+        // 2. NTFS junction at `<exe>.previous` must fail closed with exit 21 on apply & rollback.
+        let prev_junc_dir = dir.path().join("case-prev-junc");
+        fs::create_dir(&prev_junc_dir).unwrap();
+        let exe_j = prev_junc_dir.join("oxideswarm.exe");
+        fs::write(&exe_j, b"current-j").unwrap();
+        let prev_j = previous_exe_path(&exe_j);
+        let target_dir = dir.path().join("junc-target");
+        fs::create_dir(&target_dir).unwrap();
+        create_test_junction(&prev_j, &target_dir);
+
+        let err_apply_prev_j =
+            apply_binary_swap_with_hooks(&exe_j, &staged, true, |s, d| fs::rename(s, d), &backend)
+                .unwrap_err();
+        assert_eq!(err_apply_prev_j.exit_code(), UPDATE_VERIFY_ERROR_EXIT_CODE);
+
+        let err_rb_prev_j =
+            rollback_binary_swap_with_hooks(&exe_j, true, |s, d| fs::rename(s, d), &backend)
+                .unwrap_err();
+        assert_eq!(err_rb_prev_j.exit_code(), UPDATE_VERIFY_ERROR_EXIT_CODE);
+        assert_eq!(fs::read(&exe_j).unwrap(), b"current-j");
+        let _ = fs::remove_dir(&prev_j);
+
+        // 3. Regular directory at `<exe>.previous` or `staged_exe` must be refused as non-regular.
+        let dir_case = dir.path().join("case-dir");
+        fs::create_dir(&dir_case).unwrap();
+        let exe_d = dir_case.join("oxideswarm.exe");
+        fs::write(&exe_d, b"current-d").unwrap();
+        let prev_d = previous_exe_path(&exe_d);
+        fs::create_dir(&prev_d).unwrap();
+
+        let err_apply_prev_dir =
+            apply_binary_swap_with_hooks(&exe_d, &staged, true, |s, d| fs::rename(s, d), &backend)
+                .unwrap_err();
+        assert_eq!(err_apply_prev_dir.exit_code(), 1);
+        assert!(err_apply_prev_dir
+            .to_string()
+            .contains("not a regular file"));
+
+        let err_rb_prev_dir =
+            rollback_binary_swap_with_hooks(&exe_d, true, |s, d| fs::rename(s, d), &backend)
+                .unwrap_err();
+        assert_eq!(err_rb_prev_dir.exit_code(), 1);
+        assert!(err_rb_prev_dir.to_string().contains("not a regular file"));
+        fs::remove_dir(&prev_d).unwrap();
+
+        let staged_dir = dir.path().join("staged-is-dir");
+        fs::create_dir(&staged_dir).unwrap();
+        let err_staged_dir = apply_binary_swap_with_hooks(
+            &exe_d,
+            &staged_dir,
+            true,
+            |s, d| fs::rename(s, d),
+            &backend,
+        )
+        .unwrap_err();
+        assert_eq!(err_staged_dir.exit_code(), 1);
+        assert!(err_staged_dir.to_string().contains("not a regular file"));
+        assert_eq!(fs::read(&exe_d).unwrap(), b"current-d");
+    }
+
+    #[test]
+    fn apply_displaces_unremovable_previous_and_restores_it_on_placement_error() {
+        use std::os::windows::process::CommandExt;
+
+        const CREATE_SUSPENDED: u32 = 0x0000_0004;
+
+        struct ChildGuard(Option<std::process::Child>);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                if let Some(mut child) = self.0.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir.path().join("oxideswarm.exe");
+        let prev = previous_exe_path(&current);
+        let staged = dir.path().join("staged.exe");
+        fs::write(&current, b"v0.4.8-bytes").unwrap();
+        fs::write(&staged, b"v0.4.9-bytes").unwrap();
+
+        // Copy our own test executable to `<exe>.previous` and spawn it `CREATE_SUSPENDED`: the
+        // Windows kernel maps the image (`SEC_IMAGE`) without executing a single instruction, so
+        // `fs::remove_file(&prev)` fails with `ERROR_ACCESS_DENIED` while NTFS same-volume
+        // `fs::rename` succeeds — deterministically exercising the real locked-`.exe` displace path.
+        let self_exe = std::env::current_exe().unwrap();
+        fs::copy(&self_exe, &prev).unwrap();
+        let prev_len = fs::metadata(&prev).unwrap().len();
+        let child = Command::new(&prev)
+            .arg("--list")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_SUSPENDED)
+            .spawn()
+            .expect("spawn suspended copy of test binary to map SEC_IMAGE");
+        let child_guard = ChildGuard(Some(child));
+
+        let backend = MockRestartBackend::default();
+
+        // 1. Placement failure must restore BOTH `current_exe` and the displaced `.previous` image.
+        let err = apply_binary_swap_with_hooks(
+            &current,
+            &staged,
+            true,
+            |_s, _d| Err(io::Error::new(io::ErrorKind::PermissionDenied, "boom")),
+            &backend,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("restored original binary cleanly"));
+        assert_eq!(fs::read(&current).unwrap(), b"v0.4.8-bytes");
+        assert_eq!(fs::metadata(&prev).unwrap().len(), prev_len);
+        let displaced_after_err: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(DISPLACED_SUFFIX))
+            .collect();
+        assert!(
+            displaced_after_err.is_empty(),
+            "displaced backup should be renamed back to .previous on rollback: {displaced_after_err:?}"
+        );
+
+        // 2. Successful swap displaces the still-mapped `.previous` image aside, installs the new
+        //    exe, and leaves the mapped displaced file on disk without failing the update.
+        let res = apply_binary_swap_with_hooks(
+            &current,
+            &staged,
+            true,
+            |s, d| fs::rename(s, d),
+            &backend,
+        )
+        .unwrap();
+        assert_eq!(res.installed_path, current);
+        assert_eq!(res.previous_path, prev);
+        assert_eq!(fs::read(&current).unwrap(), b"v0.4.9-bytes");
+        assert_eq!(fs::read(&prev).unwrap(), b"v0.4.8-bytes");
+
+        let displaced_paths: Vec<PathBuf> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    n.starts_with(SIBLING_TEMP_PREFIX) && n.ends_with(DISPLACED_SUFFIX)
+                })
+            })
+            .collect();
+        assert_eq!(
+            displaced_paths.len(),
+            1,
+            "expected 1 displaced mapped-image backup while child is alive"
+        );
+
+        // Once the older process exits, `cleanup_stale_displaced` sweeps the displaced image.
+        drop(child_guard);
+        cleanup_stale_displaced(dir.path());
+        assert!(
+            !displaced_paths[0].exists(),
+            "unlocked displaced backup should be swept by cleanup_stale_displaced"
+        );
+    }
+
+    #[test]
+    fn cleanup_stale_displaced_preserves_directories_junctions_and_unrelated_temps() {
+        let dir = tempfile::tempdir().unwrap();
+        let stale_file = dir
+            .path()
+            .join(format!("{SIBLING_TEMP_PREFIX}1-2-3{DISPLACED_SUFFIX}"));
+        let stale_dir = dir
+            .path()
+            .join(format!("{SIBLING_TEMP_PREFIX}1-2-4{DISPLACED_SUFFIX}"));
+        let stale_junc = dir
+            .path()
+            .join(format!("{SIBLING_TEMP_PREFIX}1-2-5{DISPLACED_SUFFIX}"));
+        let sibling_new = dir
+            .path()
+            .join(format!("{SIBLING_TEMP_PREFIX}1-2-6-new.tmp"));
+        let unrelated = dir.path().join(format!("other{DISPLACED_SUFFIX}"));
+        let target = dir.path().join("target-dir");
+        fs::create_dir(&target).unwrap();
+        let target_sentinel = target.join("keep.txt");
+        fs::write(&target_sentinel, b"must-survive").unwrap();
+
+        fs::write(&stale_file, b"delete-me").unwrap();
+        fs::create_dir(&stale_dir).unwrap();
+        create_test_junction(&stale_junc, &target);
+        fs::write(&sibling_new, b"keep-new").unwrap();
+        fs::write(&unrelated, b"keep-unrelated").unwrap();
+
+        cleanup_stale_displaced(dir.path());
+
+        assert!(!stale_file.exists(), "regular displaced file must be swept");
+        assert!(
+            stale_dir.is_dir(),
+            "directory matching displaced name must not be removed"
+        );
+        assert!(
+            fs::symlink_metadata(&stale_junc).is_ok(),
+            "junction matching displaced name must not be removed"
+        );
+        assert_eq!(fs::read(&target_sentinel).unwrap(), b"must-survive");
+        assert!(
+            sibling_new.exists(),
+            "non-displaced sibling temp must remain"
+        );
+        assert!(unrelated.exists(), "unrelated suffix file must remain");
+        let _ = fs::remove_dir(&stale_junc);
+    }
+
+    #[test]
+    fn read_live_tracked_role_rejects_junction_oversized_zero_self_invalid_and_impostor_pids() {
+        let dir = tempfile::tempdir().unwrap();
+        let run_dir = dir.path().join("run");
+        fs::create_dir(&run_dir).unwrap();
+
+        let self_pid = std::process::id();
+        let mut procs = HashMap::new();
+        procs.insert(
+            self_pid,
+            TrackedProcessInfo {
+                image_name: "oxideswarm.exe".into(),
+                args: vec!["oxideswarm.exe".into(), "worker".into()],
+            },
+        );
+        procs.insert(
+            7777,
+            TrackedProcessInfo {
+                image_name: "OxideSwarm.EXE".into(),
+                args: vec!["oxideswarm.exe".into(), "worker".into()],
+            },
+        );
+        procs.insert(
+            8888,
+            TrackedProcessInfo {
+                image_name: "oxideswarm.exe.bat".into(),
+                args: vec!["oxideswarm.exe.bat".into(), "worker".into()],
+            },
+        );
+        let backend = MockRestartBackend {
+            processes: procs,
+            ..Default::default()
+        };
+
+        // 1. Valid case-insensitive image names vs impostors.
+        assert!(is_oxideswarm_image("OxideSwarm.EXE"));
+        assert!(is_oxideswarm_image("RUSTY-GRID.EXE"));
+        assert!(is_oxideswarm_image("oxideswarm"));
+        assert!(is_oxideswarm_image("rusty-grid"));
+        assert!(!is_oxideswarm_image("oxideswarm.exe.bat"));
+        assert!(!is_oxideswarm_image("evil-oxideswarm.exe"));
+        assert!(!is_oxideswarm_image(""));
+
+        let pid_path = run_dir.join("worker.pid");
+
+        // 2. Self PID, PID 0, empty, non-numeric, and impostor image name all return None.
+        fs::write(&pid_path, format!("{self_pid}\n")).unwrap();
+        assert_eq!(read_live_tracked_role(&run_dir, "worker", &backend), None);
+
+        fs::write(&pid_path, "0\n").unwrap();
+        assert_eq!(read_live_tracked_role(&run_dir, "worker", &backend), None);
+
+        fs::write(&pid_path, "   \n").unwrap();
+        assert_eq!(read_live_tracked_role(&run_dir, "worker", &backend), None);
+
+        fs::write(&pid_path, "not-a-pid\n").unwrap();
+        assert_eq!(read_live_tracked_role(&run_dir, "worker", &backend), None);
+
+        fs::write(&pid_path, "8888\n").unwrap();
+        assert_eq!(read_live_tracked_role(&run_dir, "worker", &backend), None);
+
+        // 3. Size boundary: 64 bytes passes; 65 bytes (> MAX_PID_FILE_BYTES) is rejected.
+        let exact_64 = format!("7777{}", " ".repeat((MAX_PID_FILE_BYTES as usize) - 4));
+        assert_eq!(exact_64.len() as u64, MAX_PID_FILE_BYTES);
+        fs::write(&pid_path, &exact_64).unwrap();
+        assert!(read_live_tracked_role(&run_dir, "worker", &backend).is_some());
+
+        let over_65 = format!("7777{}", " ".repeat((MAX_PID_FILE_BYTES as usize) - 3));
+        assert_eq!(over_65.len() as u64, MAX_PID_FILE_BYTES + 1);
+        fs::write(&pid_path, &over_65).unwrap();
+        assert_eq!(read_live_tracked_role(&run_dir, "worker", &backend), None);
+
+        // 4. Directory and NTFS junction at `worker.pid` are rejected.
+        fs::remove_file(&pid_path).unwrap();
+        fs::create_dir(&pid_path).unwrap();
+        assert_eq!(read_live_tracked_role(&run_dir, "worker", &backend), None);
+        fs::remove_dir(&pid_path).unwrap();
+
+        let target = dir.path().join("pid-junc-target");
+        fs::create_dir(&target).unwrap();
+        create_test_junction(&pid_path, &target);
+        assert_eq!(read_live_tracked_role(&run_dir, "worker", &backend), None);
+        let _ = fs::remove_dir(&pid_path);
+    }
+
+    #[test]
+    fn find_oxctl_script_skips_junction_and_resolves_parent_windows_layouts() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        let bin_dir = root.join("target").join("release");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let exe = bin_dir.join("oxideswarm.exe");
+        fs::write(&exe, b"exe").unwrap();
+
+        // Initially nothing exists.
+        assert_eq!(find_oxctl_script(&exe), None);
+
+        // Junction at sibling `oxctl.ps1` must be skipped in favor of `../../windows/oxctl.ps1`.
+        let decoy_target = dir.path().join("decoy");
+        fs::create_dir(&decoy_target).unwrap();
+        let sibling_junc = bin_dir.join("oxctl.ps1");
+        create_test_junction(&sibling_junc, &decoy_target);
+        assert_eq!(find_oxctl_script(&exe), None);
+
+        let grandparent_win = root.join("windows");
+        fs::create_dir_all(&grandparent_win).unwrap();
+        let gp_oxctl = grandparent_win.join("oxctl.ps1");
+        fs::write(&gp_oxctl, "# repo root oxctl").unwrap();
+        assert_eq!(find_oxctl_script(&exe), Some(gp_oxctl.clone()));
+
+        // `../windows/oxctl.ps1` takes precedence over `../../windows/oxctl.ps1`.
+        let parent_win = root.join("target").join("windows");
+        fs::create_dir_all(&parent_win).unwrap();
+        let p_oxctl = parent_win.join("oxctl.ps1");
+        fs::write(&p_oxctl, "# parent oxctl").unwrap();
+        assert_eq!(find_oxctl_script(&exe), Some(p_oxctl));
+
+        let _ = fs::remove_dir(&sibling_junc);
+    }
+
+    #[test]
+    fn oxctl_param_validation_and_parsers_reject_metacharacters_and_edge_cases() {
+        // Length boundary and metacharacter matrix.
+        assert!(!is_safe_oxctl_param_value(""));
+        assert!(is_safe_oxctl_param_value(&"a".repeat(512)));
+        assert!(!is_safe_oxctl_param_value(&"a".repeat(513)));
+        assert!(!is_safe_oxctl_param_value("-Switch"));
+        for bad in [
+            "a\"b", "a'b", "a`b", "a$b", "a;b", "a|b", "a&b", "a\0b", "a\nb", "a\rb", "a\tb",
+        ] {
+            assert!(
+                !is_safe_oxctl_param_value(bad),
+                "metacharacter/control input should be rejected: {bad:?}"
+            );
+        }
+
+        // `parse_oxctl_colocated_worker_name` error paths and unnamed-worker case.
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        assert_eq!(parse_oxctl_colocated_worker_name(&s(&["ox"]), "8088"), None);
+        assert_eq!(
+            parse_oxctl_colocated_worker_name(
+                &s(&["ox", "master", "--master", "127.0.0.1:8088"]),
+                "8088"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_oxctl_colocated_worker_name(&s(&["ox", "worker", "--name", "w1"]), "8088"),
+            None
+        );
+        assert_eq!(
+            parse_oxctl_colocated_worker_name(
+                &s(&["ox", "worker", "--master", "192.168.1.2:8088"]),
+                "8088"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_oxctl_colocated_worker_name(
+                &s(&["ox", "worker", "--master", "127.0.0.1:9999"]),
+                "8088"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_oxctl_colocated_worker_name(
+                &s(&[
+                    "ox",
+                    "worker",
+                    "--master",
+                    "127.0.0.1:8088",
+                    "--name",
+                    "bad$var"
+                ]),
+                "8088"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_oxctl_colocated_worker_name(
+                &s(&[
+                    "ox",
+                    "worker",
+                    "--master",
+                    "127.0.0.1:8088",
+                    "--secret-file",
+                    "-bad"
+                ]),
+                "8088"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_oxctl_colocated_worker_name(
+                &s(&[
+                    "ox",
+                    "worker",
+                    "--master",
+                    "127.0.0.1:8088",
+                    "--secret-file",
+                    "C:\\OxideSwarm\\cluster.secret",
+                ]),
+                "8088"
+            ),
+            Some(None)
+        );
+
+        // `parse_oxctl_restart_args` edge cases.
+        assert_eq!(
+            parse_oxctl_restart_args("worker", &s(&["ox"]), None, "8088", "8080"),
+            None
+        );
+        assert_eq!(
+            parse_oxctl_restart_args("worker", &s(&["ox", "master"]), None, "8088", "8080"),
+            None
+        );
+        assert_eq!(
+            parse_oxctl_restart_args("submit", &s(&["ox", "submit"]), None, "8088", "8080"),
+            None
+        );
+        // Dangling value-taking flags and unsafe secret-file/master values.
+        assert_eq!(
+            parse_oxctl_restart_args(
+                "worker",
+                &s(&["ox", "worker", "--master"]),
+                None,
+                "8088",
+                "8080"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_oxctl_restart_args(
+                "worker",
+                &s(&["ox", "worker", "--master", "127.0.0.1:8088;calc"]),
+                None,
+                "8088",
+                "8080"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_oxctl_restart_args(
+                "worker",
+                &s(&["ox", "worker", "--secret-file", "C:\\bad`tick"]),
+                None,
+                "8088",
+                "8080"
+            ),
+            None
+        );
+        // Master with unnamed co-located worker omits both `-NoWorker` and `-WorkerName`, and
+        // preserves `-SecretFile`.
+        let master_sec = s(&[
+            "ox",
+            "master",
+            "--listen",
+            "0.0.0.0:8088",
+            "--web-ui-addr",
+            "127.0.0.1:8080",
+            "--secret-file",
+            "C:\\OxideSwarm\\cluster.secret",
+        ]);
+        let unnamed_worker = s(&["ox", "worker", "--master", "127.0.0.1:8088"]);
+        assert_eq!(
+            parse_oxctl_restart_args("master", &master_sec, Some(&unnamed_worker), "8088", "8080"),
+            Some(s(&[
+                "start",
+                "master",
+                "-SecretFile",
+                "C:\\OxideSwarm\\cluster.secret",
+            ]))
+        );
+        // Master rejects unexpected web-ui-addr host, unsafe ticket file, and unknown flags.
+        assert_eq!(
+            parse_oxctl_restart_args(
+                "master",
+                &s(&["ox", "master", "--web-ui-addr", "10.0.0.1:8080"]),
+                None,
+                "8088",
+                "8080"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_oxctl_restart_args(
+                "master",
+                &s(&["ox", "master", "--p2p-ticket-file", "bad|pipe"]),
+                None,
+                "8088",
+                "8080"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_oxctl_restart_args(
+                "master",
+                &s(&["ox", "master", "--unknown-flag"]),
+                None,
+                "8088",
+                "8080"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn sc_query_all_pending_codes_service_failure_hint_and_master_without_oxctl_hint() {
+        for code in ["2", "3", "5", "6"] {
+            let out =
+                format!("SERVICE_NAME: OxideSwarmWorker\r\n        STATE : {code} PENDING\r\n");
+            assert_eq!(
+                parse_sc_query_output(&out, Some(0)),
+                ScServiceState::Pending
+            );
+        }
+        assert_eq!(
+            parse_sc_query_output("STATE : 99 BOGUS\r\n", Some(0)),
+            ScServiceState::Unknown
+        );
+        assert_eq!(
+            parse_sc_query_output("STATE without colon\r\nSTATE :\r\n", Some(0)),
+            ScServiceState::Unknown
+        );
+        assert_eq!(
+            parse_sc_query_output("[SC] OpenService FAILED 1060:", None),
+            ScServiceState::NotInstalled
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("oxideswarm.exe");
+        fs::write(&exe, b"bin").unwrap();
+
+        // ServiceRestartOutcome::Failed propagates reason in ManualHint.
+        let failed_svc = MockRestartBackend {
+            service_state: ScServiceState::Running,
+            service_outcome: Some(ServiceRestartOutcome::Failed("stop timed out".into())),
+            ..Default::default()
+        };
+        match maybe_restart_with_backend(&exe, false, &failed_svc) {
+            RestartAction::ManualHint { command } => {
+                assert!(command.contains("stop timed out"));
+                assert!(command.contains("Restart-Service OxideSwarmWorker"));
+            }
+            other => panic!("expected ManualHint on Failed, got {other:?}"),
+        }
+
+        // Tracked master + co-located worker without `oxctl.ps1` emits run_dir ManualHint;
+        // once `oxctl.ps1` exists, restarts master (not worker separately) preserving `-WorkerName`.
+        let state_dir = dir.path().join("state");
+        let run_dir = state_dir.join("run");
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::write(run_dir.join("master.pid"), "11111\n").unwrap();
+        fs::write(run_dir.join("worker.pid"), "22222\n").unwrap();
+        let mut procs = HashMap::new();
+        procs.insert(
+            11111,
+            TrackedProcessInfo {
+                image_name: "oxideswarm.exe".into(),
+                args: vec![
+                    exe.to_string_lossy().into_owned(),
+                    "master".into(),
+                    "--listen".into(),
+                    "0.0.0.0:8088".into(),
+                ],
+            },
+        );
+        procs.insert(
+            22222,
+            TrackedProcessInfo {
+                image_name: "oxideswarm.exe".into(),
+                args: vec![
+                    exe.to_string_lossy().into_owned(),
+                    "worker".into(),
+                    "--master".into(),
+                    "127.0.0.1:8088".into(),
+                    "--name".into(),
+                    "co-w1".into(),
+                ],
+            },
+        );
+        let master_backend = MockRestartBackend {
+            service_state: ScServiceState::NotInstalled,
+            state_dir: Some(state_dir),
+            processes: procs,
+            ..Default::default()
+        };
+
+        match maybe_restart_with_backend(&exe, false, &master_backend) {
+            RestartAction::ManualHint { command } => {
+                assert!(command.contains("`master`"));
+                assert!(command.contains(&run_dir.display().to_string()));
+            }
+            other => panic!("expected run_dir ManualHint without oxctl.ps1, got {other:?}"),
+        }
+
+        fs::write(dir.path().join("oxctl.ps1"), "# dummy").unwrap();
+        assert_eq!(
+            maybe_restart_with_backend(&exe, false, &master_backend),
+            RestartAction::ServiceRestarted {
+                service: "oxctl.ps1 (master)".into()
+            }
+        );
+        assert_eq!(
+            master_backend.oxctl_calls.borrow().as_slice(),
+            &[
+                vec!["stop".to_string(), "master".to_string()],
+                vec![
+                    "start".to_string(),
+                    "master".to_string(),
+                    "-WorkerName".to_string(),
+                    "co-w1".to_string(),
+                ],
+            ]
+        );
+    }
 }
