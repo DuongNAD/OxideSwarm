@@ -2000,6 +2000,77 @@ class UsbKitTests(unittest.TestCase):
 
 
 class StaticRepositoryChecks(unittest.TestCase):
+    def test_windows_installer_refuses_custom_profile_sandbox_base_under_isolation_fs_before_join(self):
+        # BUG-54: custom -InstallRoot inside %USERPROFILE% (outside %LOCALAPPDATA%) with -Isolation fs
+        # puts $SandboxBase at <InstallRoot>\work, which validate_sandbox_base_safe refuses at worker
+        # startup. install.ps1 must reject it before creating InstallRoot or running `oxideswarm join`
+        # so an invite use is never burned and no orphaned member is left enrolled on the master.
+        text = read(os.path.join(ROOT, "packaging", "usb", "install.ps1"))
+        self.assertIn("under -Isolation fs the worker refuses task folders inside", text)
+        self.assertLess(
+            text.index("under -Isolation fs the worker refuses task folders inside"),
+            text.index("# 2. Create the folder"),
+            "BUG-54 pre-check must run before creating InstallRoot or joining the cluster",
+        )
+        if not IS_WINDOWS or not shutil.which("powershell"):
+            return
+
+        with tempfile.TemporaryDirectory(prefix="ox-bug54-") as tmp:
+            kit_dir = os.path.join(tmp, "kit")
+            os.makedirs(os.path.join(kit_dir, "archives"), exist_ok=True)
+            shutil.copyfile(
+                os.path.join(ROOT, "packaging", "usb", "install.ps1"),
+                os.path.join(kit_dir, "install.ps1"),
+            )
+            with open(os.path.join(kit_dir, "join.token"), "w", encoding="utf-8") as f:
+                f.write(KIT_TOKEN + "\n")
+            with open(os.path.join(kit_dir, "no-autostart"), "w", encoding="utf-8") as f:
+                f.write("trial\n")
+            with open(os.path.join(kit_dir, "isolation"), "w", encoding="utf-8") as f:
+                f.write("fs\n")
+            zip_name = "oxideswarm-9.9.9-x86_64-pc-windows-msvc.zip"
+            zip_path = os.path.join(kit_dir, "archives", zip_name)
+            import zipfile
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr("oxideswarm.exe", b"placeholder")
+            zip_sha = hashlib.sha256(read_bytes(zip_path)).hexdigest()
+            with open(os.path.join(kit_dir, "archives", "SHA256SUMS"), "w", encoding="utf-8") as f:
+                f.write(f"{zip_sha}  {zip_name}\n")
+
+            fake_profile = os.path.join(tmp, "fake_profile")
+            fake_local = os.path.join(fake_profile, "AppData", "Local")
+            fake_temp = os.path.join(fake_local, "Temp")
+            os.makedirs(fake_temp, exist_ok=True)
+            bad_root = os.path.join(fake_profile, "custom_oxide")
+
+            env = os.environ.copy()
+            env["USERPROFILE"] = fake_profile
+            env["LOCALAPPDATA"] = fake_local
+            env["TEMP"] = fake_temp
+            env["TMP"] = fake_temp
+            env["OXIDESWARM_USB_ONLINE_SUMS_URL"] = "off"
+            env["OXIDESWARM_USB_POINTER_KEY"] = r"HKCU:\Software\OxideSwarm\UsbKitBug54Test"
+            res = subprocess.run(
+                [
+                    "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                    "-File", os.path.join(kit_dir, "install.ps1"),
+                    "-InstallRoot", bad_root,
+                    "-NoWorkspaces",
+                    "-Isolation", "fs",
+                    "-NoAutostart",
+                ],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=30,
+            )
+            self.assertNotEqual(res.returncode, 0, res.stdout)
+            self.assertIn("under -Isolation fs the worker refuses task folders inside", res.stdout)
+            self.assertNotIn("Joining the cluster", res.stdout)
+            self.assertFalse(os.path.exists(bad_root), "InstallRoot must not be created on BUG-54 refusal")
+
     def test_windows_usb_scripts_enforce_cmdletbinding_isolation_and_manifest_revocation(self):
         install_ps1 = os.path.join(ROOT, "packaging", "usb", "install.ps1")
         uninstall_ps1 = os.path.join(ROOT, "packaging", "usb", "uninstall.ps1")
