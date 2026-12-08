@@ -37,6 +37,7 @@ mod windows;
 pub use keep_awake::{
     classify_windows_power_source, KeepAwakeBackend, KeepAwakeController, NoopKeepAwakeBackend,
     NoopPowerSourceProbe, PowerSource, PowerSourceProbe, SystemPowerSourceProbe,
+    KEEP_AWAKE_ASSERTION_REASON,
 };
 
 /// Static disconnect reason sent in `WorkerMessage::Disconnecting` before system sleep.

@@ -1,9 +1,12 @@
-//! macOS `IOKit` pre-sleep notifications (`PWR-3`, design `0121` D4).
+//! macOS `IOKit` pre-sleep notifications (`PWR-3`, design `0121` D4), idle-sleep assertion
+//! backend, and AC/battery power-source probe (`PWR-4`, design `0121` D5, `Q115`).
 //!
-//! Uses unprivileged `IORegisterForSystemPower` on a dedicated `CFRunLoop` thread with zero extra
-//! crate dependencies, zero elevation, and zero host power-setting changes (Rule `O-R5`).
+//! Uses unprivileged `IORegisterForSystemPower` on a dedicated `CFRunLoop` thread,
+//! `IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleSystemSleep)`, and
+//! `IOPSCopyPowerSourcesInfo` / `IOPSGetProvidingPowerSourceType` with zero extra crate
+//! dependencies, zero elevation, and zero host power-setting changes (Rule `O-R5`).
 
-use std::ffi::c_void;
+use std::ffi::{c_char, c_void, CStr};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -13,8 +16,8 @@ use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
 use super::{
-    PowerAckGuard, ResumeDeduplicator, SystemPowerEvent, PRESLEEP_ACK_HARD_DEADLINE,
-    RESUME_DEDUP_WINDOW,
+    KeepAwakeBackend, PowerAckGuard, PowerSource, ResumeDeduplicator, SystemPowerEvent,
+    KEEP_AWAKE_ASSERTION_REASON, PRESLEEP_ACK_HARD_DEADLINE, RESUME_DEDUP_WINDOW,
 };
 
 // IOKit power message constants verified against macOS SDK `IOKit/IOMessage.h`:
@@ -23,15 +26,21 @@ const K_IO_MESSAGE_CAN_SYSTEM_SLEEP: u32 = 0xe000_0270;
 const K_IO_MESSAGE_SYSTEM_WILL_SLEEP: u32 = 0xe000_0280;
 const K_IO_MESSAGE_SYSTEM_WILL_NOT_SLEEP: u32 = 0xe000_0290;
 const K_IO_MESSAGE_SYSTEM_HAS_POWERED_ON: u32 = 0xe000_0300;
+const K_IO_RETURN_SUCCESS: IoReturn = 0;
+const K_IOPM_ASSERTION_LEVEL_ON: u32 = 255;
+const K_IOPM_ASSERT_PREVENT_USER_IDLE_SYSTEM_SLEEP: &str = "PreventUserIdleSystemSleep";
+const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 
 type IoConnectT = u32;
 type IoObjectT = u32;
 type IoServiceT = u32;
 type IoReturn = i32;
+type IoPmAssertionId = u32;
 type IoNotificationPortRef = *mut c_void;
 type CfRunLoopRef = *mut c_void;
 type CfRunLoopSourceRef = *mut c_void;
 type CfStringRef = *const c_void;
+type CfTypeRef = *const c_void;
 
 type IoServiceInterestCallback = extern "C" fn(
     refcon: *mut c_void,
@@ -53,6 +62,15 @@ extern "C" {
     fn IOServiceClose(connect: IoConnectT) -> IoReturn;
     fn IONotificationPortGetRunLoopSource(notify: IoNotificationPortRef) -> CfRunLoopSourceRef;
     fn IONotificationPortDestroy(notify: IoNotificationPortRef);
+    fn IOPMAssertionCreateWithName(
+        assertion_type: CfStringRef,
+        assertion_level: u32,
+        assertion_name: CfStringRef,
+        assertion_id: *mut IoPmAssertionId,
+    ) -> IoReturn;
+    fn IOPMAssertionRelease(assertion_id: IoPmAssertionId) -> IoReturn;
+    fn IOPSCopyPowerSourcesInfo() -> CfTypeRef;
+    fn IOPSGetProvidingPowerSourceType(snapshot: CfTypeRef) -> CfStringRef;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -65,6 +83,19 @@ extern "C" {
     fn CFRunLoopStop(rl: CfRunLoopRef);
     fn CFRetain(cf: *const c_void) -> *const c_void;
     fn CFRelease(cf: *const c_void);
+    fn CFStringCreateWithBytes(
+        alloc: *const c_void,
+        bytes: *const u8,
+        num_bytes: isize,
+        encoding: u32,
+        is_external_representation: u8,
+    ) -> CfStringRef;
+    fn CFStringGetCString(
+        the_string: CfStringRef,
+        buffer: *mut c_char,
+        buffer_size: isize,
+        encoding: u32,
+    ) -> u8;
 }
 
 struct CallbackContext {
@@ -324,6 +355,191 @@ impl Drop for MacOsPowerMonitor {
     }
 }
 
+/// RAII wrapper for an owned CoreFoundation object released via `CFRelease` on drop.
+struct OwnedCfType(CfTypeRef);
+
+impl Drop for OwnedCfType {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was created/copied via a CoreFoundation Create/Copy function and
+            // is released exactly once on drop.
+            unsafe {
+                CFRelease(self.0);
+            }
+        }
+    }
+}
+
+/// RAII wrapper for an owned `CFStringRef` created via `CFStringCreateWithBytes`.
+struct OwnedCfString(CfStringRef);
+
+impl OwnedCfString {
+    fn from_str(s: &str) -> Option<Self> {
+        let len = isize::try_from(s.len()).ok()?;
+        // SAFETY: `s.as_ptr()` is valid for `len` UTF-8 bytes; null allocator selects default.
+        let cf = unsafe {
+            CFStringCreateWithBytes(
+                std::ptr::null(),
+                s.as_ptr(),
+                len,
+                K_CF_STRING_ENCODING_UTF8,
+                0,
+            )
+        };
+        if cf.is_null() {
+            None
+        } else {
+            Some(Self(cf))
+        }
+    }
+
+    fn as_raw(&self) -> CfStringRef {
+        self.0
+    }
+}
+
+impl Drop for OwnedCfString {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was allocated by `CFStringCreateWithBytes` and is released once.
+            unsafe {
+                CFRelease(self.0);
+            }
+        }
+    }
+}
+
+/// Classifies the string returned by `IOPSGetProvidingPowerSourceType` (`IOPowerSources.h`:
+/// `"AC Power"`, `"Battery Power"`, `"UPS Power"`) into a [`PowerSource`], failing closed to
+/// [`PowerSource::Unknown`] on unrecognized values (`PWR-4`, `Q115`).
+pub(crate) fn classify_macos_power_source_type(source_type: &str) -> PowerSource {
+    match source_type.trim() {
+        "AC Power" => PowerSource::Mains,
+        "Battery Power" | "UPS Power" => PowerSource::OnBattery,
+        _ => PowerSource::Unknown,
+    }
+}
+
+/// Queries macOS IOKit in-process (`IOPSCopyPowerSourcesInfo` +
+/// `IOPSGetProvidingPowerSourceType`) for the current providing power source without spawning
+/// `pmset`. Returns [`PowerSource::Unknown`] (fail closed: never hold keep-awake) if IOKit
+/// returns null or an unrecognized type.
+pub(crate) fn query_macos_power_source() -> PowerSource {
+    // SAFETY: `IOPSCopyPowerSourcesInfo` takes no arguments and returns an owned `CFTypeRef`
+    // (or null on failure) that `OwnedCfType` releases on drop.
+    let snapshot = unsafe { IOPSCopyPowerSourcesInfo() };
+    if snapshot.is_null() {
+        return PowerSource::Unknown;
+    }
+    let _guard = OwnedCfType(snapshot);
+
+    // SAFETY: `snapshot` is non-null and kept alive by `_guard`. Per CoreFoundation Get Rule
+    // (`IOPowerSources.h`), the returned `CFStringRef` is non-owned and must not be released.
+    let source_cf = unsafe { IOPSGetProvidingPowerSourceType(snapshot) };
+    if source_cf.is_null() {
+        return PowerSource::Unknown;
+    }
+
+    let mut buf = [0 as c_char; 64];
+    // SAFETY: `source_cf` is a valid non-null `CFStringRef`; `buf` is a writable stack buffer of
+    // 64 bytes where `CFStringGetCString` writes a NUL-terminated UTF-8 string on success (`!= 0`).
+    let ok = unsafe {
+        CFStringGetCString(
+            source_cf,
+            buf.as_mut_ptr(),
+            buf.len() as isize,
+            K_CF_STRING_ENCODING_UTF8,
+        )
+    };
+    if ok == 0 {
+        return PowerSource::Unknown;
+    }
+    // SAFETY: `CFStringGetCString` succeeded (`!= 0`), guaranteeing a NUL-terminated string in `buf`.
+    let raw = unsafe { CStr::from_ptr(buf.as_ptr()) };
+    match raw.to_str() {
+        Ok(text) => classify_macos_power_source_type(text),
+        Err(_) => PowerSource::Unknown,
+    }
+}
+
+/// Owned macOS `IOPMAssertionID` that releases `PreventUserIdleSystemSleep` on drop (`PWR-4`).
+struct MacOsAssertionGuard {
+    assertion_id: IoPmAssertionId,
+}
+
+impl Drop for MacOsAssertionGuard {
+    fn drop(&mut self) {
+        if self.assertion_id != 0 {
+            // SAFETY: `self.assertion_id` was returned by a successful
+            // `IOPMAssertionCreateWithName` call and is released exactly once here.
+            let rc = unsafe { IOPMAssertionRelease(self.assertion_id) };
+            if rc != K_IO_RETURN_SUCCESS {
+                debug!(
+                    assertion_id = self.assertion_id,
+                    io_return = rc,
+                    "IOPMAssertionRelease returned non-zero status"
+                );
+            }
+            self.assertion_id = 0;
+        }
+    }
+}
+
+/// macOS `IOPMAssertionCreateWithName(PreventUserIdleSystemSleep)` backend (`PWR-4`, design `0121`
+/// D5, `Q115`). Never blocks lid-close, explicit user sleep, or display dimming. Idempotent across
+/// repeated `set_active` calls and always releases any active assertion on `Drop`.
+#[derive(Default)]
+pub(crate) struct MacOsKeepAwakeBackend {
+    active: Mutex<Option<MacOsAssertionGuard>>,
+}
+
+impl MacOsKeepAwakeBackend {
+    fn acquire_guard(reason: &str) -> Result<MacOsAssertionGuard, String> {
+        let cf_type = OwnedCfString::from_str(K_IOPM_ASSERT_PREVENT_USER_IDLE_SYSTEM_SLEEP)
+            .ok_or_else(|| "failed to allocate CFString for assertion type".to_string())?;
+        // Apple IOPMLib.h limits AssertionName to 128 characters.
+        let truncated: String = reason.chars().take(120).collect();
+        let cf_name = OwnedCfString::from_str(&truncated)
+            .ok_or_else(|| "failed to allocate CFString for assertion name".to_string())?;
+        let mut assertion_id: IoPmAssertionId = 0;
+        // SAFETY: `cf_type` and `cf_name` are valid non-null `CFStringRef`s owned for the duration
+        // of this call; `assertion_id` is a valid out-pointer.
+        let rc = unsafe {
+            IOPMAssertionCreateWithName(
+                cf_type.as_raw(),
+                K_IOPM_ASSERTION_LEVEL_ON,
+                cf_name.as_raw(),
+                &mut assertion_id,
+            )
+        };
+        if rc != K_IO_RETURN_SUCCESS {
+            return Err(format!(
+                "IOPMAssertionCreateWithName failed: IOReturn({rc})"
+            ));
+        }
+        Ok(MacOsAssertionGuard { assertion_id })
+    }
+}
+
+impl KeepAwakeBackend for MacOsKeepAwakeBackend {
+    fn set_active(&self, active: bool) -> Result<(), String> {
+        let mut slot = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match (active, slot.is_some()) {
+            (true, false) => {
+                *slot = Some(Self::acquire_guard(KEEP_AWAKE_ASSERTION_REASON)?);
+            }
+            (false, true) => {
+                *slot = None;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -440,5 +656,80 @@ mod tests {
                 .expect("IORegisterForSystemPower should succeed for unprivileged macOS user");
             drop(monitor);
         }
+    }
+
+    #[test]
+    fn macos_classify_power_source_type_handles_ac_battery_ups_and_unknown() {
+        assert_eq!(
+            classify_macos_power_source_type("AC Power"),
+            PowerSource::Mains
+        );
+        assert_eq!(
+            classify_macos_power_source_type("  AC Power \n"),
+            PowerSource::Mains
+        );
+        assert_eq!(
+            classify_macos_power_source_type("Battery Power"),
+            PowerSource::OnBattery
+        );
+        assert_eq!(
+            classify_macos_power_source_type("UPS Power"),
+            PowerSource::OnBattery
+        );
+        assert_eq!(classify_macos_power_source_type(""), PowerSource::Unknown);
+        assert_eq!(
+            classify_macos_power_source_type("Solar"),
+            PowerSource::Unknown
+        );
+    }
+
+    #[test]
+    fn macos_live_power_source_probe_returns_valid_source() {
+        // Read-only IOKit power-source query (zero subprocesses, zero OS mutations; Rule O-R5).
+        let src = query_macos_power_source();
+        assert!(
+            matches!(
+                src,
+                PowerSource::Mains | PowerSource::OnBattery | PowerSource::Unknown
+            ),
+            "unexpected power source variant: {src:?}"
+        );
+    }
+
+    #[test]
+    fn macos_keep_awake_backend_acquires_is_idempotent_and_releases_cleanly() {
+        let backend = MacOsKeepAwakeBackend::default();
+        backend
+            .set_active(true)
+            .expect("IOPMAssertionCreateWithName(PreventUserIdleSystemSleep) should succeed");
+        let first_id = backend
+            .active
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("assertion guard held")
+            .assertion_id;
+        assert_ne!(first_id, 0);
+
+        // Repeated set_active(true) is idempotent and retains the same IOPMAssertionID.
+        backend.set_active(true).unwrap();
+        let second_id = backend
+            .active
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("assertion guard still held")
+            .assertion_id;
+        assert_eq!(first_id, second_id);
+
+        // set_active(false) releases cleanly and repeated set_active(false) is a no-op.
+        backend.set_active(false).unwrap();
+        assert!(backend.active.lock().unwrap().is_none());
+        backend.set_active(false).unwrap();
+
+        // Re-acquire and verify Drop releases without leaking or panicking.
+        backend.set_active(true).unwrap();
+        assert!(backend.active.lock().unwrap().is_some());
+        drop(backend);
     }
 }
