@@ -26,8 +26,9 @@ use crate::registry::{WorkerInfo, WorkerRegistry};
 use super::handshakes::{check_v3_client_message_role, MasterAuthContext, REFUSAL_DRAIN_TIMEOUT};
 use super::members::{self, MemberStore};
 use super::tasks_and_blobs::{
-    admit_blob_task, cancel_task_and_notify, handle_workers_revoked_with_broadcast,
-    prune_closed_waiters, send_client_response, BlobPipeline, UploadOwner, NO_BLOB_STORE,
+    admit_blob_task, cancel_member_submitted_tasks_with_broadcast, cancel_task_and_notify,
+    handle_workers_revoked_with_broadcast, prune_closed_waiters, send_client_response,
+    BlobPipeline, UploadOwner, NO_BLOB_STORE,
 };
 use super::WaiterMap;
 
@@ -156,9 +157,18 @@ pub(crate) async fn handle_client_connection<S: AsyncRead + AsyncWrite + Unpin +
     let uploads = blob_store
         .as_ref()
         .map(|store| UploadOwner::new(Arc::clone(store)));
+    let submitter_member_id = v3_peer.as_ref().map(|p| p.member_id.clone());
+    let submitter_allowed: Option<crate::queue::SubmitterAllowedCheck> =
+        v3_peer.as_ref().map(|p| {
+            let members = auth_ctx.members.clone();
+            let pk = p.public_key;
+            Arc::new(move || members.get(&pk).is_some_and(|m| m.has_client_role()))
+                as crate::queue::SubmitterAllowedCheck
+        });
     let mapreduce = MapReduceEngine::new(queue.clone(), scheduler_notify.clone(), waiters.clone())
         .with_registry(registry.clone())
-        .with_parallelism(mapreduce_parallelism);
+        .with_parallelism(mapreduce_parallelism)
+        .with_submitter_member(submitter_member_id.clone(), submitter_allowed.clone());
 
     // Blob requests of this connection that are being handled, oldest first. Their replies are
     // sent in that order (the client matches them by position), and no other answer is sent
@@ -277,12 +287,21 @@ pub(crate) async fn handle_client_connection<S: AsyncRead + AsyncWrite + Unpin +
                 };
 
                 if let Err(e) = queue
-                    .submit_from_with_tree_v2(task, 0, client_submitter, needs_tree_v2)
+                    .submit_from_member_with_tree_v2(
+                        task,
+                        0,
+                        client_submitter,
+                        submitter_member_id.clone(),
+                        submitter_allowed.as_deref(),
+                        needs_tree_v2,
+                    )
                     .await
                 {
-                    // Validation failure, queue full, or a task id that is already in use: tell the
-                    // client why, keep the connection, and take back the waiter registered above
-                    // (it must never be resolved by the result of another task with the same id).
+                    // Validation failure, queue full, revoked submitter, or a task id that is
+                    // already in use: tell the client why, unpin freshly admitted blobs, and take
+                    // back the waiter registered above (it must never be resolved by the result of
+                    // another task with the same id).
+                    let auth_failed = matches!(e, GridError::AuthFailed(_));
                     drop(rx);
                     prune_closed_waiters(&waiters, &task_id).await;
                     if let (false, Some(store)) = (known, blob_store.as_ref()) {
@@ -293,7 +312,48 @@ pub(crate) async fn handle_client_connection<S: AsyncRead + AsyncWrite + Unpin +
                         message: e.to_string(),
                     };
                     send_client_response(&mut transport, &resp).await?;
+                    if auth_failed {
+                        break;
+                    }
                     continue;
+                }
+                // Defense-in-depth post-submit check (design 0051 D5): the in-lock check inside
+                // `submit_from_member_with_tree_v2` already serializes admission against
+                // `revoke_member_with_teardown` even if `session.rs` drops this handler mid-await.
+                // If revocation happened right after our queue write lock dropped and this handler
+                // is still alive, cancel, unpin freshly pinned blobs, refuse `TaskSubmitted`, and
+                // close the connection promptly.
+                if let Some(ref peer) = v3_peer {
+                    let still_allowed = submitter_allowed.as_ref().is_none_or(|check| check());
+                    if !still_allowed {
+                        drop(rx);
+                        prune_closed_waiters(&waiters, &task_id).await;
+                        if let (false, Some(store)) = (known, blob_store.as_ref()) {
+                            store.unpin_task(&task_id).await;
+                        }
+                        let _ = cancel_task_and_notify(
+                            &registry,
+                            &queue,
+                            &scheduler_notify,
+                            &waiters,
+                            task_id,
+                            "Submitting member revoked by admin",
+                        )
+                        .await;
+                        warn!(
+                            member_id = %peer.member_id,
+                            task_id = %task_id,
+                            "Cancelled task submitted concurrently with member revocation"
+                        );
+                        let _ = send_client_response(
+                            &mut transport,
+                            &ClientResponse::Error {
+                                message: "Authentication failed: member is no longer enrolled with client role".into(),
+                            },
+                        )
+                        .await;
+                        break;
+                    }
                 }
                 scheduler_notify.notify_one();
 
@@ -460,10 +520,14 @@ pub(crate) async fn handle_client_connection<S: AsyncRead + AsyncWrite + Unpin +
                         send_client_response(&mut transport, &resp).await?;
                     }
                     Some(Err(e)) => {
+                        let auth_failed = matches!(e, GridError::AuthFailed(_));
                         let resp = ClientResponse::Error {
                             message: e.to_string(),
                         };
                         send_client_response(&mut transport, &resp).await?;
+                        if auth_failed {
+                            break;
+                        }
                     }
                     None => break,
                 }
@@ -643,6 +707,23 @@ async fn rollback_enrollment_and_disconnect_workers(
                 "Closed the connections of a rolled-back enrollment"
             );
         }
+    }
+    let still_has_client_role = auth_ctx
+        .members
+        .get(&pubkey)
+        .is_some_and(|m| m.has_client_role());
+    if !still_has_client_role {
+        cancel_member_submitted_tasks_with_broadcast(
+            registry,
+            queue,
+            scheduler_notify,
+            waiters,
+            &member_id,
+            disconnect_reason,
+            #[cfg(feature = "dashboard")]
+            broadcast_tx,
+        )
+        .await;
     }
     let still_has_worker_role = auth_ctx
         .members
@@ -1154,6 +1235,21 @@ pub(crate) async fn revoke_member_with_teardown(
         .close_member(&entry.id, own_conn);
     let closed_worker_sessions = closed.iter().filter(|lane| lane.is_worker()).count();
 
+    // Step 2: cancel every queued, scheduled, retrying, or running task submitted by the revoked
+    // member BEFORE step 3 requeues tasks from the member's workers, so tasks submitted by the
+    // revoked member that were running on its own workers are cancelled rather than requeued.
+    let cancelled_submitted_tasks = cancel_member_submitted_tasks_with_broadcast(
+        registry,
+        queue,
+        scheduler_notify,
+        waiters,
+        &entry.id,
+        "Submitting member revoked by admin",
+        #[cfg(feature = "dashboard")]
+        broadcast_tx,
+    )
+    .await;
+
     // Step 3: take the member's workers out of service and requeue their tasks at once, without the
     // resume hold and without their checkpoints. The store's claims and the registry's owners
     // together cover every worker id the member registered.
@@ -1186,6 +1282,7 @@ pub(crate) async fn revoke_member_with_teardown(
         worker_sessions = closed_worker_sessions,
         client_connections = disconnected_sessions - closed_worker_sessions,
         worker_ids = worker_ids.len(),
+        cancelled_submitted_tasks,
         "Revoked cluster member and closed its connections"
     );
 

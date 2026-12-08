@@ -1556,6 +1556,23 @@ impl TaskQueue {
         swept
     }
 
+    /// Returns all non-terminal tasks submitted by enrolled OXS-AUTH v3 `member_id`, ordered by
+    /// submission sequence (`ENROLL-1c` step 2, design 0051 D5).
+    pub async fn active_task_ids_by_submitter(&self, member_id: &str) -> Vec<TaskId> {
+        let inner = self.inner.read().await;
+        let mut matches: Vec<(u64, TaskId)> = inner
+            .tasks
+            .iter()
+            .filter(|(_, entry)| {
+                !entry.state.is_terminal()
+                    && entry.submitter_member_id.as_deref() == Some(member_id)
+            })
+            .map(|(id, entry)| (entry.sequence, *id))
+            .collect();
+        matches.sort_unstable_by_key(|(seq, _)| *seq);
+        matches.into_iter().map(|(_, id)| id).collect()
+    }
+
     fn append_sweep_records(
         inner: &mut TaskQueueInner,
         records: &[JournalRecord],
