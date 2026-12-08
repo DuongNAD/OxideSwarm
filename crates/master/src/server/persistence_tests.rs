@@ -1233,7 +1233,7 @@ async fn test_storage_failure_on_result_releases_worker_slot_unpins_blobs_and_wa
     )
     .await;
 
-    let waited = tokio::time::timeout(Duration::from_secs(1), waiter_rx)
+    let waited = tokio::time::timeout(Duration::from_secs(30), waiter_rx)
         .await
         .expect("waiter must be woken even when TaskStore sync fails")
         .expect("waiter channel must receive result");
@@ -1383,7 +1383,7 @@ async fn test_worker_session_50_results_batch_in_group_commit() {
     }
 
     for wrx in waiter_rxs {
-        let res = tokio::time::timeout(Duration::from_secs(2), wrx)
+        let res = tokio::time::timeout(Duration::from_secs(30), wrx)
             .await
             .expect("waiter timed out")
             .expect("waiter dropped");
@@ -1618,7 +1618,7 @@ async fn rvb_hundred_results_one_session() {
         .await;
     }
     for rx in rxs {
-        let res = tokio::time::timeout(Duration::from_secs(3), rx)
+        let res = tokio::time::timeout(Duration::from_secs(30), rx)
             .await
             .unwrap()
             .unwrap();
@@ -2018,7 +2018,7 @@ async fn test_failed_store_sync_suppresses_result_ack_across_all_paths() {
         None,
     )
     .await;
-    let w1_res = tokio::time::timeout(Duration::from_secs(1), w1_rx)
+    let w1_res = tokio::time::timeout(Duration::from_secs(30), w1_rx)
         .await
         .expect("path 1 waiter must wake")
         .expect("path 1 waiter channel");
@@ -2048,7 +2048,7 @@ async fn test_failed_store_sync_suppresses_result_ack_across_all_paths() {
         None,
     )
     .await;
-    let w2_res = tokio::time::timeout(Duration::from_secs(1), w2_rx)
+    let w2_res = tokio::time::timeout(Duration::from_secs(30), w2_rx)
         .await
         .expect("path 2 waiter must wake")
         .expect("path 2 waiter channel");

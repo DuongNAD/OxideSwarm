@@ -439,4 +439,27 @@ mod tests {
         drop(b1);
         assert!(reg.list_active().is_empty());
     }
+
+    #[tokio::test]
+    async fn connection_id_as_u64_is_monotonic_and_closed_stays_pending_until_revoked() {
+        let reg = MemberConnections::default();
+        let g0 = reg.register("member-a", MemberLane::WorkerTcp);
+        let g1 = reg.register("member-a", MemberLane::WorkerQuic);
+        let g2 = reg.register("member-a", MemberLane::ClientTcp);
+
+        assert_eq!(g0.id().as_u64(), 0);
+        assert_eq!(g1.id().as_u64(), 1);
+        assert_eq!(g2.id().as_u64(), 2);
+
+        // `closed()` must NOT resolve before the registry cancels this connection.
+        tokio::select! {
+            biased;
+            _ = g1.closed() => panic!("closed() resolved before connection was revoked"),
+            _ = tokio::task::yield_now() => {}
+        }
+
+        assert!(reg.close_connection("member-a", g1.id()));
+        // Once revoked, `closed()` must resolve immediately.
+        g1.closed().await;
+    }
 }

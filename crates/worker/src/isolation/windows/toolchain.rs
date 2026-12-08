@@ -1593,4 +1593,217 @@ mod bug52_tests {
         let manifest = acl_grant_manifest_path(&host);
         let _ = revoke_oxideswarm_toolchain_acls(&manifest);
     }
+
+    #[test]
+    fn test_validate_protected_files_outside_toolchains_blocks_toolchain_extra_system_and_dacl_grants(
+    ) {
+        use super::super::acl::{
+            explicit_access, set_protected_dacl_on_single_link_file_if_exists, OwnedSid,
+        };
+        use windows_sys::Win32::Security::Authorization::SET_ACCESS;
+        use windows_sys::Win32::Security::{
+            WinBuiltinAdministratorsSid, WinLocalSystemSid, NO_INHERITANCE,
+        };
+        use windows_sys::Win32::Storage::FileSystem::{FILE_ALL_ACCESS, FILE_GENERIC_READ};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let rustup = tmp.path().join("rustup");
+        let cargo = tmp.path().join("cargo");
+        let extra = tmp.path().join("extra_ro");
+        let safe_dir = tmp.path().join("private_secrets");
+        std::fs::create_dir_all(&rustup).expect("mkdir rustup");
+        std::fs::create_dir_all(&cargo).expect("mkdir cargo");
+        std::fs::create_dir_all(&extra).expect("mkdir extra");
+        std::fs::create_dir_all(&safe_dir).expect("mkdir safe_dir");
+
+        let mut host = HostDirs::from_home(
+            tmp.path().join("home"),
+            Some(rustup.clone()),
+            Some(cargo.clone()),
+        );
+        host.extra_read_only_dirs.push(extra.clone());
+
+        // Secret inside RUSTUP_HOME, CARGO_HOME, extra_read_only_dirs, or SystemRoot must fail.
+        let err_rustup =
+            validate_protected_files_outside_toolchains(&host, &[rustup.join("secret.key")])
+                .expect_err("secret inside RUSTUP_HOME must be rejected");
+        assert!(
+            err_rustup.contains("RUSTUP_HOME"),
+            "unexpected: {err_rustup}"
+        );
+
+        let err_cargo =
+            validate_protected_files_outside_toolchains(&host, &[cargo.join("secret.key")])
+                .expect_err("secret inside CARGO_HOME must be rejected");
+        assert!(err_cargo.contains("CARGO_HOME"), "unexpected: {err_cargo}");
+
+        let err_extra =
+            validate_protected_files_outside_toolchains(&host, &[extra.join("secret.key")])
+                .expect_err("secret inside extra_read_only_dirs must be rejected");
+        assert!(
+            err_extra.contains("isolation read dir"),
+            "unexpected: {err_extra}"
+        );
+
+        let sys_root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let err_sys = validate_protected_files_outside_toolchains(
+            &host,
+            &[sys_root.join("Temp").join("secret.key")],
+        )
+        .expect_err("secret inside Windows system dir must be rejected");
+        assert!(err_sys.contains("Windows system"), "unexpected: {err_sys}");
+
+        // Private file outside toolchains with clean DACL passes (empty entry is ignored).
+        let secret_file = safe_dir.join("cluster.key");
+        std::fs::write(&secret_file, b"secret").expect("write secret_file");
+        let user = OwnedSid::current_user().expect("user");
+        let sys = OwnedSid::from_well_known(WinLocalSystemSid).expect("sys");
+        let admins = OwnedSid::from_well_known(WinBuiltinAdministratorsSid).expect("admins");
+        let clean_entries = [
+            explicit_access(user.as_psid(), FILE_ALL_ACCESS, SET_ACCESS, NO_INHERITANCE),
+            explicit_access(sys.as_psid(), FILE_ALL_ACCESS, SET_ACCESS, NO_INHERITANCE),
+            explicit_access(
+                admins.as_psid(),
+                FILE_ALL_ACCESS,
+                SET_ACCESS,
+                NO_INHERITANCE,
+            ),
+        ];
+        set_protected_dacl_on_single_link_file_if_exists(&secret_file, &clean_entries)
+            .expect("lock down secret_file");
+        validate_protected_files_outside_toolchains(&host, &[PathBuf::new(), secret_file.clone()])
+            .expect("private secret outside toolchains must pass");
+
+        // Granting `oxideswarm.toolchain` read access on that secret file must be caught and refused.
+        let tc = OwnedSid::oxideswarm_toolchain().expect("toolchain sid");
+        let leaky_entries = [
+            explicit_access(user.as_psid(), FILE_ALL_ACCESS, SET_ACCESS, NO_INHERITANCE),
+            explicit_access(sys.as_psid(), FILE_ALL_ACCESS, SET_ACCESS, NO_INHERITANCE),
+            explicit_access(
+                admins.as_psid(),
+                FILE_ALL_ACCESS,
+                SET_ACCESS,
+                NO_INHERITANCE,
+            ),
+            explicit_access(tc.as_psid(), FILE_GENERIC_READ, SET_ACCESS, NO_INHERITANCE),
+        ];
+        set_protected_dacl_on_single_link_file_if_exists(&secret_file, &leaky_entries)
+            .expect("grant toolchain read on secret_file");
+        let err_dacl = validate_protected_files_outside_toolchains(&host, &[secret_file])
+            .expect_err("secret with oxideswarm.toolchain read ACE must be rejected");
+        assert!(
+            err_dacl.contains("oxideswarm.toolchain"),
+            "unexpected: {err_dacl}"
+        );
+    }
+
+    #[test]
+    fn test_revoke_toolchain_sid_on_tree_skips_reparse_points_and_restores_sddl_from_manifest() {
+        use super::super::acl::{
+            dacl_already_grants_sid, get_path_dacl_sddl, record_acl_grant, record_sddl_restore,
+            OwnedSid,
+        };
+        use std::ffi::OsStr;
+        use std::process::Command;
+        use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_READ;
+
+        let _guard = BUG52_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        // Nonexistent manifest is a clean empty Ok(()).
+        let missing_manifest = tmp.path().join("no_such_manifest.txt");
+        assert!(revoke_oxideswarm_toolchain_acls(&missing_manifest)
+            .expect("missing manifest")
+            .is_empty());
+
+        let tree_root = tmp.path().join("tc_tree");
+        let regular_child = tree_root.join("child");
+        let external_target = tmp.path().join("external_target");
+        let junction_inside_tree = tree_root.join("ext_junction");
+        let sddl_box = tmp.path().join("sddl_box");
+        std::fs::create_dir_all(&regular_child).expect("mkdir child");
+        std::fs::create_dir_all(&external_target).expect("mkdir external_target");
+        std::fs::create_dir_all(&sddl_box).expect("mkdir sddl_box");
+
+        let tc = OwnedSid::oxideswarm_toolchain().expect("toolchain sid");
+        let orig_box_sddl = get_path_dacl_sddl(&sddl_box).expect("orig sddl");
+
+        let manifest = tmp.path().join("windows_acl_grants.txt");
+        grant_rx_recursive(&tree_root, tc.as_psid(), Some(&manifest)).expect("grant tree_root");
+        grant_rx_recursive(&external_target, tc.as_psid(), None).expect("grant external_target");
+        grant_rx_recursive(&sddl_box, tc.as_psid(), None).expect("grant sddl_box");
+        record_sddl_restore(Some(&manifest), &sddl_box, &orig_box_sddl).expect("record sddl");
+        // Add a missing path and a malformed SDDL line to confirm revocation skips them safely.
+        record_acl_grant(Some(&manifest), &tmp.path().join("deleted_path"))
+            .expect("record missing");
+        let mut raw = std::fs::read_to_string(&manifest).expect("read manifest");
+        raw.push_str("\nSDDL|malformed_without_second_pipe\nSDDL||\n");
+        std::fs::write(&manifest, raw).expect("rewrite manifest");
+
+        let sys_root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let out = Command::new(sys_root.join("System32").join("cmd.exe"))
+            .args([
+                OsStr::new("/C"),
+                OsStr::new("mklink"),
+                OsStr::new("/J"),
+                junction_inside_tree.as_os_str(),
+                external_target.as_os_str(),
+            ])
+            .output()
+            .expect("spawn mklink /J");
+        assert!(out.status.success(), "mklink /J failed: {}", out.status);
+
+        assert!(dacl_already_grants_sid(
+            &regular_child,
+            tc.as_psid(),
+            FILE_GENERIC_READ
+        ));
+        assert!(dacl_already_grants_sid(
+            &external_target,
+            tc.as_psid(),
+            FILE_GENERIC_READ
+        ));
+        assert!(dacl_already_grants_sid(
+            &sddl_box,
+            tc.as_psid(),
+            FILE_GENERIC_READ
+        ));
+
+        let revoked = revoke_oxideswarm_toolchain_acls(&manifest).expect("revoke manifest");
+        let _ = std::fs::remove_dir(&junction_inside_tree);
+
+        assert!(
+            !dacl_already_grants_sid(&tree_root, tc.as_psid(), FILE_GENERIC_READ),
+            "tree_root toolchain ACE must be revoked"
+        );
+        assert!(
+            !dacl_already_grants_sid(&regular_child, tc.as_psid(), FILE_GENERIC_READ),
+            "regular child toolchain ACE must be revoked"
+        );
+        assert!(
+            dacl_already_grants_sid(&external_target, tc.as_psid(), FILE_GENERIC_READ),
+            "revocation must NOT traverse NTFS junction into external target"
+        );
+        assert!(
+            !dacl_already_grants_sid(&sddl_box, tc.as_psid(), FILE_GENERIC_READ),
+            "SDDL restore entry must restore pre-grant DACL on sddl_box"
+        );
+        assert!(
+            revoked.len() >= 2,
+            "expected tree_root and sddl_box in revoked list: {revoked:?}"
+        );
+
+        // Clean up external_target explicitly now that non-traversal was verified.
+        revoke_toolchain_sid_on_tree(&external_target, tc.as_psid())
+            .expect("cleanup external_target");
+        assert!(!dacl_already_grants_sid(
+            &external_target,
+            tc.as_psid(),
+            FILE_GENERIC_READ
+        ));
+    }
 }
