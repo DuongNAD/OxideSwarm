@@ -2127,4 +2127,305 @@ mod tests {
         store.sweep_expired_output_pins().await;
         assert_eq!(store.stats().pinned_blobs, 0);
     }
+
+    #[tokio::test]
+    async fn open_propagates_non_not_found_objects_error_and_read_chunk_handles_eof_and_dir_error()
+    {
+        // Non-NotFound read_dir error on `objects/` (e.g., regular file blocking the dir) must fail open().
+        let bad_dir = tempfile::tempdir().unwrap();
+        std::fs::write(bad_dir.path().join("objects"), b"not-a-directory").unwrap();
+        let err = BlobStore::open(&BlobStoreConfig::new(bad_dir.path(), 1024))
+            .err()
+            .expect("open must not swallow non-NotFound errors from read_dir(objects)");
+        assert_ne!(err.kind(), io::ErrorKind::NotFound);
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = BlobStore::open(&BlobStoreConfig::new(dir.path(), 1024)).unwrap();
+        let owner = store.new_owner();
+        let payload = b"01234567";
+        let id = store.put(payload).await.unwrap();
+
+        // Exact EOF boundary (`offset == size`) returns an empty Chunk rather than Failed.
+        match store
+            .handle(
+                owner,
+                BlobRequest::Read {
+                    id,
+                    offset: payload.len() as u64,
+                    max_len: 16,
+                },
+            )
+            .await
+        {
+            BlobReply::Chunk {
+                id: got,
+                offset,
+                total_size,
+                data,
+            } => {
+                assert_eq!(got, id);
+                assert_eq!(offset, payload.len() as u64);
+                assert_eq!(total_size, payload.len() as u64);
+                assert!(data.is_empty());
+            }
+            other => panic!("expected empty Chunk at offset == size, got {other:?}"),
+        }
+
+        // Non-NotFound read error (object replaced by a directory) returns Failed without
+        // dropping the entry as NotFound.
+        let obj_path = object_path(&store.objects, &id);
+        std::fs::remove_file(&obj_path).unwrap();
+        std::fs::create_dir(&obj_path).unwrap();
+        match store
+            .handle(
+                owner,
+                BlobRequest::Read {
+                    id,
+                    offset: 0,
+                    max_len: 8,
+                },
+            )
+            .await
+        {
+            BlobReply::Failed { message } => {
+                assert!(message.contains("reading blob"), "{message}");
+            }
+            other => panic!("expected Failed on non-NotFound read error, got {other:?}"),
+        }
+        assert!(
+            store.contains(&id),
+            "non-NotFound read error must not evict blob index entry"
+        );
+    }
+
+    #[tokio::test]
+    async fn restart_upload_quota_boundary_and_second_chunk_overflow_and_multibatch_eviction() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BlobStore::open(&BlobStoreConfig::new(dir.path(), 20)).unwrap();
+        let owner1 = store.new_owner();
+        let owner2 = store.new_owner();
+        let blob_a = b"aaaaaaaaaa"; // 10 bytes
+        let blob_b = b"bbbbbbbbbb"; // 10 bytes
+        let id_a = BlobId::of(blob_a);
+        let id_b = BlobId::of(blob_b);
+
+        // owner1 reserves 10/20 bytes; owner2 reserves the remaining 10/20 bytes.
+        assert!(matches!(
+            store
+                .handle(
+                    owner1,
+                    BlobRequest::Write {
+                        id: id_a,
+                        total_size: 10,
+                        offset: 0,
+                        data: Bytes::copy_from_slice(&blob_a[..4]),
+                    }
+                )
+                .await,
+            BlobReply::Written {
+                received: 4,
+                complete: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            store
+                .handle(
+                    owner2,
+                    BlobRequest::Write {
+                        id: id_b,
+                        total_size: 10,
+                        offset: 0,
+                        data: Bytes::copy_from_slice(&blob_b[..4]),
+                    }
+                )
+                .await,
+            BlobReply::Written {
+                received: 4,
+                complete: false,
+                ..
+            }
+        ));
+
+        // Restarting owner2's Idle upload at offset 0 with exact max_bytes total (10 + 10 == 20)
+        // must succeed (`>` must not become `>=`).
+        assert!(matches!(
+            store
+                .handle(
+                    owner2,
+                    BlobRequest::Write {
+                        id: id_b,
+                        total_size: 10,
+                        offset: 0,
+                        data: Bytes::copy_from_slice(&blob_b[..6]),
+                    }
+                )
+                .await,
+            BlobReply::Written {
+                received: 6,
+                complete: false,
+                ..
+            }
+        ));
+
+        // Restarting owner2's Idle upload at offset 0 with total exceeding max_bytes
+        // (10 + 12 = 22 > 20, and 22 != 20) must fail (`>` must not become `==`).
+        match store
+            .handle(
+                owner2,
+                BlobRequest::Write {
+                    id: id_b,
+                    total_size: 12,
+                    offset: 0,
+                    data: Bytes::copy_from_slice(&blob_b[..4]),
+                },
+            )
+            .await
+        {
+            BlobReply::Failed { message } => {
+                assert!(
+                    message.contains("uploads in progress already reserve"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected quota Failed on oversized upload restart, got {other:?}"),
+        }
+
+        // Second chunk larger than `total_size - received` (7 > 10 - 4 = 6, yet 7 <= 10 + 4 = 14)
+        // must fail in `check_chunk_len` (before commit/hashing) and abandon the upload
+        // (`total_size - upload.received` must not become `+`).
+        match store
+            .handle(
+                owner1,
+                BlobRequest::Write {
+                    id: id_a,
+                    total_size: 10,
+                    offset: 4,
+                    data: Bytes::copy_from_slice(&[b'a'; 7]),
+                },
+            )
+            .await
+        {
+            BlobReply::Failed { message } => {
+                assert!(
+                    message.contains("longer than allowed (6 bytes)"),
+                    "expected check_chunk_len rejection, got: {message}"
+                );
+            }
+            other => panic!("expected Failed on oversized second chunk, got {other:?}"),
+        }
+        assert_eq!(store.stats().uploads, 0);
+
+        // Multi-batch eviction: store 68 (> EVICTION_BATCH_SIZE = 64) 1-byte blobs in a 68-byte
+        // store, then start a partial 68-byte upload so `write_chunk` invokes `evict_to_fit`
+        // exactly ONCE; a single call must loop past batch 1 (64) to evict all 68 old blobs.
+        let evict_dir = tempfile::tempdir().unwrap();
+        let count = EVICTION_BATCH_SIZE + 4;
+        let evict_store =
+            BlobStore::open(&BlobStoreConfig::new(evict_dir.path(), count as u64)).unwrap();
+        let mut old_ids = Vec::with_capacity(count);
+        for i in 0..count {
+            old_ids.push(evict_store.put(&[i as u8]).await.unwrap());
+        }
+        assert_eq!(evict_store.stats().blobs, count);
+        let big = vec![0xEEu8; count];
+        let big_id = BlobId::of(&big);
+        let evict_owner = evict_store.new_owner();
+        assert!(matches!(
+            evict_store
+                .handle(
+                    evict_owner,
+                    BlobRequest::Write {
+                        id: big_id,
+                        total_size: count as u64,
+                        offset: 0,
+                        data: Bytes::copy_from_slice(&big[..1]),
+                    }
+                )
+                .await,
+            BlobReply::Written {
+                received: 1,
+                complete: false,
+                ..
+            }
+        ));
+        assert_eq!(evict_store.stats().blobs, 0);
+        assert_eq!(evict_store.stats().bytes, 0);
+        assert_eq!(evict_store.stats().evictions, count as u64);
+        for old_id in &old_ids {
+            assert!(!evict_store.contains(old_id));
+        }
+        assert!(matches!(
+            evict_store
+                .handle(
+                    evict_owner,
+                    BlobRequest::Write {
+                        id: big_id,
+                        total_size: count as u64,
+                        offset: 1,
+                        data: Bytes::copy_from_slice(&big[1..]),
+                    }
+                )
+                .await,
+            BlobReply::Written { complete: true, .. }
+        ));
+        assert_eq!(evict_store.stats().blobs, 1);
+        assert_eq!(evict_store.stats().bytes, count as u64);
+        assert!(evict_store.contains(&big_id));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn commit_rename_error_when_dest_absent_returns_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BlobStore::open(&BlobStoreConfig::new(dir.path(), 1024)).unwrap();
+        let owner = store.new_owner();
+        let payload = b"commit-fail-test";
+        let id = BlobId::of(payload);
+
+        assert!(matches!(
+            store
+                .handle(
+                    owner,
+                    BlobRequest::Write {
+                        id,
+                        total_size: payload.len() as u64,
+                        offset: 0,
+                        data: Bytes::copy_from_slice(&payload[..6]),
+                    }
+                )
+                .await,
+            BlobReply::Written {
+                received: 6,
+                complete: false,
+                ..
+            }
+        ));
+
+        // Unlink the staging .part file while the open fd remains writable on Unix: writing the
+        // final chunk succeeds, then rename(&upload.tmp, &dest) fails with ENOENT and !dest.exists().
+        let tmp_part = store.tmp.join(format!("{}.{owner}.part", id.to_hex()));
+        std::fs::remove_file(&tmp_part).unwrap();
+
+        match store
+            .handle(
+                owner,
+                BlobRequest::Write {
+                    id,
+                    total_size: payload.len() as u64,
+                    offset: 6,
+                    data: Bytes::copy_from_slice(&payload[6..]),
+                },
+            )
+            .await
+        {
+            BlobReply::Failed { message } => {
+                assert!(message.contains("cannot store blob"), "{message}");
+            }
+            other => {
+                panic!("expected Failed when commit rename fails and dest absent, got {other:?}")
+            }
+        }
+        assert!(!store.contains(&id));
+    }
 }

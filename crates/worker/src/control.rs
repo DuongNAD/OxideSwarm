@@ -3285,4 +3285,197 @@ mod tests {
         );
         assert!(ControlEndpoint::NamedPipe(auto_pipe).validate().is_ok());
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_socket_path_len_exact_boundary_and_private_dir_and_fallback_chain_checks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Exact MAX_UNIX_SOCKET_PATH_BYTES must pass; +1 byte must fail (`>` vs `>=`).
+        let prefix = "/tmp/";
+        let exact = PathBuf::from(format!(
+            "{prefix}{}",
+            "a".repeat(MAX_UNIX_SOCKET_PATH_BYTES - prefix.len())
+        ));
+        assert_eq!(unix_path_byte_len(&exact), MAX_UNIX_SOCKET_PATH_BYTES);
+        assert!(
+            validate_unix_socket_path_len(&exact).is_ok(),
+            "exact MAX_UNIX_SOCKET_PATH_BYTES must be accepted"
+        );
+        let too_long = PathBuf::from(format!("{}b", exact.display()));
+        assert_eq!(
+            unix_path_byte_len(&too_long),
+            MAX_UNIX_SOCKET_PATH_BYTES + 1
+        );
+        assert!(validate_unix_socket_path_len(&too_long).is_err());
+
+        let uid = unix_ipc::current_process_uid().await.unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+
+        // Existing custom 0700 directory must pass `ensure_private_socket_dir` (`& 0o777` and
+        // `& 0o077` bitmask checks must not turn into `|` or `^`).
+        let custom_dir = tmp.path().join("custom-0700");
+        std::fs::create_dir(&custom_dir).unwrap();
+        std::fs::set_permissions(&custom_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        unix_ipc::ensure_private_socket_dir(&custom_dir, uid)
+            .expect("existing 0700 custom dir must be accepted");
+
+        // Non-AlreadyExists create failure in `ensure_private_fallback_dir` (read-only 0500 parent)
+        // must fail at create rather than falling through as AlreadyExists.
+        if uid != 0 {
+            let ro_parent = tmp.path().join("ro-parent");
+            std::fs::create_dir(&ro_parent).unwrap();
+            std::fs::set_permissions(&ro_parent, std::fs::Permissions::from_mode(0o500)).unwrap();
+            let err =
+                unix_ipc::ensure_private_fallback_dir(&ro_parent.join("child"), uid).unwrap_err();
+            std::fs::set_permissions(&ro_parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(
+                err.contains("failed to create control socket fallback directory"),
+                "expected create failure error, got: {err}"
+            );
+        }
+
+        // `verify_existing_private_fallback_chain` must accept the fallback root itself and
+        // reject a missing child directory under it (`!=` must not become `==`, nor return Ok(())).
+        let fallback_root = unix_fallback_root_for_uid(uid);
+        unix_ipc::ensure_private_fallback_dir(&fallback_root, uid).unwrap();
+        unix_ipc::verify_existing_private_fallback_chain(&fallback_root, uid)
+            .expect("valid fallback_root must pass chain check");
+        let missing_child = fallback_root.join(format!("ox-missing-{}", uuid::Uuid::new_v4()));
+        let err_missing =
+            unix_ipc::verify_existing_private_fallback_chain(&missing_child, uid).unwrap_err();
+        assert!(
+            err_missing.contains("cannot stat control socket fallback directory"),
+            "expected missing fallback child error, got: {err_missing}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_server_file_vs_stale_socket_and_client_fallback_and_response_size_bounds() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        let uid = unix_ipc::current_process_uid().await.unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir_0700 = tmp.path().join("d700");
+        std::fs::create_dir(&dir_0700).unwrap();
+        std::fs::set_permissions(&dir_0700, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // 1. Existing regular file at socket path must be refused by `run_unix_server`.
+        let reg_file = dir_0700.join("not-a-sock.sock");
+        std::fs::write(&reg_file, b"plain-file").unwrap();
+        let (_, rx1) = watch::channel(false);
+        let err_reg = unix_ipc::run_unix_server(
+            reg_file.clone(),
+            test_handle(WorkerLimitsConfig::default(), None),
+            rx1,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_reg.contains("exists and is not a socket"),
+            "expected non-socket refusal, got: {err_reg}"
+        );
+
+        // 2. Stale Unix socket must be unlinked and replaced cleanly (`!is_socket()` must not invert).
+        let stale_sock = dir_0700.join("stale.sock");
+        {
+            let _bound = std::os::unix::net::UnixListener::bind(&stale_sock).unwrap();
+        }
+        assert!(stale_sock.exists());
+        let (tx2, rx2) = watch::channel(false);
+        let srv_path = stale_sock.clone();
+        let srv = tokio::spawn(async move {
+            unix_ipc::run_unix_server(
+                srv_path,
+                test_handle(WorkerLimitsConfig::default(), None),
+                rx2,
+            )
+            .await
+        });
+        let mut status_ok = false;
+        for _ in 0..50 {
+            if let Ok(ControlResponse::Status { .. }) =
+                unix_ipc::send_unix_request(&stale_sock, &ControlRequest::Status).await
+            {
+                status_ok = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            status_ok,
+            "server must replace stale socket and serve Status"
+        );
+        let _ = tx2.send(true);
+        srv.await.unwrap().unwrap();
+
+        // 3. Client fallback chain check must fire for paths nested under `/tmp/oxs-<uid>/<child>/`,
+        //    and must NOT treat a custom 0755 directory as a fallback dir (`||` and `==` checks).
+        let fallback_root = unix_fallback_root_for_uid(uid);
+        unix_ipc::ensure_private_fallback_dir(&fallback_root, uid).unwrap();
+        let missing_fb_sock = fallback_root
+            .join(format!("ox-missing-{}", uuid::Uuid::new_v4()))
+            .join("ctl.sock");
+        let err_fb = unix_ipc::send_unix_request(&missing_fb_sock, &ControlRequest::Status)
+            .await
+            .unwrap_err();
+        assert!(
+            err_fb.contains("cannot stat control socket fallback directory"),
+            "expected fallback chain error, got: {err_fb}"
+        );
+
+        // 4. Mock server in a 0755 dir tests both non-fallback dir acceptance AND exact
+        //    MAX_CONTROL_LINE_BYTES vs MAX_CONTROL_LINE_BYTES + 1 response cap enforcement.
+        let dir_0755 = tmp.path().join("d755");
+        std::fs::create_dir(&dir_0755).unwrap();
+        std::fs::set_permissions(&dir_0755, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mock_sock = dir_0755.join("mock.sock");
+        let listener = UnixListener::bind(&mock_sock).unwrap();
+
+        let base_len = serde_json::to_string(&ControlResponse::Error {
+            message: String::new(),
+        })
+        .unwrap()
+        .len()
+            + 1;
+        let exact_line = format!(
+            "{}\n",
+            serde_json::to_string(&ControlResponse::Error {
+                message: "x".repeat(MAX_CONTROL_LINE_BYTES - base_len),
+            })
+            .unwrap()
+        );
+        assert_eq!(exact_line.len(), MAX_CONTROL_LINE_BYTES);
+        let oversize_line = format!("{}\n", "a".repeat(MAX_CONTROL_LINE_BYTES + 1));
+
+        let exact_clone = exact_line.clone();
+        let mock_srv = tokio::spawn(async move {
+            for response_bytes in [exact_clone.into_bytes(), oversize_line.into_bytes()] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (r, mut w) = stream.into_split();
+                let mut br = BufReader::new(r);
+                let mut req_line = String::new();
+                let _ = br.read_line(&mut req_line).await.unwrap();
+                w.write_all(&response_bytes).await.unwrap();
+                w.flush().await.unwrap();
+            }
+        });
+
+        let ok_resp = unix_ipc::send_unix_request(&mock_sock, &ControlRequest::Status)
+            .await
+            .expect("exact MAX_CONTROL_LINE_BYTES response in custom 0755 dir must succeed");
+        assert!(matches!(ok_resp, ControlResponse::Error { .. }));
+
+        let err_oversize = unix_ipc::send_unix_request(&mock_sock, &ControlRequest::Status)
+            .await
+            .unwrap_err();
+        assert!(
+            err_oversize.contains("exceeded size limit"),
+            "expected response size limit error, got: {err_oversize}"
+        );
+        mock_srv.await.unwrap();
+    }
 }

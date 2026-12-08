@@ -3132,6 +3132,502 @@ mod tests {
             Some(std::io::ErrorKind::InvalidInput)
         );
     }
+
+    #[test]
+    fn test_normalize_relative_path_str_rejects_leading_slashes_and_collapses_curdir_and_empty() {
+        for abs in [
+            "/etc/passwd",
+            "\\windows\\system32",
+            "  /leading",
+            "  \\unc",
+        ] {
+            let err = normalize_relative_path_str(abs)
+                .expect_err("leading slash or backslash must be rejected");
+            assert!(
+                matches!(err, SandboxError::PathTraversal { ref reason, .. } if reason.contains("leading slash")),
+                "unexpected error for {abs:?}: {err:?}"
+            );
+        }
+        assert_eq!(
+            normalize_relative_path_str("./a//b/./c").expect("curdir and empty segments"),
+            "a/b/c"
+        );
+    }
+
+    #[test]
+    fn test_sandbox_config_default_under_and_blocking_private_root_checks() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg = SandboxConfig::default_under(tmp.path());
+        assert!(
+            cfg.base_dir.starts_with(tmp.path()),
+            "default_under must place base_dir under the given temp_dir: {:?}",
+            cfg.base_dir
+        );
+        assert_eq!(
+            cfg.base_dir.file_name().and_then(|s| s.to_str()),
+            Some("sandboxes")
+        );
+
+        #[cfg(unix)]
+        {
+            let root = tmp.path().join(default_root_name());
+            std::fs::create_dir(&root).expect("mkdir root");
+            set_permissions(&root, 0o777).expect("chmod 0777");
+
+            let err1 = cfg
+                .ensure_private_root_blocking()
+                .expect_err("0o777 private root must fail ensure_private_root_blocking");
+            assert!(
+                matches!(err1, SandboxError::BaseDirUnsafe { .. }),
+                "{err1:?}"
+            );
+
+            let err2 = cfg
+                .ensure_private_root_recheck_blocking()
+                .expect_err("0o777 private root must fail ensure_private_root_recheck_blocking");
+            assert!(
+                matches!(err2, SandboxError::BaseDirUnsafe { .. }),
+                "{err2:?}"
+            );
+
+            // Non-AlreadyExists creation failure (read-only parent) must return PermissionDenied
+            // rather than falling through to NotFound on symlink_metadata.
+            if current_euid() != 0 {
+                struct RestoreMode(PathBuf);
+                impl Drop for RestoreMode {
+                    fn drop(&mut self) {
+                        let _ = set_permissions(&self.0, 0o700);
+                    }
+                }
+
+                let ro_parent = tmp.path().join("ro_parent");
+                std::fs::create_dir(&ro_parent).expect("mkdir ro_parent");
+                set_permissions(&ro_parent, 0o500).expect("chmod 0500");
+                let _guard = RestoreMode(ro_parent.clone());
+
+                let ro_cfg = SandboxConfig::default_under(&ro_parent);
+                let err_ro = ro_cfg
+                    .ensure_private_root_blocking()
+                    .expect_err("unwritable parent must fail");
+                assert!(
+                    matches!(
+                        &err_ro,
+                        SandboxError::BaseDirUnusable { source, .. }
+                            if source.kind() == std::io::ErrorKind::PermissionDenied
+                    ),
+                    "expected BaseDirUnusable(PermissionDenied), got {err_ro:?}"
+                );
+
+                let err_locks =
+                    ensure_locks_dir(&ro_parent).expect_err("unwritable base_dir must fail .locks");
+                assert_eq!(
+                    err_locks.kind(),
+                    std::io::ErrorKind::PermissionDenied,
+                    "expected PermissionDenied, got {err_locks:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_legacy_cache_and_sandbox_sweep_skip_symlink_base_cache_locks_and_lockfile() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        // 1. remove_legacy_staging_cache_sync must not follow symlinked base_dir or cache/objects.
+        let real_base = tmp.path().join("real_base");
+        let real_objects = real_base.join("cache").join("objects");
+        std::fs::create_dir_all(&real_objects).expect("mkdir real_objects");
+        let sentinel = real_objects.join("keep.txt");
+        std::fs::write(&sentinel, b"keep").expect("write sentinel");
+
+        let link_base = tmp.path().join("link_base");
+        if try_create_test_symlink_dir(&real_base, &link_base) {
+            remove_legacy_staging_cache_sync(&link_base);
+            assert!(
+                sentinel.exists(),
+                "symlink base_dir must not traverse into real_base/cache/objects"
+            );
+        }
+
+        let base2 = tmp.path().join("base2");
+        let cache2 = base2.join("cache");
+        std::fs::create_dir_all(&cache2).expect("mkdir cache2");
+        let ext_objects = tmp.path().join("ext_objects");
+        std::fs::create_dir_all(&ext_objects).expect("mkdir ext_objects");
+        let ext_sentinel = ext_objects.join("keep.txt");
+        std::fs::write(&ext_sentinel, b"keep").expect("write ext_sentinel");
+        let link_objects = cache2.join("objects");
+        if try_create_test_symlink_dir(&ext_objects, &link_objects) {
+            remove_legacy_staging_cache_sync(&base2);
+            assert!(
+                ext_sentinel.exists(),
+                "symlink cache/objects must not traverse into ext_objects"
+            );
+            assert!(
+                std::fs::symlink_metadata(&link_objects).is_ok(),
+                "symlink cache/objects itself must be skipped, not removed"
+            );
+        }
+
+        // 2. sweep_leftover_sandboxes_sync must skip symlink base_dir, symlink .locks dir,
+        //    and symlink .locks/<uuid>.lock file.
+        let sweep_target = tmp.path().join("sweep_target");
+        let orphan_id = TaskId::new();
+        let orphan_dir = sweep_target.join(orphan_id.to_string());
+        std::fs::create_dir_all(&orphan_dir).expect("mkdir orphan_dir");
+        let link_sweep_base = tmp.path().join("link_sweep_base");
+        if try_create_test_symlink_dir(&sweep_target, &link_sweep_base) {
+            sweep_leftover_sandboxes_sync(&link_sweep_base);
+            assert!(
+                orphan_dir.exists(),
+                "symlink base_dir must not sweep target sandbox directories"
+            );
+        }
+
+        let base3 = tmp.path().join("base3");
+        std::fs::create_dir_all(&base3).expect("mkdir base3");
+        let ext_locks = tmp.path().join("ext_locks");
+        std::fs::create_dir_all(&ext_locks).expect("mkdir ext_locks");
+        let ext_lock_file = ext_locks.join(format!("{}.lock", TaskId::new()));
+        std::fs::write(&ext_lock_file, b"").expect("write ext_lock_file");
+        let link_locks = base3.join(".locks");
+        if try_create_test_symlink_dir(&ext_locks, &link_locks) {
+            sweep_leftover_sandboxes_sync(&base3);
+            assert!(
+                ext_lock_file.exists(),
+                "symlink .locks dir must not unlink lock files in external target"
+            );
+        }
+
+        let base4 = tmp.path().join("base4");
+        let locks4 = base4.join(".locks");
+        std::fs::create_dir_all(&locks4).expect("mkdir locks4");
+        let ext_file = tmp.path().join("ext_file.txt");
+        std::fs::write(&ext_file, b"keep").expect("write ext_file");
+        let link_lock_file = locks4.join(format!("{}.lock", TaskId::new()));
+        if try_create_test_symlink_file(&ext_file, &link_lock_file) {
+            sweep_leftover_sandboxes_sync(&base4);
+            assert!(
+                ext_file.exists() && std::fs::symlink_metadata(&link_lock_file).is_ok(),
+                "symlink .locks/<uuid>.lock must be skipped safely"
+            );
+        }
+    }
+
+    #[test]
+    fn test_sandbox_error_classifiers_cover_every_variant() {
+        let tid = TaskId::new();
+        let base_unusable = SandboxError::BaseDirUnusable {
+            path: PathBuf::from("/tmp/x"),
+            source: std::io::Error::other("io"),
+        };
+        let base_unsafe = SandboxError::BaseDirUnsafe {
+            path: PathBuf::from("/tmp/x"),
+            reason: "world-writable".into(),
+            remedy: "chmod 700".into(),
+        };
+        let io_err = SandboxError::Io {
+            task_id: tid,
+            source: std::io::Error::other("io"),
+        };
+        let already = SandboxError::AlreadyExists {
+            task_id: tid,
+            path: PathBuf::from("/tmp/x"),
+        };
+        let perm = SandboxError::Permission {
+            task_id: tid,
+            path: "a".into(),
+            source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"),
+        };
+        let traversal = SandboxError::PathTraversal {
+            task_id: tid,
+            path: "../etc".into(),
+            reason: "traversal".into(),
+        };
+
+        assert!(base_unusable.is_base_failure());
+        assert!(base_unsafe.is_base_failure());
+        assert!(!io_err.is_base_failure());
+        assert!(!already.is_base_failure());
+        assert!(!perm.is_base_failure());
+        assert!(!traversal.is_base_failure());
+
+        assert!(base_unusable.is_create_refusal());
+        assert!(base_unsafe.is_create_refusal());
+        assert!(io_err.is_create_refusal());
+        assert!(already.is_create_refusal());
+        assert!(perm.is_create_refusal());
+        assert!(!traversal.is_create_refusal());
+    }
+
+    #[test]
+    fn test_is_real_owned_helpers_distinguish_dir_file_and_symlink() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("real_dir");
+        std::fs::create_dir(&dir).expect("mkdir");
+        let file_path = tmp.path().join("real_file.txt");
+        std::fs::write(&file_path, b"hi").expect("write");
+
+        let dir_meta = std::fs::symlink_metadata(&dir).expect("dir meta");
+        let file_meta = std::fs::symlink_metadata(&file_path).expect("file meta");
+
+        assert!(is_real_owned_dir(&dir, &dir_meta));
+        assert!(!is_real_owned_dir(&file_path, &file_meta));
+
+        assert!(is_real_owned_file(&file_path, &file_meta));
+        assert!(!is_real_owned_file(&dir, &dir_meta));
+
+        let open_file = std::fs::File::open(&file_path).expect("open file");
+        let open_file_meta = open_file.metadata().expect("open file meta");
+        assert!(is_real_owned_open_file(&open_file, &open_file_meta));
+
+        #[cfg(unix)]
+        {
+            let open_dir = std::fs::File::open(&dir).expect("open dir");
+            let open_dir_meta = open_dir.metadata().expect("open dir meta");
+            assert!(!is_real_owned_open_file(&open_dir, &open_dir_meta));
+        }
+
+        let dir_link = tmp.path().join("dir_link");
+        if try_create_test_symlink_dir(&dir, &dir_link) {
+            let link_meta = std::fs::symlink_metadata(&dir_link).expect("dir_link meta");
+            assert!(!is_real_owned_dir(&dir_link, &link_meta));
+            assert!(!is_real_owned_file(&dir_link, &link_meta));
+        }
+
+        let file_link = tmp.path().join("file_link");
+        if try_create_test_symlink_file(&file_path, &file_link) {
+            let link_meta = std::fs::symlink_metadata(&file_link).expect("file_link meta");
+            assert!(!is_real_owned_dir(&file_link, &link_meta));
+            assert!(!is_real_owned_file(&file_link, &link_meta));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_pinned_dir_security_flags_dev_ino_entries_and_lock_inode_swap() {
+        use std::ffi::{CString, OsStr};
+        use std::os::fd::AsRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root_path = tmp.path().join("root");
+        let sub_path = root_path.join("subdir");
+        let file_path = root_path.join("hello.txt");
+        let link_file = root_path.join("sym_file");
+        let link_dir = root_path.join("sym_dir");
+        let fifo_path = root_path.join("pipe.fifo");
+        std::fs::create_dir_all(&sub_path).expect("mkdir sub");
+        std::fs::write(&file_path, b"payload").expect("write file");
+        std::os::unix::fs::symlink(&file_path, &link_file).expect("symlink file");
+        std::os::unix::fs::symlink(&sub_path, &link_dir).expect("symlink dir");
+
+        let c_fifo = CString::new(fifo_path.as_os_str().as_bytes()).expect("c_fifo");
+        // SAFETY: valid NUL-terminated path inside test tempdir.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+        // verify_owned_dir_stat rejects non-directory stat and foreign UID.
+        let file_fd = std::fs::File::open(&file_path).expect("open file");
+        let file_st = fstat_raw(file_fd.as_raw_fd()).expect("fstat file");
+        assert_eq!(
+            verify_owned_dir_stat(&file_st)
+                .expect_err("file stat must fail")
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        let dir_fd = std::fs::File::open(&root_path).expect("open dir");
+        let mut dir_st = fstat_raw(dir_fd.as_raw_fd()).expect("fstat dir");
+        verify_owned_dir_stat(&dir_st).expect("owned dir stat passes");
+        dir_st.st_uid = current_euid().wrapping_add(1);
+        assert_eq!(
+            verify_owned_dir_stat(&dir_st)
+                .expect_err("foreign uid must fail")
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+
+        // open_root_nofollow sets FD_CLOEXEC, returns real (dev, ino), rejects file & symlink.
+        let pinned_root = PinnedDir::open_root_nofollow(&root_path).expect("open root");
+        // SAFETY: `pinned_root.fd` is an open directory fd.
+        let root_fd_flags = unsafe { libc::fcntl(pinned_root.fd.as_raw_fd(), libc::F_GETFD) };
+        assert_ne!(
+            root_fd_flags & libc::FD_CLOEXEC,
+            0,
+            "open_root_nofollow must set O_CLOEXEC"
+        );
+        let root_meta = std::fs::metadata(&root_path).expect("root meta");
+        assert_eq!(
+            pinned_root.dev_ino().expect("dev_ino"),
+            (root_meta.dev(), root_meta.ino())
+        );
+        assert_eq!(
+            PinnedDir::open_root_nofollow(&file_path)
+                .expect_err("file as root")
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            PinnedDir::open_root_nofollow(&link_dir)
+                .expect_err("symlink as root")
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+
+        // read_entries_limited classifies Dir, File, Symlink, and Other (FIFO).
+        let entries = pinned_root.read_entries().expect("read_entries");
+        let find_kind = |name: &str| {
+            entries
+                .iter()
+                .find(|e| e.name == OsStr::new(name))
+                .map(|e| e.kind)
+        };
+        assert_eq!(find_kind("subdir"), Some(PinnedEntryKind::Dir));
+        assert_eq!(find_kind("hello.txt"), Some(PinnedEntryKind::File));
+        assert_eq!(find_kind("sym_file"), Some(PinnedEntryKind::Symlink));
+        assert_eq!(find_kind("pipe.fifo"), Some(PinnedEntryKind::Other));
+
+        // open_dir_nofollow sets FD_CLOEXEC and rejects non-dir and symlink.
+        let pinned_sub = pinned_root
+            .open_dir_nofollow(OsStr::new("subdir"))
+            .expect("open subdir");
+        // SAFETY: `pinned_sub.fd` is an open directory fd.
+        let sub_fd_flags = unsafe { libc::fcntl(pinned_sub.fd.as_raw_fd(), libc::F_GETFD) };
+        assert_ne!(
+            sub_fd_flags & libc::FD_CLOEXEC,
+            0,
+            "open_dir_nofollow must set O_CLOEXEC"
+        );
+        assert_eq!(
+            pinned_root
+                .open_dir_nofollow(OsStr::new("hello.txt"))
+                .expect_err("file as subdir")
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            pinned_root
+                .open_dir_nofollow(OsStr::new("sym_dir"))
+                .expect_err("symlink as subdir")
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+
+        // open_file_nofollow sets FD_CLOEXEC, rejects symlink (O_NOFOLLOW), and rejects FIFO
+        // immediately without blocking (O_NONBLOCK).
+        let (opened_file, _) = pinned_root
+            .open_file_nofollow(OsStr::new("hello.txt"))
+            .expect("open hello.txt");
+        // SAFETY: `opened_file` is an open file fd.
+        let file_fd_flags = unsafe { libc::fcntl(opened_file.as_raw_fd(), libc::F_GETFD) };
+        assert_ne!(
+            file_fd_flags & libc::FD_CLOEXEC,
+            0,
+            "open_file_nofollow must set O_CLOEXEC"
+        );
+        assert_eq!(
+            pinned_root
+                .open_file_nofollow(OsStr::new("sym_file"))
+                .expect_err("symlink file must fail")
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            pinned_root
+                .open_file_nofollow(OsStr::new("pipe.fifo"))
+                .expect_err("FIFO must fail non-blocking")
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+
+        // lock_file_is_still_named must require BOTH dev AND ino to match (same-fs unlink +
+        // recreate keeps dev identical while changing ino).
+        let lock_path = tmp.path().join("swap.lock");
+        let f1 = std::fs::File::create(&lock_path).expect("create lock1");
+        let m1 = f1.metadata().expect("meta1");
+        assert!(lock_file_is_still_named(&lock_path, &f1, &m1));
+        std::fs::remove_file(&lock_path).expect("unlink lock1");
+        let _f2 = std::fs::File::create(&lock_path).expect("create lock2");
+        assert!(
+            !lock_file_is_still_named(&lock_path, &f1, &m1),
+            "replaced lock file on same filesystem (same dev, new ino) must return false"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_sandbox_task_id_stage_size_boundaries_and_keep_on_drop() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let config = SandboxConfig::new(tmp.path().join("sandboxes")).with_keep_sandboxes(true);
+        let task_id = TaskId::new();
+        assert_ne!(task_id, TaskId::default());
+
+        let sandbox = Sandbox::create(&config, task_id)
+            .await
+            .expect("create sandbox");
+        let sb_path = sandbox.path().to_path_buf();
+        assert_eq!(sandbox.task_id(), task_id);
+
+        let fake_file = |name: &str, size: u64| StagedFile {
+            path: name.to_string(),
+            size,
+            sha256: [0u8; 32],
+            executable: false,
+            data: rusty_grid_core::task::Bytes::new(),
+        };
+
+        // Exact per-file limit passes the size check and reaches checksum verification.
+        let err_exact_single = sandbox
+            .stage_files(&[fake_file("exact.bin", MAX_STAGED_FILE_BYTES as u64)])
+            .await
+            .expect_err("bogus checksum at exact limit");
+        assert!(
+            matches!(err_exact_single, SandboxError::PathTraversal { ref reason, .. } if reason.contains("Checksum")),
+            "exact MAX_STAGED_FILE_BYTES must pass size check, got {err_exact_single:?}"
+        );
+
+        // One byte over per-file limit fails the per-file size check.
+        let err_over_single = sandbox
+            .stage_files(&[fake_file("over.bin", MAX_STAGED_FILE_BYTES as u64 + 1)])
+            .await
+            .expect_err("over per-file limit");
+        assert!(
+            matches!(err_over_single, SandboxError::PathTraversal { ref reason, .. } if reason.contains("exceeds limit")),
+            "MAX_STAGED_FILE_BYTES + 1 must fail per-file limit, got {err_over_single:?}"
+        );
+
+        // Two files summing to exact aggregate limit pass aggregate check and hit checksum on
+        // the second file; adding 1 byte triggers the aggregate size check (1 byte allocated).
+        let first_valid = StagedFile::new("part1.bin", vec![0u8; 1], false);
+        assert!(first_valid.verify_checksum());
+        let remaining_exact = (MAX_AGGREGATE_STAGED_BYTES as u64) - 1;
+        let remaining_over = MAX_AGGREGATE_STAGED_BYTES as u64;
+        assert!(remaining_over <= MAX_STAGED_FILE_BYTES as u64);
+
+        let err_exact_agg = sandbox
+            .stage_files(&[first_valid.clone(), fake_file("part2.bin", remaining_exact)])
+            .await
+            .expect_err("bogus checksum at exact aggregate limit");
+        assert!(
+            matches!(err_exact_agg, SandboxError::PathTraversal { ref reason, .. } if reason.contains("Checksum")),
+            "exact MAX_AGGREGATE_STAGED_BYTES must pass aggregate check, got {err_exact_agg:?}"
+        );
+
+        let err_over_agg = sandbox
+            .stage_files(&[first_valid, fake_file("part2.bin", remaining_over)])
+            .await
+            .expect_err("over aggregate limit");
+        assert!(
+            matches!(err_over_agg, SandboxError::PathTraversal { ref reason, .. } if reason.contains("Aggregate")),
+            "MAX_AGGREGATE_STAGED_BYTES + 1 must fail aggregate check, got {err_over_agg:?}"
+        );
+
+        // Dropping an un-destroyed Sandbox with keep_sandboxes=true must preserve its directory.
+        drop(sandbox);
+        assert!(
+            sb_path.exists(),
+            "Drop must preserve sandbox directory when keep_sandboxes=true and destroyed=false"
+        );
+    }
 }
 
 #[cfg(all(test, windows))]

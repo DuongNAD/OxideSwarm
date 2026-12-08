@@ -50,6 +50,9 @@ pub trait PowerSourceProbe: Send + Sync {
     fn probe_power_source(&self) -> PowerSource;
 }
 
+/// Default reason string passed to OS idle-sleep assertions (`PWR-4`, design `0121` D5).
+pub const KEEP_AWAKE_ASSERTION_REASON: &str = "OxideSwarm task running";
+
 /// No-op power-source probe returning [`PowerSource::Unknown`] without issuing any OS syscalls or
 /// subprocess invocations (used in unit tests and on platforms whose keep-awake backend is
 /// [`NoopKeepAwakeBackend`]).
@@ -62,8 +65,9 @@ impl PowerSourceProbe for NoopPowerSourceProbe {
     }
 }
 
-/// Live OS power-source probe (`GetSystemPowerStatus` on Windows; `detect_live_mobile_status` on
-/// Unix, treating battery-less desktop/server hosts as [`PowerSource::Mains`]).
+/// Live OS power-source probe (`GetSystemPowerStatus` on Windows; in-process IOKit
+/// `IOPSGetProvidingPowerSourceType` on macOS; `/sys/class/power_supply` on Linux;
+/// `detect_live_mobile_status` fallback on other Unix targets).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemPowerSourceProbe;
 
@@ -73,10 +77,18 @@ impl PowerSourceProbe for SystemPowerSourceProbe {
         {
             super::windows::query_windows_power_source()
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        {
+            super::macos::query_macos_power_source()
+        }
+        #[cfg(target_os = "linux")]
+        {
+            super::linux::query_linux_power_source()
+        }
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
         {
             match rusty_grid_core::capabilities::detect_live_mobile_status() {
-                // No battery hardware detected (desktop / server / Mac Mini): plugged into mains.
+                // No battery hardware detected (desktop / server): plugged into mains.
                 None => PowerSource::Mains,
                 Some(live) => match live.is_charging {
                     Some(true) => PowerSource::Mains,
@@ -185,7 +197,23 @@ impl KeepAwakeController {
                 }
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        {
+            Self::new(
+                enabled,
+                Arc::new(super::macos::MacOsKeepAwakeBackend::default()),
+                Arc::new(SystemPowerSourceProbe),
+            )
+        }
+        #[cfg(target_os = "linux")]
+        {
+            Self::new(
+                enabled,
+                Arc::new(super::linux::LinuxLogindKeepAwakeBackend::system()),
+                Arc::new(SystemPowerSourceProbe),
+            )
+        }
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
         {
             Self::noop(enabled)
         }
