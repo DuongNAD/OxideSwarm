@@ -2245,4 +2245,39 @@ mod tests {
             other => panic!("expected AuthFailed(malformed PROOF), got: {other:?}"),
         }
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_save_file_sets_0700_only_on_newly_created_parent_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let s = secret(0x5a);
+
+        // Newly created parent directory must be tightened to 0o700.
+        let new_parent = dir.path().join("fresh_secret_dir");
+        let new_file = new_parent.join("cluster.secret");
+        s.save_file(&new_file, false).unwrap();
+        let new_mode = std::fs::metadata(&new_parent).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            new_mode, 0o700,
+            "newly created secret parent dir must be mode 0o700, got {new_mode:o}"
+        );
+
+        // Pre-existing parent directory must NOT have its mode overwritten to 0o700.
+        let existing_parent = dir.path().join("existing_parent_dir");
+        std::fs::create_dir(&existing_parent).unwrap();
+        std::fs::set_permissions(&existing_parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let existing_file = existing_parent.join("cluster.secret");
+        s.save_file(&existing_file, false).unwrap();
+        let kept_mode = std::fs::metadata(&existing_parent)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            kept_mode, 0o755,
+            "pre-existing parent dir mode must be preserved, got {kept_mode:o}"
+        );
+    }
 }
