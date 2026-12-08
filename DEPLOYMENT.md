@@ -304,8 +304,11 @@ or `SIGTERM`; on Windows `windows\oxctl.ps1 stop` from 0.4.1 on, which sends Ctr
 self-describing JSON `snapshot.bin` and resets `journal.bin` to 0 records, which `TaskStore::open` upgrades across
 protocol versions automatically (`docs/design/0046-master-durability.md`); an uncompacted `journal.bin` from an older
 protocol version is refused at startup with a `GridError::Storage` message. The window does not apply to the disk
-format: moving from `0.3.0` to `0.4.0` still needs the clean stop. **Rolling back** a master after it ran as `0.4.0`
-needs a copy of `--state-dir` made before the upgrade: the `0.4.0` store has format 4, which `0.3.0` cannot open. On Windows the state directory must be on a volume that keeps file permissions (NTFS or ReFS): a master refuses one on exFAT or FAT32 at start-up, before it writes there (BUG-24).
+format: moving across a protocol bump still needs the clean stop. Release `0.4.9` introduces store format `5`
+(`STORE_FORMAT_VERSION = 5`, `#596` `ENROLL-1c` step 2), which reads existing snapshots (`1..=4`) and format-`4`
+journals seamlessly and upgrades the store header to format `5` on open. **Rolling back** a master after it ran as
+`0.4.9` to `0.4.8` or earlier needs a copy of `--state-dir` made before the upgrade: `0.4.8` and earlier cannot open
+store format `5` (just as `0.3.0` cannot open the format `4` store written by `0.4.0`–`0.4.8`). On Windows the state directory must be on a volume that keeps file permissions (NTFS or ReFS): a master refuses one on exFAT or FAT32 at start-up, before it writes there (BUG-24).
 The `0.3.0` and `0.4.0` masters do not check this: on exFAT they start once and then refuse their own
 `members.json`. During the window, pin a task to an old or
 a new worker with an operator tag (`--tag` on the worker, `--require-tag` on `submit`) or with `--worker`:

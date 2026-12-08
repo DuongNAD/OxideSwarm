@@ -2208,4 +2208,199 @@ mod tests {
         assert_eq!(port2, 443);
         assert_eq!(hdr2, "[::1]");
     }
+
+    #[test]
+    fn validate_release_version_and_parse_sha256sums_reject_traversal_and_malformed_lines() {
+        assert_eq!(validate_release_version("v0.4.9").unwrap(), "0.4.9");
+        assert_eq!(
+            validate_release_version("  0.4.9-rc.1+build2 ").unwrap(),
+            "0.4.9-rc.1+build2"
+        );
+        for bad_ver in [
+            "",
+            "   ",
+            "v",
+            "../0.4.9",
+            "0.4..9",
+            "0.4.9/evil",
+            "0.4.9\\evil",
+            "0.4.9;id",
+        ] {
+            assert!(
+                matches!(
+                    validate_release_version(bad_ver),
+                    Err(GridError::Config(msg)) if msg.contains("invalid release version string")
+                ),
+                "expected invalid version rejection for {bad_ver:?}"
+            );
+        }
+
+        let good_hex_upper = "AA".repeat(32);
+        let good_hex_lower = "aa".repeat(32);
+        let parsed = parse_sha256sums(&format!(
+            "\n# comment line\n{good_hex_upper}  *oxideswarm-0.4.9-x86_64-pc-windows-msvc.zip\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            parsed
+                .get("oxideswarm-0.4.9-x86_64-pc-windows-msvc.zip")
+                .map(String::as_str),
+            Some(good_hex_lower.as_str())
+        );
+
+        assert!(matches!(
+            parse_sha256sums("  \n# only comment\n"),
+            Err(GridError::Config(msg)) if msg.contains("no entries")
+        ));
+        for bad_line in [
+            "deadbeef  file.zip",
+            &format!("{}  file.zip", "zz".repeat(32)),
+            &format!("{good_hex_lower}   "),
+        ] {
+            assert!(
+                matches!(
+                    parse_sha256sums(bad_line),
+                    Err(GridError::Config(msg)) if msg.contains("malformed SHA256SUMS line")
+                ),
+                "expected malformed rejection for {bad_line:?}"
+            );
+        }
+        for bad_path in [
+            format!("{good_hex_lower}  ../escape.zip"),
+            format!("{good_hex_lower}  sub/escape.zip"),
+            format!("{good_hex_lower}  sub\\escape.zip"),
+        ] {
+            assert!(
+                matches!(
+                    parse_sha256sums(&bad_path),
+                    Err(GridError::Config(msg)) if msg.contains("disallowed path in SHA256SUMS")
+                ),
+                "expected path traversal rejection for {bad_path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn verify_archives_and_online_sums_error_paths_and_gpu_archive_filenames() {
+        let base_names = archive_filenames("0.4.9", false);
+        let gpu_names = archive_filenames("0.4.9", true);
+        assert_eq!(gpu_names.len(), base_names.len() * 2);
+        assert!(gpu_names
+            .iter()
+            .any(|n| n.ends_with("-gpu.zip") || n.ends_with("-gpu.tar.gz")));
+
+        let dir = tempfile::tempdir().unwrap();
+        let file_a = "oxideswarm-0.4.9-a.zip".to_string();
+        let file_b = "oxideswarm-0.4.9-b.zip".to_string();
+        let hash_a = hex_sha256(b"payload-a");
+        let sums_a_only = format!("{hash_a}  {file_a}\n");
+
+        // Archive missing from SHA256SUMS.
+        assert!(matches!(
+            verify_archives_against_sums(dir.path(), &sums_a_only, std::slice::from_ref(&file_b)),
+            Err(GridError::Config(msg)) if msg.contains("not listed in SHA256SUMS")
+        ));
+        // Archive listed in SHA256SUMS but missing on disk.
+        assert!(matches!(
+            verify_archives_against_sums(dir.path(), &sums_a_only, std::slice::from_ref(&file_a)),
+            Err(GridError::Config(msg)) if msg.contains("missing release archive")
+        ));
+
+        // Online sums validation: missing from local, missing from online, and mismatch.
+        let hash_b = hex_sha256(b"payload-b");
+        let sums_b_only = format!("{hash_b}  {file_b}\n");
+        let sums_a_wrong = format!("{hash_b}  {file_a}\n");
+        assert!(matches!(
+            verify_sums_against_online(&sums_b_only, &sums_a_only, std::slice::from_ref(&file_a)),
+            Err(GridError::Config(msg)) if msg.contains("missing from local SHA256SUMS")
+        ));
+        assert!(matches!(
+            verify_sums_against_online(&sums_a_only, &sums_b_only, std::slice::from_ref(&file_a)),
+            Err(GridError::Config(msg)) if msg.contains("missing from online SHA256SUMS")
+        ));
+        assert!(matches!(
+            verify_sums_against_online(&sums_a_only, &sums_a_wrong, std::slice::from_ref(&file_a)),
+            Err(GridError::AuthFailed(msg)) if msg.contains("SHA256SUMS mismatch vs online release")
+        ));
+    }
+
+    #[tokio::test]
+    async fn read_chunked_body_valid_and_framing_error_paths() {
+        // Multi-chunk with chunk extension decodes cleanly.
+        let ok = read_chunked_body(
+            tokio::io::empty(),
+            b"5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\n\r\n".to_vec(),
+            64,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok, b"hello world");
+
+        // Oversized chunk header line (> 4096 bytes without CRLF).
+        let err = read_chunked_body(tokio::io::empty(), vec![b'a'; 4100], 64)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, GridError::Framing(msg) if msg.contains("header line too long")),
+            "got {err:?}"
+        );
+
+        // EOF before chunk size CRLF.
+        let err = read_chunked_body(tokio::io::empty(), b"5".to_vec(), 64)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, GridError::Framing(msg) if msg.contains("unexpected EOF in chunked")),
+            "got {err:?}"
+        );
+
+        // Non-UTF-8 chunk size line.
+        let err = read_chunked_body(tokio::io::empty(), vec![0xFF, 0xFE, b'\r', b'\n'], 64)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, GridError::Framing(msg) if msg.contains("invalid UTF-8")),
+            "got {err:?}"
+        );
+
+        // Non-hex chunk size.
+        let err = read_chunked_body(tokio::io::empty(), b"zz\r\n".to_vec(), 64)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, GridError::Framing(msg) if msg.contains("malformed HTTP chunk size")),
+            "got {err:?}"
+        );
+
+        // Exceeding max_bytes limit.
+        let err = read_chunked_body(
+            tokio::io::empty(),
+            b"a\r\n0123456789\r\n0\r\n\r\n".to_vec(),
+            5,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&err, GridError::Config(msg) if msg.contains("exceeds limit")),
+            "got {err:?}"
+        );
+
+        // EOF mid-payload.
+        let err = read_chunked_body(tokio::io::empty(), b"5\r\nhel".to_vec(), 64)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, GridError::Framing(msg) if msg.contains("unexpected EOF inside")),
+            "got {err:?}"
+        );
+
+        // Missing CRLF terminator after payload.
+        let err = read_chunked_body(tokio::io::empty(), b"5\r\nhelloXX0\r\n\r\n".to_vec(), 64)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, GridError::Framing(msg) if msg.contains("malformed HTTP chunk terminator")),
+            "got {err:?}"
+        );
+    }
 }

@@ -5,7 +5,7 @@ abstract: "A zero-broker distributed compute grid and cross-platform agent mesh 
 authors:
   - name: "The OxideSwarm Authors"
 version: "0.4.9"
-date-released: "2026-12-07"
+date-released: "2026-12-08"
 license:
   - MIT
   - Apache-2.0

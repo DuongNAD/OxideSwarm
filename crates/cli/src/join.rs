@@ -2519,4 +2519,153 @@ mod tests {
         cursor.read_to_string(&mut rest).unwrap();
         assert_eq!(rest, "y\n");
     }
+
+    #[test]
+    fn plan_target_with_master_key_pinning_ticket_fallback_and_conflicts() {
+        let path = Path::new("oxideswarm.toml");
+        let mk_a = "aa".repeat(32);
+        let mk_b = "bb".repeat(32);
+
+        // 1. Fresh plan with master + master_key pins all three client/worker sections cleanly.
+        let p1 = plan_target_with_master_key(None, Some("10.0.0.10:8088"), None, Some(&mk_a), path)
+            .unwrap();
+        assert!(p1.conflicts.is_empty(), "{:?}", p1.conflicts);
+        assert!(p1.changes.contains(&"[worker].master_key".to_string()));
+        assert!(p1.changes.contains(&"[submit].master_key".to_string()));
+        assert!(p1.changes.contains(&"[status].master_key".to_string()));
+
+        // 2. Re-applying with equivalent uppercase master_key reports zero changes & zero conflicts.
+        let p2 = plan_target_with_master_key(
+            Some(&p1.text),
+            Some("10.0.0.10:8088"),
+            None,
+            Some(&mk_a.to_ascii_uppercase()),
+            path,
+        )
+        .unwrap();
+        assert!(p2.conflicts.is_empty(), "{:?}", p2.conflicts);
+        assert!(p2.changes.is_empty(), "{:?}", p2.changes);
+
+        // 3. Different master_key flags conflicts on all three sections (anti-MITM pin guard).
+        let p3 = plan_target_with_master_key(
+            Some(&p1.text),
+            Some("10.0.0.10:8088"),
+            None,
+            Some(&mk_b),
+            path,
+        )
+        .unwrap();
+        assert_eq!(
+            p3.conflicts,
+            vec![
+                "[worker].master_key",
+                "[submit].master_key",
+                "[status].master_key"
+            ]
+        );
+
+        // 4. Ticket-only invite sets [submit].master, [status].master, [worker].p2p_ticket, and master_key.
+        let p4 =
+            plan_target_with_master_key(None, None, Some("node1ticketonly"), Some(&mk_a), path)
+                .unwrap();
+        assert!(p4.conflicts.is_empty(), "{:?}", p4.conflicts);
+        assert!(p4.text.contains("master = \"node1ticketonly\""));
+        assert!(p4.text.contains("p2p_ticket = \"node1ticketonly\""));
+
+        // 5. Replacing a ticket-only config with a different ticket reports conflicts on submit/status/worker.
+        let p5 = plan_target_with_master_key(
+            Some(&p4.text),
+            None,
+            Some("node1other"),
+            Some(&mk_a),
+            path,
+        )
+        .unwrap();
+        assert!(p5.conflicts.contains(&"[submit].master".to_string()));
+        assert!(p5.conflicts.contains(&"[status].master".to_string()));
+        assert!(p5.conflicts.contains(&"[worker].p2p_ticket".to_string()));
+
+        // 6. Switching from ticket-only back to a concrete address removes [worker].p2p_ticket as a conflict.
+        let p6 = plan_target_with_master_key(
+            Some(&p4.text),
+            Some("10.0.0.10:8088"),
+            None,
+            Some(&mk_a),
+            path,
+        )
+        .unwrap();
+        assert!(p6.conflicts.contains(&"[worker].p2p_ticket".to_string()));
+        assert!(p6
+            .changes
+            .contains(&"[worker].p2p_ticket (removed)".to_string()));
+        assert!(!p6.text.contains("p2p_ticket"));
+    }
+
+    #[test]
+    fn read_token_line_bounds_invalid_utf8_crlf_and_clean_token_multiline() {
+        // Oversized line exceeds MAX_TOKEN_BYTES and fails closed.
+        let oversized = vec![b'a'; usize::try_from(MAX_TOKEN_BYTES).unwrap() + 1];
+        let err = read_token_line(std::io::Cursor::new(oversized)).unwrap_err();
+        assert!(
+            matches!(&err, GridError::Config(msg) if msg.contains("too long")),
+            "expected too-long error, got {err:?}"
+        );
+
+        // Invalid UTF-8 bytes fail cleanly without echoing raw bytes.
+        let err = read_token_line(std::io::Cursor::new(vec![0xFF, 0xFE, b'\n'])).unwrap_err();
+        assert!(
+            matches!(&err, GridError::Config(msg) if msg.contains("invalid UTF-8")),
+            "expected invalid UTF-8 error, got {err:?}"
+        );
+
+        // Empty / whitespace-only line rejected.
+        let err = read_token_line(std::io::Cursor::new(b"   \r\n".to_vec())).unwrap_err();
+        assert!(
+            matches!(&err, GridError::Config(msg) if msg.contains("input is empty")),
+            "expected empty input error, got {err:?}"
+        );
+
+        // CRLF line trimmed cleanly, leaving subsequent confirmation input untouched.
+        let mut crlf_cursor = std::io::Cursor::new(b"  oxs1-invite:tok.chk\r\ny\r\n".to_vec());
+        assert_eq!(
+            read_token_line(&mut crlf_cursor).unwrap(),
+            "oxs1-invite:tok.chk"
+        );
+        let mut tail = String::new();
+        crlf_cursor.read_to_string(&mut tail).unwrap();
+        assert_eq!(tail, "y\r\n");
+
+        // Multi-line piped read_token refuses ambiguous input so confirmation never mixes with token.
+        let err =
+            read_token(std::io::Cursor::new(b"oxs1-invite:tok.chk\ny\n".to_vec())).unwrap_err();
+        assert!(
+            matches!(&err, GridError::Config(msg) if msg.contains("multiple lines")),
+            "expected multi-line rejection, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn parse_yes_no_confirmation_and_sanitize_machine_name_security_bounds() {
+        for yes in ["y", "Y", "yes", "YES", "  YeS \r\n"] {
+            assert!(
+                parse_yes_no_confirmation(yes),
+                "expected {yes:?} to confirm"
+            );
+        }
+        for no in [
+            "", "   ", "n", "no", "NO", "ye", "yess", "true", "1", "yes!",
+        ] {
+            assert!(
+                !parse_yes_no_confirmation(no),
+                "expected {no:?} to fail closed"
+            );
+        }
+
+        assert_eq!(
+            sanitize_machine_name("  dell\0-lap\ntop\u{202E} 01  "),
+            "dell-laptop 01"
+        );
+        let long_name = "x".repeat(100);
+        assert_eq!(sanitize_machine_name(&long_name).chars().count(), 64);
+    }
 }

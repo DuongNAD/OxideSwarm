@@ -286,6 +286,8 @@ fn hex_nibble(b: u8) -> Result<u8, UpdateError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ring::rand::SystemRandom;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
 
     #[test]
     fn non_loopback_rejects_test_pubkey_override() {
@@ -295,6 +297,131 @@ mod tests {
             err.exit_code(),
             crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
         );
+    }
+
+    #[tokio::test]
+    async fn resolve_verifying_key_enforces_loopback_nonzero_and_env_guards() {
+        let _env = crate::test_env_lock::lock_async().await;
+        let loopback = UpdateHttpPolicy::from_override(Some("http://127.0.0.1:9999")).unwrap();
+        let prod = UpdateHttpPolicy::from_override(None).unwrap();
+
+        // Explicit override on loopback: non-zero accepted, all-zero refused.
+        let key = [0x42u8; 32];
+        assert_eq!(resolve_verifying_key(&loopback, Some(key)).unwrap(), key);
+        assert_eq!(
+            resolve_verifying_key(&loopback, Some([0u8; 32]))
+                .unwrap_err()
+                .exit_code(),
+            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+        );
+
+        // Save/restore TEST_PUBKEY_ENV cleanly.
+        let saved = std::env::var_os(TEST_PUBKEY_ENV);
+        // Unset env -> placeholder all-zero compiled key must fail closed.
+        std::env::remove_var(TEST_PUBKEY_ENV);
+        assert_eq!(
+            resolve_verifying_key(&loopback, None)
+                .unwrap_err()
+                .exit_code(),
+            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+        );
+
+        // Whitespace-only env is ignored and still fails closed on placeholder key.
+        std::env::set_var(TEST_PUBKEY_ENV, "   \t ");
+        assert_eq!(
+            resolve_verifying_key(&loopback, None)
+                .unwrap_err()
+                .exit_code(),
+            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+        );
+
+        // Non-zero hex env key works on loopback, refused off-loopback.
+        let key_hex: String = (1u8..=32u8).map(|b| format!("{b:02x}")).collect();
+        let expected_key: [u8; 32] = std::array::from_fn(|i| (i + 1) as u8);
+        std::env::set_var(TEST_PUBKEY_ENV, format!("  {key_hex}  "));
+        assert_eq!(
+            resolve_verifying_key(&loopback, None).unwrap(),
+            expected_key
+        );
+        assert_eq!(
+            resolve_verifying_key(&prod, None).unwrap_err().exit_code(),
+            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+        );
+
+        // Base64 env key works on loopback; all-zero hex env key is refused.
+        let key_b64 = base64::engine::general_purpose::STANDARD.encode(expected_key);
+        std::env::set_var(TEST_PUBKEY_ENV, &key_b64);
+        assert_eq!(
+            resolve_verifying_key(&loopback, None).unwrap(),
+            expected_key
+        );
+        std::env::set_var(TEST_PUBKEY_ENV, "0".repeat(64));
+        assert_eq!(
+            resolve_verifying_key(&loopback, None)
+                .unwrap_err()
+                .exit_code(),
+            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+        );
+
+        match saved {
+            Some(v) => std::env::set_var(TEST_PUBKEY_ENV, v),
+            None => std::env::remove_var(TEST_PUBKEY_ENV),
+        }
+    }
+
+    #[test]
+    fn decode_signature_and_ed25519_verification_handle_raw_hex_base64_and_reject_bad_inputs() {
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let mut pubkey = [0u8; 32];
+        pubkey.copy_from_slice(kp.public_key().as_ref());
+
+        let msg = b"a".repeat(64);
+        let raw_sig = kp.sign(&msg);
+        let raw_bytes: [u8; 64] = raw_sig.as_ref().try_into().unwrap();
+        assert_ne!(raw_bytes, [0u8; 64]);
+        assert_ne!(raw_bytes, [1u8; 64]);
+
+        // Raw 64-byte, 128-char hex (mixed case + whitespace), and standard base64 all decode identically.
+        assert_eq!(decode_ed25519_signature(&raw_bytes).unwrap(), raw_bytes);
+        let hex_sig: String = raw_bytes
+            .iter()
+            .enumerate()
+            .map(|(i, b)| {
+                if i % 2 == 0 {
+                    format!("{b:02x}")
+                } else {
+                    format!("{b:02X}")
+                }
+            })
+            .collect();
+        assert_eq!(
+            decode_ed25519_signature(format!(" {hex_sig}\n").as_bytes()).unwrap(),
+            raw_bytes
+        );
+        let b64_sig = base64::engine::general_purpose::STANDARD.encode(raw_bytes);
+        assert_eq!(
+            decode_ed25519_signature(b64_sig.as_bytes()).unwrap(),
+            raw_bytes
+        );
+
+        // Reject invalid UTF-8 non-64 length, short all-hex, non-hex 128-char, wrong-length base64, and invalid base64.
+        assert!(decode_ed25519_signature(&[0xffu8; 10]).is_err());
+        assert!(decode_ed25519_signature(b"abcd").is_err());
+        assert!(decode_ed25519_signature("z".repeat(128).as_bytes()).is_err());
+        let short_b64 = base64::engine::general_purpose::STANDARD.encode([9u8; 32]);
+        assert!(decode_ed25519_signature(short_b64.as_bytes()).is_err());
+        assert!(decode_ed25519_signature(b"!!!not-base64!!!").is_err());
+
+        // Real ed25519 verification passes on valid sig and fails on tampered message or flipped sig bit.
+        verify_sha256sums_signature(&pubkey, &msg, &raw_bytes).unwrap();
+        verify_sha256sums_signature(&pubkey, &msg, hex_sig.as_bytes()).unwrap();
+        verify_sha256sums_signature(&pubkey, &msg, b64_sig.as_bytes()).unwrap();
+        assert!(verify_sha256sums_signature(&pubkey, b"tampered", &raw_bytes).is_err());
+        let mut bad_sig = raw_bytes;
+        bad_sig[0] ^= 0x01;
+        assert!(verify_sha256sums_signature(&pubkey, &msg, &bad_sig).is_err());
     }
 
     #[test]
@@ -307,5 +434,149 @@ mod tests {
             err.exit_code(),
             crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
         );
+    }
+
+    #[test]
+    fn sums_parser_handles_comments_prefixes_identical_dupes_and_rejects_malformed() {
+        let digest_hex = "0123456789abcdefABCDEF0123456789abcdef0123456789abcdef0123456789";
+        let expected: [u8; 32] = hex_decode(digest_hex).unwrap().try_into().unwrap();
+        let other_hex = "f".repeat(64);
+
+        // Comment naming the target asset must be ignored (not parsed as malformed hash '#').
+        let sums = format!(
+            "\n# pkg.tar.gz\nno_whitespace_line\n{other_hex}  other.tar.gz\n{digest_hex} *./pkg.tar.gz\n{digest_hex}  pkg.tar.gz\n"
+        );
+        assert_eq!(
+            lookup_expected_sha256(sums.as_bytes(), "pkg.tar.gz").unwrap(),
+            expected
+        );
+
+        // Non-UTF8, missing asset, wrong hash length (62 even hex & 63 odd), and non-hex 64-char hash must fail.
+        assert!(lookup_expected_sha256(&[0xff, 0xfe], "pkg.tar.gz").is_err());
+        assert!(lookup_expected_sha256(sums.as_bytes(), "absent.tar.gz").is_err());
+        let short_even_hash = format!("{}  pkg.tar.gz\n", "a".repeat(62));
+        assert!(lookup_expected_sha256(short_even_hash.as_bytes(), "pkg.tar.gz").is_err());
+        let short_hash = format!("{}  pkg.tar.gz\n", "a".repeat(63));
+        assert!(lookup_expected_sha256(short_hash.as_bytes(), "pkg.tar.gz").is_err());
+        let non_hex_hash = format!("{}  pkg.tar.gz\n", "g".repeat(64));
+        assert!(lookup_expected_sha256(non_hex_hash.as_bytes(), "pkg.tar.gz").is_err());
+    }
+
+    #[test]
+    fn verify_sha256_equal_and_key_hex_decoders_check_exact_bytes() {
+        let a = [0x5au8; 32];
+        verify_sha256_equal(&a, &a, "pkg").unwrap();
+
+        let mut last_bit = [0u8; 32];
+        last_bit[31] = 1;
+        assert!(verify_sha256_equal(&[0u8; 32], &last_bit, "pkg").is_err());
+
+        let mut high_diff = [0xffu8; 32];
+        high_diff[0] = 0xfe;
+        assert!(verify_sha256_equal(&[0xffu8; 32], &high_diff, "pkg").is_err());
+
+        // `decode_32_byte_key`: hex, base64, non-hex 64-char, wrong-len base64, garbage.
+        let raw_key: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(3));
+        let hex_key: String = raw_key.iter().map(|b| format!("{b:02x}")).collect();
+        let b64_key = base64::engine::general_purpose::STANDARD.encode(raw_key);
+        assert_eq!(decode_32_byte_key(&hex_key).unwrap(), raw_key);
+        assert_eq!(decode_32_byte_key(&b64_key).unwrap(), raw_key);
+        assert!(decode_32_byte_key("abcd").is_err());
+        assert!(decode_32_byte_key(&"z".repeat(64)).is_err());
+        let short_key_b64 = base64::engine::general_purpose::STANDARD.encode([1u8; 16]);
+        assert!(decode_32_byte_key(&short_key_b64).is_err());
+        assert!(decode_32_byte_key("!!!").is_err());
+
+        // `hex_decode` + `hex_nibble`: odd length, digits 0-9, lowercase a-f, uppercase A-F, invalid byte.
+        assert!(hex_decode("abc").is_err());
+        assert_eq!(
+            hex_decode("09afAF10").unwrap(),
+            vec![0x09, 0xaf, 0xaf, 0x10]
+        );
+        assert_eq!(hex_nibble(b'0').unwrap(), 0);
+        assert_eq!(hex_nibble(b'9').unwrap(), 9);
+        assert_eq!(hex_nibble(b'a').unwrap(), 10);
+        assert_eq!(hex_nibble(b'f').unwrap(), 15);
+        assert_eq!(hex_nibble(b'A').unwrap(), 10);
+        assert_eq!(hex_nibble(b'F').unwrap(), 15);
+        assert!(hex_nibble(b'g').is_err());
+    }
+
+    #[tokio::test]
+    async fn maybe_verify_gh_attestation_skips_custom_base_and_classifies_gh_outcomes() {
+        let custom = UpdateHttpPolicy::from_override(Some("http://127.0.0.1:12345")).unwrap();
+        assert_eq!(
+            maybe_verify_gh_attestation(&custom, Path::new("dummy.tar.gz"))
+                .await
+                .unwrap(),
+            None
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _env = crate::test_env_lock::lock_async().await;
+            let dir = tempfile::tempdir().unwrap();
+            let gh_bin = dir.path().join("gh");
+            let prod = UpdateHttpPolicy::from_override(None).unwrap();
+            let seq = std::cell::Cell::new(0u32);
+            let write_fake_gh = |script: &str| {
+                // Stage to a fresh sibling file and rename into place so Linux never
+                // observes ETXTBSY when replacing an executable that just ran.
+                let n = seq.get();
+                seq.set(n + 1);
+                let tmp = dir.path().join(format!("gh.tmp.{n}"));
+                std::fs::write(&tmp, script).unwrap();
+                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+                std::fs::rename(&tmp, &gh_bin).unwrap();
+            };
+
+            let _path_guard = crate::test_env_lock::ScopedEnvVar::set("PATH", dir.path());
+
+            // 1. `gh` exits 0 -> returns Some("gh attestation verified").
+            write_fake_gh("#!/bin/sh\nexit 0\n");
+            assert_eq!(
+                maybe_verify_gh_attestation(&prod, Path::new("pkg.tar.gz"))
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("gh attestation verified")
+            );
+
+            // 2. Non-fatal unauthenticated / unknown-command stderr -> returns Ok(None).
+            for msg in [
+                "error: not logged into any GitHub hosts",
+                "Authentication required",
+                "unknown command \"attestation\" for \"gh\"",
+            ] {
+                write_fake_gh(&format!("#!/bin/sh\necho '{msg}' >&2\nexit 1\n"));
+                assert_eq!(
+                    maybe_verify_gh_attestation(&prod, Path::new("pkg.tar.gz"))
+                        .await
+                        .unwrap(),
+                    None,
+                    "expected soft skip for stderr: {msg}"
+                );
+            }
+
+            // 3. Explicit verification failure -> returns Err(UpdateError::Verify).
+            write_fake_gh("#!/bin/sh\necho 'digest mismatch in attestation' >&2\nexit 1\n");
+            let err = maybe_verify_gh_attestation(&prod, Path::new("pkg.tar.gz"))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.exit_code(),
+                crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+            );
+
+            // 4. Missing `gh` binary -> Ok(None).
+            std::fs::remove_file(&gh_bin).unwrap();
+            assert_eq!(
+                maybe_verify_gh_attestation(&prod, Path::new("pkg.tar.gz"))
+                    .await
+                    .unwrap(),
+                None
+            );
+        }
     }
 }

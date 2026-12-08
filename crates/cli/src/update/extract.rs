@@ -712,4 +712,246 @@ mod tests {
             crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
         );
     }
+
+    #[test]
+    fn path_validation_edge_cases_target_matching_and_tar_helpers() {
+        assert_eq!(MAX_EXTRACTED_FILE_BYTES, 134_217_728);
+        assert_eq!(MAX_EXTRACTED_TOTAL_BYTES, 268_435_456);
+        assert_eq!(MAX_ARCHIVE_ENTRIES, 256);
+
+        for bad in ["", "a\0b", "\\unc\\path", "z:drive", ".", "./."] {
+            assert!(
+                validate_archive_entry_path(bad).is_err(),
+                "expected error for '{bad}'"
+            );
+        }
+        assert_eq!(
+            validate_archive_entry_path("pkg\\oxideswarm.exe").unwrap(),
+            PathBuf::from("pkg/oxideswarm.exe")
+        );
+
+        assert!(is_target_exe_path(Path::new("oxideswarm"), "oxideswarm"));
+        assert!(is_target_exe_path(
+            Path::new("pkg/oxideswarm"),
+            "oxideswarm"
+        ));
+        assert!(!is_target_exe_path(
+            Path::new("a/b/oxideswarm"),
+            "oxideswarm"
+        ));
+        assert!(!is_target_exe_path(Path::new("pkg/other"), "oxideswarm"));
+
+        // Unsupported archive extension rejected.
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("pkg.rar");
+        std::fs::write(&fake, b"rar").unwrap();
+        assert!(matches!(
+            extract_verified_binary(&fake, "pkg.rar", dir.path(), "oxideswarm"),
+            Err(UpdateError::Verify(_))
+        ));
+
+        // Tar base-256, octal, USTAR prefix, and PAX path parsers.
+        let mut base256 = [0u8; 12];
+        base256[0] = 0x80;
+        base256[10] = 0x01;
+        base256[11] = 0x00;
+        assert_eq!(parse_tar_size(&base256).unwrap(), 256);
+        assert_eq!(parse_tar_octal(b"   \0").unwrap(), 0);
+        assert_eq!(parse_tar_octal(b"0000755\0").unwrap(), 0o755);
+        assert!(parse_tar_octal(b"000999\0").is_err());
+
+        let mut hdr = [0u8; 512];
+        hdr[..10].copy_from_slice(b"oxideswarm");
+        assert_eq!(parse_tar_name(&hdr).unwrap(), "oxideswarm");
+        hdr[345..354].copy_from_slice(b"release-1");
+        assert_eq!(parse_tar_name(&hdr).unwrap(), "release-1/oxideswarm");
+
+        assert_eq!(
+            parse_pax_path(b"30 mtime=12345\n25 path=pkg/oxideswarm\n").as_deref(),
+            Some("pkg/oxideswarm")
+        );
+        assert_eq!(parse_pax_path(b"15 mtime=123\n"), None);
+    }
+
+    #[test]
+    fn tar_gz_extraction_enforces_hardlinks_devices_dupes_checksum_and_extracts_wrapper() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Valid .tgz with directory entry, extra README, and wrapper-dir binary.
+        let good_tgz = dir.path().join("good.tgz");
+        std::fs::write(
+            &good_tgz,
+            pack_tar_gz_entries(&[
+                ("rel", b"", b'5', 0o755),
+                ("rel/README.txt", b"hello docs", b'0', 0o644),
+                ("rel/oxideswarm", b"ELF-BINARY", b'0', 0o755),
+            ]),
+        )
+        .unwrap();
+        let out_ok = dir.path().join("out_ok");
+        std::fs::create_dir(&out_ok).unwrap();
+        let extracted =
+            extract_verified_binary(&good_tgz, "good.tgz", &out_ok, "oxideswarm").unwrap();
+        assert_eq!(std::fs::read(&extracted).unwrap(), b"ELF-BINARY");
+
+        // Reject hardlink (b'1') and FIFO (b'6').
+        for (tag, tf) in [("hardlink", b'1'), ("fifo", b'6')] {
+            let p = dir.path().join(format!("{tag}.tar.gz"));
+            std::fs::write(&p, pack_tar_gz_entries(&[("oxideswarm", b"", tf, 0o755)])).unwrap();
+            let out = dir.path().join(format!("out_{tag}"));
+            std::fs::create_dir(&out).unwrap();
+            assert!(
+                matches!(
+                    extract_verified_binary(&p, "a.tar.gz", &out, "oxideswarm"),
+                    Err(UpdateError::Verify(_))
+                ),
+                "expected Verify error for tar {tag}"
+            );
+        }
+
+        // Reject duplicate target executables and missing executable.
+        let dup_tar = dir.path().join("dup.tar.gz");
+        std::fs::write(
+            &dup_tar,
+            pack_tar_gz_entries(&[
+                ("oxideswarm", b"v1", b'0', 0o755),
+                ("rel/oxideswarm", b"v2", b'0', 0o755),
+            ]),
+        )
+        .unwrap();
+        let out_dup = dir.path().join("out_dup");
+        std::fs::create_dir(&out_dup).unwrap();
+        assert!(matches!(
+            extract_verified_binary(&dup_tar, "dup.tar.gz", &out_dup, "oxideswarm"),
+            Err(UpdateError::Verify(_))
+        ));
+
+        let miss_tar = dir.path().join("miss.tar.gz");
+        std::fs::write(
+            &miss_tar,
+            pack_tar_gz_entries(&[("README.txt", b"no bin", b'0', 0o644)]),
+        )
+        .unwrap();
+        let out_miss = dir.path().join("out_miss");
+        std::fs::create_dir(&out_miss).unwrap();
+        assert!(matches!(
+            extract_verified_binary(&miss_tar, "miss.tar.gz", &out_miss, "oxideswarm"),
+            Err(UpdateError::Verify(_))
+        ));
+
+        // Corrupt tar checksum rejected.
+        let mut bad_hdr = [0u8; 512];
+        bad_hdr[..10].copy_from_slice(b"oxideswarm");
+        bad_hdr[148..156].copy_from_slice(b"0000001\0");
+        assert!(matches!(
+            verify_tar_checksum(&bad_hdr),
+            Err(UpdateError::Verify(_))
+        ));
+    }
+
+    #[test]
+    fn zip_extraction_enforces_symlinks_crc_duplicates_and_malformed_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+
+        // Too small / missing EOCD.
+        let tiny = dir.path().join("tiny.zip");
+        std::fs::write(&tiny, b"PK").unwrap();
+        assert!(matches!(
+            extract_verified_binary(&tiny, "tiny.zip", &out, "oxideswarm.exe"),
+            Err(UpdateError::Verify(_))
+        ));
+        let no_eocd = dir.path().join("noeocd.zip");
+        std::fs::write(&no_eocd, [0u8; 64]).unwrap();
+        assert!(matches!(
+            extract_verified_binary(&no_eocd, "noeocd.zip", &out, "oxideswarm.exe"),
+            Err(UpdateError::Verify(_))
+        ));
+
+        // Duplicate target entries and missing executable rejected.
+        let dup_zip = dir.path().join("dup.zip");
+        std::fs::write(
+            &dup_zip,
+            pack_zip_entries(&[("oxideswarm.exe", b"a"), ("pkg/oxideswarm.exe", b"b")]),
+        )
+        .unwrap();
+        assert!(matches!(
+            extract_verified_binary(&dup_zip, "dup.zip", &out, "oxideswarm.exe"),
+            Err(UpdateError::Verify(_))
+        ));
+
+        let miss_zip = dir.path().join("miss.zip");
+        std::fs::write(&miss_zip, pack_zip_entries(&[("other.txt", b"x")])).unwrap();
+        assert!(matches!(
+            extract_verified_binary(&miss_zip, "miss.zip", &out, "oxideswarm.exe"),
+            Err(UpdateError::Verify(_))
+        ));
+
+        // Corrupting the expected CRC-32 in the Central Directory triggers CRC-32 mismatch (Verify).
+        let mut crc_bytes = pack_zip_entries(&[("oxideswarm.exe", b"MZ-valid-payload")]);
+        let crc_cd_pos = crc_bytes
+            .windows(4)
+            .position(|w| w == [0x50, 0x4b, 0x01, 0x02])
+            .unwrap();
+        crc_bytes[crc_cd_pos + 16] ^= 0xff;
+        let corrupt_zip = dir.path().join("corrupt-crc.zip");
+        std::fs::write(&corrupt_zip, &crc_bytes).unwrap();
+        let out_crc = dir.path().join("out_crc");
+        std::fs::create_dir(&out_crc).unwrap();
+        assert!(matches!(
+            extract_verified_binary(&corrupt_zip, "corrupt-crc.zip", &out_crc, "oxideswarm.exe"),
+            Err(UpdateError::Verify(ref m)) if m.contains("CRC-32 mismatch")
+        ));
+
+        // Set Unix symlink mode (0o120000 << 16) in Central Directory ext_attrs -> refused.
+        let mut sym_bytes = pack_zip_entries(&[("oxideswarm.exe", b"/etc/passwd")]);
+        let cd_pos = sym_bytes
+            .windows(4)
+            .position(|w| w == [0x50, 0x4b, 0x01, 0x02])
+            .unwrap();
+        let sym_attrs: u32 = 0o120_777 << 16;
+        sym_bytes[cd_pos + 38..cd_pos + 42].copy_from_slice(&sym_attrs.to_le_bytes());
+        let sym_zip = dir.path().join("sym.zip");
+        std::fs::write(&sym_zip, &sym_bytes).unwrap();
+        assert!(matches!(
+            extract_verified_binary(&sym_zip, "sym.zip", &out, "oxideswarm.exe"),
+            Err(UpdateError::Verify(ref m)) if m.contains("symlink")
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn smoke_check_binary_verifies_exit_status_and_expected_version() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake-oxideswarm");
+
+        std::fs::write(&script, "#!/bin/sh\necho 'oxideswarm 0.4.9'\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = smoke_check_binary(&script, "0.4.9").await.unwrap();
+        assert!(out.contains("0.4.9"));
+
+        // Mismatched version rejected.
+        assert!(matches!(
+            smoke_check_binary(&script, "0.5.0").await,
+            Err(UpdateError::Verify(ref m)) if m.contains("did not match expected version")
+        ));
+
+        // Non-zero exit code rejected (distinct file avoids in-place overwrite of an
+        // already-executed script on Linux).
+        let fail_script = dir.path().join("fake-oxideswarm-fail");
+        std::fs::write(&fail_script, "#!/bin/sh\necho boom >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&fail_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(
+            smoke_check_binary(&fail_script, "0.4.9").await,
+            Err(UpdateError::Verify(ref m)) if m.contains("exited with")
+        ));
+
+        // Missing binary rejected.
+        assert!(matches!(
+            smoke_check_binary(&dir.path().join("missing"), "0.4.9").await,
+            Err(UpdateError::Verify(_))
+        ));
+    }
 }
