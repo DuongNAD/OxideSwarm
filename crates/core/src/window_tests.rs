@@ -1,8 +1,8 @@
-//! Cross-version tests of the compatibility window (design 0083 D7, design 0098).
+//! Cross-version tests of the compatibility window (design 0083 D7, design 0123).
 //!
 //! `tests/data/wire_layout_previous.txt` is the `wire_layout.txt` of the latest release that speaks
-//! `PROTOCOL_VERSION_CURRENT - 1` (`v0.4.5`, protocol 10), copied from its tag. It is the oracle:
-//! the bytes a v10 peer really sent and really read, so no encoder written here can drift from
+//! `PROTOCOL_VERSION_CURRENT - 1` (`v0.4.9`, protocol 11), copied verbatim. It is the oracle:
+//! the bytes a v11 peer really sent and really read, so no encoder written here can drift from
 //! them. Both the previous file and the current file record the trailing four-byte stamp of
 //! `ClientMessage` and `ClientResponse` as `0`.
 
@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::protocol::{
-    deserialize_message, deserialize_message_as_v10, deserialize_message_with_version,
+    deserialize_message, deserialize_message_as_v11, deserialize_message_with_version,
     serialize_message_for_peer, ClientMessage, ClientResponse, MasterMessage, WireCodec,
     WorkerMessage, PROTOCOL_VERSION_CURRENT, PROTOCOL_VERSION_MIN_COMPATIBLE, WIRE_FORMAT_BINCODE,
 };
@@ -22,21 +22,15 @@ use crate::wire_layout_tests::{
 };
 
 /// The version the previous file records.
-const PREVIOUS: u32 = 10;
+const PREVIOUS: u32 = 11;
 
 /// Entries of the current layout that differ from the previous release's, with the reason. A
 /// new entry that changes without being listed fails the test, and so does a listed one that no
 /// longer differs (design 0083 D7.3).
-const DIFFERS_FROM_PREVIOUS: &[(&str, &str)] = &[
-    (
-        "ClientResponse::ClusterStatus",
-        "gained `cancelled_tasks: usize` in protocol 11 (BUG-22)",
-    ),
-    (
-        "ClientResponse::Hello",
-        "canonical sample carries PROTOCOL_VERSION_MIN_COMPATIBLE (10 in protocol 11 vs 9 in protocol 10); wire layout is unchanged",
-    ),
-];
+const DIFFERS_FROM_PREVIOUS: &[(&str, &str)] = &[(
+    "ClientResponse::Hello",
+    "canonical sample carries PROTOCOL_VERSION_MIN_COMPATIBLE (11 in protocol 12 vs 10 in protocol 11); wire layout is unchanged",
+)];
 
 fn previous_text() -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(PREVIOUS_WIRE_LAYOUT_FILE);
@@ -105,22 +99,21 @@ fn peer_to_master_previous_bytes_decode_to_the_canonical_samples() {
             hex.ends_with(&to_hex(&RECORDED_STAMP.to_le_bytes())),
             "{key}: previous release file records stamp {RECORDED_STAMP}"
         );
-        // A live v10 client stamps 10 at the end of the frame instead of RECORDED_STAMP (0).
+        // A live v11 client stamps 11 at the end of the frame instead of RECORDED_STAMP (0).
         let wire_hex = format!("{}{}", without_stamp(hex), to_hex(&PREVIOUS.to_le_bytes()));
         let (decoded, codec, stamp) =
             deserialize_message_with_version::<ClientMessage>(&frame_of(&wire_hex))
                 .unwrap_or_else(|e| panic!("{key}: {e}"));
         assert_eq!(codec, WireCodec::Bincode);
-        assert_eq!(stamp, Some(PREVIOUS), "{key}: the stamp of the v10 peer");
+        assert_eq!(stamp, Some(PREVIOUS), "{key}: the stamp of the v11 peer");
         assert_eq!(decoded, expected, "{key}");
         checked += 1;
     }
     assert!(checked > 25, "only {checked} previous entries were decoded");
 }
 
-/// D7.2: what the master sends a v10 peer is exactly what v0.4.5 recorded (with `ClusterStatus`
-/// folding `cancelled_tasks` into `failed_tasks` and `Hello` reporting the master's current
-/// `PROTOCOL_VERSION_MIN_COMPATIBLE`), byte for byte.
+/// D7.2: what the master sends a v11 peer is exactly what v0.4.9 recorded (with `Hello`
+/// reporting the master's current `PROTOCOL_VERSION_MIN_COMPATIBLE`), byte for byte.
 #[test]
 fn master_to_peer_current_samples_encode_as_the_previous_bytes() {
     let previous = previous_layout();
@@ -150,8 +143,8 @@ fn master_to_peer_current_samples_encode_as_the_previous_bytes() {
         }
         assert_eq!(to_hex(&frame[1..]), expected, "{key}");
 
-        // The frozen v10 reader reads it back with the echoed peer version.
-        let (read, _) = deserialize_message_as_v10::<MasterMessage>(&frame).unwrap();
+        // The frozen v11 reader reads it back with the echoed peer version.
+        let (read, _) = deserialize_message_as_v11::<MasterMessage>(&frame).unwrap();
         let mut want = msg.clone();
         match &mut want {
             MasterMessage::RegisterAck {
@@ -173,7 +166,7 @@ fn master_to_peer_current_samples_encode_as_the_previous_bytes() {
             }
             _ => {}
         }
-        assert_eq!(read, want, "{key}: the v10 reader");
+        assert_eq!(read, want, "{key}: the v11 reader");
         checked += 1;
     }
 
@@ -188,7 +181,7 @@ fn master_to_peer_current_samples_encode_as_the_previous_bytes() {
         );
         let frame = serialize_message_for_peer(&resp, WireCodec::Bincode, PREVIOUS).unwrap();
         let stamp_hex = if matches!(resp, ClientResponse::Error { .. }) {
-            // `Error` keeps stamping the current version, which a v10 peer reads without a check.
+            // `Error` keeps stamping the current version, which a v11 peer reads without a check.
             to_hex(&PROTOCOL_VERSION_CURRENT.to_le_bytes())
         } else {
             to_hex(&PREVIOUS.to_le_bytes())
@@ -197,11 +190,11 @@ fn master_to_peer_current_samples_encode_as_the_previous_bytes() {
             min_compatible_version,
         } = &resp
         {
-            // v0.4.5's canonical `Hello` carried `min_compatible_version = 9`; protocol 11's master
-            // reports its own `min_compatible_version = 10` in the unchanged field slot.
+            // v0.4.9's canonical `Hello` carried `min_compatible_version = 10`; protocol 12's master
+            // reports its own `min_compatible_version = 11` in the unchanged field slot.
             let prev_body = without_stamp(recorded);
-            let old_min = to_hex(&9u32.to_le_bytes());
-            assert!(prev_body.ends_with(&old_min), "{key}: v0.4.5 Hello min");
+            let old_min = to_hex(&10u32.to_le_bytes());
+            assert!(prev_body.ends_with(&old_min), "{key}: v0.4.9 Hello min");
             format!(
                 "{}{}",
                 &prev_body[..prev_body.len() - 8],
@@ -213,9 +206,9 @@ fn master_to_peer_current_samples_encode_as_the_previous_bytes() {
         let expected = format!("{body}{stamp_hex}");
         assert_eq!(to_hex(&frame[1..]), expected, "{key}");
 
-        let (read, _) = deserialize_message_as_v10::<ClientResponse>(&frame)
-            .unwrap_or_else(|e| panic!("{key}: the v10 reader: {e}"));
-        assert_eq!(read, resp.for_peer(PREVIOUS), "{key}: the v10 reader");
+        let (read, _) = deserialize_message_as_v11::<ClientResponse>(&frame)
+            .unwrap_or_else(|e| panic!("{key}: the v11 reader: {e}"));
+        assert_eq!(read, resp.for_peer(PREVIOUS), "{key}: the v11 reader");
         checked += 1;
     }
     assert!(checked > 25, "only {checked} previous entries were encoded");
@@ -280,25 +273,25 @@ fn only_the_listed_entries_differ_from_the_previous_release() {
 #[test]
 fn window_rule_and_previous_file_rule() {
     let previous = previous_text();
-    let closed_current = "# protocol_version: 9\n".to_string();
+    let closed_current = "# protocol_version: 10\n".to_string();
 
     // Window open (MIN = CURRENT - 1) with the previous file: fine.
-    verify_previous_layout_file(11, 10, Some(&previous)).unwrap();
+    verify_previous_layout_file(12, 11, Some(&previous)).unwrap();
     // Window open without a previous file: refused, and the message says what to copy.
-    let err = verify_previous_layout_file(11, 10, None).unwrap_err();
+    let err = verify_previous_layout_file(12, 11, None).unwrap_err();
     assert!(err.contains("git show"), "{err}");
     // Window closed with a previous file left over: refused.
-    let err = verify_previous_layout_file(11, 11, Some(&previous)).unwrap_err();
+    let err = verify_previous_layout_file(12, 12, Some(&previous)).unwrap_err();
     assert!(err.contains("must be deleted"), "{err}");
     // Window closed without one: fine.
-    verify_previous_layout_file(11, 11, None).unwrap();
+    verify_previous_layout_file(12, 12, None).unwrap();
     // A previous file for the wrong version: refused.
-    assert!(verify_previous_layout_file(11, 10, Some(&closed_current)).is_err());
+    assert!(verify_previous_layout_file(12, 11, Some(&closed_current)).is_err());
     // More than one version back: refused.
-    assert!(verify_window_range(11, 9).is_err());
-    assert!(verify_previous_layout_file(11, 9, Some(&previous)).is_err());
+    assert!(verify_window_range(12, 10).is_err());
+    assert!(verify_previous_layout_file(12, 10, Some(&previous)).is_err());
     // MIN above CURRENT: refused.
-    assert!(verify_window_range(11, 12).is_err());
+    assert!(verify_window_range(12, 13).is_err());
 }
 
 /// Defense in depth (design 0083, M1): a task with a critical `Worker`/`Both` extension is

@@ -310,38 +310,36 @@ pub fn serialize_message_for_peer<M: Serialize + 'static>(
     serialize_message(msg, codec)
 }
 
-/// Serializes a [`ClientMessage`] as a v10 client sends it (design 0098, for tests): stamped 10.
-/// All `ClientMessage` layouts match between protocol 10 and 11, which `wire_layout_previous.txt`
-/// (`v0.4.5`) pins.
+/// Serializes a [`ClientMessage`] as a v11 client sends it (design 0123, for tests): stamped 11.
+/// All base `ClientMessage` layouts match between protocol 11 (`v0.4.9`) and protocol 12, which
+/// `wire_layout_previous.txt` (`v0.4.9`) pins.
 #[cfg(any(test, feature = "test-extensions"))]
-pub fn serialize_v10_client_message(
+pub fn serialize_v11_client_message(
     msg: &ClientMessage,
     codec: WireCodec,
 ) -> Result<Bytes, ProtocolError> {
-    const V10: u32 = 10;
+    const V11: u32 = 11;
     match codec {
         WireCodec::Bincode => serialize_message(
-            &BinaryClientMessage::from_client_message(msg.clone(), V10),
+            &BinaryClientMessage::from_client_message(msg.clone(), V11),
             WireCodec::Bincode,
         ),
         WireCodec::Json => serialize_message(
-            &HumanClientMessage::from_client_message(msg.clone(), V10),
+            &HumanClientMessage::from_client_message(msg.clone(), V11),
             WireCodec::Json,
         ),
     }
 }
 
-/// Reads a frame the way a v10 peer does (a frozen reader for tests, design 0098): a
-/// `MasterMessage` whose accepted `RegisterAck` must carry version 10, and a `ClientResponse`
-/// whose stamp must be 10 unless it is an `Error` (`ClusterStatus` decoded in its v10 layout
-/// without `cancelled_tasks`). Any other type has the same layout in both versions and goes
-/// through [`deserialize_message`].
+/// Reads a frame the way a v11 (`v0.4.9`) peer does (a frozen reader for tests, design 0123): a
+/// `MasterMessage` whose accepted `RegisterAck` must carry version 11, and a `ClientResponse`
+/// whose stamp must be 11 unless it is an `Error`. Any other type has the same layout in both
+/// versions and goes through [`deserialize_message`].
 #[cfg(any(test, feature = "test-extensions"))]
-pub fn deserialize_message_as_v10<M: DeserializeOwned + 'static>(
+pub fn deserialize_message_as_v11<M: DeserializeOwned + 'static>(
     bytes: &[u8],
 ) -> Result<(M, WireCodec), ProtocolError> {
-    use super::client_resp_mirrors::HumanLegacyV10ClientResponse;
-    const V10: u32 = 10;
+    const V11: u32 = 11;
     let tid = std::any::TypeId::of::<M>();
     if tid == std::any::TypeId::of::<MasterMessage>() {
         let (msg, codec) = deserialize_message::<MasterMessage>(bytes)?;
@@ -351,11 +349,11 @@ pub fn deserialize_message_as_v10<M: DeserializeOwned + 'static>(
             ..
         } = &msg
         {
-            if *protocol_version != V10 {
+            if *protocol_version != V11 {
                 return Err(ProtocolError::IncompatibleVersion {
                     peer_version: *protocol_version,
-                    current_version: V10,
-                    min_compatible_version: V10,
+                    current_version: V11,
+                    min_compatible_version: V11,
                 });
             }
         }
@@ -365,62 +363,33 @@ pub fn deserialize_message_as_v10<M: DeserializeOwned + 'static>(
         let (stamp, is_error, msg, codec) = match bytes.first().copied() {
             Some(WIRE_FORMAT_BINCODE) => {
                 let slice = &bytes[1..];
-                if slice.len() >= 4 && slice[..4] == 4u32.to_le_bytes() {
-                    let legacy: LegacyV10BinaryClientResponse =
-                        bincode_exact_deserialize(slice).map_err(ProtocolError::Bincode)?;
-                    let stamp = legacy.protocol_version();
-                    let msg = legacy
-                        .into_cluster_status()
-                        .expect("variant tag 4 is ClusterStatus");
-                    (stamp, false, msg, WireCodec::Bincode)
-                } else {
-                    let bin: BinaryClientResponse =
-                        bincode_exact_deserialize(slice).map_err(ProtocolError::Bincode)?;
-                    (
-                        bin.protocol_version(),
-                        bin.is_error(),
-                        ClientResponse::from(bin),
-                        WireCodec::Bincode,
-                    )
-                }
+                let bin: BinaryClientResponse =
+                    bincode_exact_deserialize(slice).map_err(ProtocolError::Bincode)?;
+                (
+                    bin.protocol_version(),
+                    bin.is_error(),
+                    ClientResponse::from(bin),
+                    WireCodec::Bincode,
+                )
             }
             Some(WIRE_FORMAT_JSON) => {
                 let val: serde_json::Value = serde_json::from_slice(&bytes[1..])?;
-                if val.get("type").and_then(|v| v.as_str()) == Some("ClusterStatus") {
-                    if val
-                        .as_object()
-                        .is_some_and(|obj| obj.contains_key("cancelled_tasks"))
-                    {
-                        return Err(ProtocolError::Violation(
-                            "v10 ClientResponse::ClusterStatus must not contain cancelled_tasks"
-                                .into(),
-                        ));
-                    }
-                    let human: HumanLegacyV10ClientResponse = serde_json::from_value(val)?;
-                    (
-                        human.protocol_version(),
-                        false,
-                        ClientResponse::from(human),
-                        WireCodec::Json,
-                    )
-                } else {
-                    let human: HumanClientResponse = serde_json::from_value(val)?;
-                    (
-                        human.protocol_version(),
-                        human.is_error(),
-                        ClientResponse::from(human),
-                        WireCodec::Json,
-                    )
-                }
+                let human: HumanClientResponse = serde_json::from_value(val)?;
+                (
+                    human.protocol_version(),
+                    human.is_error(),
+                    ClientResponse::from(human),
+                    WireCodec::Json,
+                )
             }
             Some(tag) => return Err(ProtocolError::InvalidFormatTag(tag)),
             None => return Err(ProtocolError::UnexpectedEof),
         };
-        if !is_error && stamp != V10 {
+        if !is_error && stamp != V11 {
             return Err(ProtocolError::IncompatibleVersion {
                 peer_version: stamp,
-                current_version: V10,
-                min_compatible_version: V10,
+                current_version: V11,
+                min_compatible_version: V11,
             });
         }
         return Ok((downcast_msg(msg), codec));

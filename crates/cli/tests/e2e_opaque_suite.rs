@@ -1665,10 +1665,10 @@ fn f3_t1_release_skew_writes_github_step_summary() {
 }
 
 #[test]
-fn f3_t1_protocol_rs_defines_10_to_11_window() {
+fn f3_t1_protocol_rs_defines_11_to_12_window() {
     let p = fs::read_to_string(root().join("crates/core/src/protocol.rs")).unwrap();
-    assert_eq!(const_u32(&p, "PROTOCOL_VERSION_CURRENT"), Some(11));
-    assert_eq!(const_u32(&p, "PROTOCOL_VERSION_MIN_COMPATIBLE"), Some(10));
+    assert_eq!(const_u32(&p, "PROTOCOL_VERSION_CURRENT"), Some(12));
+    assert_eq!(const_u32(&p, "PROTOCOL_VERSION_MIN_COMPATIBLE"), Some(11));
 }
 
 #[test]

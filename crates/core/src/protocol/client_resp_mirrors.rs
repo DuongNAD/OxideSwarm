@@ -473,48 +473,6 @@ pub(super) enum HumanLegacyV10ClientResponse {
     },
 }
 
-#[cfg(any(test, feature = "test-extensions"))]
-impl HumanLegacyV10ClientResponse {
-    pub(super) const fn protocol_version(&self) -> u32 {
-        match self {
-            Self::ClusterStatus {
-                protocol_version, ..
-            } => *protocol_version,
-        }
-    }
-}
-
-#[cfg(any(test, feature = "test-extensions"))]
-impl From<HumanLegacyV10ClientResponse> for ClientResponse {
-    fn from(msg: HumanLegacyV10ClientResponse) -> Self {
-        match msg {
-            HumanLegacyV10ClientResponse::ClusterStatus {
-                total_tasks,
-                pending_tasks,
-                running_tasks,
-                completed_tasks,
-                failed_tasks,
-                workers,
-                active_bytes,
-                max_active_bytes,
-                store_error,
-                ..
-            } => ClientResponse::ClusterStatus {
-                total_tasks,
-                pending_tasks,
-                running_tasks,
-                completed_tasks,
-                failed_tasks,
-                workers,
-                active_bytes,
-                max_active_bytes,
-                store_error,
-                cancelled_tasks: 0,
-            },
-        }
-    }
-}
-
 impl LegacyV10BinaryClientResponse {
     pub(super) const fn protocol_version(&self) -> u32 {
         match self {
@@ -533,36 +491,6 @@ impl LegacyV10BinaryClientResponse {
             | Self::ClusterStatus {
                 protocol_version, ..
             } => *protocol_version,
-        }
-    }
-
-    #[cfg(any(test, feature = "test-extensions"))]
-    pub(super) fn into_cluster_status(self) -> Option<ClientResponse> {
-        match self {
-            Self::ClusterStatus {
-                total_tasks,
-                pending_tasks,
-                running_tasks,
-                completed_tasks,
-                failed_tasks,
-                workers,
-                active_bytes,
-                max_active_bytes,
-                store_error,
-                ..
-            } => Some(ClientResponse::ClusterStatus {
-                total_tasks,
-                pending_tasks,
-                running_tasks,
-                completed_tasks,
-                failed_tasks,
-                workers,
-                active_bytes,
-                max_active_bytes,
-                store_error,
-                cancelled_tasks: 0,
-            }),
-            _ => None,
         }
     }
 }
@@ -1459,18 +1387,18 @@ pub(crate) fn serialize_client_response_with_version(
     }
 }
 
-/// Serializes a [`ClientResponse`] for a peer speaking `peer_version` (design 0083 D3, design 0098).
+/// Serializes a [`ClientResponse`] for a peer speaking `peer_version` (design 0083 D3, design 0123).
 ///
-/// For `peer_version >= 11`, encodes the current layout stamped with `peer_version`. For
-/// `peer_version < 11` (protocol 10), `ClusterStatus` folds `cancelled_tasks` back into
-/// `failed_tasks` via [`ClientResponse::for_peer`] and omits `cancelled_tasks` from both wire
-/// formats (`LegacyV10BinaryClientResponse` / `HumanLegacyV10ClientResponse`).
+/// For `peer_version >= PROTOCOL_VERSION_MIN_COMPATIBLE` (`11..=12` in the Protocol 12 base),
+/// encodes the current layout stamped with `peer_version`. Follow-on Protocol 12 PRs (`AX-3`,
+/// `CACHE-1`, `TEAM-6`, `TEAM-7`) add `< PROTOCOL_VERSION_CURRENT` translation here when they
+/// extend existing response variants.
 pub(super) fn serialize_client_response_for_peer(
     msg: &ClientResponse,
     peer_version: u32,
     codec: super::WireCodec,
 ) -> Result<bytes::Bytes, super::ProtocolError> {
-    if peer_version >= 11 {
+    if peer_version >= super::PROTOCOL_VERSION_MIN_COMPATIBLE {
         return serialize_client_response_with_version(msg, peer_version, codec);
     }
     let adapted = msg.for_peer(peer_version);
