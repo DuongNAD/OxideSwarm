@@ -1,0 +1,665 @@
+//! Offline end-to-end tests for `oxideswarm update` (`UPD-1`, `design 0118`).
+//!
+//! Every test points `OXIDESWARM_UPDATE_BASE_URL` at an in-process loopback [`FakeReleaseServer`]
+//! with an ephemeral ed25519 keypair; no test ever contacts real GitHub.
+
+use rusty_grid_cli::update::test_server::{
+    fake_unix_binary_bytes, FakeReleaseConfig, FakeReleaseServer, FaultMode,
+};
+use rusty_grid_cli::update::{
+    run_update_with_options, UpdateArgs, UpdateOptions, UPDATE_AVAILABLE_EXIT_CODE,
+    UPDATE_NETWORK_ERROR_EXIT_CODE, UPDATE_VERIFY_ERROR_EXIT_CODE,
+};
+
+fn base_args() -> UpdateArgs {
+    UpdateArgs {
+        check: false,
+        version: None,
+        yes: true,
+        rollback: false,
+        no_restart: true,
+        json: true,
+    }
+}
+
+#[tokio::test]
+async fn update_check_reports_available_exit_10_and_up_to_date_exit_0() {
+    let srv = FakeReleaseServer::start(FakeReleaseConfig::for_host(
+        "9.9.9",
+        fake_unix_binary_bytes("9.9.9"),
+    ))
+    .await;
+
+    let mut args = base_args();
+    args.check = true;
+    let (report, code) = run_update_with_options(UpdateOptions {
+        args: args.clone(),
+        current_version: "0.4.8".into(),
+        current_exe: None,
+        base_url_override: Some(srv.base_url()),
+        pubkey_override: Some(srv.pubkey()),
+    })
+    .await
+    .expect("check should succeed");
+    assert_eq!(code, UPDATE_AVAILABLE_EXIT_CODE);
+    assert!(report.update_available);
+    assert_eq!(report.target_version.as_deref(), Some("9.9.9"));
+
+    let (report_same, code_same) = run_update_with_options(UpdateOptions {
+        args,
+        current_version: "9.9.9".into(),
+        current_exe: None,
+        base_url_override: Some(srv.base_url()),
+        pubkey_override: Some(srv.pubkey()),
+    })
+    .await
+    .expect("equal-version check should succeed");
+    assert_eq!(code_same, 0);
+    assert!(!report_same.update_available);
+}
+
+#[tokio::test]
+async fn update_refuses_downgrade_even_with_explicit_version() {
+    let srv = FakeReleaseServer::start(FakeReleaseConfig::for_host(
+        "0.4.7",
+        fake_unix_binary_bytes("0.4.7"),
+    ))
+    .await;
+
+    let mut args = base_args();
+    args.version = Some("0.4.7".into());
+    let err = run_update_with_options(UpdateOptions {
+        args,
+        current_version: "0.4.8".into(),
+        current_exe: None,
+        base_url_override: Some(srv.base_url()),
+        pubkey_override: Some(srv.pubkey()),
+    })
+    .await
+    .expect_err("downgrade must be refused");
+    assert_eq!(err.exit_code(), UPDATE_VERIFY_ERROR_EXIT_CODE);
+}
+
+#[tokio::test]
+async fn update_refuses_tampered_signature_missing_signature_and_hash_mismatch() {
+    for fault in [
+        FaultMode::TamperedSignature,
+        FaultMode::MissingSignature,
+        FaultMode::TamperedArchiveHash,
+    ] {
+        let mut cfg = FakeReleaseConfig::for_host("9.9.9", fake_unix_binary_bytes("9.9.9"));
+        cfg.fault = fault.clone();
+        let srv = FakeReleaseServer::start(cfg).await;
+
+        let err = run_update_with_options(UpdateOptions {
+            args: base_args(),
+            current_version: "0.4.8".into(),
+            current_exe: None,
+            base_url_override: Some(srv.base_url()),
+            pubkey_override: Some(srv.pubkey()),
+        })
+        .await
+        .expect_err(&format!("fault {fault:?} must fail closed"));
+        assert_eq!(
+            err.exit_code(),
+            UPDATE_VERIFY_ERROR_EXIT_CODE,
+            "fault {fault:?} returned unexpected exit code: {err}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn update_refuses_cross_host_redirect_and_oversized_asset() {
+    for fault in [
+        FaultMode::CrossHostRedirect {
+            target_url: "https://evil.example.invalid/oxideswarm.tar.gz".into(),
+        },
+        FaultMode::OversizedAsset,
+    ] {
+        let mut cfg = FakeReleaseConfig::for_host("9.9.9", fake_unix_binary_bytes("9.9.9"));
+        cfg.fault = fault.clone();
+        let srv = FakeReleaseServer::start(cfg).await;
+
+        let err = run_update_with_options(UpdateOptions {
+            args: base_args(),
+            current_version: "0.4.8".into(),
+            current_exe: None,
+            base_url_override: Some(srv.base_url()),
+            pubkey_override: Some(srv.pubkey()),
+        })
+        .await
+        .expect_err(&format!("fault {fault:?} must fail closed"));
+        assert_eq!(
+            err.exit_code(),
+            UPDATE_VERIFY_ERROR_EXIT_CODE,
+            "fault {fault:?}: {err}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn update_returns_exit_20_on_http_500_network_error() {
+    let mut cfg = FakeReleaseConfig::for_host("9.9.9", fake_unix_binary_bytes("9.9.9"));
+    cfg.fault = FaultMode::Http500;
+    let srv = FakeReleaseServer::start(cfg).await;
+
+    let mut args = base_args();
+    args.check = true;
+    let err = run_update_with_options(UpdateOptions {
+        args,
+        current_version: "0.4.8".into(),
+        current_exe: None,
+        base_url_override: Some(srv.base_url()),
+        pubkey_override: Some(srv.pubkey()),
+    })
+    .await
+    .expect_err("HTTP 500 must fail as network error");
+    assert_eq!(err.exit_code(), UPDATE_NETWORK_ERROR_EXIT_CODE);
+}
+
+#[tokio::test]
+async fn update_refuses_unconfigured_placeholder_public_key() {
+    let srv = FakeReleaseServer::start(FakeReleaseConfig::for_host(
+        "9.9.9",
+        fake_unix_binary_bytes("9.9.9"),
+    ))
+    .await;
+
+    let err = run_update_with_options(UpdateOptions {
+        args: base_args(),
+        current_version: "0.4.8".into(),
+        current_exe: None,
+        base_url_override: Some(srv.base_url()),
+        pubkey_override: None,
+    })
+    .await
+    .expect_err("all-zero placeholder pubkey must fail closed");
+    assert_eq!(err.exit_code(), UPDATE_VERIFY_ERROR_EXIT_CODE);
+}
+
+#[tokio::test]
+async fn update_refuses_archive_path_traversal_and_symlinks() {
+    for fault in [FaultMode::ArchivePathTraversal, FaultMode::ArchiveSymlink] {
+        let mut cfg = FakeReleaseConfig::for_host("9.9.9", fake_unix_binary_bytes("9.9.9"));
+        cfg.fault = fault.clone();
+        let srv = FakeReleaseServer::start(cfg).await;
+
+        let err = run_update_with_options(UpdateOptions {
+            args: base_args(),
+            current_version: "0.4.8".into(),
+            current_exe: None,
+            base_url_override: Some(srv.base_url()),
+            pubkey_override: Some(srv.pubkey()),
+        })
+        .await
+        .expect_err(&format!("unsafe archive {fault:?} must be refused"));
+        assert_eq!(
+            err.exit_code(),
+            UPDATE_VERIFY_ERROR_EXIT_CODE,
+            "fault {fault:?}: {err}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn update_unix_applies_verified_swap_and_rolls_back_cleanly() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let exe_path = dir.path().join("oxideswarm");
+    let old_bytes = fake_unix_binary_bytes("0.4.8");
+    std::fs::write(&exe_path, &old_bytes).expect("write fake old binary");
+    std::fs::set_permissions(&exe_path, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod old binary");
+
+    let mut cfg = FakeReleaseConfig::for_host("9.9.9", fake_unix_binary_bytes("9.9.9"));
+    cfg.fault = FaultMode::SameHostRedirect;
+    cfg.hex_signature = true;
+    let srv = FakeReleaseServer::start(cfg).await;
+
+    let (report, code) = run_update_with_options(UpdateOptions {
+        args: base_args(),
+        current_version: "0.4.8".into(),
+        current_exe: Some(exe_path.clone()),
+        base_url_override: Some(srv.base_url()),
+        pubkey_override: Some(srv.pubkey()),
+    })
+    .await
+    .expect("happy-path update should succeed");
+    assert_eq!(code, 0);
+    assert_eq!(report.action, "updated");
+
+    let prev_path = dir.path().join("oxideswarm.previous");
+    assert!(prev_path.exists(), ".previous backup must exist");
+    assert_eq!(std::fs::read(&prev_path).unwrap(), old_bytes);
+    let out_new = std::process::Command::new(&exe_path)
+        .arg("--version")
+        .output()
+        .expect("run updated binary");
+    assert!(String::from_utf8_lossy(&out_new.stdout).contains("9.9.9"));
+
+    // Now test --rollback restores the exact old binary.
+    let mut rb_args = base_args();
+    rb_args.rollback = true;
+    let (rb_report, rb_code) = run_update_with_options(UpdateOptions {
+        args: rb_args,
+        current_version: "9.9.9".into(),
+        current_exe: Some(exe_path.clone()),
+        base_url_override: None,
+        pubkey_override: None,
+    })
+    .await
+    .expect("rollback should succeed");
+    assert_eq!(rb_code, 0);
+    assert_eq!(rb_report.action, "rolled_back");
+
+    let out_rb = std::process::Command::new(&exe_path)
+        .arg("--version")
+        .output()
+        .expect("run rolled-back binary");
+    assert!(String::from_utf8_lossy(&out_rb.stdout).contains("0.4.8"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn update_unix_refuses_symlink_exe_and_previous_backup() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let real_bin = dir.path().join("real-oxideswarm");
+    let link_bin = dir.path().join("oxideswarm-link");
+    std::fs::write(&real_bin, fake_unix_binary_bytes("0.4.8")).unwrap();
+    std::fs::set_permissions(&real_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    symlink(&real_bin, &link_bin).unwrap();
+
+    let srv = FakeReleaseServer::start(FakeReleaseConfig::for_host(
+        "9.9.9",
+        fake_unix_binary_bytes("9.9.9"),
+    ))
+    .await;
+
+    let err = run_update_with_options(UpdateOptions {
+        args: base_args(),
+        current_version: "0.4.8".into(),
+        current_exe: Some(link_bin),
+        base_url_override: Some(srv.base_url()),
+        pubkey_override: Some(srv.pubkey()),
+    })
+    .await
+    .expect_err("symlink current_exe must be refused");
+    assert_eq!(err.exit_code(), UPDATE_VERIFY_ERROR_EXIT_CODE);
+
+    // Regular current_exe with a symlinked `.previous` must also fail closed.
+    let prev_link = dir.path().join("real-oxideswarm.previous");
+    symlink(dir.path().join("nonexistent-target"), &prev_link).unwrap();
+    let err_prev = run_update_with_options(UpdateOptions {
+        args: base_args(),
+        current_version: "0.4.8".into(),
+        current_exe: Some(real_bin),
+        base_url_override: Some(srv.base_url()),
+        pubkey_override: Some(srv.pubkey()),
+    })
+    .await
+    .expect_err("symlink .previous backup must be refused");
+    assert_eq!(err_prev.exit_code(), UPDATE_VERIFY_ERROR_EXIT_CODE);
+}
+
+#[tokio::test]
+async fn update_cli_binary_check_and_non_interactive_guards() {
+    let srv = FakeReleaseServer::start(FakeReleaseConfig::for_host(
+        "9.9.9",
+        fake_unix_binary_bytes("9.9.9"),
+    ))
+    .await;
+
+    let home = tempfile::tempdir().expect("temp home");
+    let bin = env!("CARGO_BIN_EXE_oxideswarm");
+
+    // `oxideswarm update --check --json` against loopback fake server must exit 10.
+    let out = tokio::process::Command::new(bin)
+        .args(["update", "--check", "--json"])
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env("OXIDESWARM_HOME", home.path().join(".oxideswarm"))
+        .env("OXIDESWARM_UPDATE_BASE_URL", srv.base_url())
+        .env("OXIDESWARM_UPDATE_TEST_PUBKEY", srv.pubkey_hex())
+        .output()
+        .await
+        .expect("run oxideswarm update --check");
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(UPDATE_AVAILABLE_EXIT_CODE)),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid JSON report");
+    assert_eq!(parsed["update_available"], true);
+    assert_eq!(parsed["target_version"], "9.9.9");
+
+    // Without `--yes` on non-interactive stdin, `oxideswarm update` refuses with exit 1.
+    let out_no_yes = tokio::process::Command::new(bin)
+        .args(["update", "--json"])
+        .stdin(std::process::Stdio::null())
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env("OXIDESWARM_HOME", home.path().join(".oxideswarm"))
+        .env("OXIDESWARM_UPDATE_BASE_URL", srv.base_url())
+        .env("OXIDESWARM_UPDATE_TEST_PUBKEY", srv.pubkey_hex())
+        .output()
+        .await
+        .expect("run oxideswarm update without --yes");
+    assert_eq!(out_no_yes.status.code(), Some(1));
+}
+
+#[cfg(windows)]
+fn build_test_windows_exe(version: &str) -> Vec<u8> {
+    let build_dir = tempfile::tempdir().expect("tempdir for test PE helper");
+    let src_path = build_dir.path().join("fake_oxideswarm.rs");
+    let exe_path = build_dir.path().join("fake_oxideswarm.exe");
+    let src = format!(
+        r#"use std::io::{{self, BufRead, Write}};
+fn main() {{
+    let mut args = std::env::args().skip(1);
+    match args.next().as_deref() {{
+        Some("--version") => println!("rusty-grid {version}"),
+        Some("--hold-lock") => {{
+            println!("LOCKED");
+            let _ = io::stdout().flush();
+            let mut line = String::new();
+            let _ = io::stdin().lock().read_line(&mut line);
+        }}
+        _ => println!("rusty-grid {version}"),
+    }}
+}}
+"#
+    );
+    std::fs::write(&src_path, src).expect("write fake helper .rs");
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let out = std::process::Command::new(rustc)
+        .arg(&src_path)
+        .arg("--edition=2021")
+        .arg("-o")
+        .arg(&exe_path)
+        .output()
+        .expect("invoke rustc to build fake Windows PE helper");
+    assert!(
+        out.status.success(),
+        "rustc failed building fake helper: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    std::fs::read(&exe_path).expect("read compiled fake PE helper")
+}
+
+#[cfg(windows)]
+struct HeldLockChild(Option<std::process::Child>);
+
+#[cfg(windows)]
+impl HeldLockChild {
+    fn is_running(&mut self) -> bool {
+        self.0
+            .as_mut()
+            .and_then(|c| c.try_wait().ok())
+            .is_some_and(|st| st.is_none())
+    }
+
+    fn release(mut self) {
+        if let Some(mut child) = self.0.take() {
+            drop(child.stdin.take());
+            let status = child.wait().expect("wait for held child to exit");
+            assert!(status.success(), "held child exited with {status}");
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HeldLockChild {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            drop(child.stdin.take());
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[cfg(windows)]
+fn spawn_holding_lock(exe_path: &std::path::Path) -> HeldLockChild {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let mut child = std::process::Command::new(exe_path)
+        .arg("--hold-lock")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn running Windows exe to hold image lock");
+    let stdout = child.stdout.take().expect("piped stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .expect("read LOCKED readiness marker");
+    assert_eq!(
+        line.trim(),
+        "LOCKED",
+        "helper process did not report LOCKED"
+    );
+    HeldLockChild(Some(child))
+}
+
+#[cfg(windows)]
+fn create_ntfs_junction(link: &std::path::Path, target: &std::path::Path) {
+    let out = std::process::Command::new("cmd.exe")
+        .args(["/C", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()
+        .expect("run cmd.exe mklink /J");
+    assert!(
+        out.status.success(),
+        "mklink /J failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn update_windows_applies_verified_swap_while_running_and_rolls_back_cleanly() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let exe_path = dir.path().join("oxideswarm.exe");
+
+    let v048 = build_test_windows_exe("0.4.8");
+    let v999 = build_test_windows_exe("9.9.9");
+    let v9910 = build_test_windows_exe("9.9.10");
+    std::fs::write(&exe_path, &v048).expect("write initial 0.4.8 PE binary");
+
+    // 1. Lock the running 0.4.8 executable image and verify direct overwrite is blocked by Windows.
+    let mut proc_048 = spawn_holding_lock(&exe_path);
+    assert!(
+        std::fs::write(&exe_path, b"should-fail").is_err(),
+        "running Windows .exe must refuse direct overwrite"
+    );
+
+    let mut cfg1 = FakeReleaseConfig::for_host("9.9.9", v999.clone());
+    cfg1.fault = FaultMode::SameHostRedirect;
+    cfg1.hex_signature = true;
+    let srv1 = FakeReleaseServer::start(cfg1).await;
+
+    let (report1, code1) = run_update_with_options(UpdateOptions {
+        args: base_args(),
+        current_version: "0.4.8".into(),
+        current_exe: Some(exe_path.clone()),
+        base_url_override: Some(srv1.base_url()),
+        pubkey_override: Some(srv1.pubkey()),
+    })
+    .await
+    .expect("Windows swap of actively running .exe should succeed");
+    assert_eq!(code1, 0);
+    assert_eq!(report1.action, "updated");
+
+    let prev_path = dir.path().join("oxideswarm.exe.previous");
+    assert!(prev_path.exists(), ".previous backup must exist");
+    assert_eq!(std::fs::read(&prev_path).unwrap(), v048);
+    assert!(
+        proc_048.is_running(),
+        "original 0.4.8 process should still be alive while running from .previous"
+    );
+
+    let out_999 = std::process::Command::new(&exe_path)
+        .arg("--version")
+        .output()
+        .expect("run updated 9.9.9 binary");
+    assert!(out_999.status.success());
+    assert!(
+        String::from_utf8_lossy(&out_999.stdout).contains("9.9.9"),
+        "expected 9.9.9, got {}",
+        String::from_utf8_lossy(&out_999.stdout)
+    );
+
+    // 2. Double update while BOTH .previous (0.4.8) AND current (9.9.9) are actively running/locked.
+    let mut proc_999 = spawn_holding_lock(&exe_path);
+    let srv2 = FakeReleaseServer::start(FakeReleaseConfig::for_host("9.9.10", v9910.clone())).await;
+    let (report2, code2) = run_update_with_options(UpdateOptions {
+        args: base_args(),
+        current_version: "9.9.9".into(),
+        current_exe: Some(exe_path.clone()),
+        base_url_override: Some(srv2.base_url()),
+        pubkey_override: Some(srv2.pubkey()),
+    })
+    .await
+    .expect("second Windows swap with locked .previous and locked current .exe should succeed");
+    assert_eq!(code2, 0);
+    assert_eq!(report2.action, "updated");
+    assert_eq!(std::fs::read(&prev_path).unwrap(), v999);
+
+    let out_9910 = std::process::Command::new(&exe_path)
+        .arg("--version")
+        .output()
+        .expect("run updated 9.9.10 binary");
+    assert!(out_9910.status.success());
+    assert!(String::from_utf8_lossy(&out_9910.stdout).contains("9.9.10"));
+    assert!(proc_048.is_running());
+    assert!(proc_999.is_running());
+
+    // 3. Rollback while 9.9.10 is actively running/locked must restore 9.9.9 cleanly.
+    let proc_9910 = spawn_holding_lock(&exe_path);
+    let mut rb_args = base_args();
+    rb_args.rollback = true;
+    let (rb_report, rb_code) = run_update_with_options(UpdateOptions {
+        args: rb_args,
+        current_version: "9.9.10".into(),
+        current_exe: Some(exe_path.clone()),
+        base_url_override: None,
+        pubkey_override: None,
+    })
+    .await
+    .expect("Windows rollback of actively running .exe should succeed");
+    assert_eq!(rb_code, 0);
+    assert_eq!(rb_report.action, "rolled_back");
+
+    let out_rb = std::process::Command::new(&exe_path)
+        .arg("--version")
+        .output()
+        .expect("run rolled-back 9.9.9 binary");
+    assert!(out_rb.status.success());
+    assert!(String::from_utf8_lossy(&out_rb.stdout).contains("9.9.9"));
+
+    // Cleanly release all held processes so tempdir cleanup succeeds.
+    proc_048.release();
+    proc_999.release();
+    proc_9910.release();
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn update_windows_refuses_reparse_point_parent_exe_and_previous_backup() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let real_bin_dir = dir.path().join("real-bin");
+    std::fs::create_dir(&real_bin_dir).expect("create real-bin");
+    let real_exe = real_bin_dir.join("oxideswarm.exe");
+
+    let v048 = build_test_windows_exe("0.4.8");
+    let v999 = build_test_windows_exe("9.9.9");
+    std::fs::write(&real_exe, &v048).expect("write real 0.4.8 binary");
+
+    let srv = FakeReleaseServer::start(FakeReleaseConfig::for_host("9.9.9", v999)).await;
+
+    // 1. Parent directory is an NTFS junction (reparse point): must fail closed with exit 21.
+    let junction_dir = dir.path().join("junction-bin");
+    create_ntfs_junction(&junction_dir, &real_bin_dir);
+    let err_parent = run_update_with_options(UpdateOptions {
+        args: base_args(),
+        current_version: "0.4.8".into(),
+        current_exe: Some(junction_dir.join("oxideswarm.exe")),
+        base_url_override: Some(srv.base_url()),
+        pubkey_override: Some(srv.pubkey()),
+    })
+    .await
+    .expect_err("NTFS junction parent dir must be refused");
+    assert_eq!(
+        err_parent.exit_code(),
+        UPDATE_VERIFY_ERROR_EXIT_CODE,
+        "unexpected error for junction parent: {err_parent}"
+    );
+    let _ = std::fs::remove_dir(&junction_dir);
+
+    // 2. `.previous` backup path is an NTFS junction: both update and rollback must fail with exit 21.
+    let dummy_target = dir.path().join("dummy-target");
+    std::fs::create_dir(&dummy_target).expect("create dummy-target");
+    let prev_junction = real_bin_dir.join("oxideswarm.exe.previous");
+    create_ntfs_junction(&prev_junction, &dummy_target);
+
+    let err_prev = run_update_with_options(UpdateOptions {
+        args: base_args(),
+        current_version: "0.4.8".into(),
+        current_exe: Some(real_exe.clone()),
+        base_url_override: Some(srv.base_url()),
+        pubkey_override: Some(srv.pubkey()),
+    })
+    .await
+    .expect_err("NTFS junction .previous must be refused on update");
+    assert_eq!(
+        err_prev.exit_code(),
+        UPDATE_VERIFY_ERROR_EXIT_CODE,
+        "unexpected error for junction .previous: {err_prev}"
+    );
+
+    let mut rb_args = base_args();
+    rb_args.rollback = true;
+    let err_rb_prev = run_update_with_options(UpdateOptions {
+        args: rb_args,
+        current_version: "0.4.8".into(),
+        current_exe: Some(real_exe.clone()),
+        base_url_override: None,
+        pubkey_override: None,
+    })
+    .await
+    .expect_err("NTFS junction .previous must be refused on rollback");
+    assert_eq!(
+        err_rb_prev.exit_code(),
+        UPDATE_VERIFY_ERROR_EXIT_CODE,
+        "unexpected error for junction .previous on rollback: {err_rb_prev}"
+    );
+    let _ = std::fs::remove_dir(&prev_junction);
+
+    // 3. If file symlinks are permitted on this Windows host (Developer Mode / CI runner),
+    // verify symlinked `current_exe` is also refused with exit 21.
+    let sym_exe = real_bin_dir.join("oxideswarm-sym.exe");
+    if std::os::windows::fs::symlink_file(&real_exe, &sym_exe).is_ok() {
+        let err_sym = run_update_with_options(UpdateOptions {
+            args: base_args(),
+            current_version: "0.4.8".into(),
+            current_exe: Some(sym_exe.clone()),
+            base_url_override: Some(srv.base_url()),
+            pubkey_override: Some(srv.pubkey()),
+        })
+        .await
+        .expect_err("file symlink current_exe must be refused");
+        assert_eq!(err_sym.exit_code(), UPDATE_VERIFY_ERROR_EXIT_CODE);
+        let _ = std::fs::remove_file(&sym_exe);
+    }
+}

@@ -2415,3 +2415,379 @@ async fn paused_refusals_work_without_retry_on_worker_disconnect_and_do_not_grow
         assert!(queue.get_retry_history(&gpu_id).await.unwrap().is_empty());
     }
 }
+
+#[tokio::test]
+async fn test_try_submit_slot_error_paths_preserve_slot_and_durable_metrics() {
+    let queue = TaskQueue::with_retention_limits(
+        RetryPolicy::default(),
+        Some(1),
+        10,
+        1024 * 1024,
+        1024 * 1024,
+    );
+
+    // In-memory store metrics snapshot reports configured = false.
+    let mem_snap = queue.store_metrics_snapshot().await;
+    assert!(!mem_snap.configured);
+
+    // 1. Empty slot is refused with GridError::Config.
+    let mut empty: Option<Task> = None;
+    let err = queue.try_submit_slot(&mut empty).await.unwrap_err();
+    assert!(matches!(err, GridError::Config(_)), "unexpected: {err:?}");
+
+    // 2. First submit succeeds and empties slot; second hits QueueFull and keeps slot intact.
+    let t1 = Task::new(
+        TaskSpec::command("echo", vec!["one".into()]),
+        TaskRequirements::generic(1, 64),
+    );
+    let t1_clone = t1.clone();
+    let mut slot1 = Some(t1);
+    let id1 = queue.try_submit_slot(&mut slot1).await.unwrap();
+    assert!(slot1.is_none());
+
+    let mut slot2 = Some(Task::new(
+        TaskSpec::command("echo", vec!["two".into()]),
+        TaskRequirements::generic(1, 64),
+    ));
+    assert!(matches!(
+        queue.try_submit_slot(&mut slot2).await,
+        Err(GridError::QueueFull { capacity: 1 })
+    ));
+    assert!(slot2.is_some(), "slot must remain intact on QueueFull");
+
+    // 3. Duplicate task ID is refused with GridError::Config on a queue with room.
+    let wide = TaskQueue::with_retention_limits(
+        RetryPolicy::default(),
+        Some(4),
+        10,
+        1024 * 1024,
+        1024 * 1024,
+    );
+    let mut dup1 = Some(t1_clone.clone());
+    assert_eq!(wide.try_submit_slot(&mut dup1).await.unwrap(), id1);
+    let mut dup2 = Some(t1_clone);
+    match wide.try_submit_slot(&mut dup2).await {
+        Err(GridError::Config(msg)) => assert!(msg.contains("already exists"), "{msg}"),
+        other => panic!("expected duplicate GridError::Config, got {other:?}"),
+    }
+    assert!(dup2.is_some(), "slot must remain intact on duplicate id");
+
+    // 4. Active byte cap rejection preserves slot.
+    let tiny_bytes = TaskQueue::with_retention_limits(RetryPolicy::default(), None, 10, 1024, 16);
+    let mut big_slot = Some(Task::new(
+        TaskSpec::command("echo", vec!["x".repeat(256)]),
+        TaskRequirements::generic(1, 64),
+    ));
+    assert!(matches!(
+        tiny_bytes.try_submit_slot(&mut big_slot).await,
+        Err(GridError::QueueByteLimitExceeded { .. })
+    ));
+    assert!(big_slot.is_some());
+
+    // 5. Durable store try_submit_slot succeeds, reports configured+healthy, then rejects after close.
+    let dir = tempfile::tempdir().unwrap();
+    let (store, recovered) = TaskStore::open(dir.path()).unwrap();
+    let durable = TaskQueue::new();
+    durable
+        .attach_store_and_replay(store, recovered, Duration::ZERO)
+        .await
+        .unwrap();
+    let mut dslot = Some(Task::new(
+        TaskSpec::command("echo", vec!["durable".into()]),
+        TaskRequirements::generic(1, 64),
+    ));
+    let did = durable.try_submit_slot(&mut dslot).await.unwrap();
+    assert!(dslot.is_none());
+    assert_eq!(durable.get_state(&did).await.unwrap(), TaskState::Queued);
+    let snap = durable.store_metrics_snapshot().await;
+    assert!(snap.configured);
+    assert!(snap.healthy);
+
+    durable.close_and_compact_store().await;
+    let mut after_close = Some(Task::new(
+        TaskSpec::command("echo", vec!["closed".into()]),
+        TaskRequirements::generic(1, 64),
+    ));
+    match durable.try_submit_slot(&mut after_close).await {
+        Err(GridError::Storage(msg)) => assert!(msg.contains("store is closed"), "{msg}"),
+        other => panic!("expected closed store GridError::Storage, got {other:?}"),
+    }
+    assert!(after_close.is_some());
+}
+
+#[tokio::test]
+async fn test_mark_running_rejects_duplicate_primary_and_speculative_transitions() {
+    let queue = TaskQueue::new();
+    let mut task = Task::new(
+        TaskSpec::command("echo", vec!["repeat".into()]),
+        TaskRequirements::generic(1, 64),
+    );
+    task.tags
+        .push(rusty_grid_core::placement::OPT_REPEATABLE_TAG.to_string());
+    let id = queue.submit(task).await.unwrap();
+
+    let w1 = Uuid::new_v4();
+    let w2 = Uuid::new_v4();
+    let scheduled = queue.schedule_tasks_batch_in_sessions(&[(id, w1, 1)]).await;
+    assert_eq!(scheduled.len(), 1);
+
+    // Primary Scheduled -> Running succeeds; a second Running transition fails with InvalidTaskState.
+    queue.mark_running_from(w1, Some(1), &id).await.unwrap();
+    match queue.mark_running_from(w1, Some(1), &id).await {
+        Err(GridError::InvalidTaskState {
+            task_id,
+            current,
+            attempted,
+        }) => {
+            assert_eq!(task_id, id.0);
+            assert_eq!(current, "Running");
+            assert_eq!(attempted, "Running");
+        }
+        other => panic!("expected InvalidTaskState for primary, got {other:?}"),
+    }
+
+    // Speculative Scheduled -> Running succeeds; a second Running transition fails with InvalidTaskState.
+    assert!(queue.try_start_speculative(id, w2, 2).await.is_some());
+    queue.mark_running_from(w2, Some(2), &id).await.unwrap();
+    match queue.mark_running_from(w2, Some(2), &id).await {
+        Err(GridError::InvalidTaskState {
+            task_id,
+            current,
+            attempted,
+        }) => {
+            assert_eq!(task_id, id.0);
+            assert_eq!(current, "Running");
+            assert_eq!(attempted, "Running");
+        }
+        other => panic!("expected InvalidTaskState for speculative sibling, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn test_record_checkpoint_errors_terminal_noop_and_durable_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, recovered) = TaskStore::open(dir.path()).unwrap();
+    let queue =
+        TaskQueue::with_retention_limits(RetryPolicy::default(), None, 10, 1024 * 1024, 4096);
+    queue
+        .attach_store_and_replay(store, recovered, Duration::ZERO)
+        .await
+        .unwrap();
+
+    let cp = |step: u64, payload_len: usize| CheckpointData {
+        sequence: step,
+        delta_state: rusty_grid_core::task::Bytes(vec![7u8; payload_len].into()),
+        timestamp: 1_700_000_000 + step,
+    };
+
+    // 1. Unknown task returns TaskNotFound.
+    let missing = TaskId::new();
+    assert!(matches!(
+        queue.record_checkpoint(missing, cp(1, 8)).await,
+        Err(GridError::TaskNotFound(id)) if id == missing.0
+    ));
+
+    // 2. Active task accepts small checkpoint and rejects checkpoint exceeding active byte cap.
+    let t = Task::new(
+        TaskSpec::command("echo", vec!["cp".into()]),
+        TaskRequirements::generic(1, 64),
+    );
+    let tid = queue.submit(t).await.unwrap();
+    let wid = Uuid::new_v4();
+    queue.pop_and_schedule(wid, |_| true).await.unwrap();
+    queue.record_checkpoint(tid, cp(1, 16)).await.unwrap();
+
+    assert!(matches!(
+        queue.record_checkpoint(tid, cp(2, 8192)).await,
+        Err(GridError::QueueByteLimitExceeded { .. })
+    ));
+
+    // 3. Terminal task silently ignores checkpoints.
+    let ok = TaskResult::success(wid, tid, "done", 1, false);
+    assert_eq!(queue.record_result(ok).await.unwrap(), TaskState::Completed);
+    queue.record_checkpoint(tid, cp(3, 16)).await.unwrap();
+    assert_eq!(queue.get_state(&tid).await.unwrap(), TaskState::Completed);
+
+    queue.close_and_compact_store().await;
+}
+
+#[tokio::test]
+async fn test_exit_130_cancel_and_fail_unsendable_and_evacuate_speculative_paths() {
+    let queue = TaskQueue::new();
+    let w1 = Uuid::new_v4();
+    let w2 = Uuid::new_v4();
+
+    // 1. Worker reporting exit_code == 130 transitions task to Cancelled.
+    let t_cancel = Task::new(
+        TaskSpec::command("sleep", vec!["10".into()]),
+        TaskRequirements::generic(1, 64),
+    );
+    let cid = queue.submit(t_cancel).await.unwrap();
+    queue
+        .schedule_tasks_batch_in_sessions(&[(cid, w1, 10)])
+        .await;
+    let cancel_res = TaskResult::failure(w1, cid, 130, "SIGINT", "interrupted", 5, None);
+    let out = queue
+        .record_result_from(w1, Some(10), cancel_res)
+        .await
+        .unwrap();
+    assert_eq!(out.state, TaskState::Cancelled);
+    assert_eq!(out.disposition, ResultDisposition::Terminal);
+
+    // 2. fail_unsendable_assignment: unknown -> TaskNotFound, stale worker -> Stale, terminal -> Late.
+    let ghost = TaskId::new();
+    assert!(matches!(
+        queue
+            .fail_unsendable_assignment(
+                w1,
+                Some(1),
+                TaskResult::failure(w1, ghost, 1, "", "big", 0, Some("big".into())),
+            )
+            .await,
+        Err(GridError::TaskNotFound(id)) if id == ghost.0
+    ));
+    let (disp_stale, live_stale) = queue
+        .fail_unsendable_assignment(
+            w2,
+            Some(99),
+            TaskResult::failure(w2, cid, 1, "", "stale", 0, Some("stale".into())),
+        )
+        .await
+        .unwrap();
+    assert_eq!(disp_stale, ResultDisposition::Stale);
+    assert!(live_stale.is_none());
+
+    let (disp_late, _) = queue
+        .fail_unsendable_assignment(
+            w1,
+            Some(10),
+            TaskResult::failure(w1, cid, 1, "", "late", 0, Some("late".into())),
+        )
+        .await
+        .unwrap();
+    assert_eq!(disp_late, ResultDisposition::Late);
+
+    // 3. fail_unsendable_assignment on speculative sibling leaves primary Running.
+    let mut spec_t1 = Task::new(
+        TaskSpec::command("echo", vec!["spec1".into()]),
+        TaskRequirements::generic(1, 64),
+    );
+    spec_t1
+        .tags
+        .push(rusty_grid_core::placement::OPT_REPEATABLE_TAG.to_string());
+    let sid1 = queue.submit(spec_t1).await.unwrap();
+    queue
+        .schedule_tasks_batch_in_sessions(&[(sid1, w1, 11)])
+        .await;
+    queue.mark_running_from(w1, Some(11), &sid1).await.unwrap();
+    assert!(queue.try_start_speculative(sid1, w2, 21).await.is_some());
+
+    let (disp_sib, _) = queue
+        .fail_unsendable_assignment(
+            w2,
+            Some(21),
+            TaskResult::failure(w2, sid1, 1, "", "sib", 0, Some("sib".into())),
+        )
+        .await
+        .unwrap();
+    assert_eq!(disp_sib, ResultDisposition::SiblingFailed);
+    let info1 = queue.get_task(&sid1).await.unwrap();
+    assert_eq!(info1.state, TaskState::Running);
+    assert_eq!(info1.assigned_worker_id, Some(w1));
+
+    // 4. fail_unsendable_assignment on primary promotes active speculative sibling.
+    let mut spec_t2 = Task::new(
+        TaskSpec::command("echo", vec!["spec2".into()]),
+        TaskRequirements::generic(1, 64),
+    );
+    spec_t2
+        .tags
+        .push(rusty_grid_core::placement::OPT_REPEATABLE_TAG.to_string());
+    let sid2 = queue.submit(spec_t2).await.unwrap();
+    queue
+        .schedule_tasks_batch_in_sessions(&[(sid2, w1, 12)])
+        .await;
+    queue.mark_running_from(w1, Some(12), &sid2).await.unwrap();
+    assert!(queue.try_start_speculative(sid2, w2, 22).await.is_some());
+    queue.mark_running_from(w2, Some(22), &sid2).await.unwrap();
+
+    let (disp_prom, _) = queue
+        .fail_unsendable_assignment(
+            w1,
+            Some(12),
+            TaskResult::failure(w1, sid2, 1, "", "primary", 0, Some("primary".into())),
+        )
+        .await
+        .unwrap();
+    assert_eq!(disp_prom, ResultDisposition::SiblingFailed);
+    let info2 = queue.get_task(&sid2).await.unwrap();
+    assert_eq!(info2.state, TaskState::Running);
+    assert_eq!(info2.assigned_worker_id, Some(w2));
+
+    // 5. handle_session_evacuated sweeps speculative sibling, promotes sibling when primary evacuates,
+    //    and returns empty Vec once store is closed.
+    let w3 = Uuid::new_v4();
+    let w4 = Uuid::new_v4();
+    let mut spec_t3 = Task::new(
+        TaskSpec::command("echo", vec!["spec3".into()]),
+        TaskRequirements::generic(1, 64),
+    );
+    spec_t3
+        .tags
+        .push(rusty_grid_core::placement::OPT_REPEATABLE_TAG.to_string());
+    let sid3 = queue.submit(spec_t3).await.unwrap();
+    queue
+        .schedule_tasks_batch_in_sessions(&[(sid3, w3, 13)])
+        .await;
+    queue.mark_running_from(w3, Some(13), &sid3).await.unwrap();
+    assert!(queue.try_start_speculative(sid3, w4, 23).await.is_some());
+    let swept = queue
+        .handle_session_evacuated(&w4, Some(23), "spec worker left")
+        .await;
+    assert!(
+        swept.is_empty(),
+        "sweeping speculative sibling does not fail task"
+    );
+    assert_eq!(
+        queue.get_task(&sid3).await.unwrap().assigned_worker_id,
+        Some(w3)
+    );
+
+    let mut spec_t4 = Task::new(
+        TaskSpec::command("echo", vec!["spec4".into()]),
+        TaskRequirements::generic(1, 64),
+    );
+    spec_t4
+        .tags
+        .push(rusty_grid_core::placement::OPT_REPEATABLE_TAG.to_string());
+    let sid4 = queue.submit(spec_t4).await.unwrap();
+    let w5 = Uuid::new_v4();
+    let w6 = Uuid::new_v4();
+    queue
+        .schedule_tasks_batch_in_sessions(&[(sid4, w5, 14)])
+        .await;
+    queue.mark_running_from(w5, Some(14), &sid4).await.unwrap();
+    assert!(queue.try_start_speculative(sid4, w6, 24).await.is_some());
+    queue.mark_running_from(w6, Some(24), &sid4).await.unwrap();
+    let evacuated = queue
+        .handle_session_evacuated(&w5, Some(14), "primary draining")
+        .await;
+    assert!(evacuated.is_empty(), "promoting sibling keeps task active");
+    assert_eq!(
+        queue.get_task(&sid4).await.unwrap().assigned_worker_id,
+        Some(w6)
+    );
+
+    // Session resume hold clamps durations above MAX_SESSION_RESUME_HOLD_SECS.
+    let max_secs = rusty_grid_core::protocol::master_features::MAX_SESSION_RESUME_HOLD_SECS;
+    queue
+        .set_session_resume_hold(Duration::from_secs(max_secs + 500))
+        .await;
+    assert_eq!(queue.session_resume_hold_secs(), max_secs);
+
+    queue.close_and_compact_store().await;
+    assert!(queue
+        .handle_session_evacuated(&w6, Some(24), "after close")
+        .await
+        .is_empty());
+}

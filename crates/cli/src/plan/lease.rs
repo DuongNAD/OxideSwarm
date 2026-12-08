@@ -1243,7 +1243,7 @@ pub fn record_verify_outcome_at(
         &next_record.holder,
     )?;
     let push_spec = format!("{new_oid}:{refname}");
-    run_git_checked(repo_dir, &["push", &remote, &push_spec]).map_err(|e| {
+    run_git_checked(repo_dir, &["push", "--", &remote, &push_spec]).map_err(|e| {
         format!(
             "verify lease update fast-forward rejected for '{}': {e}",
             opts.task_id
@@ -1328,7 +1328,7 @@ pub fn unblock_task_at(
 
     let new_oid = create_lease_commit_as(repo_dir, &next_record, Some(&current.oid), &actor)?;
     let push_spec = format!("{new_oid}:{refname}");
-    run_git_checked(repo_dir, &["push", &remote, &push_spec]).map_err(|e| {
+    run_git_checked(repo_dir, &["push", "--", &remote, &push_spec]).map_err(|e| {
         format!(
             "lease unblock fast-forward rejected for '{}': {e}",
             opts.task_id
@@ -1380,10 +1380,25 @@ fn sanitize_mailbox_slug(raw: &str, field: &str) -> Result<String, String> {
     Ok(slug)
 }
 
+fn is_link_or_reparse(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 fn ensure_dir_no_symlink(dir: &Path) -> Result<(), String> {
     match std::fs::symlink_metadata(dir) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() {
+            if is_link_or_reparse(&meta) {
                 return Err(format!("refusing symlinked mailbox path {}", dir.display()));
             }
             if !meta.is_dir() {
@@ -1413,7 +1428,7 @@ pub fn notify_person_blocked(
 ) -> Result<PathBuf, String> {
     let hub_meta = std::fs::symlink_metadata(hub_dir)
         .map_err(|e| format!("inspect hub dir {}: {e}", hub_dir.display()))?;
-    if hub_meta.file_type().is_symlink() || !hub_meta.is_dir() {
+    if is_link_or_reparse(&hub_meta) || !hub_meta.is_dir() {
         return Err(format!(
             "hub path {} must be an existing real directory",
             hub_dir.display()
@@ -1472,7 +1487,20 @@ Run `oxideswarm plan unblock {}` after resolving or overriding the blocker.\n",
     );
 
     let tmp = dest_dir.join(format!(".tmp.{}.md", uuid::Uuid::new_v4()));
-    std::fs::write(&tmp, body).map_err(|e| format!("write mailbox temp file: {e}"))?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let write_res = opts
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(body.as_bytes()).and_then(|()| f.sync_all()));
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("write mailbox temp file: {e}"));
+    }
     std::fs::rename(&tmp, &dest).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         format!("commit mailbox notice {}: {e}", dest.display())
@@ -1630,6 +1658,25 @@ mod tests {
             let outside = tmp.path().join("outside");
             std::fs::create_dir_all(&outside).unwrap();
             std::os::unix::fs::symlink(&outside, linked_hub.join("mailbox")).unwrap();
+            let err = notify_person_blocked(&linked_hub, &outcome, now).unwrap_err();
+            assert!(err.contains("symlink"), "{err}");
+        }
+
+        // Refuse NTFS junction mailbox subdirectory on Windows.
+        #[cfg(windows)]
+        {
+            let linked_hub = tmp.path().join("linked_hub_win");
+            std::fs::create_dir_all(&linked_hub).unwrap();
+            let outside = tmp.path().join("outside_win");
+            std::fs::create_dir_all(&outside).unwrap();
+            let junc = linked_hub.join("mailbox");
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&junc)
+                .arg(&outside)
+                .status()
+                .expect("spawn mklink /J");
+            assert!(status.success(), "mklink /J failed");
             let err = notify_person_blocked(&linked_hub, &outcome, now).unwrap_err();
             assert!(err.contains("symlink"), "{err}");
         }

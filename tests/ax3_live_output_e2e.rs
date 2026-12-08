@@ -5,7 +5,7 @@
 //!    `oxideswarm logs <TASK_ID> --follow` (gated on a sentinel file so line 1 is guaranteed to be
 //!    observed while the child process is still running, with `CREATE_NO_WINDOW` on Windows).
 //! 2. Transparent fallback of `oxideswarm logs <TASK_ID>` to `GetTaskResult` for non-live-output
-//!    tasks and `v10` protocol workers.
+//!    tasks and `v11` protocol workers.
 //! 3. MCP `2026-07-28` (`io.modelcontextprotocol/tasks`: task-augmented `submit`, `tasks/list`,
 //!    `tasks/get` live tail, `task_logs`, `tasks/result`, `tasks/cancel`) AND `2024-11-05` `Q55`
 //!    bounded `wait_ms` tail excerpt fallback.
@@ -462,48 +462,48 @@ async fn test_ax3_logs_falls_back_to_task_result_for_v10_and_non_live_tasks() {
         "expected GetTaskResult fallback source='result', got {lines:?}"
     );
 
-    // Part B: Simulated protocol v10 worker (no LIVE_OUTPUT bit) completes a live-output task;
+    // Part B: Simulated protocol v11 worker (no LIVE_OUTPUT bit) completes a live-output task;
     // `oxideswarm logs` transparently falls back to `GetTaskResult`.
-    let v10_cluster = LiveCluster::spawn(0x73, false).await;
-    let mut v10_worker = MessageTransport::new(
-        TcpStream::connect(&v10_cluster.master_addr)
+    let v11_cluster = LiveCluster::spawn(0x73, false).await;
+    let mut v11_worker = MessageTransport::new(
+        TcpStream::connect(&v11_cluster.master_addr)
             .await
-            .expect("connect v10 worker"),
+            .expect("connect v11 worker"),
     );
-    let sk = rusty_grid_core::cluster_auth::client_handshake(&mut v10_worker, &v10_cluster.secret)
+    let sk = rusty_grid_core::cluster_auth::client_handshake(&mut v11_worker, &v11_cluster.secret)
         .await
-        .expect("v10 auth");
-    v10_worker.enable_encryption(&sk, rusty_grid_core::protocol::EndpointRole::Client);
+        .expect("v11 auth");
+    v11_worker.enable_encryption(&sk, rusty_grid_core::protocol::EndpointRole::Client);
     let wid = Uuid::new_v4();
-    v10_worker
+    v11_worker
         .send_msg(&WorkerMessage::Register {
             worker_id: wid,
-            capabilities: WorkerCapabilities::new("v10-worker", 2, 4096, false, false, None),
-            protocol_version: 10,
+            capabilities: WorkerCapabilities::new("v11-worker", 2, 4096, false, false, None),
+            protocol_version: 11,
             features: ProtocolCapabilities::empty(),
         })
         .await
-        .expect("register v10");
+        .expect("register v11");
     assert!(matches!(
-        v10_worker.recv_msg::<MasterMessage>().await.unwrap(),
+        v11_worker.recv_msg::<MasterMessage>().await.unwrap(),
         Some(MasterMessage::RegisterAck {
             accepted: true,
-            protocol_version: 10,
+            protocol_version: 11,
             ..
         })
     ));
 
     // Spawn worker responder task that completes the assigned task without emitting live chunks.
-    let v10_handle = tokio::spawn(async move {
+    let v11_handle = tokio::spawn(async move {
         if let Ok(Some(MasterMessage::AssignTask { task })) =
-            v10_worker.recv_msg::<MasterMessage>().await
+            v11_worker.recv_msg::<MasterMessage>().await
         {
-            let _ = v10_worker
+            let _ = v11_worker
                 .send_msg(&WorkerMessage::TaskResult {
                     worker_id: wid,
                     task_id: task.id,
                     exit_code: 0,
-                    stdout: Bytes::from_static(b"from-v10-worker\n"),
+                    stdout: Bytes::from_static(b"from-v11-worker\n"),
                     stderr: Bytes::new(),
                     execution_time_ms: 5,
                     is_gpu_executed: false,
@@ -517,13 +517,13 @@ async fn test_ax3_logs_falls_back_to_task_result_for_v10_and_non_live_tasks() {
         }
     });
 
-    let v10_submit = isolated_cli_command(home.path())
+    let v11_submit = isolated_cli_command(home.path())
         .args([
             "submit",
             "--master",
-            &v10_cluster.master_addr,
+            &v11_cluster.master_addr,
             "--secret",
-            &v10_cluster.secret_hex,
+            &v11_cluster.secret_hex,
             "--follow",
             "--json",
             "--",
@@ -531,39 +531,39 @@ async fn test_ax3_logs_falls_back_to_task_result_for_v10_and_non_live_tasks() {
             "ignored",
         ])
         .output()
-        .expect("run submit --follow against v10 worker");
+        .expect("run submit --follow against v11 worker");
     assert!(
-        v10_submit.status.success(),
-        "submit --follow against v10 worker failed: {}",
-        String::from_utf8_lossy(&v10_submit.stderr)
+        v11_submit.status.success(),
+        "submit --follow against v11 worker failed: {}",
+        String::from_utf8_lossy(&v11_submit.stderr)
     );
-    let v10_json: Value = serde_json::from_str(
-        String::from_utf8_lossy(&v10_submit.stdout)
+    let v11_json: Value = serde_json::from_str(
+        String::from_utf8_lossy(&v11_submit.stdout)
             .lines()
             .last()
             .expect("final json line"),
     )
-    .expect("parse v10 submit json");
-    let v10_tid = v10_json["task_id"].as_str().expect("v10 task_id");
-    assert_eq!(v10_json["stdout"], "from-v10-worker\n");
-    let _ = v10_handle.await;
+    .expect("parse v11 submit json");
+    let v11_tid = v11_json["task_id"].as_str().expect("v11 task_id");
+    assert_eq!(v11_json["stdout"], "from-v11-worker\n");
+    let _ = v11_handle.await;
 
-    let v10_logs = isolated_cli_command(home.path())
+    let v11_logs = isolated_cli_command(home.path())
         .args([
             "logs",
-            v10_tid,
+            v11_tid,
             "--master",
-            &v10_cluster.master_addr,
+            &v11_cluster.master_addr,
             "--secret",
-            &v10_cluster.secret_hex,
+            &v11_cluster.secret_hex,
         ])
         .output()
-        .expect("run logs against v10 task");
-    assert!(v10_logs.status.success());
+        .expect("run logs against v11 task");
+    assert!(v11_logs.status.success());
     assert!(
-        String::from_utf8_lossy(&v10_logs.stdout).contains("from-v10-worker"),
-        "expected v10 fallback stdout, got: {}",
-        String::from_utf8_lossy(&v10_logs.stdout)
+        String::from_utf8_lossy(&v11_logs.stdout).contains("from-v11-worker"),
+        "expected v11 fallback stdout, got: {}",
+        String::from_utf8_lossy(&v11_logs.stdout)
     );
 }
 

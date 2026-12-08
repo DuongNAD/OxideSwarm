@@ -5043,4 +5043,144 @@ mod non_member_claim_tests {
         assert_eq!(renamed.id, pk_a.member_id());
         assert_eq!(renamed.name, "id-won");
     }
+
+    #[test]
+    fn prune_inactive_invites_enforces_revoked_expiry_and_uses_boundaries() {
+        let make_inv =
+            |id: &str, expires_at: u64, uses_remaining: u32, revoked: bool| InviteRecord {
+                invite_id: id.into(),
+                invite_secret: RedactedBytes32([0x11; 32]),
+                roles: vec![MemberRole::Worker],
+                uses_remaining,
+                max_uses: 5,
+                expires_at,
+                require_approval: true,
+                revoked,
+            };
+        let mut state = PersistentMemberState {
+            invites: vec![
+                make_inv("active_ok", 1_001, 1, false),
+                make_inv("revoked_future", 2_000, 5, true),
+                make_inv("expired_exact", 1_000, 5, false),
+                make_inv("exhausted_idle", 2_000, 0, false),
+                make_inv("exhausted_in_approval", 2_000, 0, false),
+                make_inv("expired_in_approval", 999, 0, false),
+            ],
+            ..Default::default()
+        };
+        let mut active_approvals = HashMap::new();
+        active_approvals.insert(1u64, "exhausted_in_approval".to_string());
+        active_approvals.insert(2u64, "expired_in_approval".to_string());
+
+        state.prune_inactive_invites(1_000, &active_approvals);
+
+        let kept: Vec<&str> = state
+            .invites
+            .iter()
+            .map(|inv| inv.invite_id.as_str())
+            .collect();
+        assert_eq!(kept, vec!["active_ok", "exhausted_in_approval"]);
+    }
+
+    #[test]
+    fn validate_member_name_allows_exact_max_chars_and_rejects_one_over() {
+        let exact = "a".repeat(MAX_MEMBER_NAME_CHARS);
+        assert_eq!(validate_member_name(&exact).unwrap(), exact);
+        let over = "a".repeat(MAX_MEMBER_NAME_CHARS + 1);
+        assert!(validate_member_name(&over).is_err());
+    }
+
+    #[test]
+    fn revoke_invite_persists_revocation_of_target_only_among_multiple_invites() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(MEMBERS_FILE_NAME);
+        let store = MemberStore::default().with_save_path(path.clone());
+        let inv_a = store
+            .create_invite(vec![MemberRole::Worker], 1, 3600, true)
+            .unwrap();
+        let inv_b = store
+            .create_invite(vec![MemberRole::Worker], 1, 3600, true)
+            .unwrap();
+
+        store.revoke_invite(&inv_b.invite_id).unwrap();
+
+        let on_disk: MembersFile =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let disk_a = on_disk
+            .invites
+            .iter()
+            .find(|i| i.invite_id == inv_a.invite_id)
+            .expect("inv_a must remain persisted");
+        let disk_b = on_disk
+            .invites
+            .iter()
+            .find(|i| i.invite_id == inv_b.invite_id)
+            .expect("inv_b must remain persisted");
+        assert!(!disk_a.revoked, "unrelated invite must stay active on disk");
+        assert!(
+            disk_b.revoked,
+            "revoked invite must be marked revoked on disk"
+        );
+    }
+
+    #[test]
+    fn revoke_member_preserves_unrelated_pending_enrollments() {
+        let member_a = NodeKeypair::generate().unwrap();
+        let cand_c = NodeKeypair::generate().unwrap();
+        let store = MemberStore::from_entries(vec![MemberEntry::new(
+            "member-a",
+            *member_a.public_key(),
+            vec![MemberRole::Worker],
+        )]);
+        let inv = store
+            .create_invite(vec![MemberRole::Worker], 1, 3600, true)
+            .unwrap();
+        let hash = [0x42u8; 32];
+        let proof = rusty_grid_core::noise_auth::compute_enroll_proof(&inv.invite_secret.0, &hash);
+        let mut rx_c = match store
+            .handle_enroll_request(
+                *cand_c.public_key(),
+                &hash,
+                "1111-2222-3333-4444",
+                "127.0.0.1:41001",
+                &inv.invite_id,
+                &proof,
+                "cand-c".into(),
+                "linux".into(),
+                "x86_64".into(),
+            )
+            .unwrap()
+        {
+            EnrollOutcome::Pending { decision_rx, .. } => decision_rx,
+            _ => panic!("expected Pending"),
+        };
+
+        store.revoke_member(&member_a.member_id()).unwrap();
+
+        assert!(
+            matches!(
+                rx_c.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ),
+            "revoking member-a must not reject unrelated pending candidate cand-c"
+        );
+        assert_eq!(store.list_pending().len(), 1);
+    }
+
+    #[test]
+    fn prune_non_member_claims_does_not_persist_in_secret_only_auth_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(MEMBERS_FILE_NAME);
+        let store = MemberStore::default()
+            .with_auth_mode(AuthMode::Secret)
+            .with_save_path(path.clone());
+        let orphan_wid = Uuid::new_v4();
+        insert_orphan_claim(&store, orphan_wid);
+
+        assert_eq!(store.prune_non_member_claims(), vec![orphan_wid]);
+        assert!(
+            !path.exists(),
+            "AuthMode::Secret must not write members.json when pruning claims"
+        );
+    }
 }

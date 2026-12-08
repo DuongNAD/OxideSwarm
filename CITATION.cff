@@ -4,8 +4,8 @@ title: "OxideSwarm"
 abstract: "A zero-broker distributed compute grid and cross-platform agent mesh written in Rust that turns machines you own into a compute grid for builds, tests, and coding agents."
 authors:
   - name: "The OxideSwarm Authors"
-version: "0.4.7"
-date-released: "2026-12-02"
+version: "0.4.8"
+date-released: "2026-12-06"
 license:
   - MIT
   - Apache-2.0

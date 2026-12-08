@@ -195,6 +195,9 @@ pub enum Commands {
 
     /// Standalone HTTP rendezvous registry for cross-subnet discovery
     Rendezvous(crate::rendezvous_cmd::RendezvousArgs),
+
+    /// Check for, verify, apply, or roll back OxideSwarm releases (UPD-1, design 0118)
+    Update(crate::update::UpdateArgs),
 }
 
 #[derive(Parser, Debug, Clone)]
@@ -650,6 +653,20 @@ pub struct WorkerArgs {
         help = "Also hand back running tasks when an automatic contributor limit holds the worker (env RUSTY_GRID_HOLD_ENDS_TASKS)"
     )]
     pub hold_ends_tasks: bool,
+
+    #[arg(
+        long,
+        conflicts_with = "no_keep_awake",
+        help = "Keep the machine awake while tasks run on mains power (default on; never on battery; env RUSTY_GRID_KEEP_AWAKE)"
+    )]
+    pub keep_awake: bool,
+
+    #[arg(
+        long,
+        conflicts_with = "keep_awake",
+        help = "Disable keep-awake-while-working so idle sleep is never suppressed during tasks (env RUSTY_GRID_KEEP_AWAKE=false)"
+    )]
+    pub no_keep_awake: bool,
 
     #[arg(
         long,
@@ -1562,6 +1579,7 @@ pub async fn run_cli_with(cli: Cli) -> ExitCode {
         Commands::Rendezvous(args) => {
             crate::rendezvous_cmd::run_rendezvous(args, secret_opts).await
         }
+        Commands::Update(args) => crate::update::run_update(args).await,
     };
     rusty_grid_core::transport::drain_pending_p2p_client_closes().await;
     exit_code

@@ -82,6 +82,21 @@ from other processes. A rerun on an idle machine is welcome and goes next to thi
 
 The 501st blob is the tree manifest. Changing one file sends that file and the new manifest only.
 
+Record: [`results/2026-12-07-macos-arm64-apple-m5.json`](results/2026-12-07-macos-arm64-apple-m5.json). 2026-12-07 (UTC), Apple M5, 10 cores, 32 GiB, macOS (Darwin 27.2.0), AC power (100%, charged), release build of `c137c5c` (`rusty-grid 0.4.8`, clean tree). Loopback, no other build/test agents running (load averages 10.26, 13.84, 10.31 before — decaying from the preceding release build — and 10.68, 13.24, 10.32 after).
+
+| Workers | Throughput, tasks/s (median, range) | p50 ms (median, range) | p99 ms (median, range) | Client floor: calls/s, p50 ms |
+|---|---|---|---|---|
+| 1 | 275.3 (251.1 to 277.8) | 12.2 (12.0 to 12.7) | 17.7 (16.6 to 17.9) | 576.4, 6.1 |
+| 2 | 292.2 (290.1 to 300.7) | 12.4 (12.1 to 12.5) | 18.5 (17.6 to 18.8) | 555.6, 6.4 |
+| 3 | 275.5 (268.5 to 275.9) | 12.1 (11.9 to 12.1) | 18.1 (17.5 to 19.0) | 558.8, 6.3 |
+| 4 | 240.3 (239.2 to 252.5) | 12.2 (12.1 to 12.3) | 17.8 (16.7 to 18.1) | 555.5, 6.3 |
+
+| Upload of the 500-file tree | Wall time, s (median, range) | Blobs sent | Store growth, bytes |
+|---|---|---|---|
+| First | 1.55 (1.52 to 2.67) | 501 of 501 | 16864821 |
+| Same tree again | 0.130 (0.126 to 0.135) | 0 of 501 | 0 |
+| One file changed | 0.129 (0.128 to 0.141) | 2 of 501 | 55102 |
+
 Record: [`results/2026-11-09-windows-amd64-13th-gen-intel-core-i7-1355u.json`](results/2026-11-09-windows-amd64-13th-gen-intel-core-i7-1355u.json). 2026-11-09 (UTC), 13th Gen Intel(R) Core(TM) i7-1355U (10 cores, 12 threads), 16 GiB, Windows 11 Home (10.0.26300), AC power (`Win32_Battery` `BatteryStatus=2`, 100 %), release build of `4181a6d`. Loopback.
 
 | Workers | Throughput, tasks/s (median, range) | p50 ms (median, range) | p99 ms (median, range) | Client floor: calls/s, p50 ms |

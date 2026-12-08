@@ -74,31 +74,78 @@ class ClassifierTests(unittest.TestCase):
         mod = load_ci_changes()
         full_all = '["ubuntu-latest", "macos-latest", "windows-latest"]'
         full_unix = '["ubuntu-latest", "macos-latest"]'
+        pr_workspace = '["ubuntu-latest", "windows-latest"]'
         docs_list = '["ubuntu-latest"]'
 
         self.assertEqual(
             mod.compute_outputs("pull_request", ["docs/README.md", "README.md"]),
-            {"docs_only": "true", "os_all": docs_list, "os_unix": docs_list},
+            {
+                "docs_only": "true",
+                "os_all": docs_list,
+                "os_unix": docs_list,
+                "os_workspace": docs_list,
+                "macos_tier": "none",
+            },
         )
         self.assertEqual(
             mod.compute_outputs("pull_request", ["docs/README.md", "Cargo.toml"]),
-            {"docs_only": "false", "os_all": full_all, "os_unix": full_unix},
+            {
+                "docs_only": "false",
+                "os_all": full_all,
+                "os_unix": full_unix,
+                "os_workspace": pr_workspace,
+                "macos_tier": "pr-reduced",
+            },
         )
         self.assertEqual(
             mod.compute_outputs("pull_request", []),
-            {"docs_only": "false", "os_all": full_all, "os_unix": full_unix},
+            {
+                "docs_only": "false",
+                "os_all": full_all,
+                "os_unix": full_unix,
+                "os_workspace": pr_workspace,
+                "macos_tier": "pr-reduced",
+            },
         )
         self.assertEqual(
             mod.compute_outputs("pull_request", None),
-            {"docs_only": "false", "os_all": full_all, "os_unix": full_unix},
+            {
+                "docs_only": "false",
+                "os_all": full_all,
+                "os_unix": full_unix,
+                "os_workspace": pr_workspace,
+                "macos_tier": "pr-reduced",
+            },
         )
         self.assertEqual(
             mod.compute_outputs("push", ["README.md"]),
-            {"docs_only": "false", "os_all": full_all, "os_unix": full_unix},
+            {
+                "docs_only": "false",
+                "os_all": full_all,
+                "os_unix": full_unix,
+                "os_workspace": full_all,
+                "macos_tier": "full",
+            },
         )
         self.assertEqual(
             mod.compute_outputs("workflow_dispatch", ["docs/BACKLOG.md"]),
-            {"docs_only": "false", "os_all": full_all, "os_unix": full_unix},
+            {
+                "docs_only": "false",
+                "os_all": full_all,
+                "os_unix": full_unix,
+                "os_workspace": full_all,
+                "macos_tier": "full",
+            },
+        )
+        self.assertEqual(
+            mod.compute_outputs("", ["README.md"]),
+            {
+                "docs_only": "false",
+                "os_all": full_all,
+                "os_unix": full_unix,
+                "os_workspace": full_all,
+                "macos_tier": "full",
+            },
         )
 
 
@@ -169,6 +216,8 @@ class GitCliTests(unittest.TestCase):
             self.assertEqual(out_docs["docs_only"], "true")
             self.assertEqual(json.loads(out_docs["os_all"]), ["ubuntu-latest"])
             self.assertEqual(json.loads(out_docs["os_unix"]), ["ubuntu-latest"])
+            self.assertEqual(json.loads(out_docs["os_workspace"]), ["ubuntu-latest"])
+            self.assertEqual(out_docs["macos_tier"], "none")
 
             # Non-PR event on the same merge commit stays fail-closed (full CI)
             out_push, _ = self._run_cli(tmp, "push")
@@ -177,8 +226,13 @@ class GitCliTests(unittest.TestCase):
                 json.loads(out_push["os_all"]),
                 ["ubuntu-latest", "macos-latest", "windows-latest"],
             )
+            self.assertEqual(
+                json.loads(out_push["os_workspace"]),
+                ["ubuntu-latest", "macos-latest", "windows-latest"],
+            )
+            self.assertEqual(out_push["macos_tier"], "full")
 
-            # 2) Mixed code + docs PR merge commit runs full matrix
+            # 2) Mixed code + docs PR merge commit runs Linux/Windows full + reduced macOS tier
             self._git(tmp, "checkout", "-b", "code-pr", "master")
             with open(os.path.join(tmp, "docs", "note.md"), "w", encoding="utf-8") as fh:
                 fh.write("note\n")
@@ -199,32 +253,63 @@ class GitCliTests(unittest.TestCase):
                 json.loads(out_code["os_unix"]),
                 ["ubuntu-latest", "macos-latest"],
             )
+            self.assertEqual(
+                json.loads(out_code["os_workspace"]),
+                ["ubuntu-latest", "windows-latest"],
+            )
+            self.assertEqual(out_code["macos_tier"], "pr-reduced")
 
-            # 3) Single-parent commit without HEAD^2 fails closed to full CI
+            # 3) Single-parent commit without HEAD^2 fails closed (never docs-only)
             with open(os.path.join(tmp, "README.md"), "w", encoding="utf-8") as fh:
                 fh.write("# Amended\n")
             self._git(tmp, "add", "README.md")
             self._git(tmp, "commit", "-m", "direct commit")
             out_single, _ = self._run_cli(tmp, "pull_request")
             self.assertEqual(out_single["docs_only"], "false")
+            self.assertEqual(out_single["macos_tier"], "pr-reduced")
 
 
 class WorkflowContractTests(unittest.TestCase):
     def test_ci_yml_structure_and_pinning(self):
         ci = read_text(CI_YML_PATH)
+        self.assertIn("branches: [master, 'release/*']", ci)
+
         changes = job_block(ci, "changes")
         self.assertIn("runs-on: ubuntu-latest", changes)
         self.assertIn("fetch-depth: 2", changes)
         self.assertIn("scripts/ci_changes.py", changes)
+        self.assertIn("os_workspace: ${{ steps.detect.outputs.os_workspace }}", changes)
+        self.assertIn("macos_tier: ${{ steps.detect.outputs.macos_tier }}", changes)
 
-        for j in ("clippy", "gpu-wgpu", "test", "workspace-test", "agent-bridge"):
+        for j in ("clippy", "test", "agent-bridge"):
             blk = job_block(ci, j)
             self.assertIn("needs: changes", blk, j)
             self.assertIn("os: ${{ fromJson(needs.changes.outputs.os_all) }}", blk, j)
 
+        for j in ("gpu-wgpu", "workspace-test"):
+            blk = job_block(ci, j)
+            self.assertIn("needs: changes", blk, j)
+            self.assertIn("os: ${{ fromJson(needs.changes.outputs.os_workspace) }}", blk, j)
+
+        unit = job_block(ci, "test")
+        self.assertIn("cargo test --workspace --lib --locked", unit)
+        self.assertIn(
+            "if: matrix.os == 'macos-latest' && needs.changes.outputs.macos_tier == 'pr-reduced'",
+            unit,
+        )
+        self.assertIn(
+            "cargo test -p rusty_grid_worker --test test_feat3_os_isolation --locked",
+            unit,
+        )
+        self.assertIn(
+            "if: matrix.os != 'macos-latest' || needs.changes.outputs.macos_tier == 'full'",
+            unit,
+        )
+
         sec5 = job_block(ci, "sec5-hardened-runner")
         self.assertIn("needs: changes", sec5)
         self.assertIn("os: ${{ fromJson(needs.changes.outputs.os_unix) }}", sec5)
+        self.assertIn("cargo test -p rusty_grid_worker --test test_sec5_hardened_runner --locked", sec5)
 
         launcher = job_block(ci, "launcher-scripts")
         self.assertIn("name: launcher scripts (ubuntu-latest)", launcher)

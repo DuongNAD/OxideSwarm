@@ -98,7 +98,7 @@ impl DeviceLimits {
 
     /// Largest dimension whose matrices fit these limits.
     pub fn max_supported_dim(&self) -> u32 {
-        let by_bytes = ((self.max_matrix_bytes / 4) as f64).sqrt().floor() as u64;
+        let by_bytes = (self.max_matrix_bytes / 4).isqrt();
         by_bytes.min(self.max_dim as u64).min(u32::MAX as u64) as u32
     }
 }
@@ -121,11 +121,11 @@ pub fn check_gemm_request(
     }
     let max_dim = limits.max_supported_dim();
     if dim > max_dim {
+        let matrix_bytes = u128::from(dim) * u128::from(dim) * 4;
         return invalid(format!(
             "simulated_matrix_dim {dim} is above what this device accepts (at most {max_dim}: one \
-             {dim}x{dim} f32 matrix is {} bytes, the device allows {} per buffer, and the worker \
+             {dim}x{dim} f32 matrix is {matrix_bytes} bytes, the device allows {} per buffer, and the worker \
              caps the dimension at {})",
-            dim as u64 * dim as u64 * 4,
             limits.max_matrix_bytes,
             limits.max_dim,
         ));
@@ -143,8 +143,8 @@ pub fn check_gemm_request(
             limits.max_workgroup_invocations
         ));
     }
-    let shared_bytes = 2 * invocations * 4;
-    if shared_bytes > limits.max_workgroup_shared_bytes as u64 {
+    let shared_bytes = 2u128 * u128::from(invocations) * 4;
+    if shared_bytes > u128::from(limits.max_workgroup_shared_bytes) {
         return invalid(format!(
             "work_group_size {tile} needs {shared_bytes} bytes of workgroup memory, the device allows {}",
             limits.max_workgroup_shared_bytes
@@ -158,7 +158,17 @@ pub fn check_gemm_request(
             limits.max_workgroups_per_dimension
         ));
     }
-    Ok((dim as usize, tile as usize))
+    let dim_usize = usize::try_from(dim).map_err(|_| {
+        GpuError::InvalidRequest(format!(
+            "simulated_matrix_dim {dim} does not fit on this platform"
+        ))
+    })?;
+    let tile_usize = usize::try_from(tile).map_err(|_| {
+        GpuError::InvalidRequest(format!(
+            "work_group_size {tile} does not fit on this platform"
+        ))
+    })?;
+    Ok((dim_usize, tile_usize))
 }
 
 /// How loudly a [`GpuNotice`] should be shown.
@@ -1019,5 +1029,44 @@ mod tests {
             },
         );
         assert_eq!(fallback.vram_mb, Some(16_303));
+    }
+
+    #[test]
+    fn e5_check_gemm_request_u32_max_dim_returns_error_without_overflow_panic() {
+        let limits = DeviceLimits::simulator();
+        for dim in [1u32 << 31, u32::MAX] {
+            let err = check_gemm_request(dim, 16, &limits)
+                .expect_err("oversized u32 dim must return InvalidRequest, not panic");
+            let msg = err.to_string();
+            let expected_bytes = u128::from(dim) * u128::from(dim) * 4;
+            assert!(
+                msg.contains(&expected_bytes.to_string()),
+                "dim={dim}: expected exact byte count {expected_bytes} in error: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn e5_max_supported_dim_is_exact_without_f64_rounding_overestimate() {
+        // (2^27)^2 - 1 = 2^54 - 1 exceeds f64's 53-bit significand and rounds UP to 2^54 in f64.
+        let just_under_2_pow_27_sq = (((1u64 << 27) * (1u64 << 27)) - 1) * 4;
+        let limits = DeviceLimits {
+            max_dim: u32::MAX,
+            max_matrix_bytes: just_under_2_pow_27_sq,
+            ..DeviceLimits::simulator()
+        };
+        let d = limits.max_supported_dim();
+        assert_eq!(d, (1u32 << 27) - 1);
+        assert!(u128::from(d) * u128::from(d) * 4 <= u128::from(just_under_2_pow_27_sq));
+
+        // u64::MAX / 4 = 2^62 - 1 must floor to 2^31 - 1, not round up to 2^31.
+        let max_bytes = DeviceLimits {
+            max_dim: u32::MAX,
+            max_matrix_bytes: u64::MAX,
+            ..DeviceLimits::simulator()
+        };
+        let d_max = max_bytes.max_supported_dim();
+        assert_eq!(d_max, (1u32 << 31) - 1);
+        assert!(u128::from(d_max) * u128::from(d_max) * 4 <= u128::from(u64::MAX));
     }
 }

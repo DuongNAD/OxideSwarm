@@ -3919,4 +3919,607 @@ mod tests {
         );
         assert_eq!(no_vram.usable_vram_mb(), None);
     }
+
+    #[tokio::test]
+    async fn owner_claims_takeover_guards_reclaim_and_release_helpers() {
+        let registry = WorkerRegistry::new();
+        let addr: SocketAddr = "127.0.0.1:9501".parse().unwrap();
+        let wid_v3 = Uuid::new_v4();
+        let wid_v2 = Uuid::new_v4();
+        let wid_extra = Uuid::new_v4();
+
+        // v3 member A registers wid_v3.
+        let (tx1, _rx1) = mpsc::channel(8);
+        registry
+            .register_session_with_owner(
+                wid_v3,
+                caps("v3-a"),
+                ProtocolCapabilities::empty(),
+                addr,
+                tx1,
+                None,
+                Some("member-a".into()),
+            )
+            .await
+            .unwrap();
+
+        // check_worker_owner allows same owner and unclaimed worker, rejects conflicting owner.
+        registry
+            .check_worker_owner(&wid_v3, Some("member-a"))
+            .await
+            .unwrap();
+        registry
+            .check_worker_owner(&Uuid::new_v4(), Some("member-b"))
+            .await
+            .unwrap();
+        let owner_err = registry
+            .check_worker_owner(&wid_v3, Some("member-b"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(owner_err, GridError::AuthFailed(_)),
+            "{owner_err:?}"
+        );
+        assert!(
+            owner_err.to_string().contains("owned by another peer"),
+            "{owner_err}"
+        );
+
+        // Another v3 member cannot take over wid_v3.
+        let (tx_bad, _rx_bad) = mpsc::channel(8);
+        let takeover_err = registry
+            .register_session_with_owner(
+                wid_v3,
+                caps("v3-b"),
+                ProtocolCapabilities::empty(),
+                addr,
+                tx_bad,
+                None,
+                Some("member-b".into()),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(takeover_err, GridError::AuthFailed(_)),
+            "{takeover_err:?}"
+        );
+
+        // Live v3 worker cannot be reclaimed even by an authenticated v2 peer.
+        let (tx_v2_live, _rx_v2_live) = mpsc::channel(8);
+        let v2_live_err = registry
+            .register_session_with_member_store(
+                wid_v3,
+                caps("v2-try"),
+                ProtocolCapabilities::empty(),
+                addr,
+                tx_v2_live,
+                None,
+                None,
+                true,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(v2_live_err, GridError::AuthFailed(_)),
+            "{v2_live_err:?}"
+        );
+
+        // Once wid_v3 disconnects, unauthenticated v2 still fails, but authenticated v2 can reclaim.
+        assert!(registry.mark_disconnected(&wid_v3).await.unwrap());
+        let (tx_unauth, _rx_unauth) = mpsc::channel(8);
+        assert!(registry
+            .register_session_with_member_store(
+                wid_v3,
+                caps("v2-unauth"),
+                ProtocolCapabilities::empty(),
+                addr,
+                tx_unauth,
+                None,
+                None,
+                false,
+                None,
+            )
+            .await
+            .is_err());
+
+        let (tx_reclaim, _rx_reclaim) = mpsc::channel(8);
+        let reclaimed = registry
+            .register_session_with_member_store(
+                wid_v3,
+                caps("v2-reclaim"),
+                ProtocolCapabilities::empty(),
+                addr,
+                tx_reclaim,
+                None,
+                None,
+                true,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(reclaimed.superseded_session, None);
+
+        // v2-owned worker refuses v3 takeover with the admin release-worker hint.
+        let (tx_v2, _rx_v2) = mpsc::channel(8);
+        registry
+            .register_session_with_owner(
+                wid_v2,
+                caps("v2-node"),
+                ProtocolCapabilities::empty(),
+                addr,
+                tx_v2,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let (tx_v3_try, _rx_v3_try) = mpsc::channel(8);
+        let hint_err = registry
+            .register_session_with_owner(
+                wid_v2,
+                caps("v3-try"),
+                ProtocolCapabilities::empty(),
+                addr,
+                tx_v3_try,
+                None,
+                Some("member-c".into()),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            hint_err
+                .to_string()
+                .contains("oxideswarm members release-worker"),
+            "{hint_err}"
+        );
+
+        // live_worker_ids reflects only Connected/Busy workers.
+        let live = registry.live_worker_ids().await;
+        assert!(live.contains(&wid_v3));
+        assert!(live.contains(&wid_v2));
+        assert!(registry.mark_disconnected(&wid_v2).await.unwrap());
+        let live_after = registry.live_worker_ids().await;
+        assert!(!live_after.contains(&wid_v2));
+
+        // release_worker_owner frees wid_v2 so member-c can register it.
+        registry.release_worker_owner(&wid_v2).await;
+        let (tx_c1, _rx_c1) = mpsc::channel(8);
+        registry
+            .register_session_with_owner(
+                wid_v2,
+                caps("c1"),
+                ProtocolCapabilities::empty(),
+                addr,
+                tx_c1,
+                None,
+                Some("member-c".into()),
+            )
+            .await
+            .unwrap();
+        let (tx_c2, _rx_c2) = mpsc::channel(8);
+        registry
+            .register_session_with_owner(
+                wid_extra,
+                caps("c2"),
+                ProtocolCapabilities::empty(),
+                addr,
+                tx_c2,
+                None,
+                Some("member-c".into()),
+            )
+            .await
+            .unwrap();
+
+        // release_workers_owned_by removes all claims for member-c while preserving wid_v3's owner.
+        let mut released = registry.release_workers_owned_by("member-c").await;
+        released.sort();
+        let mut expected = vec![wid_v2, wid_extra];
+        expected.sort();
+        assert_eq!(released, expected);
+        // wid_v3 is still owned by v2 peer (None) so member-b is still rejected.
+        assert!(registry
+            .check_worker_owner(&wid_v3, Some("member-b"))
+            .await
+            .is_err());
+        // wid_v2's claim was released so member-b passes check_worker_owner.
+        registry
+            .check_worker_owner(&wid_v2, Some("member-b"))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn peer_version_adopted_tasks_session_live_handle_and_result_ack_paths() {
+        let registry = WorkerRegistry::new();
+        let addr: SocketAddr = "127.0.0.1:9502".parse().unwrap();
+        let w_resume = Uuid::new_v4();
+        let w_plain = Uuid::new_v4();
+        let unknown = Uuid::new_v4();
+
+        let (tx_res, mut rx_res) = mpsc::channel(8);
+        let reg_res = registry
+            .register_session(
+                w_resume,
+                caps("resume-worker"),
+                ProtocolCapabilities::SESSION_RESUME,
+                addr,
+                tx_res,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let (tx_plain, mut rx_plain) = mpsc::channel(8);
+        let reg_plain = registry
+            .register_session(
+                w_plain,
+                caps("plain-worker"),
+                ProtocolCapabilities::empty(),
+                addr,
+                tx_plain,
+                None,
+            )
+            .await
+            .unwrap();
+
+        // peer_version_of & set_peer_version honor exact session_id and ignore stale sessions.
+        assert_eq!(
+            registry
+                .peer_version_of(&w_resume, reg_res.session_id)
+                .await,
+            Some(rusty_grid_core::protocol::PROTOCOL_VERSION_CURRENT)
+        );
+        assert_eq!(
+            registry
+                .peer_version_of(&w_resume, reg_res.session_id + 99)
+                .await,
+            None
+        );
+        assert_eq!(registry.peer_version_of(&unknown, 1).await, None);
+        registry
+            .set_peer_version(&w_resume, reg_res.session_id + 99, 9)
+            .await;
+        assert_eq!(
+            registry
+                .peer_version_of(&w_resume, reg_res.session_id)
+                .await,
+            Some(rusty_grid_core::protocol::PROTOCOL_VERSION_CURRENT)
+        );
+        registry
+            .set_peer_version(&w_resume, reg_res.session_id, 9)
+            .await;
+        assert_eq!(
+            registry
+                .peer_version_of(&w_resume, reg_res.session_id)
+                .await,
+            Some(9)
+        );
+
+        // add_adopted_tasks ignores count == 0, unknown worker, and stale session; credits live session.
+        assert!(registry
+            .add_adopted_tasks(&w_resume, reg_res.session_id, 0)
+            .await
+            .is_none());
+        assert!(registry.add_adopted_tasks(&unknown, 1, 2).await.is_none());
+        assert!(registry
+            .add_adopted_tasks(&w_resume, reg_res.session_id + 1, 2)
+            .await
+            .is_none());
+        let adopted_handle = registry
+            .add_adopted_tasks(&w_resume, reg_res.session_id, 3)
+            .await
+            .expect("live session adopts tasks");
+        assert!(adopted_handle.load(Ordering::Acquire));
+        let info = registry.get_worker(w_resume).await.unwrap();
+        assert_eq!(info.active_tasks, 3);
+        assert_eq!(info.status, WorkerStatus::Busy);
+
+        // session_live_handle returns Some(true) while live, Some(false) after disconnect, None for stale.
+        let handle = registry
+            .session_live_handle(&w_resume, reg_res.session_id)
+            .await
+            .unwrap();
+        assert!(handle.load(Ordering::Acquire));
+        assert!(registry
+            .session_live_handle(&w_resume, reg_res.session_id + 1)
+            .await
+            .is_none());
+        assert!(registry.session_live_handle(&unknown, 1).await.is_none());
+
+        // send_result_ack delivers only when connected, SESSION_RESUME negotiated, and session matches.
+        let tid = rusty_grid_core::task::TaskId::new();
+        let ack_id: u64 = 42;
+        registry.send_result_ack(&unknown, None, tid, ack_id).await;
+        registry
+            .send_result_ack(&w_plain, Some(reg_plain.session_id), tid, ack_id)
+            .await;
+        assert!(rx_plain.try_recv().is_err());
+        registry
+            .send_result_ack(&w_resume, Some(reg_res.session_id + 1), tid, ack_id)
+            .await;
+        assert!(rx_res.try_recv().is_err());
+
+        registry
+            .send_result_ack(&w_resume, Some(reg_res.session_id), tid, ack_id)
+            .await;
+        match rx_res.try_recv().unwrap() {
+            MasterMessage::CancelTask { task_id, reason } => {
+                assert_eq!(task_id, tid);
+                assert_eq!(reason.as_deref(), Some("oxs:result-ack:000000000000002a"));
+            }
+            other => panic!("expected CancelTask result ack, got {other:?}"),
+        }
+
+        // After disconnect: add_adopted_tasks returns None, session_live_handle is false, send_result_ack is no-op.
+        assert!(registry.mark_disconnected(&w_resume).await.unwrap());
+        assert!(registry
+            .add_adopted_tasks(&w_resume, reg_res.session_id, 1)
+            .await
+            .is_none());
+        let dead_handle = registry
+            .session_live_handle(&w_resume, reg_res.session_id)
+            .await
+            .unwrap();
+        assert!(!dead_handle.load(Ordering::Acquire));
+        registry
+            .send_result_ack(&w_resume, Some(reg_res.session_id), tid, ack_id)
+            .await;
+        assert!(rx_res.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn send_to_worker_session_and_broadcast_error_and_eviction_paths() {
+        let registry = WorkerRegistry::new();
+        let addr: SocketAddr = "127.0.0.1:9503".parse().unwrap();
+        let w_live = Uuid::new_v4();
+        let w_dead_chan = Uuid::new_v4();
+        let w_disc = Uuid::new_v4();
+        let unknown = Uuid::new_v4();
+
+        let (tx_live, mut rx_live) = mpsc::channel(8);
+        let reg_live = registry
+            .register_session(
+                w_live,
+                caps("live"),
+                ProtocolCapabilities::empty(),
+                addr,
+                tx_live,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let (tx_dead, rx_dead) = mpsc::channel(8);
+        registry
+            .register(w_dead_chan, caps("dead-chan"), addr, tx_dead, None)
+            .await
+            .unwrap();
+        drop(rx_dead);
+
+        let (tx_disc, _rx_disc) = mpsc::channel(8);
+        registry
+            .register(w_disc, caps("disc"), addr, tx_disc, None)
+            .await
+            .unwrap();
+        assert!(registry.mark_disconnected(&w_disc).await.unwrap());
+
+        let ping = MasterMessage::HeartbeatAck { timestamp: 123 };
+
+        // send_to_worker and send_to_worker_session error paths.
+        assert!(matches!(
+            registry.send_to_worker(&unknown, ping.clone()).await,
+            Err(GridError::WorkerNotFound(id)) if id == unknown
+        ));
+        assert!(matches!(
+            registry.send_to_worker(&w_disc, ping.clone()).await,
+            Err(GridError::ConnectionClosed)
+        ));
+        assert!(matches!(
+            registry.send_to_worker(&w_dead_chan, ping.clone()).await,
+            Err(GridError::ConnectionClosed)
+        ));
+        assert!(matches!(
+            registry
+                .send_to_worker_session(&unknown, Some(1), ping.clone())
+                .await,
+            Err(GridError::WorkerNotFound(id)) if id == unknown
+        ));
+        assert!(matches!(
+            registry
+                .send_to_worker_session(&w_live, Some(reg_live.session_id + 1), ping.clone())
+                .await,
+            Err(GridError::ConnectionClosed)
+        ));
+        assert!(matches!(
+            registry
+                .send_to_worker_session(&w_disc, None, ping.clone())
+                .await,
+            Err(GridError::ConnectionClosed)
+        ));
+
+        // Successful session-scoped send.
+        registry
+            .send_to_worker_session(&w_live, Some(reg_live.session_id), ping.clone())
+            .await
+            .unwrap();
+        assert!(matches!(
+            rx_live.try_recv().unwrap(),
+            MasterMessage::HeartbeatAck { timestamp: 123 }
+        ));
+
+        // broadcast sends to live worker, skips disconnected, and auto-unregisters dead channel.
+        let sent = registry.broadcast(ping).await.unwrap();
+        assert_eq!(sent, 1);
+        assert!(matches!(
+            rx_live.try_recv().unwrap(),
+            MasterMessage::HeartbeatAck { timestamp: 123 }
+        ));
+        assert_eq!(
+            registry.get_worker(w_dead_chan).await.unwrap().status,
+            WorkerStatus::Disconnected
+        );
+    }
+
+    #[tokio::test]
+    async fn status_active_counters_snapshots_speed_tags_and_reap_aliases() {
+        assert_eq!(WorkerStatus::Connected.as_str(), "connected");
+        assert_eq!(WorkerStatus::Busy.as_str(), "busy");
+        assert_eq!(WorkerStatus::Disconnected.as_str(), "disconnected");
+
+        let registry = WorkerRegistry::new();
+        let speed_book = crate::speed::new_shared_speed_book();
+        registry.set_speed_book(Arc::clone(&speed_book));
+        let addr: SocketAddr = "127.0.0.1:9504".parse().unwrap();
+
+        let w_gpu = Uuid::new_v4();
+        let w_cpu = Uuid::new_v4();
+        let w_tagged = Uuid::new_v4();
+        let unknown = Uuid::new_v4();
+
+        let (tx1, _rx1) = mpsc::channel(8);
+        let gpu_caps = WorkerCapabilities::new("gpu-box", 8, 16_384, true, false, None);
+        let reg_gpu = registry
+            .register_session(
+                w_gpu,
+                gpu_caps,
+                ProtocolCapabilities::empty(),
+                addr,
+                tx1,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let (tx2, _rx2) = mpsc::channel(8);
+        let cpu_caps = WorkerCapabilities::new("cpu-box", 4, 8_192, false, false, None);
+        registry
+            .register(w_cpu, cpu_caps, addr, tx2, None)
+            .await
+            .unwrap();
+
+        let (tx3, _rx3) = mpsc::channel(8);
+        let pre_tagged_caps = WorkerCapabilities::new("pre-tagged", 4, 8_192, false, false, None)
+            .with_tags(vec!["speed:9.9".to_string()]);
+        registry
+            .register(w_tagged, pre_tagged_caps, addr, tx3, None)
+            .await
+            .unwrap();
+
+        // set_status error, stale-session no-op, disconnect -> false handle, revive -> fresh true handle.
+        assert!(matches!(
+            registry
+                .set_status(&unknown, WorkerStatus::Busy, None)
+                .await,
+            Err(GridError::WorkerNotFound(id)) if id == unknown
+        ));
+        registry
+            .set_status(
+                &w_gpu,
+                WorkerStatus::Disconnected,
+                Some(reg_gpu.session_id + 1),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            registry.get_worker(w_gpu).await.unwrap().status,
+            WorkerStatus::Connected
+        );
+
+        let old_handle = registry
+            .session_live_handle(&w_gpu, reg_gpu.session_id)
+            .await
+            .unwrap();
+        registry
+            .set_status(&w_gpu, WorkerStatus::Disconnected, Some(reg_gpu.session_id))
+            .await
+            .unwrap();
+        assert!(!old_handle.load(Ordering::Acquire));
+        registry
+            .set_status(&w_gpu, WorkerStatus::Connected, Some(reg_gpu.session_id))
+            .await
+            .unwrap();
+        let revived_handle = registry
+            .session_live_handle(&w_gpu, reg_gpu.session_id)
+            .await
+            .unwrap();
+        assert!(revived_handle.load(Ordering::Acquire));
+        assert!(!old_handle.load(Ordering::Acquire));
+
+        // increment_active_tasks / decrement_active_tasks transitions and saturation.
+        assert!(matches!(
+            registry.increment_active_tasks(&unknown).await,
+            Err(GridError::WorkerNotFound(id)) if id == unknown
+        ));
+        assert!(matches!(
+            registry.decrement_active_tasks(&unknown).await,
+            Err(GridError::WorkerNotFound(id)) if id == unknown
+        ));
+        assert_eq!(registry.increment_active_tasks(&w_gpu).await.unwrap(), 1);
+        assert_eq!(
+            registry.get_worker(w_gpu).await.unwrap().status,
+            WorkerStatus::Busy
+        );
+        assert_eq!(registry.list_available_workers().await.len(), 2);
+        assert_eq!(registry.decrement_active_tasks(&w_gpu).await.unwrap(), 0);
+        assert_eq!(
+            registry.get_worker(w_gpu).await.unwrap().status,
+            WorkerStatus::Connected
+        );
+        assert_eq!(registry.decrement_active_tasks(&w_gpu).await.unwrap(), 0);
+
+        // SpeedBook injects speed:<factor> onto connected workers without duplicating pre-existing tags.
+        let key = crate::speed::TaskKey(12345);
+        crate::speed::mutate_shared_speed_book(&speed_book, |sb| {
+            assert!(sb.record_sample(w_gpu, key, 100, 60));
+            assert!(sb.record_sample(w_cpu, key, 200, 60));
+            assert!(sb.record_sample(w_tagged, key, 400, 60));
+        });
+        let all = registry.list_workers().await;
+        assert_eq!(all.len(), 3);
+        let gpu_info = all.iter().find(|w| w.worker_id == w_gpu).unwrap();
+        let cpu_info = all.iter().find(|w| w.worker_id == w_cpu).unwrap();
+        let tagged_info = all.iter().find(|w| w.worker_id == w_tagged).unwrap();
+        assert!(gpu_info.capabilities.tags.iter().any(|t| t == "speed:1.0"));
+        assert!(cpu_info.capabilities.tags.iter().any(|t| t == "speed:2.0"));
+        assert_eq!(
+            tagged_info
+                .capabilities
+                .tags
+                .iter()
+                .filter(|t| t.starts_with("speed:"))
+                .count(),
+            1
+        );
+
+        // Filtering queries, scheduler_snapshot, and counts.
+        assert_eq!(registry.list_active_workers().await.len(), 3);
+        assert_eq!(registry.list_gpu_workers().await.len(), 1);
+        assert_eq!(registry.list_non_gpu_workers().await.len(), 2);
+        assert_eq!(
+            registry
+                .find_eligible_workers(&TaskRequirements::gpu(60))
+                .await
+                .len(),
+            1
+        );
+        assert_eq!(registry.counts().await, (3, 3, 1));
+
+        // Pause hold-back excludes w_cpu from schedulable_workers while keeping it in registered.
+        registry
+            .record_pause_holdback(&w_cpu, None)
+            .await
+            .expect("pause holdback recorded");
+        assert_eq!(registry.list_schedulable_workers().await.len(), 2);
+        let (sched, reg_all, epoch1) = registry.scheduler_snapshot().await;
+        assert_eq!(sched.len(), 2);
+        assert_eq!(reg_all.len(), 3);
+        assert!(epoch1 >= 3);
+
+        // reap_timed_out_workers (alias of reap_stale_workers) reaps silent workers at Duration::ZERO.
+        let reaped = registry.reap_timed_out_workers(Duration::ZERO).await;
+        assert_eq!(reaped.len(), 3);
+        assert_eq!(registry.counts().await, (3, 0, 0));
+        assert!(registry.reap_stale_workers(Duration::ZERO).await.is_empty());
+    }
 }

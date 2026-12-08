@@ -6,9 +6,49 @@ use std::path::Path;
 use crate::matrix::CellStatus;
 
 /// Maximum JUnit XML input size per blob (64 MiB).
-const MAX_JUNIT_XML_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_JUNIT_XML_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum cumulative JUnit XML bytes downloaded across all shards in a single run (128 MiB).
+pub const MAX_TOTAL_JUNIT_XML_BYTES: u64 = 128 * 1024 * 1024;
 /// Maximum XML element nesting depth.
 const MAX_XML_DEPTH: usize = 256;
+
+/// Returns true if `meta` is a symbolic link or (on Windows) any NTFS reparse point
+/// such as a directory junction or mount point.
+pub fn is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Checks whether downloading a JUnit XML blob of `output_size` bytes stays within both
+/// the per-blob limit ([`MAX_JUNIT_XML_BYTES`]) and the cumulative per-run limit
+/// ([`MAX_TOTAL_JUNIT_XML_BYTES`]). Updates `cumulative_bytes` only on success.
+pub fn check_junit_blob_budget(output_size: u64, cumulative_bytes: &mut u64) -> Result<(), String> {
+    if output_size > MAX_JUNIT_XML_BYTES as u64 {
+        return Err(format!(
+            "JUnit XML blob size {output_size} bytes exceeds maximum allowed {MAX_JUNIT_XML_BYTES} bytes"
+        ));
+    }
+    let next = cumulative_bytes
+        .checked_add(output_size)
+        .ok_or_else(|| "cumulative JUnit XML download size overflow".to_string())?;
+    if next > MAX_TOTAL_JUNIT_XML_BYTES {
+        return Err(format!(
+            "cumulative JUnit XML download size {next} bytes exceeds maximum allowed {MAX_TOTAL_JUNIT_XML_BYTES} bytes"
+        ));
+    }
+    *cumulative_bytes = next;
+    Ok(())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum XmlNode {
@@ -796,9 +836,9 @@ pub fn write_junit_atomic(path: &Path, xml: &str) -> Result<(), String> {
         return Err("--junit-out path cannot be empty".to_string());
     }
     if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
+        if is_symlink_or_reparse_point(&meta) {
             return Err(format!(
-                "--junit-out '{}': path is a symbolic link, which is refused",
+                "--junit-out '{}': path is a symbolic link or reparse point, which is refused",
                 path.display()
             ));
         }
@@ -822,9 +862,9 @@ pub fn write_junit_atomic(path: &Path, xml: &str) -> Result<(), String> {
                     Ok(meta) => {
                         let is_macos_root_alias = cfg!(target_os = "macos")
                             && matches!(cur.to_str(), Some("/var" | "/tmp" | "/etc"));
-                        if meta.file_type().is_symlink() && !is_macos_root_alias {
+                        if is_symlink_or_reparse_point(&meta) && !is_macos_root_alias {
                             return Err(format!(
-                                "--junit-out '{}': parent '{}' is a symbolic link, which is refused",
+                                "--junit-out '{}': parent '{}' is a symbolic link or reparse point, which is refused",
                                 path.display(),
                                 cur.display()
                             ));
@@ -863,7 +903,16 @@ pub fn write_junit_atomic(path: &Path, xml: &str) -> Result<(), String> {
         .and_then(|n| n.to_str())
         .ok_or_else(|| format!("--junit-out '{}': invalid file name", path.display()))?;
     let tmp = path.with_file_name(format!(".{name}.{}.tmp", uuid::Uuid::new_v4()));
-    if let Err(e) = std::fs::write(&tmp, xml.as_bytes()) {
+    let write_res = (|| -> std::io::Result<()> {
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(xml.as_bytes())?;
+        f.flush()
+    })();
+    if let Err(e) = write_res {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!(
             "--junit-out '{}': failed writing temp file: {e}",
@@ -878,4 +927,52 @@ pub fn write_junit_atomic(path: &Path, xml: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod e5_junit_tests {
+    use super::*;
+
+    #[test]
+    fn e5_check_junit_blob_budget_enforces_per_blob_and_cumulative_caps() {
+        let mut total = 0u64;
+        // Single blob exceeding 64 MiB is rejected without advancing total.
+        let err = check_junit_blob_budget(MAX_JUNIT_XML_BYTES as u64 + 1, &mut total).unwrap_err();
+        assert!(err.contains("exceeds maximum allowed"), "{err}");
+        assert_eq!(total, 0);
+
+        // Two 64 MiB blobs fit within the 128 MiB cumulative cap.
+        check_junit_blob_budget(MAX_JUNIT_XML_BYTES as u64, &mut total).unwrap();
+        check_junit_blob_budget(MAX_JUNIT_XML_BYTES as u64, &mut total).unwrap();
+        assert_eq!(total, MAX_TOTAL_JUNIT_XML_BYTES);
+
+        // Even 1 more byte exceeds cumulative cap without changing total.
+        let err = check_junit_blob_budget(1, &mut total).unwrap_err();
+        assert!(err.contains("cumulative"), "{err}");
+        assert_eq!(total, MAX_TOTAL_JUNIT_XML_BYTES);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn e5_write_junit_atomic_refuses_windows_junction_parent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let junction = tmp.path().join("junc");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&outside)
+            .status()
+            .expect("invoke mklink /J");
+        assert!(status.success(), "mklink /J should succeed");
+
+        let target = junction.join("report.xml");
+        let err = write_junit_atomic(&target, "<testsuites/>").unwrap_err();
+        assert!(
+            err.contains("symbolic link") || err.contains("reparse"),
+            "junction parent must be refused, got: {err}"
+        );
+        assert!(!outside.join("report.xml").exists());
+    }
 }

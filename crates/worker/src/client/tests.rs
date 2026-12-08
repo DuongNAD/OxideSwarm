@@ -1074,26 +1074,33 @@ fn process_alive(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
-/// Waits for the `Running` progress message of `task_id`.
-async fn wait_running(rx: &mut mpsc::Receiver<WorkerMessage>, task_id: TaskId) {
+/// Waits for the `Running` progress message of every task in `task_ids`, regardless of arrival
+/// order.
+async fn wait_all_running(rx: &mut mpsc::Receiver<WorkerMessage>, task_ids: &[TaskId]) {
+    let mut remaining: std::collections::HashSet<TaskId> = task_ids.iter().copied().collect();
     let deadline = tokio::time::Instant::now() + TEST_WAIT_TIMEOUT;
     let mut seen = Vec::new();
-    loop {
+    while !remaining.is_empty() {
         match tokio::time::timeout_at(deadline, rx.recv()).await {
             Ok(Some(WorkerMessage::TaskProgress {
                 task_id: id,
                 status: TaskStatus::Running,
                 ..
-            })) if id == task_id => return,
+            })) if remaining.remove(&id) => {}
             Ok(Some(msg)) => seen.push(msg.variant_name()),
             Ok(None) => panic!(
-                "worker channel closed while waiting for task {task_id} Running progress (seen: {seen:?})"
+                "worker channel closed while waiting for tasks {remaining:?} Running progress (seen: {seen:?})"
             ),
             Err(_) => panic!(
-                "waited up to {TEST_WAIT_TIMEOUT:?} for task {task_id} to report Running (seen: {seen:?})"
+                "waited up to {TEST_WAIT_TIMEOUT:?} for tasks {remaining:?} to report Running (seen: {seen:?})"
             ),
         }
     }
+}
+
+/// Waits for the `Running` progress message of `task_id`.
+async fn wait_running(rx: &mut mpsc::Receiver<WorkerMessage>, task_id: TaskId) {
+    wait_all_running(rx, &[task_id]).await;
 }
 
 fn test_client(dir: &std::path::Path, cores: usize) -> WorkerClient {
@@ -1209,6 +1216,7 @@ async fn test_cleanup_of_an_old_run_never_removes_the_entry_of_a_newer_one() {
         task_id,
         attempt: 1,
         heartbeat_tracker: Arc::new(HeartbeatTracker::new(Arc::new(AtomicUsize::new(1)))),
+        keep_awake: Arc::new(crate::power::KeepAwakeController::noop(true)),
         active_task_table: Arc::clone(&table),
         runner: None,
         _permit: permit,
@@ -1243,9 +1251,7 @@ async fn test_cancel_all_active_tasks_kills_processes_and_sends_nothing() {
         ids.push(task.id);
         client.handle_assign_task(task, tx.clone()).await;
     }
-    for id in &ids {
-        wait_running(&mut rx, *id).await;
-    }
+    wait_all_running(&mut rx, &ids).await;
     for id in &ids {
         // The `Running` report precedes the spawn of the child by a moment.
         let mut pid = 0;
@@ -4805,6 +4811,7 @@ fn invalid_initial_limits_reset_control_handle_to_defaults() {
         no_tasks_on_metered: Some(true),
         no_gpu_tasks: true,
         hold_ends_tasks: true,
+        keep_awake: false,
     };
     let client = WorkerClient::new(
         WorkerConfig::new("127.0.0.1:0")
@@ -4982,4 +4989,1680 @@ async fn sync_and_evaluate_limits_consumes_cached_cpu_sample_once() {
         3,
         "each new CPU poll must be recorded once"
     );
+}
+
+#[tokio::test]
+async fn bug53_cancel_then_immediate_reassign_waits_for_sandbox_lock_release() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sandbox_base = tmp.path().join("sandboxes");
+    std::fs::create_dir_all(&sandbox_base).expect("create sandbox base");
+
+    let client = WorkerClient::new(
+        WorkerConfig::new("127.0.0.1:0")
+            .with_no_battery(true)
+            .with_no_gpu(true)
+            .with_no_blender(true)
+            .with_no_cuda(true)
+            .with_redirection_portal(false)
+            .with_sandbox_base_dir(sandbox_base.clone()),
+    );
+
+    let task = Task::new(
+        rusty_grid_core::task::TaskSpec::Command {
+            program: if cfg!(windows) { "cmd" } else { "sh" }.into(),
+            args: if cfg!(windows) {
+                vec!["/C".into(), "echo BUG53_OK".into()]
+            } else {
+                vec!["-c".into(), "echo BUG53_OK".into()]
+            },
+            env: Default::default(),
+            working_dir: None,
+            stdin: None,
+        },
+        rusty_grid_core::task::TaskRequirements::default(),
+    );
+    let task_id = task.id;
+
+    // Simulate an active attempt holding a real Sandbox + OS lock file that takes ~120ms to
+    // tear down its child process and drop the sandbox after receiving CancelTask.
+    let sandbox = crate::sandbox::Sandbox::create(&client.runner.config().sandbox_config, task_id)
+        .await
+        .expect("initial sandbox create");
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<String>();
+    let suppress_result = Arc::new(AtomicBool::new(false));
+    let join = tokio::spawn(async move {
+        let _sandbox = sandbox;
+        let _ = cancel_rx.await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        // `_sandbox` drops here, releasing `.locks/<task_id>.lock` and removing `<task_id>`.
+    });
+    let abort_handle = join.abort_handle();
+    client.active_task_table.write().await.insert(
+        task_id,
+        TaskExecutionHandle {
+            task_id,
+            cancel_tx: Some(cancel_tx),
+            abort_handle,
+            child_pid: Arc::new(AtomicU32::new(0)),
+            started_at_epoch_sec: 0,
+            attempt: 1,
+            suppress_result,
+            join: Some(join),
+        },
+    );
+
+    // Master sends CancelTask("Task is no longer assigned to this worker") immediately followed
+    // by re-assigning the same task_id (reproduces the 16:43 reconnect/sleep frame order).
+    client
+        .handle_cancel_task(
+            task_id,
+            Some("Task is no longer assigned to this worker".to_string()),
+        )
+        .await;
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    client.handle_assign_task(task, tx).await;
+
+    let mut final_result = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
+            Ok(Some(WorkerMessage::TaskResult {
+                exit_code,
+                stdout,
+                stderr,
+                error,
+                ..
+            })) => {
+                final_result = Some((exit_code, stdout, stderr, error));
+                break;
+            }
+            Ok(Some(_)) => continue,
+            _ => break,
+        }
+    }
+    let (exit_code, stdout, stderr, error) =
+        final_result.expect("expected TaskResult for re-assigned task");
+    let stdout_s = String::from_utf8_lossy(&stdout.0);
+    let stderr_s = String::from_utf8_lossy(&stderr.0);
+    assert_eq!(
+        exit_code, 0,
+        "BUG-53(a): re-assigned task must wait for cancelled run's sandbox teardown instead of failing with AlreadyExists; stderr={stderr_s:?} err={error:?}"
+    );
+    assert!(
+        stdout_s.contains("BUG53_OK"),
+        "expected BUG53_OK in stdout, got {stdout_s:?}"
+    );
+}
+
+#[tokio::test]
+async fn bug53_stale_assignment_cancel_for_finished_task_does_not_block_reassign() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sandbox_base = tmp.path().join("sandboxes");
+    std::fs::create_dir_all(&sandbox_base).expect("create sandbox base");
+
+    let client = WorkerClient::new(
+        WorkerConfig::new("127.0.0.1:0")
+            .with_no_battery(true)
+            .with_no_gpu(true)
+            .with_no_blender(true)
+            .with_no_cuda(true)
+            .with_redirection_portal(false)
+            .with_sandbox_base_dir(sandbox_base),
+    );
+
+    let task = Task::new(
+        rusty_grid_core::task::TaskSpec::Command {
+            program: if cfg!(windows) { "cmd" } else { "sh" }.into(),
+            args: if cfg!(windows) {
+                vec!["/C".into(), "echo BUG53_STALE_OK".into()]
+            } else {
+                vec!["-c".into(), "echo BUG53_STALE_OK".into()]
+            },
+            env: Default::default(),
+            working_dir: None,
+            stdin: None,
+        },
+        rusty_grid_core::task::TaskRequirements::default(),
+    );
+    let task_id = task.id;
+
+    // A stale-assignment eviction arriving after the previous attempt already exited must NOT
+    // poison `cancelled_unseen` and reject the master's subsequent re-assignment.
+    client
+        .handle_cancel_task(
+            task_id,
+            Some("Task is no longer assigned to this worker".to_string()),
+        )
+        .await;
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    client.handle_assign_task(task, tx).await;
+
+    let mut final_result = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
+            Ok(Some(WorkerMessage::TaskResult {
+                exit_code,
+                stdout,
+                error,
+                ..
+            })) => {
+                final_result = Some((exit_code, stdout, error));
+                break;
+            }
+            Ok(Some(_)) => continue,
+            _ => break,
+        }
+    }
+    let (exit_code, stdout, error) =
+        final_result.expect("expected TaskResult for re-assigned task");
+    let stdout_s = String::from_utf8_lossy(&stdout.0);
+    assert_eq!(
+        exit_code, 0,
+        "BUG-53(a): stale-assignment cancel must not block subsequent AssignTask; err={error:?}"
+    );
+    assert!(
+        stdout_s.contains("BUG53_STALE_OK"),
+        "expected BUG53_STALE_OK in stdout, got {stdout_s:?}"
+    );
+}
+
+#[tokio::test]
+async fn bug53_prestart_sandbox_already_exists_is_retryable_worker_refusal() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sandbox_base = tmp.path().join("sandboxes");
+    std::fs::create_dir_all(&sandbox_base).expect("create sandbox base");
+
+    let cfg = crate::runner::RunnerConfig {
+        sandbox_config: crate::sandbox::SandboxConfig::new(sandbox_base.clone()),
+        ..Default::default()
+    };
+    let runner = crate::runner::TaskRunner::new(
+        Uuid::new_v4(),
+        rusty_grid_core::capabilities::WorkerCapabilities::default(),
+        cfg,
+    );
+
+    let task = Task::new(
+        rusty_grid_core::task::TaskSpec::Command {
+            program: if cfg!(windows) { "cmd" } else { "sh" }.into(),
+            args: if cfg!(windows) {
+                vec!["/C".into(), "echo NEVER_STARTED".into()]
+            } else {
+                vec!["-c".into(), "echo NEVER_STARTED".into()]
+            },
+            env: Default::default(),
+            working_dir: None,
+            stdin: None,
+        },
+        rusty_grid_core::task::TaskRequirements::default(),
+    );
+
+    // Hold the sandbox directory + lock so `Sandbox::create` returns `SandboxError::AlreadyExists`.
+    let _held = crate::sandbox::Sandbox::create(&runner.config().sandbox_config, task.id)
+        .await
+        .expect("hold sandbox");
+
+    let res = runner.execute_task(&task, None, None).await;
+    assert_eq!(
+        res.execution_time_ms, 0,
+        "BUG-53(c): pre-start sandbox refusal must report execution_time_ms=0 so master classifies it as a worker refusal"
+    );
+    assert!(
+        res.stdout.0.is_empty(),
+        "pre-start refusal must have empty stdout"
+    );
+    let err_lower = res.error.as_deref().unwrap_or("").to_ascii_lowercase();
+    assert!(
+        err_lower.contains("rejected by worker"),
+        "BUG-53(c): SandboxError::AlreadyExists must produce a retryable worker refusal, got {:?}",
+        res.error
+    );
+    assert!(
+        rusty_grid_master::is_worker_rejection(&res),
+        "BUG-53(c): master classify_worker_rejection must classify SandboxError::AlreadyExists as retryable worker refusal"
+    );
+}
+
+struct FakeWakeClock {
+    inner: std::sync::Mutex<(std::time::SystemTime, std::time::Instant)>,
+    reads: AtomicUsize,
+    read_notify: tokio::sync::Notify,
+}
+
+impl FakeWakeClock {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: std::sync::Mutex::new((std::time::SystemTime::now(), std::time::Instant::now())),
+            reads: AtomicUsize::new(0),
+            read_notify: tokio::sync::Notify::new(),
+        })
+    }
+
+    fn read_count(&self) -> usize {
+        self.reads.load(Ordering::Acquire)
+    }
+
+    async fn wait_for_reads(&self, min_reads: usize) {
+        while self.reads.load(Ordering::Acquire) < min_reads {
+            let notified = self.read_notify.notified();
+            if self.reads.load(Ordering::Acquire) >= min_reads {
+                break;
+            }
+            notified.await;
+        }
+    }
+
+    fn jump_wall(&self, delta: Duration) {
+        let mut g = self.inner.lock().unwrap();
+        g.0 += delta;
+    }
+}
+
+impl crate::heartbeat::WakeClock for FakeWakeClock {
+    fn now_wall(&self) -> std::time::SystemTime {
+        self.reads.fetch_add(1, Ordering::AcqRel);
+        self.read_notify.notify_waiters();
+        self.inner.lock().unwrap().0
+    }
+
+    fn now_mono(&self) -> std::time::Instant {
+        self.inner.lock().unwrap().1
+    }
+}
+
+#[tokio::test]
+async fn test_pwr2_wake_jump_drops_dead_session_reconnects_immediately_and_records_jump() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let (conn1_reg_tx, conn1_reg_rx) = oneshot::channel::<Uuid>();
+    let (conn2_reg_tx, conn2_reg_rx) = oneshot::channel::<Uuid>();
+    let master_task = tokio::spawn(async move {
+        // Connection 1: accept Register, send RegisterAck(hb=5s -> dead_after=20s), then keep
+        // the TCP socket open and silent (no FIN/RST) like a dead post-sleep link.
+        let (sock1, _) = listener.accept().await.unwrap();
+        let mut t1 = MessageTransport::new(sock1);
+        let wid1 = match t1.recv_msg::<WorkerMessage>().await.unwrap().unwrap() {
+            WorkerMessage::Register { worker_id, .. } => worker_id,
+            other => panic!("expected Register on conn1, got {other:?}"),
+        };
+        t1.send_msg(&MasterMessage::RegisterAck {
+            accepted: true,
+            worker_id: wid1,
+            heartbeat_interval_secs: 5,
+            message: None,
+            protocol_version: PROTOCOL_VERSION_CURRENT,
+            features: ProtocolCapabilities::all_supported(),
+        })
+        .await
+        .unwrap();
+        let _ = conn1_reg_tx.send(wid1);
+
+        // Connection 2: worker must drop the dead socket via PWR-2 WakeDetector and reconnect
+        // immediately despite the 60 s initial backoff configured on the worker.
+        let (sock2, _) = listener.accept().await.unwrap();
+        let mut t2 = MessageTransport::new(sock2);
+        let wid2 = match t2.recv_msg::<WorkerMessage>().await.unwrap().unwrap() {
+            WorkerMessage::Register { worker_id, .. } => worker_id,
+            other => panic!("expected Register on conn2, got {other:?}"),
+        };
+        t2.send_msg(&MasterMessage::RegisterAck {
+            accepted: true,
+            worker_id: wid2,
+            heartbeat_interval_secs: 5,
+            message: None,
+            protocol_version: PROTOCOL_VERSION_CURRENT,
+            features: ProtocolCapabilities::all_supported(),
+        })
+        .await
+        .unwrap();
+        let _ = conn2_reg_tx.send(wid2);
+        // Keep t1 & t2 alive until dropped at end of test.
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        drop((t1, t2));
+    });
+
+    let fake_clock = FakeWakeClock::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut client = WorkerClient::new(
+        WorkerConfig::new(addr.to_string())
+            .with_no_battery(true)
+            .with_no_gpu(true)
+            .with_no_blender(true)
+            .with_no_cuda(true)
+            .with_redirection_portal(false)
+            .with_sandbox_base_dir(tmp.path().join("sb"))
+            .with_session_resume_grace_cap(Some(Duration::ZERO))
+            .with_wake_clock(Some(
+                Arc::clone(&fake_clock) as Arc<dyn crate::heartbeat::WakeClock>
+            )),
+    );
+    // 60 s backoff proves wake reconnect bypassed exponential backoff structurally.
+    client.set_backoff_config(BackoffConfig::new(
+        Duration::from_secs(60),
+        Duration::from_secs(60),
+        2.0,
+        0.0,
+    ));
+    let expected_wid = client.worker_id();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let worker_task = tokio::spawn(async move {
+        let res = client.run(shutdown_rx).await;
+        (res, client.last_wake_jump())
+    });
+
+    let wid1 = tokio::time::timeout(TEST_WAIT_TIMEOUT, conn1_reg_rx)
+        .await
+        .expect("conn1 Register")
+        .unwrap();
+    assert_eq!(wid1, expected_wid);
+    tokio::time::timeout(TEST_WAIT_TIMEOUT, fake_clock.wait_for_reads(1))
+        .await
+        .expect("WakeDetector anchored on conn1");
+
+    // Simulate 25 s system sleep (wall advances 25 s, monotonic stays frozen; > 2 * 5 s = 10 s).
+    fake_clock.jump_wall(Duration::from_secs(25));
+
+    // Must reconnect strictly before dead_after (20 s) and backoff (60 s).
+    let wid2 = tokio::time::timeout(Duration::from_secs(15), conn2_reg_rx)
+        .await
+        .expect("PWR-2 must drop dead session and reconnect immediately without waiting for dead_after or 60 s backoff")
+        .unwrap();
+    assert_eq!(wid2, expected_wid);
+    // Wait until conn2 finishes `perform_handshake` (recording the wake jump) and enters
+    // `run_session` (which calls `WakeDetector::new` -> one more clock read).
+    let reads_before_conn2_session = fake_clock.read_count();
+    tokio::time::timeout(
+        TEST_WAIT_TIMEOUT,
+        fake_clock.wait_for_reads(reads_before_conn2_session + 1),
+    )
+    .await
+    .expect("conn2 entered run_session after RegisterAck");
+
+    let _ = shutdown_tx.send(true);
+    let (run_res, last_jump) = tokio::time::timeout(TEST_WAIT_TIMEOUT, worker_task)
+        .await
+        .expect("worker shutdown")
+        .unwrap();
+    assert!(run_res.is_ok(), "worker run ended with error: {run_res:?}");
+    assert_eq!(
+        last_jump,
+        Some(Duration::from_secs(25)),
+        "next Register must record the detected 25 s wake jump"
+    );
+    master_task.abort();
+}
+
+#[tokio::test]
+async fn test_pwr2_wake_jump_subtracts_sleep_from_session_resume_grace() {
+    // Subcase A (short sleep = 6s < 19s grace): running task is preserved in ResumeSession.
+    // Subcase B (long sleep = 120s > 19s grace): stale task is cancelled before ResumeSession.
+    for (jump_secs, expect_task_preserved) in [(6u64, true), (120u64, false)] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (conn1_ready_tx, conn1_ready_rx) = oneshot::channel::<()>();
+        let (conn2_resume_tx, conn2_resume_rx) = oneshot::channel::<Vec<TaskId>>();
+        let master_task = tokio::spawn(async move {
+            // heartbeat=2s (dead_after=8s, 2*hb=4s); session-resume=30 -> grace = 30 - 8 - 3 = 19s.
+            let sr = master_features::session_resume_feature(30);
+            let ack_msg = Some(master_features::announcement(&[sr.as_str()]));
+            let (sock1, _) = listener.accept().await.unwrap();
+            let mut t1 = MessageTransport::new(sock1);
+            let wid = match t1.recv_msg::<WorkerMessage>().await.unwrap().unwrap() {
+                WorkerMessage::Register { worker_id, .. } => worker_id,
+                other => panic!("expected Register on conn1, got {other:?}"),
+            };
+            t1.send_msg(&MasterMessage::RegisterAck {
+                accepted: true,
+                worker_id: wid,
+                heartbeat_interval_secs: 2,
+                message: ack_msg.clone(),
+                protocol_version: PROTOCOL_VERSION_CURRENT,
+                features: ProtocolCapabilities::all_supported(),
+            })
+            .await
+            .unwrap();
+            match t1.recv_msg::<WorkerMessage>().await.unwrap().unwrap() {
+                WorkerMessage::ResumeSession { .. } => {}
+                other => panic!("expected ResumeSession on conn1, got {other:?}"),
+            }
+            let _ = conn1_ready_tx.send(());
+
+            // Connection 2 after wake jump: read Register + ResumeSession.
+            let (sock2, _) = listener.accept().await.unwrap();
+            let mut t2 = MessageTransport::new(sock2);
+            let _ = t2.recv_msg::<WorkerMessage>().await.unwrap().unwrap();
+            t2.send_msg(&MasterMessage::RegisterAck {
+                accepted: true,
+                worker_id: wid,
+                heartbeat_interval_secs: 2,
+                message: ack_msg,
+                protocol_version: PROTOCOL_VERSION_CURRENT,
+                features: ProtocolCapabilities::all_supported(),
+            })
+            .await
+            .unwrap();
+            let running = match t2.recv_msg::<WorkerMessage>().await.unwrap().unwrap() {
+                WorkerMessage::ResumeSession { running, .. } => running,
+                other => panic!("expected ResumeSession on conn2, got {other:?}"),
+            };
+            let _ = conn2_resume_tx.send(running);
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            drop((t1, t2));
+        });
+
+        let fake_clock = FakeWakeClock::new();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut client = WorkerClient::new(
+            WorkerConfig::new(addr.to_string())
+                .with_no_battery(true)
+                .with_no_gpu(true)
+                .with_no_blender(true)
+                .with_no_cuda(true)
+                .with_redirection_portal(false)
+                .with_sandbox_base_dir(tmp.path().join("sb"))
+                .with_wake_clock(Some(
+                    Arc::clone(&fake_clock) as Arc<dyn crate::heartbeat::WakeClock>
+                )),
+        );
+        client.set_backoff_config(BackoffConfig::new(
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            2.0,
+            0.0,
+        ));
+        let active_table = Arc::clone(client.active_task_table());
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let worker_task = tokio::spawn(async move { client.run(shutdown_rx).await });
+
+        tokio::time::timeout(TEST_WAIT_TIMEOUT, conn1_ready_rx)
+            .await
+            .expect("conn1 ready")
+            .unwrap();
+        tokio::time::timeout(TEST_WAIT_TIMEOUT, fake_clock.wait_for_reads(1))
+            .await
+            .expect("WakeDetector anchored on conn1");
+
+        // Register a mock running task before simulating sleep.
+        let tid = TaskId::new();
+        let (cancel_tx, cancel_rx) = oneshot::channel::<String>();
+        let join = tokio::spawn(async move {
+            let _ = cancel_rx.await;
+        });
+        let abort_handle = join.abort_handle();
+        active_table.write().await.insert(
+            tid,
+            TaskExecutionHandle {
+                task_id: tid,
+                cancel_tx: Some(cancel_tx),
+                abort_handle,
+                child_pid: Arc::new(AtomicU32::new(0)),
+                started_at_epoch_sec: 0,
+                attempt: 1,
+                suppress_result: Arc::new(AtomicBool::new(false)),
+                join: Some(join),
+            },
+        );
+
+        fake_clock.jump_wall(Duration::from_secs(jump_secs));
+
+        let resumed = tokio::time::timeout(Duration::from_secs(15), conn2_resume_rx)
+            .await
+            .expect("conn2 ResumeSession")
+            .unwrap();
+        if expect_task_preserved {
+            assert_eq!(
+                resumed,
+                vec![tid],
+                "short sleep ({jump_secs}s < 19s grace) must keep running task for ResumeSession"
+            );
+        } else {
+            assert!(
+                resumed.is_empty(),
+                "long sleep ({jump_secs}s > 19s grace) must cancel stale task before reconnect, got {resumed:?}"
+            );
+        }
+
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(TEST_WAIT_TIMEOUT, worker_task).await;
+        master_task.abort();
+    }
+}
+
+/// Transparent TCP proxy that counts worker connections and records every
+/// `WorkerMessage::Checkpoint` / `WorkerMessage::Disconnecting` frame sent by the worker
+/// (`PWR-3` tests).
+struct Pwr3SnoopProxy {
+    addr: std::net::SocketAddr,
+    accepts: Arc<std::sync::atomic::AtomicUsize>,
+    disconnects: Arc<std::sync::Mutex<Vec<(Uuid, String)>>>,
+    frame_order: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    task: JoinHandle<()>,
+}
+
+impl Pwr3SnoopProxy {
+    async fn start(master_addr: std::net::SocketAddr) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let disconnects: Arc<std::sync::Mutex<Vec<(Uuid, String)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let frame_order: Arc<std::sync::Mutex<Vec<&'static str>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let accepts_bg = Arc::clone(&accepts);
+        let disconnects_bg = Arc::clone(&disconnects);
+        let frame_order_bg = Arc::clone(&frame_order);
+
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((worker_stream, _)) = listener.accept().await else {
+                    break;
+                };
+                accepts_bg.fetch_add(1, Ordering::AcqRel);
+                let disconnects_conn = Arc::clone(&disconnects_bg);
+                let frame_order_conn = Arc::clone(&frame_order_bg);
+                tokio::spawn(async move {
+                    let Ok(master_stream) = TcpStream::connect(master_addr).await else {
+                        return;
+                    };
+                    let (mut w_writer, mut w_reader) = MessageTransport::new(worker_stream).split();
+                    let (mut m_writer, mut m_reader) = MessageTransport::new(master_stream).split();
+
+                    let m_to_w = tokio::spawn(async move {
+                        while let Ok(Some(msg)) = m_reader.recv_msg::<MasterMessage>().await {
+                            if w_writer.send_msg(&msg).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+
+                    while let Ok(Some(msg)) = w_reader.recv_msg::<WorkerMessage>().await {
+                        match &msg {
+                            WorkerMessage::Checkpoint { .. } => {
+                                frame_order_conn
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .push("checkpoint");
+                            }
+                            WorkerMessage::Disconnecting { worker_id, reason } => {
+                                disconnects_conn
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .push((*worker_id, reason.clone()));
+                                frame_order_conn
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .push("disconnecting");
+                            }
+                            _ => {}
+                        }
+                        if m_writer.send_msg(&msg).await.is_err() {
+                            break;
+                        }
+                    }
+                    m_to_w.abort();
+                });
+            }
+        });
+
+        Self {
+            addr,
+            accepts,
+            disconnects,
+            frame_order,
+            task,
+        }
+    }
+
+    fn accept_count(&self) -> usize {
+        self.accepts.load(Ordering::Acquire)
+    }
+
+    fn disconnects(&self) -> Vec<(Uuid, String)> {
+        self.disconnects
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn frame_order(&self) -> Vec<&'static str> {
+        self.frame_order
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+fn pwr3_worker_is_online(workers: &[rusty_grid_master::WorkerInfo], id: Uuid) -> bool {
+    workers.iter().any(|i| {
+        i.worker_id == id && !matches!(i.status, rusty_grid_master::WorkerStatus::Disconnected)
+    })
+}
+
+impl Drop for Pwr3SnoopProxy {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[tokio::test]
+async fn pwr3_will_sleep_drains_task_sends_disconnecting_requeues_and_reconnects_on_wake() {
+    use rusty_grid_master::reaper::ReaperConfig;
+    use rusty_grid_master::scheduler::SchedulerConfig;
+    use rusty_grid_master::server::{MasterServer, ServerConfig, DEFAULT_MASTER_MAX_BATCH_SIZE};
+
+    // Long heartbeat (30 s) and reaper timeout (60 s) prove that immediate requeuing comes
+    // from `WorkerMessage::Disconnecting { reason: "system sleep" }`, not heartbeat expiry.
+    let master = MasterServer::spawn_with_config(
+        ServerConfig::new("127.0.0.1:0".parse().unwrap()).with_heartbeat_interval(30),
+        SchedulerConfig::default()
+            .with_max_batch_size(DEFAULT_MASTER_MAX_BATCH_SIZE)
+            .without_host_cpu_backpressure(),
+        ReaperConfig {
+            scan_interval: Duration::from_secs(30),
+            timeout: Duration::from_secs(60),
+            stale_worker_timeout: Some(Duration::from_secs(60)),
+            ..ReaperConfig::default()
+        },
+    )
+    .await
+    .expect("spawn master");
+
+    let proxy_a = Pwr3SnoopProxy::start(master.server_addr()).await;
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+
+    let (power_tx, power_rx) = mpsc::channel(8);
+    let mut worker_a = WorkerClient::new(
+        WorkerConfig::new(proxy_a.addr.to_string())
+            .with_name("pwr3-worker-a")
+            .with_cores(1)
+            .with_sandbox_base_dir(dir_a.path())
+            .with_redirection_portal(false)
+            .with_no_battery(true)
+            .with_no_gpu(true)
+            .with_no_blender(true)
+            .with_no_cuda(true)
+            .with_os_power_monitor(false)
+            .with_tags(vec!["role:sleep-target".into()]),
+    )
+    .with_test_sleep_multiplier(100)
+    .with_power_events(power_rx);
+    worker_a.set_backoff_config(BackoffConfig {
+        initial: Duration::from_secs(30),
+        max: Duration::from_secs(30),
+        factor: 1.0,
+        jitter_ratio: 0.0,
+    });
+    let worker_a_id = worker_a.worker_id();
+    let worker_a_active = worker_a.active_tasks_counter();
+
+    let (stop_a_tx, stop_a_rx) = watch::channel(false);
+    let handle_a = tokio::spawn(async move { worker_a.run(stop_a_rx).await });
+
+    // Wait for Worker A to register alone so the long task lands on Worker A first.
+    let deadline = tokio::time::Instant::now() + TEST_WAIT_TIMEOUT;
+    loop {
+        if master
+            .list_workers()
+            .await
+            .is_ok_and(|w| pwr3_worker_is_online(&w, worker_a_id))
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "worker A did not register"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // 100 ms * 100 multiplier = 10 s on Worker A, 100 ms on Worker B.
+    let task = Task::new(
+        rusty_grid_core::task::TaskSpec::BuiltinTest {
+            test_name: "sleep".into(),
+            iterations: 1,
+            duration_ms: 100,
+            should_fail: false,
+            require_gpu: false,
+        },
+        TaskRequirements::generic(1, 30),
+    );
+    let task_id = master.submit_task(task).await.expect("submit task");
+
+    // Wait until Worker A is actively executing the task.
+    let start_deadline = tokio::time::Instant::now() + TEST_WAIT_TIMEOUT;
+    while worker_a_active.load(Ordering::Acquire) == 0 {
+        assert!(
+            tokio::time::Instant::now() < start_deadline,
+            "worker A never started executing task"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // Now bring Worker B online so the Master can immediately re-dispatch the evacuated task.
+    let mut worker_b = WorkerClient::new(
+        WorkerConfig::new(master.server_addr().to_string())
+            .with_name("pwr3-worker-b")
+            .with_cores(1)
+            .with_sandbox_base_dir(dir_b.path())
+            .with_redirection_portal(false)
+            .with_no_battery(true)
+            .with_no_gpu(true)
+            .with_no_blender(true)
+            .with_no_cuda(true)
+            .with_os_power_monitor(false),
+    );
+    let worker_b_id = worker_b.worker_id();
+    let (stop_b_tx, stop_b_rx) = watch::channel(false);
+    let handle_b = tokio::spawn(async move { worker_b.run(stop_b_rx).await });
+
+    let b_deadline = tokio::time::Instant::now() + TEST_WAIT_TIMEOUT;
+    loop {
+        if master
+            .list_workers()
+            .await
+            .is_ok_and(|w| pwr3_worker_is_online(&w, worker_b_id))
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < b_deadline,
+            "worker B did not register"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Deliver synthetic pre-sleep notification to Worker A.
+    let (ack, waiter) = crate::power::PowerAckGuard::pair();
+    power_tx
+        .send(crate::power::SystemPowerEvent::WillSleep { ack: Some(ack) })
+        .await
+        .unwrap();
+
+    // `PowerAckGuard` must be dropped within `PRESLEEP_ACK_HARD_DEADLINE` (3 s).
+    let ack_deadline = tokio::time::Instant::now() + crate::power::PRESLEEP_ACK_HARD_DEADLINE;
+    while !waiter.is_acknowledged() {
+        assert!(
+            tokio::time::Instant::now() < ack_deadline,
+            "WillSleep PowerAckGuard was not dropped within PRESLEEP_ACK_HARD_DEADLINE"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        worker_a_active.load(Ordering::Acquire),
+        0,
+        "Worker A must have drained active tasks before acknowledging sleep"
+    );
+
+    // Wire-level verification: `WorkerMessage::Disconnecting { reason: "system sleep" }` sent.
+    assert_eq!(
+        proxy_a.disconnects(),
+        vec![(
+            worker_a_id,
+            crate::power::SYSTEM_SLEEP_DISCONNECT_REASON.to_string()
+        )],
+        "Worker A must send Disconnecting {{ reason: \"system sleep\" }} before closing"
+    );
+
+    // Master must requeue onto Worker B immediately (well before 30 s heartbeat / 60 s reaper).
+    let result = master
+        .wait_task(task_id, Some(Duration::from_secs(10)))
+        .await
+        .expect("requeued task should finish on Worker B immediately");
+    assert_eq!(result.exit_code, 0, "requeued task failed: {result:?}");
+    assert_eq!(
+        result.worker_id, worker_b_id,
+        "requeued task should have completed on Worker B"
+    );
+
+    // While host is asleep, Worker A must NOT spin reconnect attempts.
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert_eq!(
+        proxy_a.accept_count(),
+        1,
+        "Worker A must pause reconnects while host_sleeping is true"
+    );
+    assert!(
+        !pwr3_worker_is_online(&master.list_workers().await.unwrap(), worker_a_id),
+        "Worker A should remain offline while host is asleep"
+    );
+
+    // Deliver `DidWake` -> Worker A must reconnect immediately (ignoring 30 s backoff) with same UUID.
+    power_tx
+        .send(crate::power::SystemPowerEvent::DidWake)
+        .await
+        .unwrap();
+
+    let rejoin_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if master
+            .list_workers()
+            .await
+            .is_ok_and(|w| pwr3_worker_is_online(&w, worker_a_id))
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < rejoin_deadline,
+            "Worker A did not reconnect promptly after DidWake (backoff reset failed?)"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(proxy_a.accept_count(), 2);
+
+    // Shut down Worker B so the post-wake task can ONLY execute on reconnected Worker A.
+    let _ = stop_b_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), handle_b).await;
+    let b_down_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while master
+        .list_workers()
+        .await
+        .is_ok_and(|w| pwr3_worker_is_online(&w, worker_b_id))
+    {
+        assert!(
+            tokio::time::Instant::now() < b_down_deadline,
+            "Worker B did not disconnect before post-wake task"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Verify Worker A executes a post-wake task with its preserved worker UUID.
+    let post_task = Task::new(
+        rusty_grid_core::task::TaskSpec::BuiltinTest {
+            test_name: "sleep".into(),
+            iterations: 1,
+            duration_ms: 1,
+            should_fail: false,
+            require_gpu: false,
+        },
+        TaskRequirements::generic(1, 30),
+    );
+    let post_id = master.submit_task(post_task).await.unwrap();
+    let post_res = master
+        .wait_task(post_id, Some(Duration::from_secs(10)))
+        .await
+        .expect("post-wake task should finish on Worker A");
+    assert_eq!(post_res.exit_code, 0);
+    assert_eq!(post_res.worker_id, worker_a_id);
+
+    let _ = stop_a_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), handle_a).await;
+    let _ = master.shutdown();
+}
+
+#[tokio::test]
+async fn pwr3_will_sleep_then_sleep_cancelled_reconnects_immediately() {
+    use rusty_grid_master::reaper::ReaperConfig;
+    use rusty_grid_master::scheduler::SchedulerConfig;
+    use rusty_grid_master::server::{MasterServer, ServerConfig, DEFAULT_MASTER_MAX_BATCH_SIZE};
+
+    let master = MasterServer::spawn_with_config(
+        ServerConfig::new("127.0.0.1:0".parse().unwrap()).with_heartbeat_interval(30),
+        SchedulerConfig::default()
+            .with_max_batch_size(DEFAULT_MASTER_MAX_BATCH_SIZE)
+            .without_host_cpu_backpressure(),
+        ReaperConfig::default(),
+    )
+    .await
+    .expect("spawn master");
+
+    let proxy = Pwr3SnoopProxy::start(master.server_addr()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (power_tx, power_rx) = mpsc::channel(8);
+
+    let mut worker = WorkerClient::new(
+        WorkerConfig::new(proxy.addr.to_string())
+            .with_name("pwr3-cancel-worker")
+            .with_cores(1)
+            .with_sandbox_base_dir(dir.path())
+            .with_redirection_portal(false)
+            .with_no_battery(true)
+            .with_no_gpu(true)
+            .with_no_blender(true)
+            .with_no_cuda(true)
+            .with_os_power_monitor(false),
+    )
+    .with_power_events(power_rx);
+    worker.set_backoff_config(BackoffConfig {
+        initial: Duration::from_secs(30),
+        max: Duration::from_secs(30),
+        factor: 1.0,
+        jitter_ratio: 0.0,
+    });
+    let worker_id = worker.worker_id();
+    let control = worker.control_handle();
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let handle = tokio::spawn(async move { worker.run(stop_rx).await });
+
+    // Wait for BOTH master registration AND worker-side `set_connected(true)` (strictly after
+    // `HandshakeSelect` exits) so `DidWake` is delivered to `run_session` rather than swallowed
+    // during handshake (TEST-113 diagnosis by agent-mac-ag).
+    let reg_deadline = tokio::time::Instant::now() + TEST_WAIT_TIMEOUT;
+    while !master
+        .list_workers()
+        .await
+        .is_ok_and(|w| pwr3_worker_is_online(&w, worker_id))
+        || control.snapshot().connected != Some(true)
+    {
+        assert!(tokio::time::Instant::now() < reg_deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let (ack, waiter) = crate::power::PowerAckGuard::pair();
+    power_tx
+        .send(crate::power::SystemPowerEvent::WillSleep { ack: Some(ack) })
+        .await
+        .unwrap();
+
+    let ack_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !waiter.is_acknowledged() {
+        assert!(tokio::time::Instant::now() < ack_deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Cancel sleep -> worker must reconnect immediately without waiting for the 30 s backoff.
+    power_tx
+        .send(crate::power::SystemPowerEvent::SleepCancelled)
+        .await
+        .unwrap();
+
+    let rejoin_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while proxy.accept_count() < 2
+        || !master
+            .list_workers()
+            .await
+            .is_ok_and(|w| pwr3_worker_is_online(&w, worker_id))
+    {
+        assert!(
+            tokio::time::Instant::now() < rejoin_deadline,
+            "worker did not reconnect immediately on SleepCancelled"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let _ = stop_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+    let _ = master.shutdown();
+}
+
+#[tokio::test]
+async fn pwr3_did_wake_while_connected_drops_stale_session_and_reconnects_immediately() {
+    use rusty_grid_master::reaper::ReaperConfig;
+    use rusty_grid_master::scheduler::SchedulerConfig;
+    use rusty_grid_master::server::{MasterServer, ServerConfig, DEFAULT_MASTER_MAX_BATCH_SIZE};
+
+    let master = MasterServer::spawn_with_config(
+        ServerConfig::new("127.0.0.1:0".parse().unwrap()).with_heartbeat_interval(30),
+        SchedulerConfig::default()
+            .with_max_batch_size(DEFAULT_MASTER_MAX_BATCH_SIZE)
+            .without_host_cpu_backpressure(),
+        ReaperConfig::default(),
+    )
+    .await
+    .expect("spawn master");
+
+    let proxy = Pwr3SnoopProxy::start(master.server_addr()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (power_tx, power_rx) = mpsc::channel(8);
+
+    let mut worker = WorkerClient::new(
+        WorkerConfig::new(proxy.addr.to_string())
+            .with_name("pwr3-stale-wake-worker")
+            .with_cores(1)
+            .with_sandbox_base_dir(dir.path())
+            .with_redirection_portal(false)
+            .with_no_battery(true)
+            .with_no_gpu(true)
+            .with_no_blender(true)
+            .with_no_cuda(true)
+            .with_os_power_monitor(false),
+    )
+    .with_power_events(power_rx);
+    worker.set_backoff_config(BackoffConfig {
+        initial: Duration::from_secs(30),
+        max: Duration::from_secs(30),
+        factor: 1.0,
+        jitter_ratio: 0.0,
+    });
+    let worker_id = worker.worker_id();
+    let control = worker.control_handle();
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let handle = tokio::spawn(async move { worker.run(stop_rx).await });
+
+    // Wait for BOTH master registration AND worker-side `set_connected(true)` (strictly after
+    // `HandshakeSelect` exits) so `DidWake` is delivered to `run_session` rather than swallowed
+    // during handshake (TEST-113 diagnosis by agent-mac-ag).
+    let reg_deadline = tokio::time::Instant::now() + TEST_WAIT_TIMEOUT;
+    while !master
+        .list_workers()
+        .await
+        .is_ok_and(|w| pwr3_worker_is_online(&w, worker_id))
+        || control.snapshot().connected != Some(true)
+    {
+        assert!(tokio::time::Instant::now() < reg_deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(proxy.accept_count(), 1);
+
+    // Deliver `DidWake` without a preceding `WillSleep` -> drops stale session & reconnects immediately.
+    power_tx
+        .send(crate::power::SystemPowerEvent::DidWake)
+        .await
+        .unwrap();
+
+    // 15 s stays well below the 30 s backoff (proving immediate wake reconnect) while absorbing
+    // busy CI runner scheduling jitter.
+    let rejoin_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while proxy.accept_count() < 2
+        || !master
+            .list_workers()
+            .await
+            .is_ok_and(|w| pwr3_worker_is_online(&w, worker_id))
+    {
+        assert!(
+            tokio::time::Instant::now() < rejoin_deadline,
+            "worker did not drop stale session and reconnect immediately on DidWake"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let _ = stop_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+    let _ = master.shutdown();
+}
+
+#[tokio::test]
+async fn pwr3_will_sleep_safety_timeout_resumes_when_wake_notice_omitted() {
+    use rusty_grid_master::reaper::ReaperConfig;
+    use rusty_grid_master::scheduler::SchedulerConfig;
+    use rusty_grid_master::server::{MasterServer, ServerConfig, DEFAULT_MASTER_MAX_BATCH_SIZE};
+
+    let master = MasterServer::spawn_with_config(
+        ServerConfig::new("127.0.0.1:0".parse().unwrap()).with_heartbeat_interval(30),
+        SchedulerConfig::default()
+            .with_max_batch_size(DEFAULT_MASTER_MAX_BATCH_SIZE)
+            .without_host_cpu_backpressure(),
+        ReaperConfig::default(),
+    )
+    .await
+    .expect("spawn master");
+
+    let proxy = Pwr3SnoopProxy::start(master.server_addr()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (power_tx, power_rx) = mpsc::channel(8);
+
+    let mut worker = WorkerClient::new(
+        WorkerConfig::new(proxy.addr.to_string())
+            .with_name("pwr3-safety-timeout-worker")
+            .with_cores(1)
+            .with_sandbox_base_dir(dir.path())
+            .with_redirection_portal(false)
+            .with_no_battery(true)
+            .with_no_gpu(true)
+            .with_no_blender(true)
+            .with_no_cuda(true)
+            .with_os_power_monitor(false),
+    )
+    .with_power_events(power_rx)
+    .with_sleep_wait_safety_timeout(Duration::from_millis(250));
+    worker.set_backoff_config(BackoffConfig {
+        initial: Duration::from_secs(30),
+        max: Duration::from_secs(30),
+        factor: 1.0,
+        jitter_ratio: 0.0,
+    });
+    let worker_id = worker.worker_id();
+    let control = worker.control_handle();
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let handle = tokio::spawn(async move { worker.run(stop_rx).await });
+
+    // Wait for BOTH master registration AND worker-side `set_connected(true)` (strictly after
+    // `HandshakeSelect` exits) so `DidWake` is delivered to `run_session` rather than swallowed
+    // during handshake (TEST-113 diagnosis by agent-mac-ag).
+    let reg_deadline = tokio::time::Instant::now() + TEST_WAIT_TIMEOUT;
+    while !master
+        .list_workers()
+        .await
+        .is_ok_and(|w| pwr3_worker_is_online(&w, worker_id))
+        || control.snapshot().connected != Some(true)
+    {
+        assert!(tokio::time::Instant::now() < reg_deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let (ack, waiter) = crate::power::PowerAckGuard::pair();
+    power_tx
+        .send(crate::power::SystemPowerEvent::WillSleep { ack: Some(ack) })
+        .await
+        .unwrap();
+
+    let ack_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !waiter.is_acknowledged() {
+        assert!(tokio::time::Instant::now() < ack_deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Never send `DidWake`; safety timeout (250 ms) must resume reconnects automatically
+    // (15 s stays well below the 30 s backoff while absorbing busy CI runner scheduling jitter).
+    let rejoin_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while proxy.accept_count() < 2
+        || !master
+            .list_workers()
+            .await
+            .is_ok_and(|w| pwr3_worker_is_online(&w, worker_id))
+    {
+        assert!(
+            tokio::time::Instant::now() < rejoin_deadline,
+            "worker did not resume after sleep_wait_safety_timeout elapsed"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let _ = stop_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+    let _ = master.shutdown();
+}
+
+#[tokio::test]
+async fn pwr3_will_sleep_and_did_wake_during_backoff_pauses_then_reconnects_immediately() {
+    use rusty_grid_master::reaper::ReaperConfig;
+    use rusty_grid_master::scheduler::SchedulerConfig;
+    use rusty_grid_master::server::{MasterServer, ServerConfig, DEFAULT_MASTER_MAX_BATCH_SIZE};
+
+    // Reserve an unused loopback port, drop it so the first connect fails into a 30 s backoff,
+    // then bind a real MasterServer on that port while the worker is paused in sleep.
+    let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = probe.local_addr().unwrap();
+    drop(probe);
+
+    let dir = tempfile::tempdir().unwrap();
+    let (power_tx, power_rx) = mpsc::channel(8);
+
+    let mut worker = WorkerClient::new(
+        WorkerConfig::new(target_addr.to_string())
+            .with_name("pwr3-backoff-worker")
+            .with_cores(1)
+            .with_sandbox_base_dir(dir.path())
+            .with_redirection_portal(false)
+            .with_no_battery(true)
+            .with_no_gpu(true)
+            .with_no_blender(true)
+            .with_no_cuda(true)
+            .with_os_power_monitor(false),
+    )
+    .with_power_events(power_rx);
+    worker.set_backoff_config(BackoffConfig {
+        initial: Duration::from_secs(30),
+        max: Duration::from_secs(30),
+        factor: 1.0,
+        jitter_ratio: 0.0,
+    });
+    let worker_id = worker.worker_id();
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let handle = tokio::spawn(async move { worker.run(stop_rx).await });
+
+    // Give the initial TCP connect a moment to fail and enter the 30 s backoff loop.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Send `WillSleep` during backoff -> must acknowledge promptly and stay asleep.
+    let (ack, waiter) = crate::power::PowerAckGuard::pair();
+    power_tx
+        .send(crate::power::SystemPowerEvent::WillSleep { ack: Some(ack) })
+        .await
+        .unwrap();
+
+    let ack_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !waiter.is_acknowledged() {
+        assert!(tokio::time::Instant::now() < ack_deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Bring Master up on `target_addr` while worker is asleep; it should NOT connect yet.
+    let master = MasterServer::spawn_with_config(
+        ServerConfig::new(target_addr).with_heartbeat_interval(30),
+        SchedulerConfig::default()
+            .with_max_batch_size(DEFAULT_MASTER_MAX_BATCH_SIZE)
+            .without_host_cpu_backpressure(),
+        ReaperConfig::default(),
+    )
+    .await
+    .expect("spawn master on reserved port");
+
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(
+        master.list_workers().await.unwrap().is_empty(),
+        "worker must stay disconnected while asleep even after Master starts"
+    );
+
+    // Send `DidWake` -> must connect immediately without waiting for the 30 s backoff.
+    power_tx
+        .send(crate::power::SystemPowerEvent::DidWake)
+        .await
+        .unwrap();
+
+    let reg_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !master
+        .list_workers()
+        .await
+        .is_ok_and(|w| pwr3_worker_is_online(&w, worker_id))
+    {
+        assert!(
+            tokio::time::Instant::now() < reg_deadline,
+            "worker did not connect immediately on DidWake after sleeping during backoff"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let _ = stop_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+    let _ = master.shutdown();
+}
+
+#[tokio::test]
+async fn pwr3_will_sleep_flushes_final_checkpoint_before_disconnecting_and_resumes_on_peer() {
+    use rusty_grid_master::reaper::ReaperConfig;
+    use rusty_grid_master::scheduler::SchedulerConfig;
+    use rusty_grid_master::server::{MasterServer, ServerConfig, DEFAULT_MASTER_MAX_BATCH_SIZE};
+
+    let master = MasterServer::spawn_with_config(
+        ServerConfig::new("127.0.0.1:0".parse().unwrap()).with_heartbeat_interval(30),
+        SchedulerConfig::default()
+            .with_max_batch_size(DEFAULT_MASTER_MAX_BATCH_SIZE)
+            .without_host_cpu_backpressure(),
+        ReaperConfig {
+            scan_interval: Duration::from_secs(30),
+            timeout: Duration::from_secs(60),
+            stale_worker_timeout: Some(Duration::from_secs(60)),
+            ..ReaperConfig::default()
+        },
+    )
+    .await
+    .expect("spawn master");
+
+    let proxy_a = Pwr3SnoopProxy::start(master.server_addr()).await;
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let marker_dir = tempfile::tempdir().unwrap();
+    let ready_marker = marker_dir.path().join("cp_written.marker");
+
+    let (power_tx, power_rx) = mpsc::channel(8);
+    let mut worker_a = WorkerClient::new(
+        WorkerConfig::new(proxy_a.addr.to_string())
+            .with_name("pwr3-cp-worker-a")
+            .with_cores(1)
+            .with_sandbox_base_dir(dir_a.path())
+            .with_redirection_portal(false)
+            .with_no_battery(true)
+            .with_no_gpu(true)
+            .with_no_blender(true)
+            .with_no_cuda(true)
+            .with_os_power_monitor(false),
+    )
+    .with_power_events(power_rx);
+    let worker_a_id = worker_a.worker_id();
+    let (stop_a_tx, stop_a_rx) = watch::channel(false);
+    let handle_a = tokio::spawn(async move { worker_a.run(stop_a_rx).await });
+
+    let reg_deadline = tokio::time::Instant::now() + TEST_WAIT_TIMEOUT;
+    while !master
+        .list_workers()
+        .await
+        .is_ok_and(|w| pwr3_worker_is_online(&w, worker_a_id))
+    {
+        assert!(tokio::time::Instant::now() < reg_deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Cross-platform task: on first run writes `$OXIDESWARM_CHECKPOINT_DIR/step1.done`, signals
+    // `ready_marker`, and waits 30 s; on resumed run sees `step1.done` and exits 0 immediately.
+    #[cfg(unix)]
+    let task = Task::new(
+        rusty_grid_core::task::TaskSpec::shell_script(format!(
+            "if [ -f \"$OXIDESWARM_CHECKPOINT_DIR/step1.done\" ]; then\n\
+             echo RESUMED_FROM_PRESLEEP_CHECKPOINT\n\
+             exit 0\n\
+             fi\n\
+             echo step1_ok > \"$OXIDESWARM_CHECKPOINT_DIR/step1.done\"\n\
+             echo ready > '{}'\n\
+             sleep 30\n",
+            ready_marker.display()
+        )),
+        TaskRequirements::generic(1, 60),
+    );
+    #[cfg(windows)]
+    let task = {
+        let mut env = std::collections::HashMap::new();
+        env.insert(
+            "MARKER_PATH".into(),
+            ready_marker.to_string_lossy().to_string(),
+        );
+        let mut t = Task::new(
+            rusty_grid_core::task::TaskSpec::Command {
+                program: "cmd.exe".into(),
+                args: vec!["/C".into(), r".\pwr3_cp.cmd".into()],
+                env,
+                working_dir: None,
+                stdin: None,
+            },
+            TaskRequirements::generic(1, 60),
+        );
+        t.staged_files
+            .push(rusty_grid_core::task::StagedFile::new(
+                "pwr3_cp.cmd",
+                rusty_grid_core::task::Bytes::from_static(
+                    b"@echo off\r\nif exist \"%OXIDESWARM_CHECKPOINT_DIR%\\step1.done\" (\r\n  echo RESUMED_FROM_PRESLEEP_CHECKPOINT\r\n  exit /B 0\r\n)\r\necho step1_ok > \"%OXIDESWARM_CHECKPOINT_DIR%\\step1.done\"\r\necho ready > \"%MARKER_PATH%\"\r\nping -n 30 127.0.0.1 >nul\r\nexit /B 1\r\n",
+                ),
+                true,
+            ));
+        t
+    };
+    let task_id = master.submit_task(task).await.expect("submit cp task");
+
+    // Wait until Worker A's process has written `step1.done` into `$OXIDESWARM_CHECKPOINT_DIR`.
+    let marker_deadline = tokio::time::Instant::now() + TEST_WAIT_TIMEOUT;
+    while !ready_marker.exists() {
+        assert!(
+            tokio::time::Instant::now() < marker_deadline,
+            "task never wrote pre-sleep checkpoint file"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Bring Worker B online before suspending Worker A.
+    let mut worker_b = WorkerClient::new(
+        WorkerConfig::new(master.server_addr().to_string())
+            .with_name("pwr3-cp-worker-b")
+            .with_cores(1)
+            .with_sandbox_base_dir(dir_b.path())
+            .with_redirection_portal(false)
+            .with_no_battery(true)
+            .with_no_gpu(true)
+            .with_no_blender(true)
+            .with_no_cuda(true)
+            .with_os_power_monitor(false),
+    );
+    let worker_b_id = worker_b.worker_id();
+    let (stop_b_tx, stop_b_rx) = watch::channel(false);
+    let handle_b = tokio::spawn(async move { worker_b.run(stop_b_rx).await });
+
+    let b_deadline = tokio::time::Instant::now() + TEST_WAIT_TIMEOUT;
+    while !master
+        .list_workers()
+        .await
+        .is_ok_and(|w| pwr3_worker_is_online(&w, worker_b_id))
+    {
+        assert!(tokio::time::Instant::now() < b_deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Trigger pre-sleep on Worker A: must flush final checkpoint BEFORE `Disconnecting`.
+    let (ack, waiter) = crate::power::PowerAckGuard::pair();
+    power_tx
+        .send(crate::power::SystemPowerEvent::WillSleep { ack: Some(ack) })
+        .await
+        .unwrap();
+
+    let ack_deadline = tokio::time::Instant::now() + crate::power::PRESLEEP_ACK_HARD_DEADLINE;
+    while !waiter.is_acknowledged() {
+        assert!(
+            tokio::time::Instant::now() < ack_deadline,
+            "pre-sleep ack with checkpoint flush exceeded PRESLEEP_ACK_HARD_DEADLINE"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Verify wire ordering: at least one `Checkpoint` arrived strictly before `Disconnecting`.
+    // Wait briefly for the async TCP proxy task to finish reading the `Disconnecting` frame
+    // that Worker A flushed to its socket right before dropping `PowerAckGuard`.
+    let proxy_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let order = loop {
+        let snapshot = proxy_a.frame_order();
+        if snapshot.contains(&"disconnecting") || tokio::time::Instant::now() >= proxy_deadline {
+            break snapshot;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let cp_pos = order
+        .iter()
+        .position(|&k| k == "checkpoint")
+        .expect("expected WorkerMessage::Checkpoint during pre-sleep drain");
+    let disc_pos = order
+        .iter()
+        .position(|&k| k == "disconnecting")
+        .expect("expected WorkerMessage::Disconnecting on pre-sleep");
+    assert!(
+        cp_pos < disc_pos,
+        "Checkpoint must be flushed before Disconnecting; observed order={order:?}"
+    );
+
+    // Master requeues onto Worker B with the flushed checkpoint; Worker B resumes and exits 0.
+    let res = master
+        .wait_task(task_id, Some(Duration::from_secs(15)))
+        .await
+        .expect("checkpointed task should resume and finish on Worker B");
+    let stdout = String::from_utf8_lossy(&res.stdout.0);
+    assert_eq!(res.exit_code, 0, "resumed task failed: {res:?}");
+    assert_eq!(res.worker_id, worker_b_id);
+    assert!(
+        stdout.contains("RESUMED_FROM_PRESLEEP_CHECKPOINT"),
+        "Worker B should have restored pre-sleep checkpoint; stdout={stdout:?}"
+    );
+
+    let _ = stop_a_tx.send(true);
+    let _ = stop_b_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), handle_a).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), handle_b).await;
+    let _ = master.shutdown();
+}
+
+#[tokio::test]
+async fn pwr4_keep_awake_holds_while_working_on_mains_and_releases_on_idle_battery_and_toggle() {
+    use rusty_grid_master::reaper::ReaperConfig;
+    use rusty_grid_master::scheduler::SchedulerConfig;
+    use rusty_grid_master::server::{MasterServer, ServerConfig, DEFAULT_MASTER_MAX_BATCH_SIZE};
+    use std::sync::atomic::AtomicU8;
+
+    struct RecordingBackend {
+        events: std::sync::Mutex<Vec<bool>>,
+    }
+    impl RecordingBackend {
+        fn new() -> Self {
+            Self {
+                events: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+        fn snapshot(&self) -> Vec<bool> {
+            self.events.lock().unwrap().clone()
+        }
+    }
+    impl crate::power::KeepAwakeBackend for RecordingBackend {
+        fn set_active(&self, active: bool) -> Result<(), String> {
+            self.events.lock().unwrap().push(active);
+            Ok(())
+        }
+    }
+
+    struct SwitchableProbe {
+        /// 0 = Mains, 1 = OnBattery
+        mode: AtomicU8,
+    }
+    impl SwitchableProbe {
+        fn new(src: crate::power::PowerSource) -> Self {
+            Self {
+                mode: AtomicU8::new(usize::from(src == crate::power::PowerSource::OnBattery) as u8),
+            }
+        }
+        fn set(&self, src: crate::power::PowerSource) {
+            self.mode.store(
+                usize::from(src == crate::power::PowerSource::OnBattery) as u8,
+                Ordering::Release,
+            );
+        }
+    }
+    impl crate::power::PowerSourceProbe for SwitchableProbe {
+        fn probe_power_source(&self) -> crate::power::PowerSource {
+            if self.mode.load(Ordering::Acquire) == 0 {
+                crate::power::PowerSource::Mains
+            } else {
+                crate::power::PowerSource::OnBattery
+            }
+        }
+    }
+
+    let master = MasterServer::spawn_with_config(
+        ServerConfig::new("127.0.0.1:0".parse().unwrap()).with_heartbeat_interval(5),
+        SchedulerConfig::default()
+            .with_max_batch_size(DEFAULT_MASTER_MAX_BATCH_SIZE)
+            .without_host_cpu_backpressure(),
+        ReaperConfig::default(),
+    )
+    .await
+    .expect("spawn master");
+
+    let backend = Arc::new(RecordingBackend::new());
+    let probe = Arc::new(SwitchableProbe::new(crate::power::PowerSource::Mains));
+    let keep_awake = Arc::new(crate::power::KeepAwakeController::new(
+        true,
+        backend.clone(),
+        probe.clone(),
+    ));
+    let dir = tempfile::tempdir().unwrap();
+
+    let mut worker = WorkerClient::new(
+        WorkerConfig::new(master.server_addr().to_string())
+            .with_name("pwr4-keep-awake-worker")
+            .with_cores(1)
+            .with_sandbox_base_dir(dir.path())
+            .with_redirection_portal(false)
+            .with_no_battery(true)
+            .with_no_gpu(true)
+            .with_no_blender(true)
+            .with_no_cuda(true)
+            .with_os_power_monitor(false)
+            .with_os_keep_awake(false)
+            .with_limit_eval_interval(Duration::from_millis(60))
+            .with_keep_awake_controller(Arc::clone(&keep_awake))
+            .with_fake_runner(crate::sim::FakeRunnerConfig {
+                execution_delay: Duration::from_millis(350),
+                ..Default::default()
+            }),
+    );
+    let worker_id = worker.worker_id();
+    let control = worker.control_handle();
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let handle = tokio::spawn(async move { worker.run(stop_rx).await });
+
+    let reg_deadline = tokio::time::Instant::now() + TEST_WAIT_TIMEOUT;
+    while !master
+        .list_workers()
+        .await
+        .is_ok_and(|w| pwr3_worker_is_online(&w, worker_id))
+    {
+        assert!(tokio::time::Instant::now() < reg_deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // 1. Idle on mains -> must NOT hold assertion.
+    assert!(!keep_awake.is_held());
+    assert!(backend.snapshot().is_empty());
+
+    // 2. Run a task on mains -> assertion acquired while active, released once idle.
+    let make_sim_task = || {
+        Task::new(
+            rusty_grid_core::task::TaskSpec::BuiltinTest {
+                test_name: "sleep".into(),
+                iterations: 1,
+                duration_ms: 10,
+                require_gpu: false,
+                should_fail: false,
+            },
+            rusty_grid_core::task::TaskRequirements::default(),
+        )
+    };
+    let task1 = make_sim_task();
+    let t1_id = master.submit_task(task1).await.expect("submit task1");
+    let hold_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !keep_awake.is_held() {
+        assert!(
+            tokio::time::Instant::now() < hold_deadline,
+            "keep-awake assertion was not acquired while task1 ran on mains"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let res1 = master
+        .wait_task(t1_id, Some(Duration::from_secs(10)))
+        .await
+        .expect("task1 finished");
+    assert_eq!(res1.exit_code, 0);
+    let release_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while keep_awake.is_held() {
+        assert!(
+            tokio::time::Instant::now() < release_deadline,
+            "keep-awake assertion was not released after task1 finished"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(backend.snapshot(), vec![true, false]);
+
+    // 3. Switch to battery -> running a task must NEVER acquire assertion (Q115).
+    probe.set(crate::power::PowerSource::OnBattery);
+    let task2 = make_sim_task();
+    let t2_id = master.submit_task(task2).await.expect("submit task2");
+    let res2 = master
+        .wait_task(t2_id, Some(Duration::from_secs(10)))
+        .await
+        .expect("task2 finished");
+    assert_eq!(res2.exit_code, 0);
+    assert!(!keep_awake.is_held());
+    assert_eq!(
+        backend.snapshot(),
+        vec![true, false],
+        "keep-awake must never acquire while on battery"
+    );
+
+    // 4. Back on mains, run task, toggle keep_awake=false live via ControlHandle -> releases mid-task.
+    probe.set(crate::power::PowerSource::Mains);
+    let task3 = make_sim_task();
+    let t3_id = master.submit_task(task3).await.expect("submit task3");
+    let hold3_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !keep_awake.is_held() {
+        assert!(
+            tokio::time::Instant::now() < hold3_deadline,
+            "keep-awake assertion was not acquired for task3 on mains"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let resp = control.handle_request(crate::control::ControlRequest::LimitsSet {
+        key: "keep_awake".into(),
+        value: "false".into(),
+    });
+    assert!(matches!(
+        resp,
+        crate::control::ControlResponse::Ok { ref snapshot, .. } if !snapshot.limits.keep_awake
+    ));
+    let rel3_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while keep_awake.is_held() {
+        assert!(
+            tokio::time::Instant::now() < rel3_deadline,
+            "keep-awake assertion was not released promptly after live limits set keep_awake=false"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let res3 = master
+        .wait_task(t3_id, Some(Duration::from_secs(10)))
+        .await
+        .expect("task3 finished");
+    assert_eq!(res3.exit_code, 0);
+    assert_eq!(backend.snapshot(), vec![true, false, true, false]);
+
+    let _ = stop_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+    let _ = master.shutdown();
 }

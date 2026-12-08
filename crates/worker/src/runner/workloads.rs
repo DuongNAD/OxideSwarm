@@ -43,14 +43,21 @@ use super::supervise::{
 use super::EXIT_CODE_TIMEOUT;
 use super::{TaskRunner, EXIT_CODE_CANCELLED, EXIT_CODE_GENERAL_ERROR};
 
-/// The refusal for a sandbox base that cannot be used: recognised by the master as a worker
-/// refusal (design 0090), instant and without output.
+/// The refusal for a pre-start sandbox infrastructure failure (unusable base dir, I/O error,
+/// existing/locked sandbox dir, or sandbox creation permission error): recognised by the master
+/// as a retryable worker refusal (`design 0090`, `BUG-53`), instant (`execution_time_ms = 0`)
+/// and without stdout.
 pub(crate) fn base_refusal(
     worker_id: uuid::Uuid,
     task_id: rusty_grid_core::task::TaskId,
     e: &SandboxError,
 ) -> TaskResult {
-    let text = rusty_grid_core::sandbox_base_refusal(e);
+    let text = match e {
+        SandboxError::AlreadyExists { .. } | SandboxError::Permission { .. } => {
+            format!("Task rejected by worker: sandbox unavailable: {e}")
+        }
+        _ => rusty_grid_core::sandbox_base_refusal(e),
+    };
     TaskResult::failure(
         worker_id,
         task_id,

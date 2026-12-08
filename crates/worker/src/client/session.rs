@@ -24,7 +24,10 @@ use rusty_grid_core::task::{TaskId, TaskResult};
 
 use crate::backoff::ExponentialBackoff;
 use crate::blob_client::{upload_task_outputs, BlobClient};
-use crate::heartbeat::{current_epoch_secs, spawn_adaptive_heartbeat_task, IoClock, StampedStream};
+use crate::heartbeat::{
+    current_epoch_secs, spawn_adaptive_heartbeat_task, IoClock, StampedStream, WakeDetector,
+    WAKE_JUMP_HEARTBEAT_FACTOR,
+};
 use crate::runner::EXIT_CODE_GENERAL_ERROR;
 
 use super::tasks::BufferedTaskResult;
@@ -508,17 +511,28 @@ impl Session {
 
     /// Ends the session: queues `farewell`, lets the writers flush the control queue (bounded),
     /// then stops every lane task, which closes the sockets.
-    pub(super) async fn close(mut self, farewell: Option<WorkerMessage>) {
+    pub(super) async fn close(self, farewell: Option<WorkerMessage>) {
+        self.close_with_timeout(farewell, FAREWELL_TIMEOUT).await;
+    }
+
+    /// Ends the session using an explicit upper bound for flushing `farewell`.
+    pub(super) async fn close_with_timeout(
+        mut self,
+        farewell: Option<WorkerMessage>,
+        farewell_timeout: Duration,
+    ) {
         if let Some(msg) = farewell {
             let _ = self.control_tx.try_send(msg);
         }
         let _ = self.closing_tx.send(true);
-        let flush = async {
-            for writer in &mut self.writers {
-                let _ = writer.await;
-            }
-        };
-        let _ = tokio::time::timeout(FAREWELL_TIMEOUT, flush).await;
+        if !farewell_timeout.is_zero() {
+            let flush = async {
+                for writer in &mut self.writers {
+                    let _ = writer.await;
+                }
+            };
+            let _ = tokio::time::timeout(farewell_timeout, flush).await;
+        }
         self.stop_lanes();
     }
 }
@@ -557,6 +571,7 @@ impl WorkerClient {
         let battery_probe = self.battery_probe.clone();
         let metered_probe = Arc::clone(&self.metered_probe);
         let cpu_probe = self.cpu_probe.clone();
+        let keep_awake = Arc::clone(&self.keep_awake);
         let interval = self
             .config
             .limit_eval_interval
@@ -590,6 +605,8 @@ impl WorkerClient {
             let mut last_battery_poll: Option<tokio::time::Instant> = None;
             let mut last_metered_poll: Option<tokio::time::Instant> = None;
             let mut last_cpu_poll: Option<tokio::time::Instant> = None;
+            let mut last_keep_awake_poll: Option<tokio::time::Instant> = None;
+            let mut keep_awake_inflight: Option<tokio::task::JoinHandle<()>> = None;
             let mut tick = tokio::time::interval(step_interval);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -643,6 +660,20 @@ impl WorkerClient {
                             notify.notify_one();
                         }));
                     }
+                }
+
+                if lim.keep_awake
+                    && keep_awake_inflight
+                        .as_ref()
+                        .is_none_or(tokio::task::JoinHandle::is_finished)
+                    && last_keep_awake_poll.is_none_or(|t| now_tokio.duration_since(t) >= interval)
+                {
+                    last_keep_awake_poll = Some(now_tokio);
+                    let ka = Arc::clone(&keep_awake);
+                    keep_awake_inflight = Some(tokio::spawn(async move {
+                        let _ =
+                            tokio::task::spawn_blocking(move || ka.refresh_power_source()).await;
+                    }));
                 }
 
                 if need_metered
@@ -787,6 +818,9 @@ impl WorkerClient {
             if let Some(h) = cpu_inflight.take() {
                 h.abort();
             }
+            if let Some(h) = keep_awake_inflight.take() {
+                h.abort();
+            }
             if let Some(handle) = persist_inflight.take() {
                 let _ = handle.await;
             }
@@ -811,6 +845,9 @@ impl WorkerClient {
         let prev_needs = self.limits_probe_needs();
         if sync_from_control {
             let latest = crate::limits::WorkerLimits::from_control_config(&self.control.limits());
+            let ka = Arc::clone(&self.keep_awake);
+            let ka_enabled = latest.keep_awake;
+            let _ = tokio::task::spawn_blocking(move || ka.set_enabled(ka_enabled)).await;
             if let Ok(mut eval) = self.limits_evaluator.lock() {
                 if let Err(err) = eval.update_limits(latest) {
                     warn!(error = %err, "Failed to apply updated contributor limits");
@@ -1188,11 +1225,18 @@ impl WorkerClient {
     pub(super) async fn connect_and_run(
         &mut self,
         shutdown_rx: &mut watch::Receiver<bool>,
+        power_events_rx: &mut Option<mpsc::Receiver<crate::power::SystemPowerEvent>>,
         backoff: &mut ExponentialBackoff,
     ) -> GridResult<()> {
-        // Discovery, TCP connect / P2P dial and the handshake are all raced against shutdown (and
-        // bounded by `connect_timeout` / `handshake_timeout`), so stopping the worker never has to
-        // wait for an unreachable Master.
+        // Discovery, TCP connect / P2P dial and the handshake are all raced against shutdown and
+        // OS pre-sleep notices (and bounded by `connect_timeout` / `handshake_timeout`), so
+        // stopping or suspending never has to wait for an unreachable Master.
+        enum EstablishSelect {
+            Shutdown,
+            PreSleep(Option<crate::power::PowerAckGuard>),
+            Finished(GridResult<(WorkerStreamMode, String)>),
+        }
+
         let mut deadline = self.resume_deadline;
         let established = {
             let establish_fut = self.establish_stream();
@@ -1206,19 +1250,46 @@ impl WorkerClient {
                 };
                 tokio::select! {
                     biased;
-                    _ = shutdown_requested(shutdown_rx) => break None,
+                    _ = shutdown_requested(shutdown_rx) => break EstablishSelect::Shutdown,
                     _ = resume_wait => {
                         deadline = None;
                         self.expire_resume_window("session-resume grace window expired").await;
                     }
-                    res = &mut establish_fut => break Some(res),
+                    ev = crate::power::recv_power_event(power_events_rx) => {
+                        match ev {
+                            crate::power::SystemPowerEvent::WillSleep { ack } => {
+                                break EstablishSelect::PreSleep(ack);
+                            }
+                            crate::power::SystemPowerEvent::DidWake
+                            | crate::power::SystemPowerEvent::SleepCancelled => {
+                                // Already connecting; continue.
+                            }
+                        }
+                    }
+                    res = &mut establish_fut => break EstablishSelect::Finished(res),
                 }
             }
         };
         self.resume_deadline = deadline;
-        let Some(established) = established else {
-            info!(worker_id = %self.worker_id, "Shutdown requested while connecting to Master");
-            return Ok(());
+        let established = match established {
+            EstablishSelect::Shutdown => {
+                info!(worker_id = %self.worker_id, "Shutdown requested while connecting to Master");
+                return Ok(());
+            }
+            EstablishSelect::PreSleep(ack) => {
+                info!(worker_id = %self.worker_id, "System sleep notice received while connecting to Master; pausing until wake");
+                self.keep_awake.set_suspended(true);
+                self.resume_deadline = None;
+                let _ = tokio::time::timeout(
+                    crate::power::PRESLEEP_DRAIN_BUDGET,
+                    self.expire_resume_window(crate::power::SYSTEM_SLEEP_DISCONNECT_REASON),
+                )
+                .await;
+                drop(ack);
+                self.host_sleeping = true;
+                return Err(GridError::ConnectionClosed);
+            }
+            EstablishSelect::Finished(res) => res,
         };
         let (stream_mode, remote_desc) = established?;
         info!(master = %remote_desc, worker_id = %self.worker_id, "Connected to Master; initiating handshake");
@@ -1234,6 +1305,7 @@ impl WorkerClient {
                         clock,
                         backoff,
                         shutdown_rx,
+                        power_events_rx,
                     )
                     .await
                 } else {
@@ -1243,6 +1315,7 @@ impl WorkerClient {
                         clock,
                         backoff,
                         shutdown_rx,
+                        power_events_rx,
                     )
                     .await
                 }
@@ -1259,6 +1332,11 @@ impl WorkerClient {
                 );
 
                 // Cluster authentication + handshake over the dedicated control stream (Tag 0x01)
+                enum HandshakeSelect {
+                    Shutdown,
+                    PreSleep(Option<crate::power::PowerAckGuard>),
+                    Finished(GridResult<Duration>),
+                }
                 let mut deadline = self.resume_deadline;
                 let handshake = {
                     let hs_fut = self.perform_handshake(&mut ctrl_transport);
@@ -1272,24 +1350,48 @@ impl WorkerClient {
                         };
                         tokio::select! {
                             biased;
-                            _ = shutdown_requested(shutdown_rx) => break None,
+                            _ = shutdown_requested(shutdown_rx) => break HandshakeSelect::Shutdown,
                             _ = resume_wait => {
                                 deadline = None;
                                 self.expire_resume_window("session-resume grace window expired").await;
                             }
-                            res = &mut hs_fut => break Some(res),
+                            ev = crate::power::recv_power_event(power_events_rx) => {
+                                match ev {
+                                    crate::power::SystemPowerEvent::WillSleep { ack } => {
+                                        break HandshakeSelect::PreSleep(ack);
+                                    }
+                                    crate::power::SystemPowerEvent::DidWake
+                                    | crate::power::SystemPowerEvent::SleepCancelled => {}
+                                }
+                            }
+                            res = &mut hs_fut => break HandshakeSelect::Finished(res),
                         }
                     }
                 };
                 self.resume_deadline = deadline;
                 let heartbeat_interval = match handshake {
-                    Some(Ok(interval)) => interval,
+                    HandshakeSelect::Finished(Ok(interval)) => interval,
                     outcome => {
                         // The QUIC connection stays cached in `p2p_conn` only while it is in use.
                         *self.p2p_conn.write().await = None;
                         return match outcome {
-                            Some(Err(e)) => Err(e),
-                            _ => {
+                            HandshakeSelect::Finished(Err(e)) => Err(e),
+                            HandshakeSelect::PreSleep(ack) => {
+                                info!(worker_id = %self.worker_id, "System sleep notice received during P2P handshake; pausing until wake");
+                                self.keep_awake.set_suspended(true);
+                                self.resume_deadline = None;
+                                let _ = tokio::time::timeout(
+                                    crate::power::PRESLEEP_DRAIN_BUDGET,
+                                    self.expire_resume_window(
+                                        crate::power::SYSTEM_SLEEP_DISCONNECT_REASON,
+                                    ),
+                                )
+                                .await;
+                                drop(ack);
+                                self.host_sleeping = true;
+                                Err(GridError::ConnectionClosed)
+                            }
+                            HandshakeSelect::Shutdown | HandshakeSelect::Finished(Ok(_)) => {
                                 info!(worker_id = %self.worker_id, "Shutdown requested during handshake");
                                 Ok(())
                             }
@@ -1323,7 +1425,7 @@ impl WorkerClient {
                 let mut session = Session::new(clock);
                 session.attach_lane(ctrl_writer, ctrl_reader, "control", true, false);
                 session.attach_lane(data_writer, data_reader, "data", false, true);
-                self.run_session(session, heartbeat_interval, shutdown_rx)
+                self.run_session(session, heartbeat_interval, shutdown_rx, power_events_rx)
                     .await
             }
         }
@@ -1338,6 +1440,7 @@ impl WorkerClient {
         clock: Arc<IoClock>,
         backoff: &mut ExponentialBackoff,
         shutdown_rx: &mut watch::Receiver<bool>,
+        power_events_rx: &mut Option<mpsc::Receiver<crate::power::SystemPowerEvent>>,
     ) -> GridResult<()> {
         let mut transport = MessageTransport::with_codec(
             StampedStream::new(stream, Arc::clone(&clock)),
@@ -1345,6 +1448,11 @@ impl WorkerClient {
         );
 
         // Cluster authentication (when a secret is configured) + atomic registration handshake
+        enum HandshakeSelect {
+            Shutdown,
+            PreSleep(Option<crate::power::PowerAckGuard>),
+            Finished(GridResult<Duration>),
+        }
         let mut deadline = self.resume_deadline;
         let handshake = {
             let hs_fut = self.perform_handshake(&mut transport);
@@ -1358,19 +1466,44 @@ impl WorkerClient {
                 };
                 tokio::select! {
                     biased;
-                    _ = shutdown_requested(shutdown_rx) => break None,
+                    _ = shutdown_requested(shutdown_rx) => break HandshakeSelect::Shutdown,
                     _ = resume_wait => {
                         deadline = None;
                         self.expire_resume_window("session-resume grace window expired").await;
                     }
-                    res = &mut hs_fut => break Some(res),
+                    ev = crate::power::recv_power_event(power_events_rx) => {
+                        match ev {
+                            crate::power::SystemPowerEvent::WillSleep { ack } => {
+                                break HandshakeSelect::PreSleep(ack);
+                            }
+                            crate::power::SystemPowerEvent::DidWake
+                            | crate::power::SystemPowerEvent::SleepCancelled => {}
+                        }
+                    }
+                    res = &mut hs_fut => break HandshakeSelect::Finished(res),
                 }
             }
         };
         self.resume_deadline = deadline;
-        let Some(handshake) = handshake else {
-            info!(worker_id = %self.worker_id, "Shutdown requested during handshake");
-            return Ok(());
+        let handshake = match handshake {
+            HandshakeSelect::Shutdown => {
+                info!(worker_id = %self.worker_id, "Shutdown requested during handshake");
+                return Ok(());
+            }
+            HandshakeSelect::PreSleep(ack) => {
+                info!(worker_id = %self.worker_id, "System sleep notice received during handshake; pausing until wake");
+                self.keep_awake.set_suspended(true);
+                self.resume_deadline = None;
+                let _ = tokio::time::timeout(
+                    crate::power::PRESLEEP_DRAIN_BUDGET,
+                    self.expire_resume_window(crate::power::SYSTEM_SLEEP_DISCONNECT_REASON),
+                )
+                .await;
+                drop(ack);
+                self.host_sleeping = true;
+                return Err(GridError::ConnectionClosed);
+            }
+            HandshakeSelect::Finished(res) => res,
         };
         let heartbeat_interval = handshake?;
         let _sim_session = self
@@ -1395,7 +1528,7 @@ impl WorkerClient {
         let (writer, reader) = transport.split();
         let mut session = Session::new(clock);
         session.attach_lane(writer, reader, "master", true, true);
-        self.run_session(session, heartbeat_interval, shutdown_rx)
+        self.run_session(session, heartbeat_interval, shutdown_rx, power_events_rx)
             .await
     }
 
@@ -1414,6 +1547,7 @@ impl WorkerClient {
         mut session: Session,
         heartbeat_interval: Duration,
         shutdown_rx: &mut watch::Receiver<bool>,
+        power_events_rx: &mut Option<mpsc::Receiver<crate::power::SystemPowerEvent>>,
     ) -> GridResult<()> {
         let worker_id = self.worker_id;
         if self.current_session_hold_secs.load(Ordering::Acquire) == 0 {
@@ -1463,6 +1597,8 @@ impl WorkerClient {
 
         let mut dead_after =
             self.dead_peer_timeout(self.current_keepalive_interval(heartbeat_interval));
+        let mut wake_detector = WakeDetector::new(Arc::clone(&self.wake_clock));
+        let mut detected_wake_jump: Option<Duration> = None;
         let mut watchdog = tokio::time::interval(
             (dead_after / 8).clamp(Duration::from_millis(25), Duration::from_secs(1)),
         );
@@ -1536,6 +1672,8 @@ impl WorkerClient {
         limit_eval_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         let mut farewell: Option<WorkerMessage> = None;
+        let mut presleep_ack: Option<crate::power::PowerAckGuard> = None;
+        let mut presleep_hard_deadline: Option<tokio::time::Instant> = None;
         let _outbox_flush_guard = (!buffered_checkpoints.is_empty()
             || !buffered_results.is_empty())
         .then(|| {
@@ -1676,11 +1814,36 @@ impl WorkerClient {
                     }
                 }
 
-                // Dead-peer watchdog: nothing received for `dead_after` (and no frame upload making
-                // progress) means the Master is gone even though the socket still accepts writes.
+                // Dead-peer watchdog + PWR-2 wake detector:
+                // 1) If wall-clock jumped more than 2x the effective heartbeat interval ahead of
+                //    `Instant`, the host resumed from sleep on a platform whose monotonic clock
+                //    pauses during suspend (macOS/Linux): drop the stale connection and reconnect
+                //    immediately instead of waiting for `dead_after`.
+                // 2) Otherwise, nothing received for `dead_after` (and no frame upload making
+                //    progress) means the Master is gone even though the socket still accepts writes.
                 _ = watchdog.tick() => {
-                    dead_after = dead_after
-                        .max(self.dead_peer_timeout(self.current_keepalive_interval(heartbeat_interval)));
+                    let effective_hb = self.current_keepalive_interval(heartbeat_interval);
+                    if let Some(jump) = wake_detector.observe(effective_hb) {
+                        let threshold = effective_hb.saturating_mul(WAKE_JUMP_HEARTBEAT_FACTOR);
+                        warn!(
+                            worker_id = %worker_id,
+                            wake_jump_secs = jump.as_secs_f32(),
+                            threshold_secs = threshold.as_secs_f32(),
+                            heartbeat_interval_secs = effective_hb.as_secs(),
+                            "Detected system wake from sleep (wall-clock jumped ahead of monotonic clock); dropping stale connection to reconnect immediately"
+                        );
+                        detected_wake_jump = Some(jump);
+                        *self
+                            .pending_wake_jump
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(jump);
+                        self.wake_reconnect_pending.store(true, Ordering::Release);
+                        break Err(GridError::HeartbeatTimeout {
+                            worker_id,
+                            last_seen_secs: jump.as_secs(),
+                        });
+                    }
+                    dead_after = dead_after.max(self.dead_peer_timeout(effective_hb));
                     let silence = session.clock.silence();
                     if silence > dead_after {
                         warn!(
@@ -1888,6 +2051,64 @@ impl WorkerClient {
                     }
                 }
 
+                // OS pre-sleep / wake power notifications (`design 0121` D4, `PWR-3`).
+                ev = crate::power::recv_power_event(power_events_rx) => {
+                    match ev {
+                        crate::power::SystemPowerEvent::WillSleep { ack } => {
+                            let hard_deadline = tokio::time::Instant::now()
+                                + crate::power::PRESLEEP_ACK_HARD_DEADLINE;
+                            self.keep_awake.set_suspended(true);
+                            info!(
+                                worker_id = %worker_id,
+                                "System sleep notice received; draining active tasks and notifying Master"
+                            );
+                            let drain_budget = hard_deadline
+                                .saturating_duration_since(tokio::time::Instant::now())
+                                .min(crate::power::PRESLEEP_DRAIN_BUDGET);
+                            let drained = self.drain_active_tasks_for_shutdown(drain_budget).await;
+                            if drained > 0
+                                || session.data_tx.capacity() < session.data_tx.max_capacity()
+                            {
+                                let flush_budget = hard_deadline
+                                    .saturating_duration_since(tokio::time::Instant::now())
+                                    .min(crate::power::PRESLEEP_FLUSH_BUDGET);
+                                if !flush_budget.is_zero() {
+                                    session.flush_data_queue_briefly(flush_budget).await;
+                                }
+                            }
+                            farewell = Some(WorkerMessage::Disconnecting {
+                                worker_id,
+                                reason: crate::power::SYSTEM_SLEEP_DISCONNECT_REASON.to_string(),
+                            });
+                            presleep_ack = ack;
+                            presleep_hard_deadline = Some(hard_deadline);
+                            self.host_sleeping = true;
+                            break Err(GridError::ConnectionClosed);
+                        }
+                        crate::power::SystemPowerEvent::DidWake => {
+                            info!(
+                                worker_id = %worker_id,
+                                "System wake notice received during active session; dropping stale connection to reconnect immediately"
+                            );
+                            self.host_sleeping = false;
+                            let ka = Arc::clone(&self.keep_awake);
+                            drop(tokio::task::spawn_blocking(move || ka.set_suspended(false)));
+                            self.power_wake_reconnect_pending
+                                .store(true, Ordering::Release);
+                            break Err(GridError::ConnectionClosed);
+                        }
+                        crate::power::SystemPowerEvent::SleepCancelled => {
+                            debug!(
+                                worker_id = %worker_id,
+                                "System sleep cancelled while session is active; continuing"
+                            );
+                            self.host_sleeping = false;
+                            let ka = Arc::clone(&self.keep_awake);
+                            drop(tokio::task::spawn_blocking(move || ka.set_suspended(false)));
+                        }
+                    }
+                }
+
                 // External shutdown signal
                 res = shutdown_rx.changed() => {
                     if res.is_ok() && *shutdown_rx.borrow() {
@@ -1922,10 +2143,16 @@ impl WorkerClient {
             }
         };
 
-        let grace = self.effective_resume_grace();
+        // Subtract any detected sleep duration (`PWR-2`) from the session-resume grace window so a
+        // worker waking after the Master already expired its hold window cancels stale runs cleanly
+        // before reconnecting instead of keeping them alive for a full fresh grace window.
+        let grace = self
+            .effective_resume_grace()
+            .saturating_sub(detected_wake_jump.unwrap_or(Duration::ZERO));
         if outcome.is_err()
             && !*shutdown_rx.borrow()
             && current_evacuation_reason().is_none()
+            && !self.host_sleeping
             && !self.resume_reconnect_pending.load(Ordering::Acquire)
             && grace > Duration::ZERO
         {
@@ -1944,8 +2171,15 @@ impl WorkerClient {
             .write()
             .unwrap_or_else(|e| e.into_inner()) = None;
 
-        // Cleanly terminate heartbeat task and the lanes
-        heartbeat_handle.stop().await;
+        // Cleanly terminate heartbeat task and the lanes.
+        // On pre-sleep, bound teardown by `presleep_hard_deadline` so `PowerAckGuard` is
+        // always dropped within `PRESLEEP_ACK_HARD_DEADLINE` even on a stalled socket.
+        if let Some(deadline) = presleep_hard_deadline {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let _ = tokio::time::timeout(remaining, heartbeat_handle.stop()).await;
+        } else {
+            heartbeat_handle.stop().await;
+        }
         if let Some(client) = self
             .blob_client
             .write()
@@ -1954,12 +2188,21 @@ impl WorkerClient {
         {
             client.close();
         }
-        session.close(farewell).await;
+        if let Some(deadline) = presleep_hard_deadline {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            session
+                .close_with_timeout(farewell, remaining.min(FAREWELL_TIMEOUT))
+                .await;
+        } else {
+            session.close(farewell).await;
+        }
         #[cfg(feature = "p2p")]
         {
             let mut conn_guard = self.p2p_conn.write().await;
             *conn_guard = None;
         }
+        // Release the OS sleep acknowledgment only after drain + flush + `Disconnecting` close.
+        drop(presleep_ack);
 
         outcome
     }
@@ -2148,11 +2391,28 @@ impl WorkerClient {
                     })?;
                 }
 
-                info!(
-                    worker_id = %self.worker_id,
-                    heartbeat_interval_secs = interval.as_secs(),
-                    "Worker successfully registered with Master"
-                );
+                let wake_jump = self
+                    .pending_wake_jump
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                if let Some(jump) = wake_jump {
+                    let jump_ms = jump.as_millis().min(u64::MAX as u128).max(1) as u64;
+                    self.last_reported_wake_jump_ms
+                        .store(jump_ms, Ordering::Release);
+                    info!(
+                        worker_id = %self.worker_id,
+                        heartbeat_interval_secs = interval.as_secs(),
+                        wake_jump_secs = jump.as_secs_f32(),
+                        "Worker successfully registered with Master after detected system wake"
+                    );
+                } else {
+                    info!(
+                        worker_id = %self.worker_id,
+                        heartbeat_interval_secs = interval.as_secs(),
+                        "Worker successfully registered with Master"
+                    );
+                }
 
                 Ok(interval)
             }

@@ -7,6 +7,22 @@ use serde_json::Value;
 
 use super::ToolCallResult;
 
+fn is_link_or_reparse(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 fn rel_path_within_cwd(cwd: &Path, canon_cwd: &Path, path: &Path) -> Option<PathBuf> {
     if !path.is_absolute() {
         return Some(path.to_path_buf());
@@ -66,9 +82,9 @@ pub(crate) fn confine_mcp_path(
                 cur.push(part);
                 let meta = std::fs::symlink_metadata(&cur)
                     .map_err(|e| format!("Property '{field}' ('{trimmed}'): {e}"))?;
-                if meta.file_type().is_symlink() {
+                if is_link_or_reparse(&meta) {
                     return Err(format!(
-                        "Property '{field}' ('{trimmed}') is or traverses a symbolic link ('{}'), which is refused",
+                        "Property '{field}' ('{trimmed}') is or traverses a symbolic link or reparse point ('{}'), which is refused",
                         cur.display()
                     ));
                 }
@@ -83,9 +99,9 @@ pub(crate) fn confine_mcp_path(
 
     let meta = std::fs::symlink_metadata(&cur)
         .map_err(|e| format!("Property '{field}' ('{trimmed}'): {e}"))?;
-    if meta.file_type().is_symlink() {
+    if is_link_or_reparse(&meta) {
         return Err(format!(
-            "Property '{field}' ('{trimmed}') is a symbolic link, which is refused"
+            "Property '{field}' ('{trimmed}') is a symbolic link or reparse point, which is refused"
         ));
     }
     let canon_target = std::fs::canonicalize(&cur)
@@ -194,5 +210,36 @@ mod tests {
         assert!(res.is_error);
         let ToolContent::Text { text } = &res.content[0];
         assert!(text.contains("must be a string"), "{text}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn confine_mcp_path_refuses_ntfs_junction_even_inside_cwd() {
+        let outer = tempfile::tempdir().unwrap();
+        let cwd = outer.path().join("repo");
+        let real_sub = cwd.join("real_sub");
+        std::fs::create_dir_all(&real_sub).unwrap();
+        std::fs::write(real_sub.join("plan.toml"), "x").unwrap();
+
+        let junc = cwd.join("junc_sub");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junc)
+            .arg(&real_sub)
+            .status()
+            .expect("spawn mklink /J");
+        assert!(status.success(), "mklink /J failed");
+
+        let err_dir = confine_mcp_path(&cwd, "junc_sub", "repo_dir", true).unwrap_err();
+        assert!(
+            err_dir.contains("symbolic link") || err_dir.contains("reparse"),
+            "unexpected dir junction error: {err_dir}"
+        );
+        let err_file =
+            confine_mcp_path(&cwd, "junc_sub/plan.toml", "plan_path", false).unwrap_err();
+        assert!(
+            err_file.contains("symbolic link") || err_file.contains("reparse"),
+            "unexpected file junction error: {err_file}"
+        );
     }
 }

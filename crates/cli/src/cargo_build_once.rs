@@ -21,6 +21,9 @@ pub const MAX_CARGO_BUILD_ONCE_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 /// Maximum test names passed to a single libtest invocation (keeps well under Windows' 32 KiB limit).
 pub const MAX_TESTS_PER_INVOCATION: usize = 128;
 
+/// Maximum test binary entries accepted in a single build-once manifest.
+const MAX_CARGO_MANIFEST_BINARIES: usize = 4096;
+
 /// User-selected backend for `oxideswarm shard --build-once`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BuildOnceBackend {
@@ -219,6 +222,12 @@ pub fn validate_cargo_manifest_and_blobs(
     }
     let manifest: CargoBuildOnceManifest = serde_json::from_slice(raw_manifest_bytes)
         .map_err(|e| format!("invalid native cargo build-once manifest JSON: {e}"))?;
+    if manifest.binaries.len() > MAX_CARGO_MANIFEST_BINARIES {
+        return Err(format!(
+            "build-once manifest binary count ({}) exceeds maximum of {MAX_CARGO_MANIFEST_BINARIES}",
+            manifest.binaries.len()
+        ));
+    }
 
     let by_path: BTreeMap<&str, &BlobFile> = outputs.iter().map(|b| (b.path.as_str(), b)).collect();
 
@@ -269,6 +278,16 @@ pub fn validate_cargo_manifest_and_blobs(
                 entry.rel_path
             ));
         }
+        if entry
+            .tests
+            .iter()
+            .any(|t| t.trim().is_empty() || t.contains('\0'))
+        {
+            return Err(format!(
+                "build-once manifest binary '{}' contains an empty or NUL test name",
+                entry.rel_path
+            ));
+        }
         total_tests = total_tests.saturating_add(entry.tests.len());
         binary_blobs.insert(entry.rel_path.clone(), blob);
     }
@@ -288,7 +307,15 @@ pub fn build_cargo_shard_plan(
     junit_out: Option<String>,
     extra_test_args: &[String],
 ) -> CargoShardPlan {
-    debug_assert!(shard_index >= 1 && shard_index <= shard_total);
+    if shard_total == 0 || shard_index == 0 || shard_index > shard_total {
+        return CargoShardPlan {
+            shard_index,
+            shard_total,
+            junit_out,
+            extra_test_args: extra_test_args.to_vec(),
+            entries: Vec::new(),
+        };
+    }
 
     let mut ordered_bins: Vec<&CargoTestBinaryEntry> = manifest.binaries.iter().collect();
     ordered_bins.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
@@ -1251,5 +1278,60 @@ fn main() {
             "JParser surrogate test failed: {}",
             String::from_utf8_lossy(&run_out.stderr)
         );
+    }
+
+    #[test]
+    fn validate_cargo_manifest_rejects_empty_or_nul_test_names() {
+        use rusty_grid_core::blob::BlobId;
+
+        let manifest = CargoBuildOnceManifest {
+            binaries: vec![CargoTestBinaryEntry {
+                rel_path: ".oxideswarm-bo/bins/demo".into(),
+                target_name: "demo".into(),
+                package_name: "demo".into(),
+                manifest_dir: ".".into(),
+                tests: vec!["ok::test".into(), "bad\0name".into()],
+            }],
+        };
+        let raw = serde_json::to_vec(&manifest).unwrap();
+        let outputs = vec![
+            BlobFile {
+                path: ".oxideswarm-bo/runner".into(),
+                id: BlobId::of(b"r"),
+                size: 1,
+                executable: true,
+            },
+            BlobFile {
+                path: ".oxideswarm-bo/bins/demo".into(),
+                id: BlobId::of(b"b"),
+                size: 1,
+                executable: true,
+            },
+        ];
+        let err = validate_cargo_manifest_and_blobs(
+            &raw,
+            &outputs,
+            ".oxideswarm-bo",
+            ".oxideswarm-bo/runner",
+        )
+        .expect_err("NUL in test name must be rejected");
+        assert!(err.contains("test name"), "got: {err}");
+    }
+
+    #[test]
+    fn build_cargo_shard_plan_handles_zero_or_out_of_range_shard_without_panic() {
+        let manifest = CargoBuildOnceManifest {
+            binaries: vec![CargoTestBinaryEntry {
+                rel_path: ".oxideswarm-bo/bins/demo".into(),
+                target_name: "demo".into(),
+                package_name: "demo".into(),
+                manifest_dir: ".".into(),
+                tests: vec!["t1".into()],
+            }],
+        };
+        let empty = build_cargo_shard_plan(&manifest, 1, 0, None, &[]);
+        assert!(empty.entries.is_empty());
+        let oob = build_cargo_shard_plan(&manifest, 3, 2, None, &[]);
+        assert!(oob.entries.is_empty());
     }
 }

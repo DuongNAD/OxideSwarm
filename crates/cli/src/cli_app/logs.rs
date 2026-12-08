@@ -761,7 +761,7 @@ async fn run_logs_inner(
         }
     }
 
-    // Transparent fallback to `GetTaskResult` when no live chunks were buffered (v10 worker,
+    // Transparent fallback to `GetTaskResult` when no live chunks were buffered (v11 worker,
     // omitted `"live-output"` extension, live buffering disabled, or aged past 30s grace window).
     let should_fallback = !outcome.received_chunks
         && (outcome.terminal_status.is_some() || outcome.server_error.is_some());

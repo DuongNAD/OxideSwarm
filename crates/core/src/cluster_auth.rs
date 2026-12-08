@@ -2062,4 +2062,187 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri: ring detects CPU features in C and assembly")]
+    fn test_from_bytes_accepts_max_secret_bytes_and_rejects_oversize() {
+        let exact = ClusterSecret::from_bytes(&[0x5au8; MAX_SECRET_BYTES])
+            .expect("secret of exact MAX_SECRET_BYTES length must be accepted");
+        assert_eq!(exact.to_hex().len(), MAX_SECRET_BYTES * 2);
+
+        let err = ClusterSecret::from_bytes(&[0x5au8; MAX_SECRET_BYTES + 1]).unwrap_err();
+        assert!(
+            err.to_string().contains("too long"),
+            "unexpected oversize error: {err}"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri: ring detects CPU features in C and assembly")]
+    fn test_load_or_generate_file_error_preserves_save_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("not_a_dir");
+        std::fs::write(&blocker, b"blocker").unwrap();
+        let target = blocker.join(DEFAULT_SECRET_FILE_NAME);
+        assert!(!target.exists());
+
+        let err = ClusterSecret::load_or_generate_file(&target).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("cannot create directory"),
+            "expected directory creation error from save_file, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn test_default_path_matches_environment() {
+        let expected = ClusterSecret::default_path_with(|name| std::env::var_os(name));
+        assert_eq!(ClusterSecret::default_path(), expected);
+        if std::env::var_os("OXIDESWARM_HOME").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("HOME").is_some_and(|v| !v.is_empty())
+            || (cfg!(windows) && std::env::var_os("USERPROFILE").is_some_and(|v| !v.is_empty()))
+        {
+            let path = ClusterSecret::default_path().expect("home env var is set");
+            assert_eq!(
+                path.file_name().and_then(|n| n.to_str()),
+                Some(DEFAULT_SECRET_FILE_NAME)
+            );
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri: ring detects CPU features in C and assembly")]
+    fn test_config_detail_unwraps_config_and_formats_other_errors() {
+        assert_eq!(
+            config_detail(&GridError::Config("inner detail".to_string())),
+            "inner detail"
+        );
+        assert_eq!(
+            config_detail(&GridError::ConnectionClosed),
+            GridError::ConnectionClosed.to_string()
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let bad = dir.path().join("bad.secret");
+        std::fs::write(&bad, "not-valid-hex\n").unwrap();
+        let err = ClusterSecret::load_file(&bad).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("hexadecimal"),
+            "load_file error should surface config_detail reason, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn test_peek_hello_version_extracts_version_and_ignores_non_hello() {
+        let v2 = auth_frame(KIND_HELLO, &[&[AUTH_VERSION], &[0u8; NONCE_LEN]]);
+        assert_eq!(peek_hello_version(&v2), Some(AUTH_VERSION));
+
+        let v1 = auth_frame(KIND_HELLO, &[&[AUTH_VERSION_V1]]);
+        assert_eq!(peek_hello_version(&v1), Some(AUTH_VERSION_V1));
+
+        let empty_hello = auth_frame(KIND_HELLO, &[]);
+        assert_eq!(peek_hello_version(&empty_hello), None);
+
+        let challenge = auth_frame(KIND_CHALLENGE, &[&[AUTH_VERSION]]);
+        assert_eq!(peek_hello_version(&challenge), None);
+
+        assert_eq!(peek_hello_version(&[0x01, KIND_HELLO, AUTH_VERSION]), None);
+        assert_eq!(peek_hello_version(&[]), None);
+    }
+
+    #[tokio::test]
+    async fn test_send_reject_truncates_on_utf8_char_boundary() {
+        let (mut client, mut server) = pair();
+        // 255 ASCII bytes + 2-byte UTF-8 'é' puts MAX_REJECT_REASON (256) mid-character.
+        let mut reason = "a".repeat(MAX_REJECT_REASON - 1);
+        reason.push('é');
+        assert_eq!(reason.len(), MAX_REJECT_REASON + 1);
+        assert!(!reason.is_char_boundary(MAX_REJECT_REASON));
+
+        send_reject(&mut server, &reason).await.unwrap();
+        let frame = client.recv_raw_frame().await.unwrap().unwrap();
+        let (kind, body) = split_auth_frame(&frame).expect("valid auth frame");
+        assert_eq!(kind, KIND_REJECT);
+        assert_eq!(body.len(), MAX_REJECT_REASON - 1);
+        assert_eq!(body, "a".repeat(MAX_REJECT_REASON - 1).as_bytes());
+    }
+
+    #[test]
+    fn test_error_from_reject_maps_incompatible_protocol_version() {
+        let msg = "Incompatible protocol version 10 vs 11";
+        let err = error_from_reject(msg.as_bytes());
+        assert!(
+            matches!(err, GridError::IncompatibleVersion(ref s) if s == msg),
+            "expected IncompatibleVersion({msg:?}), got: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "Miri: ring detects CPU features in C and assembly")]
+    async fn test_client_handshake_surfaces_post_proof_reject_reason() {
+        let s = secret(7);
+        let (mut client, mut server) = pair();
+        let srv_secret = s.clone();
+        let srv = tokio::spawn(async move {
+            let hello_frame = recv_auth_frame(&mut server).await.unwrap().unwrap();
+            let (kind, body) = split_auth_frame(&hello_frame).unwrap();
+            assert_eq!(kind, KIND_HELLO);
+            assert_eq!(body[0], AUTH_VERSION);
+            let client_nonce = &body[1..];
+
+            let server_nonce = [0x42u8; NONCE_LEN];
+            let server_mac = srv_secret.mac(&[LABEL_SERVER, client_nonce, &server_nonce]);
+            server
+                .send_raw_frame(auth_frame(KIND_CHALLENGE, &[&server_nonce, &server_mac]))
+                .await
+                .unwrap();
+
+            let proof_frame = recv_auth_frame(&mut server).await.unwrap().unwrap();
+            let (pkind, _) = split_auth_frame(&proof_frame).unwrap();
+            assert_eq!(pkind, KIND_PROOF);
+
+            send_reject(&mut server, REJECT_AUTH_REQUIRED)
+                .await
+                .unwrap();
+        });
+
+        let err = client_handshake(&mut client, &s).await.unwrap_err();
+        srv.await.unwrap();
+        assert!(
+            matches!(err, GridError::AuthRequired(_)),
+            "expected AuthRequired from post-proof KIND_REJECT, got: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "Miri: ring detects CPU features in C and assembly")]
+    async fn test_server_handshake_from_hello_rejects_short_proof_as_malformed() {
+        let s = secret(9);
+        let (mut client, mut server) = pair();
+        let srv_secret = s.clone();
+        let hello_frame = hello(AUTH_VERSION, &[0x11u8; NONCE_LEN]);
+        let srv = tokio::spawn(async move {
+            server_handshake_from_hello(&mut server, &hello_frame, &srv_secret).await
+        });
+
+        let challenge = client.recv_raw_frame().await.unwrap().unwrap();
+        let (kind, _) = split_auth_frame(&challenge).unwrap();
+        assert_eq!(kind, KIND_CHALLENGE);
+
+        client
+            .send_raw_frame(auth_frame(KIND_PROOF, &[&[0u8; MAC_LEN - 1]]))
+            .await
+            .unwrap();
+        let _ = expect_reject(&mut client).await;
+
+        let err = srv.await.unwrap().unwrap_err();
+        match err {
+            GridError::AuthFailed(detail) => assert!(
+                detail.contains("malformed PROOF"),
+                "expected malformed PROOF detail, got: {detail}"
+            ),
+            other => panic!("expected AuthFailed(malformed PROOF), got: {other:?}"),
+        }
+    }
 }

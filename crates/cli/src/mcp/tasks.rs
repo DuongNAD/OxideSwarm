@@ -685,13 +685,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tool_task_logs_falls_back_to_result_when_live_streaming_requires_protocol_11() {
+    async fn tool_task_logs_falls_back_to_result_when_live_streaming_requires_protocol_12() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let task_id = TaskId(Uuid::new_v4());
 
         let server = tokio::spawn(async move {
-            // Connection 1: SubscribeTaskOutput -> protocol 11 required error.
+            // Connection 1: SubscribeTaskOutput -> protocol 12 required error.
             let (s1, _) = listener.accept().await.unwrap();
             let mut t1 = MessageTransport::new(s1);
             accept_hello(&mut t1).await;
@@ -699,7 +699,7 @@ mod tests {
             assert!(matches!(req1, ClientMessage::SubscribeTaskOutput { .. }));
             t1.send_msg(&ClientResponse::Error {
                 message:
-                    "SubscribeTaskOutput requires protocol version 11 or newer (peer sent v10)"
+                    "SubscribeTaskOutput requires protocol version 12 or newer (peer sent v11)"
                         .to_string(),
             })
             .await
@@ -727,7 +727,7 @@ mod tests {
         let state = McpState::new(addr, None);
         let res = tool_task_logs(&state, &json!({ "task_id": task_id.to_string() })).await;
         server.await.unwrap();
-        assert!(!res.is_error, "v10 fallback should succeed, got {res:?}");
+        assert!(!res.is_error, "v11 fallback should succeed, got {res:?}");
         let super::super::ToolContent::Text { text } = &res.content[0];
         let body: Value = serde_json::from_str(text).unwrap();
         assert_eq!(body["source"], "result");

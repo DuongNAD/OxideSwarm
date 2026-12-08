@@ -106,6 +106,18 @@ pub struct TaskExecutionHandle {
 /// Thread-safe registry of active tasks executing on the worker.
 pub type ActiveTaskTable = Arc<RwLock<HashMap<TaskId, TaskExecutionHandle>>>;
 
+/// Tracks a cancelled run whose child process and sandbox teardown are still finishing
+/// asynchronously so a subsequent `AssignTask` for the same `TaskId` waits for teardown
+/// before creating a new sandbox (`BUG-53`).
+pub(super) struct RetiringTask {
+    pub(super) attempt: u64,
+    pub(super) abort_handle: tokio::task::AbortHandle,
+    pub(super) done_rx: tokio::sync::watch::Receiver<bool>,
+}
+
+/// Thread-safe registry of cancelled runs whose teardown is still in flight (`BUG-53`).
+pub(super) type RetiringTaskTable = Arc<std::sync::Mutex<HashMap<TaskId, RetiringTask>>>;
+
 /// Protocol capabilities advertised by this worker build.
 ///
 /// [`ProtocolCapabilities::THREE_D`] is advertised only when `rusty_grid_worker` is compiled with
@@ -371,11 +383,27 @@ pub struct WorkerConfig {
     pub cpu_probe: Option<Arc<dyn crate::limits::HostCpuProbe>>,
     /// Optional local wall-clock override (for tests; defaults to [`crate::limits::SystemLocalClock`]).
     pub local_clock: Option<Arc<dyn crate::limits::LocalClock>>,
+    /// Optional wake-detection clock override (for tests; defaults to [`crate::heartbeat::SystemWakeClock`]).
+    #[doc(hidden)]
+    pub wake_clock: Option<Arc<dyn crate::heartbeat::WakeClock>>,
     /// Optional private state file path to persist daily task-hours usage across restarts.
     pub daily_budget_path: Option<PathBuf>,
     /// Optional directory where the daily budget file (`daily-budget.<name>.json` for a named worker,
     /// `daily-budget.json` otherwise; never keyed by the per-process worker id) is stored when `daily_budget_path` is not explicitly specified.
     pub daily_budget_dir: Option<PathBuf>,
+    /// Subscribe to OS suspend/resume notifications so the worker drains tasks and sends
+    /// `WorkerMessage::Disconnecting { reason: "system sleep" }` before the host sleeps
+    /// (`design 0121` D4, `PWR-3`). Enabled by default for real workers; disabled by
+    /// [`Self::simulated`] and [`WorkerClient::for_testing`].
+    pub enable_os_power_monitor: bool,
+    /// Enable the OS idle-sleep assertion (`PWR-4`, `design 0121` D5, `Q115`) so real workers
+    /// prevent idle sleep while tasks run on mains power (never on battery). Enabled by default
+    /// for real workers; disabled by [`Self::simulated`] and [`WorkerClient::for_testing`].
+    pub enable_os_keep_awake: bool,
+    /// Optional explicit keep-awake controller override (for tests; overrides
+    /// `enable_os_keep_awake`).
+    #[doc(hidden)]
+    pub keep_awake_controller: Option<Arc<crate::power::KeepAwakeController>>,
 }
 
 impl std::fmt::Debug for WorkerConfig {
@@ -456,8 +484,12 @@ impl WorkerConfig {
             metered_probe: None,
             cpu_probe: None,
             local_clock: None,
+            wake_clock: None,
             daily_budget_path: None,
             daily_budget_dir: None,
+            enable_os_power_monitor: true,
+            enable_os_keep_awake: true,
+            keep_awake_controller: None,
         }
     }
 
@@ -830,6 +862,13 @@ impl WorkerConfig {
         self
     }
 
+    /// Injects a custom [`crate::heartbeat::WakeClock`] (used by `PWR-2` wake-detection tests).
+    #[doc(hidden)]
+    pub fn with_wake_clock(mut self, clock: Option<Arc<dyn crate::heartbeat::WakeClock>>) -> Self {
+        self.wake_clock = clock;
+        self
+    }
+
     /// Sets the private state file path for persisting daily contributor task-hours across restarts.
     pub fn with_daily_budget_path(mut self, path: Option<PathBuf>) -> Self {
         self.daily_budget_path = path;
@@ -840,6 +879,28 @@ impl WorkerConfig {
     /// is stored when [`Self::with_daily_budget_path`] is not set.
     pub fn with_daily_budget_dir(mut self, dir: Option<PathBuf>) -> Self {
         self.daily_budget_dir = dir;
+        self
+    }
+
+    /// Enables or disables the OS system sleep/wake notification listener (`design 0121` D4).
+    pub fn with_os_power_monitor(mut self, enable: bool) -> Self {
+        self.enable_os_power_monitor = enable;
+        self
+    }
+
+    /// Enables or disables the OS keep-awake idle-sleep assertion backend (`design 0121` D5).
+    pub fn with_os_keep_awake(mut self, enable: bool) -> Self {
+        self.enable_os_keep_awake = enable;
+        self
+    }
+
+    /// Injects a custom [`crate::power::KeepAwakeController`] (used by `PWR-4` tests).
+    #[doc(hidden)]
+    pub fn with_keep_awake_controller(
+        mut self,
+        controller: Arc<crate::power::KeepAwakeController>,
+    ) -> Self {
+        self.keep_awake_controller = Some(controller);
         self
     }
 
@@ -859,6 +920,8 @@ impl WorkerConfig {
             .with_no_gpu(true)
             .with_no_blender(true)
             .with_no_cuda(true)
+            .with_os_power_monitor(false)
+            .with_os_keep_awake(false)
             .with_fake_runner(fake_runner);
         config.enable_redirection_portal = false;
         if let Some(link) = simulated_link {
@@ -950,6 +1013,7 @@ pub struct WorkerClient {
     backoff_config: BackoffConfig,
     runner: Arc<TaskRunner>,
     active_task_table: ActiveTaskTable,
+    retiring_tasks: RetiringTaskTable,
     concurrency_semaphore: Arc<Semaphore>,
     master_beacon: Arc<RwLock<Option<rusty_grid_core::discovery::MasterBeacon>>>,
     /// Live battery / thermal state; `capabilities.mobile` is only the snapshot taken at startup.
@@ -1006,6 +1070,26 @@ pub struct WorkerClient {
     initial_limits_error: Option<String>,
     /// Set by `run_session` when a pause-resume asks for an immediate reconnect without backoff.
     resume_reconnect_pending: AtomicBool,
+    /// Set by `run_session` when `WakeDetector` (`PWR-2`) detects a wall-clock jump > 2x heartbeat
+    /// interval so `WorkerClient::run` drops backoff and reconnects immediately.
+    wake_reconnect_pending: AtomicBool,
+    /// Pending detected wake jump to report on the next successful `Register` log (`PWR-2`).
+    pending_wake_jump: std::sync::Mutex<Option<Duration>>,
+    /// Most recently reported wake jump duration in milliseconds (`0` if none reported yet).
+    last_reported_wake_jump_ms: AtomicU64,
+    /// Clock source for [`crate::heartbeat::WakeDetector`] (`PWR-2`).
+    wake_clock: Arc<dyn crate::heartbeat::WakeClock>,
+    /// Optional injected power-event channel (used by tests; overrides the OS power listener).
+    power_events_rx: Option<mpsc::Receiver<crate::power::SystemPowerEvent>>,
+    /// True after `SystemPowerEvent::WillSleep` until `DidWake`, `SleepCancelled`, or safety timeout.
+    host_sleeping: bool,
+    /// Set by `run_session` when `SystemPowerEvent::DidWake` arrives during an active session so
+    /// the supervisor drops the stale connection and reconnects immediately without backoff.
+    power_wake_reconnect_pending: AtomicBool,
+    /// Safety fallback timeout while `host_sleeping == true` in case the OS omits a wake notice.
+    sleep_wait_safety_timeout: Duration,
+    /// Keep-awake-while-working assertion controller (`design 0121` D5, `PWR-4`, `Q115`).
+    pub(super) keep_awake: Arc<crate::power::KeepAwakeController>,
     /// Stateful D1 limits evaluator (30 s CPU averager + daily task-hours budget + weekly hours).
     limits_evaluator: Arc<std::sync::Mutex<crate::limits::LimitsEvaluator>>,
     /// Wakes `run_session` after completed tasks record daily runtime or background probes refresh.
@@ -1038,6 +1122,11 @@ pub struct WorkerClient {
 /// process trees and sandboxes clean up off the runtime thread before falling back to `abort()`.
 impl Drop for WorkerClient {
     fn drop(&mut self) {
+        if let Ok(mut retiring) = self.retiring_tasks.lock() {
+            for (_, entry) in retiring.drain() {
+                entry.abort_handle.abort();
+            }
+        }
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
             if let Ok(mut lock) = self.active_task_table.try_write() {
                 for (_, handle) in lock.drain() {
@@ -1284,6 +1373,7 @@ impl WorkerClient {
             .with_fake_runner(config.fake_runner.clone());
         let runner = Arc::new(TaskRunner::new(worker_id, capabilities.clone(), runner_cfg));
         let active_task_table = Arc::new(RwLock::new(HashMap::new()));
+        let retiring_tasks = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let concurrency_semaphore = Arc::new(Semaphore::new(concurrency_permits));
 
         let initial_beacon = if config.p2p_ticket.is_none()
@@ -1339,6 +1429,10 @@ impl WorkerClient {
             .local_clock
             .clone()
             .unwrap_or_else(|| Arc::new(crate::limits::SystemLocalClock));
+        let wake_clock: Arc<dyn crate::heartbeat::WakeClock> = config
+            .wake_clock
+            .clone()
+            .unwrap_or_else(|| Arc::new(crate::heartbeat::SystemWakeClock));
         let battery_probe = config.battery_probe.clone().or_else(|| {
             (!config.no_battery).then(|| {
                 Arc::new(crate::limits::SystemBatteryProbe) as Arc<dyn crate::limits::BatteryProbe>
@@ -1391,6 +1485,19 @@ impl WorkerClient {
             );
         }
 
+        let keep_awake = if let Some(ctrl) = config.keep_awake_controller.clone() {
+            ctrl.set_enabled(effective_control_limits.keep_awake);
+            ctrl
+        } else if config.enable_os_keep_awake {
+            Arc::new(crate::power::KeepAwakeController::system(
+                effective_control_limits.keep_awake,
+            ))
+        } else {
+            Arc::new(crate::power::KeepAwakeController::noop(
+                effective_control_limits.keep_awake,
+            ))
+        };
+
         let control = crate::control::ControlHandle::new(
             worker_id,
             capabilities.name.clone(),
@@ -1410,6 +1517,7 @@ impl WorkerClient {
             backoff_config: BackoffConfig::default(),
             runner,
             active_task_table,
+            retiring_tasks,
             concurrency_semaphore,
             master_beacon,
             mobile,
@@ -1439,6 +1547,15 @@ impl WorkerClient {
             control,
             initial_limits_error,
             resume_reconnect_pending: AtomicBool::new(false),
+            wake_reconnect_pending: AtomicBool::new(false),
+            pending_wake_jump: std::sync::Mutex::new(None),
+            last_reported_wake_jump_ms: AtomicU64::new(0),
+            wake_clock,
+            power_events_rx: None,
+            host_sleeping: false,
+            power_wake_reconnect_pending: AtomicBool::new(false),
+            sleep_wait_safety_timeout: crate::power::SLEEP_WAIT_SAFETY_TIMEOUT,
+            keep_awake,
             limits_evaluator: Arc::new(std::sync::Mutex::new(limits_evaluator)),
             limits_reeval_notify: Arc::new(tokio::sync::Notify::new()),
             probe_refresh_notify: Arc::new(tokio::sync::Notify::new()),
@@ -1534,7 +1651,9 @@ impl WorkerClient {
             .with_no_battery(true)
             .with_no_gpu(!simulate_gpu)
             .with_no_blender(true)
-            .with_no_cuda(true);
+            .with_no_cuda(true)
+            .with_os_power_monitor(false)
+            .with_os_keep_awake(false);
         config.enable_redirection_portal = false;
         if let Some(n) = name {
             config = config.with_name(n);
@@ -1683,6 +1802,104 @@ impl WorkerClient {
         self.initial_telemetry_delay = delay;
     }
 
+    /// Injects a synthetic stream of [`crate::power::SystemPowerEvent`]s so tests can exercise
+    /// pre-sleep drain, `Disconnecting { reason: "system sleep" }`, and wake-reconnect without
+    /// putting the host to sleep (`design 0121` D4). When set, the OS power listener is not
+    /// started.
+    pub fn with_power_events(mut self, rx: mpsc::Receiver<crate::power::SystemPowerEvent>) -> Self {
+        self.power_events_rx = Some(rx);
+        self
+    }
+
+    /// Overrides the safety fallback wait while `host_sleeping` is active (used by tests to verify
+    /// fallback reconnect when an OS wake event is omitted).
+    #[doc(hidden)]
+    pub fn with_sleep_wait_safety_timeout(mut self, timeout: Duration) -> Self {
+        self.sleep_wait_safety_timeout = timeout;
+        self
+    }
+
+    /// Pauses reconnect attempts while `self.host_sleeping` is true until `DidWake`,
+    /// `SleepCancelled`, `shutdown_rx`, or `self.sleep_wait_safety_timeout`.
+    /// Returns `true` if shutdown was requested and the supervisor loop should exit.
+    async fn wait_while_host_sleeping(
+        &mut self,
+        shutdown_rx: &mut watch::Receiver<bool>,
+        power_events_rx: &mut Option<mpsc::Receiver<crate::power::SystemPowerEvent>>,
+        backoff: &mut ExponentialBackoff,
+    ) -> bool {
+        self.control.set_disconnected(Some(
+            crate::power::SYSTEM_SLEEP_DISCONNECT_REASON.to_string(),
+        ));
+        *self.master_beacon.write().await = None;
+        info!(
+            worker_id = %self.worker_id,
+            "Host is entering sleep; pausing reconnect attempts until system wake"
+        );
+        let safety_sleep = tokio::time::sleep(self.sleep_wait_safety_timeout);
+        tokio::pin!(safety_sleep);
+        loop {
+            tokio::select! {
+                biased;
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
+                        info!(
+                            worker_id = %self.worker_id,
+                            "Shutdown signal received while waiting for system wake"
+                        );
+                        self.host_sleeping = false;
+                        self.keep_awake.release();
+                        return true;
+                    }
+                }
+                ev = crate::power::recv_power_event(power_events_rx) => {
+                    match ev {
+                        crate::power::SystemPowerEvent::DidWake => {
+                            info!(
+                                worker_id = %self.worker_id,
+                                "System wake notice received; reconnecting immediately"
+                            );
+                            self.host_sleeping = false;
+                            let ka = Arc::clone(&self.keep_awake);
+                            let _ = tokio::task::spawn_blocking(move || ka.set_suspended(false))
+                                .await;
+                            backoff.reset();
+                            return false;
+                        }
+                        crate::power::SystemPowerEvent::SleepCancelled => {
+                            info!(
+                                worker_id = %self.worker_id,
+                                "System sleep cancelled; reconnecting immediately"
+                            );
+                            self.host_sleeping = false;
+                            let ka = Arc::clone(&self.keep_awake);
+                            let _ = tokio::task::spawn_blocking(move || ka.set_suspended(false))
+                                .await;
+                            backoff.reset();
+                            return false;
+                        }
+                        crate::power::SystemPowerEvent::WillSleep { ack } => {
+                            // Already drained and disconnected; acknowledge immediately.
+                            drop(ack);
+                        }
+                    }
+                }
+                _ = &mut safety_sleep => {
+                    warn!(
+                        worker_id = %self.worker_id,
+                        timeout_secs = self.sleep_wait_safety_timeout.as_secs(),
+                        "No system wake notice received within safety timeout; resuming reconnect loop"
+                    );
+                    self.host_sleeping = false;
+                    let ka = Arc::clone(&self.keep_awake);
+                    let _ = tokio::task::spawn_blocking(move || ka.set_suspended(false)).await;
+                    backoff.reset();
+                    return false;
+                }
+            }
+        }
+    }
+
     /// Returns a snapshot observer of task IDs currently held in the worker's
     /// `pending_resume_outbox` awaiting `oxs:result-ack:<token>` from the master.
     #[doc(hidden)]
@@ -1709,6 +1926,12 @@ impl WorkerClient {
     /// Returns the active backoff configuration.
     pub fn backoff_config(&self) -> &BackoffConfig {
         &self.backoff_config
+    }
+
+    /// Returns the most recently reported system wake jump (`PWR-2`), if any.
+    pub fn last_wake_jump(&self) -> Option<Duration> {
+        let ms = self.last_reported_wake_jump_ms.load(Ordering::Acquire);
+        (ms > 0).then(|| Duration::from_millis(ms))
     }
 
     /// How long the Master may stay silent before the connection is declared dead.
@@ -1955,6 +2178,29 @@ impl WorkerClient {
         }
         self.sync_and_evaluate_limits(false).await;
 
+        let mut power_events_rx = self.power_events_rx.take();
+        let mut power_monitor: Option<crate::power::SystemPowerMonitor> = None;
+        if power_events_rx.is_none() && self.config.enable_os_power_monitor {
+            match crate::power::SystemPowerMonitor::start() {
+                Ok(Some((monitor, rx))) => {
+                    info!(
+                        worker_id = %self.worker_id,
+                        "Subscribed to OS system sleep/wake notifications"
+                    );
+                    power_monitor = Some(monitor);
+                    power_events_rx = Some(rx);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    warn!(
+                        worker_id = %self.worker_id,
+                        error = %err,
+                        "Could not subscribe to OS system sleep/wake notifications; continuing without pre-sleep notice"
+                    );
+                }
+            }
+        }
+
         let mut run_result = Ok(());
         loop {
             if *shutdown_rx.borrow() {
@@ -1964,10 +2210,27 @@ impl WorkerClient {
                 break;
             }
 
+            if self.host_sleeping {
+                if self
+                    .wait_while_host_sleeping(&mut shutdown_rx, &mut power_events_rx, &mut backoff)
+                    .await
+                {
+                    self.resume_deadline = None;
+                    self.expire_resume_window("FAST_SHUTDOWN").await;
+                    break;
+                }
+                continue;
+            }
+
             self.master_shutdown_announced = false;
             self.resume_reconnect_pending
                 .store(false, Ordering::Release);
-            let outcome = self.connect_and_run(&mut shutdown_rx, &mut backoff).await;
+            self.wake_reconnect_pending.store(false, Ordering::Release);
+            self.power_wake_reconnect_pending
+                .store(false, Ordering::Release);
+            let outcome = self
+                .connect_and_run(&mut shutdown_rx, &mut power_events_rx, &mut backoff)
+                .await;
 
             let is_shutdown = *shutdown_rx.borrow();
             let evac_reason = current_evacuation_reason();
@@ -1975,6 +2238,8 @@ impl WorkerClient {
                 r.clone()
             } else if is_shutdown {
                 "FAST_SHUTDOWN".to_string()
+            } else if self.host_sleeping {
+                crate::power::SYSTEM_SLEEP_DISCONNECT_REASON.to_string()
             } else {
                 "connection to the Master ended".to_string()
             };
@@ -1982,6 +2247,7 @@ impl WorkerClient {
             let keep_for_resume = outcome.is_err()
                 && !is_shutdown
                 && evac_reason.is_none()
+                && !self.host_sleeping
                 && !self.resume_reconnect_pending.load(Ordering::Acquire)
                 && self
                     .resume_deadline
@@ -2006,11 +2272,50 @@ impl WorkerClient {
                         break;
                     }
 
+                    if self.host_sleeping {
+                        if self
+                            .wait_while_host_sleeping(
+                                &mut shutdown_rx,
+                                &mut power_events_rx,
+                                &mut backoff,
+                            )
+                            .await
+                        {
+                            self.resume_deadline = None;
+                            self.expire_resume_window("FAST_SHUTDOWN").await;
+                            break;
+                        }
+                        continue;
+                    }
+
+                    if self
+                        .power_wake_reconnect_pending
+                        .swap(false, Ordering::AcqRel)
+                    {
+                        self.control.set_disconnected(None);
+                        info!(
+                            worker_id = %self.worker_id,
+                            "System wake detected; reconnecting immediately without backoff"
+                        );
+                        backoff.reset();
+                        continue;
+                    }
+
                     if self.resume_reconnect_pending.swap(false, Ordering::AcqRel) {
                         self.control.set_disconnected(None);
                         info!(
                             worker_id = %self.worker_id,
                             "Worker resumed; reconnecting immediately to clear hold-back"
+                        );
+                        backoff.reset();
+                        continue;
+                    }
+
+                    if self.wake_reconnect_pending.swap(false, Ordering::AcqRel) {
+                        self.control.set_disconnected(None);
+                        info!(
+                            worker_id = %self.worker_id,
+                            "Worker detected system wake; reconnecting immediately without backoff"
                         );
                         backoff.reset();
                         continue;
@@ -2094,6 +2399,43 @@ impl WorkerClient {
                                 self.resume_deadline = None;
                                 self.expire_resume_window("session-resume grace window expired").await;
                             }
+                            ev = crate::power::recv_power_event(&mut power_events_rx) => {
+                                match ev {
+                                    crate::power::SystemPowerEvent::WillSleep { ack } => {
+                                        info!(
+                                            worker_id = %self.worker_id,
+                                            "System sleep notice received during reconnect backoff; pausing until wake"
+                                        );
+                                        self.keep_awake.set_suspended(true);
+                                        self.resume_deadline = None;
+                                        let _ = tokio::time::timeout(
+                                            crate::power::PRESLEEP_DRAIN_BUDGET,
+                                            self.expire_resume_window(
+                                                crate::power::SYSTEM_SLEEP_DISCONNECT_REASON,
+                                            ),
+                                        )
+                                        .await;
+                                        drop(ack);
+                                        self.host_sleeping = true;
+                                        break;
+                                    }
+                                    crate::power::SystemPowerEvent::DidWake
+                                    | crate::power::SystemPowerEvent::SleepCancelled => {
+                                        info!(
+                                            worker_id = %self.worker_id,
+                                            "System wake notice received during reconnect backoff; reconnecting immediately"
+                                        );
+                                        self.host_sleeping = false;
+                                        let ka = Arc::clone(&self.keep_awake);
+                                        let _ = tokio::task::spawn_blocking(move || {
+                                            ka.set_suspended(false)
+                                        })
+                                        .await;
+                                        backoff.reset();
+                                        break;
+                                    }
+                                }
+                            }
                             _ = &mut sleep_fut => break,
                         }
                     }
@@ -2103,6 +2445,10 @@ impl WorkerClient {
                 }
             }
         }
+
+        self.keep_awake.release();
+        let _ = power_monitor.take();
+        drop(power_events_rx);
 
         let _ = control_shutdown_tx.send(true);
         if let Some(mut handle) = control_server_handle {

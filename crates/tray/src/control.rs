@@ -129,11 +129,94 @@ impl ControlClient {
             })
             .await?
         {
+            ControlResponse::Ok { snapshot, .. } => Ok((snapshot.limits, snapshot.config_path)),
             ControlResponse::Limits {
                 limits,
                 config_path,
             } => Ok((limits, config_path)),
             other => Err(format!("unexpected limits_set response: {other:?}")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusty_grid_worker::control::{serve_control_endpoint, ControlHandle};
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+    use tokio::sync::watch;
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn limits_set_accepts_worker_ok_response_and_updates_keep_awake() {
+        let handle = Arc::new(ControlHandle::new(
+            Uuid::new_v4(),
+            "tray-limits-test",
+            Arc::new(AtomicUsize::new(0)),
+            WorkerLimitsConfig::default(),
+            None,
+            None,
+        ));
+
+        #[cfg(unix)]
+        let (_tmp_guard, endpoint) = {
+            struct CleanupDir(PathBuf);
+            impl Drop for CleanupDir {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_dir_all(&self.0);
+                }
+            }
+            let dir = std::env::temp_dir().join(format!("ox-tray-ctl-{}", Uuid::new_v4().simple()));
+            let sock = rusty_grid_worker::control::unix_socket_path_for_dir(&dir, Some("traytest"));
+            (CleanupDir(dir), ControlEndpoint::UnixSocket(sock))
+        };
+
+        #[cfg(windows)]
+        let endpoint = ControlEndpoint::NamedPipe(format!(
+            r"\\.\pipe\oxideswarm-tray-test-{}",
+            Uuid::new_v4().simple()
+        ));
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let srv = tokio::spawn(serve_control_endpoint(
+            endpoint.clone(),
+            Arc::clone(&handle),
+            shutdown_rx,
+        ));
+
+        let client = ControlClient::new(endpoint);
+        let mut ready = false;
+        for _ in 0..50 {
+            if client.poll_status().await.is_ok() {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(ready, "control server failed to accept status request");
+
+        let (limits_off, _) = client
+            .limits_set("keep_awake", "false")
+            .await
+            .expect("tray limits_set must accept worker ControlResponse::Ok");
+        assert!(!limits_off.keep_awake);
+
+        let (limits_on, _) = client
+            .limits_set("keep_awake", "true")
+            .await
+            .expect("tray limits_set must accept ControlResponse::Ok when re-enabling");
+        assert!(limits_on.keep_awake);
+
+        let (limits_get, _) = client
+            .limits_get()
+            .await
+            .expect("tray limits_get must still work");
+        assert!(limits_get.keep_awake);
+
+        let _ = shutdown_tx.send(true);
+        srv.await
+            .expect("server task joined")
+            .expect("server clean exit");
     }
 }
