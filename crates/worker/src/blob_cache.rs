@@ -1806,4 +1806,293 @@ mod tests {
         }
         assert_eq!(std::fs::read_dir(&owners).unwrap().count(), 0);
     }
+
+    #[test]
+    fn blob_cache_constants_pins_task_outputs_and_multi_batch_eviction() {
+        assert_eq!(DEFAULT_BLOB_CACHE_MAX_BYTES, 2_147_483_648);
+        assert_eq!(STALE_TMP_AGE, Duration::from_secs(86_400));
+
+        // parse_owner_lock_id rejects non-.lock / non-UUID strings and accepts `<uuid>.lock`.
+        assert_eq!(parse_owner_lock_id("not-a-lock"), None);
+        assert_eq!(parse_owner_lock_id("not-a-uuid.lock"), None);
+        let owner_uuid = Uuid::new_v4();
+        assert_eq!(
+            parse_owner_lock_id(&format!("{owner_uuid}.lock")),
+            Some(owner_uuid)
+        );
+
+        // open() skips stray regular files and (on Unix) symlinks inside `objects/`.
+        let open_dir = tempfile::tempdir().unwrap();
+        let objects_dir = open_dir.path().join("objects");
+        std::fs::create_dir_all(&objects_dir).unwrap();
+        std::fs::write(objects_dir.join("stray-file"), b"junk").unwrap();
+        #[cfg(unix)]
+        {
+            let target_dir = open_dir.path().join("external-dir");
+            std::fs::create_dir_all(&target_dir).unwrap();
+            std::os::unix::fs::symlink(&target_dir, objects_dir.join("ab")).unwrap();
+        }
+        let cache = BlobCache::open(open_dir.path(), 0).expect("open skips stray files/symlinks");
+
+        // Double-pin refcounting: dropping 1st pin keeps blob protected; dropping 2nd allows eviction.
+        let src_a = open_dir.path().join("a.bin");
+        std::fs::write(&src_a, b"alpha-payload").unwrap();
+        let (id_a, _) = cache.insert_file(&src_a, false).unwrap();
+        let pin1 = cache.pin([id_a]);
+        let pin2 = cache.pin([id_a]);
+        drop(pin1);
+        assert_eq!(
+            cache.evict_to_fit(),
+            0,
+            "second pin must still protect blob"
+        );
+        assert!(cache.contains(&id_a));
+        drop(pin2);
+        assert_eq!(
+            cache.evict_to_fit(),
+            1,
+            "dropping final pin allows eviction"
+        );
+        assert!(!cache.contains(&id_a));
+
+        // keep_task_outputs -> take_task_outputs -> drop releases pin; release_task_outputs releases pin.
+        let (id_b, _) = cache.insert_file(&src_a, false).unwrap();
+        let task_1 = TaskId::new();
+        cache.keep_task_outputs(task_1, cache.pin([id_b]));
+        assert_eq!(cache.evict_to_fit(), 0, "task output pin must protect blob");
+        let taken = cache
+            .take_task_outputs(task_1)
+            .expect("task output pin should be present");
+        assert!(cache.take_task_outputs(task_1).is_none());
+        assert_eq!(cache.evict_to_fit(), 0, "taken pin still protects blob");
+        drop(taken);
+        assert_eq!(cache.evict_to_fit(), 1);
+
+        let src_c = open_dir.path().join("c.bin");
+        std::fs::write(&src_c, b"charlie-payload").unwrap();
+        let (id_c1, _) = cache.insert_file(&src_a, false).unwrap();
+        let (id_c2, _) = cache.insert_file(&src_c, false).unwrap();
+        let task_2 = TaskId::new();
+        cache.keep_task_outputs(task_2, cache.pin([id_c1]));
+        // Replacing task_2's outputs unpins id_c1 while keeping id_c2 pinned.
+        cache.keep_task_outputs(task_2, cache.pin([id_c2]));
+        assert_eq!(cache.evict_to_fit(), 1, "replaced pin must be unpinned");
+        assert!(!cache.contains(&id_c1));
+        assert!(cache.contains(&id_c2));
+        cache.release_task_outputs(task_2);
+        assert_eq!(cache.evict_to_fit(), 1, "release_task_outputs must unpin");
+        assert!(!cache.contains(&id_c2));
+
+        // Multi-batch eviction: EVICTION_BATCH_SIZE + 4 blobs must all be evicted in one call.
+        let total_blobs = EVICTION_BATCH_SIZE + 4;
+        for i in 0..total_blobs {
+            let p = open_dir.path().join(format!("batch-{i}.bin"));
+            std::fs::write(&p, format!("blob-data-{i:04}").as_bytes()).unwrap();
+            cache.insert_file(&p, false).unwrap();
+        }
+        assert_eq!(cache.usage().0, total_blobs);
+        assert_eq!(
+            cache.evict_to_fit(),
+            total_blobs,
+            "evict_to_fit must loop across batches past EVICTION_BATCH_SIZE"
+        );
+        assert_eq!(cache.usage(), (0, 0));
+    }
+
+    #[test]
+    fn blob_cache_adopt_insert_pinned_read_verified_and_materialize_error_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = BlobCache::open(dir.path(), 0).unwrap();
+
+        // 1. adopt() installs verified temp file and rejects missing tmp when dest doesn't exist.
+        let payload = b"adopted-blob-content";
+        let id = BlobId::of(payload);
+        let tmp = cache.temp_path();
+        std::fs::write(&tmp, payload).unwrap();
+        cache.adopt(&tmp, id, payload.len() as u64).unwrap();
+        assert_eq!(cache.usage(), (1, payload.len() as u64));
+        assert!(cache.object_path(&id).is_file());
+
+        let missing_tmp = cache.temp_path();
+        let missing_id = BlobId::of(b"never-stored-blob");
+        assert!(cache.adopt(&missing_tmp, missing_id, 17).is_err());
+
+        // 2. read_verified accepts exact byte limit and rejects limit - 1.
+        let exact = cache.read_verified(&id, payload.len() as u64).unwrap();
+        assert_eq!(exact, payload);
+        let over = cache
+            .read_verified(&id, (payload.len() - 1) as u64)
+            .unwrap_err();
+        assert_eq!(over.kind(), io::ErrorKind::InvalidData);
+
+        // 3. materialize error branches:
+        //    a) existing dest -> AlreadyExists, leaves cached blob and dest untouched.
+        let existing_dest = dir.path().join("already-here");
+        std::fs::write(&existing_dest, b"keep-me").unwrap();
+        let err_exists = cache.materialize(&id, &existing_dest, false).unwrap_err();
+        assert_eq!(err_exists.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&existing_dest).unwrap(), b"keep-me");
+        assert!(cache.contains(&id));
+        assert!(cache.object_path(&id).is_file());
+
+        //    b) missing parent dir of dest while src exists -> NotFound, keeps cached blob intact.
+        let bad_parent_dest = dir.path().join("no-such-dir").join("out.bin");
+        let err_parent = cache.materialize(&id, &bad_parent_dest, false).unwrap_err();
+        assert_eq!(err_parent.kind(), io::ErrorKind::NotFound);
+        assert!(
+            cache.contains(&id),
+            "missing dest parent must not evict src"
+        );
+        assert!(cache.object_path(&id).is_file());
+
+        //    c) src deleted on disk behind cache's back -> NotFound with cache message & removed.
+        std::fs::remove_file(cache.object_path(&id)).unwrap();
+        let fresh_dest = dir.path().join("fresh-dest.bin");
+        let err_missing_src = cache.materialize(&id, &fresh_dest, false).unwrap_err();
+        assert_eq!(err_missing_src.kind(), io::ErrorKind::NotFound);
+        assert!(
+            err_missing_src
+                .to_string()
+                .contains("not in the worker's blob cache"),
+            "{err_missing_src}"
+        );
+        assert!(!cache.contains(&id));
+
+        // 4. insert_file_pinned pins both newly inserted blobs and already-cached blobs,
+        //    and re-inserts when the on-disk object file disappeared.
+        let src_new = dir.path().join("pinned.bin");
+        std::fs::write(&src_new, b"pinned-blob-payload").unwrap();
+        let mut pin = cache.pin([]);
+        let (pin_id, _) = cache.insert_file_pinned(&src_new, false, &mut pin).unwrap();
+        assert_eq!(
+            cache.evict_to_fit(),
+            0,
+            "newly insert_file_pinned blob must be protected"
+        );
+        drop(pin);
+        assert_eq!(cache.evict_to_fit(), 1);
+
+        // Re-insert unpinned, then call insert_file_pinned on already-cached hit path.
+        cache.insert_file(&src_new, false).unwrap();
+        let mut hit_pin = cache.pin([]);
+        let (hit_id, _) = cache
+            .insert_file_pinned(&src_new, false, &mut hit_pin)
+            .unwrap();
+        assert_eq!(hit_id, pin_id);
+        assert_eq!(
+            cache.evict_to_fit(),
+            0,
+            "cache-hit insert_file_pinned must pin existing entry"
+        );
+        drop(hit_pin);
+
+        // Delete object file behind cache's back while inner still tracks it: insert_file must rewrite.
+        std::fs::remove_file(cache.object_path(&pin_id)).unwrap();
+        cache.insert_file(&src_new, false).unwrap();
+        assert!(
+            cache.object_path(&pin_id).is_file(),
+            "insert_file must recreate missing on-disk object even when inner knows id"
+        );
+
+        // 5. copy_descriptor_verified rejects expected_size mismatch even when digest matches.
+        let mut f = File::open(&src_new).unwrap();
+        let copy_dest = dir.path().join("size-mismatch.bin");
+        let err_sz = copy_descriptor_verified(
+            &mut f,
+            &copy_dest,
+            pin_id,
+            (b"pinned-blob-payload".len() + 1) as u64,
+        )
+        .unwrap_err();
+        assert_eq!(err_sz.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn blob_cache_moved_entry_identity_and_remove_moved_entry_safety() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let file_a_path = dir.path().join("a.bin");
+        let file_b_path = dir.path().join("b.bin");
+        std::fs::write(&file_a_path, b"same-len-1").unwrap();
+        std::fs::write(&file_b_path, b"same-len-2").unwrap();
+
+        let (file_a, meta_a) = open_regular_file_nofollow(&file_a_path).unwrap();
+        let size = meta_a.len();
+
+        // Exact same regular single-link file matches.
+        assert!(moved_entry_matches_descriptor(
+            &file_a_path,
+            &file_a,
+            &meta_a,
+            size
+        ));
+        // Wrong expected_size is rejected.
+        assert!(!moved_entry_matches_descriptor(
+            &file_a_path,
+            &file_a,
+            &meta_a,
+            size + 1
+        ));
+        // Directory at target path is rejected.
+        let sub_dir = dir.path().join("sub-dir");
+        std::fs::create_dir(&sub_dir).unwrap();
+        assert!(!moved_entry_matches_descriptor(
+            &sub_dir, &file_a, &meta_a, size
+        ));
+        // Different regular file with identical size (different inode) is rejected.
+        assert!(!moved_entry_matches_descriptor(
+            &file_b_path,
+            &file_a,
+            &meta_a,
+            size
+        ));
+
+        #[cfg(unix)]
+        {
+            // Symlink to the same file is rejected.
+            let sym_file = dir.path().join("sym-a");
+            std::os::unix::fs::symlink(&file_a_path, &sym_file).unwrap();
+            assert!(!moved_entry_matches_descriptor(
+                &sym_file, &file_a, &meta_a, size
+            ));
+
+            // Hard link raising nlink to 2 on the same inode is rejected.
+            let hard_link = dir.path().join("hard-a");
+            std::fs::hard_link(&file_a_path, &hard_link).unwrap();
+            assert!(!moved_entry_matches_descriptor(
+                &file_a_path,
+                &file_a,
+                &meta_a,
+                size
+            ));
+            std::fs::remove_file(&hard_link).unwrap();
+            assert!(moved_entry_matches_descriptor(
+                &file_a_path,
+                &file_a,
+                &meta_a,
+                size
+            ));
+
+            // remove_moved_entry removes a symlink to a directory WITHOUT deleting target contents.
+            let target_dir = dir.path().join("target-dir");
+            std::fs::create_dir(&target_dir).unwrap();
+            let sentinel = target_dir.join("keep.txt");
+            std::fs::write(&sentinel, b"must-survive").unwrap();
+            let sym_dir = dir.path().join("sym-dir");
+            std::os::unix::fs::symlink(&target_dir, &sym_dir).unwrap();
+            remove_moved_entry(&sym_dir);
+            assert!(std::fs::symlink_metadata(&sym_dir).is_err());
+            assert!(
+                sentinel.is_file(),
+                "remove_moved_entry must never follow a directory symlink"
+            );
+        }
+
+        // remove_moved_entry removes a non-empty real directory tree.
+        let nested_dir = dir.path().join("nested");
+        std::fs::create_dir_all(nested_dir.join("inner")).unwrap();
+        std::fs::write(nested_dir.join("inner").join("f.txt"), b"x").unwrap();
+        remove_moved_entry(&nested_dir);
+        assert!(!nested_dir.exists());
+    }
 }
