@@ -3328,4 +3328,300 @@ mod tests {
         assert!(err.contains("CreateProcessAsUserW"), "{err}");
         assert!(err.contains("Win32 error"), "{err}");
     }
+
+    #[test]
+    fn test_acl_grant_manifest_path_returns_non_empty_expected_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = HostDirs::from_home(dir.path().to_path_buf(), None, None);
+        let path = acl_grant_manifest_path(&host);
+        assert!(
+            !path.as_os_str().is_empty(),
+            "manifest path must not be empty"
+        );
+        let custom_log = std::env::var_os("RUSTY_GRID_ACL_GRANT_LOG").filter(|v| !v.is_empty());
+        if let Some(custom) = custom_log {
+            assert_eq!(path, PathBuf::from(custom));
+        } else {
+            assert_eq!(
+                path.file_name(),
+                Some(std::ffi::OsStr::new(ACL_GRANT_LOG_FILENAME))
+            );
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn test_wrap_program_and_in_dir_resolve_or_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let sandbox = base.join("task-wrap");
+        let empty_path_dir = base.join("empty-bin");
+        std::fs::create_dir_all(&sandbox).unwrap();
+        std::fs::create_dir_all(&empty_path_dir).unwrap();
+        let host = HostDirs::from_home(base.join("home"), None, None);
+        let jail = Jail {
+            level: IsolationLevel::Fs,
+            host: &host,
+            protected_files: &[],
+            sandbox_base: &base,
+            sandbox_dir: &sandbox,
+            extra_writable_dir: None,
+            workspace_root: None,
+        };
+        let args = vec!["-c".to_string(), "echo ok".to_string()];
+
+        let (prog, wrapped_args) =
+            wrap_program(&jail, "/bin/sh", &args, "/bin:/usr/bin").expect("wrap /bin/sh");
+        let (prog_in_dir, wrapped_in_dir) =
+            wrap_program_in_dir(&jail, &sandbox, "/bin/sh", &args, "/bin:/usr/bin")
+                .expect("wrap_program_in_dir /bin/sh");
+        assert_eq!(prog, prog_in_dir);
+        assert_eq!(wrapped_args, wrapped_in_dir);
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(prog, "/usr/bin/sandbox-exec");
+            assert!(wrapped_args.iter().any(|a| a == "-p"));
+            assert!(wrapped_args.iter().any(|a| a == "--"));
+            assert!(wrapped_args.iter().any(|a| a == "/bin/sh"));
+            assert!(wrapped_args.iter().any(|a| a == "echo ok"));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(prog, "/bin/sh");
+            assert_eq!(wrapped_args, args);
+        }
+
+        let empty_path = empty_path_dir.to_string_lossy();
+        let err1 = wrap_program(&jail, "oxideswarm_missing_prog_xyz", &[], &empty_path)
+            .expect_err("missing program must fail closed");
+        assert!(err1.contains("was not found in PATH"), "{err1}");
+        let err2 = wrap_program_in_dir(
+            &jail,
+            &sandbox,
+            "oxideswarm_missing_prog_xyz",
+            &[],
+            &empty_path,
+        )
+        .expect_err("missing program must fail closed in wrap_program_in_dir");
+        assert!(err2.contains("was not found in PATH"), "{err2}");
+    }
+
+    #[tokio::test]
+    async fn test_verify_isolation_support_with_config_off_vs_enforced() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = HostDirs::from_home(dir.path().join("home"), None, None);
+        let not_a_dir = dir.path().join("regular-file");
+        std::fs::write(&not_a_dir, b"x").unwrap();
+
+        verify_isolation_support_with_config(IsolationLevel::Off, &not_a_dir, &host, &[])
+            .await
+            .expect("IsolationLevel::Off must skip host probe and return Ok");
+
+        let err = verify_isolation_support_with_config(IsolationLevel::Fs, &not_a_dir, &host, &[])
+            .await
+            .expect_err("IsolationLevel::Fs must run host probe and fail on non-dir sandbox_base");
+        assert!(!err.to_string().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_normalize_policy_path_canonical_and_policy_starts_with_edges() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let real_dir = root.join("real_target");
+        let link_dir = root.join("link_target");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+
+        // Single-segment and multi-segment non-existent tails beneath a symlink must resolve
+        // through the canonical ancestor rather than returning the uncanonicalized symlink.
+        let one_missing = link_dir.join("missing_one");
+        let two_missing = link_dir.join("missing_a").join("missing_b");
+        assert_eq!(
+            normalize_policy_path(&one_missing),
+            real_dir.join("missing_one")
+        );
+        assert_eq!(
+            normalize_policy_path(&two_missing),
+            real_dir.join("missing_a").join("missing_b")
+        );
+        assert_eq!(canonical(&one_missing), real_dir.join("missing_one"));
+        assert_eq!(
+            canonical(&two_missing),
+            real_dir.join("missing_a").join("missing_b")
+        );
+        assert_eq!(
+            canonical(Path::new("oxideswarm_nonexistent_leaf_xyz")),
+            PathBuf::from("oxideswarm_nonexistent_leaf_xyz")
+        );
+
+        // Empty child OR empty parent must both return false.
+        assert!(!policy_path_starts_with(Path::new(""), &real_dir));
+        assert!(!policy_path_starts_with(&real_dir, Path::new("")));
+        assert!(policy_path_starts_with(&one_missing, &real_dir));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_validate_extra_read_only_dirs_refuses_broad_top_level_unix_dir() {
+        let usr = PathBuf::from("/usr");
+        if usr.is_dir() {
+            let dir = tempfile::tempdir().unwrap();
+            let host = HostDirs::from_home(dir.path().join("home"), None, None);
+            let err = validate_extra_read_only_dirs(&[usr], &host, None, None, &[])
+                .expect_err("broad 2-component Unix directory /usr must be refused");
+            assert!(err.contains("top-level"), "{err}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_resolve_program_requires_executable_regular_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let d_dir = dir.path().join("d_dir");
+        let d_noexec = dir.path().join("d_noexec");
+        let d_exec = dir.path().join("d_exec");
+        std::fs::create_dir_all(d_dir.join("mytool")).unwrap();
+        std::fs::create_dir_all(&d_noexec).unwrap();
+        std::fs::create_dir_all(&d_exec).unwrap();
+
+        let noexec_file = d_noexec.join("mytool");
+        std::fs::write(&noexec_file, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&noexec_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let exec_file = d_exec.join("mytool");
+        std::fs::write(&exec_file, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&exec_file, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let bad_path = format!("{}:{}", d_dir.display(), d_noexec.display());
+        assert_eq!(
+            resolve_program("mytool", &bad_path),
+            None,
+            "directory (0o755) and non-executable file (0o644) must both be skipped"
+        );
+
+        let full_path = format!(
+            "{}:{}:{}",
+            d_dir.display(),
+            d_noexec.display(),
+            d_exec.display()
+        );
+        assert_eq!(
+            resolve_program("mytool", &full_path),
+            Some(exec_file.to_string_lossy().into_owned())
+        );
+        assert_eq!(resolve_program("/bin/sh", ""), Some("/bin/sh".to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_validate_jail_dirs_enforces_real_dirs_and_containment() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let host = HostDirs::from_home(root.join("home"), None, None);
+
+        let sandbox_base = root.join("sandboxes");
+        let outside = root.join("outside");
+        let outside_sub = outside.join("sub");
+        let valid_sb = sandbox_base.join("task-1");
+        let file_sb = sandbox_base.join("not-a-dir");
+        let sym_sb = sandbox_base.join("sym-task");
+        let mid_link = sandbox_base.join("mid-link");
+        std::fs::create_dir_all(&valid_sb).unwrap();
+        std::fs::create_dir_all(&outside_sub).unwrap();
+        std::fs::write(&file_sb, b"file").unwrap();
+        std::os::unix::fs::symlink(&outside, &sym_sb).unwrap();
+        std::os::unix::fs::symlink(&outside, &mid_link).unwrap();
+
+        fn mk_jail<'a>(
+            host: &'a HostDirs,
+            sandbox_base: &'a Path,
+            sb: &'a Path,
+            extra: Option<&'a Path>,
+            ws: Option<&'a Path>,
+        ) -> Jail<'a> {
+            Jail {
+                level: IsolationLevel::Fs,
+                host,
+                protected_files: &[],
+                sandbox_base,
+                sandbox_dir: sb,
+                extra_writable_dir: extra,
+                workspace_root: ws,
+            }
+        }
+
+        validate_jail_dirs(&mk_jail(&host, &sandbox_base, &valid_sb, None, None))
+            .expect("valid sandbox passes");
+
+        let err_sym = validate_jail_dirs(&mk_jail(&host, &sandbox_base, &sym_sb, None, None))
+            .expect_err("symlink sandbox_dir must be refused");
+        assert!(err_sym.contains("not a real directory"), "{err_sym}");
+
+        let err_file = validate_jail_dirs(&mk_jail(&host, &sandbox_base, &file_sb, None, None))
+            .expect_err("regular-file sandbox_dir must be refused");
+        assert!(err_file.contains("not a real directory"), "{err_file}");
+
+        let err_escape = validate_jail_dirs(&mk_jail(
+            &host,
+            &sandbox_base,
+            &mid_link.join("sub"),
+            None,
+            None,
+        ))
+        .expect_err("symlinked intermediate dir escaping sandbox_base must be refused");
+        assert!(err_escape.contains("canonicalized to"), "{err_escape}");
+
+        // Workspace mode: valid tree + tmp passes, missing workspace_root or escaped tree/tmp fails.
+        let ws_root = root.join("workspaces");
+        let ws_tree = ws_root.join("ws-a").join("tree");
+        let ws_tmp = ws_root.join("ws-a").join("tmp");
+        let ws_escape_link = ws_root.join("ws-escape");
+        std::fs::create_dir_all(&ws_tree).unwrap();
+        std::fs::create_dir_all(&ws_tmp).unwrap();
+        std::fs::create_dir_all(outside.join("tree")).unwrap();
+        std::fs::create_dir_all(outside.join("tmp")).unwrap();
+        std::os::unix::fs::symlink(&outside, &ws_escape_link).unwrap();
+
+        validate_jail_dirs(&mk_jail(
+            &host,
+            &sandbox_base,
+            &ws_tree,
+            Some(&ws_tmp),
+            Some(&ws_root),
+        ))
+        .expect("valid workspace jail passes");
+
+        let err_no_ws = validate_jail_dirs(&mk_jail(
+            &host,
+            &sandbox_base,
+            &ws_tree,
+            Some(&ws_tmp),
+            None,
+        ))
+        .expect_err("extra_writable_dir without workspace_root must fail");
+        assert!(err_no_ws.contains("missing workspace_root"), "{err_no_ws}");
+
+        let err_ws_tree = validate_jail_dirs(&mk_jail(
+            &host,
+            &sandbox_base,
+            &ws_escape_link.join("tree"),
+            Some(&ws_tmp),
+            Some(&ws_root),
+        ))
+        .expect_err("escaped workspace tree must fail");
+        assert!(err_ws_tree.contains("canonicalized to"), "{err_ws_tree}");
+
+        let err_ws_tmp = validate_jail_dirs(&mk_jail(
+            &host,
+            &sandbox_base,
+            &ws_tree,
+            Some(&ws_escape_link.join("tmp")),
+            Some(&ws_root),
+        ))
+        .expect_err("escaped workspace tmp must fail");
+        assert!(err_ws_tmp.contains("canonicalized to"), "{err_ws_tmp}");
+    }
 }
