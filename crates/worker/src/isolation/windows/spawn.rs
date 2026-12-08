@@ -840,3 +840,199 @@ pub(crate) mod lua_test_hook {
         MODE.with(Cell::get)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::windows::ffi::OsStringExt;
+
+    fn decode_wide_no_nul(wide: &[u16]) -> String {
+        assert_eq!(
+            wide.last().copied(),
+            Some(0),
+            "Win32 wide command line must be NUL-terminated"
+        );
+        OsString::from_wide(&wide[..wide.len() - 1])
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn decode_env_block(block: &[u16]) -> Vec<String> {
+        assert!(
+            block.len() >= 2 && block[block.len() - 1] == 0 && block[block.len() - 2] == 0,
+            "Win32 Unicode env block must end with double NUL"
+        );
+        let mut entries = Vec::new();
+        let mut start = 0usize;
+        while start < block.len() {
+            let end = block[start..]
+                .iter()
+                .position(|&c| c == 0)
+                .map(|off| start + off)
+                .unwrap_or(block.len());
+            if end == start {
+                break;
+            }
+            entries.push(
+                OsString::from_wide(&block[start..end])
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            start = end + 1;
+        }
+        entries
+    }
+
+    #[test]
+    fn test_append_windows_quoted_arg_escapes_spaces_quotes_and_backslashes() {
+        let quote = |s: &str, force: bool| -> String {
+            let mut buf = Vec::new();
+            append_windows_quoted_arg(&mut buf, OsStr::new(s), force);
+            OsString::from_wide(&buf).to_string_lossy().into_owned()
+        };
+
+        assert_eq!(quote("plain", false), "plain");
+        assert_eq!(quote("plain", true), "\"plain\"");
+        assert_eq!(quote("", false), "\"\"");
+        assert_eq!(quote("a b", false), "\"a b\"");
+        assert_eq!(quote("a\tb", false), "\"a\tb\"");
+        assert_eq!(quote("a\nb", false), "\"a\nb\"");
+        assert_eq!(quote("a\x0bb", false), "\"a\x0bb\"");
+        assert_eq!(quote(r#"a"b"#, false), r#""a\"b""#);
+        // Two backslashes before a quote become 2*2 + 1 = 5 backslashes before `"`.
+        assert_eq!(quote(r#"a\\"b"#, false), r#""a\\\\\"b""#);
+        // Trailing backslashes inside a quoted arg double so they do not escape the closing quote.
+        assert_eq!(quote(r"C:\dir\", true), r#""C:\dir\\""#);
+        assert_eq!(quote(r"C:\my dir\\", false), r#""C:\my dir\\\\""#);
+        // Backslashes not preceding a quote or closing quote are preserved verbatim.
+        assert_eq!(
+            quote(r"C:\my dir\file.txt", false),
+            r#""C:\my dir\file.txt""#
+        );
+    }
+
+    #[test]
+    fn test_build_windows_command_line_handles_normal_and_cmd_c_special_case() {
+        let mut normal = std::process::Command::new(r"C:\Program Files\tool.exe");
+        normal.args(["--flag", "two words", r#"say "hi""#]);
+        assert_eq!(
+            decode_wide_no_nul(&build_windows_command_line(&normal)),
+            r#""C:\Program Files\tool.exe" --flag "two words" "say \"hi\"""#
+        );
+
+        // `cmd.exe /C <payload>` wraps payload verbatim inside quotes without double-escaping.
+        let mut cmd_c = std::process::Command::new(r"C:\Windows\System32\CMD.EXE");
+        cmd_c.args(["/c", r#"echo "hello world""#]);
+        assert_eq!(
+            decode_wide_no_nul(&build_windows_command_line(&cmd_c)),
+            r#""C:\Windows\System32\CMD.EXE" /C "echo "hello world"""#
+        );
+
+        // Non-`/C` or 3-argument `cmd.exe` falls back to standard per-arg quoting.
+        let mut cmd_k = std::process::Command::new(r"C:\Windows\System32\cmd.exe");
+        cmd_k.args(["/K", "echo hi"]);
+        assert_eq!(
+            decode_wide_no_nul(&build_windows_command_line(&cmd_k)),
+            r#""C:\Windows\System32\cmd.exe" /K "echo hi""#
+        );
+
+        let mut cmd_three = std::process::Command::new(r"C:\Windows\System32\cmd.exe");
+        cmd_three.args(["/C", "echo", "extra"]);
+        assert_eq!(
+            decode_wide_no_nul(&build_windows_command_line(&cmd_three)),
+            r#""C:\Windows\System32\cmd.exe" /C echo extra"#
+        );
+    }
+
+    #[test]
+    fn test_build_windows_env_block_dedups_case_insensitively_and_preserves_required_vars() {
+        let mut cmd = std::process::Command::new(r"C:\Windows\System32\cmd.exe");
+        cmd.env_clear()
+            .env("zeta", "1")
+            .env("Path", r"C:\old")
+            .env("PATH", r"C:\new")
+            .env("RemoveMe", "secret")
+            .env_remove("REMOVEME")
+            .env("LOCALAPPDATA", r"C:\sandbox\localappdata");
+
+        let entries = decode_env_block(&build_windows_env_block(&cmd));
+
+        let path_entries: Vec<&str> = entries
+            .iter()
+            .map(String::as_str)
+            .filter(|e| e.to_ascii_uppercase().starts_with("PATH="))
+            .collect();
+        assert_eq!(
+            path_entries.len(),
+            1,
+            "Path/PATH must deduplicate case-insensitively: {entries:?}"
+        );
+        assert!(
+            path_entries[0].ends_with(r"=C:\new"),
+            "later PATH value must win over earlier Path: {entries:?}"
+        );
+        assert!(
+            !entries
+                .iter()
+                .any(|e| e.to_ascii_uppercase().starts_with("REMOVEME=")),
+            "case-insensitive env_remove must drop RemoveMe: {entries:?}"
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|e| e == r"LOCALAPPDATA=C:\sandbox\localappdata"),
+            "explicit sandbox LOCALAPPDATA override must be preserved: {entries:?}"
+        );
+        if std::env::var_os("SystemRoot").is_some() {
+            assert!(
+                entries
+                    .iter()
+                    .any(|e| e.to_ascii_uppercase().starts_with("SYSTEMROOT=")),
+                "missing SystemRoot must be backfilled for AppContainer spawn: {entries:?}"
+            );
+        }
+        // Entries must be sorted by uppercase key.
+        let keys: Vec<String> = entries
+            .iter()
+            .map(|e| e.split_once('=').expect("k=v").0.to_ascii_uppercase())
+            .collect();
+        let mut sorted = keys.clone();
+        sorted.sort();
+        assert_eq!(keys, sorted, "env block must be sorted by uppercase key");
+    }
+
+    #[test]
+    fn test_spawn_with_security_capabilities_refuses_empty_desktop_and_relative_program() {
+        let sc = SECURITY_CAPABILITIES {
+            AppContainerSid: std::ptr::null_mut(),
+            Capabilities: std::ptr::null_mut(),
+            CapabilityCount: 0,
+            Reserved: 0,
+        };
+
+        let abs_cmd = std::process::Command::new(r"C:\Windows\System32\cmd.exe");
+        let err_desktop = match spawn_with_security_capabilities(&abs_cmd, &sc, &[], 0) {
+            Err(err) => err,
+            Ok(_) => panic!("empty desktop name must be refused"),
+        };
+        assert_eq!(err_desktop.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            err_desktop.to_string().contains("private desktop"),
+            "unexpected error: {err_desktop}"
+        );
+
+        let desktop = to_wide(OsStr::new(r"ox_winsta\ox_desk"));
+        for rel in ["cmd.exe", r"sub\tool.exe"] {
+            let rel_cmd = std::process::Command::new(rel);
+            let err_rel = match spawn_with_security_capabilities(&rel_cmd, &sc, &desktop, 0) {
+                Err(err) => err,
+                Ok(_) => panic!("relative program {rel} must be refused"),
+            };
+            assert_eq!(err_rel.kind(), io::ErrorKind::InvalidInput);
+            assert!(
+                err_rel.to_string().contains("non-absolute program path"),
+                "unexpected error for {rel}: {err_rel}"
+            );
+        }
+    }
+}

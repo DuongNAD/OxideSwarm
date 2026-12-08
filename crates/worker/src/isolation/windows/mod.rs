@@ -1038,3 +1038,130 @@ pub(crate) mod ws_root_recheck_test_hook {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_worker_prefix_lock_blocks_sweep_while_guards_active_and_recovers_after_release() {
+        let prefix = format!(
+            "oxideswarm.test.prefix.{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let lock_path = std::env::temp_dir().join(format!("{prefix}.lock"));
+
+        // Initial sweep lock with 0 active guards succeeds.
+        assert!(
+            acquire_worker_prefix_lock(&prefix, false),
+            "sweep lock must succeed when no guards are active"
+        );
+        assert!(lock_path.exists(), "lock file must be created in temp dir");
+
+        // Exclusive OS lock (`share_mode(0)`) blocks another independent open of the lock file.
+        assert!(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+                .is_err(),
+            "exclusive lock file must reject concurrent opens"
+        );
+
+        // Acquiring a live guard bumps active_guards to 1; subsequent sweep returns false.
+        assert!(acquire_worker_prefix_lock(&prefix, true));
+        assert!(
+            !acquire_worker_prefix_lock(&prefix, false),
+            "sweep must be blocked while active_guards > 0"
+        );
+
+        // Second guard bumps active_guards to 2; releasing once still blocks sweep.
+        assert!(!acquire_worker_prefix_lock(&prefix, true));
+        release_worker_prefix_guard(&prefix);
+        assert!(
+            !acquire_worker_prefix_lock(&prefix, false),
+            "sweep must remain blocked while 1 guard is still active"
+        );
+
+        // Releasing the second guard (plus extra saturating release) re-enables sweep.
+        release_worker_prefix_guard(&prefix);
+        release_worker_prefix_guard(&prefix);
+        assert!(
+            acquire_worker_prefix_lock(&prefix, false),
+            "sweep must succeed once all guards are released"
+        );
+
+        // Clean up our test-only lock map entry and temp lock file.
+        if let Some(map_mutex) = WORKER_PREFIX_LOCKS.get() {
+            map_mutex
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&prefix);
+        }
+        let _ = std::fs::remove_file(&lock_path);
+    }
+
+    #[test]
+    fn test_restore_workspace_dirs_owner_only_strips_extra_aces_and_skips_reparse_points() {
+        use std::ffi::OsStr;
+        use std::process::Command;
+        use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_READ;
+
+        // Empty list is a safe no-op.
+        let mut empty = Vec::new();
+        restore_workspace_dirs_owner_only(&mut empty);
+        assert!(empty.is_empty());
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ws_dir = tmp.path().join("ws_regular");
+        let ext_target = tmp.path().join("ext_target");
+        let junction = tmp.path().join("ws_junction");
+        std::fs::create_dir(&ws_dir).expect("mkdir ws_dir");
+        std::fs::create_dir(&ext_target).expect("mkdir ext_target");
+
+        let user = OwnedSid::current_user().expect("user");
+        let sys = OwnedSid::from_well_known(WinLocalSystemSid).expect("sys");
+        let admins = OwnedSid::from_well_known(WinBuiltinAdministratorsSid).expect("admins");
+        let tc = OwnedSid::oxideswarm_toolchain().expect("toolchain");
+        let inherit = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+        let entries_with_tc = [
+            explicit_access(user.as_psid(), FILE_ALL_ACCESS, SET_ACCESS, inherit),
+            explicit_access(sys.as_psid(), FILE_ALL_ACCESS, SET_ACCESS, inherit),
+            explicit_access(admins.as_psid(), FILE_ALL_ACCESS, SET_ACCESS, inherit),
+            explicit_access(tc.as_psid(), FILE_GENERIC_READ, SET_ACCESS, inherit),
+        ];
+        set_protected_dacl_on_path(&ws_dir, &entries_with_tc).expect("seed ws_dir DACL");
+        set_protected_dacl_on_path(&ext_target, &entries_with_tc).expect("seed ext_target DACL");
+
+        let sys_root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let out = Command::new(sys_root.join("System32").join("cmd.exe"))
+            .args([
+                OsStr::new("/C"),
+                OsStr::new("mklink"),
+                OsStr::new("/J"),
+                junction.as_os_str(),
+                ext_target.as_os_str(),
+            ])
+            .output()
+            .expect("spawn mklink /J");
+        assert!(out.status.success(), "mklink /J failed: {}", out.status);
+
+        let missing_dir = tmp.path().join("already_removed");
+        let mut dirs = vec![ws_dir.clone(), junction.clone(), missing_dir];
+        restore_workspace_dirs_owner_only(&mut dirs);
+        let _ = std::fs::remove_dir(&junction);
+
+        assert!(dirs.is_empty(), "dirs vector must be drained");
+        assert!(
+            !dacl_already_grants_sid(&ws_dir, tc.as_psid(), FILE_GENERIC_READ),
+            "regular workspace dir must be restored to owner-only DACL"
+        );
+        assert!(
+            dacl_already_grants_sid(&ext_target, tc.as_psid(), FILE_GENERIC_READ),
+            "junction entry must be skipped so external target DACL is untouched"
+        );
+    }
+}
