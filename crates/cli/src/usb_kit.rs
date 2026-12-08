@@ -2403,4 +2403,72 @@ mod tests {
             "got {err:?}"
         );
     }
+
+    #[test]
+    fn usb_kit_validators_enforce_exact_bounds_single_credential_url_and_stat_io_errors() {
+        // 1. Exact INVITE_OXS_MAX_FILE_BYTES payload with valid header passes (`>` vs `>=`).
+        let mut exact_oxs = vec![0u8; INVITE_OXS_MAX_FILE_BYTES];
+        exact_oxs[..8].copy_from_slice(INVITE_OXS_MAGIC);
+        exact_oxs[8..12].copy_from_slice(&INVITE_OXS_MIN_M_KIB.to_le_bytes());
+        exact_oxs[12..16].copy_from_slice(&1u32.to_le_bytes());
+        exact_oxs[16..20].copy_from_slice(&1u32.to_le_bytes());
+        let hdr = validate_invite_oxs_header(&exact_oxs)
+            .expect("exact INVITE_OXS_MAX_FILE_BYTES must be accepted");
+        assert_eq!(hdr.m_cost_kib, INVITE_OXS_MIN_M_KIB);
+
+        // 2. HTTPS URL with username-only OR password-only must both be rejected (`||` vs `&&`).
+        for bad_url in [
+            "https://alice@example.com/SHA256SUMS",
+            "https://:secret@example.com/SHA256SUMS",
+        ] {
+            let err = validate_https_url(bad_url).unwrap_err();
+            assert!(
+                matches!(&err, GridError::Config(msg) if msg.contains("must not embed credentials")),
+                "expected credential rejection for {bad_url}, got {err:?}"
+            );
+        }
+
+        // 3. Exact 30d expiration (USB_MAX_EXPIRES_SECS) must be accepted (`>` vs `>=`).
+        let cli_30d = Cli::try_parse_from([
+            "oxideswarm",
+            "usb",
+            "create",
+            "/tmp/stick",
+            "--expires",
+            "30d",
+            "--download",
+        ])
+        .expect("parse 30d");
+        let a_30d = match cli_30d.command {
+            crate::cli_app::Commands::Usb(UsbCliArgs {
+                command: UsbCommand::Create(a),
+            }) => a,
+            other => unreachable!("unexpected command: {other:?}"),
+        };
+        let (_, exp_30d) = validate_usb_policy(&a_30d).expect("exact 30d max must be allowed");
+        assert_eq!(exp_30d, USB_MAX_EXPIRES_SECS);
+
+        // 4. Non-NotFound stat error on `<dest>/OxideSwarm` must propagate as GridError::Io
+        //    rather than being swallowed as NotFound (`e.kind() == NotFound` guard).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let no_search = tmp.path().join("no-search");
+            fs::create_dir(&no_search).expect("mkdir");
+            fs::set_permissions(&no_search, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+            let non_not_found = matches!(
+                fs::symlink_metadata(no_search.join("OxideSwarm")),
+                Err(ref e) if e.kind() != std::io::ErrorKind::NotFound
+            );
+            let res = validate_kit_destination(&no_search, false);
+            fs::set_permissions(&no_search, fs::Permissions::from_mode(0o700)).expect("chmod 700");
+            if non_not_found {
+                assert!(
+                    matches!(res, Err(GridError::Io(_))),
+                    "non-NotFound stat error must return GridError::Io, got {res:?}"
+                );
+            }
+        }
+    }
 }
