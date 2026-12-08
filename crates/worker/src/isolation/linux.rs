@@ -1304,4 +1304,170 @@ mod tests {
         assert!(carved.contains(&bin), "{carved:?}");
         assert!(!carved.contains(&secret), "{carved:?}");
     }
+
+    #[test]
+    fn test_landlock_uapi_bitmasks_and_abi_boundaries() {
+        // Exact bit positions from include/uapi/linux/landlock.h.
+        assert_eq!(fs::EXECUTE, 0x0001);
+        assert_eq!(fs::WRITE_FILE, 0x0002);
+        assert_eq!(fs::READ_FILE, 0x0004);
+        assert_eq!(fs::READ_DIR, 0x0008);
+        assert_eq!(fs::ABI1_ALL, 0x1FFF);
+        assert_eq!(fs::REFER, 0x2000);
+        assert_eq!(fs::TRUNCATE, 0x4000);
+        assert_eq!(fs::IOCTL_DEV, 0x8000);
+        assert_eq!(fs::FILE_RIGHTS, 0xC007);
+        assert_eq!(net::BIND_TCP, 0x0001);
+        assert_eq!(net::CONNECT_TCP, 0x0002);
+        assert_eq!(scope::ABSTRACT_UNIX_SOCKET, 0x0001);
+        assert_eq!(scope::SIGNAL, 0x0002);
+
+        // Exact handled filesystem mask across ABI thresholds (1, 2, 3, 4, 5, 6, 7).
+        assert_eq!(handled_fs(0), 0x1FFF);
+        assert_eq!(handled_fs(1), 0x1FFF);
+        assert_eq!(handled_fs(2), 0x3FFF);
+        assert_eq!(handled_fs(3), 0x7FFF);
+        assert_eq!(handled_fs(4), 0x7FFF);
+        assert_eq!(handled_fs(5), 0xFFFF);
+        assert_eq!(handled_fs(6), 0xFFFF);
+        assert_eq!(handled_fs(7), 0xFFFF);
+
+        // Network rights activate at ABI >= 4 only under fs+net.
+        for level in [
+            IsolationLevel::Off,
+            IsolationLevel::Fs,
+            IsolationLevel::FsNet,
+        ] {
+            assert_eq!(handled_net(3, level), 0);
+        }
+        assert_eq!(handled_net(4, IsolationLevel::Off), 0);
+        assert_eq!(handled_net(4, IsolationLevel::Fs), 0);
+        assert_eq!(handled_net(4, IsolationLevel::FsNet), 0x0003);
+        assert_eq!(handled_net(5, IsolationLevel::Fs), 0);
+        assert_eq!(handled_net(5, IsolationLevel::FsNet), 0x0003);
+
+        // Scope flags activate at ABI >= 6.
+        assert_eq!(scoped(0), 0);
+        assert_eq!(scoped(5), 0);
+        assert_eq!(scoped(6), 0x0003);
+        assert_eq!(scoped(7), 0x0003);
+
+        // RulesetAttr struct sizes across ABI thresholds (1..=7).
+        assert_eq!(attr_size(1), 8);
+        assert_eq!(attr_size(3), 8);
+        assert_eq!(attr_size(4), 16);
+        assert_eq!(attr_size(5), 16);
+        assert_eq!(attr_size(6), 24);
+        assert_eq!(attr_size(7), 24);
+    }
+
+    #[test]
+    fn test_access_for_exact_bitmasks_across_abis_and_object_kinds() {
+        let abi1 = handled_fs(1);
+        let abi2 = handled_fs(2);
+        let abi3 = handled_fs(3);
+        let abi5 = handled_fs(5);
+
+        // ReadExec grants EXECUTE|READ_FILE on files and adds READ_DIR on directories.
+        assert_eq!(access_for(Want::ReadExec, true, abi5), 0x000D);
+        assert_eq!(access_for(Want::ReadExec, false, abi5), 0x0005);
+        assert_eq!(access_for(Want::ReadExec, true, 0x0003), 0x0001);
+        assert_eq!(access_for(Want::ReadExec, false, 0x0003), 0x0001);
+
+        // ReadWrite grants full handled rights on dirs, but only FILE_RIGHTS on files
+        // (REFER on ABI 2 is directory-only; TRUNCATE arrives at ABI 3, IOCTL_DEV at ABI 5).
+        assert_eq!(access_for(Want::ReadWrite, true, abi1), 0x1FFF);
+        assert_eq!(access_for(Want::ReadWrite, true, abi5), 0xFFFF);
+        assert_eq!(access_for(Want::ReadWrite, false, abi1), 0x0007);
+        assert_eq!(access_for(Want::ReadWrite, false, abi2), 0x0007);
+        assert_eq!(access_for(Want::ReadWrite, false, abi3), 0x4007);
+        assert_eq!(access_for(Want::ReadWrite, false, abi5), 0xC007);
+
+        // Device grants READ_FILE|WRITE_FILE plus TRUNCATE (ABI 3) and IOCTL_DEV (ABI 5),
+        // regardless of is_dir.
+        for is_dir in [false, true] {
+            assert_eq!(access_for(Want::Device, is_dir, abi1), 0x0006);
+            assert_eq!(access_for(Want::Device, is_dir, abi3), 0x4006);
+            assert_eq!(access_for(Want::Device, is_dir, abi5), 0xC006);
+        }
+    }
+
+    #[test]
+    fn test_read_only_roots_and_grants_filter_empty_paths_and_deduplicate() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let extra_a = root.join("a-toolchain");
+        let extra_b = root.join("b-toolchain");
+        std::fs::create_dir_all(&extra_a).unwrap();
+        std::fs::create_dir_all(&extra_b).unwrap();
+
+        let host = super::super::HostDirs::from_home(home.clone(), None, None)
+            .with_extra_read_only_dirs(vec![
+                PathBuf::new(),
+                extra_b.clone(),
+                extra_a.clone(),
+                extra_a.clone(),
+            ]);
+
+        let roots = read_only_roots(&host);
+        assert!(
+            !roots.iter().any(|p| p.as_os_str().is_empty()),
+            "empty extra_read_only_dirs entry must be ignored"
+        );
+        for leaf in ["bin", "registry", "git", "config.toml", "config"] {
+            assert!(
+                roots.contains(&home.join(".cargo").join(leaf)),
+                "missing cargo leaf {leaf}"
+            );
+        }
+        assert!(roots.contains(&extra_a));
+        assert!(roots.contains(&extra_b));
+
+        // An empty protected entry must be ignored, and duplicate/unsorted grants must be
+        // returned strictly sorted with no duplicates.
+        let grants = read_only_grants(&host, &[PathBuf::new()]);
+        assert!(grants.contains(&extra_a), "{grants:?}");
+        assert!(grants.contains(&extra_b), "{grants:?}");
+        assert!(
+            grants.windows(2).all(|w| w[0] < w[1]),
+            "grants must be strictly sorted and deduplicated: {grants:?}"
+        );
+    }
+
+    #[test]
+    fn test_seccomp_offset_arg_verdicts_and_unique_ret_instructions() {
+        assert_eq!(offset_arg(0), 16);
+        assert_eq!(offset_arg(1), 24);
+        assert_eq!(offset_arg(2), 32);
+        assert_eq!(offset_arg(5), 56);
+
+        assert_eq!(Verdict::Allow.action(), 0x7fff_0000);
+        assert_eq!(Verdict::Kill.action(), 0x8000_0000);
+        assert_eq!(Verdict::Errno(EPERM).action(), 0x0005_0001);
+        assert_eq!(Verdict::Errno(EACCES).action(), 0x0005_000d);
+        assert_eq!(Verdict::Errno(ENOSYS).action(), 0x0005_0026);
+
+        for arch in [&X86_64, &AARCH64] {
+            for level in [IsolationLevel::Fs, IsolationLevel::FsNet] {
+                let prog = build_filter(arch, level);
+                let ret_actions: Vec<u32> = prog
+                    .iter()
+                    .filter(|op| op.code == BPF_RET_K)
+                    .map(|op| op.k)
+                    .collect();
+                let unique: std::collections::BTreeSet<u32> = ret_actions.iter().copied().collect();
+                assert_eq!(
+                    ret_actions.len(),
+                    unique.len(),
+                    "build_filter must deduplicate verdict RET instructions: {ret_actions:?}"
+                );
+                assert_eq!(
+                    unique.len(),
+                    5,
+                    "expected Allow, Kill, ENOSYS, EPERM, EACCES verdicts"
+                );
+            }
+        }
+    }
 }
