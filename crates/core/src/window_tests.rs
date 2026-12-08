@@ -71,7 +71,7 @@ fn previous_file_is_the_release_the_window_reaches_back_to() {
     assert_eq!(PROTOCOL_VERSION_MIN_COMPATIBLE, PREVIOUS);
 }
 
-/// D7.1: every message a v10 peer sends is read by the current decoder, and what comes out is the
+/// D7.1: every message a v11 peer sends is read by the current decoder, and what comes out is the
 /// canonical sample.
 #[test]
 fn peer_to_master_previous_bytes_decode_to_the_canonical_samples() {
