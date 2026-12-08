@@ -2451,4 +2451,223 @@ mod tests {
             "unexpected timeout err: {err}"
         );
     }
+
+    async fn spawn_mock_pair_master<F, Fut>(
+        secret: ClusterSecret,
+        handler: F,
+    ) -> (String, tokio::task::JoinHandle<()>)
+    where
+        F: FnOnce(rusty_grid_core::protocol::MessageTransport<TcpStream>) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let handle = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let codec = crate::connect::resolve_client_wire_codec().unwrap();
+            let mut transport =
+                rusty_grid_core::protocol::MessageTransport::with_codec(stream, codec);
+            let session_key =
+                rusty_grid_core::cluster_auth::server_handshake(&mut transport, &secret)
+                    .await
+                    .unwrap();
+            transport.enable_encryption(
+                &session_key,
+                rusty_grid_core::protocol::EndpointRole::Server,
+            );
+            let hello = transport.recv_msg::<ClientMessage>().await.unwrap();
+            assert!(matches!(hello, Some(ClientMessage::Hello)));
+            transport
+                .send_msg(&ClientResponse::Hello {
+                    min_compatible_version:
+                        rusty_grid_core::protocol::PROTOCOL_VERSION_MIN_COMPATIBLE,
+                })
+                .await
+                .unwrap();
+            handler(transport).await;
+        });
+        (addr, handle)
+    }
+
+    fn sample_pending(pending_id: &str, invite_id: &str, master_fp: &str) -> PendingEnrollmentInfo {
+        PendingEnrollmentInfo {
+            pending_id: pending_id.to_string(),
+            member_id: "mem-1".to_string(),
+            public_key: PublicKey::from_bytes([0x33u8; 32]),
+            name: "joiner".to_string(),
+            os: "macos".to_string(),
+            arch: "aarch64".to_string(),
+            roles: vec![rusty_grid_core::noise_auth::MemberRole::Worker],
+            invite_id: invite_id.to_string(),
+            master_fingerprint: master_fp.to_string(),
+            remote_addr: "127.0.0.1:50000".to_string(),
+            requested_at: 1_700_000_000,
+            expires_at: 1_700_000_600,
+        }
+    }
+
+    #[tokio::test]
+    async fn revoke_invite_best_effort_sends_revoke_invite_to_master() {
+        let secret = ClusterSecret::from_bytes(&[0x41u8; 32]).unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (addr, server) =
+            spawn_mock_pair_master(secret.clone(), move |mut transport| async move {
+                let msg = transport.recv_msg::<ClientMessage>().await.unwrap();
+                let _ = tx.send(msg);
+                transport
+                    .send_msg(&ClientResponse::InviteRevoked {
+                        invite_id: "inv-burn-1".to_string(),
+                    })
+                    .await
+                    .unwrap();
+            })
+            .await;
+
+        crate::connect::with_client_v3_auth(None, async {
+            revoke_invite_best_effort(&addr, Some(&secret), "inv-burn-1").await;
+        })
+        .await;
+        server.await.unwrap();
+
+        match rx.await.unwrap() {
+            Some(ClientMessage::RevokeInvite { invite_id }) => {
+                assert_eq!(invite_id, "inv-burn-1");
+            }
+            other => panic!("expected RevokeInvite, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn find_pending_enrollment_polls_and_enforces_invite_and_master_fingerprint() {
+        let secret = ClusterSecret::from_bytes(&[0x42u8; 32]).unwrap();
+
+        // 1. Poll 1 returns only an unrelated pending entry; poll 2 returns both the distraction
+        //    and the target pending entry. Proves polling retries past poll 1 and matches exact
+        //    pending_id.
+        let (addr_ok, srv_ok) =
+            spawn_mock_pair_master(secret.clone(), |mut transport| async move {
+                let unrelated = sample_pending("pend-other", "inv-other", "fp-other");
+                let wanted = sample_pending("pend-target", "inv-1", "fp-master");
+
+                let req1 = transport.recv_msg::<ClientMessage>().await.unwrap();
+                assert!(matches!(req1, Some(ClientMessage::ListPendingEnrollments)));
+                transport
+                    .send_msg(&ClientResponse::PendingEnrollmentsList {
+                        pending: vec![unrelated.clone()],
+                    })
+                    .await
+                    .unwrap();
+
+                let req2 = transport.recv_msg::<ClientMessage>().await.unwrap();
+                assert!(matches!(req2, Some(ClientMessage::ListPendingEnrollments)));
+                transport
+                    .send_msg(&ClientResponse::PendingEnrollmentsList {
+                        pending: vec![unrelated, wanted],
+                    })
+                    .await
+                    .unwrap();
+            })
+            .await;
+
+        let found = crate::connect::with_client_v3_auth(None, async {
+            find_pending_enrollment(&addr_ok, Some(&secret), "pend-target", "inv-1", "fp-master")
+                .await
+        })
+        .await
+        .expect("delayed matching pending enrollment must succeed");
+        srv_ok.await.unwrap();
+        assert_eq!(found.pending_id, "pend-target");
+        assert_eq!(found.invite_id, "inv-1");
+        assert_eq!(found.master_fingerprint, "fp-master");
+
+        // 2. Invite ID mismatch must be rejected.
+        let (addr_inv, srv_inv) =
+            spawn_mock_pair_master(secret.clone(), |mut transport| async move {
+                let _ = transport.recv_msg::<ClientMessage>().await.unwrap();
+                transport
+                    .send_msg(&ClientResponse::PendingEnrollmentsList {
+                        pending: vec![sample_pending("pend-target", "inv-WRONG", "fp-master")],
+                    })
+                    .await
+                    .unwrap();
+            })
+            .await;
+
+        let inv_err = crate::connect::with_client_v3_auth(None, async {
+            find_pending_enrollment(
+                &addr_inv,
+                Some(&secret),
+                "pend-target",
+                "inv-1",
+                "fp-master",
+            )
+            .await
+        })
+        .await
+        .expect_err("wrong invite_id must fail")
+        .to_string();
+        srv_inv.await.unwrap();
+        assert!(
+            inv_err.contains("different invite"),
+            "unexpected invite mismatch error: {inv_err}"
+        );
+
+        // 3. Master fingerprint mismatch must be rejected (MITM guard).
+        let (addr_fp, srv_fp) =
+            spawn_mock_pair_master(secret.clone(), |mut transport| async move {
+                let _ = transport.recv_msg::<ClientMessage>().await.unwrap();
+                transport
+                    .send_msg(&ClientResponse::PendingEnrollmentsList {
+                        pending: vec![sample_pending("pend-target", "inv-1", "fp-EVIL")],
+                    })
+                    .await
+                    .unwrap();
+            })
+            .await;
+
+        let fp_err = crate::connect::with_client_v3_auth(None, async {
+            find_pending_enrollment(&addr_fp, Some(&secret), "pend-target", "inv-1", "fp-master")
+                .await
+        })
+        .await
+        .expect_err("wrong master_fingerprint must fail")
+        .to_string();
+        srv_fp.await.unwrap();
+        assert!(
+            fp_err.contains("master fingerprint mismatch"),
+            "unexpected fp mismatch error: {fp_err}"
+        );
+
+        // 4. Master error response is surfaced immediately.
+        let (addr_err, srv_err) =
+            spawn_mock_pair_master(secret.clone(), |mut transport| async move {
+                let _ = transport.recv_msg::<ClientMessage>().await.unwrap();
+                transport
+                    .send_msg(&ClientResponse::Error {
+                        message: "admin scope required".to_string(),
+                    })
+                    .await
+                    .unwrap();
+            })
+            .await;
+
+        let master_err = crate::connect::with_client_v3_auth(None, async {
+            find_pending_enrollment(
+                &addr_err,
+                Some(&secret),
+                "pend-target",
+                "inv-1",
+                "fp-master",
+            )
+            .await
+        })
+        .await
+        .expect_err("master Error must fail")
+        .to_string();
+        srv_err.await.unwrap();
+        assert!(
+            master_err.contains("admin scope required"),
+            "unexpected master error: {master_err}"
+        );
+    }
 }
