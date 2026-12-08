@@ -150,7 +150,13 @@ fn ox(h: &Path, args: &[&str]) -> Output {
 }
 fn ox_ok(h: &Path, args: &[&str]) {
     let o = ox(h, args);
-    assert!(o.status.success(), "{args:?}: {}", txt(&o.stderr));
+    assert!(
+        o.status.success(),
+        "{args:?} ({:?}): stderr={} stdout={}",
+        o.status.code(),
+        txt(&o.stderr),
+        txt(&o.stdout)
+    );
 }
 fn ox_code(h: &Path, args: &[&str]) -> Option<i32> {
     ox(h, args).status.code()
@@ -159,9 +165,10 @@ fn oxj(h: &Path, args: &[&str]) -> Value {
     let o = ox(h, args);
     assert!(
         o.status.success(),
-        "{args:?} ({:?}): {}",
+        "{args:?} ({:?}): stderr={} stdout={}",
         o.status.code(),
-        txt(&o.stderr)
+        txt(&o.stderr),
+        txt(&o.stdout)
     );
     serde_json::from_slice(&o.stdout).unwrap_or_else(|e| panic!("json ({e}): {}", txt(&o.stdout)))
 }
@@ -2946,7 +2953,30 @@ fn s1_local_cluster_task_and_dashboard_telemetry_e2e() {
     let st = hg_j(d, "/api/status", Some(&tok));
     assert!(arr(&st["workers"]).len() == 2 && st["tasks"]["completed"].as_u64().unwrap_or(0) >= 1);
     assert!(!arr(&hg_j(d, "/api/tasks", Some(&tok))).is_empty());
-    assert!(!arr(&doc_ok(p, &g)["checks"]).is_empty());
+    let doc_out = ox(
+        p,
+        &[
+            "doctor",
+            "--master",
+            &g,
+            "--skip-gpu",
+            "--skip-throughput",
+            "--json",
+        ],
+    );
+    assert!(
+        doc_out.status.success(),
+        "doctor failed ({:?}): stderr={} stdout={}\nmaster log:\n{}\nw1 log:\n{}\nw2 log:\n{}",
+        doc_out.status.code(),
+        txt(&doc_out.stderr),
+        txt(&doc_out.stdout),
+        m.svc.log(),
+        _w1.log(),
+        _w2.log()
+    );
+    let doc_json: Value = serde_json::from_slice(&doc_out.stdout)
+        .unwrap_or_else(|e| panic!("doctor json ({e}): {}", txt(&doc_out.stdout)));
+    assert!(!arr(&doc_json["checks"]).is_empty());
     drop(_w1);
     drop(_w2);
     stop_m(m, None);
