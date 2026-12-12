@@ -37,6 +37,7 @@ before adding or changing a document.
 | [fuzz/README.md](../fuzz/README.md) | Runbook: the `cargo fuzz` targets for the frame reader, the server handshake and `TreeManifest::decode` (`LV-1`), the encrypted record layer, join tokens and invites, the master's journal and snapshot readers, and the JSON-RPC reader of `oxideswarm mcp` (`LV-18`), how to run them, the one-hour and five-minute records, open targets | Contributors, coding agents |
 | [SECURITY.md](SECURITY.md) | Threat model, cluster secret, ports, tokens, who runs tasks | Users, reviewers |
 | [guides/openssf-best-practices-checklist.md](guides/openssf-best-practices-checklist.md) | Supply-chain audit (`LV-5`) and OpenSSF Best Practices (Passing level) evidence checklist for the owner | Owner, reviewers |
+| [guides/repo-housekeeping.md](guides/repo-housekeeping.md) | Deferred owner checklist (Q116, 2026-12-12): delete merged branches, protect `master`, handle Dependabot, park feature pull requests | Owner |
 | [GOVERNANCE.md](../GOVERNANCE.md) | Project roles, decision-making, maintainer path, and planned neutral stewardship (`LV-14`) | Contributors |
 | [CODE_OF_CONDUCT.md](../CODE_OF_CONDUCT.md) | Contributor Covenant 2.1 community standards and private reporting route (`LV-14`) | Contributors |
 | [DEPLOYMENT.md](../DEPLOYMENT.md) | Agent Mesh deployment and operations (not the compute grid) | Users |
