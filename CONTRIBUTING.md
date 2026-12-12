@@ -4,7 +4,7 @@ Thank you for contributing to OxideSwarm. Before making changes, read [`CLAUDE.m
 
 ## 1. Prerequisites
 
-- **Rust toolchain**: Rust `1.91` or newer (`rustfmt`, `clippy`). CI pins `1.96.0` in [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+- **Rust toolchain**: Rust `1.96` or newer (`rustfmt`, `clippy`; Q119). CI pins `1.96.0` in [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
 - **Python 3**: Required for repository hygiene, launcher, and Agent Mesh test suites (`pip install websockets` for the mesh interop suites).
 - **`cargo-audit`** and **`cargo-deny`**: Required to check `Cargo.lock` against RustSec advisories and `deny.toml` licence/source rules (`cargo install cargo-audit cargo-deny`).
 
