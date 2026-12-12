@@ -89,7 +89,7 @@ and `curl` carry no `com.apple.quarantine` attribute).
 Targets, the `-gpu` archives, what the attestation proves and the service installers:
 [docs/reference.md](docs/reference.md#install).
 
-Build from source (Rust 1.91 or newer; add `--features gpu-wgpu` for hardware GPU detection and the built-in `GpuCompute` benchmark):
+Build from source (Rust 1.96 or newer; add `--features gpu-wgpu` for hardware GPU detection and the built-in `GpuCompute` benchmark):
 
 ```bash
 cargo build --release --bin oxideswarm
