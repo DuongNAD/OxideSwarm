@@ -444,10 +444,17 @@ pub fn resolve_build_once_backend(
     }
 }
 
-/// Validates that `source_dir` exists, is a directory, and contains `Cargo.toml`.
+/// Validates that `source_dir` exists, is a real directory (not a symlink or Windows reparse
+/// point), and contains a regular non-linked `Cargo.toml`.
 pub fn validate_build_source(source_dir: &Path) -> Result<(), String> {
     let meta = std::fs::symlink_metadata(source_dir)
         .map_err(|e| format!("--build-source '{}': {e}", source_dir.display()))?;
+    if rusty_grid_core::fs_safety::is_link_or_reparse(&meta) {
+        return Err(format!(
+            "--build-source '{}': symbolic link or reparse point is refused",
+            source_dir.display()
+        ));
+    }
     if !meta.is_dir() {
         return Err(format!(
             "--build-source '{}': must be a directory",
@@ -455,12 +462,18 @@ pub fn validate_build_source(source_dir: &Path) -> Result<(), String> {
         ));
     }
     let cargo_toml = source_dir.join("Cargo.toml");
-    let toml_meta = std::fs::metadata(&cargo_toml).map_err(|e| {
+    let toml_meta = std::fs::symlink_metadata(&cargo_toml).map_err(|e| {
         format!(
             "--build-once requires a Cargo project with Cargo.toml in '{}': {e}",
             source_dir.display()
         )
     })?;
+    if rusty_grid_core::fs_safety::is_link_or_reparse(&toml_meta) {
+        return Err(format!(
+            "--build-once requires '{}' not to be a symbolic link or reparse point",
+            cargo_toml.display()
+        ));
+    }
     if !toml_meta.is_file() {
         return Err(format!(
             "--build-once requires '{}' to be a regular file",
@@ -520,7 +533,19 @@ pub fn scan_build_source(root: &Path, limits: WorkspaceLimits) -> Result<BuildSo
         .require_git(false)
         .follow_links(false)
         .sort_by_file_path(|a, b| a.cmp(b))
-        .filter_entry(move |e| e.file_name() != ".git" && e.path() != top_target)
+        .filter_entry(move |e| {
+            if e.file_name() == ".git" || e.path() == top_target {
+                return false;
+            }
+            if e.depth() > 0
+                && e.file_type().is_some_and(|ft| ft.is_dir())
+                && std::fs::symlink_metadata(e.path())
+                    .is_ok_and(|m| rusty_grid_core::fs_safety::is_link_or_reparse(&m))
+            {
+                return false;
+            }
+            true
+        })
         .build();
 
     let mut files = Vec::new();
@@ -568,7 +593,10 @@ pub fn scan_build_source(root: &Path, limits: WorkspaceLimits) -> Result<BuildSo
         if file_type.is_dir() {
             continue;
         }
-        if file_type.is_symlink() {
+        if file_type.is_symlink()
+            || std::fs::symlink_metadata(path)
+                .is_ok_and(|m| rusty_grid_core::fs_safety::is_link_or_reparse(&m))
+        {
             skipped.push(format!("{} (symbolic links are skipped)", path.display()));
             continue;
         }
@@ -4002,5 +4030,88 @@ mod tests {
             "Cargo shard tasks must not require tool:cargo: {:?}",
             a.placement.tools
         );
+    }
+
+    #[test]
+    fn bug76_build_source_rejects_linked_cargo_toml_and_skips_linked_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(
+            outside.path().join("Cargo.toml"),
+            "[package]\nname = \"outside\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(outside.path().join("secret.rs"), "pub fn secret() {}").unwrap();
+
+        let make_dir_link = |target: &Path, link: &Path| -> bool {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(target, link).is_ok()
+            }
+            #[cfg(windows)]
+            {
+                let status = std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(link)
+                    .arg(target)
+                    .status();
+                matches!(status, Ok(s) if s.success())
+            }
+        };
+
+        // 1. Linked source_dir itself (Unix symlink or Windows NTFS junction) is refused.
+        let linked_root = dir.path().join("linked_root");
+        if make_dir_link(outside.path(), &linked_root) {
+            let err = validate_build_source(&linked_root).unwrap_err();
+            assert!(
+                err.contains("symbolic link") || err.contains("reparse"),
+                "linked build source dir must be refused, got: {err}"
+            );
+        }
+
+        // 2. Linked Cargo.toml inside a real source_dir is refused on Unix.
+        #[cfg(unix)]
+        {
+            let repo_bad_toml = dir.path().join("repo_bad_toml");
+            std::fs::create_dir(&repo_bad_toml).unwrap();
+            std::os::unix::fs::symlink(
+                outside.path().join("Cargo.toml"),
+                repo_bad_toml.join("Cargo.toml"),
+            )
+            .unwrap();
+            let err = validate_build_source(&repo_bad_toml).unwrap_err();
+            assert!(
+                err.contains("symbolic link") || err.contains("reparse"),
+                "linked Cargo.toml must be refused, got: {err}"
+            );
+        }
+
+        // 3. scan_build_source skips a nested linked directory (Unix symlink or Windows NTFS
+        //    junction) without traversing into outside files.
+        let repo = dir.path().join("repo_ok");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(
+            repo.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join("src").join("lib.rs"), "pub fn ok() {}").unwrap();
+        if make_dir_link(outside.path(), &repo.join("linked_outside")) {
+            let scan = scan_build_source(&repo, WorkspaceLimits::default()).unwrap();
+            assert!(scan.manifest.files().iter().any(|f| f.path == "src/lib.rs"));
+            assert!(
+                !scan
+                    .manifest
+                    .files()
+                    .iter()
+                    .any(|f| f.path.contains("secret.rs")),
+                "scan_build_source must not traverse linked directories: {:?}",
+                scan.manifest
+                    .files()
+                    .iter()
+                    .map(|f| &f.path)
+                    .collect::<Vec<_>>()
+            );
+        }
     }
 }
