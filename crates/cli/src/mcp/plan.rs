@@ -3,25 +3,10 @@
 use std::path::{Component, Path, PathBuf};
 
 use chrono::Utc;
+use rusty_grid_core::fs_safety::is_link_or_reparse;
 use serde_json::Value;
 
 use super::ToolCallResult;
-
-fn is_link_or_reparse(meta: &std::fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
-}
 
 fn rel_path_within_cwd(cwd: &Path, canon_cwd: &Path, path: &Path) -> Option<PathBuf> {
     if !path.is_absolute() {
