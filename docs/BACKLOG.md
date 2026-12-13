@@ -260,7 +260,7 @@ Recounted on 2026-12-07 from the rows with `BUG-50` Implemented (`win/bug-50-ps1
 Recounted on 2026-12-07 from the rows after adding `TEST-112` Planned In (`rv158_probe_result_during_master_shutdown_is_lost_and_task_reruns` rare race): 343 items, 242 Implemented, 27 Partial and 74 Planned; 24 open items are In and 77 are Out.
 Recounted on 2026-12-12 from the rows after Q116 (TRAY-1 to TRAY-4 and UPD-1 moved Out; BUG-22, CI-3, BUG-49, PWR-3 and TEST-112 Implemented in `0.4.9`; PWR-4 Implemented after it, #645 and #650): 343 items, 248 Implemented, 27 Partial and 68 Planned; 13 open items are In and 82 are Out.
 Recounted on 2026-12-13 from the rows after E2/E3 bookkeeping sync (marked `TEST-103` #500 Implemented per `agent-mac-ag` 8/8 CI + 20/20 local loop; added `TEST-111` #655, `TEST-113` #645, `TEST-114` #669, `TEST-115` #682, `TEST-117` #674, and `BUG-54` #663 Implemented; `TEST-116` #670 Partial In; `TEST-118`, `TEST-119`, `BUG-55`, `BUG-56` #685 open, and `BUG-57` #686 open Planned In): 355 items, 255 Implemented, 27 Partial and 73 Planned; 18 open items are In and 82 are Out.
-Recounted on 2026-12-13 from the rows after WB18 day-progress sync (`TEST-104` #513, `BUG-57` #686, and `BUG-58` #689 Implemented; `AX-3` Partial with `AX-3a` #691 merged and `AX-3b` #516 draft; linked `BUG-55` #694, `TEST-118` #690, `TEST-119` #695, `LV-18` `MA4` 6 fuzz targets #693, and `UPD-1` `Q111` offline signing #651 draft; added `TEST-120` and `BUG-59` to `BUG-64` Planned In): 363 items, 258 Implemented, 27 Partial and 78 Planned; 23 open items are In and 82 are Out.
+Recounted on 2026-12-13 from the rows after WB14/WB18/WB24 (`MA16`) sync (backfilled 23 verified merged PR links; marked `TEST-104` #513, `TEST-119` #695, `BUG-57` #686, and `BUG-58` #689 Implemented; `AX-3` Partial with #440 design 0109, `AX-3a` #691 merged, and `AX-3b` #516 draft; linked `BUG-55` #694, `BUG-60` #696, `TEST-118` #690, `LV-18` `MA4` 6 fuzz targets #693, and `UPD-1` `Q111` offline signing #651 draft; added `TEST-120` to `TEST-122` and `BUG-59` to `BUG-64` Planned In): 365 items, 259 Implemented, 27 Partial and 79 Planned; 24 open items are In and 82 are Out.
 "Pull requests" lists them by number, "(open)" marks one
 that is not merged yet, and "(design)" marks a design record that builds nothing.
 "Line" places an open item against the stop line of
@@ -374,18 +374,18 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | TEST-88 | Windows: worker tests open console windows and leave `PING.EXE` running | P2 | S |  |  | Implemented |  | 424 |
 | TEST-89 | macOS: `test_wave3_e2e.py` worker does not reach `state:connected` within 15 s | P2 | S |  |  | Implemented |  | 425, 427 |
 | TEST-93 | macOS CI (`run 45261621774`): `m2_challenger_1_stress` QUIC heartbeat `avg_latency < 50 ms` wall-clock bound fails under saturation | P1 | S |  |  | Implemented |  | (unlanded claim `TEST-70`) |
-| TEST-90 | Linux: scheduled endurance soak fails because `workspaces-w0` is created with mode `0755` instead of `0700` | P2 | S |  |  | Implemented |  |  |
+| TEST-90 | Linux: scheduled endurance soak fails because `workspaces-w0` is created with mode `0755` instead of `0700` | P2 | S |  |  | Implemented |  | 428, 448, 489 |
 | TEST-91 | Windows case PC: S9 real GPU stability and VRAM routing record | P2 | M | FEAT-9a |  | Implemented |  | 434 |
-| TEST-94 | `rusty_grid_cli --lib`: parallel env-var race between `runtime_tests` (`RUSTY_GRID_WIRE_CODEC=xml`) and `test_resolve_no_battery` | P2 | S |  |  | Implemented |  | Stage E (`E-W3`) |
+| TEST-94 | `rusty_grid_cli --lib`: parallel env-var race between `runtime_tests` (`RUSTY_GRID_WIRE_CODEC=xml`) and `test_resolve_no_battery` | P2 | S |  |  | Implemented |  | 441 |
 | TEST-92 | Preserve `RUSTUP_HOME` and `CARGO_HOME` in isolated E2E harnesses to prevent 3 s `cargo`/`rustc` probe timeouts | P2 | S |  |  | Implemented |  | 433 |
-| TEST-95 | CI: `tests/test_wave3_e2e.py` fake nextest/blender `.pid` writes are non-atomic and raise empty-file `ValueError` under `--fail-fast` | P2 | S |  |  | Implemented |  |  |
+| TEST-95 | CI: `tests/test_wave3_e2e.py` fake nextest/blender `.pid` writes are non-atomic and raise empty-file `ValueError` under `--fail-fast` | P2 | S |  |  | Implemented |  | 444, 447, 470 |
 | TEST-96 | CI: `agent_mesh` `client::tests::test_corrupt_and_multi_chunk_data_delivery` times out (`Elapsed`) waiting 5 s for the multi-chunk `DeliveryAck` on master | P2 | S |  |  | Implemented |  | 449, 455 |
-| TEST-98 | Scope `revoke-isolation-acls.ps1` worker detection in isolated `test_launcher_scripts.py` runs | P2 | S |  |  | Implemented |  |  |
-| TEST-97 | Isolate `test_agent_bridge.py` from host Windows `G:\` / `H:\` / `D:\` Google Drive discovery | P2 | S |  |  | Implemented |  |  |
-| TEST-99 | Windows: 8 `rusty_grid_master` `members`/`registry` unit tests pass `tempfile::tempdir()` directly to `MemberStore::load_from_dir` and fail when `%TEMP%` has foreign ACEs | P2 | S |  |  | Implemented |  |  |
-| TEST-101 | Make `rusty_grid_core` `cluster_auth::tests::default_path_lives_under_home` independent of caller `OXIDESWARM_HOME` | P2 | S |  |  | Implemented |  |  |
-| TEST-100 | CI `endurance (loopback)`: `endurance.py soak` fails in `run_soak` with `AttributeError: 'SoakCluster' object has no attribute 'leftover_pids'` | P1 | S | TEST-26 |  | Implemented |  |  |
-| TEST-102 | CI `endurance (loopback)`: `4_probe_p99` fails on shared-runner single-sample jitter (`67.4 -> 330.9 ms` across `14`/`16` probes) | P1 | S | TEST-26 |  | Implemented |  |  |
+| TEST-98 | Scope `revoke-isolation-acls.ps1` worker detection in isolated `test_launcher_scripts.py` runs | P2 | S |  |  | Implemented |  | 451 |
+| TEST-97 | Isolate `test_agent_bridge.py` from host Windows `G:\` / `H:\` / `D:\` Google Drive discovery | P2 | S |  |  | Implemented |  | 450 |
+| TEST-99 | Windows: 8 `rusty_grid_master` `members`/`registry` unit tests pass `tempfile::tempdir()` directly to `MemberStore::load_from_dir` and fail when `%TEMP%` has foreign ACEs | P2 | S |  |  | Implemented |  | 459, 462 |
+| TEST-101 | Make `rusty_grid_core` `cluster_auth::tests::default_path_lives_under_home` independent of caller `OXIDESWARM_HOME` | P2 | S |  |  | Implemented |  | 468 |
+| TEST-100 | CI `endurance (loopback)`: `endurance.py soak` fails in `run_soak` with `AttributeError: 'SoakCluster' object has no attribute 'leftover_pids'` | P1 | S | TEST-26 |  | Implemented |  | 467 |
+| TEST-102 | CI `endurance (loopback)`: `4_probe_p99` fails on shared-runner single-sample jitter (`67.4 -> 330.9 ms` across `14`/`16` probes) | P1 | S | TEST-26 |  | Implemented |  | 489 |
 | TEST-103 | CI `endurance (loopback)`: `4_probe_p99` still fails after TEST-102 on two isolated `~400 ms` probes among `160` late probes | P2 | S | TEST-102 |  | Implemented |  | 500 |
 | TEST-104 | Windows CI: `test_a_task_cannot_signal_or_inspect_foreign_processes` gets no output from its PowerShell task within the capped `35 s` | P2 | S | TEST-69 |  | Implemented |  | 513 |
 | TEST-105 | Windows: 8 `e2e_opaque_suite` speed-calibration and repeatable-straggler tests flake under parallel load | P2 | S |  |  | Implemented |  | 525 |
@@ -400,8 +400,10 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | TEST-116 | Q108 Run 2 `ubuntu-latest` flake: `e2e_opaque_suite::s1_local_cluster_task_and_dashboard_telemetry_e2e` `doctor --json` exit 1 (`oxj` hid stdout and service logs) | P2 | S |  |  | Partial | In | 670 |
 | TEST-117 | `tests/update_e2e.rs` Linux `ETXTBSY` (`ExecutableFileBusy`) race on freshly written fake binary exec | P2 | S | UPD-1 |  | Implemented |  | 674 |
 | TEST-118 | `tests/test_launcher_scripts.py`: `test_switch_role_master_flow_and_tracked_stop` sequential `free_port()` calls allow ephemeral port collision (CI run `48093692064`) | P2 | S |  |  | Planned | In | 690 (open) |
-| TEST-119 | `crates/worker/tests/test_feat5_process_checkpoints.rs`: `test_feat5_graceful_worker_shutdown_flushes_final_checkpoint` single-shot `master.get_checkpoint` race after worker drain (CI run `48093692064`) | P2 | S | FEAT-5 |  | Planned | In | 695 (open) |
+| TEST-119 | `crates/worker/tests/test_feat5_process_checkpoints.rs`: `test_feat5_graceful_worker_shutdown_flushes_final_checkpoint` single-shot `master.get_checkpoint` race after worker drain (CI run `48093692064`) | P2 | S | FEAT-5 |  | Implemented |  | 695 |
 | TEST-120 | `tests/update_e2e.rs:304` Linux `ETXTBSY` (`os error 26`) in `crates/cli/src/update/extract.rs:101` staged binary `--version` probe (master run `49088350199`) | P2 | S | UPD-1 |  | Planned | In | plain branch `mac/ma11-update-etxtbsy-retry` |
+| TEST-121 | Windows `e2e_opaque_suite` `Service::drop` orphans `CREATE_SUSPENDED` worker child holding pipes open forever | P2 | S |  |  | Planned | In | plain branch `win/test-e2e-opaque-service-job-object` |
+| TEST-122 | Retry transient Linux `ETXTBSY` in `crates/cli/src/update/verify.rs::maybe_verify_gh_attestation_with` and `crates/worker/src/gen3d/runner.rs::probe_python` (`MA15` audit) | P2 | S | TEST-120 |  | Planned | In | plain branch `mac/test-122-etxtbsy-verify-and-probe` |
 | DOC-1 | Correct false status claims | P1 | M | INT-4 |  | Implemented |  | 60 |
 | DOC-2 | Remove unbacked performance numbers | P1 | S | INT-4 |  | Implemented |  | 61 |
 | DOC-3 | Align design records with the code | P1 | M | INT-4 |  | Implemented |  | 68 |
@@ -426,11 +428,11 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | MOB-1 | Fix the adaptive keepalive | P1 | S | INT-4 |  | Implemented |  | 98 |
 | MOB-2 | Keep thermal state on the master | P1 | M | INT-4 |  | Implemented |  | 99 |
 | MOB-3 | Do not charge evacuation to retry budgets | P2 | S | INT-4 |  | Implemented |  | 108 |
-| 3D-2 | Wire VRAM and Blender routing | P2 | M | BUG-3 |  | Implemented |  | (design 0105) |
-| 3D-3 | Make AutoRig options real or refuse them | P2 | M | SEC-5 |  | Implemented |  | (design 0106) |
+| 3D-2 | Wire VRAM and Blender routing | P2 | M | BUG-3 |  | Implemented |  | 414, (design 0105) |
+| 3D-3 | Make AutoRig options real or refuse them | P2 | M | SEC-5 |  | Implemented |  | 414, (design 0106) |
 | MR-1 | Let a CLI user ship a mapper and reducer | P2 | S | INT-4 |  | Implemented |  | 33 |
 | MESH-1 | Make `wss://` work in the Rust mesh client | P2 | S | INT-4 |  | Implemented |  | 94 |
-| MESH-2 | Deliver mesh data to a consumer | P2 | M | INT-4 |  | Implemented |  | ea3b5e0c, 85a53f71, 36a2d647 |
+| MESH-2 | Deliver mesh data to a consumer | P2 | M | INT-4 |  | Implemented |  | 413, 422, ea3b5e0c, 85a53f71, 36a2d647 |
 | MESH-3 | Attach the bridge to a running master | P2 | M | INT-4 |  | Implemented |  | 114, 132, (design 0104) |
 | MODE-1 | Make `ox-mode` report only what happened | P2 | M | INT-4 |  | Implemented |  | 92 |
 | BRIDGE-1 | Repair `agent_bridge.py diagnose` | P2 | S | SEC-4 |  | Implemented |  | 77 |
@@ -444,7 +446,7 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | FEAT-3 | OS-level task isolation | P2 | L | SEC-5 |  | Implemented |  | 117 (design), 133, 150, 152 |
 | FEAT-3d | cargo under Windows isolation | P2 | M | FEAT-3 |  | Implemented |  | 183 |
 | FEAT-4 | Remote workspaces for coding agents | P1 | L | MCP-2 |  | Implemented |  | 105 (design), 157, 156, 164, 166, 160, 165, 168, 170, 176, 174, 177, 186 |
-| FEAT-5 | Checkpoints for process tasks | P3 | L | FEAT-1 |  | Implemented |  | (design 0102), a8a51357, 06302c06, 27cf8453 |
+| FEAT-5 | Checkpoints for process tasks | P3 | L | FEAT-1 |  | Implemented |  | 413, 422, (design 0102), a8a51357, 06302c06, 27cf8453 |
 | FEAT-6 | Refuse the master-role claim (failover itself is SCALE-4) | P3 | L | FEAT-1 | D1 | Implemented |  | 81 |
 | FEAT-7 | Usable rendezvous discovery | P3 | M | INT-4 |  | Implemented |  | (design 0066), 224 |
 | FEAT-8 | Real protocol versioning | P2 | M | INT-4 |  | Implemented |  | 40, 110, 120 |
@@ -473,7 +475,7 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | SCALE-1 | Load harness with simulated workers | P2 | L | BENCH-1 |  | Implemented |  | 222, (design 0050) |
 | SCALE-2 | Scheduler and queue at scale | P2 | L | SCALE-1 |  | Implemented |  | 227, (design 0050) |
 | SCHED-4 | Place tasks by measured worker speed and re-run stragglers | P2 | L | SCHED-1 |  | Partial | Out | 214, (design 0060) |
-| SCHED-5 | Tell the user why a queued task waits when every eligible worker is above max_host_cpu_pct | P2 | M |  |  | Implemented |  | (design 0099) |
+| SCHED-5 | Tell the user why a queued task waits when every eligible worker is above max_host_cpu_pct | P2 | M |  |  | Implemented |  | 410, (design 0099) |
 | SCALE-3 | Worker-to-worker blob distribution | P2 | L | SCALE-1 |  | Planned | Out |  |
 | SCALE-4 | Master high availability | P2 | L | SCALE-1, FEAT-1 |  | Planned | Out |  |
 | SCALE-5 | Autoscaling providers | P3 | L | SCALE-1, JOIN-1 |  | Planned | Out |  |
@@ -496,13 +498,13 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | NET-8 | Trusted execution environments for confidential tasks | P3 | L | NET-5 |  | Planned | Out | (design 0054) |
 | LV-1 | Fuzz targets for the parsers of untrusted bytes (first targets) | P1 | M |  |  | Implemented |  | 270, (design 0058) |
 | LV-5 | Supply chain: dependency policy, release provenance, outside checklist | P2 | M | REL-4 | Yes | Partial | In | 342, 547, 549, (design 0058) |
-| LV-10 | Citation file and a DOI per release | P2 | S | REL-4 | Yes | Partial | Out | (design 0058) |
+| LV-10 | Citation file and a DOI per release | P2 | S | REL-4 | Yes | Partial | Out | 410, (design 0058) |
 | LV-14 | Governance files and a licence that GitHub detects | P2 | S | REL-5 | Yes | Partial | In | 545, (design 0058) |
 | PROTO-1 | The release-train rule for wire changes | P1 | S |  |  | Implemented |  | 262, (design 0076) |
-| PROTO-2 | A CI job that runs the newest release against the pull request's build | P1 | M | PROTO-1, REL-6 |  | Implemented |  | (design 0076) |
+| PROTO-2 | A CI job that runs the newest release against the pull request's build | P1 | M | PROTO-1, REL-6 |  | Implemented |  | 269, (design 0076) |
 | PROTO-3 | An extension slot for optional wire fields | P1 | L | PROTO-1 |  | Implemented |  | (pull request 272), (design 0082) |
 | PROTO-4 | A one-version compatibility window | P1 | L | PROTO-3 |  | Implemented |  | (pull request 274), (design 0083) |
-| PROTO-5 | Keep a skew job against the release one protocol back (pinned) | P2 | M | PROTO-4 |  | Partial | Out | (design 0083) |
+| PROTO-5 | Keep a skew job against the release one protocol back (pinned) | P2 | M | PROTO-4 |  | Partial | Out | 410, (design 0083) |
 | SEC-16 | Find what put a full-control entry for an unknown capability on `AppData` | P2 | S |  | Yes | Implemented |  | 358 |
 | SEC-17 | Windows workspace root: refuse a reparse point in any folder between home and the root, and hard-linked marker or lock files | P2 | S | BUG-32 |  | Implemented |  | 360 (open) |
 | SEC-18 | Windows workspace root: check every entry the DACL rewrite reaches, write the DACL through a handle, and tests that prove each walk | P2 | S | SEC-17 |  | Implemented |  | 372 (open) |
@@ -530,7 +532,7 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | ADOPT-2 | Run summary in `submit --wait`, its JSON output and the MCP results | P2 | S |  |  | Implemented |  | 350, (design 0059) |
 | ADOPT-3 | Install scripts and the scripted time to first result | P2 | M | REL-4, ADOPT-1 |  | Implemented |  | 431, (design 0059) |
 | ADOPT-4 | Guides for common jobs, each with a recorded run | P2 | M | ADOPT-1, AX-1, AX-2 |  | Partial | In | 490, 491, 493, 555, 556, 558, 561, 567, 572, 574, 588, 590, (design 0059) |
-| AX-1 | Matrix fan-out in `submit` and in MCP | P1 | M | ADOPT-1 |  | Implemented |  | (design 0056), (design 0101), 0e13d69d, 58c41543, 36a2d647 |
+| AX-1 | Matrix fan-out in `submit` and in MCP | P1 | M | ADOPT-1 |  | Implemented |  | 413, 422, 435, (design 0056), (design 0101), 0e13d69d, 58c41543, 36a2d647 |
 | AX-2 | Sharded runs, with a build-once mode for Rust | P2 | M | AX-1 |  | Implemented |  | 584, 590, (design 0056), (design 0103) |
 | AX-3 | Live output, `logs`, and MCP tasks; split by Q118 into AX-3a (MCP tasks and the 2026-07-28 negotiation, no wire change, may ship in `0.4.x`) and AX-3b (live output, protocol 12, `0.5.0`) | P2 | L | PROTO-4 | Q55, Q118 | Partial | In | 440 (design 0109), 691 (AX-3a), 516 (open, draft, AX-3b), (design 0056) |
 | TEAM-1 | Shared plan file `.oxideswarm/plan.toml`, `plan check` and a 30-line snapshot | P2 | M | AX-1 |  | Implemented |  | 475, (design 0111) |
@@ -541,11 +543,11 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | TEAM-6 | Grid mailbox in the master: messages, events and files between machines, long-poll wait (protocol 11, release 0.5.0, Q101) | P2 | L | TEAM-1, PROTO-4 | Q101 | Planned | Out | (design 0111) |
 | TEAM-7 | Wake-ups for idle agents (`mail watch --hook`, MCP `mail_wait`) and an `agent_bridge.py` grid backend | P2 | M | TEAM-6 |  | Planned | Out | (design 0111) |
 | BUG-36 | `shard` and `submit --matrix` give the whole run one deadline equal to the task timeout | P2 | S | AX-1, AX-2 |  | Implemented |  | 486 |
-| BUG-37 | `doctor` C5 GPU probe stays `Queued` when macOS `sysinfo 0.30.13` under-reports available RAM (`ram_mb: 1024` vs `submit` `0`) | P2 | S |  |  | Implemented |  |  |
-| BUG-38 | Windows USB kit 0.4.4: `Update OxideSwarm.cmd` fails replacing locked `oxideswarm.exe` and `uninstall.ps1` drops `$InstallRoot` in prompt | P1 | S |  |  | Implemented |  |  |
-| BUG-39 | Windows: printed `icacls /remove:g` remedy exits `1332` (`ERROR_NONE_MAPPED`) when DACL contains an unresolvable SID | P2 | S |  |  | Implemented |  |  |
-| BUG-41 | `doctor` C8 fails after 60 s on a relayed worker instead of reporting the slow rate | P3 | S |  |  | Implemented |  |  |
-| BUG-40 | A worker that has only a P2P ticket falls back to TCP `127.0.0.1:8088` when the P2P dial fails | P2 | S |  |  | Implemented |  |  |
+| BUG-37 | `doctor` C5 GPU probe stays `Queued` when macOS `sysinfo 0.30.13` under-reports available RAM (`ram_mb: 1024` vs `submit` `0`) | P2 | S |  |  | Implemented |  | 452 |
+| BUG-38 | Windows USB kit 0.4.4: `Update OxideSwarm.cmd` fails replacing locked `oxideswarm.exe` and `uninstall.ps1` drops `$InstallRoot` in prompt | P1 | S |  |  | Implemented |  | 453, 456 |
+| BUG-39 | Windows: printed `icacls /remove:g` remedy exits `1332` (`ERROR_NONE_MAPPED`) when DACL contains an unresolvable SID | P2 | S |  |  | Implemented |  | 458, 461 |
+| BUG-41 | `doctor` C8 fails after 60 s on a relayed worker instead of reporting the slow rate | P3 | S |  |  | Implemented |  | 474 |
+| BUG-40 | A worker that has only a P2P ticket falls back to TCP `127.0.0.1:8088` when the P2P dial fails | P2 | S |  |  | Implemented |  | 464, 476 |
 | BUG-42 | Unix worker control socket path exceeds `SUN_LEN` when `TMPDIR` or `OXIDESWARM_HOME` is long | P2 | S |  | agent-mac-ag | Implemented |  | 524 |
 | BUG-43 | Windows worker with `--local-max-cpu-pct` boots into false `Held("host cpu above limit")` from `< 200 ms` `sysinfo` startup sample and unconsumed cached CPU | P1 | S | NET-9 |  | Implemented |  | 522 |
 | BUG-44 | Locally held or idle-paused worker stays `state:connected` on master until a task refusal, causing `doctor` to stall and exit 1 | P2 | S |  | agent-mac-ag | Implemented |  | 526 |
@@ -4030,3 +4032,4 @@ Add one dated line per finished item, newest last.
 - 2026-12-08: Release 0.4.9 prepared (protocol 11: `PROTOCOL_VERSION_CURRENT = 11`, `PROTOCOL_VERSION_MIN_COMPATIBLE = 10`, store format 5 — `STORE_FORMAT_VERSION = 5`, reads `1..=4`, rollback to `<= 0.4.8` needs pre-upgrade `--state-dir` backup — master-first rolling upgrade from `0.4.8`, synced to `origin/master` `08b948ea`, 52 merged PRs since `v0.4.8`): protocol 11 train & `BUG-22` cancelled-task reporting (`#386`), revoked-member submitted task cancellation (`ENROLL-1c` step 2 `#596`), verified remote update CLI/Windows/USB kit (`UPD-1a` `#623`, `UPD-1b` `#624`, `UPD-1c` `#622`), cross-platform worker sleep resilience and Windows keep-awake (`PWR-1` `#635`, `PWR-2` `#636`, `PWR-3` Windows `#637` and macOS/Linux `#644`, `PWR-4` Windows `#645`), contributor tray first-run join (`TRAY-2`/`TRAY-3` `#594`), tiered macOS PR CI (`CI-3` `#647`), `BUG-45` (`#544`), `BUG-47` (`#591`), `BUG-49` (`#592`), `BUG-50` (`#649`), `BUG-52` (`#629`), `BUG-53` (`#628`), `BUG-54` (`#663`), `D6` (`#530`), `serde_json` security update (`RUSTSEC-2026-0649`/`0650` `#646`), `TEST-110` (`#633`), `TEST-111` (`#655`), `TEST-112` (`#659`) + security mutation, Windows isolation, CLI, and master error-path coverage suites (`#617`/`#619`/`#621`/`#625`/`#630`–`#632`/`#634`/`#639`/`#640`/`#643`/`#654`/`#656`–`#658`/`#660`/`#662`/`#664`/`#665`), and `TRIAL-1`/`FLAG-1`/`N12`/design/benchmark docs (`#614`/`#626`/`#627`/`#638`/`#641`/`#642`/`#652`/`#653`/`#661`).
 - 2026-12-12: Q116 to Q120 decided by the owner: TRAY-1 to TRAY-4 and UPD-1 moved Out of the finish line of design 0088; BUG-22 (#386), CI-3 (#647), BUG-49 (#592), PWR-3 (#637, #644) and TEST-112 (#659) recorded Implemented, shipped in `0.4.9`; PWR-4 Implemented (Windows #645 in `0.4.9`, macOS and Linux #650 after it); AX-3 split into AX-3a and AX-3b (Q118).
 - 2026-12-13: E2/E3 bookkeeping sync (`agent-win-2/docs-batch-2026-12-13`, WB4): marked `TEST-103` (`#500`) Implemented per `agent-mac-ag` `MA5` (`8/8` CI `endurance (loopback)` runs green since `#500` including `master` `46850214279` and `47834122793`, plus `20/20` local `tests/test_endurance_harness.py` PASS); added Index rows for `TEST-111` (`#655`), `TEST-113` (`#645`), `TEST-114` (`#669`), `TEST-115` (`#682`), `TEST-117` (`#674`), and `BUG-54` (`#663`) as Implemented, `TEST-116` (`#670` diagnostics) as `Partial | In`, and `TEST-118`, `TEST-119` (newly claimed from 2026-12-08 `master` push CI audit of run `48093692064`), `BUG-55`, `BUG-56` (`#685` open), and `BUG-57` (`#686` open) as `Planned | In`; linked `#649` on `BUG-50`. Index recount: 355 items, 255 Implemented, 27 Partial and 73 Planned; 18 open items are In and 82 are Out.
+- 2026-12-13: WB14/WB18/WB24 (`MA16`) backlog & roadmap sync (`agent-win-2/docs-batch2-prep`): backfilled verified merged PR numbers on 23 Implemented/Partial rows; marked `TEST-104` (`#513`), `TEST-119` (`#695`), `BUG-57` (`#686`), and `BUG-58` (`#689`) Implemented; updated `AX-3` to `Partial | In` (`#440` design `0109`, `AX-3a` `#691` merged, `AX-3b` `#516` draft); linked `BUG-55` (`#694`), `BUG-60` (`#696`), `TEST-118` (`#690`), `LV-18` `MA4` 6 fuzz targets (`#693`), and `UPD-1` `Q111` offline signing (`#651` draft); added `TEST-120`–`TEST-122` and `BUG-59`–`BUG-64` as `Planned | In` (`0` misplaced `CHANGELOG.md` lines per `MA16`). Index recount: 365 items, 259 Implemented, 27 Partial and 79 Planned; 24 open items are In and 82 are Out.
