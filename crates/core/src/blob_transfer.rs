@@ -703,24 +703,29 @@ mod tests {
         assert!(matches!(err, BlobError::Transport(_)), "{err}");
 
         // 2. upload_blob must also reject a mismatched BlobId on an intermediate Written reply.
-        let big = vec![0x5Au8; BLOB_CHUNK_BYTES + 4];
-        let big_id = BlobId::of(&big);
-        let bad_written_mid = ScriptedChannel::new(vec![
-            BlobReply::Written {
-                id: wrong_id,
-                received: BLOB_CHUNK_BYTES as u64,
-                complete: false,
-            },
-            BlobReply::Written {
-                id: big_id,
-                received: big.len() as u64,
-                complete: true,
-            },
-        ]);
-        let err = upload_blob(&bad_written_mid, big_id, big.len() as u64, &big[..])
-            .await
-            .unwrap_err();
-        assert!(matches!(err, BlobError::Transport(_)), "{err}");
+        // Skip under Miri: hashing a 4+ MiB (`BLOB_CHUNK_BYTES + 4`) buffer in interpreted BLAKE3
+        // exceeds Miri's job timeout (matching the other `BLOB_CHUNK_BYTES` tests above).
+        #[cfg(not(miri))]
+        {
+            let big = vec![0x5Au8; BLOB_CHUNK_BYTES + 4];
+            let big_id = BlobId::of(&big);
+            let bad_written_mid = ScriptedChannel::new(vec![
+                BlobReply::Written {
+                    id: wrong_id,
+                    received: BLOB_CHUNK_BYTES as u64,
+                    complete: false,
+                },
+                BlobReply::Written {
+                    id: big_id,
+                    received: big.len() as u64,
+                    complete: true,
+                },
+            ]);
+            let err = upload_blob(&bad_written_mid, big_id, big.len() as u64, &big[..])
+                .await
+                .unwrap_err();
+            assert!(matches!(err, BlobError::Transport(_)), "{err}");
+        }
 
         // 3. download_blob with expected_size=None must pin total_size from the first chunk
         //    and fail closed if a later chunk inflates or shrinks total_size.
