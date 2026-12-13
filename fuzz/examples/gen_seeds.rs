@@ -440,6 +440,10 @@ fn seed_records() -> Vec<JournalRecord> {
             timestamp_utc: 15,
         },
         JournalRecord::TaskEvicted { task_id: id },
+        JournalRecord::TaskSubmitterRecorded {
+            task_id: id,
+            member_id: "0123456789abcdef".into(),
+        },
     ]
 }
 
@@ -502,6 +506,7 @@ fn store_journal(dir: &Path) {
             )),
             error_message: None,
             cold_result: None,
+            submitter_member_id: Some("0123456789abcdef".to_string()),
             task,
         }],
     };

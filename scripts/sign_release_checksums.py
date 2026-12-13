@@ -1,20 +1,21 @@
 #!/usr/bin/env python3
-"""Sign and verify OxideSwarm release SHA256SUMS with ed25519 (`UPD-1`, design 0118, Q109/Q111).
+"""Offline Ed25519 signing and verification for OxideSwarm release SHA256SUMS (`UPD-1`, design 0118, Q109/Q111).
+
+Per Q111 (decided 2026-12-12), release signing is strictly offline on the owner's machine:
+no signing key ever lives in GitHub Actions secrets. `.github/workflows/release.yml` publishes
+the release archives and `SHA256SUMS` without `.sig`; the owner downloads and verifies
+`SHA256SUMS`, signs it offline with `--key-file`, and uploads `SHA256SUMS.sig` with
+`gh release upload <tag> SHA256SUMS.sig`.
 
 Uses only the Python standard library and the system `openssl` CLI (OpenSSL 3.x with raw Ed25519
 support via `pkeyutl -rawin`), requiring zero third-party packages or network access.
 
 Modes:
   sign                  Sign a SHA256SUMS file into SHA256SUMS.sig (128 lowercase hex chars + LF).
-                        Reads the private key strictly from env `RELEASE_SIGNING_ED25519_KEY` or
-                        `--key-file` (never from CLI arguments). When `--verify-source` points to
-                        `crates/cli/src/update/verify.rs`:
-                        - If `RELEASE_SIGNING_PUBLIC_KEY` is the unset `[0u8; 32]` sentinel and no
-                          signing key is supplied, exits 0 with a clear skip notice (keeps pre-0.4.9
-                          tags such as 0.4.8 working before the owner provisions the key).
-                        - Once `RELEASE_SIGNING_PUBLIC_KEY` is non-zero, fails closed if the signing
-                          key is absent or if the generated signature does not verify against the
-                          compiled-in public key.
+                        Reads the private key strictly from `--key-file` (never from CLI arguments
+                        or CI environment variables). When `--verify-source` points to
+                        `crates/cli/src/update/verify.rs`, fails closed (exit 21) if
+                        `RELEASE_SIGNING_PUBLIC_KEY` is non-zero and does not match the key file.
   verify                Verify a SHA256SUMS.sig file against a public key (`--pubkey-hex` or
                         `--verify-source crates/cli/src/update/verify.rs`).
   --self-test           Run an offline ephemeral-key round-trip + tamper + fail-closed test suite.
@@ -37,7 +38,6 @@ from pathlib import Path
 ED25519_PKCS8_PREFIX = bytes.fromhex("302e020100300506032b657004220420")
 ED25519_SPKI_PREFIX = bytes.fromhex("302a300506032b6570032100")
 
-KEY_ENV_VAR = "RELEASE_SIGNING_ED25519_KEY"
 ZERO_PUBKEY = b"\x00" * 32
 
 
@@ -241,26 +241,22 @@ def cmd_sign(args: argparse.Namespace) -> int:
     if args.verify_source:
         compiled_pub = parse_compiled_public_key(Path(args.verify_source))
 
-    raw_key: str | None = None
-    if args.key_file:
-        raw_key = _read_key_file_checked(Path(args.key_file))
-    else:
-        env_val = os.environ.get(KEY_ENV_VAR, "").strip()
-        if env_val:
-            raw_key = env_val
-
-    if raw_key is None:
-        if compiled_pub is not None and compiled_pub == ZERO_PUBKEY:
-            print(
-                "notice: RELEASE_SIGNING_PUBLIC_KEY is unset ([0u8; 32] placeholder) and "
-                f"{KEY_ENV_VAR} is not configured; skipping SHA256SUMS.sig generation."
-            )
-            return 0
+    if not args.key_file:
         print(
-            f"error: refusing to skip signing because RELEASE_SIGNING_PUBLIC_KEY is configured "
-            f"but neither --key-file nor {KEY_ENV_VAR} was provided.",
+            "error: --key-file is required (Q111: signing uses an offline key file on the owner's machine).",
             file=sys.stderr,
         )
+        return 21
+
+    key_path = Path(args.key_file)
+    if not key_path.is_file():
+        print(f"error: private key file not found: {key_path}", file=sys.stderr)
+        return 21
+
+    try:
+        raw_key = _read_key_file_checked(key_path)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
         return 21
 
     priv_pem = normalize_private_key_pem(raw_key)
@@ -315,7 +311,11 @@ def cmd_verify(args: argparse.Namespace) -> int:
     else:
         print("error: pass --pubkey-hex or --verify-source", file=sys.stderr)
         return 2
-    ok = verify_bytes_with_pubkey(sums_bytes, sig_raw, pub)
+    try:
+        ok = verify_bytes_with_pubkey(sums_bytes, sig_raw, pub)
+    except ValueError as exc:
+        print(f"FAIL: {exc}", file=sys.stderr)
+        return 21
     if not ok:
         print("FAIL: SHA256SUMS.sig verification failed", file=sys.stderr)
         return 21
@@ -330,6 +330,9 @@ def run_self_test() -> int:
         priv_b = td_path / "ephemeral_b.pem"
         _run_openssl(["genpkey", "-algorithm", "ED25519", "-out", str(priv_a)])
         _run_openssl(["genpkey", "-algorithm", "ED25519", "-out", str(priv_b)])
+        if os.name == "posix":
+            os.chmod(priv_a, 0o600)
+            os.chmod(priv_b, 0o600)
         pem_a = priv_a.read_bytes()
         pem_b = priv_b.read_bytes()
         pub_a = derive_raw_pubkey_from_priv_pem(pem_a)
@@ -371,62 +374,100 @@ def run_self_test() -> int:
         )
         assert parse_compiled_public_key(configured_rs) == pub_a
 
-        # 3. Fail-closed when key is configured in verify.rs but signing key env is absent.
-        old_env = os.environ.pop(KEY_ENV_VAR, None)
-        try:
-            rc_skip = cmd_sign(
+        # 3. Missing --key-file or nonexistent key path must fail closed (exit 21).
+        rc_no_key = cmd_sign(
+            argparse.Namespace(
+                sums=str(sums_path),
+                out=str(td_path / "no_key.sig"),
+                key_file=None,
+                verify_source=str(configured_rs),
+            )
+        )
+        assert rc_no_key == 21 and not (td_path / "no_key.sig").exists()
+
+        rc_missing_key = cmd_sign(
+            argparse.Namespace(
+                sums=str(sums_path),
+                out=str(td_path / "missing_key.sig"),
+                key_file=str(td_path / "does_not_exist.pem"),
+                verify_source=str(configured_rs),
+            )
+        )
+        assert rc_missing_key == 21 and not (td_path / "missing_key.sig").exists()
+
+        # 4. On POSIX, a group/other-readable key file must be refused (exit 21).
+        if os.name == "posix":
+            loose_key = td_path / "loose.pem"
+            loose_key.write_bytes(pem_a)
+            os.chmod(loose_key, 0o644)
+            rc_loose = cmd_sign(
                 argparse.Namespace(
                     sums=str(sums_path),
-                    out=str(td_path / "skipped.sig"),
-                    key_file=None,
+                    out=str(td_path / "loose.sig"),
+                    key_file=str(loose_key),
+                    verify_source=str(configured_rs),
+                )
+            )
+            assert rc_loose == 21 and not (td_path / "loose.sig").exists()
+
+        # 5. Mismatched --key-file B against compiled pubkey A must fail closed (exit 21).
+        rc_mismatch = cmd_sign(
+            argparse.Namespace(
+                sums=str(sums_path),
+                out=str(td_path / "mismatch.sig"),
+                key_file=str(priv_b),
+                verify_source=str(configured_rs),
+            )
+        )
+        assert rc_mismatch == 21 and not (td_path / "mismatch.sig").exists()
+
+        # 6. Matching --key-file A succeeds and verifies via cmd_verify (both --verify-source & --pubkey-hex).
+        ok_sig = td_path / "ok.sig"
+        rc_ok = cmd_sign(
+            argparse.Namespace(
+                sums=str(sums_path),
+                out=str(ok_sig),
+                key_file=str(priv_a),
+                verify_source=str(configured_rs),
+            )
+        )
+        assert rc_ok == 0 and ok_sig.is_file()
+        assert (
+            cmd_verify(
+                argparse.Namespace(
+                    sums=str(sums_path),
+                    sig=str(ok_sig),
+                    pubkey_hex=None,
+                    verify_source=str(configured_rs),
+                )
+            )
+            == 0
+        )
+        assert (
+            cmd_verify(
+                argparse.Namespace(
+                    sums=str(sums_path),
+                    sig=str(ok_sig),
+                    pubkey_hex=pub_a.hex(),
+                    verify_source=None,
+                )
+            )
+            == 0
+        )
+        # Verify against [0u8; 32] placeholder must fail closed (exit 21).
+        assert (
+            cmd_verify(
+                argparse.Namespace(
+                    sums=str(sums_path),
+                    sig=str(ok_sig),
+                    pubkey_hex=None,
                     verify_source=str(placeholder_rs),
                 )
             )
-            assert rc_skip == 0 and not (td_path / "skipped.sig").exists()
+            == 21
+        )
 
-            rc_fail = cmd_sign(
-                argparse.Namespace(
-                    sums=str(sums_path),
-                    out=str(td_path / "should_fail.sig"),
-                    key_file=None,
-                    verify_source=str(configured_rs),
-                )
-            )
-            assert rc_fail == 21 and not (td_path / "should_fail.sig").exists()
-
-            # 4. Mismatched private key B against compiled pubkey A must fail closed (exit 21).
-            os.environ[KEY_ENV_VAR] = pem_b.decode("ascii")
-            rc_mismatch = cmd_sign(
-                argparse.Namespace(
-                    sums=str(sums_path),
-                    out=str(td_path / "mismatch.sig"),
-                    key_file=None,
-                    verify_source=str(configured_rs),
-                )
-            )
-            assert rc_mismatch == 21 and not (td_path / "mismatch.sig").exists()
-
-            # 5. Matching private key A succeeds and produces verifiable SHA256SUMS.sig.
-            os.environ[KEY_ENV_VAR] = pem_a.decode("ascii")
-            rc_ok = cmd_sign(
-                argparse.Namespace(
-                    sums=str(sums_path),
-                    out=str(td_path / "ok.sig"),
-                    key_file=None,
-                    verify_source=str(configured_rs),
-                )
-            )
-            assert rc_ok == 0
-            assert verify_bytes_with_pubkey(
-                sums_bytes, (td_path / "ok.sig").read_bytes(), pub_a
-            )
-        finally:
-            if old_env is not None:
-                os.environ[KEY_ENV_VAR] = old_env
-            else:
-                os.environ.pop(KEY_ENV_VAR, None)
-
-    print("SELF-TEST PASS: sign, verify, tamper detection, placeholder skip, and fail-closed mismatch all verified.")
+    print("SELF-TEST PASS: offline --key-file sign, verify, tamper detection, mode check, and fail-closed mismatch all verified.")
     return 0
 
 
@@ -434,34 +475,40 @@ def print_owner_ceremony() -> int:
     print(
         """Owner Offline Release Signing Key Ceremony (Q109 / Q111, design 0118)
 --------------------------------------------------------------------
-1. Generate an Ed25519 release signing key offline (never commit the private key):
+Per Q111 (decided 2026-12-12), signing is strictly offline on the owner's machine.
+No release signing private key is ever stored in GitHub Actions secrets.
+
+1. Generate an Ed25519 release signing key offline (never commit or upload the private key):
      umask 077
      openssl genpkey -algorithm ED25519 -out oxideswarm-release-ed25519.pem
 
-2. Extract the 32-byte verifying public key as a Rust `[u8; 32]` array for
-   `crates/cli/src/update/verify.rs` (`RELEASE_SIGNING_PUBLIC_KEY`):
+   Note: stock macOS `/usr/bin/openssl` is LibreSSL (no `ED25519` support); on macOS install
+   OpenSSL 3.x (e.g. `brew install openssl@3` and put its `bin` first on `PATH`).
+
+2. Extract the 32-byte verifying public key as a Rust `[u8; 32]` array and commit it in
+   `crates/cli/src/update/verify.rs` (`RELEASE_SIGNING_PUBLIC_KEY`) via a `[C]` PR:
      openssl pkey -in oxideswarm-release-ed25519.pem -pubout -outform DER | tail -c 32 | od -An -tx1
 
-3. Choose Q111 signing path:
-   - Option A (GitHub Actions protected environment):
-     Create GitHub environment `release-signing` requiring owner review on `v*` tags,
-     and store the PEM contents as environment secret `RELEASE_SIGNING_ED25519_KEY`.
-   - Option B (strictly offline signing at tag time):
-     Note: stock macOS `/usr/bin/openssl` is LibreSSL (no `ED25519` support); on macOS use
-     OpenSSL 3.x (e.g. `brew install openssl@3` and ensure its `bin` is first on `PATH`).
-     Download `SHA256SUMS` from the release, run:
-       python3 scripts/sign_release_checksums.py sign \\
-         --sums SHA256SUMS --out SHA256SUMS.sig \\
-         --key-file oxideswarm-release-ed25519.pem \\
-         --verify-source crates/cli/src/update/verify.rs
-     and upload `SHA256SUMS.sig` to the GitHub Release (`gh release upload <tag> SHA256SUMS.sig`).
+3. After `.github/workflows/release.yml` publishes `v<X.Y.Z>` (8 archives + `SHA256SUMS`),
+   download and verify `SHA256SUMS` + `gh attestation verify` on every archive, then sign offline:
+     python3 scripts/sign_release_checksums.py sign \\
+       --sums SHA256SUMS --out SHA256SUMS.sig \\
+       --key-file oxideswarm-release-ed25519.pem \\
+       --verify-source crates/cli/src/update/verify.rs
+     python3 scripts/sign_release_checksums.py verify \\
+       --sums SHA256SUMS --sig SHA256SUMS.sig \\
+       --verify-source crates/cli/src/update/verify.rs
+     gh release upload v<X.Y.Z> SHA256SUMS.sig --repo DuongNAD/OxideSwarm
+
+See `docs/guides/cut-a-release.md` for full offline verification (including the 0.4.9 client
+check and the one-time manual upgrade step for existing 0.4.9 users).
 """
     )
     return 0
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Sign and verify OxideSwarm SHA256SUMS with Ed25519")
+    parser = argparse.ArgumentParser(description="Offline Ed25519 signing and verification for OxideSwarm SHA256SUMS")
     parser.add_argument("--self-test", action="store_true", help="Run offline ephemeral-key self-tests")
     parser.add_argument(
         "--print-owner-ceremony",
@@ -470,13 +517,13 @@ def main() -> int:
     )
     sub = parser.add_subparsers(dest="cmd")
 
-    p_sign = sub.add_parser("sign", help="Sign SHA256SUMS into SHA256SUMS.sig")
+    p_sign = sub.add_parser("sign", help="Sign SHA256SUMS into SHA256SUMS.sig offline using --key-file")
     p_sign.add_argument("--sums", required=True, help="Path to SHA256SUMS")
     p_sign.add_argument("--out", required=True, help="Output path for SHA256SUMS.sig")
     p_sign.add_argument(
         "--key-file",
-        default=None,
-        help=f"Path to private key file (mode 0600 on Unix); otherwise reads env {KEY_ENV_VAR}",
+        required=True,
+        help="Path to offline Ed25519 private key file (mode 0600 on Unix; never stored in CI)",
     )
     p_sign.add_argument(
         "--verify-source",

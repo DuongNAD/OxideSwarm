@@ -145,6 +145,16 @@ go test $PKGS'
 - **Fail fast**: Pass `--fail-fast` to send best-effort `CancelTask` to remaining in-flight shards as soon as any shard fails, times out, or errors.
 - **Per-shard outputs and JUnit merging**: Pass `--output-dir <DIR>` with `--output <PATTERN>` to save each shard's files under `<DIR>/shard-01/`, `<DIR>/shard-02/`, and so on. Pre-existing symbolic links at shard output directories are refused. Passing `--junit-out <FILE>` collects JUnit XML files matching `--junit-glob` (default `**/junit*.xml`, `DEFAULT_JUNIT_GLOB` in `crates/cli/src/shard.rs`) from every shard and writes a single merged report.
 
+### 7. Practical notes for large Rust workspaces (`FLAG-1` lessons)
+
+When running `--build-once --build-once-mode cargo` against a multi-crate workspace (measured on OxideSwarm itself across an Apple M5 Mac and a 20-core Windows 11 PC):
+
+- **Pre-warm Cargo caches and pass `--locked --offline`**: Warm each builder worker's crate cache once (`cargo fetch --locked`), then pass `-- --workspace --lib --locked --offline` so builder tasks never stall on network fetches inside ephemeral sandboxes.
+- **Expect 100% source deduplication on repeats, cold Cargo builds until `CACHE-1`**: On repeated runs against the same checkout (`944` files / `33.9 MiB`), the content-addressed blob store drops source upload to `0 B` (`942/942` cache hits) and deduplicates identical compiled runners. Without action-level build caching (`CACHE-1`, protocol 11), each builder still compiles inside a fresh sandbox target directory (`~71 s` debug / `~418 s` release on Apple M5; `~113 s` / `~615 s` on Windows MSVC), while sharded test execution scales immediately (`1,764` workspace unit tests dropped from `66.8 s` locally on Mac M5 to `34.1 s` parallel across 2 machines, `~2×` faster).
+- **Prefer homogeneous `(os, arch)` worker pools for total wall-time speedup**: `--build-once` runs one builder per distinct `(os, arch)` group and waits for all groups before fanning out shards. Grouping 2+ workers of the same `(os, arch)` amortizes one build across multiple shard runners instead of gating on the slowest OS toolchain.
+- **Write relocatable tests (avoid compile-time `env!("CARGO_MANIFEST_DIR")`)**: Rust expands `env!("CARGO_MANIFEST_DIR")` at *compile time* to the ephemeral builder sandbox path, which no longer exists when a shard runs in a different sandbox or on another worker. Read runtime `std::env::var("CARGO_MANIFEST_DIR")` (which the `--build-once` runner sets to the shard sandbox crate directory) or relative paths from `current_dir()` instead.
+- **Size the master blob store for debug test binaries**: Workspace debug + release test binaries can reach `>100 MiB` per binary (`~1.75 GiB` across 4 full-workspace cross-OS runs); the default `4 GiB` master blob store accommodates multiple runs with zero evictions.
+
 ## Verify
 
 On the client machine (macOS or Linux workers), run a 3-shard shell check against connected workers:
@@ -190,3 +200,4 @@ Waited: ... s    Sum of task times: ... s
 | `--workspace cannot be combined with --build-once` | `Task::workspace` forbids `Task::inputs` and serializes onto one worker | Remove `--workspace` when using `--build-once` or multi-worker `--input` sharding |
 | `all shard(s) completed without producing any JUnit XML files` | `--junit-out` was set but shards did not write files matching `--junit-glob` | Pass `--junit-glob <PATTERN>` matching your runner's JUnit output path |
 | `cell output directory '...' is a symbolic link` | A symlink already exists under `--output-dir` or `--junit-out` | Remove the symlink or choose a clean non-symlink directory |
+| Rust `--build-once` test fails with `No such file or directory` pointing at an old builder sandbox path | The test used compile-time `env!("CARGO_MANIFEST_DIR")`, which baked the ephemeral builder sandbox path into the binary | Replace `env!("CARGO_MANIFEST_DIR")` with runtime `std::env::var("CARGO_MANIFEST_DIR")` (or relative paths from `current_dir()`) so tests resolve inside each shard sandbox |

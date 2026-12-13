@@ -124,6 +124,8 @@ pub struct MapReduceEngine {
     waiters: WaiterMap,
     registry: Option<WorkerRegistry>,
     parallelism: usize,
+    submitter_member_id: Option<String>,
+    submitter_allowed: Option<crate::queue::SubmitterAllowedCheck>,
     #[cfg(test)]
     cancel_abandoned_calls: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -141,6 +143,8 @@ impl MapReduceEngine {
             waiters,
             registry: None,
             parallelism: DEFAULT_MAPREDUCE_PARALLELISM,
+            submitter_member_id: None,
+            submitter_allowed: None,
             #[cfg(test)]
             cancel_abandoned_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
@@ -166,6 +170,20 @@ impl MapReduceEngine {
     /// tasks are only cancelled in the queue (a task already running finishes unobserved).
     pub fn with_registry(mut self, registry: WorkerRegistry) -> Self {
         self.registry = Some(registry);
+        self
+    }
+
+    /// Attributes submitted map and reduce tasks to an enrolled OXS-AUTH v3 member ID so member
+    /// revocation cancels them, and optionally re-checks `allowed` inside the queue write lock
+    /// before each child task submission so revocation rejects in-flight submissions atomically
+    /// (`ENROLL-1c` step 2, design 0051 D5).
+    pub fn with_submitter_member(
+        mut self,
+        member_id: Option<String>,
+        allowed: Option<crate::queue::SubmitterAllowedCheck>,
+    ) -> Self {
+        self.submitter_member_id = member_id;
+        self.submitter_allowed = allowed;
         self
     }
 
@@ -428,7 +446,16 @@ impl MapReduceEngine {
         let wait_start = Instant::now();
         let mut backoff = Duration::from_millis(25);
         loop {
-            match self.queue.try_submit_slot(&mut task_slot).await {
+            match self
+                .queue
+                .try_submit_slot_from_member(
+                    &mut task_slot,
+                    crate::fair_share::SubmitterId::Default,
+                    self.submitter_member_id.clone(),
+                    self.submitter_allowed.as_deref(),
+                )
+                .await
+            {
                 Ok(_) => {
                     guard.armed = true;
                     break;
@@ -2122,6 +2149,47 @@ mod tests {
         assert!(
             err.contains("overflow_key"),
             "error must name the overflowing key, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_mapreduce_rejects_revoked_submitter_without_queuing_children() {
+        let queue = TaskQueue::new();
+        let notify = Arc::new(Notify::new());
+        let waiters: WaiterMap = Arc::new(RwLock::new(HashMap::new()));
+        let allowed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let allowed_check: crate::queue::SubmitterAllowedCheck = {
+            let allowed = Arc::clone(&allowed);
+            Arc::new(move || allowed.load(std::sync::atomic::Ordering::SeqCst))
+        };
+        let engine = MapReduceEngine::new(queue.clone(), notify, waiters)
+            .with_submitter_member(Some("revoked-member".into()), Some(allowed_check));
+
+        let spec = MapReduceJobSpec::new(
+            "revoked_mr_job",
+            vec!["line1".into(), "line2".into()],
+            MapFunctionSpec::Builtin {
+                operator: "identity".into(),
+            },
+            ReduceFunctionSpec::Builtin {
+                operator: "count".into(),
+            },
+            2,
+            1,
+            30,
+        );
+        let err = engine
+            .execute(spec)
+            .await
+            .expect_err("revoked submitter must fail MapReduce before queuing any child task");
+        assert!(
+            matches!(err, GridError::AuthFailed(_)),
+            "expected AuthFailed, got {err:?}"
+        );
+        assert_eq!(
+            queue.stats().await.total,
+            0,
+            "rejected MapReduce job must leave zero child tasks in the queue"
         );
     }
 }

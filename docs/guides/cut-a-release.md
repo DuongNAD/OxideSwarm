@@ -74,7 +74,7 @@ After CI and Release checks pass and reviews are green, merge the pull request t
 
 1. `build` compiles release binaries (`--locked`, with and without `--features gpu-wgpu`) and packages `oxideswarm`, `rusty-grid`, `ox-mode`, licences, and scripts for eight targets (`x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-pc-windows-msvc`, each standard and `-gpu`).
 2. `checksums` downloads all eight archives, writes `SHA256SUMS`, verifies `sha256sum -c SHA256SUMS`, and runs `actions/attest` to record one signed SLSA build provenance attestation covering all eight archives.
-3. `publish` downloads all nine assets (`8` archives plus `SHA256SUMS`) and runs `gh release create` with `--verify-tag`.
+3. `publish` downloads all nine assets (`8` archives plus `SHA256SUMS`) and runs `gh release create` with `--verify-tag`. Per `Q111` ([docs/ROADMAP.md](../ROADMAP.md)), GitHub Actions holds no release signing key and publishes **without** `SHA256SUMS.sig`; the owner signs `SHA256SUMS` offline in [Step 4b](#4b-sign-sha256sums-offline-and-upload-sha256sumssig-q109q111) after verifying the archives and provenance.
 
 On the owner's workstation:
 
@@ -109,6 +109,94 @@ for archive in oxideswarm-*.tar.gz oxideswarm-*.zip; do
   gh attestation verify "$archive" --repo DuongNAD/OxideSwarm
 done
 ```
+
+### 4b. Sign `SHA256SUMS` offline and upload `SHA256SUMS.sig` (`Q109`/`Q111`)
+
+**Owner-only offline step (`Q111`, decided 2026-12-12).** No Ed25519 signing private key is ever stored in GitHub Actions secrets. Only after [Step 4](#4-verify-all-nine-release-assets-and-build-provenance) passes on every archive (`shasum -a 256 -c SHA256SUMS` and `gh attestation verify`), sign `SHA256SUMS` on the owner's offline machine using [scripts/sign_release_checksums.py](../../scripts/sign_release_checksums.py).
+
+- **One-time key ceremony (before the first signed release):** run `python3 scripts/sign_release_checksums.py --print-owner-ceremony` to print the offline `openssl genpkey -algorithm ED25519` commands, replace `RELEASE_SIGNING_PUBLIC_KEY` in [crates/cli/src/update/verify.rs](../../crates/cli/src/update/verify.rs) with the 32-byte public key via a `[C]` pull request, and keep the private key strictly offline (`chmod 0600`). On macOS, stock `/usr/bin/openssl` is LibreSSL and does not support `ED25519`; install OpenSSL 3.x (`brew install openssl@3`) and place its `bin` directory first on `PATH`.
+- **Dry-run mode (second releaser without the private key, `E9`):** run `python3 scripts/sign_release_checksums.py --self-test` to confirm the helper and local OpenSSL 3.x work using throwaway ephemeral keys, and verify the existing release's `SHA256SUMS.sig` (once uploaded by the owner) with `verify`. Never generate a real release signing key during a dry run.
+
+On the owner's machine (inside the verified `<VERIFY_DIR>` from Step 4, with a clean checkout of tag `v<X.Y.Z>` at `<REPO_DIR>`):
+
+```bash
+# 1. Sign SHA256SUMS offline (fails closed with exit 21 if the key does not match verify.rs):
+python3 "<REPO_DIR>/scripts/sign_release_checksums.py" sign \
+  --sums SHA256SUMS \
+  --out SHA256SUMS.sig \
+  --key-file "<OFFLINE_KEY_DIR>/oxideswarm-release-ed25519.pem" \
+  --verify-source "<REPO_DIR>/crates/cli/src/update/verify.rs"
+
+# 2. Verify SHA256SUMS.sig locally against the compiled-in verifying key:
+python3 "<REPO_DIR>/scripts/sign_release_checksums.py" verify \
+  --sums SHA256SUMS \
+  --sig SHA256SUMS.sig \
+  --verify-source "<REPO_DIR>/crates/cli/src/update/verify.rs"
+
+# 3. Upload SHA256SUMS.sig to the GitHub Release (10 assets total: 8 archives + SHA256SUMS + SHA256SUMS.sig):
+gh release upload "v<X.Y.Z>" SHA256SUMS.sig --repo DuongNAD/OxideSwarm
+gh release view "v<X.Y.Z>" --repo DuongNAD/OxideSwarm --json assets --jq '.assets[].name'
+```
+
+#### Verify `SHA256SUMS.sig` with the `0.4.9` client and with the signed `<X.Y.Z>` client
+
+1. **Check the `0.4.9` client fail-closed behavior against real GitHub:** `v0.4.9` shipped with the placeholder `[0u8; 32]` key. Running `oxideswarm-0.4.9 update --check --version <X.Y.Z>` reports exit `10` (update available), and running `oxideswarm-0.4.9 update --yes --no-restart --version <X.Y.Z>` against real GitHub must fail closed with exit `21` (`release signing public key is not yet configured in this build`) without modifying the binary.
+2. **Exercise the `0.4.9` client's real `ring` Ed25519 verifier against the signed `SHA256SUMS.sig` over loopback** on a throwaway copy of the `0.4.9` binary (never your installed binary). `<PUBKEY_HEX>` is the 64-character hex public key matching `RELEASE_SIGNING_PUBLIC_KEY` (`OXIDESWARM_UPDATE_TEST_PUBKEY` is strictly loopback-only):
+
+```bash
+# Inside <VERIFY_DIR> (containing SHA256SUMS, SHA256SUMS.sig, and the platform archive <ARCHIVE>):
+cp "<OXIDESWARM_049_BIN>" "$PWD/oxideswarm-049-scratch"
+python3 - "<X.Y.Z>" "<ARCHIVE>" <<'PY' &
+import http.server, json, os, sys
+ver, archive = sys.argv[1], sys.argv[2]
+base = "http://127.0.0.1:18749"
+meta = json.dumps({
+    "tag_name": f"v{ver}",
+    "assets": [
+        {"name": n, "browser_download_url": f"{base}/{n}"}
+        for n in ("SHA256SUMS", "SHA256SUMS.sig", archive)
+    ],
+}).encode()
+class H(http.server.SimpleHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == f"/releases/tags/v{ver}":
+            self.send_response(200); self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(meta))); self.end_headers(); self.wfile.write(meta)
+        else:
+            super().do_GET()
+    def log_message(self, *a): pass
+http.server.HTTPServer(("127.0.0.1", 18749), H).serve_forever()
+PY
+HTTP_PID=$!
+sleep 1
+OXIDESWARM_UPDATE_BASE_URL="http://127.0.0.1:18749" \
+  OXIDESWARM_UPDATE_TEST_PUBKEY="<PUBKEY_HEX>" \
+  "$PWD/oxideswarm-049-scratch" update --yes --no-restart --version "<X.Y.Z>"
+"$PWD/oxideswarm-049-scratch" --version   # must now print rusty-grid <X.Y.Z>
+kill "$HTTP_PID"
+```
+
+3. **Verify the new signed `<X.Y.Z>` binary directly against GitHub** (once `RELEASE_SIGNING_PUBLIC_KEY` is compiled into `<X.Y.Z>`):
+
+```bash
+"<OXIDESWARM_NEW_BIN>" update --check --version "<X.Y.Z>"   # exits 0: Already up to date (<X.Y.Z>).
+```
+
+#### What an existing `0.4.9` user must do once by hand
+
+Because `v0.4.9` shipped before the offline Ed25519 key ceremony (`RELEASE_SIGNING_PUBLIC_KEY = [0u8; 32]`), `oxideswarm update` on `0.4.9` cannot self-update and exits `21` by design. Every `0.4.9` user performs **one manual upgrade** to the first signed release (`v<X.Y.Z>`, e.g. `v0.4.10`) using the install script or a manually verified archive:
+
+- **macOS / Linux:**
+  ```bash
+  curl -fsSL "https://raw.githubusercontent.com/DuongNAD/OxideSwarm/v<X.Y.Z>/scripts/install.sh" | sh
+  ```
+- **Windows (PowerShell):**
+  ```powershell
+  irm "https://raw.githubusercontent.com/DuongNAD/OxideSwarm/v<X.Y.Z>/scripts/install.ps1" | iex
+  ```
+- Or download the platform archive and `SHA256SUMS` from the GitHub Release, check `shasum -a 256 -c SHA256SUMS` / `Get-FileHash` and `gh attestation verify`, and replace the `0.4.9` binary.
+
+Once upgraded to that first signed release (which embeds `RELEASE_SIGNING_PUBLIC_KEY`), all later releases update automatically via `oxideswarm update`, verifying `SHA256SUMS.sig` before unpacking or swapping binaries.
 
 ### 5. Run the macOS archive smoke check
 
@@ -235,7 +323,8 @@ Inventory for `LV-15` step 2 ([design 0058](../design/0058-lasting-value.md) D5)
 |---|---|---|---|
 | GitHub repository `DuongNAD/OxideSwarm` | Protected `master` merge, `release/*` branch pin (`Q108`), `v*` tag push, GitHub Releases, branch protection | Maintainer / admin repository role (`merge`, `push` tags `v*`, manage releases) with 2FA enabled | owner (to confirm) |
 | GitHub Actions: [.github/workflows/ci.yml](../../.github/workflows/ci.yml) | Workspace build, clippy, fmt, `cargo deny`, test matrix, and `ci required` gate (`CI-2`, `#540`) | Automatic `GITHUB_TOKEN` with `contents: read` only (no static secrets) | owner (to confirm) |
-| GitHub Actions: [.github/workflows/release.yml](../../.github/workflows/release.yml) | Build 8 release targets, write `SHA256SUMS`, attest SLSA provenance, create release | Automatic `GITHUB_TOKEN` / GitHub OIDC (`contents: read` top-level; `checksums`: `id-token: write`, `attestations: write`; `publish`: `contents: write`; no static signing key) | owner (to confirm) |
+| GitHub Actions: [.github/workflows/release.yml](../../.github/workflows/release.yml) | Build 8 release targets, write `SHA256SUMS`, run `scripts/sign_release_checksums.py --self-test` (ephemeral key), attest SLSA provenance, create release without `.sig` | Automatic `GITHUB_TOKEN` / GitHub OIDC (`contents: read` top-level; `checksums`: `contents: read`, `id-token: write`, `attestations: write`; `publish`: `contents: write`; no static signing key per `Q111`) | owner (to confirm) |
+| Offline Ed25519 release signing key (`Q109`/`Q111`) | Sign `SHA256SUMS` into `SHA256SUMS.sig` offline after Step 4 verification and upload via `gh release upload` | Private PEM held strictly offline (`chmod 0600`); **never** stored in GitHub Actions Secrets or committed; 32-byte public key compiled into `crates/cli/src/update/verify.rs` | owner (offline custody) |
 | GitHub Actions: [.github/workflows/scorecard.yml](../../.github/workflows/scorecard.yml) | Weekly and `master`-push OpenSSF Scorecard scan | Automatic `GITHUB_TOKEN` (`contents: read`, `security-events: write`, `id-token: write`) | owner (to confirm) |
 | GitGuardian (`GitGuardian Security Checks`) | Secret scanning status check on every pull request and push | GitHub App installed on `DuongNAD/OxideSwarm` | owner (to confirm) |
 | `crates.io` | Not published today (`publish = false` across workspace crates in `Cargo.toml`) | None required today; reserve crate ownership policy before publishing | owner (to confirm) |

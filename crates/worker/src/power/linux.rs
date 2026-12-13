@@ -1,4 +1,6 @@
-//! Linux `systemd-logind` D-Bus pre-sleep listener (`PWR-3`, design `0121` D4).
+//! Linux `systemd-logind` D-Bus pre-sleep listener (`PWR-3`, design `0121` D4), idle-sleep
+//! inhibitor backend, and `/sys/class/power_supply` AC/battery power-source probe (`PWR-4`,
+//! design `0121` D5, `Q115`).
 //!
 //! Speaks D-Bus wire protocol v1 directly over the system bus Unix socket
 //! (`DBUS_SYSTEM_BUS_ADDRESS` `unix:path=...` or `/run/dbus/system_bus_socket`) with Unix-FD
@@ -6,14 +8,16 @@
 //! spawned, and environments without `systemd-logind` (containers, WSL) degrade gracefully to a
 //! no-op.
 //!
-//! Compiled under `#[cfg(any(target_os = "linux", all(unix, test)))]` so the D-Bus wire codec and
-//! `SCM_RIGHTS` inhibitor FD semantics are exercised against a local Unix-socket `FakeLogindBus`
-//! on both Linux and macOS CI without touching host power settings (Rule `O-R5`).
+//! Compiled under `#[cfg(any(target_os = "linux", all(unix, test)))]` so the D-Bus wire codec,
+//! `SCM_RIGHTS` inhibitor FD semantics, and `/sys/class/power_supply` classifier are exercised
+//! against a local Unix-socket `FakeLogindBus` and temporary sysfs trees on both Linux and macOS
+//! CI without touching host power settings (Rule `O-R5`).
 
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -21,8 +25,8 @@ use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
 use super::{
-    PowerAckGuard, ResumeDeduplicator, SystemPowerEvent, PRESLEEP_ACK_HARD_DEADLINE,
-    RESUME_DEDUP_WINDOW,
+    KeepAwakeBackend, PowerAckGuard, PowerSource, ResumeDeduplicator, SystemPowerEvent,
+    KEEP_AWAKE_ASSERTION_REASON, PRESLEEP_ACK_HARD_DEADLINE, RESUME_DEDUP_WINDOW,
 };
 
 const DEFAULT_SYSTEM_BUS_PATH: &str = "/run/dbus/system_bus_socket";
@@ -795,6 +799,167 @@ fn run_logind_loop(
     drop(delay_fd);
 }
 
+const LINUX_POWER_SUPPLY_ROOT: &str = "/sys/class/power_supply";
+const MAX_POWER_SUPPLY_ENTRIES: usize = 64;
+const MAX_SYSFS_ATTR_BYTES: u64 = 256;
+
+fn read_sysfs_trimmed(path: &Path) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = String::new();
+    file.take(MAX_SYSFS_ATTR_BYTES)
+        .read_to_string(&mut buf)
+        .ok()?;
+    let trimmed = buf.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_ascii_lowercase())
+    }
+}
+
+fn is_external_supply_type(ty: &str) -> bool {
+    matches!(
+        ty,
+        "mains"
+            | "usb"
+            | "usb_dcp"
+            | "usb_cdp"
+            | "usb_aca"
+            | "usb_pd"
+            | "usb_pd_drp"
+            | "usb_c"
+            | "wireless"
+    )
+}
+
+/// Classifies a Linux `/sys/class/power_supply` directory into a [`PowerSource`] for `PWR-4`
+/// (`Q115`).
+///
+/// - Scans all power supply nodes (not just `BAT0`/`BAT1`), so Apple Silicon `macsmc-battery`,
+///   `CMB0`, and custom battery names are handled accurately.
+/// - Ignores peripheral device batteries (`scope == "Device"`, e.g. Bluetooth mice/keyboards).
+/// - Treats desktops/servers/VMs with no system battery and no offline AC supply as
+///   [`PowerSource::Mains`].
+/// - Fails closed to [`PowerSource::Unknown`] if the directory exists but cannot be read or if a
+///   system battery is present with ambiguous status and no confirmed online mains adapter.
+#[allow(dead_code)]
+pub(crate) fn classify_linux_power_supply_dir(power_supply: &Path) -> PowerSource {
+    if !power_supply.exists() {
+        // Containers, VMs, and headless servers without a power_supply sysfs class run on mains.
+        return PowerSource::Mains;
+    }
+    let Ok(entries) = std::fs::read_dir(power_supply) else {
+        return PowerSource::Unknown;
+    };
+
+    let mut any_external_online = false;
+    let mut any_external_offline = false;
+    let mut has_system_battery = false;
+    let mut any_bat_discharging = false;
+    let mut any_bat_charging_or_full = false;
+
+    for entry in entries.take(MAX_POWER_SUPPLY_ENTRIES).flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let Some(ty) = read_sysfs_trimmed(&dir.join("type")) else {
+            continue;
+        };
+        // Skip peripheral batteries (wireless mice, keyboards, controllers).
+        if read_sysfs_trimmed(&dir.join("scope")).as_deref() == Some("device") {
+            continue;
+        }
+        if is_external_supply_type(&ty) {
+            match read_sysfs_trimmed(&dir.join("online")).as_deref() {
+                Some("1") => any_external_online = true,
+                Some("0") => any_external_offline = true,
+                _ => {}
+            }
+        } else if ty == "battery" || ty == "ups" {
+            has_system_battery = true;
+            match read_sysfs_trimmed(&dir.join("status")).as_deref() {
+                Some("discharging") => any_bat_discharging = true,
+                Some("charging" | "full") => any_bat_charging_or_full = true,
+                _ => {}
+            }
+        }
+    }
+
+    if !has_system_battery {
+        // Desktop / server / container with no system battery or UPS (even if an unused USB-C
+        // port exposes `ucsi-source-psy-*` with `online=0`) cannot run on battery.
+        PowerSource::Mains
+    } else if any_external_online {
+        PowerSource::Mains
+    } else if any_bat_discharging || any_external_offline {
+        PowerSource::OnBattery
+    } else if any_bat_charging_or_full {
+        PowerSource::Mains
+    } else {
+        PowerSource::Unknown
+    }
+}
+
+/// Live Linux `/sys/class/power_supply` power-source probe (`PWR-4`, `Q115`).
+#[allow(dead_code)]
+pub(crate) fn query_linux_power_source() -> PowerSource {
+    classify_linux_power_supply_dir(Path::new(LINUX_POWER_SUPPLY_ROOT))
+}
+
+/// Linux `systemd-logind` `Inhibit("idle", ..., "block")` backend (`PWR-4`, design `0121` D5,
+/// `Q115`). Never blocks lid-close or explicit user sleep; degrades gracefully when `logind` is
+/// absent. Idempotent across repeated `set_active` calls and closes the inhibitor FD on
+/// `set_active(false)` or `Drop` (and the kernel auto-closes it on crash).
+#[allow(dead_code)]
+pub(crate) struct LinuxLogindKeepAwakeBackend {
+    socket_path: PathBuf,
+    inhibit_fd: Mutex<Option<OwnedFd>>,
+}
+
+#[allow(dead_code)]
+impl LinuxLogindKeepAwakeBackend {
+    pub(crate) fn system() -> Self {
+        Self::with_socket_path(resolve_system_bus_path())
+    }
+
+    pub(crate) fn with_socket_path(socket_path: PathBuf) -> Self {
+        Self {
+            socket_path,
+            inhibit_fd: Mutex::new(None),
+        }
+    }
+}
+
+impl KeepAwakeBackend for LinuxLogindKeepAwakeBackend {
+    fn set_active(&self, active: bool) -> Result<(), String> {
+        let mut slot = self
+            .inhibit_fd
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match (active, slot.is_some()) {
+            (true, false) => {
+                let mut client = DbusClient::connect(&self.socket_path)
+                    .map_err(|e| format!("D-Bus connect: {e}"))?;
+                let fd = client
+                    .logind_inhibit(
+                        "idle",
+                        SLEEP_INHIBIT_WHO,
+                        KEEP_AWAKE_ASSERTION_REASON,
+                        "block",
+                    )
+                    .map_err(|e| format!("logind Inhibit(idle): {e}"))?;
+                *slot = Some(fd);
+            }
+            (false, true) => {
+                *slot = None;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1235,5 +1400,176 @@ mod tests {
         let mut send_buf = AlignedCmsgBuf::<64>::zeroed();
         assert_eq!(recv_buf.as_mut_ptr() as usize % required, 0);
         assert_eq!(send_buf.as_mut_ptr() as usize % required, 0);
+    }
+
+    #[test]
+    fn linux_logind_keep_awake_acquires_is_idempotent_and_closes_fd_on_release() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock_path = tmp.path().join("system_bus_idle.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let (pipe_r_tx, pipe_r_rx) = std::sync::mpsc::channel::<OwnedFd>();
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let accept_count_srv = Arc::clone(&accept_count);
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            accept_count_srv.fetch_add(1, Ordering::SeqCst);
+            server_handshake(&mut stream).unwrap();
+
+            // 1. Hello
+            let (s1, m1, _) = server_read_call(&mut stream).unwrap();
+            assert_eq!(m1, "Hello");
+            let mut hello_body = Vec::new();
+            push_dbus_string(&mut hello_body, ":1.77");
+            stream
+                .write_all(&encode_reply(s1, 10, None, &hello_body))
+                .unwrap();
+
+            // 2. Inhibit("idle", ..., "block") -> pass pipe write-end via SCM_RIGHTS.
+            let (s2, m2, body2) = server_read_call(&mut stream).unwrap();
+            assert_eq!(m2, "Inhibit");
+            let mut pos = 0usize;
+            assert_eq!(read_dbus_string(&body2, &mut pos).unwrap(), "idle");
+            let _who = read_dbus_string(&body2, &mut pos).unwrap();
+            assert_eq!(
+                read_dbus_string(&body2, &mut pos).unwrap(),
+                KEEP_AWAKE_ASSERTION_REASON
+            );
+            assert_eq!(read_dbus_string(&body2, &mut pos).unwrap(), "block");
+
+            let (pipe_r, pipe_w) = create_wakeup_pipe().unwrap();
+            let reply2 = encode_reply(s2, 11, Some(1), &0u32.to_le_bytes());
+            send_with_fd(stream.as_raw_fd(), &reply2, pipe_w.as_raw_fd()).unwrap();
+            drop(pipe_w);
+            let _ = pipe_r_tx.send(pipe_r);
+        });
+
+        let backend = LinuxLogindKeepAwakeBackend::with_socket_path(sock_path);
+        backend.set_active(true).expect("idle inhibitor acquired");
+        // Second set_active(true) must be idempotent (no second D-Bus connection).
+        backend.set_active(true).unwrap();
+        assert_eq!(accept_count.load(Ordering::SeqCst), 1);
+
+        let pipe_r = pipe_r_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            !pipe_is_closed_eof(&pipe_r, 50),
+            "idle inhibitor FD must stay open while active"
+        );
+
+        backend.set_active(false).unwrap();
+        assert!(
+            pipe_is_closed_eof(&pipe_r, 1000),
+            "idle inhibitor FD must close immediately on set_active(false)"
+        );
+        // Repeated set_active(false) is a safe no-op.
+        backend.set_active(false).unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn linux_logind_keep_awake_missing_socket_errors_gracefully() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("missing-dbus.sock");
+        let backend = LinuxLogindKeepAwakeBackend::with_socket_path(missing);
+        assert!(backend.set_active(true).is_err());
+        assert!(backend.set_active(false).is_ok());
+    }
+
+    #[test]
+    fn linux_power_supply_classifier_handles_desktop_laptop_hid_battery_and_ambiguity() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Missing directory (container / headless VM) -> Mains.
+        assert_eq!(
+            classify_linux_power_supply_dir(&tmp.path().join("nonexistent")),
+            PowerSource::Mains
+        );
+
+        // 2. Empty directory (desktop without battery hardware) -> Mains.
+        let desktop = tmp.path().join("desktop");
+        std::fs::create_dir(&desktop).unwrap();
+        assert_eq!(
+            classify_linux_power_supply_dir(&desktop),
+            PowerSource::Mains
+        );
+
+        // 3. Desktop with only a discharging wireless mouse (`scope=Device`) -> still Mains.
+        let mouse = desktop.join("hidpp_battery_0");
+        std::fs::create_dir(&mouse).unwrap();
+        std::fs::write(mouse.join("type"), "Battery\n").unwrap();
+        std::fs::write(mouse.join("scope"), "Device\n").unwrap();
+        std::fs::write(mouse.join("status"), "Discharging\n").unwrap();
+        assert_eq!(
+            classify_linux_power_supply_dir(&desktop),
+            PowerSource::Mains
+        );
+
+        // 4. Laptop on AC mains with charge threshold (`Not charging`, custom battery name) -> Mains.
+        let laptop_ac = tmp.path().join("laptop_ac");
+        std::fs::create_dir_all(laptop_ac.join("ACAD")).unwrap();
+        std::fs::write(laptop_ac.join("ACAD/type"), "Mains\n").unwrap();
+        std::fs::write(laptop_ac.join("ACAD/online"), "1\n").unwrap();
+        std::fs::create_dir_all(laptop_ac.join("macsmc-battery")).unwrap();
+        std::fs::write(laptop_ac.join("macsmc-battery/type"), "Battery\n").unwrap();
+        std::fs::write(laptop_ac.join("macsmc-battery/scope"), "System\n").unwrap();
+        std::fs::write(laptop_ac.join("macsmc-battery/status"), "Not charging\n").unwrap();
+        assert_eq!(
+            classify_linux_power_supply_dir(&laptop_ac),
+            PowerSource::Mains
+        );
+
+        // 5. Laptop unplugged (`online=0`, `Discharging`) -> OnBattery.
+        std::fs::write(laptop_ac.join("ACAD/online"), "0\n").unwrap();
+        std::fs::write(laptop_ac.join("macsmc-battery/status"), "Discharging\n").unwrap();
+        assert_eq!(
+            classify_linux_power_supply_dir(&laptop_ac),
+            PowerSource::OnBattery
+        );
+
+        // 6. System battery present, no external adapter node, ambiguous `Not charging` -> Unknown (fail closed).
+        let ambiguous = tmp.path().join("ambiguous");
+        std::fs::create_dir_all(ambiguous.join("CMB0")).unwrap();
+        std::fs::write(ambiguous.join("CMB0/type"), "Battery\n").unwrap();
+        std::fs::write(ambiguous.join("CMB0/status"), "Not charging\n").unwrap();
+        assert_eq!(
+            classify_linux_power_supply_dir(&ambiguous),
+            PowerSource::Unknown
+        );
+
+        // 7. System battery present, no external adapter node, explicitly `Charging` -> Mains.
+        std::fs::write(ambiguous.join("CMB0/status"), "Charging\n").unwrap();
+        assert_eq!(
+            classify_linux_power_supply_dir(&ambiguous),
+            PowerSource::Mains
+        );
+
+        // 8. Desktop with unused USB-C PD controller (`online=0`) and NO system battery -> Mains.
+        let desktop_usbc = tmp.path().join("desktop_usbc");
+        std::fs::create_dir_all(desktop_usbc.join("ucsi-source-psy-USBC000:001")).unwrap();
+        std::fs::write(
+            desktop_usbc.join("ucsi-source-psy-USBC000:001/type"),
+            "USB\n",
+        )
+        .unwrap();
+        std::fs::write(
+            desktop_usbc.join("ucsi-source-psy-USBC000:001/online"),
+            "0\n",
+        )
+        .unwrap();
+        assert_eq!(
+            classify_linux_power_supply_dir(&desktop_usbc),
+            PowerSource::Mains
+        );
+
+        // 9. Desktop on a discharging UPS (`type=UPS`, `status=Discharging`) -> OnBattery.
+        let ups = tmp.path().join("ups");
+        std::fs::create_dir_all(ups.join("hid-ups-0")).unwrap();
+        std::fs::write(ups.join("hid-ups-0/type"), "UPS\n").unwrap();
+        std::fs::write(ups.join("hid-ups-0/status"), "Discharging\n").unwrap();
+        assert_eq!(
+            classify_linux_power_supply_dir(&ups),
+            PowerSource::OnBattery
+        );
     }
 }

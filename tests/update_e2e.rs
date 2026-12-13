@@ -201,6 +201,81 @@ async fn update_refuses_archive_path_traversal_and_symlinks() {
     }
 }
 
+/// Retries an operation on transient Linux `ETXTBSY` (`ExecutableFileBusy`) errors that occur
+/// when a parallel test thread `fork()`s while another thread is closing a writable fd to a
+/// freshly written fake shell binary (TEST-117). Non-`ExecutableFileBusy` errors return immediately.
+#[cfg(unix)]
+fn retry_on_executable_file_busy<T>(
+    max_attempts: usize,
+    delay: std::time::Duration,
+    mut op: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        match op() {
+            Ok(v) => return Ok(v),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < max_attempts =>
+            {
+                std::thread::sleep(delay);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn run_unix_version(exe_path: &std::path::Path, context: &str) -> std::process::Output {
+    retry_on_executable_file_busy(20, std::time::Duration::from_millis(25), || {
+        std::process::Command::new(exe_path)
+            .arg("--version")
+            .output()
+    })
+    .expect(context)
+}
+
+#[cfg(unix)]
+#[test]
+fn retry_on_executable_file_busy_retries_etxtbsy_and_propagates_other_errors() {
+    let mut attempts = 0usize;
+    let val = retry_on_executable_file_busy(5, std::time::Duration::ZERO, || {
+        attempts += 1;
+        if attempts < 3 {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::ExecutableFileBusy,
+                "Text file busy",
+            ))
+        } else {
+            Ok("ok")
+        }
+    })
+    .expect("third attempt should succeed");
+    assert_eq!(val, "ok");
+    assert_eq!(attempts, 3);
+
+    let mut other_attempts = 0usize;
+    let err = retry_on_executable_file_busy::<()>(5, std::time::Duration::ZERO, || {
+        other_attempts += 1;
+        Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing"))
+    })
+    .expect_err("non-ETXTBSY errors must not retry");
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    assert_eq!(other_attempts, 1);
+
+    let mut exhausted = 0usize;
+    let err2 = retry_on_executable_file_busy::<()>(3, std::time::Duration::ZERO, || {
+        exhausted += 1;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::ExecutableFileBusy,
+            "still busy",
+        ))
+    })
+    .expect_err("persistent ETXTBSY must fail after max_attempts");
+    assert_eq!(err2.kind(), std::io::ErrorKind::ExecutableFileBusy);
+    assert_eq!(exhausted, 3);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn update_unix_applies_verified_swap_and_rolls_back_cleanly() {
@@ -233,10 +308,7 @@ async fn update_unix_applies_verified_swap_and_rolls_back_cleanly() {
     let prev_path = dir.path().join("oxideswarm.previous");
     assert!(prev_path.exists(), ".previous backup must exist");
     assert_eq!(std::fs::read(&prev_path).unwrap(), old_bytes);
-    let out_new = std::process::Command::new(&exe_path)
-        .arg("--version")
-        .output()
-        .expect("run updated binary");
+    let out_new = run_unix_version(&exe_path, "run updated binary");
     assert!(String::from_utf8_lossy(&out_new.stdout).contains("9.9.9"));
 
     // Now test --rollback restores the exact old binary.
@@ -254,10 +326,7 @@ async fn update_unix_applies_verified_swap_and_rolls_back_cleanly() {
     assert_eq!(rb_code, 0);
     assert_eq!(rb_report.action, "rolled_back");
 
-    let out_rb = std::process::Command::new(&exe_path)
-        .arg("--version")
-        .output()
-        .expect("run rolled-back binary");
+    let out_rb = run_unix_version(&exe_path, "run rolled-back binary");
     assert!(String::from_utf8_lossy(&out_rb.stdout).contains("0.4.8"));
 }
 

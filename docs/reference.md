@@ -30,7 +30,7 @@ writing standard in [docs/README.md](README.md#writing-standard)).
 
 Use the two-step installer scripts (`scripts/install.sh` on macOS/Linux, `scripts/install.ps1` on
 Windows), download the archives by hand from the
-[Releases page](https://github.com/DuongNAD/OxideSwarm/releases) (the latest is `v0.4.8`), or
+[Releases page](https://github.com/DuongNAD/OxideSwarm/releases) (the latest is `v0.4.9`), or
 [build from source](#build-from-source).
 
 `scripts/install.sh` (bash 3.2 compatible) and `scripts/install.ps1` (Windows PowerShell) install
@@ -38,13 +38,13 @@ Windows), download the archives by hand from the
 service setup, no daemon start, and no edits to `~/.oxideswarm` / `%USERPROFILE%\.oxideswarm`):
 
 ```bash
-# macOS / Linux (defaults: --version 0.4.8, --dir "$HOME/.local/bin")
+# macOS / Linux (defaults: --version 0.4.9, --dir "$HOME/.local/bin")
 curl -fsSLO https://raw.githubusercontent.com/DuongNAD/OxideSwarm/master/scripts/install.sh
 bash install.sh [--version <VERSION>] [--dir <DIR>] [--gpu] [--dry-run]
 ```
 
 ```powershell
-# Windows (defaults: --version 0.4.8, --dir "$env:LOCALAPPDATA\OxideSwarm\bin")
+# Windows (defaults: --version 0.4.9, --dir "$env:LOCALAPPDATA\OxideSwarm\bin")
 Invoke-WebRequest -UseBasicParsing -Uri https://raw.githubusercontent.com/DuongNAD/OxideSwarm/master/scripts/install.ps1 -OutFile install.ps1
 powershell -ExecutionPolicy Bypass -File .\install.ps1 [--version <VERSION>] [--dir <DIR>] [--gpu] [--dry-run]
 # PowerShell flag names (-Version, -Dir, -Gpu, -DryRun, -Help) are also accepted.
@@ -70,21 +70,21 @@ installer scripts for that system under `scripts/`. `SHA256SUMS` lists every arc
 ```bash
 # macOS / Linux: verify, unpack, put the binaries on PATH (the file names below are an example)
 shasum -a 256 -c SHA256SUMS --ignore-missing      # Linux: sha256sum -c SHA256SUMS --ignore-missing
-gh attestation verify oxideswarm-0.4.8-aarch64-apple-darwin.tar.gz --repo DuongNAD/OxideSwarm   # build provenance, see below
-tar -xzf oxideswarm-0.4.8-aarch64-apple-darwin.tar.gz
+gh attestation verify oxideswarm-0.4.9-aarch64-apple-darwin.tar.gz --repo DuongNAD/OxideSwarm   # build provenance, see below
+tar -xzf oxideswarm-0.4.9-aarch64-apple-darwin.tar.gz
 # The binaries are not signed or notarized: a browser download is quarantined and Gatekeeper refuses to run it.
-xattr -dr com.apple.quarantine oxideswarm-0.4.8-aarch64-apple-darwin      # macOS only
-sudo install -m 755 oxideswarm-0.4.8-aarch64-apple-darwin/{oxideswarm,rusty-grid,ox-mode} /usr/local/bin/
+xattr -dr com.apple.quarantine oxideswarm-0.4.9-aarch64-apple-darwin      # macOS only
+sudo install -m 755 oxideswarm-0.4.9-aarch64-apple-darwin/{oxideswarm,rusty-grid,ox-mode} /usr/local/bin/
 oxideswarm --help
 ```
 
 ```powershell
 # Windows: compare the hash with the SHA256SUMS line, unpack, add the folder to PATH
-(Get-FileHash .\oxideswarm-0.4.8-x86_64-pc-windows-msvc.zip -Algorithm SHA256).Hash
-gh attestation verify .\oxideswarm-0.4.8-x86_64-pc-windows-msvc.zip --repo DuongNAD/OxideSwarm
-Expand-Archive .\oxideswarm-0.4.8-x86_64-pc-windows-msvc.zip -DestinationPath C:\oxideswarm
+(Get-FileHash .\oxideswarm-0.4.9-x86_64-pc-windows-msvc.zip -Algorithm SHA256).Hash
+gh attestation verify .\oxideswarm-0.4.9-x86_64-pc-windows-msvc.zip --repo DuongNAD/OxideSwarm
+Expand-Archive .\oxideswarm-0.4.9-x86_64-pc-windows-msvc.zip -DestinationPath C:\oxideswarm
 $user = [Environment]::GetEnvironmentVariable('Path', 'User')
-[Environment]::SetEnvironmentVariable('Path', "$user;C:\oxideswarm\oxideswarm-0.4.8-x86_64-pc-windows-msvc", 'User')   # then open a new terminal
+[Environment]::SetEnvironmentVariable('Path', "$user;C:\oxideswarm\oxideswarm-0.4.9-x86_64-pc-windows-msvc", 'User')   # then open a new terminal
 ```
 
 `gh attestation verify <ARCHIVE> --repo DuongNAD/OxideSwarm` ([GitHub CLI](https://cli.github.com/)) checks the
@@ -413,13 +413,13 @@ Each archive has a `-gpu` variant built with `--features gpu-wgpu`.
 
 ## Status and limits
 
-OxideSwarm `0.4.8` covers the user story above. What it does not do yet:
+OxideSwarm `0.4.9` covers the user story above. What it does not do yet:
 
 | Limit | Effect | Planned work |
 |---|---|---|
 | Delivery is at least once | A task can run twice after a worker is lost, so tasks with side effects must be idempotent | None; session resume (FEAT-1) and crash containment (FEAT-2) shrink the window |
 | One master, no automatic failover | The master is a single point of failure; `--state-dir` makes a restart lossless, but a person restarts it | SCALE-4 ([design 0050](design/0050-scale-out-architecture.md)) |
-| Revoking a member does not yet cancel the tasks it submitted | `oxideswarm invite`, `join` and `members` (`ENROLL-1a`, `ENROLL-1b`) enrol per-machine keys under `--auth members|both`. `members revoke` (`ENROLL-1c` part 1) and the dashboard **Members** tab (`ENROLL-1d`) block future handshakes, close every worker and client connection of the member across TCP and P2P lanes, and requeue its worker tasks immediately. Cancelling tasks submitted by the revoked member (a store format change) and the live two-network `--p2p` run remain open | `ENROLL-1c` step 2, `ENROLL-1` ([design 0051](design/0051-machine-identity-and-invites.md)) |
+| Per-machine enrollment is not yet verified across two real networks | `oxideswarm invite`, `join` and `members` (`ENROLL-1a`, `ENROLL-1b`) enrol per-machine keys under `--auth members|both`. `members revoke` (`ENROLL-1c` steps 1–2, `#596` in `0.4.9`, `STORE_FORMAT_VERSION = 5`) and the dashboard **Members** tab (`ENROLL-1d`) block future handshakes, close every worker and client connection of the member across TCP and P2P lanes, cancel active tasks submitted by the revoked member, and requeue its worker tasks immediately. Only the live two-network `--p2p` run remains open | `ENROLL-1` ([design 0051](design/0051-machine-identity-and-invites.md)) |
 | On Windows, `cargo` under isolation needs a worker that is not elevated | Since release `0.1.2` (FEAT-3d) a Windows workspace worker runs with `--isolation fs`; an elevated worker drops `tool:cargo` | Run the worker as an ordinary user ([design 0033](design/0033-os-level-task-isolation.md) D4) |
 | Workspace trees skip symbolic links that leave the tree or traverse another link, and creating links on Windows needs Developer Mode | Out-of-tree or chained links are skipped with a notice; a Windows worker without Developer Mode skips symbolic links during sync and prints a warning to the task's `stderr` | By design ([design 0039](design/0039-agent-workspaces.md) W11) |
 | Only the hash branch of the built-in test task resumes from a checkpoint | Every other task restarts from the beginning after a worker loss | FEAT-5 |
@@ -773,7 +773,7 @@ Every subcommand inherits the global flags below and responds to `--help` (`-h`)
 | `--no-tasks-on-metered` | `false` (`RUSTY_GRID_NO_TASKS_ON_METERED`, `[worker].no_tasks_on_metered`) | Hold new tasks while the OS reports a metered connection (Windows `INetworkCostManager` via COM, Linux NetworkManager `Metered`; where unavailable, logs once at start that it cannot tell and treats the network as unmetered; on macOS it has no effect and the worker says so at start-up) |
 | `--no-gpu-tasks` | `false` (`RUSTY_GRID_NO_GPU_TASKS`, `[worker].no_gpu_tasks`) | Refuse GPU tasks (`Task rejected by worker: no gpu tasks`) while continuing to accept CPU tasks |
 | `--hold-ends-tasks` | `false` (`RUSTY_GRID_HOLD_ENDS_TASKS`, `[worker].hold_ends_tasks`) | Also hand back already-running tasks when an automatic limit (battery, metered network, hours, daily cap) triggers a hold; a CPU hold never ends running tasks (thrash risk, [design 0113](design/0113-contributor-controls.md) D2.3) |
-| `--keep-awake` / `--no-keep-awake` | `true` (`RUSTY_GRID_KEEP_AWAKE`, `[worker].keep_awake`, tray toggle `"Keep awake while working"`) | Prevent OS idle sleep **only** while at least one task is running (`active_tasks > 0`) **and** the host is on mains power (`PWR-4`, owner decision `Q115` 2026-12-07). Never holds on battery or when idle, never sets `ES_DISPLAY_REQUIRED`, never blocks lid-close or user-initiated sleep, and never modifies OS power plans. Windows uses a dedicated thread calling `SetThreadExecutionState(ES_CONTINUOUS \| ES_SYSTEM_REQUIRED)` and clears `ES_CONTINUOUS` on idle, battery switch, pre-sleep, or exit; toggleable live via `oxideswarm worker limits set keep_awake <true\|false>` or the tray Limits menu |
+| `--keep-awake` / `--no-keep-awake` | `true` (`RUSTY_GRID_KEEP_AWAKE`, `[worker].keep_awake`, tray toggle `"Keep awake while working"`) | Prevent OS idle sleep **only** while at least one task is running (`active_tasks > 0`) **and** the host is on mains power (`PWR-4`, owner decision `Q115` 2026-12-07). Never holds on battery or when idle, never sets `ES_DISPLAY_REQUIRED`, never blocks lid-close or user-initiated sleep, and never modifies OS power plans. Windows uses a dedicated thread calling `SetThreadExecutionState(ES_CONTINUOUS \| ES_SYSTEM_REQUIRED)` (power source via `GetSystemPowerStatus`), macOS uses `IOPMAssertionCreateWithName(PreventUserIdleSystemSleep)` (power source via in-process IOKit `IOPSGetProvidingPowerSourceType`), and Linux acquires a `systemd-logind` `Inhibit("idle", ..., "block")` FD over D-Bus (power source via `/sys/class/power_supply`, ignoring peripheral `scope=Device` batteries and degrading cleanly when `logind` is absent); each backend releases on idle, battery switch, pre-sleep, or exit; toggleable live via `oxideswarm worker limits set keep_awake <true\|false>` or the tray Limits menu |
 
 Daily task-hours state: automatic limits re-evaluate every `10 s` (`LIMITS_EVAL_INTERVAL`), immediately on `worker limits set`, and when a task finishes (`crates/worker/src/client.rs`, `crates/worker/src/limits.rs`). With `--max-task-hours-per-day` the worker keeps the used hours of the local day in a private file (mode `0600` on Unix; owner-only DACL via `crates/core/src/private_file.rs` on Windows) in the state directory (the parent directory of `--config` / `RUSTY_GRID_CONFIG`, else `$OXIDESWARM_HOME` or `~/.oxideswarm`): `daily-budget.<name>.json` for a worker started with `--name` (`identity::sanitize_name`), `daily-budget.json` otherwise. It is not keyed by the worker id, so the used hours survive a restart; two unnamed workers under one state directory share it, so give each its own `--name`. The worker refuses to start when its initial limits are invalid, and waits up to `3 s` (`HOST_PROBE_TIMEOUT`) for the first battery and metered probe before it registers.
 

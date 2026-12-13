@@ -18,19 +18,19 @@ Validate OxideSwarm `0.4.9` on 2–5 trusted friends' everyday Windows, macOS, a
 
 ### 1. Build and hand out the `0.4.9` kit (which kit)
 
-Host machine:
+Host machine (pass the LAN address friends reach via `--master`, plus `--p2p-ticket-file <PATH>` for remote/NAT friends; if `--download` cannot reach GitHub directly, use `--archives <DIR>` containing all four non-GPU platform archives and `SHA256SUMS`):
 
 ```bash
-oxideswarm usb create <stick-or-staging-dir> --machines 5 --expires 7d --isolation fs --download
+oxideswarm usb create <stick-or-staging-dir> --master <HOST_LAN_IP:8088> --machines 5 --expires 7d --isolation fs --download
 ```
 
 Send each participant:
 
-1. One `0.4.9` USB setup kit (physical USB stick or verified archive) containing:
+1. One `0.4.9` USB setup kit (physical USB stick or verified archive; on single-drive Windows laptops unpacked onto `C:`, accept the default `%LOCALAPPDATA%\OxideSwarm-USB` folder) containing:
    - Per-user, non-admin installer (`Install OxideSwarm.cmd` on Windows, `Install OxideSwarm.command` on macOS, `bash install.sh` on Linux) installing into a private per-user folder with private `OXIDESWARM_HOME` ([design 0053](../design/0053-usb-setup-kit.md), [add-a-machine.md](add-a-machine.md)).
    - Online-first network updater (`Update OxideSwarm.cmd` / `Update OxideSwarm.command` / `bash install.sh --update`, `UPD-1c`): calls `oxideswarm update --check --json` then `oxideswarm update --yes --no-restart` (ed25519 + SHA-256 verified, never a downgrade), leaves running workers untouched with zero downtime when already current, fails closed (`exit 21`) on any verification error, and falls back to the verified stick archive only when offline (`exit 20`) or explicitly passed `-Offline` / `--offline`.
    - Clean uninstaller (`Uninstall OxideSwarm.cmd` / `Uninstall OxideSwarm.command` / `uninstall.sh`).
-   - Explicit opt-in choices during install for the `-gpu` build, bundled private developer tools (Windows kit), and the contributor tray app (`oxideswarm-tray`, [design 0112](../design/0112-tray-app-for-contributors.md)) for one-click pause/resume, fullscreen guard, keep-awake toggle, and CPU/RAM limits.
+   - Explicit opt-in choices during install for the `-gpu` build and bundled private developer tools (Windows kit). Contributor tray app integration (`oxideswarm-tray`, [design 0112](../design/0112-tray-app-for-contributors.md), `TRAY-3`) provides one-click pause/resume, fullscreen guard, keep-awake toggle, and CPU/RAM limits once packaged into release archives and USB kits; until `TRAY-3` packaging ships, friends use the CLI control commands in Step 4.
 2. The **4-word invite passphrase** over a separate channel (voice call or encrypted chat — never written on the USB stick or sent in the same message as the archive).
 
 Hard install invariants across every participant machine:
@@ -43,7 +43,7 @@ Hard install invariants across every participant machine:
 
 | Window | Activity | Primary Goal |
 | :--- | :--- | :--- |
-| **Day 0 (Setup)** | Friend runs `Install OxideSwarm`, enters the 4-word passphrase, confirms master fingerprint and pairing check digits out-of-band with the host, connects, runs `oxideswarm doctor` (if client role), and tests pausing/resuming once. | Measure unassisted join rate, time-to-first-join, OS warning friction, link type, and isolation defaults. |
+| **Day 0 (Setup)** | Friend runs `Install OxideSwarm`, enters the 4-word passphrase, confirms master fingerprint and 6-digit pairing check out-of-band while the host runs `oxideswarm members pending` and `oxideswarm members approve <pending_id> --code <6-digit> --fingerprint <master_fp>`, connects, runs `oxideswarm doctor` (if client role), and tests pausing/resuming once. | Measure unassisted join rate, time-to-first-join, OS warning friction, link type, and isolation defaults. |
 | **Days 1–2 (Baseline)** | Normal daily computer use while the host runs light benign workloads (short shell probes, 1–64 MiB blob roundtrips, occasional `--build-once` Rust shard, optional GPU task on opted-in workers). | Measure task reliability, sleep/wake/reboot rejoin ([design 0121](../design/0121-worker-sleep-resilience.md)), and desktop/laptop coexistence. |
 | **Days 3–4 (Network Update `UPD-1`)** | Host upgrades master first, then publishes the signed patch release (`0.4.9.1`/`0.4.10`). Friends click `Update OxideSwarm` once *before* the release (confirming `exit 0` already-up-to-date zero-downtime reuse) and once *after* (confirming live online download, signature/hash verification, binary swap, and automatic rejoin). One volunteer optionally runs `oxideswarm update --rollback --yes` then updates forward again. | Validate `UPD-1a`/`1b`/`1c` end-to-end across real machines without shipping a new stick. |
 | **Days 5–6 (Sustained Load)** | Normal daily use on the updated release, exercising pause/resume, fullscreen guard, and battery/mains transitions. | Confirm post-update stability, flat RSS, and zero duplicate workers after reboots. |
@@ -79,15 +79,26 @@ oxideswarm workers --json
 
 A friend or the host can halt participation immediately at any point during the week:
 
-- **Friend pauses work temporarily (keeps install):** click **Pause** in the tray menu or run:
+- **Friend pauses work temporarily (keeps install):** click **Pause** in the tray menu (when `oxideswarm-tray` is installed) or run the installed per-user binary (USB kits do not edit `PATH`):
 
-  ```bash
-  oxideswarm worker pause
+  ```powershell
+  # Windows USB-kit install (default folder)
+  & "$env:LOCALAPPDATA\OxideSwarm-USB\bin\oxideswarm.exe" worker pause
+  & "$env:LOCALAPPDATA\OxideSwarm-USB\bin\oxideswarm.exe" worker resume
   ```
 
-  To resume later, click **Resume** or run `oxideswarm worker resume` (see [contributor-controls.md](contributor-controls.md)).
+  ```bash
+  # macOS / Linux (or when oxideswarm is on PATH)
+  oxideswarm worker pause
+  oxideswarm worker resume
+  ```
 
-- **Friend stops the background worker without uninstalling:** click **Quit** in the tray menu (`oxideswarm-tray`), or stop the per-user background process directly (`windows\oxctl.ps1 stop` on Windows, `launchctl bootout` on macOS, or `systemctl --user stop oxideswarm-worker` on Linux).
+  See [contributor-controls.md](contributor-controls.md) for `--until`, `--reason`, and status flags.
+
+- **Friend stops the background worker without uninstalling:** click **Quit** in the tray menu (`oxideswarm-tray`, when installed), or stop the per-user background process directly:
+  - Windows USB-kit install (does not ship `oxctl.ps1`): `Stop-Process -Id (Get-Content "$env:LOCALAPPDATA\OxideSwarm-USB\run\worker.pid")` (service/manual host installs use `windows\oxctl.ps1 stop`).
+  - macOS: `launchctl bootout` on the user `LaunchAgent`.
+  - Linux: `systemctl --user stop oxideswarm-worker`.
 
 - **Friend leaves the trial and removes everything cleanly:**
   - Windows: double-click `Uninstall OxideSwarm.cmd` (or run `powershell -File uninstall.ps1`).
@@ -135,5 +146,6 @@ Publish only an anonymized summary report (`test_runs/friend_trial_results_049.m
 | `Update OxideSwarm` exits `21` and refuses to replace the binary | Missing/invalid `SHA256SUMS.sig`, checksum mismatch, or attempted downgrade | Do not override; verify the release tag has a valid signature matching the compiled-in verifying key and confirm the previous binary still runs (`oxideswarm --version`) |
 | Windows SmartScreen or macOS Gatekeeper warns on launch | Unsigned release binary downloaded from the internet | Record the exact OS warning text in the Day 0 setup card; never ask a friend to disable OS protections permanently |
 | Worker falls back to `--isolation off` or refuses to start | Sandbox root is on a non-NTFS volume (Windows) or lacks userns/AppContainer support | Pick a local NTFS folder (Windows) or review `oxideswarm doctor` output; record the platform limitation without elevating |
-| Friend notices lag or fan spin during active work | Default slot count or CPU limit is too high for that laptop | Pause immediately from the tray (`oxideswarm worker pause`) or lower limits (`oxideswarm worker limits set local_max_cpu_pct 50` or `oxideswarm worker limits set no_tasks_on_battery true`); see [reference.md](../reference.md) |
+| Friend notices lag or fan spin during active work | Default slot count or CPU limit is too high for that laptop | Pause immediately (`worker pause`) or lower limits (`worker limits set local_max_cpu_pct 50` or `worker limits set no_tasks_on_battery true`; reset with `worker limits set local_max_cpu_pct none`); on Windows USB installs invoke `"$env:LOCALAPPDATA\OxideSwarm-USB\bin\oxideswarm.exe"`; see [reference.md](../reference.md) |
+| Windows installer refuses custom `-InstallRoot` (`it is on the drive this kit runs from` or `refusing to rewrite the DACL of user folder`) | Custom `-InstallRoot` outside `%LOCALAPPDATA%` on the kit drive or inside `%USERPROFILE%` under `-Isolation fs` | Omit `-InstallRoot` to use default `%LOCALAPPDATA%\OxideSwarm-USB` (works even when unpacked on `C:`), or choose a dedicated folder outside `%USERPROFILE%` on a fixed NTFS/ReFS drive separate from the kit |
 | Revoked friend's worker still appears briefly in `oxideswarm workers` | Host checked before the disconnect event finished propagating | Re-run `oxideswarm workers --json` after a few seconds and confirm `oxideswarm members list` shows the member revoked |
