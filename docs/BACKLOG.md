@@ -259,6 +259,7 @@ Recounted on 2026-12-07 from the rows after adding `CI-3` Planned In ([design 01
 Recounted on 2026-12-07 from the rows with `BUG-50` Implemented (`win/bug-50-ps1-unicode-encoding`): 342 items, 242 Implemented, 27 Partial and 73 Planned; 23 open items are In and 77 are Out.
 Recounted on 2026-12-07 from the rows after adding `TEST-112` Planned In (`rv158_probe_result_during_master_shutdown_is_lost_and_task_reruns` rare race): 343 items, 242 Implemented, 27 Partial and 74 Planned; 24 open items are In and 77 are Out.
 Recounted on 2026-12-12 from the rows after Q116 (TRAY-1 to TRAY-4 and UPD-1 moved Out; BUG-22, CI-3, BUG-49, PWR-3 and TEST-112 Implemented in `0.4.9`; PWR-4 Implemented after it, #645 and #650): 343 items, 248 Implemented, 27 Partial and 68 Planned; 13 open items are In and 82 are Out.
+Recounted on 2026-12-13 from the rows after E2/E3 bookkeeping sync (marked `TEST-103` #500 Implemented per `agent-mac-ag` 8/8 CI + 20/20 local loop; added `TEST-111` #655, `TEST-113` #645, `TEST-114` #669, `TEST-115` #682, `TEST-117` #674, and `BUG-54` #663 Implemented; `TEST-116` #670 Partial In; `TEST-118`, `TEST-119`, `BUG-55`, `BUG-56` #685 open, and `BUG-57` #686 open Planned In): 355 items, 255 Implemented, 27 Partial and 73 Planned; 18 open items are In and 82 are Out.
 "Pull requests" lists them by number, "(open)" marks one
 that is not merged yet, and "(design)" marks a design record that builds nothing.
 "Line" places an open item against the stop line of
@@ -384,13 +385,21 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | TEST-101 | Make `rusty_grid_core` `cluster_auth::tests::default_path_lives_under_home` independent of caller `OXIDESWARM_HOME` | P2 | S |  |  | Implemented |  |  |
 | TEST-100 | CI `endurance (loopback)`: `endurance.py soak` fails in `run_soak` with `AttributeError: 'SoakCluster' object has no attribute 'leftover_pids'` | P1 | S | TEST-26 |  | Implemented |  |  |
 | TEST-102 | CI `endurance (loopback)`: `4_probe_p99` fails on shared-runner single-sample jitter (`67.4 -> 330.9 ms` across `14`/`16` probes) | P1 | S | TEST-26 |  | Implemented |  |  |
-| TEST-103 | CI `endurance (loopback)`: `4_probe_p99` still fails after TEST-102 on two isolated `~400 ms` probes among `160` late probes | P2 | S | TEST-102 |  | Partial | In | 500 |
+| TEST-103 | CI `endurance (loopback)`: `4_probe_p99` still fails after TEST-102 on two isolated `~400 ms` probes among `160` late probes | P2 | S | TEST-102 |  | Implemented |  | 500 |
 | TEST-104 | Windows CI: `test_a_task_cannot_signal_or_inspect_foreign_processes` gets no output from its PowerShell task within the capped `35 s` | P2 | S | TEST-69 |  | Partial | In | 513 |
 | TEST-105 | Windows: 8 `e2e_opaque_suite` speed-calibration and repeatable-straggler tests flake under parallel load | P2 | S |  |  | Implemented |  | 525 |
 | TEST-106 | Endurance soak: probe and output `submit --wait` omit `--wait-secs` and time out at `65 s` during simultaneous `worker_kill` + `link_cut` + `queue_burst` | P2 | S | BUG-36, TEST-25 |  | Implemented |  | 537 |
 | TEST-108 | Loopback `reqwest` test clients inherit `HTTP_PROXY` when `NO_PROXY` is unset, failing local `cargo test` and `oxideswarm verify` runs | P2 | S |  |  | Implemented |  | 554 |
 | TEST-110 | Guard MCP and CLI `connect_master` tests with `RwLock` `test_env_lock` against `RUSTY_GRID_WIRE_CODEC` env-var race | P2 | S |  |  | Implemented |  | 633 |
+| TEST-111 | Raise tight 1-3 s group-commit waiter timeouts in master `persistence_tests` under Windows CI | P2 | S |  |  | Implemented |  | 655 |
 | TEST-112 | Rare race in `master_restart_recovery::rv158_probe_result_during_master_shutdown_is_lost_and_task_reruns` (`runs=2` in 1/12 rounds on `ubuntu-latest`) | P2 | S |  |  | Implemented |  | 659 |
+| TEST-113 | `pwr3_did_wake` tests send `DidWake` before worker finishes `perform_handshake` (`HandshakeSelect` swallows `DidWake`) | P2 | S | PWR-3 |  | Implemented |  | 645 |
+| TEST-114 | `update::verify` test mutates process `PATH`, breaking parallel `plan::tests` `git` calls | P1 | S |  |  | Implemented |  | 669 |
+| TEST-115 | `pwr3_will_sleep_and_did_wake_during_backoff_pauses_then_reconnects_immediately` ephemeral port theft on reserved port | P2 | S | PWR-3 |  | Implemented |  | 682 |
+| TEST-116 | Q108 Run 2 `ubuntu-latest` flake: `e2e_opaque_suite::s1_local_cluster_task_and_dashboard_telemetry_e2e` `doctor --json` exit 1 (`oxj` hid stdout and service logs) | P2 | S |  |  | Partial | In | 670 |
+| TEST-117 | `tests/update_e2e.rs` Linux `ETXTBSY` (`ExecutableFileBusy`) race on freshly written fake binary exec | P2 | S | UPD-1 |  | Implemented |  | 674 |
+| TEST-118 | `tests/test_launcher_scripts.py`: `test_switch_role_master_flow_and_tracked_stop` sequential `free_port()` calls allow ephemeral port collision (CI run `48093692064`) | P2 | S |  |  | Planned | In |  |
+| TEST-119 | `crates/worker/tests/test_feat5_process_checkpoints.rs`: `test_feat5_graceful_worker_shutdown_flushes_final_checkpoint` single-shot `master.get_checkpoint` race after worker drain (CI run `48093692064`) | P2 | S | FEAT-5 |  | Planned | In |  |
 | DOC-1 | Correct false status claims | P1 | M | INT-4 |  | Implemented |  | 60 |
 | DOC-2 | Remove unbacked performance numbers | P1 | S | INT-4 |  | Implemented |  | 61 |
 | DOC-3 | Align design records with the code | P1 | M | INT-4 |  | Implemented |  | 68 |
@@ -543,10 +552,14 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | BUG-47 | Windows AppContainer ACL manifest (`windows_acl_grants.txt`) concurrent write race across tasks | P1 | S | FEAT-3 |  | Implemented |  | 591 |
 | BUG-48 | Windows USB installer `Get-ForeignRights` unwraps single-element array in PowerShell 5.1 | P2 | S | TOOL-1 |  | Implemented |  | 585 |
 | BUG-49 | Tray app (`oxideswarm-tray`) fullscreen toggle leaves fullscreen-paused worker stranded, `--status --json` hardcodes `fullscreen_guard_enabled=false`, and Limits submenu presets lack active checkmarks | P2 | S | TRAY-1, TRAY-4 |  | Implemented |  | 592, (design 0112), Q116 |
-| BUG-50 | Windows USB installer (`-Encoding ASCII`) and ACL revoke (PS 5.1 ANSI `Get-Content`) corrupt non-ASCII Windows profile paths | P2 | S | TOOL-1 |  | Implemented |  | (design 0053), (design 0055), (design 0110) |
+| BUG-50 | Windows USB installer (`-Encoding ASCII`) and ACL revoke (PS 5.1 ANSI `Get-Content`) corrupt non-ASCII Windows profile paths | P2 | S | TOOL-1 |  | Implemented |  | 649, (design 0053), (design 0055), (design 0110) |
 | BUG-51 | Tray app (`oxideswarm-tray`) orphans supervised Windows worker on abnormal exit (no `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object) and swallows backend thread panics | P2 | S | TRAY-1 |  | Implemented |  | 587, (design 0112) |
 | BUG-52 | Windows `--isolation fs` `ensure_descendants_grant_rx` walks full directory tree on every task spawn (~8.5 s/task) | P1 | S | FEAT-3e |  | Implemented |  | 629 |
 | BUG-53 | Worker `CancelTask` vs re-assigned `AssignTask` races on `sandboxes/<task_id>` after sleep/reconnect and drops same-worker re-adoption | P1 | M | FEAT-1 |  | Implemented |  | 628, (design 0121) |
+| BUG-54 | Windows USB `install.ps1` skips pre-join `USERPROFILE` `sandbox_base` check under `-Isolation fs`, burning invite use and orphaning member on rollback | P1 | S | USB-1, FEAT-3 |  | Implemented |  | 663 |
+| BUG-55 | `crates/cli/src/update/extract.rs` `parse_tar_size` base-256 extension uses `checked_shl(8)`, silently truncating `>= 2^64` sizes instead of returning an overflow error | P2 | S | UPD-1 |  | Planned | In |  |
+| BUG-56 | `scripts/agent_bridge.py send` peer freshness checks only `nodes/<peer>_state.json` (watcher heartbeat), warning falsely when `nodes/<peer>_activity.json` is fresh | P3 | S | COORD-2 |  | Planned | In | 685 (open) |
+| BUG-57 | Windows `revoke_oxideswarm_toolchain_acls` and `windows/revoke-isolation-acls.ps1` read `windows_acl_grants.txt` without shared OS lock (`ERROR_LOCK_VIOLATION` code 33) | P1 | S | BUG-47, FEAT-3 |  | Planned | In | 686 (open) |
 | LV-4 | An inventory of `unsafe`, with comments, a lint and Miri | P2 | M |  |  | Implemented |  | 324, 330, 336, 337, 340, (design 0058) |
 | LV-15 | Release runbook, secret inventory and a second releaser | P2 | M | LV-5 | Yes | Partial | In | 351, 532, 557, (design 0058) |
 | LV-18 | Fuzz targets for the remaining parsers of untrusted bytes | P1 | M | LV-1 |  | Implemented |  | 326, 335, (design 0058) |
@@ -1245,6 +1258,7 @@ The standard in `docs/README.md` requires "only what the code does". These items
 - **Done when:** The replay of `45975322901` and the TEST-102 replay of `45821686282` pass, the uniform
   slowdown tests of TEST-102 still fail as they should, `python3 tests/test_endurance_harness.py` passes,
   and the job is green on two later runs on `master`.
+- **Status (2026-12-13):** **Implemented** (`#500`). Verified by `agent-mac-ag` (`MA5`, `test_runs/mac_test103_loop_2026-12-13.md`): `8/8` CI `endurance (loopback)` runs green since `#500` (including two on `master`: `46850214279`, `47834122793`, plus six `release/*` Q108 runs) and `20/20` consecutive local runs of `tests/test_endurance_harness.py` PASS.
 
 
 ### TEST-104: Windows CI: `test_a_task_cannot_signal_or_inspect_foreign_processes` gets no output from its PowerShell task within the capped `35 s`
@@ -1334,6 +1348,64 @@ The standard in `docs/README.md` requires "only what the code does". These items
 - **Done when:** Both regression tests (`RebindPortGuard` port reservation and `ClusterSecret` outbox
   preservation against a foreign `hold=0` master) pass alongside `master_restart_recovery` `10/10` x2 locally
   and in CI.
+
+### TEST-116: Q108 Run 2 `ubuntu-latest` flake in `e2e_opaque_suite::s1_local_cluster_task_and_dashboard_telemetry_e2e`
+
+- **Evidence:** Release `0.4.9` Q108 Run 2 (`47999804543`, `2026-12-08`, `release/0.4.9-q108 @ ae9d0526`),
+  `workspace tests (ubuntu-latest)` (`147272893177`): `s1_local_cluster_task_and_dashboard_telemetry_e2e`
+  panicked at `crates/cli/tests/e2e_opaque_suite.rs:160` (`doctor --json` exit `1`, empty `stderr`).
+- **Status (2026-12-13):** **Partial (`In`)**. PR `#670` (`5b326e72`) updated `ox_ok`/`oxj` to print both
+  `stderr` and `stdout` and dump `master`/`w1`/`w2` logs on `doctor` failure so any recurrence captures the
+  failing check. `s1` passed in Q108 Runs 1, 3, 4, and 5 and all subsequent `master` push runs; stays `Partial`
+  until either a recurrence reveals a root cause to fix or a 20-run loop / Q103 window closes it.
+
+### TEST-118: `tests/test_launcher_scripts.py::test_switch_role_master_flow_and_tracked_stop` ephemeral port collision
+
+- **Evidence:** `master` push CI run `48093692064` (`c765d07e`, `2026-12-08T15:59:14Z`), job `agent bridge
+  (ubuntu-latest)` (`147580233528`): `AssertionError: '0.0.0.0:50585' unexpectedly found in 'master --listen
+  0.0.0.0:50585 --web-ui-addr 127.0.0.1:50585 ...'` at `tests/test_launcher_scripts.py:365`.
+- **Problem:** Line `353` calls `cport, dport = free_port(), free_port()` sequentially, closing the first probe
+  socket before binding the second, allowing the kernel to hand out the same ephemeral port twice.
+- **Done when:** Distinct ports are allocated while holding both probe sockets open simultaneously (or a helper
+  `free_ports(2)`), with a regression test and `test_launcher_scripts.py` passing x2.
+
+### TEST-119: `test_feat5_graceful_worker_shutdown_flushes_final_checkpoint` single-shot `get_checkpoint` race
+
+- **Evidence:** `master` push CI run `48093692064` (`c765d07e`, `2026-12-08T16:13:06Z`), job `workspace tests
+  (ubuntu-latest)` (`147580233697`): failed in `170 ms` at
+  `crates/worker/tests/test_feat5_process_checkpoints.rs:691:5` (`graceful shutdown must flush final OXCP1
+  checkpoint to Master before Disconnecting`).
+- **Problem:** Immediately after `w1_handle` resolves (`session.close(farewell)` writes `Checkpoint` and
+  `Disconnecting` to the worker's TCP socket), line `691` runs a single-shot `master.get_checkpoint(&task_id).await`
+  without waiting for Master's async session reader loop to commit the incoming `Checkpoint` frame.
+- **Done when:** Confirm whether the race is test-side only or also worker-drain ordering, fix with a bounded
+  poll (and worker fix if reproduced), and verify `test_feat5_process_checkpoints` passes 20 consecutive runs.
+
+### BUG-55: `parse_tar_size` base-256 `checked_shl(8)` silently truncates `>= 2^64` sizes
+
+- **Evidence:** Found during `V11` security audit (`2026-12-07`, `claims/item/BUG-55__win-2__*`): in
+  `crates/cli/src/update/extract.rs`, `val.checked_shl(8)` checks only that shift amount `8 < 64` (always
+  `Some`), silently discarding the top 8 bits on 12-byte GNU base-256 tar sizes `>= 2^64` (and accepting
+  negative/two's-complement high-bit sizes).
+- **Done when:** `parse_tar_size` rejects base-256 values exceeding `u64::MAX` and negative encodings with
+  `UpdateError::Verify`, with failing-first unit tests.
+
+### BUG-56: `scripts/agent_bridge.py send` peer freshness ignores `<peer>_activity.json`
+
+- **Evidence:** Claimed `2026-12-07` (`claims/item/BUG-56__win-2__*`); PR `#685` open. `describe_peer_freshness`
+  read only `nodes/<peer>_state.json` (watcher heartbeat), warning falsely when an agent reported fresh activity
+  in `nodes/<peer>_activity.json`.
+- **Done when:** `describe_peer_freshness` takes the newer `updated_at_utc` across state and activity, emits
+  `[INFO]` when either is fresh, emits `[WARN]` only when neither exists or both are stale, and `#685` merges.
+
+### BUG-57: Windows ACL revoke reads `windows_acl_grants.txt` without shared OS lock (`ERROR_LOCK_VIOLATION`)
+
+- **Evidence:** Found during `N18` Windows verification (`2026-12-08`, `claims/item/BUG-57__win__*`); PR `#686`
+  open (`[C]`). `record_acl_grant` / `record_sddl_restore` hold mandatory Windows `File::lock()` (`BUG-47`), so
+  unlocked reads in `revoke_oxideswarm_toolchain_acls` and `windows/revoke-isolation-acls.ps1` fail with
+  `ERROR_SHARING_VIOLATION` / `ERROR_LOCK_VIOLATION` (`code 32`/`33`).
+- **Done when:** Both Rust and PowerShell revokers open `windows_acl_grants.txt` directly under shared OS locks
+  (`File::lock_shared()` / `LockFileEx`), verified with concurrent lock regression tests, and `#686` merges.
 
 ### AND-1: Make the Android app build
 
@@ -3948,3 +4020,4 @@ Add one dated line per finished item, newest last.
 - 2026-12-07: Added `TEST-112` (`Planned | In`, `claims/item/TEST-112__win__20261207T132701434699Z__924c737e.json`): rare `runs=2` race in `tests/master_restart_recovery.rs:1165` (`rv158_probe_result_during_master_shutdown_is_lost_and_task_reruns`) observed in CI run `47822294993` attempt 1 (`workspace tests (ubuntu-latest)` `146639701392`, unrelated to `#386`) with full log excerpt preserved in the item. Index recount: 343 items, 242 Implemented, 27 Partial and 74 Planned; 24 open items are In and 77 are Out.
 - 2026-12-08: Release 0.4.9 prepared (protocol 11: `PROTOCOL_VERSION_CURRENT = 11`, `PROTOCOL_VERSION_MIN_COMPATIBLE = 10`, store format 5 — `STORE_FORMAT_VERSION = 5`, reads `1..=4`, rollback to `<= 0.4.8` needs pre-upgrade `--state-dir` backup — master-first rolling upgrade from `0.4.8`, synced to `origin/master` `08b948ea`, 52 merged PRs since `v0.4.8`): protocol 11 train & `BUG-22` cancelled-task reporting (`#386`), revoked-member submitted task cancellation (`ENROLL-1c` step 2 `#596`), verified remote update CLI/Windows/USB kit (`UPD-1a` `#623`, `UPD-1b` `#624`, `UPD-1c` `#622`), cross-platform worker sleep resilience and Windows keep-awake (`PWR-1` `#635`, `PWR-2` `#636`, `PWR-3` Windows `#637` and macOS/Linux `#644`, `PWR-4` Windows `#645`), contributor tray first-run join (`TRAY-2`/`TRAY-3` `#594`), tiered macOS PR CI (`CI-3` `#647`), `BUG-45` (`#544`), `BUG-47` (`#591`), `BUG-49` (`#592`), `BUG-50` (`#649`), `BUG-52` (`#629`), `BUG-53` (`#628`), `BUG-54` (`#663`), `D6` (`#530`), `serde_json` security update (`RUSTSEC-2026-0649`/`0650` `#646`), `TEST-110` (`#633`), `TEST-111` (`#655`), `TEST-112` (`#659`) + security mutation, Windows isolation, CLI, and master error-path coverage suites (`#617`/`#619`/`#621`/`#625`/`#630`–`#632`/`#634`/`#639`/`#640`/`#643`/`#654`/`#656`–`#658`/`#660`/`#662`/`#664`/`#665`), and `TRIAL-1`/`FLAG-1`/`N12`/design/benchmark docs (`#614`/`#626`/`#627`/`#638`/`#641`/`#642`/`#652`/`#653`/`#661`).
 - 2026-12-12: Q116 to Q120 decided by the owner: TRAY-1 to TRAY-4 and UPD-1 moved Out of the finish line of design 0088; BUG-22 (#386), CI-3 (#647), BUG-49 (#592), PWR-3 (#637, #644) and TEST-112 (#659) recorded Implemented, shipped in `0.4.9`; PWR-4 Implemented (Windows #645 in `0.4.9`, macOS and Linux #650 after it); AX-3 split into AX-3a and AX-3b (Q118).
+- 2026-12-13: E2/E3 bookkeeping sync (`agent-win-2/docs-batch-2026-12-13`, WB4): marked `TEST-103` (`#500`) Implemented per `agent-mac-ag` `MA5` (`8/8` CI `endurance (loopback)` runs green since `#500` including `master` `46850214279` and `47834122793`, plus `20/20` local `tests/test_endurance_harness.py` PASS); added Index rows for `TEST-111` (`#655`), `TEST-113` (`#645`), `TEST-114` (`#669`), `TEST-115` (`#682`), `TEST-117` (`#674`), and `BUG-54` (`#663`) as Implemented, `TEST-116` (`#670` diagnostics) as `Partial | In`, and `TEST-118`, `TEST-119` (newly claimed from 2026-12-08 `master` push CI audit of run `48093692064`), `BUG-55`, `BUG-56` (`#685` open), and `BUG-57` (`#686` open) as `Planned | In`; linked `#649` on `BUG-50`. Index recount: 355 items, 255 Implemented, 27 Partial and 73 Planned; 18 open items are In and 82 are Out.
