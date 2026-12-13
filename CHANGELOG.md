@@ -13,6 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The minimum supported Rust version is now `1.96` (was `1.91`; Q119). Every CI job already built with `1.96.0`, and none checked `1.91`.
 
 ### Fixed
+- Self-update tar/zip archive parser bounds (`crates/cli/src/update/extract.rs`, `BUG-62`): `parse_tar_size` now rejects negative GNU tar base-256 sizes (`bit 6` set) and checks high-bit overflow via `checked_mul(256)` instead of `checked_shl(8)` (which silently truncated `>= 2^64` sizes modulo `2^64` to `0`); `parse_tar_octal` rejects signed `'+'`/`'-'` prefixes; and `extract_from_zip` caps central directory allocation at `4 MiB` (`MAX_ZIP_CENTRAL_DIR_BYTES`) before reading.
 - Windows AppContainer ACL manifest concurrent revocation (`crates/worker/src/isolation/windows/toolchain.rs`, `windows/revoke-isolation-acls.ps1`, `BUG-57`): `revoke_oxideswarm_toolchain_acls` and `windows/revoke-isolation-acls.ps1` now open `windows_acl_grants.txt` directly (returning empty on `NotFound` without TOCTOU `exists()` / `Test-Path`) and read under a shared OS lock (`File::lock_shared()` / `LockFileEx` with `FileShare.ReadWrite | FileShare.Delete`), coordinating cleanly with `record_acl_grant` / `record_sddl_restore`'s mandatory Windows `File::lock()` (`BUG-47`) instead of failing with `ERROR_SHARING_VIOLATION` / `ERROR_LOCK_VIOLATION` (`code 32`/`33`).
 
 ## [0.4.9] - 2026-12-08

@@ -16,6 +16,8 @@ pub const MAX_EXTRACTED_FILE_BYTES: u64 = 128 * 1024 * 1024;
 pub const MAX_EXTRACTED_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 /// Maximum number of archive entries permitted.
 pub const MAX_ARCHIVE_ENTRIES: usize = 256;
+/// Maximum ZIP central directory buffer allocated before scanning entries (4 MiB).
+const MAX_ZIP_CENTRAL_DIR_BYTES: u64 = 4 * 1024 * 1024;
 /// Timeout for the pre-swap `<staged_exe> --version` smoke check.
 pub const SMOKE_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -304,6 +306,11 @@ fn extract_from_zip(
             "zip archive has {entry_count} entries (limit {MAX_ARCHIVE_ENTRIES})"
         )));
     }
+    if cd_size > MAX_ZIP_CENTRAL_DIR_BYTES {
+        return Err(UpdateError::Verify(format!(
+            "zip central directory size {cd_size} exceeds limit ({MAX_ZIP_CENTRAL_DIR_BYTES} bytes)"
+        )));
+    }
     if cd_offset.saturating_add(cd_size) > file_len {
         return Err(UpdateError::Verify(
             "zip central directory extends past end of file".into(),
@@ -574,11 +581,14 @@ fn verify_tar_checksum(header: &[u8; 512]) -> Result<(), UpdateError> {
 
 fn parse_tar_size(field: &[u8]) -> Result<u64, UpdateError> {
     if !field.is_empty() && (field[0] & 0x80) != 0 {
-        // Base-256 big-endian tar extension
+        // Base-256 big-endian tar extension (bit 6 indicates negative two's complement).
+        if (field[0] & 0x40) != 0 {
+            return Err(UpdateError::Verify("negative tar base-256 size".into()));
+        }
         let mut val = u64::from(field[0] & 0x7f);
         for &b in &field[1..] {
             val = val
-                .checked_shl(8)
+                .checked_mul(256)
                 .ok_or_else(|| UpdateError::Verify("tar base-256 size overflow".into()))?
                 | u64::from(b);
         }
@@ -594,6 +604,11 @@ fn parse_tar_octal(field: &[u8]) -> Result<u64, UpdateError> {
         .trim();
     if s.is_empty() {
         return Ok(0);
+    }
+    if !s.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+        return Err(UpdateError::Verify(format!(
+            "invalid tar octal field '{s}'"
+        )));
     }
     u64::from_str_radix(s, 8)
         .map_err(|_| UpdateError::Verify(format!("invalid tar octal field '{s}'")))
@@ -953,5 +968,109 @@ mod tests {
             smoke_check_binary(&dir.path().join("missing"), "0.4.9").await,
             Err(UpdateError::Verify(_))
         ));
+    }
+
+    #[test]
+    fn bug62_tar_base256_overflow_negative_signed_octal_and_zip_cd_cap_are_rejected() {
+        // 1. Base-256 sizes >= 2^64 must return Verify overflow error (never truncate mod 2^64).
+        for overflow in [
+            [0x80, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], // 2^80 (formerly truncated to 0)
+            [0x80, 0, 0, 0x01, 0, 0, 0, 0, 0, 0, 0, 0], // 2^64 (formerly truncated to 0)
+            [0x81, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],    // 2^88
+            [0x80, 0, 0, 0x01, 0, 0, 0, 0, 0, 0, 0, 0x2a], // 2^64 + 42
+        ] {
+            let err = parse_tar_size(&overflow).expect_err("base-256 >= 2^64 must fail");
+            assert!(
+                matches!(err, UpdateError::Verify(ref m) if m.contains("overflow")),
+                "expected overflow Verify error for {overflow:02x?}, got {err:?}"
+            );
+        }
+
+        // 2. Negative GNU tar base-256 (bit 6 set, 0xc0..=0xff) must be rejected.
+        for negative in [
+            [0xff; 12],
+            [0xc0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            [
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe,
+            ],
+        ] {
+            let err = parse_tar_size(&negative).expect_err("negative base-256 size must fail");
+            assert!(
+                matches!(err, UpdateError::Verify(ref m) if m.contains("negative")),
+                "expected negative Verify error for {negative:02x?}, got {err:?}"
+            );
+        }
+
+        // 3. Valid base-256 boundary values (0, 256, u64::MAX) remain accepted.
+        assert_eq!(
+            parse_tar_size(&[0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap(),
+            0
+        );
+        assert_eq!(
+            parse_tar_size(&[0x80, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff])
+                .unwrap(),
+            u64::MAX
+        );
+
+        // 4. Signed octal fields ('+' prefix) must be rejected.
+        for bad_octal in [
+            b"+10\0".as_slice(),
+            b" +000755\0".as_slice(),
+            b"-1\0".as_slice(),
+        ] {
+            assert!(
+                matches!(parse_tar_octal(bad_octal), Err(UpdateError::Verify(_))),
+                "signed octal {bad_octal:?} must be rejected"
+            );
+        }
+
+        // 5. End-to-end tar.gz with a valid checksum and base-256 2^80 size must fail with overflow.
+        let dir = tempfile::tempdir().unwrap();
+        let mut hdr = [0u8; 512];
+        hdr[..10].copy_from_slice(b"oxideswarm");
+        hdr[100..108].copy_from_slice(b"0000755\0");
+        hdr[124..136].copy_from_slice(&[0x80, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        hdr[156] = b'0';
+        hdr[148..156].fill(b' ');
+        let csum: u64 = hdr.iter().map(|&b| u64::from(b)).sum();
+        let csum_str = format!("{csum:06o}\0 ");
+        hdr[148..156].copy_from_slice(csum_str.as_bytes());
+        let mut tar_bytes = Vec::with_capacity(1536);
+        tar_bytes.extend_from_slice(&hdr);
+        tar_bytes.extend_from_slice(&[0u8; 1024]);
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(&tar_bytes).unwrap();
+        let gz_bytes = encoder.finish().unwrap();
+        let bad_tar = dir.path().join("overflow.tar.gz");
+        std::fs::write(&bad_tar, gz_bytes).unwrap();
+        let out_tar = dir.path().join("out_tar");
+        std::fs::create_dir(&out_tar).unwrap();
+        let err = extract_verified_binary(&bad_tar, "overflow.tar.gz", &out_tar, "oxideswarm")
+            .unwrap_err();
+        assert!(
+            matches!(err, UpdateError::Verify(ref m) if m.contains("overflow")),
+            "expected overflow error from tar.gz extraction, got {err:?}"
+        );
+
+        // 6. Oversized zip central directory (> 4 MiB) must be rejected before allocation.
+        let cd_size: u32 = (4 * 1024 * 1024) + 1;
+        let big_zip = dir.path().join("big-cd.zip");
+        let mut f = File::create(&big_zip).unwrap();
+        f.set_len(u64::from(cd_size) + 22).unwrap();
+        f.seek(SeekFrom::Start(u64::from(cd_size))).unwrap();
+        let mut eocd = [0u8; 22];
+        eocd[0..4].copy_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+        eocd[12..16].copy_from_slice(&cd_size.to_le_bytes());
+        eocd[16..20].copy_from_slice(&0u32.to_le_bytes());
+        f.write_all(&eocd).unwrap();
+        drop(f);
+        let out_zip = dir.path().join("out_zip");
+        std::fs::create_dir(&out_zip).unwrap();
+        let zip_err = extract_verified_binary(&big_zip, "big-cd.zip", &out_zip, "oxideswarm.exe")
+            .unwrap_err();
+        assert!(
+            matches!(zip_err, UpdateError::Verify(ref m) if m.contains("central directory") && m.contains("limit")),
+            "expected zip central directory limit error, got {zip_err:?}"
+        );
     }
 }
