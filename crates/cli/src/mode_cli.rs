@@ -329,20 +329,7 @@ pub(super) const MAX_MODE_TEXT_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Returns `true` if `meta` refers to a symbolic link or (on Windows) any NTFS reparse point
 /// such as a directory junction.
-pub(super) fn is_link_or_reparse(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
-    }
-    false
-}
+pub(super) use rusty_grid_core::fs_safety::is_link_or_reparse;
 
 /// Reads a regular, non-symlink/non-reparse UTF-8 file up to `max_bytes` without allocating
 /// unbounded memory on giant files or special files.

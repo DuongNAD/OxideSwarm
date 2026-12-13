@@ -1380,20 +1380,7 @@ fn sanitize_mailbox_slug(raw: &str, field: &str) -> Result<String, String> {
     Ok(slug)
 }
 
-fn is_link_or_reparse(meta: &std::fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
-    }
-    false
-}
+use rusty_grid_core::fs_safety::is_link_or_reparse;
 
 fn ensure_dir_no_symlink(dir: &Path) -> Result<(), String> {
     match std::fs::symlink_metadata(dir) {
