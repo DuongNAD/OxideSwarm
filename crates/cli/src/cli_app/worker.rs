@@ -1085,15 +1085,159 @@ fn resolve_config_write_path_with(
     oxideswarm_dir.map(|dir| dir.join("rusty-grid.toml"))
 }
 
+const MAX_WORKER_LIMITS_TOML_BYTES: u64 = 1024 * 1024;
+
+#[cfg(windows)]
+const WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+fn strip_trailing_seps_and_curdir(path: &std::path::Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    let mut has_normal_or_parent = false;
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir if has_normal_or_parent => {}
+            std::path::Component::Normal(_) | std::path::Component::ParentDir => {
+                has_normal_or_parent = true;
+                out.push(comp);
+            }
+            other => out.push(other),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        path.to_path_buf()
+    } else {
+        out
+    }
+}
+
+fn ensure_limits_parent_not_link(path: &std::path::Path) -> Result<(), String> {
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    let normalized = strip_trailing_seps_and_curdir(parent);
+    match std::fs::symlink_metadata(&normalized) {
+        Ok(meta) => {
+            if rusty_grid_core::fs_safety::is_link_or_reparse(&meta) {
+                return Err(format!(
+                    "refusing symbolic link or reparse-point parent directory {}",
+                    parent.display()
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(format!(
+                    "parent path {} is not a directory",
+                    parent.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("inspect {}: {e}", parent.display())),
+    }
+}
+
+fn ensure_limits_target_not_link(path: &std::path::Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if rusty_grid_core::fs_safety::is_link_or_reparse(&meta) {
+                return Err(format!(
+                    "refusing symbolic link or reparse-point config file {}",
+                    path.display()
+                ));
+            }
+            if !meta.is_file() {
+                return Err(format!(
+                    "config path {} is not a regular file",
+                    path.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("inspect {}: {e}", path.display())),
+    }
+}
+
+fn read_limits_toml_optional(path: &std::path::Path) -> Result<Option<String>, String> {
+    use std::io::Read;
+
+    ensure_limits_parent_not_link(path)?;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if rusty_grid_core::fs_safety::is_link_or_reparse(&meta) {
+                return Err(format!(
+                    "refusing symbolic link or reparse-point config file {}",
+                    path.display()
+                ));
+            }
+            if !meta.is_file() {
+                return Err(format!(
+                    "config path {} is not a regular file",
+                    path.display()
+                ));
+            }
+            if meta.len() > MAX_WORKER_LIMITS_TOML_BYTES {
+                return Err(format!(
+                    "config file {} ({} bytes) exceeds {} byte limit",
+                    path.display(),
+                    meta.len(),
+                    MAX_WORKER_LIMITS_TOML_BYTES
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("inspect {}: {e}", path.display())),
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = match opts.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("read {}: {e}", path.display())),
+    };
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("inspect {}: {e}", path.display()))?;
+    if rusty_grid_core::fs_safety::is_link_or_reparse(&meta) || !meta.is_file() {
+        return Err(format!(
+            "config path {} is not a regular file",
+            path.display()
+        ));
+    }
+    let mut bytes = Vec::with_capacity(
+        usize::try_from(meta.len().min(MAX_WORKER_LIMITS_TOML_BYTES)).unwrap_or(0),
+    );
+    file.take(MAX_WORKER_LIMITS_TOML_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    if (bytes.len() as u64) > MAX_WORKER_LIMITS_TOML_BYTES {
+        return Err(format!(
+            "config file {} exceeds {} byte limit",
+            path.display(),
+            MAX_WORKER_LIMITS_TOML_BYTES
+        ));
+    }
+    let text = String::from_utf8(bytes)
+        .map_err(|e| format!("read {}: invalid UTF-8 ({e})", path.display()))?;
+    Ok(Some(text))
+}
+
 pub(crate) fn load_worker_limits_from_toml(
     path: &std::path::Path,
 ) -> Result<WorkerLimitsConfig, String> {
-    let raw = match std::fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(WorkerLimitsConfig::default());
-        }
-        Err(e) => return Err(format!("read {}: {e}", path.display())),
+    let Some(raw) = read_limits_toml_optional(path)? else {
+        return Ok(WorkerLimitsConfig::default());
     };
     let doc: toml_edit::DocumentMut = raw
         .parse()
@@ -1140,11 +1284,7 @@ pub(crate) fn persist_worker_limits_to_toml(
     path: &std::path::Path,
     limits: &WorkerLimitsConfig,
 ) -> Result<(), String> {
-    let existing = match std::fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(format!("read {}: {e}", path.display())),
-    };
+    let existing = read_limits_toml_optional(path)?.unwrap_or_default();
     let mut doc: toml_edit::DocumentMut = if existing.trim().is_empty() {
         toml_edit::DocumentMut::new()
     } else {
@@ -1217,31 +1357,93 @@ pub(crate) fn persist_worker_limits_to_toml(
     }
 
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("create dir {}: {e}", parent.display()))?;
+        ensure_limits_parent_not_link(path)?;
+        let normalized = strip_trailing_seps_and_curdir(parent);
+        if std::fs::symlink_metadata(&normalized)
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(&normalized)
+                    .map_err(|e| format!("create dir {}: {e}", parent.display()))?;
+            }
+            #[cfg(windows)]
+            rusty_grid_core::private_file::create_private_dir_all(&normalized)
+                .map_err(|e| format!("create dir {}: {e}", parent.display()))?;
+            #[cfg(not(any(unix, windows)))]
+            std::fs::create_dir_all(&normalized)
+                .map_err(|e| format!("create dir {}: {e}", parent.display()))?;
+        }
+        ensure_limits_parent_not_link(path)?;
     }
-    let tmp = path.with_extension(format!("toml.tmp.{}", uuid::Uuid::new_v4()));
+
+    ensure_limits_target_not_link(path)?;
+    let rendered = doc.to_string();
+
+    #[cfg(windows)]
+    {
+        rusty_grid_core::private_file::write_private_replace(path, rendered.as_bytes())
+            .map_err(|e| format!("replace config {}: {e}", path.display()))
+    }
+    #[cfg(not(windows))]
     {
         use std::io::Write;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-            .map_err(|e| format!("create temp config {}: {e}", tmp.display()))?;
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("rusty-grid.toml");
+        let tmp = path.with_file_name(format!(
+            ".{name}.{}.{}.tmp",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
-        f.write_all(doc.to_string().as_bytes())
-            .map_err(|e| format!("write temp config {}: {e}", tmp.display()))?;
-        f.sync_all()
-            .map_err(|e| format!("sync temp config {}: {e}", tmp.display()))?;
+        let write_res = (|| -> Result<(), String> {
+            let mut f = opts
+                .open(&tmp)
+                .map_err(|e| format!("create temp config {}: {e}", tmp.display()))?;
+            f.write_all(rendered.as_bytes())
+                .map_err(|e| format!("write temp config {}: {e}", tmp.display()))?;
+            f.sync_all()
+                .map_err(|e| format!("sync temp config {}: {e}", tmp.display()))?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+        if let Err(err) = ensure_limits_target_not_link(path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("replace config {}: {e}", path.display()));
+        }
+        #[cfg(unix)]
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            use std::os::unix::fs::OpenOptionsExt;
+            let normalized = strip_trailing_seps_and_curdir(parent);
+            if let Ok(dir) = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&normalized)
+            {
+                let _ = dir.sync_all();
+            }
+        }
+        Ok(())
     }
-    std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("replace config {}: {e}", path.display())
-    })
 }
 
 #[cfg(test)]
@@ -1583,5 +1785,105 @@ mod tests {
             panic!("discovery must not run")
         })
         .expect("config name");
+    }
+
+    #[test]
+    fn bug93_limits_toml_rejects_oversized_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("rusty-grid.toml");
+        let body = format!("[worker]\n# {}\n", "a".repeat(1024 * 1024 + 64));
+        std::fs::write(&big, body).unwrap();
+
+        assert!(
+            load_worker_limits_from_toml(&big).is_err(),
+            "load_worker_limits_from_toml must reject oversized files"
+        );
+        assert!(
+            persist_worker_limits_to_toml(&big, &WorkerLimitsConfig::default()).is_err(),
+            "persist_worker_limits_to_toml must reject oversized files"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bug93_limits_toml_refuses_symlinks_fifo_and_creates_private_dir() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside.toml");
+        std::fs::write(&outside, "[worker]\nlocal_max_cpu_pct = 50\n").unwrap();
+
+        // 1. Symlinked config file must be refused by both load and persist.
+        let link_cfg = dir.path().join("link.toml");
+        symlink(&outside, &link_cfg).unwrap();
+        assert!(
+            load_worker_limits_from_toml(&link_cfg).is_err(),
+            "load must refuse symlinked config file"
+        );
+        assert!(
+            persist_worker_limits_to_toml(&link_cfg, &WorkerLimitsConfig::default()).is_err(),
+            "persist must refuse symlinked config file"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&outside).unwrap(),
+            "[worker]\nlocal_max_cpu_pct = 50\n"
+        );
+
+        // 2. Symlinked parent directory must be refused by both load and persist.
+        let real_parent = dir.path().join("real_parent");
+        std::fs::create_dir(&real_parent).unwrap();
+        std::fs::write(
+            real_parent.join("rusty-grid.toml"),
+            "[worker]\nlocal_max_cpu_pct = 40\n",
+        )
+        .unwrap();
+        let link_parent = dir.path().join("link_parent");
+        symlink(&real_parent, &link_parent).unwrap();
+        let via_link_parent = link_parent.join("rusty-grid.toml");
+        assert!(
+            load_worker_limits_from_toml(&via_link_parent).is_err(),
+            "load must refuse symlinked parent dir"
+        );
+        assert!(
+            persist_worker_limits_to_toml(&via_link_parent, &WorkerLimitsConfig::default())
+                .is_err(),
+            "persist must refuse symlinked parent dir"
+        );
+
+        // 3. FIFO at config path must fail immediately without blocking.
+        let fifo_cfg = dir.path().join("fifo.toml");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_cfg)
+            .status()
+            .expect("mkfifo");
+        assert!(status.success());
+        assert!(
+            load_worker_limits_from_toml(&fifo_cfg).is_err(),
+            "load must refuse FIFO without blocking"
+        );
+        assert!(
+            persist_worker_limits_to_toml(&fifo_cfg, &WorkerLimitsConfig::default()).is_err(),
+            "persist must refuse FIFO without blocking"
+        );
+
+        // 4. Fresh parent dir and config file created by persist must be 0700 / 0600.
+        let nested_dir = dir.path().join("new_private_home");
+        let nested_cfg = nested_dir.join("rusty-grid.toml");
+        persist_worker_limits_to_toml(&nested_cfg, &WorkerLimitsConfig::default()).unwrap();
+        let dir_mode = std::fs::symlink_metadata(&nested_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let file_mode = std::fs::symlink_metadata(&nested_cfg)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            dir_mode, 0o700,
+            "newly created parent dir must be mode 0700"
+        );
+        assert_eq!(file_mode, 0o600, "persisted config file must be mode 0600");
     }
 }
