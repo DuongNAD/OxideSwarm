@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 - Launcher test port allocation (`tests/test_launcher_scripts.py`, `TEST-118`): added `free_ports(count)` to hold loopback probe sockets open simultaneously and replaced all six paired cluster/dashboard `free_port()` calls so the OS kernel cannot hand out the same ephemeral port for both cluster and dashboard listeners.
+- Windows AppContainer ACL manifest concurrent revocation (`crates/worker/src/isolation/windows/toolchain.rs`, `windows/revoke-isolation-acls.ps1`, `BUG-57`): `revoke_oxideswarm_toolchain_acls` and `windows/revoke-isolation-acls.ps1` now open `windows_acl_grants.txt` directly (returning empty on `NotFound` without TOCTOU `exists()` / `Test-Path`) and read under a shared OS lock (`File::lock_shared()` / `LockFileEx` with `FileShare.ReadWrite | FileShare.Delete`), coordinating cleanly with `record_acl_grant` / `record_sddl_restore`'s mandatory Windows `File::lock()` (`BUG-47`) instead of failing with `ERROR_SHARING_VIOLATION` / `ERROR_LOCK_VIOLATION` (`code 32`/`33`).
 
 ## [0.4.9] - 2026-12-08
 
