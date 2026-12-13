@@ -769,11 +769,12 @@ impl WorkspaceGuard {
             Ok(m) if m.is_dir() && !is_link_like(&m) => {
                 for entry in fs::read_dir(&tmp).map_err(io_err("reading tmp"))?.flatten() {
                     let p = entry.path();
-                    let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-                    let r = if is_dir {
+                    let meta = fs::symlink_metadata(&p)
+                        .map_err(io_err(format!("inspecting {}", p.display())))?;
+                    let r = if meta.is_dir() && !is_link_like(&meta) {
                         fs::remove_dir_all(&p)
                     } else {
-                        fs::remove_file(&p)
+                        fs::remove_file(&p).or_else(|_| fs::remove_dir(&p))
                     };
                     r.map_err(io_err(format!("emptying {}", p.display())))?;
                 }
@@ -2312,6 +2313,38 @@ mod tests {
         fs::write(g.tmp_dir().join("y"), "y").unwrap();
         g.prepare_tmp().unwrap();
         assert_eq!(fs::read_dir(g.tmp_dir()).unwrap().count(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn prepare_tmp_unlinks_windows_junction_without_touching_target() {
+        let td = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let keep = outside.path().join("keep.txt");
+        fs::write(&keep, b"untouched").unwrap();
+
+        let (_s, g) = ready(&td);
+        g.prepare_tmp().unwrap();
+        let junc = g.tmp_dir().join("junc_link");
+        let sys_root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let out = std::process::Command::new(sys_root.join("System32").join("cmd.exe"))
+            .args([
+                std::ffi::OsStr::new("/C"),
+                std::ffi::OsStr::new("mklink"),
+                std::ffi::OsStr::new("/J"),
+                junc.as_os_str(),
+                outside.path().as_os_str(),
+            ])
+            .output()
+            .expect("spawn mklink /J");
+        assert!(out.status.success(), "mklink /J failed: {:?}", out);
+
+        g.prepare_tmp()
+            .expect("BUG-70: prepare_tmp must unlink Windows NTFS junctions");
+        assert_eq!(fs::read_dir(g.tmp_dir()).unwrap().count(), 0);
+        assert_eq!(fs::read(&keep).unwrap(), b"untouched");
     }
 
     #[test]

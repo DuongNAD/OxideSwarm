@@ -1096,20 +1096,22 @@ fn clear_dir_contents(dir: &Path) -> Result<(), CheckpointError> {
             ))
         })?;
         let path = entry.path();
-        let ft = entry.file_type().map_err(|e| {
+        let meta = std::fs::symlink_metadata(&path).map_err(|e| {
             CheckpointError::Io(format!(
                 "cannot inspect checkpoint entry '{}': {e}",
                 path.display()
             ))
         })?;
-        if ft.is_dir() {
+        if meta.is_dir() && !rusty_grid_core::fs_safety::is_link_or_reparse(&meta) {
             std::fs::remove_dir_all(&path).map_err(|e| {
                 CheckpointError::Io(format!("cannot remove '{}': {e}", path.display()))
             })?;
         } else {
-            std::fs::remove_file(&path).map_err(|e| {
-                CheckpointError::Io(format!("cannot remove '{}': {e}", path.display()))
-            })?;
+            std::fs::remove_file(&path)
+                .or_else(|_| std::fs::remove_dir(&path))
+                .map_err(|e| {
+                    CheckpointError::Io(format!("cannot remove '{}': {e}", path.display()))
+                })?;
         }
     }
     Ok(())
@@ -1504,5 +1506,37 @@ mod tests {
             let err = pack_checkpoint_dir(&link_root).unwrap_err();
             assert!(matches!(err, CheckpointError::UnsafeEntry(_)), "{err:?}");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn clear_dir_contents_unlinks_windows_junction_without_touching_target() {
+        let outside = tempfile::tempdir().unwrap();
+        let keep = outside.path().join("keep.txt");
+        std::fs::write(&keep, b"untouched").unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let cp_dir = dir.path().join(PROCESS_CHECKPOINT_DIR_NAME);
+        prepare_checkpoint_dir(&cp_dir).unwrap();
+        let junc = cp_dir.join("junc_link");
+        let sys_root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let out = std::process::Command::new(sys_root.join("System32").join("cmd.exe"))
+            .args([
+                std::ffi::OsStr::new("/C"),
+                std::ffi::OsStr::new("mklink"),
+                std::ffi::OsStr::new("/J"),
+                junc.as_os_str(),
+                outside.path().as_os_str(),
+            ])
+            .output()
+            .expect("spawn mklink /J");
+        assert!(out.status.success(), "mklink /J failed: {:?}", out);
+
+        clear_dir_contents(&cp_dir)
+            .expect("BUG-70: clear_dir_contents must unlink Windows NTFS junctions");
+        assert_eq!(std::fs::read_dir(&cp_dir).unwrap().count(), 0);
+        assert_eq!(std::fs::read(&keep).unwrap(), b"untouched");
     }
 }
