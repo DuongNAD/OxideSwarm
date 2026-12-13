@@ -22,7 +22,8 @@ The installer:
          approval when required,
        - v0 kits ("make_kit.sh"): joins with join.token,
   4. configures kit.json options (roles, --workspaces, optional GPU build),
-     starts the worker (when "worker" is in roles) and registers logon start,
+     starts the worker (when "worker" is in roles) and registers logon start
+     (unless the stick was created with --no-autostart),
   5. runs "oxideswarm doctor" when the "client" role is present (skipped on
      worker-only v1 kits).
 
@@ -45,13 +46,17 @@ To update a computer that already runs OxideSwarm, double-click "Update
 OxideSwarm" instead (Linux: bash install.sh --update). When online, it tries
 "oxideswarm update" first (ed25519-signed SHA256SUMS, never a downgrade); if
 offline or updating a pre-0.4.9 binary, it falls back to the verified archive
-on this stick (pass -Offline / --offline to skip the network check). It keeps
+on this stick (pass -Offline / --offline, or set OXIDESWARM_USB_ONLINE_UPDATE=off,
+to skip the network check; upgrading a 0.4.9 install to 0.4.10+ from a stick
+requires -Offline / --offline once because 0.4.9 predates the release signing
+key). It keeps
 the name, the GPU choice, isolation and cluster membership, asks nothing and
 joins nothing.
 
 It never changes ~/.oxideswarm (%USERPROFILE%\.oxideswarm) or any other
 OxideSwarm installation on the computer. To remove it, run "Uninstall
-OxideSwarm" from the same stick (pass --keep-key / -KeepKey or answer yes
+OxideSwarm.cmd" (Windows), "Uninstall OxideSwarm.command" (macOS), or
+"bash uninstall.sh" (Linux) from the stick (pass --keep-key / -KeepKey or answer yes
 when prompted to keep node.key so rejoining keeps the same machine identity).
 
 IMPORTANT:
