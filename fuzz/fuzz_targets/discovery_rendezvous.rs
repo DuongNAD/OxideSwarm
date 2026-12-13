@@ -93,16 +93,27 @@ fn check_udp_discovery(rest: &[u8]) {
             assert!(sanitize_host_port(&norm_local.cluster_addr).is_some());
         }
         if let Some(acc) = accept_verified_beacon(beacon.clone(), lan_from) {
-            let lower = acc.cluster_addr.to_ascii_lowercase();
+            let host = acc
+                .cluster_addr
+                .rsplit_once(':')
+                .map(|(h, _)| {
+                    h.strip_prefix('[')
+                        .and_then(|s| s.strip_suffix(']'))
+                        .unwrap_or(h)
+                })
+                .expect("accepted beacon must have host:port");
             assert!(
-                !lower.starts_with("localhost:")
-                    && !lower.starts_with("127.")
-                    && !lower.starts_with("0.0.0.0:")
-                    && !lower.starts_with("[::1]:")
-                    && !lower.starts_with("[::]:"),
-                "LAN verified beacon must not advertise loopback/unspecified: {}",
+                !host.eq_ignore_ascii_case("localhost"),
+                "LAN verified beacon must not advertise localhost: {}",
                 acc.cluster_addr
             );
+            if let Ok(ip) = host.parse::<IpAddr>() {
+                assert!(
+                    !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast(),
+                    "LAN verified beacon must not advertise loopback/unspecified/multicast: {}",
+                    acc.cluster_addr
+                );
+            }
         }
         let _ = accept_verified_beacon(beacon, local_from);
     }
