@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - macOS and Linux worker keep-awake while working and power-source probes (`PWR-4`, [design 0121](docs/design/0121-worker-sleep-resilience.md) D5, `Q115`, no wire change): wired `MacOsKeepAwakeBackend` (`IOPMAssertionCreateWithName(PreventUserIdleSystemSleep)`, never blocking lid-close or user sleep) + in-process IOKit `IOPSGetProvidingPowerSourceType` probe (`crates/worker/src/power/macos.rs`) and `LinuxLogindKeepAwakeBackend` (`systemd-logind` `Inhibit("idle", ..., "block")` over D-Bus Unix socket) + `/sys/class/power_supply` classifier ignoring peripheral `scope=Device` batteries and unused USB-C controllers (`crates/worker/src/power/linux.rs`) into `KeepAwakeController::system()` and `SystemPowerSourceProbe`.
 
 ### Changed
+- Shared symlink and Windows reparse-point check (`rusty_grid_core::fs_safety::is_link_or_reparse`, road step P1.4, refactor with no behaviour change): consolidated the seven non-MCP copies across `agent_mesh/src/delivery.rs`, `cli/src/{blobs,mode_cli,plan/lease,size_check,verify_gate}.rs`, and `worker/src/staging.rs` onto one tested helper in `rusty_grid_core`.
 - The minimum supported Rust version is now `1.96` (was `1.91`; Q119). Every CI job already built with `1.96.0`, and none checked `1.91`.
 
 ## [0.4.9] - 2026-12-08
