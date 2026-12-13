@@ -411,6 +411,11 @@ const MAX_COMPILE_DIR_DEPTH: usize = 64;
 pub(super) fn read_task_input(path: &Path, flag: &str) -> Result<Vec<u8>, String> {
     use std::io::Read;
 
+    let pre_meta =
+        std::fs::metadata(path).map_err(|e| format!("{flag} {}: {e}", path.display()))?;
+    if !pre_meta.is_file() {
+        return Err(format!("{flag} {}: not a regular file", path.display()));
+    }
     let file = std::fs::File::open(path).map_err(|e| format!("{flag} {}: {e}", path.display()))?;
     let meta = file
         .metadata()
@@ -1953,14 +1958,15 @@ mod tests {
             );
         }
 
-        // 3. collect_compile_dir rejects directory nesting beyond MAX_COMPILE_DIR_DEPTH (64).
-        let deep_root = dir.path().join("deep_crate");
+        // 3. collect_compile_dir rejects directory nesting beyond MAX_COMPILE_DIR_DEPTH (64)
+        //    while staying well below Windows MAX_PATH (260 chars).
+        let deep_root = dir.path().join("d");
         let mut cursor = deep_root.clone();
-        for i in 0..70 {
-            cursor = cursor.join(format!("d{i}"));
+        for _ in 0..65 {
+            cursor = cursor.join("a");
         }
         std::fs::create_dir_all(&cursor).unwrap();
-        std::fs::write(cursor.join("leaf.rs"), "pub fn deep() {}").unwrap();
+        std::fs::write(cursor.join("l.rs"), "pub fn deep() {}").unwrap();
         let mut deep_out = HashMap::new();
         let depth_err =
             collect_compile_dir(&deep_root, &deep_root, "", "--source", &mut deep_out).unwrap_err();

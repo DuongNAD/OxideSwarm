@@ -538,7 +538,6 @@ pub fn scan_build_source(root: &Path, limits: WorkspaceLimits) -> Result<BuildSo
                 return false;
             }
             if e.depth() > 0
-                && e.file_type().is_some_and(|ft| ft.is_dir())
                 && std::fs::symlink_metadata(e.path())
                     .is_ok_and(|m| rusty_grid_core::fs_safety::is_link_or_reparse(&m))
             {
