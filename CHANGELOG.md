@@ -6,6 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- MCP tool annotations: every `oxideswarm mcp` tool now lists a `title` and the `readOnlyHint`, `destructiveHint`, `idempotentHint` and `openWorldHint` hints in `tools/list`, so clients can tell read-only tools from those that run commands or delete lease refs (metadata only, no wire change; [reference](docs/reference.md)).
 - macOS and Linux worker keep-awake while working and power-source probes (`PWR-4`, [design 0121](docs/design/0121-worker-sleep-resilience.md) D5, `Q115`, no wire change): wired `MacOsKeepAwakeBackend` (`IOPMAssertionCreateWithName(PreventUserIdleSystemSleep)`, never blocking lid-close or user sleep) + in-process IOKit `IOPSGetProvidingPowerSourceType` probe (`crates/worker/src/power/macos.rs`) and `LinuxLogindKeepAwakeBackend` (`systemd-logind` `Inhibit("idle", ..., "block")` over D-Bus Unix socket) + `/sys/class/power_supply` classifier ignoring peripheral `scope=Device` batteries and unused USB-C controllers (`crates/worker/src/power/linux.rs`) into `KeepAwakeController::system()` and `SystemPowerSourceProbe`.
 
 ### Changed
