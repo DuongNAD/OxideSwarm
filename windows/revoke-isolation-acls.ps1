@@ -77,6 +77,69 @@ public static class OxideSwarmIsolationNative {
     [DllImport("kernel32.dll")]
     private static extern IntPtr LocalFree(IntPtr hMem);
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct OVERLAPPED {
+        public IntPtr Internal;
+        public IntPtr InternalHigh;
+        public uint Offset;
+        public uint OffsetHigh;
+        public IntPtr hEvent;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool LockFileEx(
+        Microsoft.Win32.SafeHandles.SafeFileHandle hFile,
+        uint dwFlags,
+        uint dwReserved,
+        uint nNumberOfBytesToLockLow,
+        uint nNumberOfBytesToLockHigh,
+        ref OVERLAPPED lpOverlapped);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool UnlockFileEx(
+        Microsoft.Win32.SafeHandles.SafeFileHandle hFile,
+        uint dwReserved,
+        uint nNumberOfBytesToUnlockLow,
+        uint nNumberOfBytesToUnlockHigh,
+        ref OVERLAPPED lpOverlapped);
+
+    // Opens the ACL grant manifest with share flags compatible with Rust's OpenOptions and
+    // acquires a blocking shared LockFileEx lock over the full 64-bit byte range, matching
+    // `append_manifest_line_if_absent`'s `File::lock()` (BUG-47 / BUG-57). Returns null if
+    // the file does not exist.
+    public static string[] ReadManifestLinesSharedLocked(string path) {
+        System.IO.FileStream fs;
+        try {
+            fs = new System.IO.FileStream(
+                path,
+                System.IO.FileMode.Open,
+                System.IO.FileAccess.Read,
+                System.IO.FileShare.ReadWrite | System.IO.FileShare.Delete);
+        } catch (System.IO.FileNotFoundException) {
+            return null;
+        } catch (System.IO.DirectoryNotFoundException) {
+            return null;
+        }
+        using (fs) {
+            OVERLAPPED ov = new OVERLAPPED();
+            if (!LockFileEx(fs.SafeFileHandle, 0, 0, 0xFFFFFFFFu, 0xFFFFFFFFu, ref ov)) {
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            }
+            try {
+                var lines = new System.Collections.Generic.List<string>();
+                using (var reader = new System.IO.StreamReader(fs, new System.Text.UTF8Encoding(false), true, 4096, true)) {
+                    string line;
+                    while ((line = reader.ReadLine()) != null) {
+                        lines.Add(line);
+                    }
+                }
+                return lines.ToArray();
+            } finally {
+                UnlockFileEx(fs.SafeFileHandle, 0, 0xFFFFFFFFu, 0xFFFFFFFFu, ref ov);
+            }
+        }
+    }
+
     public static string GetToolchainCapabilitySid() {
         IntPtr groupSids = IntPtr.Zero;
         uint groupCount = 0;
@@ -150,9 +213,9 @@ foreach ($p in $Paths) {
     }
 }
 
-if (Test-Path -LiteralPath $ManifestPath) {
-    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    foreach ($rawLine in [System.IO.File]::ReadAllLines($ManifestPath, $utf8NoBom)) {
+$manifestLines = [OxideSwarmIsolationNative]::ReadManifestLinesSharedLocked($ManifestPath)
+if ($null -ne $manifestLines) {
+    foreach ($rawLine in $manifestLines) {
         $trimmed = $rawLine.TrimStart([char]0xFEFF).Trim()
         if ([string]::IsNullOrWhiteSpace($trimmed)) {
             continue
