@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The minimum supported Rust version is now `1.96` (was `1.91`; Q119). Every CI job already built with `1.96.0`, and none checked `1.91`.
 
 ### Fixed
+- Windows AppContainer ACL SDDL error reporting (`crates/worker/src/isolation/windows/acl.rs`, `BUG-63`): `restore_path_dacl_sddl` now captures `io::Error::last_os_error()` before `LocalFree` when `GetSecurityDescriptorDacl` fails and returns `InvalidInput` instead of `ERROR_SUCCESS` (`os error 0`) or a stale thread `LastError` when an SDDL string contains no `D:` DACL component, `get_path_dacl_sddl`/`get_handle_dacl_sddl` return `InvalidData` on a null descriptor, and unit tests cover DACL-less/invalid SDDL, hardlink/junction/ancestor-junction refusals, invalid SIDs, and invalid handles.
 - Windows AppContainer ACL manifest concurrent revocation (`crates/worker/src/isolation/windows/toolchain.rs`, `windows/revoke-isolation-acls.ps1`, `BUG-57`): `revoke_oxideswarm_toolchain_acls` and `windows/revoke-isolation-acls.ps1` now open `windows_acl_grants.txt` directly (returning empty on `NotFound` without TOCTOU `exists()` / `Test-Path`) and read under a shared OS lock (`File::lock_shared()` / `LockFileEx` with `FileShare.ReadWrite | FileShare.Delete`), coordinating cleanly with `record_acl_grant` / `record_sddl_restore`'s mandatory Windows `File::lock()` (`BUG-47`) instead of failing with `ERROR_SHARING_VIOLATION` / `ERROR_LOCK_VIOLATION` (`code 32`/`33`).
 
 ## [0.4.9] - 2026-12-08
