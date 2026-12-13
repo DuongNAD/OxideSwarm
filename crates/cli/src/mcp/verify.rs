@@ -258,4 +258,73 @@ mod tests {
         let ToolContent::Text { text } = &res.content[0];
         assert!(text.contains("array of strings"), "{text}");
     }
+
+    #[tokio::test]
+    async fn tool_verify_in_dir_enforces_timeout_nonzero_and_trims_empty_remote_and_agent() {
+        let state = McpState::new("127.0.0.1:0".to_string(), None);
+        let mut ctx = ToolCallContext::default();
+        let cwd = tempfile::tempdir().unwrap();
+
+        // 1. timeout_secs == 0 must be rejected before invoking the verify gate.
+        let zero = tool_verify_in_dir(
+            &state,
+            cwd.path(),
+            &json!({"task": "T-1", "timeout_secs": 0}),
+            &mut ctx,
+        )
+        .await;
+        assert!(zero.is_error);
+        let ToolContent::Text { text: zero_text } = &zero.content[0];
+        assert!(
+            zero_text.contains("Property 'timeout_secs' must be at least 1"),
+            "{zero_text}"
+        );
+
+        // 2. Non-zero timeout with whitespace-only remote/agent falls back to DEFAULT_REMOTE and None
+        //    rather than passing empty strings to validate_remote_name / validate_holder.
+        let ws = tool_verify_in_dir(
+            &state,
+            cwd.path(),
+            &json!({"task": "T-1", "timeout_secs": 1, "remote": "   ", "agent": "   "}),
+            &mut ctx,
+        )
+        .await;
+        assert!(ws.is_error);
+        let ToolContent::Text { text: ws_text } = &ws.content[0];
+        assert!(
+            !ws_text.contains("timeout_secs")
+                && !ws_text.to_ascii_lowercase().contains("remote")
+                && !ws_text.to_ascii_lowercase().contains("holder"),
+            "whitespace remote/agent must default cleanly instead of failing validation: {ws_text}"
+        );
+
+        // 3. Non-empty invalid remote and agent are preserved and rejected by validators.
+        let bad_remote = tool_verify_in_dir(
+            &state,
+            cwd.path(),
+            &json!({"task": "T-1", "timeout_secs": 1, "remote": "bad remote!"}),
+            &mut ctx,
+        )
+        .await;
+        assert!(bad_remote.is_error);
+        let ToolContent::Text { text: br_text } = &bad_remote.content[0];
+        assert!(
+            br_text.to_ascii_lowercase().contains("remote"),
+            "expected remote validation error, got: {br_text}"
+        );
+
+        let bad_agent = tool_verify_in_dir(
+            &state,
+            cwd.path(),
+            &json!({"task": "T-1", "timeout_secs": 1, "agent": "bad holder"}),
+            &mut ctx,
+        )
+        .await;
+        assert!(bad_agent.is_error);
+        let ToolContent::Text { text: ba_text } = &bad_agent.content[0];
+        assert!(
+            ba_text.to_ascii_lowercase().contains("holder"),
+            "expected holder validation error, got: {ba_text}"
+        );
+    }
 }

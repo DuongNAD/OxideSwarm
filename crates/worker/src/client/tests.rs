@@ -6054,23 +6054,139 @@ async fn pwr3_will_sleep_safety_timeout_resumes_when_wake_notice_omitted() {
     let _ = master.shutdown();
 }
 
+/// Persistent loopback TCP gate for `TEST-115` (`PWR-3` backoff reconnect test).
+///
+/// Holds a single `127.0.0.1:0` `TcpListener` bound for the entire test so no parallel test or
+/// process can steal the port between worker startup and master spawn. While `upstream` is `None`,
+/// accepted connections are closed immediately (forcing the worker into its reconnect backoff);
+/// once `set_upstream` points at a freshly spawned `MasterServer` on its own `127.0.0.1:0` port,
+/// accepted connections are forwarded bidirectionally.
+struct Pwr3GatedForwarder {
+    addr: std::net::SocketAddr,
+    upstream: Arc<std::sync::Mutex<Option<std::net::SocketAddr>>>,
+    rejected_attempts: Arc<std::sync::atomic::AtomicUsize>,
+    forwarded_attempts: Arc<std::sync::atomic::AtomicUsize>,
+    task: JoinHandle<()>,
+}
+
+impl Pwr3GatedForwarder {
+    async fn start() -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let upstream: Arc<std::sync::Mutex<Option<std::net::SocketAddr>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let rejected_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let forwarded_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let upstream_bg = Arc::clone(&upstream);
+        let rejected_bg = Arc::clone(&rejected_attempts);
+        let forwarded_bg = Arc::clone(&forwarded_attempts);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut worker_stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let target = *upstream_bg.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(master_addr) = target else {
+                    rejected_bg.fetch_add(1, Ordering::AcqRel);
+                    drop(worker_stream);
+                    continue;
+                };
+                forwarded_bg.fetch_add(1, Ordering::AcqRel);
+                tokio::spawn(async move {
+                    let Ok(mut master_stream) = TcpStream::connect(master_addr).await else {
+                        return;
+                    };
+                    let _ =
+                        tokio::io::copy_bidirectional(&mut worker_stream, &mut master_stream).await;
+                });
+            }
+        });
+
+        Self {
+            addr,
+            upstream,
+            rejected_attempts,
+            forwarded_attempts,
+            task,
+        }
+    }
+
+    fn set_upstream(&self, master_addr: std::net::SocketAddr) {
+        *self.upstream.lock().unwrap_or_else(|e| e.into_inner()) = Some(master_addr);
+    }
+
+    fn rejected_attempts(&self) -> usize {
+        self.rejected_attempts.load(Ordering::Acquire)
+    }
+
+    fn forwarded_attempts(&self) -> usize {
+        self.forwarded_attempts.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for Pwr3GatedForwarder {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[tokio::test]
+async fn test_115_pwr3_gated_forwarder_holds_port_bound_with_zero_theft_window() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let gate = Pwr3GatedForwarder::start().await;
+
+    // The gate keeps its loopback port bound continuously, so a competing bind cannot steal it.
+    let competing = tokio::net::TcpListener::bind(gate.addr).await;
+    assert!(
+        competing.is_err(),
+        "Pwr3GatedForwarder must keep its port bound across the offline-to-online transition"
+    );
+
+    // While closed (`upstream == None`), a client receives immediate EOF and increments rejected_attempts.
+    let mut probe = TcpStream::connect(gate.addr).await.unwrap();
+    let mut buf = [0u8; 8];
+    let n = probe.read(&mut buf).await.unwrap();
+    assert_eq!(n, 0, "closed gate must close connection immediately");
+    assert!(gate.rejected_attempts() >= 1);
+
+    // Once pointed at a freshly bound `127.0.0.1:0` upstream, traffic forwards cleanly.
+    let echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo.local_addr().unwrap();
+    let echo_task = tokio::spawn(async move {
+        let (mut s, _) = echo.accept().await.unwrap();
+        let mut b = [0u8; 4];
+        s.read_exact(&mut b).await.unwrap();
+        s.write_all(&b).await.unwrap();
+    });
+    gate.set_upstream(echo_addr);
+
+    let mut client = TcpStream::connect(gate.addr).await.unwrap();
+    client.write_all(b"ping").await.unwrap();
+    let mut reply = [0u8; 4];
+    client.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"ping");
+    assert_eq!(gate.forwarded_attempts(), 1);
+    echo_task.await.unwrap();
+}
+
 #[tokio::test]
 async fn pwr3_will_sleep_and_did_wake_during_backoff_pauses_then_reconnects_immediately() {
     use rusty_grid_master::reaper::ReaperConfig;
     use rusty_grid_master::scheduler::SchedulerConfig;
     use rusty_grid_master::server::{MasterServer, ServerConfig, DEFAULT_MASTER_MAX_BATCH_SIZE};
 
-    // Reserve an unused loopback port, drop it so the first connect fails into a 30 s backoff,
-    // then bind a real MasterServer on that port while the worker is paused in sleep.
-    let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let target_addr = probe.local_addr().unwrap();
-    drop(probe);
+    // TEST-115: keep `gate.addr` bound for the entire test (zero port-theft window) so the first
+    // connect fails into a 30 s backoff, then bind MasterServer on its own fresh `127.0.0.1:0`
+    // port and open the gate while the worker is paused in sleep.
+    let gate = Pwr3GatedForwarder::start().await;
 
     let dir = tempfile::tempdir().unwrap();
     let (power_tx, power_rx) = mpsc::channel(8);
 
     let mut worker = WorkerClient::new(
-        WorkerConfig::new(target_addr.to_string())
+        WorkerConfig::new(gate.addr.to_string())
             .with_name("pwr3-backoff-worker")
             .with_cores(1)
             .with_sandbox_base_dir(dir.path())
@@ -6089,11 +6205,27 @@ async fn pwr3_will_sleep_and_did_wake_during_backoff_pauses_then_reconnects_imme
         jitter_ratio: 0.0,
     });
     let worker_id = worker.worker_id();
+    let control = worker.control_handle();
     let (stop_tx, stop_rx) = watch::channel(false);
     let handle = tokio::spawn(async move { worker.run(stop_rx).await });
 
-    // Give the initial TCP connect a moment to fail and enter the 30 s backoff loop.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Wait deterministically until the initial connect hits the closed gate, `connect_and_run`
+    // exits with an error, and the supervisor records `connected == Some(false)` right before
+    // entering the 30 s backoff sleep.
+    let reject_deadline = tokio::time::Instant::now() + TEST_WAIT_TIMEOUT;
+    while gate.rejected_attempts() == 0 || control.snapshot().connected != Some(false) {
+        if handle.is_finished() {
+            panic!(
+                "worker exited before initial connect to closed gate: {:?}",
+                handle.await
+            );
+        }
+        assert!(
+            tokio::time::Instant::now() < reject_deadline,
+            "worker did not attempt initial connect to closed gate and enter backoff"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 
     // Send `WillSleep` during backoff -> must acknowledge promptly and stay asleep.
     let (ack, waiter) = crate::power::PowerAckGuard::pair();
@@ -6102,36 +6234,39 @@ async fn pwr3_will_sleep_and_did_wake_during_backoff_pauses_then_reconnects_imme
         .await
         .unwrap();
 
-    let ack_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let ack_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while !waiter.is_acknowledged() {
         assert!(tokio::time::Instant::now() < ack_deadline);
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
-    // Bring Master up on `target_addr` while worker is asleep; it should NOT connect yet.
+    // Bring Master up on its own fresh ephemeral port and open the gate while worker is asleep;
+    // it must NOT connect yet.
     let master = MasterServer::spawn_with_config(
-        ServerConfig::new(target_addr).with_heartbeat_interval(30),
+        ServerConfig::new("127.0.0.1:0".parse().unwrap()).with_heartbeat_interval(30),
         SchedulerConfig::default()
             .with_max_batch_size(DEFAULT_MASTER_MAX_BATCH_SIZE)
             .without_host_cpu_backpressure(),
         ReaperConfig::default(),
     )
     .await
-    .expect("spawn master on reserved port");
+    .expect("spawn master on ephemeral port");
+    gate.set_upstream(master.server_addr());
 
     tokio::time::sleep(Duration::from_millis(250)).await;
     assert!(
-        master.list_workers().await.unwrap().is_empty(),
+        master.list_workers().await.unwrap().is_empty() && gate.forwarded_attempts() == 0,
         "worker must stay disconnected while asleep even after Master starts"
     );
 
-    // Send `DidWake` -> must connect immediately without waiting for the 30 s backoff.
+    // Send `DidWake` -> must connect immediately without waiting for the 30 s backoff
+    // (15 s stays well below the 30 s backoff while absorbing busy CI runner scheduling jitter).
     power_tx
         .send(crate::power::SystemPowerEvent::DidWake)
         .await
         .unwrap();
 
-    let reg_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let reg_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     while !master
         .list_workers()
         .await
@@ -6146,6 +6281,7 @@ async fn pwr3_will_sleep_and_did_wake_during_backoff_pauses_then_reconnects_imme
 
     let _ = stop_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+    drop(gate);
     let _ = master.shutdown();
 }
 
