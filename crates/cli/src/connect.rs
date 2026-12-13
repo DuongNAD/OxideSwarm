@@ -835,46 +835,54 @@ pub fn save_output_artifacts(
     artifacts: &[OutputArtifact],
     output_dir: &Path,
 ) -> Result<Vec<PathBuf>, String> {
-    if let Ok(meta) = std::fs::metadata(output_dir) {
-        if !meta.is_dir() {
-            return Err(format!(
-                "Failed to create output directory {}: exists and is not a directory",
-                output_dir.display()
-            ));
-        }
-    }
-    std::fs::create_dir_all(output_dir).map_err(|e| {
-        format!(
-            "Failed to create output directory {}: {e}",
-            output_dir.display()
-        )
-    })?;
+    use std::io::Write;
 
-    let mut written_paths = Vec::with_capacity(artifacts.len());
-
+    let mut clean_rels = Vec::with_capacity(artifacts.len());
     for artifact in artifacts {
         let clean_rel = validate_relative_sandbox_path(&artifact.path)
             .map_err(|e| format!("Invalid artifact path '{}': {e}", artifact.path))?;
-        let target_path = crate::blobs::prepare_destination(output_dir, &clean_rel)?;
-
         if !artifact.verify_checksum() {
             return Err(format!(
                 "Artifact checksum verification failed for '{}'",
                 artifact.path
             ));
         }
+        clean_rels.push(clean_rel);
+    }
+    crate::blobs::validate_output_paths(clean_rels.iter().map(String::as_str))?;
+    crate::blobs::ensure_real_output_dir(output_dir)?;
+
+    let mut written_paths = Vec::with_capacity(artifacts.len());
+
+    for (artifact, clean_rel) in artifacts.iter().zip(clean_rels.iter()) {
+        let target_path = crate::blobs::prepare_destination(output_dir, clean_rel)?;
 
         let name = target_path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("artifact");
         let tmp = target_path.with_file_name(format!(".{name}.{}.part", uuid::Uuid::new_v4()));
-        if let Err(e) = std::fs::write(&tmp, artifact.data.as_bytes()) {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let write_res = opts.open(&tmp).and_then(|mut file| {
+            file.write_all(artifact.data.as_bytes())?;
+            file.sync_all()
+        });
+        if let Err(e) = write_res {
             let _ = std::fs::remove_file(&tmp);
             return Err(format!(
                 "Failed to write artifact {}: {e}",
                 target_path.display()
             ));
+        }
+        if let Err(e) = crate::blobs::prepare_destination(output_dir, clean_rel) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
         }
         if let Err(e) = std::fs::rename(&tmp, &target_path) {
             let _ = std::fs::remove_file(&tmp);
@@ -1197,5 +1205,89 @@ mod tests {
             conflict_err.contains("minimal") && conflict_err.contains("relay"),
             "got: {conflict_err}"
         );
+    }
+
+    #[test]
+    fn bug77_save_output_artifacts_validates_batch_checksums_and_refuses_linked_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+
+        // 1. Case-folded duplicate paths fail before creating output_dir.
+        let out_dup = dir.path().join("dup_out");
+        let dup = vec![
+            OutputArtifact::new("Report.txt", b"first".to_vec()),
+            OutputArtifact::new("report.txt", b"second".to_vec()),
+        ];
+        let err = save_output_artifacts(&dup, &out_dup).unwrap_err();
+        assert!(
+            err.contains("duplicate") || err.contains("conflicts"),
+            "expected duplicate conflict error, got: {err}"
+        );
+        assert!(
+            !out_dup.exists(),
+            "output_dir must not be created on batch path conflict"
+        );
+
+        // 2. File-vs-directory prefix conflict fails before creating output_dir.
+        let out_prefix = dir.path().join("prefix_out");
+        let prefix = vec![
+            OutputArtifact::new("sub", b"file".to_vec()),
+            OutputArtifact::new("sub/a.txt", b"nested".to_vec()),
+        ];
+        let err = save_output_artifacts(&prefix, &out_prefix).unwrap_err();
+        assert!(
+            err.contains("conflicts"),
+            "expected prefix conflict error, got: {err}"
+        );
+        assert!(
+            !out_prefix.exists(),
+            "output_dir must not be created on prefix conflict"
+        );
+
+        // 3. Checksum mismatch on a later artifact fails before writing earlier artifacts.
+        let out_bad = dir.path().join("bad_sha");
+        let mut tampered = OutputArtifact::new("bad.txt", b"tampered".to_vec());
+        tampered.sha256[0] ^= 0xff;
+        let mixed = vec![OutputArtifact::new("good.txt", b"valid".to_vec()), tampered];
+        let err = save_output_artifacts(&mixed, &out_bad).unwrap_err();
+        assert!(
+            err.contains("checksum"),
+            "expected checksum error, got: {err}"
+        );
+        assert!(
+            !out_bad.exists(),
+            "output_dir and earlier artifacts must not be written when a later checksum fails"
+        );
+
+        // 4. Linked output_dir (Unix symlink or Windows NTFS junction) is refused without
+        //    writing into outside.
+        let linked_out = dir.path().join("linked_out");
+        let link_created = {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(outside.path(), &linked_out).is_ok()
+            }
+            #[cfg(windows)]
+            {
+                let status = std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(&linked_out)
+                    .arg(outside.path())
+                    .status();
+                matches!(status, Ok(s) if s.success())
+            }
+        };
+        if link_created {
+            let valid = vec![OutputArtifact::new("ok.txt", b"hello".to_vec())];
+            let err = save_output_artifacts(&valid, &linked_out).unwrap_err();
+            assert!(
+                err.contains("symbolic link") || err.contains("reparse"),
+                "linked output_dir must be refused, got: {err}"
+            );
+            assert!(
+                !outside.path().join("ok.txt").exists(),
+                "must not write through linked output_dir"
+            );
+        }
     }
 }
