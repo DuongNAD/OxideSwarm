@@ -108,22 +108,50 @@ pub fn run_watch_check(workspace_root: &Path) -> ModeExecutionResult {
     res
 }
 
+const MAX_RUST_WALK_DEPTH: usize = 64;
+const MAX_RUST_FILES: usize = 50_000;
+const MAX_RUST_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
 fn count_rust_files(dir: &Path, file_count: &mut usize, line_count: &mut usize) {
+    count_rust_files_bounded(dir, 0, file_count, line_count);
+}
+
+fn count_rust_files_bounded(
+    dir: &Path,
+    depth: usize,
+    file_count: &mut usize,
+    line_count: &mut usize,
+) {
+    if depth > MAX_RUST_WALK_DEPTH || *file_count >= MAX_RUST_FILES {
+        return;
+    }
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
+            if *file_count >= MAX_RUST_FILES {
+                return;
+            }
             let path = entry.path();
-            if path.is_dir() {
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if rusty_grid_core::fs_safety::is_link_or_reparse(&meta) {
+                continue;
+            }
+            if meta.is_dir() {
                 if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                     if name == "target" || name.starts_with('.') {
                         continue;
                     }
                 }
-                count_rust_files(&path, file_count, line_count);
-            } else if path.is_file() {
+                count_rust_files_bounded(&path, depth + 1, file_count, line_count);
+            } else if meta.is_file() {
                 if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
                     if ext == "rs" {
                         *file_count += 1;
-                        if let Ok(content) = fs::read_to_string(&path) {
+                        if let Ok(content) = super::dev_launch::read_regular_string_bounded(
+                            &path,
+                            MAX_RUST_FILE_BYTES,
+                        ) {
                             *line_count += content.lines().count();
                         }
                     }
@@ -301,7 +329,10 @@ fn probe_cluster_health_with_bearer_and_fallbacks(
     } else {
         let mut from_cluster_file = None;
         let cluster_file = workspace_root.join(".dev_cluster.json");
-        if let Ok(content) = fs::read_to_string(&cluster_file) {
+        if let Ok(content) = super::dev_launch::read_regular_string_bounded(
+            &cluster_file,
+            super::dev_launch::MAX_DEV_TRACKING_BYTES,
+        ) {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&content) {
                 if let Some(p) = v.get("web_ui_port").and_then(|p| p.as_u64()) {
                     if let Ok(p_u16) = u16::try_from(p) {
@@ -479,7 +510,7 @@ fn write_cluster_tracking_files(
     spawned_pids: &[String],
     pid_start_times: &std::collections::BTreeMap<String, u64>,
 ) -> io::Result<()> {
-    fs::write(pid_file, spawned_pids.join("\n"))?;
+    super::dev_launch::write_regular_file_atomic(pid_file, spawned_pids.join("\n").as_bytes())?;
     let cluster_json = serde_json::json!({
         "master_pid": master_pid,
         "master_tcp": format!("127.0.0.1:{}", master_tcp_port),
@@ -491,14 +522,17 @@ fn write_cluster_tracking_files(
     });
     let json_str = serde_json::to_string_pretty(&cluster_json)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    fs::write(json_file, json_str)
+    super::dev_launch::write_regular_file_atomic(json_file, json_str.as_bytes())
 }
 
 fn read_bound_port(path: &Path, requested: u16) -> Option<u16> {
-    let port = fs::read_to_string(path)
-        .ok()
-        .and_then(|s| s.trim().parse::<u16>().ok())
-        .filter(|&p| p > 0)?;
+    let port = super::dev_launch::read_regular_string_bounded(
+        path,
+        super::dev_launch::MAX_DEV_TRACKING_BYTES,
+    )
+    .ok()
+    .and_then(|s| s.trim().parse::<u16>().ok())
+    .filter(|&p| p > 0)?;
     if requested == 0 || port == requested {
         Some(port)
     } else {
@@ -563,9 +597,20 @@ pub async fn launch_local_dev_cluster_with_ports(
         None
     } else {
         let home_dir = workspace_root.join(".dev_cluster_home");
-        let _ = fs::create_dir_all(&home_dir);
-        let _ = fs::write(home_dir.join("rusty-grid.toml"), "");
-        Some(home_dir)
+        let safe_home = match fs::symlink_metadata(&home_dir) {
+            Ok(meta) => !rusty_grid_core::fs_safety::is_link_or_reparse(&meta) && meta.is_dir(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => fs::create_dir_all(&home_dir).is_ok(),
+            Err(_) => false,
+        };
+        if safe_home {
+            let _ = super::dev_launch::write_regular_file_atomic(
+                &home_dir.join("rusty-grid.toml"),
+                b"",
+            );
+            Some(home_dir)
+        } else {
+            None
+        }
     };
 
     let bin_name = if cfg!(windows) {
@@ -1165,7 +1210,10 @@ pub async fn launch_local_dev_cluster_with_ports(
 }
 
 fn tracking_file_unix_secs(pid_file: &Path, json_file: &Path) -> Option<u64> {
-    if let Ok(content) = fs::read_to_string(json_file) {
+    if let Ok(content) = super::dev_launch::read_regular_string_bounded(
+        json_file,
+        super::dev_launch::MAX_DEV_TRACKING_BYTES,
+    ) {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
             if let Some(ts) = val.get("launched_at_unix").and_then(|v| v.as_u64()) {
                 if ts > 0 {
@@ -1341,7 +1389,7 @@ where
     if !pid_file.exists() && !json_file.exists() {
         let _ = fs::remove_file(&master_port_file);
         let _ = fs::remove_file(&dash_port_file);
-        let _ = fs::remove_dir_all(&isolated_home);
+        super::dev_launch::remove_dir_if_real(&isolated_home);
         res.success = true;
         res.exit_code = Some(0);
         res.stdout = "No running dev cluster tracking files found.".to_string();
@@ -1374,7 +1422,10 @@ where
         }
     };
 
-    if let Ok(content) = fs::read_to_string(&pid_file) {
+    if let Ok(content) = super::dev_launch::read_regular_string_bounded(
+        &pid_file,
+        super::dev_launch::MAX_DEV_TRACKING_BYTES,
+    ) {
         for line in content.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -1388,7 +1439,10 @@ where
         }
     }
 
-    if let Ok(content) = fs::read_to_string(&json_file) {
+    if let Ok(content) = super::dev_launch::read_regular_string_bounded(
+        &json_file,
+        super::dev_launch::MAX_DEV_TRACKING_BYTES,
+    ) {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
             if let Some(master_val) = val.get("master_pid") {
                 if let Some(master_u64) = master_val.as_u64() {
@@ -1502,7 +1556,7 @@ where
         let _ = fs::remove_file(&json_file);
         let _ = fs::remove_file(&master_port_file);
         let _ = fs::remove_file(&dash_port_file);
-        let _ = fs::remove_dir_all(&isolated_home);
+        super::dev_launch::remove_dir_if_real(&isolated_home);
     }
 
     res.stdout = format!(
@@ -1725,5 +1779,135 @@ mod tests {
         assert_eq!(read_bound_port(&port_file, 0), Some(45123));
         assert_eq!(read_bound_port(&port_file, 45123), Some(45123));
         assert_eq!(read_bound_port(&port_file, 45124), None);
+    }
+
+    #[test]
+    fn bug95_bounded_tracking_and_large_log_tail_work_cross_platform() {
+        use crate::mode_cli::dev_launch::{
+            with_master_log_tail, MAX_DEV_TRACKING_BYTES, MAX_MASTER_LOG_READ_BYTES,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let huge_port = dir.path().join("huge.port");
+        let huge_body = format!(
+            "8080\n{}",
+            " ".repeat((MAX_DEV_TRACKING_BYTES as usize) + 64)
+        );
+        std::fs::write(&huge_port, huge_body).unwrap();
+        assert_eq!(
+            read_bound_port(&huge_port, 0),
+            None,
+            "oversized port tracking file must be rejected"
+        );
+
+        let huge_log = dir.path().join("huge.log");
+        let mut log_bytes = vec![b'a'; (MAX_MASTER_LOG_READ_BYTES as usize) + 1024];
+        log_bytes.extend_from_slice(b"\nfinal-tail-sentinel-line\n");
+        std::fs::write(&huge_log, &log_bytes).unwrap();
+        let tail = with_master_log_tail("boot failed".into(), &huge_log);
+        assert!(
+            tail.contains("final-tail-sentinel-line"),
+            "large log tail must seek and keep the trailing lines: {tail}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bug95_dev_io_refuses_symlinks_fifo_and_bounds_rust_walk() {
+        use super::{
+            count_rust_files, stop_local_dev_cluster_with_signaller, write_cluster_tracking_files,
+        };
+        use crate::mode_cli::dev_launch::{master_log_stdio, with_master_log_tail};
+        use std::collections::BTreeMap;
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let decoy = outside.join("decoy.txt");
+        std::fs::write(&decoy, "8088\n").unwrap();
+
+        // 1. Symlinked port file must not be followed by read_bound_port.
+        let link_port = dir.path().join(".dev_cluster.master_port");
+        symlink(&decoy, &link_port).unwrap();
+        assert_eq!(
+            read_bound_port(&link_port, 0),
+            None,
+            "read_bound_port must refuse symlinked port file"
+        );
+
+        // 2. Symlinked log file must not be overwritten by master_log_stdio or read by with_master_log_tail.
+        let link_log = dir.path().join(".dev_cluster.master.log");
+        symlink(&decoy, &link_log).unwrap();
+        let _ = master_log_stdio(&link_log);
+        assert_eq!(
+            std::fs::read_to_string(&decoy).unwrap(),
+            "8088\n",
+            "master_log_stdio must not truncate/overwrite symlink target"
+        );
+        let msg = with_master_log_tail("boot failed".into(), &link_log);
+        assert!(
+            !msg.contains("8088"),
+            "with_master_log_tail must not read symlink target: {msg}"
+        );
+
+        // 3. write_cluster_tracking_files must refuse symlinked pid/json targets.
+        let link_pid = dir.path().join(".dev_cluster.pids");
+        let real_json = dir.path().join(".dev_cluster.json");
+        symlink(&decoy, &link_pid).unwrap();
+        assert!(
+            write_cluster_tracking_files(
+                &link_pid,
+                &real_json,
+                1,
+                8080,
+                8081,
+                &[],
+                &BTreeMap::new()
+            )
+            .is_err(),
+            "write_cluster_tracking_files must refuse symlinked pid file"
+        );
+        assert_eq!(std::fs::read_to_string(&decoy).unwrap(), "8088\n");
+
+        // 4. FIFO at port/log paths must not hang.
+        let fifo_port = dir.path().join("fifo.port");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_port)
+            .status()
+            .expect("mkfifo");
+        assert!(status.success());
+        assert_eq!(read_bound_port(&fifo_port, 0), None);
+        let fifo_msg = with_master_log_tail("boot failed".into(), &fifo_port);
+        assert!(fifo_msg.contains("could not read"), "{fifo_msg}");
+
+        // 5. stop_local_dev_cluster must not delete contents of a symlinked .dev_cluster_home.
+        let ws = dir.path().join("ws");
+        std::fs::create_dir(&ws).unwrap();
+        symlink(&outside, ws.join(".dev_cluster_home")).unwrap();
+        let _ = stop_local_dev_cluster_with_signaller(&ws, |_, _| false).await;
+        assert!(
+            decoy.exists(),
+            "stop_local_dev_cluster must not delete outside target via symlinked .dev_cluster_home"
+        );
+
+        // 6. count_rust_files must skip symlinked dirs/files (avoiding cycles) and FIFOs.
+        let walk_ws = dir.path().join("walk_ws");
+        std::fs::create_dir(&walk_ws).unwrap();
+        std::fs::write(walk_ws.join("real.rs"), "fn main() {}\n").unwrap();
+        let outside_rs = outside.join("secret.rs");
+        std::fs::write(&outside_rs, "fn secret() {}\nfn extra() {}\n").unwrap();
+        symlink(&outside_rs, walk_ws.join("linked.rs")).unwrap();
+        symlink(&walk_ws, walk_ws.join("loop_dir")).unwrap();
+        let fifo_rs = walk_ws.join("pipe.rs");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo_rs)
+            .status()
+            .expect("mkfifo")
+            .success());
+        let (mut files, mut lines) = (0usize, 0usize);
+        count_rust_files(&walk_ws, &mut files, &mut lines);
+        assert_eq!(files, 1, "only real.rs must be counted");
+        assert_eq!(lines, 1, "only real.rs lines must be counted");
     }
 }
