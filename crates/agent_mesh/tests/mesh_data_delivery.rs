@@ -22,6 +22,12 @@ use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+/// Generous per-ACK timeout for loopback delivery tests (`TEST-124`), matching the 60 s
+/// CI slack already used by `next_envelope` and the flow-control/backpressure tests below
+/// so transient Windows CI disk/CPU bursts do not fail healthy deliveries at 3-5 s.
+const TEST_ACK_TIMEOUT_MS: u64 = 60_000;
+const TEST_ACK_TIMEOUT_MS_STR: &str = "60000";
+
 struct ChildGuard {
     child: Child,
 }
@@ -49,7 +55,7 @@ async fn wait_for_node_registered(http_base: &str, node_id: &str) {
         .no_proxy()
         .build()
         .expect("reqwest client");
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if let Ok(resp) = client.get(format!("{http_base}/api/nodes")).send().await {
             if let Ok(nodes) = resp.json::<Vec<serde_json::Value>>().await {
@@ -139,7 +145,7 @@ fn spawn_hub_process() -> (ChildGuard, u16, String, String) {
     let stdout = child.stdout.take().expect("hub stdout");
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let ws_url = loop {
         assert!(
             Instant::now() < deadline,
@@ -300,7 +306,7 @@ async fn test_data_cli_missing_target_exits_nonzero_and_happy_path_persists_to_i
             "--payload",
             payload,
             "--timeout-ms",
-            "5000",
+            TEST_ACK_TIMEOUT_MS_STR,
         ])
         .output()
         .expect("run agent-mesh data");
@@ -340,7 +346,7 @@ async fn test_data_cli_missing_target_exits_nonzero_and_happy_path_persists_to_i
     raw_sender.send_envelope(bad_env).await.unwrap();
     // Use send_data_payload_with_ack next to ensure consumer processed everything in order
     let empty_receipt = raw_sender
-        .send_data_payload_with_ack("cli-consumer", b"", Some(5000))
+        .send_data_payload_with_ack("cli-consumer", b"", Some(TEST_ACK_TIMEOUT_MS))
         .await
         .expect("empty payload should succeed");
     assert_eq!(empty_receipt.sha256, compute_sha256(b""));
@@ -351,7 +357,7 @@ async fn test_data_cli_missing_target_exits_nonzero_and_happy_path_persists_to_i
         .map(|i| (i % 256) as u8)
         .collect();
     let multi_receipt = raw_sender
-        .send_data_payload_with_ack("cli-consumer", &multi_bytes, Some(10000))
+        .send_data_payload_with_ack("cli-consumer", &multi_bytes, Some(TEST_ACK_TIMEOUT_MS))
         .await
         .expect("multi-chunk payload should succeed");
     assert_eq!(multi_receipt.total_chunks, 2);
@@ -440,7 +446,7 @@ async fn test_readonly_inbox_dir_emits_nack_and_exits_nonzero() {
             "--payload",
             "cannot-write",
             "--timeout-ms",
-            "5000",
+            TEST_ACK_TIMEOUT_MS_STR,
         ])
         .output()
         .expect("run agent-mesh data");
@@ -477,7 +483,7 @@ async fn test_bounded_received_payloads_and_honest_api_telemetry() {
         let mut buf = vec![b'A' + (i % 26); 128];
         buf[0] = i;
         let receipt = sender
-            .send_data_payload_with_ack("burst-receiver", &buf, Some(3000))
+            .send_data_payload_with_ack("burst-receiver", &buf, Some(TEST_ACK_TIMEOUT_MS))
             .await
             .expect("burst send with ack");
         assert_eq!(receipt.total_chunks, 1);
@@ -562,7 +568,12 @@ async fn test_corrupt_checksum_nack_and_binary_bytes_e2e() {
     // Arbitrary binary bytes including NUL, high-bit, 0xFF.
     let raw_binary: Vec<u8> = (0..=255u8).collect();
     let receipt = sender
-        .send_data_payload_chunked_with_ack("bin-consumer", &raw_binary, 100, Some(5000))
+        .send_data_payload_chunked_with_ack(
+            "bin-consumer",
+            &raw_binary,
+            100,
+            Some(TEST_ACK_TIMEOUT_MS),
+        )
         .await
         .expect("chunked binary delivery must succeed");
     assert_eq!(receipt.total_chunks, 3);
@@ -625,7 +636,7 @@ async fn test_corrupt_checksum_nack_and_binary_bytes_e2e() {
 
     // Synchronize with a valid send afterwards
     let follow = sender
-        .send_data_payload_with_ack("bin-consumer", b"sync", Some(5000))
+        .send_data_payload_with_ack("bin-consumer", b"sync", Some(TEST_ACK_TIMEOUT_MS))
         .await
         .expect("follow-up must succeed");
     assert_eq!(follow.status, "data_received_verified");
@@ -683,7 +694,7 @@ async fn test_data_cli_payload_file_binary_stdin_and_multichunk() {
             "--payload-file",
             bin_path.to_str().unwrap(),
             "--timeout-ms",
-            "5000",
+            TEST_ACK_TIMEOUT_MS_STR,
         ])
         .output()
         .expect("run agent-mesh data --payload-file binary");
@@ -720,7 +731,7 @@ async fn test_data_cli_payload_file_binary_stdin_and_multichunk() {
             "--payload-file",
             multi_path.to_str().unwrap(),
             "--timeout-ms",
-            "15000",
+            TEST_ACK_TIMEOUT_MS_STR,
         ])
         .output()
         .expect("run agent-mesh data --payload-file >1MiB");
@@ -752,7 +763,7 @@ async fn test_data_cli_payload_file_binary_stdin_and_multichunk() {
             "--payload-file",
             "-",
             "--timeout-ms",
-            "5000",
+            TEST_ACK_TIMEOUT_MS_STR,
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
