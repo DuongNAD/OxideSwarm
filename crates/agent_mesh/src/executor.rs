@@ -42,6 +42,53 @@ fn cap_output_text(mut text: String, max_bytes: usize) -> String {
 /// How long to wait for the output readers to finish once a timed-out process tree is dead.
 const READER_DRAIN_GRACE: Duration = Duration::from_secs(1);
 
+/// Maximum time to wait for `taskkill.exe /F /T` during Windows timeout cleanup before falling
+/// back to verified-identity descendant termination and direct leader kill (`BUG-85`).
+#[cfg(target_os = "windows")]
+const WINDOWS_TASKKILL_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DescendantSnapshot {
+    pid: sysinfo::Pid,
+    start_time: u64,
+    parent: Option<sysinfo::Pid>,
+}
+
+/// Confirms a live process still matches the pre-kill descendant snapshot before calling `kill()`,
+/// preventing collateral kills when the OS recycles a PID between `killpg`/`taskkill` and the
+/// fallback sweep (`BUG-85`).
+fn descendant_identity_matches(
+    expected_start_time: u64,
+    expected_parent: Option<sysinfo::Pid>,
+    actual_start_time: u64,
+    actual_parent: Option<sysinfo::Pid>,
+) -> bool {
+    if expected_start_time != 0 {
+        actual_start_time == expected_start_time
+    } else {
+        actual_start_time == 0 && expected_parent.is_some() && actual_parent == expected_parent
+    }
+}
+
+/// Resolves a Windows system executable (`cmd.exe`, `taskkill.exe`) under `%SystemRoot%\System32`
+/// so relative `cwd`/`PATH` entries cannot hijack shell or cleanup spawns (`BUG-85`).
+#[cfg(target_os = "windows")]
+fn resolve_windows_system_exe(exe_name: &str) -> std::path::PathBuf {
+    for var in ["SystemRoot", "WINDIR"] {
+        if let Some(root) = std::env::var_os(var) {
+            if !root.is_empty() {
+                let candidate = std::path::PathBuf::from(root)
+                    .join("System32")
+                    .join(exe_name);
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+    }
+    std::path::PathBuf::from(exe_name)
+}
+
 #[derive(Debug, Clone)]
 pub struct CommandExecutionResult {
     pub exit_code: i32,
@@ -429,13 +476,17 @@ impl CommandExecutor {
         #[cfg(target_os = "windows")]
         {
             // No process groups here: taskkill /F /T takes the leader and its children, but the PID
-            // is only valid while the leader is unreaped (`live_leader`).
+            // is only valid while the leader is unreaped (`live_leader`). Resolve from System32 and
+            // bound execution so a stalled taskkill cannot wedge timeout cleanup (`BUG-85`).
             let _ = process_group_id;
             if let Some(pid) = live_leader {
-                let _ = Command::new("taskkill")
-                    .args(["/F", "/T", "/PID", &pid.to_string()])
-                    .output()
-                    .await;
+                let mut tk = Command::new(resolve_windows_system_exe("taskkill.exe"));
+                tk.args(["/F", "/T", "/PID", &pid.to_string()])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .kill_on_drop(true);
+                let _ = tokio::time::timeout(WINDOWS_TASKKILL_TIMEOUT, tk.status()).await;
             }
         }
 
@@ -447,9 +498,16 @@ impl CommandExecutor {
         if !escaped.is_empty() {
             let mut sys = System::new();
             sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
-            for pid in escaped {
-                if let Some(proc) = sys.process(pid) {
-                    let _ = proc.kill();
+            for snap in escaped {
+                if let Some(proc) = sys.process(snap.pid) {
+                    if descendant_identity_matches(
+                        snap.start_time,
+                        snap.parent,
+                        proc.start_time(),
+                        proc.parent(),
+                    ) {
+                        let _ = proc.kill();
+                    }
                 }
             }
         }
@@ -461,17 +519,21 @@ impl CommandExecutor {
 
     /// Every transitive child of `root`, from a fresh process snapshot. Only call this while
     /// `root` is a live (unreaped) child of ours, so the PID cannot belong to someone else.
-    fn collect_descendants(root: u32) -> Vec<sysinfo::Pid> {
+    fn collect_descendants(root: u32) -> Vec<DescendantSnapshot> {
         let mut sys = System::new();
         sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
 
-        let mut found = Vec::new();
+        let mut found: Vec<DescendantSnapshot> = Vec::new();
         let mut queue = vec![sysinfo::Pid::from(root as usize)];
 
         while let Some(parent) = queue.pop() {
             for (&p, proc) in sys.processes() {
-                if proc.parent() == Some(parent) && !found.contains(&p) {
-                    found.push(p);
+                if proc.parent() == Some(parent) && !found.iter().any(|d| d.pid == p) {
+                    found.push(DescendantSnapshot {
+                        pid: p,
+                        start_time: proc.start_time(),
+                        parent: proc.parent(),
+                    });
                     queue.push(p);
                 }
             }
@@ -483,8 +545,12 @@ impl CommandExecutor {
     fn create_shell_command(cmd_str: &str) -> Command {
         #[cfg(target_os = "windows")]
         {
-            let mut c = Command::new("cmd.exe");
-            c.args(["/C", cmd_str]);
+            // Pass `/D /S /C "<cmd_str>"` via `raw_arg` so Rust's MSVCRT argument escaping never
+            // injects literal backslashes before quotes inside `cmd_str`, `/D` disables AutoRun
+            // registry hooks, and `/S` strips only the outer quote wrapper verbatim (`BUG-85`).
+            let mut c = Command::new(resolve_windows_system_exe("cmd.exe"));
+            c.args(["/D", "/S", "/C"]);
+            c.raw_arg(format!("\"{cmd_str}\""));
             c
         }
 
@@ -909,5 +975,82 @@ mod tests {
         .await;
         assert_eq!(max_to.status, "success", "{:?}", max_to);
         assert!(max_to.stdout.contains("ok_max_timeout"));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn test_bug85_windows_shell_exec_preserves_quotes_and_quoted_executable() {
+        let res = CommandExecutor::execute(
+            "shell_exec",
+            &serde_json::json!({ "cmd": r#"echo "hello world""# }),
+            Some(5000),
+        )
+        .await;
+        assert_eq!(res.status, "success", "{res:?}");
+        assert_eq!(
+            res.stdout.trim(),
+            r#""hello world""#,
+            "cmd.exe /C must not inject MSVCRT backslashes before quotes: {:?}",
+            res.stdout
+        );
+
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let cmd_exe = std::path::PathBuf::from(sys_root)
+            .join("System32")
+            .join("cmd.exe");
+        let quoted_cmd = format!(r#""{}" /D /C echo quoted_exe_ok"#, cmd_exe.display());
+        let res2 = CommandExecutor::execute(
+            "shell_exec",
+            &serde_json::json!({ "cmd": quoted_cmd }),
+            Some(5000),
+        )
+        .await;
+        assert_eq!(res2.status, "success", "{res2:?}");
+        assert_eq!(res2.exit_code, 0, "{res2:?}");
+        assert_eq!(res2.stdout.trim(), "quoted_exe_ok", "{res2:?}");
+
+        let res3 = CommandExecutor::execute(
+            "shell_exec",
+            &serde_json::json!({ "cmd": r"echo C:\trailing\slash\" }),
+            Some(5000),
+        )
+        .await;
+        assert_eq!(res3.status, "success", "{res3:?}");
+        assert_eq!(res3.stdout.trim(), r"C:\trailing\slash\", "{res3:?}");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_bug85_windows_system32_exe_resolution() {
+        for exe in ["cmd.exe", "taskkill.exe"] {
+            let resolved = resolve_windows_system_exe(exe);
+            assert!(
+                resolved.is_absolute() && resolved.is_file(),
+                "{exe} should resolve to an existing System32 executable: {resolved:?}"
+            );
+            assert!(
+                resolved
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .ends_with(&format!(r"\system32\{exe}")),
+                "unexpected path for {exe}: {resolved:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_bug85_descendant_identity_guards_against_pid_reuse() {
+        let p1 = Some(sysinfo::Pid::from(100));
+        let p2 = Some(sysinfo::Pid::from(200));
+        // Matching non-zero start_time passes even after reparenting (e.g. setsid / orphan).
+        assert!(descendant_identity_matches(12345, p1, 12345, p2));
+        // Recycled PID with a different start_time must NOT be killed.
+        assert!(!descendant_identity_matches(12345, p1, 12346, p1));
+        assert!(!descendant_identity_matches(12345, p1, 0, p1));
+        // Zero start_time fallback requires matching non-None parent and zero start_time.
+        assert!(descendant_identity_matches(0, p1, 0, p1));
+        assert!(!descendant_identity_matches(0, p1, 0, p2));
+        assert!(!descendant_identity_matches(0, None, 0, None));
+        assert!(!descendant_identity_matches(0, p1, 99, p1));
     }
 }
