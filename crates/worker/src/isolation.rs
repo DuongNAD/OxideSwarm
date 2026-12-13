@@ -563,16 +563,32 @@ fn policy_path_starts_with(child: &Path, parent: &Path) -> bool {
     }
 }
 
+/// Rebuilds `path` without trailing path separators or redundant `.` (`CurDir`) components so
+/// `std::fs::symlink_metadata` (POSIX `lstat` / Win32 `GetFileAttributesW`) inspects the link
+/// entry itself rather than dereferencing through trailing `/` or `/.`, and so `Path::ancestors()`
+/// does not skip a link leaf masked by `/.`.
+pub(super) fn strip_trailing_sep_and_curdir(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir if !out.as_os_str().is_empty() => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 fn is_symlink_or_reparse(path: &Path) -> bool {
+    let clean = strip_trailing_sep_and_curdir(path);
     #[cfg(windows)]
     {
-        std::fs::symlink_metadata(path)
-            .map(|m| m.file_type().is_symlink() || windows::is_reparse_point(path))
+        std::fs::symlink_metadata(&clean)
+            .map(|m| m.file_type().is_symlink() || windows::is_reparse_point(&clean))
             .unwrap_or(false)
     }
     #[cfg(not(windows))]
     {
-        std::fs::symlink_metadata(path)
+        std::fs::symlink_metadata(&clean)
             .map(|m| m.file_type().is_symlink())
             .unwrap_or(false)
     }
@@ -775,13 +791,14 @@ pub fn validate_extra_read_only_dirs(
                 raw_dir.display()
             ));
         }
-        let meta = std::fs::symlink_metadata(raw_dir).map_err(|e| {
+        let clean_raw = strip_trailing_sep_and_curdir(raw_dir);
+        let meta = std::fs::symlink_metadata(&clean_raw).map_err(|e| {
             format!(
                 "refusing --isolation-read-dir '{}': directory is inaccessible ({e})",
                 raw_dir.display()
             )
         })?;
-        if is_symlink_or_reparse(raw_dir) {
+        if is_symlink_or_reparse(&clean_raw) {
             return Err(format!(
                 "refusing --isolation-read-dir '{}': symlinks and NTFS junctions are not allowed",
                 raw_dir.display()
@@ -795,7 +812,7 @@ pub fn validate_extra_read_only_dirs(
         }
 
         if !host.user_home.as_os_str().is_empty() {
-            for anc in raw_dir.ancestors().skip(1) {
+            for anc in clean_raw.ancestors().skip(1) {
                 if anc.as_os_str().is_empty() || anc.parent().is_none() {
                     break;
                 }
@@ -913,7 +930,8 @@ fn canonical(p: &Path) -> PathBuf {
 #[cfg(any(target_os = "macos", target_os = "linux", all(test, unix)))]
 fn validate_jail_dirs(jail: &Jail<'_>) -> Result<(), String> {
     let check_real_dir = |label: &str, p: &Path| -> Result<PathBuf, String> {
-        let meta = std::fs::symlink_metadata(p)
+        let clean = strip_trailing_sep_and_curdir(p);
+        let meta = std::fs::symlink_metadata(&clean)
             .map_err(|e| format!("cannot inspect {label} '{}': {e}", p.display()))?;
         if meta.file_type().is_symlink() || !meta.is_dir() {
             return Err(format!(
@@ -921,7 +939,8 @@ fn validate_jail_dirs(jail: &Jail<'_>) -> Result<(), String> {
                 p.display()
             ));
         }
-        p.canonicalize()
+        clean
+            .canonicalize()
             .map_err(|e| format!("cannot canonicalize {label} '{}': {e}", p.display()))
     };
 
@@ -3623,5 +3642,233 @@ mod tests {
         ))
         .expect_err("escaped workspace tmp must fail");
         assert!(err_ws_tmp.contains("canonicalized to"), "{err_ws_tmp}");
+    }
+
+    #[test]
+    fn test_bug82_strip_trailing_sep_and_curdir_normalizes_link_paths() {
+        assert_eq!(strip_trailing_sep_and_curdir(Path::new("")), PathBuf::new());
+        assert_eq!(
+            strip_trailing_sep_and_curdir(Path::new(".")),
+            PathBuf::from(".")
+        );
+        assert_eq!(
+            strip_trailing_sep_and_curdir(Path::new("/")),
+            PathBuf::from("/")
+        );
+        assert_eq!(
+            strip_trailing_sep_and_curdir(Path::new("/tmp/foo/link/")),
+            PathBuf::from("/tmp/foo/link")
+        );
+        assert_eq!(
+            strip_trailing_sep_and_curdir(Path::new("/tmp/foo/link/.")),
+            PathBuf::from("/tmp/foo/link")
+        );
+        assert_eq!(
+            strip_trailing_sep_and_curdir(Path::new("/tmp/foo/link/././")),
+            PathBuf::from("/tmp/foo/link")
+        );
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                strip_trailing_sep_and_curdir(Path::new(r"C:\")),
+                PathBuf::from(r"C:\")
+            );
+            assert_eq!(
+                strip_trailing_sep_and_curdir(Path::new(r"C:\tmp\junc\")),
+                PathBuf::from(r"C:\tmp\junc")
+            );
+            assert_eq!(
+                strip_trailing_sep_and_curdir(Path::new(r"C:\tmp\junc\.")),
+                PathBuf::from(r"C:\tmp\junc")
+            );
+            assert_eq!(
+                strip_trailing_sep_and_curdir(Path::new(r"C:\tmp\junc\.\")),
+                PathBuf::from(r"C:\tmp\junc")
+            );
+            assert_eq!(
+                strip_trailing_sep_and_curdir(Path::new(r"\\?\C:\tmp\junc\")),
+                PathBuf::from(r"\\?\C:\tmp\junc")
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_bug82_windows_reparse_and_extra_read_dir_reject_trailing_dot_and_sep() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = windows::normalize_win_path(dir.path());
+        let home = root.join("home");
+        let target_dir = root.join("real_runtime");
+        let target_sub = target_dir.join("v1");
+        std::fs::create_dir_all(&home).expect("create home");
+        std::fs::create_dir_all(&target_sub).expect("create target_sub");
+
+        let host = HostDirs::from_home(home.clone(), None, None);
+
+        // Plain directory with trailing separator or `.` remains allowed.
+        let plain_trailing = PathBuf::from(format!("{}\\", target_sub.display()));
+        let plain_dot = PathBuf::from(format!("{}\\.", target_sub.display()));
+        assert!(!windows::is_reparse_point(&plain_trailing));
+        assert!(!windows::is_reparse_point(&plain_dot));
+        validate_extra_read_only_dirs(&[plain_trailing, plain_dot], &host, None, None, &[])
+            .expect("plain runtime dir with trailing sep/dot should remain valid");
+
+        // NTFS directory junction outside home.
+        let junc = root.join("junc_runtime");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junc)
+            .arg(&target_sub)
+            .status()
+            .expect("mklink /J outside home");
+        assert!(status.success(), "mklink /J failed: {status:?}");
+
+        for variant in [
+            PathBuf::from(format!("{}\\", junc.display())),
+            PathBuf::from(format!("{}\\.", junc.display())),
+            PathBuf::from(format!("{}\\.\\", junc.display())),
+            PathBuf::from(format!("{}/.", junc.display())),
+            PathBuf::from(format!(r"\\?\{}\", junc.display())),
+        ] {
+            assert!(
+                windows::is_reparse_point(&variant),
+                "windows::is_reparse_point must flag junction variant '{}'",
+                variant.display()
+            );
+            assert!(
+                is_symlink_or_reparse(&variant),
+                "is_symlink_or_reparse must flag junction variant '{}'",
+                variant.display()
+            );
+            let err = validate_extra_read_only_dirs(
+                std::slice::from_ref(&variant),
+                &host,
+                None,
+                None,
+                &[],
+            )
+            .expect_err(&format!(
+                "validate_extra_read_only_dirs must reject junction variant '{}'",
+                variant.display()
+            ));
+            assert!(
+                err.contains("symlinks") || err.contains("junction"),
+                "unexpected error for '{}': {err}",
+                variant.display()
+            );
+        }
+
+        // NTFS directory junction inside user_home, both leaf and parent with trailing `\.`.
+        let home_junc = home.join("pyenv_junc");
+        let status2 = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&home_junc)
+            .arg(&target_dir)
+            .status()
+            .expect("mklink /J inside home");
+        assert!(
+            status2.success(),
+            "mklink /J inside home failed: {status2:?}"
+        );
+
+        let home_junc_dot = PathBuf::from(format!("{}\\.", home_junc.display()));
+        let err_home_leaf = validate_extra_read_only_dirs(&[home_junc_dot], &host, None, None, &[])
+            .expect_err("junction inside home with trailing dot must be refused");
+        assert!(
+            err_home_leaf.contains("symlinks") || err_home_leaf.contains("junction"),
+            "{err_home_leaf}"
+        );
+
+        let home_junc_sub_dot = PathBuf::from(format!("{}\\v1\\.", home_junc.display()));
+        let err_home_anc =
+            validate_extra_read_only_dirs(&[home_junc_sub_dot], &host, None, None, &[])
+                .expect_err("child under home junction with trailing dot must be refused");
+        assert!(
+            err_home_anc.contains("symlink") || err_home_anc.contains("junction"),
+            "{err_home_anc}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_bug82_unix_symlink_guards_reject_trailing_slash_and_dot() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().canonicalize().expect("canonicalize tempdir");
+        let home = root.join("home");
+        let target_dir = root.join("real_runtime");
+        let target_sub = target_dir.join("v1");
+        std::fs::create_dir_all(&home).expect("create home");
+        std::fs::create_dir_all(&target_sub).expect("create target_sub");
+
+        let host = HostDirs::from_home(home.clone(), None, None);
+
+        // Plain directory with trailing slash or `/.` remains allowed.
+        let plain_slash = PathBuf::from(format!("{}/", target_sub.display()));
+        let plain_dot = PathBuf::from(format!("{}/.", target_sub.display()));
+        assert!(!is_symlink_or_reparse(&plain_slash));
+        assert!(!is_symlink_or_reparse(&plain_dot));
+        validate_extra_read_only_dirs(&[plain_slash, plain_dot], &host, None, None, &[])
+            .expect("plain runtime dir with trailing slash/dot should remain valid");
+
+        let link = root.join("link_runtime");
+        std::os::unix::fs::symlink(&target_sub, &link).expect("symlink runtime");
+        for variant in [
+            PathBuf::from(format!("{}/", link.display())),
+            PathBuf::from(format!("{}/.", link.display())),
+            PathBuf::from(format!("{}/./", link.display())),
+        ] {
+            assert!(
+                is_symlink_or_reparse(&variant),
+                "is_symlink_or_reparse must flag symlink variant '{}'",
+                variant.display()
+            );
+            let err = validate_extra_read_only_dirs(
+                std::slice::from_ref(&variant),
+                &host,
+                None,
+                None,
+                &[],
+            )
+            .expect_err(&format!(
+                "validate_extra_read_only_dirs must reject symlink variant '{}'",
+                variant.display()
+            ));
+            assert!(
+                err.contains("symlinks") || err.contains("junction"),
+                "unexpected error for '{}': {err}",
+                variant.display()
+            );
+        }
+
+        // Symlink inside home with trailing slash/dot.
+        let home_link = home.join("pyenv_link");
+        std::os::unix::fs::symlink(&target_dir, &home_link).expect("symlink in home");
+        let home_link_dot = PathBuf::from(format!("{}/.", home_link.display()));
+        assert!(validate_extra_read_only_dirs(&[home_link_dot], &host, None, None, &[]).is_err());
+
+        // `validate_jail_dirs` must also refuse symlinked sandbox_dir with trailing `/` or `/.`.
+        let sb_base = root.join("sandboxes");
+        std::fs::create_dir_all(&sb_base).expect("create sandboxes");
+        let sym_sb = sb_base.join("sym-task");
+        std::os::unix::fs::symlink(&target_dir, &sym_sb).expect("symlink sandbox");
+        for variant in [
+            PathBuf::from(format!("{}/", sym_sb.display())),
+            PathBuf::from(format!("{}/.", sym_sb.display())),
+        ] {
+            let jail = Jail {
+                level: IsolationLevel::Fs,
+                host: &host,
+                protected_files: &[],
+                sandbox_base: &sb_base,
+                sandbox_dir: &variant,
+                extra_writable_dir: None,
+                workspace_root: None,
+            };
+            let err = validate_jail_dirs(&jail).expect_err(&format!(
+                "validate_jail_dirs must reject symlink variant '{}'",
+                variant.display()
+            ));
+            assert!(err.contains("not a real directory"), "{err}");
+        }
     }
 }

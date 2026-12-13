@@ -159,9 +159,11 @@ pub fn worker_profile_prefix(sandbox_base: &Path) -> String {
 }
 
 /// Returns `true` if `path` itself is a symlink or NTFS junction (`FILE_ATTRIBUTE_REPARSE_POINT`).
-/// Uses `symlink_metadata` so it never follows the reparse target.
+/// Strips trailing separators and redundant `.` components before calling `symlink_metadata` so
+/// it never follows the reparse target.
 pub fn is_reparse_point(path: &Path) -> bool {
-    std::fs::symlink_metadata(path)
+    let clean = crate::isolation::strip_trailing_sep_and_curdir(path);
+    std::fs::symlink_metadata(&clean)
         .map(|m| (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
         .unwrap_or(false)
 }
