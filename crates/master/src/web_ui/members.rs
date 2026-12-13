@@ -571,4 +571,253 @@ mod tests {
         assert!(normalize_fingerprint("short").is_err());
         assert!(normalize_fingerprint("zzzz123456789012").is_err());
     }
+
+    #[test]
+    fn ma3_members_dto_parsing_and_helpers_reject_unknown_fields_and_invalid_values() {
+        // Strict `deny_unknown_fields` and type checks on all three dashboard JSON DTOs.
+        assert!(serde_json::from_str::<ApproveMemberPayload>(
+            r#"{"pairing_code":"123456","extra":true}"#
+        )
+        .is_err());
+        assert!(serde_json::from_str::<ApproveMemberPayload>(r#"{}"#).is_err());
+        assert!(
+            serde_json::from_str::<RenameMemberPayload>(r#"{"name":"node-1","unexpected":1}"#)
+                .is_err()
+        );
+        assert!(serde_json::from_str::<RenameMemberPayload>(r#"{}"#).is_err());
+        assert!(serde_json::from_str::<CreateInvitePayload>(r#"{"unknown_key":1}"#).is_err());
+        assert!(
+            serde_json::from_str::<CreateInvitePayload>(r#"{"roles":["superadmin"]}"#).is_err()
+        );
+        assert!(serde_json::from_str::<CreateInvitePayload>(r#"{"max_uses":"two"}"#).is_err());
+
+        // `field_ok` length and whitespace bounds.
+        assert!(!field_ok(""));
+        assert!(!field_ok("127.0.0.1 50051"));
+        assert!(!field_ok("127.0.0.1\t:50051"));
+        assert!(!field_ok("127.0.0.1\n:50051"));
+        assert!(field_ok(&"a".repeat(MAX_FIELD_LEN)));
+        assert!(!field_ok(&"a".repeat(MAX_FIELD_LEN + 1)));
+
+        // `resolve_invite_master_addr` overrides and fallback formatting.
+        let v4_addr: SocketAddr = "192.0.2.10:50051".parse().unwrap();
+        let v6_addr: SocketAddr = "[2001:db8::1]:50051".parse().unwrap();
+        let unspec: SocketAddr = "0.0.0.0:50051".parse().unwrap();
+        assert_eq!(
+            resolve_invite_master_addr(v4_addr, Some("  grid.example:50051  ")).unwrap(),
+            Some("grid.example:50051".to_string())
+        );
+        assert!(resolve_invite_master_addr(v4_addr, Some("bad host:50051")).is_err());
+        assert!(resolve_invite_master_addr(v4_addr, Some(&"x".repeat(MAX_FIELD_LEN + 1))).is_err());
+        assert_eq!(
+            resolve_invite_master_addr(v4_addr, Some("   ")).unwrap(),
+            Some("192.0.2.10:50051".to_string())
+        );
+        assert_eq!(
+            resolve_invite_master_addr(v6_addr, None).unwrap(),
+            Some("[2001:db8::1]:50051".to_string())
+        );
+        let fallback = resolve_invite_master_addr(unspec, None).unwrap().unwrap();
+        assert!(fallback.ends_with(":50051"), "fallback={fallback}");
+        assert!(!fallback.starts_with("0.0.0.0:"), "fallback={fallback}");
+
+        // `map_member_store_error` status mapping.
+        assert_eq!(
+            map_member_store_error(
+                GridError::Config("no pending enrollment".into()),
+                "no pending"
+            )
+            .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            map_member_store_error(
+                GridError::Config("invalid pairing code".into()),
+                "no pending"
+            )
+            .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            map_member_store_error(GridError::Storage("disk offline".into()), "no pending")
+                .status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+
+    #[tokio::test]
+    async fn ma3_api_create_invite_rejects_bad_content_type_json_auth_mode_roles_and_addrs() {
+        use std::sync::Arc;
+
+        let make_state = |auth_mode: crate::server::AuthMode| {
+            let mut state = super::super::create_web_ui_state(
+                crate::registry::WorkerRegistry::new(),
+                crate::queue::TaskQueue::new(),
+                Arc::new(tokio::sync::Notify::new()),
+                None,
+                None,
+            );
+            state.auth_ctx.auth_mode = auth_mode;
+            state
+        };
+
+        let members_state = make_state(crate::server::AuthMode::Members);
+
+        // 1. Non-empty body without `Content-Type: application/json` -> 400.
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_TYPE, "text/plain".parse().unwrap());
+        let resp = api_create_invite(
+            State(members_state.clone()),
+            None,
+            headers,
+            Bytes::from_static(br#"{"max_uses":1}"#),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Unknown JSON field with valid Content-Type + charset -> 400.
+        let mut json_headers = HeaderMap::new();
+        json_headers.insert(
+            header::CONTENT_TYPE,
+            "application/json; charset=utf-8".parse().unwrap(),
+        );
+        let resp = api_create_invite(
+            State(members_state.clone()),
+            None,
+            json_headers.clone(),
+            Bytes::from_static(br#"{"bogus":true}"#),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Empty roles array -> 400.
+        let resp = api_create_invite(
+            State(members_state.clone()),
+            None,
+            json_headers.clone(),
+            Bytes::from_static(br#"{"roles":[]}"#),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // 4. Invalid master_addr containing whitespace -> 400.
+        let resp = api_create_invite(
+            State(members_state),
+            None,
+            json_headers,
+            Bytes::from_static(br#"{"master_addr":"bad host:50051"}"#),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // 5. Invalid p2p_ticket on state -> 400.
+        let mut bad_ticket_state = make_state(crate::server::AuthMode::Members);
+        bad_ticket_state.p2p_ticket = Some("ticket with space".to_string());
+        let resp = api_create_invite(
+            State(bad_ticket_state),
+            None,
+            HeaderMap::new(),
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // 6. `--auth secret` rejects invite creation -> 400.
+        let secret_state = make_state(crate::server::AuthMode::Secret);
+        let resp =
+            api_create_invite(State(secret_state), None, HeaderMap::new(), Bytes::new()).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn ma3_api_approve_and_rename_reject_bad_json_codes_fingerprints_and_missing_targets() {
+        use axum::extract::FromRequest;
+        use std::sync::Arc;
+
+        let state = super::super::create_web_ui_state(
+            crate::registry::WorkerRegistry::new(),
+            crate::queue::TaskQueue::new(),
+            Arc::new(tokio::sync::Notify::new()),
+            None,
+            None,
+        );
+
+        // 1. Approve with wrong Content-Type, unknown field, bad code, or bad fingerprint -> 400.
+        for (ct, body) in [
+            ("text/plain", r#"{"pairing_code":"123456"}"#),
+            ("application/json", r#"{"pairing_code":"123456","x":1}"#),
+            ("application/json", r#"{"pairing_code":"12"}"#),
+            (
+                "application/json",
+                r#"{"pairing_code":"123456","fingerprint":"not-hex"}"#,
+            ),
+        ] {
+            let req = axum::http::Request::builder()
+                .method("POST")
+                .uri("/api/members/missing/approve")
+                .header(header::CONTENT_TYPE, ct)
+                .body(axum::body::Body::from(body))
+                .unwrap();
+            let extracted = Json::<ApproveMemberPayload>::from_request(req, &()).await;
+            let resp = api_approve_member(
+                State(state.clone()),
+                Path("missing".to_string()),
+                None,
+                extracted,
+            )
+            .await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "ct={ct} body={body}"
+            );
+        }
+
+        // 2. Approve with valid pairing code + fingerprint on non-existent pending -> 404.
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/members/missing/approve")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(
+                r#"{"pairing_code":"123-456","fingerprint":"ABCD-1234-ef56-7890"}"#,
+            ))
+            .unwrap();
+        let extracted = Json::<ApproveMemberPayload>::from_request(req, &()).await;
+        let resp = api_approve_member(
+            State(state.clone()),
+            Path("missing".to_string()),
+            None,
+            extracted,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        // 3. Rename with unknown field -> 400; valid payload on missing member -> 404.
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/members/missing/rename")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(r#"{"name":"new","extra":1}"#))
+            .unwrap();
+        let extracted = Json::<RenameMemberPayload>::from_request(req, &()).await;
+        let resp = api_rename_member(
+            State(state.clone()),
+            Path("missing".to_string()),
+            None,
+            extracted,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/members/missing/rename")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(r#"{"name":"new-name"}"#))
+            .unwrap();
+        let extracted = Json::<RenameMemberPayload>::from_request(req, &()).await;
+        let resp =
+            api_rename_member(State(state), Path("missing".to_string()), None, extracted).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
 }
