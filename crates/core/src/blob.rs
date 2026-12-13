@@ -2239,4 +2239,107 @@ mod tests {
         assert!(junc_err.to_string().contains("symbolic link"), "{junc_err}");
         assert!(hash_file(&link).is_err());
     }
+
+    #[test]
+    fn validate_blob_path_and_symlink_target_enforce_exact_byte_and_segment_limits() {
+        // Exact MAX_PATH_SEGMENT_BYTES (255) succeeds; +2 bytes fails.
+        let exact_seg = "a".repeat(MAX_PATH_SEGMENT_BYTES);
+        assert!(validate_blob_path(&exact_seg).is_ok());
+        assert_eq!(
+            validate_symlink_target("link", &exact_seg).unwrap(),
+            exact_seg
+        );
+
+        let over_seg = "a".repeat(MAX_PATH_SEGMENT_BYTES + 2);
+        assert!(validate_blob_path(&over_seg).is_err());
+        let err_link_seg = validate_symlink_target("link", &over_seg).unwrap_err();
+        assert!(
+            err_link_seg.contains("segment longer than"),
+            "{err_link_seg}"
+        );
+
+        // Build an exact MAX_BLOB_PATH_BYTES (4096) relative path using <= 255-byte segments:
+        // 17 segments of 240 bytes + 16 '/' separators = 4096 bytes.
+        let exact_path = vec!["b".repeat(240); 17].join("/");
+        assert_eq!(exact_path.len(), MAX_BLOB_PATH_BYTES);
+        assert!(validate_blob_path(&exact_path).is_ok());
+        assert_eq!(
+            validate_symlink_target("link", &exact_path).unwrap(),
+            exact_path
+        );
+
+        // Over MAX_BLOB_PATH_BYTES by +2 bytes (4098) fails for both path and symlink target.
+        let over_path = format!("{exact_path}/x");
+        assert_eq!(over_path.len(), MAX_BLOB_PATH_BYTES + 2);
+        assert!(validate_blob_path(&over_path).is_err());
+        let err_link_len = validate_symlink_target("link", &over_path).unwrap_err();
+        assert!(err_link_len.contains("longer than"), "{err_link_len}");
+    }
+
+    #[test]
+    fn tree_manifest_rejects_case_folded_symlink_ancestor_after_distinct_parent() {
+        let dummy_id = BlobId::of(b"x");
+        // Put a normal nested file under `a/` first so `last_parent` starts as `Some("a")` before
+        // checking `link/escape.txt`, whose parent `link` case-folds to symlink `Link`.
+        let err = TreeManifest::with_entries(
+            vec![
+                BlobFile {
+                    path: "a/ok.txt".to_string(),
+                    id: dummy_id,
+                    size: 1,
+                    executable: false,
+                },
+                BlobFile {
+                    path: "link/escape.txt".to_string(),
+                    id: dummy_id,
+                    size: 1,
+                    executable: false,
+                },
+            ],
+            vec![BlobSymlink {
+                path: "Link".to_string(),
+                target: "a/ok.txt".to_string(),
+            }],
+            vec![],
+        )
+        .unwrap_err();
+        assert!(
+            err.to_ascii_lowercase().contains("symbolic link"),
+            "expected symlink-ancestor refusal for case-folded parent, got: {err}"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "Miri: tests MAX_TREE_FILES and MAX_TREE_SEGMENTS bounds"
+    )]
+    fn tree_manifest_validate_rejects_over_file_and_segment_limits() {
+        // Total entries > MAX_TREE_FILES (by +2 so `>` vs `==` is also distinguished).
+        let over_files = TreeManifest {
+            files: vec![],
+            symlinks: vec![],
+            empty_dirs: vec![String::new(); MAX_TREE_FILES + 2],
+        };
+        let err_files = over_files.validate().unwrap_err();
+        assert!(err_files.contains("at most"), "{err_files}");
+
+        // Total segments > MAX_TREE_SEGMENTS while keeping total_path_bytes <= MAX_TREE_PATH_BYTES
+        // and never hitting `== MAX_TREE_SEGMENTS` on an intermediate step (so `>` vs `==` is also
+        // distinguished): 4095 * 2048 = 8,386,560 segments, then +2050 segments = 8,388,610.
+        let dense_seg_path = vec!["a"; 2048].join("/");
+        assert_eq!(dense_seg_path.len(), 4095);
+        assert_eq!(count_path_segments(&dense_seg_path), 2048);
+        let jump_over_path = vec!["a"; 2050].join("/");
+        assert_eq!(count_path_segments(&jump_over_path), 2050);
+        let mut empty_dirs = vec![dense_seg_path; 4095];
+        empty_dirs.push(jump_over_path);
+        let over_segments = TreeManifest {
+            files: vec![],
+            symlinks: vec![],
+            empty_dirs,
+        };
+        let err_segs = over_segments.validate().unwrap_err();
+        assert!(err_segs.contains("segment limit"), "{err_segs}");
+    }
 }

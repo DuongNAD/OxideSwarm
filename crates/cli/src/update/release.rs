@@ -897,5 +897,331 @@ mod tests {
             expected_asset_name("0.4.9", "x86_64-pc-windows-msvc", false).unwrap(),
             "oxideswarm-0.4.9-x86_64-pc-windows-msvc.zip"
         );
+        assert_eq!(
+            expected_asset_name("0.4.9", "x86_64-unknown-linux-gnu", false).unwrap(),
+            "oxideswarm-0.4.9-x86_64-unknown-linux-gnu.tar.gz"
+        );
+        assert!(expected_asset_name("0.4.9", "sparc-unknown-none", false).is_err());
+        assert_eq!(
+            expected_exe_name("x86_64-pc-windows-msvc"),
+            "oxideswarm.exe"
+        );
+        assert_eq!(expected_exe_name("aarch64-apple-darwin"), "oxideswarm");
+    }
+
+    #[test]
+    fn semver_preid_ordering_normalization_and_invalid_inputs() {
+        // Constants exact bounds.
+        assert_eq!(MAX_RELEASE_JSON_BYTES, 1_048_576);
+        assert_eq!(MAX_SHA256SUMS_BYTES, 65_536);
+        assert_eq!(MAX_SIG_BYTES, 4_096);
+        assert_eq!(MAX_ARCHIVE_BYTES, 268_435_456);
+
+        // PreId SemVer §11 ordering: numeric < alphanum, numeric compared numerically, alphanum lex.
+        assert!(PreId::Numeric(2) < PreId::Numeric(10));
+        assert!(PreId::Numeric(99) < PreId::AlphaNum("a".into()));
+        assert!(PreId::AlphaNum("a".into()) > PreId::Numeric(99));
+        assert!(PreId::AlphaNum("alpha".into()) < PreId::AlphaNum("beta".into()));
+
+        let v_pre_num = SemVer::parse("1.2.3-1").unwrap();
+        let v_pre_alpha = SemVer::parse("1.2.3-alpha.1").unwrap();
+        let v_rel = SemVer::parse("1.2.3").unwrap();
+        assert!(v_pre_num < v_pre_alpha);
+        assert!(v_pre_alpha < v_rel);
+        assert!(v_rel > v_pre_alpha);
+        assert_eq!(
+            v_rel.cmp(&SemVer::parse("v1.2.3").unwrap()),
+            Ordering::Equal
+        );
+        assert_eq!(v_rel.normalized(), "1.2.3");
+        assert_eq!(v_pre_alpha.normalized(), "1.2.3-alpha.1");
+
+        for bad in [
+            "",
+            "1.2",
+            "1.2.3.4",
+            "1.2.3-",
+            "1.2.3-rc..1",
+            "1.2.3-rc_1",
+            "1..3",
+            "1.a.3",
+            "99999999999999999999999.0.0",
+        ] {
+            assert!(SemVer::parse(bad).is_err(), "expected error for '{bad}'");
+        }
+    }
+
+    #[test]
+    fn http_policy_loopback_credentials_endpoints_and_targets() {
+        assert!(is_loopback_host("127.0.0.1"));
+        assert!(is_loopback_host("::1"));
+        assert!(is_loopback_host("[::1]"));
+        assert!(is_loopback_host("LOCALHOST"));
+        assert!(!is_loopback_host("127.0.0.2"));
+        assert!(!is_loopback_host("github.com"));
+
+        // Blank override falls back to default non-custom non-loopback policy.
+        let def = UpdateHttpPolicy::from_override(Some("   ")).unwrap();
+        assert!(!def.is_custom_base());
+        assert!(!def.is_loopback_base());
+        assert_eq!(
+            def.release_endpoint(None),
+            format!("{DEFAULT_API_BASE_URL}/releases/latest")
+        );
+        assert_eq!(
+            def.release_endpoint(Some(&SemVer::parse("0.5.0-rc.1").unwrap())),
+            format!("{DEFAULT_API_BASE_URL}/releases/tags/v0.5.0-rc.1")
+        );
+
+        // Embedded credentials rejected in base URL and validate_url.
+        assert!(UpdateHttpPolicy::from_override(Some("https://user@github.com/a")).is_err());
+        assert!(UpdateHttpPolicy::from_override(Some("https://:pass@github.com/a")).is_err());
+        assert!(def
+            .validate_url(&Url::parse("https://user@github.com/a").unwrap(), true)
+            .is_err());
+        assert!(def
+            .validate_url(&Url::parse("https://:pass@github.com/a").unwrap(), true)
+            .is_err());
+        // Non-HTTPS URL rejected even when prev_was_https == false.
+        assert!(def
+            .validate_url(&Url::parse("http://github.com/a").unwrap(), false)
+            .is_err());
+
+        // Custom HTTPS mirror allows its own origin and GitHub allowlist, blocks other hosts.
+        let mirror = UpdateHttpPolicy::from_override(Some("https://mirror.example/api/")).unwrap();
+        assert!(mirror.is_custom_base());
+        assert!(!mirror.is_loopback_base());
+        assert_eq!(
+            mirror.release_endpoint(None),
+            "https://mirror.example/api/releases/latest"
+        );
+        assert!(mirror
+            .validate_url(&Url::parse("https://mirror.example/file").unwrap(), true)
+            .is_ok());
+        assert!(mirror
+            .validate_url(&Url::parse("https://other.example/file").unwrap(), true)
+            .is_err());
+
+        // Loopback policy stays strictly pinned to exact loopback scheme + host + port.
+        let lo = UpdateHttpPolicy::from_override(Some("http://127.0.0.1:9999/")).unwrap();
+        assert!(lo.is_custom_base());
+        assert!(lo.is_loopback_base());
+        assert!(lo
+            .validate_url(&Url::parse("http://127.0.0.1:9999/asset").unwrap(), false)
+            .is_ok());
+        assert!(lo
+            .validate_url(&Url::parse("http://127.0.0.1:9998/asset").unwrap(), false)
+            .is_err());
+        assert!(lo
+            .validate_url(&Url::parse("https://127.0.0.1:9999/asset").unwrap(), false)
+            .is_err());
+        assert!(lo
+            .validate_url(&Url::parse("https://github.com/asset").unwrap(), false)
+            .is_err());
+
+        // ReleaseMetadata::find_asset
+        let meta = ReleaseMetadata {
+            tag_name: "v0.4.9".into(),
+            html_url: String::new(),
+            assets: vec![ReleaseAsset {
+                name: "SHA256SUMS".into(),
+                browser_download_url: "https://github.com/a".into(),
+            }],
+        };
+        assert_eq!(
+            meta.find_asset("SHA256SUMS").unwrap().browser_download_url,
+            "https://github.com/a"
+        );
+        assert!(meta.find_asset("missing").is_none());
+
+        // format_http_target covers IPv4/IPv6 with & without explicit ports.
+        assert_eq!(
+            format_http_target(&Url::parse("https://api.github.com/r").unwrap()).unwrap(),
+            ("api.github.com".into(), 443, "api.github.com".into())
+        );
+        assert_eq!(
+            format_http_target(&Url::parse("http://127.0.0.1:8080/r").unwrap()).unwrap(),
+            ("127.0.0.1".into(), 8080, "127.0.0.1:8080".into())
+        );
+        assert_eq!(
+            format_http_target(&Url::parse("http://[::1]/r").unwrap()).unwrap(),
+            ("::1".into(), 80, "[::1]".into())
+        );
+        assert_eq!(
+            format_http_target(&Url::parse("https://[::1]:8443/r").unwrap()).unwrap(),
+            ("::1".into(), 8443, "[::1]:8443".into())
+        );
+    }
+
+    async fn run_exchange(
+        raw_response: &[u8],
+        max_bytes: usize,
+        missing_404_is_verify: bool,
+    ) -> Result<(HopOutcome, Vec<u8>), UpdateError> {
+        let (mut server, client) = tokio::io::duplex(128 * 1024);
+        let resp = raw_response.to_vec();
+        let writer = tokio::spawn(async move {
+            let mut req_buf = [0u8; 512];
+            let _ = server.read(&mut req_buf).await;
+            let _ = server.write_all(&resp).await;
+            let _ = server.shutdown().await;
+        });
+        let url = Url::parse("http://127.0.0.1:8080/test").unwrap();
+        let mut body = Vec::new();
+        let outcome = exchange_http(
+            client,
+            "GET /test HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n",
+            &url,
+            max_bytes,
+            missing_404_is_verify,
+            &mut |c| {
+                body.extend_from_slice(c);
+                Ok(())
+            },
+        )
+        .await;
+        let _ = writer.await;
+        outcome.map(|o| (o, body))
+    }
+
+    #[tokio::test]
+    async fn exchange_http_enforces_redirects_status_size_caps_and_truncation() {
+        // 200 OK exact boundary.
+        let (out, body) = run_exchange(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
+            5,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(out, HopOutcome::Complete));
+        assert_eq!(body, b"hello");
+
+        // Redirects 301/302/303/307/308 return Redirect; missing Location returns Verify error.
+        for code in [301, 302, 303, 307, 308] {
+            let resp = format!("HTTP/1.1 {code} Move\r\nLocation: /next\r\n\r\n");
+            let (out, _) = run_exchange(resp.as_bytes(), 16, false).await.unwrap();
+            assert!(matches!(out, HopOutcome::Redirect(ref l) if l == "/next"));
+        }
+        assert!(matches!(
+            run_exchange(b"HTTP/1.1 302 Found\r\n\r\n", 16, false).await,
+            Err(UpdateError::Verify(_))
+        ));
+
+        // 404 classification depends on missing_404_is_verify; 500 is Network.
+        assert!(matches!(
+            run_exchange(b"HTTP/1.1 404 Not Found\r\n\r\n", 16, true).await,
+            Err(UpdateError::Verify(_))
+        ));
+        assert!(matches!(
+            run_exchange(b"HTTP/1.1 404 Not Found\r\n\r\n", 16, false).await,
+            Err(UpdateError::Network(_))
+        ));
+        assert!(matches!(
+            run_exchange(b"HTTP/1.1 500 Error\r\n\r\n", 16, true).await,
+            Err(UpdateError::Network(_))
+        ));
+
+        // Content-Length > max_bytes, body > max_bytes without CL, and truncated body.
+        assert!(matches!(
+            run_exchange(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n123456",
+                5,
+                false
+            )
+            .await,
+            Err(UpdateError::Verify(_))
+        ));
+        assert!(matches!(
+            run_exchange(b"HTTP/1.1 200 OK\r\n\r\n123456", 5, false).await,
+            Err(UpdateError::Verify(_))
+        ));
+        assert!(matches!(
+            run_exchange(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort",
+                16,
+                false
+            )
+            .await,
+            Err(UpdateError::Network(_))
+        ));
+        // Invalid Content-Length header, malformed status, premature EOF, oversized headers.
+        assert!(matches!(
+            run_exchange(
+                b"HTTP/1.1 200 OK\r\nContent-Length: nope\r\n\r\n",
+                16,
+                false
+            )
+            .await,
+            Err(UpdateError::Verify(_))
+        ));
+        assert!(matches!(
+            run_exchange(b"BADSTATUS\r\n\r\n", 16, false).await,
+            Err(UpdateError::Network(_))
+        ));
+        assert!(matches!(
+            run_exchange(b"HTTP/1.1 200 OK\r\n", 16, false).await,
+            Err(UpdateError::Network(_))
+        ));
+        let mut huge_hdr = b"HTTP/1.1 200 OK\r\nX-Pad: ".to_vec();
+        huge_hdr.extend(std::iter::repeat_n(b'a', 65 * 1024));
+        assert!(matches!(
+            run_exchange(&huge_hdr, 16, false).await,
+            Err(UpdateError::Verify(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn stream_chunked_body_handles_multi_chunk_extensions_bounds_and_errors() {
+        // Valid multi-chunk with extension, initial leftover bytes, and exact max_bytes match.
+        let (out, body) = run_exchange(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4;ext=1\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n",
+            9,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(out, HopOutcome::Complete));
+        assert_eq!(body, b"Wikipedia");
+
+        // Cumulative chunk size exceeding max_bytes fails with Verify.
+        assert!(matches!(
+            run_exchange(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n",
+                8,
+                false
+            )
+            .await,
+            Err(UpdateError::Verify(_))
+        ));
+
+        // Bad hex size, missing CRLF after chunk, and truncated chunk body fail with Network.
+        assert!(matches!(
+            run_exchange(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nZZ\r\n",
+                16,
+                false
+            )
+            .await,
+            Err(UpdateError::Network(_))
+        ));
+        assert!(matches!(
+            run_exchange(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWikiXX0\r\n\r\n",
+                16,
+                false
+            )
+            .await,
+            Err(UpdateError::Network(_))
+        ));
+        assert!(matches!(
+            run_exchange(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n8\r\nWiki",
+                16,
+                false
+            )
+            .await,
+            Err(UpdateError::Network(_))
+        ));
     }
 }

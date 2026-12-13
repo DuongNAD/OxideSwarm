@@ -170,6 +170,73 @@ pub(crate) async fn cancel_task_and_notify(
     Ok(true)
 }
 
+/// Cancels every queued, scheduled, retrying, or running task submitted by enrolled OXS-AUTH v3
+/// `member_id`, notifying executing workers, waking waiters, and publishing dashboard updates
+/// (design 0051 D5, revocation step 2).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn cancel_member_submitted_tasks_with_broadcast(
+    registry: &WorkerRegistry,
+    queue: &TaskQueue,
+    scheduler_notify: &tokio::sync::Notify,
+    waiters: &WaiterMap,
+    member_id: &str,
+    reason: &str,
+    #[cfg(feature = "dashboard")] broadcast_tx: Option<&DashboardTx>,
+) -> usize {
+    let task_ids = queue.active_task_ids_by_submitter(member_id).await;
+    if task_ids.is_empty() {
+        return 0;
+    }
+    let mut cancelled = 0usize;
+    for task_id in &task_ids {
+        match cancel_task_and_notify(registry, queue, scheduler_notify, waiters, *task_id, reason)
+            .await
+        {
+            Ok(true) => {
+                cancelled += 1;
+                #[cfg(feature = "dashboard")]
+                if let Some(b_tx) = broadcast_tx {
+                    if b_tx.receiver_count() > 0 {
+                        if let Some(info) = queue.get_task(task_id).await {
+                            let _ = b_tx.send(
+                                crate::dashboard::dto::DashboardStreamMessage::TaskUpdated(info),
+                            );
+                        }
+                    }
+                }
+            }
+            Ok(false) => {}
+            Err(e) => {
+                debug!(
+                    member_id = %member_id,
+                    task_id = %task_id,
+                    error = %e,
+                    "Failed to cancel task submitted by revoked member"
+                );
+            }
+        }
+    }
+    #[cfg(feature = "dashboard")]
+    if cancelled > 0 {
+        if let Some(b_tx) = broadcast_tx {
+            if b_tx.receiver_count() > 0 {
+                let _ = b_tx.send(crate::dashboard::dto::DashboardStreamMessage::StatsUpdated(
+                    queue.stats().await,
+                ));
+            }
+        }
+    }
+    if cancelled > 0 {
+        info!(
+            member_id = %member_id,
+            cancelled_tasks = cancelled,
+            reason = %reason,
+            "Cancelled tasks submitted by a revoked member"
+        );
+    }
+    cancelled
+}
+
 /// The reason a request that needs the blob store fails on a master that runs without one.
 pub(super) const NO_BLOB_STORE: &str =
     "this master has no blob store, so it cannot move task input or \
