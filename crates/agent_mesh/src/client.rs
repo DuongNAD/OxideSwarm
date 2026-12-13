@@ -2484,4 +2484,49 @@ Awqiz2dEoo0u/ek78WOGb2h+PVsKTUeFAnQc7q7C7wIgNOPgPgYWqKkIuGBeQk5C\n\
         sender.close().await;
         hub.stop().await;
     }
+
+    #[test]
+    fn ma3_parse_certificates_pem_or_der_error_paths() {
+        // 1. Empty, whitespace-only, and UTF-8 BOM + whitespace-only inputs fail closed.
+        for empty_case in [b"".as_slice(), b"   \r\n\t ", b"\xEF\xBB\xBF  \r\n"] {
+            let err = parse_certificates_pem_or_der(empty_case)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("empty"),
+                "empty/whitespace CA data must be rejected, got: {err}"
+            );
+        }
+
+        // 2. Non-certificate PEM block (e.g. PRIVATE KEY) fails with "no -----BEGIN CERTIFICATE-----".
+        let wrong_pem = b"-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n";
+        let err = parse_certificates_pem_or_der(wrong_pem)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("CERTIFICATE") || err.contains("invalid"),
+            "non-certificate PEM block must be rejected, got: {err}"
+        );
+
+        // 3. Corrupt base64 inside a CERTIFICATE PEM block and truncated PEM both fail closed.
+        let corrupt_b64 =
+            b"-----BEGIN CERTIFICATE-----\n!!!not-valid-base64!!!\n-----END CERTIFICATE-----\n";
+        let err_b64 = parse_certificates_pem_or_der(corrupt_b64)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_b64.contains("invalid TLS CA PEM certificate"),
+            "corrupt PEM base64 must be rejected, got: {err_b64}"
+        );
+
+        let truncated_pem = b"-----BEGIN CERTIFICATE-----\nMIIBIjANBgkq\n";
+        let err_trunc = parse_certificates_pem_or_der(truncated_pem)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_trunc.contains("invalid TLS CA PEM certificate")
+                || err_trunc.contains("CERTIFICATE"),
+            "truncated PEM must be rejected, got: {err_trunc}"
+        );
+    }
 }

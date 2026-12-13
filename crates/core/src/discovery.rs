@@ -2396,4 +2396,118 @@ mod tests {
         assert_eq!(clamp_unix_timestamp(1_700_000_000), 1_700_000_000);
         assert_eq!(clamp_unix_timestamp(i64::MAX), i64::MAX as u64);
     }
+
+    #[test]
+    fn ma3_rendezvous_auth_lease_and_key_error_paths() {
+        // 1. `is_valid_lease_key` rejects empty, >64 chars, and URL/path-special characters.
+        assert!(!is_valid_lease_key(""));
+        assert!(!is_valid_lease_key(&"a".repeat(65)));
+        assert!(is_valid_lease_key(&"a".repeat(64)));
+        for bad_key in ["a/b", "a?b=1", "a&b", "a.b", "a b", "a\0b", "a:b"] {
+            assert!(!is_valid_lease_key(bad_key), "must reject {bad_key:?}");
+        }
+
+        // 2. `verify_rendezvous_read_auth` rejects malformed keys, headers, timestamps, and sigs.
+        let secret = test_secret(0x77);
+        let key = derive_rendezvous_key(&secret);
+        let now = now_unix_secs();
+        let valid_hdr = sign_rendezvous_read_auth(&secret, &key, now);
+        assert!(verify_rendezvous_read_auth(&key, &valid_hdr, 30));
+
+        // Bad key length / non-hex key.
+        assert!(!verify_rendezvous_read_auth(&key[..62], &valid_hdr, 30));
+        assert!(!verify_rendezvous_read_auth(
+            &"z".repeat(64),
+            &valid_hdr,
+            30
+        ));
+
+        // Missing colon, non-numeric ts, future-skewed ts, wrong-length sig, non-hex sig, flipped bit.
+        assert!(!verify_rendezvous_read_auth(&key, "no-colon", 30));
+        assert!(!verify_rendezvous_read_auth(
+            &key,
+            &format!("notanumber:{}", "00".repeat(64)),
+            30
+        ));
+        let future_hdr = sign_rendezvous_read_auth(&secret, &key, now.saturating_add(120));
+        assert!(!verify_rendezvous_read_auth(&key, &future_hdr, 30));
+        assert!(!verify_rendezvous_read_auth(
+            &key,
+            &format!("{now}:{}", "aa".repeat(32)),
+            30
+        ));
+        assert!(!verify_rendezvous_read_auth(
+            &key,
+            &format!("{now}:{}", "gg".repeat(64)),
+            30
+        ));
+        let mut flipped = valid_hdr.clone().into_bytes();
+        let last = flipped.last_mut().unwrap();
+        *last = if *last == b'0' { b'1' } else { b'0' };
+        let flipped_str = String::from_utf8(flipped).unwrap();
+        assert!(!verify_rendezvous_read_auth(&key, &flipped_str, 30));
+
+        // 3. `RendezvousLease::verify_key_signature` rejects wrong service, ttl=0, hostile URLs/addrs,
+        //    future skew, and missing/malformed lease_key or key_signature.
+        let make_signed = || {
+            let mut l = RendezvousLease::new(
+                "192.168.1.50:8088",
+                "http://192.168.1.50:8080",
+                "host-b",
+                None,
+                2,
+                60,
+            );
+            l.sign(&secret);
+            l
+        };
+
+        let mut bad_svc = make_signed();
+        bad_svc.service = "other-service".to_string();
+        assert!(!bad_svc.verify_key_signature(30));
+
+        let mut zero_ttl = make_signed();
+        zero_ttl.ttl_secs = 0;
+        zero_ttl.sign(&secret);
+        assert!(!zero_ttl.verify_key_signature(30));
+
+        let mut bad_addr = make_signed();
+        bad_addr.cluster_addr = "192.168.1.50:0".to_string();
+        bad_addr.sign(&secret);
+        assert!(!bad_addr.verify_key_signature(30));
+
+        let mut bad_webui = make_signed();
+        bad_webui.web_ui_url = "javascript:alert(1)".to_string();
+        bad_webui.sign(&secret);
+        assert!(!bad_webui.verify_key_signature(30));
+
+        let mut future_lease = make_signed();
+        future_lease.timestamp = now.saturating_add(120);
+        future_lease.sign(&secret);
+        assert!(!future_lease.verify_key_signature(30));
+
+        let mut no_key = make_signed();
+        no_key.lease_key = None;
+        assert!(!no_key.verify_key_signature(30));
+
+        let mut short_key = make_signed();
+        short_key.lease_key = Some("aa".repeat(16));
+        assert!(!short_key.verify_key_signature(30));
+
+        let mut nonhex_key = make_signed();
+        nonhex_key.lease_key = Some("g".repeat(64));
+        assert!(!nonhex_key.verify_key_signature(30));
+
+        let mut no_sig = make_signed();
+        no_sig.key_signature = None;
+        assert!(!no_sig.verify_key_signature(30));
+
+        let mut short_sig = make_signed();
+        short_sig.key_signature = Some("aa".repeat(32));
+        assert!(!short_sig.verify_key_signature(30));
+
+        let mut nonhex_sig = make_signed();
+        nonhex_sig.key_signature = Some("z".repeat(128));
+        assert!(!nonhex_sig.verify_key_signature(30));
+    }
 }

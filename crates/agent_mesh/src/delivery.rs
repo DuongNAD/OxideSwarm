@@ -1154,4 +1154,182 @@ mod tests {
         assert!(reassembler.inflight.is_empty());
         assert_eq!(reassembler.total_inflight_bytes, 0);
     }
+
+    #[test]
+    fn ma3_data_consumer_and_reassembler_error_paths() {
+        let mut consumer = DataConsumer::new();
+        let now = Instant::now();
+
+        // 1. Non-DataPayload envelope is silently dropped.
+        let non_data = AgentMeshEnvelope::new_delivery_nack("src", "dst", "c0", "ERR", "nope");
+        assert!(matches!(
+            consumer.accept(&non_data, now),
+            DataVerdict::Dropped
+        ));
+
+        // 2. Non-Latin-1 code point (> U+00FF) in `data` is rejected without silent truncation.
+        let (mut bad_latin1, _) = AgentMeshEnvelope::new_data_payload("src", "dst", b"ok");
+        if let AgentMeshEnvelope::DataPayload { ref mut data, .. } = bad_latin1 {
+            *data = Some("ok\u{0100}".to_string());
+        }
+        match consumer.accept(&bad_latin1, now) {
+            DataVerdict::Rejected { code, reason } => {
+                assert_eq!(code, ERR_PAYLOAD_CORRUPT);
+                assert!(reason.contains("non-Latin-1"), "{reason}");
+            }
+            other => panic!("expected Rejected for non-Latin-1 data, got {other:?}"),
+        }
+
+        // 3. Both `data` and `payload` absent is rejected.
+        let (mut missing_body, _) = AgentMeshEnvelope::new_data_payload("src", "dst", b"ok");
+        if let AgentMeshEnvelope::DataPayload {
+            ref mut data,
+            ref mut payload,
+            ..
+        } = missing_body
+        {
+            *data = None;
+            *payload = None;
+        }
+        match consumer.accept(&missing_body, now) {
+            DataVerdict::Rejected { code, reason } => {
+                assert_eq!(code, ERR_PAYLOAD_CORRUPT);
+                assert!(reason.contains("Missing data payload"), "{reason}");
+            }
+            other => panic!("expected Rejected for missing payload, got {other:?}"),
+        }
+
+        // 4. Invalid chunk metadata (`sequence_number >= total_chunks` and `total_chunks > MAX`).
+        for (seq, total) in [(1u32, 1u32), (0u32, MAX_CHUNKS_PER_TRANSFER + 1)] {
+            let (mut bad_meta, _) = AgentMeshEnvelope::new_data_payload("src", "dst", b"abc");
+            if let AgentMeshEnvelope::DataPayload {
+                ref mut sequence_number,
+                ref mut total_chunks,
+                ..
+            } = bad_meta
+            {
+                *sequence_number = seq;
+                *total_chunks = total;
+            }
+            match consumer.accept(&bad_meta, now) {
+                DataVerdict::Rejected { code, reason } => {
+                    assert_eq!(code, ERR_PAYLOAD_CORRUPT);
+                    assert!(reason.contains("Invalid chunk metadata"), "{reason}");
+                }
+                other => panic!("expected Rejected for seq={seq} total={total}, got {other:?}"),
+            }
+        }
+
+        // 5. Single-chunk payload with mismatching `metadata.total_sha256` fails closed.
+        let (mut bad_single_total, _) = AgentMeshEnvelope::new_data_payload("src", "dst", b"hello");
+        if let AgentMeshEnvelope::DataPayload {
+            ref mut metadata, ..
+        } = bad_single_total
+        {
+            let mut m = HashMap::new();
+            m.insert("total_sha256".to_string(), "0".repeat(64));
+            *metadata = Some(m);
+        }
+        match consumer.accept(&bad_single_total, now) {
+            DataVerdict::Rejected { code, reason } => {
+                assert_eq!(code, ERR_PAYLOAD_CORRUPT);
+                assert!(reason.contains("total_sha256 mismatch"), "{reason}");
+            }
+            other => {
+                panic!("expected Rejected for single-chunk total_sha256 mismatch, got {other:?}")
+            }
+        }
+
+        // 6. Multi-chunk transfer with inconsistent `total_chunks` across chunks fails closed.
+        let (mut chunks_tc, _, _) =
+            AgentMeshEnvelope::new_data_payload_chunks("src", "dst", b"0123456789abcdef", 8);
+        assert_eq!(chunks_tc.len(), 2);
+        assert!(matches!(
+            consumer.accept(&chunks_tc[0], now),
+            DataVerdict::ChunkAccepted
+        ));
+        if let AgentMeshEnvelope::DataPayload {
+            ref mut total_chunks,
+            ..
+        } = chunks_tc[1]
+        {
+            *total_chunks = 3;
+        }
+        match consumer.accept(&chunks_tc[1], now) {
+            DataVerdict::Rejected { code, reason } => {
+                assert_eq!(code, ERR_PAYLOAD_CORRUPT);
+                assert!(reason.contains("Inconsistent total_chunks"), "{reason}");
+            }
+            other => panic!("expected Rejected for inconsistent total_chunks, got {other:?}"),
+        }
+
+        // 7. Multi-chunk transfer with inconsistent `total_sha256` across chunks fails closed.
+        let (mut chunks_sha, _, _) =
+            AgentMeshEnvelope::new_data_payload_chunks("src", "dst", b"fedcba9876543210", 8);
+        assert!(matches!(
+            consumer.accept(&chunks_sha[0], now),
+            DataVerdict::ChunkAccepted
+        ));
+        if let AgentMeshEnvelope::DataPayload {
+            ref mut metadata, ..
+        } = chunks_sha[1]
+        {
+            let mut m = HashMap::new();
+            m.insert("total_sha256".to_string(), "f".repeat(64));
+            *metadata = Some(m);
+        }
+        match consumer.accept(&chunks_sha[1], now) {
+            DataVerdict::Rejected { code, reason } => {
+                assert_eq!(code, ERR_PAYLOAD_CORRUPT);
+                assert!(reason.contains("Inconsistent total_sha256"), "{reason}");
+            }
+            other => panic!("expected Rejected for inconsistent total_sha256, got {other:?}"),
+        }
+
+        // 8. Multi-chunk transfer whose assembled SHA-256 disagrees with consistent `total_sha256`.
+        let (mut chunks_wrong_final, _, _) =
+            AgentMeshEnvelope::new_data_payload_chunks("src", "dst", b"aaaabbbbccccdddd", 8);
+        for c in &mut chunks_wrong_final {
+            if let AgentMeshEnvelope::DataPayload {
+                ref mut metadata, ..
+            } = c
+            {
+                let mut m = HashMap::new();
+                m.insert("total_sha256".to_string(), "1".repeat(64));
+                *metadata = Some(m);
+            }
+        }
+        assert!(matches!(
+            consumer.accept(&chunks_wrong_final[0], now),
+            DataVerdict::ChunkAccepted
+        ));
+        match consumer.accept(&chunks_wrong_final[1], now) {
+            DataVerdict::Rejected { code, reason } => {
+                assert_eq!(code, ERR_PAYLOAD_CORRUPT);
+                assert!(
+                    reason.contains("Assembled payload SHA-256 mismatch"),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected Rejected for final SHA mismatch, got {other:?}"),
+        }
+
+        // 9. `ChunkReassembler` rejects single chunk over cap and assembled total over cap.
+        let mut small = ChunkReassembler::with_limits(4, 16, 32);
+        let err_single = match small.insert_chunk("p", "c1", 0, 2, None, vec![0u8; 17], now) {
+            Err(e) => e,
+            Ok(_) => panic!("oversized single chunk must fail"),
+        };
+        assert!(err_single.contains("exceeds cap"), "{err_single}");
+        assert!(small
+            .insert_chunk("p", "c2", 0, 2, None, vec![0u8; 10], now)
+            .unwrap()
+            .is_none());
+        let err_total = match small.insert_chunk("p", "c2", 1, 2, None, vec![0u8; 7], now) {
+            Err(e) => e,
+            Ok(_) => panic!("oversized assembled total must fail"),
+        };
+        assert!(err_total.contains("exceeds cap"), "{err_total}");
+        assert_eq!(small.total_inflight_bytes, 0);
+    }
 }
