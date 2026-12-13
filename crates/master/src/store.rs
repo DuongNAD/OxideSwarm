@@ -854,9 +854,16 @@ fn sync_file_data(file: &File, dir: &Path, kind: &'static str) -> std::io::Resul
 /// which has no directory fsync.
 pub(crate) fn sync_dir(dir: &Path, kind: &'static str) -> GridResult<()> {
     #[cfg(unix)]
-    File::open(dir)
-        .and_then(|d| sync_file_all(&d, dir, kind))
-        .map_err(|e| storage_io(dir, "sync", e))?;
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let normalized = strip_trailing_seps_and_curdir(dir);
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&normalized)
+            .and_then(|d| sync_file_all(&d, dir, kind))
+            .map_err(|e| storage_io(dir, "sync", e))?;
+    }
     #[cfg(not(unix))]
     let _ = (dir, kind);
     Ok(())
@@ -866,33 +873,121 @@ pub(crate) fn storage_io(path: &Path, what: &str, err: std::io::Error) -> GridEr
     GridError::Storage(format!("cannot {what} {}: {err}", path.display()))
 }
 
-/// Creates `dir` (mode 0700 on Unix) and verifies it is a real directory owned by this user.
-pub(crate) fn prepare_dir(dir: &Path) -> GridResult<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
-            .map_err(|e| storage_io(dir, "create the state directory", e))?;
-    }
-    // Windows: a new directory gets a protected DACL for the current user, SYSTEM and
-    // Administrators (SEC-9, design 0047); the files created in it inherit it.
-    #[cfg(windows)]
-    rusty_grid_core::private_file::create_private_dir_all(dir)
-        .map_err(|e| storage_io(dir, "create the state directory", e))?;
-    #[cfg(not(any(unix, windows)))]
-    std::fs::create_dir_all(dir).map_err(|e| storage_io(dir, "create the state directory", e))?;
+#[cfg(windows)]
+const WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
-    let meta = std::fs::symlink_metadata(dir)
-        .map_err(|e| storage_io(dir, "inspect the state directory", e))?;
+/// Strips trailing path separators and trailing `.` components while preserving roots, prefixes,
+/// and a standalone `.` path so `symlink_metadata` and `O_NOFOLLOW` inspect the final entry itself
+/// rather than following a symlinked directory via a trailing `/` or `/.`.
+fn strip_trailing_seps_and_curdir(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    let mut has_normal_or_parent = false;
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir if has_normal_or_parent => {}
+            std::path::Component::Normal(_) | std::path::Component::ParentDir => {
+                has_normal_or_parent = true;
+                out.push(comp);
+            }
+            other => out.push(other),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        path.to_path_buf()
+    } else {
+        out
+    }
+}
+
+fn check_not_link_or_reparse(
+    path: &Path,
+    meta: &std::fs::Metadata,
+    subject: &str,
+) -> GridResult<()> {
     if meta.file_type().is_symlink() {
         return Err(GridError::Storage(format!(
-            "the state directory {} is a symbolic link; refusing to use it",
-            dir.display()
+            "{subject}{} is a symbolic link; refusing to use it",
+            path.display()
         )));
     }
+    if rusty_grid_core::fs_safety::is_link_or_reparse(meta) {
+        return Err(GridError::Storage(format!(
+            "{subject}{} is a reparse point; refusing to use it",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn ensure_store_file_not_link(path: &Path) -> GridResult<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            check_not_link_or_reparse(path, &meta, "")?;
+            if !meta.is_file() {
+                return Err(GridError::Storage(format!(
+                    "{} is not a regular file; refusing to use it",
+                    path.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(storage_io(path, "inspect", e)),
+    }
+}
+
+fn verify_opened_regular_file(path: &Path, file: &File) -> GridResult<()> {
+    let meta = file
+        .metadata()
+        .map_err(|e| storage_io(path, "inspect", e))?;
+    check_not_link_or_reparse(path, &meta, "")?;
+    if !meta.is_file() {
+        return Err(GridError::Storage(format!(
+            "{} is not a regular file; refusing to use it",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Creates `dir` (mode 0700 on Unix) and verifies it is a real directory owned by this user.
+pub(crate) fn prepare_dir(dir: &Path) -> GridResult<()> {
+    let normalized = strip_trailing_seps_and_curdir(dir);
+    match std::fs::symlink_metadata(&normalized) {
+        Ok(meta) => {
+            check_not_link_or_reparse(dir, &meta, "the state directory ")?;
+            if !meta.is_dir() {
+                return Err(GridError::Storage(format!(
+                    "the state directory {} is not a directory",
+                    dir.display()
+                )));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(&normalized)
+                    .map_err(|e| storage_io(dir, "create the state directory", e))?;
+            }
+            // Windows: a new directory gets a protected DACL for the current user, SYSTEM and
+            // Administrators (SEC-9, design 0047); the files created in it inherit it.
+            #[cfg(windows)]
+            rusty_grid_core::private_file::create_private_dir_all(&normalized)
+                .map_err(|e| storage_io(dir, "create the state directory", e))?;
+            #[cfg(not(any(unix, windows)))]
+            std::fs::create_dir_all(&normalized)
+                .map_err(|e| storage_io(dir, "create the state directory", e))?;
+        }
+        Err(e) => return Err(storage_io(dir, "inspect the state directory", e)),
+    }
+
+    let meta = std::fs::symlink_metadata(&normalized)
+        .map_err(|e| storage_io(dir, "inspect the state directory", e))?;
+    check_not_link_or_reparse(dir, &meta, "the state directory ")?;
     if !meta.is_dir() {
         return Err(GridError::Storage(format!(
             "the state directory {} is not a directory",
@@ -916,38 +1011,80 @@ pub(crate) fn prepare_dir(dir: &Path) -> GridResult<()> {
                 "task store: tightening permissions of {} to 0700",
                 dir.display()
             );
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            std::fs::set_permissions(&normalized, std::fs::Permissions::from_mode(0o700))
                 .map_err(|e| storage_io(dir, "restrict", e))?;
         }
     }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(GridError::Storage(format!(
-                "the state directory {} is a reparse point; refusing to use it",
-                dir.display()
-            )));
-        }
         // An existing directory keeps its DACL; warn (never refuse) when it is open to others,
         // as Unix tightens a wide mode (design 0046 D1.3, design 0047).
-        rusty_grid_core::private_file::warn_if_readable_by_others(dir, "task store directory");
+        rusty_grid_core::private_file::warn_if_readable_by_others(
+            &normalized,
+            "task store directory",
+        );
     }
     Ok(())
 }
 
 /// Opens `path` read-write (not append: Windows append handles cannot `set_len`), creating it with
-/// mode 0600 on Unix. The position is the start of the file.
+/// mode 0600 on Unix and refusing symbolic links, Windows reparse points, and non-regular files.
+/// The position is the start of the file.
 fn open_rw(path: &Path) -> GridResult<File> {
+    ensure_store_file_not_link(path)?;
     let mut opts = OpenOptions::new();
     opts.read(true).write(true).create(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    opts.open(path).map_err(|e| storage_io(path, "open", e))
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts.open(path).map_err(|e| storage_io(path, "open", e))?;
+    verify_opened_regular_file(path, &file)?;
+    Ok(file)
+}
+
+/// Opens an existing store file read-only without following symlinks or reparse points and without
+/// blocking on Unix FIFOs. Returns `Ok(None)` when the file does not exist.
+fn open_ro_if_exists(path: &Path) -> GridResult<Option<File>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            check_not_link_or_reparse(path, &meta, "")?;
+            if !meta.is_file() {
+                return Err(GridError::Storage(format!(
+                    "{} is not a regular file; refusing to use it",
+                    path.display()
+                )));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(storage_io(path, "inspect", e)),
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = match opts.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(storage_io(path, "open", e)),
+    };
+    verify_opened_regular_file(path, &file)?;
+    Ok(Some(file))
 }
 
 fn header_bytes(magic: &[u8; 8], generation: u64) -> [u8; HEADER_LEN] {
@@ -1054,17 +1191,34 @@ fn write_snapshot_file(dir: &Path, generation: u64, image: &SnapshotImage) -> Gr
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let mut file = opts.open(&tmp).map_err(|e| storage_io(&tmp, "create", e))?;
-    file.write_all(&header_bytes(SNAPSHOT_MAGIC, generation))
+    if let Err(e) = file
+        .write_all(&header_bytes(SNAPSHOT_MAGIC, generation))
         .and_then(|()| file.write_all(&(payload.len() as u64).to_le_bytes()))
         .and_then(|()| file.write_all(blake3::hash(&payload).as_bytes()))
         .and_then(|()| file.write_all(&payload))
         .and_then(|()| sync_file_all(&file, dir, "snapshot_file"))
-        .map_err(|e| storage_io(&tmp, "write", e))?;
+    {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(storage_io(&tmp, "write", e));
+    }
     drop(file);
-    std::fs::rename(&tmp, &dest).map_err(|e| storage_io(&dest, "install", e))?;
+    if let Err(err) = ensure_store_file_not_link(&dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(e) = std::fs::rename(&tmp, &dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(storage_io(&dest, "install", e));
+    }
     sync_dir(dir, "snapshot_dir")
 }
 
@@ -1078,15 +1232,12 @@ struct LoadedSnapshot {
 /// Reads and verifies `snapshot.bin`. It is installed by rename, so it has no torn-tail
 /// tolerance: any damage is an error.
 fn read_snapshot(path: &Path) -> GridResult<Option<LoadedSnapshot>> {
+    let Some(mut f) = open_ro_if_exists(path)? else {
+        return Ok(None);
+    };
     let mut bytes = Vec::new();
-    match File::open(path) {
-        Ok(mut f) => {
-            f.read_to_end(&mut bytes)
-                .map_err(|e| storage_io(path, "read", e))?;
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(storage_io(path, "open", e)),
-    }
+    f.read_to_end(&mut bytes)
+        .map_err(|e| storage_io(path, "read", e))?;
     parse_snapshot(path, &bytes).map(Some)
 }
 
@@ -1185,13 +1336,9 @@ fn valid_frame_follows_counted(bytes: &[u8], from: usize, work: &mut ScanWork) -
 
 fn read_journal(path: &Path, snapshot_generation: u64) -> GridResult<LoadedJournal> {
     let mut bytes = Vec::new();
-    match File::open(path) {
-        Ok(mut f) => {
-            f.read_to_end(&mut bytes)
-                .map_err(|e| storage_io(path, "read", e))?;
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(storage_io(path, "open", e)),
+    if let Some(mut f) = open_ro_if_exists(path)? {
+        f.read_to_end(&mut bytes)
+            .map_err(|e| storage_io(path, "read", e))?;
     }
     parse_journal(path, &bytes, snapshot_generation)
 }
@@ -2645,5 +2792,130 @@ mod tests {
 
         let (_store, recovered) = TaskStore::open(dir.path()).unwrap();
         assert_eq!(recovered.records, vec![valid_task, valid_sub]);
+    }
+
+    #[test]
+    fn bug90_strip_trailing_seps_and_curdir_normalizes_tail_components() {
+        assert_eq!(
+            strip_trailing_seps_and_curdir(Path::new("state/")),
+            PathBuf::from("state")
+        );
+        assert_eq!(
+            strip_trailing_seps_and_curdir(Path::new("state/.")),
+            PathBuf::from("state")
+        );
+        assert_eq!(
+            strip_trailing_seps_and_curdir(Path::new("./state/.")),
+            PathBuf::from("./state")
+        );
+        assert_eq!(
+            strip_trailing_seps_and_curdir(Path::new(".")),
+            PathBuf::from(".")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bug90_prepare_dir_and_store_files_refuse_trailing_sep_and_symlinks() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let real_dir = tmp.path().join("real_state");
+        std::fs::create_dir(&real_dir).unwrap();
+        std::fs::set_permissions(&real_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Real directory with trailing `/` and `/.` still opens cleanly.
+        let real_trailing = PathBuf::from(format!("{}/", real_dir.display()));
+        prepare_dir(&real_trailing).expect("real dir with trailing / must succeed");
+        prepare_dir(&real_dir.join(".")).expect("real dir with trailing /. must succeed");
+
+        let link_dir = tmp.path().join("link_state");
+        symlink(&real_dir, &link_dir).unwrap();
+
+        // 1. Trailing `/` and `/.` on a symlinked or dangling state directory must fail closed.
+        let dangling_dir = tmp.path().join("dangling_state");
+        symlink(tmp.path().join("does_not_exist"), &dangling_dir).unwrap();
+        let trailing_slash = PathBuf::from(format!("{}/", link_dir.display()));
+        let trailing_dot = link_dir.join(".");
+        let dangling_trailing = PathBuf::from(format!("{}/", dangling_dir.display()));
+        for (label, p) in [
+            ("trailing /", &trailing_slash),
+            ("trailing /.", &trailing_dot),
+            ("dangling trailing /", &dangling_trailing),
+        ] {
+            let err = prepare_dir(p).unwrap_err();
+            assert!(
+                err.to_string().contains("symbolic link") || err.to_string().contains("reparse"),
+                "prepare_dir({label}) must refuse linked state dir, got: {err}"
+            );
+        }
+
+        // 2. Symlinked lock, journal, and snapshot files inside a real state dir must fail closed.
+        let decoy = tmp.path().join("decoy.bin");
+        std::fs::write(&decoy, b"decoy").unwrap();
+
+        let lock_dir = tmp.path().join("state_link_lock");
+        std::fs::create_dir(&lock_dir).unwrap();
+        std::fs::set_permissions(&lock_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        symlink(&decoy, lock_dir.join(LOCK_FILE)).unwrap();
+        let err_lock = TaskStore::open(&lock_dir).unwrap_err();
+        assert!(
+            err_lock.to_string().contains("symbolic link")
+                || err_lock.to_string().contains("reparse")
+                || err_lock.to_string().contains("loop"),
+            "symlink store.lock must fail closed, got: {err_lock}"
+        );
+
+        let snap_dir = tmp.path().join("state_link_snap");
+        std::fs::create_dir(&snap_dir).unwrap();
+        std::fs::set_permissions(&snap_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        symlink(&decoy, snap_dir.join(SNAPSHOT_FILE)).unwrap();
+        let err_snap = TaskStore::open(&snap_dir).unwrap_err();
+        assert!(
+            err_snap.to_string().contains("symbolic link")
+                || err_snap.to_string().contains("reparse")
+                || err_snap.to_string().contains("loop"),
+            "symlink snapshot.bin must fail closed, got: {err_snap}"
+        );
+        // Compaction write_snapshot_file must also refuse a symlinked snapshot.bin and clean tmp.
+        let err_write = write_snapshot_file(&snap_dir, 1, &SnapshotImage::default()).unwrap_err();
+        assert!(
+            err_write.to_string().contains("symbolic link")
+                || err_write.to_string().contains("reparse"),
+            "write_snapshot_file must refuse symlinked destination, got: {err_write}"
+        );
+        assert!(
+            !snap_dir.join(SNAPSHOT_TMP_FILE).exists(),
+            "failed write_snapshot_file must clean up snapshot.bin.tmp"
+        );
+        assert_eq!(std::fs::read(&decoy).unwrap(), b"decoy");
+
+        let jrn_dir = tmp.path().join("state_link_journal");
+        std::fs::create_dir(&jrn_dir).unwrap();
+        std::fs::set_permissions(&jrn_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        symlink(&decoy, jrn_dir.join(JOURNAL_FILE)).unwrap();
+        let err_jrn = TaskStore::open(&jrn_dir).unwrap_err();
+        assert!(
+            err_jrn.to_string().contains("symbolic link")
+                || err_jrn.to_string().contains("reparse")
+                || err_jrn.to_string().contains("loop"),
+            "symlink journal.bin must fail closed, got: {err_jrn}"
+        );
+
+        // 3. A FIFO at journal.bin must fail immediately without blocking on open().
+        let fifo_dir = tmp.path().join("state_fifo_journal");
+        std::fs::create_dir(&fifo_dir).unwrap();
+        std::fs::set_permissions(&fifo_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let fifo_path = fifo_dir.join(JOURNAL_FILE);
+        let c_fifo = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_fifo` is a valid NUL-terminated path for creating a test FIFO.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        let err_fifo = TaskStore::open(&fifo_dir).unwrap_err();
+        assert!(
+            err_fifo.to_string().contains("not a regular file"),
+            "FIFO journal.bin must fail closed immediately, got: {err_fifo}"
+        );
     }
 }
