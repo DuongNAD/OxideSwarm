@@ -7,7 +7,7 @@ Build, tag, verify, and publish a versioned OxideSwarm release for Linux, macOS,
 ## Prerequisites
 
 - Maintainer access on [DuongNAD/OxideSwarm](https://github.com/DuongNAD/OxideSwarm). Today only the owner holds merge rights to protected `master` and tag-push rights (`LV-15`; see [Accounts and secrets](#accounts-and-secrets)).
-- Git, GitHub CLI (`gh`, authenticated with `repo` and `workflow` scope), and the Rust toolchain matching `rust-version` in [Cargo.toml](../../Cargo.toml).
+- Git, GitHub CLI (`gh`, authenticated with `repo` and `workflow` scope), `python3`, OpenSSL `3.x` (on macOS, stock `/usr/bin/openssl` is LibreSSL and lacks `ED25519`, so install `brew install openssl@3` and put its `bin` directory first on `PATH`), and the Rust toolchain matching `rust-version` in [Cargo.toml](../../Cargo.toml).
 - For archive checks: `shasum` (`macOS`) or `sha256sum` (`Linux`), and PowerShell (`Get-FileHash`, `Expand-Archive`) on `Windows`.
 - A test machine on macOS (`aarch64-apple-darwin` or `x86_64-apple-darwin`) and a test machine on Windows (`x86_64-pc-windows-msvc`) to run the release smoke checks.
 - An isolated temporary directory on each test machine so checks never touch an existing cluster, `~/.oxideswarm`, or ports `8088` and `8080`.
@@ -25,7 +25,8 @@ On the release author's workstation:
 
 ```bash
 git fetch origin --tags
-git diff v<PREV> origin/master -- crates/core/src/protocol.rs crates/master/src/store.rs | grep -E '^[-+].*(PROTOCOL_VERSION_(CURRENT|MIN_COMPATIBLE)|STORE_FORMAT_VERSION)'
+# Empty output means no wire change (`|| true` prevents exit 1 under `set -e`):
+git diff v<PREV> origin/master -- crates/core/src/protocol.rs crates/master/src/store.rs | grep -E '^[-+].*(PROTOCOL_VERSION_(CURRENT|MIN_COMPATIBLE)|STORE_FORMAT_VERSION)' || true
 grep -n -E "PROTOCOL_VERSION_(CURRENT|MIN_COMPATIBLE)" crates/core/src/protocol.rs
 grep -n "STORE_FORMAT_VERSION" crates/master/src/store.rs
 ```
@@ -39,10 +40,10 @@ grep -n "STORE_FORMAT_VERSION" crates/master/src/store.rs
    - [scripts/install.sh](../../scripts/install.sh) and [scripts/install.ps1](../../scripts/install.ps1): set the default version (`DEFAULT_VERSION`, `$DefaultVersion`, and the `(default: ...)` help text) to `<X.Y.Z>`; keep CRLF line endings in `install.ps1`.
    - [Cargo.lock](../../Cargo.lock) and [fuzz/Cargo.lock](../../fuzz/Cargo.lock): refresh the OxideSwarm workspace package version entries and confirm `cargo check --workspace --all-targets --locked` passes.
    - [CHANGELOG.md](../../CHANGELOG.md): move the items under `## [Unreleased]` into `## [<X.Y.Z>] - <YYYY-MM-DD>`, write a summary paragraph naming protocol and store compatibility, and add `### Upgrading from <PREV>`. Leave an empty `## [Unreleased]` section at the top.
-   - [README.md](../../README.md): update `the latest is v<X.Y.Z>` and the archive filenames in `Install`.
-   - [docs/reference.md](../reference.md): update `the latest is v<X.Y.Z>` and the archive filenames in `Install`, and `OxideSwarm <X.Y.Z> covers the user story above` in `Status and limits`.
+   - [README.md](../../README.md): update all `v<PREV>` / `<PREV>` installer, archive, and `xattr` references in `Install` (verify with `git grep "<PREV>" README.md`).
+   - [docs/reference.md](../reference.md): update all `v<PREV>` / `<PREV>` installer defaults (`--version`), archive, `sudo install`, Windows `Path`, and `xattr` references in `Install`, plus `OxideSwarm <X.Y.Z> covers the user story above` in `Status and limits` (verify with `git grep "<PREV>" docs/reference.md`).
    - [DEPLOYMENT.md](../../DEPLOYMENT.md): update the protocol release range line in section `3.5`.
-   - [ROADMAP.md](../ROADMAP.md): update the dated `Releases (<YYYY-MM-DD>):` bullet under `Where the project stands` and add a row to the `Releases` table (no status-log entry).
+   - [ROADMAP.md](../ROADMAP.md): update `- Releases (<YYYY-MM-DD>):` under `## Today`, the release summary paragraph under `## Where the project stands`, and add a row to the `Releases` table (no status-log entry).
    - [BACKLOG.md](../BACKLOG.md): append one dated line `Release <X.Y.Z> prepared (<wire and contents summary>)` to `## Status log`.
 
 On the release author's workstation:
@@ -53,6 +54,10 @@ git switch -c <AUTHOR>/release-<X.Y.Z> origin/master
 cargo metadata --format-version 1 > /dev/null
 (cd fuzz && cargo metadata --format-version 1 > /dev/null)
 cargo check --workspace --all-targets --locked
+python3 tests/test_m1_challenger_hygiene.py
+cargo test --locked -p rusty_grid_cli --test e2e_opaque_suite s5b_release_readiness_m2_citation_and_skew_pin_e2e
+# If docs/BACKLOG.md item statuses changed, also verify the recount gate:
+# cargo test --locked -p rusty_grid_cli --test e2e_opaque_suite backlog
 ```
 
 3. Commit the release preparation commit on `<AUTHOR>/release-<X.Y.Z>`, push it, and open the pull request quoting the owner's approval, protocol/store compatibility (`mixes freely with <PREV>`), changed files, contents, and post-merge tag/smoke steps (modeled on pull requests `321` and `339`). Because `.github/workflows/release.yml` triggers on pull requests touching `Cargo.toml` and `Cargo.lock` (building the Linux and Windows targets as workflow artifacts on pull requests after `CI-2` / `#540`, and all eight targets including macOS on pushes to `master` and `v*` tags, writing `SHA256SUMS` and running `actions/attest` without creating a release), wait for both `ci required` and the `Release` workflow checks to pass. Run `gh workflow run release.yml --ref <AUTHOR>/release-<X.Y.Z> -f mode=attest-only` only when testing changes to `.github/workflows/release.yml` itself (which exercises all eight targets including macOS).
@@ -168,12 +173,13 @@ class H(http.server.SimpleHTTPRequestHandler):
 http.server.HTTPServer(("127.0.0.1", 18749), H).serve_forever()
 PY
 HTTP_PID=$!
+trap 'kill "$HTTP_PID" 2>/dev/null || true' EXIT
 sleep 1
-OXIDESWARM_UPDATE_BASE_URL="http://127.0.0.1:18749" \
+NO_PROXY=127.0.0.1,localhost,::1 \
+  OXIDESWARM_UPDATE_BASE_URL="http://127.0.0.1:18749" \
   OXIDESWARM_UPDATE_TEST_PUBKEY="<PUBKEY_HEX>" \
   "$PWD/oxideswarm-049-scratch" update --yes --no-restart --version "<X.Y.Z>"
 "$PWD/oxideswarm-049-scratch" --version   # must now print rusty-grid <X.Y.Z>
-kill "$HTTP_PID"
 ```
 
 3. **Verify the new signed `<X.Y.Z>` binary directly against GitHub** (once `RELEASE_SIGNING_PUBLIC_KEY` is compiled into `<X.Y.Z>`):
@@ -208,6 +214,7 @@ On the macOS (`<ARCH>`) test machine:
 (
   set -euo pipefail
   TEST_ROOT="$(mktemp -d)"
+  trap 'kill "${W2_PID:-}" "${W1_PID:-}" "${MASTER_PID:-}" 2>/dev/null || true; wait "${W2_PID:-}" "${W1_PID:-}" "${MASTER_PID:-}" 2>/dev/null || true; rm -rf "$TEST_ROOT"' EXIT
   chmod 700 "$TEST_ROOT"
   mkdir -p "$TEST_ROOT/home" "$TEST_ROOT/blobs" "$TEST_ROOT/sb1" "$TEST_ROOT/sb2" "$TEST_ROOT/verify"
   cd "$TEST_ROOT"
@@ -216,7 +223,7 @@ On the macOS (`<ARCH>`) test machine:
   shasum -a 256 -c SHA256SUMS --ignore-missing
   gh attestation verify "oxideswarm-<X.Y.Z>-<ARCH>-apple-darwin.tar.gz" --repo DuongNAD/OxideSwarm   # releases after v0.4.3
   tar -xzf "oxideswarm-<X.Y.Z>-<ARCH>-apple-darwin.tar.gz"
-  xattr -dr com.apple.quarantine "oxideswarm-<X.Y.Z>-<ARCH>-apple-darwin"
+  xattr -dr com.apple.quarantine "oxideswarm-<X.Y.Z>-<ARCH>-apple-darwin"   # no-op when downloaded via gh
 
   BIN="$TEST_ROOT/oxideswarm-<X.Y.Z>-<ARCH>-apple-darwin/oxideswarm"
   "$BIN" --version

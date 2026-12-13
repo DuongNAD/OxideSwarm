@@ -42,16 +42,27 @@ ZERO_PUBKEY = b"\x00" * 32
 
 
 def _run_openssl(args: list[str], *, input_bytes: bytes | None = None) -> bytes:
-    proc = subprocess.run(
-        ["openssl", *args],
-        input=input_bytes,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            ["openssl", *args],
+            input=input_bytes,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError(
+            "openssl CLI not found on PATH; install OpenSSL 3.x (e.g. `brew install openssl@3` on macOS)"
+        ) from exc
     if proc.returncode != 0:
         err = proc.stderr.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"openssl {' '.join(args)} failed (rc={proc.returncode}): {err}")
+        hint = ""
+        if "Algorithm ED25519 not found" in err or "algorithm ED25519 not found" in err or "LibreSSL" in err:
+            hint = (
+                " (Hint: stock macOS /usr/bin/openssl is LibreSSL and does not support ED25519; "
+                "install OpenSSL 3.x via `brew install openssl@3` and put its bin directory first on PATH.)"
+            )
+        raise RuntimeError(f"openssl {' '.join(args)} failed (rc={proc.returncode}): {err}{hint}")
     return proc.stdout
 
 
@@ -542,14 +553,18 @@ def main() -> int:
     )
 
     args = parser.parse_args()
-    if args.self_test:
-        return run_self_test()
-    if args.print_owner_ceremony:
-        return print_owner_ceremony()
-    if args.cmd == "sign":
-        return cmd_sign(args)
-    if args.cmd == "verify":
-        return cmd_verify(args)
+    try:
+        if args.self_test:
+            return run_self_test()
+        if args.print_owner_ceremony:
+            return print_owner_ceremony()
+        if args.cmd == "sign":
+            return cmd_sign(args)
+        if args.cmd == "verify":
+            return cmd_verify(args)
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
     parser.print_help()
     return 2
 
