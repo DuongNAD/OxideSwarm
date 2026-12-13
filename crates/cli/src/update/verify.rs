@@ -207,15 +207,15 @@ async fn maybe_verify_gh_attestation_with(
     if policy.is_custom_base() {
         return Ok(None);
     }
-    let child = match tokio::process::Command::new(gh_program)
-        .args(["attestation", "verify"])
+    let mut cmd = tokio::process::Command::new(gh_program);
+    cmd.args(["attestation", "verify"])
         .arg(archive_path)
         .args(["--repo", "DuongNAD/OxideSwarm"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
-    {
+        .kill_on_drop(true);
+    let child = match rusty_grid_core::process_spawn::spawn_tokio_retry_etxtbsy(&mut cmd).await {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Ok(None),
@@ -529,8 +529,9 @@ mod tests {
             let prod = UpdateHttpPolicy::from_override(None).unwrap();
             let seq = std::cell::Cell::new(0u32);
             let write_fake_gh = |script: &str| {
-                // Stage to a fresh sibling file and rename into place so Linux never
-                // observes ETXTBSY when replacing an executable that just ran.
+                // Stage to a fresh sibling file and rename into place to avoid replacing an
+                // already-running executable; `spawn_tokio_retry_etxtbsy` additionally guards
+                // against Linux's multithreaded fork-while-writing `ETXTBSY` race (`TEST-122`).
                 let n = seq.get();
                 seq.set(n + 1);
                 let tmp = dir.path().join(format!("gh.tmp.{n}"));
