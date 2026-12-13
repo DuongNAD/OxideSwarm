@@ -1353,19 +1353,39 @@ pub fn revoke_toolchain_sid_on_tree(path: &Path, toolchain_sid: PSID) -> io::Res
     Ok(())
 }
 
+/// Reads the ACL grant manifest at `manifest_path` under a shared OS file lock
+/// (`File::lock_shared`), matching the exclusive `File::lock()` held by `record_acl_grant` and
+/// `record_sddl_restore` (`BUG-47`). On Windows, `File::lock()` enforces mandatory byte-range
+/// locking, so an unlocked `std::fs::read_to_string` fails immediately with
+/// `ERROR_LOCK_VIOLATION` (code 33) whenever a concurrent worker appends to the manifest (`BUG-57`).
+/// Returns `Ok(None)` if `manifest_path` does not exist.
+fn read_manifest_shared_locked(manifest_path: &Path) -> io::Result<Option<String>> {
+    use std::io::Read;
+    let mut file = match std::fs::File::open(manifest_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    file.lock_shared()?;
+    let mut content = String::new();
+    let read_res = file.read_to_string(&mut content);
+    let _ = file.unlock();
+    read_res?;
+    Ok(Some(content))
+}
+
 /// Reads the ACL grant manifest at `manifest_path`, revokes `oxideswarm.toolchain` allow and
 /// deny ACEs from every recorded path, and restores any `SDDL|<path>|<orig_sddl>` entries
 /// (such as `sandbox_base`). Returns the list of paths processed.
 pub fn revoke_oxideswarm_toolchain_acls(manifest_path: &Path) -> io::Result<Vec<PathBuf>> {
-    if !manifest_path.exists() {
+    let Some(content) = read_manifest_shared_locked(manifest_path)? else {
         return Ok(Vec::new());
-    }
+    };
     let toolchain_sid = OwnedSid::oxideswarm_toolchain()?;
-    let content = std::fs::read_to_string(manifest_path)?;
     let mut revoked = Vec::new();
     let mut sddl_restores: Vec<(PathBuf, String)> = Vec::new();
     for line in content.lines() {
-        let trimmed = line.trim();
+        let trimmed = line.trim_start_matches('\u{feff}').trim();
         if trimmed.is_empty() {
             continue;
         }
@@ -1805,5 +1825,218 @@ mod bug52_tests {
             tc.as_psid(),
             FILE_GENERIC_READ
         ));
+    }
+
+    /// BUG-57 regression: `record_acl_grant` / `record_sddl_restore` hold a mandatory Windows
+    /// exclusive OS lock (`File::lock()`, BUG-47) on `windows_acl_grants.txt`. A concurrent
+    /// `revoke_oxideswarm_toolchain_acls` call must acquire `File::lock_shared()` and wait for
+    /// the writer to finish instead of failing immediately with `ERROR_LOCK_VIOLATION` (code 33).
+    #[test]
+    fn test_bug57_revoke_waits_for_concurrent_manifest_lock_instead_of_lock_violation() {
+        use std::io::{Seek, SeekFrom, Write};
+        use std::sync::{Arc, Barrier};
+        use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_READ;
+
+        let _guard = BUG52_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir_a = tmp.path().join("dir_a");
+        let dir_b = tmp.path().join("dir_b");
+        std::fs::create_dir_all(&dir_a).expect("mkdir dir_a");
+        std::fs::create_dir_all(&dir_b).expect("mkdir dir_b");
+
+        let tc = OwnedSid::oxideswarm_toolchain().expect("toolchain sid");
+        let manifest = tmp.path().join("windows_acl_grants.txt");
+        grant_rx_recursive(&dir_a, tc.as_psid(), Some(&manifest)).expect("grant dir_a");
+        grant_rx_recursive(&dir_b, tc.as_psid(), None).expect("grant dir_b");
+
+        let norm_b = normalize_win_path(&dir_b).to_string_lossy().into_owned();
+        let locked_barrier = Arc::new(Barrier::new(2));
+        let locked_barrier_bg = Arc::clone(&locked_barrier);
+        let manifest_bg = manifest.clone();
+
+        // Hold the exact same exclusive OS lock as `append_manifest_line_if_absent` (BUG-47)
+        // across a 150 ms window, appending `dir_b` before unlocking.
+        let writer = std::thread::spawn(move || {
+            let mut f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&manifest_bg)
+                .expect("open manifest for exclusive lock");
+            f.lock().expect("acquire exclusive manifest lock");
+            locked_barrier_bg.wait();
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            f.seek(SeekFrom::End(0)).expect("seek end");
+            writeln!(f, "{norm_b}").expect("append dir_b while locked");
+            f.flush().expect("flush manifest");
+            f.unlock().expect("unlock manifest");
+        });
+
+        locked_barrier.wait();
+        let revoked = revoke_oxideswarm_toolchain_acls(&manifest)
+            .expect("revoke_oxideswarm_toolchain_acls must wait on shared lock instead of ERROR_LOCK_VIOLATION");
+        writer.join().expect("writer thread join");
+
+        assert!(
+            !dacl_already_grants_sid(&dir_a, tc.as_psid(), FILE_GENERIC_READ),
+            "dir_a toolchain ACE must be revoked"
+        );
+        assert!(
+            !dacl_already_grants_sid(&dir_b, tc.as_psid(), FILE_GENERIC_READ),
+            "dir_b written while locked must be observed and revoked after shared lock acquires"
+        );
+        assert!(
+            revoked.len() >= 2,
+            "expected both dir_a and dir_b in revoked list: {revoked:?}"
+        );
+    }
+
+    /// BUG-57 companion regression: `windows/revoke-isolation-acls.ps1` must open
+    /// `windows_acl_grants.txt` with `FileShare.ReadWrite | FileShare.Delete` and acquire a
+    /// blocking shared `LockFileEx` lock matching Rust's `File::lock()` (`BUG-47`), waiting for
+    /// a concurrent writer instead of failing with `ERROR_SHARING_VIOLATION` /
+    /// `ERROR_LOCK_VIOLATION` (code 32/33), and must handle a missing manifest cleanly.
+    #[test]
+    fn test_bug57_ps1_revoke_script_waits_for_concurrent_manifest_lock() {
+        use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let _guard = BUG52_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
+        let script = workspace_root
+            .join("windows")
+            .join("revoke-isolation-acls.ps1");
+        assert!(script.is_file(), "missing script {}", script.display());
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir_a = tmp.path().join("dir_a");
+        let dir_b = tmp.path().join("dir_b_Nguy\u{1ec5}n");
+        std::fs::create_dir_all(&dir_a).expect("mkdir dir_a");
+        std::fs::create_dir_all(&dir_b).expect("mkdir dir_b");
+
+        let manifest = tmp.path().join("windows_acl_grants.txt");
+        let norm_a = normalize_win_path(&dir_a).to_string_lossy().into_owned();
+        let norm_b = normalize_win_path(&dir_b).to_string_lossy().into_owned();
+        std::fs::write(&manifest, format!("{norm_a}\n")).expect("seed manifest");
+
+        // Hold the exact exclusive OS lock used by `append_manifest_line_if_absent` (BUG-47)
+        // before spawning PowerShell so the script MUST synchronize on `LockFileEx`.
+        let mut lock_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&manifest)
+            .expect("open manifest for exclusive lock");
+        lock_file.lock().expect("acquire exclusive manifest lock");
+
+        let mut child = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
+            .arg(&script)
+            .arg("-ManifestPath")
+            .arg(&manifest)
+            .arg("-DryRun")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .expect("spawn powershell revoke-isolation-acls.ps1");
+
+        let stdout = child.stdout.take().expect("child stdout");
+        let stderr = child.stderr.take().expect("child stderr");
+        let stderr_reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut BufReader::new(stderr), &mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+
+        let mut reader = BufReader::new(stdout);
+        let mut all_stdout = String::new();
+        let mut raw_line = Vec::new();
+        // Synchronize on the script's `ManifestPath:` line, printed right before reading the
+        // manifest, so we hold the exclusive lock past PowerShell startup with zero guessing.
+        while reader.read_until(b'\n', &mut raw_line).unwrap_or(0) > 0 {
+            let text = String::from_utf8_lossy(&raw_line);
+            all_stdout.push_str(&text);
+            let reached = text.starts_with("ManifestPath:");
+            raw_line.clear();
+            if reached {
+                break;
+            }
+        }
+
+        // Give the script time to reach the manifest read while locked (unfixed code fails
+        // immediately here with ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION), then append
+        // `dir_b` and release the exclusive lock.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        lock_file.seek(SeekFrom::End(0)).expect("seek end");
+        writeln!(lock_file, "{norm_b}").expect("append dir_b while locked");
+        lock_file.flush().expect("flush manifest");
+        lock_file.unlock().expect("unlock manifest");
+        drop(lock_file);
+
+        while reader.read_until(b'\n', &mut raw_line).unwrap_or(0) > 0 {
+            all_stdout.push_str(&String::from_utf8_lossy(&raw_line));
+            raw_line.clear();
+        }
+        let status = child.wait().expect("wait powershell");
+        let all_stderr = stderr_reader.join().expect("join stderr");
+
+        assert!(
+            status.success(),
+            "revoke-isolation-acls.ps1 -DryRun failed under concurrent File::lock(): status={status:?}\nstdout:\n{all_stdout}\nstderr:\n{all_stderr}"
+        );
+        assert!(
+            all_stdout.contains(&format!("[DryRun] icacls \"{norm_a}\"")),
+            "expected dry-run icacls for dir_a in stdout:\n{all_stdout}"
+        );
+        assert!(
+            all_stdout.contains("dir_b_"),
+            "expected dir_b appended under exclusive lock to be observed after shared lock acquires:\n{all_stdout}"
+        );
+        assert!(
+            !all_stdout.contains("Skipping missing path:"),
+            "non-ASCII dir_b path must not be corrupted:\n{all_stdout}"
+        );
+
+        // Missing manifest path must still succeed cleanly without TOCTOU `Test-Path`.
+        let missing = tmp.path().join("does_not_exist.txt");
+        let missing_out = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
+            .arg(&script)
+            .arg("-ManifestPath")
+            .arg(&missing)
+            .arg("-DryRun")
+            .stdin(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .expect("run script with missing manifest");
+        let missing_stdout = String::from_utf8_lossy(&missing_out.stdout);
+        let missing_stderr = String::from_utf8_lossy(&missing_out.stderr);
+        assert!(
+            missing_out.status.success(),
+            "missing manifest failed: status={:?}\nstdout:\n{missing_stdout}\nstderr:\n{missing_stderr}",
+            missing_out.status
+        );
+        assert!(
+            missing_stdout.contains("No manifest file found at"),
+            "expected missing-manifest notice:\n{missing_stdout}"
+        );
     }
 }
