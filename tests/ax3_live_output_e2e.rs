@@ -568,203 +568,124 @@ async fn test_ax3_logs_falls_back_to_task_result_for_v10_and_non_live_tasks() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn test_ax3_mcp_2026_07_28_tasks_and_q55_tail_fallback() {
+async fn test_ax3b_mcp_task_logs_and_live_tail_streaming() {
     let cluster = LiveCluster::spawn(0x74, true).await;
     let home = tempfile::tempdir().expect("home dir");
 
-    // Part A: MCP 2026-07-28 client negotiating `io.modelcontextprotocol/tasks`.
-    let mut mcp26 = McpChild::spawn(home.path(), &cluster.master_addr, &cluster.secret_hex);
-    mcp26.send(&json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": "2026-07-28",
-            "capabilities": { "tasks": {} },
-            "clientInfo": { "name": "ax3-tasks-agent", "version": "1.0" }
-        }
-    }));
-    let init26 = mcp26.recv();
-    assert_eq!(init26["result"]["protocolVersion"], "2026-07-28");
-    assert!(
-        init26["result"]["capabilities"].get("tasks").is_some(),
-        "2026-07-28 client with tasks capability must receive server tasks capability: {init26}"
-    );
-    mcp26.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
-
-    let flag_a = home.path().join("mcp26.flag");
-    let (prog_a, args_a) = sentinel_live_command(&flag_a);
-    mcp26.send(&json!({
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": "tools/call",
-        "params": {
-            "name": "submit",
-            "task": { "ttl": 60000 },
-            "arguments": {
-                "type": "command",
-                "command": prog_a,
-                "args": args_a,
-                "timeout_secs": 30
-            }
-        }
-    }));
-    let create_resp = mcp26.recv();
-    let task_id = create_resp["result"]["task"]["taskId"]
-        .as_str()
-        .unwrap_or_else(|| panic!("expected CreateTaskResult taskId, got: {create_resp}"))
-        .to_string();
-    assert_eq!(create_resp["result"]["task"]["status"], "working");
-
-    // `tasks/list` contains the newly created task.
-    mcp26.send(&json!({
-        "jsonrpc": "2.0",
-        "id": 3,
-        "method": "tasks/list"
-    }));
-    let list_resp = mcp26.recv();
-    assert!(
-        list_resp["result"]["tasks"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|t| t["taskId"] == task_id),
-        "tasks/list must contain {task_id}: {list_resp}"
-    );
-
-    // Poll `tasks/get` until live tail shows LIVE_LINE_ONE while task is still `working`.
-    let mut saw_working_tail = false;
-    let poll_deadline = Instant::now() + Duration::from_secs(10);
-    let mut rpc_id = 10;
-    while Instant::now() < poll_deadline {
-        mcp26.send(&json!({
-            "jsonrpc": "2.0",
-            "id": rpc_id,
-            "method": "tasks/get",
-            "params": { "taskId": task_id }
-        }));
-        rpc_id += 1;
-        let get_resp = mcp26.recv();
-        if get_resp["result"]["status"] == "working"
-            && get_resp["result"]["tail"]
-                .as_str()
-                .unwrap_or("")
-                .contains("LIVE_LINE_ONE")
-        {
-            saw_working_tail = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(
-        saw_working_tail,
-        "tasks/get must return live tail containing LIVE_LINE_ONE while status=='working'"
-    );
-
-    // `task_logs` tool also observes LIVE_LINE_ONE live before exit.
-    mcp26.send(&json!({
-        "jsonrpc": "2.0",
-        "id": rpc_id,
-        "method": "tools/call",
-        "params": {
-            "name": "task_logs",
-            "arguments": { "task_id": task_id, "tail_lines": 20 }
-        }
-    }));
-    rpc_id += 1;
-    let logs_tool_resp = mcp26.recv();
-    let logs_body: Value = serde_json::from_str(
-        logs_tool_resp["result"]["content"][0]["text"]
-            .as_str()
-            .expect("task_logs text"),
-    )
-    .expect("task_logs json");
-    assert_eq!(logs_body["source"], "live");
-    assert!(
-        logs_body["tail"]
-            .as_str()
-            .unwrap_or("")
-            .contains("LIVE_LINE_ONE"),
-        "task_logs tail must contain LIVE_LINE_ONE: {logs_body}"
-    );
-
-    // Release sentinel and fetch final result via `tasks/result`.
-    std::fs::write(&flag_a, b"go").expect("release mcp26 sentinel");
-    mcp26.send(&json!({
-        "jsonrpc": "2.0",
-        "id": rpc_id,
-        "method": "tasks/result",
-        "params": { "taskId": task_id, "wait_ms": 10000 }
-    }));
-    rpc_id += 1;
-    let result_resp = mcp26.recv();
-    assert_eq!(
-        result_resp["result"]["_meta"]["io.modelcontextprotocol/related-task"]["taskId"],
-        task_id
-    );
-    let result_text = result_resp["result"]["content"][0]["text"]
-        .as_str()
-        .expect("tasks/result content text");
-    assert!(
-        result_text.contains("LIVE_LINE_TWO"),
-        "tasks/result must include LIVE_LINE_TWO: {result_text}"
-    );
-
-    // Verify `tasks/cancel` cancels an active task.
-    let flag_cancel = home.path().join("mcp26_cancel.flag");
-    let (prog_c, args_c) = sentinel_live_command(&flag_cancel);
-    mcp26.send(&json!({
-        "jsonrpc": "2.0",
-        "id": rpc_id,
-        "method": "tools/call",
-        "params": {
-            "name": "submit",
-            "task": {},
-            "arguments": {
-                "type": "command",
-                "command": prog_c,
-                "args": args_c,
-                "timeout_secs": 30
-            }
-        }
-    }));
-    rpc_id += 1;
-    let cancel_create = mcp26.recv();
-    let cancel_tid = cancel_create["result"]["task"]["taskId"]
-        .as_str()
-        .expect("cancel taskId");
-    mcp26.send(&json!({
-        "jsonrpc": "2.0",
-        "id": rpc_id,
-        "method": "tasks/cancel",
-        "params": { "taskId": cancel_tid }
-    }));
-    let cancel_resp = mcp26.recv();
-    assert_eq!(cancel_resp["result"]["status"], "cancelled");
-    drop(mcp26);
-
-    // Part B: 2024-11-05 client using Q55 bounded `wait_ms` tail excerpt fallback.
-    let mut mcp24 = McpChild::spawn(home.path(), &cluster.master_addr, &cluster.secret_hex);
-    mcp24.send(&json!({
+    let mut mcp = McpChild::spawn(home.path(), &cluster.master_addr, &cluster.secret_hex);
+    mcp.send(&json!({
         "jsonrpc": "2.0",
         "id": 1,
         "method": "initialize",
         "params": {
             "protocolVersion": "2024-11-05",
             "capabilities": { "tools": {} },
-            "clientInfo": { "name": "legacy-agent", "version": "1.0" }
+            "clientInfo": { "name": "ax3b-live-agent", "version": "1.0" }
         }
     }));
-    let init24 = mcp24.recv();
-    assert_eq!(init24["result"]["protocolVersion"], "2024-11-05");
-    assert!(init24["result"]["capabilities"].get("tasks").is_none());
-    mcp24.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+    let init = mcp.recv();
+    assert_eq!(init["result"]["protocolVersion"], "2024-11-05");
+    mcp.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
 
-    let flag_b = home.path().join("mcp24_q55.flag");
-    let (prog_b, args_b) = sentinel_live_command(&flag_b);
-    mcp24.send(&json!({
+    // Part A: Async submit with `live_output: true`, then `task_logs` observes LIVE_LINE_ONE live before exit.
+    let flag_a = home.path().join("mcp_ax3b_logs.flag");
+    let (prog_a, args_a) = sentinel_live_command(&flag_a);
+    mcp.send(&json!({
         "jsonrpc": "2.0",
         "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "submit",
+            "arguments": {
+                "type": "command",
+                "command": prog_a,
+                "args": args_a,
+                "wait": false,
+                "live_output": true,
+                "timeout_secs": 30
+            }
+        }
+    }));
+    let sub_resp = mcp.recv();
+    let sub_body: Value = serde_json::from_str(
+        sub_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("submit text"),
+    )
+    .expect("submit json");
+    let task_id = sub_body["task_id"].as_str().expect("task_id").to_string();
+
+    let mut saw_live_logs = false;
+    let poll_deadline = Instant::now() + Duration::from_secs(10);
+    let mut rpc_id = 10;
+    while Instant::now() < poll_deadline {
+        mcp.send(&json!({
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "method": "tools/call",
+            "params": {
+                "name": "task_logs",
+                "arguments": { "task_id": task_id, "tail_lines": 20 }
+            }
+        }));
+        rpc_id += 1;
+        let logs_tool_resp = mcp.recv();
+        let logs_body: Value = serde_json::from_str(
+            logs_tool_resp["result"]["content"][0]["text"]
+                .as_str()
+                .expect("task_logs text"),
+        )
+        .expect("task_logs json");
+        if logs_body["source"] == "live"
+            && logs_body["tail"]
+                .as_str()
+                .unwrap_or("")
+                .contains("LIVE_LINE_ONE")
+        {
+            saw_live_logs = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        saw_live_logs,
+        "task_logs must return source=='live' containing LIVE_LINE_ONE before task exit"
+    );
+
+    // Release sentinel and fetch final result via `task_result`.
+    std::fs::write(&flag_a, b"go").expect("release sentinel A");
+    mcp.send(&json!({
+        "jsonrpc": "2.0",
+        "id": rpc_id,
+        "method": "tools/call",
+        "params": {
+            "name": "task_result",
+            "arguments": { "task_id": task_id, "wait": true, "wait_secs": 10 }
+        }
+    }));
+    rpc_id += 1;
+    let res_a = mcp.recv();
+    let res_a_body: Value = serde_json::from_str(
+        res_a["result"]["content"][0]["text"]
+            .as_str()
+            .expect("res_a text"),
+    )
+    .expect("res_a json");
+    assert_eq!(res_a_body["exit_code"], 0, "{res_a_body}");
+    assert!(
+        res_a_body["stdout"]
+            .as_str()
+            .unwrap_or("")
+            .contains("LIVE_LINE_TWO"),
+        "expected LIVE_LINE_TWO in completed stdout: {res_a_body}"
+    );
+
+    // Part B: Timed-out `submit` and running `task_result` attach live `tail` excerpt before exit.
+    let flag_b = home.path().join("mcp_ax3b_tail.flag");
+    let (prog_b, args_b) = sentinel_live_command(&flag_b);
+    mcp.send(&json!({
+        "jsonrpc": "2.0",
+        "id": rpc_id,
         "method": "tools/call",
         "params": {
             "name": "submit",
@@ -773,43 +694,42 @@ async fn test_ax3_mcp_2026_07_28_tasks_and_q55_tail_fallback() {
                 "command": prog_b,
                 "args": args_b,
                 "wait": true,
-                "wait_ms": 900,
+                "wait_secs": 1,
+                "live_output": true,
                 "timeout_secs": 30
             }
         }
     }));
-    let q55_resp = mcp24.recv();
-    let q55_body: Value = serde_json::from_str(
-        q55_resp["result"]["content"][0]["text"]
+    rpc_id += 1;
+    let tail_resp = mcp.recv();
+    let tail_body: Value = serde_json::from_str(
+        tail_resp["result"]["content"][0]["text"]
             .as_str()
-            .expect("q55 submit text"),
+            .expect("tail submit text"),
     )
-    .expect("q55 json");
+    .expect("tail submit json");
     assert_eq!(
-        q55_body["timed_out"], true,
-        "expected bounded wait_ms slice: {q55_body}"
+        tail_body["timed_out"], true,
+        "expected bounded wait_secs timeout: {tail_body}"
     );
-    assert_eq!(q55_body["status"], "running", "{q55_body}");
-    let q55_tid = q55_body["task_id"].as_str().expect("q55 task_id");
-    // Live tail may already contain LIVE_LINE_ONE or appear on immediate `task_result` poll.
-    let mut saw_q55_tail = q55_body["tail"]
+    let tail_tid = tail_body["task_id"].as_str().expect("tail task_id");
+    let mut saw_tail = tail_body["tail"]
         .as_str()
         .unwrap_or("")
         .contains("LIVE_LINE_ONE");
-    let mut q55_id = 10;
-    let q55_deadline = Instant::now() + Duration::from_secs(8);
-    while !saw_q55_tail && Instant::now() < q55_deadline {
-        mcp24.send(&json!({
+    let tail_deadline = Instant::now() + Duration::from_secs(8);
+    while !saw_tail && Instant::now() < tail_deadline {
+        mcp.send(&json!({
             "jsonrpc": "2.0",
-            "id": q55_id,
+            "id": rpc_id,
             "method": "tools/call",
             "params": {
                 "name": "task_result",
-                "arguments": { "task_id": q55_tid, "wait_ms": 300 }
+                "arguments": { "task_id": tail_tid, "wait": false }
             }
         }));
-        q55_id += 1;
-        let poll_resp = mcp24.recv();
+        rpc_id += 1;
+        let poll_resp = mcp.recv();
         let poll_body: Value =
             serde_json::from_str(poll_resp["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
@@ -818,26 +738,27 @@ async fn test_ax3_mcp_2026_07_28_tasks_and_q55_tail_fallback() {
             .unwrap_or("")
             .contains("LIVE_LINE_ONE")
         {
-            saw_q55_tail = true;
+            saw_tail = true;
+            break;
         }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(
-        saw_q55_tail,
-        "Q55 bounded wait_ms submit / task_result must expose live tail containing LIVE_LINE_ONE"
+        saw_tail,
+        "timed-out submit / non-terminal task_result must expose live tail containing LIVE_LINE_ONE"
     );
 
-    // Release sentinel and collect final completed result via `task_result { wait_ms }`.
-    std::fs::write(&flag_b, b"go").expect("release q55 sentinel");
-    mcp24.send(&json!({
+    std::fs::write(&flag_b, b"go").expect("release sentinel B");
+    mcp.send(&json!({
         "jsonrpc": "2.0",
-        "id": q55_id,
+        "id": rpc_id,
         "method": "tools/call",
         "params": {
             "name": "task_result",
-            "arguments": { "task_id": q55_tid, "wait_ms": 10000 }
+            "arguments": { "task_id": tail_tid, "wait": true, "wait_secs": 10 }
         }
     }));
-    let done_resp = mcp24.recv();
+    let done_resp = mcp.recv();
     let done_body: Value =
         serde_json::from_str(done_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(done_body["exit_code"], 0, "{done_body}");
