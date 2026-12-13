@@ -928,7 +928,16 @@ pub fn available_tools() -> Vec<ToolDefinition> {
                 },
                 "required": ["task_id"]
             }),
-            annotations: ToolAnnotations::read_only("Task result"),
+            annotations: ToolAnnotations {
+                // Only reads the task, except with `output_dir`: then it creates that directory
+                // and downloads the output files into it, replacing files of the same name.
+                // Downloading the same finished task again writes the same bytes.
+                title: "Task result",
+                read_only_hint: false,
+                destructive_hint: true,
+                idempotent_hint: true,
+                open_world_hint: false,
+            },
         },
         ToolDefinition {
             name: "cancel",
@@ -1238,12 +1247,15 @@ pub fn available_tools() -> Vec<ToolDefinition> {
                 "required": ["task"]
             }),
             annotations: ToolAnnotations {
-                // Replaces the synced copy in worker workspaces and runs the plan's checks;
-                // the local worktree is not changed.
+                // Replaces the synced copy in worker workspaces and runs the plan's checks; the
+                // worktree's files are not changed. Every call counts against the hourly verify
+                // cap (`.oxideswarm/verify/rate_limit.json`), writes `.oxideswarm/verify/<task>.json`
+                // and records the attempt on `refs/oxideswarm/lease/<task>`, where repeated
+                // identical failures trip the circuit breaker, so a repeated call is not idempotent.
                 title: "Verify a task on the grid",
                 read_only_hint: false,
                 destructive_hint: false,
-                idempotent_hint: true,
+                idempotent_hint: false,
                 open_world_hint: true,
             },
         },
@@ -3003,7 +3015,7 @@ mod tests {
             ("workers", true, false, true, false),
             ("submit", false, true, false, true),
             ("shard", false, true, false, true),
-            ("task_result", true, false, true, false),
+            ("task_result", false, true, true, false),
             ("cancel", false, true, true, false),
             ("doctor", false, false, true, false),
             ("workspaces", true, false, true, false),
@@ -3011,7 +3023,7 @@ mod tests {
             ("task_claim", false, false, false, false),
             ("task_renew", false, false, false, false),
             ("task_release", false, true, true, false),
-            ("verify", false, false, true, true),
+            ("verify", false, false, false, true),
         ];
         let tools = available_tools();
         assert_eq!(tools.len(), expected.len());
