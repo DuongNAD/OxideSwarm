@@ -514,6 +514,105 @@ pub fn run_secret(args: SecretCliArgs, opts: &SecretOpts, config: Option<&Config
     }
 }
 
+const MAX_P2P_TICKET_FILE_BYTES: u64 = 64 * 1024;
+
+fn normalize_ticket_path_for_lstat(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    let mut has_normal_or_parent = false;
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir if has_normal_or_parent => {}
+            std::path::Component::Normal(_) | std::path::Component::ParentDir => {
+                has_normal_or_parent = true;
+                out.push(comp);
+            }
+            other => out.push(other),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        path.to_path_buf()
+    } else {
+        out
+    }
+}
+
+/// Reads a P2P connection ticket file without following symbolic links or Windows reparse
+/// points, without blocking on FIFOs/pipes, and capped at `MAX_P2P_TICKET_FILE_BYTES` (64 KiB).
+pub(crate) fn read_p2p_ticket_file(path: &Path) -> GridResult<String> {
+    use std::io::Read;
+
+    let normalized = normalize_ticket_path_for_lstat(path);
+    match std::fs::symlink_metadata(&normalized) {
+        Ok(meta) => {
+            if rusty_grid_core::fs_safety::is_link_or_reparse(&meta) {
+                return Err(GridError::Config(format!(
+                    "cannot read P2P ticket file '{}': refusing symbolic link or reparse point",
+                    path.display()
+                )));
+            }
+            if !meta.is_file() {
+                return Err(GridError::Config(format!(
+                    "cannot read P2P ticket file '{}': not a regular file",
+                    path.display()
+                )));
+            }
+            if meta.len() > MAX_P2P_TICKET_FILE_BYTES {
+                return Err(GridError::Config(format!(
+                    "cannot read P2P ticket file '{}': file ({} bytes) exceeds {} byte limit",
+                    path.display(),
+                    meta.len(),
+                    MAX_P2P_TICKET_FILE_BYTES
+                )));
+            }
+        }
+        Err(e) => {
+            return Err(GridError::Config(format!(
+                "cannot read P2P ticket file '{}': {e}",
+                path.display()
+            )));
+        }
+    }
+
+    let (file, meta) = rusty_grid_core::blob::open_regular_file_nofollow(path).map_err(|e| {
+        GridError::Config(format!(
+            "cannot read P2P ticket file '{}': {e}",
+            path.display()
+        ))
+    })?;
+    if meta.len() > MAX_P2P_TICKET_FILE_BYTES {
+        return Err(GridError::Config(format!(
+            "cannot read P2P ticket file '{}': file ({} bytes) exceeds {} byte limit",
+            path.display(),
+            meta.len(),
+            MAX_P2P_TICKET_FILE_BYTES
+        )));
+    }
+    let mut bytes =
+        Vec::with_capacity(usize::try_from(meta.len().min(MAX_P2P_TICKET_FILE_BYTES)).unwrap_or(0));
+    file.take(MAX_P2P_TICKET_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| {
+            GridError::Config(format!(
+                "cannot read P2P ticket file '{}': {e}",
+                path.display()
+            ))
+        })?;
+    if (bytes.len() as u64) > MAX_P2P_TICKET_FILE_BYTES {
+        return Err(GridError::Config(format!(
+            "cannot read P2P ticket file '{}': file exceeds {} byte limit",
+            path.display(),
+            MAX_P2P_TICKET_FILE_BYTES
+        )));
+    }
+    let text = String::from_utf8(bytes).map_err(|e| {
+        GridError::Config(format!(
+            "cannot read P2P ticket file '{}': invalid UTF-8 ({e})",
+            path.display()
+        ))
+    })?;
+    Ok(text.trim().to_string())
+}
+
 /// Builds the join token for `secret`. The address comes from `--master`, else from the config
 /// file's `[master] listen` when other machines could dial it (not a wildcard, not port 0); the
 /// ticket from `--p2p-ticket`, `--p2p-ticket-file` or the config's `[master] p2p_ticket_file`.
@@ -525,21 +624,10 @@ pub fn build_join_token(
     let master_cfg = config.and_then(|c| c.master.as_ref());
     let ticket = match (&args.p2p_ticket, &args.p2p_ticket_file) {
         (Some(t), _) => Some(t.trim().to_string()),
-        (None, Some(file)) => Some(
-            std::fs::read_to_string(file)
-                .map_err(|e| {
-                    GridError::Config(format!(
-                        "cannot read P2P ticket file '{}': {e}",
-                        file.display()
-                    ))
-                })?
-                .trim()
-                .to_string(),
-        ),
+        (None, Some(file)) => Some(read_p2p_ticket_file(file)?),
         (None, None) => master_cfg
             .and_then(|m| m.p2p_ticket_file.as_deref())
-            .and_then(|f| std::fs::read_to_string(f).ok())
-            .map(|t| t.trim().to_string()),
+            .and_then(|f| read_p2p_ticket_file(Path::new(f)).ok()),
     }
     .filter(|t| !t.is_empty());
 
@@ -1483,5 +1571,111 @@ mod tests {
             .to_string();
         assert!(err.contains("--secret-file"), "{err}");
         assert!(err.contains("--insecure"), "{err}");
+    }
+
+    #[test]
+    fn bug98_build_join_token_rejects_oversized_and_dir_ticket_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let big = dir.path().join("big.ticket");
+        std::fs::write(&big, "a".repeat(64 * 1024 + 1)).expect("write oversized ticket");
+        let args = JoinTokenArgs {
+            master: None,
+            p2p_ticket: None,
+            p2p_ticket_file: Some(big),
+        };
+        let secret = ClusterSecret::generate().expect("generate secret");
+        let err = build_join_token(&args, secret, None)
+            .expect_err("oversized P2P ticket file must be rejected")
+            .to_string();
+        assert!(err.contains("limit"), "unexpected oversized error: {err}");
+
+        let dir_args = JoinTokenArgs {
+            master: None,
+            p2p_ticket: None,
+            p2p_ticket_file: Some(dir.path().to_path_buf()),
+        };
+        let err = build_join_token(
+            &dir_args,
+            ClusterSecret::generate().expect("generate secret"),
+            None,
+        )
+        .expect_err("directory P2P ticket path must be rejected")
+        .to_string();
+        assert!(
+            err.contains("not a regular file"),
+            "unexpected directory error: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bug98_build_join_token_rejects_symlink_trailing_sep_and_fifo_ticket_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real = dir.path().join("real.ticket");
+        std::fs::write(&real, "node1testticket\n").expect("write real ticket");
+        let link = dir.path().join("link.ticket");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink ticket");
+        let args = JoinTokenArgs {
+            master: None,
+            p2p_ticket: None,
+            p2p_ticket_file: Some(link.clone()),
+        };
+        let err = build_join_token(
+            &args,
+            ClusterSecret::generate().expect("generate secret"),
+            None,
+        )
+        .expect_err("symlinked P2P ticket file must be rejected")
+        .to_string();
+        assert!(
+            err.contains("symbolic link") || err.contains("reparse"),
+            "unexpected symlink error: {err}"
+        );
+
+        let link_trailing = PathBuf::from(format!("{}/", link.display()));
+        let err = read_p2p_ticket_file(&link_trailing)
+            .expect_err("trailing-sep symlink ticket must be rejected")
+            .to_string();
+        assert!(
+            err.contains("symbolic link") || err.contains("reparse"),
+            "unexpected trailing-sep symlink error: {err}"
+        );
+
+        let fifo = dir.path().join("ticket.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed: {status:?}");
+        let err = read_p2p_ticket_file(&fifo)
+            .expect_err("FIFO P2P ticket file must be rejected without blocking")
+            .to_string();
+        assert!(
+            err.contains("not a regular file"),
+            "unexpected FIFO error: {err}"
+        );
+
+        // Config fallback ignores symlinked and FIFO ticket files without following or hanging.
+        let cfg = ConfigFile {
+            master: Some(crate::config::MasterFileConfig {
+                p2p_ticket_file: Some(link.display().to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let empty_args = JoinTokenArgs {
+            master: None,
+            p2p_ticket: None,
+            p2p_ticket_file: None,
+        };
+        assert!(
+            build_join_token(
+                &empty_args,
+                ClusterSecret::generate().expect("generate secret"),
+                Some(&cfg),
+            )
+            .is_err(),
+            "config fallback must not follow symlinked p2p_ticket_file"
+        );
     }
 }

@@ -445,13 +445,7 @@ pub(crate) fn resolve_local_invite_targets(
             Some(trimmed)
         }
         (None, Some(file)) => {
-            let content = std::fs::read_to_string(file).map_err(|e| {
-                GridError::Config(format!(
-                    "cannot read P2P ticket file '{}': {e}",
-                    file.display()
-                ))
-            })?;
-            let trimmed = content.trim().to_string();
+            let trimmed = crate::secret_cmd::read_p2p_ticket_file(file)?;
             if !field_ok(&trimmed) {
                 return Err(GridError::Config(format!(
                     "P2P ticket file '{}' is empty or malformed",
@@ -462,8 +456,7 @@ pub(crate) fn resolve_local_invite_targets(
         }
         (None, None) => master_cfg
             .and_then(|m| m.p2p_ticket_file.as_deref())
-            .and_then(|f| std::fs::read_to_string(f).ok())
-            .map(|t| t.trim().to_string())
+            .and_then(|f| crate::secret_cmd::read_p2p_ticket_file(std::path::Path::new(f)).ok())
             .filter(|t| field_ok(t)),
     };
 
@@ -1772,6 +1765,57 @@ mod tests {
             )
             .unwrap(),
             (Some("10.0.0.5:8088".into()), Some("local-ticket".into()))
+        );
+    }
+
+    #[test]
+    fn bug98_resolve_local_invite_targets_rejects_oversized_ticket_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let big = dir.path().join("big.ticket");
+        std::fs::write(&big, "a".repeat(64 * 1024 + 1)).expect("write oversized ticket");
+        let big_str = big.to_string_lossy().into_owned();
+        let args = InviteArgs::try_parse_from(["invite", "--p2p-ticket-file", &big_str])
+            .expect("parse invite args");
+        let err = resolve_local_invite_targets(&args, None)
+            .expect_err("oversized invite P2P ticket file must be rejected")
+            .to_string();
+        assert!(err.contains("limit"), "unexpected oversized error: {err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bug98_resolve_local_invite_targets_rejects_symlink_and_fifo_ticket_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real = dir.path().join("real.ticket");
+        std::fs::write(&real, "node1inviteticket\n").expect("write real ticket");
+        let link = dir.path().join("link.ticket");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink ticket");
+        let link_str = link.to_string_lossy().into_owned();
+        let args = InviteArgs::try_parse_from(["invite", "--p2p-ticket-file", &link_str])
+            .expect("parse invite args");
+        let err = resolve_local_invite_targets(&args, None)
+            .expect_err("symlinked invite P2P ticket file must be rejected")
+            .to_string();
+        assert!(
+            err.contains("symbolic link") || err.contains("reparse"),
+            "unexpected symlink error: {err}"
+        );
+
+        let fifo = dir.path().join("invite.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed: {status:?}");
+        let fifo_str = fifo.to_string_lossy().into_owned();
+        let fifo_args = InviteArgs::try_parse_from(["invite", "--p2p-ticket-file", &fifo_str])
+            .expect("parse fifo invite args");
+        let err = resolve_local_invite_targets(&fifo_args, None)
+            .expect_err("FIFO invite P2P ticket file must be rejected without blocking")
+            .to_string();
+        assert!(
+            err.contains("not a regular file"),
+            "unexpected FIFO error: {err}"
         );
     }
 }
