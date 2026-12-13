@@ -167,6 +167,36 @@ printf '%s\n%s\n' \
 
 Expected output on `stdout` includes a single-line JSON-RPC `2.0` response for `id: 2` containing `"matrix": true`, `"total_cells": 2`, and a `"cells"` array with one record per cell (`"status"`, `"worker"`, `"exit_code"`, `"stdout"`). If no connected worker matches a cell, that cell reports `"status": "unplaced"` and `"unplaced": true` without hanging, and the overall matrix response reports `"status": "failed"`, `"unplaced_cells": <N>`, and `"isError": true`.
 
+### Long-running tasks: MCP `2026-07-28` tasks and `Q55` bounded wait
+
+Starting in `0.4.10` / current `master` ([design 0109](../design/0109-ax3-live-output-and-mcp-tasks.md) `AX-3a`, `crates/cli/src/mcp/tasks.rs`; no grid wire change), `oxideswarm mcp` supports two ways to handle long-running tasks without hitting client tool-call timeouts:
+
+1. **MCP `2026-07-28` tasks (`io.modelcontextprotocol/tasks`, e.g. Claude Code):** When `initialize` sends `"protocolVersion": "2026-07-28"` and declares `"capabilities": { "tasks": {} }` (or `"tasks": true`), the server replies with `"protocolVersion": "2026-07-28"` and `"capabilities": { "tools": {}, "tasks": { "list": {}, "cancel": {}, "requests": { "tools": { "call": {} } } } }`. Clients that send `"2024-11-05"` or omit `capabilities.tasks` cleanly fall back to `"2024-11-05"` (`{ "tools": {} }`).
+   - **Task-augmented `submit`:** Pass `"task": {}` inside `tools/call` `params` for a single-task `submit` (other tools and `submit` with `matrix` or `verify` return `INVALID_PARAMS`). The server forces `wait: false`, strips `wait_ms`, and returns `CreateTaskResult`: `{ "task": { "taskId": "<uuid>", "status": "working", "statusMessage": "Task submitted to OxideSwarm", "pollInterval": 500 } }`.
+   - **Lifecycle methods:**
+     - `tasks/get` (`{ "taskId": "<uuid>" }`): returns `{ taskId, status, statusMessage, state, pollInterval: 500 }` mapping OxideSwarm `Queued`/`Assigned`/`Running`/`Retried` -> `"working"`, `Completed` -> `"completed"`, `Failed`/`TimedOut` -> `"failed"`, `Cancelled` -> `"cancelled"`.
+     - `tasks/result` (`{ "taskId": "<uuid>", "wait_ms": 30000 }`): waits up to `wait_ms` (`1..=120000`, default `30000`), honors `notifications/cancelled`, optionally overrides `output_dir` (confined to the server working directory) or `max_output_bytes` (inheriting values recorded at `submit`), and returns the formatted `ToolCallResult` with `_meta["io.modelcontextprotocol/related-task"].taskId` (or `{ task_id, status, state, assigned_worker, timed_out }` if still running or non-completed).
+     - `tasks/cancel` (`{ "taskId": "<uuid>" }`): cancels the grid task or reports its true terminal status (`INVALID_PARAMS` if unknown).
+     - `tasks/list`: returns `{ "tasks": [...] }` scoped to tasks submitted in the current MCP session (bounded by the `4096`-entry session cap; omits tasks aged out of master retention).
+
+```bash
+# macOS / Linux — verify 2026-07-28 tasks negotiation and session tasks/list
+printf '%s\n%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2026-07-28","capabilities":{"tasks":{}},"clientInfo":{"name":"verify","version":"1.0"}}}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tasks/list","params":{}}' \
+  | <OXIDESWARM_BIN> mcp --master 127.0.0.1:8088
+```
+
+```powershell
+# Windows PowerShell — verify 2026-07-28 tasks negotiation and session tasks/list
+@(
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2026-07-28","capabilities":{"tasks":{}},"clientInfo":{"name":"verify","version":"1.0"}}}'
+  '{"jsonrpc":"2.0","id":2,"method":"tasks/list","params":{}}'
+) | & <OXIDESWARM_BIN> mcp --master 127.0.0.1:8088
+```
+
+2. **`Q55` bounded synchronous wait (`2024-11-05` / non-tasks clients, e.g. Codex, Cursor):** Single-task `submit` and `task_result` accept `wait_ms` in `1..=120000` (implying `wait: true` and taking precedence over `wait_secs`/`timeout_secs`). With `wait: true` and no explicit `wait_ms`/`wait_secs`, single-task `submit` defaults to a `30000` ms wait slice (capped by `timeout_secs + 5` if the worker timeout is shorter), and `task_result` defaults to `30000` ms unless `wait_ms`, `wait_secs`, or `timeout_secs` is set. When the slice elapses while the task is still active, both return `{ "task_id": "<uuid>", "status": "running", "state": "...", "timed_out": true }` promptly so the client can call `task_result` again with `wait_ms` until completion. `wait_ms` cannot be combined with `wait: false`, and `submit` rejects `wait_ms` together with `matrix`.
+
 ## Troubleshooting
 
 | Symptom | Cause | Fix |
@@ -176,3 +206,5 @@ Expected output on `stdout` includes a single-line JSON-RPC `2.0` response for `
 | `oxideswarm mcp` prints `Skipping config file ./rusty-grid.toml in the working directory` on `stderr` | A config file exists in the repository folder where the coding agent launched `oxideswarm mcp` | Move the `[status]` settings to `~/.oxideswarm/rusty-grid.toml`, or pass `--config <PATH>` explicitly. |
 | Calling `status` or `submit` returns `Failed to connect to Master at ...` or `Timed out connecting to Master at ...` | The master is not running or a firewall blocks TCP port `8088` | Start the master (`oxideswarm master`) and verify reachability with `oxideswarm status --master <MASTER_IP>:8088`. |
 | `oxideswarm mcp` exits with code `2` (`error: unexpected argument '--sse' found`) | An old client configuration passes the removed `--sse` or `--sse-bind` flag | Use stdio transport (`oxideswarm mcp --master <MASTER_IP>:8088`). The HTTP/SSE MCP transport was removed (`SEC-1`). |
+| `tools/call` or `tasks/result` returns `INVALID_PARAMS` (`Property 'wait_ms' must be between 1 and 120000`, `cannot be used with 'wait: false'`, or `cannot be used together with 'matrix'`) | `wait_ms` is out of the `Q55` range `1..=120000`, paired with `wait: false`, or passed on a `matrix` fan-out `submit` | Pass `wait_ms` in `1..=120000` without `wait: false`; for `matrix` fan-out, use `wait_secs` as the whole-run wait budget instead. |
+| Task-augmented `tools/call` returns `INVALID_PARAMS` (`Task-augmented tools/call is only supported for 'submit'` or `does not support 'matrix' or 'verify'`) | `params.task` was supplied for a non-`submit` tool, a non-object value, or a `submit` with `matrix` or `verify` | Omit `params.task` for non-`submit` tools and `matrix`/`verify` runs, or pass `"task": {}` only on single-task `submit`. |
