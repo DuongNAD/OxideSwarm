@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 - macOS and Linux worker keep-awake while working and power-source probes (`PWR-4`, [design 0121](docs/design/0121-worker-sleep-resilience.md) D5, `Q115`, no wire change): wired `MacOsKeepAwakeBackend` (`IOPMAssertionCreateWithName(PreventUserIdleSystemSleep)`, never blocking lid-close or user sleep) + in-process IOKit `IOPSGetProvidingPowerSourceType` probe (`crates/worker/src/power/macos.rs`) and `LinuxLogindKeepAwakeBackend` (`systemd-logind` `Inhibit("idle", ..., "block")` over D-Bus Unix socket) + `/sys/class/power_supply` classifier ignoring peripheral `scope=Device` batteries and unused USB-C controllers (`crates/worker/src/power/linux.rs`) into `KeepAwakeController::system()` and `SystemPowerSourceProbe`.
 
+### Changed
+- The minimum supported Rust version is now `1.96` (was `1.91`; Q119). Every CI job already built with `1.96.0`, and none checked `1.91`.
+
 ### Fixed
 - Agent bridge `send` peer freshness check (`scripts/agent_bridge.py`, `BUG-56`): `describe_peer_freshness` now reads the newer `updated_at_utc` across `nodes/<peer>_state.json` (watcher heartbeat) and `nodes/<peer>_activity.json` (agent activity), printing `[INFO]` with both ages when the agent is active without a live watcher hook and emitting `[WARN]` only when neither file exists or both are older than `PEER_STALE_MINUTES`.
 
