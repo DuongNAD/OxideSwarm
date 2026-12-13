@@ -243,21 +243,7 @@ fn is_executable(meta: &std::fs::Metadata) -> bool {
     }
 }
 
-fn is_link_or_reparse(meta: &std::fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
-}
+use rusty_grid_core::fs_safety::is_link_or_reparse;
 
 /// Hashes the files and directories named by `specs` (`LOCAL[:SANDBOX]`) into task inputs.
 /// Used by CLI `submit --input` (no file-count or byte-size limit; top-level symlinks are
