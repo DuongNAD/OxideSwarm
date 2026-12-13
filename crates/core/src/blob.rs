@@ -1444,7 +1444,7 @@ impl OutputPattern {
     /// itself, or inside a directory the pattern matches.
     pub fn selects(&self, path: &str) -> bool {
         let parts: Vec<&str> = path.split('/').collect();
-        (1..=parts.len()).any(|len| match_segments(&self.segments, &parts[..len]))
+        match_any_prefix(&self.segments, &parts)
     }
 }
 
@@ -1468,17 +1468,43 @@ pub fn validate_output_patterns(patterns: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn match_segments(pattern: &[PatternSegment], path: &[&str]) -> bool {
-    match pattern.split_first() {
-        None => path.is_empty(),
-        Some((PatternSegment::AnyDepth, rest)) => {
-            (0..=path.len()).any(|skip| match_segments(rest, &path[skip..]))
-        }
-        Some((segment, rest)) => match path.split_first() {
-            Some((name, tail)) => match_segment(segment, name) && match_segments(rest, tail),
-            None => false,
-        },
+/// Returns `true` iff `pattern` matches some non-empty prefix `parts[..len]` (`1 <= len <= parts.len()`).
+///
+/// Uses iterative `O(|pattern| * |parts|)` dynamic programming with `O(|parts|)` scratch space so
+/// patterns with multiple non-adjacent `**` segments cannot trigger exponential backtracking or
+/// deep call-stack recursion.
+fn match_any_prefix(pattern: &[PatternSegment], parts: &[&str]) -> bool {
+    let n = parts.len();
+    if n == 0 {
+        return false;
     }
+    // `dp[j]` is `true` iff the processed prefix of `pattern` matches `parts[..j]`.
+    let mut dp = vec![false; n + 1];
+    dp[0] = true;
+    for seg in pattern {
+        match seg {
+            PatternSegment::AnyDepth => {
+                let mut reachable = false;
+                for slot in &mut dp {
+                    if *slot {
+                        reachable = true;
+                    } else if reachable {
+                        *slot = true;
+                    }
+                }
+            }
+            PatternSegment::Literal(_) | PatternSegment::Wildcard(_) => {
+                for j in (1..=n).rev() {
+                    dp[j] = dp[j - 1] && match_segment(seg, parts[j - 1]);
+                }
+                dp[0] = false;
+            }
+        }
+        if !dp.iter().any(|&matched| matched) {
+            return false;
+        }
+    }
+    dp[1..].iter().any(|&matched| matched)
 }
 
 fn match_segment(segment: &PatternSegment, name: &str) -> bool {
@@ -2341,5 +2367,96 @@ mod tests {
         };
         let err_segs = over_segments.validate().unwrap_err();
         assert!(err_segs.contains("segment limit"), "{err_segs}");
+    }
+
+    #[test]
+    fn bug74_output_pattern_selects_dp_equivalence_and_repeated_any_depth_bounds() {
+        fn naive_match(pattern: &[PatternSegment], path: &[&str]) -> bool {
+            match pattern.split_first() {
+                None => path.is_empty(),
+                Some((PatternSegment::AnyDepth, rest)) => {
+                    (0..=path.len()).any(|skip| naive_match(rest, &path[skip..]))
+                }
+                Some((segment, rest)) => match path.split_first() {
+                    Some((name, tail)) => match_segment(segment, name) && naive_match(rest, tail),
+                    None => false,
+                },
+            }
+        }
+        fn naive_selects(pat: &OutputPattern, path: &str) -> bool {
+            let parts: Vec<&str> = path.split('/').collect();
+            (1..=parts.len()).any(|len| naive_match(&pat.segments, &parts[..len]))
+        }
+
+        let patterns = [
+            "a",
+            "a/b",
+            "*",
+            "**",
+            "**/*",
+            "**/a",
+            "a/**",
+            "a/**/b",
+            "**/a/**/b",
+            "a/**/b/**/c",
+            "**/a/**/a/**/a",
+            "a/*/b",
+            "a/**/b?.bin",
+            "?/a/**",
+            "logs/*.txt",
+            "**/target/release",
+        ];
+        let paths = [
+            "a",
+            "b",
+            "a/b",
+            "a/a",
+            "a/a/a",
+            "a/a/a/a",
+            "a/b/c",
+            "a/x/b/c",
+            "x/a/y/b/z/c",
+            "a/b1.bin",
+            "a/sub/b2.bin/nested",
+            "x/a/deep/file",
+            "logs/app.txt",
+            "logs/sub/app.txt",
+            "pkg/target/release/bin",
+            "pkg/target/debug/bin",
+        ];
+        for raw_pat in patterns {
+            let pat = OutputPattern::parse(raw_pat).unwrap();
+            for path in paths {
+                assert_eq!(
+                    pat.selects(path),
+                    naive_selects(&pat, path),
+                    "mismatch for pattern {raw_pat:?} on path {path:?}"
+                );
+            }
+        }
+
+        // Repeated non-adjacent `**` segments would trigger C(48, 24) ~ 3.2e13 recursive
+        // calls under unmemoized backtracking; iterative DP completes in linear space and
+        // O(|pattern| * |path|) time.
+        let pat_str = format!("{}/x", "**/a".repeat(24));
+        let pat = OutputPattern::parse(&pat_str).unwrap();
+        let miss_path = format!("{}/b", vec!["a"; 48].join("/"));
+        let hit_path = format!("{}/x/leaf.txt", vec!["a"; 48].join("/"));
+        assert!(!pat.selects(&miss_path));
+        assert!(pat.selects(&hit_path));
+
+        #[cfg(not(miri))]
+        {
+            // Near-MAX_BLOB_PATH_BYTES deep pattern and path must finish cleanly without
+            // recursion or stack overflow.
+            let deep_pat_str = format!("{}/z", "**/a".repeat(500));
+            assert!(deep_pat_str.len() <= MAX_BLOB_PATH_BYTES);
+            let deep_pat = OutputPattern::parse(&deep_pat_str).unwrap();
+            let deep_miss = format!("{}/b", vec!["a"; 1000].join("/"));
+            let deep_hit = format!("{}/z/file", vec!["a"; 1000].join("/"));
+            assert!(deep_miss.len() <= MAX_BLOB_PATH_BYTES);
+            assert!(!deep_pat.selects(&deep_miss));
+            assert!(deep_pat.selects(&deep_hit));
+        }
     }
 }
