@@ -50,6 +50,7 @@ async fn spawn_test_master(config: ServerConfig) -> MasterHandle {
 fn http_client() -> reqwest::Client {
     let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
     reqwest::Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(5))
         .build()
         .expect("build reqwest client")

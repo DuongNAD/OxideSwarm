@@ -191,6 +191,9 @@ pub enum Commands {
 
     /// Standalone HTTP rendezvous registry for cross-subnet discovery
     Rendezvous(crate::rendezvous_cmd::RendezvousArgs),
+
+    /// Check for, verify, apply, or roll back OxideSwarm releases (UPD-1, design 0118)
+    Update(crate::update::UpdateArgs),
 }
 
 #[derive(Parser, Debug, Clone)]
@@ -639,6 +642,20 @@ pub struct WorkerArgs {
         help = "Also hand back running tasks when an automatic contributor limit holds the worker (env RUSTY_GRID_HOLD_ENDS_TASKS)"
     )]
     pub hold_ends_tasks: bool,
+
+    #[arg(
+        long,
+        conflicts_with = "no_keep_awake",
+        help = "Keep the machine awake while tasks run on mains power (default on; never on battery; env RUSTY_GRID_KEEP_AWAKE)"
+    )]
+    pub keep_awake: bool,
+
+    #[arg(
+        long,
+        conflicts_with = "keep_awake",
+        help = "Disable keep-awake-while-working so idle sleep is never suppressed during tasks (env RUSTY_GRID_KEEP_AWAKE=false)"
+    )]
+    pub no_keep_awake: bool,
 
     #[arg(
         long,
@@ -1487,14 +1504,7 @@ pub async fn run_cli_with(cli: Cli) -> ExitCode {
         Commands::Members(args) => {
             crate::members_cmd::run_members(args, config_file, secret_opts).await
         }
-        Commands::Mode(args) => {
-            let code = mode_cli::run_mode_cli(args).await;
-            if code == 0 {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::from(code as u8)
-            }
-        }
+        Commands::Mode(args) => exit_code_from_i32(mode_cli::run_mode_cli(args).await),
         Commands::Plan(args) => crate::plan::run_plan_command(args),
         Commands::Verify(args) => {
             crate::verify_gate::run_verify_command(args, config_file, secret_opts).await
@@ -1503,9 +1513,28 @@ pub async fn run_cli_with(cli: Cli) -> ExitCode {
         Commands::Rendezvous(args) => {
             crate::rendezvous_cmd::run_rendezvous(args, secret_opts).await
         }
+        Commands::Update(args) => crate::update::run_update(args).await,
     };
     rusty_grid_core::transport::drain_pending_p2p_client_closes().await;
     exit_code
+}
+
+/// Clamps a nonzero process exit code into `1..=255` so out-of-range codes never wrap to `0`.
+pub fn clamp_exit_code_byte(code: i32) -> u8 {
+    if code == 0 {
+        0
+    } else {
+        u8::try_from(code.clamp(1, 255)).unwrap_or(1)
+    }
+}
+
+/// Converts a signed process exit code into an [`ExitCode`] without wrapping nonzero codes to `0`.
+pub fn exit_code_from_i32(code: i32) -> ExitCode {
+    if code == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(clamp_exit_code_byte(code))
+    }
 }
 
 /// Resolve a string option across CLI > Env > Config while keeping the name of the source

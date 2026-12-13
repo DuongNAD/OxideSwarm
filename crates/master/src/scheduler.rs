@@ -9282,4 +9282,270 @@ mod tests {
         assert_eq!(report.assignments.len(), 1);
         assert!(report.skipped.is_empty());
     }
+
+    #[test]
+    fn test_scheduling_policy_from_str_display_and_invalid_error() {
+        assert_eq!(
+            "weighted".parse::<SchedulingPolicy>(),
+            Ok(SchedulingPolicy::WeightedLeastLoaded)
+        );
+        assert_eq!(
+            " WEIGHTED_LEAST_LOADED ".parse::<SchedulingPolicy>(),
+            Ok(SchedulingPolicy::WeightedLeastLoaded)
+        );
+        assert_eq!(
+            "least-loaded".parse::<SchedulingPolicy>(),
+            Ok(SchedulingPolicy::LeastLoaded)
+        );
+        assert_eq!(
+            "leastloaded".parse::<SchedulingPolicy>(),
+            Ok(SchedulingPolicy::LeastLoaded)
+        );
+        assert_eq!(
+            "round_robin".parse::<SchedulingPolicy>(),
+            Ok(SchedulingPolicy::RoundRobin)
+        );
+        assert_eq!(
+            "roundrobin".parse::<SchedulingPolicy>(),
+            Ok(SchedulingPolicy::RoundRobin)
+        );
+        assert_eq!(
+            "RR".parse::<SchedulingPolicy>(),
+            Ok(SchedulingPolicy::RoundRobin)
+        );
+
+        assert_eq!(SchedulingPolicy::WeightedLeastLoaded.as_str(), "weighted");
+        assert_eq!(SchedulingPolicy::LeastLoaded.to_string(), "least-loaded");
+        assert_eq!(SchedulingPolicy::RoundRobin.to_string(), "round-robin");
+
+        for bad in ["", "fifo", "random"] {
+            let err = bad.parse::<SchedulingPolicy>().unwrap_err();
+            assert!(
+                err.contains("Unknown scheduler policy"),
+                "unexpected error for {bad:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_mobile_low_battery_sublow_and_critical_thermal_rejections() {
+        let config = SchedulerConfig::default().without_host_cpu_backpressure();
+        let light = Task::new(
+            TaskSpec::builtin_test("hash_compute", 10),
+            TaskRequirements::generic(1, 64),
+        );
+        let multi_core = Task::new(
+            TaskSpec::builtin_test("hash_compute", 10),
+            TaskRequirements::generic(2, 64),
+        );
+        let heavy = Task::new(
+            TaskSpec::rust_compilation("crate", Default::default(), vec![]),
+            TaskRequirements::generic(1, 64),
+        );
+
+        // 1. Static low battery rejects heavy tasks but still admits light 1-core tasks.
+        let mut low_bat_phone = tagged_worker("phone-lowbat", &["os:android"]);
+        low_bat_phone.capabilities.cpu_cores = 4;
+        low_bat_phone.capabilities.mobile =
+            Some(rusty_grid_core::capabilities::MobileCapabilities {
+                battery_pct: Some(15),
+                is_charging: Some(false),
+                thermal_throttled: false,
+                ..Default::default()
+            });
+        assert_eq!(
+            WorkloadScheduler::matchmake(
+                &config,
+                std::slice::from_ref(&heavy),
+                std::slice::from_ref(&low_bat_phone),
+            )
+            .assignments
+            .len(),
+            0,
+            "low-battery mobile worker must reject heavy tasks"
+        );
+        assert_eq!(
+            WorkloadScheduler::matchmake(
+                &config,
+                std::slice::from_ref(&light),
+                std::slice::from_ref(&low_bat_phone),
+            )
+            .assignments
+            .len(),
+            1,
+            "low-battery mobile worker still admits single-core light tasks"
+        );
+
+        // 2. BatteryTier::SubLow rejects both multi-core and heavy tasks.
+        let mut sublow_phone = tagged_worker("phone-sublow", &["os:android"]);
+        sublow_phone.capabilities.cpu_cores = 4;
+        sublow_phone.mobile_status = Some(MobileLiveStatus {
+            battery_pct: Some(12),
+            is_charging: Some(false),
+            thermal_throttled: false,
+            battery_tier: Some(BatteryTier::SubLow),
+            thermal_tier: Some(ThermalTier::Normal),
+            ..Default::default()
+        });
+        assert_eq!(
+            WorkloadScheduler::matchmake(
+                &config,
+                &[multi_core.clone(), heavy.clone()],
+                std::slice::from_ref(&sublow_phone),
+            )
+            .assignments
+            .len(),
+            0,
+            "SubLow battery tier must reject multi-core and heavy tasks"
+        );
+
+        // 3. ThermalTier::Critical rejects all tasks including single-core light tasks.
+        let mut critical_phone = tagged_worker("phone-critical", &["os:android"]);
+        critical_phone.capabilities.cpu_cores = 4;
+        critical_phone.mobile_status = Some(MobileLiveStatus {
+            battery_pct: Some(90),
+            is_charging: Some(true),
+            thermal_throttled: false,
+            battery_tier: Some(BatteryTier::Normal),
+            thermal_tier: Some(ThermalTier::Critical),
+            ..Default::default()
+        });
+        assert_eq!(
+            WorkloadScheduler::matchmake(
+                &config,
+                &[light, multi_core, heavy],
+                std::slice::from_ref(&critical_phone),
+            )
+            .assignments
+            .len(),
+            0,
+            "Critical thermal tier must reject every task"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_blender_required_task_unfulfillable_without_blender_worker() {
+        let blender_task = Task::new(
+            TaskSpec::AutoRig(
+                rusty_grid_core::task::AutoRigSpec::new(
+                    rusty_grid_core::task::Bytes::from_static(b"mesh"),
+                    "biped",
+                )
+                .with_provider("blender"),
+            ),
+            TaskRequirements::generic(1, 256),
+        );
+        let worker = make_worker("cpu-no-blender", 4, 8_192, false, false);
+
+        // 1. With fail_unfulfillable_tasks=false, matchmake skips with ClusterLacksCapability(Blender).
+        let skip_config = SchedulerConfig {
+            fail_unfulfillable_tasks: false,
+            ..SchedulerConfig::default().without_host_cpu_backpressure()
+        };
+        let mm_skip = WorkloadScheduler::matchmake(
+            &skip_config,
+            std::slice::from_ref(&blender_task),
+            std::slice::from_ref(&worker),
+        );
+        assert!(mm_skip.assignments.is_empty());
+        assert_eq!(mm_skip.skipped.len(), 1);
+        match &mm_skip.skipped[0].1 {
+            ScheduleSkipReason::ClusterLacksCapability(msg) => {
+                assert!(msg.contains("Blender"), "unexpected skip msg: {msg}");
+            }
+            other => panic!("expected ClusterLacksCapability(Blender), got {other:?}"),
+        }
+
+        // 2. With fail_unfulfillable_tasks=true, matchmake reports unfulfillable and schedule_once fails it.
+        let config = SchedulerConfig {
+            fail_unfulfillable_tasks: true,
+            ..SchedulerConfig::default().without_host_cpu_backpressure()
+        };
+        let mm_fail = WorkloadScheduler::matchmake(
+            &config,
+            std::slice::from_ref(&blender_task),
+            std::slice::from_ref(&worker),
+        );
+        assert!(mm_fail.assignments.is_empty());
+        assert_eq!(mm_fail.unfulfillable.len(), 1);
+        assert!(
+            mm_fail.unfulfillable[0].1.contains("Blender"),
+            "unexpected unfulfillable reason: {}",
+            mm_fail.unfulfillable[0].1
+        );
+
+        // End-to-end schedule_once with fail_unfulfillable_tasks fails the task with Blender reason.
+        let registry = WorkerRegistry::new();
+        let queue = TaskQueue::new();
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        registry
+            .register_session(
+                worker.worker_id,
+                worker.capabilities.clone(),
+                ProtocolCapabilities::all_supported(),
+                "127.0.0.1:9460".parse().unwrap(),
+                tx,
+                None,
+            )
+            .await
+            .unwrap();
+        let tid = queue.submit(blender_task).await.unwrap();
+        let sched = WorkloadScheduler::new(config, registry, queue.clone(), notify);
+        let _ = sched.schedule_once().await.unwrap();
+        let info = queue.get_task(&tid).await.unwrap();
+        assert_eq!(info.state, crate::queue::TaskState::Failed);
+        assert!(
+            info.error_message
+                .as_deref()
+                .is_some_and(|m| m.contains("Blender")),
+            "expected Blender unfulfillable error, got {:?}",
+            info.error_message
+        );
+    }
+
+    #[tokio::test]
+    async fn test_dispatch_rollback_on_closed_worker_channel() {
+        let registry = WorkerRegistry::new();
+        let queue = TaskQueue::new();
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let wid = Uuid::new_v4();
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        registry
+            .register_session(
+                wid,
+                WorkerCapabilities::new("closed-chan-worker", 4, 8_192, false, false, None),
+                ProtocolCapabilities::all_supported(),
+                "127.0.0.1:9461".parse().unwrap(),
+                tx,
+                None,
+            )
+            .await
+            .unwrap();
+        // Close the receiver before schedule_once dispatches so reserve_owned() returns Err immediately.
+        drop(rx);
+
+        let tid = queue
+            .submit(Task::new(
+                TaskSpec::builtin_test("hash_compute", 10),
+                TaskRequirements::generic(1, 64),
+            ))
+            .await
+            .unwrap();
+        let config = SchedulerConfig::default().without_host_cpu_backpressure();
+        let sched = WorkloadScheduler::new(config, registry.clone(), queue.clone(), notify);
+        let report = sched.schedule_once().await.unwrap();
+        assert_eq!(report.assignments.len(), 1);
+
+        // Closed-channel rollback must return task to Queued and release the worker slot.
+        assert_eq!(
+            queue.get_state(&tid).await.unwrap(),
+            crate::queue::TaskState::Queued
+        );
+        let w = registry.get_worker(wid).await.unwrap();
+        assert_eq!(
+            w.active_tasks, 0,
+            "closed-channel rollback must release dispatch slot"
+        );
+    }
 }

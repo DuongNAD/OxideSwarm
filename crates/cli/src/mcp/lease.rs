@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use serde_json::Value;
 
 use super::plan::confine_mcp_path;
-use super::{check_opt_bool, check_opt_str, check_opt_u64, ToolCallResult};
+use super::{check_opt_bool, check_opt_str, check_opt_u32, check_opt_u64, ToolCallResult};
 use crate::plan::lease::{
     claim_task, release_task, renew_task, validate_branch_name, validate_git_token,
     validate_holder, validate_remote_name, validate_ttl_minutes, ClaimOptions, ReleaseOptions,
@@ -85,8 +85,8 @@ pub(super) fn validate_task_renew_args(obj: &serde_json::Map<String, Value>) -> 
     validate_optional_path_prop(obj, "repo_dir")?;
     validate_ttl_prop(obj)?;
     check_opt_bool(obj, "blocked")?;
-    check_opt_u64(obj, "verify_attempts")?;
-    check_opt_u64(obj, "verify_failures")?;
+    check_opt_u32(obj, "verify_attempts")?;
+    check_opt_u32(obj, "verify_failures")?;
     check_opt_str(obj, "last_failure")?;
     check_opt_str(obj, "last_fingerprint")?;
     Ok(())
@@ -109,6 +109,22 @@ pub(super) fn validate_task_release_args(
     Ok(())
 }
 
+fn is_link_or_reparse(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 fn ensure_confined_worktree_root(cwd: &Path, raw: Option<&str>) -> Result<PathBuf, String> {
     if let Some(path_str) = raw {
         return confine_mcp_path(cwd, path_str, "worktree_root", true);
@@ -121,9 +137,9 @@ fn ensure_confined_worktree_root(cwd: &Path, raw: Option<&str>) -> Result<PathBu
         cur.push(seg);
         match std::fs::symlink_metadata(&cur) {
             Ok(meta) => {
-                if meta.file_type().is_symlink() {
+                if is_link_or_reparse(&meta) {
                     return Err(format!(
-                        "Default worktree root '{}' traverses a symlink, which is refused",
+                        "Default worktree root '{}' traverses a symlink or reparse point, which is refused",
                         cur.display()
                     ));
                 }
@@ -135,9 +151,25 @@ fn ensure_confined_worktree_root(cwd: &Path, raw: Option<&str>) -> Result<PathBu
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::create_dir(&cur).map_err(|ce| {
-                    format!("failed to create worktree root '{}': {ce}", cur.display())
+                match std::fs::create_dir(&cur) {
+                    Ok(()) => {}
+                    Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(ce) => {
+                        return Err(format!(
+                            "failed to create worktree root '{}': {ce}",
+                            cur.display()
+                        ));
+                    }
+                }
+                let meta = std::fs::symlink_metadata(&cur).map_err(|me| {
+                    format!("cannot inspect worktree root '{}': {me}", cur.display())
                 })?;
+                if is_link_or_reparse(&meta) || !meta.is_dir() {
+                    return Err(format!(
+                        "Default worktree root '{}' is a symlink, reparse point, or non-directory, which is refused",
+                        cur.display()
+                    ));
+                }
             }
             Err(e) => {
                 return Err(format!(
@@ -424,6 +456,21 @@ mod tests {
     }
 
     #[test]
+    fn validate_task_renew_rejects_u32_overflow_for_verify_counters() {
+        let too_large = u64::from(u32::MAX) + 1;
+        assert!(validate_tool_arguments(
+            "task_renew",
+            &json!({"task_id": "T-1", "holder": "agent-win-2", "verify_attempts": too_large})
+        )
+        .is_err());
+        assert!(validate_tool_arguments(
+            "task_renew",
+            &json!({"task_id": "T-1", "holder": "agent-win-2", "verify_failures": too_large})
+        )
+        .is_err());
+    }
+
+    #[test]
     fn test_mcp_lease_confines_repo_dir_and_worktree_root() {
         let outer = tempfile::tempdir().unwrap();
         let cwd = outer.path().join("workspace");
@@ -465,5 +512,125 @@ mod tests {
 
         let res_rel = call_tool(&state, "task_release", &json!({"force": true})).await;
         assert!(res_rel.is_error);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn default_worktree_root_refuses_ntfs_junction() {
+        let outer = tempfile::tempdir().unwrap();
+        let cwd = outer.path().join("repo");
+        let real_wt = cwd.join("real_wt");
+        std::fs::create_dir_all(cwd.join(".oxideswarm")).unwrap();
+        std::fs::create_dir_all(&real_wt).unwrap();
+
+        let wt_junc = cwd.join(".oxideswarm").join("worktrees");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&wt_junc)
+            .arg(&real_wt)
+            .status()
+            .expect("spawn mklink /J");
+        assert!(status.success(), "mklink /J failed");
+
+        let err = ensure_confined_worktree_root(&cwd, None).unwrap_err();
+        assert!(
+            err.contains("symlink") || err.contains("symbolic link") || err.contains("reparse"),
+            "unexpected worktree root junction error: {err}"
+        );
+    }
+
+    #[test]
+    fn ensure_confined_worktree_root_enforces_dir_symlink_and_stat_error_checks() {
+        let outer = tempfile::tempdir().unwrap();
+        let cwd = outer.path().join("repo");
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        // 1. Fresh cwd creates `<cwd>/.oxideswarm/worktrees` and succeeds again once present.
+        let expected = cwd.join(".oxideswarm").join("worktrees");
+        let created = ensure_confined_worktree_root(&cwd, None).expect("create default root");
+        assert_eq!(created, expected);
+        assert!(expected.is_dir());
+        let existing_meta = std::fs::symlink_metadata(&expected).unwrap();
+        assert!(
+            !is_link_or_reparse(&existing_meta),
+            "regular directory must not be flagged as symlink/reparse"
+        );
+        let reused = ensure_confined_worktree_root(&cwd, None).expect("reuse existing root");
+        assert_eq!(reused, expected);
+
+        // 2. Explicit relative worktree_root stays confined inside cwd.
+        std::fs::create_dir_all(cwd.join("custom").join("wt")).unwrap();
+        let explicit = ensure_confined_worktree_root(&cwd, Some("custom/wt"))
+            .expect("confined relative worktree_root");
+        assert!(explicit.ends_with(Path::new("custom").join("wt")));
+
+        // 3. Regular file blocking `.oxideswarm` or `.oxideswarm/worktrees` is refused.
+        let file_block = outer.path().join("file-block");
+        std::fs::create_dir_all(&file_block).unwrap();
+        std::fs::write(file_block.join(".oxideswarm"), b"not-a-dir").unwrap();
+        let err = ensure_confined_worktree_root(&file_block, None).unwrap_err();
+        assert!(err.contains("exists and is not a directory"), "{err}");
+
+        let wt_file_block = outer.path().join("wt-file-block");
+        std::fs::create_dir_all(wt_file_block.join(".oxideswarm")).unwrap();
+        std::fs::write(
+            wt_file_block.join(".oxideswarm").join("worktrees"),
+            b"not-a-dir",
+        )
+        .unwrap();
+        let err = ensure_confined_worktree_root(&wt_file_block, None).unwrap_err();
+        assert!(err.contains("exists and is not a directory"), "{err}");
+
+        // 4. Unix symlink traversal and non-NotFound stat errors are refused.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let outside = outer.path().join("outside-target");
+            std::fs::create_dir_all(&outside).unwrap();
+
+            let sym_repo = outer.path().join("sym-repo");
+            std::fs::create_dir_all(&sym_repo).unwrap();
+            let sym_dot = sym_repo.join(".oxideswarm");
+            std::os::unix::fs::symlink(&outside, &sym_dot).unwrap();
+            let sym_meta = std::fs::symlink_metadata(&sym_dot).unwrap();
+            assert!(
+                is_link_or_reparse(&sym_meta),
+                "symlink must be flagged by is_link_or_reparse"
+            );
+            let err = ensure_confined_worktree_root(&sym_repo, None).unwrap_err();
+            assert!(
+                err.contains("traverses a symlink or reparse point"),
+                "{err}"
+            );
+
+            let sym_wt_repo = outer.path().join("sym-wt-repo");
+            std::fs::create_dir_all(sym_wt_repo.join(".oxideswarm")).unwrap();
+            std::os::unix::fs::symlink(&outside, sym_wt_repo.join(".oxideswarm").join("worktrees"))
+                .unwrap();
+            let err = ensure_confined_worktree_root(&sym_wt_repo, None).unwrap_err();
+            assert!(
+                err.contains("traverses a symlink or reparse point"),
+                "{err}"
+            );
+
+            // Unsearchable cwd produces PermissionDenied (non-NotFound) on symlink_metadata.
+            let no_search = outer.path().join("no-search");
+            std::fs::create_dir_all(&no_search).unwrap();
+            std::fs::set_permissions(&no_search, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let non_not_found = matches!(
+                std::fs::symlink_metadata(no_search.join(".oxideswarm")),
+                Err(ref e) if e.kind() != std::io::ErrorKind::NotFound
+            );
+            let stat_res = ensure_confined_worktree_root(&no_search, None);
+            std::fs::set_permissions(&no_search, std::fs::Permissions::from_mode(0o700)).unwrap();
+            if non_not_found {
+                let err = stat_res.unwrap_err();
+                assert!(
+                    err.contains("cannot inspect worktree root"),
+                    "expected non-NotFound stat error, got: {err}"
+                );
+            }
+        }
     }
 }

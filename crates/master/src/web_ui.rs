@@ -767,7 +767,7 @@ async fn api_status(
             worker_id: t.assigned_worker_id.map(|u| u.to_string()),
         })
         .collect();
-    let (pending, running, _, _) = stats.cluster_buckets();
+    let (pending, running, _, _, _) = stats.cluster_buckets();
 
     let store_error = stats.store_error.clone();
     let tasks = DashboardTasks {
@@ -2046,7 +2046,10 @@ mod tests {
             .await;
         });
         let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
-        let status = reqwest::Client::new()
+        let status = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
             .get(format!("http://{addr}/api/status"))
             .send()
             .await

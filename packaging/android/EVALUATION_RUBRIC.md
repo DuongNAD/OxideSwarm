@@ -29,8 +29,8 @@ The 10 evaluation test cases below mathematically and empirically verify immunit
 ### Hardware & Software Prerequisites
 - **Android Device or Emulator**: Android 10+ (Android 14/15 recommended for full FGS validation).
 - **Host Machine**: macOS, Linux, or Windows with Android Debug Bridge (`adb`) installed and configured in `PATH`.
-- **Master Node**: An active OxideSwarm Master coordinator reachable from the device on its **cluster port 8088** (e.g., `192.168.1.100:8088` on local Wi-Fi, or via ADB reverse proxy `adb reverse tcp:8088 tcp:8088` to a master bound to loopback). Port 8080 is the dashboard and is never a worker target.
-- **Cluster secret**: a master that listens beyond loopback requires the worker to hold its `cluster.secret` (see `docs/SECURITY.md`). The Android app cannot hold it yet, so run these tests against a loopback master through `adb reverse`, or use the Termux worker with `--secret-file`. The `rusty-grid submit` commands below run on the host that runs the master (`--secret-file` if needed).
+- **Master Node**: An active OxideSwarm Master coordinator reachable from the device on its **cluster port 8088** (e.g., `<MASTER_IP>:8088` on local Wi-Fi, or via ADB reverse proxy `adb reverse tcp:8088 tcp:8088` to a master bound to loopback). Port 8080 is the dashboard and is never a worker target.
+- **Cluster secret**: a master that listens beyond loopback requires the worker to hold its `cluster.secret` (see `docs/SECURITY.md`). In the native app, paste the hex secret into the secret field (stored in `worker_secure_tokens.xml` and passed via `nativeSetClusterSecret` / `OXIDESWARM_SECRET`; note that the Gradle app still does not compile out of the box per `AND-1`), or use the Termux worker with `--secret-file` (or a loopback master via `adb reverse`). The `rusty-grid submit` commands below run on the host that runs the master (`--secret-file` if needed).
 
 ### Quick ADB Pre-Flight Command:
 ```bash

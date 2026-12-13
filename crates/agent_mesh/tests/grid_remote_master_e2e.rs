@@ -308,7 +308,7 @@ fn spawn_agent_mesh_hub_connect(
 }
 
 async fn fetch_grid_node(http_base: &str) -> Option<serde_json::Value> {
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder().no_proxy().build().ok()?;
     let resp = client
         .get(format!("{http_base}/api/nodes"))
         .send()

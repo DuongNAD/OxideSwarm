@@ -13,7 +13,7 @@ Run your own `iroh-relay` server on a host with a public IP address, a DNS name,
   - `TCP 443` (HTTPS relay streams and WebSocket connections)
   - `TCP 80` (HTTP endpoint and Let's Encrypt HTTP-01 challenge when `cert_mode = "LetsEncrypt"` is used)
   - `UDP 7842` (QUIC address discovery when `enable_quic_addr_discovery = true`)
-- **The Rust toolchain** on the relay server to install the upstream `iroh-relay` binary from crates.io, matching the `iroh-relay` `1.4.1` crate in `Cargo.lock`.
+- **The Rust toolchain** on the relay server to install the upstream `iroh-relay` binary from crates.io, matching the `iroh-relay` `1.6.0` crate in `Cargo.lock`.
 
 ## Steps
 
@@ -22,7 +22,7 @@ Run your own `iroh-relay` server on a host with a public IP address, a DNS name,
 On the relay server:
 
 ```bash
-cargo install iroh-relay --version 1.4.1 --features="server" --locked
+cargo install iroh-relay --version 1.6.0 --features="server" --locked
 ```
 
 This builds and installs the `iroh-relay` binary with its `server` feature enabled (`iroh-relay` crate `README.md`).
@@ -89,6 +89,8 @@ oxideswarm master --p2p --relay-url https://<RELAY_HOST> --p2p-ticket-file ~/.ox
 ```
 
 When `--relay-url` is set, the master binds its P2P endpoint with `iroh::RelayMode::Custom` pointing at `https://<RELAY_HOST>` and writes that relay URL into `~/.oxideswarm/master_ticket.txt`.
+
+If you also want self-hosted cluster discovery without LAN UDP broadcasts (for example across subnets or VPNs), OxideSwarm ships a standalone HTTP rendezvous registry (`oxideswarm rendezvous`, default listen `127.0.0.1:8090`; see [docs/reference.md](../reference.md)).
 
 ### 5. Connect workers and clients with `--relay-url`
 

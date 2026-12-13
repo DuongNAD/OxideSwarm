@@ -1,7 +1,7 @@
 # 0023: Generative 3D and Auto-Rigging Subsystem
 
-Status: Partial
-Created: 2026-11-04    Updated: 2026-11-04
+Status: Implemented (`DOC-5` shipped; `3D-2` and `3D-3` later implemented in PR `#414` via designs `0105` and `0106`; neural 3D model in `3D-1` remains `Planned`)
+Created: 2026-11-04    Updated: 2026-12-05
 
 ## Summary
 
@@ -48,7 +48,8 @@ Before this change (`DOC-5` in `docs/BACKLOG.md`):
 
 - Implementing a neural 3D model in `engines/generative_3d/entrypoint.py` (`3D-1` is a stub).
 - Changing the wire format or fixing `3D-2` (VRAM and Blender scheduler routing) or `3D-3`
-  (AutoRig preset/OBJ/timeout/fallback gaps) in this change; both remain `Planned`.
+  (AutoRig preset/OBJ/timeout/fallback gaps) in `DOC-5` itself; both were later implemented in
+  PR `#414` ([design 0105](0105-3d2-vram-blender-routing.md), [design 0106](0106-3d3-honest-autorig-options.md)).
 
 ## Design
 
@@ -105,57 +106,57 @@ routes by `Engine3D`:
 
 `AutoRigSpec` (`crates/core/src/task.rs`) carries:
 - `input_mesh: Bytes` — raw `.glb`/`.gltf` or `.obj` mesh bytes (`submit --input-mesh <PATH>`).
-- `rig_preset: String` — `"biped"` (default); `--rig-preset` also accepts `"quadruped"` or `"generic"`
-  on the CLI, but both the built-in rigger (`landmark.rs`, `_preset`) and `engines/autorig/blender_rig.py`
-  currently ignore the preset and always build the 15-joint biped skeleton (`Planned` under `3D-3`).
-- `embed_animations: Vec<String>` — procedural clip names (`submit --embed-animations`, e.g.
-  `idle,walk,turnaround`; in `engines/autorig/blender_rig.py`, `turnaround` currently produces an
-  empty action, `Planned` under `3D-3`).
-- `preferred_provider: Option<String>` — `"builtin"` (default) or `"blender"`
-  (`submit --preferred-provider`).
+- `rig_preset: String` — `"biped"` (default, 15 joints), `"quadruped"` (19 joints), or `"generic"`
+  (5 axial joints), validated upfront in `TaskSpec::validate()` and implemented across both the
+  built-in rigger and `engines/autorig/blender_rig.py` (`3D-3`, [design 0106](0106-3d3-honest-autorig-options.md)).
+- `embed_animations: Vec<String>` — procedural clip names (`submit --embed-animations`, validated
+  set `idle`, `walk`, `turnaround`, or empty; `3D-3`, [design 0106](0106-3d3-honest-autorig-options.md)).
+- `preferred_provider: Option<String>` — `None` / `"builtin"` (built-in only), `"auto"` (try
+  Blender, fall back to built-in on non-cancel/non-timeout failure), or `"blender"` (explicit
+  Blender routing via `3D-2`, hard error on failure via `3D-3`; `submit --preferred-provider`).
 
 On the worker, `TaskRunner::execute_auto_rig_workload` (`crates/worker/src/runner.rs`) routes
 by `preferred_provider`:
-1. **Built-in Pure-Rust Rigging Engine (`preferred_provider = "builtin"` or fallback):**
+1. **Built-in Pure-Rust Rigging Engine (`preferred_provider = None | "builtin"`, or `"auto"` fallback):**
    - `mesh_loader::load_mesh_from_bytes` parses binary `.glb` or ASCII `.obj` geometry.
    - `landmark::extract_landmarks` performs 3×3 symmetric eigendecomposition PCA orientation and
-     50-slab vertical slicing to extract 15 anatomical landmarks (`0.25` `landmark_extraction`),
-     ignoring `_preset` (`Planned` under `3D-3`).
-   - `armature::build_standard_armature` always builds the same 15-joint biped topological DAG
-     (`Hips`, `Spine`, `Chest`, `Neck`, `Head`, `UpperLeg_L/R`, `LowerLeg_L/R`, `Foot_L/R`,
-     `UpperArm_L/R`, `LowerArm_L/R`) and computes column-major 4×4 Inverse Bind Matrices (`0.50`
-     `armature_ibm`).
+     50-slab vertical slicing (`biped`, `quadruped`, or `generic` presets; `0.25`
+     `landmark_extraction`).
+   - `armature::build_standard_armature` builds the preset topological DAG (`biped` 15 joints,
+     `quadruped` 19 joints, or `generic` 5 axial joints) and computes column-major 4×4 Inverse Bind
+     Matrices (`0.50` `armature_ibm`).
    - `skinning::compute_skin_weights` computes surface geodesic bone weights with a sagittal
      symmetry barrier and top-4 `JOINTS_0` / `WEIGHTS_0` unity normalization (`0.75`
      `geodesic_skinning`).
    - `anim_synth::ClipSynthesizer::synthesize_all` generates procedural quaternion/translation TRS
      keyframe tracks (`idle`, `walk`, `turnaround`), and `gltf_export::export_rigged_glb` packs the
      skinned mesh, `Skin`, `Node` hierarchy, and `Animation` channels into a binary `.glb` returned
-     in `TaskResult::asset_bytes` (`1.00` `animation_export`).
-2. **Supervised Headless Blender Provider (`preferred_provider = "blender"`):**
+     in `TaskResult::asset_bytes` with `device_name = Some("OxideSwarm-AutoRig-Builtin")` (`1.00`
+     `animation_export`).
+2. **Supervised Headless Blender Provider (`preferred_provider = "blender"` or `"auto"`):**
    - `autorig::blender_provider::resolve_blender_binary` delegates to
      `rusty_grid_core::capabilities::resolve_blender_binary` (`--blender-path`,
      `RUSTY_GRID_BLENDER_PATH`, `OXIDE_SWARM_BLENDER_PATH`, `BLENDER_PATH`, `PATH`, and standard
      macOS/Linux/Windows install paths).
    - `BlenderRigProvider::execute_rigging` (`crates/worker/src/autorig/blender_provider.rs`)
-     writes the input bytes to `input_mesh.glb` (so `.obj` input through Blender currently fails;
-     `Planned` under `3D-3`) and materializes `engines/autorig/blender_rig.py` (reading the on-disk
-     script if found via `resolve_blender_rig_script`, or falling back to `EMBEDDED_BLENDER_RIG_SCRIPT`
+     detects `.glb`, `.gltf`, or `.obj` via magic bytes (`detect_mesh_format`), writes the matching
+     input extension, and materializes `engines/autorig/blender_rig.py` (reading the on-disk script
+     if found via `resolve_blender_rig_script`, or falling back to `EMBEDDED_BLENDER_RIG_SCRIPT`
      compiled in via `include_str!`) into a temporary directory, then invokes
-     `blender --background --factory-startup --python blender_rig.py -- --input ... --output ...`
-     under `execute_process_supervised` with a fixed 60 s timeout (`runner.rs`, rather than the
-     task's `timeout_secs`; `Planned` under `3D-3`).
-   - If Blender is not installed or exits non-zero, `execute_auto_rig_workload` logs a `warn!` and
-     falls back to `auto_rig_mesh_with_progress` with the same `device_name = Some("OxideSwarm-AutoRig")`
-     label (`Planned` under `3D-3`).
+     `blender --background --factory-startup --python-exit-code 1 --python blender_rig.py -- --input ... --output ...`
+     under `execute_process_supervised` with the task's `timeout_secs`, `child_pid`, and cancel
+     token (`3D-3`, [design 0106](0106-3d3-honest-autorig-options.md)).
+   - Explicit `"blender"` fails honestly on missing/failing/invalid Blender rather than falling back
+     silently; `"auto"` falls back to built-in Rust on non-cancel/non-timeout failure and reports
+     the actual provider (`"OxideSwarm-AutoRig-Blender"` vs `"OxideSwarm-AutoRig-Builtin"`).
 
 ### D3 Current subsystem limits (`3D-1`, `3D-2`, `3D-3`)
 
-| Backlog ID | Status | Component | Current limitation (`docs/BACKLOG.md`) |
+| Backlog ID | Status | Component | Current status (`docs/BACKLOG.md`) |
 |---|---|---|---|
 | `3D-1` | Implemented (D3 stub) / Planned (neural model) | `engines/generative_3d/entrypoint.py`, `crates/worker/src/gen3d/sdf.rs` | `engines/generative_3d/entrypoint.py` is a stub with no model code that calls `sys.exit(1)` unconditionally (decision D3 / design `0017` kept the pure-Rust SDF tier and fails `--engine triposr` honestly). Tier 0 procedural SDF selects among four fixed analytical presets (`HumanoidDummy`, `RobotTorso`, `StylizedCharacter`, `TestOrb`) by prompt keyword rather than open-vocabulary text-to-3D, and rejects `--image` inputs. |
-| `3D-2` | Planned | `crates/master/src/scheduler.rs`, `crates/worker/src/autorig/blender_provider.rs`, `crates/worker/src/gen3d/runner.rs` | **Wire VRAM and Blender routing (`docs/BACKLOG.md:939`):** `required_vram_mb` in `crates/master/src/scheduler.rs` has no caller, and `crates/master` reads neither `has_blender` nor `vram_mb`, so a `--preferred-provider blender` task can land on a worker without Blender and a `high` quality task does not skip low-VRAM workers. `--blender-path` reaches only the capability probe, and Blender/Python `--version` probes run per task on a runtime thread instead of once at worker start. |
-| `3D-3` | Planned | `crates/worker/src/autorig/`, `crates/worker/src/runner.rs`, `engines/autorig/blender_rig.py` | **Make AutoRig options real or refuse them (`docs/BACKLOG.md:950`):** `extract_landmarks` ignores `_preset` and `build_standard_armature` always builds the 15-joint biped skeleton; `engines/autorig/blender_rig.py` parses `--preset` and never reads it; `turnaround` produces an empty action in Blender; Blender input is always written as `input_mesh.glb` so `.obj` input through Blender fails; the Blender timeout is a fixed 60 s instead of the task timeout (and task cancel is not forwarded to Blender); a Blender failure falls back to the built-in rigger with only a `warn!` and the same `OxideSwarm-AutoRig` device label; and the blocking in-process SDF and built-in rigging engines take no timeout or cancel. |
+| `3D-2` | Implemented (PR `#414`, [design 0105](0105-3d2-vram-blender-routing.md)) | `crates/master/src/{scheduler.rs,queue.rs,worker_index.rs,reaper.rs}`, `crates/cli/` | Wired `TaskView::requires_blender` / `WorkerCapabilities::has_blender` capability routing and `SchedulerConfig::required_vram_mb` preset VRAM thresholds (`2048` / `4096` / `6144` MB) across scheduling, straggler checks, and CLI preflight while preserving CPU-only execution for `Auto`, `Sdf`, and non-GPU `"fast"`/`"standard"` defaults (`BUG-3`). |
+| `3D-3` | Implemented (PR `#414`, [design 0106](0106-3d3-honest-autorig-options.md)) | `crates/core/src/task.rs`, `crates/worker/src/{autorig/,gen3d/,runner.rs}`, `engines/autorig/blender_rig.py` | Validated `rig_preset` (`biped` 15-joint, `quadruped` 19-joint, `generic` 5-joint), `embed_animations` (`idle`, `walk`, `turnaround`), and `preferred_provider` (`None`/`builtin`/`auto`/`blender`) upfront; added magic-byte `.glb`/`.gltf`/`.obj` detection, honest provider errors and `device_name` labels, and cooperative timeout/cancellation (`<= 1 s`) across Blender and blocking Rust 3D/AutoRig workloads. |
 
 ### D4 Worker service installer deployment of `engines/` and `OXIDESWARM_GEN3D_SCRIPT`
 
@@ -185,9 +186,10 @@ payloads remain binary- and JSON-compatible.
 - External 3D (`entrypoint.py`) and Blender (`blender_rig.py`) subprocesses run through
   `TaskRunner::execute_process_supervised`, which strips cluster/mesh secrets
   (`OXIDESWARM_SECRET`, `OXIDESWARM_SECRET_FILE`, `OXIDE_MESH_TOKEN`) and isolates child processes
-  in process groups / Windows Job Objects (`entrypoint.py` uses the task's `timeout_secs` and cancel
-  token, whereas Blender currently uses a fixed 60 s timeout and no cancel token, and the in-process
-  SDF and built-in rigging paths have no timeout or cancel until `3D-3`).
+  in process groups / Windows Job Objects; both `entrypoint.py` and `blender_rig.py` propagate the
+  task's `timeout_secs`, `child_pid`, and cancel token, and the blocking in-process SDF and
+  built-in rigging paths poll a cooperative stop flag so timeouts and cancellations settle within
+  `<= 1 s` (`3D-3`, [design 0106](0106-3d3-honest-autorig-options.md)).
 - Installed `engines/` directories are owned by root/Administrators or the service account and do
   not contain secrets.
 
@@ -211,3 +213,4 @@ payloads remain binary- and JSON-compatible.
 
 - 2026-11-04: Design record created and `DOC-5` implemented on branch `win/doc-5-3d-subsystem`.
 - 2026-11-04: Corrected `3D-2` vs `3D-3` mapping against `docs/BACKLOG.md`, documented `entrypoint.py` as a stub (`3D-1`) and AutoRig preset/OBJ/timeout/fallback gaps as `Planned` under `3D-3`, and gated installer `OXIDESWARM_GEN3D_SCRIPT` on `entrypoint.py` existence without setting a machine-wide Windows variable.
+- 2026-12-05: Synced Status header, D2, D3, and Security sections with merged PR `#414` (`78d0d0f6`: `fdb5c924` / `0e174be2` `3D-2` [design 0105](0105-3d2-vram-blender-routing.md) and `d1915730` `3D-3` [design 0106](0106-3d3-honest-autorig-options.md)). All four `DOC-5` items (`W1`–`W4`), `3D-2`, and `3D-3` are `Implemented`; only a neural model in `engines/generative_3d/entrypoint.py` (`3D-1`) remains `Planned`.

@@ -491,4 +491,183 @@ mod tests {
         let bin = bincode::serialize(&reply).unwrap();
         assert_eq!(bincode::deserialize::<BlobReply>(&bin).unwrap(), reply);
     }
+
+    #[test]
+    fn constants_exact_boundaries_and_request_kinds() {
+        assert_eq!(BLOB_CHUNK_BYTES, 4_194_304);
+        assert_eq!(MAX_CHUNK_BYTES, 8_388_608);
+        // Exact MAX_CHUNK_BYTES boundary must be accepted (`>` not `>=`).
+        assert!(check_chunk_len(MAX_CHUNK_BYTES, MAX_CHUNK_BYTES as u64).is_ok());
+
+        let id = BlobId::of(b"k");
+        assert_eq!(BlobRequest::Missing { ids: vec![id] }.kind(), "Missing");
+        assert_eq!(
+            BlobRequest::Read {
+                id,
+                offset: 0,
+                max_len: 16
+            }
+            .kind(),
+            "Read"
+        );
+        assert_eq!(
+            BlobRequest::Write {
+                id,
+                total_size: 1,
+                offset: 0,
+                data: Bytes::from(vec![1]),
+            }
+            .kind(),
+            "Write"
+        );
+    }
+
+    struct ScriptedChannel {
+        replies: Mutex<std::collections::VecDeque<BlobReply>>,
+    }
+
+    impl ScriptedChannel {
+        fn new(replies: Vec<BlobReply>) -> Self {
+            Self {
+                replies: Mutex::new(replies.into()),
+            }
+        }
+    }
+
+    impl BlobChannel for ScriptedChannel {
+        async fn call(&self, _request: BlobRequest) -> Result<BlobReply, BlobError> {
+            self.replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or_else(|| BlobError::Transport("scripted replies exhausted".into()))
+        }
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "Miri: too slow under the interpreter")]
+    async fn upload_rejects_mismatched_received_count_and_incomplete_final_ack() {
+        // 1. Mismatched `received` while more bytes remain (`offset < size`, `received != offset`).
+        // A second reply with `complete: true` ensures a buggy `||` or `true` guard would return
+        // `Ok(...)` instead of failing with a transport mismatch on chunk 1.
+        let big = vec![0xABu8; BLOB_CHUNK_BYTES + 16];
+        let big_size = big.len() as u64;
+        let big_id = BlobId::of(&big);
+        let small_mismatch = ScriptedChannel::new(vec![
+            BlobReply::Written {
+                id: big_id,
+                received: 0,
+                complete: false,
+            },
+            BlobReply::Written {
+                id: big_id,
+                received: big_size,
+                complete: true,
+            },
+        ]);
+        let err = upload_blob(&small_mismatch, big_id, big_size, &big[..])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, BlobError::Transport(m) if m.contains("the master holds 0 bytes")),
+            "{err}"
+        );
+
+        // 2. Final chunk acknowledged with `received == size` but `complete == false` (`offset == size`).
+        let data = sample(16, 7);
+        let id = BlobId::of(&data);
+        let incomplete_final = ScriptedChannel::new(vec![
+            BlobReply::Written {
+                id,
+                received: 16,
+                complete: false,
+            },
+            BlobReply::Written {
+                id,
+                received: 16,
+                complete: true,
+            },
+        ]);
+        let err = upload_blob(&incomplete_final, id, 16, &data[..])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, BlobError::Transport(m) if m.contains("the master holds 16 bytes")),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn download_rejects_wrong_chunk_id_wrong_offset_and_oversized_trailing_chunk() {
+        let data = b"0123456789";
+        let id = BlobId::of(data);
+        let wrong_id = BlobId::of(b"different");
+
+        // 1. Chunk stamped with a different BlobId must be rejected even if bytes match.
+        let bad_id = ScriptedChannel::new(vec![BlobReply::Chunk {
+            id: wrong_id,
+            offset: 0,
+            total_size: 10,
+            data: Bytes::copy_from_slice(data),
+        }]);
+        let err = download_blob(&bad_id, id, Some(10), &mut Vec::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BlobError::Transport(_)), "{err}");
+
+        // 2. Chunk with mismatched offset (`chunk_offset != offset` while `offset <= total_size`).
+        // Sending the full valid payload ensures a mutated `&&` guard would return `Ok(10)`.
+        let bad_offset = ScriptedChannel::new(vec![BlobReply::Chunk {
+            id,
+            offset: 1,
+            total_size: 10,
+            data: Bytes::copy_from_slice(data),
+        }]);
+        let err = download_blob(&bad_offset, id, Some(10), &mut Vec::new())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, BlobError::Transport(m) if m.contains("asked for offset 0")),
+            "{err}"
+        );
+
+        // 3. Second chunk larger than `total_size - offset` (`5 > 10 - 6 = 4`, though `5 <= 10 + 6`).
+        let overflow_tail = ScriptedChannel::new(vec![
+            BlobReply::Chunk {
+                id,
+                offset: 0,
+                total_size: 10,
+                data: Bytes::copy_from_slice(&data[..6]),
+            },
+            BlobReply::Chunk {
+                id,
+                offset: 6,
+                total_size: 10,
+                data: Bytes::copy_from_slice(b"6789X"),
+            },
+        ]);
+        let err = download_blob(&overflow_tail, id, Some(10), &mut Vec::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BlobError::Corrupt { .. }), "{err}");
+    }
+
+    #[tokio::test]
+    async fn for_each_concurrently_sums_bytes_and_propagates_errors() {
+        let total = for_each_concurrently(vec![2u64, 3, 5], |n| async move { Ok(n) })
+            .await
+            .unwrap();
+        assert_eq!(total, 10);
+
+        let err = for_each_concurrently(vec![1u64, 2, 3], |n| async move {
+            if n == 2 {
+                Err(BlobError::Refused("boom".into()))
+            } else {
+                Ok(n)
+            }
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(err, BlobError::Refused(_)), "{err}");
+    }
 }

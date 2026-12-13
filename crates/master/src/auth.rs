@@ -1171,4 +1171,160 @@ mod tests {
             assert_eq!(state, DevBypass::Off);
         }
     }
+
+    #[test]
+    fn test_auth_scope_display_token_debug_redaction_allowed_origin_and_has_scope() {
+        assert_eq!(AuthScope::Observer.to_string(), "observer");
+        assert_eq!(AuthScope::Worker.to_string(), "worker");
+        assert_eq!(AuthScope::Submitter.to_string(), "submitter");
+        assert_eq!(AuthScope::Admin.to_string(), "admin");
+
+        let tok = ApiToken {
+            token: "super-secret-credential-value".into(),
+            name: "ops-cli".into(),
+            scopes: [AuthScope::Observer].into_iter().collect(),
+        };
+        let dbg = format!("{tok:?}");
+        assert!(dbg.contains("<redacted>"), "{dbg}");
+        assert!(dbg.contains("ops-cli"), "{dbg}");
+        assert!(!dbg.contains("super-secret-credential-value"), "{dbg}");
+
+        let cfg = AuthConfig::new().with_allowed_origin("https://ops.example.com");
+        assert_eq!(cfg.allowed_origins, vec!["https://ops.example.com"]);
+
+        let obs = AuthIdentity {
+            name: "obs".into(),
+            scopes: [AuthScope::Observer].into_iter().collect(),
+            is_bypassed: false,
+        };
+        assert!(obs.has_scope(AuthScope::Observer));
+        assert!(!obs.has_scope(AuthScope::Admin));
+    }
+
+    #[cfg(feature = "dashboard")]
+    #[test]
+    fn test_same_loopback_origin_rejects_injected_delimiters_even_when_host_matches() {
+        use axum::http::{header, HeaderMap, HeaderValue, Uri};
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::HOST,
+            HeaderValue::from_static("127.0.0.1:8080/evil"),
+        );
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:8080/evil"),
+        );
+        let uri: Uri = "/api/status".parse().unwrap();
+        let err =
+            dev_bypass_allowed(&AuthConfig::dev(), Some(loopback()), &headers, &uri).unwrap_err();
+        assert_eq!(err, "cross-origin request");
+    }
+
+    #[cfg(feature = "dashboard")]
+    #[tokio::test]
+    async fn test_rbac_auth_and_security_headers_middleware_enforce_401_403_200_and_headers() {
+        use axum::{middleware as axum_mw, routing, Router};
+        use std::sync::Arc;
+
+        async fn spawn_router(cfg: AuthConfig) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+            let state = Arc::new(cfg);
+            let app = Router::new()
+                .route("/", routing::get(|| async { "spa" }))
+                .route("/api/status", routing::get(|| async { "ok" }))
+                .route("/api/tasks", routing::post(|| async { "created" }))
+                .layer(axum_mw::from_fn_with_state(state, rbac_auth_middleware))
+                .layer(axum_mw::from_fn(security_headers_middleware));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = tokio::spawn(async move {
+                let _ = axum::serve(
+                    listener,
+                    app.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .await;
+            });
+            (addr, handle)
+        }
+
+        let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 1. Auth enabled, no dev bypass: enforces 401/403/200 and attaches security headers.
+        let strict = strict_auth()
+            .with_token("obs-tok", "observer", &[AuthScope::Observer])
+            .with_token("sub-tok", "submitter", &[AuthScope::Submitter]);
+        let (addr, server) = spawn_router(strict).await;
+
+        let r_unauth = client
+            .get(format!("http://{addr}/api/status"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+        assert!(r_unauth
+            .headers()
+            .get("www-authenticate")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("OxideSwarm"));
+        assert_eq!(
+            r_unauth.headers().get("x-content-type-options").unwrap(),
+            "nosniff"
+        );
+        assert_eq!(r_unauth.headers().get("x-frame-options").unwrap(), "DENY");
+        assert_eq!(
+            r_unauth.headers().get("referrer-policy").unwrap(),
+            "no-referrer"
+        );
+
+        let r_bad = client
+            .get(format!("http://{addr}/api/status"))
+            .bearer_auth("wrong-tok")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_bad.status(), reqwest::StatusCode::UNAUTHORIZED);
+        assert!(r_bad
+            .headers()
+            .get("www-authenticate")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("invalid_token"));
+
+        let r_forbid = client
+            .post(format!("http://{addr}/api/tasks"))
+            .bearer_auth("obs-tok")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_forbid.status(), reqwest::StatusCode::FORBIDDEN);
+
+        let r_ok = client
+            .post(format!("http://{addr}/api/tasks"))
+            .bearer_auth("sub-tok")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_ok.status(), reqwest::StatusCode::OK);
+        assert_eq!(r_ok.headers().get("x-frame-options").unwrap(), "DENY");
+
+        let r_public = client.get(format!("http://{addr}/")).send().await.unwrap();
+        assert_eq!(r_public.status(), reqwest::StatusCode::OK);
+        server.abort();
+
+        // 2. Auth disabled: passes unauthenticated requests straight through.
+        let mut disabled = strict_auth();
+        disabled.enabled = false;
+        let (addr2, server2) = spawn_router(disabled).await;
+        let r_dis = client
+            .get(format!("http://{addr2}/api/status"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_dis.status(), reqwest::StatusCode::OK);
+        server2.abort();
+    }
 }

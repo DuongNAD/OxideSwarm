@@ -403,3 +403,148 @@ impl Task {
 
 /// The first protocol version whose `Task` and `TaskRequirements` carry `extensions`.
 pub const EXTENSION_PROTOCOL_VERSION: u32 = 10;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::task::{TaskRequirements, TaskSpec};
+    use serde::de::value::{Error as ValueError, SeqDeserializer};
+    use serde::de::{Deserializer, Visitor};
+
+    enum StubBinaryInput<'a> {
+        Bytes(&'a [u8]),
+        Seq(&'a [u8]),
+        WrongType,
+    }
+
+    /// Minimal non-human-readable deserializer that routes `deserialize_byte_buf` to the exact
+    /// `BytesVisitor` method under test (`visit_bytes`, `visit_seq`, or an invalid type triggering
+    /// `expecting`).
+    struct NonHumanBytesDeserializer<'a>(StubBinaryInput<'a>);
+
+    impl<'de> Deserializer<'de> for NonHumanBytesDeserializer<'de> {
+        type Error = ValueError;
+
+        fn is_human_readable(&self) -> bool {
+            false
+        }
+
+        fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            match self.0 {
+                StubBinaryInput::Bytes(b) => visitor.visit_bytes(b),
+                StubBinaryInput::Seq(b) => {
+                    visitor.visit_seq(SeqDeserializer::new(b.iter().copied()))
+                }
+                StubBinaryInput::WrongType => visitor.visit_u64(42),
+            }
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+            bytes byte_buf option unit unit_struct newtype_struct seq tuple
+            tuple_struct map struct enum identifier ignored_any
+        }
+    }
+
+    #[test]
+    fn test_extension_bytes_visitors_and_expecting_messages() {
+        let json_err =
+            serde_json::from_str::<Extension>(r#"{"id":1,"critical":false,"bytes":123}"#)
+                .unwrap_err()
+                .to_string();
+        assert!(
+            json_err.contains("a hexadecimal string"),
+            "HexVisitor::expecting must describe hex string, got: {json_err}"
+        );
+
+        let via_bytes =
+            extension_bytes::deserialize(NonHumanBytesDeserializer(StubBinaryInput::Bytes(&[
+                0xde, 0xad,
+            ])))
+            .unwrap();
+        assert_eq!(via_bytes, vec![0xde, 0xad]);
+
+        let via_seq =
+            extension_bytes::deserialize(NonHumanBytesDeserializer(StubBinaryInput::Seq(&[
+                0xca, 0xfe,
+            ])))
+            .unwrap();
+        assert_eq!(via_seq, vec![0xca, 0xfe]);
+
+        let bin_err =
+            extension_bytes::deserialize(NonHumanBytesDeserializer(StubBinaryInput::WrongType))
+                .unwrap_err()
+                .to_string();
+        assert!(
+            bin_err.contains("a byte array"),
+            "BytesVisitor::expecting must describe byte array, got: {bin_err}"
+        );
+    }
+
+    #[test]
+    fn test_extension_scope_as_str() {
+        assert_eq!(ExtensionScope::Master.as_str(), "Master");
+        assert_eq!(ExtensionScope::Worker.as_str(), "Worker");
+        assert_eq!(ExtensionScope::Both.as_str(), "Both");
+    }
+
+    #[test]
+    fn test_task_withheld_from_peer_and_for_peer_protocol_boundaries() {
+        let mut plain = Task::new(
+            TaskSpec::new_command("echo", vec!["hi".to_string()]),
+            TaskRequirements::generic(1, 60),
+        );
+        plain.extensions.push(Extension {
+            id: 0x8001, // non-critical Worker hint
+            critical: false,
+            bytes: vec![1],
+        });
+        plain.extensions.push(Extension {
+            id: 0x8003, // critical Master-only
+            critical: true,
+            bytes: vec![2],
+        });
+
+        assert!(!plain.withheld_from_peer(EXTENSION_PROTOCOL_VERSION - 1));
+        assert!(!plain.withheld_from_peer(EXTENSION_PROTOCOL_VERSION));
+        assert!(!plain.withheld_from_peer(EXTENSION_PROTOCOL_VERSION + 1));
+
+        let mut critical = plain.clone();
+        critical.extensions.push(Extension {
+            id: 0x8002, // critical Worker
+            critical: true,
+            bytes: vec![3],
+        });
+        critical.requirements.extensions.push(Extension {
+            id: 0x8004, // critical Both (Requirements)
+            critical: true,
+            bytes: vec![4],
+        });
+
+        assert!(critical.withheld_from_peer(EXTENSION_PROTOCOL_VERSION - 1));
+        assert!(!critical.withheld_from_peer(EXTENSION_PROTOCOL_VERSION));
+        assert!(!critical.withheld_from_peer(EXTENSION_PROTOCOL_VERSION + 1));
+
+        // for_peer strips Master-scope extensions at every version, and clears both lists only
+        // strictly below EXTENSION_PROTOCOL_VERSION.
+        let v9 = critical.for_peer(EXTENSION_PROTOCOL_VERSION - 1);
+        assert!(v9.extensions.is_empty());
+        assert!(v9.requirements.extensions.is_empty());
+
+        for version in [EXTENSION_PROTOCOL_VERSION, EXTENSION_PROTOCOL_VERSION + 1] {
+            let copy = critical.for_peer(version);
+            let task_ids: Vec<u16> = copy.extensions.iter().map(|e| e.id).collect();
+            let req_ids: Vec<u16> = copy.requirements.extensions.iter().map(|e| e.id).collect();
+            assert_eq!(
+                task_ids,
+                vec![0x8001, 0x8002],
+                "version {version} must strip Master-only 0x8003 and retain non-Master extensions"
+            );
+            assert_eq!(
+                req_ids,
+                vec![0x8004],
+                "version {version} must retain Requirements extensions"
+            );
+        }
+    }
+}

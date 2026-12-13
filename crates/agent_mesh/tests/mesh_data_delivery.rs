@@ -45,7 +45,10 @@ fn agent_mesh_bin() -> &'static str {
 
 async fn wait_for_node_registered(http_base: &str, node_id: &str) {
     let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("reqwest client");
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if let Ok(resp) = client.get(format!("{http_base}/api/nodes")).send().await {
@@ -486,7 +489,10 @@ async fn test_bounded_received_payloads_and_honest_api_telemetry() {
     // Wait past heartbeat_stale_timeout and inspect /api/nodes + /api/status.
     tokio::time::sleep(Duration::from_millis(220)).await;
     let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
-    let http = reqwest::Client::new();
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("reqwest client");
     let nodes: Vec<serde_json::Value> = http
         .get(format!("{http_base}/api/nodes"))
         .send()

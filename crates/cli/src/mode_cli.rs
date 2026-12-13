@@ -1,7 +1,8 @@
 //! Command-line interface, interactive menu, and execution engine for OxideSwarm Workflow Modes (`ox-mode`).
 
-use std::io::{self, Write};
-use std::path::Path;
+use std::fs;
+use std::io::{self, BufRead, Read, Write};
+use std::path::{Component, Path, PathBuf};
 
 use clap::Parser;
 use serde::{Deserialize, Serialize};
@@ -323,6 +324,268 @@ pub fn render_execution_result(res: &ModeExecutionResult) {
     println!();
 }
 
+/// Maximum size of a single markdown/TOML document read by `ox-mode doc` (16 MiB).
+pub(super) const MAX_MODE_TEXT_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Returns `true` if `meta` refers to a symbolic link or (on Windows) any NTFS reparse point
+/// such as a directory junction.
+pub(super) fn is_link_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Reads a regular, non-symlink/non-reparse UTF-8 file up to `max_bytes` without allocating
+/// unbounded memory on giant files or special files.
+pub(super) fn read_bounded_utf8(path: &Path, max_bytes: u64) -> io::Result<String> {
+    let meta = fs::symlink_metadata(path)?;
+    if is_link_or_reparse(&meta) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to read through symbolic link or reparse point: {}",
+                path.display()
+            ),
+        ));
+    }
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("not a regular file: {}", path.display()),
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "file {} exceeds maximum allowed size of {} bytes",
+                path.display(),
+                max_bytes
+            ),
+        ));
+    }
+    let file = fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "file {} exceeded maximum allowed size of {} bytes while reading",
+                path.display(),
+                max_bytes
+            ),
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+/// Normalizes a relative path `rel` under `root`, rejecting absolute paths, parent traversal that
+/// escapes `root`, and any existing symlink/reparse component along the resolved path.
+pub(super) fn resolve_safe_workspace_subpath(root: &Path, rel: &Path) -> io::Result<PathBuf> {
+    let mut parts: Vec<std::ffi::OsString> = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(s) => parts.push(s.to_os_string()),
+            Component::ParentDir => {
+                if parts.pop().is_none() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("path '{}' escapes workspace root", rel.display()),
+                    ));
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("absolute path '{}' escapes workspace root", rel.display()),
+                ));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path resolves to workspace root",
+        ));
+    }
+
+    let mut cur = root.to_path_buf();
+    for part in &parts {
+        cur.push(part);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if is_link_or_reparse(&meta) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "path '{}' traverses symbolic link or reparse point '{}'",
+                            rel.display(),
+                            cur.display()
+                        ),
+                    ));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // Remaining components do not exist yet; continue constructing normalized path.
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(cur)
+}
+
+/// Safely creates parent directories under `root` and atomically writes `data` to `root/rel`,
+/// refusing symlinks, Windows NTFS junctions/reparse points, and workspace escapes on every path
+/// component.
+pub(super) fn write_safe_workspace_file(
+    root: &Path,
+    rel: &Path,
+    data: &[u8],
+) -> io::Result<PathBuf> {
+    let mut parts: Vec<std::ffi::OsString> = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(s) => parts.push(s.to_os_string()),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("refusing unsafe workspace output path '{}'", rel.display()),
+                ));
+            }
+        }
+    }
+    let Some((file_name, parent_parts)) = parts.split_last() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "empty output path",
+        ));
+    };
+
+    if let Ok(root_meta) = fs::symlink_metadata(root) {
+        if is_link_or_reparse(&root_meta) || !root_meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "workspace root '{}' is not a plain directory",
+                    root.display()
+                ),
+            ));
+        }
+    }
+
+    let mut dir = root.to_path_buf();
+    for part in parent_parts {
+        dir.push(part);
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) => {
+                if is_link_or_reparse(&meta) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "refusing to write through symbolic link or reparse point '{}'",
+                            dir.display()
+                        ),
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!("'{}' exists and is not a directory", dir.display()),
+                    ));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir(&dir)?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    let target = dir.join(file_name);
+    if let Ok(meta) = fs::symlink_metadata(&target) {
+        if is_link_or_reparse(&meta) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to overwrite symbolic link or reparse point '{}'",
+                    target.display()
+                ),
+            ));
+        }
+        if meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::IsADirectory,
+                format!("'{}' is a directory", target.display()),
+            ));
+        }
+    }
+
+    let tmp_name = format!(
+        ".{}.{}.tmp",
+        file_name.to_string_lossy(),
+        uuid::Uuid::new_v4()
+    );
+    let tmp_path = dir.join(tmp_name);
+    let write_res = (|| -> io::Result<()> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut f = opts.open(&tmp_path)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp_path, &target)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res?;
+    Ok(target)
+}
+
+/// Prints an interactive menu prompt without panicking on broken stdout and reads a single trimmed
+/// line, returning `None` on EOF (`Ok(0)`) or I/O error so interactive menus never spin forever on
+/// closed stdin.
+pub(super) fn read_menu_choice<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    prompt: &str,
+) -> Option<String> {
+    let _ = write!(writer, "{prompt}");
+    let _ = writer.flush();
+    let mut input = String::new();
+    match reader.read_line(&mut input) {
+        Ok(0) | Err(_) => None,
+        Ok(_) => Some(input.trim().to_string()),
+    }
+}
+
+/// Convenience wrapper over [`read_menu_choice`] using process `stdin`/`stdout`.
+pub(super) fn prompt_menu_choice(prompt: &str) -> Option<String> {
+    let stdin = io::stdin();
+    let mut reader = stdin.lock();
+    let mut stdout = io::stdout();
+    read_menu_choice(&mut reader, &mut stdout, prompt)
+}
+
 /// Runs interactive terminal menu loop.
 pub async fn run_interactive_menu(workspace_root: &Path) -> i32 {
     loop {
@@ -358,16 +621,11 @@ pub async fn run_interactive_menu(workspace_root: &Path) -> i32 {
             "{}--------------------------------------------------------------------------------{}",
             CLR_DIM, CLR_RESET
         );
-        print!("Enter your choice [0-4]: ");
-        io::stdout().flush().unwrap();
-
-        let mut input = String::new();
-        if io::stdin().read_line(&mut input).is_err() {
+        let Some(choice) = prompt_menu_choice("Enter your choice [0-4]: ") else {
             return 0;
-        }
+        };
 
-        let choice = input.trim();
-        match choice {
+        match choice.as_str() {
             "1" => {
                 run_test_menu(workspace_root).await;
             }
@@ -585,5 +843,79 @@ test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
             "finalize_doc_build_output must succeed when index.html exists in custom CARGO_TARGET_DIR"
         );
         assert_eq!(custom_doc_res.exit_code, Some(0));
+    }
+
+    #[test]
+    fn test_flaky_and_parse_counts_saturate_without_overflow() {
+        let flaky = run_flaky_detection_with(2, |_| (true, u64::MAX));
+        assert!(flaky.success);
+        assert_eq!(flaky.metrics.get("passed"), Some(&serde_json::json!(2)));
+
+        let max_s = usize::MAX.to_string();
+        let out = format!(
+            "test result: ok. {max_s} passed; {max_s} failed; 0 ignored\ntest result: ok. 5 passed; 5 failed; 0 ignored\n"
+        );
+        let (passed, failed) = parse_cargo_test_counts(&out);
+        assert_eq!(passed, usize::MAX);
+        assert_eq!(failed, usize::MAX);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_generate_research_report_refuses_junction_target_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let target = ws.join("target");
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &target.display().to_string(),
+                &outside.display().to_string(),
+            ])
+            .status()
+            .expect("mklink /J");
+        assert!(status.success(), "mklink /J failed");
+
+        let res = generate_research_report(&ws);
+        assert!(
+            !res.success,
+            "generate_research_report must refuse junction target/ dir"
+        );
+        assert!(
+            !outside.join("research_report.json").exists(),
+            "must not write through junction into outside dir"
+        );
+    }
+
+    #[test]
+    fn test_read_menu_choice_handles_eof_and_broken_writer_without_panic_or_loop() {
+        struct FailingWriter;
+        impl Write for FailingWriter {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
+            }
+        }
+
+        let mut eof_reader = io::Cursor::new(b"" as &[u8]);
+        let mut out = FailingWriter;
+        assert_eq!(
+            read_menu_choice(&mut eof_reader, &mut out, "Choice: "),
+            None,
+            "EOF must return None instead of looping forever"
+        );
+
+        let mut line_reader = io::Cursor::new(b"  2 \r\n" as &[u8]);
+        assert_eq!(
+            read_menu_choice(&mut line_reader, &mut out, "Choice: "),
+            Some("2".to_string())
+        );
     }
 }

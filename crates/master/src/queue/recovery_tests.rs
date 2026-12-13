@@ -133,6 +133,7 @@ async fn test_attach_store_and_replay_recovers_all_d2_5_states_and_preserves_cou
                     task_key: submitted_key,
                     priority: 0,
                     submitter: SubmitterId::Default,
+                    submitter_member_id: None,
                     sequence: seq,
                     state: TaskState::Submitted,
                     assigned_worker_id: None,
@@ -151,6 +152,7 @@ async fn test_attach_store_and_replay_recovers_all_d2_5_states_and_preserves_cou
                     assigned_session_live: None,
                     resumed_from_checkpoint: false,
                     adoptable_by: None,
+                    readoptable_by: None,
                     fail_if_not_adopted: false,
                     pending_failover_charge: false,
                     pending_failover_reason: None,
@@ -1126,11 +1128,28 @@ async fn test_session_disconnect_with_session_resume_defers_failover_until_unado
     assert_eq!(adopted_after_expiry.retry_count, 1);
     assert_eq!(adopted_after_expiry.failover_count, 1);
 
-    // Late `ResumeSession` after the hold expired must report `t_adopted` in `stale_to_cancel`.
+    // Late `ResumeSession` after the hold expired while `t_adopted` is still unassigned `Queued`
+    // re-adopts the same worker's running attempt (`BUG-53`) instead of cancelling + reassigning.
     let late = queue.adopt_session_tasks(worker_id, 3, &[t_adopted]).await;
-    assert!(late.newly_adopted.is_empty());
+    assert_eq!(late.newly_adopted, vec![t_adopted]);
     assert!(late.already_owned.is_empty());
-    assert_eq!(late.stale_to_cancel, vec![t_adopted]);
+    assert!(late.stale_to_cancel.is_empty());
+
+    // Disconnect again, let the hold expire, and let another worker claim `t_adopted` before
+    // `worker_id` reconnects: now `worker_id`'s late `ResumeSession` must go to `stale_to_cancel`.
+    queue
+        .handle_session_disconnected(&worker_id, Some(3), "Third drop", true)
+        .await;
+    tokio::time::sleep(Duration::from_millis(65)).await;
+    let _ = queue.release_expired_adoption_holds().await;
+    let other_worker = Uuid::new_v4();
+    queue
+        .schedule_tasks_batch_in_sessions(&[(t_adopted, other_worker, 10)])
+        .await;
+    let stale_after_claim = queue.adopt_session_tasks(worker_id, 4, &[t_adopted]).await;
+    assert!(stale_after_claim.newly_adopted.is_empty());
+    assert!(stale_after_claim.already_owned.is_empty());
+    assert_eq!(stale_after_claim.stale_to_cancel, vec![t_adopted]);
 }
 
 #[tokio::test]
@@ -2690,4 +2709,508 @@ async fn tier5_adopt_session_tasks_dedup_already_owned_and_cancelled_session_liv
         spec_entry.assigned_session_live.is_none(),
         "speculative attempt must not touch primary assigned_session_live"
     );
+}
+
+/// Design 0051 D5 (`ENROLL-1c` step 2): `active_task_ids_by_submitter` returns every non-terminal
+/// task (queued, running, retrying) submitted by the target member in submission order, ignoring
+/// terminal tasks, other members' tasks, and v2/unattributed tasks; `submitter_member_id` survives
+/// both journal replay (before compaction) and snapshot compaction.
+#[tokio::test]
+async fn test_submitter_member_id_survives_journal_and_snapshot_and_lists_active_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let member_a = "aaaa111122223333".to_string();
+    let member_b = "bbbb444455556666".to_string();
+    let worker_id = Uuid::new_v4();
+
+    let (t_a_queued, t_a_running, t_a_done, t_b_queued, t_v2_queued) = {
+        let (store, recovered) = TaskStore::open(dir.path()).unwrap();
+        let queue = TaskQueue::new();
+        queue
+            .attach_store_and_replay(store, recovered, Duration::ZERO)
+            .await
+            .unwrap();
+
+        let t_a_queued = queue
+            .submit_from_member_with_tree_v2(
+                echo_task("a-queued"),
+                0,
+                SubmitterId::Default,
+                Some(member_a.clone()),
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        let t_a_running = queue
+            .submit_from_member_with_tree_v2(
+                echo_task("a-running"),
+                0,
+                SubmitterId::Default,
+                Some(member_a.clone()),
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        let t_a_done = queue
+            .submit_from_member_with_tree_v2(
+                echo_task("a-done"),
+                0,
+                SubmitterId::Default,
+                Some(member_a.clone()),
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        let t_b_queued = queue
+            .submit_from_member_with_tree_v2(
+                echo_task("b-queued"),
+                0,
+                SubmitterId::Default,
+                Some(member_b.clone()),
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        let t_v2_queued = queue.submit(echo_task("v2-queued")).await.unwrap();
+
+        queue
+            .schedule_tasks_batch_in_sessions(&[(t_a_running, worker_id, 1)])
+            .await;
+        queue
+            .mark_running_from(worker_id, Some(1), &t_a_running)
+            .await
+            .unwrap();
+
+        queue
+            .schedule_tasks_batch_in_sessions(&[(t_a_done, worker_id, 1)])
+            .await;
+        queue
+            .mark_running_from(worker_id, Some(1), &t_a_done)
+            .await
+            .unwrap();
+        queue
+            .record_result_from(
+                worker_id,
+                Some(1),
+                TaskResult::success(worker_id, t_a_done, b"ok".to_vec(), 5, false),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            queue.active_task_ids_by_submitter(&member_a).await,
+            vec![t_a_queued, t_a_running]
+        );
+        assert_eq!(
+            queue.active_task_ids_by_submitter(&member_b).await,
+            vec![t_b_queued]
+        );
+        // Drop without compacting so reopen exercises journal replay (TaskSubmitterRecorded).
+        (t_a_queued, t_a_running, t_a_done, t_b_queued, t_v2_queued)
+    };
+
+    // 1. Reopen via journal replay (before snapshot compaction).
+    {
+        let (store, recovered) = TaskStore::open(dir.path()).unwrap();
+        let queue = TaskQueue::new();
+        queue
+            .attach_store_and_replay(store, recovered, Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(
+            queue.active_task_ids_by_submitter(&member_a).await,
+            vec![t_a_queued, t_a_running],
+            "journal replay must preserve submitter_member_id and omit completed tasks"
+        );
+        assert_eq!(
+            queue.active_task_ids_by_submitter(&member_b).await,
+            vec![t_b_queued]
+        );
+        assert!(queue.get_task(&t_a_done).await.is_some());
+        assert!(queue.get_task(&t_v2_queued).await.is_some());
+
+        // Compact into snapshot.bin and close cleanly.
+        queue.close_and_compact_store().await;
+    }
+
+    // 2. Reopen from compacted snapshot.bin.
+    {
+        let (store, recovered) = TaskStore::open(dir.path()).unwrap();
+        let queue = TaskQueue::new();
+        queue
+            .attach_store_and_replay(store, recovered, Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(
+            queue.active_task_ids_by_submitter(&member_a).await,
+            vec![t_a_queued, t_a_running],
+            "snapshot compaction must preserve submitter_member_id"
+        );
+        assert_eq!(
+            queue.active_task_ids_by_submitter(&member_b).await,
+            vec![t_b_queued]
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_submit_from_member_propagates_frame_too_large_without_orphan_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let member_id = "aaaa111122223333".to_string();
+    let oversized_arg = "x".repeat(rusty_grid_core::protocol::MAX_FRAME_SIZE + 1024);
+    let task = Task::new(
+        TaskSpec::Command {
+            program: "echo".into(),
+            args: vec![oversized_arg],
+            env: HashMap::new(),
+            working_dir: None,
+            stdin: None,
+        },
+        TaskRequirements::generic(1, 60),
+    );
+    let task_id = task.id;
+
+    {
+        let (store, recovered) = TaskStore::open(dir.path()).unwrap();
+        let queue = TaskQueue::with_retention_limits(
+            RetryPolicy::default(),
+            None,
+            100,
+            128 * 1024 * 1024,
+            128 * 1024 * 1024,
+        );
+        queue
+            .attach_store_and_replay(store, recovered, Duration::ZERO)
+            .await
+            .unwrap();
+
+        let err = queue
+            .submit_from_member_with_tree_v2(
+                task,
+                0,
+                SubmitterId::Default,
+                Some(member_id),
+                None,
+                false,
+            )
+            .await
+            .expect_err("oversized TaskSubmitted must fail rather than writing an orphan TaskSubmitterRecorded");
+        assert!(
+            matches!(err, rusty_grid_core::error::GridError::FrameTooLarge { .. }),
+            "expected FrameTooLarge, got {err:?}"
+        );
+        assert!(
+            queue.get_task(&task_id).await.is_none(),
+            "rejected oversized task must not enter the queue"
+        );
+    }
+
+    let (_store, recovered) = TaskStore::open(dir.path()).unwrap();
+    assert!(
+        recovered.records.is_empty(),
+        "rejected oversized submission must write zero orphan journal records, got {:?}",
+        recovered.records
+    );
+}
+
+#[tokio::test]
+async fn test_submit_from_member_and_slot_reject_revoked_submitter_under_write_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let member_id = "cccc111122223333".to_string();
+    let allowed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let check = {
+        let allowed = Arc::clone(&allowed);
+        move || allowed.load(std::sync::atomic::Ordering::SeqCst)
+    };
+
+    {
+        let (store, recovered) = TaskStore::open(dir.path()).unwrap();
+        // Capacity 1 so we also test fast-fail before QueueFull backoff when the queue is full.
+        let queue = TaskQueue::with_config(RetryPolicy::default(), Some(1));
+        queue
+            .attach_store_and_replay(store, recovered, Duration::ZERO)
+            .await
+            .unwrap();
+
+        let t1 = echo_task("revoked-direct");
+        let t1_id = t1.id;
+        let err1 = queue
+            .submit_from_member_with_tree_v2(
+                t1,
+                0,
+                SubmitterId::Default,
+                Some(member_id.clone()),
+                Some(&check),
+                false,
+            )
+            .await
+            .expect_err("revoked submitter must be rejected under queue write lock");
+        assert!(
+            matches!(err1, rusty_grid_core::error::GridError::AuthFailed(_)),
+            "expected AuthFailed, got {err1:?}"
+        );
+        assert!(queue.get_task(&t1_id).await.is_none());
+
+        let mut slot = Some(echo_task("revoked-slot"));
+        let slot_id = slot.as_ref().unwrap().id;
+        let err2 = queue
+            .try_submit_slot_from_member(
+                &mut slot,
+                SubmitterId::Default,
+                Some(member_id.clone()),
+                Some(&check),
+            )
+            .await
+            .expect_err("revoked slot submitter must be rejected before inserting");
+        assert!(
+            matches!(err2, rusty_grid_core::error::GridError::AuthFailed(_)),
+            "expected AuthFailed, got {err2:?}"
+        );
+        assert!(
+            slot.is_some(),
+            "rejected slot submission must leave task_slot untouched"
+        );
+        assert!(queue.get_task(&slot_id).await.is_none());
+
+        // Fill the queue to capacity 1 with an unrelated task, then verify a revoked slot submitter
+        // still gets AuthFailed immediately instead of QueueFull (no backoff loop).
+        let filler_id = queue.submit(echo_task("filler")).await.unwrap();
+        let err3 = queue
+            .try_submit_slot_from_member(
+                &mut slot,
+                SubmitterId::Default,
+                Some(member_id),
+                Some(&check),
+            )
+            .await
+            .expect_err("revoked slot submitter on full queue must fail fast with AuthFailed");
+        assert!(
+            matches!(err3, rusty_grid_core::error::GridError::AuthFailed(_)),
+            "expected AuthFailed on full queue, got {err3:?}"
+        );
+        assert!(slot.is_some());
+        assert_eq!(queue.stats().await.total, 1);
+        assert!(queue.get_task(&filler_id).await.is_some());
+    }
+
+    // Only the single filler task's TaskSubmitted record should exist in the journal.
+    let (_store, recovered) = TaskStore::open(dir.path()).unwrap();
+    assert_eq!(
+        recovered.records.len(),
+        1,
+        "revoked submissions must write zero journal records, got {:?}",
+        recovered.records
+    );
+}
+
+#[tokio::test]
+async fn bug53_same_worker_reconnect_after_hold_expiry_readopts_queued_task() {
+    let queue = TaskQueue::with_config(
+        RetryPolicy {
+            max_retries: 2,
+            max_failovers: 2,
+            retry_on_worker_disconnect: true,
+            initial_backoff_ms: 0,
+            ..RetryPolicy::default()
+        },
+        None,
+    );
+    queue
+        .set_session_resume_hold(Duration::from_millis(20))
+        .await;
+    let worker_a = Uuid::new_v4();
+    let worker_b = Uuid::new_v4();
+    queue.set_worker_session_resume(worker_a, true);
+    queue.set_worker_session_resume(worker_b, true);
+
+    let tid = queue.submit(echo_task("sleep-readopt")).await.unwrap();
+    queue
+        .schedule_tasks_batch_in_sessions(&[(tid, worker_a, 1)])
+        .await;
+    queue
+        .mark_running_from(worker_a, Some(1), &tid)
+        .await
+        .unwrap();
+
+    // Worker A sleeps / drops longer than session_resume_hold; master expires the hold and
+    // returns the task to Queued (reproducing the 16:38 -> 16:43 sleep event).
+    queue
+        .handle_session_disconnected(&worker_a, Some(1), "heartbeat timeout", true)
+        .await;
+    tokio::time::sleep(Duration::from_millis(35)).await;
+    let failed = queue.release_expired_adoption_holds().await;
+    assert!(failed.is_empty(), "retryable task stays Queued");
+    let info = queue.get_task(&tid).await.unwrap();
+    assert_eq!(info.state, TaskState::Queued);
+
+    // Cross-worker spoofing must still be rejected: worker_b never ran `tid`.
+    let b_outcome = queue.adopt_session_tasks(worker_b, 2, &[tid]).await;
+    assert!(b_outcome.newly_adopted.is_empty());
+    assert_eq!(b_outcome.stale_to_cancel, vec![tid]);
+
+    // Worker A reconnects while `tid` is still Queued (nobody else picked it up) and reports
+    // `tid` still running: master MUST re-adopt it rather than sending CancelTask + AssignTask.
+    let a_outcome = queue.adopt_session_tasks(worker_a, 3, &[tid]).await;
+    assert_eq!(
+        a_outcome.newly_adopted,
+        vec![tid],
+        "BUG-53(b): master must re-adopt still-Queued task onto the same reconnecting worker"
+    );
+    assert!(
+        a_outcome.stale_to_cancel.is_empty(),
+        "BUG-53(b): master must not cancel the running attempt on the same worker"
+    );
+    let info = queue.get_task(&tid).await.unwrap();
+    assert_eq!(info.state, TaskState::Running);
+    assert_eq!(info.assigned_worker_id, Some(worker_a));
+    assert!(
+        queue.ready_task_ids(10).await.is_empty(),
+        "re-adopted task must be removed from ready queue so scheduler does not re-dispatch it"
+    );
+
+    // Worker A finishes the re-adopted attempt cleanly: master accepts the result once.
+    let res = TaskResult::success(worker_a, tid, "DONE_ONCE", 15, false);
+    let done = queue
+        .record_result_from(worker_a, Some(3), res)
+        .await
+        .unwrap();
+    assert_eq!(done.disposition, ResultDisposition::Terminal);
+    assert_eq!(done.state, TaskState::Completed);
+}
+
+#[tokio::test]
+async fn bug53_reconnect_does_not_readopt_when_other_worker_claimed_or_after_exec_failure() {
+    let queue = TaskQueue::with_config(
+        RetryPolicy {
+            max_retries: 2,
+            max_failovers: 2,
+            retry_on_worker_disconnect: true,
+            retry_on_execution_failure: true,
+            initial_backoff_ms: 0,
+            ..RetryPolicy::default()
+        },
+        None,
+    );
+    queue
+        .set_session_resume_hold(Duration::from_millis(20))
+        .await;
+    let worker_a = Uuid::new_v4();
+    let worker_b = Uuid::new_v4();
+    queue.set_worker_session_resume(worker_a, true);
+    queue.set_worker_session_resume(worker_b, true);
+
+    // Case 1: Worker A drops, hold expires, Worker B claims the task -> Worker A wakes up and
+    // must receive stale_to_cancel (never steal back from Worker B).
+    let t_claimed = queue.submit(echo_task("claimed-by-b")).await.unwrap();
+    queue
+        .schedule_tasks_batch_in_sessions(&[(t_claimed, worker_a, 1)])
+        .await;
+    queue
+        .mark_running_from(worker_a, Some(1), &t_claimed)
+        .await
+        .unwrap();
+    queue
+        .handle_session_disconnected(&worker_a, Some(1), "sleep drop", true)
+        .await;
+    tokio::time::sleep(Duration::from_millis(35)).await;
+    let _ = queue.release_expired_adoption_holds().await;
+    queue
+        .schedule_tasks_batch_in_sessions(&[(t_claimed, worker_b, 2)])
+        .await;
+    queue
+        .mark_running_from(worker_b, Some(2), &t_claimed)
+        .await
+        .unwrap();
+
+    let out_claimed = queue.adopt_session_tasks(worker_a, 3, &[t_claimed]).await;
+    assert!(out_claimed.newly_adopted.is_empty());
+    assert_eq!(out_claimed.stale_to_cancel, vec![t_claimed]);
+    let info_claimed = queue.get_task(&t_claimed).await.unwrap();
+    assert_eq!(info_claimed.assigned_worker_id, Some(worker_b));
+    assert_eq!(info_claimed.state, TaskState::Running);
+
+    // Case 2: Task failed with non-zero exit code on Worker A and is Queued for execution retry ->
+    // Worker A reporting it in ResumeSession must NOT re-adopt it (exit_code is Some(1)).
+    let t_failed = queue.submit(echo_task("exec-failed")).await.unwrap();
+    queue
+        .schedule_tasks_batch_in_sessions(&[(t_failed, worker_a, 3)])
+        .await;
+    queue
+        .mark_running_from(worker_a, Some(3), &t_failed)
+        .await
+        .unwrap();
+    let fail_res = TaskResult::failure(worker_a, t_failed, 1, "", "boom", 25, Some("boom".into()));
+    let fail_out = queue
+        .record_result_from(worker_a, Some(3), fail_res)
+        .await
+        .unwrap();
+    assert_eq!(fail_out.disposition, ResultDisposition::Requeued);
+    let out_failed = queue.adopt_session_tasks(worker_a, 4, &[t_failed]).await;
+    assert!(out_failed.newly_adopted.is_empty());
+    assert_eq!(out_failed.stale_to_cancel, vec![t_failed]);
+}
+
+#[tokio::test]
+async fn bug53_prestart_sandbox_unavailable_refusal_requeues_task_instead_of_terminal_failure() {
+    let queue = TaskQueue::with_config(
+        RetryPolicy {
+            max_retries: 0,
+            max_failovers: 2,
+            retry_on_worker_disconnect: true,
+            retry_on_execution_failure: false,
+            initial_backoff_ms: 0,
+            ..RetryPolicy::default()
+        },
+        None,
+    );
+    let w1 = Uuid::new_v4();
+    let tid = queue.submit(echo_task("sandbox-refusal")).await.unwrap();
+    queue
+        .schedule_tasks_batch_in_sessions(&[(tid, w1, 1)])
+        .await;
+    queue.mark_running_from(w1, Some(1), &tid).await.unwrap();
+
+    // Even with max_retries == 0 and retry_on_execution_failure == false, a pre-start worker
+    // sandbox refusal (execution_time_ms=0, "Task rejected by worker: sandbox unavailable: ...")
+    // MUST requeue cleanly up to MAX_WORKER_REJECTIONS_PER_TASK rather than failing terminally
+    // on the first attempt, and still terminate once MAX_WORKER_REJECTIONS_PER_TASK is reached.
+    let msg = format!(
+        "Task rejected by worker: sandbox unavailable: Sandbox directory already exists for task {tid}"
+    );
+    for attempt in 0..crate::queue::MAX_WORKER_REJECTIONS_PER_TASK {
+        let res = TaskResult::failure(w1, tid, 1, "", msg.clone(), 0, Some(msg.clone()));
+        let out = queue
+            .record_result_from(w1, Some(1 + u64::from(attempt)), res)
+            .await
+            .unwrap();
+        assert!(out.rejected);
+        assert_eq!(
+            out.rejection_kind,
+            Some(crate::queue::WorkerRejectionKind::PreStartInfrastructure)
+        );
+        assert_eq!(out.disposition, ResultDisposition::Requeued);
+        assert_eq!(out.state, TaskState::Queued);
+        queue
+            .schedule_tasks_batch_in_sessions(&[(tid, w1, 2 + u64::from(attempt))])
+            .await;
+    }
+    let final_res = TaskResult::failure(w1, tid, 1, "", msg.clone(), 0, Some(msg));
+    let final_out = queue
+        .record_result_from(
+            w1,
+            Some(1 + u64::from(crate::queue::MAX_WORKER_REJECTIONS_PER_TASK)),
+            final_res,
+        )
+        .await
+        .unwrap();
+    assert!(final_out.rejected);
+    assert_eq!(
+        final_out.rejection_kind,
+        Some(crate::queue::WorkerRejectionKind::PreStartInfrastructure)
+    );
+    assert_eq!(final_out.disposition, ResultDisposition::Terminal);
+    assert_eq!(final_out.state, TaskState::Failed);
 }

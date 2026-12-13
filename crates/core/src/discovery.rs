@@ -71,6 +71,14 @@ pub const DISCOVERY_SERVICE_NAME: &str = "oxideswarm-master";
 /// Current discovery protocol version.
 pub const DISCOVERY_PROTOCOL_VERSION: u32 = 1;
 
+fn clamp_unix_timestamp(ts: i64) -> u64 {
+    u64::try_from(ts).unwrap_or(0)
+}
+
+fn now_unix_secs() -> u64 {
+    clamp_unix_timestamp(chrono::Utc::now().timestamp())
+}
+
 /// Payload broadcast by Master node to advertise its cluster and web endpoints.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MasterBeacon {
@@ -113,7 +121,7 @@ impl MasterBeacon {
             hostname: hostname.into(),
             p2p_ticket: None,
             worker_count,
-            timestamp: chrono::Utc::now().timestamp() as u64,
+            timestamp: now_unix_secs(),
             mac: None,
         }
     }
@@ -251,8 +259,8 @@ pub fn verify_rendezvous_read_auth(key_hex: &str, header_val: &str, max_skew_sec
     let Ok(ts) = ts_str.parse::<u64>() else {
         return false;
     };
-    let now = chrono::Utc::now().timestamp() as u64;
-    if now + max_skew_secs < ts || now > ts.saturating_add(max_skew_secs) {
+    let now = now_unix_secs();
+    if now.saturating_add(max_skew_secs) < ts || now > ts.saturating_add(max_skew_secs) {
         return false;
     }
     let Some(sig_bytes) = hex_decode(sig_hex) else {
@@ -307,7 +315,7 @@ impl RendezvousLease {
             lease_key: None,
             p2p_ticket,
             worker_count,
-            timestamp: chrono::Utc::now().timestamp() as u64,
+            timestamp: now_unix_secs(),
             ttl_secs,
             signature: None,
             key_signature: None,
@@ -333,8 +341,8 @@ impl RendezvousLease {
         if self.service != DISCOVERY_SERVICE_NAME || self.ttl_secs == 0 {
             return false;
         }
-        let now = chrono::Utc::now().timestamp() as u64;
-        if now + max_skew_secs < self.timestamp {
+        let now = now_unix_secs();
+        if now.saturating_add(max_skew_secs) < self.timestamp {
             return false;
         }
         if now
@@ -369,8 +377,8 @@ impl RendezvousLease {
         if !self.web_ui_url.is_empty() && sanitize_http_origin(&self.web_ui_url).is_none() {
             return false;
         }
-        let now = chrono::Utc::now().timestamp() as u64;
-        if now + max_skew_secs < self.timestamp {
+        let now = now_unix_secs();
+        if now.saturating_add(max_skew_secs) < self.timestamp {
             return false;
         }
         if now
@@ -1126,7 +1134,7 @@ pub async fn discover_master_rendezvous(
 
     let (path, auth_line) = if let Some(sec) = secret {
         let key = derive_rendezvous_key(sec);
-        let now = chrono::Utc::now().timestamp() as u64;
+        let now = now_unix_secs();
         let auth_val = sign_rendezvous_read_auth(sec, &key, now);
         (
             format!("{}/api/rendezvous/master?key={key}", path_prefix),
@@ -2318,7 +2326,7 @@ mod tests {
         let other_key = derive_rendezvous_key(&other);
         assert_ne!(key, other_key);
 
-        let now = chrono::Utc::now().timestamp() as u64;
+        let now = now_unix_secs();
         let hdr = sign_rendezvous_read_auth(&secret, &key, now);
         assert!(verify_rendezvous_read_auth(&key, &hdr, 30));
         assert!(!verify_rendezvous_read_auth(&other_key, &hdr, 30));
@@ -2334,5 +2342,36 @@ mod tests {
         assert_eq!(candidates[0], "127.0.0.1:8080");
         assert_eq!(candidates[1], "10.0.0.1:9090");
         assert_eq!(candidates[2], "node1.lan:8088");
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri: ring detects CPU features in C and assembly")]
+    fn test_rendezvous_verification_saturates_large_max_skew_secs() {
+        let secret = ClusterSecret::generate().unwrap();
+        let key = derive_rendezvous_key(&secret);
+        let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
+        let hdr = sign_rendezvous_read_auth(&secret, &key, now);
+        assert!(verify_rendezvous_read_auth(&key, &hdr, u64::MAX));
+
+        let mut lease = RendezvousLease::new(
+            "192.168.1.100:8088",
+            "http://192.168.1.100:8080",
+            "host-alpha",
+            None,
+            1,
+            60,
+        );
+        lease.sign(&secret);
+        assert!(lease.verify(&secret, u64::MAX));
+        assert!(lease.verify_key_signature(u64::MAX));
+    }
+
+    #[test]
+    fn test_clamp_unix_timestamp_handles_negative_and_positive_epochs() {
+        assert_eq!(clamp_unix_timestamp(i64::MIN), 0);
+        assert_eq!(clamp_unix_timestamp(-1), 0);
+        assert_eq!(clamp_unix_timestamp(0), 0);
+        assert_eq!(clamp_unix_timestamp(1_700_000_000), 1_700_000_000);
+        assert_eq!(clamp_unix_timestamp(i64::MAX), i64::MAX as u64);
     }
 }

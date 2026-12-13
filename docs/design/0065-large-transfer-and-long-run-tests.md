@@ -1,7 +1,7 @@
 # 0065: Tests for large transfers and long runs
 
-Status: Partial (TEST-24 and TEST-25 step 1 harnesses + Windows loopback records, PR 374 and PR 381; Q57–Q59 decided by owner 2026-11-19)
-Created: 2026-11-14    Updated: 2026-11-25
+Status: Partial (TEST-24 and TEST-25 Partial with PRs `#374`, `#381`, `#499`, `#500`, `#537`; TEST-26 Implemented in PR `#382`; Q57–Q59 decided by owner 2026-11-19)
+Created: 2026-11-14    Updated: 2026-12-05
 
 ## Summary
 
@@ -223,9 +223,9 @@ the binary version it ran.
 
 | ID | Item | Files | Done when | Status |
 |---|---|---|---|---|
-| TEST-24 | Large-transfer harness and first records | `benchmarks/endurance/endurance.py` (`transfer`, `throttle`, `sample`), `benchmarks/endurance/README.md`, `tests/test_endurance_harness.py` | Records of T1 to T9 are committed for loopback and for two machines over LAN and a relay. Every failed check has its own item or regression test | Partial |
-| TEST-25 | Soak harness and a first 24-hour record | `benchmarks/endurance/endurance.py` (`soak`) | A 24-hour record on a Mac and two Windows machines is committed. It passes D3, or every failed check has its own item | Partial |
-| TEST-26 | Short run on a schedule in CI | `.github/workflows/ci.yml` | The job is green on two scheduled runs | Partial |
+| TEST-24 | Large-transfer harness and first records | `benchmarks/endurance/endurance.py` (`transfer`, `throttle`, `sample`), `benchmarks/endurance/README.md`, `tests/test_endurance_harness.py` | Records of T1 to T9 are committed for loopback and for two machines over LAN and a relay. Every failed check has its own item or regression test | Partial (PR `#374`) |
+| TEST-25 | Soak harness and a first 24-hour record | `benchmarks/endurance/endurance.py` (`soak`) | A 24-hour record on a Mac and two Windows machines is committed. It passes D3, or every failed check has its own item | Partial (PR `#499`) |
+| TEST-26 | Short run on a schedule in CI | `.github/workflows/ci.yml` | The job is green on two scheduled runs | Implemented (PR `#382`; stabilized by `TEST-103` `#500` and `TEST-106` `#537`) |
 
 ## Decisions (decided by owner 2026-11-19)
 
@@ -347,4 +347,6 @@ The right column records the owner's decisions of 2026-11-19, listed in
   keeping `--probe-interval 6s`, `30`-sample minimum, `100 ms` floor, key `"4_probe_p99"`, and `p95`/`p99`
   diagnostic fields (`45975322901` replay: `32.592 -> 34.270 ms <= 100 ms`; `45821686282` replay:
   `late_p90_ms = 71.949 <= 100 ms`; uniform `110 ms` / `200 ms` slowdowns still fail).
-  2026-11-29: after coordinator review, added the absolute bound `late_p99 <= 1000 ms` (`p99_ceiling_ok`, reason `late_p99_above_ceiling`) and the diagnostic `slow_fraction`; a synthetic late window with `8%` of probes at `1.5 s` now fails while both recorded runs (spikes `386-420 ms`) still pass.
+  2026-11-29: after coordinator review, added the absolute bound `late_p99 <= 1000 ms` (`p99_ceiling_ok`, reason `late_p99_above_ceiling`) and the diagnostic `slow_fraction`; a synthetic late window with `8%` of probes at `1.5 s` now fails while both recorded runs (spikes `386-420 ms`) still pass (merged in PR `#500`, commit `9cbd91f8`).
+- 2026-12-05: Synced Status header and Work items table with `docs/BACKLOG.md` and merged `master` PRs: `TEST-26` is `Implemented` (PR `#382`, stabilized by `TEST-103` `#500` and `TEST-106` `#537` explicit `--wait-secs` on soak probe and output submits), and `TEST-25` remains `Partial` after PR `#499` (`177d582a`, 24 h mono / 19.5 h active-worker LAN TCP soak record).
+- 2026-12-05: TEST-25 full `24 h` (`86,407.5 s`) Windows 11 loopback soak record committed (`benchmarks/endurance/results/2026-12-05-soak-24h-loopback-windows-amd64-intel-core-i5-14600kf.json`, release `--features gpu-wgpu` on `master` `688ecfeb`, 3 workers incl. RTX 5060 Ti GPU `worker0`, 3 slots/worker, `--workspaces`, `--fault-scale 1.0`, `--load-scale 1.0`, `--sample-interval 30s`, `--probe-interval 6s`): `all_passed: true` (`6/6` D3 checks PASS: `78,813/78,813` tasks completed with `0` lost/duplicates/hash mismatches/submit failures/queue errors, `28` failover requeues across `12` master generations and `12/12` compactions to `24 B`, `13,613/13,613` probes ok with clean hour-2 vs hour-24 `p90` `207.11 -> 283.92 ms` [ratio `1.3709 <= 1.50`, `late_p99 = 445.78 ms <= 1000 ms`], bounded RSS/handles/caches across `2,829` samples, `0` leftover PIDs/trees, `152/152` faults ok with `0` errors; pre/post GPU `gemm_bench` `VERIFIED_OK`). `TEST-25` stays `Partial` pending an uninterrupted `24 h` 3-machine LAN TCP rerun (Q57).

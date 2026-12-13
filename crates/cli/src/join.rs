@@ -208,6 +208,40 @@ pub fn read_token(reader: impl Read) -> GridResult<String> {
     clean_token(&text)
 }
 
+/// Reads a single newline-terminated join credential line bounded by [`MAX_TOKEN_BYTES`], leaving
+/// any subsequent confirmation line (`[y/N]`) unread on `reader` (used by `--confirm-on-stdin`).
+pub fn read_token_line(mut reader: impl Read) -> GridResult<String> {
+    let max_bytes = usize::try_from(MAX_TOKEN_BYTES).unwrap_or(usize::MAX);
+    let mut raw = zeroize::Zeroizing::new(Vec::with_capacity(256));
+    let mut byte = [0u8; 1];
+    while raw.len() <= max_bytes {
+        match reader.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                if byte[0] == b'\n' {
+                    break;
+                }
+                raw.push(byte[0]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(GridError::Config(format!(
+                    "cannot read the join token from standard input: {e}"
+                )));
+            }
+        }
+    }
+    if raw.len() > max_bytes {
+        return Err(GridError::Config(format!(
+            "join token is too long (maximum {MAX_TOKEN_BYTES} bytes)"
+        )));
+    }
+    let text = String::from_utf8(raw.to_vec()).map_err(|_| {
+        GridError::Config("cannot read the join token from standard input: invalid UTF-8".into())
+    })?;
+    clean_token(&text)
+}
+
 /// Switches the terminal behind a file descriptor (Unix) or console handle (Windows) to no-echo
 /// and restores the previous mode when dropped. [`EchoOff::stdin`] also restores it when the
 /// process is interrupted (SIGINT, SIGTERM, SIGHUP on Unix; Ctrl-C, Ctrl-Break and closing the
@@ -898,6 +932,13 @@ pub struct JoinArgs {
     )]
     pub no_doctor: bool,
 
+    #[arg(
+        long,
+        conflicts_with_all = ["code", "pair_host", "invite_file"],
+        help = "Read the join credential as the first line on stdin and the [y/N] confirmation as the second line (used by interactive desktop wrappers such as oxideswarm-tray)"
+    )]
+    pub confirm_on_stdin: bool,
+
     /// Catches a token typed as an argument so that it can be refused without being echoed back
     /// (clap would print an unexpected argument in its error message).
     #[arg(hide = true, num_args = 0.., value_name = "TOKEN")]
@@ -922,10 +963,12 @@ pub async fn run_join(
     }
     let stdin = std::io::stdin();
     let stdin_is_terminal = stdin.is_terminal();
-    let read = if stdin_is_terminal {
-        read_token_hidden()
+    let (read, confirm_via_stdin) = if stdin_is_terminal {
+        (read_token_hidden(), true)
+    } else if args.confirm_on_stdin {
+        (read_token_line(stdin.lock()), true)
     } else {
-        read_token(stdin.lock())
+        (read_token(stdin.lock()), false)
     };
     let text = match read {
         Ok(text) => text,
@@ -935,7 +978,7 @@ pub async fn run_join(
         }
     };
     if text.starts_with(crate::members_cmd::INVITE_PREFIX) || text.starts_with("oxs1-invite") {
-        return run_join_invite(args, secret_opts, config, text, stdin_is_terminal).await;
+        return run_join_invite(args, secret_opts, config, text, confirm_via_stdin).await;
     }
     let token = match JoinToken::decode(&text) {
         Ok(token) => token,
@@ -1412,6 +1455,38 @@ async fn run_join_invite_file(
     run_join_invite_with_pair(args.clone(), secret_opts, config, trimmed, true, None).await
 }
 
+fn read_invite_passphrase_from(mut reader: impl Read) -> GridResult<zeroize::Zeroizing<String>> {
+    let mut raw = zeroize::Zeroizing::new(Vec::with_capacity(128));
+    let mut byte = [0u8; 1];
+    while raw.len() < 1024 {
+        match reader.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                if byte[0] == b'\n' {
+                    break;
+                }
+                raw.push(byte[0]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(GridError::Io(e)),
+        }
+    }
+    if raw.len() >= 1024 && byte[0] != b'\n' {
+        return Err(GridError::Config(
+            "passphrase input exceeds 1024 bytes".into(),
+        ));
+    }
+    while raw.last() == Some(&b'\r') {
+        raw.pop();
+    }
+    let pass = String::from_utf8(raw.to_vec())
+        .map_err(|_| GridError::Config("passphrase is not valid UTF-8".into()))?;
+    if pass.is_empty() {
+        return Err(GridError::Config("passphrase cannot be empty".into()));
+    }
+    Ok(zeroize::Zeroizing::new(pass))
+}
+
 fn read_invite_passphrase() -> GridResult<zeroize::Zeroizing<String>> {
     use std::io::{IsTerminal, Write};
     let is_tty = std::io::stdin().is_terminal();
@@ -1428,40 +1503,12 @@ fn read_invite_passphrase() -> GridResult<zeroize::Zeroizing<String>> {
     eprint!("USB kit passphrase: ");
     let _ = std::io::stderr().flush();
 
-    let mut stdin = std::io::stdin();
-    let mut raw = zeroize::Zeroizing::new(Vec::with_capacity(128));
-    let mut byte = [0u8; 1];
-    while raw.len() < 1024 {
-        match stdin.read(&mut byte) {
-            Ok(0) => break,
-            Ok(_) => {
-                if byte[0] == b'\n' {
-                    break;
-                }
-                raw.push(byte[0]);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(GridError::Io(e)),
-        }
-    }
+    let result = read_invite_passphrase_from(std::io::stdin());
     drop(_echo);
     if is_tty {
         eprintln!();
     }
-    if raw.len() >= 1024 && byte[0] != b'\n' {
-        return Err(GridError::Config(
-            "passphrase input exceeds 1024 bytes".into(),
-        ));
-    }
-    while raw.last() == Some(&b'\r') {
-        raw.pop();
-    }
-    let pass = String::from_utf8(raw.to_vec())
-        .map_err(|_| GridError::Config("passphrase is not valid UTF-8".into()))?;
-    if pass.is_empty() {
-        return Err(GridError::Config("passphrase cannot be empty".into()));
-    }
-    Ok(zeroize::Zeroizing::new(pass))
+    result
 }
 
 async fn run_join_invite(
@@ -2447,5 +2494,288 @@ mod tests {
             "127.0.0.1:8088"
         ])
         .is_err());
+
+        // `--confirm-on-stdin` parses cleanly and conflicts with `--invite-file` and `--code`.
+        let with_confirm = JoinArgs::try_parse_from(["join", "--confirm-on-stdin"]).unwrap();
+        assert!(with_confirm.confirm_on_stdin);
+        assert!(JoinArgs::try_parse_from([
+            "join",
+            "--confirm-on-stdin",
+            "--invite-file",
+            "invite.oxs"
+        ])
+        .is_err());
+        assert!(JoinArgs::try_parse_from([
+            "join",
+            "--confirm-on-stdin",
+            "--code",
+            "7-rocket-violin"
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn read_token_line_stops_at_newline_leaving_confirmation_line_unread() {
+        let mut cursor = std::io::Cursor::new(b"oxs1-invite:abc.123\ny\n".to_vec());
+        let line1 = read_token_line(&mut cursor).expect("line 1 token");
+        assert_eq!(line1, "oxs1-invite:abc.123");
+        let mut rest = String::new();
+        cursor.read_to_string(&mut rest).unwrap();
+        assert_eq!(rest, "y\n");
+    }
+
+    #[test]
+    fn plan_target_with_master_key_pinning_ticket_fallback_and_conflicts() {
+        let path = Path::new("oxideswarm.toml");
+        let mk_a = "aa".repeat(32);
+        let mk_b = "bb".repeat(32);
+
+        // 1. Fresh plan with master + master_key pins all three client/worker sections cleanly.
+        let p1 = plan_target_with_master_key(None, Some("10.0.0.10:8088"), None, Some(&mk_a), path)
+            .unwrap();
+        assert!(p1.conflicts.is_empty(), "{:?}", p1.conflicts);
+        assert!(p1.changes.contains(&"[worker].master_key".to_string()));
+        assert!(p1.changes.contains(&"[submit].master_key".to_string()));
+        assert!(p1.changes.contains(&"[status].master_key".to_string()));
+
+        // 2. Re-applying with equivalent uppercase master_key reports zero changes & zero conflicts.
+        let p2 = plan_target_with_master_key(
+            Some(&p1.text),
+            Some("10.0.0.10:8088"),
+            None,
+            Some(&mk_a.to_ascii_uppercase()),
+            path,
+        )
+        .unwrap();
+        assert!(p2.conflicts.is_empty(), "{:?}", p2.conflicts);
+        assert!(p2.changes.is_empty(), "{:?}", p2.changes);
+
+        // 3. Different master_key flags conflicts on all three sections (anti-MITM pin guard).
+        let p3 = plan_target_with_master_key(
+            Some(&p1.text),
+            Some("10.0.0.10:8088"),
+            None,
+            Some(&mk_b),
+            path,
+        )
+        .unwrap();
+        assert_eq!(
+            p3.conflicts,
+            vec![
+                "[worker].master_key",
+                "[submit].master_key",
+                "[status].master_key"
+            ]
+        );
+
+        // 4. Ticket-only invite sets [submit].master, [status].master, [worker].p2p_ticket, and master_key.
+        let p4 =
+            plan_target_with_master_key(None, None, Some("node1ticketonly"), Some(&mk_a), path)
+                .unwrap();
+        assert!(p4.conflicts.is_empty(), "{:?}", p4.conflicts);
+        assert!(p4.text.contains("master = \"node1ticketonly\""));
+        assert!(p4.text.contains("p2p_ticket = \"node1ticketonly\""));
+
+        // 5. Replacing a ticket-only config with a different ticket reports conflicts on submit/status/worker.
+        let p5 = plan_target_with_master_key(
+            Some(&p4.text),
+            None,
+            Some("node1other"),
+            Some(&mk_a),
+            path,
+        )
+        .unwrap();
+        assert!(p5.conflicts.contains(&"[submit].master".to_string()));
+        assert!(p5.conflicts.contains(&"[status].master".to_string()));
+        assert!(p5.conflicts.contains(&"[worker].p2p_ticket".to_string()));
+
+        // 6. Switching from ticket-only back to a concrete address removes [worker].p2p_ticket as a conflict.
+        let p6 = plan_target_with_master_key(
+            Some(&p4.text),
+            Some("10.0.0.10:8088"),
+            None,
+            Some(&mk_a),
+            path,
+        )
+        .unwrap();
+        assert!(p6.conflicts.contains(&"[worker].p2p_ticket".to_string()));
+        assert!(p6
+            .changes
+            .contains(&"[worker].p2p_ticket (removed)".to_string()));
+        assert!(!p6.text.contains("p2p_ticket"));
+    }
+
+    #[test]
+    fn read_token_line_bounds_invalid_utf8_crlf_and_clean_token_multiline() {
+        // Oversized line exceeds MAX_TOKEN_BYTES and fails closed.
+        let oversized = vec![b'a'; usize::try_from(MAX_TOKEN_BYTES).unwrap() + 1];
+        let err = read_token_line(std::io::Cursor::new(oversized)).unwrap_err();
+        assert!(
+            matches!(&err, GridError::Config(msg) if msg.contains("too long")),
+            "expected too-long error, got {err:?}"
+        );
+
+        // Invalid UTF-8 bytes fail cleanly without echoing raw bytes.
+        let err = read_token_line(std::io::Cursor::new(vec![0xFF, 0xFE, b'\n'])).unwrap_err();
+        assert!(
+            matches!(&err, GridError::Config(msg) if msg.contains("invalid UTF-8")),
+            "expected invalid UTF-8 error, got {err:?}"
+        );
+
+        // Empty / whitespace-only line rejected.
+        let err = read_token_line(std::io::Cursor::new(b"   \r\n".to_vec())).unwrap_err();
+        assert!(
+            matches!(&err, GridError::Config(msg) if msg.contains("input is empty")),
+            "expected empty input error, got {err:?}"
+        );
+
+        // CRLF line trimmed cleanly, leaving subsequent confirmation input untouched.
+        let mut crlf_cursor = std::io::Cursor::new(b"  oxs1-invite:tok.chk\r\ny\r\n".to_vec());
+        assert_eq!(
+            read_token_line(&mut crlf_cursor).unwrap(),
+            "oxs1-invite:tok.chk"
+        );
+        let mut tail = String::new();
+        crlf_cursor.read_to_string(&mut tail).unwrap();
+        assert_eq!(tail, "y\r\n");
+
+        // Multi-line piped read_token refuses ambiguous input so confirmation never mixes with token.
+        let err =
+            read_token(std::io::Cursor::new(b"oxs1-invite:tok.chk\ny\n".to_vec())).unwrap_err();
+        assert!(
+            matches!(&err, GridError::Config(msg) if msg.contains("multiple lines")),
+            "expected multi-line rejection, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn parse_yes_no_confirmation_and_sanitize_machine_name_security_bounds() {
+        for yes in ["y", "Y", "yes", "YES", "  YeS \r\n"] {
+            assert!(
+                parse_yes_no_confirmation(yes),
+                "expected {yes:?} to confirm"
+            );
+        }
+        for no in [
+            "", "   ", "n", "no", "NO", "ye", "yess", "true", "1", "yes!",
+        ] {
+            assert!(
+                !parse_yes_no_confirmation(no),
+                "expected {no:?} to fail closed"
+            );
+        }
+
+        assert_eq!(
+            sanitize_machine_name("  dell\0-lap\ntop\u{202E} 01  "),
+            "dell-laptop 01"
+        );
+        let long_name = "x".repeat(100);
+        assert_eq!(sanitize_machine_name(&long_name).chars().count(), 64);
+    }
+
+    struct FaultyReader {
+        errors_first: std::collections::VecDeque<std::io::ErrorKind>,
+        tail: std::io::Cursor<Vec<u8>>,
+    }
+
+    impl FaultyReader {
+        fn new(errors: &[std::io::ErrorKind], data: &[u8]) -> Self {
+            Self {
+                errors_first: errors.iter().copied().collect(),
+                tail: std::io::Cursor::new(data.to_vec()),
+            }
+        }
+    }
+
+    impl std::io::Read for FaultyReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if let Some(kind) = self.errors_first.pop_front() {
+                return Err(std::io::Error::new(kind, "injected"));
+            }
+            self.tail.read(buf)
+        }
+    }
+
+    #[test]
+    fn clean_token_and_read_token_line_exact_bounds_and_interrupted_handling() {
+        let max_len = usize::try_from(MAX_TOKEN_BYTES).unwrap();
+        let exact = "t".repeat(max_len);
+        assert_eq!(clean_token(&exact).unwrap(), exact);
+        assert!(clean_token(&format!("{exact}x")).is_err());
+
+        // Exact MAX_TOKEN_BYTES + newline succeeds; MAX_TOKEN_BYTES + 1 fails with size cap.
+        let exact_line = format!("{exact}\nsecond-line\n");
+        let mut cursor = std::io::Cursor::new(exact_line.as_bytes());
+        assert_eq!(read_token_line(&mut cursor).unwrap(), exact);
+
+        let too_long_line = format!("{exact}x\n");
+        let err_long = read_token_line(std::io::Cursor::new(too_long_line.as_bytes())).unwrap_err();
+        assert!(
+            matches!(&err_long, GridError::Config(m) if m.contains("too long")),
+            "expected too-long error, got {err_long:?}"
+        );
+
+        // EINTR retries cleanly, while non-Interrupted I/O errors fail immediately.
+        let r_eintr = FaultyReader::new(&[std::io::ErrorKind::Interrupted], b"tok-after-eintr\n");
+        assert_eq!(read_token_line(r_eintr).unwrap(), "tok-after-eintr");
+
+        let r_denied = FaultyReader::new(&[std::io::ErrorKind::PermissionDenied], b"unused\n");
+        let err_io = read_token_line(r_denied).unwrap_err();
+        assert!(
+            matches!(&err_io, GridError::Config(m) if m.contains("cannot read the join token")),
+            "expected I/O config error, got {err_io:?}"
+        );
+    }
+
+    #[test]
+    fn read_invite_passphrase_from_enforces_1024_cap_crlf_eintr_and_empty_rejection() {
+        // Basic EOF without newline and CRLF stripping.
+        assert_eq!(
+            read_invite_passphrase_from(std::io::Cursor::new(b"secret-eof"))
+                .unwrap()
+                .as_str(),
+            "secret-eof"
+        );
+        assert_eq!(
+            read_invite_passphrase_from(std::io::Cursor::new(b"secret-crlf\r\nignored\n"))
+                .unwrap()
+                .as_str(),
+            "secret-crlf"
+        );
+
+        // Exact 1023 bytes + newline succeeds; 1024 bytes + newline hits the 1024-byte cap.
+        let max_ok = "p".repeat(1023);
+        let max_ok_line = format!("{max_ok}\n");
+        assert_eq!(
+            read_invite_passphrase_from(std::io::Cursor::new(max_ok_line.as_bytes()))
+                .unwrap()
+                .as_str(),
+            max_ok
+        );
+        let over_line = format!("{}\n", "p".repeat(1024));
+        let err_over =
+            read_invite_passphrase_from(std::io::Cursor::new(over_line.as_bytes())).unwrap_err();
+        assert!(
+            matches!(&err_over, GridError::Config(m) if m.contains("exceeds 1024 bytes")),
+            "expected 1024-byte cap error, got {err_over:?}"
+        );
+
+        // EINTR retries cleanly, while non-Interrupted I/O errors propagate as GridError::Io.
+        let r_eintr = FaultyReader::new(&[std::io::ErrorKind::Interrupted], b"pass-eintr\n");
+        assert_eq!(
+            read_invite_passphrase_from(r_eintr).unwrap().as_str(),
+            "pass-eintr"
+        );
+        let r_denied = FaultyReader::new(&[std::io::ErrorKind::PermissionDenied], b"unused\n");
+        assert!(matches!(
+            read_invite_passphrase_from(r_denied),
+            Err(GridError::Io(_))
+        ));
+
+        // Empty / CR-only passphrase is rejected.
+        assert!(matches!(
+            read_invite_passphrase_from(std::io::Cursor::new(b"\r\n")),
+            Err(GridError::Config(m)) if m.contains("cannot be empty")
+        ));
     }
 }

@@ -218,6 +218,9 @@ pub struct WorkerFileConfig {
     /// Also hand back running tasks when an automatic contributor limit holds (`worker --hold-ends-tasks`).
     #[serde(default)]
     pub hold_ends_tasks: Option<bool>,
+    /// Prevent idle system sleep while a task is running on mains power (`worker --keep-awake` / `--no-keep-awake`, default `true`, `PWR-4` / `Q115`).
+    #[serde(default)]
+    pub keep_awake: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -734,6 +737,7 @@ pub struct WorkerLimitsCliOverrides {
     pub no_tasks_on_metered: Option<bool>,
     pub no_gpu_tasks: Option<bool>,
     pub hold_ends_tasks: Option<bool>,
+    pub keep_awake: Option<bool>,
 }
 
 fn parse_env_bool_strict(raw: &str, name: &str) -> GridResult<bool> {
@@ -768,10 +772,11 @@ where
     Ok(file_val)
 }
 
-fn resolve_bool_with_env(
+fn resolve_bool_with_env_default(
     cli_val: Option<bool>,
     env_name: &str,
     file_val: Option<bool>,
+    default_val: bool,
     env_get: &impl Fn(&str) -> Option<String>,
 ) -> GridResult<bool> {
     if let Some(v) = cli_val {
@@ -783,7 +788,16 @@ fn resolve_bool_with_env(
             return parse_env_bool_strict(trimmed, env_name);
         }
     }
-    Ok(file_val.unwrap_or(false))
+    Ok(file_val.unwrap_or(default_val))
+}
+
+fn resolve_bool_with_env(
+    cli_val: Option<bool>,
+    env_name: &str,
+    file_val: Option<bool>,
+    env_get: &impl Fn(&str) -> Option<String>,
+) -> GridResult<bool> {
+    resolve_bool_with_env_default(cli_val, env_name, file_val, false, env_get)
 }
 
 /// Resolves and validates `[worker]` D1 contributor limits across CLI > `RUSTY_GRID_*` env >
@@ -861,6 +875,14 @@ pub fn resolve_worker_limits_from(
         &env_get,
     )?;
 
+    let keep_awake = resolve_bool_with_env_default(
+        cli.keep_awake,
+        "RUSTY_GRID_KEEP_AWAKE",
+        file_cfg.and_then(|w| w.keep_awake),
+        true,
+        &env_get,
+    )?;
+
     let limits = rusty_grid_worker::WorkerLimits {
         local_max_cpu_pct,
         hours,
@@ -869,6 +891,7 @@ pub fn resolve_worker_limits_from(
         no_tasks_on_metered,
         no_gpu_tasks,
         hold_ends_tasks,
+        keep_awake,
     };
     limits.validate().map_err(GridError::Config)?;
     Ok(limits)
@@ -1317,7 +1340,38 @@ hold_ends_tasks = true
         assert!(resolved.no_tasks_on_metered); // file (true) wins over default (false)
         assert!(resolved.no_gpu_tasks); // env (1) wins over file (false)
         assert!(resolved.hold_ends_tasks); // file (true) wins over default (false)
+        assert!(resolved.keep_awake); // defaults to true (Q115) when omitted from file/env/CLI
         assert_eq!(resolved.max_task_hours_per_day, Some(4.5));
+
+        // keep_awake 4-tier precedence: CLI > env > file > default (true)
+        let file_ka_off = WorkerFileConfig {
+            keep_awake: Some(false),
+            ..Default::default()
+        };
+        let resolved_file_off = resolve_worker_limits_from(
+            &WorkerLimitsCliOverrides::default(),
+            Some(&file_ka_off),
+            |_| None,
+        )
+        .unwrap();
+        assert!(!resolved_file_off.keep_awake);
+        let resolved_env_on = resolve_worker_limits_from(
+            &WorkerLimitsCliOverrides::default(),
+            Some(&file_ka_off),
+            |k| (k == "RUSTY_GRID_KEEP_AWAKE").then(|| "true".to_string()),
+        )
+        .unwrap();
+        assert!(resolved_env_on.keep_awake);
+        let resolved_cli_off = resolve_worker_limits_from(
+            &WorkerLimitsCliOverrides {
+                keep_awake: Some(false),
+                ..Default::default()
+            },
+            Some(&file_ka_off),
+            |k| (k == "RUSTY_GRID_KEEP_AWAKE").then(|| "true".to_string()),
+        )
+        .unwrap();
+        assert!(!resolved_cli_off.keep_awake);
 
         // Invalid values rejected upfront.
         let bad_cli = WorkerLimitsCliOverrides {

@@ -10,7 +10,7 @@ Stage folders and individual input files onto Windows workers under `--isolation
 - You can test everything on a single Windows machine by setting `<MASTER_IP>` to `127.0.0.1` and running the master (`--listen 127.0.0.1:8088`), workers (each with `--no-portal`, its own `--name`, and its own `--sandbox-base-dir`), and client commands from separate terminals.
 - `oxideswarm.exe` in your `PATH` (or invoked by path from the release or build folder).
 - Built-in Windows system tools (`cmd.exe` and `certutil.exe`, present in `C:\Windows\System32` on every Windows installation; no extra software installed and no program downloaded by tasks).
-- On Windows workstations where `%TEMP%` carries inherited permissions for another account or leftover SID (`ensure_private_dir` in `crates/worker/src/sandbox.rs`), choose a worker sandbox root under `$env:LOCALAPPDATA\OxideSwarm\` with `--sandbox-base-dir`.
+- On Windows workstations where `%TEMP%` carries inherited permissions for another account or leftover SID (`ensure_private_dir` in `crates/worker/src/sandbox.rs`), choose a worker sandbox root under `$env:LOCALAPPDATA\OxideSwarm\sandboxes\` (or `$env:USERPROFILE\.oxideswarm\sandboxes\`) with `--sandbox-base-dir`.
 
 ## Steps
 
@@ -27,7 +27,7 @@ oxideswarm.exe worker `
   --tag batch `
   --isolation fs `
   --max-concurrency 2 `
-  --sandbox-base-dir "$env:LOCALAPPDATA\OxideSwarm\sandboxes-a" `
+  --sandbox-base-dir "$env:LOCALAPPDATA\OxideSwarm\sandboxes\win-batch-a" `
   --secret-file "$env:USERPROFILE\.oxideswarm\cluster.secret"
 ```
 
@@ -43,7 +43,7 @@ oxideswarm.exe worker `
   --isolation fs `
   --max-concurrency 2 `
   --no-portal `
-  --sandbox-base-dir "$env:LOCALAPPDATA\OxideSwarm\sandboxes-b" `
+  --sandbox-base-dir "$env:LOCALAPPDATA\OxideSwarm\sandboxes\win-batch-b" `
   --secret-file "$env:USERPROFILE\.oxideswarm\cluster.secret"
 ```
 

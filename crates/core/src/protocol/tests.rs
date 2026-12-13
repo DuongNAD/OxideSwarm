@@ -948,3 +948,1035 @@ fn test_session_resume_feature_and_message_round_trip() {
         assert_eq!(inbound, InboundMessage::Worker(resume.clone()));
     }
 }
+
+#[test]
+fn test_wire_codec_from_str_and_display_error_paths() {
+    assert_eq!("bincode".parse::<WireCodec>(), Ok(WireCodec::Bincode));
+    assert_eq!("BIN".parse::<WireCodec>(), Ok(WireCodec::Bincode));
+    assert_eq!(" binary ".parse::<WireCodec>(), Ok(WireCodec::Bincode));
+    assert_eq!(" JSON ".parse::<WireCodec>(), Ok(WireCodec::Json));
+    assert_eq!(WireCodec::Bincode.to_string(), "bincode");
+    assert_eq!(WireCodec::Json.to_string(), "json");
+
+    for bad in ["", "msgpack", "protobuf", "cbor"] {
+        let err = bad.parse::<WireCodec>().unwrap_err();
+        assert!(
+            err.contains("Unknown wire codec"),
+            "unexpected error for {bad:?}: {err}"
+        );
+    }
+}
+
+#[test]
+fn test_result_ack_reason_format_parse_and_rejections() {
+    use master_features::{format_result_ack_reason, parse_result_ack_reason, RESULT_ACK_REASON};
+
+    assert_eq!(parse_result_ack_reason(RESULT_ACK_REASON), Some(None));
+    let ack_id: u64 = 42;
+    let formatted = format_result_ack_reason(ack_id);
+    assert_eq!(formatted, format!("{RESULT_ACK_REASON}:000000000000002a"));
+    assert_eq!(parse_result_ack_reason(&formatted), Some(Some(ack_id)));
+
+    for non_ack in [
+        "",
+        "cancelled by user",
+        "oxs:result-ack:",
+        "oxs:result-ack:zzzz",
+        "oxs:result-ack-extra",
+        "oxs:result-ack:10000000000000000", // overflows u64
+    ] {
+        assert_eq!(
+            parse_result_ack_reason(non_ack),
+            None,
+            "{non_ack:?} must not parse as result-ack"
+        );
+    }
+}
+
+#[test]
+fn test_deserialize_message_as_v10_and_legacy_client_response_errors() {
+    // v10 decoder rejects accepted RegisterAck stamped with protocol_version != 10.
+    let ack_v11 = MasterMessage::RegisterAck {
+        accepted: true,
+        worker_id: Uuid::new_v4(),
+        heartbeat_interval_secs: 5,
+        message: None,
+        protocol_version: PROTOCOL_VERSION_CURRENT,
+        features: ProtocolCapabilities::all_supported(),
+    };
+    let ack_json = serialize_message(&ack_v11, WireCodec::Json).unwrap();
+    match deserialize_message_as_v10::<MasterMessage>(&ack_json) {
+        Err(ProtocolError::IncompatibleVersion {
+            peer_version,
+            current_version,
+            min_compatible_version,
+        }) => {
+            assert_eq!(peer_version, PROTOCOL_VERSION_CURRENT);
+            assert_eq!(current_version, 10);
+            assert_eq!(min_compatible_version, 10);
+        }
+        other => {
+            panic!("expected IncompatibleVersion for v11 RegisterAck on v10 peer, got {other:?}")
+        }
+    }
+
+    // v10 decoder rejects JSON non-error ClientResponse stamped != 10, invalid tag, and empty bytes.
+    let resp = ClientResponse::TaskSubmitted {
+        task_id: TaskId::new(),
+    };
+    let resp_json_v11 = serialize_message(&resp, WireCodec::Json).unwrap();
+    assert!(matches!(
+        deserialize_message_as_v10::<ClientResponse>(&resp_json_v11),
+        Err(ProtocolError::IncompatibleVersion {
+            peer_version: PROTOCOL_VERSION_CURRENT,
+            current_version: 10,
+            min_compatible_version: 10,
+        })
+    ));
+    let resp_json_v10 = serialize_client_response_with_version(&resp, 10, WireCodec::Json).unwrap();
+    let (decoded_v10, codec_v10) =
+        deserialize_message_as_v10::<ClientResponse>(&resp_json_v10).unwrap();
+    assert_eq!(codec_v10, WireCodec::Json);
+    assert_eq!(decoded_v10, resp);
+
+    assert!(matches!(
+        deserialize_message_as_v10::<ClientResponse>(&[0xFF, 0x00]),
+        Err(ProtocolError::InvalidFormatTag(0xFF))
+    ));
+    assert!(matches!(
+        deserialize_message_as_v10::<ClientResponse>(&[]),
+        Err(ProtocolError::UnexpectedEof)
+    ));
+
+    // Legacy v3/v4 ClusterStatus (variant index 4) bincode maps to IncompatibleVersion(4).
+    let mut v4_frame = vec![WIRE_FORMAT_BINCODE];
+    v4_frame.extend_from_slice(
+        &bincode::serialize(&(
+            4u32,
+            1usize,
+            0usize,
+            0usize,
+            1usize,
+            0usize,
+            Vec::<WorkerCapabilities>::new(),
+            0usize,
+            1024usize,
+            4u32,
+        ))
+        .unwrap(),
+    );
+    match deserialize_message::<ClientResponse>(&v4_frame) {
+        Err(ProtocolError::IncompatibleVersion { peer_version, .. }) => assert_eq!(peer_version, 4),
+        other => panic!("expected IncompatibleVersion(4), got {other:?}"),
+    }
+
+    // Legacy v2 Error (variant index 8) still decodes cleanly; legacy v2 TaskSubmitted (index 0)
+    // maps to IncompatibleVersion(2).
+    let mut v2_err_frame = vec![WIRE_FORMAT_BINCODE];
+    v2_err_frame.extend_from_slice(&bincode::serialize(&(8u32, "legacy boom")).unwrap());
+    assert_eq!(
+        deserialize_message::<ClientResponse>(&v2_err_frame)
+            .unwrap()
+            .0,
+        ClientResponse::Error {
+            message: "legacy boom".into(),
+        }
+    );
+
+    let mut v2_ok_frame = vec![WIRE_FORMAT_BINCODE];
+    v2_ok_frame.extend_from_slice(&bincode::serialize(&(0u32, TaskId::new())).unwrap());
+    match deserialize_message::<ClientResponse>(&v2_ok_frame) {
+        Err(ProtocolError::IncompatibleVersion { peer_version, .. }) => assert_eq!(peer_version, 2),
+        other => panic!("expected IncompatibleVersion(2), got {other:?}"),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_idle_timeout_stalled_and_progressing_reads_and_writes() {
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let msg = MasterMessage::HeartbeatAck { timestamp: 12345 };
+
+    // 1. Stalled recv times out with ErrorKind::TimedOut.
+    let (client_io, _server_io) = tokio::io::duplex(256);
+    let mut rx_transport = MessageTransport::new(client_io);
+    let err = rx_transport
+        .recv_msg_with_idle_timeout::<MasterMessage>(Duration::from_millis(50))
+        .await
+        .unwrap_err();
+    match err {
+        ProtocolError::Io(io_err) => assert_eq!(io_err.kind(), std::io::ErrorKind::TimedOut),
+        other => panic!("expected Io(TimedOut), got {other:?}"),
+    }
+
+    // 2. Trickling recv extends past a single idle_timeout while bytes keep arriving.
+    let payload = serialize_message(&msg, WireCodec::Bincode).unwrap();
+    let mut wire = Vec::with_capacity(4 + payload.len());
+    wire.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    wire.extend_from_slice(&payload);
+    let split_at = wire.len() / 2;
+
+    let (client_io, mut server_io) = tokio::io::duplex(256);
+    let mut rx_transport = MessageTransport::new(client_io);
+    let writer = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        server_io.write_all(&wire[..split_at]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        server_io.write_all(&wire[split_at..]).await.unwrap();
+        server_io.flush().await.unwrap();
+    });
+    let got = rx_transport
+        .recv_msg_with_idle_timeout::<MasterMessage>(Duration::from_millis(50))
+        .await
+        .unwrap();
+    writer.await.unwrap();
+    assert_eq!(got, Some(msg.clone()));
+
+    // 3. Stalled send on a tiny full duplex buffer times out with ErrorKind::TimedOut.
+    let big = ClientResponse::Error {
+        message: "x".repeat(512),
+    };
+    let (tx_io, _stuck_rx) = tokio::io::duplex(32);
+    let mut tx_transport = MessageTransport::new(tx_io);
+    let err = tx_transport
+        .send_msg_with_idle_timeout(&big, Duration::from_millis(50))
+        .await
+        .unwrap_err();
+    match err {
+        ProtocolError::Io(io_err) => assert_eq!(io_err.kind(), std::io::ErrorKind::TimedOut),
+        other => panic!("expected write Io(TimedOut), got {other:?}"),
+    }
+
+    // 4. Slow-draining reader allows send_msg_with_idle_timeout to make progress across ticks.
+    let (tx_io, mut slow_rx) = tokio::io::duplex(32);
+    let mut tx_transport = MessageTransport::new(tx_io);
+    let drainer = tokio::spawn(async move {
+        let mut buf = [0u8; 32];
+        let mut total = 0usize;
+        while total < 520 {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let n = slow_rx.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            total += n;
+        }
+        total
+    });
+    tx_transport
+        .send_msg_with_idle_timeout(&big, Duration::from_millis(50))
+        .await
+        .unwrap();
+    drop(tx_transport);
+    assert!(drainer.await.unwrap() >= 512);
+}
+
+#[tokio::test]
+async fn test_reader_writer_transport_framing_error_paths() {
+    use tokio::io::AsyncWriteExt;
+
+    // 1. Oversized length prefix (only 4 wire bytes) triggers FrameTooLarge on MessageReader & MessageTransport.
+    let oversized_hdr = ((MAX_FRAME_SIZE + 1) as u32).to_be_bytes();
+
+    let (r_io, mut w_io) = tokio::io::duplex(64);
+    w_io.write_all(&oversized_hdr).await.unwrap();
+    drop(w_io);
+    let mut reader = MessageReader::new(r_io);
+    assert!(matches!(
+        reader.recv_msg_with_codec::<MasterMessage>().await,
+        Err(ProtocolError::FrameTooLarge {
+            max: MAX_FRAME_SIZE,
+            ..
+        })
+    ));
+
+    let (r_io, mut w_io) = tokio::io::duplex(64);
+    w_io.write_all(&oversized_hdr).await.unwrap();
+    drop(w_io);
+    let mut reader = MessageReader::new(r_io);
+    assert!(matches!(
+        reader.recv_raw_frame().await,
+        Err(ProtocolError::FrameTooLarge {
+            max: MAX_FRAME_SIZE,
+            ..
+        })
+    ));
+
+    let (r_io, mut w_io) = tokio::io::duplex(64);
+    w_io.write_all(&oversized_hdr).await.unwrap();
+    drop(w_io);
+    let mut transport = MessageTransport::new(r_io);
+    assert!(matches!(
+        transport.recv_raw_frame().await,
+        Err(ProtocolError::FrameTooLarge {
+            max: MAX_FRAME_SIZE,
+            ..
+        })
+    ));
+
+    // 2. Underlying AsyncRead/AsyncWrite returning UnexpectedEof or BrokenPipe maps accurately
+    //    across MessageReader, MessageWriter, and MessageTransport.
+    struct FailingIo(std::io::ErrorKind);
+    impl tokio::io::AsyncRead for FailingIo {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Err(std::io::Error::new(self.0, "injected read error")))
+        }
+    }
+    impl tokio::io::AsyncWrite for FailingIo {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Err(std::io::Error::new(self.0, "injected write error")))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Err(std::io::Error::new(self.0, "injected flush error")))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    let mut reader = MessageReader::new(FailingIo(std::io::ErrorKind::UnexpectedEof));
+    assert!(matches!(
+        reader.recv_raw_frame().await,
+        Err(ProtocolError::UnexpectedEof)
+    ));
+    let mut reader = MessageReader::new(FailingIo(std::io::ErrorKind::UnexpectedEof));
+    assert!(matches!(
+        reader.recv_msg_with_codec::<MasterMessage>().await,
+        Err(ProtocolError::UnexpectedEof)
+    ));
+    let mut transport = MessageTransport::new(FailingIo(std::io::ErrorKind::UnexpectedEof));
+    assert!(matches!(
+        transport.recv_raw_frame().await,
+        Err(ProtocolError::UnexpectedEof)
+    ));
+    let mut transport = MessageTransport::new(FailingIo(std::io::ErrorKind::UnexpectedEof));
+    assert!(matches!(
+        transport.recv_raw_frame_max(64).await,
+        Err(ProtocolError::UnexpectedEof)
+    ));
+    let mut transport = MessageTransport::new(FailingIo(std::io::ErrorKind::UnexpectedEof));
+    assert!(matches!(
+        transport.recv_msg_with_codec::<MasterMessage>().await,
+        Err(ProtocolError::UnexpectedEof)
+    ));
+    let mut transport = MessageTransport::new(FailingIo(std::io::ErrorKind::UnexpectedEof));
+    assert!(matches!(
+        transport.send_raw_frame(Bytes::from_static(b"hi")).await,
+        Err(ProtocolError::UnexpectedEof)
+    ));
+    let mut writer = MessageWriter::new(FailingIo(std::io::ErrorKind::UnexpectedEof));
+    assert!(matches!(
+        writer
+            .send_msg(&MasterMessage::HeartbeatAck { timestamp: 1 })
+            .await,
+        Err(ProtocolError::UnexpectedEof)
+    ));
+    let mut writer = MessageWriter::new(FailingIo(std::io::ErrorKind::UnexpectedEof));
+    assert!(matches!(
+        writer.send_raw_frame(Bytes::from_static(b"hi")).await,
+        Err(ProtocolError::UnexpectedEof)
+    ));
+
+    // Non-EOF IO errors map to ProtocolError::Io across reader, writer, and transport.
+    let mut reader = MessageReader::new(FailingIo(std::io::ErrorKind::BrokenPipe));
+    assert!(matches!(
+        reader.recv_raw_frame().await,
+        Err(ProtocolError::Io(e)) if e.kind() == std::io::ErrorKind::BrokenPipe
+    ));
+    let mut reader = MessageReader::new(FailingIo(std::io::ErrorKind::BrokenPipe));
+    assert!(matches!(
+        reader.recv_msg_with_codec::<MasterMessage>().await,
+        Err(ProtocolError::Io(e)) if e.kind() == std::io::ErrorKind::BrokenPipe
+    ));
+    let mut transport = MessageTransport::new(FailingIo(std::io::ErrorKind::BrokenPipe));
+    assert!(matches!(
+        transport.recv_raw_frame().await,
+        Err(ProtocolError::Io(e)) if e.kind() == std::io::ErrorKind::BrokenPipe
+    ));
+    let mut writer = MessageWriter::new(FailingIo(std::io::ErrorKind::BrokenPipe));
+    assert!(matches!(
+        writer.send_raw_frame(Bytes::from_static(b"hi")).await,
+        Err(ProtocolError::Io(e)) if e.kind() == std::io::ErrorKind::BrokenPipe
+    ));
+
+    // Truncated mid-frame EOF surfaces as ProtocolError::Io(Other) ("bytes remaining on stream").
+    let truncated = [0u8, 0, 0, 20, 1, 2, 3];
+    let (r_io, mut w_io) = tokio::io::duplex(64);
+    w_io.write_all(&truncated).await.unwrap();
+    drop(w_io);
+    let mut reader = MessageReader::new(r_io);
+    assert!(matches!(
+        reader.recv_raw_frame().await,
+        Err(ProtocolError::Io(_))
+    ));
+
+    // 3. Clean EOF returns Ok(None) on MessageReader::recv_raw_frame.
+    let (r_io, w_io) = tokio::io::duplex(64);
+    drop(w_io);
+    let mut reader = MessageReader::new(r_io);
+    assert_eq!(reader.recv_raw_frame().await.unwrap(), None);
+
+    // 4. MessageWriter::send_raw_frame rejects payload > MAX_FRAME_SIZE with FrameTooLarge.
+    let (w_io, _r_io) = tokio::io::duplex(64);
+    let mut writer = MessageWriter::new(w_io);
+    let too_big = Bytes::from(vec![0u8; MAX_FRAME_SIZE + 1]);
+    assert!(matches!(
+        writer.send_raw_frame(too_big).await,
+        Err(ProtocolError::FrameTooLarge {
+            size,
+            max: MAX_FRAME_SIZE,
+        }) if size == MAX_FRAME_SIZE + 1
+    ));
+
+    // 5. Additional UnexpectedEof vs BrokenPipe & FrameTooLarge mappings across transport/writer.
+    let hb = MasterMessage::HeartbeatAck { timestamp: 1 };
+    let mut transport = MessageTransport::new(FailingIo(std::io::ErrorKind::UnexpectedEof));
+    assert!(matches!(
+        transport.send_msg(&hb).await,
+        Err(ProtocolError::UnexpectedEof)
+    ));
+    let mut transport = MessageTransport::new(FailingIo(std::io::ErrorKind::BrokenPipe));
+    assert!(matches!(
+        transport.send_msg(&hb).await,
+        Err(ProtocolError::Io(e)) if e.kind() == std::io::ErrorKind::BrokenPipe
+    ));
+    let mut transport = MessageTransport::new(FailingIo(std::io::ErrorKind::BrokenPipe));
+    assert!(matches!(
+        transport.send_raw_frame(Bytes::from_static(b"hi")).await,
+        Err(ProtocolError::Io(e)) if e.kind() == std::io::ErrorKind::BrokenPipe
+    ));
+    let mut transport = MessageTransport::new(FailingIo(std::io::ErrorKind::BrokenPipe));
+    assert!(matches!(
+        transport.recv_msg_with_codec::<MasterMessage>().await,
+        Err(ProtocolError::Io(e)) if e.kind() == std::io::ErrorKind::BrokenPipe
+    ));
+    let mut writer = MessageWriter::new(FailingIo(std::io::ErrorKind::BrokenPipe));
+    assert!(matches!(
+        writer.send_msg(&hb).await,
+        Err(ProtocolError::Io(e)) if e.kind() == std::io::ErrorKind::BrokenPipe
+    ));
+
+    // recv_msg_with_codec_max enforces temporary limit and maps InvalidData -> FrameTooLarge.
+    let (r_io, mut w_io) = tokio::io::duplex(64);
+    w_io.write_all(&32u32.to_be_bytes()).await.unwrap();
+    drop(w_io);
+    let mut transport = MessageTransport::new(r_io);
+    assert!(matches!(
+        transport.recv_msg_with_codec_max::<MasterMessage>(16).await,
+        Err(ProtocolError::FrameTooLarge { max: 16, .. })
+    ));
+
+    // send_msg_with_idle_timeout maps UnexpectedEof vs BrokenPipe on both feed and flush paths.
+    struct FlushOnlyFail(std::io::ErrorKind);
+    impl tokio::io::AsyncRead for FlushOnlyFail {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+    impl tokio::io::AsyncWrite for FlushOnlyFail {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Err(std::io::Error::new(self.0, "flush err")))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    let timeout = std::time::Duration::from_secs(1);
+    // Prime Framed's write_buffer past its 8 KiB backpressure boundary with a Pending write,
+    // then arm the write error so the second call's SinkExt::feed() hits poll_ready -> poll_write.
+    struct ArmedFeedFail {
+        armed: bool,
+        kind: std::io::ErrorKind,
+    }
+    impl tokio::io::AsyncRead for ArmedFeedFail {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+    impl tokio::io::AsyncWrite for ArmedFeedFail {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if self.armed {
+                std::task::Poll::Ready(Err(std::io::Error::new(self.kind, "feed write err")))
+            } else {
+                std::task::Poll::Pending
+            }
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Pending
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    let big_err = ClientResponse::Error {
+        message: "z".repeat(16 * 1024),
+    };
+    let short_timeout = std::time::Duration::from_millis(5);
+    let mut t_feed_eof = MessageTransport::new(ArmedFeedFail {
+        armed: false,
+        kind: std::io::ErrorKind::UnexpectedEof,
+    });
+    let _ = t_feed_eof
+        .send_msg_with_idle_timeout(&big_err, short_timeout)
+        .await;
+    assert!(t_feed_eof.write_buffer_len() >= 16 * 1024);
+    t_feed_eof.get_mut().armed = true;
+    assert!(matches!(
+        t_feed_eof.send_msg_with_idle_timeout(&hb, timeout).await,
+        Err(ProtocolError::UnexpectedEof)
+    ));
+
+    let mut t_feed_pipe = MessageTransport::new(ArmedFeedFail {
+        armed: false,
+        kind: std::io::ErrorKind::BrokenPipe,
+    });
+    let _ = t_feed_pipe
+        .send_msg_with_idle_timeout(&big_err, short_timeout)
+        .await;
+    assert!(t_feed_pipe.write_buffer_len() >= 16 * 1024);
+    t_feed_pipe.get_mut().armed = true;
+    assert!(matches!(
+        t_feed_pipe.send_msg_with_idle_timeout(&hb, timeout).await,
+        Err(ProtocolError::Io(e)) if e.kind() == std::io::ErrorKind::BrokenPipe
+    ));
+
+    let mut t_flush_eof = MessageTransport::new(FlushOnlyFail(std::io::ErrorKind::UnexpectedEof));
+    assert!(matches!(
+        t_flush_eof.send_msg_with_idle_timeout(&hb, timeout).await,
+        Err(ProtocolError::UnexpectedEof)
+    ));
+    let mut t_flush_pipe = MessageTransport::new(FlushOnlyFail(std::io::ErrorKind::BrokenPipe));
+    assert!(matches!(
+        t_flush_pipe.send_msg_with_idle_timeout(&hb, timeout).await,
+        Err(ProtocolError::Io(e)) if e.kind() == std::io::ErrorKind::BrokenPipe
+    ));
+}
+
+#[test]
+fn test_protocol_constants_capabilities_and_variant_name() {
+    assert_eq!(MAX_FRAME_SIZE, 67_108_864);
+
+    assert_eq!(ProtocolCapabilities::NONE.bits(), 0);
+    assert!(ProtocolCapabilities::NONE.is_empty());
+    assert!(!ProtocolCapabilities::AEAD_ENCRYPTION.is_empty());
+
+    assert_eq!(ProtocolCapabilities::AEAD_ENCRYPTION.bits(), 1 << 0);
+    assert_eq!(ProtocolCapabilities::MOBILE_TELEMETRY.bits(), 1 << 1);
+    assert_eq!(ProtocolCapabilities::CHECKPOINT_DELTA.bits(), 1 << 2);
+    assert_eq!(ProtocolCapabilities::GPU_SCHEDULE_PRIO.bits(), 1 << 3);
+    assert_eq!(ProtocolCapabilities::EXTENDED_ERROR_INFO.bits(), 1 << 4);
+    assert_eq!(ProtocolCapabilities::BATCH_DISPATCH.bits(), 1 << 5);
+    assert_eq!(ProtocolCapabilities::FILE_STAGING.bits(), 1 << 6);
+    assert_eq!(ProtocolCapabilities::ROLE_ARBITRAGE.bits(), 1 << 7);
+    assert_eq!(ProtocolCapabilities::ADAPTIVE_KEEPALIVE.bits(), 1 << 8);
+    assert_eq!(ProtocolCapabilities::BLOB_TRANSFER.bits(), 1 << 9);
+    assert_eq!(ProtocolCapabilities::WORKSPACES.bits(), 1 << 10);
+    assert_eq!(ProtocolCapabilities::THREE_D.bits(), 1 << 11);
+    assert_eq!(ProtocolCapabilities::SESSION_RESUME.bits(), 1 << 12);
+    assert_eq!(ProtocolCapabilities::TREE_V2.bits(), 1 << 13);
+
+    let expected_all: u64 = (1 << 0)
+        | (1 << 1)
+        | (1 << 2)
+        | (1 << 3)
+        | (1 << 4)
+        | (1 << 5)
+        | (1 << 6)
+        | (1 << 8)
+        | (1 << 9)
+        | (1 << 11)
+        | (1 << 12)
+        | (1 << 13);
+    assert_eq!(ProtocolCapabilities::all_supported().bits(), expected_all);
+
+    let a = ProtocolCapabilities::AEAD_ENCRYPTION;
+    let b = ProtocolCapabilities::BLOB_TRANSFER;
+    assert!(a.intersects(a | b));
+    assert!(!a.intersects(b));
+    assert!(!ProtocolCapabilities::NONE.intersects(ProtocolCapabilities::NONE));
+
+    let mut caps = ProtocolCapabilities::NONE;
+    caps.insert(a);
+    assert_eq!(caps, a);
+    caps.insert(b);
+    assert_eq!(caps.bits(), a.bits() | b.bits());
+    caps.remove(a);
+    assert_eq!(caps, b);
+
+    assert_eq!(ProtocolCapabilities::from_bits_truncate(0x05).bits(), 0x05);
+    assert_eq!((a | b).bits(), a.bits() | b.bits());
+    assert_eq!((a | a).bits(), a.bits());
+    assert_eq!(((a | b) & a).bits(), a.bits());
+    assert_eq!((a & b).bits(), 0);
+
+    assert_eq!(
+        MasterMessage::HeartbeatAck { timestamp: 0 }.variant_name(),
+        "HeartbeatAck"
+    );
+}
+
+#[test]
+fn test_default_codec_and_v10_bincode_and_error_roundtrips() {
+    assert_eq!(default_codec().max_frame_length(), MAX_FRAME_SIZE);
+
+    let ack_v11 = MasterMessage::RegisterAck {
+        accepted: true,
+        worker_id: Uuid::new_v4(),
+        heartbeat_interval_secs: 5,
+        message: None,
+        protocol_version: PROTOCOL_VERSION_CURRENT,
+        features: ProtocolCapabilities::all_supported(),
+    };
+    let bincode_v10 = serialize_message_for_peer(&ack_v11, WireCodec::Bincode, 10).unwrap();
+    let (decoded_ack, codec) = deserialize_message_as_v10::<MasterMessage>(&bincode_v10).unwrap();
+    assert_eq!(codec, WireCodec::Bincode);
+    assert!(matches!(
+        decoded_ack,
+        MasterMessage::RegisterAck {
+            accepted: true,
+            protocol_version: 10,
+            ..
+        }
+    ));
+
+    let bincode_v11 =
+        serialize_message_for_peer(&ack_v11, WireCodec::Bincode, PROTOCOL_VERSION_CURRENT).unwrap();
+    assert!(matches!(
+        deserialize_message_as_v10::<MasterMessage>(&bincode_v11),
+        Err(ProtocolError::IncompatibleVersion {
+            peer_version: PROTOCOL_VERSION_CURRENT,
+            ..
+        })
+    ));
+
+    // v10 Bincode AssignTask roundtrips cleanly through serialize_message_for_peer(..., 10).
+    let assign = MasterMessage::AssignTask {
+        task: Task::new(
+            crate::task::TaskSpec::new_command("echo", vec!["v10".to_string()]),
+            crate::task::TaskRequirements::generic(1, 60),
+        ),
+    };
+    let assign_v10_bin = serialize_message_for_peer(&assign, WireCodec::Bincode, 10).unwrap();
+    let (decoded_assign, assign_codec) =
+        deserialize_message_as_v10::<MasterMessage>(&assign_v10_bin).unwrap();
+    assert_eq!(assign_codec, WireCodec::Bincode);
+    assert_eq!(decoded_assign, assign);
+
+    // ClientResponse::Error stamped v11 must still be accepted by v10 peers (both codecs).
+    let err_resp = ClientResponse::Error {
+        message: "server error".into(),
+    };
+    for wire in [WireCodec::Bincode, WireCodec::Json] {
+        let frame = serialize_message(&err_resp, wire).unwrap();
+        let (decoded, got_codec) = deserialize_message_as_v10::<ClientResponse>(&frame).unwrap();
+        assert_eq!(got_codec, wire);
+        assert_eq!(decoded, err_resp);
+    }
+
+    // Non-Error ClientResponse adapted for v10 decodes cleanly on v10 peers in both codecs.
+    let ok_resp = ClientResponse::TaskSubmitted {
+        task_id: TaskId::new(),
+    };
+    let ok_v10_bin = serialize_message_for_peer(&ok_resp, WireCodec::Bincode, 10).unwrap();
+    let (decoded_ok, got_codec) =
+        deserialize_message_as_v10::<ClientResponse>(&ok_v10_bin).unwrap();
+    assert_eq!(got_codec, WireCodec::Bincode);
+    assert_eq!(decoded_ok, ok_resp);
+
+    // Messages outside MasterMessage/ClientResponse pass through deserialize_message_as_v10.
+    let hb = WorkerMessage::Heartbeat {
+        worker_id: Uuid::new_v4(),
+        active_tasks: 0,
+        ram_available_mb: 1024,
+        cpu_usage_pct: 5.0,
+        timestamp: 1,
+    };
+    let hb_frame = serialize_message(&hb, WireCodec::Bincode).unwrap();
+    let (decoded_hb, hb_codec) = deserialize_message_as_v10::<WorkerMessage>(&hb_frame).unwrap();
+    assert_eq!(hb_codec, WireCodec::Bincode);
+    assert_eq!(decoded_hb, hb);
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_recv_idle_timeout_tracks_both_len_and_capacity_growth() {
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
+
+    // A > 8 KiB frame ensures chunk 1 (4-byte header only) grows read_buffer capacity while
+    // read_buffer len remains 0, and chunk 2 grows len while capacity remains unchanged.
+    let big = ClientResponse::Error {
+        message: "m".repeat(16 * 1024),
+    };
+    let payload = serialize_message(&big, WireCodec::Bincode).unwrap();
+    assert!(payload.len() > 16 * 1024);
+
+    let (client_io, mut server_io) = tokio::io::duplex(32 * 1024);
+    let mut rx_transport = MessageTransport::new(client_io);
+    let writer = tokio::spawn(async move {
+        // Chunk 1: 4-byte length header only -> LengthDelimitedCodec consumes header (len=0)
+        // and reserves payload capacity (cap > 0).
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        server_io
+            .write_all(&(payload.len() as u32).to_be_bytes())
+            .await
+            .unwrap();
+        server_io.flush().await.unwrap();
+
+        // Chunk 2: partial body -> len grows while capacity stays constant.
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        server_io.write_all(&payload[..128]).await.unwrap();
+        server_io.flush().await.unwrap();
+
+        // Chunk 3: rest of frame -> completes decode.
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        server_io.write_all(&payload[128..]).await.unwrap();
+        server_io.flush().await.unwrap();
+    });
+
+    let got = rx_transport
+        .recv_msg_with_idle_timeout::<ClientResponse>(Duration::from_millis(60))
+        .await
+        .unwrap();
+    writer.await.unwrap();
+    assert_eq!(got, Some(big));
+}
+
+#[tokio::test]
+async fn test_transport_reader_writer_accessors_peek_buffers_and_prefill() {
+    use bytes::BytesMut;
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
+
+    // 1. MessageTransport accessors & peek_wire_codec preservation on decode failure.
+    let (a, mut b) = tokio::io::duplex(4096);
+    let mut t = MessageTransport::new(a);
+    assert!(!t.is_encrypted());
+    assert_eq!(t.codec(), WireCodec::Bincode);
+    assert_eq!(t.peer_version(), PROTOCOL_VERSION_CURRENT);
+    assert_eq!(t.last_detected_codec(), None);
+    assert_eq!(t.last_peer_version(), None);
+    assert_eq!(t.read_buffer_len(), 0);
+    assert_eq!(t.write_buffer_len(), 0);
+
+    t.set_outbound_codec(WireCodec::Json);
+    assert_eq!(t.codec(), WireCodec::Json);
+    t.set_peer_version(9);
+    assert_eq!(t.peer_version(), 9);
+    t.note_peer_version(9);
+    assert_eq!(t.last_peer_version(), Some(9));
+
+    // Unrecognized tag leaves last_detected_codec as None.
+    let bad_tag = [0xFFu8, 0x00];
+    b.write_all(&(bad_tag.len() as u32).to_be_bytes())
+        .await
+        .unwrap();
+    b.write_all(&bad_tag).await.unwrap();
+    assert!(matches!(
+        t.recv_msg_with_codec::<MasterMessage>().await,
+        Err(ProtocolError::InvalidFormatTag(0xFF))
+    ));
+    assert_eq!(t.last_detected_codec(), None);
+
+    // Malformed JSON still records Json via peek_wire_codec.
+    let bad_json = [WIRE_FORMAT_JSON, b'{', b'x'];
+    b.write_all(&(bad_json.len() as u32).to_be_bytes())
+        .await
+        .unwrap();
+    b.write_all(&bad_json).await.unwrap();
+    assert!(matches!(
+        t.recv_msg_with_codec::<MasterMessage>().await,
+        Err(ProtocolError::Json(_))
+    ));
+    assert_eq!(t.last_detected_codec(), Some(WireCodec::Json));
+
+    // Malformed Bincode records Bincode via peek_wire_codec.
+    let bad_bin = [WIRE_FORMAT_BINCODE, 0xFF, 0xFF];
+    b.write_all(&(bad_bin.len() as u32).to_be_bytes())
+        .await
+        .unwrap();
+    b.write_all(&bad_bin).await.unwrap();
+    assert!(matches!(
+        t.recv_msg_with_codec::<MasterMessage>().await,
+        Err(ProtocolError::Bincode(_))
+    ));
+    assert_eq!(t.last_detected_codec(), Some(WireCodec::Bincode));
+
+    // Back-to-back frames populate read_buffer_len() and read_buffer_capacity().
+    let hb = MasterMessage::HeartbeatAck { timestamp: 7 };
+    let frame = serialize_message(&hb, WireCodec::Json).unwrap();
+    let mut two_frames = Vec::new();
+    for _ in 0..2 {
+        two_frames.extend_from_slice(&(frame.len() as u32).to_be_bytes());
+        two_frames.extend_from_slice(&frame);
+    }
+    b.write_all(&two_frames).await.unwrap();
+    b.flush().await.unwrap();
+    let _ = t.recv_msg_with_codec::<MasterMessage>().await.unwrap();
+    assert!(t.read_buffer_len() >= 2);
+    assert!(t.read_buffer_capacity() >= 64);
+
+    // Stalled send leaves unwritten bytes in write_buffer_len().
+    let (tx_io, _stuck_rx) = tokio::io::duplex(32);
+    let mut tx_t = MessageTransport::new(tx_io);
+    let big = ClientResponse::Error {
+        message: "w".repeat(256),
+    };
+    let _ = tx_t
+        .send_msg_with_idle_timeout(&big, Duration::from_millis(10))
+        .await;
+    assert!(tx_t.write_buffer_len() >= 2);
+
+    // 2. MessageReader & MessageWriter accessors, last_detected_codec, last_peer_version,
+    //    recv_raw_frame, and pre-buffered write_buffer preservation.
+    let (r_io, w_io) = tokio::io::duplex(4096);
+    let mut reader = MessageReader::new(r_io);
+    let mut writer = MessageWriter::new(w_io);
+    assert!(!reader.is_encrypted());
+    assert!(!writer.is_encrypted());
+    assert_eq!(reader.last_detected_codec(), None);
+    assert_eq!(reader.last_peer_version(), None);
+    assert_eq!(writer.codec(), WireCodec::Bincode);
+    assert_eq!(writer.peer_version(), PROTOCOL_VERSION_CURRENT);
+
+    writer.set_codec(WireCodec::Json);
+    assert_eq!(writer.codec(), WireCodec::Json);
+    writer.set_peer_version(10);
+    assert_eq!(writer.peer_version(), 10);
+
+    let v10_status =
+        serialize_v10_client_message(&ClientMessage::ClusterStatus, WireCodec::Json).unwrap();
+    writer.send_raw_frame(v10_status).await.unwrap();
+    let (got_msg, got_codec) = reader
+        .recv_msg_with_codec::<ClientMessage>()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got_msg, ClientMessage::ClusterStatus);
+    assert_eq!(got_codec, WireCodec::Json);
+    assert_eq!(reader.last_detected_codec(), Some(WireCodec::Json));
+    assert_eq!(reader.last_peer_version(), Some(10));
+
+    writer
+        .send_raw_frame(Bytes::from_static(b"raw-frame-xyz"))
+        .await
+        .unwrap();
+    assert_eq!(
+        reader.recv_raw_frame().await.unwrap(),
+        Some(Bytes::from_static(b"raw-frame-xyz"))
+    );
+
+    // MessageWriter::with_codec_and_buffer must preserve non-empty pre-buffered bytes.
+    let (r2, w2) = tokio::io::duplex(1024);
+    let mut prefill = BytesMut::new();
+    prefill.extend_from_slice(&(9u32).to_be_bytes());
+    prefill.extend_from_slice(b"prefilled");
+    let mut w_prefill = MessageWriter::with_codec_and_buffer(w2, WireCodec::Bincode, prefill);
+    let mut r_prefill = MessageReader::new(r2);
+    w_prefill
+        .send_raw_frame(Bytes::from_static(b"second"))
+        .await
+        .unwrap();
+    assert_eq!(
+        r_prefill.recv_raw_frame().await.unwrap(),
+        Some(Bytes::from_static(b"prefilled"))
+    );
+    assert_eq!(
+        r_prefill.recv_raw_frame().await.unwrap(),
+        Some(Bytes::from_static(b"second"))
+    );
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore = "Miri: ring detects CPU features in C and assembly")]
+async fn test_reader_and_writer_enable_encryption_roundtrip() {
+    let key = [0x33u8; 32];
+    let (c_w, _c_r) = derive_aead_keys(&key, EndpointRole::Client);
+    let (_s_w, s_r) = derive_aead_keys(&key, EndpointRole::Server);
+
+    let (r_io, w_io) = tokio::io::duplex(4096);
+    let mut writer = MessageWriter::new(w_io);
+    let mut reader = MessageReader::new(r_io);
+    assert!(!writer.is_encrypted());
+    assert!(!reader.is_encrypted());
+
+    writer.enable_encryption(c_w);
+    reader.enable_encryption(s_r);
+    assert!(writer.is_encrypted());
+    assert!(reader.is_encrypted());
+
+    let msg = MasterMessage::HeartbeatAck { timestamp: 99 };
+    writer.send_msg(&msg).await.unwrap();
+    let got = reader.recv_msg::<MasterMessage>().await.unwrap();
+    assert_eq!(got, Some(msg));
+}
+
+#[tokio::test]
+#[cfg_attr(
+    miri,
+    ignore = "Miri: 64 MiB allocation and ring AEAD are slow under Miri"
+)]
+async fn test_max_frame_size_exact_boundaries_and_overflow() {
+    // 1. AeadWriterSession::encrypt_frame accepts exact MAX_FRAME_SIZE and rejects +1.
+    let key = [0x55u8; 32];
+    let (mut aead_w, _) = derive_aead_keys(&key, EndpointRole::Client);
+    let exact_aead_pt = vec![0u8; MAX_FRAME_SIZE - AEAD_RECORD_OVERHEAD];
+    let sealed = aead_w.encrypt_frame(&exact_aead_pt).unwrap();
+    assert_eq!(sealed.len(), MAX_FRAME_SIZE);
+    drop(sealed);
+    drop(exact_aead_pt);
+
+    // 2. serialize_message (Bincode & JSON) accept exact MAX_FRAME_SIZE and reject +1.
+    for codec in [WireCodec::Bincode, WireCodec::Json] {
+        let empty = ClientResponse::Error {
+            message: String::new(),
+        };
+        let overhead = serialize_message(&empty, codec).unwrap().len();
+        let exact_msg = ClientResponse::Error {
+            message: "a".repeat(MAX_FRAME_SIZE - overhead),
+        };
+        let exact_frame = serialize_message(&exact_msg, codec).unwrap();
+        assert_eq!(exact_frame.len(), MAX_FRAME_SIZE);
+        drop(exact_frame);
+        drop(exact_msg);
+
+        let over_msg = ClientResponse::Error {
+            message: "a".repeat(MAX_FRAME_SIZE - overhead + 1),
+        };
+        assert!(matches!(
+            serialize_message(&over_msg, codec),
+            Err(ProtocolError::FrameTooLarge {
+                max: MAX_FRAME_SIZE,
+                ..
+            })
+        ));
+    }
+
+    // 3. serialize_message_for_peer (v10 Bincode MasterMessage) exact boundary and +1.
+    let tid = TaskId::new();
+    let empty_cancel = MasterMessage::CancelTask {
+        task_id: tid,
+        reason: Some(String::new()),
+    };
+    let v10_overhead = serialize_message_for_peer(&empty_cancel, WireCodec::Bincode, 10)
+        .unwrap()
+        .len();
+    let exact_cancel = MasterMessage::CancelTask {
+        task_id: tid,
+        reason: Some("b".repeat(MAX_FRAME_SIZE - v10_overhead)),
+    };
+    let exact_v10 = serialize_message_for_peer(&exact_cancel, WireCodec::Bincode, 10).unwrap();
+    assert_eq!(exact_v10.len(), MAX_FRAME_SIZE);
+    drop(exact_v10);
+    drop(exact_cancel);
+
+    let over_cancel = MasterMessage::CancelTask {
+        task_id: tid,
+        reason: Some("b".repeat(MAX_FRAME_SIZE - v10_overhead + 1)),
+    };
+    assert!(matches!(
+        serialize_message_for_peer(&over_cancel, WireCodec::Bincode, 10),
+        Err(ProtocolError::FrameTooLarge {
+            max: MAX_FRAME_SIZE,
+            ..
+        })
+    ));
+
+    // 4. MessageTransport::send_raw_frame & MessageWriter::send_raw_frame accept exact
+    //    MAX_FRAME_SIZE (using an AsyncRead+AsyncWrite sink for O(1) writes) and reject +1.
+    struct SinkRw;
+    impl tokio::io::AsyncRead for SinkRw {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+    impl tokio::io::AsyncWrite for SinkRw {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+    let exact_raw = Bytes::from(vec![0u8; MAX_FRAME_SIZE]);
+    let mut sink_transport = MessageTransport::new(SinkRw);
+    sink_transport
+        .send_raw_frame(exact_raw.clone())
+        .await
+        .unwrap();
+    let mut sink_writer = MessageWriter::new(SinkRw);
+    sink_writer.send_raw_frame(exact_raw).await.unwrap();
+
+    let over_raw = Bytes::from(vec![0u8; MAX_FRAME_SIZE + 1]);
+    assert!(matches!(
+        sink_transport.send_raw_frame(over_raw).await,
+        Err(ProtocolError::FrameTooLarge {
+            max: MAX_FRAME_SIZE,
+            ..
+        })
+    ));
+}

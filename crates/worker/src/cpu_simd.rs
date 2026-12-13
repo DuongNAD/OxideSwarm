@@ -46,14 +46,19 @@ pub fn derive_seed(input_data: &[u8], task_id: Uuid) -> u64 {
 /// arithmetic: a plain `+` would panic in a debug build where a release build silently wraps, and
 /// the two workers would then disagree about the matrix.
 pub fn generate_deterministic_matrices(dim: usize, seed: u64) -> (Vec<f32>, Vec<f32>) {
-    let mut a = vec![0.0f32; dim * dim];
-    let mut b = vec![0.0f32; dim * dim];
+    let len = dim.checked_mul(dim).expect("matrix dimension overflow");
+    let mut a = vec![0.0f32; len];
+    let mut b = vec![0.0f32; len];
 
     for i in 0..dim {
+        let i_u64 = i as u64;
         for j in 0..dim {
+            let j_u64 = j as u64;
             let idx = i * dim + j;
-            a[idx] = ((seed.wrapping_add(i as u64 * 37 + j as u64 * 17) % 1000) as f32) / 100.0;
-            b[idx] = ((seed.wrapping_add(i as u64 * 19 + j as u64 * 43) % 1000) as f32) / 100.0;
+            let a_off = i_u64.wrapping_mul(37).wrapping_add(j_u64.wrapping_mul(17));
+            let b_off = i_u64.wrapping_mul(19).wrapping_add(j_u64.wrapping_mul(43));
+            a[idx] = ((seed.wrapping_add(a_off) % 1000) as f32) / 100.0;
+            b[idx] = ((seed.wrapping_add(b_off) % 1000) as f32) / 100.0;
         }
     }
     (a, b)
@@ -146,7 +151,13 @@ pub fn compute_matrix_metrics(c: &[f32], dim: usize) -> MatrixMetrics {
     let mut bit_hash: u64 = 0xcbf29ce484222325;
 
     for i in 0..dim {
-        trace += c[i * dim + i] as f64;
+        let Some(idx) = i.checked_mul(dim).and_then(|r| r.checked_add(i)) else {
+            break;
+        };
+        let Some(&diag) = c.get(idx) else {
+            break;
+        };
+        trace += diag as f64;
     }
 
     for &val in c {
@@ -228,7 +239,10 @@ fn verification_positions(dim: usize) -> Vec<(usize, usize)> {
     if dim == 0 {
         return Vec::new();
     }
-    if dim * dim <= VERIFY_SAMPLE_ENTRIES {
+    if dim
+        .checked_mul(dim)
+        .is_some_and(|n| n <= VERIFY_SAMPLE_ENTRIES)
+    {
         return (0..dim)
             .flat_map(|i| (0..dim).map(move |j| (i, j)))
             .collect();
@@ -254,12 +268,22 @@ fn verification_positions(dim: usize) -> Vec<(usize, usize)> {
 /// mis-indexed output fails it. The comparison is tolerance based on purpose: a GPU may fuse
 /// multiply-adds or reorder the sum, so its bits legitimately differ from the CPU's.
 pub fn verify_gemm(a: &[f32], b: &[f32], c: &[f32], dim: usize) -> Verification {
-    let total_entries = dim * dim;
     let tolerance = dim as f64 * f32::EPSILON as f64;
+    let non_finite_entries = c.iter().filter(|v| !v.is_finite()).count();
+    let Some(total_entries) = dim.checked_mul(dim) else {
+        return Verification {
+            checked_entries: 0,
+            total_entries: 0,
+            non_finite_entries,
+            max_relative_error: 0.0,
+            tolerance,
+            first_mismatch: None,
+        };
+    };
     let mut verification = Verification {
         checked_entries: 0,
         total_entries,
-        non_finite_entries: c.iter().filter(|v| !v.is_finite()).count(),
+        non_finite_entries,
         max_relative_error: 0.0,
         tolerance,
         first_mismatch: None,
@@ -325,7 +349,8 @@ pub struct ComputeReport<'a> {
 
 /// Renders a [`ComputeReport`] in the line format the CLI, the dashboard and the agent bridge read.
 pub fn format_report(report: &ComputeReport<'_>) -> String {
-    let flops = 2u64 * (report.dim as u64) * (report.dim as u64) * (report.dim as u64);
+    let d = report.dim as u128;
+    let flops = 2u128.saturating_mul(d).saturating_mul(d).saturating_mul(d);
     let mut out = format!(
         "{}\nDevice: {}\nBackend: {}\nKernel: {}\nMatrix Dimension: {dim}x{dim} (FLOPs: {flops})\nWork Group Size: {tile}x{tile}{note}\nExecution Time: {ms} ms\n",
         report.banner,
@@ -693,5 +718,37 @@ mod tests {
         };
         let err = run_simd_compute(&request, &|| true).unwrap_err();
         assert!(matches!(err, GpuError::Interrupted(_)), "{err:?}");
+    }
+
+    #[test]
+    fn verify_gemm_metrics_and_format_report_handle_extreme_dim_without_overflow() {
+        // 1. Extreme dim must not overflow `dim * dim` in verify_gemm.
+        let v = verify_gemm(&[], &[], &[], usize::MAX);
+        assert!(!v.passed());
+        assert_eq!(v.checked_entries, 0);
+
+        // 2. Truncated matrix buffer must not panic out of bounds in compute_matrix_metrics.
+        let m = compute_matrix_metrics(&[1.0, 2.0], 10);
+        assert!((m.trace - 1.0).abs() < 1e-6);
+
+        // 3. dim = 3_000_000 has 2 * dim^3 = 54e18 > u64::MAX; format_report must not overflow.
+        let report_text = format_report(&ComputeReport {
+            banner: "[b]",
+            device: "d",
+            backend: "CPU",
+            kernel_name: "k",
+            dim: 3_000_000,
+            tile: 16,
+            work_group_note: "",
+            execution_ms: 1,
+            extra_lines: &[],
+            metrics: &m,
+            digest_scope: "s",
+            verification: &v,
+        });
+        assert!(
+            report_text.contains("FLOPs: 54000000000000000000"),
+            "expected exact u128 FLOPs without overflow, got:\n{report_text}"
+        );
     }
 }

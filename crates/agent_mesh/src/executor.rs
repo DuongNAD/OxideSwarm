@@ -18,6 +18,27 @@ use tracing::{error, warn};
 /// escaped - worst case six bytes per byte) below the hub's 16 MiB WebSocket message limit.
 pub const MAX_CAPTURED_OUTPUT_BYTES: usize = 1024 * 1024;
 
+/// Maximum per-command timeout accepted by [`CommandExecutor`] (24 hours), keeping
+/// `tokio::time::timeout` well inside platform `Instant` and timer-wheel bounds.
+pub const MAX_COMMAND_TIMEOUT_MS: u64 = 24 * 60 * 60 * 1000;
+
+fn cap_output_text(mut text: String, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let dropped = text.len() - max_bytes;
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    text.push_str(&format!(
+        "\n... [output truncated at {} bytes; {} bytes omitted]",
+        end, dropped
+    ));
+    text
+}
+
 /// How long to wait for the output readers to finish once a timed-out process tree is dead.
 const READER_DRAIN_GRACE: Duration = Duration::from_secs(1);
 
@@ -51,7 +72,8 @@ impl CommandExecutor {
         no_shell: bool,
     ) -> CommandExecutionResult {
         let start = Instant::now();
-        let timeout_duration = Duration::from_millis(timeout_ms.unwrap_or(15000));
+        let timeout_duration =
+            Duration::from_millis(timeout_ms.unwrap_or(15000).min(MAX_COMMAND_TIMEOUT_MS));
 
         // 1. Check for built-in lightweight commands first
         match command {
@@ -69,7 +91,7 @@ impl CommandExecutor {
                 let duration_ms = start.elapsed().as_millis() as u64;
                 CommandExecutionResult {
                     exit_code: 0,
-                    stdout: msg,
+                    stdout: cap_output_text(msg, MAX_CAPTURED_OUTPUT_BYTES),
                     stderr: String::new(),
                     duration_ms,
                     status: "success".to_string(),
@@ -210,11 +232,32 @@ impl CommandExecutor {
         // CRITICAL: Ensure Tokio terminates the direct child process upon drop/cancellation
         cmd.kill_on_drop(true);
 
-        // Configure environment and working directory if specified
-        if let Some(cwd) = args.get("cwd").and_then(|v| v.as_str()) {
-            if Path::new(cwd).is_dir() {
-                cmd.current_dir(cwd);
+        // Configure environment and working directory if specified (fail closed on missing/invalid cwd).
+        if let Some(cwd_val) = args.get("cwd").filter(|v| !v.is_null()) {
+            let Some(cwd) = cwd_val.as_str() else {
+                let duration_ms = start.elapsed().as_millis() as u64;
+                return CommandExecutionResult {
+                    exit_code: 1,
+                    stdout: String::new(),
+                    stderr: "Working directory ('cwd') must be a string".to_string(),
+                    duration_ms,
+                    status: "failed".to_string(),
+                };
+            };
+            if !Path::new(cwd).is_dir() {
+                let duration_ms = start.elapsed().as_millis() as u64;
+                return CommandExecutionResult {
+                    exit_code: 1,
+                    stdout: String::new(),
+                    stderr: format!(
+                        "Working directory '{}' does not exist or is not a directory",
+                        cwd
+                    ),
+                    duration_ms,
+                    status: "failed".to_string(),
+                };
             }
+            cmd.current_dir(cwd);
         }
 
         // Removed before the command's own `env` is applied, so only what the peer passes
@@ -825,5 +868,46 @@ mod tests {
         assert_eq!(safe_unix_pgid(i32::MAX as u32), Some(i32::MAX));
         assert_eq!(safe_unix_pgid((i32::MAX as u32) + 1), None);
         assert_eq!(safe_unix_pgid(u32::MAX), None);
+    }
+
+    #[tokio::test]
+    async fn test_shell_exec_rejects_missing_cwd_bounds_echo_and_handles_max_timeout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("does-not-exist-cwd");
+        let res = CommandExecutor::execute(
+            "shell_exec",
+            &serde_json::json!({ "cmd": "echo ran", "cwd": missing.display().to_string() }),
+            Some(3000),
+        )
+        .await;
+        assert_eq!(
+            res.status, "failed",
+            "missing cwd must fail closed instead of running in node's own cwd: {:?}",
+            res
+        );
+        assert!(res.stdout.is_empty());
+        assert!(res.stderr.contains("Working directory"), "{}", res.stderr);
+
+        // `echo` must respect MAX_CAPTURED_OUTPUT_BYTES so huge replies cannot blow up hub frames.
+        let huge = "a".repeat(MAX_CAPTURED_OUTPUT_BYTES + 1024);
+        let echo_res =
+            CommandExecutor::execute("echo", &serde_json::json!({ "message": huge }), None).await;
+        assert_eq!(echo_res.status, "success");
+        assert!(
+            echo_res.stdout.len() <= MAX_CAPTURED_OUTPUT_BYTES + 128,
+            "echo output exceeded cap: {} bytes",
+            echo_res.stdout.len()
+        );
+        assert!(echo_res.stdout.contains("truncated"));
+
+        // `timeout_ms = Some(u64::MAX)` must clamp cleanly without panicking Tokio timers.
+        let max_to = CommandExecutor::execute(
+            "shell_exec",
+            &serde_json::json!({ "cmd": "echo ok_max_timeout" }),
+            Some(u64::MAX),
+        )
+        .await;
+        assert_eq!(max_to.status, "success", "{:?}", max_to);
+        assert!(max_to.stdout.contains("ok_max_timeout"));
     }
 }

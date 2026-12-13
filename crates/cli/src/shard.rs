@@ -43,6 +43,13 @@ use rusty_grid_core::transport::GridStream;
 use rusty_grid_core::WorkerCapabilities;
 
 use crate::blobs::{BlobConnection, UploadReport, WorkspaceLimits};
+pub use crate::cargo_build_once::{
+    build_cargo_builder_config_json, build_cargo_builder_shell_script,
+    build_cargo_builder_task_spec, build_cargo_shard_plan, split_cargo_build_and_test_args,
+    validate_cargo_manifest_and_blobs, BuildOnceBackend, CargoBuildOnceArtifacts,
+    CargoBuildOnceManifest, CargoShardBinaryRun, CargoShardPlan, CargoTestBinaryEntry,
+    ResolvedBuildOnceBackend, CARGO_BUILD_ONCE_HELPER_RS,
+};
 use crate::matrix::{listed_as_connected, safe_deadline, worker_matches_cell, CellStatus};
 use crate::mcp::submit::{
     escaped_str_bytes, split_stream_budgets, stream_was_worker_truncated, truncate_stream_for_llm,
@@ -124,15 +131,18 @@ fn extract_nextest_tag(tags: &[String]) -> (bool, Option<String>) {
     (has_plain || versioned.is_some(), versioned)
 }
 
-/// Filters `workers` against `placement`, `reqs`, workspace capability, and (when `build_once` is
-/// enabled) `tool:cargo-nextest*` / `tool:cargo` availability. Fails immediately when 0 eligible
-/// workers match.
-pub fn filter_eligible_workers(
+/// Filters `workers` against `placement`, `reqs`, workspace capability, and optional `--build-once`
+/// backend mode. Fails immediately when 0 eligible workers match.
+///
+/// Unlike legacy `filter_eligible_workers(..., true)`, `Cargo` and `Auto` modes keep non-cargo
+/// shard workers in the pool so `normalize_build_once_workers_with_mode` can require `tool:cargo`
+/// on each `(os, arch)` builder while still spreading pre-built test binaries onto plain workers.
+pub fn filter_eligible_workers_for_build_once(
     workers: &[WorkerCapabilities],
     placement: &Placement,
     reqs: &TaskRequirements,
     has_workspace: bool,
-    build_once: bool,
+    build_once_mode: Option<BuildOnceBackend>,
 ) -> Result<Vec<EligibleWorker>, String> {
     let connected_count = workers.iter().filter(|w| listed_as_connected(w)).count();
     let mut eligible: Vec<EligibleWorker> = workers
@@ -175,7 +185,7 @@ pub fn filter_eligible_workers(
         ));
     }
 
-    if build_once {
+    if matches!(build_once_mode, Some(BuildOnceBackend::Nextest)) {
         if eligible.iter().any(|w| w.has_cargo_nextest) {
             eligible.retain(|w| w.has_cargo_nextest);
         } else if eligible.iter().any(|w| w.has_cargo) {
@@ -189,6 +199,29 @@ pub fn filter_eligible_workers(
             .then_with(|| a.target_key.cmp(&b.target_key))
     });
     Ok(eligible)
+}
+
+/// Filters `workers` against `placement`, `reqs`, workspace capability, and (when `build_once` is
+/// enabled) `tool:cargo-nextest*` / `tool:cargo` availability. Fails immediately when 0 eligible
+/// workers match.
+pub fn filter_eligible_workers(
+    workers: &[WorkerCapabilities],
+    placement: &Placement,
+    reqs: &TaskRequirements,
+    has_workspace: bool,
+    build_once: bool,
+) -> Result<Vec<EligibleWorker>, String> {
+    filter_eligible_workers_for_build_once(
+        workers,
+        placement,
+        reqs,
+        has_workspace,
+        if build_once {
+            Some(BuildOnceBackend::Nextest)
+        } else {
+            None
+        },
+    )
 }
 
 /// Assignment of one shard (`1..=total`) to a specific eligible worker via SWRR.
@@ -274,15 +307,22 @@ pub fn spread_shards_swrr(
 /// Per-`(os, arch)` required cargo-nextest tool tag resolved in `--build-once` mode.
 pub type PlatformToolMap = BTreeMap<(String, String), Option<String>>;
 
-/// Filters `(os, arch)` worker groups in `--build-once` mode so each group uses a consistent
-/// `cargo-nextest` version (selecting the version with highest aggregate slots when multiple exist)
-/// before SWRR assignment.
-pub fn normalize_build_once_workers(
+/// Filters `(os, arch)` worker groups in `--build-once` mode using `backend` (`auto`, `cargo`,
+/// or `nextest`) before SWRR assignment.
+pub fn normalize_build_once_workers_with_mode(
     eligible: Vec<EligibleWorker>,
+    backend: BuildOnceBackend,
 ) -> Result<(Vec<EligibleWorker>, PlatformToolMap), String> {
     if eligible.is_empty() {
         return Err("no eligible workers for --build-once".to_string());
     }
+    let any_global_builder = match backend {
+        BuildOnceBackend::Cargo => eligible.iter().any(|w| w.has_cargo),
+        BuildOnceBackend::Auto | BuildOnceBackend::Nextest => {
+            eligible.iter().any(|w| w.has_cargo_nextest || w.has_cargo)
+        }
+    };
+
     let mut by_platform: BTreeMap<(String, String), Vec<EligibleWorker>> = BTreeMap::new();
     for w in eligible {
         by_platform
@@ -295,29 +335,74 @@ pub fn normalize_build_once_workers(
     let mut platform_tools: BTreeMap<(String, String), Option<String>> = BTreeMap::new();
 
     for ((os, arch), mut group) in by_platform {
-        let mut ver_slots: BTreeMap<String, usize> = BTreeMap::new();
-        for w in &group {
-            if let Some(ref v) = w.nextest_version {
-                *ver_slots.entry(v.clone()).or_default() += w.slots;
+        let required_tool = match backend {
+            BuildOnceBackend::Cargo => {
+                if group.iter().any(|w| w.has_cargo) {
+                    // Only the builder task needs tool:cargo; all workers on this (os, arch)
+                    // can run the compiled test binary blobs shipped via Task::inputs.
+                    Some("cargo".to_string())
+                } else if any_global_builder {
+                    // Another (os, arch) has a Cargo builder; skip unbuildable platforms.
+                    continue;
+                } else {
+                    None
+                }
             }
-        }
+            BuildOnceBackend::Auto => {
+                let mut ver_slots: BTreeMap<String, usize> = BTreeMap::new();
+                for w in &group {
+                    if let Some(ref v) = w.nextest_version {
+                        *ver_slots.entry(v.clone()).or_default() += w.slots;
+                    }
+                }
 
-        let required_tool = if !ver_slots.is_empty() {
-            let best_ver = ver_slots
-                .into_iter()
-                .max_by(|(v_a, s_a), (v_b, s_b)| s_a.cmp(s_b).then_with(|| v_a.cmp(v_b)))
-                .map(|(v, _)| v)
-                .expect("non-empty version map");
-            group.retain(|w| w.nextest_version.as_deref() == Some(best_ver.as_str()));
-            Some(format!("cargo-nextest@{best_ver}"))
-        } else if group.iter().any(|w| w.has_cargo_nextest) {
-            group.retain(|w| w.has_cargo_nextest);
-            Some("cargo-nextest".to_string())
-        } else if group.iter().any(|w| w.has_cargo) {
-            group.retain(|w| w.has_cargo);
-            Some("cargo".to_string())
-        } else {
-            None
+                if !ver_slots.is_empty() {
+                    let best_ver = ver_slots
+                        .into_iter()
+                        .max_by(|(v_a, s_a), (v_b, s_b)| s_a.cmp(s_b).then_with(|| v_a.cmp(v_b)))
+                        .map(|(v, _)| v)
+                        .expect("non-empty version map");
+                    group.retain(|w| w.nextest_version.as_deref() == Some(best_ver.as_str()));
+                    Some(format!("cargo-nextest@{best_ver}"))
+                } else if group.iter().any(|w| w.has_cargo_nextest) {
+                    group.retain(|w| w.has_cargo_nextest);
+                    Some("cargo-nextest".to_string())
+                } else if group.iter().any(|w| w.has_cargo) {
+                    // Native Cargo build-once: only the builder requires tool:cargo; every
+                    // worker on this (os, arch) can execute the compiled test binaries.
+                    Some("cargo".to_string())
+                } else if any_global_builder {
+                    continue;
+                } else {
+                    None
+                }
+            }
+            BuildOnceBackend::Nextest => {
+                let mut ver_slots: BTreeMap<String, usize> = BTreeMap::new();
+                for w in &group {
+                    if let Some(ref v) = w.nextest_version {
+                        *ver_slots.entry(v.clone()).or_default() += w.slots;
+                    }
+                }
+
+                if !ver_slots.is_empty() {
+                    let best_ver = ver_slots
+                        .into_iter()
+                        .max_by(|(v_a, s_a), (v_b, s_b)| s_a.cmp(s_b).then_with(|| v_a.cmp(v_b)))
+                        .map(|(v, _)| v)
+                        .expect("non-empty version map");
+                    group.retain(|w| w.nextest_version.as_deref() == Some(best_ver.as_str()));
+                    Some(format!("cargo-nextest@{best_ver}"))
+                } else if group.iter().any(|w| w.has_cargo_nextest) {
+                    group.retain(|w| w.has_cargo_nextest);
+                    Some("cargo-nextest".to_string())
+                } else if group.iter().any(|w| w.has_cargo) {
+                    group.retain(|w| w.has_cargo);
+                    Some("cargo".to_string())
+                } else {
+                    None
+                }
+            }
         };
 
         platform_tools.insert((os, arch), required_tool);
@@ -330,6 +415,33 @@ pub fn normalize_build_once_workers(
             .then_with(|| a.target_key.cmp(&b.target_key))
     });
     Ok((filtered, platform_tools))
+}
+
+/// Filters `(os, arch)` worker groups in `--build-once` mode with default `auto` backend selection.
+pub fn normalize_build_once_workers(
+    eligible: Vec<EligibleWorker>,
+) -> Result<(Vec<EligibleWorker>, PlatformToolMap), String> {
+    normalize_build_once_workers_with_mode(eligible, BuildOnceBackend::Auto)
+}
+
+/// Resolves whether one `(os, arch)` group uses `cargo-nextest` or native `cargo` build-once.
+pub fn resolve_build_once_backend(
+    mode: BuildOnceBackend,
+    required_tool: Option<&str>,
+) -> ResolvedBuildOnceBackend {
+    match mode {
+        BuildOnceBackend::Cargo => ResolvedBuildOnceBackend::Cargo,
+        BuildOnceBackend::Nextest => ResolvedBuildOnceBackend::Nextest,
+        BuildOnceBackend::Auto => {
+            if required_tool.is_some_and(|t| {
+                t.eq_ignore_ascii_case("cargo-nextest") || t.starts_with("cargo-nextest@")
+            }) {
+                ResolvedBuildOnceBackend::Nextest
+            } else {
+                ResolvedBuildOnceBackend::Cargo
+            }
+        }
+    }
 }
 
 /// Validates that `source_dir` exists, is a directory, and contains `Cargo.toml`.
@@ -622,25 +734,33 @@ pub fn choose_non_colliding_path(
     ))
 }
 
-/// One `(os, arch)` build-once archive group.
+/// One `(os, arch)` build-once builder group (`nextest` archive or native `cargo` test binaries).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuildOnceGroup {
     pub os: String,
     pub arch: String,
+    pub backend: ResolvedBuildOnceBackend,
     pub archive_rel: String,
+    pub out_dir_rel: String,
+    pub helper_rs_rel: String,
+    pub build_cfg_rel: String,
+    pub tmp_runner_rel: String,
+    pub runner_rel: String,
+    pub shard_plan_rel: String,
     pub required_tool: Option<String>,
     pub pinned_worker: Option<String>,
 }
 
-/// Plans one builder task per distinct `(os, arch)` present in `assignments`, reserving collision-free
-/// archive paths and optional nextest config path.
-pub fn plan_build_once_groups(
+/// Plans one builder task per distinct `(os, arch)` present in `assignments` with explicit
+/// `mode` (`auto`, `cargo`, or `nextest`), reserving collision-free sandbox paths.
+pub fn plan_build_once_groups_with_mode(
     assignments: &[ShardAssignment],
     platform_tools: &BTreeMap<(String, String), Option<String>>,
     user_pinned_worker: Option<&str>,
     manifest: &TreeManifest,
     extra_inputs: &[TaskInput],
     need_junit_config: bool,
+    mode: BuildOnceBackend,
 ) -> Result<(Vec<BuildOnceGroup>, Option<String>), String> {
     let mut distinct: BTreeSet<(String, String)> = BTreeSet::new();
     for a in assignments {
@@ -689,14 +809,73 @@ pub fn plan_build_once_groups(
             choose_non_colliding_path(&stem, "tar.zst", manifest, extra_inputs, &reserved)?;
         reserved.insert(archive_rel.clone());
 
+        let out_dir_rel = choose_non_colliding_path(
+            &format!(".oxideswarm-bo-{safe_os}-{safe_arch}"),
+            "",
+            manifest,
+            extra_inputs,
+            &reserved,
+        )?;
+        reserved.insert(out_dir_rel.clone());
+        let helper_rs_rel = choose_non_colliding_path(
+            &format!(".oxideswarm-bo-helper-{safe_os}-{safe_arch}"),
+            "rs",
+            manifest,
+            extra_inputs,
+            &reserved,
+        )?;
+        reserved.insert(helper_rs_rel.clone());
+        let build_cfg_rel = choose_non_colliding_path(
+            &format!(".oxideswarm-bo-cfg-{safe_os}-{safe_arch}"),
+            "json",
+            manifest,
+            extra_inputs,
+            &reserved,
+        )?;
+        reserved.insert(build_cfg_rel.clone());
+        let exe_ext = if os.eq_ignore_ascii_case("windows") {
+            "exe"
+        } else {
+            ""
+        };
+        let tmp_runner_rel = choose_non_colliding_path(
+            &format!(".oxideswarm-bo-tmp-runner-{safe_os}-{safe_arch}"),
+            exe_ext,
+            manifest,
+            extra_inputs,
+            &reserved,
+        )?;
+        reserved.insert(tmp_runner_rel.clone());
+        let runner_rel = if exe_ext.is_empty() {
+            format!("{out_dir_rel}/runner")
+        } else {
+            format!("{out_dir_rel}/runner.{exe_ext}")
+        };
+        let shard_plan_rel = choose_non_colliding_path(
+            &format!(".oxideswarm-bo-plan-{safe_os}-{safe_arch}"),
+            "json",
+            manifest,
+            extra_inputs,
+            &reserved,
+        )?;
+        reserved.insert(shard_plan_rel.clone());
+
         let required_tool = platform_tools
             .get(&(os.clone(), arch.clone()))
             .cloned()
             .flatten();
+        let backend = resolve_build_once_backend(mode, required_tool.as_deref());
         groups.push(BuildOnceGroup {
             os,
             arch,
+            backend,
             archive_rel,
+            out_dir_rel,
+            helper_rs_rel,
+            build_cfg_rel,
+            tmp_runner_rel,
+            runner_rel,
+            shard_plan_rel,
             required_tool,
             pinned_worker: user_pinned_worker.map(str::to_string),
         });
@@ -705,11 +884,33 @@ pub fn plan_build_once_groups(
     Ok((groups, config_rel))
 }
 
-/// Completed `(os, arch)` archive build outcome.
+/// Plans one builder task per distinct `(os, arch)` present in `assignments`, reserving collision-free
+/// archive paths and optional nextest config path (default `auto` mode).
+pub fn plan_build_once_groups(
+    assignments: &[ShardAssignment],
+    platform_tools: &BTreeMap<(String, String), Option<String>>,
+    user_pinned_worker: Option<&str>,
+    manifest: &TreeManifest,
+    extra_inputs: &[TaskInput],
+    need_junit_config: bool,
+) -> Result<(Vec<BuildOnceGroup>, Option<String>), String> {
+    plan_build_once_groups_with_mode(
+        assignments,
+        platform_tools,
+        user_pinned_worker,
+        manifest,
+        extra_inputs,
+        need_junit_config,
+        BuildOnceBackend::Auto,
+    )
+}
+
+/// Completed `(os, arch)` build-once outcome (`nextest` archive or native `cargo` test binaries).
 #[derive(Debug, Clone)]
 pub struct BuildOnceOutcome {
     pub os: String,
     pub arch: String,
+    pub backend: ResolvedBuildOnceBackend,
     pub archive_rel: String,
     pub archive_blob: BlobFile,
     pub task_id: TaskId,
@@ -717,13 +918,16 @@ pub struct BuildOnceOutcome {
     pub worker_name: Option<String>,
     pub duration_ms: u64,
     pub required_tool: Option<String>,
+    pub shard_plan_rel: Option<String>,
+    pub cargo_artifacts: Option<CargoBuildOnceArtifacts>,
 }
 
 impl BuildOnceOutcome {
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut obj = json!({
             "os": self.os,
             "arch": self.arch,
+            "backend": self.backend.as_str(),
             "archive_path": self.archive_rel,
             "archive_blob_id": self.archive_blob.id.to_hex(),
             "archive_size_bytes": self.archive_blob.size,
@@ -731,35 +935,72 @@ impl BuildOnceOutcome {
             "worker_id": self.worker_id.to_string(),
             "worker_name": self.worker_name,
             "duration_ms": self.duration_ms,
-        })
+        });
+        if let Some(ref ca) = self.cargo_artifacts {
+            if let Some(map) = obj.as_object_mut() {
+                map.insert(
+                    "manifest_path".to_string(),
+                    Value::String(ca.manifest_rel.clone()),
+                );
+                map.insert(
+                    "runner_path".to_string(),
+                    Value::String(ca.runner_rel.clone()),
+                );
+                map.insert(
+                    "runner_blob_id".to_string(),
+                    Value::String(ca.runner_blob.id.to_hex()),
+                );
+                map.insert(
+                    "test_binaries_count".to_string(),
+                    json!(ca.manifest.binaries.len()),
+                );
+                map.insert("total_tests".to_string(), json!(ca.total_tests));
+            }
+        }
+        obj
     }
 }
 
-/// Runs one `cargo nextest archive` builder task per distinct `(os, arch)` group concurrently.
-/// If any builder fails or omits its archive output blob, cancels all remaining in-flight builders
+/// Runs one builder task per distinct `(os, arch)` group concurrently (supporting both
+/// `cargo nextest archive` and native `cargo` test-binary build-once).
+///
+/// If any builder fails or omits its expected outputs, cancels all remaining in-flight builders
 /// and returns an error before any shard is dispatched.
 #[allow(clippy::too_many_arguments)]
-pub async fn execute_build_once<C, Fut>(
+pub async fn execute_build_once_with_blobs<C, Fut, D, DFut>(
     groups: &[BuildOnceGroup],
     manifest_input: &TaskInput,
     extra_inputs: &[TaskInput],
     base_placement: &Placement,
     requirements: &TaskRequirements,
     env: &HashMap<String, String>,
+    extra_args: &[String],
     repeatable: bool,
     workers: &[WorkerCapabilities],
     wait_budget: Duration,
     external_cancel_rx: Option<watch::Receiver<bool>>,
     connect: Arc<C>,
+    download_blob_bytes: Arc<D>,
 ) -> Result<BTreeMap<(String, String), BuildOnceOutcome>, String>
 where
     C: Fn() -> Fut + Send + Sync + 'static,
     Fut:
         std::future::Future<Output = Result<MessageTransport<GridStream>, String>> + Send + 'static,
+    D: Fn(BlobId, u64) -> DFut + Send + Sync + 'static,
+    DFut: std::future::Future<Output = Result<Vec<u8>, String>> + Send + 'static,
 {
     if groups.is_empty() {
         return Ok(BTreeMap::new());
     }
+
+    let any_cargo = groups
+        .iter()
+        .any(|g| g.backend == ResolvedBuildOnceBackend::Cargo);
+    let split_cargo = if any_cargo {
+        Some(Arc::new(split_cargo_build_and_test_args(extra_args)?))
+    } else {
+        None
+    };
 
     let worker_names: Arc<BTreeMap<Uuid, String>> = Arc::new(
         workers
@@ -808,22 +1049,57 @@ where
         inputs.push(manifest_input.clone());
         inputs.extend(extra_inputs.iter().cloned());
 
-        let spec = TaskSpec::Command {
-            program: "cargo".to_string(),
-            args: vec![
-                "nextest".to_string(),
-                "archive".to_string(),
-                "--archive-file".to_string(),
-                group.archive_rel.clone(),
-            ],
-            env: env.clone(),
-            working_dir: None,
-            stdin: None,
+        let mut task = match group.backend {
+            ResolvedBuildOnceBackend::Nextest => {
+                let spec = TaskSpec::Command {
+                    program: "cargo".to_string(),
+                    args: vec![
+                        "nextest".to_string(),
+                        "archive".to_string(),
+                        "--archive-file".to_string(),
+                        group.archive_rel.clone(),
+                    ],
+                    env: env.clone(),
+                    working_dir: None,
+                    stdin: None,
+                };
+                Task::new(spec, requirements.clone())
+                    .with_placement(&placement)
+                    .with_inputs(inputs)
+                    .with_output_globs(vec![group.archive_rel.clone()])
+            }
+            ResolvedBuildOnceBackend::Cargo => {
+                let split = split_cargo
+                    .as_ref()
+                    .expect("split_cargo computed when any group is Cargo");
+                let cfg_bytes =
+                    build_cargo_builder_config_json(&group.out_dir_rel, &group.runner_rel, split);
+                let spec = build_cargo_builder_task_spec(
+                    &group.os,
+                    &group.helper_rs_rel,
+                    &group.build_cfg_rel,
+                    &group.tmp_runner_rel,
+                    env.clone(),
+                );
+                let manifest_rel = format!("{}/manifest.json", group.out_dir_rel);
+                let bins_glob = format!("{}/bins/*", group.out_dir_rel);
+                let mut t = Task::new(spec, requirements.clone())
+                    .with_placement(&placement)
+                    .with_inputs(inputs)
+                    .with_output_globs(vec![manifest_rel, bins_glob, group.runner_rel.clone()]);
+                t.staged_files.push(StagedFile::new(
+                    group.helper_rs_rel.clone(),
+                    CARGO_BUILD_ONCE_HELPER_RS.as_bytes().to_vec(),
+                    false,
+                ));
+                t.staged_files.push(StagedFile::new(
+                    group.build_cfg_rel.clone(),
+                    cfg_bytes,
+                    false,
+                ));
+                t
+            }
         };
-        let mut task = Task::new(spec, requirements.clone())
-            .with_placement(&placement)
-            .with_inputs(inputs)
-            .with_output_globs(vec![group.archive_rel.clone()]);
         if repeatable {
             task.tags
                 .push(rusty_grid_core::placement::OPT_REPEATABLE_TAG.to_string());
@@ -831,8 +1107,10 @@ where
 
         let group = group.clone();
         let connect = Arc::clone(&connect);
+        let download_blob_bytes = Arc::clone(&download_blob_bytes);
         let sem = Arc::clone(&handshake_sem);
         let names = Arc::clone(&worker_names);
+        let split_cargo_clone = split_cargo.clone();
         let mut cancel_rx = internal_cancel_rx.clone();
 
         set.spawn(async move {
@@ -853,45 +1131,130 @@ where
                         } else {
                             result.error.clone().unwrap_or_default()
                         };
+                        let kind_label = match group.backend {
+                            ResolvedBuildOnceBackend::Nextest => "archive",
+                            ResolvedBuildOnceBackend::Cargo => "cargo",
+                        };
                         return Err(format!(
-                            "build-once archive failed for ({}, {}) with exit code {}: {}",
-                            group.os, group.arch, result.exit_code, detail
-                        ));
-                    }
-                    let Some(archive_blob) = result
-                        .outputs
-                        .iter()
-                        .find(|b| b.path == group.archive_rel)
-                        .cloned()
-                    else {
-                        return Err(format!(
-                            "build-once archive for ({}, {}) did not produce expected output '{}'",
-                            group.os, group.arch, group.archive_rel
-                        ));
-                    };
-                    if archive_blob.size == 0 {
-                        return Err(format!(
-                            "build-once archive '{}' for ({}, {}) is empty (0 bytes)",
-                            group.archive_rel, group.os, group.arch
+                            "build-once {kind_label} failed for ({}, {}) with exit code {}: {}",
+                            group.os,
+                            group.arch,
+                            result.exit_code,
+                            detail
                         ));
                     }
                     let worker_name = names.get(&result.worker_id).cloned();
-                    Ok(BuildOnceOutcome {
-                        os: group.os,
-                        arch: group.arch,
-                        archive_rel: group.archive_rel,
-                        archive_blob,
-                        task_id,
-                        worker_id: result.worker_id,
-                        worker_name,
-                        duration_ms: result.execution_time_ms,
-                        required_tool: group.required_tool,
-                    })
+                    match group.backend {
+                        ResolvedBuildOnceBackend::Nextest => {
+                            let Some(archive_blob) = result
+                                .outputs
+                                .iter()
+                                .find(|b| b.path == group.archive_rel)
+                                .cloned()
+                            else {
+                                return Err(format!(
+                                    "build-once archive for ({}, {}) did not produce expected output '{}'",
+                                    group.os, group.arch, group.archive_rel
+                                ));
+                            };
+                            if archive_blob.size == 0 {
+                                return Err(format!(
+                                    "build-once archive '{}' for ({}, {}) is empty (0 bytes)",
+                                    group.archive_rel, group.os, group.arch
+                                ));
+                            }
+                            Ok(BuildOnceOutcome {
+                                os: group.os,
+                                arch: group.arch,
+                                backend: ResolvedBuildOnceBackend::Nextest,
+                                archive_rel: group.archive_rel,
+                                archive_blob,
+                                task_id,
+                                worker_id: result.worker_id,
+                                worker_name,
+                                duration_ms: result.execution_time_ms,
+                                required_tool: group.required_tool,
+                                shard_plan_rel: None,
+                                cargo_artifacts: None,
+                            })
+                        }
+                        ResolvedBuildOnceBackend::Cargo => {
+                            let manifest_rel = format!("{}/manifest.json", group.out_dir_rel);
+                            let Some(manifest_blob) = result
+                                .outputs
+                                .iter()
+                                .find(|b| b.path == manifest_rel)
+                                .cloned()
+                            else {
+                                return Err(format!(
+                                    "native cargo build-once for ({}, {}) did not produce expected manifest '{}'",
+                                    group.os, group.arch, manifest_rel
+                                ));
+                            };
+                            if manifest_blob.size == 0 {
+                                return Err(format!(
+                                    "native cargo build-once manifest '{}' for ({}, {}) is empty",
+                                    manifest_rel, group.os, group.arch
+                                ));
+                            }
+                            let raw_manifest = download_blob_bytes(
+                                manifest_blob.id,
+                                manifest_blob.size,
+                            )
+                            .await
+                            .map_err(|e| {
+                                format!(
+                                    "failed downloading native cargo build-once manifest '{}': {e}",
+                                    manifest_rel
+                                )
+                            })?;
+                            let (manifest, runner_blob, binary_blobs, total_tests) =
+                                validate_cargo_manifest_and_blobs(
+                                    &raw_manifest,
+                                    &result.outputs,
+                                    &group.out_dir_rel,
+                                    &group.runner_rel,
+                                )?;
+                            let extra_test_args = split_cargo_clone
+                                .as_ref()
+                                .map(|s| s.run_flags.clone())
+                                .unwrap_or_default();
+                            let artifacts = CargoBuildOnceArtifacts {
+                                manifest_rel: manifest_rel.clone(),
+                                manifest,
+                                runner_rel: group.runner_rel.clone(),
+                                runner_blob,
+                                binary_blobs,
+                                total_tests,
+                                extra_test_args,
+                            };
+                            Ok(BuildOnceOutcome {
+                                os: group.os,
+                                arch: group.arch,
+                                backend: ResolvedBuildOnceBackend::Cargo,
+                                archive_rel: manifest_rel,
+                                archive_blob: manifest_blob,
+                                task_id,
+                                worker_id: result.worker_id,
+                                worker_name,
+                                duration_ms: result.execution_time_ms,
+                                required_tool: group.required_tool,
+                                shard_plan_rel: Some(group.shard_plan_rel),
+                                cargo_artifacts: Some(artifacts),
+                            })
+                        }
+                    }
                 }
-                SingleTaskOutcome::Failed { error, .. } => Err(format!(
-                    "build-once archive failed for ({}, {}): {error}",
-                    group.os, group.arch
-                )),
+                SingleTaskOutcome::Failed { error, .. } => {
+                    let kind_label = match group.backend {
+                        ResolvedBuildOnceBackend::Nextest => "archive",
+                        ResolvedBuildOnceBackend::Cargo => "cargo",
+                    };
+                    Err(format!(
+                        "build-once {kind_label} failed for ({}, {}): {error}",
+                        group.os, group.arch
+                    ))
+                }
             }
         });
     }
@@ -916,6 +1279,48 @@ where
     }
 
     Ok(out)
+}
+
+/// Runs one `cargo nextest archive` builder task per distinct `(os, arch)` group concurrently
+/// (compatibility wrapper around [`execute_build_once_with_blobs`]).
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_build_once<C, Fut>(
+    groups: &[BuildOnceGroup],
+    manifest_input: &TaskInput,
+    extra_inputs: &[TaskInput],
+    base_placement: &Placement,
+    requirements: &TaskRequirements,
+    env: &HashMap<String, String>,
+    repeatable: bool,
+    workers: &[WorkerCapabilities],
+    wait_budget: Duration,
+    external_cancel_rx: Option<watch::Receiver<bool>>,
+    connect: Arc<C>,
+) -> Result<BTreeMap<(String, String), BuildOnceOutcome>, String>
+where
+    C: Fn() -> Fut + Send + Sync + 'static,
+    Fut:
+        std::future::Future<Output = Result<MessageTransport<GridStream>, String>> + Send + 'static,
+{
+    let no_dl = Arc::new(|_id: BlobId, _size: u64| async {
+        Err("blob download callback not configured for native cargo build-once".to_string())
+    });
+    execute_build_once_with_blobs(
+        groups,
+        manifest_input,
+        extra_inputs,
+        base_placement,
+        requirements,
+        env,
+        &[],
+        repeatable,
+        workers,
+        wait_budget,
+        external_cancel_rx,
+        connect,
+        no_dl,
+    )
+    .await
 }
 
 /// Injects `OX_SHARD_INDEX` (`1..=total`) and `OX_SHARD_TOTAL` (`total`), plus optional
@@ -1245,6 +1650,90 @@ where
     }
 }
 
+fn build_cargo_shard_task(
+    template: &Task,
+    assignment: &ShardAssignment,
+    outcome: &BuildOnceOutcome,
+    artifacts: &CargoBuildOnceArtifacts,
+    emit_junit: bool,
+) -> Task {
+    let mut task = template.clone();
+    task.id = TaskId::new();
+    task.tags
+        .retain(|t| !t.starts_with(REQUIRE_PREFIX) && !t.starts_with(PREFER_WORKER_PREFIX));
+    task.tags.extend(assignment.placement.to_task_tags());
+    if assignment.placement.worker.is_none() {
+        if let Some(ref pw) = assignment.preferred_worker {
+            task.tags.push(format!("{PREFER_WORKER_PREFIX}{pw}"));
+        }
+    }
+
+    debug_assert!(task.workspace.is_none());
+    task.inputs.push(TaskInput::file(
+        &artifacts.runner_rel,
+        artifacts.runner_blob.id,
+        artifacts.runner_blob.size,
+        true,
+    ));
+
+    let junit_out = if emit_junit {
+        Some(BUILD_ONCE_NEXTEST_JUNIT_REL.to_string())
+    } else {
+        None
+    };
+    let plan = build_cargo_shard_plan(
+        &artifacts.manifest,
+        assignment.index,
+        assignment.total,
+        junit_out,
+        &artifacts.extra_test_args,
+    );
+
+    // Attach ONLY the compiled test binary blobs needed by this shard's assigned tests.
+    let mut attached = BTreeSet::new();
+    for entry in &plan.entries {
+        if attached.insert(entry.rel_path.clone()) {
+            if let Some(blob) = artifacts.binary_blobs.get(&entry.rel_path) {
+                task.inputs
+                    .push(TaskInput::file(&entry.rel_path, blob.id, blob.size, true));
+            }
+        }
+    }
+
+    let plan_rel = outcome
+        .shard_plan_rel
+        .as_deref()
+        .unwrap_or(".oxideswarm-bo-plan.json");
+    let plan_bytes = serde_json::to_vec(&plan).expect("cargo shard plan serializes");
+    task.staged_files
+        .push(StagedFile::new(plan_rel, plan_bytes, false));
+
+    let runner_prog = if outcome.os.eq_ignore_ascii_case("windows") {
+        format!(".\\{}", artifacts.runner_rel.replace('/', "\\"))
+    } else {
+        format!("./{}", artifacts.runner_rel)
+    };
+    let plan_arg = if outcome.os.eq_ignore_ascii_case("windows") {
+        plan_rel.replace('/', "\\")
+    } else {
+        plan_rel.to_string()
+    };
+    let existing_env = match &task.spec {
+        TaskSpec::Command { env, .. } | TaskSpec::ShellScript { env, .. } => env.clone(),
+        _ => HashMap::new(),
+    };
+    task.spec = TaskSpec::Command {
+        program: runner_prog,
+        args: vec!["run".to_string(), plan_arg],
+        env: existing_env,
+        working_dir: None,
+        stdin: None,
+    };
+
+    inject_shard_env(&mut task.spec, assignment.index, assignment.total, None);
+    task
+}
+
 fn apply_build_once_shard_placement(assignment: &mut ShardAssignment, outcome: &BuildOnceOutcome) {
     if assignment.placement.worker.is_none() {
         if assignment.placement.os.is_none() && outcome.os != "unknown" {
@@ -1253,9 +1742,11 @@ fn apply_build_once_shard_placement(assignment: &mut ShardAssignment, outcome: &
         if assignment.placement.arch.is_none() && outcome.arch != "unknown" {
             assignment.placement.arch = Some(outcome.arch.clone());
         }
-        if let Some(ref req_tool) = outcome.required_tool {
-            if !assignment.placement.tools.iter().any(|t| t == req_tool) {
-                assignment.placement.tools.push(req_tool.clone());
+        if outcome.backend == ResolvedBuildOnceBackend::Nextest {
+            if let Some(ref req_tool) = outcome.required_tool {
+                if !assignment.placement.tools.iter().any(|t| t == req_tool) {
+                    assignment.placement.tools.push(req_tool.clone());
+                }
             }
         }
     }
@@ -1325,15 +1816,32 @@ where
         if let Some(outcome) = bo_outcome {
             apply_build_once_shard_placement(&mut assignment, outcome);
         }
-        let bo_archive = bo_outcome.map(|o| (o.archive_rel.as_str(), &o.archive_blob));
-        let task = build_shard_task(
-            template,
-            &assignment,
-            bo_archive,
-            nextest_config_file,
-            extra_args,
-            build_once_mode,
-        );
+        let task = match bo_outcome {
+            Some(outcome) if outcome.backend == ResolvedBuildOnceBackend::Cargo => {
+                let artifacts = outcome
+                    .cargo_artifacts
+                    .as_ref()
+                    .expect("cargo build-once outcome carries cargo_artifacts");
+                build_cargo_shard_task(
+                    template,
+                    &assignment,
+                    outcome,
+                    artifacts,
+                    nextest_config_file.is_some(),
+                )
+            }
+            _ => {
+                let bo_archive = bo_outcome.map(|o| (o.archive_rel.as_str(), &o.archive_blob));
+                build_shard_task(
+                    template,
+                    &assignment,
+                    bo_archive,
+                    nextest_config_file,
+                    extra_args,
+                    build_once_mode,
+                )
+            }
+        };
         let task_id = task.id;
         let pos = assignment.index - 1;
         let connect = Arc::clone(&connect);
@@ -1874,10 +2382,22 @@ impl ShardReport {
                     .worker_name
                     .clone()
                     .unwrap_or_else(|| b.worker_id.to_string());
-                lines.push(format!(
-                    "Build-once ({}/{}): {} ({} bytes, worker {}, {}ms)",
-                    b.os, b.arch, b.archive_rel, b.archive_blob.size, w, b.duration_ms
-                ));
+                if let Some(ref ca) = b.cargo_artifacts {
+                    lines.push(format!(
+                        "Build-once ({}/{}, cargo): {} test binary(ies), {} test(s) (worker {}, {}ms)",
+                        b.os,
+                        b.arch,
+                        ca.manifest.binaries.len(),
+                        ca.total_tests,
+                        w,
+                        b.duration_ms
+                    ));
+                } else {
+                    lines.push(format!(
+                        "Build-once ({}/{}): {} ({} bytes, worker {}, {}ms)",
+                        b.os, b.arch, b.archive_rel, b.archive_blob.size, w, b.duration_ms
+                    ));
+                }
             }
         }
         lines.push(format!(
@@ -1945,889 +2465,7 @@ pub fn blob_matches_junit(blob_path: &str, patterns: &[OutputPattern]) -> bool {
 }
 
 /// Zero-dependency pure-`std` JUnit XML parser, merger, and symlink-safe atomic writer.
-pub mod junit {
-    use std::fmt::Write as _;
-    use std::path::Path;
-
-    use crate::matrix::CellStatus;
-
-    /// Maximum JUnit XML input size per blob (64 MiB).
-    const MAX_JUNIT_XML_BYTES: usize = 64 * 1024 * 1024;
-    /// Maximum XML element nesting depth.
-    const MAX_XML_DEPTH: usize = 256;
-
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub enum XmlNode {
-        Element(XmlElement),
-        Text(String),
-        CData(String),
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct XmlElement {
-        pub name: String,
-        pub attrs: Vec<(String, String)>,
-        pub children: Vec<XmlNode>,
-    }
-
-    impl XmlElement {
-        pub fn new(name: impl Into<String>) -> Self {
-            Self {
-                name: name.into(),
-                attrs: Vec::new(),
-                children: Vec::new(),
-            }
-        }
-
-        pub fn attr(&self, key: &str) -> Option<&str> {
-            self.attrs
-                .iter()
-                .find(|(k, _)| k == key)
-                .map(|(_, v)| v.as_str())
-        }
-
-        pub fn set_attr(&mut self, key: impl Into<String>, val: impl Into<String>) {
-            let key = key.into();
-            let val = val.into();
-            if let Some((_, existing)) = self.attrs.iter_mut().find(|(k, _)| *k == key) {
-                *existing = val;
-            } else {
-                self.attrs.push((key, val));
-            }
-        }
-
-        pub fn child_elements(&self) -> impl Iterator<Item = &XmlElement> {
-            self.children.iter().filter_map(|n| match n {
-                XmlNode::Element(el) => Some(el),
-                _ => None,
-            })
-        }
-    }
-
-    struct Parser<'a> {
-        src: &'a str,
-        pos: usize,
-    }
-
-    impl<'a> Parser<'a> {
-        fn new(src: &'a str) -> Self {
-            let trimmed = src.strip_prefix('\u{FEFF}').unwrap_or(src);
-            Self {
-                src: trimmed,
-                pos: 0,
-            }
-        }
-
-        fn rest(&self) -> &'a str {
-            &self.src[self.pos..]
-        }
-
-        fn is_eof(&self) -> bool {
-            self.pos >= self.src.len()
-        }
-
-        fn skip_ws(&mut self) {
-            while let Some(ch) = self.rest().chars().next() {
-                if ch.is_ascii_whitespace() {
-                    self.pos += ch.len_utf8();
-                } else {
-                    break;
-                }
-            }
-        }
-
-        fn starts_with(&self, pat: &str) -> bool {
-            self.rest().starts_with(pat)
-        }
-
-        fn advance(&mut self, n: usize) {
-            self.pos += n;
-        }
-
-        fn expect_char(&mut self, expected: char) -> Result<(), String> {
-            match self.rest().chars().next() {
-                Some(ch) if ch == expected => {
-                    self.pos += ch.len_utf8();
-                    Ok(())
-                }
-                Some(ch) => Err(format!(
-                    "expected '{expected}' at byte {}, found '{ch}'",
-                    self.pos
-                )),
-                None => Err(format!(
-                    "unexpected end of XML while expecting '{expected}'"
-                )),
-            }
-        }
-
-        fn skip_misc(&mut self) -> Result<(), String> {
-            loop {
-                self.skip_ws();
-                if self.starts_with("<?") {
-                    self.advance(2);
-                    let Some(end) = self.rest().find("?>") else {
-                        return Err("unclosed XML processing instruction '<?...?>'".to_string());
-                    };
-                    self.advance(end + 2);
-                } else if self.starts_with("<!--") {
-                    self.advance(4);
-                    let Some(end) = self.rest().find("-->") else {
-                        return Err("unclosed XML comment '<!--...-->'".to_string());
-                    };
-                    self.advance(end + 3);
-                } else if self.starts_with("<!DOCTYPE") {
-                    self.skip_doctype()?;
-                } else {
-                    break;
-                }
-            }
-            Ok(())
-        }
-
-        fn skip_doctype(&mut self) -> Result<(), String> {
-            self.advance("<!DOCTYPE".len());
-            let mut bracket_depth = 0usize;
-            let mut in_quote: Option<char> = None;
-            while let Some(ch) = self.rest().chars().next() {
-                self.pos += ch.len_utf8();
-                if let Some(q) = in_quote {
-                    if ch == q {
-                        in_quote = None;
-                    }
-                    continue;
-                }
-                match ch {
-                    '"' | '\'' => in_quote = Some(ch),
-                    '[' => bracket_depth += 1,
-                    ']' => bracket_depth = bracket_depth.saturating_sub(1),
-                    '>' if bracket_depth == 0 => return Ok(()),
-                    _ => {}
-                }
-            }
-            Err("unclosed <!DOCTYPE declaration".to_string())
-        }
-
-        fn parse_name(&mut self) -> Result<String, String> {
-            let start = self.pos;
-            while let Some(ch) = self.rest().chars().next() {
-                if ch.is_ascii_alphanumeric()
-                    || matches!(ch, '_' | '-' | ':' | '.')
-                    || (!ch.is_ascii() && !ch.is_whitespace())
-                {
-                    self.pos += ch.len_utf8();
-                } else {
-                    break;
-                }
-            }
-            if self.pos == start {
-                return Err(format!("expected XML name at byte {}", self.pos));
-            }
-            Ok(self.src[start..self.pos].to_string())
-        }
-
-        fn parse_attr_value(&mut self) -> Result<String, String> {
-            let quote = match self.rest().chars().next() {
-                Some(q @ ('"' | '\'')) => {
-                    self.pos += 1;
-                    q
-                }
-                _ => {
-                    return Err(format!(
-                        "expected quote starting XML attribute value at byte {}",
-                        self.pos
-                    ))
-                }
-            };
-            let start = self.pos;
-            while let Some(ch) = self.rest().chars().next() {
-                if ch == quote {
-                    let raw = &self.src[start..self.pos];
-                    self.pos += 1;
-                    return decode_entities(raw);
-                }
-                if ch == '<' {
-                    return Err(format!(
-                        "unescaped '<' inside XML attribute value at byte {}",
-                        self.pos
-                    ));
-                }
-                self.pos += ch.len_utf8();
-            }
-            Err("unclosed XML attribute value".to_string())
-        }
-
-        fn parse_element(&mut self, depth: usize) -> Result<XmlElement, String> {
-            if depth > MAX_XML_DEPTH {
-                return Err(format!("XML nesting exceeds maximum depth {MAX_XML_DEPTH}"));
-            }
-            self.expect_char('<')?;
-            let name = self.parse_name()?;
-            let mut el = XmlElement::new(name.clone());
-
-            loop {
-                self.skip_ws();
-                if self.starts_with("/>") {
-                    self.advance(2);
-                    return Ok(el);
-                }
-                if self.starts_with(">") {
-                    self.advance(1);
-                    break;
-                }
-                let attr_name = self.parse_name()?;
-                self.skip_ws();
-                self.expect_char('=')?;
-                self.skip_ws();
-                let attr_val = self.parse_attr_value()?;
-                if el.attrs.iter().any(|(k, _)| k == &attr_name) {
-                    return Err(format!(
-                        "duplicate XML attribute '{attr_name}' on '<{name}>'"
-                    ));
-                }
-                el.attrs.push((attr_name, attr_val));
-            }
-
-            loop {
-                if self.is_eof() {
-                    return Err(format!("unclosed XML element '<{name}>'"));
-                }
-                if self.starts_with("</") {
-                    self.advance(2);
-                    let close_name = self.parse_name()?;
-                    if close_name != name {
-                        return Err(format!(
-                            "mismatched closing tag '</{close_name}>' for '<{name}>'"
-                        ));
-                    }
-                    self.skip_ws();
-                    self.expect_char('>')?;
-                    return Ok(el);
-                } else if self.starts_with("<![CDATA[") {
-                    self.advance("<![CDATA[".len());
-                    let Some(end) = self.rest().find("]]>") else {
-                        return Err("unclosed <![CDATA[...]]> section".to_string());
-                    };
-                    let body = self.rest()[..end].to_string();
-                    self.advance(end + 3);
-                    el.children.push(XmlNode::CData(body));
-                } else if self.starts_with("<!--") {
-                    self.advance(4);
-                    let Some(end) = self.rest().find("-->") else {
-                        return Err("unclosed XML comment '<!--...-->'".to_string());
-                    };
-                    self.advance(end + 3);
-                } else if self.starts_with("<?") {
-                    self.advance(2);
-                    let Some(end) = self.rest().find("?>") else {
-                        return Err("unclosed XML processing instruction '<?...?>'".to_string());
-                    };
-                    self.advance(end + 2);
-                } else if self.starts_with("<") {
-                    let child = self.parse_element(depth + 1)?;
-                    el.children.push(XmlNode::Element(child));
-                } else {
-                    let start = self.pos;
-                    while let Some(ch) = self.rest().chars().next() {
-                        if ch == '<' {
-                            break;
-                        }
-                        self.pos += ch.len_utf8();
-                    }
-                    let text = decode_entities(&self.src[start..self.pos])?;
-                    el.children.push(XmlNode::Text(text));
-                }
-            }
-        }
-    }
-
-    /// Decodes standard XML entities (`&lt;`, `&gt;`, `&amp;`, `&quot;`, `&apos;`, `&#...;`,
-    /// `&#x...;`). Unknown named entities are preserved or rejected cleanly.
-    pub fn decode_entities(raw: &str) -> Result<String, String> {
-        if !raw.contains('&') {
-            return Ok(raw.to_string());
-        }
-        let mut out = String::with_capacity(raw.len());
-        let mut rest = raw;
-        while let Some(amp) = rest.find('&') {
-            out.push_str(&rest[..amp]);
-            let after_amp = &rest[amp + 1..];
-            let Some(semi) = after_amp.find(';') else {
-                return Err("unterminated XML entity reference '&...'".to_string());
-            };
-            let entity = &after_amp[..semi];
-            match entity {
-                "lt" => out.push('<'),
-                "gt" => out.push('>'),
-                "amp" => out.push('&'),
-                "quot" => out.push('"'),
-                "apos" => out.push('\''),
-                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
-                    let hex = &entity[2..];
-                    let code = u32::from_str_radix(hex, 16)
-                        .map_err(|_| format!("invalid hex XML entity '&#x{hex};'"))?;
-                    let ch = char::from_u32(code).ok_or_else(|| {
-                        format!("invalid Unicode scalar in XML entity '&{entity};'")
-                    })?;
-                    out.push(ch);
-                }
-                _ if entity.starts_with('#') => {
-                    let dec = &entity[1..];
-                    let code = dec
-                        .parse::<u32>()
-                        .map_err(|_| format!("invalid decimal XML entity '&#{dec};'"))?;
-                    let ch = char::from_u32(code).ok_or_else(|| {
-                        format!("invalid Unicode scalar in XML entity '&{entity};'")
-                    })?;
-                    out.push(ch);
-                }
-                _ => {
-                    return Err(format!("unknown XML entity '&{entity};'"));
-                }
-            }
-            rest = &after_amp[semi + 1..];
-        }
-        out.push_str(rest);
-        Ok(out)
-    }
-
-    fn sanitize_xml_text(s: &str) -> String {
-        s.chars()
-            .filter(|&c| {
-                let code = c as u32;
-                code == 0x09 || code == 0x0A || code == 0x0D || code >= 0x20
-            })
-            .collect()
-    }
-
-    fn escape_xml_text(s: &str) -> String {
-        let clean = sanitize_xml_text(s);
-        let mut out = String::with_capacity(clean.len());
-        for ch in clean.chars() {
-            match ch {
-                '&' => out.push_str("&amp;"),
-                '<' => out.push_str("&lt;"),
-                '>' => out.push_str("&gt;"),
-                _ => out.push(ch),
-            }
-        }
-        out
-    }
-
-    fn escape_xml_attr(s: &str) -> String {
-        let clean = sanitize_xml_text(s);
-        let mut out = String::with_capacity(clean.len());
-        for ch in clean.chars() {
-            match ch {
-                '&' => out.push_str("&amp;"),
-                '<' => out.push_str("&lt;"),
-                '>' => out.push_str("&gt;"),
-                '"' => out.push_str("&quot;"),
-                '\'' => out.push_str("&apos;"),
-                _ => out.push(ch),
-            }
-        }
-        out
-    }
-
-    fn serialize_element(el: &XmlElement, indent: usize, out: &mut String) {
-        for _ in 0..indent {
-            out.push_str("  ");
-        }
-        out.push('<');
-        out.push_str(&el.name);
-        for (k, v) in &el.attrs {
-            let _ = write!(out, " {k}=\"{}\"", escape_xml_attr(v));
-        }
-        if el.children.is_empty() {
-            out.push_str("/>\n");
-            return;
-        }
-        out.push('>');
-
-        let has_element_child = el.children.iter().any(|c| matches!(c, XmlNode::Element(_)));
-        if has_element_child {
-            out.push('\n');
-            for child in &el.children {
-                match child {
-                    XmlNode::Element(sub) => serialize_element(sub, indent + 1, out),
-                    XmlNode::Text(txt) => {
-                        let trimmed = txt.trim();
-                        if !trimmed.is_empty() {
-                            for _ in 0..(indent + 1) {
-                                out.push_str("  ");
-                            }
-                            out.push_str(&escape_xml_text(trimmed));
-                            out.push('\n');
-                        }
-                    }
-                    XmlNode::CData(raw) => {
-                        for _ in 0..(indent + 1) {
-                            out.push_str("  ");
-                        }
-                        let clean = sanitize_xml_text(raw).replace("]]>", "]]]]><![CDATA[>");
-                        let _ = writeln!(out, "<![CDATA[{clean}]]>");
-                    }
-                }
-            }
-            for _ in 0..indent {
-                out.push_str("  ");
-            }
-        } else {
-            for child in &el.children {
-                match child {
-                    XmlNode::Text(txt) => out.push_str(&escape_xml_text(txt)),
-                    XmlNode::CData(raw) => {
-                        let clean = sanitize_xml_text(raw).replace("]]>", "]]]]><![CDATA[>");
-                        let _ = write!(out, "<![CDATA[{clean}]]>");
-                    }
-                    XmlNode::Element(_) => unreachable!(),
-                }
-            }
-        }
-        let _ = writeln!(out, "</{}>", el.name);
-    }
-
-    /// Serializes an [`XmlElement`] tree into `out`.
-    pub fn serialize_root(root: &XmlElement, out: &mut String) {
-        serialize_element(root, 0, out);
-    }
-
-    /// Parses a single root XML document.
-    pub fn parse_xml(input: &str) -> Result<XmlElement, String> {
-        if input.len() > MAX_JUNIT_XML_BYTES {
-            return Err(format!(
-                "JUnit XML exceeds maximum allowed size of {MAX_JUNIT_XML_BYTES} bytes"
-            ));
-        }
-        let mut parser = Parser::new(input);
-        parser.skip_misc()?;
-        if parser.is_eof() {
-            return Err("empty XML document".to_string());
-        }
-        let root = parser.parse_element(0)?;
-        parser.skip_misc()?;
-        if !parser.is_eof() {
-            return Err(format!(
-                "unexpected trailing content after root XML element '</{}>'",
-                root.name
-            ));
-        }
-        Ok(root)
-    }
-
-    /// Extracts `<testsuite>` elements from a parsed JUnit XML root (`<testsuites>` or `<testsuite>`).
-    pub fn extract_suites(root: &XmlElement) -> Result<Vec<XmlElement>, String> {
-        fn collect_from_testsuites(
-            el: &XmlElement,
-            suites: &mut Vec<XmlElement>,
-            stray_cases: &mut Vec<XmlNode>,
-        ) {
-            for child in el.child_elements() {
-                match child.name.as_str() {
-                    "testsuite" => suites.push(child.clone()),
-                    "testcase" => stray_cases.push(XmlNode::Element(child.clone())),
-                    "testsuites" => collect_from_testsuites(child, suites, stray_cases),
-                    _ => {}
-                }
-            }
-        }
-
-        match root.name.as_str() {
-            "testsuite" => Ok(vec![root.clone()]),
-            "testsuites" => {
-                let mut suites = Vec::new();
-                let mut stray_cases = Vec::new();
-                collect_from_testsuites(root, &mut suites, &mut stray_cases);
-                if !stray_cases.is_empty() {
-                    let mut wrapper = XmlElement::new("testsuite");
-                    wrapper.set_attr("name", "default");
-                    wrapper.children = stray_cases;
-                    suites.push(wrapper);
-                }
-                Ok(suites)
-            }
-            other => Err(format!(
-                "unexpected JUnit root element '<{other}>' (expected <testsuites> or <testsuite>)"
-            )),
-        }
-    }
-
-    #[derive(Debug, Clone, Copy, Default, PartialEq)]
-    struct SuiteCounts {
-        tests: u64,
-        failures: u64,
-        errors: u64,
-        skipped: u64,
-        time_secs: f64,
-    }
-
-    fn compute_suite_counts(suite: &XmlElement) -> SuiteCounts {
-        let mut child_tests = 0u64;
-        let mut child_failures = 0u64;
-        let mut child_errors = 0u64;
-        let mut child_skipped = 0u64;
-        let mut child_time = 0.0f64;
-
-        for child in suite.child_elements() {
-            if child.name == "testcase" {
-                child_tests = child_tests.saturating_add(1);
-                if let Some(t) = child
-                    .attr("time")
-                    .and_then(|s| s.trim().parse::<f64>().ok())
-                {
-                    if t.is_finite() && t >= 0.0 {
-                        child_time += t;
-                    }
-                }
-                for tc_child in child.child_elements() {
-                    match tc_child.name.as_str() {
-                        "failure" => child_failures = child_failures.saturating_add(1),
-                        "error" => child_errors = child_errors.saturating_add(1),
-                        "skipped" => child_skipped = child_skipped.saturating_add(1),
-                        _ => {}
-                    }
-                }
-            } else if child.name == "testsuite" {
-                let sub = compute_suite_counts(child);
-                child_tests = child_tests.saturating_add(sub.tests);
-                child_failures = child_failures.saturating_add(sub.failures);
-                child_errors = child_errors.saturating_add(sub.errors);
-                child_skipped = child_skipped.saturating_add(sub.skipped);
-                child_time += sub.time_secs;
-            }
-        }
-
-        let tests = suite
-            .attr("tests")
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(child_tests);
-        let failures = suite
-            .attr("failures")
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(child_failures);
-        let errors = suite
-            .attr("errors")
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(child_errors);
-        let skipped = suite
-            .attr("skipped")
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(child_skipped);
-        let time_secs = suite
-            .attr("time")
-            .and_then(|s| s.trim().parse::<f64>().ok())
-            .filter(|t| t.is_finite() && *t >= 0.0)
-            .unwrap_or(child_time);
-
-        SuiteCounts {
-            tests,
-            failures,
-            errors,
-            skipped,
-            time_secs,
-        }
-    }
-
-    fn synthesize_shard_error_suite(
-        shard_index: usize,
-        case_name: &str,
-        message: &str,
-        body: &str,
-        duration_ms: u64,
-    ) -> XmlElement {
-        let time_str = format!("{:.6}", duration_ms as f64 / 1000.0);
-        let mut err_el = XmlElement::new("error");
-        err_el.set_attr("message", message);
-        err_el.set_attr("type", "ShardFailure");
-        if !body.trim().is_empty() {
-            err_el.children.push(XmlNode::Text(body.trim().to_string()));
-        }
-
-        let mut tc = XmlElement::new("testcase");
-        tc.set_attr("name", case_name);
-        tc.set_attr("classname", format!("oxideswarm.shard.{shard_index}"));
-        tc.set_attr("time", time_str.clone());
-        tc.children.push(XmlNode::Element(err_el));
-
-        let mut suite = XmlElement::new("testsuite");
-        suite.set_attr("name", format!("oxideswarm.shard.{shard_index}"));
-        suite.set_attr("tests", "1");
-        suite.set_attr("failures", "0");
-        suite.set_attr("errors", "1");
-        suite.set_attr("skipped", "0");
-        suite.set_attr("time", time_str);
-        suite.children.push(XmlNode::Element(tc));
-        suite
-    }
-
-    /// One downloaded JUnit XML blob from a shard.
-    #[derive(Debug, Clone)]
-    pub struct ShardJunitBlob {
-        pub path: String,
-        pub bytes: Vec<u8>,
-    }
-
-    /// All JUnit XML blobs and metadata collected for one shard.
-    #[derive(Debug, Clone)]
-    pub struct ShardJunitInput {
-        pub shard_index: usize,
-        pub status: CellStatus,
-        pub duration_ms: u64,
-        pub stderr_excerpt: String,
-        pub error: Option<String>,
-        pub blobs: Vec<ShardJunitBlob>,
-    }
-
-    /// Result of merging per-shard JUnit XML documents.
-    #[derive(Debug, Clone)]
-    pub struct MergedJunit {
-        pub xml: String,
-        pub tests: u64,
-        pub failures: u64,
-        pub errors: u64,
-        pub skipped: u64,
-        pub time_secs: f64,
-        pub suites: usize,
-        pub synthesized_shards: Vec<usize>,
-        pub parse_errors: Vec<String>,
-    }
-
-    /// Merges JUnit XML inputs across shards in ascending shard order.
-    ///
-    /// - If all shards completed (`CellStatus::Completed`) and zero JUnit XML blobs were
-    ///   collected across all shards, returns `Err(...)`.
-    /// - If a failed/timed-out/errored/cancelled shard produced zero JUnit XML blobs, synthesizes
-    ///   an error `<testsuite>` entry for that shard.
-    /// - If a JUnit XML blob is invalid UTF-8 or malformed XML, records the error in
-    ///   `parse_errors` and synthesizes an error `<testsuite>` for that shard.
-    pub fn merge_shard_junit_inputs(
-        mut inputs: Vec<ShardJunitInput>,
-        junit_glob_desc: &str,
-    ) -> Result<MergedJunit, String> {
-        inputs.sort_by_key(|s| s.shard_index);
-
-        let all_completed = inputs.iter().all(|s| s.status == CellStatus::Completed);
-        let total_blobs: usize = inputs.iter().map(|s| s.blobs.len()).sum();
-        if all_completed && total_blobs == 0 {
-            return Err(format!(
-                "all {} shard(s) completed without producing any JUnit XML files matching '{junit_glob_desc}'",
-                inputs.len()
-            ));
-        }
-
-        let mut collected_suites: Vec<XmlElement> = Vec::new();
-        let mut synthesized_shards: Vec<usize> = Vec::new();
-        let mut parse_errors: Vec<String> = Vec::new();
-
-        for shard in &inputs {
-            if shard.blobs.is_empty() {
-                if shard.status != CellStatus::Completed {
-                    let msg = shard.error.clone().unwrap_or_else(|| {
-                        format!(
-                            "Shard {} {} without producing JUnit XML",
-                            shard.shard_index,
-                            shard.status.as_str()
-                        )
-                    });
-                    collected_suites.push(synthesize_shard_error_suite(
-                        shard.shard_index,
-                        &format!("shard-{}", shard.shard_index),
-                        &msg,
-                        &shard.stderr_excerpt,
-                        shard.duration_ms,
-                    ));
-                    synthesized_shards.push(shard.shard_index);
-                }
-                continue;
-            }
-
-            if let Some(ref err_msg) = shard.error {
-                if shard.status != CellStatus::Completed {
-                    collected_suites.push(synthesize_shard_error_suite(
-                        shard.shard_index,
-                        &format!("shard-{}", shard.shard_index),
-                        err_msg,
-                        &shard.stderr_excerpt,
-                        shard.duration_ms,
-                    ));
-                    synthesized_shards.push(shard.shard_index);
-                }
-            }
-
-            for blob in &shard.blobs {
-                let text = match std::str::from_utf8(&blob.bytes) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        let msg = format!(
-                            "shard {} JUnit file '{}' is not valid UTF-8: {e}",
-                            shard.shard_index, blob.path
-                        );
-                        parse_errors.push(msg.clone());
-                        collected_suites.push(synthesize_shard_error_suite(
-                            shard.shard_index,
-                            "junit-parse",
-                            &msg,
-                            "",
-                            shard.duration_ms,
-                        ));
-                        synthesized_shards.push(shard.shard_index);
-                        continue;
-                    }
-                };
-                let parsed = parse_xml(text).and_then(|root| extract_suites(&root));
-                match parsed {
-                    Ok(suites) => {
-                        collected_suites.extend(suites);
-                    }
-                    Err(e) => {
-                        let msg = format!(
-                            "shard {} malformed JUnit XML '{}': {e}",
-                            shard.shard_index, blob.path
-                        );
-                        parse_errors.push(msg.clone());
-                        collected_suites.push(synthesize_shard_error_suite(
-                            shard.shard_index,
-                            "junit-parse",
-                            &msg,
-                            "",
-                            shard.duration_ms,
-                        ));
-                        synthesized_shards.push(shard.shard_index);
-                    }
-                }
-            }
-        }
-
-        let mut totals = SuiteCounts::default();
-        for suite in &collected_suites {
-            let c = compute_suite_counts(suite);
-            totals.tests = totals.tests.saturating_add(c.tests);
-            totals.failures = totals.failures.saturating_add(c.failures);
-            totals.errors = totals.errors.saturating_add(c.errors);
-            totals.skipped = totals.skipped.saturating_add(c.skipped);
-            totals.time_secs += c.time_secs;
-        }
-
-        let mut root = XmlElement::new("testsuites");
-        root.set_attr("name", "oxideswarm-shard");
-        root.set_attr("tests", totals.tests.to_string());
-        root.set_attr("failures", totals.failures.to_string());
-        root.set_attr("errors", totals.errors.to_string());
-        root.set_attr("skipped", totals.skipped.to_string());
-        root.set_attr("time", format!("{:.6}", totals.time_secs));
-        let suite_count = collected_suites.len();
-        root.children = collected_suites.into_iter().map(XmlNode::Element).collect();
-
-        let mut xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-        serialize_element(&root, 0, &mut xml);
-
-        synthesized_shards.sort_unstable();
-        synthesized_shards.dedup();
-
-        Ok(MergedJunit {
-            xml,
-            tests: totals.tests,
-            failures: totals.failures,
-            errors: totals.errors,
-            skipped: totals.skipped,
-            time_secs: totals.time_secs,
-            suites: suite_count,
-            synthesized_shards,
-            parse_errors,
-        })
-    }
-
-    /// Checks that `path` and its existing ancestor directories are not symbolic links, creates
-    /// missing parent directories safely, and atomically writes `xml` via a sibling temp file.
-    pub fn write_junit_atomic(path: &Path, xml: &str) -> Result<(), String> {
-        if path.as_os_str().is_empty() {
-            return Err("--junit-out path cannot be empty".to_string());
-        }
-        if let Ok(meta) = std::fs::symlink_metadata(path) {
-            if meta.file_type().is_symlink() {
-                return Err(format!(
-                    "--junit-out '{}': path is a symbolic link, which is refused",
-                    path.display()
-                ));
-            }
-            if meta.is_dir() {
-                return Err(format!(
-                    "--junit-out '{}': path exists and is a directory",
-                    path.display()
-                ));
-            }
-        }
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                let mut cur = std::path::PathBuf::new();
-                for comp in parent.components() {
-                    cur.push(comp);
-                    match comp {
-                        std::path::Component::Prefix(_) | std::path::Component::RootDir => continue,
-                        _ => {}
-                    }
-                    match std::fs::symlink_metadata(&cur) {
-                        Ok(meta) => {
-                            let is_macos_root_alias = cfg!(target_os = "macos")
-                                && matches!(cur.to_str(), Some("/var" | "/tmp" | "/etc"));
-                            if meta.file_type().is_symlink() && !is_macos_root_alias {
-                                return Err(format!(
-                                    "--junit-out '{}': parent '{}' is a symbolic link, which is refused",
-                                    path.display(),
-                                    cur.display()
-                                ));
-                            }
-                            if !(meta.is_dir() || (is_macos_root_alias && cur.is_dir())) {
-                                return Err(format!(
-                                    "--junit-out '{}': parent '{}' exists and is not a directory",
-                                    path.display(),
-                                    cur.display()
-                                ));
-                            }
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                            std::fs::create_dir(&cur).map_err(|e| {
-                                format!(
-                                    "--junit-out '{}': cannot create parent directory '{}': {e}",
-                                    path.display(),
-                                    cur.display()
-                                )
-                            })?;
-                        }
-                        Err(e) => {
-                            return Err(format!(
-                                "--junit-out '{}': cannot inspect parent '{}': {e}",
-                                path.display(),
-                                cur.display()
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| format!("--junit-out '{}': invalid file name", path.display()))?;
-        let tmp = path.with_file_name(format!(".{name}.{}.tmp", uuid::Uuid::new_v4()));
-        if let Err(e) = std::fs::write(&tmp, xml.as_bytes()) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(format!(
-                "--junit-out '{}': failed writing temp file: {e}",
-                path.display()
-            ));
-        }
-        if let Err(e) = std::fs::rename(&tmp, path) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(format!(
-                "--junit-out '{}': failed renaming temp file into place: {e}",
-                path.display()
-            ));
-        }
-        Ok(())
-    }
-}
+pub mod junit;
 
 #[cfg(test)]
 mod tests {
@@ -3022,6 +2660,7 @@ mod tests {
         let outcome = BuildOnceOutcome {
             os: "macos".to_string(),
             arch: "aarch64".to_string(),
+            backend: ResolvedBuildOnceBackend::Nextest,
             archive_rel: ".oxideswarm-build-macos-aarch64.tar.zst".to_string(),
             archive_blob: BlobFile {
                 path: ".oxideswarm-build-macos-aarch64.tar.zst".to_string(),
@@ -3034,6 +2673,8 @@ mod tests {
             worker_name: Some("mac-arm".to_string()),
             duration_ms: 10,
             required_tool: Some("cargo-nextest@0.9.99".to_string()),
+            shard_plan_rel: None,
+            cargo_artifacts: None,
         };
         apply_build_once_shard_placement(&mut soft, &outcome);
         assert_eq!(soft.placement.os.as_deref(), Some("macos"));
@@ -3951,14 +3592,28 @@ mod tests {
                     BuildOnceGroup {
                         os: "linux".to_string(),
                         arch: "x86_64".to_string(),
+                        backend: ResolvedBuildOnceBackend::Nextest,
                         archive_rel: ".oxideswarm-build-linux-x86_64.tar.zst".to_string(),
+                        out_dir_rel: ".oxideswarm-bo-linux-x86_64".to_string(),
+                        helper_rs_rel: ".oxideswarm-bo-helper-linux-x86_64.rs".to_string(),
+                        build_cfg_rel: ".oxideswarm-bo-cfg-linux-x86_64.json".to_string(),
+                        tmp_runner_rel: ".oxideswarm-bo-tmp-runner-linux-x86_64".to_string(),
+                        runner_rel: ".oxideswarm-bo-linux-x86_64/runner".to_string(),
+                        shard_plan_rel: ".oxideswarm-bo-plan-linux-x86_64.json".to_string(),
                         required_tool: None,
                         pinned_worker: None,
                     },
                     BuildOnceGroup {
                         os: "macos".to_string(),
                         arch: "aarch64".to_string(),
+                        backend: ResolvedBuildOnceBackend::Nextest,
                         archive_rel: ".oxideswarm-build-macos-aarch64.tar.zst".to_string(),
+                        out_dir_rel: ".oxideswarm-bo-macos-aarch64".to_string(),
+                        helper_rs_rel: ".oxideswarm-bo-helper-macos-aarch64.rs".to_string(),
+                        build_cfg_rel: ".oxideswarm-bo-cfg-macos-aarch64.json".to_string(),
+                        tmp_runner_rel: ".oxideswarm-bo-tmp-runner-macos-aarch64".to_string(),
+                        runner_rel: ".oxideswarm-bo-macos-aarch64/runner".to_string(),
+                        shard_plan_rel: ".oxideswarm-bo-plan-macos-aarch64.json".to_string(),
                         required_tool: None,
                         pinned_worker: None,
                     },
@@ -3966,7 +3621,14 @@ mod tests {
                 Mode::ZeroByteArchive | Mode::OmittedArchive => vec![BuildOnceGroup {
                     os: "macos".to_string(),
                     arch: "aarch64".to_string(),
+                    backend: ResolvedBuildOnceBackend::Nextest,
                     archive_rel: ".oxideswarm-build-macos-aarch64.tar.zst".to_string(),
+                    out_dir_rel: ".oxideswarm-bo-macos-aarch64".to_string(),
+                    helper_rs_rel: ".oxideswarm-bo-helper-macos-aarch64.rs".to_string(),
+                    build_cfg_rel: ".oxideswarm-bo-cfg-macos-aarch64.json".to_string(),
+                    tmp_runner_rel: ".oxideswarm-bo-tmp-runner-macos-aarch64".to_string(),
+                    runner_rel: ".oxideswarm-bo-macos-aarch64/runner".to_string(),
+                    shard_plan_rel: ".oxideswarm-bo-plan-macos-aarch64.json".to_string(),
                     required_tool: None,
                     pinned_worker: None,
                 }],
@@ -4240,6 +3902,105 @@ mod tests {
         assert!(
             cancel_count.load(Ordering::Acquire) > 0,
             "explicit wait_secs expiry should issue best-effort CancelTask"
+        );
+    }
+
+    #[test]
+    fn test_cargo_build_once_keeps_plain_shard_workers_on_buildable_platform() {
+        let w_builder = sample_worker(
+            "w-builder",
+            Uuid::from_u128(301),
+            4,
+            Some(2),
+            "linux",
+            "x86_64",
+            &["tool:cargo", "tool:rustc"],
+        );
+        let w_plain = sample_worker(
+            "w-plain",
+            Uuid::from_u128(302),
+            4,
+            Some(2),
+            "linux",
+            "x86_64",
+            &[],
+        );
+        let w_unbuildable = sample_worker(
+            "w-android",
+            Uuid::from_u128(303),
+            4,
+            Some(2),
+            "android",
+            "aarch64",
+            &[],
+        );
+
+        let eligible = filter_eligible_workers_for_build_once(
+            &[w_builder, w_plain, w_unbuildable],
+            &Placement::default(),
+            &TaskRequirements::default(),
+            false,
+            Some(BuildOnceBackend::Cargo),
+        )
+        .unwrap();
+        assert_eq!(eligible.len(), 3);
+
+        let (norm, platform_tools) =
+            normalize_build_once_workers_with_mode(eligible, BuildOnceBackend::Cargo).unwrap();
+        // Both linux/x86_64 workers (cargo + plain) stay eligible to run pre-built test shards,
+        // while android/aarch64 (zero cargo builders) is excluded.
+        assert_eq!(norm.len(), 2);
+        assert!(norm.iter().any(|w| w.name == "w-builder"));
+        assert!(norm.iter().any(|w| w.name == "w-plain"));
+        assert_eq!(
+            platform_tools.get(&("linux".to_string(), "x86_64".to_string())),
+            Some(&Some("cargo".to_string()))
+        );
+        assert!(!platform_tools.contains_key(&("android".to_string(), "aarch64".to_string())));
+
+        let assignments = spread_shards_swrr(4, &norm, &Placement::default()).unwrap();
+        let manifest = TreeManifest::new(Vec::new()).unwrap();
+        let (groups, _) = plan_build_once_groups_with_mode(
+            &assignments,
+            &platform_tools,
+            None,
+            &manifest,
+            &[],
+            false,
+            BuildOnceBackend::Cargo,
+        )
+        .unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].backend, ResolvedBuildOnceBackend::Cargo);
+        // Builder task requires tool:cargo, so it lands on w-builder.
+        assert_eq!(groups[0].required_tool.as_deref(), Some("cargo"));
+
+        // Shard placement in Cargo mode does NOT require tool:cargo so w-plain executes shards too.
+        let outcome = BuildOnceOutcome {
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            backend: ResolvedBuildOnceBackend::Cargo,
+            archive_rel: groups[0].archive_rel.clone(),
+            archive_blob: BlobFile {
+                path: "m".to_string(),
+                id: BlobId::of(b"m"),
+                size: 1,
+                executable: false,
+            },
+            task_id: TaskId::new(),
+            worker_id: Uuid::from_u128(301),
+            worker_name: Some("w-builder".to_string()),
+            duration_ms: 100,
+            required_tool: Some("cargo".to_string()),
+            shard_plan_rel: Some(groups[0].shard_plan_rel.clone()),
+            cargo_artifacts: None,
+        };
+        let mut a = assignments[0].clone();
+        apply_build_once_shard_placement(&mut a, &outcome);
+        assert!(
+            a.placement.tools.is_empty(),
+            "Cargo shard tasks must not require tool:cargo: {:?}",
+            a.placement.tools
         );
     }
 }

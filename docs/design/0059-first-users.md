@@ -1,7 +1,7 @@
 # 0059: First users (who gains what, and the order of work that serves them)
 
-Status: Partial (ADOPT-2 implemented in pull request 350, open; ADOPT-3 implemented in pull request 431, open; the owner accepted Q37 on 2026-11-11; Q36, Q38 and Q39 are open)
-Created: 2026-11-10    Updated: 2026-11-24
+Status: Partial (ADOPT-2 implemented in pull request 350, merged; ADOPT-3 implemented in pull request 431, merged; ADOPT-4 partial across pull requests 490, 491, 493, and 556; the owner accepted Q37 on 2026-11-11; Q36, Q38 and Q39 are open)
+Created: 2026-11-10    Updated: 2026-12-05
 
 ## Summary
 
@@ -397,7 +397,7 @@ and their status is kept there.
 | ADOPT-1 | A study of first use, in two rounds | All | S, owner | Release `0.1.1` | This record | "Study records" holds at least three sessions of the first round, with M15 to M17 | Planned |
 | ADOPT-2 | Run summary in `submit --wait`, in its JSON output and in the MCP results | A1, A2 | S | Nothing for one task. AX-1 and AX-2 for several | `crates/cli/src/run_summary.rs`, `crates/cli/src/cli_app/submit.rs`, `crates/cli/src/mcp/`, `README.md`, `CHANGELOG.md` | The ADOPT-2 tests of the test plan pass | Implemented |
 | ADOPT-3 | Install scripts and the scripted measure of M15 | All | M | REL-4. LV-5 for the attestation step | `scripts/install.sh`, `scripts/install.ps1`, `tests/test_launcher_scripts.py`, `benchmarks/grid/`, `README.md` | The ADOPT-3 tests pass, and M15 by script is recorded for macOS, Windows and Linux | Implemented |
-| ADOPT-4 | Guides for common jobs, each with a recorded run | A1, A2, A4 | M | The first round of ADOPT-1. AX-1 and AX-2 for the first two guides | `docs/guides/`, `docs/README.md`, `crates/core/src/capabilities.rs` if probes are added | Three guides each have a "Verify" block and a dated run record, and the index lists them | Planned |
+| ADOPT-4 | Guides for common jobs, each with a recorded run | A1, A2, A4 | M | The first round of ADOPT-1. AX-1 and AX-2 for the first two guides | `docs/guides/`, `docs/README.md`, `crates/core/src/capabilities.rs` if probes are added | Three guides each have a "Verify" block and a dated run record, and the index lists them | Partial (PRs 490, 491, 493, 556 merged) |
 
 ## Decisions for the owner
 
@@ -466,3 +466,8 @@ None yet.
   preserved for `install.sh` on Unix while isolating `HOME`/`OXIDESWARM_HOME`), M15 records for
   Windows (`8.551 s`), macOS (`8.727 s`), and Linux Docker (`1.434 s`), and the macOS quarantine
   check (no `com.apple.quarantine` on `curl` installs).
+- 2026-12-05: Status sync on `master` (`0e3f581c`): `ADOPT-2` (pull request 350) and `ADOPT-3` (pull request
+  431) are merged on `master`; `ADOPT-4` is `Partial` with merged recorded-run guides in pull requests
+  490 (`batch-files-on-windows.md`), 491 (`test-matrix-on-the-grid.md`), 493
+  (`python-script-on-a-chosen-machine.md`), and 556 (`nodejs-tests-on-the-grid.md`). `ADOPT-1` remains
+  `Planned` (owner study).

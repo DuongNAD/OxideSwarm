@@ -276,7 +276,10 @@ async fn test_rest_observability_endpoints() {
     tokio::time::sleep(Duration::from_millis(150)).await;
 
     let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
-    let http_client = reqwest::Client::new();
+    let http_client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("reqwest client");
 
     // 1. Test /api/health
     let health_res = http_client

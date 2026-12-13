@@ -66,6 +66,7 @@ impl PauseReasonKind {
 #[serde(tag = "phase", rename_all = "snake_case")]
 pub enum SupervisorPhase {
     External,
+    NotJoined,
     Starting,
     Running {
         pid: u32,
@@ -91,6 +92,7 @@ pub enum ControlPollState {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct MenuViewModel {
     pub icon_state: TrayIconState,
+    pub macos_title: String,
     pub status_line: String,
     pub tooltip: String,
     pub pause_1h_enabled: bool,
@@ -102,6 +104,18 @@ pub struct MenuViewModel {
     pub dashboard_url: Option<String>,
     pub fullscreen_guard_enabled: bool,
     pub legacy_fallback: bool,
+    pub launch_at_login: Option<bool>,
+    pub not_joined: bool,
+}
+
+/// Concise macOS menu-bar title badge rendered next to the tray icon (`design 0112` G2).
+pub fn macos_menubar_title(icon_state: TrayIconState, active_tasks: usize) -> String {
+    match icon_state {
+        TrayIconState::Busy => format!(" {}", active_tasks.max(1)),
+        TrayIconState::Paused => " Paused".to_string(),
+        TrayIconState::Error | TrayIconState::Disconnected => " !".to_string(),
+        TrayIconState::Starting | TrayIconState::Idle => String::new(),
+    }
 }
 
 /// Classifies a worker pause/hold reason into a display category.
@@ -206,9 +220,31 @@ pub fn derive_view(
     legacy_fallback: bool,
 ) -> MenuViewModel {
     match sup {
-        SupervisorPhase::StoppedByUser => {
+        SupervisorPhase::NotJoined => {
+            let icon_state = TrayIconState::Disconnected;
             return MenuViewModel {
-                icon_state: TrayIconState::Paused,
+                icon_state,
+                macos_title: macos_menubar_title(icon_state, 0),
+                status_line: "Status: Not joined to a cluster".to_string(),
+                tooltip: "OxideSwarm — Not joined to a cluster".to_string(),
+                pause_1h_enabled: false,
+                pause_indef_enabled: false,
+                pause_label_suffix: "",
+                resume_enabled: false,
+                limits_enabled: false,
+                limits: WorkerLimitsConfig::default(),
+                dashboard_url: None,
+                fullscreen_guard_enabled,
+                legacy_fallback: false,
+                launch_at_login: None,
+                not_joined: true,
+            };
+        }
+        SupervisorPhase::StoppedByUser => {
+            let icon_state = TrayIconState::Paused;
+            return MenuViewModel {
+                icon_state,
+                macos_title: macos_menubar_title(icon_state, 0),
                 status_line: "Status: Paused (worker stopped)".to_string(),
                 tooltip: "OxideSwarm — Paused (worker stopped)".to_string(),
                 pause_1h_enabled: false,
@@ -224,6 +260,8 @@ pub fn derive_view(
                 dashboard_url: None,
                 fullscreen_guard_enabled,
                 legacy_fallback,
+                launch_at_login: None,
+                not_joined: false,
             };
         }
         SupervisorPhase::Backoff {
@@ -236,8 +274,10 @@ pub fn derive_view(
                 .unwrap_or_default();
             let status_line =
                 format!("Status: Worker exited{exit_text}; retry #{attempt} in {next_delay_secs}s");
+            let icon_state = TrayIconState::Error;
             return MenuViewModel {
-                icon_state: TrayIconState::Error,
+                icon_state,
+                macos_title: macos_menubar_title(icon_state, 0),
                 tooltip: format!("OxideSwarm — {status_line}"),
                 status_line,
                 pause_1h_enabled: false,
@@ -249,11 +289,15 @@ pub fn derive_view(
                 dashboard_url: None,
                 fullscreen_guard_enabled,
                 legacy_fallback,
+                launch_at_login: None,
+                not_joined: false,
             };
         }
         SupervisorPhase::Starting => {
+            let icon_state = TrayIconState::Starting;
             return MenuViewModel {
-                icon_state: TrayIconState::Starting,
+                icon_state,
+                macos_title: macos_menubar_title(icon_state, 0),
                 status_line: "Status: Starting worker...".to_string(),
                 tooltip: "OxideSwarm — Starting worker...".to_string(),
                 pause_1h_enabled: false,
@@ -265,30 +309,38 @@ pub fn derive_view(
                 dashboard_url: None,
                 fullscreen_guard_enabled,
                 legacy_fallback,
+                launch_at_login: None,
+                not_joined: false,
             };
         }
         SupervisorPhase::External | SupervisorPhase::Running { .. } => {}
     }
 
     match poll {
-        ControlPollState::Pending => MenuViewModel {
-            icon_state: TrayIconState::Starting,
-            status_line: "Status: Connecting to worker...".to_string(),
-            tooltip: "OxideSwarm — Connecting to worker...".to_string(),
-            pause_1h_enabled: legacy_fallback,
-            pause_indef_enabled: legacy_fallback,
-            pause_label_suffix: if legacy_fallback {
-                " (stops worker)"
-            } else {
-                ""
-            },
-            resume_enabled: false,
-            limits_enabled: false,
-            limits: WorkerLimitsConfig::default(),
-            dashboard_url: None,
-            fullscreen_guard_enabled,
-            legacy_fallback,
-        },
+        ControlPollState::Pending => {
+            let icon_state = TrayIconState::Starting;
+            MenuViewModel {
+                icon_state,
+                macos_title: macos_menubar_title(icon_state, 0),
+                status_line: "Status: Connecting to worker...".to_string(),
+                tooltip: "OxideSwarm — Connecting to worker...".to_string(),
+                pause_1h_enabled: legacy_fallback,
+                pause_indef_enabled: legacy_fallback,
+                pause_label_suffix: if legacy_fallback {
+                    " (stops worker)"
+                } else {
+                    ""
+                },
+                resume_enabled: false,
+                limits_enabled: false,
+                limits: WorkerLimitsConfig::default(),
+                dashboard_url: None,
+                fullscreen_guard_enabled,
+                legacy_fallback,
+                launch_at_login: None,
+                not_joined: false,
+            }
+        }
         ControlPollState::Unavailable(err) => {
             let suffix = if legacy_fallback {
                 " (stops worker)"
@@ -308,6 +360,7 @@ pub fn derive_view(
             };
             MenuViewModel {
                 icon_state,
+                macos_title: macos_menubar_title(icon_state, 0),
                 tooltip: format!("OxideSwarm — {status_line}"),
                 status_line,
                 pause_1h_enabled: legacy_fallback,
@@ -319,6 +372,8 @@ pub fn derive_view(
                 dashboard_url: None,
                 fullscreen_guard_enabled,
                 legacy_fallback,
+                launch_at_login: None,
+                not_joined: false,
             }
         }
         ControlPollState::Connected(snap) => derive_connected_view(snap, fullscreen_guard_enabled),
@@ -390,6 +445,7 @@ fn derive_connected_view(
 
     MenuViewModel {
         icon_state,
+        macos_title: macos_menubar_title(icon_state, snap.active_tasks),
         tooltip: format!("OxideSwarm — {status_line}"),
         status_line,
         pause_1h_enabled: pause_enabled,
@@ -401,6 +457,8 @@ fn derive_connected_view(
         dashboard_url,
         fullscreen_guard_enabled,
         legacy_fallback: false,
+        launch_at_login: None,
+        not_joined: false,
     }
 }
 
@@ -699,5 +757,32 @@ mod tests {
             seen.push(rgba);
         }
         assert_eq!(pause_until_1h_ms(1_000), 3_601_000);
+    }
+
+    #[test]
+    fn macos_menubar_title_formats_states() {
+        assert_eq!(macos_menubar_title(TrayIconState::Starting, 0), "");
+        assert_eq!(macos_menubar_title(TrayIconState::Idle, 0), "");
+        assert_eq!(macos_menubar_title(TrayIconState::Busy, 2), " 2");
+        assert_eq!(macos_menubar_title(TrayIconState::Busy, 0), " 1");
+        assert_eq!(macos_menubar_title(TrayIconState::Paused, 0), " Paused");
+        assert_eq!(macos_menubar_title(TrayIconState::Disconnected, 0), " !");
+        assert_eq!(macos_menubar_title(TrayIconState::Error, 0), " !");
+    }
+
+    #[test]
+    fn derive_view_handles_not_joined_first_run_state() {
+        let view = derive_view(
+            &ControlPollState::Pending,
+            &SupervisorPhase::NotJoined,
+            true,
+            false,
+        );
+        assert!(view.not_joined);
+        assert_eq!(view.icon_state, TrayIconState::Disconnected);
+        assert_eq!(view.status_line, "Status: Not joined to a cluster");
+        assert!(!view.pause_1h_enabled);
+        assert!(!view.resume_enabled);
+        assert!(!view.limits_enabled);
     }
 }

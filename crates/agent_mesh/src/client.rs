@@ -167,7 +167,23 @@ pub struct DataDeliveryReceipt {
     pub status: String,
 }
 
+type PendingMap = Arc<Mutex<HashMap<CorrelationId, oneshot::Sender<AgentMeshEnvelope>>>>;
 type TransferMap = Arc<Mutex<HashMap<CorrelationId, mpsc::UnboundedSender<AgentMeshEnvelope>>>>;
+
+/// Removes a pending request waiter from the client's table however the call ends
+/// (send failure, timeout, or future cancellation).
+struct PendingRegistration {
+    pending: PendingMap,
+    correlation_id: String,
+}
+
+impl Drop for PendingRegistration {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.pending.lock() {
+            map.remove(&self.correlation_id);
+        }
+    }
+}
 
 /// Removes an outgoing transfer from the client's table however the send ends.
 struct TransferRegistration {
@@ -265,8 +281,9 @@ async fn next_transfer_event(
     target: &str,
     wait: Duration,
 ) -> Result<TransferEvent, Box<dyn std::error::Error + Send + Sync>> {
+    let deadline = tokio::time::Instant::now() + wait;
     loop {
-        let envelope = match tokio::time::timeout(wait, acks.recv()).await {
+        let envelope = match tokio::time::timeout_at(deadline, acks.recv()).await {
             Ok(Some(envelope)) => envelope,
             Ok(None) => {
                 return Err("Connection closed while awaiting data delivery acknowledgement".into())
@@ -331,7 +348,7 @@ pub struct AgentMeshClient {
     inbox_dir: Option<PathBuf>,
     inbox_quota: InboxQuota,
     tx: Arc<RwLock<Option<mpsc::UnboundedSender<WsMessage>>>>,
-    pending: Arc<RwLock<HashMap<CorrelationId, oneshot::Sender<AgentMeshEnvelope>>>>,
+    pending: PendingMap,
     /// Outgoing data transfers awaiting `DeliveryAck` / `DeliveryNack` envelopes: every one for
     /// the correlation id is passed on (chunk flow control, then the final verdict).
     transfers: TransferMap,
@@ -360,7 +377,7 @@ impl AgentMeshClient {
             inbox_dir: None,
             inbox_quota: InboxQuota::default(),
             tx: Arc::new(RwLock::new(None)),
-            pending: Arc::new(RwLock::new(HashMap::new())),
+            pending: Arc::new(Mutex::new(HashMap::new())),
             transfers: Arc::new(Mutex::new(HashMap::new())),
             received_payloads: Arc::new(RwLock::new(BoundedPayloadBuffer::new(
                 DEFAULT_MAX_RECEIVED_PAYLOADS,
@@ -462,6 +479,11 @@ impl AgentMeshClient {
 
     pub fn active_commands_count(&self) -> usize {
         self.active_commands.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    fn pending_len_for_test(&self) -> usize {
+        self.pending.lock().map_or(0, |m| m.len())
     }
 
     pub async fn received_data_payloads(&self) -> Vec<AgentMeshEnvelope> {
@@ -843,9 +865,11 @@ impl AgentMeshClient {
                                             || status == ACK_STATUS_CHUNK_RECEIVED
                                 );
                                 if !is_intermediate {
-                                    if let Some(sender_channel) =
-                                        pending_map.write().await.remove(&corr_id)
-                                    {
+                                    let sender_channel = pending_map
+                                        .lock()
+                                        .ok()
+                                        .and_then(|mut map| map.remove(&corr_id));
+                                    if let Some(sender_channel) = sender_channel {
                                         let _ = sender_channel.send(envelope);
                                     }
                                 }
@@ -854,9 +878,11 @@ impl AgentMeshClient {
                             AgentMeshEnvelope::CommandResponse { .. }
                             | AgentMeshEnvelope::NodeListResponse { .. }
                             | AgentMeshEnvelope::NodeRegistrationAck { .. } => {
-                                if let Some(sender_channel) =
-                                    pending_map.write().await.remove(&corr_id)
-                                {
+                                let sender_channel = pending_map
+                                    .lock()
+                                    .ok()
+                                    .and_then(|mut map| map.remove(&corr_id));
+                                if let Some(sender_channel) = sender_channel {
                                     let _ = sender_channel.send(envelope);
                                 }
                             }
@@ -872,7 +898,9 @@ impl AgentMeshClient {
                 }
             }
             running_flag.store(false, Ordering::SeqCst);
-            pending_map.write().await.clear();
+            if let Ok(mut map) = pending_map.lock() {
+                map.clear();
+            }
             // Dropping the channels tells every outgoing transfer that the connection is gone.
             if let Ok(mut map) = transfer_map.lock() {
                 map.clear();
@@ -911,7 +939,14 @@ impl AgentMeshClient {
     ) -> Result<AgentMeshEnvelope, Box<dyn std::error::Error + Send + Sync>> {
         let corr_id = uuid::Uuid::new_v4().to_string();
         let (rx_tx, rx_fut) = oneshot::channel::<AgentMeshEnvelope>();
-        self.pending.write().await.insert(corr_id.clone(), rx_tx);
+        self.pending
+            .lock()
+            .map_err(|_| "pending request table is poisoned")?
+            .insert(corr_id.clone(), rx_tx);
+        let _pending_guard = PendingRegistration {
+            pending: self.pending.clone(),
+            correlation_id: corr_id.clone(),
+        };
 
         let timeout_val = timeout_ms.unwrap_or(15000);
         let req = AgentMeshEnvelope::CommandRequest {
@@ -933,7 +968,11 @@ impl AgentMeshClient {
         self.send_envelope(req).await?;
 
         // Await response or timeout
-        let res = tokio::time::timeout(Duration::from_millis(timeout_val + 2000), rx_fut).await??;
+        let res = tokio::time::timeout(
+            Duration::from_millis(timeout_val.saturating_add(2000)),
+            rx_fut,
+        )
+        .await??;
         Ok(res)
     }
 
@@ -1036,16 +1075,25 @@ impl AgentMeshClient {
             self.send_envelope(env).await?;
         }
 
+        let expected_chunk_acks = envelopes_len.saturating_sub(1);
         loop {
             match next_transfer_event(&mut ack_rx, target_id, wait).await? {
                 // Acks of chunks still in the window when the last chunk went out.
-                TransferEvent::ChunkAcked => chunks_acked += 1,
+                TransferEvent::ChunkAcked => {
+                    if chunks_acked >= expected_chunk_acks {
+                        return Err(format!(
+                            "'{target_id}' sent unexpected chunk_received acknowledgement ({} > {expected_chunk_acks})",
+                            chunks_acked.saturating_add(1)
+                        )
+                        .into());
+                    }
+                    chunks_acked += 1;
+                }
                 TransferEvent::Verified(status) => {
                     // The consumer acknowledges every chunk but the last with `chunk_received`
                     // before the receipt for the whole payload, on one socket and so in order. A
                     // receipt that overtakes them covers only part of the payload (a consumer
                     // that does not reassemble), so it is no proof of delivery.
-                    let expected_chunk_acks = envelopes_len.saturating_sub(1);
                     if chunks_acked != expected_chunk_acks {
                         return Err(format!(
                             "'{target_id}' confirmed the payload after acknowledging {chunks_acked} of {expected_chunk_acks} earlier chunks; it does not reassemble chunked payloads"
@@ -1072,7 +1120,14 @@ impl AgentMeshClient {
     ) -> Result<Vec<NodeDescriptor>, Box<dyn std::error::Error + Send + Sync>> {
         let corr_id = uuid::Uuid::new_v4().to_string();
         let (rx_tx, rx_fut) = oneshot::channel::<AgentMeshEnvelope>();
-        self.pending.write().await.insert(corr_id.clone(), rx_tx);
+        self.pending
+            .lock()
+            .map_err(|_| "pending request table is poisoned")?
+            .insert(corr_id.clone(), rx_tx);
+        let _pending_guard = PendingRegistration {
+            pending: self.pending.clone(),
+            correlation_id: corr_id.clone(),
+        };
 
         let req = AgentMeshEnvelope::NodeList {
             version: "1.0".to_string(),
@@ -2092,7 +2147,7 @@ Awqiz2dEoo0u/ek78WOGb2h+PVsKTUeFAnQc7q7C7wIgNOPgPgYWqKkIuGBeQk5C\n\
             *checksum_sha256 = Some("0".repeat(64));
         }
         let (tx, rx) = oneshot::channel();
-        sender.pending.write().await.insert(bad_corr.clone(), tx);
+        sender.pending.lock().unwrap().insert(bad_corr.clone(), tx);
         sender.send_envelope(bad_env).await.unwrap();
         let reply = tokio::time::timeout(HANG_GUARD, rx)
             .await
@@ -2121,8 +2176,8 @@ Awqiz2dEoo0u/ek78WOGb2h+PVsKTUeFAnQc7q7C7wIgNOPgPgYWqKkIuGBeQk5C\n\
         let (tx2, rx2) = oneshot::channel();
         sender
             .pending
-            .write()
-            .await
+            .lock()
+            .unwrap()
             .insert("bad-unicode".to_string(), tx2);
         sender
             .send_envelope(AgentMeshEnvelope::from_json_str(&non_latin1.to_string()).unwrap())
@@ -2147,7 +2202,11 @@ Awqiz2dEoo0u/ek78WOGb2h+PVsKTUeFAnQc7q7C7wIgNOPgPgYWqKkIuGBeQk5C\n\
         assert_eq!(chunks.len(), 5);
         chunks.reverse(); // deliver chunks out-of-order [4, 3, 2, 1, 0]
         let (tx3, rx3) = oneshot::channel();
-        sender.pending.write().await.insert(multi_corr.clone(), tx3);
+        sender
+            .pending
+            .lock()
+            .unwrap()
+            .insert(multi_corr.clone(), tx3);
         for chunk in chunks {
             sender.send_envelope(chunk).await.unwrap();
         }
@@ -2262,5 +2321,167 @@ Awqiz2dEoo0u/ek78WOGb2h+PVsKTUeFAnQc7q7C7wIgNOPgPgYWqKkIuGBeQk5C\n\
             err.to_string().contains("SHA-256 verification failed"),
             "{err}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_next_transfer_event_enforces_shared_deadline_under_spoofed_acks() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let spoof_task = tokio::spawn(async move {
+            loop {
+                let spoof = AgentMeshEnvelope::new_delivery_ack(
+                    "attacker-node",
+                    "sender",
+                    "corr-1",
+                    ACK_STATUS_DATA_VERIFIED,
+                );
+                if tx.send(spoof).is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+
+        let result = tokio::time::timeout(
+            Duration::from_millis(500),
+            next_transfer_event(&mut rx, "real-target", Duration::from_millis(80)),
+        )
+        .await;
+        spoof_task.abort();
+
+        let inner =
+            result.expect("next_transfer_event must not reset its deadline on spoofed ACKs");
+        let err = match inner {
+            Err(err) => err,
+            Ok(_) => panic!("must time out waiting for real target"),
+        };
+        assert!(err.to_string().contains("Timed out"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn test_send_command_and_query_node_list_clean_pending_and_saturate_timeout() {
+        // 1. Disconnected send_command and query_node_list must not leak pending entries.
+        let offline = AgentMeshClient::new("ws://127.0.0.1:1/ws", "offline-node", "macos");
+        assert!(offline
+            .send_command("target", "ping", Value::Null, Some(100))
+            .await
+            .is_err());
+        assert!(offline.query_node_list(Some(100)).await.is_err());
+        assert_eq!(offline.pending_len_for_test(), 0);
+
+        // 2. Live send_command with u64::MAX timeout must not panic on timeout_val + 2000,
+        //    and cancelling its future must remove the pending waiter.
+        let hub = AgentMeshHub::new();
+        let port = hub.start("127.0.0.1:0").await.expect("start hub");
+        let ws_url = format!("ws://127.0.0.1:{port}/ws");
+
+        let (mut silent_ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+        let reg = AgentMeshEnvelope::NodeRegistration {
+            version: "1.0".to_string(),
+            correlation_id: "reg-silent-peer".to_string(),
+            from: "silent-peer".to_string(),
+            to: "hub".to_string(),
+            platform: "linux".to_string(),
+            hostname: "h".to_string(),
+            capabilities: Value::Null,
+            token: None,
+            timestamp: 1,
+        };
+        silent_ws
+            .send(WsMessage::Text(reg.to_json_string().unwrap().into()))
+            .await
+            .unwrap();
+        let _ = silent_ws.next().await;
+
+        let sender = AgentMeshClient::new(&ws_url, "pending-sender", "macos");
+        sender.connect().await.unwrap();
+
+        let timed_out = tokio::time::timeout(
+            Duration::from_millis(60),
+            sender.send_command("silent-peer", "noop", Value::Null, Some(u64::MAX)),
+        )
+        .await;
+        assert!(timed_out.is_err(), "silent peer should time out outer wait");
+        assert_eq!(
+            sender.pending_len_for_test(),
+            0,
+            "cancelled send_command must remove its pending waiter"
+        );
+
+        sender.close().await;
+        drop(silent_ws);
+        hub.stop().await;
+    }
+
+    #[tokio::test]
+    async fn test_chunked_transfer_rejects_excess_chunk_acks_instead_of_looping() {
+        let hub = AgentMeshHub::new();
+        let port = hub.start("127.0.0.1:0").await.expect("start hub");
+        let ws_url = format!("ws://127.0.0.1:{port}/ws");
+
+        let (mut rogue_ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+        let reg = AgentMeshEnvelope::NodeRegistration {
+            version: "1.0".to_string(),
+            correlation_id: "reg-rogue".to_string(),
+            from: "rogue-target".to_string(),
+            to: "hub".to_string(),
+            platform: "linux".to_string(),
+            hostname: "h".to_string(),
+            capabilities: Value::Null,
+            token: None,
+            timestamp: 1,
+        };
+        rogue_ws
+            .send(WsMessage::Text(reg.to_json_string().unwrap().into()))
+            .await
+            .unwrap();
+        let _ = rogue_ws.next().await;
+
+        let sender = AgentMeshClient::new(&ws_url, "chunk-sender", "macos");
+        sender.connect().await.unwrap();
+
+        let rogue_task = tokio::spawn(async move {
+            let msg = rogue_ws.next().await.unwrap().unwrap();
+            let env = AgentMeshEnvelope::from_json_str(msg.to_text().unwrap()).unwrap();
+            let corr = env.correlation_id().to_string();
+            // Single-chunk payload expects 0 chunk_received ACKs; keep sending bogus ones.
+            for _ in 0..20 {
+                let ack = AgentMeshEnvelope::new_delivery_ack(
+                    "rogue-target",
+                    "chunk-sender",
+                    corr.clone(),
+                    ACK_STATUS_CHUNK_RECEIVED,
+                );
+                if rogue_ws
+                    .send(WsMessage::Text(ack.to_json_string().unwrap().into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+
+        let res = tokio::time::timeout(
+            Duration::from_millis(500),
+            sender.send_data_payload_chunked_with_ack(
+                "rogue-target",
+                b"one-chunk",
+                1024,
+                Some(150),
+            ),
+        )
+        .await;
+        rogue_task.abort();
+
+        let inner = res.expect("excess chunk_received ACKs must not loop past timeout");
+        let err = inner.expect_err("excess chunk_received ACKs must be rejected");
+        assert!(
+            err.to_string().contains("unexpected") || err.to_string().contains("chunk"),
+            "{err}"
+        );
+
+        sender.close().await;
+        hub.stop().await;
     }
 }

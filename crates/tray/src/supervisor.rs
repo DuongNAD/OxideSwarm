@@ -8,7 +8,37 @@ use std::time::{Duration, Instant};
 use tokio::process::{Child, Command};
 
 #[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+use rusty_grid_core::capabilities::{
+    attach_suspended_process_to_kill_on_close_job, close_job_object, terminate_job_object,
+    WINDOWS_CREATE_NO_WINDOW, WINDOWS_CREATE_SUSPENDED,
+};
+
+/// Owns a Windows `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` handle bound to the supervised worker child.
+///
+/// Closing this handle (explicitly on stop, on supervisor drop, or by the Windows kernel when
+/// `oxideswarm-tray.exe` exits abnormally or is terminated via Task Manager) immediately ends the
+/// worker child and any grandchildren so no invisible orphan worker stays behind (`BUG-51`).
+#[cfg(windows)]
+struct WindowsChildJob(isize);
+
+#[cfg(windows)]
+impl WindowsChildJob {
+    fn attach(child: &Child) -> Option<Self> {
+        let handle = child.raw_handle()?;
+        attach_suspended_process_to_kill_on_close_job(handle).map(Self)
+    }
+
+    fn terminate(&self) {
+        terminate_job_object(self.0);
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsChildJob {
+    fn drop(&mut self) {
+        close_job_object(self.0);
+    }
+}
 
 /// Configuration for the supervised worker child process.
 #[derive(Debug, Clone)]
@@ -64,6 +94,8 @@ pub fn build_worker_args(config: &SupervisorConfig) -> Vec<String> {
 pub struct WorkerSupervisor {
     config: SupervisorConfig,
     child: Option<Child>,
+    #[cfg(windows)]
+    child_job: Option<WindowsChildJob>,
     started_at: Option<Instant>,
     consecutive_failures: u32,
     next_restart_at: Option<Instant>,
@@ -77,6 +109,8 @@ impl WorkerSupervisor {
         Self {
             config,
             child: None,
+            #[cfg(windows)]
+            child_job: None,
             started_at: None,
             consecutive_failures: 0,
             next_restart_at: None,
@@ -88,6 +122,12 @@ impl WorkerSupervisor {
     /// Returns whether the supervisor currently tracks an active child handle.
     pub fn has_child(&self) -> bool {
         self.child.is_some()
+    }
+
+    /// Returns whether a Windows kill-on-close Job Object is currently attached to the child.
+    #[cfg(windows)]
+    pub fn has_windows_job_object(&self) -> bool {
+        self.child_job.is_some()
     }
 
     /// Clears a user pause/stop request so the worker restarts cleanly.
@@ -121,6 +161,10 @@ impl WorkerSupervisor {
                 }
                 Ok(Some(status)) => {
                     self.child = None;
+                    #[cfg(windows)]
+                    {
+                        self.child_job = None;
+                    }
                     let ran_long_enough = self
                         .started_at
                         .map(|t| now.saturating_duration_since(t) >= self.config.stable_reset_after)
@@ -167,7 +211,7 @@ impl WorkerSupervisor {
             }
         }
 
-        match self.spawn_child() {
+        match self.spawn_and_attach_child() {
             Ok(child) => {
                 let pid = child.id().unwrap_or(0);
                 self.child = Some(child);
@@ -202,10 +246,27 @@ impl WorkerSupervisor {
         }
     }
 
-    fn spawn_child(&self) -> std::io::Result<Child> {
+    fn spawn_and_attach_child(&mut self) -> std::io::Result<Child> {
+        let child = self.spawn_child_inner()?;
+        #[cfg(windows)]
+        {
+            let job = WindowsChildJob::attach(&child);
+            if job.is_none() {
+                tracing::warn!(
+                    pid = child.id(),
+                    "could not attach supervised worker to Windows kill-on-close Job Object"
+                );
+            }
+            self.child_job = job;
+        }
+        Ok(child)
+    }
+
+    fn spawn_child_inner(&self) -> std::io::Result<Child> {
         let mut cmd = Command::new(&self.config.program);
         cmd.args(build_worker_args(&self.config));
         cmd.stdin(Stdio::null());
+        cmd.kill_on_drop(true);
 
         if let Some(log_path) = &self.config.log_file {
             if let Some(parent) = log_path.parent() {
@@ -239,8 +300,10 @@ impl WorkerSupervisor {
 
         #[cfg(windows)]
         {
-            // Never open a console window when launched from a GUI/logon tray session.
-            cmd.creation_flags(CREATE_NO_WINDOW);
+            // Never open a console window when launched from a GUI/logon tray session, and start
+            // suspended so the worker is atomically assigned to a kill-on-close Job Object before
+            // its main thread runs (`BUG-51`).
+            cmd.creation_flags(WINDOWS_CREATE_SUSPENDED | WINDOWS_CREATE_NO_WINDOW);
         }
 
         cmd.spawn()
@@ -251,10 +314,16 @@ impl WorkerSupervisor {
         self.stopped_by_user = true;
         self.next_restart_at = None;
         self.started_at = None;
+        #[cfg(windows)]
+        let job = self.child_job.take();
         let Some(mut child) = self.child.take() else {
             return;
         };
         let pid = child.id();
+        #[cfg(windows)]
+        if let Some(ref job) = job {
+            job.terminate();
+        }
         if let Err(err) = child.start_kill() {
             tracing::debug!(?pid, "worker child start_kill returned: {err}");
         }
@@ -269,6 +338,8 @@ impl WorkerSupervisor {
                 tracing::warn!(?pid, "timed out waiting for stopped worker child to exit");
             }
         }
+        #[cfg(windows)]
+        drop(job);
     }
 }
 
@@ -302,5 +373,97 @@ mod tests {
         cfg.prepend_worker_subcommand = false;
         cfg.args = vec!["--exact".into()];
         assert_eq!(build_worker_args(&cfg), vec!["--exact"]);
+    }
+
+    #[cfg(windows)]
+    fn pid_is_running_windows(pid: u32) -> bool {
+        let Ok(out) = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .output()
+        else {
+            return false;
+        };
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        stdout.contains(&format!("\"{pid}\""))
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_supervisor_drop_kills_child_without_orphaning() {
+        struct PidCleanup(u32);
+        impl Drop for PidCleanup {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/PID", &self.0.to_string(), "/F", "/T"])
+                    .output();
+            }
+        }
+
+        let mut cfg = SupervisorConfig::new(
+            PathBuf::from("ping.exe"),
+            vec!["-n".into(), "60".into(), "127.0.0.1".into()],
+        );
+        cfg.prepend_worker_subcommand = false;
+
+        let mut sup = WorkerSupervisor::new(cfg);
+        let phase = sup.step(Instant::now());
+        let pid = match phase {
+            SupervisorPhase::Running { pid, .. } if pid > 0 => pid,
+            other => panic!("expected running child, got {other:?}"),
+        };
+        let _cleanup = PidCleanup(pid);
+        assert!(
+            sup.has_windows_job_object(),
+            "BUG-51: Windows supervisor must attach a kill-on-close Job Object to the child"
+        );
+        assert!(
+            pid_is_running_windows(pid),
+            "spawned child pid {pid} should be running before supervisor drop"
+        );
+
+        // Simulate abnormal tray exit / panic drop where `stop_and_wait()` did not run.
+        drop(sup);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pid_is_running_windows(pid) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            !pid_is_running_windows(pid),
+            "BUG-51: supervised child pid {pid} stayed orphaned after supervisor dropped"
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_supervisor_stop_and_wait_clears_job_and_restarts_cleanly() {
+        let mut cfg = SupervisorConfig::new(
+            PathBuf::from("ping.exe"),
+            vec!["-n".into(), "60".into(), "127.0.0.1".into()],
+        );
+        cfg.prepend_worker_subcommand = false;
+
+        let mut sup = WorkerSupervisor::new(cfg);
+        let first_pid = match sup.step(Instant::now()) {
+            SupervisorPhase::Running { pid, .. } if pid > 0 => pid,
+            other => panic!("expected first running child, got {other:?}"),
+        };
+        assert!(sup.has_windows_job_object());
+
+        sup.stop_and_wait().await;
+        assert!(!sup.has_child());
+        assert!(!sup.has_windows_job_object());
+        assert!(!pid_is_running_windows(first_pid));
+
+        sup.start_if_stopped();
+        let second_pid = match sup.step(Instant::now()) {
+            SupervisorPhase::Running { pid, .. } if pid > 0 => pid,
+            other => panic!("expected restarted child, got {other:?}"),
+        };
+        assert_ne!(first_pid, second_pid);
+        assert!(sup.has_windows_job_object());
+        sup.stop_and_wait().await;
+        assert!(!sup.has_windows_job_object());
+        assert!(!pid_is_running_windows(second_pid));
     }
 }

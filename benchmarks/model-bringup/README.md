@@ -14,14 +14,15 @@ Spike R14 was numbered R11 on 2026-11-11. The record of that day carries the old
 | Session | Script | Status |
 |---|---|---|
 | 1. A small decision model on one machine | `laya_session1.py` | One record, 2026-11-11 |
-| 2. A generative model on a second machine, called from the first | | Planned |
+| 2. A generative model on a second machine, called from the first | | One record, 2026-12-05 ([2026-12-05-app1-two-machine-p2p-trial.md](2026-12-05-app1-two-machine-p2p-trial.md)) |
 | 3. Fetch, load and first token with `llama-server`, the method of R14 | | Planned |
 | 4. The push of weights through llama.cpp's RPC backend (R15) | | Planned |
 | 5. The RPC server behind a relay (R16) | | Planned |
 | 6. A model built from memory with `llama_model_init_from_user` (R17) | | Planned |
 | 7. A split model with the head on the stronger machine (R18) | | Planned |
-| 8. The concurrency knee of a model server on the GPU machine (R22) | None: commands only | One record, 2026-11-16 |
+| 8. The concurrency knee of a model server on the GPU machine (R22) | None: commands only | Two records: 2026-11-16 (below) and 2026-12-05 ([2026-12-05-app1-two-machine-p2p-trial.md](2026-12-05-app1-two-machine-p2p-trial.md)) |
 | 9. Mesh-LLM and Skippy code/docs reading (R21 Part 1; Part 2 owner) | None: primary-source reading | [One record, 2026-12-03](2026-12-03-r21-mesh-llm-part1.md) |
+| 10. Phase 6 (`0.6.0`) `APP-1` / two-machine `R22` operator protocol & `design 0067` codebase readiness audit | None: research note & protocol | [Note, 2026-12-04](2026-12-04-phase6-app1-and-0067-readiness.md) |
 
 ## Session 1: a small decision model on one machine
 

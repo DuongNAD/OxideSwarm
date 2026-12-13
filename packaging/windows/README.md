@@ -7,8 +7,9 @@ Production-grade deployment and automation tooling for running the **OxideSwarm*
 > (on the master: `~/.oxideswarm/cluster.secret`; copy it with `scp` or a USB stick, never chat/e-mail). The installer
 > refuses to continue without the secret unless you pass `-Insecure`. The service runs as a low-privilege virtual
 > account, **not SYSTEM**, because every task the master sends runs with the service's identity. See
-> [../../docs/SECURITY.md](../../docs/SECURITY.md). The scripts in this folder were written for Windows PowerShell 5.1
-> and have not been run by any automated test.
+> [../../docs/SECURITY.md](../../docs/SECURITY.md). The scripts in this folder target Windows PowerShell 5.1+:
+> `tests/test_launcher_scripts.py` runs automated non-elevated PowerShell 5.1 unit tests on
+> `install_windows_service.ps1`'s safety/ACL helpers, while full SCM registration still requires an elevated Windows host.
 
 ---
 
@@ -92,7 +93,7 @@ cargo build --release --bin rusty-grid --features gpu-wgpu
 ### Step 2: Install as a Windows Service
 Open an **Elevated (Administrator) PowerShell** terminal, navigate to `packaging\windows\`, and run:
 ```powershell
-.\install_windows_service.ps1 -Master "192.168.1.100:8088" -SecretFile "C:\path\to\cluster.secret" -WorkerBin ".\rusty-grid.exe"
+.\install_windows_service.ps1 -Master "<MASTER_IP>:8088" -SecretFile "C:\path\to\cluster.secret" -WorkerBin ".\rusty-grid.exe"
 ```
 For a master on another network (started with `--p2p`), save its ticket JSON to a file and use
 `-P2pTicketFile C:\path\ticket.txt` instead of `-Master` (or run `connect_remote.cmd` from the repository root, which does
@@ -140,6 +141,7 @@ To also purge all log files and data sandboxes:
 | `-ServiceMethod` | String | `NativeWrapper` | Service wrapping engine: `NativeWrapper` (zero external dependencies) or `WinSW`. |
 | `-ServiceName` | String | `OxideSwarmWorker` | Service name registered in SCM. |
 | `-DisplayName` | String | `OxideSwarm Distributed Grid Worker` | Human-readable service display name. |
+| `-Description` | String | `Automated background compute worker ...` | SCM service description text. |
 | `-WorkerName` | String | `""` (uses hostname) | Custom worker node identifier advertised to the grid. |
 | `-Cores` | Int32 | `0` (auto-detect) | Hardware core count override. |
 | `-RamMb` | Int64 | `0` (auto-detect) | Host RAM in Megabytes override. |

@@ -1,7 +1,7 @@
 # 0093: Benchmarks a newcomer can trust and compare
 
 Status: Draft
-Created: 2026-11-18    Updated: 2026-11-18
+Created: 2026-11-18    Updated: 2026-12-05
 
 ## Summary
 
@@ -232,7 +232,7 @@ names it.
 | ID | Item | Files | Done when | Status |
 |---|---|---|---|---|
 | BENCH-2 | The method and the sweep harness | `benchmarks/sweep/bench_sweep.py`, `benchmarks/sweep/workload_cpu.py`, `benchmarks/sweep/README.md`, `tests/test_bench_sweep.py`, `.github/workflows/ci.yml` (job `agent-bridge`) | The harness runs W1 locally and through a loopback cluster with `--quick --no-write`; the helper tests pass in CI on Linux, macOS and Windows | Implemented (pull request 314) |
-| BENCH-3 | Sweep scaling: the fastest machine alone, each machine through the grid, both | `benchmarks/sweep/results/` | Records for W1, and for W2 by Q90, with speedup and efficiency | Planned |
+| BENCH-3 | Sweep scaling: the fastest machine alone, each machine through the grid, both | `benchmarks/sweep/results/` | Records for W1, and for W2 by Q90, with speedup and efficiency | Partial (pull request 349) |
 | BENCH-4 | Offload against local work | `benchmarks/grid/bench_grid.py` (extend (c)) or `benchmarks/sweep/` | A record of the arms of D3, cold, warm and after one edit, with the Mac's CPU seconds | Planned |
 | BENCH-5 | Per-task overhead and the break-even task length on a LAN | `benchmarks/sweep/` | A LAN record with throughput and efficiency per task length for one and two workers, and the break-even length | Planned |
 | BENCH-6 | Two networks | `benchmarks/sweep/`, `doctor --json` | A record with the Mac on a hotspot and the worker on the home LAN, and the same-day LAN control | Planned |
@@ -264,3 +264,4 @@ names it.
   per-worker task counts, means, and medians (succeeded tasks only); local runs record per-level mean and
   median task process time, and a low-rate sampler watches for `cargo` and `rustc` processes during each run
   (Do step 1; steps 2 and 3 follow once recorded).
+- 2026-12-05: Synced the `BENCH-3` row in the Work items table from `Planned` to `Partial (pull request 349)` to match `docs/BACKLOG.md` and the 2026-11-18 Status log entry (`40fb53c1`). Record remains `Draft` while `Q90`–`Q92` remain open.

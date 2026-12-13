@@ -26,6 +26,11 @@ const MAX_CONCURRENT_CONTROL_CONNS: usize = 16;
 /// Timeout for reading one JSON-line request on an accepted control connection.
 const CONTROL_STREAM_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Maximum supported horizon for a timed pause (`1` year) to prevent `Instant` addition overflow
+/// across platforms (e.g. `i64` nanoseconds on macOS/Linux) when an IPC client supplies an extreme
+/// `until_epoch_ms` value.
+const MAX_PAUSE_DURATION: Duration = Duration::from_secs(365 * 24 * 3600);
+
 /// Default pause rejection prefix understood by D3 masters (as well as 0.4.x masters via
 /// `"rejected by worker"`).
 pub const PAUSE_REJECTION_PREFIX: &str = "Task rejected by worker: paused: ";
@@ -33,8 +38,12 @@ pub const PAUSE_REJECTION_PREFIX: &str = "Task rejected by worker: paused: ";
 /// Rejection error/stderr text emitted when `--no-gpu-tasks` is enabled on this worker.
 pub const NO_GPU_TASKS_REJECTION_MESSAGE: &str = "Task rejected by worker: no gpu tasks";
 
-/// Contributor-configurable worker limits (`design 0113` D1/D2).
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+fn default_keep_awake() -> bool {
+    true
+}
+
+/// Contributor-configurable worker limits (`design 0113` D1/D2, `design 0121` D5 `PWR-4`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WorkerLimitsConfig {
     #[serde(default)]
     pub local_max_cpu_pct: Option<u8>,
@@ -50,6 +59,25 @@ pub struct WorkerLimitsConfig {
     pub no_gpu_tasks: bool,
     #[serde(default)]
     pub hold_ends_tasks: bool,
+    /// Prevent idle system sleep while at least one task is running on mains power (`PWR-4`,
+    /// `Q115`, default `true`). Never holds on battery and never blocks lid-close or user sleep.
+    #[serde(default = "default_keep_awake")]
+    pub keep_awake: bool,
+}
+
+impl Default for WorkerLimitsConfig {
+    fn default() -> Self {
+        Self {
+            local_max_cpu_pct: None,
+            hours: None,
+            max_task_hours_per_day: None,
+            no_tasks_on_battery: None,
+            no_tasks_on_metered: None,
+            no_gpu_tasks: false,
+            hold_ends_tasks: false,
+            keep_awake: true,
+        }
+    }
 }
 
 impl WorkerLimitsConfig {
@@ -121,9 +149,12 @@ impl WorkerLimitsConfig {
             "hold_ends_tasks" => {
                 self.hold_ends_tasks = parse_bool_flag(val, "hold_ends_tasks")?;
             }
+            "keep_awake" => {
+                self.keep_awake = parse_bool_flag(val, "keep_awake")?;
+            }
             _ => {
                 return Err(format!(
-                    "unknown worker limit key '{key}' (expected one of: local_max_cpu_pct, hours, max_task_hours_per_day, no_tasks_on_battery, no_tasks_on_metered, no_gpu_tasks, hold_ends_tasks)"
+                    "unknown worker limit key '{key}' (expected one of: local_max_cpu_pct, hours, max_task_hours_per_day, no_tasks_on_battery, no_tasks_on_metered, no_gpu_tasks, hold_ends_tasks, keep_awake)"
                 ));
             }
         }
@@ -292,8 +323,9 @@ impl ControlEndpoint {
         }
         #[cfg(windows)]
         {
-            let _ = self;
-            Ok(())
+            match self {
+                ControlEndpoint::NamedPipe(name) => validate_windows_pipe_name(name),
+            }
         }
     }
 
@@ -461,7 +493,48 @@ pub(crate) fn default_unix_socket_path_with(
     Some(unix_socket_path_for_dir(&dir, worker_name))
 }
 
-/// Default Windows named pipe path (`\\.\pipe\oxideswarm-<user>-<worker-name>`).
+/// Maximum Windows named pipe name length in UTF-16 code units enforced by Win32 `CreateNamedPipeW`.
+#[cfg(windows)]
+pub const MAX_WINDOWS_PIPE_NAME_CHARS: usize = 256;
+
+/// Validates a Windows local named pipe endpoint (`\\.\pipe\<name>`, no control characters,
+/// non-empty pipe leaf, `<= 256` UTF-16 code units).
+#[cfg(windows)]
+pub fn validate_windows_pipe_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("Windows control pipe name cannot be empty".to_string());
+    }
+    if name.chars().any(char::is_control) {
+        return Err("Windows control pipe name cannot contain control characters".to_string());
+    }
+    const PREFIX: &str = r"\\.\pipe\";
+    let Some(head) = name.as_bytes().get(..PREFIX.len()) else {
+        return Err(format!(
+            "Windows control pipe name '{name}' must start with '{PREFIX}' and include a non-empty pipe name"
+        ));
+    };
+    if name.len() <= PREFIX.len() || !head.eq_ignore_ascii_case(PREFIX.as_bytes()) {
+        return Err(format!(
+            "Windows control pipe name '{name}' must start with '{PREFIX}' and include a non-empty pipe name"
+        ));
+    }
+    let leaf = &name[PREFIX.len()..];
+    if leaf.trim().is_empty() || leaf.contains('/') || leaf.contains('\\') {
+        return Err(format!(
+            "Windows control pipe leaf '{leaf}' cannot be empty or contain path separators"
+        ));
+    }
+    let utf16_len = name.encode_utf16().count();
+    if utf16_len > MAX_WINDOWS_PIPE_NAME_CHARS {
+        return Err(format!(
+            "Windows control pipe name '{name}' is {utf16_len} UTF-16 code units, exceeding the {MAX_WINDOWS_PIPE_NAME_CHARS} character Windows limit"
+        ));
+    }
+    Ok(())
+}
+
+/// Default Windows named pipe path (`\\.\pipe\oxideswarm-<user>-<worker-name>`), deterministically
+/// hashed if the sanitized name would exceed [`MAX_WINDOWS_PIPE_NAME_CHARS`].
 #[cfg(windows)]
 pub fn default_windows_pipe_name(worker_name: Option<&str>) -> String {
     let user = std::env::var("USERNAME")
@@ -472,11 +545,16 @@ pub fn default_windows_pipe_name(worker_name: Option<&str>) -> String {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("default");
-    format!(
+    let candidate = format!(
         r"\\.\pipe\oxideswarm-{}-{}",
         sanitize_endpoint_segment(&user),
         sanitize_endpoint_segment(worker)
-    )
+    );
+    if candidate.encode_utf16().count() <= MAX_WINDOWS_PIPE_NAME_CHARS {
+        return candidate;
+    }
+    let hash = rusty_grid_core::blob::BlobId::of(candidate.as_bytes()).to_hex();
+    format!(r"\\.\pipe\oxideswarm-{}", &hash[..32])
 }
 
 /// Stands for the unnamed worker's default endpoint (`control.sock`, or the `default` pipe) in the
@@ -606,6 +684,7 @@ pub fn discover_control_worker_name() -> Result<Option<String>, String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControlEvent {
     PauseHandBack { reason: String },
+    HoldAnnounce { reason: String },
     ResumeReconnect,
     LimitsUpdated,
 }
@@ -801,6 +880,30 @@ impl ControlHandle {
         }
     }
 
+    /// Returns the active manual pause or automatic hold reason, regardless of whether running
+    /// tasks are handed back (`BUG-44`).
+    pub fn active_pause_or_hold_reason(&self) -> Option<String> {
+        let _ = self.check_pause_expiry();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.paused {
+            Some(
+                inner
+                    .pause_reason
+                    .clone()
+                    .unwrap_or_else(|| "contributor paused worker".to_string()),
+            )
+        } else if inner.held {
+            Some(
+                inner
+                    .hold_reason
+                    .clone()
+                    .unwrap_or_else(|| "local contributor limit active".to_string()),
+            )
+        } else {
+            None
+        }
+    }
+
     /// Subscribes to pause/resume transitions for the active session loop.
     pub fn subscribe(&self) -> broadcast::Receiver<ControlEvent> {
         self.event_tx.subscribe()
@@ -961,16 +1064,19 @@ impl ControlHandle {
             if target_ms <= now_ms {
                 return Err("--until timestamp is already in the past".to_string());
             }
-            Some(tokio::time::Instant::now() + Duration::from_millis(target_ms - now_ms))
+            let delta = Duration::from_millis(target_ms - now_ms);
+            if delta > MAX_PAUSE_DURATION {
+                return Err("--until timestamp is too far in the future".to_string());
+            }
+            let deadline = tokio::time::Instant::now()
+                .checked_add(delta)
+                .ok_or_else(|| "--until timestamp is too far in the future".to_string())?;
+            Some(deadline)
         } else {
             None
         };
-        let why = reason
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("contributor paused worker")
-            .to_string();
+        let why = sanitize_single_line_opt(reason, 256)
+            .unwrap_or_else(|| "contributor paused worker".to_string());
         let snapshot = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.paused = true;
@@ -1018,6 +1124,7 @@ impl ControlHandle {
         hand_back_running: bool,
     ) {
         let mut trigger_handback = None;
+        let mut trigger_hold_announce = None;
         let mut trigger_resume = false;
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1027,27 +1134,23 @@ impl ControlHandle {
             inner.hold_hand_back_running = held && hand_back_running;
             inner.hold_reason = if held {
                 Some(
-                    reason
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("local contributor limit active")
-                        .to_string(),
+                    sanitize_single_line_opt(reason, 256)
+                        .unwrap_or_else(|| "local contributor limit active".to_string()),
                 )
             } else {
                 None
             };
             inner.hold_detail = if held {
-                detail
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
+                sanitize_single_line_opt(detail, 256)
             } else {
                 None
             };
-            if held && !inner.paused && inner.hold_hand_back_running && !was_hand_back {
-                trigger_handback = inner.hold_reason.clone();
+            if held && !inner.paused {
+                if inner.hold_hand_back_running && !was_hand_back {
+                    trigger_handback = inner.hold_reason.clone();
+                } else if !was_held {
+                    trigger_hold_announce = inner.hold_reason.clone();
+                }
             } else if !held && was_held && !inner.paused {
                 trigger_resume = true;
             }
@@ -1056,6 +1159,10 @@ impl ControlHandle {
             let _ = self
                 .event_tx
                 .send(ControlEvent::PauseHandBack { reason: why });
+        } else if let Some(why) = trigger_hold_announce {
+            let _ = self
+                .event_tx
+                .send(ControlEvent::HoldAnnounce { reason: why });
         } else if trigger_resume {
             let _ = self.event_tx.send(ControlEvent::ResumeReconnect);
         }
@@ -1684,13 +1791,16 @@ mod unix_ipc {
             .map_err(|e| format!("failed to serialize control request: {e}"))?;
         payload.push('\n');
         let (reader, mut writer) = tokio::io::split(stream);
-        writer
-            .write_all(payload.as_bytes())
+        tokio::time::timeout(
+            CONTROL_STREAM_IO_TIMEOUT,
+            writer.write_all(payload.as_bytes()),
+        )
+        .await
+        .map_err(|_| "timed out writing worker control request".to_string())?
+        .map_err(|e| format!("failed writing control request: {e}"))?;
+        tokio::time::timeout(CONTROL_STREAM_IO_TIMEOUT, writer.flush())
             .await
-            .map_err(|e| format!("failed writing control request: {e}"))?;
-        writer
-            .flush()
-            .await
+            .map_err(|_| "timed out flushing worker control request".to_string())?
             .map_err(|e| format!("failed flushing control request: {e}"))?;
 
         let mut limited = BufReader::new(tokio::io::AsyncReadExt::take(
@@ -1972,6 +2082,7 @@ mod windows_ipc {
         handle: Arc<ControlHandle>,
         mut shutdown_rx: watch::Receiver<bool>,
     ) -> Result<(), String> {
+        validate_windows_pipe_name(&pipe_name)?;
         let mut server = create_private_pipe_server(&pipe_name, true)?;
         info!(pipe = %pipe_name, "Worker local named-pipe control server listening");
         let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONTROL_CONNS));
@@ -2019,6 +2130,7 @@ mod windows_ipc {
         pipe_name: &str,
         req: &ControlRequest,
     ) -> Result<ControlResponse, String> {
+        validate_windows_pipe_name(pipe_name)?;
         let busy_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         let client = loop {
             match ClientOptions::new().open(pipe_name) {
@@ -2396,10 +2508,21 @@ mod tests {
             Some("running on battery power".into()),
             false,
         );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            ControlEvent::HoldAnnounce {
+                reason: "on battery".into()
+            }
+        );
         handle.mark_session_pause_rejection();
         let paused = handle.pause(None, Some("break".into())).unwrap();
         assert_eq!(paused.state, WorkerControlState::Paused);
-        let _ = rx.try_recv(); // PauseHandBack
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            ControlEvent::PauseHandBack {
+                reason: "break".into()
+            }
+        );
 
         // Manual resume while held keeps Held state and must not emit ResumeReconnect.
         let resumed = handle.resume();
@@ -2495,6 +2618,46 @@ mod tests {
             ControlResponse::Limits { limits, .. } => assert!(!limits.hold_ends_tasks),
             other => panic!("expected LimitsGet after setting false, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn limits_set_and_get_keep_awake_defaults_true_and_round_trips() {
+        let handle = test_handle(WorkerLimitsConfig::default(), None);
+
+        match handle.handle_request(ControlRequest::LimitsGet) {
+            ControlResponse::Limits { limits, .. } => assert!(limits.keep_awake),
+            other => panic!("expected LimitsGet response, got {other:?}"),
+        }
+
+        let set_false = handle.handle_request(ControlRequest::LimitsSet {
+            key: "keep-awake".into(),
+            value: "false".into(),
+        });
+        assert!(
+            matches!(set_false, ControlResponse::Ok { ref snapshot, .. } if !snapshot.limits.keep_awake),
+            "expected Ok setting keep-awake=false, got {set_false:?}"
+        );
+        match handle.handle_request(ControlRequest::LimitsGet) {
+            ControlResponse::Limits { limits, .. } => assert!(!limits.keep_awake),
+            other => panic!("expected LimitsGet after setting false, got {other:?}"),
+        }
+
+        let set_true = handle.handle_request(ControlRequest::LimitsSet {
+            key: "keep_awake".into(),
+            value: "true".into(),
+        });
+        assert!(
+            matches!(set_true, ControlResponse::Ok { ref snapshot, .. } if snapshot.limits.keep_awake),
+            "expected Ok setting keep_awake=true, got {set_true:?}"
+        );
+        match handle.handle_request(ControlRequest::LimitsGet) {
+            ControlResponse::Limits { limits, .. } => assert!(limits.keep_awake),
+            other => panic!("expected LimitsGet after setting true, got {other:?}"),
+        }
+
+        // Older persisted JSON missing `keep_awake` defaults to true (Q115).
+        let legacy: WorkerLimitsConfig = serde_json::from_str("{}").unwrap();
+        assert!(legacy.keep_awake);
     }
 
     #[cfg(unix)]
@@ -2749,14 +2912,23 @@ mod tests {
         let handle = test_handle(WorkerLimitsConfig::default(), None);
         let mut rx = handle.subscribe();
 
-        // 1. CPU hold starts (`hand_back_running = false`) -> no PauseHandBack event.
+        // 1. CPU hold starts (`hand_back_running = false`) -> emits `HoldAnnounce`, not `PauseHandBack`.
         handle.set_held_with_detail(
             true,
             Some("host cpu above limit".into()),
             Some("cpu high".into()),
             false,
         );
-        assert!(rx.try_recv().is_err());
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            ControlEvent::HoldAnnounce {
+                reason: "host cpu above limit".into()
+            }
+        );
+        assert_eq!(
+            handle.active_pause_or_hold_reason().as_deref(),
+            Some("host cpu above limit")
+        );
 
         // 2. While still held, reason transitions to battery with `--hold-ends-tasks` (`true`) ->
         //    MUST emit `ControlEvent::PauseHandBack`.
@@ -2783,12 +2955,18 @@ mod tests {
         assert!(rx.try_recv().is_err());
 
         // 4. Clearing hold emits ResumeReconnect, then holding with `hand_back_running = false`
-        //    and flipping `limits set hold_ends_tasks true` (`hand_back_running = true`) emits PauseHandBack.
+        //    emits `HoldAnnounce` and flipping `limits set hold_ends_tasks true` emits PauseHandBack.
         handle.set_held_with_detail(false, None, None, false);
         assert_eq!(rx.try_recv().unwrap(), ControlEvent::ResumeReconnect);
+        assert!(handle.active_pause_or_hold_reason().is_none());
 
         handle.set_held_with_detail(true, Some("on battery".into()), None, false);
-        assert!(rx.try_recv().is_err());
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            ControlEvent::HoldAnnounce {
+                reason: "on battery".into()
+            }
+        );
         handle.set_held_with_detail(true, Some("on battery".into()), None, true);
         assert_eq!(
             rx.try_recv().unwrap(),
@@ -3048,5 +3226,256 @@ mod tests {
                 & 0o777,
             0o700
         );
+    }
+
+    #[test]
+    fn pause_with_u64_max_until_returns_error_and_sanitizes_control_chars_in_reason() {
+        let handle = test_handle(WorkerLimitsConfig::default(), None);
+        let err = handle
+            .pause(Some(u64::MAX), Some("too far".into()))
+            .expect_err("u64::MAX until_epoch_ms must return Err instead of panicking");
+        assert!(
+            err.contains("future") || err.contains("range"),
+            "unexpected error: {err}"
+        );
+
+        let snap = handle
+            .pause(None, Some("line1\nline2\x1b[31mred".into()))
+            .expect("pause without until");
+        let reason = snap.reason.as_deref().unwrap_or("");
+        assert!(
+            !reason.chars().any(char::is_control),
+            "pause reason must not retain control chars: {reason:?}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_control_endpoint_validates_prefix_control_chars_and_length() {
+        for bad in [
+            "",
+            "not-a-pipe",
+            "ééééé",
+            r"\\.\pipe\",
+            "\\\\.\\pipe\\bad\0name",
+            "\\\\.\\pipe\\bad\nname",
+            &format!(r"\\.\pipe\{}", "a".repeat(300)),
+        ] {
+            assert!(
+                ControlEndpoint::NamedPipe(bad.to_string())
+                    .validate()
+                    .is_err(),
+                "invalid Windows pipe {bad:?} must be rejected"
+            );
+        }
+
+        assert!(
+            ControlEndpoint::NamedPipe(r"\\.\pipe\café".to_string())
+                .validate()
+                .is_ok(),
+            "valid non-ASCII leaf after ASCII prefix must be accepted"
+        );
+
+        let long_worker = "w".repeat(300);
+        let auto_pipe = default_windows_pipe_name(Some(&long_worker));
+        assert!(
+            auto_pipe.encode_utf16().count() <= 256,
+            "default_windows_pipe_name must stay <= 256 UTF-16 code units: len={}",
+            auto_pipe.encode_utf16().count()
+        );
+        assert!(ControlEndpoint::NamedPipe(auto_pipe).validate().is_ok());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_socket_path_len_exact_boundary_and_private_dir_and_fallback_chain_checks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Exact MAX_UNIX_SOCKET_PATH_BYTES must pass; +1 byte must fail (`>` vs `>=`).
+        let prefix = "/tmp/";
+        let exact = PathBuf::from(format!(
+            "{prefix}{}",
+            "a".repeat(MAX_UNIX_SOCKET_PATH_BYTES - prefix.len())
+        ));
+        assert_eq!(unix_path_byte_len(&exact), MAX_UNIX_SOCKET_PATH_BYTES);
+        assert!(
+            validate_unix_socket_path_len(&exact).is_ok(),
+            "exact MAX_UNIX_SOCKET_PATH_BYTES must be accepted"
+        );
+        let too_long = PathBuf::from(format!("{}b", exact.display()));
+        assert_eq!(
+            unix_path_byte_len(&too_long),
+            MAX_UNIX_SOCKET_PATH_BYTES + 1
+        );
+        assert!(validate_unix_socket_path_len(&too_long).is_err());
+
+        let uid = unix_ipc::current_process_uid().await.unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+
+        // Existing custom 0700 directory must pass `ensure_private_socket_dir` (`& 0o777` and
+        // `& 0o077` bitmask checks must not turn into `|` or `^`).
+        let custom_dir = tmp.path().join("custom-0700");
+        std::fs::create_dir(&custom_dir).unwrap();
+        std::fs::set_permissions(&custom_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        unix_ipc::ensure_private_socket_dir(&custom_dir, uid)
+            .expect("existing 0700 custom dir must be accepted");
+
+        // Non-AlreadyExists create failure in `ensure_private_fallback_dir` (read-only 0500 parent)
+        // must fail at create rather than falling through as AlreadyExists.
+        if uid != 0 {
+            let ro_parent = tmp.path().join("ro-parent");
+            std::fs::create_dir(&ro_parent).unwrap();
+            std::fs::set_permissions(&ro_parent, std::fs::Permissions::from_mode(0o500)).unwrap();
+            let err =
+                unix_ipc::ensure_private_fallback_dir(&ro_parent.join("child"), uid).unwrap_err();
+            std::fs::set_permissions(&ro_parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(
+                err.contains("failed to create control socket fallback directory"),
+                "expected create failure error, got: {err}"
+            );
+        }
+
+        // `verify_existing_private_fallback_chain` must accept the fallback root itself and
+        // reject a missing child directory under it (`!=` must not become `==`, nor return Ok(())).
+        let fallback_root = unix_fallback_root_for_uid(uid);
+        unix_ipc::ensure_private_fallback_dir(&fallback_root, uid).unwrap();
+        unix_ipc::verify_existing_private_fallback_chain(&fallback_root, uid)
+            .expect("valid fallback_root must pass chain check");
+        let missing_child = fallback_root.join(format!("ox-missing-{}", uuid::Uuid::new_v4()));
+        let err_missing =
+            unix_ipc::verify_existing_private_fallback_chain(&missing_child, uid).unwrap_err();
+        assert!(
+            err_missing.contains("cannot stat control socket fallback directory"),
+            "expected missing fallback child error, got: {err_missing}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_server_file_vs_stale_socket_and_client_fallback_and_response_size_bounds() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        let uid = unix_ipc::current_process_uid().await.unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir_0700 = tmp.path().join("d700");
+        std::fs::create_dir(&dir_0700).unwrap();
+        std::fs::set_permissions(&dir_0700, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // 1. Existing regular file at socket path must be refused by `run_unix_server`.
+        let reg_file = dir_0700.join("not-a-sock.sock");
+        std::fs::write(&reg_file, b"plain-file").unwrap();
+        let (_, rx1) = watch::channel(false);
+        let err_reg = unix_ipc::run_unix_server(
+            reg_file.clone(),
+            test_handle(WorkerLimitsConfig::default(), None),
+            rx1,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_reg.contains("exists and is not a socket"),
+            "expected non-socket refusal, got: {err_reg}"
+        );
+
+        // 2. Stale Unix socket must be unlinked and replaced cleanly (`!is_socket()` must not invert).
+        let stale_sock = dir_0700.join("stale.sock");
+        {
+            let _bound = std::os::unix::net::UnixListener::bind(&stale_sock).unwrap();
+        }
+        assert!(stale_sock.exists());
+        let (tx2, rx2) = watch::channel(false);
+        let srv_path = stale_sock.clone();
+        let srv = tokio::spawn(async move {
+            unix_ipc::run_unix_server(
+                srv_path,
+                test_handle(WorkerLimitsConfig::default(), None),
+                rx2,
+            )
+            .await
+        });
+        let mut status_ok = false;
+        for _ in 0..50 {
+            if let Ok(ControlResponse::Status { .. }) =
+                unix_ipc::send_unix_request(&stale_sock, &ControlRequest::Status).await
+            {
+                status_ok = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            status_ok,
+            "server must replace stale socket and serve Status"
+        );
+        let _ = tx2.send(true);
+        srv.await.unwrap().unwrap();
+
+        // 3. Client fallback chain check must fire for paths nested under `/tmp/oxs-<uid>/<child>/`,
+        //    and must NOT treat a custom 0755 directory as a fallback dir (`||` and `==` checks).
+        let fallback_root = unix_fallback_root_for_uid(uid);
+        unix_ipc::ensure_private_fallback_dir(&fallback_root, uid).unwrap();
+        let missing_fb_sock = fallback_root
+            .join(format!("ox-missing-{}", uuid::Uuid::new_v4()))
+            .join("ctl.sock");
+        let err_fb = unix_ipc::send_unix_request(&missing_fb_sock, &ControlRequest::Status)
+            .await
+            .unwrap_err();
+        assert!(
+            err_fb.contains("cannot stat control socket fallback directory"),
+            "expected fallback chain error, got: {err_fb}"
+        );
+
+        // 4. Mock server in a 0755 dir tests both non-fallback dir acceptance AND exact
+        //    MAX_CONTROL_LINE_BYTES vs MAX_CONTROL_LINE_BYTES + 1 response cap enforcement.
+        let dir_0755 = tmp.path().join("d755");
+        std::fs::create_dir(&dir_0755).unwrap();
+        std::fs::set_permissions(&dir_0755, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mock_sock = dir_0755.join("mock.sock");
+        let listener = UnixListener::bind(&mock_sock).unwrap();
+
+        let base_len = serde_json::to_string(&ControlResponse::Error {
+            message: String::new(),
+        })
+        .unwrap()
+        .len()
+            + 1;
+        let exact_line = format!(
+            "{}\n",
+            serde_json::to_string(&ControlResponse::Error {
+                message: "x".repeat(MAX_CONTROL_LINE_BYTES - base_len),
+            })
+            .unwrap()
+        );
+        assert_eq!(exact_line.len(), MAX_CONTROL_LINE_BYTES);
+        let oversize_line = format!("{}\n", "a".repeat(MAX_CONTROL_LINE_BYTES + 1));
+
+        let exact_clone = exact_line.clone();
+        let mock_srv = tokio::spawn(async move {
+            for response_bytes in [exact_clone.into_bytes(), oversize_line.into_bytes()] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (r, mut w) = stream.into_split();
+                let mut br = BufReader::new(r);
+                let mut req_line = String::new();
+                let _ = br.read_line(&mut req_line).await.unwrap();
+                w.write_all(&response_bytes).await.unwrap();
+                w.flush().await.unwrap();
+            }
+        });
+
+        let ok_resp = unix_ipc::send_unix_request(&mock_sock, &ControlRequest::Status)
+            .await
+            .expect("exact MAX_CONTROL_LINE_BYTES response in custom 0755 dir must succeed");
+        assert!(matches!(ok_resp, ControlResponse::Error { .. }));
+
+        let err_oversize = unix_ipc::send_unix_request(&mock_sock, &ControlRequest::Status)
+            .await
+            .unwrap_err();
+        assert!(
+            err_oversize.contains("exceeded size limit"),
+            "expected response size limit error, got: {err_oversize}"
+        );
+        mock_srv.await.unwrap();
     }
 }

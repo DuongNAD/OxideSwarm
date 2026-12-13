@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [master]
+    branches: [master, 'release/*']
   pull_request:
   # Weekly run so that RustSec advisories published against an unchanged Cargo.lock still show up
   # and the ignored live Iroh DERP relay P2P tests run against the public relay network.
@@ -42,6 +42,8 @@ jobs:
       docs_only: ${{ steps.detect.outputs.docs_only }}
       os_all: ${{ steps.detect.outputs.os_all }}
       os_unix: ${{ steps.detect.outputs.os_unix }}
+      os_workspace: ${{ steps.detect.outputs.os_workspace }}
+      macos_tier: ${{ steps.detect.outputs.macos_tier }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -82,7 +84,9 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/master' }}
           cache-on-failure: true
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo clippy --workspace --all-targets --features 3d --locked -- -D warnings
+      - name: clippy (--features 3d)
+        if: matrix.os != 'macos-latest' || needs.changes.outputs.macos_tier == 'full'
+        run: cargo clippy --workspace --all-targets --features 3d --locked -- -D warnings
       - run: cargo clippy --workspace --all-targets --features otel --locked -- -D warnings
       - name: Rust source file size check (production part at most 3,000 lines, design 0080)
         if: matrix.os == 'ubuntu-latest'
@@ -110,7 +114,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJson(needs.changes.outputs.os_all) }}
+        # CI-3 (design 0120): Linux + Windows on PRs; full three-OS matrix (including macOS) on
+        # master, release/*, and workflow_dispatch.
+        os: ${{ fromJson(needs.changes.outputs.os_workspace) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
@@ -145,9 +151,11 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/master' }}
           cache-on-failure: true
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: matrix.os != 'macos-latest' || needs.changes.outputs.macos_tier == 'full'
         with:
           python-version: '3.12'
-      - run: python -m pip install --disable-pip-version-check websockets
+      - if: matrix.os != 'macos-latest' || needs.changes.outputs.macos_tier == 'full'
+        run: python -m pip install --disable-pip-version-check websockets
       - name: verify wire_layout.txt version bump against baseline
         env:
           WIRE_LAYOUT_BASELINE_REF: refs/remotes/ci/wire-layout-base
@@ -155,6 +163,9 @@ jobs:
           git fetch --no-tags --depth=1 origin "+${{ (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000' && github.event.before) || github.base_ref || 'master' }}:refs/remotes/ci/wire-layout-base"
           cargo test -p rusty_grid_core --lib wire_layout_tests::wire_layout_file_bumps_version_when_body_differs_from_origin_master --locked -- --exact
       - run: cargo test --workspace --lib --locked
+      - name: macOS Seatbelt isolation tests (CI-3 PR reduced tier)
+        if: matrix.os == 'macos-latest' && needs.changes.outputs.macos_tier == 'pr-reduced'
+        run: cargo test -p rusty_grid_worker --test test_feat3_os_isolation --locked
       - name: run 3d feature unit and integration tests
         if: matrix.os == 'ubuntu-latest'
         run: |
@@ -169,16 +180,19 @@ jobs:
           cargo test -p rusty_grid_cli --lib --features otel --locked
           cargo test -p rusty_grid_master --test observability_metrics_otel_test --features otel,test-hooks --locked
       - name: run agent mesh integration tests
+        if: matrix.os != 'macos-latest' || needs.changes.outputs.macos_tier == 'full'
         run: cargo test -p agent_mesh --test test_sec6_mesh_sandbox --locked
       - name: build agent mesh hub binary for Python interop suites
+        if: matrix.os != 'macos-latest' || needs.changes.outputs.macos_tier == 'full'
         run: cargo build -p agent_mesh --locked
       - name: run Rust hub + Python agent interop suites
+        if: matrix.os != 'macos-latest' || needs.changes.outputs.macos_tier == 'full'
         run: python tests/test_agent_mesh_rust_hub_cross_interop.py
       - name: build CLI and agent mesh binaries for Wave 2 E2E tests
-        if: matrix.os != 'windows-latest'
+        if: matrix.os == 'ubuntu-latest' || (matrix.os == 'macos-latest' && needs.changes.outputs.macos_tier == 'full')
         run: cargo build -p rusty_grid_cli -p agent_mesh --locked
       - name: run Wave 2 E2E tests
-        if: matrix.os != 'windows-latest'
+        if: matrix.os == 'ubuntu-latest' || (matrix.os == 'macos-latest' && needs.changes.outputs.macos_tier == 'full')
         shell: bash
         run: |
           set -euo pipefail
@@ -195,12 +209,12 @@ jobs:
             RUSTY_GRID_NO_BATTERY=1 OXIDESWARM_PROFILE=debug \
             python3 -m unittest tests/test_wave2_e2e.py -v
       - name: build CLI (--features 3d) and agent mesh binaries for Wave 3 E2E tests
-        if: matrix.os != 'windows-latest'
+        if: matrix.os == 'ubuntu-latest' || (matrix.os == 'macos-latest' && needs.changes.outputs.macos_tier == 'full')
         run: |
           cargo build -p rusty_grid_cli --bin oxideswarm --features 3d --locked
           cargo build -p agent_mesh --bin agent-mesh --locked
       - name: run Wave 3 E2E tests
-        if: matrix.os != 'windows-latest'
+        if: matrix.os == 'ubuntu-latest' || (matrix.os == 'macos-latest' && needs.changes.outputs.macos_tier == 'full')
         shell: bash
         run: |
           set -euo pipefail
@@ -222,13 +236,16 @@ jobs:
     # Full Cargo workspace test suite (`tests/` and `crates/*/tests/` included).
     # Tests bind 127.0.0.1:0 and give child processes a temporary HOME, so they need no fixed ports
     # and never touch the runner's ~/.oxideswarm.
+    # CI-3 (design 0120): runs on Linux + Windows for pull requests (while macOS runs `--lib` plus
+    # Seatbelt `test_feat3_os_isolation`, `sec5-hardened-runner`, and launcher scripts), and runs
+    # the full three-OS matrix (including macOS) on master, release/*, and workflow_dispatch.
     name: workspace tests (${{ matrix.os }})
     needs: changes
     if: github.event_name != 'schedule'
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJson(needs.changes.outputs.os_all) }}
+        os: ${{ fromJson(needs.changes.outputs.os_workspace) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     env:
@@ -322,7 +339,9 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/master' }}
           cache-on-failure: true
       - run: cargo test -p rusty_grid_worker --test test_sec5_hardened_runner --locked
-      - run: cargo test -p rusty_grid_worker --test test_sec5_hardened_runner --features 3d --locked
+      - name: sec5 hardened runner (--features 3d)
+        if: matrix.os != 'macos-latest' || needs.changes.outputs.macos_tier == 'full'
+        run: cargo test -p rusty_grid_worker --test test_sec5_hardened_runner --features 3d --locked
 
   launcher-scripts:
     name: launcher scripts (ubuntu-latest)
