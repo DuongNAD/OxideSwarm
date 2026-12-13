@@ -13,6 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The minimum supported Rust version is now `1.96` (was `1.91`; Q119). Every CI job already built with `1.96.0`, and none checked `1.91`.
 
 ### Fixed
+- Process checkpoint graceful-shutdown E2E test (`crates/worker/tests/test_feat5_process_checkpoints.rs`, `TEST-119`): wrapped the post-drain `master.get_checkpoint(&task_id)` assertion in `wait_for(...)` (matching all four other checkpoint assertions in the same file) so the test waits for Master's async socket reader to apply the flushed `OXCP1` checkpoint frame after Worker 1's handle exits instead of racing TCP delivery.
 - Windows AppContainer ACL manifest concurrent revocation (`crates/worker/src/isolation/windows/toolchain.rs`, `windows/revoke-isolation-acls.ps1`, `BUG-57`): `revoke_oxideswarm_toolchain_acls` and `windows/revoke-isolation-acls.ps1` now open `windows_acl_grants.txt` directly (returning empty on `NotFound` without TOCTOU `exists()` / `Test-Path`) and read under a shared OS lock (`File::lock_shared()` / `LockFileEx` with `FileShare.ReadWrite | FileShare.Delete`), coordinating cleanly with `record_acl_grant` / `record_sddl_restore`'s mandatory Windows `File::lock()` (`BUG-47`) instead of failing with `ERROR_SHARING_VIOLATION` / `ERROR_LOCK_VIOLATION` (`code 32`/`33`).
 
 ## [0.4.9] - 2026-12-08
