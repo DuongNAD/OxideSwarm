@@ -11,6 +11,7 @@ pub mod capabilities;
 pub mod cluster_auth;
 pub mod discovery;
 pub mod error;
+pub mod fs_safety;
 pub mod mapreduce;
 pub mod mode;
 // LV-4: zeroize::ZeroizeOnDrop FFI buffer cleanup / secret keypair guard tests and Unix FFI helpers.
@@ -238,7 +239,7 @@ mod tests {
     }
 
     #[test]
-    fn workspace_and_all_crates_inherit_msrv_1_91() {
+    fn workspace_and_all_crates_inherit_msrv_1_96() {
         let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .and_then(Path::parent)
@@ -248,8 +249,8 @@ mod tests {
         assert!(
             root_toml
                 .lines()
-                .any(|l| l.trim() == r#"rust-version = "1.91""#),
-            "workspace Cargo.toml must declare rust-version = \"1.91\""
+                .any(|l| l.trim() == r#"rust-version = "1.96""#),
+            "workspace Cargo.toml must declare rust-version = \"1.96\""
         );
 
         let crates_dir = workspace_root.join("crates");

@@ -8,6 +8,11 @@ To check that a release archive is intact and was built by this repository's wor
 compare it with `SHA256SUMS` and run `gh attestation verify <ARCHIVE> --repo DuongNAD/OxideSwarm`
 ([reference, Install](reference.md#install)).
 
+No independent security review of OxideSwarm has been published. The cluster handshake, the record layer and
+the task isolation rest on the project's own tests, fuzz targets and design records; libraries such as `snow`
+may have been reviewed, but the way this project combines them has not (LV-6, Q34,
+[design 0088](design/0088-evaluation-of-2026-11-17-and-what-finished-means.md)).
+
 ## 1. In one paragraph
 
 A master hands arbitrary commands (shell scripts, programs, compile jobs) to workers, and workers run them
