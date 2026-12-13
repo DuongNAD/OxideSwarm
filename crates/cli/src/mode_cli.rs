@@ -461,7 +461,7 @@ pub(super) fn write_safe_workspace_file(
         ));
     };
 
-    if let Ok(root_meta) = fs::symlink_metadata(root) {
+    if let Ok(root_meta) = rusty_grid_core::fs_safety::symlink_metadata_no_trailing_sep(root) {
         if is_link_or_reparse(&root_meta) || !root_meta.is_dir() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -904,5 +904,39 @@ test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
             read_menu_choice(&mut line_reader, &mut out, "Choice: "),
             Some("2".to_string())
         );
+    }
+
+    #[test]
+    fn bug80_write_safe_workspace_file_refuses_trailing_separator_linked_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let linked = dir.path().join("ws_link");
+        let created = {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&outside, &linked).is_ok()
+            }
+            #[cfg(windows)]
+            {
+                let status = std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(&linked)
+                    .arg(&outside)
+                    .status();
+                matches!(status, Ok(s) if s.success())
+            }
+        };
+        if created {
+            let with_sep =
+                PathBuf::from(format!("{}{}", linked.display(), std::path::MAIN_SEPARATOR));
+            let err =
+                write_safe_workspace_file(&with_sep, Path::new("out.txt"), b"nope").unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "got: {err}");
+            assert!(
+                !outside.join("out.txt").exists(),
+                "must not write through trailing-separator linked workspace root"
+            );
+        }
     }
 }

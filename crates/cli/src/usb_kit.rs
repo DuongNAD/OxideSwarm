@@ -811,7 +811,7 @@ fn ensure_no_reparse_in_tree_depth(dir: &Path, depth: usize) -> GridResult<()> {
             dir.display()
         )));
     }
-    let meta = fs::symlink_metadata(dir)?;
+    let meta = rusty_grid_core::fs_safety::symlink_metadata_no_trailing_sep(dir)?;
     if is_symlink_or_reparse(&meta) {
         return Err(GridError::Config(format!(
             "refusing symbolic link or reparse point at '{}'",
@@ -844,12 +844,13 @@ struct KitDestinationPlan {
 }
 
 fn validate_kit_destination(dest: &Path, replace: bool) -> GridResult<KitDestinationPlan> {
-    let dest_meta = fs::symlink_metadata(dest).map_err(|e| {
-        GridError::Config(format!(
-            "destination '{}' is not accessible: {e}",
-            dest.display()
-        ))
-    })?;
+    let dest_meta =
+        rusty_grid_core::fs_safety::symlink_metadata_no_trailing_sep(dest).map_err(|e| {
+            GridError::Config(format!(
+                "destination '{}' is not accessible: {e}",
+                dest.display()
+            ))
+        })?;
     if is_symlink_or_reparse(&dest_meta) {
         return Err(GridError::Config(format!(
             "refusing destination '{}': path is a symbolic link or reparse point",
@@ -1270,7 +1271,8 @@ async fn prepare_verified_archives(
     let required = archive_filenames(release, args.gpu);
 
     if let Some(ref archives_dir) = args.archives {
-        let dir_meta = fs::symlink_metadata(archives_dir).map_err(|e| {
+        let dir_meta = rusty_grid_core::fs_safety::symlink_metadata_no_trailing_sep(archives_dir)
+            .map_err(|e| {
             GridError::Config(format!(
                 "cannot inspect --archives folder '{}': {e}",
                 archives_dir.display()
@@ -2469,6 +2471,48 @@ mod tests {
                     "non-NotFound stat error must return GridError::Io, got {res:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn bug80_validate_kit_destination_refuses_trailing_separator_linked_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real_usb");
+        fs::create_dir(&target).unwrap();
+        let linked = dir.path().join("usb_link");
+        let created = {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&target, &linked).is_ok()
+            }
+            #[cfg(windows)]
+            {
+                let status = std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(&linked)
+                    .arg(&target)
+                    .status();
+                matches!(status, Ok(s) if s.success())
+            }
+        };
+        if created {
+            let with_sep =
+                PathBuf::from(format!("{}{}", linked.display(), std::path::MAIN_SEPARATOR));
+            let err = validate_kit_destination(&with_sep, false)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("symbolic link") || err.contains("reparse"),
+                "trailing-separator linked destination must be refused, got: {err}"
+            );
+            let with_dot = linked.join(".");
+            let err_dot = validate_kit_destination(&with_dot, false)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err_dot.contains("symbolic link") || err_dot.contains("reparse"),
+                "trailing-dot linked destination must be refused, got: {err_dot}"
+            );
         }
     }
 }
