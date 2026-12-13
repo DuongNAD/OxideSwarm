@@ -126,20 +126,7 @@ pub fn evaluate(measured: &[(String, usize)], allowlist: &BTreeMap<String, usize
     report
 }
 
-fn is_link_or_reparse(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
-    }
-    false
-}
+use rusty_grid_core::fs_safety::is_link_or_reparse;
 
 fn read_bounded_utf8(path: &Path, max_bytes: u64) -> io::Result<String> {
     let meta = fs::symlink_metadata(path)?;
