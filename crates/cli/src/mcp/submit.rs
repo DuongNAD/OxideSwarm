@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
+use rusty_grid_core::fs_safety::is_link_or_reparse;
 use rusty_grid_core::placement::{IsolationLevel, Placement, REQUIRE_PREFIX};
 use rusty_grid_core::protocol::{ClientMessage, ClientResponse};
 use rusty_grid_core::task::{Task, TaskRequirements, TaskSpec};
@@ -132,22 +133,6 @@ async fn upload_blobs_bounded(
                 };
             }
         }
-    }
-}
-
-fn is_link_or_reparse(meta: &std::fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-    }
-    #[cfg(not(windows))]
-    {
-        false
     }
 }
 
