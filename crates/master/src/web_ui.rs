@@ -1386,7 +1386,7 @@ pub struct DiscoveryProbeQuery {
 }
 
 fn hex_decode(text: &str) -> Option<Vec<u8>> {
-    if !text.len().is_multiple_of(2) {
+    if !text.len().is_multiple_of(2) || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     (0..text.len())
@@ -2164,5 +2164,110 @@ mod tests {
             StatusCode::PAYLOAD_TOO_LARGE,
             "a task larger than max_active_bytes can never fit and must return 413"
         );
+    }
+
+    #[tokio::test]
+    async fn bug58_discovery_probe_non_ascii_and_plus_sign_nonces_never_panic() {
+        let state = test_state();
+        for bad_nonce in [
+            "🦀🦀🦀🦀🦀🦀🦀🦀".to_string(), // 32 UTF-8 bytes (8 x 4-byte chars) -> slices mid-char if byte-indexed
+            "é".repeat(16),                 // 32 UTF-8 bytes (16 x 2-byte chars)
+            "+a".repeat(16),                // 32 ASCII bytes with '+' sign prefix
+            "a€a".to_string() + &"0".repeat(27), // 32 UTF-8 bytes with 3-byte char straddling index 2
+        ] {
+            assert_eq!(bad_nonce.len(), 32);
+            let res = api_discovery_probe(
+                State(state.clone()),
+                Query(DiscoveryProbeQuery {
+                    nonce: Some(bad_nonce.clone()),
+                }),
+            )
+            .await;
+            let (status, _) = res.expect_err("malformed nonce must return 400");
+            assert_eq!(status, StatusCode::BAD_REQUEST, "nonce={bad_nonce:?}");
+        }
+
+        let valid = api_discovery_probe(
+            State(state),
+            Query(DiscoveryProbeQuery {
+                nonce: Some("0123456789abcdef0123456789abcdef".to_string()),
+            }),
+        )
+        .await;
+        assert!(valid.is_ok(), "valid 32-char hex nonce must succeed");
+    }
+}
+
+/// Fuzzing hooks for `fuzz/fuzz_targets/dashboard_json.rs` (`E4` / `MA4`).
+/// Compiled only when the `fuzzing` feature is enabled.
+#[cfg(feature = "fuzzing")]
+pub mod fuzzing {
+    use super::*;
+    use axum::http::{HeaderMap, HeaderName, HeaderValue, Method};
+
+    /// Parses a `POST /api/tasks` JSON payload, validates it into a `Task`, and runs `Task::validate`.
+    pub fn parse_submit_task_payload(bytes: &[u8]) -> Result<Task, String> {
+        let payload: SubmitTaskPayload =
+            serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        let task = payload.into_task()?;
+        task.validate()?;
+        Ok(task)
+    }
+
+    /// Parses a `POST /api/modes/run` JSON payload.
+    pub fn parse_run_mode_payload(bytes: &[u8]) -> Result<RunModePayload, String> {
+        serde_json::from_slice(bytes).map_err(|e| e.to_string())
+    }
+
+    /// Exercises `api_discovery_probe`'s nonce length + `hex_decode` parser.
+    pub fn parse_discovery_probe_nonce(nonce: &str) -> Option<[u8; 16]> {
+        if nonce.len() != rusty_grid_core::discovery::DISCOVERY_PROBE_NONCE_LEN * 2 {
+            return None;
+        }
+        let decoded = hex_decode(nonce)?;
+        decoded.try_into().ok()
+    }
+
+    /// Exercises the `/ws` WebSocket client text action parser.
+    pub fn parse_ws_client_action(text: &str) -> bool {
+        serde_json::from_str::<serde_json::Value>(text)
+            .ok()
+            .and_then(|val| {
+                val.get("action")
+                    .and_then(|a| a.as_str())
+                    .map(|a| a == "snapshot")
+            })
+            .unwrap_or(false)
+    }
+
+    /// Exercises member-management REST JSON DTOs and pairing/fingerprint validators.
+    pub fn parse_member_payloads(bytes: &[u8]) {
+        members::fuzzing::fuzz_member_parsers(bytes);
+    }
+
+    /// Exercises dashboard auth header/query extraction and RBAC route scope classification.
+    pub fn fuzz_auth_and_routes(
+        header_name: &str,
+        header_val: &str,
+        query: Option<&str>,
+        method_idx: u8,
+        path: &str,
+    ) {
+        let mut headers = HeaderMap::new();
+        if let (Ok(name), Ok(val)) = (
+            HeaderName::from_bytes(header_name.as_bytes()),
+            HeaderValue::from_str(header_val),
+        ) {
+            headers.insert(name, val);
+        }
+        let _ = crate::auth::extract_credential(&headers, query);
+        let method = match method_idx % 5 {
+            0 => Method::GET,
+            1 => Method::POST,
+            2 => Method::DELETE,
+            3 => Method::PUT,
+            _ => Method::OPTIONS,
+        };
+        let _ = crate::auth::route_required_scope(&method, path);
     }
 }
