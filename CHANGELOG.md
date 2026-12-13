@@ -6,6 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- MCP tool annotations: every `oxideswarm mcp` tool now lists a `title` and the `readOnlyHint`, `destructiveHint`, `idempotentHint` and `openWorldHint` hints in `tools/list`, so clients can tell read-only tools from those that run commands or delete lease refs (metadata only, no wire change; [reference](docs/reference.md)).
 - macOS and Linux worker keep-awake while working and power-source probes (`PWR-4`, [design 0121](docs/design/0121-worker-sleep-resilience.md) D5, `Q115`, no wire change): wired `MacOsKeepAwakeBackend` (`IOPMAssertionCreateWithName(PreventUserIdleSystemSleep)`, never blocking lid-close or user sleep) + in-process IOKit `IOPSGetProvidingPowerSourceType` probe (`crates/worker/src/power/macos.rs`) and `LinuxLogindKeepAwakeBackend` (`systemd-logind` `Inhibit("idle", ..., "block")` over D-Bus Unix socket) + `/sys/class/power_supply` classifier ignoring peripheral `scope=Device` batteries and unused USB-C controllers (`crates/worker/src/power/linux.rs`) into `KeepAwakeController::system()` and `SystemPowerSourceProbe`.
 
 ### Changed
@@ -13,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 - Agent bridge `send` peer freshness check (`scripts/agent_bridge.py`, `BUG-56`): `describe_peer_freshness` now reads the newer `updated_at_utc` across `nodes/<peer>_state.json` (watcher heartbeat) and `nodes/<peer>_activity.json` (agent activity), printing `[INFO]` with both ages when the agent is active without a live watcher hook and emitting `[WARN]` only when neither file exists or both are older than `PEER_STALE_MINUTES`.
+- Windows AppContainer ACL manifest concurrent revocation (`crates/worker/src/isolation/windows/toolchain.rs`, `windows/revoke-isolation-acls.ps1`, `BUG-57`): `revoke_oxideswarm_toolchain_acls` and `windows/revoke-isolation-acls.ps1` now open `windows_acl_grants.txt` directly (returning empty on `NotFound` without TOCTOU `exists()` / `Test-Path`) and read under a shared OS lock (`File::lock_shared()` / `LockFileEx` with `FileShare.ReadWrite | FileShare.Delete`), coordinating cleanly with `record_acl_grant` / `record_sddl_restore`'s mandatory Windows `File::lock()` (`BUG-47`) instead of failing with `ERROR_SHARING_VIOLATION` / `ERROR_LOCK_VIOLATION` (`code 32`/`33`).
 
 ## [0.4.9] - 2026-12-08
 
