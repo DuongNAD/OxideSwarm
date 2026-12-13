@@ -1130,6 +1130,17 @@ async fn test_run_cli_registers_mode_runner_hook() {
 }
 
 #[test]
+fn test_run_cli_with_future_size_stays_bounded() {
+    let cli = Cli::try_parse_from(["oxideswarm", "secret", "show"]).unwrap();
+    let fut = run_cli_with(cli);
+    let size = std::mem::size_of_val(&fut);
+    assert!(
+        size <= 16_384,
+        "TEST-125: run_cli_with future size ({size} bytes) must stay <= 16 KiB via Box::pin so debug test threads do not stack-overflow"
+    );
+}
+
+#[test]
 fn test_resolve_no_battery_only_accepts_rusty_grid_no_battery_env_and_not_config_or_aliases() {
     let _env_guard = crate::test_env_lock::lock_blocking();
     let _no_bat_clear = crate::test_env_lock::ScopedEnvVar::remove("RUSTY_GRID_NO_BATTERY");
