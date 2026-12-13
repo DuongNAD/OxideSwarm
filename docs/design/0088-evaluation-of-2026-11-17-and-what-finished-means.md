@@ -228,3 +228,4 @@ The owner decided both in chat on 2026-11-17, at the recommended default.
   CI-3) are outside the stop line, and no new feature or design record starts before `0.5.0`.
   `docs/SECURITY.md` now says that no independent review has been published. Checks that hold:
   E1, E6, E7. Open: E2 to E5, E8 to E10.
+- 2026-12-13: E3 root-cause audit of the 9 red `master` push CI runs of 2026-12-08 completed (16 hosted macOS arm64 runner-not-acquired cancellations during the 15:26/15:42 batch merges; 4 real test failure jobs: 2x `TEST-114` fixed by `#669`, plus newly claimed `TEST-118` and `TEST-119`), `TEST-103` marked Implemented (`#500`, `8/8` CI endurance + `20/20` local loop), and `docs/BACKLOG.md` Index synced (`TEST-111`, `TEST-113`–`TEST-119`, `BUG-54`–`BUG-57`; 355 items: 255 Implemented, 27 Partial, 73 Planned; 18 open In, 82 open Out). Checks that hold remain E1, E6, E7; open remain E2 to E5, E8 to E10.
