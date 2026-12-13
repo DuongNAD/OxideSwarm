@@ -655,18 +655,71 @@ pub fn plan_target_with_master_key(
     Ok(plan)
 }
 
-/// Reads the config file at `path` for planning: `None` when it does not exist. A symbolic link is
-/// refused (writing through it would change a file somewhere else, and a rename would replace the
-/// link).
+const MAX_CONFIG_FOR_PLAN_BYTES: usize = 1024 * 1024;
+
+/// Reads the config file at `path` for planning: `None` when it does not exist. A symbolic link or
+/// Windows reparse point is refused (writing through it would change a file somewhere else, and a
+/// rename would replace the link).
 pub fn read_config_for_plan(path: &Path) -> GridResult<Option<String>> {
+    use std::io::Read;
+
     match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => Err(GridError::Config(format!(
-            "config file '{}' is a symbolic link; join does not edit through links. Replace it with a regular file or edit it by hand",
+        Ok(meta) if rusty_grid_core::fs_safety::is_link_or_reparse(&meta) => Err(GridError::Config(
+            format!(
+                "config file '{}' is a symbolic link; join does not edit through links. Replace it with a regular file or edit it by hand",
+                path.display()
+            ),
+        )),
+        Ok(meta) if !meta.is_file() => Err(GridError::Config(format!(
+            "config file '{}' is not a regular file",
             path.display()
         ))),
-        Ok(_) => std::fs::read_to_string(path).map(Some).map_err(|e| {
-            GridError::Config(format!("cannot read config file '{}': {e}", path.display()))
-        }),
+        Ok(meta) if meta.len() > MAX_CONFIG_FOR_PLAN_BYTES as u64 => Err(GridError::Config(
+            format!(
+                "config file '{}' exceeds maximum size of {MAX_CONFIG_FOR_PLAN_BYTES} bytes",
+                path.display()
+            ),
+        )),
+        Ok(_) => {
+            let (file, open_meta) =
+                rusty_grid_core::blob::open_regular_file_nofollow(path).map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::InvalidInput
+                        && e.to_string().contains("symbolic link")
+                    {
+                        GridError::Config(format!(
+                            "config file '{}' is a symbolic link; join does not edit through links. Replace it with a regular file or edit it by hand",
+                            path.display()
+                        ))
+                    } else {
+                        GridError::Config(format!(
+                            "cannot read config file '{}': {e}",
+                            path.display()
+                        ))
+                    }
+                })?;
+            if open_meta.len() > MAX_CONFIG_FOR_PLAN_BYTES as u64 {
+                return Err(GridError::Config(format!(
+                    "config file '{}' exceeds maximum size of {MAX_CONFIG_FOR_PLAN_BYTES} bytes",
+                    path.display()
+                )));
+            }
+            let mut bytes =
+                Vec::with_capacity((open_meta.len() as usize).min(MAX_CONFIG_FOR_PLAN_BYTES));
+            file.take(MAX_CONFIG_FOR_PLAN_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|e| {
+                    GridError::Config(format!("cannot read config file '{}': {e}", path.display()))
+                })?;
+            if bytes.len() > MAX_CONFIG_FOR_PLAN_BYTES {
+                return Err(GridError::Config(format!(
+                    "config file '{}' exceeds maximum size of {MAX_CONFIG_FOR_PLAN_BYTES} bytes",
+                    path.display()
+                )));
+            }
+            String::from_utf8(bytes).map(Some).map_err(|e| {
+                GridError::Config(format!("cannot read config file '{}': {e}", path.display()))
+            })
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(GridError::Config(format!(
             "cannot read config file '{}': {e}",
@@ -2308,6 +2361,22 @@ mod tests {
             None
         );
         assert_eq!(read_config_for_plan(&real).unwrap().as_deref(), Some(""));
+    }
+
+    #[test]
+    fn bug73_read_config_for_plan_rejects_oversized_and_non_regular_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let subdir = dir.path().join("cfg_dir");
+        std::fs::create_dir(&subdir).unwrap();
+        assert!(read_config_for_plan(&subdir).is_err());
+
+        let huge = dir.path().join("huge.toml");
+        std::fs::write(&huge, vec![b'a'; 1024 * 1024 + 64]).unwrap();
+        let err = read_config_for_plan(&huge).unwrap_err().to_string();
+        assert!(
+            err.contains("exceeds maximum size"),
+            "oversized config must be refused, got: {err}"
+        );
     }
 
     #[cfg(unix)]
