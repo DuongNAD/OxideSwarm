@@ -260,6 +260,7 @@ Recounted on 2026-12-07 from the rows with `BUG-50` Implemented (`win/bug-50-ps1
 Recounted on 2026-12-07 from the rows after adding `TEST-112` Planned In (`rv158_probe_result_during_master_shutdown_is_lost_and_task_reruns` rare race): 343 items, 242 Implemented, 27 Partial and 74 Planned; 24 open items are In and 77 are Out.
 Recounted on 2026-12-12 from the rows after Q116 (TRAY-1 to TRAY-4 and UPD-1 moved Out; BUG-22, CI-3, BUG-49, PWR-3 and TEST-112 Implemented in `0.4.9`; PWR-4 Implemented after it, #645 and #650): 343 items, 248 Implemented, 27 Partial and 68 Planned; 13 open items are In and 82 are Out.
 Recounted on 2026-12-13 from the rows after E2/E3 bookkeeping sync (marked `TEST-103` #500 Implemented per `agent-mac-ag` 8/8 CI + 20/20 local loop; added `TEST-111` #655, `TEST-113` #645, `TEST-114` #669, `TEST-115` #682, `TEST-117` #674, and `BUG-54` #663 Implemented; `TEST-116` #670 Partial In; `TEST-118`, `TEST-119`, `BUG-55`, `BUG-56` #685 open, and `BUG-57` #686 open Planned In): 355 items, 255 Implemented, 27 Partial and 73 Planned; 18 open items are In and 82 are Out.
+Recounted on 2026-12-13 from the rows after WB18 day-progress sync (`TEST-104` #513, `BUG-57` #686, and `BUG-58` #689 Implemented; `AX-3` Partial with `AX-3a` #691 merged and `AX-3b` #516 draft; linked `BUG-55` #694, `TEST-118` #690, `TEST-119` #695, `LV-18` `MA4` 6 fuzz targets #693, and `UPD-1` `Q111` offline signing #651 draft; added `TEST-120` and `BUG-59` to `BUG-64` Planned In): 363 items, 258 Implemented, 27 Partial and 78 Planned; 23 open items are In and 82 are Out.
 "Pull requests" lists them by number, "(open)" marks one
 that is not merged yet, and "(design)" marks a design record that builds nothing.
 "Line" places an open item against the stop line of
@@ -386,7 +387,7 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | TEST-100 | CI `endurance (loopback)`: `endurance.py soak` fails in `run_soak` with `AttributeError: 'SoakCluster' object has no attribute 'leftover_pids'` | P1 | S | TEST-26 |  | Implemented |  |  |
 | TEST-102 | CI `endurance (loopback)`: `4_probe_p99` fails on shared-runner single-sample jitter (`67.4 -> 330.9 ms` across `14`/`16` probes) | P1 | S | TEST-26 |  | Implemented |  |  |
 | TEST-103 | CI `endurance (loopback)`: `4_probe_p99` still fails after TEST-102 on two isolated `~400 ms` probes among `160` late probes | P2 | S | TEST-102 |  | Implemented |  | 500 |
-| TEST-104 | Windows CI: `test_a_task_cannot_signal_or_inspect_foreign_processes` gets no output from its PowerShell task within the capped `35 s` | P2 | S | TEST-69 |  | Partial | In | 513 |
+| TEST-104 | Windows CI: `test_a_task_cannot_signal_or_inspect_foreign_processes` gets no output from its PowerShell task within the capped `35 s` | P2 | S | TEST-69 |  | Implemented |  | 513 |
 | TEST-105 | Windows: 8 `e2e_opaque_suite` speed-calibration and repeatable-straggler tests flake under parallel load | P2 | S |  |  | Implemented |  | 525 |
 | TEST-106 | Endurance soak: probe and output `submit --wait` omit `--wait-secs` and time out at `65 s` during simultaneous `worker_kill` + `link_cut` + `queue_burst` | P2 | S | BUG-36, TEST-25 |  | Implemented |  | 537 |
 | TEST-108 | Loopback `reqwest` test clients inherit `HTTP_PROXY` when `NO_PROXY` is unset, failing local `cargo test` and `oxideswarm verify` runs | P2 | S |  |  | Implemented |  | 554 |
@@ -398,8 +399,9 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | TEST-115 | `pwr3_will_sleep_and_did_wake_during_backoff_pauses_then_reconnects_immediately` ephemeral port theft on reserved port | P2 | S | PWR-3 |  | Implemented |  | 682 |
 | TEST-116 | Q108 Run 2 `ubuntu-latest` flake: `e2e_opaque_suite::s1_local_cluster_task_and_dashboard_telemetry_e2e` `doctor --json` exit 1 (`oxj` hid stdout and service logs) | P2 | S |  |  | Partial | In | 670 |
 | TEST-117 | `tests/update_e2e.rs` Linux `ETXTBSY` (`ExecutableFileBusy`) race on freshly written fake binary exec | P2 | S | UPD-1 |  | Implemented |  | 674 |
-| TEST-118 | `tests/test_launcher_scripts.py`: `test_switch_role_master_flow_and_tracked_stop` sequential `free_port()` calls allow ephemeral port collision (CI run `48093692064`) | P2 | S |  |  | Planned | In |  |
-| TEST-119 | `crates/worker/tests/test_feat5_process_checkpoints.rs`: `test_feat5_graceful_worker_shutdown_flushes_final_checkpoint` single-shot `master.get_checkpoint` race after worker drain (CI run `48093692064`) | P2 | S | FEAT-5 |  | Planned | In |  |
+| TEST-118 | `tests/test_launcher_scripts.py`: `test_switch_role_master_flow_and_tracked_stop` sequential `free_port()` calls allow ephemeral port collision (CI run `48093692064`) | P2 | S |  |  | Planned | In | 690 (open) |
+| TEST-119 | `crates/worker/tests/test_feat5_process_checkpoints.rs`: `test_feat5_graceful_worker_shutdown_flushes_final_checkpoint` single-shot `master.get_checkpoint` race after worker drain (CI run `48093692064`) | P2 | S | FEAT-5 |  | Planned | In | 695 (open) |
+| TEST-120 | `tests/update_e2e.rs:304` Linux `ETXTBSY` (`os error 26`) in `crates/cli/src/update/extract.rs:101` staged binary `--version` probe (master run `49088350199`) | P2 | S | UPD-1 |  | Planned | In | plain branch `mac/ma11-update-etxtbsy-retry` |
 | DOC-1 | Correct false status claims | P1 | M | INT-4 |  | Implemented |  | 60 |
 | DOC-2 | Remove unbacked performance numbers | P1 | S | INT-4 |  | Implemented |  | 61 |
 | DOC-3 | Align design records with the code | P1 | M | INT-4 |  | Implemented |  | 68 |
@@ -530,7 +532,7 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | ADOPT-4 | Guides for common jobs, each with a recorded run | P2 | M | ADOPT-1, AX-1, AX-2 |  | Partial | In | 490, 491, 493, 555, 556, 558, 561, 567, 572, 574, 588, 590, (design 0059) |
 | AX-1 | Matrix fan-out in `submit` and in MCP | P1 | M | ADOPT-1 |  | Implemented |  | (design 0056), (design 0101), 0e13d69d, 58c41543, 36a2d647 |
 | AX-2 | Sharded runs, with a build-once mode for Rust | P2 | M | AX-1 |  | Implemented |  | 584, 590, (design 0056), (design 0103) |
-| AX-3 | Live output, `logs`, and MCP tasks; split by Q118 into AX-3a (MCP tasks and the 2026-07-28 negotiation, no wire change, may ship in `0.4.x`) and AX-3b (live output, protocol 12, `0.5.0`) | P2 | L | PROTO-4 | Q55, Q118 | Planned | In | (design 0056) |
+| AX-3 | Live output, `logs`, and MCP tasks; split by Q118 into AX-3a (MCP tasks and the 2026-07-28 negotiation, no wire change, may ship in `0.4.x`) and AX-3b (live output, protocol 12, `0.5.0`) | P2 | L | PROTO-4 | Q55, Q118 | Partial | In | 440 (design 0109), 691 (AX-3a), 516 (open, draft, AX-3b), (design 0056) |
 | TEAM-1 | Shared plan file `.oxideswarm/plan.toml`, `plan check` and a 30-line snapshot | P2 | M | AX-1 |  | Implemented |  | 475, (design 0111) |
 | TEAM-2 | Task claims and path leases as git refs, worktrees, `plan check-diff` | P2 | M | TEAM-1 | Q100 | Implemented |  | 480, (design 0111) |
 | TEAM-3 | Verify gate: sync a worktree, run the task's profiles, return compact failure JSON | P2 | M | TEAM-1, AX-2 |  | Implemented |  | 482, (design 0111) |
@@ -557,12 +559,19 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | BUG-52 | Windows `--isolation fs` `ensure_descendants_grant_rx` walks full directory tree on every task spawn (~8.5 s/task) | P1 | S | FEAT-3e |  | Implemented |  | 629 |
 | BUG-53 | Worker `CancelTask` vs re-assigned `AssignTask` races on `sandboxes/<task_id>` after sleep/reconnect and drops same-worker re-adoption | P1 | M | FEAT-1 |  | Implemented |  | 628, (design 0121) |
 | BUG-54 | Windows USB `install.ps1` skips pre-join `USERPROFILE` `sandbox_base` check under `-Isolation fs`, burning invite use and orphaning member on rollback | P1 | S | USB-1, FEAT-3 |  | Implemented |  | 663 |
-| BUG-55 | `crates/cli/src/update/extract.rs` `parse_tar_size` base-256 extension uses `checked_shl(8)`, silently truncating `>= 2^64` sizes instead of returning an overflow error | P2 | S | UPD-1 |  | Planned | In |  |
+| BUG-55 | `crates/cli/src/update/extract.rs` `parse_tar_size` base-256 extension uses `checked_shl(8)`, silently truncating `>= 2^64` sizes instead of returning an overflow error | P2 | S | UPD-1 |  | Planned | In | 694 (open) |
 | BUG-56 | `scripts/agent_bridge.py send` peer freshness checks only `nodes/<peer>_state.json` (watcher heartbeat), warning falsely when `nodes/<peer>_activity.json` is fresh | P3 | S | COORD-2 |  | Planned | In | 685 (open) |
-| BUG-57 | Windows `revoke_oxideswarm_toolchain_acls` and `windows/revoke-isolation-acls.ps1` read `windows_acl_grants.txt` without shared OS lock (`ERROR_LOCK_VIOLATION` code 33) | P1 | S | BUG-47, FEAT-3 |  | Planned | In | 686 (open) |
+| BUG-57 | Windows `revoke_oxideswarm_toolchain_acls` and `windows/revoke-isolation-acls.ps1` read `windows_acl_grants.txt` without shared OS lock (`ERROR_LOCK_VIOLATION` code 33) | P1 | S | BUG-47, FEAT-3 |  | Implemented |  | 686 |
+| BUG-58 | `crates/master/src/web_ui.rs::hex_decode` panics on 32-byte non-ASCII UTF-8 nonce in `GET /api/discovery/probe` (unauthenticated DoS) | P1 | S |  |  | Implemented |  | 689 |
+| BUG-59 | Windows isolation `resolve_program` resolves empty/trailing-slash/dot programs outside `PATH` dir and lacks `path.rs`/`desktop.rs` error-path coverage | P2 | S | FEAT-3 |  | Planned | In | plain branch `win/bug-win-resolve-program` |
+| BUG-60 | `KeyedRendezvousStore` `--allow-unsigned` lets unsigned lease overwrite signed keyed cluster slots | P1 | S |  |  | Planned | In | 696 (open) |
+| BUG-61 | Pre-auth `POST /api/rendezvous/register` allows unauthenticated lease overwrite without `cluster_secret`, lacks 16 KiB body cap, and `route_required_scope` prefix match | P1 | S | BUG-60 |  | Planned | In | plain branch `mac/bug-61-web-ui-preauth-rendezvous` |
+| BUG-62 | `crates/cli/src/update/extract.rs` `parse_tar_octal` accepts `'+'` sign prefix and ZIP central directory allocation is uncapped (follows `BUG-55`) | P2 | S | BUG-55 |  | Planned | In | plain branch `mac/bug-62-update-tar-base256-overflow` |
+| BUG-63 | Windows `acl.rs::restore_path_dacl_sddl` returns `ERROR_SUCCESS` (`os error 0`) and clobbers `GetLastError()` on DACL-less SDDL strings | P2 | S | FEAT-3 |  | Planned | In | plain branch `win/bug-63-acl-sddl-last-error` |
+| BUG-64 | `crates/core/src/discovery.rs` IPv4-mapped IPv6 canonicalization, IPv6 portal fallback bracketing, and signed `'+'` port rejection | P2 | S |  |  | Planned | In | plain branch `mac/bug-64-discovery-canonical-ip-and-port` |
 | LV-4 | An inventory of `unsafe`, with comments, a lint and Miri | P2 | M |  |  | Implemented |  | 324, 330, 336, 337, 340, (design 0058) |
 | LV-15 | Release runbook, secret inventory and a second releaser | P2 | M | LV-5 | Yes | Partial | In | 351, 532, 557, (design 0058) |
-| LV-18 | Fuzz targets for the remaining parsers of untrusted bytes | P1 | M | LV-1 |  | Implemented |  | 326, 335, (design 0058) |
+| LV-18 | Fuzz targets for the remaining parsers of untrusted bytes | P1 | M | LV-1 |  | Implemented |  | 326, 335, 693 (open, MA4 6 network targets), (design 0058) |
 | LAUNCH-1 | Hold the public launch for the stability release and its records | P1 | S | TEST-24, TEST-25, LINK-1, ADOPT-1 | Yes | Planned | Out |  |
 | LAUNCH-2 | Install and run from the README alone on clean machines | P1 | S | LAUNCH-1 |  | Planned | Out |  |
 | LAUNCH-3 | Record the demo of the user story | P1 | M | LAUNCH-2 | Yes | Planned | Out |  |
@@ -620,7 +629,7 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | TRAY-4 | Pause while a full-screen program runs; GPU on/off for new tasks | P2 | M | TRAY-1, NET-9 |  | Partial | Out | 469, 494, 535, (design 0112), Q116 |
 | NET-10 | Contribution credits per participant, display only | P2 | M | ECO-9 | Q96, Q97 (decided 2026-11-19) | Planned | Out | (design 0094) |
 | APP-6 | Pilot campaign: an Anima Engine sweep on several owners' machines, every result verified | P2 | M | ENROLL-1, APP-4, NET-9, NET-10 | Q94, Q95 (decided 2026-11-19) | Planned | Out | 376, 383 (open), (design 0094) |
-| UPD-1 | Verified remote update (`oxideswarm update` check, ed25519 + SHA-256 verification, atomic swap, `--rollback`, USB kit online-first fallback) | P1 | L |  | Q109, Q110, Q111 | Partial | Out | 622, 623, 624, (design 0118), Q116 |
+| UPD-1 | Verified remote update (`oxideswarm update` check, ed25519 + SHA-256 verification, atomic swap, `--rollback`, USB kit online-first fallback) | P1 | L |  | Q109, Q110, Q111 | Partial | Out | 622, 623, 624, 651 (open, draft, Q111 offline signing), (design 0118), Q116 |
 | PWR-1 | Cross-platform sleep simulation harness (`SIGSTOP`/`SIGCONT` + Windows suspend + black-hole TCP proxy) and mid-task E2E tests | P1 | M |  |  | Implemented |  | 635, (design 0121) |
 | PWR-2 | Worker wake detection (`SystemTime` vs `Instant` jump > 2x heartbeat interval -> immediate reconnect, grace adjustment, `Register` log) | P1 | S |  |  | Implemented |  | 636, (design 0121) |
 | PWR-3 | OS pre-sleep notice (Windows/macOS/Linux suspend signal -> drain/checkpoint + `Disconnecting { reason: "system sleep" }` + resume reconnect, no wire change) | P1 | M |  |  | Implemented |  | 637, 644, (design 0121), Q116 |
