@@ -1035,4 +1035,38 @@ mod tests {
         );
         assert!(p2p_endpoint_builder(true, Some("https://relay.example.com")).is_err());
     }
+
+    #[cfg(feature = "p2p")]
+    #[test]
+    fn ma3_parse_p2p_ticket_and_relay_url_error_paths() {
+        for bad_ticket in [
+            "",
+            "   ",
+            "{",
+            "{}",
+            r#"{"id":"not-hex","addrs":[]}"#,
+            r#"{"id":"0123","addrs":[]}"#,
+            r#"{"id":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","addrs":[{"Ip":"not-a-socket-addr"}]}"#,
+            r#"{"id":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","addrs":[]} trailing"#,
+        ] {
+            assert!(
+                parse_p2p_ticket(bad_ticket).is_err(),
+                "parse_p2p_ticket must reject {bad_ticket:?}"
+            );
+        }
+
+        for bad_relay in [
+            "https://relay.example.com\r\nX-Injected: 1",
+            "https://relay.example.com\n/path",
+            "https://relay.example.com\0/path",
+            "https://user@relay.example.com/relay",
+            "https://relay.example.com/relay?foo=bar",
+            "https://relay.example.com/relay#section",
+        ] {
+            assert!(
+                validate_relay_url(bad_relay).is_err(),
+                "validate_relay_url must reject {bad_relay:?}"
+            );
+        }
+    }
 }

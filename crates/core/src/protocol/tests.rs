@@ -1980,3 +1980,113 @@ async fn test_max_frame_size_exact_boundaries_and_overflow() {
         })
     ));
 }
+
+#[test]
+fn ma3_protocol_codec_v10_and_trailing_byte_error_paths() {
+    // 1. Empty slice -> ProtocolError::Json on deserialize_message and UnexpectedEof on v10 ClientResponse.
+    assert!(matches!(
+        deserialize_message::<MasterMessage>(&[]),
+        Err(ProtocolError::Json(_))
+    ));
+    assert!(matches!(
+        deserialize_message::<ClientResponse>(&[]),
+        Err(ProtocolError::Json(_))
+    ));
+    assert!(matches!(
+        deserialize_message::<crate::blob_transfer::BlobReply>(&[]),
+        Err(ProtocolError::Json(_))
+    ));
+    assert!(matches!(
+        deserialize_message_as_v10::<ClientResponse>(&[]),
+        Err(ProtocolError::UnexpectedEof)
+    ));
+
+    // 2. Invalid wire format tags -> InvalidFormatTag.
+    for tag in [0x00u8, 0x03, 0x7f, 0xff] {
+        assert!(matches!(
+            deserialize_message::<MasterMessage>(&[tag, 0x00]),
+            Err(ProtocolError::InvalidFormatTag(t)) if t == tag
+        ));
+        assert!(matches!(
+            deserialize_message::<ClientResponse>(&[tag, 0x00]),
+            Err(ProtocolError::InvalidFormatTag(t)) if t == tag
+        ));
+        assert!(matches!(
+            deserialize_message::<crate::blob_transfer::BlobReply>(&[tag, 0x00]),
+            Err(ProtocolError::InvalidFormatTag(t)) if t == tag
+        ));
+        assert!(matches!(
+            deserialize_message_as_v10::<ClientResponse>(&[tag, 0x00]),
+            Err(ProtocolError::InvalidFormatTag(t)) if t == tag
+        ));
+    }
+
+    // 3. Bincode trailing bytes rejected by bincode_exact_deserialize on MasterMessage & ClientResponse.
+    let mut hb_frame = serialize_message(
+        &MasterMessage::HeartbeatAck { timestamp: 7 },
+        WireCodec::Bincode,
+    )
+    .unwrap()
+    .to_vec();
+    hb_frame.push(0x99);
+    assert!(matches!(
+        deserialize_message::<MasterMessage>(&hb_frame),
+        Err(ProtocolError::Bincode(_))
+    ));
+
+    let mut err_frame = serialize_message(
+        &ClientResponse::Error {
+            message: "oops".into(),
+        },
+        WireCodec::Bincode,
+    )
+    .unwrap()
+    .to_vec();
+    err_frame.push(0x42);
+    assert!(matches!(
+        deserialize_message::<ClientResponse>(&err_frame),
+        Err(ProtocolError::Bincode(_))
+    ));
+
+    // 4. v10 ClientResponse JSON ClusterStatus with cancelled_tasks -> ProtocolError::Violation.
+    let mut v10_bad_cluster = vec![WIRE_FORMAT_JSON];
+    v10_bad_cluster.extend_from_slice(
+        br#"{"type":"ClusterStatus","protocol_version":10,"queued_tasks":0,"running_tasks":0,"completed_tasks":0,"failed_tasks":0,"cancelled_tasks":1,"active_bytes":0,"max_active_bytes":0,"workers":[]}"#,
+    );
+    assert!(matches!(
+        deserialize_message_as_v10::<ClientResponse>(&v10_bad_cluster),
+        Err(ProtocolError::Violation(_))
+    ));
+
+    // 5. v10 MasterMessage::RegisterAck with accepted=true & protocol_version=11 -> IncompatibleVersion.
+    let reg_v11 = serialize_message(
+        &MasterMessage::RegisterAck {
+            accepted: true,
+            protocol_version: PROTOCOL_VERSION_CURRENT,
+            worker_id: Uuid::new_v4(),
+            heartbeat_interval_secs: 5,
+            features: ProtocolCapabilities::default(),
+            message: None,
+        },
+        WireCodec::Bincode,
+    )
+    .unwrap();
+    assert!(matches!(
+        deserialize_message_as_v10::<MasterMessage>(&reg_v11),
+        Err(ProtocolError::IncompatibleVersion {
+            peer_version,
+            current_version: 10,
+            min_compatible_version: 10,
+        }) if peer_version == PROTOCOL_VERSION_CURRENT
+    ));
+
+    // 6. Malformed JSON and truncated bincode BlobReply frames fail cleanly.
+    assert!(matches!(
+        deserialize_message::<crate::blob_transfer::BlobReply>(&[WIRE_FORMAT_JSON, b'{']),
+        Err(ProtocolError::Json(_))
+    ));
+    assert!(matches!(
+        deserialize_message::<crate::blob_transfer::BlobReply>(&[WIRE_FORMAT_BINCODE, 0x01]),
+        Err(ProtocolError::Bincode(_))
+    ));
+}

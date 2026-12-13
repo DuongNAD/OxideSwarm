@@ -937,4 +937,56 @@ mod tests {
         assert!(!store.contains(&good_id));
         assert!(non_uuid_bin.exists());
     }
+
+    #[test]
+    fn ma3_cold_results_boundary_length_and_symlink_error_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ColdResultStore::open(dir.path()).unwrap();
+        let id = TaskId::new();
+        let res = TaskResult::success(Uuid::new_v4(), id, b"seed".to_vec(), 1, false);
+        store.put(&id, &res).unwrap();
+        let path = store.path_for(&id);
+
+        // 1. Declared payload_len > MAX_COLD_PAYLOAD_BYTES rejected before hashing/decoding.
+        let mut over_cap = vec![0u8; HEADER_LEN];
+        over_cap[..8].copy_from_slice(MAGIC);
+        over_cap[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
+        over_cap[12..16].copy_from_slice(&((MAX_COLD_PAYLOAD_BYTES + 1) as u32).to_le_bytes());
+        std::fs::write(&path, &over_cap).unwrap();
+        assert!(store.get(&id).unwrap_err().to_string().contains("length"));
+
+        // 2. Trailing byte appended after valid header + payload rejected as length mismatch.
+        store.put(&id, &res).unwrap();
+        let mut with_trailing = std::fs::read(&path).unwrap();
+        with_trailing.push(0x00);
+        std::fs::write(&path, &with_trailing).unwrap();
+        assert!(store.get(&id).unwrap_err().to_string().contains("length"));
+
+        // 3. Zero-byte payload with valid HEADER_LEN + valid BLAKE3([]) fails in bincode decode.
+        let mut empty_payload = vec![0u8; HEADER_LEN];
+        empty_payload[..8].copy_from_slice(MAGIC);
+        empty_payload[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
+        empty_payload[12..16].copy_from_slice(&0u32.to_le_bytes());
+        empty_payload[16..48].copy_from_slice(blake3::hash(b"").as_bytes());
+        std::fs::write(&path, &empty_payload).unwrap();
+        assert!(store.get(&id).unwrap_err().to_string().contains("bincode"));
+
+        // 4. Symlinked .bin entry is refused by get() and returns false from contains().
+        #[cfg(unix)]
+        {
+            let real_id = TaskId::new();
+            let real_res = TaskResult::success(Uuid::new_v4(), real_id, b"real".to_vec(), 2, false);
+            store.put(&real_id, &real_res).unwrap();
+            let sym_id = TaskId::new();
+            let sym_path = store.path_for(&sym_id);
+            std::fs::create_dir_all(sym_path.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(store.path_for(&real_id), &sym_path).unwrap();
+            assert!(!store.contains(&sym_id));
+            let err = store.get(&sym_id).unwrap_err().to_string();
+            assert!(
+                err.contains("symbolic link"),
+                "expected symbolic link refusal, got: {err}"
+            );
+        }
+    }
 }
