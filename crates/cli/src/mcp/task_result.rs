@@ -43,18 +43,32 @@ pub(super) async fn tool_task_result(
         }
     }
 
-    let wait = args.get("wait").and_then(Value::as_bool).unwrap_or(false);
-    let timeout_secs = args
+    let explicit_wait_ms = match args.get("wait_ms").and_then(Value::as_u64) {
+        Some(ms) => match super::tasks::validate_wait_ms(ms) {
+            Ok(valid) => Some(valid),
+            Err(err) => return ToolCallResult::error(err),
+        },
+        None => None,
+    };
+    let wait =
+        explicit_wait_ms.is_some() || args.get("wait").and_then(Value::as_bool).unwrap_or(false);
+    let wait_duration = if let Some(ms) = explicit_wait_ms {
+        Duration::from_millis(ms)
+    } else if let Some(secs) = args
         .get("wait_secs")
         .or_else(|| args.get("timeout_secs"))
         .and_then(Value::as_u64)
-        .unwrap_or(60);
+    {
+        Duration::from_secs(secs)
+    } else {
+        Duration::from_millis(super::tasks::DEFAULT_Q55_WAIT_MS)
+    };
 
-    if wait && timeout_secs > 0 {
+    if wait && !wait_duration.is_zero() {
         if let Err(e) = state.resolve_target_addr().await {
             return ToolCallResult::error(e);
         }
-        let deadline = crate::matrix::safe_deadline(Duration::from_secs(timeout_secs));
+        let deadline = crate::matrix::safe_deadline(wait_duration);
         let mut transport = match state.connect_dedicated_until(deadline).await {
             Ok(t) => t,
             Err(e) => return ToolCallResult::error(e),
@@ -178,7 +192,7 @@ pub(super) async fn tool_task_result(
                     if now >= deadline {
                         return ToolCallResult::ok_json(&json!({
                             "task_id": tid.to_string(),
-                            "status": format!("{:?}", status),
+                            "status": if status.is_terminal() { format!("{:?}", status) } else { "running".to_string() },
                             "state": state_name,
                             "assigned_worker": assigned_worker,
                             "error": error,
@@ -202,7 +216,7 @@ pub(super) async fn tool_task_result(
                             if tokio::time::Instant::now() >= deadline {
                                 return ToolCallResult::ok_json(&json!({
                                     "task_id": tid.to_string(),
-                                    "status": format!("{:?}", status),
+                                    "status": if status.is_terminal() { format!("{:?}", status) } else { "running".to_string() },
                                     "state": state_name,
                                     "assigned_worker": assigned_worker,
                                     "error": error,
