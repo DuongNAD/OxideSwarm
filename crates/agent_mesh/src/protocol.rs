@@ -852,4 +852,65 @@ mod tests {
         }
         assert_eq!(reassembled, large);
     }
+
+    #[test]
+    fn test_chunk_bounds_serde_defaults_timestamps_and_node_id_normalization() {
+        // Chunk framing constants and upper-bound formula.
+        assert_eq!(DEFAULT_DATA_CHUNK_BYTES, 1_048_576);
+        assert_eq!(max_chunk_json_bytes(0), 4096);
+        assert_eq!(max_chunk_json_bytes(10), 4156);
+        assert_eq!(max_chunk_json_bytes(usize::MAX), usize::MAX);
+
+        // Wall-clock millisecond timestamp helper must exceed year-2001 epoch ms.
+        assert!(current_time_ms() > 1_000_000_000_000);
+
+        // NodeDescriptor serde defaults (`default_unknown`, `default_status_online`).
+        let desc: NodeDescriptor =
+            serde_json::from_str(r#"{"node_id":"worker-1"}"#).expect("parse minimal descriptor");
+        assert_eq!(desc.platform, "unknown");
+        assert_eq!(desc.hostname, "unknown");
+        assert_eq!(desc.status, "online");
+
+        // Heartbeat with omitted version/to and legacy `node_id` sender exercises
+        // `default_version`, `default_hub_target`, and `normalize_json_value` (`from` absent).
+        let hb = AgentMeshEnvelope::from_json_str(r#"{"type":"Heartbeat","node_id":"worker-1"}"#)
+            .expect("parse heartbeat with legacy node_id");
+        match hb {
+            AgentMeshEnvelope::Heartbeat {
+                version, from, to, ..
+            } => {
+                assert_eq!(version, "1.0");
+                assert_eq!(from, "worker-1");
+                assert_eq!(to, "hub");
+            }
+            other => panic!("expected Heartbeat, got {other:?}"),
+        }
+
+        // When both `from` and `node_id` are present, `from` wins and `node_id` is removed.
+        let mut both: Value = serde_json::json!({
+            "type": "Heartbeat",
+            "from": "canonical-sender",
+            "node_id": "stale-alias"
+        });
+        AgentMeshEnvelope::normalize_json_value(&mut both);
+        assert_eq!(both["from"], "canonical-sender");
+        assert!(both.get("node_id").is_none());
+
+        // CommandRequest without `require_ack` defaults to `true` (`default_true`).
+        let req = AgentMeshEnvelope::from_json_str(
+            r#"{"type":"CommandRequest","from":"a","to":"b","command":"ping"}"#,
+        )
+        .expect("parse minimal command request");
+        match req {
+            AgentMeshEnvelope::CommandRequest {
+                version,
+                require_ack,
+                ..
+            } => {
+                assert_eq!(version, "1.0");
+                assert!(require_ack);
+            }
+            other => panic!("expected CommandRequest, got {other:?}"),
+        }
+    }
 }
