@@ -1390,20 +1390,7 @@ fn cell_axis_val(cell: &MatrixCell, key: &str) -> Option<String> {
         .map(|(_, v)| v.clone())
 }
 
-fn is_link_or_reparse(meta: &std::fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
-    }
-    false
-}
+use rusty_grid_core::fs_safety::is_link_or_reparse;
 
 fn write_atomic_new_file(tmp: &Path, body: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
