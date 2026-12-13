@@ -687,3 +687,50 @@ async fn test_task_runner_relative_windows_program_paths_and_refused_escape() {
         );
     }
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn test_task_runner_handles_mixed_case_path_env_on_windows() {
+    let custom_bin = tempfile::tempdir().unwrap();
+    let sandbox_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        custom_bin.path().join("my_custom_tool.bat"),
+        "@echo off\r\necho PATH_VAL=%PATH%\r\n",
+    )
+    .unwrap();
+
+    let runner = runner_in(sandbox_dir.path());
+    let custom_bin_str = custom_bin.path().to_string_lossy().to_string();
+    let mut env = HashMap::new();
+    env.insert("Path".to_string(), custom_bin_str.clone());
+
+    let task = Task::new(
+        TaskSpec::Command {
+            program: "my_custom_tool".into(),
+            args: Vec::new(),
+            env,
+            working_dir: None,
+            stdin: None,
+        },
+        TaskRequirements::generic(1, 10),
+    );
+    let res = runner.execute_task(&task, None, None).await;
+    assert!(
+        res.is_success(),
+        "BUG-69: task with Windows 'Path' key must resolve my_custom_tool.bat: {:?} / {} / {}",
+        res.error,
+        res.stdout_str(),
+        res.stderr_str()
+    );
+    let stdout_lower = res.stdout_str().to_ascii_lowercase();
+    assert!(
+        stdout_lower.contains(&custom_bin_str.to_ascii_lowercase()),
+        "BUG-69: child PATH must preserve user's 'Path' entry: {}",
+        res.stdout_str()
+    );
+    assert!(
+        stdout_lower.contains("system32"),
+        "BUG-69: child PATH must preserve augmented Windows system directories and not be overwritten by raw 'Path': {}",
+        res.stdout_str()
+    );
+}
