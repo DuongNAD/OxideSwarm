@@ -2646,4 +2646,87 @@ mod tests {
         let (_store, recovered) = TaskStore::open(dir.path()).unwrap();
         assert_eq!(recovered.records, vec![valid_task, valid_sub]);
     }
+
+    #[test]
+    fn ma3_parse_header_snapshot_and_journal_error_paths() {
+        fn expect_err<T>(res: GridResult<T>) -> String {
+            match res {
+                Err(e) => e.to_string(),
+                Ok(_) => panic!("expected storage parse error"),
+            }
+        }
+
+        let p = Path::new("synthetic.bin");
+
+        // 1. parse_header rejects empty, short, bad magic, and out-of-range store format versions.
+        assert!(parse_header(p, SNAPSHOT_MAGIC, &[]).is_err());
+        assert!(parse_header(p, SNAPSHOT_MAGIC, b"SHORT").is_err());
+        let mut bad_magic = vec![0u8; HEADER_LEN];
+        bad_magic[..8].copy_from_slice(b"NOTVALID");
+        assert!(parse_header(p, SNAPSHOT_MAGIC, &bad_magic).is_err());
+
+        for bad_fmt in [0u32, STORE_FORMAT_VERSION + 1, u32::MAX] {
+            let mut hdr = vec![0u8; HEADER_LEN];
+            hdr[..8].copy_from_slice(SNAPSHOT_MAGIC);
+            hdr[8..12].copy_from_slice(&bad_fmt.to_le_bytes());
+            let err = expect_err(parse_header(p, SNAPSHOT_MAGIC, &hdr));
+            assert!(
+                err.contains("store format version"),
+                "unexpected err: {err}"
+            );
+        }
+
+        // Helper for a valid header.
+        let make_header = |magic: &[u8; 8], generation: u64| {
+            let mut hdr = vec![0u8; HEADER_LEN];
+            hdr[..8].copy_from_slice(magic);
+            hdr[8..12].copy_from_slice(&STORE_FORMAT_VERSION.to_le_bytes());
+            hdr[12..16].copy_from_slice(
+                &rusty_grid_core::protocol::PROTOCOL_VERSION_CURRENT.to_le_bytes(),
+            );
+            hdr[16..24].copy_from_slice(&generation.to_le_bytes());
+            hdr
+        };
+
+        // 2. parse_snapshot rejects truncated frame header, > SNAPSHOT_MAX_BYTES, size mismatch,
+        //    checksum mismatch, and invalid JSON under valid BLAKE3.
+        let mut snap_short = make_header(SNAPSHOT_MAGIC, 1);
+        snap_short.extend_from_slice(&[0u8; 8]);
+        assert!(expect_err(parse_snapshot(p, &snap_short)).contains("truncated frame header"));
+
+        let mut snap_huge = make_header(SNAPSHOT_MAGIC, 1);
+        snap_huge.extend_from_slice(&(SNAPSHOT_MAX_BYTES + 1).to_le_bytes());
+        snap_huge.extend_from_slice(&[0u8; 32]);
+        assert!(expect_err(parse_snapshot(p, &snap_huge)).contains("exceeds the maximum"));
+
+        let mut snap_mismatch = make_header(SNAPSHOT_MAGIC, 1);
+        snap_mismatch.extend_from_slice(&10u64.to_le_bytes());
+        snap_mismatch.extend_from_slice(&[0u8; 32]);
+        snap_mismatch.extend_from_slice(b"short");
+        assert!(
+            expect_err(parse_snapshot(p, &snap_mismatch)).contains("does not match the file size")
+        );
+
+        let mut snap_bad_hash = make_header(SNAPSHOT_MAGIC, 1);
+        snap_bad_hash.extend_from_slice(&2u64.to_le_bytes());
+        snap_bad_hash.extend_from_slice(&[0xffu8; 32]);
+        snap_bad_hash.extend_from_slice(b"{}");
+        assert!(expect_err(parse_snapshot(p, &snap_bad_hash)).contains("checksum mismatch"));
+
+        let bad_json = b"{not-json";
+        let mut snap_bad_json = make_header(SNAPSHOT_MAGIC, 1);
+        snap_bad_json.extend_from_slice(&(bad_json.len() as u64).to_le_bytes());
+        snap_bad_json.extend_from_slice(blake3::hash(bad_json).as_bytes());
+        snap_bad_json.extend_from_slice(bad_json);
+        assert!(
+            expect_err(parse_snapshot(p, &snap_bad_json)).contains("cannot decode the snapshot")
+        );
+
+        // 3. parse_journal rejects non-magic short prefixes and discards stale generations.
+        assert!(expect_err(parse_journal(p, b"NOPE", 0)).contains("bad magic"));
+
+        let stale_hdr = make_header(JOURNAL_MAGIC, 2);
+        let stale = parse_journal(p, &stale_hdr, 5).unwrap();
+        assert!(stale.stale && stale.reset && stale.records.is_empty());
+    }
 }

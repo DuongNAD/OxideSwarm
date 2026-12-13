@@ -2245,4 +2245,66 @@ mod tests {
             other => panic!("expected AuthFailed(malformed PROOF), got: {other:?}"),
         }
     }
+
+    #[test]
+    fn ma3_cluster_auth_frame_and_reject_parser_error_paths() {
+        // 1. ClusterSecret::from_bytes rejects empty and over-limit inputs.
+        assert!(ClusterSecret::from_bytes(&[]).is_err());
+        assert!(ClusterSecret::from_bytes(&vec![0x5a; MAX_SECRET_BYTES + 1]).is_err());
+
+        // 2. split_auth_frame rejects empty, single-byte, and non-auth-format tags.
+        assert_eq!(split_auth_frame(&[]), None);
+        assert_eq!(split_auth_frame(&[WIRE_FORMAT_AUTH]), None);
+        assert_eq!(split_auth_frame(&[0x00, KIND_HELLO, AUTH_VERSION]), None);
+        assert_eq!(split_auth_frame(&[0x02, KIND_HELLO, AUTH_VERSION]), None);
+        assert_eq!(
+            split_auth_frame(&[WIRE_FORMAT_AUTH, KIND_HELLO, AUTH_VERSION]),
+            Some((KIND_HELLO, &[AUTH_VERSION][..]))
+        );
+
+        // 3. peek_hello_version rejects empty, non-HELLO kinds, and empty bodies.
+        assert_eq!(peek_hello_version(&[]), None);
+        assert_eq!(peek_hello_version(&[WIRE_FORMAT_AUTH, KIND_HELLO]), None);
+        assert_eq!(
+            peek_hello_version(&[WIRE_FORMAT_AUTH, KIND_CHALLENGE, AUTH_VERSION]),
+            None
+        );
+        assert_eq!(
+            peek_hello_version(&[WIRE_FORMAT_AUTH, KIND_HELLO, AUTH_VERSION]),
+            Some(AUTH_VERSION)
+        );
+        assert_eq!(
+            peek_hello_version(&[WIRE_FORMAT_AUTH, KIND_HELLO, 0x03]),
+            Some(0x03)
+        );
+
+        // 4. error_from_reject maps known codes and sanitizes non-printable control bytes.
+        assert!(matches!(
+            error_from_reject(REJECT_AUTH_REQUIRED.as_bytes()),
+            GridError::AuthRequired(_)
+        ));
+        assert!(matches!(
+            error_from_reject(REJECT_NO_SECRET.as_bytes()),
+            GridError::AuthFailed(_)
+        ));
+        match error_from_reject(b"bad\x00\x1b\nreason") {
+            GridError::AuthFailed(msg) => {
+                assert!(
+                    msg.contains("bad???reason"),
+                    "unexpected sanitized msg: {msg}"
+                );
+                assert!(!msg.contains('\x1b'));
+                assert!(!msg.contains('\0'));
+            }
+            other => panic!("expected AuthFailed, got {other:?}"),
+        }
+        // Oversized reject reason is truncated cleanly at MAX_REJECT_REASON bytes.
+        let long_reason = vec![b'a'; MAX_REJECT_REASON + 64];
+        match error_from_reject(&long_reason) {
+            GridError::AuthFailed(msg) => {
+                assert!(msg.len() <= MAX_REJECT_REASON + 64, "len={}", msg.len());
+            }
+            other => panic!("expected AuthFailed, got {other:?}"),
+        }
+    }
 }

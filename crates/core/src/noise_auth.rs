@@ -2181,4 +2181,49 @@ mod tests {
             "{dbg}"
         );
     }
+
+    #[test]
+    fn ma3_noise_auth_hello_and_purpose_parser_error_paths() {
+        // 1. parse_v3_hello_body rejects empty, wrong version, truncated length, unknown purpose,
+        //    and trailing bytes after Member/Enroll purpose.
+        assert_eq!(parse_v3_hello_body(&[]), None);
+        assert_eq!(parse_v3_hello_body(&[AUTH_VERSION_V3]), None);
+        assert_eq!(parse_v3_hello_body(&[AUTH_VERSION_V3, 0, 0, 0, 11]), None);
+        assert_eq!(parse_v3_hello_body(&[0x01, 0, 0, 0, 11, 0x01]), None);
+        assert_eq!(parse_v3_hello_body(&[0x04, 0, 0, 0, 11, 0x01]), None);
+        assert_eq!(
+            parse_v3_hello_body(&[AUTH_VERSION_V3, 0, 0, 0, 11, 0x00]),
+            None
+        );
+        assert_eq!(
+            parse_v3_hello_body(&[AUTH_VERSION_V3, 0, 0, 0, 11, 0x03]),
+            None
+        );
+        assert_eq!(
+            parse_v3_hello_body(&[AUTH_VERSION_V3, 0, 0, 0, 11, 0xff]),
+            None
+        );
+        assert_eq!(
+            parse_v3_hello_body(&[AUTH_VERSION_V3, 0, 0, 0, 11, 0x01, 0x99]),
+            None
+        );
+
+        // 2. Valid Member and Enroll encodings parse cleanly.
+        assert_eq!(
+            parse_v3_hello_body(&[AUTH_VERSION_V3, 0, 0, 0, 11, 0x01]),
+            Some((11, HandshakePurpose::Member))
+        );
+        let enroll_body = [AUTH_VERSION_V3, 0, 0, 0, 11, 0x02];
+        assert!(matches!(
+            parse_v3_hello_body(&enroll_body),
+            Some((11, HandshakePurpose::Enroll))
+        ));
+
+        // 3. PublicKey::from_hex rejects wrong length, non-hex, and non-ASCII inputs.
+        assert!(PublicKey::from_hex("").is_err());
+        assert!(PublicKey::from_hex(&"ab".repeat(31)).is_err());
+        assert!(PublicKey::from_hex(&"ab".repeat(33)).is_err());
+        assert!(PublicKey::from_hex(&format!("{}zz", "ab".repeat(31))).is_err());
+        assert!(PublicKey::from_hex(&"é".repeat(32)).is_err());
+    }
 }
