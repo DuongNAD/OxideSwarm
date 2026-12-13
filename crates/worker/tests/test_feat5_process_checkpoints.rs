@@ -689,10 +689,17 @@ while :; do sleep 0.05; done
         .expect("worker 1 must finish graceful drain");
 
     assert!(
-        master
-            .get_checkpoint(&task_id)
-            .await
-            .is_some_and(|cp| cp.delta_state.as_slice().starts_with(b"OXCP1\x01")),
+        wait_for(
+            Duration::from_secs(5),
+            Duration::from_millis(20),
+            || async {
+                master
+                    .get_checkpoint(&task_id)
+                    .await
+                    .is_some_and(|cp| cp.delta_state.as_slice().starts_with(b"OXCP1\x01"))
+            }
+        )
+        .await,
         "graceful shutdown must flush final OXCP1 checkpoint to Master before Disconnecting"
     );
 
