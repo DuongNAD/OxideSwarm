@@ -145,13 +145,18 @@ pub fn spawn_reaper_with_broadcast(
     >,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        if *shutdown_rx.borrow_and_update() {
+            info!("Reaper loop received shutdown signal before start; terminating");
+            return;
+        }
+        let scan_interval = config.scan_interval.max(Duration::from_millis(1));
         info!(
-            scan_interval_ms = config.scan_interval.as_millis(),
+            scan_interval_ms = scan_interval.as_millis(),
             timeout_secs = config.timeout.as_secs(),
             "Starting Master heartbeat reaper with failover supervision"
         );
 
-        let mut ticker = interval(config.scan_interval);
+        let mut ticker = interval(scan_interval);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
         loop {
@@ -217,7 +222,7 @@ pub fn spawn_reaper_with_broadcast(
                     run_straggler_pass(&registry, &queue, &config).await;
                 }
                 res = shutdown_rx.changed() => {
-                    if res.is_ok() && *shutdown_rx.borrow() {
+                    if res.is_ok() && *shutdown_rx.borrow_and_update() {
                         info!("Reaper loop received shutdown signal; terminating");
                         break;
                     } else if res.is_err() {
@@ -239,13 +244,18 @@ fn spawn_reaper_internal(
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        if *shutdown_rx.borrow_and_update() {
+            info!("Reaper loop received shutdown signal before start; terminating");
+            return;
+        }
+        let scan_interval = config.scan_interval.max(Duration::from_millis(1));
         info!(
-            scan_interval_ms = config.scan_interval.as_millis(),
+            scan_interval_ms = scan_interval.as_millis(),
             timeout_secs = config.timeout.as_secs(),
             "Starting Master heartbeat reaper with failover supervision"
         );
 
-        let mut ticker = interval(config.scan_interval);
+        let mut ticker = interval(scan_interval);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
         loop {
@@ -292,7 +302,7 @@ fn spawn_reaper_internal(
                     run_straggler_pass(&registry, &queue, &config).await;
                 }
                 res = shutdown_rx.changed() => {
-                    if res.is_ok() && *shutdown_rx.borrow() {
+                    if res.is_ok() && *shutdown_rx.borrow_and_update() {
                         info!("Reaper loop received shutdown signal; terminating");
                         break;
                     } else if res.is_err() {
@@ -354,7 +364,7 @@ pub(crate) async fn run_straggler_pass(
     let total_cluster_slots: usize = connected_workers
         .iter()
         .map(|w| effective_worker_limits(&config.scheduler_config, w).1)
-        .sum();
+        .fold(0usize, usize::saturating_add);
     if total_cluster_slots == 0 {
         return;
     }
@@ -455,14 +465,20 @@ pub(crate) async fn run_straggler_pass(
             .min_by(|a, b| {
                 let avg_a = speed_book
                     .get(&a.worker_id, cand.view.task_key)
+                    .filter(|e| e.samples >= 1 && e.avg_ms.is_finite() && e.avg_ms > 0.0)
                     .map_or(f64::INFINITY, |e| e.avg_ms);
                 let avg_b = speed_book
                     .get(&b.worker_id, cand.view.task_key)
+                    .filter(|e| e.samples >= 1 && e.avg_ms.is_finite() && e.avg_ms > 0.0)
                     .map_or(f64::INFINITY, |e| e.avg_ms);
                 let load_a = loads.get(&a.worker_id).map_or(0, |l| l.tasks);
                 let load_b = loads.get(&b.worker_id).map_or(0, |l| l.tasks);
-                let gpu_spill_a = !requires_gpu && a.capabilities.can_execute_gpu();
-                let gpu_spill_b = !requires_gpu && b.capabilities.can_execute_gpu();
+                let gpu_spill_a = config.scheduler_config.preserve_gpu_for_gpu_tasks
+                    && !requires_gpu
+                    && a.capabilities.can_execute_gpu();
+                let gpu_spill_b = config.scheduler_config.preserve_gpu_for_gpu_tasks
+                    && !requires_gpu
+                    && b.capabilities.can_execute_gpu();
                 avg_a
                     .total_cmp(&avg_b)
                     .then_with(|| gpu_spill_a.cmp(&gpu_spill_b))
@@ -502,11 +518,11 @@ pub(crate) async fn run_straggler_pass(
         {
             crate::queue::SpeculativeStartOutcome::Delivered => {
                 let load = loads.entry(target.worker_id).or_default();
-                load.tasks += 1;
-                load.slots += weight;
-                load.unstarted_ram_mb += req.ram_mb;
+                load.tasks = load.tasks.saturating_add(1);
+                load.slots = load.slots.saturating_add(weight);
+                load.unstarted_ram_mb = load.unstarted_ram_mb.saturating_add(req.ram_mb);
                 load.vram_mb = load.vram_mb.saturating_add(req_vram);
-                in_flight_spec_slots += weight;
+                in_flight_spec_slots = in_flight_spec_slots.saturating_add(weight);
                 info!(
                     task_id = %cand.view.task_id,
                     primary_worker_id = %cand.primary_worker_id,
@@ -1897,5 +1913,351 @@ mod tests {
             got_8g.contains(&id_b) && got_8g.contains(&id_h),
             "expected both blender and high-VRAM straggler copies on 8GB Blender worker, got {got_8g:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn e5_reaper_clamps_zero_scan_interval_and_honors_presignalled_shutdown() {
+        // 1. Duration::ZERO scan_interval must not panic inside tokio::time::interval.
+        let registry = WorkerRegistry::new();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let cfg = ReaperConfig::new(Duration::ZERO, Duration::from_secs(10));
+        let handle = spawn_reaper(registry.clone(), cfg, shutdown_rx);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _ = shutdown_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("reaper must shut down cleanly")
+            .expect("zero scan_interval must not panic reaper task");
+
+        // 2. Pre-signalled shutdown (watch already true before spawn) must exit promptly.
+        let (_tx2, rx2) = watch::channel(true);
+        let cfg2 = ReaperConfig::new(Duration::from_secs(60), Duration::from_secs(60));
+        let handle2 = spawn_reaper(registry, cfg2, rx2);
+        tokio::time::timeout(Duration::from_millis(500), handle2)
+            .await
+            .expect("reaper must exit promptly when shutdown_rx is already true")
+            .expect("reaper must not panic");
+    }
+
+    #[tokio::test]
+    async fn reaper_config_builders_and_dropped_shutdown_sender_exit() {
+        let sched_cfg = SchedulerConfig::default().without_host_cpu_backpressure();
+        let cfg = ReaperConfig::default()
+            .with_scan_interval(Duration::from_millis(25))
+            .with_timeout(Duration::from_secs(7))
+            .with_stale_worker_timeout(None)
+            .with_scheduler_config(sched_cfg)
+            .with_straggler_min_elapsed(Duration::from_secs(3))
+            .with_straggler_multiplier(2.5);
+        assert_eq!(cfg.scan_interval, Duration::from_millis(25));
+        assert_eq!(cfg.timeout, Duration::from_secs(7));
+        assert_eq!(cfg.stale_worker_timeout, None);
+        assert_eq!(cfg.straggler_min_elapsed, Duration::from_secs(3));
+        assert!((cfg.straggler_multiplier - 2.5).abs() < 1e-9);
+
+        let registry = WorkerRegistry::new();
+        let queue = TaskQueue::new();
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let handle = spawn_reaper_with_queue(registry, queue, notify, None, cfg, shutdown_rx);
+        drop(shutdown_tx);
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("reaper must exit when shutdown_tx is dropped")
+            .expect("reaper task must not panic");
+    }
+
+    #[tokio::test]
+    async fn reaper_with_queue_fails_over_tasks_resolves_terminal_waiters_prunes_and_broadcasts() {
+        use crate::queue::TaskState;
+        use rusty_grid_core::task::{Task, TaskRequirements, TaskSpec};
+        use std::collections::HashMap;
+        use tokio::sync::{oneshot, RwLock};
+
+        let registry = WorkerRegistry::new();
+        let queue = TaskQueue::new();
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let waiters: crate::server::WaiterMap = Arc::new(RwLock::new(HashMap::new()));
+
+        let w1 = Uuid::new_v4();
+        let (tx1, _rx1) = mpsc::channel(8);
+        let reg = registry
+            .register_session(
+                w1,
+                WorkerCapabilities::new("reap-worker", 4, 8192, false, false, None),
+                rusty_grid_core::protocol::ProtocolCapabilities::empty(),
+                "127.0.0.1:9601".parse().unwrap(),
+                tx1,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let mut t_retry = Task::new(
+            TaskSpec::new_command("echo", vec!["retry".into()]),
+            TaskRequirements::generic(1, 60),
+        );
+        t_retry.requirements.max_retries = Some(2);
+        let id_retry = queue.submit(t_retry).await.unwrap();
+
+        let mut t_term = Task::new(
+            TaskSpec::new_command("echo", vec!["terminal".into()]),
+            TaskRequirements::generic(1, 60),
+        );
+        t_term.requirements.max_retries = Some(0);
+        let id_term = queue.submit(t_term).await.unwrap();
+
+        let (waiter_tx, waiter_rx) = oneshot::channel();
+        waiters.write().await.insert(id_term, vec![waiter_tx]);
+
+        queue
+            .schedule_tasks_batch_in_sessions(&[
+                (id_retry, w1, reg.session_id),
+                (id_term, w1, reg.session_id),
+            ])
+            .await;
+        queue
+            .mark_running_from(w1, Some(reg.session_id), &id_retry)
+            .await
+            .unwrap();
+        queue
+            .mark_running_from(w1, Some(reg.session_id), &id_term)
+            .await
+            .unwrap();
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let cfg = ReaperConfig::new(Duration::from_millis(10), Duration::from_millis(40))
+            .with_stale_worker_timeout(Some(Duration::ZERO));
+
+        #[cfg(feature = "dashboard")]
+        let (b_tx, mut b_rx) = tokio::sync::broadcast::channel(32);
+
+        #[cfg(feature = "dashboard")]
+        let handle = spawn_reaper_with_broadcast(
+            registry.clone(),
+            queue.clone(),
+            Arc::clone(&notify),
+            Some(Arc::clone(&waiters)),
+            cfg,
+            shutdown_rx,
+            Some(b_tx),
+        );
+        #[cfg(not(feature = "dashboard"))]
+        let handle = spawn_reaper_with_queue(
+            registry.clone(),
+            queue.clone(),
+            Arc::clone(&notify),
+            Some(Arc::clone(&waiters)),
+            cfg,
+            shutdown_rx,
+        );
+
+        let term_res = tokio::time::timeout(Duration::from_secs(5), waiter_rx)
+            .await
+            .expect("terminal task waiter must resolve after reaper failover")
+            .expect("waiter oneshot must receive TaskResult");
+        assert!(!term_res.is_success(), "reaped terminal task must fail");
+        assert_eq!(term_res.task_id, id_term);
+
+        // Retryable task should be requeued/retrying rather than failed.
+        let retry_info = queue.get_task(&id_retry).await.unwrap();
+        assert!(
+            matches!(retry_info.state, TaskState::Queued | TaskState::Retrying),
+            "expected retryable task to be requeued/retrying, got {:?}",
+            retry_info.state
+        );
+
+        // Wait for the next reaper tick (stale_worker_timeout = 0) to prune w1 from registry.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while registry.get_worker(w1).await.is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "disconnected worker was not pruned within 5s"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        #[cfg(feature = "dashboard")]
+        {
+            let mut saw_disc = false;
+            let mut saw_task = false;
+            let mut saw_stats = false;
+            while let Ok(ev) = b_rx.try_recv() {
+                match ev {
+                    crate::dashboard::dto::DashboardStreamMessage::WorkerDisconnected {
+                        worker_id,
+                        ..
+                    } if worker_id == w1 => saw_disc = true,
+                    crate::dashboard::dto::DashboardStreamMessage::TaskUpdated(_) => {
+                        saw_task = true
+                    }
+                    crate::dashboard::dto::DashboardStreamMessage::StatsUpdated(_) => {
+                        saw_stats = true
+                    }
+                    _ => {}
+                }
+            }
+            assert!(saw_disc, "expected WorkerDisconnected broadcast event");
+            assert!(saw_task, "expected TaskUpdated broadcast event");
+            assert!(saw_stats, "expected StatsUpdated broadcast event");
+        }
+
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[tokio::test]
+    async fn straggler_pass_guards_multiplier_no_speedbook_host_cpu_ram_and_gpu_preservation() {
+        use crate::speed::{mutate_shared_speed_book, new_shared_speed_book, TaskKey};
+        use rusty_grid_core::task::{Task, TaskRequirements, TaskResult, TaskSpec};
+
+        let registry = WorkerRegistry::new();
+        let queue = TaskQueue::new();
+
+        // 1. Invalid multipliers and missing SpeedBook return immediately without panicking or dispatching.
+        for bad_mult in [f64::NAN, f64::INFINITY, 0.0, -2.0] {
+            let cfg = ReaperConfig::default().with_straggler_multiplier(bad_mult);
+            run_straggler_pass(&registry, &queue, &cfg).await;
+        }
+        run_straggler_pass(&registry, &queue, &ReaperConfig::default()).await;
+
+        // 2. Attach SpeedBook and register 5 workers:
+        //    - w_primary: running the repeatable task
+        //    - w_busy_cpu: host CPU usage exceeds max_host_cpu_pct (must be skipped)
+        //    - w_low_ram: ram_available_mb < req.ram_mb (must be skipped)
+        //    - w_gpu: idle GPU worker (must lose tie to w_cpu when preserve_gpu_for_gpu_tasks is on)
+        //    - w_cpu: idle CPU worker (should receive the speculative copy)
+        let sb = new_shared_speed_book();
+        registry.set_speed_book(Arc::clone(&sb));
+
+        let w_primary = Uuid::new_v4();
+        let w_busy_cpu = Uuid::new_v4();
+        let w_low_ram = Uuid::new_v4();
+        let w_gpu = Uuid::new_v4();
+        let w_cpu = Uuid::new_v4();
+
+        let (tx_p, _rx_p) = mpsc::channel(8);
+        let reg_p = registry
+            .register_session(
+                w_primary,
+                WorkerCapabilities::new("primary", 4, 8192, false, false, None),
+                rusty_grid_core::protocol::ProtocolCapabilities::empty(),
+                "127.0.0.1:9610".parse().unwrap(),
+                tx_p,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let (tx_busy, mut rx_busy) = mpsc::channel(8);
+        let reg_busy = registry
+            .register_session(
+                w_busy_cpu,
+                WorkerCapabilities::new("busy-cpu", 4, 8192, false, false, None),
+                rusty_grid_core::protocol::ProtocolCapabilities::empty(),
+                "127.0.0.1:9611".parse().unwrap(),
+                tx_busy,
+                None,
+            )
+            .await
+            .unwrap();
+        registry
+            .record_heartbeat(&w_busy_cpu, 0, 1, 99.0, 8192, Some(reg_busy.session_id))
+            .await
+            .unwrap();
+
+        let (tx_ram, mut rx_ram) = mpsc::channel(8);
+        let reg_ram = registry
+            .register_session(
+                w_low_ram,
+                WorkerCapabilities::new("low-ram", 4, 8192, false, false, None),
+                rusty_grid_core::protocol::ProtocolCapabilities::empty(),
+                "127.0.0.1:9612".parse().unwrap(),
+                tx_ram,
+                None,
+            )
+            .await
+            .unwrap();
+        registry
+            .record_heartbeat(&w_low_ram, 0, 1, 5.0, 256, Some(reg_ram.session_id))
+            .await
+            .unwrap();
+
+        let (tx_gpu, mut rx_gpu) = mpsc::channel(8);
+        registry
+            .register(
+                w_gpu,
+                WorkerCapabilities::new("gpu-worker", 4, 8192, true, false, None),
+                "127.0.0.1:9613".parse().unwrap(),
+                tx_gpu,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let (tx_cpu, mut rx_cpu) = mpsc::channel(8);
+        registry
+            .register(
+                w_cpu,
+                WorkerCapabilities::new("cpu-worker", 4, 8192, false, false, None),
+                "127.0.0.1:9614".parse().unwrap(),
+                tx_cpu,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let mut task = Task::new(
+            TaskSpec::new_command("echo", vec!["straggler-guard".into()]),
+            TaskRequirements::new(1, 1024, false, 60),
+        );
+        task.tags.push("opt:repeatable".into());
+        let key = TaskKey::for_task(&task);
+        let dummy = TaskResult::success(w_cpu, task.id, "ok", 10, false);
+        mutate_shared_speed_book(&sb, |book| {
+            // Give busy_cpu and low_ram faster averages so only the CPU/RAM guards can exclude them.
+            book.record_sample(w_busy_cpu, key, 5, 60);
+            book.record_sample(w_low_ram, key, 5, 60);
+            book.record_result(w_gpu, key, 60, &dummy);
+            book.record_result(w_cpu, key, 60, &dummy);
+        });
+
+        let task_id = queue.submit(task).await.unwrap();
+        queue
+            .schedule_tasks_batch_in_sessions(&[(task_id, w_primary, reg_p.session_id)])
+            .await;
+        queue
+            .mark_running_from(w_primary, Some(reg_p.session_id), &task_id)
+            .await
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let sched_cfg = SchedulerConfig {
+            preserve_gpu_for_gpu_tasks: true,
+            max_host_cpu_pct: 80.0,
+            ..SchedulerConfig::default()
+        };
+        let cfg = ReaperConfig::default()
+            .with_straggler_min_elapsed(Duration::from_millis(20))
+            .with_straggler_multiplier(1.5)
+            .with_scheduler_config(sched_cfg);
+        run_straggler_pass(&registry, &queue, &cfg).await;
+
+        assert!(
+            rx_busy.try_recv().is_err(),
+            "host-busy worker must be skipped"
+        );
+        assert!(rx_ram.try_recv().is_err(), "low-RAM worker must be skipped");
+        assert!(
+            rx_gpu.try_recv().is_err(),
+            "GPU worker must lose equal-speed tie to CPU worker when preserve_gpu_for_gpu_tasks is enabled"
+        );
+        match rx_cpu
+            .try_recv()
+            .expect("CPU worker must receive speculative copy")
+        {
+            MasterMessage::AssignTask { task } => assert_eq!(task.id, task_id),
+            other => panic!("unexpected message: {other:?}"),
+        }
     }
 }

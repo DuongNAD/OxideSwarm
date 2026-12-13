@@ -28,7 +28,7 @@ pub use codec::{
     MessageReader, MessageTransport, MessageWriter, AEAD_RECORD_OVERHEAD,
 };
 #[cfg(any(test, feature = "test-extensions"))]
-pub use codec::{deserialize_message_as_v10, serialize_v10_client_message};
+pub use codec::{deserialize_message_as_v11, serialize_v11_client_message};
 
 /// Maximum allowable frame size in bytes (64 MB).
 pub const MAX_FRAME_SIZE: usize = 64 * 1024 * 1024;
@@ -46,10 +46,10 @@ pub const WIRE_FORMAT_AUTH: u8 = 0x03;
 pub const WIRE_FORMAT_ENCRYPTED: u8 = 0x04;
 
 /// Current wire protocol version.
-pub const PROTOCOL_VERSION_CURRENT: u32 = 11;
+pub const PROTOCOL_VERSION_CURRENT: u32 = 12;
 /// Minimum wire protocol version compatible with this build. One version back while the window
 /// of design 0083 is open (`CURRENT - 1`); equal to `CURRENT` when a wire change closes it.
-pub const PROTOCOL_VERSION_MIN_COMPATIBLE: u32 = 10;
+pub const PROTOCOL_VERSION_MIN_COMPATIBLE: u32 = 11;
 /// Protocol version assumed when a JSON peer omits `protocol_version`.
 pub const LEGACY_UNVERSIONED_PROTOCOL_VERSION: u32 = 2;
 
@@ -874,10 +874,12 @@ pub enum ClientResponse {
 impl ClientResponse {
     /// Returns the response payload adapted for a peer speaking protocol `version`.
     ///
-    /// Protocol 10 had no `cancelled_tasks` field on `ClusterStatus` and reported cancelled tasks
-    /// inside `failed_tasks` (`QueueStats::cluster_buckets` before protocol 11). For `version < 11`,
-    /// `cancelled_tasks` is folded back into `failed_tasks` with saturating addition so v10
-    /// peers observe the same combined count.
+    /// In Protocol 12 (design 0123, CACHE-1 design 0100), `TaskResult` gained `cached: bool`.
+    /// Protocol 11 (`v0.4.9`) already carries `ClusterStatus.cancelled_tasks` but predates
+    /// `TaskResult::cached`, so for `version < PROTOCOL_VERSION_CURRENT` `TaskCompleted` folds
+    /// `cached = false` (and `serialize_client_response_for_peer` omits `cached` on the wire).
+    /// For `version < 11` (outside the 11..=12 window), `ClusterStatus` also folds
+    /// `cancelled_tasks` into `failed_tasks`.
     pub fn for_peer(&self, version: u32) -> Self {
         if version >= PROTOCOL_VERSION_CURRENT {
             return self.clone();
@@ -902,7 +904,7 @@ impl ClientResponse {
                 max_active_bytes,
                 store_error,
                 cancelled_tasks,
-            } => Self::ClusterStatus {
+            } if version < PROTOCOL_VERSION_MIN_COMPATIBLE => Self::ClusterStatus {
                 total_tasks: *total_tasks,
                 pending_tasks: *pending_tasks,
                 running_tasks: *running_tasks,

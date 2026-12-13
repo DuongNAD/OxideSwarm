@@ -6,15 +6,16 @@ Thank you for contributing to OxideSwarm. Before making changes, read [`CLAUDE.m
 
 - **Rust toolchain**: Rust `1.91` or newer (`rustfmt`, `clippy`). CI pins `1.96.0` in [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
 - **Python 3**: Required for repository hygiene, launcher, and Agent Mesh test suites (`pip install websockets` for the mesh interop suites).
-- **`cargo-audit`**: Required to check `Cargo.lock` against the RustSec advisory database (`cargo install cargo-audit`).
+- **`cargo-audit`** and **`cargo-deny`**: Required to check `Cargo.lock` against RustSec advisories and `deny.toml` licence/source rules (`cargo install cargo-audit cargo-deny`).
 
 ## 2. Development & Architecture Rules
 
-1. **Workspace layout**:
-   - `crates/core` (`rusty_grid_core`): wire framing, codec, cluster authentication (`v2`), AEAD record layer, discovery, and shared types.
-   - `crates/master` (`rusty_grid_master`): task scheduler, worker registry, blob store, and Axum web dashboard (`8080/tcp`).
-   - `crates/worker` (`rusty_grid_worker`): task runner, sandbox management, CPU/GPU compute, 3D (`gen3d`), and auto-rigging (`autorig`).
+1. **Workspace layout (7 crates)**:
+   - `crates/core` (`rusty_grid_core`): wire framing, codec, cluster authentication (`v2` shared secret and `v3` `Noise_IK_25519_ChaChaPoly_BLAKE2s` X25519 member identity/invites), AEAD record layer, discovery, and shared types.
+   - `crates/master` (`rusty_grid_master`): task scheduler, worker registry, blob store, HTTP rendezvous registry, and Axum web dashboard (`8080/tcp`).
+   - `crates/worker` (`rusty_grid_worker`): task runner, OS task isolation (`--isolation fs`/`fs+net`), sandbox management, local contributor control IPC (`control`), CPU/GPU compute, 3D (`gen3d`), and auto-rigging (`autorig`).
    - `crates/cli` (`rusty_grid_cli`): `oxideswarm` / `rusty-grid` / `ox-mode` binaries and MCP stdio server (`oxideswarm mcp`).
+   - `crates/tray` (`oxideswarm_tray`, binary `oxideswarm-tray`): contributor desktop tray app and worker supervisor ([design 0112](docs/design/0112-tray-app-for-contributors.md)).
    - `crates/android_bridge` (`rusty_grid_android_bridge`, library `oxideworker`): Android JNI bridge.
    - `crates/agent_mesh` (`agent_mesh`): WebSocket relay hub and agent client.
 2. **Wire protocol compatibility (`CLAUDE.md`)**:
@@ -40,10 +41,15 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo check -p rusty_grid_master --no-default-features --locked
 cargo test --workspace --lib --locked
 cargo audit
+cargo deny check
 python3 tests/test_m1_challenger_hygiene.py
+python3 tests/test_ci_changes.py
+python3 tests/test_release_skew.py
 python3 tests/test_launcher_scripts.py
 python3 tests/test_agent_bridge.py
 ```
+
+When touching OS isolation code, also run `cargo test -p rusty_grid_worker --test test_feat3_os_isolation --locked -- --test-threads=1` with `RUSTY_GRID_REQUIRE_APPCONTAINER=1` on Windows or `RUSTY_GRID_REQUIRE_USERNS=1` on Linux.
 
 ## 4. Reporting Security Issues
 

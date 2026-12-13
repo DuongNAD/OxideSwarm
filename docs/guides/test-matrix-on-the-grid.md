@@ -86,7 +86,7 @@ oxideswarm.exe worker `
   --max-concurrency 2 `
   --name worker-a `
   --tag lane-a `
-  --sandbox-base-dir "$env:LOCALAPPDATA\OxideSwarm\sandboxes-a"
+  --sandbox-base-dir "$env:LOCALAPPDATA\OxideSwarm\sandboxes\worker-a"
 ```
 
 ```powershell
@@ -99,7 +99,7 @@ oxideswarm.exe worker `
   --max-concurrency 2 `
   --name worker-b `
   --tag lane-b `
-  --sandbox-base-dir "$env:LOCALAPPDATA\OxideSwarm\sandboxes-b"
+  --sandbox-base-dir "$env:LOCALAPPDATA\OxideSwarm\sandboxes\worker-b"
 ```
 
 Confirm both workers advertise `state:connected`, `iso:fs`, and `tool:cargo` before submitting.
@@ -255,6 +255,7 @@ Recorded on `2026-11-27` on `rusty-grid 0.4.5` (commit `07caa5ae`):
 | Symptom | Cause | Fix |
 |---|---|---|
 | `Cannot run '...\sh.exe' with --isolation fs: program '...' lies outside the task sandbox...` | `--type shell` / `shard --shell` invokes POSIX `sh`, which sits outside Windows AppContainer read paths | Omit `--type shell` for direct executables (`-- cargo --version`) or pass `-- cmd.exe /c "..."` on Windows workers |
+| `refusing to rewrite the DACL of user folder '...' as sandbox_base` | On Windows `--isolation fs`, `--sandbox-base-dir` under `%USERPROFILE%` is allowed only inside `%LOCALAPPDATA%\oxideswarm\sandboxes`, `%USERPROFILE%\.oxideswarm\sandboxes`, or a subdirectory of `%TEMP%` (`validate_sandbox_base_safe` in `crates/worker/src/isolation/windows/toolchain.rs`) | Use a dedicated subdirectory such as `"$env:LOCALAPPDATA\OxideSwarm\sandboxes\worker-a"` or `"$env:TEMP\oxideswarm-matrix\worker-a"` |
 | `LINK : fatal error LNK1104` when compiling inside Windows `--isolation fs` | Overriding `LOCALAPPDATA` moves AppContainer temp directories away from the real user profile | Set only `OXIDESWARM_HOME` and `--sandbox-base-dir`, keeping `LOCALAPPDATA` unchanged on Windows workers |
 | `timed out: timed out after 60s` on fresh Cargo cells | Default `submit` task timeout is `60` s while clean per-task `--input` sandboxes compile dependencies from scratch | Pass `--timeout-secs 300` (or higher for larger crates) |
 | `--input .:.` uploads hundreds of MiB of build artifacts | `scan_inputs` sends all files under `--input` including `target/` if it exists in `.` | Run `cargo clean` before submitting (keeping the `oxideswarm` binary outside `.`), or pass source directories explicitly (`--input Cargo.toml --input crates:crates`) |

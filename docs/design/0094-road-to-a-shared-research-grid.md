@@ -1,7 +1,7 @@
 # 0094: The road to a shared research grid
 
 Status: Accepted (plan; builds nothing; the owner decided Q94 to Q97 on 2026-11-19)
-Created: 2026-11-19    Updated: 2026-11-19
+Created: 2026-11-19    Updated: 2026-12-05
 
 ## Summary
 
@@ -355,7 +355,7 @@ The texts are in [BACKLOG.md](../BACKLOG.md), Phase 19, where their status is ke
 | ID | Item | Files | Done when | Status |
 |---|---|---|---|---|
 | ECO-9 | Per-participant quotas: running tasks, slots and priority (D4 step 3) | `crates/core/src/noise_auth.rs`, `crates/master/src/members.rs`, `crates/master/src/fair_share.rs`, `crates/master/src/queue.rs`, `crates/master/src/scheduler.rs`, `crates/master/src/store.rs`, `crates/cli/src/members_cmd.rs`, `README.md`, a design record | Caps and fair share per participant hold in loopback tests and survive a master restart | Planned |
-| NET-9 | Contributor controls on each machine, the Stage 1 part of NET-4 (D4 step 4) | `crates/worker/src/client.rs`, `crates/worker/src/heartbeat.rs`, `crates/cli/src/cli_app.rs`, `crates/cli/src/cli_app/worker.rs`, `crates/cli/src/config.rs`, `README.md`, a design record | No task starts outside the contributor's limits, and the stop switch ends tasks within 5 s, in worker tests | Planned |
+| NET-9 | Contributor controls on each machine, the Stage 1 part of NET-4 (D4 step 4) | `crates/worker/src/client.rs`, `crates/worker/src/heartbeat.rs`, `crates/cli/src/cli_app.rs`, `crates/cli/src/cli_app/worker.rs`, `crates/cli/src/config.rs`, `README.md`, a design record | No task starts outside the contributor's limits, and the stop switch ends tasks within 5 s, in worker tests | Implemented (PRs #472, #478, #481, #523; design 0113) |
 | NET-10 | Contribution credits per participant, display only (D4 step 5, D8) | A ledger module under `crates/master/src/`, `crates/master/src/web_ui.rs`, `crates/master/src/dashboard.html`, `crates/cli/src/members_cmd.rs`, `README.md`, a design record | Credits match the tasks' run times, sum to zero, and survive a restart | Planned |
 | APP-6 | Pilot campaign: an Anima Engine sweep on several owners' machines, every result verified (D4 step 6) | `benchmarks/campaigns/` (new): the sheet and the record | The record of the exit check of Stage 1 | Planned |
 
@@ -392,3 +392,4 @@ The owner decided all four on 2026-11-19 at the recommended answers ("Approve as
 - 2026-11-19: The owner decided Q94 to Q97 at the recommended answers in chat ("Approve as
   recommended"). Status set to Accepted. Q96 closes Q14 and Q43. The four items of Phase 19 stay
   Planned.
+- 2026-12-05: Synced Work items table with [BACKLOG.md](../BACKLOG.md): `NET-9` is `Implemented` (PRs #472, #478, #481, #523; [design 0113](0113-contributor-controls.md)). `ECO-9`, `NET-10`, and `APP-6` remain `Planned` on `master`.

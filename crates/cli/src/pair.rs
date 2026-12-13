@@ -1717,5 +1717,738 @@ mod tests {
         assert_eq!(m2.as_deref(), Some("10.0.0.9:8088"));
 
         assert_eq!(format_pairing_check("418302"), "418 302");
+        assert_eq!(format_pairing_check("418-302"), "418 302");
+        assert_eq!(format_pairing_check("12345"), "12345");
+        assert_eq!(format_pairing_check("ab\x1b[31mcd"), "ab[31mcd");
+    }
+
+    #[test]
+    fn frame_io_error_display_covers_all_variants() {
+        assert!(FrameIoError::Closed.to_string().contains("closed"));
+        assert!(FrameIoError::Timeout.to_string().contains("timed out"));
+        let oversized = FrameIoError::Oversized(5000).to_string();
+        assert!(oversized.contains("5000") && oversized.contains("4096"));
+        assert!(FrameIoError::Malformed("zero-length")
+            .to_string()
+            .contains("zero-length"));
+        let io_err = FrameIoError::Io(std::io::Error::other("disk failed")).to_string();
+        assert!(io_err.contains("disk failed"));
+    }
+
+    #[test]
+    fn normalize_ip_unmaps_ipv4_mapped_ipv6_and_preserves_others() {
+        let mapped: IpAddr = "::ffff:192.168.1.5".parse().unwrap();
+        assert_eq!(
+            normalize_ip(mapped),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5))
+        );
+        let pure_v6: IpAddr = "2001:db8::1".parse().unwrap();
+        assert_eq!(normalize_ip(pure_v6), pure_v6);
+        let pure_v4: IpAddr = "10.0.0.7".parse().unwrap();
+        assert_eq!(normalize_ip(pure_v4), pure_v4);
+    }
+
+    #[test]
+    fn pair_env_overrides_validate_and_default_cleanly() {
+        let _env_guard = crate::test_env_lock::lock_blocking();
+        {
+            let _b = crate::test_env_lock::ScopedEnvVar::remove(ENV_PAIR_BIND_HOST);
+            let _p = crate::test_env_lock::ScopedEnvVar::remove(ENV_PAIR_UDP_PORT);
+            assert_eq!(pair_bind_ip().unwrap(), IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+            assert_eq!(pair_udp_port().unwrap(), PAIR_UDP_PORT);
+        }
+        {
+            let _b = crate::test_env_lock::ScopedEnvVar::set(ENV_PAIR_BIND_HOST, "   ");
+            let _p = crate::test_env_lock::ScopedEnvVar::set(ENV_PAIR_UDP_PORT, "  ");
+            assert_eq!(pair_bind_ip().unwrap(), IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+            assert_eq!(pair_udp_port().unwrap(), PAIR_UDP_PORT);
+        }
+        {
+            let _b = crate::test_env_lock::ScopedEnvVar::set(ENV_PAIR_BIND_HOST, "127.0.0.1");
+            let _p = crate::test_env_lock::ScopedEnvVar::set(ENV_PAIR_UDP_PORT, "18087");
+            assert_eq!(pair_bind_ip().unwrap(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+            assert_eq!(pair_udp_port().unwrap(), 18087);
+        }
+        {
+            let _b = crate::test_env_lock::ScopedEnvVar::set(ENV_PAIR_BIND_HOST, "not-an-ip");
+            let _p = crate::test_env_lock::ScopedEnvVar::set(ENV_PAIR_UDP_PORT, "70000");
+            assert!(pair_bind_ip().unwrap_err().contains(ENV_PAIR_BIND_HOST));
+            assert!(pair_udp_port().unwrap_err().contains(ENV_PAIR_UDP_PORT));
+        }
+    }
+
+    #[test]
+    fn parse_pair_host_rejects_malformed_inputs_and_zero_ports() {
+        assert!(parse_pair_host("").is_err());
+        assert!(parse_pair_host("   ").is_err());
+        assert!(parse_pair_host("127.0.0.1 :51234").is_err());
+        assert!(parse_pair_host("host name:51234").is_err());
+        assert!(parse_pair_host(":51234").is_err());
+        assert!(parse_pair_host("fe80::1:51234").is_err());
+        assert!(parse_pair_host("studio.local:0").is_err());
+        assert!(parse_pair_host("studio.local:99999").is_err());
+        assert!(parse_pair_host("[::1]:0").is_err());
+        assert_eq!(
+            parse_pair_host("  studio.local:51234  ").unwrap(),
+            "studio.local:51234"
+        );
+    }
+
+    #[test]
+    fn derive_keys_and_aead_enforce_nonce_aad_key_and_4096_limit() {
+        let k1 = derive_session_keys(b"shared-secret-alpha").unwrap();
+        let k2 = derive_session_keys(b"shared-secret-alpha").unwrap();
+        let k3 = derive_session_keys(b"shared-secret-beta").unwrap();
+        assert_eq!(k1.k_i2j, k2.k_i2j);
+        assert_eq!(k1.k_j2i, k2.k_j2i);
+        assert_ne!(k1.k_i2j, [0u8; 32]);
+        assert_ne!(k1.k_j2i, [0u8; 32]);
+        assert_ne!(k1.k_i2j, k1.k_j2i);
+        assert_ne!(k1.k_i2j, k3.k_i2j);
+
+        let pt = b"invite-secret-payload";
+        let ct_seq0 = seal_aead(&k1.k_i2j, 0, AAD_INVITE_V1, pt).unwrap();
+        let ct_seq1 = seal_aead(&k1.k_i2j, 1, AAD_INVITE_V1, pt).unwrap();
+        assert_ne!(
+            ct_seq0, ct_seq1,
+            "distinct nonce sequences must produce distinct ciphertexts"
+        );
+
+        // Wrong seq, wrong AAD, wrong key, and tampered tag must all fail authentication.
+        let mut wrong_seq = ct_seq1.clone();
+        assert!(open_aead(&k1.k_i2j, 0, AAD_INVITE_V1, &mut wrong_seq).is_err());
+        let mut wrong_aad = ct_seq0.clone();
+        assert!(open_aead(&k1.k_i2j, 0, AAD_PENDING_V1, &mut wrong_aad).is_err());
+        let mut wrong_key = ct_seq0.clone();
+        assert!(open_aead(&k1.k_j2i, 0, AAD_INVITE_V1, &mut wrong_key).is_err());
+        let mut tampered = ct_seq0.clone();
+        tampered[0] ^= 0x01;
+        assert!(open_aead(&k1.k_i2j, 0, AAD_INVITE_V1, &mut tampered).is_err());
+
+        // Exact 4096-byte ciphertext boundary (4080 plaintext + 16 Poly1305 tag = 4096).
+        let exact_pt = vec![0x42u8; MAX_PAIR_MESSAGE_BYTES - 16];
+        let mut exact_ct = seal_aead(&k1.k_i2j, 7, AAD_INVITE_V1, &exact_pt).unwrap();
+        assert_eq!(exact_ct.len(), MAX_PAIR_MESSAGE_BYTES);
+        let opened = open_aead(&k1.k_i2j, 7, AAD_INVITE_V1, &mut exact_ct).unwrap();
+        assert_eq!(opened, exact_pt.as_slice());
+
+        // 4081 plaintext -> 4097 bytes -> must be rejected by MAX_PAIR_MESSAGE_BYTES.
+        let over_pt = vec![0x42u8; MAX_PAIR_MESSAGE_BYTES - 15];
+        assert!(seal_aead(&k1.k_i2j, 7, AAD_INVITE_V1, &over_pt).is_err());
+    }
+
+    #[test]
+    fn classify_read_err_maps_closed_and_io_variants() {
+        for kind in [
+            std::io::ErrorKind::UnexpectedEof,
+            std::io::ErrorKind::ConnectionReset,
+            std::io::ErrorKind::ConnectionAborted,
+        ] {
+            assert!(matches!(
+                classify_read_err(std::io::Error::new(kind, "peer gone")),
+                FrameIoError::Closed
+            ));
+        }
+        assert!(matches!(
+            classify_read_err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "denied"
+            )),
+            FrameIoError::Io(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn frame_io_enforces_empty_exact_4096_oversized_and_closed_bounds() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let exact = recv_frame_with_timeout(&mut s, Duration::from_secs(2))
+                .await
+                .unwrap();
+            assert_eq!(exact.len(), MAX_PAIR_MESSAGE_BYTES);
+            assert!(exact.iter().all(|&b| b == 0xab));
+
+            let zero = recv_frame_with_timeout(&mut s, Duration::from_secs(2)).await;
+            assert!(matches!(zero, Err(FrameIoError::Malformed(_))));
+
+            let truncated = recv_frame_with_timeout(&mut s, Duration::from_secs(2)).await;
+            assert!(matches!(truncated, Err(FrameIoError::Closed)));
+        });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        // Empty payload rejected before touching wire.
+        assert!(matches!(
+            send_frame_with_timeout(&mut client, &[], Duration::from_secs(1)).await,
+            Err(FrameIoError::Malformed(_))
+        ));
+        // Over-4096 payload rejected before touching wire.
+        let over = vec![0xcd; MAX_PAIR_MESSAGE_BYTES + 1];
+        assert!(matches!(
+            send_frame_with_timeout(&mut client, &over, Duration::from_secs(1)).await,
+            Err(FrameIoError::Oversized(4097))
+        ));
+        // Exact 4096-byte frame succeeds end-to-end.
+        let exact = vec![0xab; MAX_PAIR_MESSAGE_BYTES];
+        send_frame_with_timeout(&mut client, &exact, Duration::from_secs(2))
+            .await
+            .unwrap();
+        // Zero-length raw header triggers Malformed on receiver.
+        client.write_all(&0u32.to_be_bytes()).await.unwrap();
+        // Truncated body (claims 10 bytes, sends 3, then closes) triggers Closed on receiver.
+        client.write_all(&10u32.to_be_bytes()).await.unwrap();
+        client.write_all(&[1, 2, 3]).await.unwrap();
+        client.flush().await.unwrap();
+        drop(client);
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn send_frame_to_reset_peer_reports_closed() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let accept = tokio::spawn(async move {
+            let (s, _) = listener.accept().await.unwrap();
+            drop(s);
+        });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        accept.await.unwrap();
+
+        let payload = vec![0x55u8; MAX_PAIR_MESSAGE_BYTES];
+        let mut got_closed = false;
+        for _ in 0..256 {
+            match send_frame_with_timeout(&mut client, &payload, Duration::from_secs(1)).await {
+                Err(FrameIoError::Closed) => {
+                    got_closed = true;
+                    break;
+                }
+                Ok(()) => tokio::task::yield_now().await,
+                Err(other) => panic!("expected Closed on reset peer, got {other:?}"),
+            }
+        }
+        assert!(got_closed, "expected FrameIoError::Closed after peer drop");
+    }
+
+    #[test]
+    fn resolve_master_port_and_invite_targets_cover_precedence_and_edge_cases() {
+        let cfg_9200: ConfigFile = toml::from_str("[master]\nlisten = \"0.0.0.0:9200\"\n").unwrap();
+        let cfg_zero: ConfigFile = toml::from_str("[master]\nlisten = \"0.0.0.0:0\"\n").unwrap();
+
+        // Non-zero local_master wins (SocketAddr and hostname).
+        assert_eq!(
+            resolve_master_port(Some("127.0.0.1:9100"), Some(&cfg_9200), "10.0.0.1:9300"),
+            9100
+        );
+        assert_eq!(
+            resolve_master_port(Some("grid.local:9400"), Some(&cfg_9200), "10.0.0.1:9300"),
+            9400
+        );
+        // Zero port in local_master (both IP and hostname) falls through to config.master.listen.
+        assert_eq!(
+            resolve_master_port(Some("127.0.0.1:0"), Some(&cfg_9200), "10.0.0.1:9300"),
+            9200
+        );
+        assert_eq!(
+            resolve_master_port(Some("grid.local:0"), Some(&cfg_9200), "10.0.0.1:9300"),
+            9200
+        );
+        // Zero port in config.master.listen falls through to connect_addr.
+        assert_eq!(
+            resolve_master_port(None, Some(&cfg_zero), "10.0.0.1:9300"),
+            9300
+        );
+        // All zero/invalid falls back to DEFAULT_MASTER_PORT.
+        assert_eq!(
+            resolve_master_port(Some("bad"), Some(&cfg_zero), "bad:0"),
+            DEFAULT_MASTER_PORT
+        );
+
+        let lan_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 22));
+        let v6_loopback = IpAddr::V6(std::net::Ipv6Addr::LOCALHOST);
+
+        // Explicit --master with 0.0.0.0 is substituted with tcp_local_ip.
+        let (m, _) = resolve_pair_invite_targets(
+            Some("0.0.0.0:9000"),
+            Some("0.0.0.0:9000".into()),
+            None,
+            None,
+            None,
+            "127.0.0.1:8088",
+            lan_ip,
+        )
+        .unwrap();
+        assert_eq!(m.as_deref(), Some("192.168.1.22:9000"));
+
+        // Explicit --master with loopback is substituted when joiner came over LAN,
+        // but preserved verbatim when joiner came over loopback (distinguished via ::1).
+        let (m_lan, _) = resolve_pair_invite_targets(
+            Some("127.0.0.1:9000"),
+            Some("127.0.0.1:9000".into()),
+            None,
+            None,
+            None,
+            "127.0.0.1:8088",
+            lan_ip,
+        )
+        .unwrap();
+        assert_eq!(m_lan.as_deref(), Some("192.168.1.22:9000"));
+
+        let (m_lo, _) = resolve_pair_invite_targets(
+            Some("127.0.0.1:9000"),
+            Some("127.0.0.1:9000".into()),
+            None,
+            None,
+            None,
+            "127.0.0.1:8088",
+            v6_loopback,
+        )
+        .unwrap();
+        assert_eq!(m_lo.as_deref(), Some("127.0.0.1:9000"));
+
+        // Explicit DNS --master preserved verbatim.
+        let (m_dns, _) = resolve_pair_invite_targets(
+            Some("grid.example.com:9000"),
+            Some("grid.example.com:9000".into()),
+            None,
+            None,
+            None,
+            "127.0.0.1:8088",
+            lan_ip,
+        )
+        .unwrap();
+        assert_eq!(m_dns.as_deref(), Some("grid.example.com:9000"));
+
+        // Explicit --master <p2p-ticket> keeps master=None and forwards ticket.
+        let (m_t, t_t) = resolve_pair_invite_targets(
+            Some("p2p-ticket-raw"),
+            None,
+            Some("ticket-123".into()),
+            None,
+            None,
+            "127.0.0.1:8088",
+            lan_ip,
+        )
+        .unwrap();
+        assert_eq!(m_t, None);
+        assert_eq!(t_t.as_deref(), Some("ticket-123"));
+
+        // No --master: unspecified and localhost local_master both substitute tcp_local_ip.
+        let (m_unspec, _) = resolve_pair_invite_targets(
+            None,
+            Some("0.0.0.0:18088".into()),
+            None,
+            None,
+            None,
+            "127.0.0.1:18088",
+            lan_ip,
+        )
+        .unwrap();
+        assert_eq!(m_unspec.as_deref(), Some("192.168.1.22:18088"));
+
+        let (m_localhost, _) = resolve_pair_invite_targets(
+            None,
+            Some("LOCALHOST:18088".into()),
+            None,
+            None,
+            None,
+            "127.0.0.1:18088",
+            lan_ip,
+        )
+        .unwrap();
+        assert_eq!(m_localhost.as_deref(), Some("192.168.1.22:18088"));
+
+        // No --master + concrete LAN local_master preserved verbatim.
+        let (m_concrete, _) = resolve_pair_invite_targets(
+            None,
+            Some("10.0.0.9:18088".into()),
+            None,
+            None,
+            None,
+            "10.0.0.9:18088",
+            lan_ip,
+        )
+        .unwrap();
+        assert_eq!(m_concrete.as_deref(), Some("10.0.0.9:18088"));
+
+        // (None, None): uses concrete tcp_local_ip:port, or None when tcp_local_ip is unspecified.
+        let (m_none_lan, _) = resolve_pair_invite_targets(
+            None,
+            None,
+            None,
+            None,
+            Some(&cfg_9200),
+            "127.0.0.1:8088",
+            lan_ip,
+        )
+        .unwrap();
+        assert_eq!(m_none_lan.as_deref(), Some("192.168.1.22:9200"));
+
+        let (m_none_unspec, t_p2p) = resolve_pair_invite_targets(
+            None,
+            None,
+            None,
+            Some("p2p-fallback".into()),
+            None,
+            "127.0.0.1:8088",
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        )
+        .unwrap();
+        assert_eq!(m_none_unspec, None);
+        assert_eq!(t_p2p.as_deref(), Some("p2p-fallback"));
+    }
+
+    #[tokio::test]
+    async fn inviter_rejects_malformed_probe_without_burning_and_burns_on_bad_pending_notice() {
+        let code = PairCode::parse("33-rocket-violin").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            // 1. Malformed initial SPAKE2 probe -> StallOrMalformed (not burned).
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let o1 = run_inviter_session_on_stream(
+                &mut s1,
+                &code,
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                move |_| async move { unreachable!() },
+            )
+            .await;
+            assert!(matches!(o1, InviterExchangeOutcome::StallOrMalformed(_)));
+
+            // 2. build_invite_token error -> Burned.
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let o2 = run_inviter_session_on_stream(
+                &mut s2,
+                &code,
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                move |_| async move { Err(GridError::Config("invite build failed".into())) },
+            )
+            .await;
+            assert!(matches!(o2, InviterExchangeOutcome::Burned));
+
+            // 3. Tampered AEAD pending notice -> Burned.
+            let (mut s3, _) = listener.accept().await.unwrap();
+            let invite3 = sample_invite_string();
+            let o3 = run_inviter_session_on_stream(
+                &mut s3,
+                &code,
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                move |_| async move { Ok(invite3) },
+            )
+            .await;
+            assert!(matches!(o3, InviterExchangeOutcome::Burned));
+
+            // 4. Valid AEAD but invalid JSON pending notice -> Burned.
+            let (mut s4, _) = listener.accept().await.unwrap();
+            let invite4 = sample_invite_string();
+            let o4 = run_inviter_session_on_stream(
+                &mut s4,
+                &code,
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                move |_| async move { Ok(invite4) },
+            )
+            .await;
+            assert!(matches!(o4, InviterExchangeOutcome::Burned));
+        });
+
+        // 1. Send garbage probe.
+        {
+            let mut c1 = TcpStream::connect(addr).await.unwrap();
+            send_frame_with_timeout(&mut c1, b"not-a-spake2-point", Duration::from_secs(1))
+                .await
+                .unwrap();
+        }
+        // 2. Joiner completes confirmation, inviter fails to build invite and drops stream.
+        {
+            let c2 = TcpStream::connect(addr).await.unwrap();
+            assert!(
+                run_joiner_exchange_on_stream(c2, &code, Duration::from_secs(2))
+                    .await
+                    .is_err()
+            );
+        }
+        // 3. Joiner sends tampered pending notice frame.
+        {
+            let c3 = TcpStream::connect(addr).await.unwrap();
+            let (_inv, k_j2i, mut s3) =
+                run_joiner_exchange_on_stream(c3, &code, Duration::from_secs(2))
+                    .await
+                    .unwrap();
+            let mut sealed = seal_aead(&k_j2i, 1, AAD_PENDING_V1, b"{}").unwrap();
+            sealed[0] ^= 0xff;
+            send_frame_with_timeout(&mut s3, &sealed, Duration::from_secs(1))
+                .await
+                .unwrap();
+        }
+        // 4. Joiner sends validly sealed non-JSON bytes as pending notice.
+        {
+            let c4 = TcpStream::connect(addr).await.unwrap();
+            let (_inv, k_j2i, mut s4) =
+                run_joiner_exchange_on_stream(c4, &code, Duration::from_secs(2))
+                    .await
+                    .unwrap();
+            let sealed = seal_aead(&k_j2i, 1, AAD_PENDING_V1, b"not-json").unwrap();
+            send_frame_with_timeout(&mut s4, &sealed, Duration::from_secs(1))
+                .await
+                .unwrap();
+        }
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn joiner_rejects_bad_inviter_mac_bad_aead_and_non_utf8_invite() {
+        let code = PairCode::parse("51-castle-dolphin").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for mode in [0u8, 1, 2] {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let msg_j = recv_frame_with_timeout(&mut s, Duration::from_secs(2))
+                    .await
+                    .unwrap();
+                let pw = Password::new(code.spake2_password());
+                let (state, msg_i) = Spake2::<Ed25519Group>::start_b(
+                    &pw,
+                    &Identity::new(SPAKE2_IDENTITY_JOINER),
+                    &Identity::new(SPAKE2_IDENTITY_INVITER),
+                );
+                let key_k = state.finish(&msg_j).unwrap();
+                let keys = derive_session_keys(&key_k).unwrap();
+                send_frame_with_timeout(&mut s, &msg_i, Duration::from_secs(2))
+                    .await
+                    .unwrap();
+                let _confirm_j = recv_frame_with_timeout(&mut s, Duration::from_secs(2))
+                    .await
+                    .unwrap();
+
+                match mode {
+                    0 => {
+                        // Bad confirm_i MAC.
+                        send_frame_with_timeout(&mut s, &[0xde; 32], Duration::from_secs(2))
+                            .await
+                            .unwrap();
+                    }
+                    1 => {
+                        // Valid confirm_i, tampered AEAD invite.
+                        let confirm_i = hmac::sign(&keys.hmac_key, CONFIRM_LABEL_INVITER);
+                        send_frame_with_timeout(&mut s, confirm_i.as_ref(), Duration::from_secs(2))
+                            .await
+                            .unwrap();
+                        let mut sealed = seal_aead(&keys.k_i2j, 0, AAD_INVITE_V1, b"ok").unwrap();
+                        sealed[0] ^= 0x80;
+                        send_frame_with_timeout(&mut s, &sealed, Duration::from_secs(2))
+                            .await
+                            .unwrap();
+                    }
+                    _ => {
+                        // Valid confirm_i + valid AEAD, but non-UTF-8 plaintext.
+                        let confirm_i = hmac::sign(&keys.hmac_key, CONFIRM_LABEL_INVITER);
+                        send_frame_with_timeout(&mut s, confirm_i.as_ref(), Duration::from_secs(2))
+                            .await
+                            .unwrap();
+                        let sealed =
+                            seal_aead(&keys.k_i2j, 0, AAD_INVITE_V1, &[0xff, 0xfe, 0xfd]).unwrap();
+                        send_frame_with_timeout(&mut s, &sealed, Duration::from_secs(2))
+                            .await
+                            .unwrap();
+                    }
+                }
+            }
+        });
+
+        let c0 = TcpStream::connect(addr).await.unwrap();
+        let e0 = run_joiner_exchange_on_stream(c0, &code, Duration::from_secs(2))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e0.contains("did not match"), "unexpected error: {e0}");
+
+        let c1 = TcpStream::connect(addr).await.unwrap();
+        let e1 = run_joiner_exchange_on_stream(c1, &code, Duration::from_secs(2))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e1.contains("AEAD"), "unexpected error: {e1}");
+
+        let c2 = TcpStream::connect(addr).await.unwrap();
+        let e2 = run_joiner_exchange_on_stream(c2, &code, Duration::from_secs(2))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e2.contains("UTF-8"), "unexpected error: {e2}");
+
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn build_discovery_targets_loopback_and_broadcast_dedup() {
+        let lo = build_discovery_targets(IpAddr::V4(Ipv4Addr::LOCALHOST), 8087);
+        assert_eq!(
+            lo,
+            vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8087)]
+        );
+
+        let lan = build_discovery_targets(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8087);
+        assert!(lan.contains(&SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), 8087)));
+        assert!(lan.contains(&SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8087)));
+        let unique: HashSet<_> = lan.iter().copied().collect();
+        assert_eq!(unique.len(), lan.len());
+    }
+
+    #[tokio::test]
+    async fn handle_udp_discovery_packet_filters_kind_version_and_nameplate() {
+        let server_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client_sock.local_addr().unwrap();
+
+        let bad_packets = [
+            b"not-json".to_vec(),
+            serde_json::to_vec(&PairDiscoveryQuery {
+                kind: "wrong-kind".into(),
+                v: PAIR_PROTOCOL_VERSION,
+                nameplate: 77,
+            })
+            .unwrap(),
+            serde_json::to_vec(&PairDiscoveryQuery {
+                kind: DISCOVERY_KIND_QUERY.into(),
+                v: PAIR_PROTOCOL_VERSION + 1,
+                nameplate: 77,
+            })
+            .unwrap(),
+            serde_json::to_vec(&PairDiscoveryQuery {
+                kind: DISCOVERY_KIND_QUERY.into(),
+                v: PAIR_PROTOCOL_VERSION,
+                nameplate: 78,
+            })
+            .unwrap(),
+        ];
+
+        for pkt in &bad_packets {
+            handle_udp_discovery_packet(&server_sock, pkt, client_addr, 77, 45_123).await;
+        }
+        // None of the invalid queries should produce a reply; send a valid query now and verify
+        // the very first packet received is the valid reply for nameplate 77 / port 45_123.
+        let good = serde_json::to_vec(&PairDiscoveryQuery {
+            kind: DISCOVERY_KIND_QUERY.into(),
+            v: PAIR_PROTOCOL_VERSION,
+            nameplate: 77,
+        })
+        .unwrap();
+        handle_udp_discovery_packet(&server_sock, &good, client_addr, 77, 45_123).await;
+
+        let mut buf = [0u8; MAX_PAIR_MESSAGE_BYTES];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(1), client_sock.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let reply: PairDiscoveryReply = serde_json::from_slice(&buf[..n]).unwrap();
+        assert_eq!(reply.kind, DISCOVERY_KIND_REPLY);
+        assert_eq!(reply.v, PAIR_PROTOCOL_VERSION);
+        assert_eq!(reply.nameplate, 77);
+        assert_eq!(reply.port, 45_123);
+        // Confirm no extra unexpected replies were queued from the bad queries.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), client_sock.recv_from(&mut buf))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn discover_inviter_filters_bogus_replies_supports_explicit_host_and_times_out() {
+        let code = PairCode::parse("77-rocket-violin").unwrap();
+
+        // Explicit --pair-host bypasses UDP completely.
+        let explicit = discover_inviter_tcp_addr(
+            &code,
+            Some("192.168.1.9:51234"),
+            0,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            Duration::from_millis(50),
+        )
+        .await
+        .unwrap();
+        assert_eq!(explicit, "192.168.1.9:51234");
+
+        // Bogus replies (wrong kind, wrong version, wrong nameplate, port 0) must all be ignored
+        // until the genuinely valid reply arrives.
+        let inviter_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_port = inviter_udp.local_addr().unwrap().port();
+        let responder = tokio::spawn(async move {
+            let mut buf = [0u8; MAX_PAIR_MESSAGE_BYTES];
+            let (n, peer) = inviter_udp.recv_from(&mut buf).await.unwrap();
+            let bogus = [
+                PairDiscoveryReply {
+                    kind: "wrong-reply".into(),
+                    v: PAIR_PROTOCOL_VERSION,
+                    nameplate: 77,
+                    port: 11_111,
+                },
+                PairDiscoveryReply {
+                    kind: DISCOVERY_KIND_REPLY.into(),
+                    v: PAIR_PROTOCOL_VERSION + 1,
+                    nameplate: 77,
+                    port: 11_112,
+                },
+                PairDiscoveryReply {
+                    kind: DISCOVERY_KIND_REPLY.into(),
+                    v: PAIR_PROTOCOL_VERSION,
+                    nameplate: 78,
+                    port: 11_113,
+                },
+                PairDiscoveryReply {
+                    kind: DISCOVERY_KIND_REPLY.into(),
+                    v: PAIR_PROTOCOL_VERSION,
+                    nameplate: 77,
+                    port: 0,
+                },
+            ];
+            for b in bogus {
+                let bytes = serde_json::to_vec(&b).unwrap();
+                let _ = inviter_udp.send_to(&bytes, peer).await;
+            }
+            handle_udp_discovery_packet(&inviter_udp, &buf[..n], peer, 77, 45_999).await;
+        });
+
+        let resolved = discover_inviter_tcp_addr(
+            &code,
+            None,
+            udp_port,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        responder.await.unwrap();
+        assert_eq!(resolved, "127.0.0.1:45999");
+
+        // Unanswered UDP port times out cleanly with actionable error message.
+        let silent_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let silent_port = silent_udp.local_addr().unwrap().port();
+        let err = discover_inviter_tcp_addr(
+            &code,
+            None,
+            silent_port,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            Duration::from_millis(120),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("no inviter answered"),
+            "unexpected timeout err: {err}"
+        );
     }
 }

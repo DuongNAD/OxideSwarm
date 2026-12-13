@@ -552,36 +552,13 @@ impl LegacyV10BinaryClientResponse {
     }
 
     #[cfg(any(test, feature = "test-extensions"))]
-    pub(super) fn into_v10_message(self) -> Option<ClientResponse> {
+    pub(super) fn into_v11_task_completed(self) -> Option<ClientResponse> {
         match self {
             Self::TaskCompleted {
                 task_id, result, ..
             } => Some(ClientResponse::TaskCompleted {
                 task_id,
                 result: result.into(),
-            }),
-            Self::ClusterStatus {
-                total_tasks,
-                pending_tasks,
-                running_tasks,
-                completed_tasks,
-                failed_tasks,
-                workers,
-                active_bytes,
-                max_active_bytes,
-                store_error,
-                ..
-            } => Some(ClientResponse::ClusterStatus {
-                total_tasks,
-                pending_tasks,
-                running_tasks,
-                completed_tasks,
-                failed_tasks,
-                workers,
-                active_bytes,
-                max_active_bytes,
-                store_error,
-                cancelled_tasks: 0,
             }),
             _ => None,
         }
@@ -1480,12 +1457,12 @@ pub(crate) fn serialize_client_response_with_version(
     }
 }
 
-/// Serializes a [`ClientResponse`] for a peer speaking `peer_version` (design 0083 D3, design 0098).
+/// Serializes a [`ClientResponse`] for a peer speaking `peer_version` (design 0083 D3, design 0123).
 ///
-/// For `peer_version >= 11`, encodes the current layout stamped with `peer_version`. For
-/// `peer_version < 11` (protocol 10), `ClusterStatus` folds `cancelled_tasks` back into
-/// `failed_tasks` via [`ClientResponse::for_peer`] and omits `cancelled_tasks` from both wire
-/// formats (`LegacyV10BinaryClientResponse` / `HumanLegacyV10ClientResponse`).
+/// For `peer_version >= PROTOCOL_VERSION_CURRENT` (`12`), encodes the current layout stamped with
+/// `peer_version`. For `peer_version == 11` (`v0.4.9`), `TaskCompleted` omits `TaskResult::cached`
+/// from both wire formats while `ClusterStatus` retains `cancelled_tasks`. For `peer_version < 11`,
+/// `ClusterStatus` also omits `cancelled_tasks`.
 pub(super) fn serialize_client_response_for_peer(
     msg: &ClientResponse,
     peer_version: u32,
@@ -1525,7 +1502,7 @@ pub(super) fn serialize_client_response_for_peer(
             max_active_bytes,
             store_error,
             cancelled_tasks: _,
-        } => match codec {
+        } if peer_version < super::PROTOCOL_VERSION_MIN_COMPATIBLE => match codec {
             super::WireCodec::Bincode => {
                 let wire = LegacyV10BinaryClientResponse::ClusterStatus {
                     total_tasks,

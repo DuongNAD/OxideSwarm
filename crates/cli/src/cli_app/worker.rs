@@ -648,6 +648,7 @@ pub(super) async fn run_worker(
                 no_tasks_on_metered: lim.no_tasks_on_metered,
                 no_gpu_tasks: Some(lim.no_gpu_tasks),
                 hold_ends_tasks: Some(lim.hold_ends_tasks),
+                keep_awake: Some(lim.keep_awake),
                 ..Default::default()
             })
     });
@@ -659,6 +660,13 @@ pub(super) async fn run_worker(
         no_tasks_on_metered: args.no_tasks_on_metered.then_some(true),
         no_gpu_tasks: args.no_gpu_tasks.then_some(true),
         hold_ends_tasks: args.hold_ends_tasks.then_some(true),
+        keep_awake: if args.keep_awake {
+            Some(true)
+        } else if args.no_keep_awake {
+            Some(false)
+        } else {
+            None
+        },
     };
     let resolved_limits = match crate::config::resolve_worker_limits_from(
         &cli_limits,
@@ -679,6 +687,7 @@ pub(super) async fn run_worker(
         no_tasks_on_metered: resolved_limits.no_tasks_on_metered.then_some(true),
         no_gpu_tasks: resolved_limits.no_gpu_tasks,
         hold_ends_tasks: resolved_limits.hold_ends_tasks,
+        keep_awake: resolved_limits.keep_awake,
     };
 
     let control_socket_override = resolve_opt_string(
@@ -1041,6 +1050,7 @@ pub(crate) async fn run_worker_control_action(
             println!("  no_tasks_on_metered = {:?}", limits.no_tasks_on_metered);
             println!("  no_gpu_tasks = {}", limits.no_gpu_tasks);
             println!("  hold_ends_tasks = {}", limits.hold_ends_tasks);
+            println!("  keep_awake = {}", limits.keep_awake);
             if let Some(p) = config_path {
                 println!("  config = {p}");
             }
@@ -1119,6 +1129,10 @@ pub(crate) fn load_worker_limits_from_toml(
             .get("hold_ends_tasks")
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
+        keep_awake: worker_tbl
+            .get("keep_awake")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true),
     })
 }
 
@@ -1195,6 +1209,11 @@ pub(crate) fn persist_worker_limits_to_toml(
         worker_tbl["hold_ends_tasks"] = toml_edit::value(true);
     } else {
         worker_tbl.remove("hold_ends_tasks");
+    }
+    if limits.keep_awake {
+        worker_tbl.remove("keep_awake");
+    } else {
+        worker_tbl["keep_awake"] = toml_edit::value(false);
     }
 
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -1423,6 +1442,16 @@ mod tests {
                 "hold_ends_tasks",
                 "true",
             ],
+            vec![
+                "oxideswarm",
+                "worker",
+                "limits",
+                "set",
+                "keep_awake",
+                "false",
+            ],
+            vec!["oxideswarm", "worker", "--no-keep-awake"],
+            vec!["oxideswarm", "worker", "--keep-awake"],
         ] {
             let cli = Cli::try_parse_from(argv).expect("parse worker control CLI");
             assert!(matches!(cli.command, Commands::Worker(_)));
@@ -1444,11 +1473,13 @@ mod tests {
             no_tasks_on_metered: Some(true),
             no_gpu_tasks: true,
             hold_ends_tasks: true,
+            keep_awake: false,
         };
         persist_worker_limits_to_toml(&cfg_path, &limits).unwrap();
         let raw = std::fs::read_to_string(&cfg_path).unwrap();
         assert!(raw.contains("# contributor config"));
         assert!(raw.contains("name = \"mac-box\""));
+        assert!(raw.contains("keep_awake = false"));
         let loaded = load_worker_limits_from_toml(&cfg_path).unwrap();
         assert_eq!(loaded, limits);
 
@@ -1461,6 +1492,7 @@ mod tests {
             no_tasks_on_metered: loaded.no_tasks_on_metered,
             no_gpu_tasks: Some(loaded.no_gpu_tasks),
             hold_ends_tasks: Some(loaded.hold_ends_tasks),
+            keep_awake: Some(loaded.keep_awake),
             ..Default::default()
         };
         let resolved = crate::config::resolve_worker_limits_from(
@@ -1471,6 +1503,13 @@ mod tests {
         .unwrap();
         assert!(resolved.hold_ends_tasks);
         assert!(resolved.no_gpu_tasks);
+        assert!(!resolved.keep_awake);
+
+        // Persisting keep_awake=true removes the key and reloads cleanly as default true.
+        let mut restored = limits.clone();
+        restored.keep_awake = true;
+        persist_worker_limits_to_toml(&cfg_path, &restored).unwrap();
+        assert!(load_worker_limits_from_toml(&cfg_path).unwrap().keep_awake);
     }
 
     #[test]

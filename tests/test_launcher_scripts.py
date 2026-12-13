@@ -117,8 +117,15 @@ def wait_until(predicate, timeout=10.0, step=0.1):
 
 
 def read(path):
-    with open(path, "r", encoding="utf-8", errors="replace") as f:
-        return f.read()
+    with open(path, "rb") as f:
+        raw = f.read()
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text = raw.decode("utf-16", errors="replace")
+    elif raw.startswith(b"\xef\xbb\xbf"):
+        text = raw[3:].decode("utf-8", errors="replace")
+    else:
+        text = raw.decode("utf-8", errors="replace")
+    return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def read_bytes(path):
@@ -778,6 +785,19 @@ case "$1" in
     fi
     exit 0 ;;
   doctor) echo "Summary: fake"; exit 0 ;;
+  update)
+    shift
+    is_check=0
+    for _a in "$@"; do [ "$_a" = "--check" ] && is_check=1; done
+    if [ "$is_check" = 1 ]; then
+      if [ -n "${FAKE_UPDATE_CHECK_OUT:-}" ]; then printf '%s\\n' "$FAKE_UPDATE_CHECK_OUT"; fi
+      exit "${FAKE_UPDATE_CHECK_EXIT:-2}"
+    fi
+    if [ -n "${FAKE_UPDATE_APPLY_MARKER:-}" ] && [ "${FAKE_UPDATE_APPLY_EXIT:-0}" = 0 ]; then
+      printf '%s\\n' "$FAKE_UPDATE_APPLY_MARKER" > "$OXIDESWARM_HOME/fake_online_version"
+    fi
+    if [ -n "${FAKE_UPDATE_APPLY_OUT:-}" ]; then printf '%s\\n' "$FAKE_UPDATE_APPLY_OUT"; fi
+    exit "${FAKE_UPDATE_APPLY_EXIT:-2}" ;;
 esac
 exit 0
 """
@@ -957,9 +977,12 @@ class UsbKitTests(unittest.TestCase):
         self.assertIn("$ticket.Replace('\"', '\\\"')", text)
         self.assertIn("$checkArgs = @('--master', $ticketArg)", text)
         start = text.index("Start-Process -FilePath 'wscript.exe'")
-        quiet = text.index("$env:RUST_LOG = 'off'")
+        quiet = text.index("$env:RUST_LOG = 'off'", start)
         listing = text.index("workers --json @checkArgs")
         self.assertTrue(start < quiet < listing, "RUST_LOG=off must be set after the worker starts and before the checks")
+        # Invoke-OxideSwarmCaptured also silences RUST_LOG around update probes and restores it in finally.
+        self.assertIn("$prevRustLog = $env:RUST_LOG", text)
+        self.assertIn("$env:RUST_LOG = $prevRustLog", text)
 
     def test_trial_kit_adds_no_autostart_and_caps_concurrency(self):
         # A kit for someone else's machine (make_kit.sh --no-autostart) must not add a start at
@@ -1210,6 +1233,165 @@ class UsbKitTests(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("lacks", res.stdout)
         self.assertEqual(self.update("--no-gpu").returncode, 0)
+
+    def test_upd1c_online_update_and_fallback_and_fail_closed(self):
+        # UPD-1c (design 0118): Update OxideSwarm.command / install.sh --update calls
+        # `oxideswarm update --check --json` first, runs `oxideswarm update --yes --no-restart`
+        # when exit 10 is returned, falls back to the stick archive on offline (20) or legacy (2),
+        # and FAILS CLOSED (exit 21) on verification failure without falling back.
+        self.assertEqual(self.make_kit(extra=["--gpu"]).returncode, 0)
+        root, res = self.install("--gpu", "--slots", "3")
+        self.assertEqual(res.returncode, 0, res.stdout)
+        kit = os.path.join(self.stick, "OxideSwarm")
+        install_sh = os.path.join(kit, "install.sh")
+        pid_file = os.path.join(root, "run", "worker.pid")
+        pid0 = int(read(pid_file).strip())
+
+        def run_upd(extra_args=(), env_extra=None):
+            env = dict(self.env())
+            if env_extra:
+                env.update(env_extra)
+            return subprocess.run(
+                ["bash", install_sh, "--update", "--install-root", root, "--no-autostart"] + list(extra_args),
+                env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, timeout=90,
+            )
+
+        # 1. Already up to date (exit 0 + JSON): zero downtime, does not unpack stick archive.
+        open(self.args_log, "w").close()
+        r_cur = run_upd(env_extra={
+            "FAKE_UPDATE_CHECK_EXIT": "0",
+            "FAKE_UPDATE_CHECK_OUT": '{"running":"9.9.9","latest":"9.9.9","update_available":false}',
+        })
+        self.assertEqual(r_cur.returncode, 0, r_cur.stdout)
+        self.assertIn("already up to date", r_cur.stdout.lower())
+        self.assertNotIn("checksum OK", r_cur.stdout)
+        calls_cur = [c for c in read(self.args_log).splitlines() if c.strip()]
+        self.assertTrue(any(c.startswith("update --check --json") for c in calls_cur), calls_cur)
+        self.assertFalse(any("--yes" in c for c in calls_cur), calls_cur)
+        self.assertEqual(int(read(pid_file).strip()), pid0, "up-to-date check must not restart healthy worker")
+
+        # 1b. Already up to date under active LaunchAgent / systemd user unit (no worker.pid):
+        #     must NOT spawn a duplicate nohup worker or bounce the running autostart service.
+        stub_bin = os.path.join(self.tmp, "upd1c_autostart_stub_bin")
+        os.makedirs(stub_bin, exist_ok=True)
+        autostart_log = os.path.join(self.tmp, "upd1c_autostart.log")
+        open(autostart_log, "w").close()
+        if sys.platform == "darwin":
+            unit_path = os.path.join(self.home, "Library", "LaunchAgents", "com.oxideswarm.usb-worker.plist")
+            os.makedirs(os.path.dirname(unit_path), exist_ok=True)
+            with open(unit_path, "w", encoding="utf-8") as uf:
+                uf.write(f"<string>{root}/bin/oxideswarm</string>\n")
+            stub_path = os.path.join(stub_bin, "launchctl")
+            with open(stub_path, "w", encoding="utf-8", newline="\n") as sf:
+                sf.write(
+                    "#!/bin/sh\n"
+                    f"printf 'launchctl %s\\n' \"$*\" >> '{autostart_log}'\n"
+                    "if [ \"$1\" = print ]; then exit 0; fi\n"
+                    "exit 99\n"
+                )
+            os.chmod(stub_path, 0o755)
+        else:
+            unit_path = os.path.join(self.home, ".config", "systemd", "user", "oxideswarm-usb-worker.service")
+            os.makedirs(os.path.dirname(unit_path), exist_ok=True)
+            with open(unit_path, "w", encoding="utf-8") as uf:
+                uf.write(f"ExecStart={root}/bin/oxideswarm worker\n")
+            stub_path = os.path.join(stub_bin, "systemctl")
+            with open(stub_path, "w", encoding="utf-8", newline="\n") as sf:
+                sf.write(
+                    "#!/bin/sh\n"
+                    f"printf 'systemctl %s\\n' \"$*\" >> '{autostart_log}'\n"
+                    "case \"$*\" in\n"
+                    "  *is-active*|*show-environment*) exit 0 ;;\n"
+                    "  *) exit 99 ;;\n"
+                    "esac\n"
+                )
+            os.chmod(stub_path, 0o755)
+        os.remove(pid_file)
+        try:
+            open(self.args_log, "w").close()
+            env_as = dict(self.env())
+            env_as["PATH"] = stub_bin + os.pathsep + env_as.get("PATH", "")
+            env_as["FAKE_UPDATE_CHECK_EXIT"] = "0"
+            env_as["FAKE_UPDATE_CHECK_OUT"] = '{"running":"9.9.9","latest":"9.9.9","update_available":false}'
+            r_as = subprocess.run(
+                ["bash", install_sh, "--update", "--install-root", root],
+                env=env_as, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, timeout=90,
+            )
+            self.assertEqual(r_as.returncode, 0, r_as.stdout)
+            self.assertIn("already running", r_as.stdout.lower())
+            self.assertIn("untouched", r_as.stdout.lower())
+            calls_as = [c for c in read(self.args_log).splitlines() if c.strip()]
+            self.assertFalse(any(c.startswith("worker ") for c in calls_as), calls_as)
+            as_ops = [c for c in read(autostart_log).splitlines() if c.strip()]
+            self.assertFalse(any(("bootout" in c or "bootstrap" in c or "enable" in c) for c in as_ops), as_ops)
+        finally:
+            if os.path.exists(unit_path):
+                os.remove(unit_path)
+            with open(pid_file, "w", encoding="utf-8") as pf:
+                pf.write(f"{pid0}\n")
+
+        # 2. Update available (exit 10 -> apply exit 0): stops worker, applies online, skips stick archive, preserves gpu=1 & slots=3.
+        open(self.args_log, "w").close()
+        r_on = run_upd(env_extra={
+            "FAKE_UPDATE_CHECK_EXIT": "10",
+            "FAKE_UPDATE_CHECK_OUT": '{"running":"9.9.9","latest":"9.9.10","update_available":true}',
+            "FAKE_UPDATE_APPLY_EXIT": "0",
+            "FAKE_UPDATE_APPLY_MARKER": "online-9.9.10",
+        })
+        self.assertEqual(r_on.returncode, 0, r_on.stdout)
+        self.assertNotIn("checksum OK", r_on.stdout)
+        self.assertEqual(read(os.path.join(root, "home", "fake_online_version")).strip(), "online-9.9.10")
+        calls_on = [c for c in read(self.args_log).splitlines() if c.strip()]
+        self.assertTrue(any("update --yes --no-restart" in c for c in calls_on), calls_on)
+        pid1 = int(read(pid_file).strip())
+        self.assertNotEqual(pid1, pid0)
+        self.assertIn("gpu=1", read(os.path.join(root, "kit-install.conf")))
+        self.assertIn("slots=3", read(os.path.join(root, "kit-install.conf")))
+
+        # 3. Verification failure (exit 21 on --check and on apply): FAIL CLOSED with exit 21, never fall back!
+        for label, extra in (
+            ("check_21", {"FAKE_UPDATE_CHECK_EXIT": "21", "FAKE_UPDATE_CHECK_OUT": "bad ed25519 signature"}),
+            ("apply_21", {"FAKE_UPDATE_CHECK_EXIT": "10", "FAKE_UPDATE_APPLY_EXIT": "21", "FAKE_UPDATE_APPLY_OUT": "sha256 mismatch"}),
+        ):
+            open(self.args_log, "w").close()
+            r_v = run_upd(env_extra=extra)
+            self.assertEqual(r_v.returncode, 21, f"{label}: {r_v.stdout}")
+            self.assertIn("verification failed", r_v.stdout.lower(), label)
+            self.assertNotIn("checksum OK", r_v.stdout, f"{label} must never fall back to stick archive")
+
+        # 4. Network offline (exit 20), legacy pre-0.4.9 binary (exit 2), and unrelated exit-0 JSON
+        #    without "update_available": cleanly fall back to stick archive.
+        for label, extra in (
+            ("offline_20", {"FAKE_UPDATE_CHECK_EXIT": "20"}),
+            ("legacy_2", {"FAKE_UPDATE_CHECK_EXIT": "2"}),
+            ("non_report_json", {"FAKE_UPDATE_CHECK_EXIT": "0", "FAKE_UPDATE_CHECK_OUT": '{"note":"unrelated"}'}),
+        ):
+            open(self.args_log, "w").close()
+            r_fb = run_upd(env_extra=extra)
+            self.assertEqual(r_fb.returncode, 0, f"{label}: {r_fb.stdout}")
+            self.assertIn("falling back to the archive on this stick", r_fb.stdout.lower(), label)
+            self.assertIn("checksum OK", r_fb.stdout, label)
+
+        # 5. Network drop mid-download (--check 10, apply 20): cleanly falls back to stick archive.
+        open(self.args_log, "w").close()
+        r_drop = run_upd(env_extra={"FAKE_UPDATE_CHECK_EXIT": "10", "FAKE_UPDATE_APPLY_EXIT": "20"})
+        self.assertEqual(r_drop.returncode, 0, r_drop.stdout)
+        self.assertIn("falling back to the archive on this stick", r_drop.stdout.lower())
+        self.assertIn("checksum OK", r_drop.stdout)
+
+        # 6. --offline and OXIDESWARM_USB_ONLINE_UPDATE=off skip `oxideswarm update` completely.
+        for label, extra_args, extra_env in (
+            ("flag", ["--offline"], {"FAKE_UPDATE_CHECK_EXIT": "21"}),
+            ("env", [], {"OXIDESWARM_USB_ONLINE_UPDATE": "off", "FAKE_UPDATE_CHECK_EXIT": "21"}),
+        ):
+            open(self.args_log, "w").close()
+            r_off = run_upd(extra_args=extra_args, env_extra=extra_env)
+            self.assertEqual(r_off.returncode, 0, f"{label}: {r_off.stdout}")
+            calls_off = [c for c in read(self.args_log).splitlines() if c.strip()]
+            self.assertFalse(any(c.startswith("update") for c in calls_off), (label, calls_off))
+            self.assertIn("checksum OK", r_off.stdout)
 
     def install_as(self, machine, name, root_name="install-root"):
         root = os.path.join(self.tmp, root_name)
@@ -1818,6 +2000,77 @@ class UsbKitTests(unittest.TestCase):
 
 
 class StaticRepositoryChecks(unittest.TestCase):
+    def test_windows_installer_refuses_custom_profile_sandbox_base_under_isolation_fs_before_join(self):
+        # BUG-54: custom -InstallRoot inside %USERPROFILE% (outside %LOCALAPPDATA%) with -Isolation fs
+        # puts $SandboxBase at <InstallRoot>\work, which validate_sandbox_base_safe refuses at worker
+        # startup. install.ps1 must reject it before creating InstallRoot or running `oxideswarm join`
+        # so an invite use is never burned and no orphaned member is left enrolled on the master.
+        text = read(os.path.join(ROOT, "packaging", "usb", "install.ps1"))
+        self.assertIn("under -Isolation fs the worker refuses task folders inside", text)
+        self.assertLess(
+            text.index("under -Isolation fs the worker refuses task folders inside"),
+            text.index("# 2. Create the folder"),
+            "BUG-54 pre-check must run before creating InstallRoot or joining the cluster",
+        )
+        if not IS_WINDOWS or not shutil.which("powershell"):
+            return
+
+        with tempfile.TemporaryDirectory(prefix="ox-bug54-") as tmp:
+            kit_dir = os.path.join(tmp, "kit")
+            os.makedirs(os.path.join(kit_dir, "archives"), exist_ok=True)
+            shutil.copyfile(
+                os.path.join(ROOT, "packaging", "usb", "install.ps1"),
+                os.path.join(kit_dir, "install.ps1"),
+            )
+            with open(os.path.join(kit_dir, "join.token"), "w", encoding="utf-8") as f:
+                f.write(KIT_TOKEN + "\n")
+            with open(os.path.join(kit_dir, "no-autostart"), "w", encoding="utf-8") as f:
+                f.write("trial\n")
+            with open(os.path.join(kit_dir, "isolation"), "w", encoding="utf-8") as f:
+                f.write("fs\n")
+            zip_name = "oxideswarm-9.9.9-x86_64-pc-windows-msvc.zip"
+            zip_path = os.path.join(kit_dir, "archives", zip_name)
+            import zipfile
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr("oxideswarm.exe", b"placeholder")
+            zip_sha = hashlib.sha256(read_bytes(zip_path)).hexdigest()
+            with open(os.path.join(kit_dir, "archives", "SHA256SUMS"), "w", encoding="utf-8") as f:
+                f.write(f"{zip_sha}  {zip_name}\n")
+
+            fake_profile = os.path.join(tmp, "fake_profile")
+            fake_local = os.path.join(fake_profile, "AppData", "Local")
+            fake_temp = os.path.join(fake_local, "Temp")
+            os.makedirs(fake_temp, exist_ok=True)
+            bad_root = os.path.join(fake_profile, "custom_oxide")
+
+            env = os.environ.copy()
+            env["USERPROFILE"] = fake_profile
+            env["LOCALAPPDATA"] = fake_local
+            env["TEMP"] = fake_temp
+            env["TMP"] = fake_temp
+            env["OXIDESWARM_USB_ONLINE_SUMS_URL"] = "off"
+            env["OXIDESWARM_USB_POINTER_KEY"] = r"HKCU:\Software\OxideSwarm\UsbKitBug54Test"
+            res = subprocess.run(
+                [
+                    "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                    "-File", os.path.join(kit_dir, "install.ps1"),
+                    "-InstallRoot", bad_root,
+                    "-NoWorkspaces",
+                    "-Isolation", "fs",
+                    "-NoAutostart",
+                ],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=30,
+            )
+            self.assertNotEqual(res.returncode, 0, res.stdout)
+            self.assertIn("under -Isolation fs the worker refuses task folders inside", res.stdout)
+            self.assertNotIn("Joining the cluster", res.stdout)
+            self.assertFalse(os.path.exists(bad_root), "InstallRoot must not be created on BUG-54 refusal")
+
     def test_windows_usb_scripts_enforce_cmdletbinding_isolation_and_manifest_revocation(self):
         install_ps1 = os.path.join(ROOT, "packaging", "usb", "install.ps1")
         uninstall_ps1 = os.path.join(ROOT, "packaging", "usb", "uninstall.ps1")
@@ -3799,6 +4052,63 @@ public class Program {
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    @unittest.skipUnless(IS_WINDOWS, "Windows PowerShell USB kit test")
+    def test_windows_usb_bug48_foreign_rights_array_ps51(self):
+        """BUG-48: Get-ForeignRights must return object[] (not List[object]) so Windows PowerShell 5.1
+        @($problem.holders) in Format-SandboxBaseProblem and Get-SandboxBaseFix never throws
+        System.ArgumentException (Argument types do not match)."""
+        install_ps1 = os.path.join(ROOT, "packaging", "usb", "install.ps1")
+        tmp = os.path.realpath(tempfile.mkdtemp(prefix="ox_usb_bug48_"))
+        try:
+            bad_dir = os.path.join(tmp, "foreign_grant_dir")
+            os.makedirs(bad_dir, exist_ok=True)
+            ps_script = "\n".join([
+                "$ErrorActionPreference = 'Stop'",
+                f"$src = Get-Content -LiteralPath '{install_ps1.replace(chr(39), chr(39)*2)}' -Raw",
+                "$errs = $null; $toks = $null",
+                "$ast = [System.Management.Automation.Language.Parser]::ParseInput($src, [ref]$toks, [ref]$errs)",
+                "if ($errs.Count -gt 0) { throw 'parse failed' }",
+                "foreach ($fnAst in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) {",
+                "    if ($fnAst.Name -in @('Get-AccountName', 'Test-SidResolvable', 'Get-ForeignRights', 'Format-SandboxBaseProblem', 'Get-SandboxBaseFix')) {",
+                "        . ([scriptblock]::Create($fnAst.Extent.Text))",
+                "    }",
+                "}",
+                "$UserSid = [Security.Principal.WindowsIdentity]::GetCurrent().User",
+                "$TrustedSids = @($UserSid.Value, 'S-1-5-18', 'S-1-5-32-544')",
+                "$TrustedInstaller = 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'",
+                "$DirWriteRights = 0x2 -bor 0x4 -bor 0x10 -bor 0x40 -bor 0x100 -bor 0x10000 -bor 0x40000 -bor 0x80000 -bor 0x40000000",
+                f"$d = '{bad_dir.replace(chr(39), chr(39)*2)}'",
+                "$item = Get-Item -LiteralPath $d -Force",
+                "$acl = $item.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Access)",
+                "$acl.SetAccessRuleProtection($true, $false)",
+                "$acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($UserSid, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')))",
+                "$acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(([Security.Principal.SecurityIdentifier]'S-1-1-0'), 'Modify', 'ContainerInherit, ObjectInherit', 'None', 'Allow')))",
+                "$item.SetAccessControl($acl)",
+                "$holders = Get-ForeignRights $d $DirWriteRights",
+                "if ($holders.Count -ne 1) { throw \"expected 1 foreign holder, got: $($holders.Count)\" }",
+                "$problem = @{ dir = $d; why = $null; holders = $holders }",
+                "$msg = Format-SandboxBaseProblem $problem",
+                "if ($msg -notmatch 'lets these accounts change it:') { throw \"unexpected message: $msg\" }",
+                "$fix = Get-SandboxBaseFix $problem",
+                "if ($fix -notmatch '/remove:g \"\\*S-1-1-0\"') { throw \"unexpected fix: $fix\" }",
+                "$inh = @(@($problem.holders) | Where-Object { $_.inherited })",
+                "if ($inh.Count -ne 0) { throw \"expected 0 inherited holders, got: $($inh.Count)\" }",
+                "Write-Output 'BUG48_PS51_FOREIGN_RIGHTS_OK'",
+            ])
+            ps_env = {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}
+            res = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", ps_script],
+                env=ps_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout)
+            self.assertIn("BUG48_PS51_FOREIGN_RIGHTS_OK", res.stdout)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
     def test_windows_usb_bug38_static_prompt_and_update_wait(self):
         uninstall_text = read(os.path.join(ROOT, "packaging", "usb", "uninstall.ps1"))
         self.assertIn("in ${InstallRoot}? [y/N]", uninstall_text)
@@ -4220,6 +4530,369 @@ public class Program {
                     f"Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name '{test_run_val}' -ErrorAction SilentlyContinue; Remove-Item -Path '{test_pointer_key}' -Recurse -Force -ErrorAction SilentlyContinue",
                 ],
                 env=ps_env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30,
+            )
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_upd1c_usb_kit_network_update_static_contract(self):
+        # UPD-1c (design 0118): Update OxideSwarm.cmd / .command delegate to install.ps1 -Update /
+        # install.sh --update which try `oxideswarm update` over the network first, fall back to
+        # the stick archive on offline (20) or pre-0.4.9 binary (2), and FAIL CLOSED (21) on
+        # verification failure.
+        ps1 = read(os.path.join(ROOT, "packaging", "usb", "install.ps1"))
+        sh = read(os.path.join(ROOT, "packaging", "usb", "install.sh"))
+        cmd = read(os.path.join(ROOT, "packaging", "usb", "Update OxideSwarm.cmd"))
+        command = read(os.path.join(ROOT, "packaging", "usb", "Update OxideSwarm.command"))
+        kit_readme = read(os.path.join(ROOT, "packaging", "usb", "KIT_README.txt"))
+        usb_readme = read(os.path.join(ROOT, "packaging", "usb", "README.md"))
+
+        for needle in (
+            "[switch]$Offline",
+            "OXIDESWARM_USB_ONLINE_UPDATE",
+            "'update', '--check', '--json'",
+            "'update', '--yes', '--no-restart'",
+            '"update_available"',
+            "refusing to fall back to the stick archive",
+            "falling back to the archive on this stick",
+            "$livePid = Get-CimInstance Win32_Process",
+        ):
+            self.assertIn(needle, ps1, f"install.ps1 missing {needle!r}")
+
+        for needle in (
+            "--offline)",
+            "OXIDESWARM_USB_ONLINE_UPDATE",
+            "update --check --json",
+            "update --yes --no-restart",
+            '\\"update_available\\"',
+            "AUTOSTART_ALREADY_ACTIVE=1",
+            "launchctl print",
+            "is-active --quiet oxideswarm-usb-worker.service",
+            "refusing to fall back to the stick archive",
+            "falling back to the archive on this stick",
+        ):
+            self.assertIn(needle, sh, f"install.sh missing {needle!r}")
+
+        self.assertIn("oxideswarm update", cmd.lower())
+        self.assertIn("oxideswarm update", command.lower())
+        self.assertIn("oxideswarm update", kit_readme.lower())
+        self.assertIn("oxideswarm update", usb_readme.lower())
+
+        if not IS_WINDOWS and shutil.which("bash"):
+            chk = subprocess.run(
+                ["bash", "-n", os.path.join(ROOT, "packaging", "usb", "install.sh")],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=15,
+            )
+            self.assertEqual(chk.returncode, 0, chk.stdout)
+
+    @unittest.skipUnless(IS_WINDOWS, "Windows PowerShell USB kit UPD-1c live test")
+    def test_upd1c_windows_usb_kit_online_update_fallback_and_fail_closed_live(self):
+        # UPD-1c live Windows test: zero network calls, private LOCALAPPDATA/HOME/HKCU test keys.
+        tmp = os.path.realpath(tempfile.mkdtemp(prefix="ox_usb_upd1c_"))
+        tmp_home = os.path.join(tmp, "home")
+        tmp_localappdata = os.path.join(tmp, "localappdata")
+        tmp_appdata = os.path.join(tmp, "appdata")
+        tmp_temp = os.path.join(tmp, "tmp")
+        for d in (tmp_home, tmp_localappdata, tmp_appdata, tmp_temp):
+            os.makedirs(d, exist_ok=True)
+        suffix = f"Upd1c_{os.getpid()}"
+        test_run_val = f"OxideSwarmUsbWorkerUpd1cTest{suffix}"
+        test_pointer_key = f"HKCU:\\Software\\OxideSwarm\\UsbKitUpd1cTest{suffix}"
+        pids_log = os.path.join(tmp, "worker_pids.log")
+        args_log = os.path.join(tmp, "args.log")
+        base_env = {
+            k: v for k, v in os.environ.items()
+            if k.upper() not in ("PSMODULEPATH", "OXIDESWARM_HOME", "OXIDESWARM_USB_ONLINE_UPDATE")
+        }
+        base_env.update(
+            USERPROFILE=tmp_home,
+            HOME=tmp_home,
+            LOCALAPPDATA=tmp_localappdata,
+            APPDATA=tmp_appdata,
+            TEMP=tmp_temp,
+            TMP=tmp_temp,
+            OXIDESWARM_USB_RUN_VALUE=test_run_val,
+            OXIDESWARM_USB_POINTER_KEY=test_pointer_key,
+            OXIDESWARM_USB_ONLINE_SUMS_URL="off",
+            FAKE_OXIDE_PIDS_LOG=pids_log,
+            FAKE_ARGS_LOG=args_log,
+            FAKE_WORKER_NAME="upd1c-win-worker",
+        )
+        root = os.path.join(tmp_localappdata, "OxideSwarm-USB")
+        try:
+            kit_dir = os.path.join(tmp, "kit")
+            os.makedirs(os.path.join(kit_dir, "archives"), exist_ok=True)
+            for name in ("install.ps1", "uninstall.ps1", "Update OxideSwarm.cmd"):
+                shutil.copyfile(os.path.join(ROOT, "packaging", "usb", name), os.path.join(kit_dir, name))
+            shutil.copyfile(
+                os.path.join(ROOT, "windows", "revoke-isolation-acls.ps1"),
+                os.path.join(kit_dir, "revoke-isolation-acls.ps1"),
+            )
+            with open(os.path.join(kit_dir, "invite.oxs"), "wb") as f:
+                f.write(b"OXSINV01fake-encrypted-payload")
+            with open(os.path.join(kit_dir, "isolation"), "w", encoding="utf-8") as f:
+                f.write("off\n")
+            with open(os.path.join(kit_dir, "kit.json"), "w", encoding="utf-8") as mf:
+                json.dump({
+                    "kit_format": 1,
+                    "version": "9.9.9",
+                    "created_at": 1700000000,
+                    "expires_at": 1900000000,
+                    "machines": 2,
+                    "roles": ["worker"],
+                    "workspaces": False,
+                    "gpu": False,
+                    "require_approval": True,
+                    "invite_id": "0123456789abcdef0123456789abcdef",
+                }, mf)
+
+            def build_fake_exe(out_path, ver_label):
+                cs_path = out_path + ".cs"
+                code = r"""
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Threading;
+public class Program {
+    public static int Main(string[] args) {
+        string argsLog = Environment.GetEnvironmentVariable("FAKE_ARGS_LOG");
+        if (!string.IsNullOrEmpty(argsLog)) {
+            try { File.AppendAllText(argsLog, string.Join(" ", args) + Environment.NewLine); } catch {}
+        }
+        string oxHome = Environment.GetEnvironmentVariable("OXIDESWARM_HOME");
+        if (string.IsNullOrEmpty(oxHome)) {
+            oxHome = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".oxideswarm");
+        }
+        if (args.Length > 0 && args[0] == "--version") {
+            string verFile = Path.Combine(oxHome, "fake_online_ver.txt");
+            if (File.Exists(verFile)) {
+                Console.WriteLine(File.ReadAllText(verFile).Trim());
+            } else {
+                Console.WriteLine("__VER_LABEL__");
+            }
+            return 0;
+        }
+        if (args.Length > 0 && args[0] == "join") {
+            Directory.CreateDirectory(oxHome);
+            File.WriteAllText(Path.Combine(oxHome, "node.key"), "fake-node-key\n");
+            File.WriteAllText(Path.Combine(oxHome, "rusty-grid.toml"), "[worker]\nmaster_key = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'\n");
+            return 0;
+        }
+        if (args.Length > 0 && args[0] == "worker") {
+            string pidsLog = Environment.GetEnvironmentVariable("FAKE_OXIDE_PIDS_LOG");
+            if (!string.IsNullOrEmpty(pidsLog)) {
+                try { File.AppendAllText(pidsLog, Process.GetCurrentProcess().Id.ToString() + Environment.NewLine); } catch {}
+            }
+            Thread.Sleep(60000);
+            return 0;
+        }
+        if (args.Length > 0 && args[0] == "workers") {
+            string wname = Environment.GetEnvironmentVariable("FAKE_WORKER_NAME") ?? "upd1c-win-worker";
+            Console.WriteLine("[{\"name\":\"" + wname + "\",\"tags\":[\"state:connected\"]}]");
+            return 0;
+        }
+        if (args.Length > 0 && args[0] == "update") {
+            bool isCheck = false;
+            foreach (string a in args) { if (a == "--check") isCheck = true; }
+            if (isCheck) {
+                string outTxt = Environment.GetEnvironmentVariable("FAKE_UPDATE_CHECK_OUT");
+                if (!string.IsNullOrEmpty(outTxt)) Console.WriteLine(outTxt);
+                string codeStr = Environment.GetEnvironmentVariable("FAKE_UPDATE_CHECK_EXIT") ?? "2";
+                return int.Parse(codeStr);
+            } else {
+                string codeStr = Environment.GetEnvironmentVariable("FAKE_UPDATE_APPLY_EXIT") ?? "2";
+                int rc = int.Parse(codeStr);
+                string outTxt = Environment.GetEnvironmentVariable("FAKE_UPDATE_APPLY_OUT");
+                if (!string.IsNullOrEmpty(outTxt)) Console.WriteLine(outTxt);
+                if (rc == 0) {
+                    string marker = Environment.GetEnvironmentVariable("FAKE_UPDATE_APPLY_VER");
+                    if (!string.IsNullOrEmpty(marker)) {
+                        Directory.CreateDirectory(oxHome);
+                        File.WriteAllText(Path.Combine(oxHome, "fake_online_ver.txt"), marker);
+                    }
+                }
+                return rc;
+            }
+        }
+        return 0;
+    }
+}
+""".replace("__VER_LABEL__", ver_label)
+                with open(cs_path, "w", encoding="utf-8") as cf:
+                    cf.write(code)
+                cres = subprocess.run(
+                    ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+                     f"Add-Type -Path '{cs_path}' -OutputAssembly '{out_path}' -OutputType ConsoleApplication"],
+                    env=base_env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, timeout=30,
+                )
+                self.assertEqual(cres.returncode, 0, cres.stdout)
+
+            v1_exe = os.path.join(tmp, "oxideswarm_v1.exe")
+            v2_stick_exe = os.path.join(tmp, "oxideswarm_v2_stick.exe")
+            build_fake_exe(v1_exe, "oxideswarm 0.4.9-v1")
+            build_fake_exe(v2_stick_exe, "oxideswarm 0.4.10-stick")
+
+            def write_stick_archive(exe_path):
+                zip_name = "oxideswarm-9.9.9-x86_64-pc-windows-msvc.zip"
+                zip_path = os.path.join(kit_dir, "archives", zip_name)
+                with zipfile.ZipFile(zip_path, "w") as zf:
+                    zf.write(exe_path, "oxideswarm.exe")
+                zip_sha = hashlib.sha256(read_bytes(zip_path)).hexdigest()
+                with open(os.path.join(kit_dir, "archives", "SHA256SUMS"), "w", encoding="utf-8") as sf:
+                    sf.write(f"{zip_sha}  {zip_name}\n")
+
+            write_stick_archive(v1_exe)
+            install_ps1 = os.path.join(kit_dir, "install.ps1")
+            pid_file = os.path.join(root, "run", "worker.pid")
+            ver_marker = os.path.join(root, "home", "fake_online_ver.txt")
+
+            # Install v1 initially.
+            r_inst = subprocess.run(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", install_ps1,
+                 "-Name", "upd1c-win-worker", "-InstallRoot", root, "-Slots", "2", "-NoAutostart"],
+                env=base_env, input="correct horse battery staple\r\ny\r\n",
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=90,
+            )
+            self.assertEqual(r_inst.returncode, 0, r_inst.stdout)
+            pid0 = read(pid_file).strip()
+            self.assertTrue(pid0.isdigit(), pid0)
+
+            # Put v2-stick on the stick for fallback scenarios.
+            write_stick_archive(v2_stick_exe)
+
+            def run_ps_upd(extra_args=(), env_extra=None):
+                e = dict(base_env)
+                if env_extra:
+                    e.update(env_extra)
+                return subprocess.run(
+                    ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", install_ps1,
+                     "-InstallRoot", root, "-Update", "-NoAutostart"] + list(extra_args),
+                    env=e, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, timeout=90,
+                )
+
+            # 1. Already up to date (exit 0 + JSON): zero downtime, stick archive NOT unpacked.
+            open(args_log, "w").close()
+            r1 = run_ps_upd(env_extra={
+                "FAKE_UPDATE_CHECK_EXIT": "0",
+                "FAKE_UPDATE_CHECK_OUT": '{"running":"0.4.9","latest":"0.4.9","update_available":false}',
+            })
+            self.assertEqual(r1.returncode, 0, r1.stdout)
+            self.assertIn("already up to date", r1.stdout.lower())
+            self.assertNotIn("checksum OK", r1.stdout)
+            self.assertEqual(read(pid_file).strip(), pid0, "up-to-date online check must keep running worker PID")
+
+            # 1b. Post-reboot logon worker without worker.pid: must adopt live Win32_Process PID
+            #     instead of spawning a second concurrent worker.
+            pids_before_1b = [p for p in read(pids_log).splitlines() if p.strip()]
+            os.remove(pid_file)
+            r1b = run_ps_upd(env_extra={
+                "FAKE_UPDATE_CHECK_EXIT": "0",
+                "FAKE_UPDATE_CHECK_OUT": '{"running":"0.4.9","latest":"0.4.9","update_available":false}',
+            })
+            self.assertEqual(r1b.returncode, 0, r1b.stdout)
+            self.assertIn("already running", r1b.stdout.lower())
+            self.assertEqual(read(pid_file).strip(), pid0, "must adopt live logon worker PID when worker.pid is missing")
+            pids_after_1b = [p for p in read(pids_log).splitlines() if p.strip()]
+            self.assertEqual(pids_after_1b, pids_before_1b, "must not spawn a duplicate worker")
+
+            # 2. Update available online (exit 10 -> apply exit 0): replaces via `oxideswarm update`, skips stick archive, restarts worker.
+            open(args_log, "w").close()
+            r2 = run_ps_upd(env_extra={
+                "FAKE_UPDATE_CHECK_EXIT": "10",
+                "FAKE_UPDATE_CHECK_OUT": '{"running":"0.4.9","latest":"0.4.10","update_available":true}',
+                "FAKE_UPDATE_APPLY_EXIT": "0",
+                "FAKE_UPDATE_APPLY_VER": "oxideswarm 0.4.10-online",
+            })
+            self.assertEqual(r2.returncode, 0, r2.stdout)
+            self.assertNotIn("checksum OK", r2.stdout)
+            self.assertIn("oxideswarm 0.4.10-online", r2.stdout)
+            calls2 = [c for c in read(args_log).splitlines() if c.strip()]
+            self.assertTrue(any("update --check --json" in c for c in calls2), calls2)
+            self.assertTrue(any("update --yes --no-restart" in c for c in calls2), calls2)
+            pid1 = read(pid_file).strip()
+            self.assertTrue(pid1.isdigit() and pid1 != pid0, (pid0, pid1))
+            self.assertIn("slots=2", read(os.path.join(root, "kit-install.txt")))
+
+            # 3. Verification failure (exit 21 on check and on apply): FAIL CLOSED with exit 21, never fall back to stick!
+            if os.path.exists(ver_marker):
+                os.remove(ver_marker)
+            for label, extra in (
+                ("check_21", {"FAKE_UPDATE_CHECK_EXIT": "21", "FAKE_UPDATE_CHECK_OUT": "bad ed25519 signature"}),
+                ("apply_21", {"FAKE_UPDATE_CHECK_EXIT": "10", "FAKE_UPDATE_APPLY_EXIT": "21", "FAKE_UPDATE_APPLY_OUT": "hash mismatch"}),
+            ):
+                r_fail = run_ps_upd(env_extra=extra)
+                self.assertEqual(r_fail.returncode, 21, f"{label}: {r_fail.stdout}")
+                self.assertIn("refusing to fall back to the stick archive", r_fail.stdout.lower(), label)
+                self.assertNotIn("checksum OK", r_fail.stdout, f"{label} must not unpack stick archive")
+                # Binary must still be v1, NOT replaced by v2-stick.
+                vchk = subprocess.run(
+                    [os.path.join(root, "bin", "oxideswarm.exe"), "--version"],
+                    env=dict(base_env, OXIDESWARM_HOME=os.path.join(root, "home")),
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=15,
+                )
+                self.assertIn("0.4.9-v1", vchk.stdout, label)
+
+            # 4. Offline (exit 20), legacy pre-0.4.9 binary (exit 2), download drop (10 -> 20), and
+            #    unrelated exit-0 JSON without "update_available": fall back to stick archive.
+            for label, extra in (
+                ("offline_20", {"FAKE_UPDATE_CHECK_EXIT": "20"}),
+                ("legacy_2", {"FAKE_UPDATE_CHECK_EXIT": "2"}),
+                ("drop_10_20", {"FAKE_UPDATE_CHECK_EXIT": "10", "FAKE_UPDATE_APPLY_EXIT": "20"}),
+                ("non_report_json", {"FAKE_UPDATE_CHECK_EXIT": "0", "FAKE_UPDATE_CHECK_OUT": '{"status":"unrelated"}'}),
+            ):
+                r_fb = run_ps_upd(env_extra=extra)
+                self.assertEqual(r_fb.returncode, 0, f"{label}: {r_fb.stdout}")
+                self.assertIn("falling back to the archive on this stick", r_fb.stdout.lower(), label)
+                self.assertIn("checksum OK", r_fb.stdout, label)
+                self.assertIn("0.4.10-stick", r_fb.stdout, label)
+
+            # 5. -Offline and OXIDESWARM_USB_ONLINE_UPDATE=off bypass `oxideswarm update` completely.
+            for label, extra_args, extra_env in (
+                ("flag", ["-Offline"], {"FAKE_UPDATE_CHECK_EXIT": "21"}),
+                ("env", [], {"OXIDESWARM_USB_ONLINE_UPDATE": "off", "FAKE_UPDATE_CHECK_EXIT": "21"}),
+            ):
+                open(args_log, "w").close()
+                r_off = run_ps_upd(extra_args=extra_args, env_extra=extra_env)
+                self.assertEqual(r_off.returncode, 0, f"{label}: {r_off.stdout}")
+                calls_off = [c for c in read(args_log).splitlines() if c.strip()]
+                self.assertFalse(any(c.startswith("update") for c in calls_off), (label, calls_off))
+                self.assertIn("checksum OK", r_off.stdout, label)
+
+            # 6. `Update OxideSwarm.cmd` launcher propagates both exit 0 (online up-to-date) and exit 21 (fail closed).
+            upd_cmd = os.path.join(kit_dir, "Update OxideSwarm.cmd")
+            for label, expected_rc, extra_env in (
+                ("cmd_ok", 0, {
+                    "FAKE_UPDATE_CHECK_EXIT": "0",
+                    "FAKE_UPDATE_CHECK_OUT": '{"running":"0.4.10","latest":"0.4.10","update_available":false}',
+                }),
+                ("cmd_fail_closed_21", 21, {
+                    "FAKE_UPDATE_CHECK_EXIT": "21",
+                    "FAKE_UPDATE_CHECK_OUT": "ed25519 signature mismatch",
+                }),
+            ):
+                e = dict(base_env)
+                e.update(extra_env)
+                r_cmd = subprocess.run(
+                    ["cmd.exe", "/c", upd_cmd, "-InstallRoot", root, "-NoAutostart"],
+                    env=e, input="N\r\n\r\n",
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=90,
+                )
+                self.assertEqual(r_cmd.returncode, expected_rc, f"{label}: {r_cmd.stdout}")
+        finally:
+            for pid_candidate in (pids_log, os.path.join(root, "run", "worker.pid")):
+                if os.path.isfile(pid_candidate):
+                    for line in read(pid_candidate).splitlines():
+                        if line.strip().isdigit():
+                            subprocess.run(
+                                ["powershell", "-NoProfile", "-Command",
+                                 f"Stop-Process -Id {line.strip()} -Force -ErrorAction SilentlyContinue"],
+                                env=base_env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, timeout=30,
+                            )
+            subprocess.run(
+                ["powershell", "-NoProfile", "-Command",
+                 f"Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name '{test_run_val}' -ErrorAction SilentlyContinue; Remove-Item -Path '{test_pointer_key}' -Recurse -Force -ErrorAction SilentlyContinue"],
+                env=base_env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30,
             )
             shutil.rmtree(tmp, ignore_errors=True)
 
@@ -5581,6 +6254,301 @@ class InstallPs1Tests(unittest.TestCase):
             text = read(os.path.join(dest, b))
             self.assertIn("MARKER_V2", text)
             self.assertNotIn("MARKER_V1", text)
+
+
+class Bug50WindowsPs1UnicodeEncodingTest(unittest.TestCase):
+    """BUG-50: Windows USB installer and revoke-isolation-acls.ps1 must preserve non-ASCII paths."""
+
+    def test_static_ps1_avoids_ascii_and_ansi_path_corruption(self):
+        revoke_ps1 = read(os.path.join(ROOT, "windows", "revoke-isolation-acls.ps1"))
+        inst_ps1 = read(os.path.join(ROOT, "packaging", "usb", "install.ps1"))
+
+        # revoke-isolation-acls.ps1 must never decode windows_acl_grants.txt with PS 5.1 default ANSI.
+        self.assertNotIn(
+            "foreach ($line in Get-Content -LiteralPath $ManifestPath)",
+            revoke_ps1,
+            "revoke-isolation-acls.ps1 must read UTF-8 explicitly so non-ASCII paths are not corrupted in PS 5.1",
+        )
+        self.assertIn("UTF8Encoding", revoke_ps1)
+
+        # install.ps1 must not write path-bearing files with -Encoding ASCII.
+        self.assertNotIn("Add-Content -LiteralPath $GrantLog -Value $ToolsDir -Encoding ASCII", inst_ps1)
+        self.assertNotIn("$vbsLines | Set-Content -Path $vbs -Encoding ASCII", inst_ps1)
+        self.assertNotIn("Set-Content -LiteralPath (Join-Path $PrivateCargoHome 'config.toml') -Encoding ASCII", inst_ps1)
+        self.assertNotIn("Set-Content -Path (Join-Path $InstallRoot 'kit-install.txt') -Encoding ASCII", inst_ps1)
+        self.assertIn("$vbsLines | Set-Content -LiteralPath $vbs -Encoding Unicode", inst_ps1)
+
+    @unittest.skipUnless(IS_WINDOWS and shutil.which("powershell"), "Windows PowerShell 5.1 runtime check")
+    def test_revoke_isolation_acls_reads_non_ascii_utf8_manifest(self):
+        tmp = os.path.realpath(tempfile.mkdtemp(prefix="ox_bug50_revoke_"))
+        try:
+            unicode_dir = os.path.join(tmp, "Nguy\u1ec5n_Jos\u00e9_\u65e5\u672c\u8a9e")
+            tools_dir = os.path.join(unicode_dir, "tools")
+            os.makedirs(tools_dir, exist_ok=True)
+            manifest = os.path.join(unicode_dir, "windows_acl_grants.txt")
+            # Pure UTF-8 without BOM, identical to Rust crates/worker/src/isolation/windows/acl.rs.
+            with open(manifest, "wb") as f:
+                f.write((tools_dir + "\n").encode("utf-8"))
+
+            res = subprocess.run(
+                [
+                    "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                    "-File", os.path.join(ROOT, "windows", "revoke-isolation-acls.ps1"),
+                    "-ManifestPath", manifest, "-DryRun",
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=30,
+            )
+            out = res.stdout.decode("utf-8", errors="replace")
+            self.assertEqual(res.returncode, 0, out)
+            self.assertNotIn("Skipping missing path:", out, out)
+            self.assertIn("[DryRun] icacls", out, out)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    @unittest.skipUnless(IS_WINDOWS and shutil.which("powershell"), "Windows PowerShell 5.1 runtime check")
+    def test_usb_installer_preserves_non_ascii_profile_paths(self):
+        tmp = os.path.realpath(tempfile.mkdtemp(prefix="ox_bug50_usb_"))
+        user_dir = os.path.join(tmp, "Nguy\u1ec5n_Jos\u00e9_\u65e5\u672c\u8a9e")
+        tmp_home = os.path.join(user_dir, "home")
+        tmp_localappdata = os.path.join(tmp_home, "AppData", "Local")
+        tmp_appdata = os.path.join(tmp_home, "AppData", "Roaming")
+        # Keep TEMP ASCII so .NET Framework 4.x csc.exe (PowerShell 5.1 Add-Type) can emit its
+        # scratch DLL while USERPROFILE, LOCALAPPDATA, InstallRoot, and worker name are non-ASCII.
+        tmp_temp = os.path.join(tmp, "Temp")
+        for d in (tmp_home, tmp_localappdata, tmp_appdata, tmp_temp):
+            os.makedirs(d, exist_ok=True)
+        test_run_val = f"OxideSwarmBug50Test_{os.getpid()}"
+        test_pointer_key = rf"HKCU:\Software\OxideSwarm\Bug50Test_{os.getpid()}"
+        pids_log = os.path.join(tmp, "spawned.pids")
+        args_log = os.path.join(tmp, "oxide_args.log")
+
+        sys_root = os.environ.get("SystemRoot", r"C:\Windows")
+        stripped_path = os.pathsep.join([
+            os.path.join(sys_root, "System32"),
+            sys_root,
+            os.path.join(sys_root, "System32", "Wbem"),
+            os.path.join(sys_root, "System32", "WindowsPowerShell", "v1.0"),
+        ])
+        ps_env = {
+            k: v for k, v in os.environ.items()
+            if k.upper() not in ("PSMODULEPATH", "OXIDESWARM_HOME", "CARGO_HOME", "RUSTUP_HOME", "PATH")
+        }
+        ps_env.update(
+            PATH=stripped_path,
+            USERPROFILE=tmp_home,
+            HOME=tmp_home,
+            LOCALAPPDATA=tmp_localappdata,
+            APPDATA=tmp_appdata,
+            TEMP=tmp_temp,
+            TMP=tmp_temp,
+            OXIDESWARM_USB_RUN_VALUE=test_run_val,
+            OXIDESWARM_USB_POINTER_KEY=test_pointer_key,
+            OXIDESWARM_USB_ONLINE_SUMS_URL="off",
+            OXIDESWARM_REVOKE_WORKER_SCOPE_ROOT=tmp,
+            FAKE_OXIDE_PIDS_LOG=pids_log,
+            FAKE_ARGS_LOG=args_log,
+        )
+
+        worker_name = "bug50-worker"
+        try:
+            hello_bin = os.path.join(tmp, "fake_hello.exe")
+            hello_cs = os.path.join(tmp, "FakeHello.cs")
+            with open(hello_cs, "w", encoding="utf-8") as f:
+                f.write('using System;\npublic class Program { public static int Main() { Console.WriteLine("oxideswarm-tool-check-ok"); return 0; } }\n')
+            ps_env["FAKE_HELLO_EXE"] = hello_bin
+            subprocess.run(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+                 f"Add-Type -Path '{hello_cs}' -OutputAssembly '{hello_bin}' -OutputType ConsoleApplication"],
+                env=ps_env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30, check=True,
+            )
+
+            fake_exe = os.path.join(tmp, "oxideswarm.exe")
+            cs_file = os.path.join(tmp, "FakeOxideBug50.cs")
+            cs_code = r"""
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Text;
+using System.Threading;
+public class Program {
+    public static int Main(string[] args) {
+        string argsLog = Environment.GetEnvironmentVariable("FAKE_ARGS_LOG");
+        if (!string.IsNullOrEmpty(argsLog)) {
+            try { File.AppendAllText(argsLog, string.Join(" ", args) + Environment.NewLine, new UTF8Encoding(false)); } catch {}
+        }
+        if (args.Length > 0 && args[0] == "--version") {
+            Console.WriteLine("oxideswarm 9.9.9");
+            return 0;
+        }
+        if (args.Length > 0 && args[0] == "join") {
+            Console.In.ReadToEnd();
+            return 0;
+        }
+        if (args.Length > 0 && args[0] == "worker") {
+            string pidsLog = Environment.GetEnvironmentVariable("FAKE_OXIDE_PIDS_LOG");
+            if (!string.IsNullOrEmpty(pidsLog)) {
+                try { File.AppendAllText(pidsLog, Process.GetCurrentProcess().Id.ToString() + Environment.NewLine); } catch {}
+            }
+            Thread.Sleep(60000);
+            return 0;
+        }
+        if (args.Length > 0 && args[0] == "workers") {
+            Console.WriteLine("[{\"name\":\"bug50-worker\",\"tags\":[\"state:connected\",\"tool:rustc\",\"tool:cargo\"]}]");
+            return 0;
+        }
+        if (args.Length > 0 && args[0] == "doctor") {
+            Console.WriteLine("doctor ok");
+            return 0;
+        }
+        if (args.Length > 0 && args[0] == "submit") {
+            string outAsset = null;
+            for (int i = 1; i < args.Length - 1; i++) {
+                if (args[i] == "--output-asset") { outAsset = args[i + 1]; break; }
+            }
+            if (!string.IsNullOrEmpty(outAsset)) {
+                string helloSrc = Environment.GetEnvironmentVariable("FAKE_HELLO_EXE");
+                Directory.CreateDirectory(Path.GetDirectoryName(outAsset));
+                File.Copy(helloSrc, outAsset, true);
+            }
+            Console.WriteLine("ok");
+            return 0;
+        }
+        return 0;
+    }
+}
+"""
+            with open(cs_file, "w", encoding="utf-8") as f:
+                f.write(cs_code)
+            subprocess.run(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+                 f"Add-Type -Path '{cs_file}' -OutputAssembly '{fake_exe}' -OutputType ConsoleApplication"],
+                env=ps_env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30, check=True,
+            )
+
+            kit_dir = os.path.join(tmp, "kit")
+            os.makedirs(os.path.join(kit_dir, "archives"), exist_ok=True)
+            os.makedirs(os.path.join(kit_dir, "tools", "check", "cc-check", "c"), exist_ok=True)
+            os.makedirs(os.path.join(kit_dir, "tools", "check", "cc-check", "src"), exist_ok=True)
+            for name in ("install.ps1", "uninstall.ps1"):
+                shutil.copyfile(os.path.join(ROOT, "packaging", "usb", name), os.path.join(kit_dir, name))
+            shutil.copyfile(os.path.join(ROOT, "windows", "revoke-isolation-acls.ps1"), os.path.join(kit_dir, "revoke-isolation-acls.ps1"))
+            for check_rel in (
+                os.path.join("tools", "check", "hello.rs"),
+                os.path.join("tools", "check", "cc-check", "Cargo.toml"),
+                os.path.join("tools", "check", "cc-check", "build.rs"),
+                os.path.join("tools", "check", "cc-check", "c", "add.c"),
+                os.path.join("tools", "check", "cc-check", "src", "main.rs"),
+            ):
+                shutil.copyfile(os.path.join(ROOT, "packaging", "usb", check_rel), os.path.join(kit_dir, check_rel))
+            with open(os.path.join(kit_dir, "join.token"), "w", encoding="utf-8") as f:
+                f.write("oxs1-join:example-token-for-bug50\n")
+            with open(os.path.join(kit_dir, "no-autostart"), "w", encoding="utf-8") as f:
+                f.write("trial\n")
+            with open(os.path.join(kit_dir, "tools", "NOTICE.txt"), "w", encoding="utf-8") as f:
+                f.write("Rust MIT/Apache-2.0\n")
+
+            zip_name = "oxideswarm-9.9.9-x86_64-pc-windows-msvc.zip"
+            zip_path = os.path.join(kit_dir, "archives", zip_name)
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.write(fake_exe, "oxideswarm.exe")
+            sum_lines = [f"{hashlib.sha256(read_bytes(zip_path)).hexdigest()}  {zip_name}"]
+            rust_ver = "1.96.0"
+            t_defs = [
+                ("rust", "rustc", rust_ver, f"rustc-{rust_ver}-x86_64-pc-windows-gnu.tar.xz", _make_tar_xz_root_bytes(f"rustc-{rust_ver}-x86_64-pc-windows-gnu", {"components": b"rustc\n", "rustc/manifest.in": b"file:bin/rustc.exe\n", "rustc/bin/rustc.exe": b"MZrustc"})),
+                ("rust", "rust-std", rust_ver, f"rust-std-{rust_ver}-x86_64-pc-windows-gnu.tar.xz", _make_tar_xz_root_bytes(f"rust-std-{rust_ver}-x86_64-pc-windows-gnu", {"components": b"rust-std\n", "rust-std/manifest.in": b"dir:lib/rustlib/x86_64-pc-windows-gnu/lib\n", "rust-std/lib/rustlib/x86_64-pc-windows-gnu/lib/libstd.rlib": b"RLIB"})),
+                ("rust", "cargo", rust_ver, f"cargo-{rust_ver}-x86_64-pc-windows-gnu.tar.xz", _make_tar_xz_root_bytes(f"cargo-{rust_ver}-x86_64-pc-windows-gnu", {"components": b"cargo\n", "cargo/manifest.in": b"file:bin/cargo.exe\n", "cargo/bin/cargo.exe": b"MZcargo"})),
+                ("rust", "rust-mingw", rust_ver, f"rust-mingw-{rust_ver}-x86_64-pc-windows-gnu.tar.xz", _make_tar_xz_root_bytes(f"rust-mingw-{rust_ver}-x86_64-pc-windows-gnu", {"components": b"rust-mingw\n", "rust-mingw/manifest.in": b"dir:lib/rustlib/x86_64-pc-windows-gnu/bin/self-contained\n", "rust-mingw/lib/rustlib/x86_64-pc-windows-gnu/bin/self-contained/x86_64-w64-mingw32-gcc.exe": b"MZld"})),
+            ]
+            t_lock_lines = []
+            for tool, comp, ver, fname, data in t_defs:
+                fp = os.path.join(kit_dir, "tools", fname)
+                with open(fp, "wb") as f:
+                    f.write(data)
+                h = hashlib.sha256(data).hexdigest()
+                t_lock_lines.append(f"{tool}\t{comp}\t{ver}\t{fname}\t{h}\thttps://example.invalid/{fname}")
+                sum_lines.append(f"{h}  tools/{fname}")
+            with open(os.path.join(kit_dir, "tools", "tools.lock"), "w", encoding="utf-8", newline="\n") as f:
+                f.write("\n".join(t_lock_lines) + "\n")
+            with open(os.path.join(kit_dir, "archives", "SHA256SUMS"), "w", encoding="utf-8", newline="\n") as f:
+                f.write("\n".join(sum_lines) + "\n")
+            with open(os.path.join(kit_dir, "kit.json"), "w", encoding="utf-8") as f:
+                json.dump({"kit_format": 0, "version": "9.9.9", "roles": ["worker", "client"], "workspaces": True, "gpu": False, "toolset": ["rust"]}, f)
+
+            inst_root = os.path.join(tmp_localappdata, "OxideSwarm-USB")
+            res = subprocess.run(
+                [
+                    "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                    "-File", os.path.join(kit_dir, "install.ps1"),
+                    "-InstallRoot", inst_root, "-Name", worker_name, "-Tools", "-Isolation", "fs",
+                ],
+                env=ps_env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=90,
+            )
+            out = res.stdout.decode("utf-8", errors="replace")
+            self.assertEqual(res.returncode, 0, out)
+
+            # 1. windows_acl_grants.txt must be pure UTF-8 (no BOM) with exact non-ASCII tools path.
+            grant_path = os.path.join(inst_root, "home", "windows_acl_grants.txt")
+            grant_raw = read_bytes(grant_path)
+            self.assertFalse(grant_raw.startswith(b"\xef\xbb\xbf"), "windows_acl_grants.txt must be UTF-8 without BOM")
+            grant_text = grant_raw.decode("utf-8")
+            expected_tools = os.path.join(inst_root, "tools")
+            self.assertIn(expected_tools, grant_text)
+            self.assertNotIn("?", grant_text)
+
+            # 2. cargo-home/config.toml must be pure UTF-8 (no BOM) with exact non-ASCII linker path.
+            cargo_cfg_path = os.path.join(inst_root, "cargo-home", "config.toml")
+            cargo_raw = read_bytes(cargo_cfg_path)
+            self.assertFalse(cargo_raw.startswith(b"\xef\xbb\xbf"), "cargo-home/config.toml must be UTF-8 without BOM")
+            cargo_text = cargo_raw.decode("utf-8")
+            self.assertIn(expected_tools.replace("\\", "/"), cargo_text)
+            self.assertNotIn("?", cargo_text)
+
+            # 3. kit-install.txt must be pure UTF-8 (no BOM) preserving non-ASCII worker name.
+            kit_conf_path = os.path.join(inst_root, "kit-install.txt")
+            kit_raw = read_bytes(kit_conf_path)
+            self.assertFalse(kit_raw.startswith(b"\xef\xbb\xbf"), "kit-install.txt must be UTF-8 without BOM")
+            self.assertIn(f"name={worker_name}", kit_raw.decode("utf-8"))
+
+            # 4. start-worker.vbs must be UTF-16LE with BOM (required by WSH) preserving all non-ASCII paths.
+            vbs_path = os.path.join(inst_root, "start-worker.vbs")
+            vbs_raw = read_bytes(vbs_path)
+            self.assertTrue(vbs_raw.startswith(b"\xff\xfe"), "start-worker.vbs must use UTF-16LE with BOM for WSH Unicode paths")
+            vbs_text = vbs_raw.decode("utf-16")
+            self.assertIn(inst_root, vbs_text)
+            self.assertIn(expected_tools, vbs_text)
+            self.assertNotIn("?", vbs_text)
+
+            # 5. Uninstall must revoke the non-ASCII grant path cleanly and delete inst_root.
+            res_un = subprocess.run(
+                [
+                    "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                    "-File", os.path.join(kit_dir, "uninstall.ps1"),
+                    "-InstallRoot", inst_root, "-Yes",
+                ],
+                env=ps_env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60,
+            )
+            un_out = res_un.stdout.decode("utf-8", errors="replace")
+            self.assertEqual(res_un.returncode, 0, un_out)
+            self.assertNotIn("Skipping missing path:", un_out, un_out)
+            self.assertFalse(os.path.exists(inst_root))
+        finally:
+            if os.path.isfile(pids_log):
+                for line in read(pids_log).splitlines():
+                    ps = line.strip()
+                    if ps.isdigit():
+                        subprocess.run(
+                            ["powershell", "-NoProfile", "-Command", f"Stop-Process -Id {ps} -Force -ErrorAction SilentlyContinue"],
+                            env=ps_env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
+                        )
+            subprocess.run(
+                ["powershell", "-NoProfile", "-Command",
+                 f"Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name '{test_run_val}' -ErrorAction SilentlyContinue; Remove-Item -Path '{test_pointer_key}' -Recurse -Force -ErrorAction SilentlyContinue"],
+                env=ps_env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
+            )
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":

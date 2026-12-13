@@ -1,6 +1,6 @@
 # OxideSwarm Unified Background Packaging & Deployment Guide
 
-Welcome to the unified packaging and background execution suite for **OxideSwarm** (`rusty-grid` / `oxideswarm`). This directory contains production-ready installation scripts, daemon configurations, wrappers, and validation tools designed to run the OxideSwarm distributed grid worker as an automated, persistent, silent background service across **macOS**, **Windows**, and **Android**.
+Welcome to the unified packaging and background execution suite for **OxideSwarm** (`rusty-grid` / `oxideswarm`). This directory contains installation scripts, daemon configurations, USB setup kits, Agent Mesh launchers, wrappers, and validation tools for running the OxideSwarm compute-grid worker and mesh nodes across **macOS**, **Windows**, and **Android**. For interactive desktop contributors who want a tray icon with pause/resume, resource limits, and automatic full-screen pause, see also the `oxideswarm-tray` binary (`crates/tray`, [design 0112](../docs/design/0112-tray-app-for-contributors.md)).
 
 > **Read first: three things every worker needs.** (1) The master's **cluster port, 8088**, as its address
 > (`HOST:8088`; port 8080 is the dashboard and never works as a worker target). (2) A copy of the master's
@@ -48,15 +48,22 @@ An OxideSwarm compute grid relies on persistent worker nodes capable of receivin
 
 ## 2. Directory Structure
 
-```
+```text
 packaging/
 ├── README.md                            # Unified Master Guide (this file)
+├── agent_mesh/                          # Agent Mesh node launchers (Win, Mac, Ubuntu, Android/ADB/Termux)
 ├── macos/                               # macOS LaunchDaemon Suite (R2)
 │   ├── README.md                        # macOS architecture and operations guide
 │   ├── com.oxideswarm.worker.plist      # Apple launchd property list definition
 │   ├── install_mac_daemon.sh            # Root installer with permission & launchctl bootstrapping
 │   ├── uninstall_mac_daemon.sh          # Daemon teardown and uninstaller script
-│   └── verify_mac_daemon.sh             # 10-point test suite (plutil lint, schema, launchctl)
+│   └── verify_mac_daemon.sh             # 11-point test suite (plutil lint, schema, launchctl)
+├── usb/                                 # Encrypted USB Setup Kit (USB-1 / USB-2, design 0053 & 0055)
+│   ├── README.md                        # USB setup kit creator & per-user installer guide
+│   ├── make_kit.sh                      # Kit builder (optional --toolset via tools.lock)
+│   ├── install.sh / uninstall.sh        # macOS / Linux per-user kit installers
+│   ├── install.ps1 / uninstall.ps1      # Windows per-user kit installers (with external-disk guard)
+│   └── tools.lock                       # Pinned SHA-256 hashes for --toolset downloads
 ├── windows/                             # Windows Background Service Suite (R1)
 │   ├── README.md                        # Windows architecture and operations guide
 │   ├── ServiceWrapper.cs                # Zero-dependency C# ServiceBase dispatcher (built via csc.exe)
@@ -67,7 +74,7 @@ packaging/
 └── android/                             # Android Background Execution Suite (R3)
     ├── README.md                        # Android deployment and power management guide
     ├── EVALUATION_RUBRIC.md             # 10-point empirical verification rubric for auditors
-    ├── app/                             # Path A: Production Foreground Service Android App (Kotlin)
+    ├── app/                             # Path A: Foreground Service Android App (Kotlin; AND-1)
     │   ├── build.gradle.kts             # Root Gradle build script
     │   ├── settings.gradle.kts          # Module settings
     │   ├── gradlew                      # Gradle wrapper script
@@ -89,7 +96,7 @@ packaging/
 Deployed as an Apple System LaunchDaemon in `/Library/LaunchDaemons/` managed by `launchd` (PID 1).
 
 #### Prerequisites
-- macOS 10.15 Catalina through macOS 15 Sequoia (Apple Silicon M1-M4 and Intel x86_64).
+- macOS 10.15 Catalina or newer (Apple Silicon and Intel x86_64).
 - Root / Administrator access (`sudo`).
 - Compiled worker binary (`rusty-grid` or `oxideswarm`).
 
@@ -102,13 +109,13 @@ cargo build --release --bin rusty-grid --features gpu-wgpu
 
 # 2. Install and launch the System LaunchDaemon (connects to the master's CLUSTER port 8088).
 #    The worker runs as the user who ran sudo (or --user NAME), never as root; see packaging/macos/README.md
-sudo bash packaging/macos/install_mac_daemon.sh --master 192.168.1.100:8088 --secret-file ~/cluster.secret
+sudo bash packaging/macos/install_mac_daemon.sh --master <MASTER_IP>:8088 --secret-file ~/cluster.secret
 
 # Or connect over the internet using an Iroh P2P ticket from a master started with --p2p (ticket in a file, not on argv):
 sudo bash packaging/macos/install_mac_daemon.sh --p2p-ticket-file ticket.txt --secret-file ~/cluster.secret
 
 # 3. Dry-run installation (safe preview, no root, writes nothing)
-bash packaging/macos/install_mac_daemon.sh --dry-run --master 192.168.1.100:8088 --secret-file ~/cluster.secret
+bash packaging/macos/install_mac_daemon.sh --dry-run --master <MASTER_IP>:8088 --secret-file ~/cluster.secret
 
 # 4. Inspect daemon status in launchd
 sudo launchctl print system/com.oxideswarm.worker
@@ -148,10 +155,10 @@ cd packaging\windows
 
 # 2. Install using NativeWrapper (Default, zero external downloads). -Master is the CLUSTER port 8088, and the
 #    secret file is the one copied from the master. The service runs as NT SERVICE\OxideSwarmWorker, not SYSTEM.
-.\install_windows_service.ps1 -Master "192.168.1.100:8088" -SecretFile "C:\path\cluster.secret" -WorkerBin "..\..\target\x86_64-pc-windows-gnu\release\rusty-grid.exe"
+.\install_windows_service.ps1 -Master "<MASTER_IP>:8088" -SecretFile "C:\path\cluster.secret" -WorkerBin "..\..\target\x86_64-pc-windows-gnu\release\rusty-grid.exe"
 
 # Or install using WinSW:
-.\install_windows_service.ps1 -Master "192.168.1.100:8088" -SecretFile "C:\path\cluster.secret" -WorkerBin ".\rusty-grid.exe" -ServiceMethod "WinSW"
+.\install_windows_service.ps1 -Master "<MASTER_IP>:8088" -SecretFile "C:\path\cluster.secret" -WorkerBin ".\rusty-grid.exe" -ServiceMethod "WinSW"
 
 # Re-pair or upgrade an installed service (stops and replaces it) / connect through a P2P ticket file:
 .\install_windows_service.ps1 -P2pTicketFile "C:\path\ticket.txt" -SecretFile "C:\path\cluster.secret" -Force
@@ -187,11 +194,11 @@ A production-grade Kotlin app targeting API 24+ (Android 7.0 through Android 15+
 - **Dual-Engine Execution**:
   - **In-Process JNI (`liboxideworker.so`)**: runs the Tokio runtime and the worker loop inside the app process, so the worker itself is not a child process that the Android 12+ Phantom Process Killer (PPK) can reap. Tasks of type command / shell / compile are still spawned as child processes of the app and are exposed to PPK; only the built-in in-process task types are not. **You must build the library first**: `packaging/android/build_android_jni.sh --release` writes it to `packaging/android/app/app/src/main/jniLibs/arm64-v8a/`; an APK built without it has no worker.
   - **Managed Process Runner**: fallback that looks for a standalone `rusty-grid` binary (`/data/local/tmp/rusty-grid` or the app's files); it is not bundled.
-  - **Known gap**: the app cannot hold the cluster secret yet, so it cannot join a master that requires one. Use Path B (Termux) until that is added.
+  - **Known gap**: the JNI library (`crates/android_bridge/src/lib.rs`) supports `nativeSetSandboxDir` (required before `nativeStartWorker`) and `nativeSetClusterSecret`, but the Gradle APK project in `packaging/android/app/` does not compile yet (`AND-1` in [docs/BACKLOG.md](../docs/BACKLOG.md)). Use Path B (Termux) until the APK build is finished.
 - **Power Management Immunity**:
   - `foregroundServiceType="specialUse|dataSync"` with mandatory Android 14+ subtype justification property.
   - `PowerManager.PARTIAL_WAKE_LOCK` (`OxideSwarm::CpuWakeLock`) keeps the CPU awake during screen-off.
-  - `WifiManager.WIFI_MODE_FULL_HIGH_PERF` (`OxideSwarm::WifiLock`) prevents Wi-Fi radio sleep.
+  - `WifiManager.WIFI_MODE_FULL_LOW_LATENCY` on API 29+ (falling back to `WIFI_MODE_FULL_HIGH_PERF`, `"OxideSwarm::WifiLock"`) prevents Wi-Fi radio sleep (`OxideWorkerService.kt`).
   - `START_STICKY` automatic resurrection if reaped by temporary memory pressure.
   - `ACTION_BOOT_COMPLETED` receiver for automatic start on device boot.
 
@@ -254,7 +261,7 @@ the format, not a recorded run.
 | **macOS** | Daemon Test Suite | `bash packaging/macos/verify_mac_daemon.sh --non-root` | 11 automated checks: keys, limits, paths, service account (not root) |
 | **macOS** | Shell Scripts | `bash -n packaging/macos/*.sh` | POSIX/Bash syntax, absence of parse errors |
 | **Windows**| XML Configuration | Python ET / `xmllint packaging/windows/winsw.xml` | XML structure, well-formedness |
-| **Windows**| PowerShell Integrity | Structural parser (`validate_ps1.py`) | Bracket/quote balance, cmdlet parameters |
+| **Windows**| Launcher & PowerShell Scripts | `python3 tests/test_launcher_scripts.py` | Static verification of `.ps1`, `.cmd`, `.sh`, and USB kit installers |
 | **Windows**| Live SCM Test | `.\packaging\windows\verify_windows_service.ps1` | SCM query, Auto startup, Session 0, recovery, not-SYSTEM identity, `Registration accepted` in the log |
 | **Android**| Manifest XML | Python ET / `xmllint AndroidManifest.xml` | Android schema, permissions, FGS properties |
 | **Android**| Termux Shell Scripts| `bash -n packaging/android/termux/*.sh` | Bash syntax validation, no parse errors |

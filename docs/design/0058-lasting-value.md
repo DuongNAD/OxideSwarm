@@ -1,8 +1,7 @@
 # 0058: Lasting value (assurance, specification, evidence, stewardship)
 
-Status: Draft (plan; builds nothing; Q32 is decided for the first items; Q31 and Q33 to Q35 are
-open)
-Created: 2026-11-10    Updated: 2026-11-17
+Status: Partial (Q32 first items tracked in `docs/BACKLOG.md`: LV-1, LV-4, and LV-18 Implemented; LV-5, LV-10, LV-14, and LV-15 Partial with owner-gated final steps; Q31 and Q33 to Q35 remain open)
+Created: 2026-11-10    Updated: 2026-12-05
 
 ## Summary
 
@@ -373,24 +372,24 @@ when the owner adds them.
 
 | ID | Item | Track | Size | Needs | Files | Done when | Status |
 |---|---|---|---|---|---|---|---|
-| LV-1 | Fuzz targets for every parser, in CI | Assurance | M | R12 | `fuzz/` (new), `.github/workflows/ci.yml` | Measure M10 is met, and the LV-1 test of the test plan passes | Planned |
+| LV-1 | Fuzz targets for every parser, in CI | Assurance | M | R12 | `fuzz/` (new), `.github/workflows/ci.yml` | Measure M10 is met, and the LV-1 test of the test plan passes | Implemented (PR `#270`; expanded by LV-18 PRs `#326`, `#335`) |
 | LV-2 | Deterministic simulation of master and workers | Assurance | L | R11 | `crates/master/`, `crates/core/src/transport.rs`, `tests/` | The LV-2 test of the test plan passes, and proof run V1 is recorded | Planned |
 | LV-3 | A checked model of the task state machine and failover | Assurance | M | LV-2 | a new directory, `docs/design/` | CI checks the model, and the LV-3 test passes | Planned |
-| LV-4 | Inventory of `unsafe`, with comments, lints and Miri | Assurance | M | | `crates/*/src/`, `.github/workflows/ci.yml` | Measure M11 is met, and the lint is a required check | Implemented |
-| LV-5 | Supply chain: dependency policy, provenance, outside checklist | Assurance | M | | `deny.toml` (new), `.github/workflows/release.yml`, `README.md` | Measure M12 is met, and the LV-5 test passes | Planned |
+| LV-4 | Inventory of `unsafe`, with comments, lints and Miri | Assurance | M | | `crates/*/src/`, `.github/workflows/ci.yml` | Measure M11 is met, and the lint is a required check | Implemented (PRs `#324`, `#330`, `#336`, `#337`, `#340`) |
+| LV-5 | Supply chain: dependency policy, provenance, outside checklist | Assurance | M | | `deny.toml` (new), `.github/workflows/release.yml`, `README.md` | Measure M12 is met, and the LV-5 test passes | Partial (PRs `#342`, `#547`, `#549`; `ci required` enforces `deny` via `#540`; OpenSSF Best Practices questionnaire owner-gated) |
 | LV-6 | Independent security review | Assurance | Owner | LV-1 | `docs/SECURITY.md` | The findings and the fixes are published with their dates | Planned |
 | LV-7 | Testing page with numbers from a script | Assurance | S | LV-1, LV-2 | `docs/TESTING.md` (new), `scripts/` | The page is built in CI and linked from `README.md` | Planned |
 | LV-8 | Cluster protocol specification, vectors and a second decoder | Specification | L | R13 | `docs/spec/` (new), `tests/`, `docs/README.md` | Proof run V2 is recorded, and the LV-8 tests pass | Planned |
 | LV-9 | Format specifications with vectors | Specification | M | LV-8 | `docs/spec/` | Each listed format has a section and vectors that the second decoder reads | Planned |
-| LV-10 | Citation file, DOI per release, archived source | Evidence | S | | `CITATION.cff` (new), `README.md` | The next release has a DOI, and `README.md` says how to cite it | Planned |
+| LV-10 | Citation file, DOI per release, archived source | Evidence | S | | `CITATION.cff` (new), `README.md` | The next release has a DOI, and `README.md` says how to cite it | Partial (`CITATION.cff` + `README.md` "How to cite" shipped; Zenodo DOI owner-gated) |
 | LV-11 | Measurement study of a school lab | Evidence | M | R4, L4 or L6 of design 0056 | `benchmarks/`, a paper | The dataset and the scripts are public, and the text is posted | Planned |
 | LV-12 | Case study of the development method | Evidence | M | Q33 | a paper, `docs/guides/` | The text is posted with the data it rests on | Planned |
 | LV-13 | System description | Evidence | M | L1 to L3 of design 0056 | a paper | The preprint is posted | Planned |
-| LV-14 | Governance files and a detectable licence | Stewardship | S | | repository root, `.github/` | The files exist and are linked from `README.md`. Proof run V4 is recorded when it happens | Planned |
-| LV-15 | Release runbook, secret inventory, a second releaser | Stewardship | M | LV-5 | `docs/guides/` | Proof run V3 is recorded | Planned |
+| LV-14 | Governance files and a detectable licence | Stewardship | S | | repository root, `.github/` | The files exist and are linked from `README.md`. Proof run V4 is recorded when it happens | Partial (PR `#545`; GitHub SPDX `Apache-2.0` verified; optional `.github/FUNDING.yml` owner-gated) |
+| LV-15 | Release runbook, secret inventory, a second releaser | Stewardship | M | LV-5 | `docs/guides/` | Proof run V3 is recorded | Partial (PRs `#351`, `#532`, `#557`; runbook [cut-a-release.md](../guides/cut-a-release.md) shipped; second releaser V3 owner-gated) |
 | LV-16 | Funding applications and a fiscal host | Stewardship | Owner | LV-14 | none | One application is submitted, and its outcome is in this record's status log | Planned |
 | LV-17 | Vietnamese user guides and the documentation site | Stewardship | M | Q35, ECO-8 | `docs/` | The quick start and the two-machine guide exist in Vietnamese, and the site builds in CI | Planned |
-| R11 to R13 | Spikes (D8) | all | S each | | scratch branches | The dated record and the result are in this record's status log | Planned |
+| R11 to R13 | Spikes (D8) | all | S each | | scratch branches | The dated record and the result are in this record's status log | Partial (R12 fuzz spike completed in LV-1/LV-18; R11 and R13 Planned) |
 
 ## Decisions for the owner
 
@@ -470,3 +469,4 @@ listed in [ROADMAP.md](../ROADMAP.md) as Q31 to Q35.
 - 2026-11-24: `LV-4` Implemented (`origin/master` `abff2514`): verified all `384` non-comment `unsafe` sites (`352` blocks, `32` `fn`/`impl`/`extern` items) across `crates/` and `tests/` have `SAFETY:` / `# Safety` docs (`0` missing), all `6` workspace member crates inherit `[lints] workspace = true` (`undocumented_unsafe_blocks = "deny"`), `cargo clippy --workspace --all-targets --locked -- -D warnings` passes (`0` warnings), all three `clippy (*)` jobs are required status checks on `master`, and `miri (rusty_grid_core)` passed on `master` push CI (`run 45297098266`, job `138120143503`: `203 passed; 0 failed; 93 ignored` in `491.91 s`).
 - 2026-12-02: `LV-14` step 3 post-merge licence verification: confirmed `gh api repos/DuongNAD/OxideSwarm --jq .license` returns `spdx_id: "Apache-2.0"` (no longer `NOASSERTION`) with root `LICENSE` absent and `LICENSE-MIT` + `LICENSE-APACHE` in place; optional step 4 (`.github/FUNDING.yml`) remains owner-gated.
 - 2026-12-02: `LV-5` Scorecard and `cargo deny` `master` verification: confirmed `Scorecard analysis` (`run 46894380634`, `job 143506705902` at `2996b363`; `run 46813434483` at `2f480454`) and `cargo deny` (`run 46894380689`, `job 143506708720` at `2996b363`; `run 46813434424`, `job 143229083701` at `2f480454`) pass on `master` (paired with the `#547` Step 6 checklist in [openssf-best-practices-checklist.md](../guides/openssf-best-practices-checklist.md)).
+- 2026-12-05: Synced the Work items table with merged `master` PRs (`LV-1` `#270` + `LV-18` `#326`/`#335`, `LV-4` `#324`/`#330`/`#336`/`#337`/`#340`, `LV-5` `#342`/`#547`/`#549` + `CI-2` `#540` enforcing `deny` via `ci required`, `LV-14` `#545`, `LV-15` `#351`/`#532`/`#557` aligning [cut-a-release.md](../guides/cut-a-release.md) with `CI-2`). Remaining steps on `LV-5` (OpenSSF Best Practices questionnaire), `LV-10` (Zenodo DOI), `LV-14` (optional `.github/FUNDING.yml`), and `LV-15` (second releaser V3) are owner-gated.

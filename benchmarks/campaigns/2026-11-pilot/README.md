@@ -1,8 +1,8 @@
 # Pilot campaign 2026-11: Anima Engine deterministic sweep (`APP-6`)
 
-- **Status:** Partial (`APP-6` steps 1 and 4 committed). The Anima Engine runner is ready: Anima Engine pull request 167 added `run_esel1_experiment --trial`, and [`manifest.json`](manifest.json) pins it with `runner_ready: true`. The organiser builds the per-system runner binaries and fills in their hashes before the dry run. Dry run step 2 runs on `0.4.4` without `NET-9` or `NET-10`. Full pilot step 3 waits for `NET-9`, `NET-10`, and the owner's participant list.
+- **Status:** Partial (`APP-6` steps 1 and 4 committed). The Anima Engine runner is ready: Anima Engine pull request 167 added `run_esel1_experiment --trial`, and [`manifest.json`](manifest.json) pins it with `runner_ready: true`. The organiser builds the per-system runner binaries and fills in their hashes before the dry run. Dry run step 2 runs on `0.4.4+` (current release `0.4.7` includes `NET-9a`/`NET-9b` contributor controls) without `ECO-9` or `NET-10`. Full pilot step 3 waits for `ECO-9`, `NET-10`, and the owner's participant list.
 - **Decisions:** Q94 (workload: Anima Engine sweep in deterministic CPU mode) and Q95 (organiser plus 3 to 5 people they know, about 10 machines, at least two home networks, and at least two machines of each OS and CPU architecture in use), decided on `2026-11-19` in [design 0094](../../../docs/design/0094-road-to-a-shared-research-grid.md). The owner's exception to Anima Engine's rule `QĐ-OXS` for this pilot, decided on `2026-11-19`, is in Section 1.
-- **Rollout order:** First a dry run of `APP-6` step 2 with 2 to 3 participants (`P1` to `P3`) on released `0.4.4` (no `NET-9` or `NET-10` required): a `--limit` slice of [`manifest.json`](manifest.json) once the runner hashes are filled in, or the stand-in [`dry_run_manifest.json`](dry_run_manifest.json), which needs no Anima Engine binary. Then the full 10-machine Anima Engine pilot (`APP-6` step 3) after `NET-9` (contributor controls) and `NET-10` (display-only credits) land ([`docs/BACKLOG.md`](../../../docs/BACKLOG.md)).
+- **Rollout order:** First a dry run of `APP-6` step 2 with 2 to 3 participants (`P1` to `P3`) on released `0.4.7` (or `0.4.4+`, no `ECO-9` or `NET-10` required): a `--limit` slice of [`manifest.json`](manifest.json) once the runner hashes are filled in, or the stand-in [`dry_run_manifest.json`](dry_run_manifest.json), which needs no Anima Engine binary. Then the full 10-machine Anima Engine pilot (`APP-6` step 3) after `ECO-9` (per-participant quotas) and `NET-10` (display-only credits) land ([`docs/BACKLOG.md`](../../../docs/BACKLOG.md)); `NET-9` contributor controls already shipped in `0.4.7`.
 
 ## 1. Workload
 
@@ -131,7 +131,7 @@ oxideswarm submit --json --wait --verify 1 --verify-file out/trial/verify_checks
 
 Full CLI flags and environment variables are documented in [`docs/reference.md`](../../../docs/reference.md) and [`README.md`](../../../README.md).
 
-### Today (`0.4.4`, `crates/cli/src/cli_app.rs` `WorkerArgs`)
+### Today (`0.4.7`, `crates/cli/src/cli_app.rs` `WorkerArgs`; see [contributor-controls.md](../../../docs/guides/contributor-controls.md))
 
 Contributors start their pilot worker with these flags:
 
@@ -140,17 +140,20 @@ Contributors start their pilot worker with these flags:
 | Filesystem / network isolation | `--isolation fs+net` (or `--isolation fs` if needed) | Confines tasks to their own scratch sandbox; `fs+net` also blocks outbound sockets |
 | Concurrency cap | `--max-concurrency 2` (or `<= half of logical cores`) | Keeps host CPU responsive and avoids thermal throttling |
 | CPU priority | `--task-priority below-normal` (or `idle`) | Yields CPU to interactive work |
+| Host CPU cap (`NET-9b`, `0.4.7`) | `--local-max-cpu-pct <1-100>` | Holds new tasks locally whenever host CPU exceeds the contributor's threshold |
+| Weekly hours & daily cap (`NET-9b`, `0.4.7`) | `--hours "..."`, `--max-task-hours-per-day <H>` | Restricts lending to local time windows and caps daily summed task hours (`(0, 24]`) |
+| Battery / metered hold (`NET-9b`, `0.4.7`) | `--no-tasks-on-battery`, `--no-tasks-on-metered` | Holds new tasks while on battery power or a metered connection |
 | CPU-only pilot | `--no-gpu` | Ensures the pilot does not touch contributor GPUs |
 | Secondary worker portal | `--no-portal` | Avoids binding port `8080` if the contributor runs a personal cluster |
 | Readable worker name | `--name <WORKER_NAME>` | Keeps one stable worker identity across restarts |
 | Separate profile dir | `OXIDESWARM_HOME=<PILOT_HOME_DIR>` | Keeps pilot keys/config isolated from `~/.oxideswarm` |
+| Local pause / resume (`NET-9a`, `0.4.7`) | `oxideswarm worker pause`, `resume`, `status`, `limits` | Pauses immediately, hands back running tasks uncharged within `5 s`, and inspects active limits |
 | Immediate local stop | `Ctrl+C` or `SIGTERM` on the worker process | `terminate_all_task_process_trees` stops active tasks at once |
 
-### Planned controls for step 3 (`NET-9`, `ECO-9`, `NET-10`, **Planned**)
+### Remaining planned controls for step 3 (`ECO-9`, `NET-10`)
 
-Step 2 (the dry run) runs on `0.4.4` without waiting for these. The full Stage 1 pilot (step 3) waits for three **Planned** features of [design 0094](../../../docs/design/0094-road-to-a-shared-research-grid.md) D4:
+Step 2 (the dry run) runs on `0.4.7` (or `0.4.4+`) without waiting for these. `NET-9` (`NET-9a`/`NET-9b` contributor controls) shipped in `0.4.7`; the full Stage 1 pilot (step 3) waits for the remaining two features of [design 0094](../../../docs/design/0094-road-to-a-shared-research-grid.md) D4:
 
-- **`NET-9` (Planned):** contributor-enforced host CPU cap, weekly active hours window and daily cap, automatic pause on battery and metered networks, and a local pause/stop switch ending tasks within `5 s` cleanly without charging a retry.
 - **`ECO-9` (Planned):** per-participant quotas (running tasks, slots, priority, fair-share key) persisted on the master.
 - **`NET-10` (Planned):** display-only credit ledger (`core-seconds` contributed vs used, zero-sum, non-transferable, no cash value, Q96).
 
@@ -340,15 +343,15 @@ You are lending spare CPU time on your computer to run a batch of short determin
 - **What gets published in the campaign report:** only an anonymous participant label (`P1`..`P5`), OS/architecture, core count, link type, task counts, and pass/mismatch results. Your name, hostname, username, worker name, and IP address are never published.
 
 ### Quickstart (five steps)
-1. **Install `oxideswarm`** from the signed `0.4.4` (or newer) release archive listed in [`README.md`](../../../README.md).
+1. **Install `oxideswarm`** from the signed `0.4.7` (or `0.4.4+`) release archive listed in [`README.md`](../../../README.md).
 2. **Keep a separate folder if you already use OxideSwarm:** set `OXIDESWARM_HOME` to `$HOME/.oxideswarm-pilot` (macOS/Linux) or `$env:USERPROFILE\.oxideswarm-pilot` (Windows) in that terminal so your personal settings are untouched.
 3. **Accept the invite:** copy the `oxs1-invite:...` string sent by the organiser, then pipe it into `oxideswarm join` (on macOS `pbpaste | oxideswarm join`; on Windows `Get-Clipboard | oxideswarm join`).
 4. **Confirm the 6-digit code:** tell the organiser the 6-digit number shown on your screen so they can approve your machine.
 5. **Start the worker:** run the `oxideswarm worker --isolation fs+net --max-concurrency 2 --task-priority below-normal --no-gpu --no-portal --name <YOUR_LABEL>` command from Section 7.
 
 ### How to keep your computer quiet or stop at any time
-- Leave `--max-concurrency 2` (or lower it to `1` if you hear loud fans) and use `--task-priority idle` if you work on the machine while connected.
-- To stop lending immediately, press `Ctrl+C` in the worker terminal. Your worker terminates active tasks on your machine and disconnects cleanly. (Scheduled hours, battery/metered pauses, and one-key remote pause are **Planned** under `NET-9` for step 3.)
+- Leave `--max-concurrency 2` (or lower it to `1` if you hear loud fans), use `--task-priority idle` if you work on the machine while connected, or add `0.4.7` `NET-9b` flags (`--local-max-cpu-pct`, `--hours`, `--max-task-hours-per-day`, `--no-tasks-on-battery`, `--no-tasks-on-metered`; see [contributor-controls.md](../../../docs/guides/contributor-controls.md)).
+- To pause lending immediately without stopping the worker, run `oxideswarm worker pause` (and `oxideswarm worker resume` later); active tasks hand back cleanly without charging a retry. To disconnect completely, press `Ctrl+C` in the worker terminal.
 - If your computer shuts down or disconnects mid-run, any running trial is automatically sent to another worker; your files stay clean.
 
 ### Quick troubleshooting

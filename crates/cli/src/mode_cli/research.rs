@@ -2,8 +2,7 @@
 //! (design 0080, MAINT-2).
 
 use std::collections::HashMap;
-use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -15,7 +14,10 @@ use rusty_grid_core::mode::{ModeExecutionResult, WorkflowMode};
 use rusty_grid_core::protocol::{deserialize_message, serialize_message, MasterMessage, WireCodec};
 use rusty_grid_core::task::{Task, TaskRequirements, TaskSpec};
 
-use super::{execute_single_action, render_execution_result, CLR_BOLD, CLR_RESET};
+use super::{
+    execute_single_action, prompt_menu_choice, render_execution_result, write_safe_workspace_file,
+    CLR_BOLD, CLR_RESET,
+};
 
 /// Captures real hardware resource profile and host telemetry.
 pub fn run_hardware_profile() -> ModeExecutionResult {
@@ -113,7 +115,7 @@ pub fn run_micro_benchmarks() -> ModeExecutionResult {
     let mut json_bytes_total = 0usize;
     for _ in 0..task_count {
         let serialized = serde_json::to_string(&dummy_task).expect("Task JSON serialize");
-        json_bytes_total += serialized.len();
+        json_bytes_total = json_bytes_total.saturating_add(serialized.len());
         let _deserialized: Task = serde_json::from_str(&serialized).expect("Task JSON deserialize");
     }
     let t1_dur = t1_start.elapsed();
@@ -139,7 +141,7 @@ pub fn run_micro_benchmarks() -> ModeExecutionResult {
         };
         let encoded =
             serialize_message(&wire_msg, WireCodec::Bincode).expect("Bincode wire serialize");
-        wire_bytes_total += encoded.len();
+        wire_bytes_total = wire_bytes_total.saturating_add(encoded.len());
         let (decoded, codec): (MasterMessage, WireCodec) =
             deserialize_message(&encoded).expect("Bincode wire deserialize");
         let disc = encoded.first().copied().unwrap_or(0);
@@ -408,23 +410,26 @@ pub fn generate_research_report(workspace_root: &Path) -> ModeExecutionResult {
         }
     });
 
-    let report_file = workspace_root.join("target/research_report.json");
-    let write_res =
-        fs::create_dir_all(report_file.parent().unwrap_or(workspace_root)).and_then(|_| {
-            let json_str = serde_json::to_string_pretty(&report_data)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            fs::write(&report_file, json_str)
+    let report_rel = Path::new("target/research_report.json");
+    let report_file_display = workspace_root.join(report_rel);
+    let write_res = serde_json::to_string_pretty(&report_data)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+        .and_then(|json_str| {
+            write_safe_workspace_file(workspace_root, report_rel, json_str.as_bytes())
         });
-    if let Err(e) = write_res {
-        res.success = false;
-        res.exit_code = Some(1);
-        res.stderr = format!(
-            "Failed to write research report to {}: {}",
-            report_file.display(),
-            e
-        );
-        return res;
-    }
+    let report_file = match write_res {
+        Ok(path) => path,
+        Err(e) => {
+            res.success = false;
+            res.exit_code = Some(1);
+            res.stderr = format!(
+                "Failed to write research report to {}: {}",
+                report_file_display.display(),
+                e
+            );
+            return res;
+        }
+    };
 
     let stdout = format!(
         "=== OxideSwarm Research & Performance Benchmark Report ===\nReport Generated: {}\nSaved Path: {}\n\n{}\n{}\n{}\n",
@@ -457,12 +462,10 @@ pub(super) async fn run_research_menu(workspace_root: &Path) {
     println!("  [3] Synthetic Scheduling Simulation Benchmark");
     println!("  [4] Export Complete Research JSON Report");
     println!("  [0] Back to Main Menu");
-    print!("Select [0-4]: ");
-    io::stdout().flush().unwrap();
-
-    let mut input = String::new();
-    let _ = io::stdin().read_line(&mut input);
-    match input.trim() {
+    let Some(choice) = prompt_menu_choice("Select [0-4]: ") else {
+        return;
+    };
+    match choice.as_str() {
         "1" => {
             let res =
                 execute_single_action(WorkflowMode::Research, "profile", 5, workspace_root).await;

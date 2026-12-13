@@ -70,7 +70,7 @@ Expected output on the first (cold) run:
 Workspace 'oxideswarm-dev': <N> files (<SIZE>); sent <M> of <M> blobs (<SIZE>), 0 already on the master
 Stderr:
    Compiling ...
-   Compiling rusty_grid_core v0.1.0 (...)
+   Compiling rusty_grid_core v0.4.7 (...)
     Finished `test` profile [unoptimized + debuginfo] target(s) in <S>s
      Running unittests src/lib.rs (target/debug/deps/rusty_grid_core-...)
 ```
@@ -106,7 +106,7 @@ To run another command in the same remote workspace without scanning or syncing 
 
 ### 4. Offload cargo test over MCP
 
-When a coding agent is connected to `oxideswarm mcp` ([mcp-client-setup.md](mcp-client-setup.md)), it calls the `submit` tool (`crates/cli/src/mcp.rs`) with `type: "command"`, `command: "cargo"`, `tools: ["cargo"]`, `workspace: { "name": "oxideswarm-dev", "sync_dir": "." }`, and `wait: true`. `scan_mcp_workspace_in_dir` (`crates/cli/src/mcp.rs`) checks that `sync_dir` stays inside the MCP working directory without traversing symbolic links.
+When a coding agent is connected to `oxideswarm mcp` ([mcp-client-setup.md](mcp-client-setup.md)), it calls the `submit` tool (`crates/cli/src/mcp/submit.rs`) with `type: "command"`, `command: "cargo"`, `tools: ["cargo"]`, `workspace: { "name": "oxideswarm-dev", "sync_dir": "." }`, and `wait: true`. `scan_mcp_workspace_in_dir` (`crates/cli/src/mcp/submit.rs`) checks that `sync_dir` stays inside the MCP working directory without traversing symbolic links.
 
 On the client machine (from the repository root). An MCP client keeps standard input open while a call runs; when standard input closes, `oxideswarm mcp` cancels the calls that are still running (their task ends with exit code `130`). To try the calls by hand, keep the pipe open with `sleep` and press Ctrl-C once the `id: 2` answer has arrived (a cold build can take several minutes):
 

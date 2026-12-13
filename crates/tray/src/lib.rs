@@ -4,6 +4,8 @@
 
 pub mod control;
 pub mod fullscreen;
+pub mod join;
+pub mod launchd;
 pub mod platform;
 pub mod state;
 pub mod supervisor;

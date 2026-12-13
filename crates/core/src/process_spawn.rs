@@ -1,4 +1,4 @@
-//! Process-wide macOS spawn serialization (`BUG-35`).
+//! Process-wide macOS spawn serialization (`BUG-35`) and fork atfork priming (`BUG-45`).
 //!
 //! On macOS (`#[cfg(target_os = "macos")]`), there is no `pipe2(O_CLOEXEC)` syscall: Rust's
 //! standard library creates both its internal exec-status `output_pipe` and any `Stdio::piped()`
@@ -8,9 +8,20 @@
 //! `output_pipe`) or `Child::wait_with_output()` (waiting for `stdout`/`stderr` EOF) until the
 //! unrelated child exits.
 //!
+//! In addition, any `Command::pre_exec` hook forces Rust's standard library on macOS to fall back
+//! from `posix_spawn()` to `fork()`. During `fork()`, `libSystem_atfork_child` invokes
+//! `_notify_fork_child`, which calls `_os_alloc_once` for `libsystem_notify`. If a sibling thread
+//! in the parent process is concurrently performing `libsystem_notify`'s first `_os_alloc_once`
+//! initialization, the forked child inherits an in-progress `os_once_t` carrying the parent
+//! thread's Mach port and aborts pre-exec with `SIGKILL` (`BUG IN CLIENT OF LIBPLATFORM:
+//! os_once_t is corrupt`). Priming `libsystem_notify` once in the parent before the first spawn
+//! completes `_os_alloc_once` (`DLOCK_ONCE_DONE`) so `_notify_fork_child` always takes the
+//! lock-free fast path (`BUG-45`).
+//!
 //! Linux (`pipe2(O_CLOEXEC)` atomic in the kernel) and Windows (explicit handle inheritance and
-//! `WINDOWS_SPAWN_LOCK`) do not share this macOS `pipe()` + `FD_CLOEXEC` window, so all functions
-//! in this module bypass the lock there and keep today's direct path.
+//! `WINDOWS_SPAWN_LOCK`) do not share this macOS `pipe()` + `FD_CLOEXEC` window or macOS atfork
+//! hazard, so all functions in this module bypass the lock and primer there and keep today's
+//! direct path.
 //!
 //! The mutex is held **only** across descriptor setup and `Command::spawn()` (never across
 //! `wait()`, `wait_with_output()`, or output reading) so short spawns never block on child run
@@ -24,11 +35,32 @@ use std::process::{Child, Command, ExitStatus, Output};
 #[cfg(target_os = "macos")]
 static MACOS_SPAWN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+#[cfg(all(target_os = "macos", not(miri)))]
+static MACOS_NOTIFY_PRIMED: std::sync::Once = std::sync::Once::new();
+
+#[cfg(all(target_os = "macos", not(miri)))]
+#[allow(unsafe_code)]
+fn prime_macos_notify_once() {
+    MACOS_NOTIFY_PRIMED.call_once(|| {
+        extern "C" {
+            fn notify_is_valid_token(val: libc::c_int) -> bool;
+        }
+        // SAFETY: `notify_is_valid_token(0)` is a read-only `libsystem_notify` C query taking an
+        // integer value and performing no pointer dereferences. Calling it once in the parent
+        // before spawning completes `libsystem_notify`'s shared `_os_alloc_once` initialization so
+        // concurrent sibling threads cannot leave its `os_once_t` mid-initialization across
+        // `fork()` -> `libSystem_atfork_child` -> `_notify_fork_child`.
+        let _ = unsafe { notify_is_valid_token(0) };
+    });
+}
+
 /// Runs `f` while holding the process-wide macOS spawn serialization lock on macOS.
 ///
 /// On non-macOS targets (Linux uses atomic `pipe2(O_CLOEXEC)`; Windows uses handle inheritance
 /// rules outside this POSIX descriptor race), this executes `f()` directly with no lock.
 pub fn with_macos_spawn_lock<T>(f: impl FnOnce() -> T) -> T {
+    #[cfg(all(target_os = "macos", not(miri)))]
+    prime_macos_notify_once();
     #[cfg(target_os = "macos")]
     let _guard = MACOS_SPAWN_LOCK
         .lock()
@@ -273,6 +305,93 @@ mod tests {
                 stalled, 0,
                 "short spawns must all complete before the long gate opens (observed {stalled} stalls)"
             );
+        }
+
+        #[cfg(not(miri))]
+        #[allow(unsafe_code)]
+        #[test]
+        #[ignore]
+        fn macos_pre_exec_notify_race_child() {
+            use std::os::unix::process::ExitStatusExt;
+
+            // `libsystem_notify` initializes its per-process global state lazily via `_os_alloc_once`.
+            extern "C" {
+                fn notify_is_valid_token(val: libc::c_int) -> bool;
+            }
+
+            let spin_iters: usize = std::env::var("OXIDESWARM_NOTIFY_RACE_SPIN")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+
+            let spawners = 4usize;
+            let barrier = Arc::new(Barrier::new(spawners + 1));
+            let mut handles = Vec::with_capacity(spawners + 1);
+
+            let notifier_barrier = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                notifier_barrier.wait();
+                for _ in 0..spin_iters {
+                    std::hint::spin_loop();
+                }
+                // SAFETY: `notify_is_valid_token(0)` is a read-only `libsystem_notify` FFI query
+                // that triggers first-time `_os_alloc_once` initialization when uninitialized.
+                let _ = unsafe { notify_is_valid_token(0) };
+            }));
+
+            for _ in 0..spawners {
+                let b = Arc::clone(&barrier);
+                handles.push(thread::spawn(move || {
+                    let mut cmd = Command::new("/usr/bin/true");
+                    cmd.stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null());
+                    // SAFETY: no-op `pre_exec` closure allocates nothing and forces macOS
+                    // `Command::spawn` down the `fork()` + `libSystem_atfork_child` path.
+                    unsafe {
+                        cmd.pre_exec(|| Ok(()));
+                    }
+                    b.wait();
+                    let mut child = spawn_std(&mut cmd).expect("spawn /usr/bin/true with pre_exec");
+                    let status = child.wait().expect("wait /usr/bin/true");
+                    assert!(
+                        status.success(),
+                        "pre_exec child failed (code={:?}, signal={:?})",
+                        status.code(),
+                        status.signal()
+                    );
+                }));
+            }
+
+            for h in handles {
+                h.join().expect("join race thread");
+            }
+        }
+
+        #[cfg(not(miri))]
+        #[test]
+        fn test_macos_pre_exec_fork_does_not_crash_racing_libsystem_notify() {
+            let exe = std::env::current_exe().expect("locate test binary");
+            let rounds = 80usize;
+            for round in 0..rounds {
+                let mut cmd = Command::new(&exe);
+                cmd.args([
+                    "--exact",
+                    "process_spawn::tests::macos_repro::macos_pre_exec_notify_race_child",
+                    "--ignored",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env("OXIDESWARM_NOTIFY_RACE_SPIN", (round * 25).to_string());
+                let out = output_std(&mut cmd).expect("run child notify race test");
+                assert!(
+                    out.status.success(),
+                    "round {round} failed with status={:?}\nstdout:\n{}\nstderr:\n{}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr),
+                );
+            }
         }
     }
 }

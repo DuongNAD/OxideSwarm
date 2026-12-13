@@ -1,10 +1,14 @@
 //! End-to-end integration tests for master task store durability and startup replay
 //! (`docs/design/0046-master-durability.md` D1–D3).
 
+use std::collections::HashSet;
+use std::net::SocketAddr;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use tokio::sync::watch;
+use tokio::sync::{watch, Mutex as AsyncMutex};
 
+use rusty_grid_core::cluster_auth::ClusterSecret;
 use rusty_grid_core::task::{Task, TaskRequirements, TaskSpec};
 use rusty_grid_core::GridResult;
 use rusty_grid_master::queue::TaskState;
@@ -14,13 +18,134 @@ use rusty_grid_master::server::{
 };
 use rusty_grid_master::store::HEADER_LEN;
 use rusty_grid_master::ReaperConfig;
-use rusty_grid_worker::client::WorkerClient;
+use rusty_grid_worker::client::{WorkerClient, WorkerConfig};
 
-async fn spawn_test_master_result(config: ServerConfig) -> GridResult<MasterHandle> {
+/// Ports currently reserved by in-flight restart tests (`master1` -> shutdown -> `master2` rebind)
+/// so parallel tests in this binary never steal a restarting test's ephemeral port (`TEST-112` /
+/// `TEST-41`).
+static RESERVED_REBIND_PORTS: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
+/// Serializes `127.0.0.1:0` ephemeral port selection + bind so no sibling test can race between
+/// releasing the probe socket and binding `MasterServer`.
+static PORT_ALLOC_LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
+
+fn reserved_rebind_ports() -> &'static Mutex<HashSet<u16>> {
+    RESERVED_REBIND_PORTS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn port_alloc_lock() -> &'static AsyncMutex<()> {
+    PORT_ALLOC_LOCK.get_or_init(|| AsyncMutex::new(()))
+}
+
+struct RebindPortGuard(u16);
+
+impl RebindPortGuard {
+    fn port(&self) -> u16 {
+        self.0
+    }
+}
+
+impl Drop for RebindPortGuard {
+    fn drop(&mut self) {
+        let mut set = reserved_rebind_ports()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        set.remove(&self.0);
+    }
+}
+
+async fn bind_non_reserved_tcp_listener() -> tokio::net::TcpListener {
+    let mut rejected = Vec::new();
+    for _ in 0..128 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral loopback port");
+        let port = listener.local_addr().expect("listener local_addr").port();
+        let is_reserved = reserved_rebind_ports()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&port);
+        if !is_reserved {
+            drop(rejected);
+            return listener;
+        }
+        rejected.push(listener);
+    }
+    panic!("failed to allocate a non-reserved ephemeral loopback port after 128 attempts");
+}
+
+async fn allocate_rebindable_addr() -> (SocketAddr, RebindPortGuard) {
+    let _alloc_guard = port_alloc_lock().lock().await;
+    let listener = bind_non_reserved_tcp_listener().await;
+    let addr = listener.local_addr().expect("listener local_addr");
+    reserved_rebind_ports()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(addr.port());
+    drop(listener);
+    (addr, RebindPortGuard(addr.port()))
+}
+
+fn test_worker_with_secret(
+    master_addr: impl Into<String>,
+    name: Option<String>,
+    cores: Option<usize>,
+    simulate_gpu: bool,
+    secret: ClusterSecret,
+) -> WorkerClient {
+    let mut config = WorkerConfig::new(master_addr)
+        .with_ram_mb(4096)
+        .with_no_battery(true)
+        .with_no_gpu(!simulate_gpu)
+        .with_no_blender(true)
+        .with_no_cuda(true)
+        .with_os_power_monitor(false)
+        .with_os_keep_awake(false)
+        .with_cluster_secret(secret);
+    config.enable_redirection_portal = false;
+    if let Some(n) = name {
+        config = config.with_name(n);
+    }
+    if let Some(c) = cores {
+        config = config.with_cores(c);
+    }
+    config = config.with_simulate_gpu(simulate_gpu);
+    WorkerClient::new(config)
+}
+
+async fn spawn_test_master_result(mut config: ServerConfig) -> GridResult<MasterHandle> {
     let sched_cfg = SchedulerConfig::default()
         .with_max_batch_size(DEFAULT_MASTER_MAX_BATCH_SIZE)
         .without_host_cpu_backpressure();
-    MasterServer::spawn_with_config(config, sched_cfg, ReaperConfig::default()).await
+    if config.bind_addr.port() == 0 {
+        let _alloc_guard = port_alloc_lock().lock().await;
+        let listener = bind_non_reserved_tcp_listener().await;
+        config.bind_addr = listener.local_addr().expect("listener local_addr");
+        drop(listener);
+        MasterServer::spawn_with_config(config, sched_cfg, ReaperConfig::default()).await
+    } else {
+        MasterServer::spawn_with_config(config, sched_cfg, ReaperConfig::default()).await
+    }
+}
+
+async fn spawn_rebindable_test_master(
+    mut config: ServerConfig,
+) -> GridResult<(MasterHandle, RebindPortGuard)> {
+    let sched_cfg = SchedulerConfig::default()
+        .with_max_batch_size(DEFAULT_MASTER_MAX_BATCH_SIZE)
+        .without_host_cpu_backpressure();
+    let _alloc_guard = port_alloc_lock().lock().await;
+    let listener = bind_non_reserved_tcp_listener().await;
+    let addr = listener.local_addr().expect("listener local_addr");
+    reserved_rebind_ports()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(addr.port());
+    let guard = RebindPortGuard(addr.port());
+    config.bind_addr = addr;
+    drop(listener);
+    let handle =
+        MasterServer::spawn_with_config(config, sched_cfg, ReaperConfig::default()).await?;
+    Ok((handle, guard))
 }
 
 /// In-memory log sink for the `rv158` probe: keeps the last lines the master and worker crates
@@ -103,11 +228,13 @@ async fn test_master_restart_recovers_completed_queued_uncharged_running_and_fai
     let dir = tempfile::tempdir().expect("tempdir");
     let state_dir = dir.path().join("master-state");
 
+    let test_secret = ClusterSecret::generate().expect("cluster secret");
     let (t_done_id, t_run_retryable_id, t_run_zero_retry_id, t_q1_id, t_q2_id) = {
         let config = ServerConfig::new("127.0.0.1:0".parse().unwrap())
             .with_web_ui(false)
             .with_discovery(false)
-            .with_state_dir(&state_dir);
+            .with_state_dir(&state_dir)
+            .with_cluster_secret(test_secret.clone());
         let master1 = spawn_test_master_result(config)
             .await
             .expect("spawn master1");
@@ -116,10 +243,20 @@ async fn test_master_restart_recovers_completed_queued_uncharged_running_and_fai
         let (w1_shutdown_tx, w1_shutdown_rx) = watch::channel(false);
         let (w2_shutdown_tx, w2_shutdown_rx) = watch::channel(false);
 
-        let mut w1 =
-            WorkerClient::for_testing(master1_addr.clone(), Some("dur-w1".into()), Some(1), false);
-        let mut w2 =
-            WorkerClient::for_testing(master1_addr.clone(), Some("dur-w2".into()), Some(1), false);
+        let mut w1 = test_worker_with_secret(
+            master1_addr.clone(),
+            Some("dur-w1".into()),
+            Some(1),
+            false,
+            test_secret.clone(),
+        );
+        let mut w2 = test_worker_with_secret(
+            master1_addr.clone(),
+            Some("dur-w2".into()),
+            Some(1),
+            false,
+            test_secret.clone(),
+        );
 
         let w1_handle = tokio::spawn(async move {
             let _ = w1.run(w1_shutdown_rx).await;
@@ -262,7 +399,8 @@ async fn test_master_restart_recovers_completed_queued_uncharged_running_and_fai
         .with_web_ui(false)
         .with_discovery(false)
         .with_state_dir(&state_dir)
-        .with_session_resume_hold(Duration::ZERO);
+        .with_session_resume_hold(Duration::ZERO)
+        .with_cluster_secret(test_secret.clone());
     let master2 = spawn_test_master_result(config2)
         .await
         .expect("spawn master2");
@@ -309,7 +447,13 @@ async fn test_master_restart_recovers_completed_queued_uncharged_running_and_fai
     // and complete with uncharged counters.
     let master2_addr = master2.server_addr().to_string();
     let (w3_shutdown_tx, w3_shutdown_rx) = watch::channel(false);
-    let mut w3 = WorkerClient::for_testing(master2_addr, Some("dur-w3".into()), Some(2), false);
+    let mut w3 = test_worker_with_secret(
+        master2_addr,
+        Some("dur-w3".into()),
+        Some(2),
+        false,
+        test_secret.clone(),
+    );
     let w3_handle = tokio::spawn(async move {
         let _ = w3.run(w3_shutdown_rx).await;
     });
@@ -483,21 +627,24 @@ async fn test_master_restart_recovers_finished_queued_and_adopts_running_task_on
     let marker_path = dir.path().join("t_run.marker");
     let gate_path = dir.path().join("t_run.gate");
 
+    let test_secret = ClusterSecret::generate().expect("cluster secret");
     let config1 = ServerConfig::new("127.0.0.1:0".parse().unwrap())
         .with_web_ui(false)
         .with_discovery(false)
-        .with_state_dir(&state_dir);
-    let master1 = spawn_test_master_result(config1)
+        .with_state_dir(&state_dir)
+        .with_cluster_secret(test_secret.clone());
+    let (master1, _port_guard) = spawn_rebindable_test_master(config1)
         .await
         .expect("spawn master1");
     let master_addr = master1.server_addr();
 
     let (w1_shutdown_tx, w1_shutdown_rx) = watch::channel(false);
-    let mut w1 = WorkerClient::for_testing(
+    let mut w1 = test_worker_with_secret(
         master_addr.to_string(),
         Some("resume-w1".into()),
         Some(1),
         false,
+        test_secret.clone(),
     );
     w1.set_backoff_config(rusty_grid_worker::backoff::BackoffConfig {
         initial: Duration::from_millis(80),
@@ -591,7 +738,8 @@ async fn test_master_restart_recovers_finished_queued_and_adopts_running_task_on
     let config2 = ServerConfig::new(master_addr)
         .with_web_ui(false)
         .with_discovery(false)
-        .with_state_dir(&state_dir);
+        .with_state_dir(&state_dir)
+        .with_cluster_secret(test_secret.clone());
     let master2 = spawn_rebound_master(config2, Duration::from_secs(5)).await;
 
     // 5. `t_done` is immediately readable from master2 before `t_run` finishes.
@@ -677,21 +825,24 @@ async fn test_worker_disconnected_outbox_uploads_output_blobs_and_flushes_result
     let gate_path = dir.path().join("outbox.gate");
     let done_marker_path = dir.path().join("outbox.done");
 
+    let test_secret = ClusterSecret::generate().expect("cluster secret");
     let config1 = ServerConfig::new("127.0.0.1:0".parse().unwrap())
         .with_web_ui(false)
         .with_discovery(false)
-        .with_state_dir(&state_dir);
-    let master1 = spawn_test_master_result(config1)
+        .with_state_dir(&state_dir)
+        .with_cluster_secret(test_secret.clone());
+    let (master1, _port_guard) = spawn_rebindable_test_master(config1)
         .await
         .expect("spawn master1");
     let master_addr = master1.server_addr();
 
     let (w1_shutdown_tx, w1_shutdown_rx) = watch::channel(false);
-    let mut w1 = WorkerClient::for_testing(
+    let mut w1 = test_worker_with_secret(
         master_addr.to_string(),
         Some("outbox-w1".into()),
         Some(1),
         false,
+        test_secret.clone(),
     );
     w1.set_backoff_config(rusty_grid_worker::backoff::BackoffConfig {
         initial: Duration::from_millis(80),
@@ -773,7 +924,8 @@ async fn test_worker_disconnected_outbox_uploads_output_blobs_and_flushes_result
     let config2 = ServerConfig::new(master_addr)
         .with_web_ui(false)
         .with_discovery(false)
-        .with_state_dir(&state_dir);
+        .with_state_dir(&state_dir)
+        .with_cluster_secret(test_secret.clone());
     let master2 = spawn_rebound_master(config2, Duration::from_secs(5)).await;
 
     let res = master2
@@ -815,6 +967,7 @@ async fn test_worker_reconnecting_after_master_hold_expires_runs_task_only_once(
     let started_marker = dir.path().join("started.marker");
     let completed_marker = dir.path().join("completed.marker");
 
+    let test_secret = ClusterSecret::generate().expect("cluster secret");
     // Master 1: heartbeat = 1 s (`dead_peer_timeout` = 4 s, `margin` = 3 s) and hold = 8 s so
     // `max_safe_grace` = 8 - 4 - 3 = 1 s.
     let config1 = ServerConfig::new("127.0.0.1:0".parse().unwrap())
@@ -822,18 +975,20 @@ async fn test_worker_reconnecting_after_master_hold_expires_runs_task_only_once(
         .with_discovery(false)
         .with_heartbeat_interval(1)
         .with_state_dir(&state_dir)
-        .with_session_resume_hold(Duration::from_secs(8));
-    let master1 = spawn_test_master_result(config1)
+        .with_session_resume_hold(Duration::from_secs(8))
+        .with_cluster_secret(test_secret.clone());
+    let (master1, _port_guard) = spawn_rebindable_test_master(config1)
         .await
         .expect("spawn master1");
     let master_addr = master1.server_addr();
 
     let (w1_shutdown_tx, w1_shutdown_rx) = watch::channel(false);
-    let mut w1 = WorkerClient::for_testing(
+    let mut w1 = test_worker_with_secret(
         master_addr.to_string(),
         Some("expired-w1".into()),
         Some(1),
         false,
+        test_secret.clone(),
     );
     // Delay w1's reconnect attempt to 4 s so its 1 s grace expires while disconnected, and
     // master2's 2 s hold also expires before w1 reconnects.
@@ -898,7 +1053,8 @@ async fn test_worker_reconnecting_after_master_hold_expires_runs_task_only_once(
         .with_discovery(false)
         .with_heartbeat_interval(1)
         .with_state_dir(&state_dir)
-        .with_session_resume_hold(Duration::from_secs(2));
+        .with_session_resume_hold(Duration::from_secs(2))
+        .with_cluster_secret(test_secret.clone());
     let master2 = spawn_rebound_master(config2, Duration::from_secs(5)).await;
 
     // Wait 1.3 s: w1's 1.0 s grace has expired (killing the first subprocess before 2.2 s), while
@@ -911,11 +1067,12 @@ async fn test_worker_reconnecting_after_master_hold_expires_runs_task_only_once(
 
     // Connect w2 to master2; once master2's 2 s hold expires, w2 picks up `t_task` and finishes it.
     let (w2_shutdown_tx, w2_shutdown_rx) = watch::channel(false);
-    let mut w2 = WorkerClient::for_testing(
+    let mut w2 = test_worker_with_secret(
         master_addr.to_string(),
         Some("expired-w2".into()),
         Some(1),
         false,
+        test_secret.clone(),
     );
     let w2_handle = tokio::spawn(async move {
         let _ = w2.run(w2_shutdown_rx).await;
@@ -987,20 +1144,23 @@ async fn rv158_probe_result_during_master_shutdown_is_lost_and_task_reruns() {
         let marker_path = dir.path().join("p3.marker");
         let gate_path = dir.path().join("p3.gate");
         let done_path = dir.path().join("p3.done");
+        let round_secret = ClusterSecret::generate().expect("cluster secret");
         let config1 = ServerConfig::new("127.0.0.1:0".parse().unwrap())
             .with_web_ui(false)
             .with_discovery(false)
-            .with_state_dir(&state_dir);
-        let master1 = spawn_test_master_result(config1)
+            .with_state_dir(&state_dir)
+            .with_cluster_secret(round_secret.clone());
+        let (master1, _port_guard) = spawn_rebindable_test_master(config1)
             .await
             .expect("spawn master1");
         let master_addr = master1.server_addr();
         let (w_tx, w_rx) = watch::channel(false);
-        let mut w1 = WorkerClient::for_testing(
+        let mut w1 = test_worker_with_secret(
             master_addr.to_string(),
             Some(format!("p3-{round}")),
             Some(1),
             false,
+            round_secret.clone(),
         );
         w1.set_backoff_config(rusty_grid_worker::backoff::BackoffConfig {
             initial: Duration::from_millis(80),
@@ -1118,7 +1278,8 @@ async fn rv158_probe_result_during_master_shutdown_is_lost_and_task_reruns() {
         let config2 = ServerConfig::new(master_addr)
             .with_web_ui(false)
             .with_discovery(false)
-            .with_state_dir(&state_dir);
+            .with_state_dir(&state_dir)
+            .with_cluster_secret(round_secret.clone());
         let master2 = spawn_rebound_master(config2, Duration::from_secs(60)).await;
         let res = master2
             .wait_task(tid, Some(Duration::from_secs(60)))
@@ -1177,19 +1338,19 @@ async fn test_worker_connection_drop_adopts_running_task_while_master_stays_up()
     let marker_zero = dir.path().join("drop_zero.marker");
     let gate_path = dir.path().join("drop.gate");
 
+    let test_secret = ClusterSecret::generate().expect("cluster secret");
     let config = ServerConfig::new("127.0.0.1:0".parse().unwrap())
         .with_web_ui(false)
         .with_discovery(false)
-        .with_session_resume_hold(Duration::from_secs(30));
+        .with_session_resume_hold(Duration::from_secs(30))
+        .with_cluster_secret(test_secret.clone());
     let master = spawn_test_master_result(config)
         .await
         .expect("spawn master");
     let master_addr = master.server_addr();
 
     // TCP relay that can sever the active connection on demand while accepting subsequent reconnects.
-    let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind proxy");
+    let proxy_listener = bind_non_reserved_tcp_listener().await;
     let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
     let (sever_tx, sever_rx) = watch::channel(0u64);
     let proxy_task = tokio::spawn(async move {
@@ -1216,11 +1377,12 @@ async fn test_worker_connection_drop_adopts_running_task_while_master_stays_up()
     });
 
     let (w_shutdown_tx, w_shutdown_rx) = watch::channel(false);
-    let mut w1 = WorkerClient::for_testing(
+    let mut w1 = test_worker_with_secret(
         proxy_addr.to_string(),
         Some("drop-live-w1".into()),
         Some(2),
         false,
+        test_secret.clone(),
     );
     w1.set_backoff_config(rusty_grid_worker::backoff::BackoffConfig {
         initial: Duration::from_millis(80),
@@ -1494,12 +1656,14 @@ async fn test_master_sigkill_restart_adopts_running_normal_and_zero_retry_tasks_
     let marker_zero = dir.path().join("sigkill_zero.marker");
     let gate_path = dir.path().join("sigkill.gate");
 
+    let (reserved_addr, _port_guard) = allocate_rebindable_addr().await;
+    let reserved_listen = reserved_addr.to_string();
     let cli_bin = locate_or_build_rusty_grid_bin();
     let mut child = std::process::Command::new(&cli_bin)
         .args([
             "master",
             "--listen",
-            "127.0.0.1:0",
+            reserved_listen.as_str(),
             "--max-host-cpu-pct",
             "100",
             "--port-file",
@@ -1691,11 +1855,14 @@ async fn test_master_shutdown_via_watch_without_preclose_adopts_once_with_zero_e
     let marker_path = dir.path().join("gap2.marker");
     let gate_path = dir.path().join("gap2.gate");
 
-    let config1 = ServerConfig::new("127.0.0.1:0".parse().unwrap())
+    let test_secret = ClusterSecret::generate().expect("cluster secret");
+    let (reserved_addr, _port_guard) = allocate_rebindable_addr().await;
+    let config1 = ServerConfig::new(reserved_addr)
         .with_web_ui(false)
         .with_discovery(false)
         .with_state_dir(&state_dir)
-        .with_session_resume_hold(Duration::from_secs(30));
+        .with_session_resume_hold(Duration::from_secs(30))
+        .with_cluster_secret(test_secret.clone());
 
     let registry1 = WorkerRegistry::new();
     let queue1 = TaskQueue::with_retention_limits(
@@ -1760,11 +1927,12 @@ async fn test_master_shutdown_via_watch_without_preclose_adopts_once_with_zero_e
     });
 
     let (w_tx, w_rx) = watch::channel(false);
-    let mut w1 = WorkerClient::for_testing(
+    let mut w1 = test_worker_with_secret(
         master_addr.to_string(),
         Some("gap2-w1".into()),
         Some(1),
         false,
+        test_secret.clone(),
     );
     w1.set_backoff_config(rusty_grid_worker::backoff::BackoffConfig {
         initial: Duration::from_millis(50),
@@ -1841,7 +2009,8 @@ async fn test_master_shutdown_via_watch_without_preclose_adopts_once_with_zero_e
         .with_web_ui(false)
         .with_discovery(false)
         .with_state_dir(&state_dir)
-        .with_session_resume_hold(Duration::from_secs(30));
+        .with_session_resume_hold(Duration::from_secs(30))
+        .with_cluster_secret(test_secret.clone());
     let master2 = spawn_rebound_master(config2, Duration::from_secs(5)).await;
 
     assert!(
@@ -1883,4 +2052,208 @@ async fn test_master_shutdown_via_watch_without_preclose_adopts_once_with_zero_e
     let _ = w_tx.send(true);
     wh.abort();
     master2.shutdown().expect("shutdown master2");
+}
+
+/// Regression test for `TEST-112` / `TEST-41` (Layer 1): `RebindPortGuard` keeps a restarting
+/// test's port reserved across the shutdown-to-rebind gap so parallel `spawn_test_master_result`
+/// calls never steal it, and releases the reservation on drop.
+#[tokio::test]
+async fn test_112_rebind_port_guard_blocks_ephemeral_port_theft() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config1 = ServerConfig::new("127.0.0.1:0".parse().unwrap())
+        .with_web_ui(false)
+        .with_discovery(false)
+        .with_state_dir(dir.path().join("m1"));
+    let (master1, port_guard) = spawn_rebindable_test_master(config1)
+        .await
+        .expect("spawn master1");
+    let reserved_port = master1.server_addr().port();
+    assert_eq!(port_guard.port(), reserved_port);
+    assert!(
+        reserved_rebind_ports()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&reserved_port),
+        "reserved port must be tracked while guard is alive"
+    );
+
+    // Shut down master1 so the OS port itself is free while the guard remains held.
+    master1.shutdown().expect("shutdown master1");
+    drop(master1);
+
+    let mut siblings = Vec::new();
+    for i in 0..8 {
+        let cfg = ServerConfig::new("127.0.0.1:0".parse().unwrap())
+            .with_web_ui(false)
+            .with_discovery(false)
+            .with_state_dir(dir.path().join(format!("sib-{i}")));
+        let h = spawn_test_master_result(cfg)
+            .await
+            .expect("spawn sibling master");
+        assert_ne!(
+            h.server_addr().port(),
+            reserved_port,
+            "sibling test must never allocate a port held by RebindPortGuard"
+        );
+        siblings.push(h);
+    }
+    for h in siblings {
+        let _ = h.shutdown();
+    }
+
+    drop(port_guard);
+    assert!(
+        !reserved_rebind_ports()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&reserved_port),
+        "dropping RebindPortGuard must release the reserved port"
+    );
+}
+
+/// Regression test for `TEST-112` / `TEST-41` (Layer 2): when `master1` shuts down right after a
+/// task completes and a foreign `session_resume_hold = 0` master (such as a parallel test binding
+/// `127.0.0.1:0`) occupies `master_addr` during the restart gap, an isolated worker carrying a
+/// per-test `ClusterSecret` refuses the foreign master and keeps its `pending_resume_outbox`
+/// intact instead of clearing it on a `hold_secs == 0` `RegisterAck`.
+#[tokio::test]
+async fn test_112_foreign_zero_hold_master_during_restart_gap_must_not_wipe_resume_outbox() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state_dir = dir.path().join("master-state");
+    let foreign_state_dir = dir.path().join("foreign-state");
+    let marker_path = dir.path().join("t112.marker");
+    let gate_path = dir.path().join("t112.gate");
+    let done_path = dir.path().join("t112.done");
+
+    let test_secret = ClusterSecret::generate().expect("cluster secret");
+    let config1 = ServerConfig::new("127.0.0.1:0".parse().unwrap())
+        .with_web_ui(false)
+        .with_discovery(false)
+        .with_state_dir(&state_dir)
+        .with_cluster_secret(test_secret.clone());
+    let (master1, _port_guard) = spawn_rebindable_test_master(config1)
+        .await
+        .expect("spawn master1");
+    let master_addr = master1.server_addr();
+
+    let (w_tx, w_rx) = watch::channel(false);
+    let mut w1 = test_worker_with_secret(
+        master_addr.to_string(),
+        Some("t112-w1".into()),
+        Some(1),
+        false,
+        test_secret.clone(),
+    );
+    w1.set_backoff_config(rusty_grid_worker::backoff::BackoffConfig {
+        initial: Duration::from_millis(50),
+        max: Duration::from_millis(120),
+        factor: 1.5,
+        jitter_ratio: 0.0,
+    });
+    let outbox_ids = w1.pending_resume_result_task_ids_observer();
+    let wh = tokio::spawn(async move {
+        let _ = w1.run(w_rx).await;
+    });
+    assert!(
+        wait_for(
+            Duration::from_secs(30),
+            Duration::from_millis(20),
+            || async {
+                master1
+                    .list_workers()
+                    .await
+                    .map(|w| w.len() == 1)
+                    .unwrap_or(false)
+            }
+        )
+        .await,
+        "w1 must register with master1"
+    );
+
+    let tid = master1
+        .submit_task(gated_marker_task(
+            &marker_path,
+            &gate_path,
+            Some(&done_path),
+            None,
+            Some(2),
+        ))
+        .await
+        .expect("submit task");
+    assert!(
+        wait_for(
+            Duration::from_secs(30),
+            Duration::from_millis(20),
+            || async {
+                master1
+                    .get_task_info(tid)
+                    .await
+                    .map(|i| i.state == TaskState::Running)
+                    .unwrap_or(false)
+                    && std::fs::read_to_string(&marker_path)
+                        .map(|s| s.lines().count() == 1)
+                        .unwrap_or(false)
+            }
+        )
+        .await,
+        "task must enter Running and write marker"
+    );
+
+    // Shut down master1 BEFORE unblocking the task so the completed result is guaranteed to land
+    // in `w1`'s `pending_resume_outbox` while disconnected.
+    master1.shutdown().expect("shutdown master1");
+    drop(master1);
+    std::fs::write(&gate_path, b"go").expect("write gate");
+    assert!(
+        wait_for(
+            Duration::from_secs(30),
+            Duration::from_millis(20),
+            || async { outbox_ids().contains(&tid) }
+        )
+        .await,
+        "w1 must buffer completed task result in pending_resume_outbox while disconnected"
+    );
+
+    // Simulate a parallel test's `session_resume_hold = 0` master grabbing `master_addr` during
+    // the restart gap (the exact TEST-112 / TEST-41 failure mode).
+    let foreign_cfg = ServerConfig::new(master_addr)
+        .with_web_ui(false)
+        .with_discovery(false)
+        .with_state_dir(&foreign_state_dir)
+        .with_session_resume_hold(Duration::ZERO);
+    let foreign_master = spawn_rebound_master(foreign_cfg, Duration::from_secs(15)).await;
+    // Give w1 enough time to finish any in-flight TCP connect retry (Windows loopback ECONNREFUSED
+    // takes ~1-2 s) and reconnect against `master_addr`.
+    let _ = wait_for(
+        Duration::from_secs(4),
+        Duration::from_millis(25),
+        || async {
+            foreign_master
+                .list_workers()
+                .await
+                .map(|w| !w.is_empty())
+                .unwrap_or(false)
+                || !outbox_ids().contains(&tid)
+        },
+    )
+    .await;
+    let foreign_workers = foreign_master
+        .list_workers()
+        .await
+        .expect("list foreign workers");
+    foreign_master.shutdown().expect("shutdown foreign master");
+
+    assert!(
+        foreign_workers.is_empty(),
+        "w1 must never register with a foreign master that reuses master_addr; foreign had {:?}",
+        foreign_workers
+    );
+    assert!(
+        outbox_ids().contains(&tid),
+        "w1's pending_resume_outbox must still hold {tid} after a foreign hold=0 master occupies master_addr; got {:?}",
+        outbox_ids()
+    );
+
+    let _ = w_tx.send(true);
+    wh.abort();
 }

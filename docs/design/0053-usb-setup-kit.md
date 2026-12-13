@@ -1,7 +1,7 @@
 # 0053: Set up machines from a USB stick
 
-Status: Partial (USB-1a and USB-1b built; USB-1c awaits a cross-machine live stick record). Accepted under decision Q13 (2026-11-09)
-Created: 2026-11-09    Updated: 2026-11-18
+Status: Partial (USB-1a and USB-1b built, incl. #541 Windows external-bus check; USB-1c awaits a cross-machine live stick record). Accepted under decision Q13 (2026-11-09)
+Created: 2026-11-09    Updated: 2026-12-05
 
 ## Summary
 
@@ -339,7 +339,7 @@ installers call only `oxideswarm` subcommands that exist in the version on the s
   `symlink_metadata` confirms a regular non-reparse file ([design 0033](0033-os-level-task-isolation.md)), and
   `packaging/usb/install.ps1` stops before creating `$InstallRoot` when `-Isolation fs` with workspaces
   targets any other path under `%USERPROFILE%`.
-- 2026-12-02: Closed the open UASP / external bus detection note of 2026-11-10 (`USB-1`, Windows side):
+- 2026-12-02: Closed the open UASP / external bus detection note of 2026-11-10 (`USB-1`, Windows side, merged in PR `#541`, commit `10e5cd8e`):
   `packaging/usb/install.ps1` (`Test-InstallDrive`) now queries non-elevated Windows Storage WMI
   (`Root\Microsoft\Windows\Storage` `MSFT_Partition` / `MSFT_Disk.BusType`) and checks
   `Win32_DiskDrive.MediaType` (`External`/`Removable`) via `Test-ExternalDiskReason`, refusing UASP

@@ -10,7 +10,7 @@ Purpose, as [docs/ROADMAP.md](docs/ROADMAP.md) states it: a coding agent runs bu
 
 The repository is organized into four layers:
 
-1. **Layer 1: Rust Core Engine & Networking** (`crates/core`, `crates/master`, `crates/worker`, `crates/cli`, `packaging/windows`, `packaging/macos`): Distributed task orchestration, binary wire protocol, P2P WAN NAT traversal (Iroh QUIC/DERP), CLI (`rusty-grid` and `oxideswarm`).
+1. **Layer 1: Rust Core Engine, CLI & Tray App** (`crates/core`, `crates/master`, `crates/worker`, `crates/cli`, `crates/tray`, `packaging/windows`, `packaging/macos`, `packaging/usb`): Distributed task orchestration, binary wire protocol, P2P WAN NAT traversal (Iroh QUIC/DERP), unified CLI (`rusty-grid` and `oxideswarm`), and desktop contributor tray app (`oxideswarm-tray`).
 2. **Layer 2: JNI / Android Bridge & Packaging** (`crates/android_bridge`, `packaging/android`): Native Android shared library (`liboxideworker.so`) and Android Studio app with Foreground Service compliance and live telemetry injection.
 3. **Layer 3: Agent Mesh Coordination** (`crates/agent_mesh`, `packaging/agent_mesh`, `scripts/agent_node.py`): Axum WebSocket relay hub (token-authenticated), multi-platform agent client, and an embedded `AgentGridBridge` connecting agent workflows directly to the compute grid.
 4. **Layer 4: Cross-Machine Reachability & Benchmarks** (`scripts/sync_network`, `benchmarks/interconnect`): Zero-dependency cloud-shared folder reachability probe (`sync_network` on port 8085) and empirical WAN benchmark datasets.
@@ -19,7 +19,7 @@ The repository is organized into four layers:
 
 ## 2. Security Model Summary
 
-- **Cluster Secret Authentication**: A 32-byte cryptographic hex secret (`~/.oxideswarm/cluster.secret`) authenticates nodes via mutual HMAC-SHA256 challenge-response before exchanging wire frames on TCP (port 8088), Iroh QUIC streams, and UDP discovery beacons (port 8089).
+- **Cluster Secret & Per-Machine Authentication**: A 32-byte cryptographic hex secret (`~/.oxideswarm/cluster.secret`, OXS-AUTH v2) or per-machine X25519 keys (`~/.oxideswarm/node.key`, `~/.oxideswarm/master_noise.key`, `members.json`, OXS-AUTH v3 Noise `IK`) authenticates nodes before exchanging wire frames on TCP (port 8088), Iroh QUIC streams, and UDP discovery beacons (port 8089).
 - **Transport Security**: Plain TCP connections on trusted LANs are authenticated via HMAC-SHA256; remote WAN connections leverage Iroh QUIC with TLS encryption. Authenticated stream encryption (`0x04`) via ChaCha20-Poly1305 secures non-loopback TCP frames.
 - **Web Dashboard Security**: Axum HTTP dashboard on port 8080 binds to loopback (`127.0.0.1:8080`) by default. LAN access requires explicit `--web-ui-addr 0.0.0.0:8080` and authentication via token (`oxideswarm secret show --dashboard-token`).
 - **Process & Privilege Isolation**: Worker tasks execute under unprivileged user accounts (never root or LocalSystem). On Windows, services run under virtual account `NT SERVICE\OxideSwarmWorker`. Child processes are contained via Windows Job Objects (`kill-on-close`) and Unix process groups supervised by a double-forked lifeline-pipe supervisor ([design 0031](docs/design/0031-containment-after-worker-crash.md)).
@@ -35,7 +35,7 @@ The repository is organized into four layers:
 
 ```text
 OxideSwarm/
-├── Cargo.toml                       # Workspace root (6 member crates)
+├── Cargo.toml                       # Workspace root (7 member crates)
 ├── Cargo.lock
 ├── README.md                        # Overview, install, quick start
 ├── docs/reference.md                # CLI flags, ports, environment variables, platform support, limits
@@ -52,6 +52,7 @@ OxideSwarm/
 │   ├── master/                      # [Layer 1] Registry, scheduler, task queue, failover, web UI
 │   ├── worker/                      # [Layer 1] Execution engine, load-aware heartbeat, process sandbox
 │   ├── cli/                         # [Layer 1] Unified CLI binary (rusty-grid & oxideswarm), ox-mode
+│   ├── tray/                        # [Layer 1] Desktop contributor tray app (oxideswarm-tray)
 │   ├── android_bridge/              # [Layer 2] JNI cdylib (liboxideworker.so) for Android
 │   └── agent_mesh/                  # [Layer 3] Axum WebSocket Relay Hub & Agent Client
 │
@@ -59,6 +60,7 @@ OxideSwarm/
 │   ├── android/                     # [Layer 2] Android Studio app (Kotlin service) & Termux scripts
 │   ├── agent_mesh/                  # [Layer 3] Node launcher scripts for Win, Mac, Ubuntu, Android
 │   ├── macos/                       # [Layer 1] launchd plist & macOS service install scripts
+│   ├── usb/                         # [Layer 1] USB setup kit creator (make_kit.sh) & installers (USB-1/USB-2)
 │   └── windows/                     # [Layer 1] PowerShell Windows Service scripts (WinSW, C# wrapper)
 │
 ├── windows/                         # Windows launchers (oxctl.ps1 + .cmd/.vbs wrappers)
@@ -102,10 +104,10 @@ The table covers the subsystems of milestones M1 to M5. Later work has no row he
 | **Android Bridge** | In-Process JNI | `liboxideworker.so` cdylib running the Android worker inside Tokio runtime threads (the Android app is a worker only) | Implemented |
 | **Android Bridge** | Cluster Secret Auth | Native secret injection (`nativeSetClusterSecret`) | Partial |
 | **Agent Mesh** | Relay Hub | Axum WebSocket hub routing envelopes with token authentication and SHA-256 validation | Implemented |
-| **Agent Mesh** | Grid Bridge | `--grid-master` CLI integration starting an embedded master and routing `grid_*` commands to it | Implemented |
+| **Agent Mesh** | Grid Bridge | `--grid-master` (embedded master) and `--grid-connect` (remote master client, [design 0104](docs/design/0104-mesh3-remote-master-bridge.md)) routing `grid_*` envelopes through `AgentGridBridge` | Implemented |
 | **Mobile Coordination** | Dynamic Throttling & Arbitrage | Multi-tier thermal/battery throttling, RRC adaptive keepalive, and pre-sleep evacuation; the mobile master refusal matrix was removed in FEAT-11, and automatic coordinator failover/election (`ClaimMasterRole`, refused by `reject_master_role_claim` in `server.rs`) is design only ([design 0002](docs/design/0002-mobile-coordination.md)) | Partial |
 | **File Staging** | Task input and output files | `submit --input` (files and directories) and `--output` patterns as BLAKE3 blobs through a bounded master store and worker cache across both the CLI and the MCP server, nothing sent twice, `RustCompilation` artifacts returned ([design 0006](docs/design/0006-content-addressed-data-plane.md)); legacy inline staging retained for wire compatibility ([design 0003](docs/design/0003-distributed-file-staging.md)) | Partial |
-| **AI Tooling** | MCP Server | Model Context Protocol server over JSON-RPC 2.0 stdio (`oxideswarm mcp`) exposing `status`, `workers`, `submit`, `task_result`, `cancel`, `doctor` and `workspaces` (MCP-1 to MCP-3 are Implemented in [docs/BACKLOG.md](docs/BACKLOG.md); [design 0004](docs/design/0004-mcp-and-discovery.md), [design 0012](docs/design/0012-mcp-concurrent-deadlines-and-cancel.md), [design 0022](docs/design/0022-head-and-tail-stream-capture.md)) | Implemented |
+| **AI Tooling** | MCP Server | Model Context Protocol server over JSON-RPC 2.0 stdio (`oxideswarm mcp`) exposing `status`, `workers`, `submit`, `shard`, `task_result`, `cancel`, `doctor`, `workspaces`, `plan_snapshot`, `task_claim`, `task_renew`, `task_release`, and `verify` ([design 0004](docs/design/0004-mcp-and-discovery.md), [design 0012](docs/design/0012-mcp-concurrent-deadlines-and-cancel.md), [design 0022](docs/design/0022-head-and-tail-stream-capture.md), [design 0103](docs/design/0103-ax2-sharded-runs.md), [design 0111](docs/design/0111-team-plan-leases-and-verify-gate.md)) | Implemented |
 | **Discovery** | Subnet-Isolated Fallback | 3-tier discovery hierarchy: UDP broadcast, authenticated HTTP probe (`GET /api/discovery/probe`), and keyed rendezvous registry (`OXIDESWARM_RENDEZVOUS`, standalone `oxideswarm rendezvous` on `:8090`) ([design 0004](docs/design/0004-mcp-and-discovery.md), [design 0066](docs/design/0066-usable-rendezvous-discovery.md)); no run across two real networks is recorded yet (LINK-1) | Implemented |
 
 ---

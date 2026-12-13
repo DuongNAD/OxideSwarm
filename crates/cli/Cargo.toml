@@ -50,6 +50,7 @@ tokio-rustls = { workspace = true }
 rustls-native-certs = { workspace = true }
 url = "2"
 zeroize = "1"
+flate2 = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -66,6 +67,13 @@ gpu-wgpu = ["rusty_grid_worker/gpu-wgpu"]
 3d = ["rusty_grid_worker/3d"]
 # Opt-in OpenTelemetry OTLP/HTTP trace export (`OTEL_EXPORTER_OTLP_*`).
 otel = ["rusty_grid_master/otel"]
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 rusty_grid_master = { workspace = true, features = ["test-hooks"] }
@@ -234,6 +242,10 @@ name = "verify_e2e"
 path = "../../tests/verify_e2e.rs"
 
 [[test]]
+name = "worker_sleep_resilience_e2e"
+path = "../../tests/worker_sleep_resilience_e2e.rs"
+
+[[test]]
 name = "team3_verify_gate_e2e"
 path = "../../tests/team3_verify_gate_e2e.rs"
 
@@ -244,3 +256,7 @@ path = "../../tests/net9a_contributor_controls.rs"
 [[test]]
 name = "net9b_contributor_limits"
 path = "../../tests/net9b_contributor_limits.rs"
+
+[[test]]
+name = "update_e2e"
+path = "../../tests/update_e2e.rs"

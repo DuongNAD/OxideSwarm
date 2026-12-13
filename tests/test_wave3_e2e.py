@@ -2778,6 +2778,7 @@ class Tier1FeatureCoverageTests(Wave3E2ETestBase):
             [
                 "--count", "3",
                 "--build-once",
+                "--build-once-mode", "nextest",
                 "--build-source", str(proj_dir),
                 "--json",
             ],
@@ -3833,6 +3834,7 @@ class Tier2BoundaryCornerTests(Wave3E2ETestBase):
             [
                 "--count", "2",
                 "--build-once",
+                "--build-once-mode", "nextest",
                 "--build-source", str(proj_dir),
             ],
             cwd=proj_dir,
@@ -3865,6 +3867,7 @@ class Tier2BoundaryCornerTests(Wave3E2ETestBase):
             [
                 "--count", "3",
                 "--build-once",
+                "--build-once-mode", "nextest",
                 "--build-source", str(proj_dir),
             ],
             cwd=proj_dir,
@@ -4799,6 +4802,7 @@ class Tier3CrossFeatureTests(Wave3E2ETestBase):
             [
                 "--count", "3",
                 "--build-once",
+                "--build-once-mode", "nextest",
                 "--build-source", str(proj_dir),
                 "--fail-fast",
                 "--json",
@@ -5162,6 +5166,7 @@ class Tier4WorkloadScenarios(Wave3E2ETestBase):
             [
                 "--count", "3",
                 "--build-once",
+                "--build-once-mode", "nextest",
                 "--build-source", str(proj_dir),
                 "--junit-out", str(merged_junit),
                 "--json",
@@ -5558,6 +5563,7 @@ class Tier4WorkloadScenarios(Wave3E2ETestBase):
             [
                 "--count", "2",
                 "--build-once",
+                "--build-once-mode", "nextest",
                 "--build-source", str(proj_dir),
                 "--require-tag", "ci",
             ],
