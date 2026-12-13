@@ -6,6 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- MCP `2026-07-28` tasks (`io.modelcontextprotocol/tasks`) and `Q55` bounded `wait_ms` (`AX-3a`, design 0109 Part A, no wire change): `oxideswarm mcp` negotiates `"2026-07-28"` (`tasks/get`, `tasks/result`, `tasks/cancel`, `tasks/list`, and task-augmented `tools/call` for `submit`) when clients declare `capabilities.tasks` while preserving `"2024-11-05"` and all 13 `#684` tool annotations, and adds validated `wait_ms` (`1..=120000`, default `30000` ms) bounded wait slices on `submit` and `task_result` ([reference](docs/reference.md)).
 - MCP tool annotations: every `oxideswarm mcp` tool now lists a `title` and the `readOnlyHint`, `destructiveHint`, `idempotentHint` and `openWorldHint` hints in `tools/list`, so clients can tell read-only tools from those that run commands or delete lease refs (metadata only, no wire change; [reference](docs/reference.md)).
 - macOS and Linux worker keep-awake while working and power-source probes (`PWR-4`, [design 0121](docs/design/0121-worker-sleep-resilience.md) D5, `Q115`, no wire change): wired `MacOsKeepAwakeBackend` (`IOPMAssertionCreateWithName(PreventUserIdleSystemSleep)`, never blocking lid-close or user sleep) + in-process IOKit `IOPSGetProvidingPowerSourceType` probe (`crates/worker/src/power/macos.rs`) and `LinuxLogindKeepAwakeBackend` (`systemd-logind` `Inhibit("idle", ..., "block")` over D-Bus Unix socket) + `/sys/class/power_supply` classifier ignoring peripheral `scope=Device` batteries and unused USB-C controllers (`crates/worker/src/power/linux.rs`) into `KeepAwakeController::system()` and `SystemPowerSourceProbe`.
 
@@ -14,8 +15,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The minimum supported Rust version is now `1.96` (was `1.91`; Q119). Every CI job already built with `1.96.0`, and none checked `1.91`.
 
 ### Fixed
-- Remote update tar base-256 size overflow truncation (`crates/cli/src/update/extract.rs`, `BUG-55`): `parse_tar_size` now refuses negative GNU base-256 sizes (`field[0] & 0x40 != 0`) and uses `u64::checked_mul(256)` instead of `u64::checked_shl(8)` so base-256 sizes `>= 2^64` fail closed with exit `21` instead of silently truncating high bits modulo `2^64`.
+- Security (`BUG-58`): rejected non-ASCII-hex bytes (including multi-byte UTF-8 and leading `'+'` signs) in `crates/master/src/web_ui.rs::hex_decode` before byte-slicing `&text[i..i + 2]`, fixing an unauthenticated DoS panic on `GET /api/discovery/probe?nonce=<32-byte non-ASCII UTF-8>`.
 - Windows AppContainer ACL manifest concurrent revocation (`crates/worker/src/isolation/windows/toolchain.rs`, `windows/revoke-isolation-acls.ps1`, `BUG-57`): `revoke_oxideswarm_toolchain_acls` and `windows/revoke-isolation-acls.ps1` now open `windows_acl_grants.txt` directly (returning empty on `NotFound` without TOCTOU `exists()` / `Test-Path`) and read under a shared OS lock (`File::lock_shared()` / `LockFileEx` with `FileShare.ReadWrite | FileShare.Delete`), coordinating cleanly with `record_acl_grant` / `record_sddl_restore`'s mandatory Windows `File::lock()` (`BUG-47`) instead of failing with `ERROR_SHARING_VIOLATION` / `ERROR_LOCK_VIOLATION` (`code 32`/`33`).
+- Remote update tar base-256 size overflow truncation (`crates/cli/src/update/extract.rs`, `BUG-55`): `parse_tar_size` now refuses negative GNU base-256 sizes (`field[0] & 0x40 != 0`) and uses `u64::checked_mul(256)` instead of `u64::checked_shl(8)` so base-256 sizes `>= 2^64` fail closed with exit `21` instead of silently truncating high bits modulo `2^64`.
 
 ## [0.4.9] - 2026-12-08
 
