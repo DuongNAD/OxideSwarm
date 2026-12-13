@@ -229,6 +229,37 @@ pub struct ToolDefinition {
     pub description: &'static str,
     #[serde(rename = "inputSchema")]
     pub input_schema: Value,
+    pub annotations: ToolAnnotations,
+}
+
+/// MCP tool annotations (`title` and the four behaviour hints of the MCP `ToolAnnotations`
+/// object). They are hints for the client, never a security boundary: a client must not trust
+/// them to decide what a tool may do. Clients that only know `2024-11-05` ignore the field.
+///
+/// `openWorldHint` is `false` for tools that only talk to the configured master or the
+/// repository's own git remote, and `true` for tools that run caller-chosen commands on
+/// workers, since those commands can reach anything the worker can.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolAnnotations {
+    pub title: &'static str,
+    pub read_only_hint: bool,
+    pub destructive_hint: bool,
+    pub idempotent_hint: bool,
+    pub open_world_hint: bool,
+}
+
+impl ToolAnnotations {
+    /// A tool that does not change the cluster, the repository or local files.
+    const fn read_only(title: &'static str) -> Self {
+        Self {
+            title,
+            read_only_hint: true,
+            destructive_hint: false,
+            idempotent_hint: true,
+            open_world_hint: false,
+        }
+    }
 }
 
 // ============================================================================
@@ -545,6 +576,7 @@ pub fn available_tools() -> Vec<ToolDefinition> {
                 },
                 "required": []
             }),
+            annotations: ToolAnnotations::read_only("Cluster or task status"),
         },
         ToolDefinition {
             name: "workers",
@@ -571,6 +603,7 @@ pub fn available_tools() -> Vec<ToolDefinition> {
                 },
                 "required": []
             }),
+            annotations: ToolAnnotations::read_only("List workers"),
         },
         ToolDefinition {
             name: "submit",
@@ -747,6 +780,13 @@ pub fn available_tools() -> Vec<ToolDefinition> {
                 },
                 "required": []
             }),
+            annotations: ToolAnnotations {
+                title: "Submit a task",
+                read_only_hint: false,
+                destructive_hint: true,
+                idempotent_hint: false,
+                open_world_hint: true,
+            },
         },
         ToolDefinition {
             name: "shard",
@@ -847,6 +887,13 @@ pub fn available_tools() -> Vec<ToolDefinition> {
                 },
                 "required": ["count"]
             }),
+            annotations: ToolAnnotations {
+                title: "Run sharded tasks",
+                read_only_hint: false,
+                destructive_hint: true,
+                idempotent_hint: false,
+                open_world_hint: true,
+            },
         },
         ToolDefinition {
             name: "task_result",
@@ -881,6 +928,16 @@ pub fn available_tools() -> Vec<ToolDefinition> {
                 },
                 "required": ["task_id"]
             }),
+            annotations: ToolAnnotations {
+                // Only reads the task, except with `output_dir`: then it creates that directory
+                // and downloads the output files into it, replacing files of the same name.
+                // Downloading the same finished task again writes the same bytes.
+                title: "Task result",
+                read_only_hint: false,
+                destructive_hint: true,
+                idempotent_hint: true,
+                open_world_hint: false,
+            },
         },
         ToolDefinition {
             name: "cancel",
@@ -895,6 +952,13 @@ pub fn available_tools() -> Vec<ToolDefinition> {
                 },
                 "required": ["task_id"]
             }),
+            annotations: ToolAnnotations {
+                title: "Cancel a task",
+                read_only_hint: false,
+                destructive_hint: true,
+                idempotent_hint: true,
+                open_world_hint: false,
+            },
         },
         ToolDefinition {
             name: "doctor",
@@ -933,6 +997,14 @@ pub fn available_tools() -> Vec<ToolDefinition> {
                 },
                 "required": []
             }),
+            annotations: ToolAnnotations {
+                // Submits short probe tasks pinned to each worker; changes nothing else.
+                title: "Cluster health check",
+                read_only_hint: false,
+                destructive_hint: false,
+                idempotent_hint: true,
+                open_world_hint: false,
+            },
         },
         ToolDefinition {
             name: "workspaces",
@@ -942,6 +1014,7 @@ pub fn available_tools() -> Vec<ToolDefinition> {
                 "properties": {},
                 "required": []
             }),
+            annotations: ToolAnnotations::read_only("Workspace affinity map"),
         },
         ToolDefinition {
             name: "plan_snapshot",
@@ -964,6 +1037,8 @@ pub fn available_tools() -> Vec<ToolDefinition> {
                 },
                 "required": []
             }),
+            // Fetches the lease refs into local refs; changes nothing on the remote or in the tree.
+            annotations: ToolAnnotations::read_only("Team plan snapshot"),
         },
         ToolDefinition {
             name: "task_claim",
@@ -1018,6 +1093,13 @@ pub fn available_tools() -> Vec<ToolDefinition> {
                 },
                 "required": ["task_id", "holder"]
             }),
+            annotations: ToolAnnotations {
+                title: "Claim a task lease",
+                read_only_hint: false,
+                destructive_hint: false,
+                idempotent_hint: false,
+                open_world_hint: false,
+            },
         },
         ToolDefinition {
             name: "task_renew",
@@ -1072,6 +1154,13 @@ pub fn available_tools() -> Vec<ToolDefinition> {
                 },
                 "required": ["task_id", "holder"]
             }),
+            annotations: ToolAnnotations {
+                title: "Renew a task lease",
+                read_only_hint: false,
+                destructive_hint: false,
+                idempotent_hint: false,
+                open_world_hint: false,
+            },
         },
         ToolDefinition {
             name: "task_release",
@@ -1102,6 +1191,13 @@ pub fn available_tools() -> Vec<ToolDefinition> {
                 },
                 "required": ["task_id"]
             }),
+            annotations: ToolAnnotations {
+                title: "Release a task lease",
+                read_only_hint: false,
+                destructive_hint: true,
+                idempotent_hint: true,
+                open_world_hint: false,
+            },
         },
         ToolDefinition {
             name: "verify",
@@ -1150,6 +1246,18 @@ pub fn available_tools() -> Vec<ToolDefinition> {
                 },
                 "required": ["task"]
             }),
+            annotations: ToolAnnotations {
+                // Replaces the synced copy in worker workspaces and runs the plan's checks; the
+                // worktree's files are not changed. Every call counts against the hourly verify
+                // cap (`.oxideswarm/verify/rate_limit.json`), writes `.oxideswarm/verify/<task>.json`
+                // and records the attempt on `refs/oxideswarm/lease/<task>`, where repeated
+                // identical failures trip the circuit breaker, so a repeated call is not idempotent.
+                title: "Verify a task on the grid",
+                read_only_hint: false,
+                destructive_hint: false,
+                idempotent_hint: false,
+                open_world_hint: true,
+            },
         },
     ]
 }
@@ -2897,6 +3005,64 @@ mod tests {
         assert_eq!(body_custom_cap["worker_truncated"], true);
         assert_eq!(body_custom_cap["stdout_worker_truncated"], true);
         assert_eq!(body_custom_cap["truncated"], true);
+    }
+
+    #[test]
+    fn tool_annotations_cover_every_tool_with_the_expected_hints() {
+        // (name, readOnly, destructive, idempotent, openWorld)
+        let expected = [
+            ("status", true, false, true, false),
+            ("workers", true, false, true, false),
+            ("submit", false, true, false, true),
+            ("shard", false, true, false, true),
+            ("task_result", false, true, true, false),
+            ("cancel", false, true, true, false),
+            ("doctor", false, false, true, false),
+            ("workspaces", true, false, true, false),
+            ("plan_snapshot", true, false, true, false),
+            ("task_claim", false, false, false, false),
+            ("task_renew", false, false, false, false),
+            ("task_release", false, true, true, false),
+            ("verify", false, false, false, true),
+        ];
+        let tools = available_tools();
+        assert_eq!(tools.len(), expected.len());
+        for (tool, (name, ro, de, idem, open)) in tools.iter().zip(expected) {
+            assert_eq!(tool.name, name);
+            let a = tool.annotations;
+            assert!(!a.title.trim().is_empty(), "tool '{name}' needs a title");
+            assert_eq!(
+                (
+                    a.read_only_hint,
+                    a.destructive_hint,
+                    a.idempotent_hint,
+                    a.open_world_hint
+                ),
+                (ro, de, idem, open),
+                "hints of tool '{name}'"
+            );
+            if a.read_only_hint {
+                assert!(
+                    !a.destructive_hint,
+                    "read-only tool '{name}' cannot be destructive"
+                );
+            }
+        }
+
+        let listed = serde_json::to_value(&tools[0]).unwrap();
+        let ann = listed["annotations"].as_object().unwrap();
+        let mut keys: Vec<&str> = ann.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "destructiveHint",
+                "idempotentHint",
+                "openWorldHint",
+                "readOnlyHint",
+                "title"
+            ]
+        );
     }
 
     #[test]
