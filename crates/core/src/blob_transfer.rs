@@ -202,9 +202,21 @@ where
             .await?;
         offset += want as u64;
         match reply {
-            BlobReply::Written { complete: true, .. } => return Ok(offset),
-            BlobReply::Written { received, .. } if received == offset && offset < size => {}
-            BlobReply::Written { received, .. } => {
+            BlobReply::Written {
+                id: written_id,
+                complete: true,
+                ..
+            } if written_id == id => return Ok(offset),
+            BlobReply::Written {
+                id: written_id,
+                received,
+                ..
+            } if written_id == id && received == offset && offset < size => {}
+            BlobReply::Written {
+                id: written_id,
+                received,
+                ..
+            } if written_id == id => {
                 return Err(BlobError::Transport(format!(
                     "the master holds {received} bytes of blob {id} after {offset} were sent"
                 )))
@@ -228,6 +240,7 @@ where
 {
     let mut hasher = BlobHasher::new();
     let mut offset = 0u64;
+    let mut expected_total = expected_size;
     loop {
         let reply = channel
             .call(BlobRequest::Read {
@@ -245,7 +258,8 @@ where
             } if chunk_id == id => (offset, total_size, data),
             other => return Err(unexpected(other, "Chunk")),
         };
-        if let Some(expected) = expected_size.filter(|&e| e != total_size) {
+        let expected = *expected_total.get_or_insert(total_size);
+        if expected != total_size {
             return Err(BlobError::Corrupt {
                 id,
                 reason: format!("expected {expected} bytes, the master holds {total_size}"),
@@ -669,5 +683,67 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, BlobError::Refused(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn bug67_upload_rejects_mismatched_written_id_and_download_pins_first_chunk_size() {
+        let data = b"0123456789";
+        let id = BlobId::of(data);
+        let wrong_id = BlobId::of(b"some-other-blob");
+
+        // 1. upload_blob must reject a Written reply stamped with another BlobId even when complete=true.
+        let bad_written_complete = ScriptedChannel::new(vec![BlobReply::Written {
+            id: wrong_id,
+            received: data.len() as u64,
+            complete: true,
+        }]);
+        let err = upload_blob(&bad_written_complete, id, data.len() as u64, &data[..])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BlobError::Transport(_)), "{err}");
+
+        // 2. upload_blob must also reject a mismatched BlobId on an intermediate Written reply.
+        let big = vec![0x5Au8; BLOB_CHUNK_BYTES + 4];
+        let big_id = BlobId::of(&big);
+        let bad_written_mid = ScriptedChannel::new(vec![
+            BlobReply::Written {
+                id: wrong_id,
+                received: BLOB_CHUNK_BYTES as u64,
+                complete: false,
+            },
+            BlobReply::Written {
+                id: big_id,
+                received: big.len() as u64,
+                complete: true,
+            },
+        ]);
+        let err = upload_blob(&bad_written_mid, big_id, big.len() as u64, &big[..])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BlobError::Transport(_)), "{err}");
+
+        // 3. download_blob with expected_size=None must pin total_size from the first chunk
+        //    and fail closed if a later chunk inflates or shrinks total_size.
+        let shifting_total = ScriptedChannel::new(vec![
+            BlobReply::Chunk {
+                id,
+                offset: 0,
+                total_size: 10,
+                data: Bytes::copy_from_slice(&data[..5]),
+            },
+            BlobReply::Chunk {
+                id,
+                offset: 5,
+                total_size: 12,
+                data: Bytes::copy_from_slice(b"56789XY"),
+            },
+        ]);
+        let err = download_blob(&shifting_total, id, None, &mut Vec::new())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, BlobError::Corrupt { reason, .. } if reason.contains("expected 10 bytes")),
+            "{err}"
+        );
     }
 }
