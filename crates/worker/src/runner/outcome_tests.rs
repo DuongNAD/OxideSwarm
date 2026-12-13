@@ -722,15 +722,14 @@ async fn test_task_runner_handles_mixed_case_path_env_on_windows() {
         res.stdout_str(),
         res.stderr_str()
     );
-    let stdout_lower = res.stdout_str().to_ascii_lowercase();
+    let expected_path = super::supervise::augment_windows_path(&custom_bin_str);
+    let stdout = res.stdout_str();
+    let actual_path = stdout
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("PATH_VAL="))
+        .unwrap_or_default();
     assert!(
-        stdout_lower.contains(&custom_bin_str.to_ascii_lowercase()),
-        "BUG-69: child PATH must preserve user's 'Path' entry: {}",
-        res.stdout_str()
-    );
-    assert!(
-        stdout_lower.contains("system32"),
-        "BUG-69: child PATH must preserve augmented Windows system directories and not be overwritten by raw 'Path': {}",
-        res.stdout_str()
+        actual_path.eq_ignore_ascii_case(&expected_path),
+        "BUG-69: child PATH must equal augment_windows_path(Path) ({expected_path:?}) and not be overwritten by raw 'Path', got {actual_path:?}"
     );
 }
