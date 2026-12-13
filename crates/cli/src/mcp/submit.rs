@@ -870,8 +870,22 @@ pub(super) async fn tool_submit(
         .unwrap_or("command")
         .to_lowercase();
     let verify = VerifyArgs::parse(args);
-    let wait =
-        verify.replicas.is_some() || args.get("wait").and_then(Value::as_bool).unwrap_or(false);
+    let explicit_wait_ms = match args.get("wait_ms").and_then(Value::as_u64) {
+        Some(ms) => match super::tasks::validate_wait_ms(ms) {
+            Ok(valid) => Some(valid),
+            Err(err) => return ToolCallResult::error(err),
+        },
+        None => None,
+    };
+    let explicit_wait_secs = args.get("wait_secs").and_then(Value::as_u64);
+    let wait = verify.replicas.is_some()
+        || explicit_wait_ms.is_some()
+        || args.get("wait").and_then(Value::as_bool).unwrap_or(false);
+    let submit_output_dir = args
+        .get("output_dir")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let submit_max_output_bytes = args.get("max_output_bytes").and_then(Value::as_u64);
 
     // Environment variables
     let mut env_map = HashMap::new();
@@ -1050,9 +1064,19 @@ pub(super) async fn tool_submit(
         .get("timeout_secs")
         .and_then(Value::as_u64)
         .unwrap_or(default_timeout_secs);
-    let explicit_wait_secs = args.get("wait_secs").and_then(Value::as_u64);
     let wait_secs =
         explicit_wait_secs.unwrap_or_else(|| timeout_secs.saturating_add(DEFAULT_WAIT_MARGIN_SECS));
+    // Q55 bounded wait slice: explicit `wait_ms` (validated 1..=120_000), explicit `wait_secs`,
+    // or default `30_000 ms` (capped by `timeout_secs + 5` when the task timeout is shorter).
+    let wait_duration = if let Some(ms) = explicit_wait_ms {
+        Duration::from_millis(ms)
+    } else if let Some(secs) = explicit_wait_secs {
+        Duration::from_secs(secs)
+    } else if wait {
+        Duration::from_millis(super::tasks::DEFAULT_Q55_WAIT_MS).min(Duration::from_secs(wait_secs))
+    } else {
+        Duration::from_secs(wait_secs)
+    };
 
     let mut requirements = TaskRequirements::new(cores, ram_mb, gpu, timeout_secs);
     if let Some(vram) = vram_mb {
@@ -1400,9 +1424,9 @@ pub(super) async fn tool_submit(
         }
     }
 
-    let deadline = crate::matrix::safe_deadline(Duration::from_secs(wait_secs));
+    let deadline = crate::matrix::safe_deadline(wait_duration);
     let preflight_timeout =
-        Duration::from_millis(500).min(Duration::from_secs(wait_secs.max(1)) / 2);
+        Duration::from_millis(500).min((wait_duration / 2).max(Duration::from_millis(50)));
     let warning = check_matching_worker_warning(
         state,
         &placement,
@@ -1445,7 +1469,14 @@ pub(super) async fn tool_submit(
             };
         }
 
-        state.record_submitted(task_id, submit_started).await;
+        state
+            .record_submitted_with_options(
+                task_id,
+                submit_started,
+                submit_output_dir.clone(),
+                submit_max_output_bytes,
+            )
+            .await;
         ctx.send_progress(
             0,
             None,
@@ -1549,7 +1580,14 @@ pub(super) async fn tool_submit(
                 {
                     Ok(ClientResponse::TaskStatusInfo {
                         status, state_name, ..
-                    }) => (format!("{:?}", status), state_name),
+                    }) => {
+                        let s = if status.is_terminal() {
+                            format!("{status:?}")
+                        } else {
+                            "running".to_string()
+                        };
+                        (s, state_name)
+                    }
                     _ => ("Unknown".to_string(), "unknown".to_string()),
                 };
                 let mut body = json!({
@@ -1589,7 +1627,14 @@ pub(super) async fn tool_submit(
                         .await;
                     return ToolCallResult::error(format!("Task {task_id} cancelled by client"));
                 }
-                state.record_submitted(task_id, submit_started).await;
+                state
+                    .record_submitted_with_options(
+                        task_id,
+                        submit_started,
+                        submit_output_dir.clone(),
+                        submit_max_output_bytes,
+                    )
+                    .await;
                 ctx.send_progress(1, Some(1), format!("Task {task_id} submitted"));
                 let mut body = json!({
                     "task_id": task_id.to_string(),
@@ -1627,7 +1672,14 @@ pub(super) async fn tool_submit(
                     Ok(ClientResponse::TaskStatusInfo {
                         status, state_name, ..
                     }) => {
-                        state.record_submitted(task_id, submit_started).await;
+                        state
+            .record_submitted_with_options(
+                task_id,
+                submit_started,
+                submit_output_dir.clone(),
+                submit_max_output_bytes,
+            )
+            .await;
                         (
                             format!("{:?}", status),
                             state_name,
@@ -1660,7 +1712,14 @@ pub(super) async fn tool_submit(
                                         "Task {task_id} cancelled by client"
                                     ));
                                 }
-                                state.record_submitted(task_id, submit_started).await;
+                                state
+            .record_submitted_with_options(
+                task_id,
+                submit_started,
+                submit_output_dir.clone(),
+                submit_max_output_bytes,
+            )
+            .await;
                                 ctx.send_progress(1, Some(1), format!("Task {task_id} submitted"));
                                 let mut body = json!({
                                     "task_id": task_id.to_string(),
@@ -1690,7 +1749,14 @@ pub(super) async fn tool_submit(
                                         "Task {task_id} cancelled by client"
                                     ));
                                 }
-                                state.record_submitted(task_id, submit_started).await;
+                                state
+            .record_submitted_with_options(
+                task_id,
+                submit_started,
+                submit_output_dir.clone(),
+                submit_max_output_bytes,
+            )
+            .await;
                                 ctx.send_progress(1, Some(1), format!("Task {task_id} submitted"));
                                 let mut body = json!({
                                     "task_id": task_id.to_string(),

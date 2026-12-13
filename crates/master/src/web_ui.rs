@@ -1386,7 +1386,7 @@ pub struct DiscoveryProbeQuery {
 }
 
 fn hex_decode(text: &str) -> Option<Vec<u8>> {
-    if !text.len().is_multiple_of(2) {
+    if !text.len().is_multiple_of(2) || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     (0..text.len())
@@ -2164,5 +2164,36 @@ mod tests {
             StatusCode::PAYLOAD_TOO_LARGE,
             "a task larger than max_active_bytes can never fit and must return 413"
         );
+    }
+
+    #[tokio::test]
+    async fn bug58_discovery_probe_non_ascii_and_plus_sign_nonces_never_panic() {
+        let state = test_state();
+        for bad_nonce in [
+            "🦀🦀🦀🦀🦀🦀🦀🦀".to_string(), // 32 UTF-8 bytes (8 x 4-byte chars) -> slices mid-char if byte-indexed
+            "é".repeat(16),                 // 32 UTF-8 bytes (16 x 2-byte chars)
+            "+a".repeat(16),                // 32 ASCII bytes with '+' sign prefix
+            "a€a".to_string() + &"0".repeat(27), // 32 UTF-8 bytes with 3-byte char straddling index 2
+        ] {
+            assert_eq!(bad_nonce.len(), 32);
+            let res = api_discovery_probe(
+                State(state.clone()),
+                Query(DiscoveryProbeQuery {
+                    nonce: Some(bad_nonce.clone()),
+                }),
+            )
+            .await;
+            let (status, _) = res.expect_err("malformed nonce must return 400");
+            assert_eq!(status, StatusCode::BAD_REQUEST, "nonce={bad_nonce:?}");
+        }
+
+        let valid = api_discovery_probe(
+            State(state),
+            Query(DiscoveryProbeQuery {
+                nonce: Some("0123456789abcdef0123456789abcdef".to_string()),
+            }),
+        )
+        .await;
+        assert!(valid.is_ok(), "valid 32-char hex nonce must succeed");
     }
 }
