@@ -91,7 +91,7 @@ growth. It keeps its place in the roadmap and is not counted as open work for co
 | Product and ecosystem, Phase G | ECO-1, ECO-3, ECO-5 to ECO-8, REAPI-1. ECO-2 is CACHE-1 and is inside the line |
 | An open compute network, Phase H | NET-1 to NET-8 |
 | Bets B to E of design 0056 | The items of those bets |
-| Language models and training | Designs 0038, 0045, 0061, 0062 and 0067, and release `0.5.0` |
+| Language models and training | Designs 0038, 0045, 0061, 0062 and 0067, and release `0.6.0` (language model serving moved there from `0.5.0` by Q101 on 2026-11-26) |
 | The Android app | AND-1 to AND-4 |
 | 3D and the Agent Mesh | 3D-2, 3D-3, MESH-2, MESH-3 |
 | Checkpoints for process tasks and a GPU kernel | FEAT-5, FEAT-9 |
@@ -139,7 +139,7 @@ start now.
 7. LV-5, then LV-15 with a second person (E9), and the two-network run of E5.
 8. The second round of ADOPT-1 (E10).
 
-Release `0.5.0`, language model serving, is outside the stop line. The items of step 5 may start
+Language model serving (release `0.6.0` since Q101; it was `0.5.0` when this record was written) is outside the stop line. The items of step 5 may start
 before it ships, as soon as the first round of ADOPT-1 is recorded (Q83, decided on 2026-11-17).
 
 ### D4 Work without an item
@@ -209,6 +209,8 @@ The owner decided both in chat on 2026-11-17, at the recommended default.
 |---|---|---|
 | Q82 | Are the ten exit checks of D2 the meaning of "finished", so that the items of D4 enter the backlog and the work of D1 is not counted as open work for completion? | Yes, decided by the owner on 2026-11-17 |
 | Q83 | May AX-1 to AX-3 and CACHE-1 start as soon as the first round of ADOPT-1 is recorded, whether or not release `0.5.0` has shipped? | Yes, decided by the owner on 2026-11-17. They serve the purpose of Q1, and no item of `0.5.0` is in the backlog yet. The release numbers follow what merges (design 0076, D1) |
+| Q116 | Do items added after 2026-11-17 (TRAY-1 to TRAY-4, UPD-1, PWR-3, PWR-4, BUG-22, BUG-49, CI-3) count as inside the stop line of D1? | No, decided by the owner on 2026-12-12. Feature freeze until `0.5.0`: no new feature and no new design record (see [ROADMAP](../ROADMAP.md), Q116) |
+| Q120 | Do TEST-24 (8 GiB between two machines, 2026-11-24) and the 24-hour loopback soak of TEST-25 on Windows (2026-12-05) meet E7? | Yes, decided by the owner on 2026-12-12; the three-machine soak is not rerun |
 
 ## Status log
 
@@ -220,3 +222,9 @@ The owner decided both in chat on 2026-11-17, at the recommended default.
   written: the owner's account cancelled twelve runs, and no hosted macOS runner acquired the jobs of
   six others. CI-1 now asks for a rule and a script instead of the search.
 - 2026-12-05: Synced Work items table with [BACKLOG.md](../BACKLOG.md): `CI-1` (PR #306), `MAINT-2` (PRs #323, #325, #331), and `DOC-11` (PR #322) are `Implemented`.
+- 2026-12-12: E6 holds: `scripts/rust-file-size-allowlist.txt` has no entry, so `ox-mode test size`
+  checks every file against the cap of 3,000 lines. E7 holds by Q120 (TEST-24 on 2026-11-24, TEST-25 on 2026-12-05).
+  By Q116 the items added after this record (TRAY-1 to TRAY-4, UPD-1, PWR-3, PWR-4, BUG-22, BUG-49,
+  CI-3) are outside the stop line, and no new feature or design record starts before `0.5.0`.
+  `docs/SECURITY.md` now says that no independent review has been published. Checks that hold:
+  E1, E6, E7. Open: E2 to E5, E8 to E10.
