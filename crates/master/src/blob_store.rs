@@ -20,7 +20,7 @@
 //!   by the hex form of their id only.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -35,6 +35,7 @@ use rusty_grid_core::blob::{
 use rusty_grid_core::blob_transfer::{
     check_chunk_len, BlobReply, BlobRequest, BLOB_CHUNK_BYTES, MAX_MISSING_QUERY,
 };
+use rusty_grid_core::fs_safety::is_link_or_reparse;
 use rusty_grid_core::task::{Bytes, TaskId};
 
 /// Default bound of the blob store: 4 GiB.
@@ -250,10 +251,36 @@ impl BlobStore {
     /// Opens (creating it if needed) the store described by `config`: empties `tmp/`, indexes
     /// `objects/`, and evicts down to the bound if the directory holds more.
     pub fn open(config: &BlobStoreConfig) -> io::Result<Arc<Self>> {
-        let objects = config.dir.join("objects");
-        let tmp = config.dir.join("tmp");
-        if tmp.exists() {
+        let root = strip_trailing_seps_and_curdir(&config.dir);
+        if let Some(meta) = reject_link_or_reparse(&root)? {
+            if !meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("blob store path is not a directory: {}", root.display()),
+                ));
+            }
+        }
+        let objects = root.join("objects");
+        let tmp = root.join("tmp");
+        if let Some(meta) = reject_link_or_reparse(&tmp)? {
+            if !meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("blob store tmp path is not a directory: {}", tmp.display()),
+                ));
+            }
             std::fs::remove_dir_all(&tmp)?;
+        }
+        if let Some(meta) = reject_link_or_reparse(&objects)? {
+            if !meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "blob store objects path is not a directory: {}",
+                        objects.display()
+                    ),
+                ));
+            }
         }
 
         let mut found = Vec::new();
@@ -264,13 +291,23 @@ impl BlobStore {
         };
         for fanout in fanouts {
             let fanout = fanout?;
-            if !fanout.file_type()?.is_dir() {
+            let fanout_path = fanout.path();
+            let fmeta = match std::fs::symlink_metadata(&fanout_path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            if is_link_or_reparse(&fmeta) || !fmeta.is_dir() {
                 continue;
             }
-            for object in std::fs::read_dir(fanout.path())? {
+            for object in std::fs::read_dir(&fanout_path)? {
                 let object = object?;
-                let meta = object.metadata()?;
-                if !meta.is_file() {
+                let meta = match std::fs::symlink_metadata(object.path()) {
+                    Ok(m) => m,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
+                };
+                if is_link_or_reparse(&meta) || !meta.is_file() {
                     continue;
                 }
                 let Some(id) = object
@@ -423,7 +460,7 @@ impl BlobStore {
             .min(BLOB_CHUNK_BYTES as u64) as usize;
         let path = object_path(&self.objects, &id);
         let read = tokio::task::spawn_blocking(move || -> io::Result<Vec<u8>> {
-            let mut file = File::open(&path)?;
+            let mut file = open_regular_nofollow_read(&path)?;
             file.seek(SeekFrom::Start(offset))?;
             let mut buf = vec![0u8; len];
             file.read_exact(&mut buf)?;
@@ -583,7 +620,9 @@ impl BlobStore {
             Some(upload) => upload,
             None => {
                 let tmp = self.tmp.join(format!("{}.{owner}.part", id.to_hex()));
-                match create_private_dir_all(&self.tmp).and_then(|()| File::create(&tmp)) {
+                match create_private_dir_all(&self.tmp)
+                    .and_then(|()| create_private_part_file(&tmp))
+                {
                     Ok(file) => Upload {
                         tmp,
                         file,
@@ -687,9 +726,24 @@ impl BlobStore {
                 return failed(format!("upload of blob {id} was aborted"));
             };
             inner.upload_bytes = inner.upload_bytes.saturating_sub(slot.total());
+            match reject_link_or_reparse(&dest) {
+                Ok(Some(meta)) if !meta.is_file() => {
+                    let _ = std::fs::remove_file(&upload.tmp);
+                    return failed(format!(
+                        "cannot store blob {id}: destination is not a regular file"
+                    ));
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&upload.tmp);
+                    return failed(format!("cannot store blob {id}: {e}"));
+                }
+                Ok(_) => {}
+            }
             if let Err(e) = std::fs::rename(&upload.tmp, &dest) {
                 let _ = std::fs::remove_file(&upload.tmp);
-                if !dest.exists() {
+                let dest_is_regular = std::fs::symlink_metadata(&dest)
+                    .is_ok_and(|m| !is_link_or_reparse(&m) && m.is_file());
+                if !dest_is_regular {
                     return failed(format!("cannot store blob {id}: {e}"));
                 }
             }
@@ -794,10 +848,22 @@ impl BlobStore {
             ));
         }
         let path = object_path(&self.objects, &id);
-        tokio::task::spawn_blocking(move || std::fs::read(path))
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| format!("reading blob {id} failed: {e}"))
+        tokio::task::spawn_blocking(move || -> io::Result<Vec<u8>> {
+            let file = open_regular_nofollow_read(&path)?;
+            let cap = usize::try_from(size.min(limit)).unwrap_or(0);
+            let mut buf = Vec::with_capacity(cap);
+            file.take(limit.saturating_add(1)).read_to_end(&mut buf)?;
+            if (buf.len() as u64) > limit {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("blob on disk exceeds {limit} byte limit"),
+                ));
+            }
+            Ok(buf)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("reading blob {id} failed: {e}"))
     }
 
     /// Drops every upload of connection `owner` that has not completed (the connection ended).
@@ -1110,17 +1176,146 @@ impl Drop for OutputPinGuard {
     }
 }
 
-/// Creates `dir` and its missing parents readable by the owner only (Unix): blobs are the
-/// clients' files.
+#[cfg(windows)]
+const WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+fn strip_trailing_seps_and_curdir(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    let mut has_normal_or_parent = false;
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir if has_normal_or_parent => {}
+            std::path::Component::Normal(_) | std::path::Component::ParentDir => {
+                has_normal_or_parent = true;
+                out.push(comp);
+            }
+            other => out.push(other),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        path.to_path_buf()
+    } else {
+        out
+    }
+}
+
+fn reject_link_or_reparse(path: &Path) -> io::Result<Option<std::fs::Metadata>> {
+    let normalized = strip_trailing_seps_and_curdir(path);
+    match std::fs::symlink_metadata(&normalized) {
+        Ok(meta) => {
+            if is_link_or_reparse(&meta) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing symbolic link or reparse point: {}",
+                        path.display()
+                    ),
+                ));
+            }
+            Ok(Some(meta))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn open_regular_nofollow_read(path: &Path) -> io::Result<File> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if is_link_or_reparse(&meta) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing symbolic link or reparse point: {}",
+                path.display()
+            ),
+        ));
+    }
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("not a regular file: {}", path.display()),
+        ));
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts.open(path)?;
+    let opened_meta = file.metadata()?;
+    if is_link_or_reparse(&opened_meta) || !opened_meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("not a regular file: {}", path.display()),
+        ));
+    }
+    Ok(file)
+}
+
+fn create_private_part_file(path: &Path) -> io::Result<File> {
+    if let Some(meta) = reject_link_or_reparse(path)? {
+        if !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("staging path is not a regular file: {}", path.display()),
+            ));
+        }
+        std::fs::remove_file(path)?;
+    }
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    opts.open(path)
+}
+
+/// Creates `dir` and its missing parents readable by the owner only (Unix/Windows): blobs are the
+/// clients' files. Refuses symbolic links and Windows reparse points.
 fn create_private_dir_all(dir: &Path) -> io::Result<()> {
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
+    let normalized = strip_trailing_seps_and_curdir(dir);
+    if let Some(meta) = reject_link_or_reparse(&normalized)? {
+        if !meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("not a directory: {}", dir.display()),
+            ));
+        }
+        return Ok(());
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&normalized)?;
     }
-    builder.create(dir)
+    #[cfg(windows)]
+    rusty_grid_core::private_file::create_private_dir_all(&normalized)?;
+    #[cfg(not(any(unix, windows)))]
+    std::fs::create_dir_all(&normalized)?;
+    match reject_link_or_reparse(&normalized)? {
+        Some(meta) if meta.is_dir() => Ok(()),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("not a directory: {}", dir.display()),
+        )),
+    }
 }
 
 fn release_pins(inner: &mut Inner, ids: Vec<BlobId>) {
@@ -2427,5 +2622,203 @@ mod tests {
             }
         }
         assert!(!store.contains(&id));
+    }
+
+    #[test]
+    fn bug91_strip_trailing_seps_and_curdir_normalizes_tail() {
+        assert_eq!(
+            strip_trailing_seps_and_curdir(Path::new("blobs/")),
+            PathBuf::from("blobs")
+        );
+        assert_eq!(
+            strip_trailing_seps_and_curdir(Path::new("blobs/.")),
+            PathBuf::from("blobs")
+        );
+        assert_eq!(
+            strip_trailing_seps_and_curdir(Path::new(".")),
+            PathBuf::from(".")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bug91_open_read_and_write_enforce_link_fifo_mode_and_read_bounds() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let secret = outside.join("secret.txt");
+        let secret_bytes = b"outside-secret-payload";
+        std::fs::write(&secret, secret_bytes).unwrap();
+        let secret_id = BlobId::of(secret_bytes);
+
+        // 1. Symlinked store root (including trailing `/`) must be refused.
+        let real_root = tmp.path().join("real_root");
+        std::fs::create_dir(&real_root).unwrap();
+        let link_root = tmp.path().join("link_root");
+        symlink(&real_root, &link_root).unwrap();
+        assert!(
+            BlobStore::open(&BlobStoreConfig::new(&link_root, 1024)).is_err(),
+            "symlinked blob store root must fail closed"
+        );
+        let link_root_slash = PathBuf::from(format!("{}/", link_root.display()));
+        assert!(
+            BlobStore::open(&BlobStoreConfig::new(&link_root_slash, 1024)).is_err(),
+            "symlinked blob store root with trailing / must fail closed"
+        );
+
+        // 2. Symlinked tmp/ must fail closed without deleting the target directory's contents.
+        let root_sym_tmp = tmp.path().join("root_sym_tmp");
+        std::fs::create_dir(&root_sym_tmp).unwrap();
+        symlink(&outside, root_sym_tmp.join("tmp")).unwrap();
+        assert!(
+            BlobStore::open(&BlobStoreConfig::new(&root_sym_tmp, 1024)).is_err(),
+            "symlinked tmp/ dir must fail closed"
+        );
+        assert!(
+            secret.exists(),
+            "symlinked tmp/ refusal must leave outside target untouched"
+        );
+
+        // 3. Symlinked objects/ dir must fail closed.
+        let root_sym_obj = tmp.path().join("root_sym_obj");
+        std::fs::create_dir(&root_sym_obj).unwrap();
+        symlink(&outside, root_sym_obj.join("objects")).unwrap();
+        assert!(
+            BlobStore::open(&BlobStoreConfig::new(&root_sym_obj, 1024)).is_err(),
+            "symlinked objects/ dir must fail closed"
+        );
+
+        // 4. Symlinked object file or fanout directory must not be indexed on open().
+        let root_sym_entry = tmp.path().join("root_sym_entry");
+        let fanout = root_sym_entry
+            .join("objects")
+            .join(&secret_id.to_hex()[..2]);
+        std::fs::create_dir_all(&fanout).unwrap();
+        symlink(&secret, fanout.join(secret_id.to_hex())).unwrap();
+        let store = BlobStore::open(&BlobStoreConfig::new(&root_sym_entry, 4096)).unwrap();
+        assert!(
+            !store.contains(&secret_id),
+            "symlinked blob file must not be indexed by BlobStore::open"
+        );
+
+        // 5. Swapping a stored blob for a symlink or FIFO must fail read_chunk and read_all without hanging.
+        let payload = b"legitimate-blob-data";
+        let id = store.put(payload).await.unwrap();
+        let obj_path = object_path(&store.objects, &id);
+        std::fs::remove_file(&obj_path).unwrap();
+        symlink(&secret, &obj_path).unwrap();
+        assert!(
+            matches!(
+                store
+                    .handle(
+                        store.new_owner(),
+                        BlobRequest::Read {
+                            id,
+                            offset: 0,
+                            max_len: 128,
+                        },
+                    )
+                    .await,
+                BlobReply::Failed { .. }
+            ),
+            "read_chunk must refuse symlinked blob file"
+        );
+        assert!(
+            store.read_all(id, 1024).await.is_err(),
+            "read_all must refuse symlinked blob file"
+        );
+
+        std::fs::remove_file(&obj_path).unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(&obj_path)
+            .status()
+            .expect("mkfifo");
+        assert!(status.success(), "mkfifo must succeed");
+        assert!(
+            matches!(
+                store
+                    .handle(
+                        store.new_owner(),
+                        BlobRequest::Read {
+                            id,
+                            offset: 0,
+                            max_len: 128,
+                        },
+                    )
+                    .await,
+                BlobReply::Failed { .. }
+            ),
+            "read_chunk must refuse FIFO without blocking"
+        );
+        assert!(
+            store.read_all(id, 1024).await.is_err(),
+            "read_all must refuse FIFO without blocking"
+        );
+        std::fs::remove_file(&obj_path).unwrap();
+
+        // 6. read_all must bound the read to `limit` even if the file on disk grew past indexed size.
+        let small = b"small";
+        let small_id = store.put(small).await.unwrap();
+        std::fs::write(object_path(&store.objects, &small_id), vec![b'x'; 256]).unwrap();
+        assert!(
+            store.read_all(small_id, 64).await.is_err(),
+            "read_all must reject blob that grew past limit on disk"
+        );
+
+        // 7. Staging .part file must be 0600, and commit must refuse a pre-planted symlink dest.
+        let staged = b"staged-upload-content";
+        let staged_id = BlobId::of(staged);
+        let owner = store.new_owner();
+        assert!(matches!(
+            store
+                .handle(
+                    owner,
+                    BlobRequest::Write {
+                        id: staged_id,
+                        total_size: staged.len() as u64,
+                        offset: 0,
+                        data: Bytes::copy_from_slice(&staged[..8]),
+                    },
+                )
+                .await,
+            BlobReply::Written {
+                complete: false,
+                ..
+            }
+        ));
+        let part_path = store
+            .tmp
+            .join(format!("{}.{owner}.part", staged_id.to_hex()));
+        let part_mode = std::fs::symlink_metadata(&part_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(part_mode, 0o600, "staging .part file must be mode 0600");
+
+        let staged_dest = object_path(&store.objects, &staged_id);
+        std::fs::create_dir_all(staged_dest.parent().unwrap()).unwrap();
+        symlink(&secret, &staged_dest).unwrap();
+        assert!(
+            matches!(
+                store
+                    .handle(
+                        owner,
+                        BlobRequest::Write {
+                            id: staged_id,
+                            total_size: staged.len() as u64,
+                            offset: 8,
+                            data: Bytes::copy_from_slice(&staged[8..]),
+                        },
+                    )
+                    .await,
+                BlobReply::Failed { .. }
+            ),
+            "commit must refuse symlinked destination path"
+        );
+        assert_eq!(std::fs::read(&secret).unwrap(), secret_bytes);
+        assert!(!store.contains(&staged_id));
     }
 }
