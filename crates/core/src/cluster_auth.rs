@@ -2245,4 +2245,158 @@ mod tests {
             other => panic!("expected AuthFailed(malformed PROOF), got: {other:?}"),
         }
     }
+
+    #[test]
+    fn test131_handshake_read_error_maps_frame_too_large_and_other_protocol_errors() {
+        let too_large = handshake_read_error(ProtocolError::FrameTooLarge {
+            size: PRE_AUTH_MAX_FRAME + 1,
+            max: PRE_AUTH_MAX_FRAME,
+        });
+        assert!(
+            matches!(&too_large, GridError::AuthFailed(m) if m.contains("larger than")),
+            "expected AuthFailed for FrameTooLarge, got: {too_large:?}"
+        );
+
+        let other = handshake_read_error(ProtocolError::Io(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "pipe broke",
+        )));
+        assert!(
+            matches!(&other, GridError::Io(e) if e.kind() == io::ErrorKind::BrokenPipe),
+            "expected GridError::Io passthrough, got: {other:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "Miri: ring detects CPU features in C and assembly")]
+    async fn test131_client_handshake_rejects_oversized_challenge_and_post_proof_failures() {
+        use tokio::io::AsyncWriteExt;
+
+        // 1. Oversized frame instead of CHALLENGE -> AuthFailed via handshake_read_error.
+        {
+            let s = secret(11);
+            let (mut client_io, mut server_io) = tokio::io::duplex(16 * 1024);
+            let srv = tokio::spawn(async move {
+                let mut st = MessageTransport::new(&mut server_io);
+                let _ = st.recv_raw_frame().await.unwrap().unwrap();
+                let oversized_len = (PRE_AUTH_MAX_FRAME as u32) + 1;
+                server_io
+                    .write_all(&oversized_len.to_be_bytes())
+                    .await
+                    .unwrap();
+                server_io.flush().await.unwrap();
+            });
+            let mut ct = MessageTransport::new(&mut client_io);
+            let err = client_handshake(&mut ct, &s).await.unwrap_err();
+            srv.await.unwrap();
+            assert!(
+                matches!(&err, GridError::AuthFailed(m) if m.contains("larger than")),
+                "expected AuthFailed on oversized CHALLENGE, got: {err:?}"
+            );
+        }
+
+        // 2. Server closes stream after receiving PROOF -> AuthFailed.
+        {
+            let s = secret(12);
+            let (mut client, mut server) = pair();
+            let srv_s = s.clone();
+            let srv = tokio::spawn(async move {
+                let hello_raw = server.recv_raw_frame().await.unwrap().unwrap();
+                let (_, body) = split_auth_frame(&hello_raw).unwrap();
+                let client_nonce = &body[1..1 + NONCE_LEN];
+                let server_nonce = [0x22u8; NONCE_LEN];
+                let mac = srv_s.mac(&[LABEL_SERVER, client_nonce, &server_nonce]);
+                server
+                    .send_raw_frame(auth_frame(KIND_CHALLENGE, &[&server_nonce, &mac]))
+                    .await
+                    .unwrap();
+                let _ = server.recv_raw_frame().await.unwrap().unwrap();
+                drop(server);
+            });
+            let err = client_handshake(&mut client, &s).await.unwrap_err();
+            srv.await.unwrap();
+            assert!(
+                matches!(&err, GridError::AuthFailed(m) if m.contains("closed")),
+                "expected AuthFailed on post-proof EOF, got: {err:?}"
+            );
+        }
+
+        // 3. Server sends unexpected frame kind (KIND_CHALLENGE) after PROOF -> AuthFailed.
+        {
+            let s = secret(13);
+            let (mut client, mut server) = pair();
+            let srv_s = s.clone();
+            let srv = tokio::spawn(async move {
+                let hello_raw = server.recv_raw_frame().await.unwrap().unwrap();
+                let (_, body) = split_auth_frame(&hello_raw).unwrap();
+                let client_nonce = &body[1..1 + NONCE_LEN];
+                let server_nonce = [0x33u8; NONCE_LEN];
+                let mac = srv_s.mac(&[LABEL_SERVER, client_nonce, &server_nonce]);
+                server
+                    .send_raw_frame(auth_frame(KIND_CHALLENGE, &[&server_nonce, &mac]))
+                    .await
+                    .unwrap();
+                let _ = server.recv_raw_frame().await.unwrap().unwrap();
+                server
+                    .send_raw_frame(auth_frame(KIND_CHALLENGE, &[b"bogus"]))
+                    .await
+                    .unwrap();
+            });
+            let err = client_handshake(&mut client, &s).await.unwrap_err();
+            srv.await.unwrap();
+            assert!(
+                matches!(&err, GridError::AuthFailed(m) if m.contains("unexpected")),
+                "expected AuthFailed on unexpected post-proof kind, got: {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "Miri: ring detects CPU features in C and assembly")]
+    async fn test131_server_handshake_from_hello_rejects_oversized_proof_frame() {
+        use tokio::io::AsyncWriteExt;
+
+        let s = secret(14);
+        let (mut client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let mut server = MessageTransport::new(server_io);
+        let srv_s = s.clone();
+        let hello_frame = hello(AUTH_VERSION, &[0x44u8; NONCE_LEN]);
+        let srv = tokio::spawn(async move {
+            server_handshake_from_hello(&mut server, &hello_frame, &srv_s).await
+        });
+
+        let mut ct = MessageTransport::new(&mut client_io);
+        let challenge = ct.recv_raw_frame().await.unwrap().unwrap();
+        assert_eq!(split_auth_frame(&challenge).unwrap().0, KIND_CHALLENGE);
+        drop(ct);
+
+        let oversized_len = (PRE_AUTH_MAX_FRAME as u32) + 8;
+        client_io
+            .write_all(&oversized_len.to_be_bytes())
+            .await
+            .unwrap();
+        client_io.flush().await.unwrap();
+
+        let mut ct2 = MessageTransport::new(client_io);
+        let _ = expect_reject(&mut ct2).await;
+
+        let err = srv.await.unwrap().unwrap_err();
+        assert!(
+            matches!(&err, GridError::AuthFailed(m) if m.contains("pre-authentication limit")),
+            "expected AuthFailed(too large) for oversized PROOF, got: {err:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test131_unix_load_file_accepts_loose_mode_secret_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("loose.secret");
+        let s = secret(15);
+        s.save_file(&path, true).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let loaded = ClusterSecret::load_file(&path).unwrap();
+        assert_eq!(loaded.to_hex(), s.to_hex());
+    }
 }
