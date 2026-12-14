@@ -1,7 +1,7 @@
 # 0056: Frontier program (bets after the core)
 
-Status: Draft (research and plan; builds nothing; decisions Q19 to Q26 and Q30 are open)
-Created: 2026-11-10    Updated: 2026-11-17
+Status: Draft (research and plan; builds nothing; Q19 decided and Q22 closed as superseded on 2026-12-12; decisions Q20, Q21, Q23 to Q26, and Q30 remain open)
+Created: 2026-11-10    Updated: 2026-12-13
 
 ## Summary
 

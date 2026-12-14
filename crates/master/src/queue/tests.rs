@@ -2791,3 +2791,140 @@ async fn test_exit_130_cancel_and_fail_unsendable_and_evacuate_speculative_paths
         .await
         .is_empty());
 }
+
+#[tokio::test]
+async fn test128_get_result_or_status_covers_missing_in_flight_hot_and_cold_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, rec) = crate::store::TaskStore::open(dir.path()).unwrap();
+    let queue = TaskQueue::new();
+    queue
+        .attach_store_and_replay(store, rec, Duration::ZERO)
+        .await
+        .unwrap();
+    queue.set_hot_terminal_limits(1, 256).await;
+
+    // 1. Unknown task returns None.
+    assert!(queue.get_result_or_status(&TaskId::new()).await.is_none());
+
+    let make_simple_task = || {
+        Task::new(
+            TaskSpec::command("echo", vec!["ok".into()]),
+            TaskRequirements::generic(1, 64),
+        )
+    };
+    let worker_id = Uuid::new_v4();
+    // 2. Queued & running task returns non-terminal Status with no exit code.
+    let t1 = make_simple_task();
+    let tid1 = queue.submit(t1).await.unwrap();
+    match queue.get_result_or_status(&tid1).await {
+        Some(TaskResultOrStatus::Status(detail)) => {
+            assert_eq!(detail.info.state, TaskState::Queued);
+            assert!(detail.result_exit_code.is_none());
+        }
+        other => panic!("expected queued status, got {other:?}"),
+    }
+    let _ = queue.pop_and_schedule(worker_id, |_| true).await;
+    queue.mark_running(&tid1, worker_id).await.unwrap();
+    match queue.get_result_or_status(&tid1).await {
+        Some(TaskResultOrStatus::Status(detail)) => {
+            assert_eq!(detail.info.state, TaskState::Running);
+            assert!(detail.result_exit_code.is_none());
+        }
+        other => panic!("expected running status, got {other:?}"),
+    }
+
+    // 3. Hot terminal task returns Completed with the exact TaskResult.
+    let res1 = TaskResult::success(worker_id, tid1, "hot-payload", 5, false);
+    queue.record_result(res1).await.unwrap();
+    match queue.get_result_or_status(&tid1).await {
+        Some(TaskResultOrStatus::Completed(res)) => {
+            assert_eq!(res.task_id, tid1);
+            assert_eq!(res.stdout_str(), "hot-payload");
+        }
+        other => panic!("expected hot completed result, got {other:?}"),
+    }
+
+    // 4. Push tid1 into cold storage by completing two more tasks (hot limit = 1),
+    //    and confirm get_result_or_status still returns Completed from cold storage.
+    for tag in ["spill-a", "spill-b"] {
+        let tid = queue.submit(make_simple_task()).await.unwrap();
+        let _ = queue.pop_and_schedule(worker_id, |_| true).await;
+        queue.mark_running(&tid, worker_id).await.unwrap();
+        let big = format!("{tag}-{}", "x".repeat(300));
+        queue
+            .record_result(TaskResult::success(worker_id, tid, big, 3, false))
+            .await
+            .unwrap();
+    }
+    match queue.get_result_or_status(&tid1).await {
+        Some(TaskResultOrStatus::Completed(res)) => {
+            assert_eq!(res.task_id, tid1);
+            assert_eq!(res.stdout_str(), "hot-payload");
+        }
+        other => panic!("expected cold completed result for tid1, got {other:?}"),
+    }
+
+    queue.close_and_compact_store().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test128_get_result_or_status_never_returns_terminal_status_without_result_under_race() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let queue = Arc::new(TaskQueue::new());
+    let worker_id = Uuid::new_v4();
+
+    for round in 0..200u32 {
+        let tid = queue
+            .submit(Task::new(
+                TaskSpec::command("echo", vec!["ok".into()]),
+                TaskRequirements::generic(1, 64),
+            ))
+            .await
+            .unwrap();
+        let _ = queue.pop_and_schedule(worker_id, |_| true).await;
+        queue.mark_running(&tid, worker_id).await.unwrap();
+
+        let done = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for _ in 0..3 {
+            let q = Arc::clone(&queue);
+            let d = Arc::clone(&done);
+            readers.push(tokio::spawn(async move {
+                loop {
+                    match q.get_result_or_status(&tid).await {
+                        Some(TaskResultOrStatus::Completed(res)) => {
+                            assert_eq!(res.task_id, tid);
+                            assert_eq!(res.exit_code, 0);
+                            break;
+                        }
+                        Some(TaskResultOrStatus::Status(detail)) => {
+                            assert!(
+                                !detail.info.state.is_terminal()
+                                    && detail.result_exit_code.is_none(),
+                                "round {round}: GetTaskResult observed terminal status {:?} (exit {:?}) without TaskResult",
+                                detail.info.state,
+                                detail.result_exit_code
+                            );
+                        }
+                        None => panic!("round {round}: task {tid} vanished mid-flight"),
+                    }
+                    if d.load(Ordering::Acquire) {
+                        tokio::task::yield_now().await;
+                    }
+                }
+            }));
+        }
+
+        tokio::task::yield_now().await;
+        queue
+            .record_result(TaskResult::success(worker_id, tid, "ok", 1, false))
+            .await
+            .unwrap();
+        done.store(true, Ordering::Release);
+
+        for r in readers {
+            r.await.unwrap();
+        }
+    }
+}
