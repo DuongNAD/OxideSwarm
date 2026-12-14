@@ -420,6 +420,112 @@ async fn test_p2p_master_key_is_created_private_and_a_loose_one_is_tightened() {
     assert_eq!(mode_of(&path), 0o600);
 }
 
+#[cfg(feature = "p2p")]
+#[tokio::test]
+async fn bug120_resolve_p2p_secret_key_refuses_directory_oversized_and_trailing_sep() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Existing directory at key path must be refused.
+    let sub_dir = dir.path().join("key_dir");
+    std::fs::create_dir(&sub_dir).unwrap();
+    assert!(
+        resolve_p2p_secret_key(Some(&sub_dir)).await.is_err(),
+        "directory at --p2p-key-file must be refused"
+    );
+
+    // 2. Oversized key file (> 4096 bytes) must fail closed on size bound before parsing.
+    let huge = dir.path().join("huge.key");
+    std::fs::write(&huge, vec![b'A'; 8192]).unwrap();
+    let err = resolve_p2p_secret_key(Some(&huge)).await.unwrap_err();
+    let msg = err.to_string().to_ascii_lowercase();
+    assert!(
+        msg.contains("limit")
+            || msg.contains("large")
+            || msg.contains("size")
+            || msg.contains("exceeds"),
+        "expected bounded-size rejection for oversized key file, got: {msg}"
+    );
+
+    // 3. Trailing path separator on key path must be refused.
+    let trailing = std::path::PathBuf::from(format!("{}/", dir.path().join("trail.key").display()));
+    assert!(
+        resolve_p2p_secret_key(Some(&trailing)).await.is_err(),
+        "trailing separator on --p2p-key-file must be refused"
+    );
+}
+
+#[cfg(all(feature = "p2p", unix))]
+#[tokio::test]
+async fn bug120_unix_resolve_p2p_secret_key_refuses_symlink_fifo_and_symlink_parent() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Symlink to an existing 0o644 key file must be refused WITHOUT tightening target mode.
+    let real_key = dir.path().join("real.key");
+    let valid_key = iroh::SecretKey::generate();
+    std::fs::write(&real_key, valid_key.to_bytes()).unwrap();
+    std::fs::set_permissions(&real_key, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let sym_key = dir.path().join("sym.key");
+    symlink(&real_key, &sym_key).unwrap();
+    assert!(
+        resolve_p2p_secret_key(Some(&sym_key)).await.is_err(),
+        "symlink at --p2p-key-file must be refused"
+    );
+    let real_mode = std::fs::metadata(&real_key).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        real_mode, 0o644,
+        "refusing a symlink key must not chmod its target file"
+    );
+
+    // 2. Dangling symlink must be refused without creating the target.
+    let dangling_target = dir.path().join("never_created.key");
+    let dangling_link = dir.path().join("dangling.key");
+    symlink(&dangling_target, &dangling_link).unwrap();
+    assert!(
+        resolve_p2p_secret_key(Some(&dangling_link)).await.is_err(),
+        "dangling symlink at --p2p-key-file must be refused"
+    );
+    assert!(
+        !dangling_target.exists(),
+        "dangling symlink target must not be created"
+    );
+
+    // 3. Named pipe (FIFO) at key path must fail closed immediately without blocking open().
+    let fifo = dir.path().join("key.fifo");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("mkfifo should run on Unix");
+    assert!(status.success(), "mkfifo failed");
+    let fifo_res =
+        tokio::time::timeout(Duration::from_secs(2), resolve_p2p_secret_key(Some(&fifo))).await;
+    assert!(
+        fifo_res.is_ok(),
+        "FIFO at --p2p-key-file must not block open()"
+    );
+    assert!(
+        fifo_res.unwrap().is_err(),
+        "FIFO at --p2p-key-file must be refused"
+    );
+
+    // 4. Symlinked parent directory must be refused when creating a new key file.
+    let outside_dir = dir.path().join("outside");
+    std::fs::create_dir(&outside_dir).unwrap();
+    let link_parent = dir.path().join("link_parent");
+    symlink(&outside_dir, &link_parent).unwrap();
+    let nested_key = link_parent.join("nested").join("master.key");
+    assert!(
+        resolve_p2p_secret_key(Some(&nested_key)).await.is_err(),
+        "creating key inside symlinked ancestor directory must be refused"
+    );
+    assert!(
+        !outside_dir.join("nested").exists(),
+        "symlinked parent target must remain untouched"
+    );
+}
+
 #[test]
 fn test_dashboard_defaults_to_loopback() {
     let config = ServerConfig::default();
