@@ -19,6 +19,12 @@ fn rel_path_within_cwd(cwd: &Path, canon_cwd: &Path, path: &Path) -> Option<Path
         return Some(rel.to_path_buf());
     }
     for anc in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        let Ok(meta) = std::fs::symlink_metadata(anc) else {
+            continue;
+        };
+        if is_link_or_reparse(&meta) {
+            continue;
+        }
         if let Ok(canon_anc) = std::fs::canonicalize(anc) {
             if canon_anc == *canon_cwd {
                 return path.strip_prefix(anc).ok().map(Path::to_path_buf);
@@ -36,9 +42,17 @@ pub(crate) fn confine_mcp_path(
     field: &str,
     expect_dir: bool,
 ) -> Result<PathBuf, String> {
+    if raw.contains('\0') {
+        return Err(format!("Property '{field}' must not contain NUL bytes"));
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(format!("Property '{field}' cannot be empty"));
+    }
+    if !expect_dir && (trimmed.ends_with('/') || (cfg!(windows) && trimmed.ends_with('\\'))) {
+        return Err(format!(
+            "Property '{field}' ('{trimmed}') must name a file, not end with a path separator"
+        ));
     }
     let candidate = Path::new(trimmed);
     if candidate
@@ -114,25 +128,54 @@ pub(super) async fn tool_plan_snapshot(args: &Value) -> ToolCallResult {
             return ToolCallResult::error(format!("cannot determine working directory: {e}"));
         }
     };
-    tool_plan_snapshot_in_dir(&cwd, args)
+    let args_owned = args.clone();
+    match tokio::task::spawn_blocking(move || tool_plan_snapshot_in_dir(&cwd, &args_owned)).await {
+        Ok(res) => res,
+        Err(e) => ToolCallResult::error(format!("plan_snapshot task failed: {e}")),
+    }
 }
 
 pub(crate) fn tool_plan_snapshot_in_dir(cwd: &Path, args: &Value) -> ToolCallResult {
-    let repo_dir = match args.get("repo_dir").and_then(Value::as_str) {
+    let Some(obj) = args.as_object() else {
+        return ToolCallResult::error("Tool 'arguments' must be a JSON object");
+    };
+    let repo_dir_opt = match super::check_opt_str(obj, "repo_dir") {
+        Ok(v) => v,
+        Err(e) => return ToolCallResult::error(e),
+    };
+    let plan_path_opt = match super::check_opt_str(obj, "plan_path") {
+        Ok(v) => v,
+        Err(e) => return ToolCallResult::error(e),
+    };
+    let base_override = match super::check_opt_str(obj, "base") {
+        Ok(Some(base)) => {
+            if base.trim().is_empty()
+                || base.starts_with('-')
+                || base.chars().any(|c| c.is_whitespace() || c.is_control())
+            {
+                return ToolCallResult::error(format!(
+                    "Property 'base' ('{base}') must be a non-empty git ref without leading '-' or whitespace"
+                ));
+            }
+            Some(base)
+        }
+        Ok(None) => None,
+        Err(e) => return ToolCallResult::error(e),
+    };
+    let repo_dir = match repo_dir_opt {
         Some(raw) => match confine_mcp_path(cwd, raw, "repo_dir", true) {
             Ok(p) => p,
             Err(e) => return ToolCallResult::error(e),
         },
         None => cwd.to_path_buf(),
     };
-    let plan_path = match args.get("plan_path").and_then(Value::as_str) {
+    let plan_path = match plan_path_opt {
         Some(raw) => match confine_mcp_path(&repo_dir, raw, "plan_path", false) {
             Ok(p) => Some(p),
             Err(e) => return ToolCallResult::error(e),
         },
         None => None,
     };
-    let base_override = args.get("base").and_then(Value::as_str);
 
     match crate::plan::build_snapshot(&repo_dir, plan_path.as_deref(), base_override, Utc::now()) {
         Ok(snapshot) => match serde_json::to_value(&snapshot) {
@@ -226,5 +269,95 @@ mod tests {
             err_file.contains("symbolic link") || err_file.contains("reparse"),
             "unexpected file junction error: {err_file}"
         );
+    }
+
+    #[test]
+    fn bug153_tool_plan_snapshot_in_dir_validates_types_and_rejects_unsafe_base() {
+        let outer = tempfile::tempdir().unwrap();
+        let cwd = outer.path().join("repo");
+        std::fs::create_dir_all(cwd.join(".oxideswarm")).unwrap();
+        std::fs::write(
+            cwd.join(".oxideswarm/plan.toml"),
+            "[project]\nbase = \"master\"\n\n[[task]]\nid = \"T-1\"\ntitle = \"One\"\nstatus = \"open\"\n",
+        )
+        .unwrap();
+
+        for non_obj in [json!([]), json!("bad"), json!(42)] {
+            let res = tool_plan_snapshot_in_dir(&cwd, &non_obj);
+            assert!(res.is_error, "non-object {non_obj} must fail");
+            let ToolContent::Text { text } = &res.content[0];
+            assert!(text.contains("object"), "unexpected error: {text}");
+        }
+
+        for bad_type in [
+            json!({"repo_dir": 123}),
+            json!({"plan_path": true}),
+            json!({"base": 42}),
+        ] {
+            let res = tool_plan_snapshot_in_dir(&cwd, &bad_type);
+            assert!(res.is_error, "wrong-typed {bad_type} must fail");
+            let ToolContent::Text { text } = &res.content[0];
+            assert!(text.contains("string"), "unexpected error: {text}");
+        }
+
+        for bad_base in [
+            "",
+            "   ",
+            "--upload-pack=evil",
+            "-x",
+            "main branch",
+            "main\nfoo",
+        ] {
+            let res = tool_plan_snapshot_in_dir(&cwd, &json!({"base": bad_base}));
+            assert!(res.is_error, "unsafe base {bad_base:?} must fail");
+            let ToolContent::Text { text } = &res.content[0];
+            assert!(text.contains("base"), "unexpected error: {text}");
+        }
+    }
+
+    #[test]
+    fn bug153_confine_mcp_path_rejects_trailing_sep_on_file_nul_and_external_link_to_cwd() {
+        let outer = tempfile::tempdir().unwrap();
+        let cwd = outer.path().join("repo");
+        std::fs::create_dir_all(cwd.join(".oxideswarm")).unwrap();
+        std::fs::write(cwd.join(".oxideswarm/plan.toml"), "[project]\n").unwrap();
+
+        assert!(
+            confine_mcp_path(&cwd, ".oxideswarm/plan.toml/", "plan_path", false).is_err(),
+            "trailing '/' must be refused when expect_dir is false"
+        );
+        #[cfg(windows)]
+        assert!(
+            confine_mcp_path(&cwd, ".oxideswarm\\plan.toml\\", "plan_path", false).is_err(),
+            "trailing '\\\\' must be refused when expect_dir is false"
+        );
+        assert!(
+            confine_mcp_path(&cwd, ".oxideswarm/plan.toml\0", "plan_path", false).is_err(),
+            "NUL byte must be refused"
+        );
+
+        // External link/junction pointing to cwd must not bypass link checks via ancestors().
+        let ext_link = outer.path().join("ext_link_to_cwd");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&cwd, &ext_link).expect("create symlink");
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&ext_link)
+                .arg(&cwd)
+                .status()
+                .expect("spawn mklink /J");
+            assert!(status.success(), "mklink /J failed");
+        }
+        let via_ext = ext_link.join(".oxideswarm").join("plan.toml");
+        assert!(
+            confine_mcp_path(&cwd, &via_ext.to_string_lossy(), "plan_path", false).is_err(),
+            "path traversing external symlink/junction to cwd must be refused"
+        );
+
+        // Sanity: valid file and valid dir (with trailing slash) still succeed.
+        assert!(confine_mcp_path(&cwd, ".oxideswarm/plan.toml", "plan_path", false).is_ok());
+        assert!(confine_mcp_path(&cwd, ".oxideswarm/", "repo_dir", true).is_ok());
     }
 }
