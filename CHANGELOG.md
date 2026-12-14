@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Fuzzing (`E4` / `MA4`): added all six remaining network-facing libFuzzer targets (`discovery_rendezvous`, `agent_mesh_envelope`, `update_manifest_and_sums`, `peer_frames_and_extensions`, `pair_exchange`, `dashboard_json`; 107 seeds, 129 regressions, 25,446,349 combined 30-min `nightly-2026-11-10` ASan executions, 0 crashes), closing both original `fuzz/README.md` open targets (`pair.rs` SPAKE2 and `v3_server_confirm_first_record` `ENROLL`) and wiring all 13 targets into the CI `fuzz` matrix.
 
 ### Fixed
+- `scripts/agent_bridge.py` relay sender safety (`BUG-122`): `send` now refuses `--agent-id owner` / `--agent-id agent-owner` (including case variants and `OXIDESWARM_AGENT_ID=owner|agent-owner`) with exit code `2` and zero files written, and `inbox`, `peek`, and `watch` (both normal and `--hook` modes) mark any message whose pre-`---` `From:`/`Reported By:` header or `MSG_*_from_<slug>_` filename is not one of the known agent IDs (`agent-mac-ag`, `agent-win`, `agent-win-2`, `coordinator`) as `UNVERIFIED SENDER`.
 - Launcher test port allocation (`tests/test_launcher_scripts.py`, `TEST-118`): added `free_ports(count)` to hold loopback probe sockets open simultaneously and replaced all six paired cluster/dashboard `free_port()` calls so the OS kernel cannot hand out the same ephemeral port for both cluster and dashboard listeners.
 
 ## [0.4.10] - 2026-12-14
