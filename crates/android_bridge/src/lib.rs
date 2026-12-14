@@ -1127,7 +1127,7 @@ mod tests {
         let link_dir = temp.path().join("link");
         std::os::unix::fs::symlink(&real_dir, &link_dir).expect("symlink base dir");
 
-        let linked_sandbox = SandboxConfig::with_base_dir(link_dir);
+        let linked_sandbox = SandboxConfig::new(link_dir);
         assert!(
             check_sandbox_usable(&linked_sandbox).is_err(),
             "check_sandbox_usable must refuse symlinked base_dir"
@@ -1138,7 +1138,7 @@ mod tests {
         let pid_link = real_dir.join(format!(".write_probe_{}", std::process::id()));
         std::os::unix::fs::symlink(&outside, &pid_link).expect("symlink predictable probe");
 
-        let valid_sandbox = SandboxConfig::with_base_dir(real_dir);
+        let valid_sandbox = SandboxConfig::new(real_dir);
         check_sandbox_usable(&valid_sandbox).expect("valid dir succeeds");
         assert_eq!(
             std::fs::read(&outside).expect("outside sentinel intact"),
