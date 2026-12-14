@@ -278,21 +278,15 @@ impl SandboxConfig {
     /// `<base_dir>/cache/blobs` untouched.
     pub async fn ensure_usable(&self) -> Result<(), SandboxError> {
         self.ensure_private_root().await?;
-        let unusable = |source: std::io::Error| SandboxError::BaseDirUnusable {
-            path: self.base_dir.clone(),
-            source,
-        };
-        #[cfg(not(windows))]
-        tokio::fs::create_dir_all(&self.base_dir)
+        let base_dir = self.base_dir.clone();
+        tokio::task::spawn_blocking(move || ensure_base_dir_usable_sync(&base_dir))
             .await
-            .map_err(unusable)?;
-        let probe = self.base_dir.join(format!(
-            ".write_probe_{}_{}",
-            std::process::id(),
-            TaskId::new()
-        ));
-        tokio::fs::write(&probe, b"probe").await.map_err(unusable)?;
-        let _ = tokio::fs::remove_file(&probe).await;
+            .unwrap_or_else(|e| {
+                Err(SandboxError::BaseDirUnusable {
+                    path: self.base_dir.clone(),
+                    source: std::io::Error::other(e.to_string()),
+                })
+            })?;
         self.remove_legacy_staging_cache().await;
         if !self.keep_sandboxes {
             self.sweep_leftover_sandboxes().await;
@@ -393,7 +387,88 @@ impl SandboxConfig {
     }
 }
 
+fn normalize_lstat_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        if matches!(comp, std::path::Component::CurDir) && !out.as_os_str().is_empty() {
+            continue;
+        }
+        out.push(comp);
+    }
+    if out.as_os_str().is_empty() {
+        path.to_path_buf()
+    } else {
+        out
+    }
+}
+
+fn ensure_base_dir_usable_sync(base_dir: &Path) -> Result<(), SandboxError> {
+    use std::io::Write as _;
+    let unusable = |source: std::io::Error| SandboxError::BaseDirUnusable {
+        path: base_dir.to_path_buf(),
+        source,
+    };
+    let normalized = normalize_lstat_path(base_dir);
+    match std::fs::symlink_metadata(&normalized) {
+        Ok(meta) => {
+            if rusty_grid_core::fs_safety::is_link_or_reparse(&meta) {
+                return Err(SandboxError::BaseDirUnsafe {
+                    path: base_dir.to_path_buf(),
+                    reason: "it is a symbolic link or reparse point".to_string(),
+                    remedy: "Point --sandbox-base-dir at a real directory, not a symbolic link or junction"
+                        .to_string(),
+                });
+            }
+            if !meta.is_dir() {
+                return Err(unusable(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "sandbox base path exists and is not a directory",
+                )));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(not(windows))]
+            std::fs::create_dir_all(&normalized).map_err(unusable)?;
+            let meta = std::fs::symlink_metadata(&normalized).map_err(unusable)?;
+            if rusty_grid_core::fs_safety::is_link_or_reparse(&meta) {
+                return Err(SandboxError::BaseDirUnsafe {
+                    path: base_dir.to_path_buf(),
+                    reason: "it is a symbolic link or reparse point".to_string(),
+                    remedy: "Point --sandbox-base-dir at a real directory, not a symbolic link or junction"
+                        .to_string(),
+                });
+            }
+            if !meta.is_dir() {
+                return Err(unusable(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "sandbox base path is not a directory",
+                )));
+            }
+        }
+        Err(e) => return Err(unusable(e)),
+    }
+
+    let probe = normalized.join(format!(
+        ".write_probe_{}_{}",
+        std::process::id(),
+        TaskId::new()
+    ));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let write_res = opts.open(&probe).and_then(|mut f| f.write_all(b"probe"));
+    let _ = std::fs::remove_file(&probe);
+    write_res.map_err(unusable)?;
+    Ok(())
+}
+
 fn remove_legacy_staging_cache_sync(base_dir: &Path) {
+    let base_dir_norm = normalize_lstat_path(base_dir);
+    let base_dir = base_dir_norm.as_path();
     match std::fs::symlink_metadata(base_dir) {
         Ok(meta) if is_real_owned_dir(base_dir, &meta) => {}
         Ok(meta) => {
@@ -477,6 +552,8 @@ fn remove_legacy_staging_cache_sync(base_dir: &Path) {
 }
 
 fn sweep_leftover_sandboxes_sync(base_dir: &Path) {
+    let base_dir_norm = normalize_lstat_path(base_dir);
+    let base_dir = base_dir_norm.as_path();
     match std::fs::symlink_metadata(base_dir) {
         Ok(meta) if is_real_owned_dir(base_dir, &meta) => {}
         Ok(meta) => {
@@ -772,7 +849,8 @@ fn ensure_private_dir_inner(root: &Path, emit_warnings: bool) -> Result<(), Sand
         };
         let euid = current_euid();
 
-        if let Some(parent) = root.parent() {
+        let root_norm = normalize_lstat_path(root);
+        if let Some(parent) = root_norm.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).map_err(unusable)?;
             let meta = std::fs::metadata(parent).map_err(unusable)?;
             if let Some(reason) = parent_refusal(&meta, euid) {
@@ -785,12 +863,12 @@ fn ensure_private_dir_inner(root: &Path, emit_warnings: bool) -> Result<(), Sand
                 });
             }
         }
-        match std::fs::DirBuilder::new().mode(0o700).create(root) {
+        match std::fs::DirBuilder::new().mode(0o700).create(&root_norm) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(unusable(e)),
         }
-        let meta = std::fs::symlink_metadata(root).map_err(unusable)?;
+        let meta = std::fs::symlink_metadata(&root_norm).map_err(unusable)?;
         match root_refusal(&meta, euid) {
             Some(reason) => Err(SandboxError::BaseDirUnsafe {
                 path: root.to_path_buf(),
@@ -1703,7 +1781,8 @@ fn open_and_try_lock_task_with(
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     #[cfg(windows)]
     {
@@ -4392,5 +4471,106 @@ mod windows_private_dir_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod bug104_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bug104_sandbox_base_dir_and_sweep_refuse_symlinks_and_trailing_sep_links() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let outside = tmp.path().join("outside_target");
+        let legacy_objects = outside.join("cache").join("objects");
+        std::fs::create_dir_all(&legacy_objects).expect("create legacy objects");
+        let legacy_sentinel = legacy_objects.join("keep.txt");
+        std::fs::write(&legacy_sentinel, b"keep-legacy").expect("write legacy sentinel");
+
+        let leftover_id = TaskId::new();
+        let leftover_dir = outside.join(leftover_id.to_string());
+        std::fs::create_dir_all(&leftover_dir).expect("create leftover uuid dir");
+        let leftover_sentinel = leftover_dir.join("keep.txt");
+        std::fs::write(&leftover_sentinel, b"keep-leftover").expect("write leftover sentinel");
+
+        let link_dir = tmp.path().join("base_link");
+        std::os::unix::fs::symlink(&outside, &link_dir).expect("symlink base_dir");
+        let link_trailing = PathBuf::from(format!("{}/", link_dir.display()));
+
+        // 1. ensure_usable must refuse symlink and trailing-sep symlink base_dir.
+        assert!(
+            SandboxConfig::new(&link_dir).ensure_usable().await.is_err(),
+            "ensure_usable must refuse symlinked base_dir"
+        );
+        assert!(
+            SandboxConfig::new(&link_trailing)
+                .ensure_usable()
+                .await
+                .is_err(),
+            "ensure_usable must refuse trailing-separator symlinked base_dir"
+        );
+
+        // 2. Legacy staging cache cleanup and leftover sweep must NOT follow a trailing-sep symlink
+        //    to delete directories inside the symlink target.
+        remove_legacy_staging_cache_sync(&link_trailing);
+        assert!(
+            legacy_sentinel.exists(),
+            "remove_legacy_staging_cache_sync deleted outside legacy directory through trailing-sep symlink"
+        );
+        sweep_leftover_sandboxes_sync(&link_trailing);
+        assert!(
+            leftover_sentinel.exists(),
+            "sweep_leftover_sandboxes_sync deleted outside uuid directory through trailing-sep symlink"
+        );
+
+        // 3. ensure_private_dir must refuse trailing-sep symlink root.
+        assert!(
+            ensure_private_dir(&link_trailing).is_err(),
+            "ensure_private_dir must refuse trailing-separator symlink root"
+        );
+
+        // 4. Genuine real directory still succeeds cleanly.
+        let real_base = tmp.path().join("real_base");
+        SandboxConfig::new(&real_base)
+            .ensure_usable()
+            .await
+            .expect("real sandbox base dir should be usable");
+        assert!(real_base.is_dir());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn bug104_windows_junction_base_dir_and_trailing_sep_refused() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let outside = tmp.path().join("outside_target");
+        let legacy_objects = outside.join("cache").join("objects");
+        std::fs::create_dir_all(&legacy_objects).expect("create legacy objects");
+        let legacy_sentinel = legacy_objects.join("keep.txt");
+        std::fs::write(&legacy_sentinel, b"keep-legacy").expect("write legacy sentinel");
+
+        let junc = tmp.path().join("base_junction");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junc)
+            .arg(&outside)
+            .status()
+            .expect("invoke mklink /J");
+        assert!(status.success(), "mklink /J failed: {status:?}");
+
+        let junc_trailing = PathBuf::from(format!("{}\\", junc.display()));
+        assert!(
+            ensure_base_dir_usable_sync(&junc).is_err(),
+            "ensure_base_dir_usable_sync must refuse NTFS junction base_dir"
+        );
+        assert!(
+            ensure_base_dir_usable_sync(&junc_trailing).is_err(),
+            "ensure_base_dir_usable_sync must refuse trailing-sep NTFS junction base_dir"
+        );
+        remove_legacy_staging_cache_sync(&junc_trailing);
+        assert!(
+            legacy_sentinel.exists(),
+            "remove_legacy_staging_cache_sync deleted outside legacy dir via trailing-sep junction"
+        );
     }
 }

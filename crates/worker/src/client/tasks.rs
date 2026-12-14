@@ -1432,15 +1432,69 @@ impl WorkerClient {
     /// Removes (or, with `keep_sandboxes`, moves aside) a `<task id>` sandbox directory that no
     /// run of this worker owns. Called only after any earlier run of the id has been awaited.
     pub(super) async fn reclaim_stale_sandbox(&self, task_id: TaskId) {
-        let path = self.sandbox_base_dir.join(task_id.to_string());
-        if !tokio::fs::try_exists(&path).await.unwrap_or(false) {
-            return;
+        let base_dir = normalize_lstat_path(&self.sandbox_base_dir);
+        match tokio::fs::symlink_metadata(&base_dir).await {
+            Ok(meta) if is_real_owned_dir(&meta) => {}
+            Ok(_) => {
+                warn!(
+                    task_id = %task_id,
+                    path = %base_dir.display(),
+                    "Skipping stale sandbox reclaim: sandbox base is a link, reparse point, or not a real directory owned by the current user"
+                );
+                return;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => {
+                warn!(
+                    task_id = %task_id,
+                    path = %base_dir.display(),
+                    error = %e,
+                    "Skipping stale sandbox reclaim: could not inspect sandbox base"
+                );
+                return;
+            }
         }
+
+        let path = base_dir.join(task_id.to_string());
+        match tokio::fs::symlink_metadata(&path).await {
+            Ok(meta) if is_real_owned_dir(&meta) => {}
+            Ok(_) => {
+                warn!(
+                    task_id = %task_id,
+                    path = %path.display(),
+                    "Skipping stale sandbox reclaim: task path is a link, reparse point, or not a real directory owned by the current user"
+                );
+                return;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => {
+                warn!(
+                    task_id = %task_id,
+                    path = %path.display(),
+                    error = %e,
+                    "Skipping stale sandbox reclaim: could not inspect leftover sandbox"
+                );
+                return;
+            }
+        }
+
         if self.config.keep_sandboxes {
-            let aside = self.sandbox_base_dir.join(format!(
-                "{task_id}.stale-{}",
-                chrono::Utc::now().timestamp_millis()
+            let aside = base_dir.join(format!(
+                "{task_id}.stale-{}-{}",
+                chrono::Utc::now().timestamp_millis(),
+                uuid::Uuid::new_v4()
             ));
+            match tokio::fs::symlink_metadata(&aside).await {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                _ => {
+                    warn!(
+                        task_id = %task_id,
+                        path = %aside.display(),
+                        "Skipping stale sandbox move-aside: destination already exists"
+                    );
+                    return;
+                }
+            }
             match tokio::fs::rename(&path, &aside).await {
                 Ok(()) => {
                     info!(task_id = %task_id, moved_to = %aside.display(), "Moved a leftover sandbox of this task aside")
@@ -1459,5 +1513,195 @@ impl WorkerClient {
                 }
             }
         }
+    }
+}
+
+fn normalize_lstat_path(path: &std::path::Path) -> std::path::PathBuf {
+    let mut out = std::path::PathBuf::new();
+    for comp in path.components() {
+        if matches!(comp, std::path::Component::CurDir) && !out.as_os_str().is_empty() {
+            continue;
+        }
+        out.push(comp);
+    }
+    if out.as_os_str().is_empty() {
+        path.to_path_buf()
+    } else {
+        out
+    }
+}
+
+fn is_real_owned_dir(meta: &std::fs::Metadata) -> bool {
+    if rusty_grid_core::fs_safety::is_link_or_reparse(meta) || !meta.file_type().is_dir() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.uid() == crate::sandbox::current_euid()
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+#[cfg(test)]
+mod bug105_tests {
+    use super::*;
+    use crate::client::WorkerConfig;
+    use std::path::PathBuf;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bug105_reclaim_stale_sandbox_refuses_linked_base_dir_and_linked_task_dir() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let outside = tmp.path().join("outside");
+        let task_id = TaskId::new();
+        let outside_task = outside.join(task_id.to_string());
+        std::fs::create_dir_all(&outside_task).expect("create outside task dir");
+        let sentinel = outside_task.join("keep.txt");
+        std::fs::write(&sentinel, b"must-not-delete").expect("write sentinel");
+
+        // 1. Symlinked base_dir (and trailing-sep symlinked base_dir) must NOT traverse outside.
+        let base_link = tmp.path().join("base_link");
+        std::os::unix::fs::symlink(&outside, &base_link).expect("symlink base_link");
+        let base_link_trailing = PathBuf::from(format!("{}/", base_link.display()));
+
+        for candidate in [&base_link, &base_link_trailing] {
+            let client = WorkerClient::new(
+                WorkerConfig::new("127.0.0.1:0")
+                    .with_sandbox_base_dir(candidate)
+                    .with_keep_sandboxes(false),
+            );
+            client.reclaim_stale_sandbox(task_id).await;
+            assert!(
+                sentinel.exists(),
+                "reclaim_stale_sandbox deleted outside directory through linked base_dir {}",
+                candidate.display()
+            );
+        }
+
+        // 2. Real base_dir with symlinked <task_id> entry must NOT unlink/rename symlink or touch target.
+        let real_base = tmp.path().join("real_base");
+        std::fs::create_dir_all(&real_base).expect("create real_base");
+        let task_link = real_base.join(task_id.to_string());
+        std::os::unix::fs::symlink(&outside_task, &task_link).expect("symlink task dir");
+
+        for keep in [false, true] {
+            let client = WorkerClient::new(
+                WorkerConfig::new("127.0.0.1:0")
+                    .with_sandbox_base_dir(&real_base)
+                    .with_keep_sandboxes(keep),
+            );
+            client.reclaim_stale_sandbox(task_id).await;
+            assert!(
+                std::fs::symlink_metadata(&task_link).is_ok(),
+                "reclaim_stale_sandbox (keep={keep}) must leave symlinked task entry untouched"
+            );
+            assert!(
+                sentinel.exists(),
+                "reclaim_stale_sandbox (keep={keep}) must not touch symlink target"
+            );
+        }
+
+        // 3. Genuine real stale sandbox directory IS still reclaimed (both remove and keep-aside).
+        let real_task_id = TaskId::new();
+        let real_task_dir = real_base.join(real_task_id.to_string());
+        std::fs::create_dir_all(&real_task_dir).expect("create real stale dir");
+        std::fs::write(real_task_dir.join("tmp.txt"), b"stale").expect("write stale file");
+
+        let client_rm = WorkerClient::new(
+            WorkerConfig::new("127.0.0.1:0")
+                .with_sandbox_base_dir(&real_base)
+                .with_keep_sandboxes(false),
+        );
+        client_rm.reclaim_stale_sandbox(real_task_id).await;
+        assert!(
+            !real_task_dir.exists(),
+            "genuine stale sandbox dir should be removed when keep_sandboxes=false"
+        );
+
+        let keep_task_id = TaskId::new();
+        let keep_task_dir = real_base.join(keep_task_id.to_string());
+        std::fs::create_dir_all(&keep_task_dir).expect("create real keep dir");
+        let client_keep = WorkerClient::new(
+            WorkerConfig::new("127.0.0.1:0")
+                .with_sandbox_base_dir(&real_base)
+                .with_keep_sandboxes(true),
+        );
+        client_keep.reclaim_stale_sandbox(keep_task_id).await;
+        assert!(
+            !keep_task_dir.exists(),
+            "genuine stale sandbox dir should be moved aside when keep_sandboxes=true"
+        );
+        let moved_count = std::fs::read_dir(&real_base)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(&format!("{keep_task_id}.stale-"))
+            })
+            .count();
+        assert_eq!(moved_count, 1, "expected exactly 1 moved-aside stale dir");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn bug105_windows_junction_base_or_task_dir_not_reclaimed() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let outside = tmp.path().join("outside");
+        let task_id = TaskId::new();
+        let outside_task = outside.join(task_id.to_string());
+        std::fs::create_dir_all(&outside_task).expect("create outside task dir");
+        let sentinel = outside_task.join("keep.txt");
+        std::fs::write(&sentinel, b"must-not-delete").expect("write sentinel");
+
+        let base_junc = tmp.path().join("base_junction");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&base_junc)
+            .arg(&outside)
+            .status()
+            .expect("invoke mklink /J");
+        assert!(status.success(), "mklink /J base failed: {status:?}");
+
+        let base_junc_trailing = PathBuf::from(format!("{}\\", base_junc.display()));
+        for candidate in [&base_junc, &base_junc_trailing] {
+            let client = WorkerClient::new(
+                WorkerConfig::new("127.0.0.1:0")
+                    .with_sandbox_base_dir(candidate)
+                    .with_keep_sandboxes(false),
+            );
+            client.reclaim_stale_sandbox(task_id).await;
+            assert!(
+                sentinel.exists(),
+                "reclaim_stale_sandbox touched outside dir via junction {}",
+                candidate.display()
+            );
+        }
+
+        let real_base = tmp.path().join("real_base");
+        std::fs::create_dir_all(&real_base).expect("create real_base");
+        let task_junc = real_base.join(task_id.to_string());
+        let status2 = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&task_junc)
+            .arg(&outside_task)
+            .status()
+            .expect("invoke mklink /J task");
+        assert!(status2.success(), "mklink /J task failed: {status2:?}");
+
+        let client = WorkerClient::new(
+            WorkerConfig::new("127.0.0.1:0")
+                .with_sandbox_base_dir(&real_base)
+                .with_keep_sandboxes(false),
+        );
+        client.reclaim_stale_sandbox(task_id).await;
+        assert!(
+            std::fs::symlink_metadata(&task_junc).is_ok() && sentinel.exists(),
+            "reclaim_stale_sandbox must leave junction task entry and target untouched"
+        );
     }
 }
