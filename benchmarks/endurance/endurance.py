@@ -37,9 +37,11 @@ import posixpath
 import queue
 import random
 import re
+import secrets
 import shutil
 import signal
 import socket
+import stat
 import statistics
 import subprocess
 import sys
@@ -1731,15 +1733,114 @@ def _quarantine_path(path: str) -> str:
     return cand
 
 
+MAX_LOG_READ_BYTES = 1 * 1024 * 1024
+MAX_MASTER_TICKET_BYTES = 64 * 1024
+
+
+def _is_link_or_reparse(path: str) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    if IS_WINDOWS:
+        attrs = getattr(st, "st_file_attributes", 0)
+        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+        if attrs & reparse_flag:
+            return True
+        if getattr(st, "st_reparse_tag", 0):
+            return True
+    return False
+
+
+def write_text_atomic(path: str, text: str) -> None:
+    """Write UTF-8 text atomically while refusing symlinks, NTFS junctions, directories, and FIFOs."""
+    if not isinstance(path, str) or not path.strip():
+        raise ValueError("output path must be a non-empty string")
+    if path.endswith("/") or (IS_WINDOWS and path.endswith("\\")):
+        raise ValueError("output path must not end with a path separator: %r" % (path,))
+    dest = os.path.abspath(path)
+    parent = os.path.dirname(dest)
+    basename = os.path.basename(dest)
+    if not parent or not basename or basename in (".", ".."):
+        raise ValueError("invalid output file path: %r" % (path,))
+
+    # Refuse symlink / NTFS reparse point on nearest existing ancestor of parent
+    # (safe for macOS /var -> /private/var temporary directories).
+    probe = parent
+    while True:
+        try:
+            st = os.lstat(probe)
+        except FileNotFoundError:
+            next_probe = os.path.dirname(probe)
+            if next_probe == probe:
+                break
+            probe = next_probe
+            continue
+        if _is_link_or_reparse(probe):
+            raise ValueError("refusing symlink or reparse-point parent directory: %s" % probe)
+        if not stat.S_ISDIR(st.st_mode):
+            raise ValueError("output parent is not a directory: %s" % probe)
+        break
+
+    os.makedirs(parent, exist_ok=True)
+    if _is_link_or_reparse(parent):
+        raise ValueError("refusing symlink or reparse-point parent directory: %s" % parent)
+    parent_st = os.lstat(parent)
+    if not stat.S_ISDIR(parent_st.st_mode):
+        raise ValueError("output parent is not a directory: %s" % parent)
+
+    if _is_link_or_reparse(dest):
+        raise ValueError("refusing to overwrite symlink or reparse point: %s" % dest)
+    try:
+        dest_st = os.lstat(dest)
+    except FileNotFoundError:
+        dest_st = None
+    if dest_st is not None:
+        if stat.S_ISDIR(dest_st.st_mode):
+            raise ValueError("refusing to overwrite directory: %s" % dest)
+        if not stat.S_ISREG(dest_st.st_mode):
+            raise ValueError("refusing to overwrite non-regular file: %s" % dest)
+
+    tmp_path = os.path.join(
+        parent, ".%s.tmp.%d.%s" % (basename, os.getpid(), secrets.token_hex(8))
+    )
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    fd = os.open(tmp_path, flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            fd = -1
+            f.write(text.encode("utf-8"))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, dest)
+    except BaseException:
+        if fd != -1:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
 def write_record(path: str, record: Dict[str, Any], forbidden: Iterable[str] = ()) -> Dict[str, Any]:
     """Write record to `path`, or to `<stem>.quarantine.json` naming offending fields on a privacy hit."""
     text = json.dumps(record, indent=2) + "\n"
     hits = find_privacy_hits(record, forbidden=forbidden)
     if hits:
         qpath = _quarantine_path(path)
-        os.makedirs(os.path.dirname(os.path.abspath(qpath)), exist_ok=True)
-        with open(qpath, "w", encoding="utf-8") as f:
-            f.write(text)
+        write_text_atomic(qpath, text)
         summary = "; ".join("%s (%s)" % (h["field"], h["reason"]) for h in hits)
         print(
             "PRIVACY WARNING: quarantined record with %d hit(s) [%s] to %s" % (len(hits), summary, qpath),
@@ -1747,9 +1848,7 @@ def write_record(path: str, record: Dict[str, Any], forbidden: Iterable[str] = (
             flush=True,
         )
         return {"path": qpath, "quarantined": True, "hits": hits, "text": text}
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(text)
+    write_text_atomic(path, text)
     return {"path": path, "quarantined": False, "hits": [], "text": text}
 
 
@@ -2371,16 +2470,17 @@ class EnduranceCluster:
         return _isolated_process_env(home, self.empty_config)
 
     def _spawn(self, name: str, args: List[str]) -> subprocess.Popen:
-        log = open(os.path.join(self.workdir, name + ".log"), "wb")
+        log_path = os.path.join(self.workdir, name + ".log")
         kw: Dict[str, Any] = {} if IS_WINDOWS else {"start_new_session": True}
-        p = subprocess.Popen(
-            [self.binary] + args,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            env=self._build_env(os.path.join(self.workdir, "home-" + name)),
-            **kw,
-        )
-        self.procs.append((name, p, log))
+        with open(log_path, "wb") as log:
+            p = subprocess.Popen(
+                [self.binary] + args,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                env=self._build_env(os.path.join(self.workdir, "home-" + name)),
+                **kw,
+            )
+        self.procs.append((name, p, None))
         self.pids[name] = p.pid
         return p
 
@@ -2550,25 +2650,44 @@ class EnduranceCluster:
 
     def read_log(self, role: str) -> str:
         path = os.path.join(self.workdir, role + ".log")
-        if not os.path.isfile(path):
+        try:
+            if _is_link_or_reparse(path):
+                return ""
+            st = os.lstat(path)
+            if not stat.S_ISREG(st.st_mode):
+                return ""
+            limit = MAX_LOG_READ_BYTES
+            with open(path, "rb") as f:
+                if st.st_size > limit:
+                    f.seek(st.st_size - limit)
+                data = f.read(limit)
+            return data.decode("utf-8", errors="replace")
+        except OSError:
             return ""
-        with open(path, encoding="utf-8", errors="replace") as f:
-            return f.read()
 
     def stop(self) -> None:
         for _name, p, _log in reversed(self.procs):
             if p.poll() is None:
-                p.terminate()
+                try:
+                    p.terminate()
+                except Exception:
+                    pass
         for _name, p, log in self.procs:
             try:
                 p.wait(timeout=10)
             except subprocess.TimeoutExpired:
-                p.kill()
-                p.wait()
-            try:
-                log.close()
+                try:
+                    p.kill()
+                    p.wait(timeout=5)
+                except Exception:
+                    pass
             except Exception:
                 pass
+            if log is not None:
+                try:
+                    log.close()
+                except Exception:
+                    pass
         self.procs = []
 
 
@@ -2581,10 +2700,42 @@ def resolve_master_arg(raw: Optional[str]) -> Optional[str]:
         return None
     if text.startswith("@"):
         path = os.path.expanduser(text[1:].strip())
-        if not path or not os.path.isfile(path):
+        if not path:
             raise ValueError("master ticket file not found: %s" % path)
-        with open(path, encoding="utf-8") as f:
-            content = f.read().strip()
+        if _is_link_or_reparse(path):
+            raise ValueError("refusing symlink or reparse master ticket file: %s" % path)
+        try:
+            st = os.lstat(path)
+        except OSError as exc:
+            raise ValueError("master ticket file not found: %s" % path) from exc
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("master ticket path is not a regular file: %s" % path)
+        if st.st_size > MAX_MASTER_TICKET_BYTES:
+            raise ValueError("master ticket file exceeds %d byte limit: %s" % (MAX_MASTER_TICKET_BYTES, path))
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
+        fd = os.open(path, flags)
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode):
+                raise ValueError("master ticket path is not a regular file: %s" % path)
+            if fst.st_size > MAX_MASTER_TICKET_BYTES:
+                raise ValueError("master ticket file exceeds %d byte limit: %s" % (MAX_MASTER_TICKET_BYTES, path))
+            with os.fdopen(fd, "rb") as f:
+                fd = -1
+                data = f.read(MAX_MASTER_TICKET_BYTES + 1)
+        finally:
+            if fd != -1:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        if len(data) > MAX_MASTER_TICKET_BYTES:
+            raise ValueError("master ticket file exceeds %d byte limit: %s" % (MAX_MASTER_TICKET_BYTES, path))
+        content = data.decode("utf-8").strip()
         if not content:
             raise ValueError("master ticket file is empty: %s" % path)
         return content
@@ -3340,22 +3491,23 @@ class SoakCluster(EnduranceCluster):
         return out
 
     def _spawn_role_proc(self, log_name: str, home_name: str, args: List[str], new_group: bool = False) -> Tuple[subprocess.Popen, Any]:
-        log = open(os.path.join(self.workdir, log_name + ".log"), "wb")
+        log_path = os.path.join(self.workdir, log_name + ".log")
         kw: Dict[str, Any] = {}
         if IS_WINDOWS:
             if new_group:
                 kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
         else:
             kw["start_new_session"] = True
-        p = subprocess.Popen(
-            [self.binary] + args,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            env=self._build_env(os.path.join(self.workdir, "home-" + home_name)),
-            **kw,
-        )
+        with open(log_path, "wb") as log:
+            p = subprocess.Popen(
+                [self.binary] + args,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                env=self._build_env(os.path.join(self.workdir, "home-" + home_name)),
+                **kw,
+            )
         self._record_pid_start(p.pid)
-        return p, log
+        return p, None
 
     def _start_master_locked(self) -> None:
         assert self.state_dir is not None
@@ -3523,10 +3675,11 @@ class SoakCluster(EnduranceCluster):
                 self._unclean_pids.append(pid)
             else:
                 self._record_pid_exit(pid)
-            try:
-                log.close()
-            except Exception:
-                pass
+            if log is not None:
+                try:
+                    log.close()
+                except Exception:
+                    pass
             return pid
 
     def start_worker(self, idx: int) -> int:
@@ -3589,10 +3742,11 @@ class SoakCluster(EnduranceCluster):
             else:
                 self._record_pid_exit(pid)
             after_bytes = dir_bytes(journal_path)
-            try:
-                log.close()
-            except Exception:
-                pass
+            if log is not None:
+                try:
+                    log.close()
+                except Exception:
+                    pass
             self._master_entry = None
             comp = {
                 "reason": reason,
@@ -3782,10 +3936,11 @@ class SoakCluster(EnduranceCluster):
                     self._unclean_pids.append(pid)
                 else:
                     self._record_pid_exit(pid)
-                try:
-                    log.close()
-                except Exception:
-                    pass
+                if log is not None:
+                    try:
+                        log.close()
+                    except Exception:
+                        pass
         self.stop_master("final_stop")
         for prx in self.proxies:
             prx.stop()
@@ -6303,9 +6458,7 @@ def cmd_throttle(args: argparse.Namespace) -> int:
         delay_ms=args.delay_ms,
     ).start()
     if args.port_file:
-        os.makedirs(os.path.dirname(os.path.abspath(args.port_file)), exist_ok=True)
-        with open(args.port_file, "w", encoding="utf-8") as f:
-            f.write(str(proxy.port) + "\n")
+        write_text_atomic(args.port_file, str(proxy.port) + "\n")
     print("listening=%s target=%s rate_mbps=%s delay_ms=%s" % (
         proxy.bound_addr, args.target, args.rate_mbps, args.delay_ms
     ), flush=True)
@@ -6358,9 +6511,7 @@ def cmd_sample(args: argparse.Namespace) -> int:
     text = json.dumps(payload, indent=2) + "\n"
     if args.out:
         assert_record_private(text)
-        os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
-        with open(args.out, "w", encoding="utf-8") as f:
-            f.write(text)
+        write_text_atomic(args.out, text)
     else:
         print(text, end="")
     return 0
