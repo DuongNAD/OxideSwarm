@@ -2100,15 +2100,54 @@ def verify_all_progress_claims(hub_dir, agents, repo_slug, repo_dir=None):
             if status not in ("done", "review"):
                 continue
             checked += 1
-            pr_num = entry.get("pr") or 0
-            sha_val = str(entry.get("sha") or "").strip().lower()
-            run_num = entry.get("run") or 0
-            report_val = str(entry.get("report") or "").strip()
+            raw_pr = entry.get("pr")
+            raw_sha = entry.get("sha")
+            raw_run = entry.get("run")
+            raw_report = entry.get("report")
 
-            if status == "done" and not (pr_num or sha_val or run_num or report_val):
+            pr_num = 0
+            sha_val = ""
+            run_num = 0
+            report_val = ""
+            had_invalid = False
+
+            if isinstance(raw_pr, bool) or raw_pr not in (None, 0, ""):
+                if isinstance(raw_pr, int) and not isinstance(raw_pr, bool) and raw_pr >= 1:
+                    pr_num = raw_pr
+                else:
+                    mismatches.append(f"MISMATCH {short} {item_id}: invalid pr {raw_pr!r}")
+                    had_invalid = True
+
+            if raw_sha not in (None, ""):
+                if isinstance(raw_sha, str):
+                    cleaned_sha, sha_err = _validate_sha_flag(raw_sha)
+                    if sha_err:
+                        mismatches.append(f"MISMATCH {short} {item_id}: invalid sha {raw_sha!r}")
+                        had_invalid = True
+                    else:
+                        sha_val = cleaned_sha
+                else:
+                    mismatches.append(f"MISMATCH {short} {item_id}: invalid sha {raw_sha!r}")
+                    had_invalid = True
+
+            if isinstance(raw_run, bool) or raw_run not in (None, 0, ""):
+                if isinstance(raw_run, int) and not isinstance(raw_run, bool) and raw_run >= 1:
+                    run_num = raw_run
+                else:
+                    mismatches.append(f"MISMATCH {short} {item_id}: invalid run {raw_run!r}")
+                    had_invalid = True
+
+            if raw_report not in (None, ""):
+                if isinstance(raw_report, str):
+                    report_val = raw_report.strip()
+                else:
+                    mismatches.append(f"MISMATCH {short} {item_id}: invalid report {raw_report!r}")
+                    had_invalid = True
+
+            if status == "done" and not had_invalid and not (pr_num or sha_val or run_num or report_val):
                 mismatches.append(f"MISMATCH {short} {item_id}: done item has no evidence fields")
                 continue
-            if status == "review" and not pr_num:
+            if status == "review" and not had_invalid and not pr_num:
                 mismatches.append(f"MISMATCH {short} {item_id}: review item has no PR number")
 
             if pr_num:

@@ -2635,6 +2635,54 @@ class HubV2StatusAndVerify(BridgeCase):
         for item_id in ("BAD-PR", "BAD-REV", "BAD-SHA", "BAD-RUN", "BAD-RPT-MISS", "BAD-RPT-EMPTY", "NO-EVID"):
             self.assertIn(f"MISMATCH win-2 {item_id}:", out_bad, f"missing mismatch line for {item_id}:\n{out_bad}")
 
+    def test_status_verify_rejects_crafted_pr_sha_run_without_invoking_gh(self):
+        # Write a gh stub that logs every invocation to prove crafted hub JSON never calls gh api.
+        bin_dir = os.path.join(self.tmp, "guard_bin")
+        os.makedirs(bin_dir, exist_ok=True)
+        calls_log = os.path.join(self.tmp, "gh_calls.log")
+        stub_py = os.path.join(bin_dir, "gh_guard.py")
+        with open(stub_py, "w", encoding="utf-8", newline="\n") as fp:
+            fp.write(
+                "import sys\n"
+                f"with open({calls_log!r}, 'a', encoding='utf-8') as f:\n"
+                "    f.write(' '.join(sys.argv[1:]) + '\\n')\n"
+                "sys.stdout.write('{\"merged\": true, \"state\": \"closed\", \"sha\": \"ok\", \"conclusion\": \"success\"}')\n"
+            )
+        if os.name == "nt":
+            with open(os.path.join(bin_dir, "gh.cmd"), "w", encoding="utf-8", newline="\r\n") as fp:
+                fp.write(f'@echo off\r\n"{sys.executable}" "{stub_py}" %*\r\n')
+        else:
+            gh_sh = os.path.join(bin_dir, "gh")
+            with open(gh_sh, "w", encoding="utf-8", newline="\n") as fp:
+                fp.write(f'#!/bin/sh\nexec "{sys.executable}" "{stub_py}" "$@"\n')
+            os.chmod(gh_sh, 0o755)
+        env = dict(self.env)
+        env["PATH"] = bin_dir + os.pathsep + env.get("PATH", "")
+
+        tasks_dir = os.path.join(self.hub, "tasks")
+        os.makedirs(tasks_dir, exist_ok=True)
+        with open(os.path.join(tasks_dir, "progress_win-2.json"), "w", encoding="utf-8", newline="\n") as fp:
+            json.dump(
+                {
+                    "items": {
+                        "CRAFT-SHA": {"status": "done", "pr": 0, "sha": "../pulls/1", "run": 0, "report": "", "updated_utc": self.iso_ago(minutes=2)},
+                        "CRAFT-PR-STR": {"status": "done", "pr": "1?foo=bar", "sha": "", "run": 0, "report": "", "updated_utc": self.iso_ago(minutes=2)},
+                        "CRAFT-PR-BOOL": {"status": "done", "pr": True, "sha": "", "run": 0, "report": "", "updated_utc": self.iso_ago(minutes=2)},
+                        "CRAFT-RUN-NEG": {"status": "done", "pr": 0, "sha": "", "run": -5, "report": "", "updated_utc": self.iso_ago(minutes=2)},
+                        "CRAFT-RUN-STR": {"status": "done", "pr": 0, "sha": "", "run": "1/cancel", "report": "", "updated_utc": self.iso_ago(minutes=2)},
+                        "CRAFT-RPT-TYPE": {"status": "done", "pr": 0, "sha": "", "run": 0, "report": 123, "updated_utc": self.iso_ago(minutes=2)},
+                    }
+                },
+                fp,
+            )
+
+        res = self.run_bridge("status", "--verify", "--repo-slug", "DuongNAD/OxideSwarm", env=env)
+        self.assertEqual(res.returncode, 1)
+        out = res.stdout.decode("utf-8", "replace")
+        for item_id in ("CRAFT-SHA", "CRAFT-PR-STR", "CRAFT-PR-BOOL", "CRAFT-RUN-NEG", "CRAFT-RUN-STR", "CRAFT-RPT-TYPE"):
+            self.assertIn(f"MISMATCH win-2 {item_id}: invalid ", out, f"missing invalid mismatch for {item_id}:\n{out}")
+        self.assertFalse(os.path.exists(calls_log), "gh must not be invoked for crafted pr/sha/run values")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
