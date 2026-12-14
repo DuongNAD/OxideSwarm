@@ -990,7 +990,10 @@ pub(super) fn get_handle_dacl_sddl(handle: HANDLE) -> io::Result<String> {
         return Err(if rc != ERROR_SUCCESS {
             io::Error::from_raw_os_error(rc as i32)
         } else {
-            io::Error::last_os_error()
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "GetSecurityInfo succeeded with null security descriptor",
+            )
         });
     }
     // SAFETY: `sd` is the live non-null security descriptor returned by `GetSecurityInfo`.
@@ -1032,7 +1035,10 @@ pub fn get_path_dacl_sddl(path: &Path) -> io::Result<String> {
         return Err(if rc != ERROR_SUCCESS {
             io::Error::from_raw_os_error(rc as i32)
         } else {
-            io::Error::last_os_error()
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "GetNamedSecurityInfoW succeeded with null security descriptor",
+            )
         });
     }
     // SAFETY: `sd` is the live non-null security descriptor returned by `GetNamedSecurityInfoW`.
@@ -1080,12 +1086,21 @@ pub fn restore_path_dacl_sddl(path: &Path, sddl: &str) -> io::Result<()> {
     let dacl_ok =
         unsafe { GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted) };
     if dacl_ok == 0 || dacl_present == 0 {
+        let err = if dacl_ok == 0 {
+            io::Error::last_os_error()
+        } else {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "SDDL string does not contain a DACL (missing D: component)",
+            )
+        };
         // SAFETY: `sd` is non-null from `ConvertStringSecurityDescriptorToSecurityDescriptorW` and
-        // is freed once here on failure.
+        // is freed once here on failure (after capturing `last_os_error` above so `LocalFree`
+        // cannot clobber `GetLastError`).
         unsafe {
             LocalFree(sd as HLOCAL);
         }
-        return Err(io::Error::last_os_error());
+        return Err(err);
     }
 
     // When restoring an unprotected DACL (`UNPROTECTED_DACL_SECURITY_INFORMATION`), remove
@@ -1507,6 +1522,232 @@ mod tests {
             lines,
             vec![existing_norm.as_str(), new_norm.as_str()],
             "new grant must start on its own line even when existing manifest lacked trailing LF"
+        );
+    }
+
+    fn create_ntfs_junction(junction: &Path, target: &Path) {
+        let sys_root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let out = std::process::Command::new(sys_root.join("System32").join("cmd.exe"))
+            .args([
+                OsStr::new("/C"),
+                OsStr::new("mklink"),
+                OsStr::new("/J"),
+                junction.as_os_str(),
+                target.as_os_str(),
+            ])
+            .output()
+            .expect("spawn mklink /J");
+        assert!(
+            out.status.success(),
+            "mklink /J {} -> {} failed: {} ({})",
+            junction.display(),
+            target.display(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn bug63_restore_path_dacl_sddl_rejects_dacl_less_and_invalid_sddl_without_error_success() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("target_dir");
+        let ext_target = tmp.path().join("ext_target");
+        let junction = tmp.path().join("dir_junction");
+        std::fs::create_dir(&dir).expect("mkdir dir");
+        std::fs::create_dir(&ext_target).expect("mkdir ext_target");
+        create_ntfs_junction(&junction, &ext_target);
+
+        let orig_sddl = get_path_dacl_sddl(&dir).expect("orig sddl");
+        let orig_ext_sddl = get_path_dacl_sddl(&ext_target).expect("orig ext sddl");
+
+        // Valid SDDL strings without a `D:` DACL section must return a clear `InvalidInput` error
+        // (never `os error 0` / stale `GetLastError()`).
+        for dacl_less in ["O:SY", "G:BA", ""] {
+            let err = restore_path_dacl_sddl(&dir, dacl_less)
+                .expect_err(&format!("DACL-less SDDL {dacl_less:?} must be rejected"));
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::InvalidInput,
+                "DACL-less SDDL {dacl_less:?} returned wrong error kind: {err:?}"
+            );
+            assert_ne!(
+                err.raw_os_error(),
+                Some(0),
+                "DACL-less SDDL {dacl_less:?} must never return ERROR_SUCCESS (0): {err:?}"
+            );
+        }
+
+        // Syntactically invalid SDDL must return a non-zero OS error.
+        let bad =
+            restore_path_dacl_sddl(&dir, "NOT_A_VALID_SDDL").expect_err("invalid SDDL must fail");
+        assert_ne!(bad.raw_os_error(), Some(0));
+
+        // Original DACL must be completely untouched by the failed restores.
+        assert_eq!(get_path_dacl_sddl(&dir).expect("sddl after err"), orig_sddl);
+
+        // Missing path and NTFS junction are safe no-ops without modifying the junction target.
+        let missing = tmp.path().join("does_not_exist");
+        restore_path_dacl_sddl(&missing, "O:SY").expect("missing path is a no-op");
+        restore_path_dacl_sddl(&junction, "O:SY").expect("junction is a no-op");
+        let _ = std::fs::remove_dir(&junction);
+        assert_eq!(
+            get_path_dacl_sddl(&ext_target).expect("ext sddl untouched"),
+            orig_ext_sddl
+        );
+    }
+
+    #[test]
+    fn bug63_open_verified_dacl_handle_refuses_wrong_kind_hardlinks_junctions_and_ancestor_junction(
+    ) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("real_dir");
+        let child_dir = dir.join("nested");
+        let file = tmp.path().join("single.txt");
+        let hardlink = tmp.path().join("hardlink.txt");
+        let junction = tmp.path().join("dir_junction");
+        std::fs::create_dir_all(&child_dir).expect("mkdir child_dir");
+        std::fs::write(&file, b"payload").expect("write file");
+        std::fs::hard_link(&file, &hardlink).expect("hard_link");
+        create_ntfs_junction(&junction, &dir);
+
+        // Missing path respects `allow_missing`.
+        let missing = tmp.path().join("missing_entry");
+        assert!(open_verified_dacl_handle(
+            &missing,
+            ExpectedHandleKind::Directory {
+                allow_missing: true
+            }
+        )
+        .expect("allow_missing dir")
+        .is_none());
+        let miss_err = open_verified_dacl_handle(
+            &missing,
+            ExpectedHandleKind::Directory {
+                allow_missing: false,
+            },
+        )
+        .err()
+        .expect("missing dir must fail when allow_missing=false");
+        assert_eq!(miss_err.kind(), io::ErrorKind::NotFound);
+
+        // Regular file opened as Directory must be refused.
+        let file_as_dir = open_verified_dacl_handle(
+            &file,
+            ExpectedHandleKind::Directory {
+                allow_missing: false,
+            },
+        )
+        .err()
+        .expect("file opened as directory must fail");
+        assert_eq!(file_as_dir.kind(), io::ErrorKind::PermissionDenied);
+        assert!(file_as_dir.to_string().contains("non-directory"));
+
+        // Directory opened as SingleLinkFile must be refused.
+        let dir_as_file = open_verified_dacl_handle(
+            &dir,
+            ExpectedHandleKind::SingleLinkFile {
+                allow_missing: false,
+            },
+        )
+        .err()
+        .expect("directory opened as single-link file must fail");
+        assert_eq!(dir_as_file.kind(), io::ErrorKind::PermissionDenied);
+        assert!(dir_as_file.to_string().contains("directory"));
+
+        // Hard-linked file (nNumberOfLinks == 2) must be refused.
+        let hl_err = open_verified_dacl_handle(
+            &file,
+            ExpectedHandleKind::SingleLinkFile {
+                allow_missing: false,
+            },
+        )
+        .err()
+        .expect("hard-linked file must be refused");
+        assert_eq!(hl_err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(hl_err.to_string().contains("hard links"));
+
+        // Direct NTFS junction must be refused as a reparse point.
+        let junc_err = open_verified_dacl_handle(
+            &junction,
+            ExpectedHandleKind::Directory {
+                allow_missing: false,
+            },
+        )
+        .err()
+        .expect("direct junction must be refused");
+        assert_eq!(junc_err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(junc_err.to_string().contains("reparse point"));
+
+        // Regular directory accessed through an ancestor NTFS junction must be refused.
+        let via_junction = junction.join("nested");
+        let anc_err = open_verified_dacl_handle(
+            &via_junction,
+            ExpectedHandleKind::Directory {
+                allow_missing: false,
+            },
+        )
+        .err()
+        .expect("ancestor junction must be refused");
+        assert_eq!(anc_err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(anc_err.to_string().contains("ancestor symlink or junction"));
+
+        let _ = std::fs::remove_dir(&junction);
+    }
+
+    #[test]
+    fn bug63_owned_sid_and_invalid_handle_acl_error_paths() {
+        use windows_sys::Win32::Security::Authorization::SET_ACCESS;
+        use windows_sys::Win32::Security::NO_INHERITANCE;
+
+        // Null SID pointer and invalid SID strings must return Err.
+        assert_eq!(
+            OwnedSid::from_raw_psid(std::ptr::null_mut())
+                .err()
+                .expect("null psid must fail")
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        for bad_sid in ["", "not-a-sid", "S-1-999-xyz"] {
+            assert!(
+                OwnedSid::from_sid_string(bad_sid).is_err(),
+                "invalid SID {bad_sid:?} must fail"
+            );
+        }
+
+        // Valid well-known SYSTEM SID round-trips cleanly.
+        let sys_sid = OwnedSid::from_sid_string("S-1-5-18").expect("parse SYSTEM SID");
+        assert_eq!(
+            sys_sid.to_sid_string().expect("format SYSTEM SID"),
+            "S-1-5-18"
+        );
+
+        // Missing path fails cleanly with NotFound.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let missing = tmp.path().join("no_such_path");
+        let missing_err = get_path_dacl_sddl(&missing).expect_err("missing path must fail");
+        assert_eq!(missing_err.kind(), io::ErrorKind::NotFound);
+
+        // Non-pseudo invalid handle (`2usize as HANDLE`, distinct from `INVALID_HANDLE_VALUE == -1`
+        // which aliases `GetCurrentProcess()`).
+        let bad_handle = 2usize as HANDLE;
+        let h_sddl_err = get_handle_dacl_sddl(bad_handle).expect_err("invalid handle must fail");
+        assert_eq!(h_sddl_err.raw_os_error(), Some(6)); // ERROR_INVALID_HANDLE
+
+        let entry = [explicit_access(
+            sys_sid.as_psid(),
+            FILE_READ_ATTRIBUTES,
+            SET_ACCESS,
+            NO_INHERITANCE,
+        )];
+        let set_err =
+            set_protected_dacl_on_handle(bad_handle, &entry).expect_err("invalid handle must fail");
+        assert_eq!(set_err.raw_os_error(), Some(6)); // ERROR_INVALID_HANDLE
+
+        assert!(
+            !handle_dacl_grants_sid(bad_handle, sys_sid.as_psid(), FILE_READ_ATTRIBUTES),
+            "invalid handle must return false rather than panicking"
         );
     }
 }
