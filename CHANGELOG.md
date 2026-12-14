@@ -6,6 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Hub v2 PR A (`scripts/agent_bridge.py`, `WD10` / `HB1` + `HB2` + `HB6`, design `0087` D4): `send` now enforces valid peer ids (`mac-ag`, `win`, `win-2`, `coordinator`, `owner`, refusing retired `mac`), supports `--kind {info,review-request,review-done,blocked,coord-merge,owner-action,report}` in both header and filename, `watch --kinds` filters delivered kinds while leaving others unread for `inbox`, `inbox --ack-before YYYY-MM-DD` archives strictly older UTC messages, new `log --item <ID> [--pr N] --result "<=300 chars>" [--evidence ...]` appends concise lines to `DAILY_<UTC date>.md`, and `activity --show` hides `done`/`stood-down` entries older than 7 days unless `--all` is passed.
 - Fuzzing (`E4` / `MA4`): added all six remaining network-facing libFuzzer targets (`discovery_rendezvous`, `agent_mesh_envelope`, `update_manifest_and_sums`, `peer_frames_and_extensions`, `pair_exchange`, `dashboard_json`; 107 seeds, 129 regressions, 25,446,349 combined 30-min `nightly-2026-11-10` ASan executions, 0 crashes), closing both original `fuzz/README.md` open targets (`pair.rs` SPAKE2 and `v3_server_confirm_first_record` `ENROLL`) and wiring all 13 targets into the CI `fuzz` matrix.
 
 ### Fixed
