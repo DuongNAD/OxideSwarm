@@ -1659,8 +1659,14 @@ class HubV2MailRouting(BridgeCase):
     """HB1: peer id allowlist (refusing retired `mac`), `--kind`, `watch --kinds`, `inbox --ack-before`."""
 
     def test_send_refuses_retired_mac_and_unknown_peer_ids(self):
+        # Use a fresh hub dir without BridgeCase.setUp()'s platform-dependent `mailbox/to_{SELF}`
+        # (which pre-creates `mailbox/to_mac` on macOS).
+        clean_hub = os.path.join(self.tmp, "clean_hub")
+        os.makedirs(clean_hub)
         for bad_peer in ("mac", "agent-mac", "MAC", "Agent-Mac", "unknown-bot", "win-99"):
             res = self.run_bridge(
+                "--hub-dir",
+                clean_hub,
                 "send",
                 "--agent-id",
                 "win-2",
@@ -1670,6 +1676,7 @@ class HubV2MailRouting(BridgeCase):
                 "Ping",
                 "--body",
                 "Body",
+                use_hub=False,
             )
             self.assertEqual(res.returncode, 2, f"expected exit 2 for peer={bad_peer!r}: {res.stdout!r}")
             err = res.stderr.decode("utf-8", "replace")
@@ -1677,8 +1684,8 @@ class HubV2MailRouting(BridgeCase):
                 self.assertIn(valid, err, f"error for {bad_peer!r} must name valid id {valid}: {err}")
             if bad_peer.lower() in ("mac", "agent-mac"):
                 self.assertIn("retired", err.lower(), f"retired message expected for {bad_peer!r}: {err}")
-        self.assertFalse(os.path.exists(os.path.join(self.hub, "mailbox", "to_mac")))
-        self.assertFalse(os.path.exists(os.path.join(self.hub, "mailbox", "to_unknown-bot")))
+        self.assertFalse(os.path.exists(os.path.join(clean_hub, "mailbox", "to_mac")))
+        self.assertFalse(os.path.exists(os.path.join(clean_hub, "mailbox", "to_unknown-bot")))
 
     def test_send_accepts_all_valid_peers_and_writes_kind_in_header_and_filename(self):
         for peer, kind in (
