@@ -2039,4 +2039,516 @@ mod bug52_tests {
             "expected missing-manifest notice:\n{missing_stdout}"
         );
     }
+
+    /// BUG-123 regression: after a worker crashes mid-task, default invocation of
+    /// `windows/revoke-isolation-acls.ps1` (without `-RemoveManifest`) must:
+    /// 1. restore `sandbox_base` SDDL and remove root `oxideswarm.toolchain` ACEs,
+    /// 2. strip explicit `oxideswarm.toolchain` ACEs on non-reparse protected descendants placed
+    ///    by `ensure_descendants_grant_rx` without traversing NTFS junctions,
+    /// 3. remove stale unlocked `oxideswarm.task.*.lock` files, and
+    /// 4. empty `windows_acl_grants.txt` (0 bytes) under exclusive `LockFileEx`.
+    #[test]
+    fn test_bug123_ps1_revoke_empties_manifest_strips_protected_descendants_skips_junction_and_cleans_stale_lock(
+    ) {
+        use std::ffi::OsStr;
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_READ;
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let _guard = BUG52_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
+        let script = workspace_root
+            .join("windows")
+            .join("revoke-isolation-acls.ps1");
+        assert!(script.is_file(), "missing script {}", script.display());
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sandboxes = tmp.path().join("sandboxes");
+        let ro_dir = tmp.path().join("ro_dir");
+        let prot_sub = ro_dir.join("protected_sub");
+        let prot_file = prot_sub.join("secret.txt");
+        let ext_target = tmp.path().join("ext_target");
+        let junction = ro_dir.join("ext_junction");
+        let isolated_temp = tmp.path().join("temp");
+        let isolated_local = tmp.path().join("localappdata");
+        std::fs::create_dir_all(&sandboxes).expect("mkdir sandboxes");
+        std::fs::create_dir_all(&prot_sub).expect("mkdir prot_sub");
+        std::fs::create_dir_all(&ext_target).expect("mkdir ext_target");
+        std::fs::create_dir_all(&isolated_temp).expect("mkdir isolated_temp");
+        std::fs::create_dir_all(isolated_local.join("Packages")).expect("mkdir Packages");
+        std::fs::write(&prot_file, "protected-content\n").expect("write prot_file");
+
+        // Give `prot_sub` a protected owner-only DACL so `grant_rx_recursive` must place explicit
+        // `oxideswarm.toolchain` ACEs on `prot_sub` and `prot_file`.
+        let user_sid = OwnedSid::current_user().expect("user_sid");
+        let sys_sid = OwnedSid::from_well_known(WinLocalSystemSid).expect("sys_sid");
+        let admins_sid = OwnedSid::from_well_known(WinBuiltinAdministratorsSid).expect("admins");
+        let inherit = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+        let owner_only = [
+            explicit_access(user_sid.as_psid(), FILE_ALL_ACCESS, SET_ACCESS, inherit),
+            explicit_access(sys_sid.as_psid(), FILE_ALL_ACCESS, SET_ACCESS, inherit),
+            explicit_access(admins_sid.as_psid(), FILE_ALL_ACCESS, SET_ACCESS, inherit),
+        ];
+        super::super::acl::set_protected_dacl_on_path(&prot_sub, &owner_only)
+            .expect("protect prot_sub");
+
+        let tc = OwnedSid::oxideswarm_toolchain().expect("toolchain sid");
+        let orig_sb_sddl =
+            super::super::acl::get_path_dacl_sddl(&sandboxes).expect("orig sandbox sddl");
+        let manifest = tmp.path().join("windows_acl_grants.txt");
+
+        {
+            let _lock = PREPARE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            protect_sandbox_base(&sandboxes, tc.as_psid(), Some(&manifest))
+                .expect("protect_sandbox_base");
+            grant_rx_recursive(&ro_dir, tc.as_psid(), Some(&manifest)).expect("grant ro_dir");
+            grant_rx_recursive(&ext_target, tc.as_psid(), None).expect("grant ext_target");
+        }
+
+        // Create an NTFS junction inside `ro_dir` pointing to `ext_target`.
+        let sys_root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let mk = Command::new(sys_root.join("System32").join("cmd.exe"))
+            .args([
+                OsStr::new("/C"),
+                OsStr::new("mklink"),
+                OsStr::new("/J"),
+                junction.as_os_str(),
+                ext_target.as_os_str(),
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .expect("mklink /J");
+        assert!(mk.status.success(), "mklink /J failed: {:?}", mk.status);
+
+        // Seed a stale unlocked worker lock left behind after crash.
+        let stale_lock = isolated_temp.join("oxideswarm.task.deadbeef.lock");
+        std::fs::write(&stale_lock, b"").expect("seed stale lock");
+
+        assert!(dacl_already_grants_sid(
+            &prot_sub,
+            tc.as_psid(),
+            FILE_GENERIC_READ
+        ));
+        assert!(dacl_already_grants_sid(
+            &prot_file,
+            tc.as_psid(),
+            FILE_GENERIC_READ
+        ));
+        assert!(dacl_already_grants_sid(
+            &ext_target,
+            tc.as_psid(),
+            FILE_GENERIC_READ
+        ));
+        assert!(
+            !std::fs::read_to_string(&manifest)
+                .expect("read manifest")
+                .trim()
+                .is_empty(),
+            "manifest must be populated before revoke"
+        );
+
+        let out = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
+            .arg(&script)
+            .arg("-ManifestPath")
+            .arg(&manifest)
+            .env("TEMP", &isolated_temp)
+            .env("TMP", &isolated_temp)
+            .env("LOCALAPPDATA", &isolated_local)
+            .env("OXIDESWARM_REVOKE_WORKER_SCOPE_ROOT", tmp.path())
+            .stdin(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .expect("run revoke-isolation-acls.ps1");
+        let _ = std::fs::remove_dir(&junction);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+
+        assert!(
+            out.status.success(),
+            "revoke-isolation-acls.ps1 failed: {:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            out.status
+        );
+        assert!(
+            manifest.is_file(),
+            "default invocation without -RemoveManifest should keep manifest file (emptied)"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&manifest).expect("read manifest after revoke"),
+            "",
+            "BUG-123: recorded grants file must end empty after successful revoke"
+        );
+        assert_eq!(
+            super::super::acl::get_path_dacl_sddl(&sandboxes).expect("restored sddl"),
+            orig_sb_sddl,
+            "sandbox_base SDDL must be restored"
+        );
+        assert!(
+            !dacl_already_grants_sid(&ro_dir, tc.as_psid(), FILE_GENERIC_READ),
+            "ro_dir root toolchain ACE must be removed"
+        );
+        assert!(
+            !dacl_already_grants_sid(&prot_sub, tc.as_psid(), FILE_GENERIC_READ),
+            "BUG-123: explicit descendant toolchain ACE on protected_sub must be removed"
+        );
+        assert!(
+            !dacl_already_grants_sid(&prot_file, tc.as_psid(), FILE_GENERIC_READ),
+            "BUG-123: explicit descendant toolchain ACE on protected_sub/secret.txt must be removed"
+        );
+        assert!(
+            dacl_already_grants_sid(&ext_target, tc.as_psid(), FILE_GENERIC_READ),
+            "BUG-123: revoke script must NOT follow NTFS junctions into external targets"
+        );
+        assert!(
+            !stale_lock.exists(),
+            "BUG-123: stale unlocked oxideswarm.task.*.lock must be removed after clean revoke"
+        );
+
+        let _ = revoke_toolchain_sid_on_tree(&ext_target, tc.as_psid());
+    }
+
+    /// BUG-123 regression: Rust's `std::env::temp_dir()` (`GetTempPathW`) checks `%TMP%` before
+    /// `%TEMP%`, so `revoke-isolation-acls.ps1` must detect held `oxideswarm.task.*.lock` files
+    /// in `%TMP%` even when `%TMP%` differs from `%TEMP%`, refusing with exit 2 and leaving the
+    /// manifest untouched until the lock is released.
+    #[test]
+    fn test_bug123_ps1_revoke_detects_held_lock_in_tmp_when_tmp_differs_from_temp() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let _guard = BUG52_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
+        let script = workspace_root
+            .join("windows")
+            .join("revoke-isolation-acls.ps1");
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp_a = tmp.path().join("tmp_a");
+        let tmp_b = tmp.path().join("tmp_b");
+        let target_dir = tmp.path().join("target_dir");
+        let isolated_local = tmp.path().join("localappdata");
+        std::fs::create_dir_all(&tmp_a).expect("mkdir tmp_a");
+        std::fs::create_dir_all(&tmp_b).expect("mkdir tmp_b");
+        std::fs::create_dir_all(&target_dir).expect("mkdir target_dir");
+        std::fs::create_dir_all(isolated_local.join("Packages")).expect("mkdir Packages");
+
+        let manifest = tmp.path().join("windows_acl_grants.txt");
+        let norm_target = normalize_win_path(&target_dir)
+            .to_string_lossy()
+            .into_owned();
+        std::fs::write(&manifest, format!("{norm_target}\n")).expect("seed manifest");
+
+        let lock_path = tmp_a.join("oxideswarm.task.b123live.lock");
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(0)
+            .open(&lock_path)
+            .expect("open exclusive lock in TMP");
+
+        let busy_out = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
+            .arg(&script)
+            .arg("-ManifestPath")
+            .arg(&manifest)
+            .env("TMP", &tmp_a)
+            .env("TEMP", &tmp_b)
+            .env("LOCALAPPDATA", &isolated_local)
+            .env("OXIDESWARM_REVOKE_WORKER_SCOPE_ROOT", tmp.path())
+            .stdin(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .expect("run revoke while lock held in TMP");
+        assert_eq!(
+            busy_out.status.code(),
+            Some(2),
+            "BUG-123: revoke must exit 2 when lock is held in %TMP% (even when %TEMP% differs)\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&busy_out.stdout),
+            String::from_utf8_lossy(&busy_out.stderr)
+        );
+        assert!(
+            std::fs::read_to_string(&manifest)
+                .expect("read manifest")
+                .contains(&norm_target),
+            "manifest must remain intact when revoke refuses due to active worker lock"
+        );
+
+        drop(held);
+
+        let clean_out = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
+            .arg(&script)
+            .arg("-ManifestPath")
+            .arg(&manifest)
+            .env("TMP", &tmp_a)
+            .env("TEMP", &tmp_b)
+            .env("LOCALAPPDATA", &isolated_local)
+            .env("OXIDESWARM_REVOKE_WORKER_SCOPE_ROOT", tmp.path())
+            .stdin(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .expect("run revoke after lock released");
+        assert!(
+            clean_out.status.success(),
+            "revoke must succeed once lock is released\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&clean_out.stdout),
+            String::from_utf8_lossy(&clean_out.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&manifest).expect("read manifest after release"),
+            "",
+            "manifest must be emptied once lock is released"
+        );
+        assert!(
+            !lock_path.exists(),
+            "stale lock in %TMP% must be cleaned up after revoke"
+        );
+    }
+
+    /// BUG-123 regression: `DeleteAppContainerProfile` in `windows/revoke-isolation-acls.ps1`
+    /// must retry transient sharing violations (~2.5 s) and fail closed (exit 1, preserving the
+    /// manifest) if a leftover `oxideswarm.task.*` profile still cannot be deleted after retries.
+    #[test]
+    fn test_bug123_ps1_revoke_retries_appcontainer_delete_and_fails_closed_when_locked() {
+        use super::super::path::to_wide;
+        use std::ffi::OsStr;
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        use windows_sys::Win32::Security::FreeSid;
+        use windows_sys::Win32::Security::Isolation::{
+            CreateAppContainerProfile, DeleteAppContainerProfile,
+        };
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let _guard = BUG52_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
+        let script = workspace_root
+            .join("windows")
+            .join("revoke-isolation-acls.ps1");
+
+        let real_local = PathBuf::from(std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA"));
+        let prof_name = format!("oxideswarm.task.b123ac.{}", uuid::Uuid::new_v4().simple());
+        let wide_prof = to_wide(OsStr::new(&prof_name));
+        let wide_disp = to_wide(OsStr::new("OxideSwarm BUG-123 Test"));
+        let mut sid: PSID = std::ptr::null_mut();
+        // SAFETY: `wide_prof` and `wide_disp` are live NUL-terminated UTF-16 buffers.
+        let hr = unsafe {
+            CreateAppContainerProfile(
+                wide_prof.as_ptr(),
+                wide_disp.as_ptr(),
+                wide_disp.as_ptr(),
+                std::ptr::null(),
+                0,
+                &mut sid,
+            )
+        };
+        if !sid.is_null() {
+            // SAFETY: `sid` was allocated by `CreateAppContainerProfile` and is freed once here.
+            unsafe {
+                FreeSid(sid);
+            }
+        }
+        assert!(
+            hr >= 0,
+            "CreateAppContainerProfile({prof_name}) failed: 0x{hr:08x}"
+        );
+
+        let real_pkg_dir = real_local.join("Packages").join(&prof_name);
+        let hold_dir = real_pkg_dir.join("AC").join("Temp");
+        std::fs::create_dir_all(&hold_dir).expect("mkdir AC\\Temp");
+        let hold_file = hold_dir.join("hold.lock");
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let isolated_temp = tmp.path().join("temp");
+        let fake_local = tmp.path().join("localappdata");
+        let fake_pkg_dir = fake_local.join("Packages").join(&prof_name);
+        std::fs::create_dir_all(&isolated_temp).expect("mkdir isolated_temp");
+        std::fs::create_dir_all(&fake_pkg_dir).expect("mkdir fake_pkg_dir");
+
+        let manifest = tmp.path().join("windows_acl_grants.txt");
+        let dummy_target = tmp.path().join("dummy_dir");
+        std::fs::create_dir_all(&dummy_target).expect("mkdir dummy_dir");
+        let norm_dummy = normalize_win_path(&dummy_target)
+            .to_string_lossy()
+            .into_owned();
+        std::fs::write(&manifest, format!("{norm_dummy}\n")).expect("seed manifest");
+
+        // 1. Persistent sharing violation -> must fail closed (exit 1) and keep manifest!
+        let hold_handle = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(0)
+            .open(&hold_file)
+            .expect("lock AC\\Temp\\hold.lock");
+
+        let fail_out = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
+            .arg(&script)
+            .arg("-ManifestPath")
+            .arg(&manifest)
+            .env("TEMP", &isolated_temp)
+            .env("TMP", &isolated_temp)
+            .env("LOCALAPPDATA", &fake_local)
+            .env("OXIDESWARM_REVOKE_WORKER_SCOPE_ROOT", tmp.path())
+            .stdin(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .expect("run revoke with locked AppContainer profile");
+        drop(hold_handle);
+
+        let fail_stdout = String::from_utf8_lossy(&fail_out.stdout);
+        let fail_stderr = String::from_utf8_lossy(&fail_out.stderr);
+        if fail_out.status.success() {
+            // Ensure real profile is cleaned up before asserting failure on unfixed code.
+            // SAFETY: `wide_prof` is a live NUL-terminated UTF-16 buffer.
+            unsafe {
+                let _ = DeleteAppContainerProfile(wide_prof.as_ptr());
+            }
+        }
+        assert_eq!(
+            fail_out.status.code(),
+            Some(1),
+            "BUG-123: revoke must exit 1 when DeleteAppContainerProfile fails\nstdout:\n{fail_stdout}\nstderr:\n{fail_stderr}"
+        );
+        assert!(
+            std::fs::read_to_string(&manifest)
+                .expect("read manifest after failed profile delete")
+                .contains(&norm_dummy),
+            "BUG-123: manifest must be preserved when DeleteAppContainerProfile fails"
+        );
+
+        // 2. Transient lock held past `Revoking *` stdout and released 250 ms later -> retry
+        //    backoff must recover from the initial `ERROR_SHARING_VIOLATION` and empty manifest!
+        use std::io::{BufRead, BufReader};
+        let transient_handle = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(0)
+            .open(&hold_file)
+            .expect("re-lock AC\\Temp\\hold.lock");
+
+        let mut retry_child = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
+            .arg(&script)
+            .arg("-ManifestPath")
+            .arg(&manifest)
+            .env("TEMP", &isolated_temp)
+            .env("TMP", &isolated_temp)
+            .env("LOCALAPPDATA", &fake_local)
+            .env("OXIDESWARM_REVOKE_WORKER_SCOPE_ROOT", tmp.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .expect("spawn revoke with transient lock");
+
+        let retry_stdout = retry_child.stdout.take().expect("retry stdout");
+        let retry_stderr = retry_child.stderr.take().expect("retry stderr");
+        let stderr_reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut BufReader::new(retry_stderr), &mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+
+        let mut reader = BufReader::new(retry_stdout);
+        let mut all_retry_stdout = String::new();
+        let mut raw_line = Vec::new();
+        while reader.read_until(b'\n', &mut raw_line).unwrap_or(0) > 0 {
+            let text = String::from_utf8_lossy(&raw_line);
+            all_retry_stdout.push_str(&text);
+            let reached = text.starts_with("Revoking *");
+            raw_line.clear();
+            if reached {
+                break;
+            }
+        }
+        // Hold the lock across the initial `DeleteAppContainerProfile` call, then release so
+        // the script's retry loop succeeds.
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        drop(transient_handle);
+
+        while reader.read_until(b'\n', &mut raw_line).unwrap_or(0) > 0 {
+            all_retry_stdout.push_str(&String::from_utf8_lossy(&raw_line));
+            raw_line.clear();
+        }
+        let retry_status = retry_child.wait().expect("wait retry revoke");
+        let all_retry_stderr = stderr_reader.join().expect("join retry stderr");
+
+        // Always ensure real profile is removed even if test fails.
+        if real_pkg_dir.exists() {
+            // SAFETY: `wide_prof` is a live NUL-terminated UTF-16 buffer.
+            unsafe {
+                let _ = DeleteAppContainerProfile(wide_prof.as_ptr());
+            }
+        }
+
+        assert!(
+            retry_status.success(),
+            "BUG-123: revoke must succeed via retry backoff once transient lock releases\nstdout:\n{all_retry_stdout}\nstderr:\n{all_retry_stderr}"
+        );
+        assert!(
+            !real_pkg_dir.exists(),
+            "BUG-123: real AppContainer profile must be deleted after retry"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&manifest).expect("read manifest after retry"),
+            "",
+            "manifest must end empty after retry succeeds"
+        );
+    }
 }
