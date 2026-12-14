@@ -133,6 +133,11 @@ Replaces hand-written per-agent Markdown `TASKS_*.md` tables with two machine-re
 - `tasks/progress_<agent>.json` (written atomically via `atomic_write` by that agent only through `agent_bridge.py task`): `{"items": {"<ID>": {"status": "todo|doing|review|blocked|done", "pr": 0, "sha": "", "run": 0, "report": "", "waiting_on": "", "reason": "", "updated_utc": "..."}}}`.
 - Commands: `task start <ID>`, `task review <ID> --pr N --sha S --waiting-on <agent>` (validating `--waiting-on` against the HB1 allowlist), `task block <ID> --reason "..."`, `task done <ID> [--pr N] [--sha S] [--run R] [--report PATH]` (refused with exit `2` when no evidence flag is provided; resets stale review evidence unless explicitly supplied so HB5 checks only final completion evidence), and `task list [--agent X]` (joins plan sorted by `order` with progress and explicitly flags progress items not present in the plan as `[NOT IN PLAN]`). Readers also accept `plan_agent-<agent>.json` / `progress_agent-<agent>.json` as fallback filenames.
 
+### D6 Hub v2 — coordinator one-screen status and mechanical claim verification (HB4 + HB5)
+
+- **HB4 (`status`):** renders a single-screen hub summary capped at 60 lines: per agent activity age (`STALE` after 60 minutes), current item, and `done/total` plan progress; blocked items with reasons; `review` items waiting longer than 30 minutes and on whom; unread count per `mailbox/to_*`; and the newest `MERGE-QUEUE` line of today's `DAILY_<UTC date>.md`. `--gh` queries GitHub via `gh api` for open PR counts, the newest `master` push workflow run and conclusion, and the latest release tag with asset count. `--write` writes `STATUS.md` atomically in the hub root and is restricted to `--agent-id coordinator` (exit `2` otherwise).
+- **HB5 (`status --verify`):** checks every agent progress item in `done` or `review` state against GitHub (`gh api repos/{owner}/{repo}/pulls/<pr>`, `commits/<sha>`, `actions/runs/<run>`) and local hub files (`report` exists inside the hub without symlink escape and is non-empty). Prints one `MISMATCH <agent> <item>: <why>` line per failure and exits `1` whenever any mismatch is found.
+
 ## Compatibility
 
 Hub only; the grid, its wire format and its files are untouched. An agent on an older checkout keeps
@@ -165,6 +170,8 @@ them (AGENT_RULES.md Rule 2). A claim cannot remove another agent's claim; delet
 | HB2 | Short daily log writer `log` with 300-character result cap (D4) | `scripts/agent_bridge.py`, `tests/test_agent_bridge.py`, `docs/design/0087-shared-coordination-state.md`, `docs/guides/multi-agent-collaboration.md` | Unit tests verify exact format, 300-char acceptance, and >300-char refusal | Implemented (Hub v2 PR A) |
 | HB6 | Quieter `activity --show` hiding `done`/`stood-down` older than 7 days unless `--all` (D4) | `scripts/agent_bridge.py`, `tests/test_agent_bridge.py`, `docs/design/0087-shared-coordination-state.md`, `docs/guides/multi-agent-collaboration.md` | Unit tests verify old `done`/`stood-down` entries hide by default and appear with `--all` | Implemented (Hub v2 PR A) |
 | HB3 | Structured single-writer `tasks/plan_<agent>.json` + `tasks/progress_<agent>.json` and `task` subcommands (D5) | `scripts/agent_bridge.py`, `tests/test_agent_bridge.py`, `docs/design/0087-shared-coordination-state.md`, `docs/guides/multi-agent-collaboration.md` | Unit tests verify atomic progress updates, refusal of `task done` without evidence, and `task list` joining plan+progress with unplanned flagging | Implemented (Hub v2 PR B) |
+| HB4 | Coordinator one-screen `status` (`<=60` lines, `--gh`, coordinator-only `--write STATUS.md`) (D6) | `scripts/agent_bridge.py`, `tests/test_agent_bridge.py`, `docs/design/0087-shared-coordination-state.md`, `docs/guides/multi-agent-collaboration.md` | Unit tests verify 60-line cap, 60m STALE, >30m review waits, mailbox counts, MERGE-QUEUE, `--gh` stub, and coordinator-only `--write` | Implemented (Hub v2 PR C) |
+| HB5 | Mechanical claim verifier `status --verify` against PRs, commits, CI runs, and hub reports (D6) | `scripts/agent_bridge.py`, `tests/test_agent_bridge.py`, `docs/design/0087-shared-coordination-state.md`, `docs/guides/multi-agent-collaboration.md` | Unit tests verify exit `0` when all claims match and `MISMATCH <agent> <item>: <why>` + exit `1` for every planted mismatch | Implemented (Hub v2 PR C) |
 
 ## Decisions for the owner
 
@@ -190,3 +197,4 @@ them (AGENT_RULES.md Rule 2). A claim cannot remove another agent's claim; delet
   is covered by unit tests only. Status Implemented.
 - 2026-12-14: Amended with D4 (Hub v2 PR A: `HB1` mail routing, `HB2` short daily `log`, and `HB6` quieter `activity --show --all`) per owner request for easier coordinator assignment and verification.
 - 2026-12-14: Amended with D5 (Hub v2 PR B: `HB3` structured single-writer `tasks/plan_<agent>.json` and `tasks/progress_<agent>.json` with `task start|review|block|done|list`).
+- 2026-12-14: Amended with D6 (Hub v2 PR C: `HB4` coordinator one-screen `status` with `--gh` and coordinator-only `--write`, and `HB5` `status --verify` claim verification).
