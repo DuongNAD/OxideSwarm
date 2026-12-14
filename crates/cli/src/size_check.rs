@@ -10,9 +10,10 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
+use rusty_grid_core::blob::open_regular_file_nofollow;
 use rusty_grid_core::mode::{ModeExecutionResult, WorkflowMode};
 
 /// Maximum directory nesting depth scanned by [`measure_workspace`].
@@ -128,7 +129,131 @@ pub fn evaluate(measured: &[(String, usize)], allowlist: &BTreeMap<String, usize
 
 use rusty_grid_core::fs_safety::is_link_or_reparse;
 
+fn has_trailing_sep_or_dot(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.is_empty() {
+        return true;
+    }
+    let is_sep = |b: u8| b == b'/' || (cfg!(windows) && b == b'\\');
+    if is_sep(bytes[bytes.len() - 1]) {
+        return true;
+    }
+    if bytes == b"." || bytes == b".." {
+        return true;
+    }
+    if bytes.len() >= 2 && bytes[bytes.len() - 1] == b'.' && is_sep(bytes[bytes.len() - 2]) {
+        return true;
+    }
+    if bytes.len() >= 3
+        && bytes[bytes.len() - 1] == b'.'
+        && bytes[bytes.len() - 2] == b'.'
+        && is_sep(bytes[bytes.len() - 3])
+    {
+        return true;
+    }
+    false
+}
+
+fn strip_trailing_seps(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        out.push(comp.as_os_str());
+    }
+    if out.as_os_str().is_empty() {
+        path.to_path_buf()
+    } else {
+        out
+    }
+}
+
+fn validate_workspace_root(root: &Path) -> io::Result<PathBuf> {
+    if root.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "workspace root path is empty",
+        ));
+    }
+    let normalized = strip_trailing_seps(root);
+    let meta = fs::symlink_metadata(&normalized)?;
+    if is_link_or_reparse(&meta) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing symbolic link or reparse-point workspace root: {}",
+                normalized.display()
+            ),
+        ));
+    }
+    if !meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "workspace root is not a directory: {}",
+                normalized.display()
+            ),
+        ));
+    }
+    Ok(normalized)
+}
+
+fn resolve_safe_relative_file(root: &Path, rel: &str) -> io::Result<PathBuf> {
+    let mut cur = root.to_path_buf();
+    let parts: Vec<&std::ffi::OsStr> = Path::new(rel)
+        .components()
+        .map(|c| match c {
+            Component::Normal(p) => Ok(p),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("relative path must contain only normal components: {rel}"),
+            )),
+        })
+        .collect::<io::Result<_>>()?;
+    if parts.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("relative path is empty: {rel}"),
+        ));
+    }
+    for (idx, part) in parts.iter().enumerate() {
+        cur.push(part);
+        let meta = fs::symlink_metadata(&cur)?;
+        if is_link_or_reparse(&meta) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing symbolic link or reparse point in path: {}",
+                    cur.display()
+                ),
+            ));
+        }
+        let is_last = idx + 1 == parts.len();
+        if is_last {
+            if !meta.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("not a plain regular file: {}", cur.display()),
+                ));
+            }
+        } else if !meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("ancestor path is not a directory: {}", cur.display()),
+            ));
+        }
+    }
+    Ok(cur)
+}
+
 fn read_bounded_utf8(path: &Path, max_bytes: u64) -> io::Result<String> {
+    if has_trailing_sep_or_dot(path) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing path with trailing separator or dot component: {}",
+                path.display()
+            ),
+        ));
+    }
     let meta = fs::symlink_metadata(path)?;
     if is_link_or_reparse(&meta) || !meta.is_file() {
         return Err(io::Error::new(
@@ -142,8 +267,15 @@ fn read_bounded_utf8(path: &Path, max_bytes: u64) -> io::Result<String> {
             format!("file {} exceeds {} byte limit", path.display(), max_bytes),
         ));
     }
-    let file = fs::File::open(path)?;
-    let mut buf = Vec::new();
+    let (file, opened_meta) = open_regular_file_nofollow(path)?;
+    if opened_meta.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file {} exceeds {} byte limit", path.display(), max_bytes),
+        ));
+    }
+    let mut buf =
+        Vec::with_capacity(usize::try_from(opened_meta.len().min(max_bytes)).unwrap_or(0));
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)?;
     if (buf.len() as u64) > max_bytes {
@@ -198,8 +330,11 @@ fn walk(dir: &Path, root: &Path, depth: usize, out: &mut Vec<(String, usize)>) {
 /// Measures every non-test-only `*.rs` file under the workspace root (skipping `target/`,
 /// `node_modules/` and hidden directories).
 pub fn measure_workspace(root: &Path) -> Vec<(String, usize)> {
+    let Ok(safe_root) = validate_workspace_root(root) else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
-    walk(root, root, 0, &mut out);
+    walk(&safe_root, &safe_root, 0, &mut out);
     out
 }
 
@@ -208,21 +343,31 @@ pub fn run_size_check(workspace_root: &Path) -> ModeExecutionResult {
     let start = Instant::now();
     let mut res = ModeExecutionResult::new(WorkflowMode::Test, "size");
 
-    let allowlist =
-        match read_bounded_utf8(&workspace_root.join(ALLOWLIST_PATH), MAX_ALLOWLIST_BYTES)
-            .map_err(|e| format!("cannot read {ALLOWLIST_PATH}: {e}"))
-            .and_then(|t| parse_allowlist(&t))
-        {
-            Ok(a) => a,
-            Err(e) => {
-                res.exit_code = Some(1);
-                res.stderr = format!("{e}\n");
-                res.duration_ms = start.elapsed().as_millis() as u64;
-                return res;
-            }
-        };
+    let safe_root = match validate_workspace_root(workspace_root) {
+        Ok(r) => r,
+        Err(e) => {
+            res.exit_code = Some(1);
+            res.stderr = format!("cannot inspect workspace root: {e}\n");
+            res.duration_ms = start.elapsed().as_millis() as u64;
+            return res;
+        }
+    };
 
-    let mut measured = measure_workspace(workspace_root);
+    let allowlist = match resolve_safe_relative_file(&safe_root, ALLOWLIST_PATH)
+        .and_then(|p| read_bounded_utf8(&p, MAX_ALLOWLIST_BYTES))
+        .map_err(|e| format!("cannot read {ALLOWLIST_PATH}: {e}"))
+        .and_then(|t| parse_allowlist(&t))
+    {
+        Ok(a) => a,
+        Err(e) => {
+            res.exit_code = Some(1);
+            res.stderr = format!("{e}\n");
+            res.duration_ms = start.elapsed().as_millis() as u64;
+            return res;
+        }
+    };
+
+    let mut measured = measure_workspace(&safe_root);
     measured.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let report = evaluate(&measured, &allowlist);
 
@@ -384,5 +529,107 @@ mod tests {
             !measured.iter().any(|(p, _)| p.contains("escaped.rs")),
             "measure_workspace must not traverse Windows junction into outside dir, got: {measured:?}"
         );
+    }
+
+    #[test]
+    fn bug135_refuses_linked_root_linked_allowlist_parent_and_trailing_sep() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("escaped.rs"), "fn a() {}\n").unwrap();
+        fs::write(outside.join("rust-file-size-allowlist.txt"), "# ok\n").unwrap();
+
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("inside.rs"), "fn b() {}\n").unwrap();
+
+        // Trailing separator on a regular file path must be refused explicitly.
+        let trailing_file = PathBuf::from(format!("{}/", ws.join("inside.rs").display()));
+        assert!(
+            read_bounded_utf8(&trailing_file, MAX_SOURCE_FILE_BYTES).is_err(),
+            "trailing separator on regular file must be refused"
+        );
+
+        #[cfg(unix)]
+        {
+            let link_root = tmp.path().join("link_root");
+            std::os::unix::fs::symlink(&outside, &link_root).unwrap();
+            assert!(
+                measure_workspace(&link_root).is_empty(),
+                "measure_workspace must refuse symlinked workspace root"
+            );
+            let link_root_trailing = PathBuf::from(format!("{}/", link_root.display()));
+            assert!(
+                measure_workspace(&link_root_trailing).is_empty(),
+                "measure_workspace must refuse trailing-sep symlinked workspace root"
+            );
+            assert!(
+                !run_size_check(&link_root).success,
+                "run_size_check must fail on symlinked workspace root"
+            );
+
+            // Symlinked `scripts/` parent for allowlist must fail closed.
+            let link_scripts = ws.join("scripts");
+            std::os::unix::fs::symlink(&outside, &link_scripts).unwrap();
+            let res = run_size_check(&ws);
+            assert!(
+                !res.success,
+                "run_size_check must refuse symlinked scripts/ directory for allowlist: {}",
+                res.stdout
+            );
+
+            // Named FIFO must fail immediately without blocking via O_NONBLOCK.
+            let fifo = ws.join("pipe.rs");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("spawn mkfifo");
+            assert!(status.success(), "mkfifo failed");
+            assert!(
+                read_bounded_utf8(&fifo, MAX_SOURCE_FILE_BYTES).is_err(),
+                "FIFO must fail without blocking"
+            );
+        }
+
+        #[cfg(windows)]
+        {
+            let junc_root = tmp.path().join("junc_root");
+            let st_root = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&junc_root)
+                .arg(&outside)
+                .status()
+                .expect("mklink /J root");
+            assert!(st_root.success(), "mklink /J root failed");
+            assert!(
+                measure_workspace(&junc_root).is_empty(),
+                "measure_workspace must refuse NTFS junction workspace root"
+            );
+            let junc_root_trailing = PathBuf::from(format!("{}\\", junc_root.display()));
+            assert!(
+                measure_workspace(&junc_root_trailing).is_empty(),
+                "measure_workspace must refuse trailing-sep NTFS junction workspace root"
+            );
+            assert!(
+                !run_size_check(&junc_root).success,
+                "run_size_check must fail on NTFS junction workspace root"
+            );
+
+            // NTFS junction `scripts/` parent for allowlist must fail closed.
+            let junc_scripts = ws.join("scripts");
+            let st_scripts = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&junc_scripts)
+                .arg(&outside)
+                .status()
+                .expect("mklink /J scripts");
+            assert!(st_scripts.success(), "mklink /J scripts failed");
+            let res = run_size_check(&ws);
+            assert!(
+                !res.success,
+                "run_size_check must refuse NTFS junction scripts/ directory for allowlist: {}",
+                res.stdout
+            );
+        }
     }
 }
