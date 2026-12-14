@@ -21,6 +21,45 @@ use super::submit::prepare_mcp_output_dir_in_dir;
 use super::submit_support::WorkspaceSubmitMeta;
 use super::{McpState, ToolCallContext, ToolCallResult, DEFAULT_MASTER_RPC_TIMEOUT};
 
+enum IoOutcome<T> {
+    Done(T),
+    TimedOut,
+    Cancelled,
+}
+
+async fn run_cancellable_until<F, T>(
+    deadline: tokio::time::Instant,
+    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+    fut: F,
+) -> IoOutcome<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    if *cancel_rx.borrow() {
+        return IoOutcome::Cancelled;
+    }
+    let mut timed = std::pin::pin!(tokio::time::timeout_at(deadline, fut));
+    let mut cancel_closed = false;
+    loop {
+        tokio::select! {
+            biased;
+            res = cancel_rx.changed(), if !cancel_closed => {
+                if res.is_err() {
+                    cancel_closed = true;
+                } else if *cancel_rx.borrow() {
+                    return IoOutcome::Cancelled;
+                }
+            }
+            res = &mut timed => {
+                return match res {
+                    Ok(val) => IoOutcome::Done(val),
+                    Err(_) => IoOutcome::TimedOut,
+                };
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_mcp_matrix(
     state: &McpState,
@@ -126,68 +165,117 @@ pub(super) async fn run_mcp_matrix(
         template.requirements.timeout_secs,
     );
 
+    if ctx.is_cancelled() {
+        ctx.aborted_by_cancel = true;
+        return ToolCallResult::error("Matrix submission cancelled by client");
+    }
+
+    let run_deadline = crate::matrix::safe_deadline(Duration::from_secs(wait_secs.max(1)));
+    let mut io_cancel_rx = ctx.cancel_rx.clone();
     let mut input_upload: Option<UploadReport> = None;
     if placeable_count > 0 {
         let blob_connect_timeout =
             Duration::from_secs(rpc_wait_secs.max(1)).min(DEFAULT_MASTER_RPC_TIMEOUT);
         if !prepared_inputs.inputs.is_empty() {
-            let conn = match tokio::time::timeout(
-                blob_connect_timeout,
+            let connect_deadline =
+                crate::matrix::safe_deadline(blob_connect_timeout).min(run_deadline);
+            let conn = match run_cancellable_until(
+                connect_deadline,
+                &mut io_cancel_rx,
                 crate::blobs::BlobConnection::connect(&target_addr, state.secret.as_ref()),
             )
             .await
             {
-                Ok(Ok(c)) => c,
-                Ok(Err(e)) => {
+                IoOutcome::Done(Ok(c)) => c,
+                IoOutcome::Done(Err(e)) => {
                     return ToolCallResult::error(format!(
                         "Failed to connect to Master for input blob upload: {e}"
                     ))
                 }
-                Err(_) => {
+                IoOutcome::TimedOut => {
                     return ToolCallResult::error(format!(
                         "Timed out connecting to Master at {target_addr} for input blob upload"
                     ))
                 }
+                IoOutcome::Cancelled => {
+                    ctx.aborted_by_cancel = true;
+                    return ToolCallResult::error("Matrix submission cancelled by client");
+                }
             };
-            let up_res = crate::blobs::upload_inputs(&conn, &prepared_inputs).await;
+            let up_outcome = run_cancellable_until(
+                run_deadline,
+                &mut io_cancel_rx,
+                crate::blobs::upload_inputs(&conn, &prepared_inputs),
+            )
+            .await;
             conn.close().await;
-            match up_res {
-                Ok(stats) => input_upload = Some(stats),
-                Err(e) => {
+            match up_outcome {
+                IoOutcome::Done(Ok(stats)) => input_upload = Some(stats),
+                IoOutcome::Done(Err(e)) => {
                     return ToolCallResult::error(format!("Failed to upload input files: {e}"))
+                }
+                IoOutcome::TimedOut => {
+                    return ToolCallResult::error(format!(
+                        "Timed out uploading input files to Master at {target_addr}"
+                    ))
+                }
+                IoOutcome::Cancelled => {
+                    ctx.aborted_by_cancel = true;
+                    return ToolCallResult::error("Matrix submission cancelled by client");
                 }
             }
         }
 
         if let Some(ref uploads) = ws_uploads {
-            let conn = match tokio::time::timeout(
-                blob_connect_timeout,
+            let connect_deadline =
+                crate::matrix::safe_deadline(blob_connect_timeout).min(run_deadline);
+            let conn = match run_cancellable_until(
+                connect_deadline,
+                &mut io_cancel_rx,
                 crate::blobs::BlobConnection::connect(&target_addr, state.secret.as_ref()),
             )
             .await
             {
-                Ok(Ok(c)) => c,
-                Ok(Err(e)) => {
+                IoOutcome::Done(Ok(c)) => c,
+                IoOutcome::Done(Err(e)) => {
                     return ToolCallResult::error(format!(
                         "Failed to connect to Master for workspace blob upload: {e}"
                     ))
                 }
-                Err(_) => {
+                IoOutcome::TimedOut => {
                     return ToolCallResult::error(format!(
                         "Timed out connecting to Master at {target_addr} for workspace blob upload"
                     ))
                 }
+                IoOutcome::Cancelled => {
+                    ctx.aborted_by_cancel = true;
+                    return ToolCallResult::error("Matrix submission cancelled by client");
+                }
             };
-            let ws_up_res = crate::blobs::upload_inputs(&conn, uploads).await;
+            let ws_up_outcome = run_cancellable_until(
+                run_deadline,
+                &mut io_cancel_rx,
+                crate::blobs::upload_inputs(&conn, uploads),
+            )
+            .await;
             conn.close().await;
-            match ws_up_res {
-                Ok(stats) => {
+            match ws_up_outcome {
+                IoOutcome::Done(Ok(stats)) => {
                     if let Some(ref mut meta) = ws_meta {
                         meta.uploaded_bytes = stats.bytes;
                     }
                 }
-                Err(e) => {
+                IoOutcome::Done(Err(e)) => {
                     return ToolCallResult::error(format!("Failed to upload workspace files: {e}"))
+                }
+                IoOutcome::TimedOut => {
+                    return ToolCallResult::error(format!(
+                        "Timed out uploading workspace files to Master at {target_addr}"
+                    ))
+                }
+                IoOutcome::Cancelled => {
+                    ctx.aborted_by_cancel = true;
+                    return ToolCallResult::error("Matrix submission cancelled by client");
                 }
             }
         }
@@ -218,12 +306,13 @@ pub(super) async fn run_mcp_matrix(
     });
 
     let cancel_rx = ctx.cancel_rx.clone();
+    let exec_budget = run_deadline.saturating_duration_since(tokio::time::Instant::now());
     let exec_fut = execute_matrix(
         cells,
         &workers,
         placeability,
         &template,
-        Duration::from_secs(wait_secs.max(1)),
+        exec_budget,
         Some(cancel_rx),
         Some(prog_tx),
         connect,
@@ -261,13 +350,18 @@ pub(super) async fn run_mcp_matrix(
             .any(|e| e.result.as_ref().is_some_and(|r| !r.outputs.is_empty()));
         if any_outputs {
             let dl_timeout = Duration::from_secs(wait_secs.max(1)).min(DEFAULT_MASTER_RPC_TIMEOUT);
-            match tokio::time::timeout(
-                dl_timeout,
+            let dl_connect_deadline = crate::matrix::safe_deadline(dl_timeout);
+            let dl_io_deadline =
+                crate::matrix::safe_deadline(Duration::from_secs(wait_secs.max(1)));
+            match run_cancellable_until(
+                dl_connect_deadline,
+                &mut io_cancel_rx,
                 crate::blobs::BlobConnection::connect(&target_addr, state.secret.as_ref()),
             )
             .await
             {
-                Ok(Ok(conn)) => {
+                IoOutcome::Done(Ok(conn)) => {
+                    let mut cancelled_during_download = false;
                     for exec in &mut executions {
                         let Some(ref result) = exec.result else {
                             continue;
@@ -283,27 +377,48 @@ pub(super) async fn run_mcp_matrix(
                                     continue;
                                 }
                             };
-                        match crate::blobs::download_outputs(&conn, &result.outputs, &cell_dir)
-                            .await
+                        match run_cancellable_until(
+                            dl_io_deadline,
+                            &mut io_cancel_rx,
+                            crate::blobs::download_outputs(&conn, &result.outputs, &cell_dir),
+                        )
+                        .await
                         {
-                            Ok(paths) => exec.saved_outputs = Some(paths),
-                            Err(e) => {
+                            IoOutcome::Done(Ok(paths)) => exec.saved_outputs = Some(paths),
+                            IoOutcome::Done(Err(e)) => {
                                 exec.download_error =
                                     Some(format!("Failed to download output files: {e}"));
+                            }
+                            IoOutcome::TimedOut => {
+                                exec.download_error =
+                                    Some("Timed out downloading output files".to_string());
+                                break;
+                            }
+                            IoOutcome::Cancelled => {
+                                cancelled_during_download = true;
+                                break;
                             }
                         }
                     }
                     conn.close().await;
+                    if cancelled_during_download {
+                        ctx.aborted_by_cancel = true;
+                        return ToolCallResult::error("Matrix submission cancelled by client");
+                    }
                 }
-                Ok(Err(e)) => {
+                IoOutcome::Done(Err(e)) => {
                     return ToolCallResult::error(format!(
                         "Failed to connect to Master for output download: {e}"
                     ))
                 }
-                Err(_) => {
+                IoOutcome::TimedOut => {
                     return ToolCallResult::error(format!(
                         "Timed out connecting to Master at {target_addr} for output download"
                     ))
+                }
+                IoOutcome::Cancelled => {
+                    ctx.aborted_by_cancel = true;
+                    return ToolCallResult::error("Matrix submission cancelled by client");
                 }
             }
         }
@@ -466,5 +581,141 @@ mod e5_matrix_tests {
             text.contains("max_matrix_cells"),
             "non-integer max_matrix_cells must fail upfront, got: {text}"
         );
+    }
+
+    #[tokio::test]
+    async fn bug147_run_mcp_matrix_bounds_stalled_blob_upload_by_wait_budget_and_cancel() {
+        use rusty_grid_core::capabilities::WorkerCapabilities;
+        use rusty_grid_core::protocol::{MessageTransport, PROTOCOL_VERSION_CURRENT};
+        use tokio::net::TcpListener;
+        use uuid::Uuid;
+
+        let _env_guard = crate::test_env_lock::lock_read_async().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let input_file = tmp.path().join("in.txt");
+        std::fs::write(&input_file, b"hello").expect("write input");
+        let prepared_to =
+            crate::blobs::scan_input_paths(&[(input_file.clone(), None)]).expect("scan input");
+        let prepared_cancel =
+            crate::blobs::scan_input_paths(&[(input_file, None)]).expect("scan input");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let worker = WorkerCapabilities {
+            name: "linux-w1".to_string(),
+            cpu_cores: 4,
+            ram_mb: 8192,
+            tags: vec![
+                format!("id:{}", Uuid::new_v4()),
+                "state:idle".to_string(),
+                "os:linux".to_string(),
+                "arch:x86_64".to_string(),
+            ],
+            ..WorkerCapabilities::default()
+        };
+
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let w = worker.clone();
+                tokio::spawn(async move {
+                    let mut transport = MessageTransport::new(stream);
+                    while let Ok(Some(msg)) = transport.recv_msg::<ClientMessage>().await {
+                        match msg {
+                            ClientMessage::Hello => {
+                                let _ = transport
+                                    .send_msg(&ClientResponse::Hello {
+                                        min_compatible_version: PROTOCOL_VERSION_CURRENT,
+                                    })
+                                    .await;
+                            }
+                            ClientMessage::ListWorkers => {
+                                let _ = transport
+                                    .send_msg(&ClientResponse::WorkerList {
+                                        workers: vec![w.clone()],
+                                    })
+                                    .await;
+                            }
+                            // Stall silently on any blob channel request.
+                            _ => {
+                                tokio::time::sleep(Duration::from_secs(30)).await;
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let state = McpState::new(addr.to_string(), None);
+        let matrix_val = json!({"os": ["linux"]});
+
+        // 1. Stalled blob upload must time out under explicit_wait_secs instead of hanging forever.
+        let mut ctx_to = ToolCallContext::default();
+        let res_to = tokio::time::timeout(
+            Duration::from_secs(4),
+            run_mcp_matrix(
+                &state,
+                &json!({}),
+                &mut ctx_to,
+                &matrix_val,
+                sample_template(),
+                &Placement::default(),
+                true,
+                prepared_to,
+                None,
+                None,
+                Some(1),
+                4096,
+                Instant::now(),
+            ),
+        )
+        .await
+        .expect("stalled blob upload must time out within explicit_wait_secs, not hang");
+        assert!(res_to.is_error, "timed-out upload must return error");
+        let ToolContent::Text { text } = &res_to.content[0];
+        assert!(
+            text.to_ascii_lowercase().contains("timed out"),
+            "expected upload timeout error, got: {text}"
+        );
+
+        // 2. Client cancellation during stalled blob upload must abort promptly.
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let mut ctx_cancel = ToolCallContext {
+            cancel_rx,
+            ..ToolCallContext::default()
+        };
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let _ = cancel_tx.send(true);
+        });
+        let res_cancel = tokio::time::timeout(
+            Duration::from_secs(4),
+            run_mcp_matrix(
+                &state,
+                &json!({}),
+                &mut ctx_cancel,
+                &matrix_val,
+                sample_template(),
+                &Placement::default(),
+                true,
+                prepared_cancel,
+                None,
+                None,
+                Some(30),
+                4096,
+                Instant::now(),
+            ),
+        )
+        .await
+        .expect("cancelled blob upload must abort promptly instead of waiting for wait_secs");
+        assert!(res_cancel.is_error && ctx_cancel.aborted_by_cancel);
+        let ToolContent::Text { text } = &res_cancel.content[0];
+        assert!(
+            text.to_ascii_lowercase().contains("cancelled"),
+            "expected cancellation error, got: {text}"
+        );
+
+        srv.abort();
     }
 }
