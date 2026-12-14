@@ -1,7 +1,7 @@
 # 0112: A tray app for contributors: the worker in the background, its state in view, and a pause at hand
 
-Status: Partial (Q102 decided A on 2026-11-27; TRAY-1 Windows + macOS and TRAY-4 Windows + macOS full-screen guards landed on master; Linux tray, TRAY-2, TRAY-3, and GPU on/off toggle remain pending)
-Created: 2026-11-26    Updated: 2026-12-05
+Status: Partial (`Q102` decided A on 2026-11-27; `TRAY-1` Windows + macOS, `TRAY-2`/`TRAY-3` first-run join PR `#594`, and `TRAY-4` Windows + macOS full-screen guards shipped in `v0.4.9`; Linux tray and GPU on/off toggle remain pending, Out under `Q116`)
+Created: 2026-11-26    Updated: 2026-12-13
 
 ## Summary
 

@@ -1,7 +1,7 @@
 # 0120: Tiered macOS CI for Pull Request Throughput (`CI-3`)
 
-Status: Draft (`CI-3`, claimed as prompt item `CI-1` in `PROMPTS_2026-12-06-overnight.md` UPDATE 2026-12-06 16:05 UTC; `CI-1` closed in PR 306 and `CI-2` closed in PR 540)
-Created: 2026-12-06    Updated: 2026-12-06
+Status: Implemented (`CI-3` tiered macOS PR checks merged in PR `#647` and shipped in `v0.4.9`; counted Implemented under `Q116`)
+Created: 2026-12-06    Updated: 2026-12-13
 
 ## Summary
 

@@ -564,11 +564,26 @@ class Send(BridgeCase):
         with open(os.path.join(self.nodes, f"{PEER}_state.json"), "w", encoding="utf-8") as f:
             json.dump({"updated_at_utc": moment.strftime("%Y-%m-%dT%H:%M:%SZ")}, f)
 
+    def write_peer_activity(self, age_minutes, state="active"):
+        moment = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=age_minutes)
+        with open(os.path.join(self.nodes, f"{PEER}_activity.json"), "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "agent_id": f"agent-{PEER}",
+                    "state": state,
+                    "task": "working",
+                    "updated_at_utc": moment.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                },
+                f,
+            )
+
     def send(self):
         return self.run_bridge("send", "--title", "T", "--body", "B").stdout.decode("utf-8")
 
     def test_send_warns_when_the_peer_never_published_state(self):
-        self.assertIn("[WARN]", self.send())
+        output = self.send()
+        self.assertIn("[WARN]", output)
+        self.assertIn("has published no state yet", output)
 
     def test_send_warns_about_a_stale_peer(self):
         self.write_peer_state(30)
@@ -579,6 +594,47 @@ class Send(BridgeCase):
         output = self.send()
         self.assertIn("[INFO]", output)
         self.assertNotIn("[WARN]", output)
+
+    def test_send_reports_info_when_activity_fresh_and_watcher_stale(self):
+        self.write_peer_state(545)
+        self.write_peer_activity(3)
+        output = self.send()
+        self.assertIn("[INFO]", output)
+        self.assertNotIn("[WARN]", output)
+        self.assertIn("active 3 min ago (activity)", output)
+        self.assertIn("watcher heartbeat 545 min old", output)
+        self.assertIn("no wake-up hook", output)
+
+    def test_send_warns_only_when_both_activity_and_watcher_are_stale(self):
+        self.write_peer_state(120)
+        self.write_peer_activity(25)
+        output = self.send()
+        self.assertIn("[WARN]", output)
+        self.assertIn("25 min", output)
+        self.assertIn("120 min", output)
+
+    def test_send_reports_info_when_only_fresh_activity_is_present(self):
+        self.write_peer_activity(2)
+        output = self.send()
+        self.assertIn("[INFO]", output)
+        self.assertNotIn("[WARN]", output)
+        self.assertIn("active 2 min ago (activity)", output)
+        self.assertIn("no wake-up hook", output)
+
+    def test_send_warns_when_only_stale_activity_is_present(self):
+        self.write_peer_activity(45)
+        output = self.send()
+        self.assertIn("[WARN]", output)
+        self.assertIn("45 min", output)
+
+    def test_send_reports_both_ages_when_watcher_fresh_and_activity_differs(self):
+        self.write_peer_state(1)
+        self.write_peer_activity(18)
+        output = self.send()
+        self.assertIn("[INFO]", output)
+        self.assertNotIn("[WARN]", output)
+        self.assertIn("watcher heartbeat 1 min old", output)
+        self.assertIn("activity 18 min old", output)
 
     def test_plain_http_secret_subcommands_are_absent(self):
         for verb in ("serve-secret", "pull-secret"):

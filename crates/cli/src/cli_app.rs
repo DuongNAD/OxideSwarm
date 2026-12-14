@@ -1474,46 +1474,96 @@ pub async fn run_cli_with(cli: Cli) -> ExitCode {
     let secret_opts = cli.secret_opts();
     crate::connect::set_cli_master_key_flag(cli.master_key.clone());
     rusty_grid_core::mode::set_mode_runner_hook(crate::mode_cli::execute_mode_action);
+    // Box each async subcommand arm (`TEST-125`) so `run_cli_with`'s combined future stays tiny
+    // on the stack instead of embedding the largest subcommand state machine inline and overflowing
+    // debug test thread stacks when new subcommands are added.
     let exit_code = match cli.command {
         #[cfg(feature = "otel")]
         Commands::Master(args) => {
-            master::run_master_with_otel(args, config_file, secret_opts, otel_handle).await
+            Box::pin(master::run_master_with_otel(
+                args,
+                config_file,
+                secret_opts,
+                otel_handle,
+            ))
+            .await
         }
         #[cfg(not(feature = "otel"))]
-        Commands::Master(args) => master::run_master(args, config_file, secret_opts).await,
-        Commands::Worker(args) => worker::run_worker(args, config_file, secret_opts).await,
-        Commands::Submit(args) => {
-            submit::run_submit_with_secret(args, config_file, secret_opts).await
+        Commands::Master(args) => {
+            Box::pin(master::run_master(args, config_file, secret_opts)).await
         }
-        Commands::Shard(args) => shard::run_shard_with_secret(args, config_file, secret_opts).await,
-        Commands::Status(args) => tasks::run_status(args, config_file, secret_opts).await,
-        Commands::Cancel(args) => run_cancel(args, config_file, secret_opts).await,
-        Commands::Result(args) => run_result(args, config_file, secret_opts).await,
-        Commands::Workers(args) => tasks::run_workers(args, config_file, secret_opts).await,
-        Commands::Workspaces(args) => run_workspaces(args, config_file, secret_opts).await,
-        Commands::Mapreduce(args) => mapreduce::run_mapreduce(args, config_file, secret_opts).await,
-        Commands::Doctor(args) => run_doctor_command(args, config_file, secret_opts).await,
+        Commands::Worker(args) => {
+            Box::pin(worker::run_worker(args, config_file, secret_opts)).await
+        }
+        Commands::Submit(args) => {
+            Box::pin(submit::run_submit_with_secret(
+                args,
+                config_file,
+                secret_opts,
+            ))
+            .await
+        }
+        Commands::Shard(args) => {
+            Box::pin(shard::run_shard_with_secret(args, config_file, secret_opts)).await
+        }
+        Commands::Status(args) => Box::pin(tasks::run_status(args, config_file, secret_opts)).await,
+        Commands::Cancel(args) => Box::pin(run_cancel(args, config_file, secret_opts)).await,
+        Commands::Result(args) => Box::pin(run_result(args, config_file, secret_opts)).await,
+        Commands::Workers(args) => {
+            Box::pin(tasks::run_workers(args, config_file, secret_opts)).await
+        }
+        Commands::Workspaces(args) => {
+            Box::pin(run_workspaces(args, config_file, secret_opts)).await
+        }
+        Commands::Mapreduce(args) => {
+            Box::pin(mapreduce::run_mapreduce(args, config_file, secret_opts)).await
+        }
+        Commands::Doctor(args) => {
+            Box::pin(run_doctor_command(args, config_file, secret_opts)).await
+        }
         Commands::Secret(args) => run_secret(args, &secret_opts, config_file.as_ref()),
         Commands::Join(args) => {
-            crate::join::run_join(args, &secret_opts, config_file.as_ref()).await
+            Box::pin(crate::join::run_join(
+                args,
+                &secret_opts,
+                config_file.as_ref(),
+            ))
+            .await
         }
         Commands::Invite(args) => {
-            crate::members_cmd::run_invite(args, config_file, secret_opts).await
+            Box::pin(crate::members_cmd::run_invite(
+                args,
+                config_file,
+                secret_opts,
+            ))
+            .await
         }
-        Commands::Usb(args) => crate::usb_kit::run_usb(args, config_file, secret_opts).await,
+        Commands::Usb(args) => {
+            Box::pin(crate::usb_kit::run_usb(args, config_file, secret_opts)).await
+        }
         Commands::Members(args) => {
-            crate::members_cmd::run_members(args, config_file, secret_opts).await
+            Box::pin(crate::members_cmd::run_members(
+                args,
+                config_file,
+                secret_opts,
+            ))
+            .await
         }
-        Commands::Mode(args) => exit_code_from_i32(mode_cli::run_mode_cli(args).await),
+        Commands::Mode(args) => exit_code_from_i32(Box::pin(mode_cli::run_mode_cli(args)).await),
         Commands::Plan(args) => crate::plan::run_plan_command(args),
         Commands::Verify(args) => {
-            crate::verify_gate::run_verify_command(args, config_file, secret_opts).await
+            Box::pin(crate::verify_gate::run_verify_command(
+                args,
+                config_file,
+                secret_opts,
+            ))
+            .await
         }
-        Commands::Mcp(args) => crate::mcp::run_mcp(args, config_file, secret_opts).await,
+        Commands::Mcp(args) => Box::pin(crate::mcp::run_mcp(args, config_file, secret_opts)).await,
         Commands::Rendezvous(args) => {
-            crate::rendezvous_cmd::run_rendezvous(args, secret_opts).await
+            Box::pin(crate::rendezvous_cmd::run_rendezvous(args, secret_opts)).await
         }
-        Commands::Update(args) => crate::update::run_update(args).await,
+        Commands::Update(args) => Box::pin(crate::update::run_update(args)).await,
     };
     rusty_grid_core::transport::drain_pending_p2p_client_closes().await;
     exit_code
