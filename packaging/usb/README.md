@@ -131,8 +131,8 @@ Each installer does the following, without administrator rights:
    error can name a log that still exists; delete that folder when you no longer need it.
 3. It joins the cluster and keeps the installed state in `<folder>/home` (through `OXIDESWARM_HOME`),
    so an existing `~/.oxideswarm` is never read or changed:
-   - on **v1 kits**, it runs `oxideswarm join --invite-file invite.oxs --no-doctor` (prompting for the
-     4-word passphrase, printing the master fingerprint and 6-digit pairing code, and waiting for
+   - on **v1 kits**, it runs `oxideswarm join --invite-file invite.oxs --no-doctor` (prompting on an interactive TTY for the
+     4-word passphrase and the `[y/N]` master-key fingerprint confirmation — `--invite-file` cannot be combined with `--confirm-on-stdin` — then waiting for
      admin approval via `oxideswarm members approve` unless the kit was created with `--no-approval`)
      and seeds `worker_id.<name>` from `cluster.secret` or `master_key` in `rusty-grid.toml` (when `oxideswarm doctor` runs afterward under OXS-AUTH v3 `node.key` enrollment without a shared `cluster.secret`, `PASS C1 Connect: connected without a cluster secret` is expected and confirms authenticated `node.key` connection);
    - on **legacy v0 kits**, it pipes `join.token` into `oxideswarm join` on standard input and seeds
@@ -176,7 +176,7 @@ Each installer does the following, without administrator rights:
    on macOS, a `systemd --user` unit (or `~/.config/autostart` XDG `.desktop` + `start-worker.sh`)
    on Linux, or an `HKCU` Run entry on Windows.
 7. When `kit.json` includes `client` (or on legacy v0 kits), it runs `oxideswarm doctor` (skipped on
-   worker-only v1 kits). On uninstall, `--keep-key` / `-KeepKey` (or answering `y` at the prompt)
+   worker-only v1 kits). On uninstall, `uninstall.sh --yes` runs non-interactively, and `--keep-key` / `-KeepKey` (or answering `y` at the prompt)
    retains `<folder>/home/node.key` so rejoining keeps the same machine identity.
 
 `install.sh --no-autostart` and `install.ps1 -NoAutostart` skip the start at login, as does a

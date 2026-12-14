@@ -214,7 +214,7 @@ Passing the wrong passphrase to `oxideswarm join --invite-file invite.oxs` exits
 
 **Fix:**
 
-1. For a mistyped USB kit passphrase, re-run `oxideswarm join --invite-file <PATH>` with the exact passphrase; no partial config files were written.
+1. For a mistyped USB kit passphrase, re-run `oxideswarm join --invite-file <PATH>` from an interactive terminal (TTY required for the `[y/N]` master-key fingerprint confirmation; `--invite-file` cannot be combined with `--confirm-on-stdin`) with the exact passphrase; no partial config files were written.
 2. Before revoking a member, list enrolled members and pass the approved `<MEMBER_ID>`:
 
 On the master machine:
