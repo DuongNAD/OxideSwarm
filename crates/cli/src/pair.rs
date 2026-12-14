@@ -2453,6 +2453,7 @@ mod tests {
     }
 
     async fn spawn_mock_pair_master<F, Fut>(
+        _env_guard: &tokio::sync::RwLockReadGuard<'static, ()>,
         secret: ClusterSecret,
         handler: F,
     ) -> (String, tokio::task::JoinHandle<()>)
@@ -2460,11 +2461,11 @@ mod tests {
         F: FnOnce(rusty_grid_core::protocol::MessageTransport<TcpStream>) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = ()> + Send + 'static,
     {
+        let codec = crate::connect::resolve_client_wire_codec().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let handle = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            let codec = crate::connect::resolve_client_wire_codec().unwrap();
             let mut transport =
                 rusty_grid_core::protocol::MessageTransport::with_codec(stream, codec);
             let session_key =
@@ -2508,10 +2509,13 @@ mod tests {
 
     #[tokio::test]
     async fn revoke_invite_best_effort_sends_revoke_invite_to_master() {
+        let env_guard = crate::test_env_lock::lock_read_async().await;
         let secret = ClusterSecret::from_bytes(&[0x41u8; 32]).unwrap();
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let (addr, server) =
-            spawn_mock_pair_master(secret.clone(), move |mut transport| async move {
+        let (addr, server) = spawn_mock_pair_master(
+            &env_guard,
+            secret.clone(),
+            move |mut transport| async move {
                 let msg = transport.recv_msg::<ClientMessage>().await.unwrap();
                 let _ = tx.send(msg);
                 transport
@@ -2520,8 +2524,9 @@ mod tests {
                     })
                     .await
                     .unwrap();
-            })
-            .await;
+            },
+        )
+        .await;
 
         crate::connect::with_client_v3_auth(None, async {
             revoke_invite_best_effort(&addr, Some(&secret), "inv-burn-1").await;
@@ -2539,13 +2544,14 @@ mod tests {
 
     #[tokio::test]
     async fn find_pending_enrollment_polls_and_enforces_invite_and_master_fingerprint() {
+        let env_guard = crate::test_env_lock::lock_read_async().await;
         let secret = ClusterSecret::from_bytes(&[0x42u8; 32]).unwrap();
 
         // 1. Poll 1 returns only an unrelated pending entry; poll 2 returns both the distraction
         //    and the target pending entry. Proves polling retries past poll 1 and matches exact
         //    pending_id.
         let (addr_ok, srv_ok) =
-            spawn_mock_pair_master(secret.clone(), |mut transport| async move {
+            spawn_mock_pair_master(&env_guard, secret.clone(), |mut transport| async move {
                 let unrelated = sample_pending("pend-other", "inv-other", "fp-other");
                 let wanted = sample_pending("pend-target", "inv-1", "fp-master");
 
@@ -2582,7 +2588,7 @@ mod tests {
 
         // 2. Invite ID mismatch must be rejected.
         let (addr_inv, srv_inv) =
-            spawn_mock_pair_master(secret.clone(), |mut transport| async move {
+            spawn_mock_pair_master(&env_guard, secret.clone(), |mut transport| async move {
                 let _ = transport.recv_msg::<ClientMessage>().await.unwrap();
                 transport
                     .send_msg(&ClientResponse::PendingEnrollmentsList {
@@ -2614,7 +2620,7 @@ mod tests {
 
         // 3. Master fingerprint mismatch must be rejected (MITM guard).
         let (addr_fp, srv_fp) =
-            spawn_mock_pair_master(secret.clone(), |mut transport| async move {
+            spawn_mock_pair_master(&env_guard, secret.clone(), |mut transport| async move {
                 let _ = transport.recv_msg::<ClientMessage>().await.unwrap();
                 transport
                     .send_msg(&ClientResponse::PendingEnrollmentsList {
@@ -2640,7 +2646,7 @@ mod tests {
 
         // 4. Master error response is surfaced immediately.
         let (addr_err, srv_err) =
-            spawn_mock_pair_master(secret.clone(), |mut transport| async move {
+            spawn_mock_pair_master(&env_guard, secret.clone(), |mut transport| async move {
                 let _ = transport.recv_msg::<ClientMessage>().await.unwrap();
                 transport
                     .send_msg(&ClientResponse::Error {
@@ -2669,5 +2675,41 @@ mod tests {
             master_err.contains("admin scope required"),
             "unexpected master error: {master_err}"
         );
+    }
+
+    #[tokio::test]
+    async fn test129_pair_mock_master_read_lock_excludes_concurrent_wire_codec_mutation() {
+        let secret = ClusterSecret::from_bytes(&[0x43u8; 32]).unwrap();
+        let writer = tokio::spawn(async {
+            let _write = crate::test_env_lock::lock_async().await;
+            let _xml = crate::test_env_lock::ScopedEnvVar::set("RUSTY_GRID_WIRE_CODEC", "xml");
+            tokio::task::yield_now().await;
+        });
+        let reader = tokio::spawn(async move {
+            let env_guard = crate::test_env_lock::lock_read_async().await;
+            let (addr, srv) =
+                spawn_mock_pair_master(&env_guard, secret.clone(), |mut transport| async move {
+                    let _ = transport.recv_msg::<ClientMessage>().await.unwrap();
+                    transport
+                        .send_msg(&ClientResponse::PendingEnrollmentsList {
+                            pending: vec![sample_pending("pend-129", "inv-129", "fp-129")],
+                        })
+                        .await
+                        .unwrap();
+                })
+                .await;
+            let found = crate::connect::with_client_v3_auth(None, async {
+                find_pending_enrollment(&addr, Some(&secret), "pend-129", "inv-129", "fp-129").await
+            })
+            .await
+            .expect(
+                "read-locked pair test must never observe concurrent RUSTY_GRID_WIRE_CODEC=xml",
+            );
+            srv.await.unwrap();
+            assert_eq!(found.pending_id, "pend-129");
+        });
+        let (w, r) = tokio::join!(writer, reader);
+        w.unwrap();
+        r.unwrap();
     }
 }

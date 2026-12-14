@@ -373,9 +373,9 @@ mod middleware {
         match (method, path) {
             (&Method::GET, "/") => None, // Public SPA HTML (static, contains no cluster data)
             (&Method::GET, "/metrics") => Some(AuthScope::Observer),
-            (&Method::GET, p) if p.starts_with("/api/discovery/probe") => None,
-            (&Method::GET, p) if p.starts_with("/api/rendezvous/master") => None,
-            (&Method::POST, p) if p.starts_with("/api/rendezvous/register") => None,
+            (&Method::GET, "/api/discovery/probe") => None,
+            (&Method::GET, "/api/rendezvous/master") => None,
+            (&Method::POST, "/api/rendezvous/register") => None,
             (&Method::GET, p)
                 if p.starts_with("/api/status")
                     || p.starts_with("/api/workers")
@@ -1075,6 +1075,45 @@ mod tests {
                 route_required_scope(&Method::POST, "/"),
                 Some(AuthScope::Admin)
             );
+        }
+
+        #[test]
+        fn bug61_public_routes_match_exact_paths_not_prefixes() {
+            assert_eq!(
+                route_required_scope(&Method::GET, "/api/discovery/probe"),
+                None
+            );
+            assert_eq!(
+                route_required_scope(&Method::GET, "/api/rendezvous/master"),
+                None
+            );
+            assert_eq!(
+                route_required_scope(&Method::POST, "/api/rendezvous/register"),
+                None
+            );
+
+            for path in [
+                "/api/discovery/probe/extra",
+                "/api/discovery/probe2",
+                "/api/rendezvous/master/extra",
+                "/api/rendezvous/master2",
+            ] {
+                assert_eq!(
+                    route_required_scope(&Method::GET, path),
+                    Some(AuthScope::Observer),
+                    "GET {path} must not bypass RBAC via prefix match"
+                );
+            }
+            for path in [
+                "/api/rendezvous/register/extra",
+                "/api/rendezvous/register2",
+            ] {
+                assert_eq!(
+                    route_required_scope(&Method::POST, path),
+                    Some(AuthScope::Admin),
+                    "POST {path} must not bypass RBAC via prefix match"
+                );
+            }
         }
     }
 
