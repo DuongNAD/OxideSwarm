@@ -17,17 +17,21 @@ rusty_grid_core = { path = "../crates/core", default-features = false }
 # `store_journal`: the task store readers, exposed by the `fuzzing` feature (LV-18).
 rusty_grid_master = { path = "../crates/master", default-features = false, features = ["fuzzing"] }
 # `join_invite`: the join token, invite and `invite.oxs` parsers (all public); `mcp_request_line`:
-# the MCP line reader (`#[doc(hidden)] pub`).
+# the MCP line reader (`#[doc(hidden)] pub`); `pair_exchange`: `pair::fuzzing` (`#[doc(hidden)] pub`).
 rusty_grid_cli = { path = "../crates/cli" }
+# `agent_mesh_envelope`: Agent Mesh WebSocket envelopes, origin checks, and bridge command parsers.
+agent_mesh = { path = "../crates/agent_mesh" }
 tokio = { version = "1.40", features = ["rt", "time", "io-util", "test-util"] }
 bytes = "1.10"
 uuid = { version = "1", features = ["v4"] }
 base64 = "0.23"
 serde_json = "1.0"
+url = "2"
 
 [dev-dependencies]
-# `gen_seeds` only: a cheap-cost `invite.oxs` seed (versions as in `rusty_grid_cli`).
+# `gen_seeds` only: cheap-cost `invite.oxs` and `.tar.gz` seeds (versions as in `rusty_grid_cli`).
 argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
+flate2 = "1"
 ring = "0.17"
 
 [[bin]]
@@ -75,6 +79,48 @@ bench = false
 [[bin]]
 name = "mcp_request_line"
 path = "fuzz_targets/mcp_request_line.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "discovery_rendezvous"
+path = "fuzz_targets/discovery_rendezvous.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "agent_mesh_envelope"
+path = "fuzz_targets/agent_mesh_envelope.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "update_manifest_and_sums"
+path = "fuzz_targets/update_manifest_and_sums.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "peer_frames_and_extensions"
+path = "fuzz_targets/peer_frames_and_extensions.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pair_exchange"
+path = "fuzz_targets/pair_exchange.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dashboard_json"
+path = "fuzz_targets/dashboard_json.rs"
 test = false
 doc = false
 bench = false
