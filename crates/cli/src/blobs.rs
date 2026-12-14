@@ -1051,13 +1051,14 @@ pub(crate) fn prepare_destination(root: &Path, rel: &str) -> Result<PathBuf, Str
     Ok(target)
 }
 
-/// Validates that `outputs` has no invalid paths, case-folded duplicate destinations, or
-/// file-vs-directory prefix conflicts before creating directories or transferring blobs.
-fn validate_output_batch(outputs: &[BlobFile]) -> Result<(), String> {
-    let mut seen_files: HashMap<String, &str> = HashMap::with_capacity(outputs.len());
-    let mut seen_dirs: HashMap<String, &str> = HashMap::new();
-    for output in outputs {
-        let rel = output.path.as_str();
+/// Validates that a batch of relative output paths has no invalid paths, case-folded duplicate
+/// destinations, or file-vs-directory prefix conflicts before creating directories or writing files.
+pub(crate) fn validate_output_paths<'a>(
+    paths: impl IntoIterator<Item = &'a str>,
+) -> Result<(), String> {
+    let mut seen_files: HashMap<String, &'a str> = HashMap::new();
+    let mut seen_dirs: HashMap<String, &'a str> = HashMap::new();
+    for rel in paths {
         validate_blob_path(rel).map_err(|e| format!("output '{rel}': {e}"))?;
         #[cfg(windows)]
         rusty_grid_core::task::validate_relative_sandbox_path(rel)
@@ -1088,6 +1089,46 @@ fn validate_output_batch(outputs: &[BlobFile]) -> Result<(), String> {
     Ok(())
 }
 
+/// Validates that `outputs` has no invalid paths, case-folded duplicate destinations, or
+/// file-vs-directory prefix conflicts before creating directories or transferring blobs.
+fn validate_output_batch(outputs: &[BlobFile]) -> Result<(), String> {
+    validate_output_paths(outputs.iter().map(|output| output.path.as_str()))
+}
+
+/// Ensures `dest_dir` exists as a real directory, refusing symlinks, Windows reparse points, and
+/// non-directory files before creating or writing inside it.
+pub(crate) fn ensure_real_output_dir(dest_dir: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(dest_dir) {
+        Ok(meta) => {
+            if rusty_grid_core::fs_safety::is_link_or_reparse(&meta) {
+                return Err(format!(
+                    "cannot use output directory '{}': symbolic links and reparse points are refused",
+                    dest_dir.display()
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(format!(
+                    "cannot use output directory '{}': exists and is not a directory",
+                    dest_dir.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "cannot inspect output directory '{}': {e}",
+                dest_dir.display()
+            ));
+        }
+    }
+    std::fs::create_dir_all(dest_dir).map_err(|e| {
+        format!(
+            "cannot create the output directory '{}': {e}",
+            dest_dir.display()
+        )
+    })
+}
+
 struct PartFileGuard {
     path: PathBuf,
     armed: bool,
@@ -1109,20 +1150,7 @@ pub async fn download_outputs<C: BlobChannel>(
     dest_dir: &Path,
 ) -> Result<Vec<PathBuf>, String> {
     validate_output_batch(outputs)?;
-    if let Ok(meta) = std::fs::metadata(dest_dir) {
-        if !meta.is_dir() {
-            return Err(format!(
-                "cannot use output directory '{}': exists and is not a directory",
-                dest_dir.display()
-            ));
-        }
-    }
-    std::fs::create_dir_all(dest_dir).map_err(|e| {
-        format!(
-            "cannot create the output directory '{}': {e}",
-            dest_dir.display()
-        )
-    })?;
+    ensure_real_output_dir(dest_dir)?;
     let mut targets = Vec::with_capacity(outputs.len());
     for output in outputs {
         targets.push(prepare_destination(dest_dir, &output.path)?);
@@ -2122,5 +2150,53 @@ mod tests {
             leftover.is_empty(),
             "dropping download_outputs mid-transfer must remove open .part files: {leftover:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn bug77_download_outputs_refuses_linked_dest_dir() {
+        struct PanicOnReadChannel;
+        impl BlobChannel for PanicOnReadChannel {
+            async fn call(&self, request: BlobRequest) -> Result<BlobReply, BlobError> {
+                panic!("linked dest_dir must fail before issuing blob requests: {request:?}");
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let linked = dir.path().join("linked_dest");
+        let link_created = {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(outside.path(), &linked).is_ok()
+            }
+            #[cfg(windows)]
+            {
+                let status = std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(&linked)
+                    .arg(outside.path())
+                    .status();
+                matches!(status, Ok(s) if s.success())
+            }
+        };
+        if link_created {
+            let output = BlobFile {
+                path: "result.txt".to_string(),
+                id: BlobId::of(b"payload"),
+                size: 7,
+                executable: false,
+            };
+            let err = download_outputs(&PanicOnReadChannel, &[output], &linked)
+                .await
+                .unwrap_err();
+            assert!(
+                err.contains("symbolic link") || err.contains("reparse"),
+                "linked dest_dir must be refused, got: {err}"
+            );
+            assert!(
+                !outside.path().join("result.txt").exists(),
+                "must not write through linked dest_dir"
+            );
+        }
     }
 }
