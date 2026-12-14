@@ -7,12 +7,14 @@ Build, tag, verify, and publish a versioned OxideSwarm release for Linux, macOS,
 ## Prerequisites
 
 - Maintainer access on [DuongNAD/OxideSwarm](https://github.com/DuongNAD/OxideSwarm). Today only the owner holds merge rights to protected `master` and tag-push rights (`LV-15`; see [Accounts and secrets](#accounts-and-secrets)).
-- Git, GitHub CLI (`gh`, authenticated with `repo` and `workflow` scope), `python3`, OpenSSL `3.x` (on macOS, stock `/usr/bin/openssl` is LibreSSL and lacks `ED25519`, so install `brew install openssl@3` and put its `bin` directory first on `PATH`), and the Rust toolchain matching `rust-version` in [Cargo.toml](../../Cargo.toml).
+- Git, GitHub CLI (`gh`, authenticated with `repo` and `workflow` scope), `python3` (on Windows, invoke Python as `python` or `py -3`), OpenSSL `3.x` (on macOS, stock `/usr/bin/openssl` is LibreSSL and lacks `ED25519`, so install `brew install openssl@3` and put its `bin` directory first on `PATH`; on Windows, prepend Git for Windows OpenSSL `3.x`, typically `C:\Program Files\Git\usr\bin`, to `$env:PATH` if `openssl` is not already available), and the Rust toolchain matching `rust-version` in [Cargo.toml](../../Cargo.toml).
 - For archive checks: `shasum` (`macOS`) or `sha256sum` (`Linux`), and PowerShell (`Get-FileHash`, `Expand-Archive`) on `Windows`.
 - A test machine on macOS (`aarch64-apple-darwin` or `x86_64-apple-darwin`) and a test machine on Windows (`x86_64-pc-windows-msvc`) to run the release smoke checks.
 - An isolated temporary directory on each test machine so checks never touch an existing cluster, `~/.oxideswarm`, or ports `8088` and `8080`.
 
 ## Steps
+
+> On Windows, run the `bash` blocks below in **Git Bash** (bundled with Git for Windows), or use PowerShell 5.1 equivalents (`Push-Location fuzz; cargo metadata --format-version 1 | Out-Null; Pop-Location`, `Get-FileHash`, `Select-Object -First 30`), guarding native commands (`git`, `gh`, `python`, `openssl`) with `if ($LASTEXITCODE -ne 0) { throw "..." }` because `$ErrorActionPreference = 'Stop'` alone does not fail on non-zero native exit codes.
 
 ### 1. Check the wire version and release-train rule
 
@@ -200,6 +202,7 @@ Because `v0.4.9` shipped before the offline Ed25519 key ceremony (`RELEASE_SIGNI
   ```powershell
   irm "https://raw.githubusercontent.com/DuongNAD/OxideSwarm/v<X.Y.Z>/scripts/install.ps1" | iex
   ```
+- **USB-kit installs on `0.4.9`:** run one offline update from a `<X.Y.Z>` stick (`install.ps1 -Update -Offline` on Windows, `bash install.sh --update --offline` on macOS/Linux, or set `OXIDESWARM_USB_ONLINE_UPDATE=off`), because online-first update invokes `0.4.9`'s `oxideswarm update`, which fails closed with exit `21` on the unconfigured `[0u8; 32]` key.
 - Or download the platform archive and `SHA256SUMS` from the GitHub Release, check `shasum -a 256 -c SHA256SUMS` / `Get-FileHash` and `gh attestation verify`, and replace the `0.4.9` binary.
 
 Once upgraded to that first signed release (which embeds `RELEASE_SIGNING_PUBLIC_KEY`), all later releases update automatically via `oxideswarm update`, verifying `SHA256SUMS.sig` before unpacking or swapping binaries.
@@ -257,37 +260,77 @@ Repeat the same isolated loopback check on Windows using ephemeral ports and sto
 On the Windows (`x86_64`) test machine:
 
 ```powershell
+$ErrorActionPreference = 'Stop'
+$RepoDir = (Get-Location).Path
 $TestRoot = Join-Path $env:LOCALAPPDATA "OxideSwarm\ox-rel-smoke-$([guid]::NewGuid().ToString('N').Substring(0,8))"
-New-Item -ItemType Directory -Force -Path "$TestRoot\home","$TestRoot\blobs","$TestRoot\sb1","$TestRoot\sb2","$TestRoot\verify" | Out-Null
-Set-Location $TestRoot
+New-Item -ItemType Directory -Force -Path "$TestRoot\home","$TestRoot\tmp","$TestRoot\blobs","$TestRoot\sb1","$TestRoot\sb2","$TestRoot\verify" | Out-Null
 
-gh release download v<X.Y.Z> --repo DuongNAD/OxideSwarm -p "oxideswarm-<X.Y.Z>-x86_64-pc-windows-msvc.zip" -p SHA256SUMS
-$expected = (Select-String -Path SHA256SUMS -Pattern "oxideswarm-<X.Y.Z>-x86_64-pc-windows-msvc\.zip$").Line.Split()[0].ToUpper()
-$actual = (Get-FileHash ".\oxideswarm-<X.Y.Z>-x86_64-pc-windows-msvc.zip" -Algorithm SHA256).Hash.ToUpper()
-if ($actual -ne $expected) { throw "SHA256 mismatch: $actual != $expected" }
-gh attestation verify ".\oxideswarm-<X.Y.Z>-x86_64-pc-windows-msvc.zip" --repo DuongNAD/OxideSwarm   # releases after v0.4.3
+$origLocation = Get-Location
+$savedEnv = @{
+    USERPROFILE     = $env:USERPROFILE
+    HOME            = $env:HOME
+    OXIDESWARM_HOME = $env:OXIDESWARM_HOME
+    TEMP            = $env:TEMP
+    TMP             = $env:TMP
+    NO_PROXY        = $env:NO_PROXY
+    PATH            = $env:PATH
+}
+$m = $null; $w1 = $null; $w2 = $null
 
-Expand-Archive ".\oxideswarm-<X.Y.Z>-x86_64-pc-windows-msvc.zip" -DestinationPath "$TestRoot\unpacked"
-$Bin = "$TestRoot\unpacked\oxideswarm-<X.Y.Z>-x86_64-pc-windows-msvc\oxideswarm.exe"
-& $Bin --version
+try {
+    Set-Location $TestRoot
+    if (Test-Path "C:\Program Files\Git\usr\bin\openssl.exe") {
+        $env:PATH = "C:\Program Files\Git\usr\bin;$env:PATH"
+    }
 
-$env:USERPROFILE = "$TestRoot\home"
-$env:HOME = "$TestRoot\home"
-$env:OXIDESWARM_HOME = "$TestRoot\home\.oxideswarm"
+    gh release download v<X.Y.Z> --repo DuongNAD/OxideSwarm -p "oxideswarm-<X.Y.Z>-x86_64-pc-windows-msvc.zip" -p SHA256SUMS -p SHA256SUMS.sig
+    if ($LASTEXITCODE -ne 0) { throw "gh release download failed ($LASTEXITCODE)" }
+    $expected = (Select-String -Path SHA256SUMS -Pattern "oxideswarm-<X.Y.Z>-x86_64-pc-windows-msvc\.zip$").Line.Split()[0].ToUpper()
+    $actual = (Get-FileHash ".\oxideswarm-<X.Y.Z>-x86_64-pc-windows-msvc.zip" -Algorithm SHA256).Hash.ToUpper()
+    if ($actual -ne $expected) { throw "SHA256 mismatch: $actual != $expected" }
+    gh attestation verify ".\oxideswarm-<X.Y.Z>-x86_64-pc-windows-msvc.zip" --repo DuongNAD/OxideSwarm   # releases after v0.4.3
+    if ($LASTEXITCODE -ne 0) { throw "gh attestation verify failed ($LASTEXITCODE)" }
+    python "$RepoDir\scripts\sign_release_checksums.py" verify --sums SHA256SUMS --sig SHA256SUMS.sig --verify-source "$RepoDir\crates\cli\src\update\verify.rs"
+    if ($LASTEXITCODE -ne 0) { throw "SHA256SUMS.sig verify failed ($LASTEXITCODE)" }
 
-$m = Start-Process -FilePath $Bin -ArgumentList "master","--listen","127.0.0.1:0","--port-file","$TestRoot\master.port","--discovery-port","0","--dashboard-port","0","--blob-dir","$TestRoot\blobs" -PassThru -WindowStyle Hidden
-for ($i = 0; $i -lt 50 -and -not (Test-Path "$TestRoot\master.port"); $i++) { Start-Sleep -Milliseconds 200 }
-$MasterAddr = "127.0.0.1:$((Get-Content "$TestRoot\master.port").Trim())"
+    Expand-Archive ".\oxideswarm-<X.Y.Z>-x86_64-pc-windows-msvc.zip" -DestinationPath "$TestRoot\unpacked"
+    $Bin = "$TestRoot\unpacked\oxideswarm-<X.Y.Z>-x86_64-pc-windows-msvc\oxideswarm.exe"
+    & $Bin --version
+    if ($LASTEXITCODE -ne 0) { throw "--version failed ($LASTEXITCODE)" }
 
-$w1 = Start-Process -FilePath $Bin -ArgumentList "worker","--master",$MasterAddr,"--name","smoke-w1","--no-gpu","--no-portal","--sandbox-base-dir","$TestRoot\sb1" -PassThru -WindowStyle Hidden
-$w2 = Start-Process -FilePath $Bin -ArgumentList "worker","--master",$MasterAddr,"--name","smoke-w2","--no-gpu","--no-portal","--sandbox-base-dir","$TestRoot\sb2" -PassThru -WindowStyle Hidden
+    $env:USERPROFILE = "$TestRoot\home"
+    $env:HOME = "$TestRoot\home"
+    $env:OXIDESWARM_HOME = "$TestRoot\home\.oxideswarm"
+    $env:TEMP = "$TestRoot\tmp"
+    $env:TMP = "$TestRoot\tmp"
+    $env:NO_PROXY = "127.0.0.1,localhost,::1"
 
-Start-Sleep -Seconds 2
-& $Bin submit --master $MasterAddr --wait -- cmd /c echo hi
-& $Bin submit --master $MasterAddr --verify 1 --output det.txt --output-dir "$TestRoot\verify" -- cmd /c "echo deterministic>det.txt"
-& $Bin doctor --master $MasterAddr --expect-workers 2 --skip-gpu
+    $m = Start-Process -FilePath $Bin -ArgumentList "master","--listen","127.0.0.1:0","--port-file","$TestRoot\master.port","--discovery-port","0","--dashboard-port","0","--blob-dir","$TestRoot\blobs" -PassThru -WindowStyle Hidden
+    for ($i = 0; $i -lt 50 -and -not (Test-Path "$TestRoot\master.port"); $i++) { Start-Sleep -Milliseconds 200 }
+    if (-not (Test-Path "$TestRoot\master.port")) { throw "master did not write port file" }
+    $MasterAddr = "127.0.0.1:$((Get-Content "$TestRoot\master.port").Trim())"
 
-Stop-Process -Id $w2.Id, $w1.Id, $m.Id
+    $w1 = Start-Process -FilePath $Bin -ArgumentList "worker","--master",$MasterAddr,"--name","smoke-w1","--no-gpu","--no-portal","--sandbox-base-dir","$TestRoot\sb1" -PassThru -WindowStyle Hidden
+    $w2 = Start-Process -FilePath $Bin -ArgumentList "worker","--master",$MasterAddr,"--name","smoke-w2","--no-gpu","--no-portal","--sandbox-base-dir","$TestRoot\sb2" -PassThru -WindowStyle Hidden
+
+    Start-Sleep -Seconds 2
+    & $Bin submit --master $MasterAddr --wait -- cmd /c echo hi
+    if ($LASTEXITCODE -ne 0) { throw "submit echo failed ($LASTEXITCODE)" }
+    & $Bin submit --master $MasterAddr --verify 1 --output det.txt --output-dir "$TestRoot\verify" -- cmd /c "echo deterministic>det.txt"
+    if ($LASTEXITCODE -ne 0) { throw "submit --verify failed ($LASTEXITCODE)" }
+    & $Bin doctor --master $MasterAddr --expect-workers 2 --skip-gpu
+    if ($LASTEXITCODE -ne 0) { throw "doctor failed ($LASTEXITCODE)" }
+} finally {
+    foreach ($proc in @($w2, $w1, $m)) {
+        if ($null -ne $proc) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
+    }
+    Set-Location $origLocation
+    foreach ($k in $savedEnv.Keys) {
+        if ($null -eq $savedEnv[$k]) { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
+        else { Set-Item "Env:$k" $savedEnv[$k] }
+    }
+    Remove-Item -LiteralPath $TestRoot -Recurse -Force -ErrorAction SilentlyContinue
+}
 ```
 
 ### 7. Check post-release changelog lines
@@ -331,7 +374,7 @@ Inventory for `LV-15` step 2 ([design 0058](../design/0058-lasting-value.md) D5)
 | GitHub repository `DuongNAD/OxideSwarm` | Protected `master` merge, `release/*` branch pin (`Q108`), `v*` tag push, GitHub Releases, branch protection | Maintainer / admin repository role (`merge`, `push` tags `v*`, manage releases) with 2FA enabled | owner (to confirm) |
 | GitHub Actions: [.github/workflows/ci.yml](../../.github/workflows/ci.yml) | Workspace build, clippy, fmt, `cargo deny`, test matrix, and `ci required` gate (`CI-2`, `#540`) | Automatic `GITHUB_TOKEN` with `contents: read` only (no static secrets) | owner (to confirm) |
 | GitHub Actions: [.github/workflows/release.yml](../../.github/workflows/release.yml) | Build 8 release targets, write `SHA256SUMS`, run `scripts/sign_release_checksums.py --self-test` (ephemeral key), attest SLSA provenance, create release without `.sig` | Automatic `GITHUB_TOKEN` / GitHub OIDC (`contents: read` top-level; `checksums`: `contents: read`, `id-token: write`, `attestations: write`; `publish`: `contents: write`; no static signing key per `Q111`) | owner (to confirm) |
-| Offline Ed25519 release signing key (`Q109`/`Q111`) | Sign `SHA256SUMS` into `SHA256SUMS.sig` offline after Step 4 verification and upload via `gh release upload` | Private PEM held strictly offline (`chmod 0600`); **never** stored in GitHub Actions Secrets or committed; 32-byte public key compiled into `crates/cli/src/update/verify.rs` | owner (offline custody) |
+| Offline Ed25519 release signing key (`Q109`/`Q111`) | Sign `SHA256SUMS` into `SHA256SUMS.sig` offline after Step 4 verification and upload via `gh release upload` | Private PEM held strictly offline (`chmod 0600` on POSIX, or owner-SID-only NTFS ACL on Windows via `icacls <key-dir> /inheritance:r /grant:r "$($env:USERNAME):(F)"`); **never** stored in GitHub Actions Secrets or committed; 32-byte public key compiled into `crates/cli/src/update/verify.rs`. Second releasers (`LV-15` Proof Run V3) do not hold or generate this key by default — they verify `SHA256SUMS.sig` against the pinned public key and run `--self-test` with ephemeral keys only | owner (offline custody) |
 | GitHub Actions: [.github/workflows/scorecard.yml](../../.github/workflows/scorecard.yml) | Weekly and `master`-push OpenSSF Scorecard scan | Automatic `GITHUB_TOKEN` (`contents: read`, `security-events: write`, `id-token: write`) | owner (to confirm) |
 | GitGuardian (`GitGuardian Security Checks`) | Secret scanning status check on every pull request and push | GitHub App installed on `DuongNAD/OxideSwarm` | owner (to confirm) |
 | `crates.io` | Not published today (`publish = false` across workspace crates in `Cargo.toml`) | None required today; reserve crate ownership policy before publishing | owner (to confirm) |
@@ -346,7 +389,7 @@ Remaining owner-side steps before closing `LV-15` ([design 0058](../design/0058-
 
 1. **Confirm every holder row** in [Accounts and secrets](#accounts-and-secrets) above (no token or secret values recorded).
 2. **Grant second-maintainer rights:** invite a second 2FA-enabled maintainer with merge rights on `master` (within the rules of [GOVERNANCE.md](../../GOVERNANCE.md)) and `v*` tag-push rights on `DuongNAD/OxideSwarm`.
-3. **Run Proof Run V3:** have that second maintainer execute [Steps 1–7](#steps) on a release from this runbook alone, verify `SHA256SUMS` and `gh attestation verify`, and record the date, unclear steps, and outcome in [design 0058](../design/0058-lasting-value.md).
+3. **Run Proof Run V3:** have that second maintainer execute [Steps 1–4](#steps), Step 4b dry-run `--self-test` and `verify` (after the owner signs and uploads `SHA256SUMS.sig` under `Q111`; full Step 4b signing only if the owner explicitly delegates key custody under a documented key-rotation ceremony), and [Steps 5–7](#5-run-the-macos-archive-smoke-check) on a release from this runbook alone, verify `SHA256SUMS`, `SHA256SUMS.sig`, and `gh attestation verify`, and record the date, unclear steps, and outcome in [design 0058](../design/0058-lasting-value.md).
 
 ## Troubleshooting
 
