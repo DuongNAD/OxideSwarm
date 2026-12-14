@@ -159,6 +159,10 @@ pub fn sweep_leftover_appcontainer_profiles_for_base(sandbox_base: &Path) -> usi
         return 0;
     };
     for entry in entries.flatten() {
+        let entry_path = entry.path();
+        if is_reparse_point(&entry_path) {
+            continue;
+        }
         let file_name = entry.file_name();
         let name = file_name.to_string_lossy();
         let Some(prof_name) = name
@@ -171,7 +175,20 @@ pub fn sweep_leftover_appcontainer_profiles_for_base(sandbox_base: &Path) -> usi
         let wide = to_wide(OsStr::new(prof_name));
         // SAFETY: `wide` is a NUL-terminated UTF-16 `Vec<u16>` kept alive for the duration of
         // `DeleteAppContainerProfile`.
-        let hr = unsafe { DeleteAppContainerProfile(wide.as_ptr()) };
+        let mut hr = unsafe { DeleteAppContainerProfile(wide.as_ptr()) };
+        if hr < 0 {
+            for _ in 0..10 {
+                if !entry_path.exists() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                // SAFETY: `wide` stays live NUL-terminated UTF-16 across retries.
+                hr = unsafe { DeleteAppContainerProfile(wide.as_ptr()) };
+                if hr >= 0 {
+                    break;
+                }
+            }
+        }
         if hr >= 0 {
             deleted += 1;
         }
@@ -918,11 +935,18 @@ pub(super) async fn probe_with_config(
     let outside_name = format!(".isolation-outside-{}", std::process::id());
     let outside_file = norm_base.join(&outside_name);
     let outcome = async {
-        let empty_host =
-            HostDirs::from_home(PathBuf::new(), Some(PathBuf::new()), Some(PathBuf::new()));
+        // Preserve `host.user_home` so if `sandbox_base` was newly created above,
+        // `protect_sandbox_base` still records its original SDDL and path in the host ACL grant
+        // manifest (`<user_home>\.oxideswarm\windows_acl_grants.txt`) while empty `user_home`
+        // test fixtures remain no-ops.
+        let probe_host = HostDirs::from_home(
+            host.user_home.clone(),
+            Some(PathBuf::new()),
+            Some(PathBuf::new()),
+        );
         let jail = Jail {
             level,
-            host: &empty_host,
+            host: &probe_host,
             protected_files: &[],
             sandbox_base: &norm_base,
             sandbox_dir: &norm_probe_dir,
@@ -1271,6 +1295,130 @@ mod tests {
             !marker.exists(),
             "BUG-66: unquoted protected path split cmd.exe command and created {}",
             marker.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_bug124_probe_with_config_records_fresh_sandbox_base_in_host_manifest() {
+        use windows_sys::Win32::Storage::FileSystem::FILE_TRAVERSE;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let fake_home = tmp.path().join("fake_home");
+        std::fs::create_dir_all(&fake_home).expect("mkdir fake_home");
+        // Intentionally do NOT pre-create `sandbox_base`; `probe_with_config` creates it.
+        let sandbox_base = tmp.path().join("fresh_root").join("sandboxes");
+        let host = HostDirs::from_home(
+            fake_home.clone(),
+            Some(PathBuf::new()),
+            Some(PathBuf::new()),
+        );
+
+        probe_with_config(IsolationLevel::Fs, &sandbox_base, &host, &[])
+            .await
+            .expect("probe_with_config on fresh sandbox_base");
+
+        let manifest = acl_grant_manifest_path(&host);
+        assert!(
+            manifest.is_file(),
+            "BUG-124: probe_with_config must record fresh sandbox_base in host ACL manifest {}",
+            manifest.display()
+        );
+        let content = std::fs::read_to_string(&manifest).expect("read manifest");
+        let norm_base = normalize_win_path(&sandbox_base)
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        let lower = content.to_ascii_lowercase();
+        assert!(
+            lower.contains(&format!("sddl|{norm_base}|")),
+            "BUG-124: fresh sandbox_base SDDL restore entry missing from manifest:\n{content}"
+        );
+        assert!(
+            lower.lines().any(|l| l.trim() == norm_base),
+            "BUG-124: fresh sandbox_base path missing from manifest:\n{content}"
+        );
+
+        let _ = revoke_oxideswarm_toolchain_acls(&manifest);
+        let tc = OwnedSid::oxideswarm_toolchain().expect("toolchain sid");
+        assert!(
+            !dacl_already_grants_sid(&sandbox_base, tc.as_psid(), FILE_TRAVERSE),
+            "revoking manifest must remove sandbox_base toolchain traverse ACE"
+        );
+    }
+
+    #[test]
+    fn test_bug124_sweep_leftover_appcontainer_profiles_retries_transient_lock() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sandbox_base = tmp.path().join("sandboxes");
+        std::fs::create_dir_all(&sandbox_base).expect("mkdir sandbox_base");
+        let prefix = worker_profile_prefix(&sandbox_base);
+        let prof_name = format!("{prefix}.{}", uuid::Uuid::new_v4().simple());
+        let wide_prof = to_wide(OsStr::new(&prof_name));
+        let wide_disp = to_wide(OsStr::new("OxideSwarm BUG-124 Sweep Test"));
+
+        let mut sid: PSID = std::ptr::null_mut();
+        // SAFETY: `wide_prof` and `wide_disp` are live NUL-terminated UTF-16 buffers.
+        let hr = unsafe {
+            CreateAppContainerProfile(
+                wide_prof.as_ptr(),
+                wide_disp.as_ptr(),
+                wide_disp.as_ptr(),
+                std::ptr::null(),
+                0,
+                &mut sid,
+            )
+        };
+        if !sid.is_null() {
+            // SAFETY: `sid` was allocated by `CreateAppContainerProfile` and is freed once here.
+            unsafe {
+                FreeSid(sid);
+            }
+        }
+        assert!(
+            hr >= 0,
+            "CreateAppContainerProfile({prof_name}) failed: 0x{hr:08x}"
+        );
+
+        let local_app_data = PathBuf::from(std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA"));
+        let pkg_dir = local_app_data.join("Packages").join(&prof_name);
+        let hold_dir = pkg_dir.join("AC").join("Temp");
+        std::fs::create_dir_all(&hold_dir).expect("mkdir AC\\Temp");
+        let hold_file = hold_dir.join("hold.lock");
+        let hold_handle = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(0)
+            .open(&hold_file)
+            .expect("lock AC\\Temp\\hold.lock");
+
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            drop(hold_handle);
+        });
+
+        let swept = sweep_leftover_appcontainer_profiles_for_base(&sandbox_base);
+        releaser.join().expect("join releaser");
+
+        // Clean up worker prefix lock and profile regardless of assertion result.
+        if let Some(map_mutex) = WORKER_PREFIX_LOCKS.get() {
+            map_mutex
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&prefix);
+        }
+        let _ = std::fs::remove_file(std::env::temp_dir().join(format!("{prefix}.lock")));
+        let existed_after = pkg_dir.exists();
+        if existed_after {
+            // SAFETY: `wide_prof` is a live NUL-terminated UTF-16 buffer.
+            unsafe {
+                let _ = DeleteAppContainerProfile(wide_prof.as_ptr());
+            }
+        }
+
+        assert!(
+            swept >= 1 && !existed_after,
+            "BUG-124: startup sweep must retry transient AppContainer sharing violation (swept={swept}, existed_after={existed_after})"
         );
     }
 }
