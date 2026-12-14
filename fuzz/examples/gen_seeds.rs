@@ -1415,13 +1415,39 @@ fn dashboard_json(dir: &Path) {
     );
 }
 
+fn cold_results_spill(dir: &Path) {
+    let ok = TaskResult::success(
+        Uuid::nil(),
+        TaskId::new(),
+        b"hello cold spill".to_vec(),
+        42,
+        false,
+    );
+    let (ok_bin, ok_framed) = rusty_grid_master::cold_results::fuzzing::encode_seed_pair(&ok);
+    put(dir, "valid_framed_success", &with_mode(0, &ok_framed));
+    put(dir, "valid_bincode_success", &with_mode(1, &ok_bin));
+
+    let fail = TaskResult::failure(
+        Uuid::nil(),
+        TaskId::new(),
+        1,
+        b"out".to_vec(),
+        b"exit status 1".to_vec(),
+        99,
+        Some("exit status 1".into()),
+    );
+    let (fail_bin, fail_framed) = rusty_grid_master::cold_results::fuzzing::encode_seed_pair(&fail);
+    put(dir, "valid_framed_failure", &with_mode(0, &fail_framed));
+    put(dir, "valid_bincode_failure", &with_mode(1, &fail_bin));
+}
+
 /// Writes the seeds of one target into the directory it is given.
 type SeedWriter = fn(&Path);
 
 fn main() {
     let wanted: Vec<String> = std::env::args().skip(1).collect();
     let root = Path::new("corpus");
-    let targets: [(&str, SeedWriter); 13] = [
+    let targets: [(&str, SeedWriter); 14] = [
         ("inbound_frame", inbound_frame),
         ("server_handshake", server_handshake),
         ("tree_manifest", tree_manifest),
@@ -1435,6 +1461,7 @@ fn main() {
         ("peer_frames_and_extensions", peer_frames_and_extensions),
         ("pair_exchange", pair_exchange),
         ("dashboard_json", dashboard_json),
+        ("cold_results_spill", cold_results_spill),
     ];
     for name in &wanted {
         assert!(

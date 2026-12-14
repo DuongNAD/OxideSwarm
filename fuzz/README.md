@@ -30,6 +30,11 @@ and `rusty_grid_cli` have no `fuzzing` feature. The two functions of the MCP rea
 | `peer_frames_and_extensions` | one mode byte (modulo 5), then the rest | Worker/client inbound wire frames, post-IK `ENROLL` confirmation, task extensions, and blob validators (E4 / MA4, closes Open Target #2): 0: `MasterMessage` & `ClientResponse` (`BlobReply`) decode across both `WireCodec`s; 1: `client_handshake` (v2) + `v3_client_handshake` (`Member`/`Enroll`) + `parse_v3_hello_body`; 2: live in-memory `v3_server_confirm_first_record` (raw and AEAD-sealed `Member`/`Enroll` with a completed handshake session key); 3: `Placement` + `Task::validate_extensions` (`Extension` limits, duplicate/zero IDs, critical unknowns); 4: `OutputPattern::parse`, `BlobId::from_hex`, `validate_blob_path`, `validate_symlink_target`, `validate_relative_sandbox_path`, `validate_task_inputs` |
 | `pair_exchange` | one mode byte (modulo 5), then the rest | LAN short-code pairing (`oxideswarm invite --code` / `join --code`, design 0052, closes Open Target #1) via `rusty_grid_cli::pair::fuzzing`: 0: `run_inviter_on_io` (inviter-side SPAKE2 + HMAC + AEAD + `PairPendingNotice` over `FuzzIo`); 1: `run_joiner_on_io` (joiner-side SPAKE2 + HMAC + AEAD invite decryption over `FuzzIo`); 2: UDP port 8087 `PairDiscoveryQuery`/`PairDiscoveryReply` + `PairPendingNotice` JSON; 3: `PairCode::parse` (with round-trip check) + `parse_pair_host`; 4: HKDF session key derivation + ChaCha20-Poly1305 `open_aead` |
 | `dashboard_json` | one mode byte (modulo 5), then the rest | Master HTTP/WS dashboard (`:8080`) parsers through `web_ui::fuzzing` and `web_ui::members::fuzzing` (E4 / MA4): 0: `SubmitTaskPayload` + `RunModePayload`; 1: `parse_discovery_probe_nonce` (`GET /api/discovery/probe?nonce=...` hex decoder, hardening `BUG-58`); 2: `/ws` WebSocket client text action JSON; 3: `ApproveMemberPayload`, `RenameMemberPayload`, and `CreateInvitePayload` (`deny_unknown_fields` + TTL/role/name bounds); 4: dashboard auth header/query extraction + RBAC route scope classification |
+| `oxcp1_checkpoint` | one mode byte, then raw `OXCP1` bytes (even) or `[flags: u16 LE][entry_count: u32 LE][body]` (odd, wrapped with valid `OXCP1\x01` magic and BLAKE3 digest) | `rusty_grid_worker::runner::checkpoint_fuzzing::unpack_payload` against a clean scratch subdirectory (behind `rusty_grid_worker`'s opt-in `fuzzing` feature); asserts that unpacking untrusted checkpoint payloads never escapes the destination directory |
+| `junit_xml` | raw bytes / UTF-8 XML plus a mode byte selecting shard statuses | `rusty_grid_cli::shard::junit::{decode_entities, parse_xml, merge_shard_junit_inputs}` across multi-shard completed/failed/timed-out/cancelled/error inputs, verifying that every merged XML document remains parseable by `parse_xml` |
+| `plan_toml_lease` | UTF-8 text | `rusty_grid_cli::plan::parse_plan` (`.oxideswarm/plan.toml`) and `rusty_grid_cli::plan::fuzzing::fuzz_lease_inputs` (`git for-each-ref` RS/US record streams, direct `LeaseRecord` TOML bodies, `bound_lease`, `sanitize_inline`, and `validate_task_id`) |
+| `worker_control_ipc` | raw line bytes | `rusty_grid_worker::control::fuzzing::{fuzz_control_parsers, fuzz_control_stream}` (behind `rusty_grid_worker`'s opt-in `fuzzing` feature): `ControlRequest`/`ControlResponse` JSON round-trips, `ControlHandle::handle_request` in memory, `parse_pause_until`, and `process_control_stream` over an in-memory `tokio::io::duplex` stream |
+| `cold_results_spill` | one mode byte, then raw `OXCR` spill bytes (even) or raw bincode payload wrapped with a valid `OXCR` header and BLAKE3 digest (odd) | `rusty_grid_master::cold_results::fuzzing::{decode_raw, decode_with_valid_header}` exercising magic/version/length/BLAKE3 validation and `bincode::deserialize::<TaskResult>` in memory |
 
 The in-memory stream, the paused-clock runtime, the chunk splitter and the fixed test secret, keys
 and passphrase are in `src/lib.rs`. None of them is a real secret.
@@ -196,24 +201,37 @@ Total: **25,446,349** executions across all six targets, **0** crashes, panics, 
 timeouts, or OOMs, and no file in `artifacts/` (with `BUG-58` fixed before the `dashboard_json`
 30-minute run).
 
+## 30-minute ASan record (E4 Tier-2)
+
+Each of the five Tier-2 harnesses (`oxcp1_checkpoint`, `junit_xml`, `plan_toml_lease`,
+`worker_control_ipc`, `cold_results_spill`) ran for 30 minutes (`-max_total_time=1800
+-max_len=4096`) under AddressSanitizer on macOS arm64 (Apple M5, 10 cores, 32 GiB RAM,
+`nightly-2026-11-10`, at most two targets concurrent) on 2026-12-13 (`17:03–18:34 UTC`):
+
+| Target | Executions | Per second | Coverage (`cov`, edges) | Features (`ft`) | Final corpus | Peak RSS | Crashes |
+|---|---:|---:|---:|---:|---|---:|---:|
+| `oxcp1_checkpoint` | 4,896,863 | 2,718 | 1,254 | 4,844 | 706 inputs, 71 KB | 484 MB | 0 |
+| `junit_xml` | 3,502,788 | 1,944 | 1,296 | 5,182 | 1,226 inputs, 297 KB | 571 MB | 0 |
+| `plan_toml_lease` | 4,020,125 | 2,232 | 3,308 | 15,598 | 4,020 inputs, 729 KB | 634 MB | 0 |
+| `worker_control_ipc` | 6,502,387 | 3,610 | 4,616 | 11,306 | 2,482 inputs, 174 KB | 500 MB | 0 |
+| `cold_results_spill` | 5,984,634 | 3,322 | 591 | 1,566 | 164 inputs, 59 KB | 137 MB | 0 |
+
+24,906,797 combined executions; 0 crashes, 0 panics, 0 ASan violations, 0 directory escapes, and
+0 files in `artifacts/`.
+
 ## Findings
 
-None in the first hour of each LV-1 target, and none in the five minutes of each LV-18 target.
-Developing `dashboard_json` uncovered `BUG-58`: `crates/master/src/web_ui.rs::hex_decode` (used by
-unauthenticated `GET /api/discovery/probe?nonce=...`) sliced `&text[i..i + 2]` without verifying
-ASCII hex digits first, panicking on 32-byte multi-byte UTF-8 nonces and accepting leading `'+'`
-signs. Both are fixed and locked in `fuzz/regressions/dashboard_json/` and unit tests. All 13
-targets now run in the CI `fuzz` matrix (60 s per PR/push, 10 min weekly).
+None in the first hour of each LV-1 target, none in the five minutes of each LV-18 target, and
+none in the 30-minute ASan runs of the five E4 Tier-2 targets. Developing `dashboard_json`
+uncovered `BUG-58`: `crates/master/src/web_ui.rs::hex_decode` (used by unauthenticated
+`GET /api/discovery/probe?nonce=...`) sliced `&text[i..i + 2]` without verifying ASCII hex digits
+first, panicking on 32-byte multi-byte UTF-8 nonces and accepting leading `'+'` signs. Both are
+fixed and locked in `fuzz/regressions/dashboard_json/` and unit tests. All 18 targets now run in
+the CI `fuzz` matrix (60 s per PR/push, 10 min weekly).
 
 ## Open targets
 
-Both original LV-1 open targets are now closed:
-
-1. ~~Pairing exchange of `pair.rs`~~ — covered by `pair_exchange`.
-2. ~~Post-first-frame v3 handshake (`v3_server_confirm_first_record`, `ENROLL`)~~ — covered by
-   `peer_frames_and_extensions`.
-
-Remaining lower-priority local/grid-derived parsers (optional Tier-2 follow-ons): `OXCP1`
-checkpoint unpack (`crates/worker/src/runner/checkpoint.rs`), JUnit XML merger
-(`crates/cli/src/shard/junit.rs`), `.oxideswarm/plan.toml` and git lease ref TOML, worker local
-control IPC JSON, and master `cold_results.rs` spill files.
+None — every Rust parser of untrusted bytes on `master` (all 7 original LV-1/LV-18 targets, all 6
+E4 Tier-1 network-facing targets, and all 5 E4 Tier-2 local/grid-derived targets) has a CI
+`cargo-fuzz` target above. (The only remaining non-Rust metadata parser is the shell/PowerShell
+`kit.json` reader in `packaging/usb/install.{sh,ps1}`, tested by `tests/test_launcher_scripts.py`.)

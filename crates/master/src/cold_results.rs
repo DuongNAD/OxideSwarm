@@ -388,41 +388,7 @@ impl ColdResultStore {
                 MAX_COLD_FILE_BYTES
             )));
         }
-        if bytes.len() < HEADER_LEN || &bytes[..8] != MAGIC {
-            return Err(GridError::Storage(format!(
-                "cold result {} has bad magic header",
-                path.display()
-            )));
-        }
-        let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-        if version != FORMAT_VERSION {
-            return Err(GridError::Storage(format!(
-                "cold result {} has unsupported version {version}",
-                path.display()
-            )));
-        }
-        let payload_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
-        if payload_len > MAX_COLD_PAYLOAD_BYTES || bytes.len() != HEADER_LEN + payload_len {
-            return Err(GridError::Storage(format!(
-                "cold result {} has truncated or mismatched length",
-                path.display()
-            )));
-        }
-        let expected_hash = &bytes[16..48];
-        let payload = &bytes[HEADER_LEN..];
-        let actual_hash = blake3::hash(payload);
-        if actual_hash.as_bytes() != expected_hash {
-            return Err(GridError::Storage(format!(
-                "cold result {} failed BLAKE3 checksum verification",
-                path.display()
-            )));
-        }
-        let decoded: TaskResult = bincode::deserialize(payload).map_err(|e| {
-            GridError::Storage(format!(
-                "cold result {} failed to decode bincode payload: {e}",
-                path.display()
-            ))
-        })?;
+        let decoded = decode_cold_result_bytes(&bytes, &path)?;
         Ok(Some(decoded))
     }
 
@@ -606,6 +572,84 @@ fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
 #[cfg(not(windows))]
 fn is_reparse_point(_meta: &std::fs::Metadata) -> bool {
     false
+}
+
+fn decode_cold_result_bytes(bytes: &[u8], path: &Path) -> GridResult<TaskResult> {
+    if bytes.len() < HEADER_LEN || &bytes[..8] != MAGIC {
+        return Err(GridError::Storage(format!(
+            "cold result {} has bad magic header",
+            path.display()
+        )));
+    }
+    let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+    if version != FORMAT_VERSION {
+        return Err(GridError::Storage(format!(
+            "cold result {} has unsupported version {version}",
+            path.display()
+        )));
+    }
+    let payload_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+    if payload_len > MAX_COLD_PAYLOAD_BYTES || bytes.len() != HEADER_LEN + payload_len {
+        return Err(GridError::Storage(format!(
+            "cold result {} has truncated or mismatched length",
+            path.display()
+        )));
+    }
+    let expected_hash = &bytes[16..48];
+    let payload = &bytes[HEADER_LEN..];
+    let actual_hash = blake3::hash(payload);
+    if actual_hash.as_bytes() != expected_hash {
+        return Err(GridError::Storage(format!(
+            "cold result {} failed BLAKE3 checksum verification",
+            path.display()
+        )));
+    }
+    bincode::deserialize(payload).map_err(|e| {
+        GridError::Storage(format!(
+            "cold result {} failed to decode bincode payload: {e}",
+            path.display()
+        ))
+    })
+}
+
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzzing {
+    use super::*;
+
+    /// Decodes a raw `OXCR` cold spill buffer in memory without touching disk.
+    pub fn decode_raw(bytes: &[u8]) -> Result<(), String> {
+        decode_cold_result_bytes(bytes, Path::new("<fuzz-cold>"))
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    /// Wraps `payload` in a valid `OXCR` header + BLAKE3 digest and runs `decode_cold_result_bytes`
+    /// so libFuzzer exercises `bincode::deserialize::<TaskResult>` directly.
+    pub fn decode_with_valid_header(payload: &[u8]) -> Result<(), String> {
+        if payload.len() > MAX_COLD_PAYLOAD_BYTES {
+            return Err("payload too large".into());
+        }
+        let mut buf = Vec::with_capacity(HEADER_LEN + payload.len());
+        buf.extend_from_slice(MAGIC);
+        buf.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        buf.extend_from_slice(blake3::hash(payload).as_bytes());
+        buf.extend_from_slice(payload);
+        decode_raw(&buf)
+    }
+
+    /// Encodes a `TaskResult` as `(bincode_payload, full_oxcr_file)` for fuzz seed generation.
+    pub fn encode_seed_pair(result: &TaskResult) -> (Vec<u8>, Vec<u8>) {
+        let payload = bincode::serialize(result).expect("TaskResult bincode serialize");
+        let mut framed = Vec::with_capacity(HEADER_LEN + payload.len());
+        framed.extend_from_slice(MAGIC);
+        framed.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        framed.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        framed.extend_from_slice(blake3::hash(&payload).as_bytes());
+        framed.extend_from_slice(&payload);
+        (payload, framed)
+    }
 }
 
 #[cfg(test)]

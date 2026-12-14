@@ -1468,15 +1468,12 @@ fn bound_lease(mut lease: LeaseRecord) -> LeaseRecord {
 /// over [`MAX_LEASE_BODY_BYTES`] and entries beyond [`MAX_PLAN_TASKS`] are skipped. `bound` also
 /// truncates the free-text fields for the snapshot; a claim keeps the full `owned_paths` so the
 /// overlap check never sees a cut list. `None` when `git for-each-ref` fails.
-pub(crate) fn read_lease_entries(
-    repo_dir: &Path,
+pub(crate) fn parse_lease_entries_from_raw(
+    raw: &str,
     prefix: &str,
     bound: bool,
-) -> Option<BTreeMap<String, (String, LeaseRecord)>> {
+) -> BTreeMap<String, (String, LeaseRecord)> {
     let mut leases = BTreeMap::new();
-    // Separate commits with RS (0x1e) and refname/oid/body with US (0x1f) so multiline bodies parse intact.
-    let fmt = "%(refname)%1f%(objectname)%1f%(contents)%1e";
-    let raw = run_git(repo_dir, &["for-each-ref", "--format", fmt, prefix])?;
     for rec in raw.split('\x1e') {
         if leases.len() >= MAX_PLAN_TASKS {
             break;
@@ -1507,7 +1504,41 @@ pub(crate) fn read_lease_entries(
             leases.insert(ref_task_id.to_string(), (oid.to_string(), lease));
         }
     }
-    Some(leases)
+    leases
+}
+
+pub(crate) fn read_lease_entries(
+    repo_dir: &Path,
+    prefix: &str,
+    bound: bool,
+) -> Option<BTreeMap<String, (String, LeaseRecord)>> {
+    // Separate commits with RS (0x1e) and refname/oid/body with US (0x1f) so multiline bodies parse intact.
+    let fmt = "%(refname)%1f%(objectname)%1f%(contents)%1e";
+    let raw = run_git(repo_dir, &["for-each-ref", "--format", fmt, prefix])?;
+    Some(parse_lease_entries_from_raw(&raw, prefix, bound))
+}
+
+#[doc(hidden)]
+pub mod fuzzing {
+    use super::*;
+
+    /// Parses a raw `git for-each-ref` lease stream (`RS`/`US` delimited) with both bounded and
+    /// unbounded modes, plus direct TOML `LeaseRecord` parsing and inline sanitization.
+    pub fn fuzz_lease_inputs(raw: &str) {
+        let _ = parse_lease_entries_from_raw(raw, LEASE_REF_PREFIX, true);
+        let _ = parse_lease_entries_from_raw(raw, LEASE_REF_PREFIX, false);
+        if raw.len() <= MAX_LEASE_BODY_BYTES {
+            if let Ok(lease) = toml::from_str::<LeaseRecord>(raw) {
+                let bounded = bound_lease(lease);
+                let _ = sanitize_inline(&bounded.holder, 64);
+                if let Some(person) = bounded.person.as_deref() {
+                    let _ = sanitize_inline(person, 64);
+                }
+                let _ = sanitize_inline(&bounded.task_id, 64);
+            }
+        }
+        let _ = validate_task_id(raw.trim());
+    }
 }
 
 fn read_lease_refs(repo_dir: &Path) -> BTreeMap<String, LeaseRecord> {

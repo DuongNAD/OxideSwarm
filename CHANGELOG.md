@@ -6,6 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- **E4 Tier-2 fuzz targets in CI (`V-M2`):** Added `oxcp1_checkpoint`, `junit_xml`, `plan_toml_lease`, `worker_control_ipc`, and `cold_results_spill` `cargo-fuzz` targets, seed corpora, regression inputs, and CI matrix coverage (all 18 untrusted Rust parsers now fuzzed in CI).
 - Fuzzing (`E4` / `MA4`): added all six remaining network-facing libFuzzer targets (`discovery_rendezvous`, `agent_mesh_envelope`, `update_manifest_and_sums`, `peer_frames_and_extensions`, `pair_exchange`, `dashboard_json`; 107 seeds, 129 regressions, 25,446,349 combined 30-min `nightly-2026-11-10` ASan executions, 0 crashes), closing both original `fuzz/README.md` open targets (`pair.rs` SPAKE2 and `v3_server_confirm_first_record` `ENROLL`) and wiring all 13 targets into the CI `fuzz` matrix.
 
 ### Fixed
