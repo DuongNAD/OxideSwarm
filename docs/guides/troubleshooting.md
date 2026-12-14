@@ -144,7 +144,7 @@ On the macOS machine:
 xattr -dr com.apple.quarantine oxideswarm-0.4.10-aarch64-apple-darwin
 ```
 
-3. On Windows, confirm the `Get-FileHash` SHA-256 matches `SHA256SUMS`, then allow execution in SmartScreen or unblock the downloaded archive before extracting.
+3. On Windows, confirm the `Get-FileHash` SHA-256 matches `SHA256SUMS`, then unblock the browser-downloaded `.zip` before extracting (`Unblock-File -Path .\oxideswarm-0.4.10-x86_64-pc-windows-msvc.zip`) or choose **More info -> Run anyway** in SmartScreen.
 
 ### 6. Windows `--isolation fs` (AppContainer) failures: Administrator shell, MSYS2 `sh.exe`, or ACL cleanup
 
@@ -164,7 +164,8 @@ xattr -dr com.apple.quarantine oxideswarm-0.4.10-aarch64-apple-darwin
 
 1. Start `oxideswarm worker --isolation fs` from a normal (non-elevated) Windows terminal.
 2. Inside isolated Windows tasks, call native executables (`cmd /C`, `powershell`, `python`, `cargo`) rather than MSYS2 `Git\usr\bin` tools.
-3. Before deleting `OXIDESWARM_HOME` on Windows, revoke the temporary toolchain grants:
+3. On first start of `oxideswarm worker --isolation fs` on a Windows developer machine with large Rustup/Visual Studio trees, initial AppContainer toolchain ACL setup can take up to ~1 minute before the worker connects (if `oxideswarm doctor` shows `0 connected` immediately, wait a moment and re-run). If you pass a custom `--sandbox-base-dir`, include `sandbox` in the folder name (for example `E:\oxideswarm-sandbox`) so `revoke-isolation-acls.ps1` restores its SDDL cleanly without warning.
+4. Before deleting `OXIDESWARM_HOME` on Windows, revoke the temporary toolchain grants:
 
 On the Windows worker machine:
 
