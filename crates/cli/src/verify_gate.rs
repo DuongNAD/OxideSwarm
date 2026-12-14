@@ -1392,6 +1392,9 @@ fn cell_axis_val(cell: &MatrixCell, key: &str) -> Option<String> {
 
 use rusty_grid_core::fs_safety::is_link_or_reparse;
 
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
 fn write_atomic_new_file(tmp: &Path, body: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let mut opts = std::fs::OpenOptions::new();
@@ -1401,12 +1404,44 @@ fn write_atomic_new_file(tmp: &Path, body: &[u8]) -> std::io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NOFOLLOW);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     let mut f = opts.open(tmp)?;
     f.write_all(body)?;
     f.sync_all()
 }
 
+fn ensure_real_dir_component(path: &Path, label: &str) -> Result<(), String> {
+    let inspect = {
+        let normalized = path.components().as_path();
+        if normalized.as_os_str().is_empty() {
+            path
+        } else {
+            normalized
+        }
+    };
+    let meta = std::fs::symlink_metadata(inspect)
+        .map_err(|e| format!("inspect {label} {}: {e}", path.display()))?;
+    if is_link_or_reparse(&meta) {
+        return Err(format!(
+            "refusing symbolic link or reparse point {label} {}",
+            path.display()
+        ));
+    }
+    if !meta.is_dir() {
+        return Err(format!(
+            "{label} {} exists and is not a directory",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 fn ensure_verify_dir(repo_dir: &Path) -> Result<PathBuf, String> {
+    ensure_real_dir_component(repo_dir, "repo dir")?;
     let dot_ox = repo_dir.join(".oxideswarm");
     match std::fs::symlink_metadata(&dot_ox) {
         Ok(m) if is_link_or_reparse(&m) => {
@@ -1420,8 +1455,12 @@ fn ensure_verify_dir(repo_dir: &Path) -> Result<PathBuf, String> {
         }
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir(&dot_ox)
-                .map_err(|ce| format!("create dir {}: {ce}", dot_ox.display()))?;
+            match std::fs::create_dir(&dot_ox) {
+                Ok(()) => {}
+                Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(ce) => return Err(format!("create dir {}: {ce}", dot_ox.display())),
+            }
+            ensure_real_dir_component(&dot_ox, "dir")?;
         }
         Err(e) => return Err(format!("inspect dir {}: {e}", dot_ox.display())),
     }
@@ -1438,8 +1477,12 @@ fn ensure_verify_dir(repo_dir: &Path) -> Result<PathBuf, String> {
         }
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir(&dir)
-                .map_err(|ce| format!("create verify dir {}: {ce}", dir.display()))?;
+            match std::fs::create_dir(&dir) {
+                Ok(()) => {}
+                Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(ce) => return Err(format!("create verify dir {}: {ce}", dir.display())),
+            }
+            ensure_real_dir_component(&dir, "verify dir")?;
         }
         Err(e) => return Err(format!("inspect verify dir {}: {e}", dir.display())),
     }
@@ -1450,16 +1493,25 @@ fn write_verify_record(repo_dir: &Path, record: &VerifyRecord) -> Result<(), Str
     let dir = ensure_verify_dir(repo_dir)?;
     let safe_task = sanitize_record_filename(&record.task);
     let dest = dir.join(format!("{safe_task}.json"));
-    if let Ok(meta) = std::fs::symlink_metadata(&dest) {
-        if is_link_or_reparse(&meta) {
-            return Err(format!(
-                "refusing symlinked verify record {}",
-                dest.display()
-            ));
+    match std::fs::symlink_metadata(&dest) {
+        Ok(meta) => {
+            if is_link_or_reparse(&meta) {
+                return Err(format!(
+                    "refusing symlinked verify record {}",
+                    dest.display()
+                ));
+            }
+            if !meta.is_file() {
+                return Err(format!(
+                    "verify record destination {} exists and is not a regular file",
+                    dest.display()
+                ));
+            }
         }
-        if meta.is_dir() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
             return Err(format!(
-                "verify record destination {} exists and is a directory",
+                "inspect verify record destination {}: {e}",
                 dest.display()
             ));
         }
@@ -1532,8 +1584,42 @@ pub fn check_and_record_verify_rate_at(
             ));
         }
         Ok(_) => {
-            let file = std::fs::File::open(&path)
+            let mut opts = std::fs::OpenOptions::new();
+            opts.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+            }
+            let file = opts
+                .open(&path)
                 .map_err(|e| format!("read verify rate ledger {}: {e}", path.display()))?;
+            let file_meta = file
+                .metadata()
+                .map_err(|e| format!("stat verify rate ledger {}: {e}", path.display()))?;
+            if is_link_or_reparse(&file_meta) {
+                return Err(format!(
+                    "refusing symlinked verify rate ledger {}",
+                    path.display()
+                ));
+            }
+            if !file_meta.is_file() {
+                return Err(format!(
+                    "verify rate ledger {} is not a regular file",
+                    path.display()
+                ));
+            }
+            if file_meta.len() > MAX_VERIFY_RATE_LEDGER_BYTES {
+                return Err(format!(
+                    "verify rate ledger {} exceeds maximum size limit of {MAX_VERIFY_RATE_LEDGER_BYTES} bytes",
+                    path.display()
+                ));
+            }
             let mut buf = Vec::new();
             file.take(MAX_VERIFY_RATE_LEDGER_BYTES.saturating_add(1))
                 .read_to_end(&mut buf)
@@ -3136,5 +3222,111 @@ boom expected true
             err_rec.contains("directory") || err_rec.contains("not a regular file"),
             "unexpected dir record error: {err_rec}"
         );
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn bug132_verify_dir_refuses_link_repo_dir_and_trailing_sep() {
+        use std::ffi::OsString;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let repo_link = tmp.path().join("repo_link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &repo_link).unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let status = std::process::Command::new("cmd.exe")
+                .args(["/C", "mklink", "/J"])
+                .arg(&repo_link)
+                .arg(&outside)
+                .creation_flags(rusty_grid_core::capabilities::WINDOWS_CREATE_NO_WINDOW)
+                .status()
+                .expect("invoke mklink /J");
+            assert!(status.success(), "mklink /J failed: {status:?}");
+        }
+
+        let err_rate = check_and_record_verify_rate_at(&repo_link, "agent-a", 5, Utc::now())
+            .expect_err("symlink/junction repo_dir must be refused");
+        assert!(
+            err_rate.contains("symbolic link")
+                || err_rate.contains("symlink")
+                || err_rate.contains("reparse"),
+            "unexpected link repo_dir error: {err_rate}"
+        );
+        assert!(
+            !outside.join(".oxideswarm").exists(),
+            "must not create .oxideswarm through symlink/junction repo_dir"
+        );
+
+        let mut trailing = OsString::from(repo_link.as_os_str());
+        trailing.push(std::path::MAIN_SEPARATOR_STR);
+        let rec = VerifyRecord {
+            task: "T-LINK".to_string(),
+            commit: "abc1234".to_string(),
+            base: None,
+            ok: true,
+            blocked: false,
+            timestamp_utc: Utc::now().to_rfc3339(),
+            first_fingerprint: None,
+            cells: Vec::new(),
+            partial: false,
+            skipped_profiles: Vec::new(),
+            reason: None,
+            plan_source: "base".to_string(),
+        };
+        let err_rec = write_verify_record(&PathBuf::from(trailing), &rec)
+            .expect_err("trailing-sep symlink/junction repo_dir must be refused");
+        assert!(
+            err_rec.contains("symbolic link")
+                || err_rec.contains("symlink")
+                || err_rec.contains("reparse"),
+            "unexpected trailing-sep link repo_dir error: {err_rec}"
+        );
+        assert!(!outside.join(".oxideswarm").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bug132_unix_fifo_verify_record_and_rate_ledger_refuse_without_blocking() {
+        let tmp = tempfile::tempdir().unwrap();
+        let verify_dir = tmp.path().join(".oxideswarm").join("verify");
+        std::fs::create_dir_all(&verify_dir).unwrap();
+
+        let fifo_rec = verify_dir.join("T-FIFO.json");
+        let st1 = std::process::Command::new("mkfifo")
+            .arg(&fifo_rec)
+            .status()
+            .expect("invoke mkfifo");
+        assert!(st1.success(), "mkfifo failed");
+        let rec = VerifyRecord {
+            task: "T-FIFO".to_string(),
+            commit: "abc1234".to_string(),
+            base: None,
+            ok: true,
+            blocked: false,
+            timestamp_utc: Utc::now().to_rfc3339(),
+            first_fingerprint: None,
+            cells: Vec::new(),
+            partial: false,
+            skipped_profiles: Vec::new(),
+            reason: None,
+            plan_source: "base".to_string(),
+        };
+        let err_rec = write_verify_record(tmp.path(), &rec)
+            .expect_err("FIFO verify record target must be refused");
+        assert!(err_rec.contains("not a regular file"), "got {err_rec}");
+
+        let fifo_rate = verify_dir.join(VERIFY_RATE_LIMIT_FILE);
+        let st2 = std::process::Command::new("mkfifo")
+            .arg(&fifo_rate)
+            .status()
+            .expect("invoke mkfifo");
+        assert!(st2.success(), "mkfifo failed");
+        let err_rate = check_and_record_verify_rate_at(tmp.path(), "agent-a", 5, Utc::now())
+            .expect_err("FIFO rate ledger must be refused without blocking");
+        assert!(err_rate.contains("not a regular file"), "got {err_rate}");
     }
 }
