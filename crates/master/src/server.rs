@@ -1505,16 +1505,101 @@ pub fn default_master_key_file() -> Option<PathBuf> {
     }
 }
 
-/// Makes an existing key file private: if group or others can read it, its mode becomes 0600.
-/// Returns the old mode when it had to change it.
+/// Maximum size of a P2P secret key file (raw 32-byte key or hex/base32 encoding with optional
+/// whitespace). Bounding reads prevents unbounded memory allocation if `--p2p-key-file` points at
+/// a large file.
+#[cfg(feature = "p2p")]
+const MAX_P2P_KEY_FILE_BYTES: usize = 4096;
+
+/// Rejects empty paths, trailing path separators (which would make `lstat` dereference a final
+/// symlink), and paths without a regular filename component (`.`, `..`, or filesystem roots).
+#[cfg(feature = "p2p")]
+fn validate_p2p_key_path_shape(path: &Path) -> std::io::Result<()> {
+    let raw = path.as_os_str();
+    if raw.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "P2P master key path must not be empty",
+        ));
+    }
+    #[cfg(unix)]
+    let ends_with_sep = {
+        use std::os::unix::ffi::OsStrExt;
+        raw.as_bytes().ends_with(b"/")
+    };
+    #[cfg(not(unix))]
+    let ends_with_sep = path
+        .to_str()
+        .map(|s| s.ends_with('/') || s.ends_with('\\'))
+        .unwrap_or(false);
+    if ends_with_sep || path.file_name().is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "P2P master key path '{}' must name a regular file without a trailing separator",
+                path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Walks up from `path.parent()` to the nearest existing ancestor and verifies it is a real
+/// directory (not a symlink or Windows reparse point). Stopping at the nearest existing ancestor
+/// catches symlinked parent directory creation without rejecting OS mount symlinks such as macOS
+/// `/var -> /private/var`.
+#[cfg(feature = "p2p")]
+fn verify_p2p_key_parent_chain(path: &Path) -> std::io::Result<()> {
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        if dir.as_os_str().is_empty() {
+            break;
+        }
+        let inspect = dir.components().as_path();
+        if inspect.as_os_str().is_empty() {
+            break;
+        }
+        match std::fs::symlink_metadata(inspect) {
+            Ok(meta) => {
+                if rusty_grid_core::fs_safety::is_link_or_reparse(&meta) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "P2P master key parent directory '{}' must not be a symlink or reparse point",
+                            dir.display()
+                        ),
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "P2P master key parent '{}' exists and is not a directory",
+                            dir.display()
+                        ),
+                    ));
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                cur = dir.parent();
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Makes an open regular key file private via `fchmod` on the already-opened descriptor so a
+/// symlink target can never be modified. Returns the old mode when it had to change it.
 #[cfg(all(feature = "p2p", unix))]
-fn tighten_key_permissions(path: &Path) -> std::io::Result<Option<u32>> {
+fn tighten_key_file_permissions(file: &std::fs::File) -> std::io::Result<Option<u32>> {
     use std::os::unix::fs::PermissionsExt;
-    let mode = std::fs::metadata(path)?.permissions().mode() & 0o777;
+    let mode = file.metadata()?.permissions().mode() & 0o777;
     if mode & 0o077 == 0 {
         return Ok(None);
     }
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     Ok(Some(mode))
 }
 
@@ -1533,7 +1618,7 @@ fn write_new_private_key(path: &Path, data: &[u8]) -> std::io::Result<()> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
         opts.open(path)?
     };
@@ -1545,81 +1630,132 @@ fn write_new_private_key(path: &Path, data: &[u8]) -> std::io::Result<()> {
 ///
 /// The key is the master's network identity (whoever holds it can impersonate the master to every
 /// worker that dialled its ticket), so a new file is created readable by its owner only, and an
-/// existing file that is readable by others is tightened to mode 0600 with a warning.
+/// existing file that is readable by others is tightened to mode 0600 with a warning. Symlinks,
+/// Windows reparse points, FIFOs/non-regular files, oversized files, and symlinked parent
+/// directories are refused.
 #[cfg(feature = "p2p")]
 async fn resolve_p2p_secret_key(key_path_opt: Option<&Path>) -> GridResult<iroh::SecretKey> {
+    use std::io::Read;
     match key_path_opt {
         Some(path) => {
-            if tokio::fs::try_exists(path).await.unwrap_or(false) {
-                #[cfg(unix)]
-                match tighten_key_permissions(path) {
-                    Ok(None) => {}
-                    Ok(Some(old_mode)) => warn!(
-                        path = %path.display(),
-                        old_mode = format!("{old_mode:o}"),
-                        "P2P master key file was readable by other users; tightened it to mode 600. Treat the key as exposed if other accounts share this machine: delete the file to get a new identity (and a new ticket)"
-                    ),
-                    Err(e) => warn!(
-                        path = %path.display(),
-                        error = %e,
-                        "P2P master key file may be readable by other users and could not be made private; run `chmod 600` on it"
-                    ),
-                }
-                #[cfg(windows)]
-                rusty_grid_core::private_file::warn_if_readable_by_others(
-                    path,
-                    "P2P master key file",
-                );
-                let data = tokio::fs::read(path).await.map_err(GridError::Io)?;
-                // 1. Raw 32-byte binary format (e.g. test_key.bin)
-                if data.len() == 32 {
-                    let mut bytes = [0u8; 32];
-                    bytes.copy_from_slice(&data);
-                    info!(path = %path.display(), "Loaded 32-byte binary P2P secret key");
-                    return Ok(iroh::SecretKey::from_bytes(&bytes));
-                }
-                // 2. UTF-8 string format (hex or base32)
-                if let Ok(s) = std::str::from_utf8(&data) {
-                    let trimmed = s.trim();
-                    if let Ok(sk) = trimmed.parse::<iroh::SecretKey>() {
-                        info!(path = %path.display(), "Loaded string-encoded P2P secret key");
-                        return Ok(sk);
+            validate_p2p_key_path_shape(path).map_err(GridError::Io)?;
+            match std::fs::symlink_metadata(path) {
+                Ok(meta) => {
+                    if rusty_grid_core::fs_safety::is_link_or_reparse(&meta) {
+                        return Err(GridError::Io(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!(
+                                "P2P master key path '{}' must not be a symlink or reparse point",
+                                path.display()
+                            ),
+                        )));
                     }
-                }
-                // 3. Fallback slice parser
-                iroh::SecretKey::try_from(data.as_slice()).map_err(|e| {
-                    GridError::Config(format!(
-                        "Invalid P2P secret key file '{}': {e}",
-                        path.display()
-                    ))
-                })
-            } else {
-                let secret_key = iroh::SecretKey::generate();
-                if let Some(parent) = path.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        let existed = parent.exists();
-                        #[cfg(windows)]
-                        rusty_grid_core::private_file::create_private_dir_all(parent)
-                            .map_err(GridError::Io)?;
-                        #[cfg(not(windows))]
-                        tokio::fs::create_dir_all(parent)
-                            .await
-                            .map_err(GridError::Io)?;
-                        #[cfg(unix)]
-                        if !existed {
-                            use std::os::unix::fs::PermissionsExt;
-                            let _ = std::fs::set_permissions(
-                                parent,
-                                std::fs::Permissions::from_mode(0o700),
-                            );
+                    if !meta.is_file() {
+                        return Err(GridError::Io(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!(
+                                "P2P master key path '{}' must be a regular file",
+                                path.display()
+                            ),
+                        )));
+                    }
+                    let (file, _) = rusty_grid_core::blob::open_regular_file_nofollow(path)
+                        .map_err(GridError::Io)?;
+                    #[cfg(unix)]
+                    match tighten_key_file_permissions(&file) {
+                        Ok(None) => {}
+                        Ok(Some(old_mode)) => warn!(
+                            path = %path.display(),
+                            old_mode = format!("{old_mode:o}"),
+                            "P2P master key file was readable by other users; tightened it to mode 600. Treat the key as exposed if other accounts share this machine: delete the file to get a new identity (and a new ticket)"
+                        ),
+                        Err(e) => warn!(
+                            path = %path.display(),
+                            error = %e,
+                            "P2P master key file may be readable by other users and could not be made private; run `chmod 600` on it"
+                        ),
+                    }
+                    #[cfg(windows)]
+                    rusty_grid_core::private_file::warn_if_readable_by_others(
+                        path,
+                        "P2P master key file",
+                    );
+                    let mut data = Vec::new();
+                    file.take((MAX_P2P_KEY_FILE_BYTES + 1) as u64)
+                        .read_to_end(&mut data)
+                        .map_err(GridError::Io)?;
+                    if data.len() > MAX_P2P_KEY_FILE_BYTES {
+                        return Err(GridError::Io(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "P2P secret key file '{}' exceeds {MAX_P2P_KEY_FILE_BYTES}-byte size limit",
+                                path.display()
+                            ),
+                        )));
+                    }
+                    // 1. Raw 32-byte binary format (e.g. test_key.bin)
+                    if data.len() == 32 {
+                        let mut bytes = [0u8; 32];
+                        bytes.copy_from_slice(&data);
+                        info!(path = %path.display(), "Loaded 32-byte binary P2P secret key");
+                        return Ok(iroh::SecretKey::from_bytes(&bytes));
+                    }
+                    // 2. UTF-8 string format (hex or base32)
+                    if let Ok(s) = std::str::from_utf8(&data) {
+                        let trimmed = s.trim();
+                        if let Ok(sk) = trimmed.parse::<iroh::SecretKey>() {
+                            info!(path = %path.display(), "Loaded string-encoded P2P secret key");
+                            return Ok(sk);
                         }
-                        #[cfg(not(unix))]
-                        let _ = existed;
                     }
+                    // 3. Fallback slice parser
+                    iroh::SecretKey::try_from(data.as_slice()).map_err(|e| {
+                        GridError::Config(format!(
+                            "Invalid P2P secret key file '{}': {e}",
+                            path.display()
+                        ))
+                    })
                 }
-                write_new_private_key(path, &secret_key.to_bytes()).map_err(GridError::Io)?;
-                info!(path = %path.display(), "Generated and saved new P2P secret key");
-                Ok(secret_key)
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let secret_key = iroh::SecretKey::generate();
+                    verify_p2p_key_parent_chain(path).map_err(GridError::Io)?;
+                    if let Some(parent) = path.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            #[cfg(windows)]
+                            rusty_grid_core::private_file::create_private_dir_all(parent)
+                                .map_err(GridError::Io)?;
+                            #[cfg(not(windows))]
+                            {
+                                let mut builder = std::fs::DirBuilder::new();
+                                builder.recursive(true);
+                                #[cfg(unix)]
+                                {
+                                    use std::os::unix::fs::DirBuilderExt;
+                                    builder.mode(0o700);
+                                }
+                                builder.create(parent).map_err(GridError::Io)?;
+                            }
+                            let parent_meta =
+                                std::fs::symlink_metadata(parent.components().as_path())
+                                    .map_err(GridError::Io)?;
+                            if rusty_grid_core::fs_safety::is_link_or_reparse(&parent_meta)
+                                || !parent_meta.is_dir()
+                            {
+                                return Err(GridError::Io(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidInput,
+                                    format!(
+                                        "P2P master key parent directory '{}' is not a real directory",
+                                        parent.display()
+                                    ),
+                                )));
+                            }
+                        }
+                    }
+                    write_new_private_key(path, &secret_key.to_bytes()).map_err(GridError::Io)?;
+                    info!(path = %path.display(), "Generated and saved new P2P secret key");
+                    Ok(secret_key)
+                }
+                Err(e) => Err(GridError::Io(e)),
             }
         }
         None => {
