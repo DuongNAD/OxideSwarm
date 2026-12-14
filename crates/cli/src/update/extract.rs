@@ -16,6 +16,8 @@ pub const MAX_EXTRACTED_FILE_BYTES: u64 = 128 * 1024 * 1024;
 pub const MAX_EXTRACTED_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 /// Maximum number of archive entries permitted.
 pub const MAX_ARCHIVE_ENTRIES: usize = 256;
+/// Maximum ZIP central directory buffer allocated before scanning entries (4 MiB).
+const MAX_ZIP_CENTRAL_DIR_BYTES: u64 = 4 * 1024 * 1024;
 /// Timeout for the pre-swap `<staged_exe> --version` smoke check.
 pub const SMOKE_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -302,6 +304,11 @@ fn extract_from_zip(
     if entry_count > MAX_ARCHIVE_ENTRIES {
         return Err(UpdateError::Verify(format!(
             "zip archive has {entry_count} entries (limit {MAX_ARCHIVE_ENTRIES})"
+        )));
+    }
+    if cd_size > MAX_ZIP_CENTRAL_DIR_BYTES {
+        return Err(UpdateError::Verify(format!(
+            "zip central directory size {cd_size} exceeds limit ({MAX_ZIP_CENTRAL_DIR_BYTES} bytes)"
         )));
     }
     if cd_offset.saturating_add(cd_size) > file_len {
@@ -597,6 +604,11 @@ fn parse_tar_octal(field: &[u8]) -> Result<u64, UpdateError> {
         .trim();
     if s.is_empty() {
         return Ok(0);
+    }
+    if !s.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+        return Err(UpdateError::Verify(format!(
+            "invalid tar octal field '{s}'"
+        )));
     }
     u64::from_str_radix(s, 8)
         .map_err(|_| UpdateError::Verify(format!("invalid tar octal field '{s}'")))
@@ -995,5 +1007,49 @@ mod tests {
             smoke_check_binary(&dir.path().join("missing"), "0.4.9").await,
             Err(UpdateError::Verify(_))
         ));
+    }
+
+    #[test]
+    fn bug62_signed_tar_octal_and_oversized_zip_central_directory_are_rejected() {
+        // 1. Signed octal fields ('+' / '-' prefix) must be rejected; standard octal remains valid.
+        for bad_octal in [
+            b"+10\0".as_slice(),
+            b" +000755\0".as_slice(),
+            b"-1\0".as_slice(),
+            b"08\0".as_slice(),
+        ] {
+            assert!(
+                matches!(parse_tar_octal(bad_octal), Err(UpdateError::Verify(_))),
+                "invalid/signed octal {bad_octal:?} must be rejected"
+            );
+        }
+        assert_eq!(parse_tar_octal(b"0000755\0").unwrap(), 0o755);
+        assert_eq!(parse_tar_octal(b"  0\0").unwrap(), 0);
+        assert_eq!(parse_tar_octal(b"\0\0").unwrap(), 0);
+
+        // 2. Oversized zip central directory (> 4 MiB) must be rejected before allocation.
+        let dir = tempfile::tempdir().unwrap();
+        let cd_size: u32 = (4 * 1024 * 1024) + 1;
+        let big_zip = dir.path().join("big-cd.zip");
+        let mut f = File::create(&big_zip).unwrap();
+        f.set_len(u64::from(cd_size) + 22).unwrap();
+        f.seek(SeekFrom::Start(u64::from(cd_size))).unwrap();
+        let mut eocd = [0u8; 22];
+        eocd[0..4].copy_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+        eocd[12..16].copy_from_slice(&cd_size.to_le_bytes());
+        eocd[16..20].copy_from_slice(&0u32.to_le_bytes());
+        f.write_all(&eocd).unwrap();
+        drop(f);
+        let out_zip = dir.path().join("out_zip");
+        std::fs::create_dir(&out_zip).unwrap();
+        let zip_err = extract_verified_binary(&big_zip, "big-cd.zip", &out_zip, "oxideswarm.exe")
+            .unwrap_err();
+        assert!(
+            matches!(
+                zip_err,
+                UpdateError::Verify(ref m) if m.contains("central directory") && m.contains("limit")
+            ),
+            "expected zip central directory limit error, got {zip_err:?}"
+        );
     }
 }
