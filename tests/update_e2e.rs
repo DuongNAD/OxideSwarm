@@ -158,13 +158,15 @@ async fn update_returns_exit_20_on_http_500_network_error() {
 }
 
 #[tokio::test]
-async fn update_refuses_unconfigured_placeholder_public_key() {
+async fn update_refuses_untrusted_signer_under_compiled_key_and_zero_override() {
     let srv = FakeReleaseServer::start(FakeReleaseConfig::for_host(
         "9.9.9",
         fake_unix_binary_bytes("9.9.9"),
     ))
     .await;
 
+    // Without a loopback test pubkey override, the compiled-in production release key must reject
+    // a signature produced by the ephemeral test server keypair.
     let err = run_update_with_options(UpdateOptions {
         args: base_args(),
         current_version: "0.4.8".into(),
@@ -173,8 +175,20 @@ async fn update_refuses_unconfigured_placeholder_public_key() {
         pubkey_override: None,
     })
     .await
-    .expect_err("all-zero placeholder pubkey must fail closed");
+    .expect_err("compiled production pubkey must reject untrusted test-server signature");
     assert_eq!(err.exit_code(), UPDATE_VERIFY_ERROR_EXIT_CODE);
+
+    // Explicit all-zero key override must also fail closed.
+    let zero_err = run_update_with_options(UpdateOptions {
+        args: base_args(),
+        current_version: "0.4.8".into(),
+        current_exe: None,
+        base_url_override: Some(srv.base_url()),
+        pubkey_override: Some([0u8; 32]),
+    })
+    .await
+    .expect_err("all-zero pubkey override must fail closed");
+    assert_eq!(zero_err.exit_code(), UPDATE_VERIFY_ERROR_EXIT_CODE);
 }
 
 #[tokio::test]

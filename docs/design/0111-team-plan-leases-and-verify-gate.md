@@ -1,7 +1,7 @@
 # 0111: One project, several coding agents and machines: a shared plan, path leases and a verify gate
 
-Status: Partial (TEAM-1 to TEAM-5 implemented in pull requests 475, 480, 482, 483, 484, 485, 486, and 553; TEAM-6 and TEAM-7 wait on protocol 11 in draft pull requests 487 and 488)
-Created: 2026-11-26    Updated: 2026-12-05
+Status: Partial (TEAM-1 to TEAM-5 implemented in pull requests 475, 480, 482, 483, 484, 485, 486, and 553; protocol 11 shipped in PR #386; TEAM-6 and TEAM-7 draft pull requests 487 and 488 are parked under `Q116`/`Q118`)
+Created: 2026-11-26    Updated: 2026-12-13
 
 ## Summary
 

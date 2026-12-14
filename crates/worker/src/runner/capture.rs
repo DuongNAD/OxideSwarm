@@ -415,10 +415,20 @@ impl TaskRunner {
         task_id: TaskId,
         process_failed: bool,
     ) -> Result<Vec<OutputArtifact>, String> {
+        if expected_outputs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let canonical_sandbox = tokio::fs::canonicalize(root_dir).await.map_err(|e| {
+            format!(
+                "failed to canonicalize sandbox root '{}': {e}",
+                root_dir.display()
+            )
+        })?;
+
         let mut collected = Vec::new();
         let mut total_bytes: usize = 0;
 
-        for expected in expected_outputs {
+        'outputs: for expected in expected_outputs {
             if let Ok(norm) = crate::sandbox::normalize_relative_path_str(expected) {
                 if super::is_reserved_checkpoint_rel(&norm) {
                     warn!(task_id = %task_id, path = %expected, "Ignoring illegal expected output path targeting checkpoint directory");
@@ -437,72 +447,160 @@ impl TaskRunner {
                 }
             };
 
-            // Query symlink metadata without following links
-            let meta = match tokio::fs::symlink_metadata(&target).await {
-                Ok(m) => m,
-                Err(e) => {
-                    if !output_is_missing(&e) {
-                        warn!(task_id = %task_id, path = %expected, error = %e, "Could not examine a declared output artifact");
+            // Verify every path component inside the sandbox (both intermediate directories and
+            // the leaf) is neither a symbolic link nor a Windows reparse point (BUG-72).
+            let rel_components: Vec<_> = target
+                .strip_prefix(root_dir)
+                .map_err(|_| format!("output artifact '{expected}' resolves outside sandbox root"))?
+                .components()
+                .collect();
+            let mut cur = root_dir.to_path_buf();
+            for (idx, comp) in rel_components.iter().enumerate() {
+                cur.push(comp);
+                let is_leaf = idx + 1 == rel_components.len();
+                let meta = match tokio::fs::symlink_metadata(&cur).await {
+                    Ok(m) => m,
+                    Err(e) => {
+                        if !output_is_missing(&e) {
+                            warn!(task_id = %task_id, path = %expected, error = %e, "Could not examine a declared output artifact");
+                        }
+                        if !process_failed {
+                            return Err(output_stat_error_message(expected, &e));
+                        }
+                        debug!(task_id = %task_id, path = %expected, error = %e, "Declared output artifact was not produced by failed task");
+                        continue 'outputs;
                     }
+                };
+                if rusty_grid_core::fs_safety::is_link_or_reparse(&meta) {
+                    warn!(task_id = %task_id, path = %expected, "Skipping output artifact: symlinks/reparse points are prohibited for security isolation");
+                    return Err(if is_leaf {
+                        format!(
+                            "output artifact '{expected}' is a symbolic link (symbolic links are prohibited for security isolation)"
+                        )
+                    } else {
+                        format!(
+                            "output artifact '{expected}' traverses a symbolic link or reparse point (symbolic links are prohibited for security isolation)"
+                        )
+                    });
+                }
+                if !is_leaf && !meta.is_dir() {
                     if !process_failed {
-                        return Err(output_stat_error_message(expected, &e));
+                        return Err(format!(
+                            "output artifact '{expected}' has a non-directory parent"
+                        ));
                     }
-                    debug!(task_id = %task_id, path = %expected, error = %e, "Declared output artifact was not produced by failed task");
-                    continue;
+                    continue 'outputs;
+                }
+            }
+
+            // Fail-closed canonical containment check and canonical checkpoint guard.
+            let canonical_target = match tokio::fs::canonicalize(&target).await {
+                Ok(p) => p,
+                Err(e) if output_is_missing(&e) && process_failed => continue,
+                Err(e) => {
+                    warn!(task_id = %task_id, path = %expected, error = %e, "Failed to canonicalize declared output artifact");
+                    return Err(output_stat_error_message(expected, &e));
+                }
+            };
+            if !canonical_target.starts_with(&canonical_sandbox) {
+                warn!(task_id = %task_id, path = %expected, "Skipping output artifact: path resolves outside sandbox root");
+                return Err(format!(
+                    "output artifact '{expected}' resolves outside sandbox root"
+                ));
+            }
+            if let Ok(canon_rel) = canonical_target.strip_prefix(&canonical_sandbox) {
+                let canon_rel_str = canon_rel.to_string_lossy();
+                if super::is_reserved_checkpoint_rel(&canon_rel_str) {
+                    warn!(task_id = %task_id, path = %expected, "Skipping output artifact: canonical path targets checkpoint directory");
+                    return Err(format!(
+                        "output artifact '{expected}' targets the reserved checkpoint directory"
+                    ));
+                }
+            }
+
+            // Open via the shared no-follow regular-file helper (`O_NOFOLLOW | O_NONBLOCK` on
+            // Unix; `FILE_FLAG_OPEN_REPARSE_POINT` + handle validation on Windows), then bound
+            // the read against the open handle (BUG-72).
+            let target_for_open = target.clone();
+            let (file, meta) = match tokio::task::spawn_blocking(move || {
+                rusty_grid_core::blob::open_regular_file_nofollow(&target_for_open)
+            })
+            .await
+            {
+                Ok(Ok((std_file, meta))) => (tokio::fs::File::from_std(std_file), meta),
+                Ok(Err(e)) if output_is_missing(&e) && process_failed => continue,
+                Ok(Err(e))
+                    if e.kind() == std::io::ErrorKind::InvalidInput
+                        && e.to_string().contains("symbolic link") =>
+                {
+                    warn!(task_id = %task_id, path = %expected, "Skipping output artifact: symlinks/reparse points are prohibited for security isolation");
+                    return Err(format!(
+                        "output artifact '{expected}' is a symbolic link (symbolic links are prohibited for security isolation)"
+                    ));
+                }
+                Ok(Err(e))
+                    if e.kind() == std::io::ErrorKind::InvalidInput
+                        && e.to_string().contains("not a regular file") =>
+                {
+                    warn!(task_id = %task_id, path = %expected, "Skipping output artifact: path is not a regular file");
+                    return Err(format!(
+                        "output artifact '{expected}' is not a regular file"
+                    ));
+                }
+                Ok(Err(e)) => {
+                    warn!(task_id = %task_id, path = %expected, error = %e, "Failed to open output artifact file");
+                    return Err(output_stat_error_message(expected, &e));
+                }
+                Err(join_err) => {
+                    warn!(task_id = %task_id, path = %expected, error = %join_err, "Failed to open output artifact file");
+                    return Err(format!(
+                        "failed to read output artifact '{expected}': {join_err}"
+                    ));
                 }
             };
 
-            // Strictly reject symlinks to prevent sandbox exfiltration
-            if meta.is_symlink() {
-                warn!(task_id = %task_id, path = %expected, "Skipping output artifact: symlinks are prohibited for security isolation");
+            let file_len = meta.len();
+            if file_len > MAX_OUTPUT_ARTIFACT_BYTES as u64 {
+                warn!(task_id = %task_id, path = %expected, size = file_len, "Skipping output artifact: exceeds single file limit");
                 return Err(format!(
-                    "output artifact '{expected}' is a symbolic link (symbolic links are prohibited for security isolation)"
+                    "output artifact '{expected}' is {file_len} bytes; exceeds single file limit of 10 MiB"
                 ));
             }
-
-            if !meta.is_file() {
-                warn!(task_id = %task_id, path = %expected, "Skipping output artifact: path is not a regular file");
-                return Err(format!(
-                    "output artifact '{expected}' is not a regular file"
-                ));
-            }
-
-            let size = meta.len() as usize;
-            if size > MAX_OUTPUT_ARTIFACT_BYTES {
-                warn!(task_id = %task_id, path = %expected, size = size, "Skipping output artifact: exceeds single file limit");
-                return Err(format!(
-                    "output artifact '{expected}' is {size} bytes; exceeds single file limit of 10 MiB"
-                ));
-            }
-
-            if total_bytes + size > MAX_AGGREGATE_ARTIFACT_BYTES {
+            let size = file_len as usize;
+            if total_bytes.saturating_add(size) > MAX_AGGREGATE_ARTIFACT_BYTES {
                 warn!(task_id = %task_id, path = %expected, size = size, "Halting artifact collection: aggregate size exceeds 32 MiB limit");
                 return Err(format!(
                     "output artifact '{expected}' causes aggregate size to exceed limit of 32 MiB"
                 ));
             }
 
-            // Ensure canonical path resolves strictly within the sandbox root
-            if let (Ok(canonical_target), Ok(canonical_sandbox)) = (
-                tokio::fs::canonicalize(&target).await,
-                tokio::fs::canonicalize(root_dir).await,
-            ) {
-                if !canonical_target.starts_with(&canonical_sandbox) {
-                    warn!(task_id = %task_id, path = %expected, "Skipping output artifact: path resolves outside sandbox root");
-                    return Err(format!(
-                        "output artifact '{expected}' resolves outside sandbox root"
-                    ));
-                }
-            }
-
-            // Read artifact content
-            match tokio::fs::read(&target).await {
-                Ok(data) => {
+            let remaining_agg = MAX_AGGREGATE_ARTIFACT_BYTES.saturating_sub(total_bytes);
+            let read_cap = MAX_OUTPUT_ARTIFACT_BYTES.min(remaining_agg);
+            let mut data = Vec::with_capacity(size.min(read_cap));
+            use tokio::io::AsyncReadExt;
+            match file
+                .take((read_cap as u64).saturating_add(1))
+                .read_to_end(&mut data)
+                .await
+            {
+                Ok(_) => {
+                    if data.len() > MAX_OUTPUT_ARTIFACT_BYTES {
+                        return Err(format!(
+                            "output artifact '{expected}' is {} bytes; exceeds single file limit of 10 MiB",
+                            data.len()
+                        ));
+                    }
+                    if total_bytes.saturating_add(data.len()) > MAX_AGGREGATE_ARTIFACT_BYTES {
+                        return Err(format!(
+                            "output artifact '{expected}' causes aggregate size to exceed limit of 32 MiB"
+                        ));
+                    }
                     let sha256 = sha256_digest(&data);
-                    total_bytes += size;
+                    let actual_len = data.len();
+                    total_bytes += actual_len;
                     collected.push(OutputArtifact {
                         path: expected.clone(),
-                        size: meta.len(),
+                        size: actual_len as u64,
                         sha256,
                         data: Bytes::from(data),
                     });
@@ -777,5 +875,123 @@ mod output_stat_error_tests {
                 "expected '{bad_expected}' to be rejected, got: {err}"
             );
         }
+    }
+
+    fn try_create_dir_link_or_junction(target: &std::path::Path, link: &std::path::Path) -> bool {
+        #[cfg(unix)]
+        {
+            crate::sandbox::try_create_test_symlink_dir(target, link)
+        }
+        #[cfg(windows)]
+        {
+            // Prefer an unprivileged NTFS junction so this test exercises reparse-point
+            // rejection on standard Windows accounts without SeCreateSymbolicLinkPrivilege.
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .status();
+            if matches!(status, Ok(s) if s.success()) {
+                return true;
+            }
+            crate::sandbox::try_create_test_symlink_dir(target, link)
+        }
+    }
+
+    #[tokio::test]
+    async fn bug72_harvest_rejects_linked_ancestors_and_files() {
+        use crate::runner::{RunnerConfig, PROCESS_CHECKPOINT_DIR_NAME};
+        use crate::sandbox::SandboxConfig;
+        use rusty_grid_core::capabilities::WorkerCapabilities;
+        use rusty_grid_core::task::TaskId;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cp_dir = dir.path().join(PROCESS_CHECKPOINT_DIR_NAME);
+        std::fs::create_dir_all(&cp_dir).unwrap();
+        std::fs::write(cp_dir.join("state.bin"), b"checkpoint-data").unwrap();
+
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("external.txt"), b"external-data").unwrap();
+
+        let runner = TaskRunner::new(
+            uuid::Uuid::new_v4(),
+            WorkerCapabilities::default(),
+            RunnerConfig::new(SandboxConfig::new(dir.path().join("base"))),
+        );
+        let id = TaskId::from_uuid(uuid::Uuid::new_v4());
+
+        // 1. Linked intermediate directory pointing to `.oxideswarm_checkpoint` must be refused.
+        let alias_cp = dir.path().join("out_cp_alias");
+        if try_create_dir_link_or_junction(&cp_dir, &alias_cp) {
+            let err = runner
+                .harvest_output_artifacts_from_dir(
+                    dir.path(),
+                    &["out_cp_alias/state.bin".to_string()],
+                    id,
+                    false,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                err.contains("symbolic link") || err.contains("reserved checkpoint"),
+                "linked ancestor into checkpoint dir must be refused, got: {err}"
+            );
+        }
+
+        // 2. Linked intermediate directory pointing outside the sandbox must be refused.
+        let alias_out = dir.path().join("out_external");
+        if try_create_dir_link_or_junction(outside.path(), &alias_out) {
+            let err = runner
+                .harvest_output_artifacts_from_dir(
+                    dir.path(),
+                    &["out_external/external.txt".to_string()],
+                    id,
+                    false,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                err.contains("symbolic link") || err.contains("outside sandbox"),
+                "linked ancestor outside sandbox must be refused, got: {err}"
+            );
+        }
+
+        // 3. Direct file symlink must be refused.
+        let direct_link = dir.path().join("direct_link.txt");
+        if crate::sandbox::try_create_test_symlink_file(
+            &outside.path().join("external.txt"),
+            &direct_link,
+        ) {
+            let err = runner
+                .harvest_output_artifacts_from_dir(
+                    dir.path(),
+                    &["direct_link.txt".to_string()],
+                    id,
+                    false,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                err.contains("symbolic link"),
+                "direct file symlink must be refused, got: {err}"
+            );
+        }
+
+        // 4. Legitimate nested regular file still harvests cleanly.
+        let real_sub = dir.path().join("real_sub");
+        std::fs::create_dir_all(&real_sub).unwrap();
+        std::fs::write(real_sub.join("result.txt"), b"clean-artifact").unwrap();
+        let ok = runner
+            .harvest_output_artifacts_from_dir(
+                dir.path(),
+                &["real_sub/result.txt".to_string()],
+                id,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok[0].data.as_slice(), b"clean-artifact");
+        assert_eq!(ok[0].size, 14);
     }
 }

@@ -1,11 +1,11 @@
 # 0123: Protocol 12 train (shared 0.5.0 wire base)
 
 Status: Draft
-Created: 2026-12-08    Updated: 2026-12-08
+Created: 2026-12-08    Updated: 2026-12-14
 
 ## Summary
 
-Establishes the base of the shared protocol 12 train (`0.5.0` per Q101 and the owner's 2026-12-08 Option A decision): bumps `PROTOCOL_VERSION_CURRENT` to `12` and `PROTOCOL_VERSION_MIN_COMPATIBLE` to `11`, promotes release `v0.4.9`'s Protocol 11 wire layout to `crates/core/tests/data/wire_layout_previous.txt`, updates `wire_layout_file_bumps_version_when_body_differs_from_origin_master` so follow-on pull requests sharing an unreleased protocol bump compare against the latest `v*` release tag (`v0.4.9`) rather than the unreleased base branch ([design 0076](0076-protocol-compatibility-and-release-train.md) D1 rule 3), and holds as a draft base pull request until `v0.4.9` is tagged and follow-on wire pull requests (`AX-3` `#516`, `CACHE-1` `#412`, `TEAM-6` `#487`, `TEAM-7` `#488`) coordinate inside one 48-hour release window for `0.5.0`.
+Establishes the base of the shared protocol 12 train (`0.5.0` per Q101 and the owner's 2026-12-08 Option A decision): bumps `PROTOCOL_VERSION_CURRENT` to `12` and `PROTOCOL_VERSION_MIN_COMPATIBLE` to `11`, promotes release `v0.4.10`'s Protocol 11 wire layout (byte-identical to `v0.4.9`) to `crates/core/tests/data/wire_layout_previous.txt`, updates `wire_layout_file_bumps_version_when_body_differs_from_origin_master` so follow-on pull requests sharing an unreleased protocol bump compare against the latest `v*` release tag (`v0.4.10`) rather than the unreleased base branch ([design 0076](0076-protocol-compatibility-and-release-train.md) D1 rule 3), and holds until the owner opens the 48-hour release window for `0.5.0` (`#668` -> `#516` `AX-3b` -> `#412` `CACHE-1`).
 
 ## Context
 
@@ -74,3 +74,4 @@ Establishes the base of the shared protocol 12 train (`0.5.0` per Q101 and the o
 ## Status log
 
 - 2026-12-08: Claimed `design 0123` (`claims/design/0123__win__20261208T022338427108Z__fabaa688.json`) and drafted the Protocol `12` train base on `win/protocol-12-train` per the owner's 2026-12-08 Option A decision (`CURRENT = 12`, `MIN = 11`, `v0.4.9` in `wire_layout_previous.txt`, `0076 D1` rule 3 release-tag baseline in `wire_layout_tests.rs` and `.github/workflows/ci.yml`). Held in Draft until `v0.4.9` is tagged and `#516` (`AX-3`) is ready.
+- 2026-12-14: Synced onto post-`v0.4.10` `master` (`v0.4.10 @ b7ecdc02` carries the identical Protocol `11` `wire_layout.txt`), moved `PREVIOUS_PROTOCOL_RELEASE` to `v0.4.10`, and confirmed `wire_layout_previous.txt` matches `v0.4.10:crates/core/tests/data/wire_layout.txt` byte-for-byte (`0.5.0` window kit `WC3` / `E8`).

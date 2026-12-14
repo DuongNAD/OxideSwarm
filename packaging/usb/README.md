@@ -40,12 +40,14 @@ against `SHA256SUMS` (and an optional online `SHA256SUMS` check).
 ### Legacy v0 kit (`make_kit.sh`)
 
 ```bash
-oxideswarm secret join-token --master <MASTER_IP>:8088 | bash packaging/usb/make_kit.sh /Volumes/<STICK> --version 0.4.7
+oxideswarm secret join-token --master <MASTER_IP>:8088 | bash packaging/usb/make_kit.sh /Volumes/<STICK> --version 0.4.9
 ```
 
 `make_kit.sh` downloads the archives of that release from GitHub and checks them against
 `SHA256SUMS`. `--archives <DIR>` takes them from a folder instead, and `--replace` replaces an
 existing kit.
+
+### Shared kit options (v1 `oxideswarm usb create` and legacy v0 `make_kit.sh`)
 
 For a trial on someone else's machine, add `--no-autostart`. The kit then holds a `no-autostart`
 file, and its installers add no start at login: the worker stops at logout or shutdown, and nothing
@@ -60,7 +62,10 @@ installs the GPU build on yes. Without a terminal to ask, it installs the plain 
 `--no-gpu` (`-Gpu` and `-NoGpu` on Windows) answer the question in advance. The GPU build skips
 software adapters, so on a machine without a GPU it behaves like the plain build.
 
-`--toolset full` (or a comma-separated subset of `python,rust,mingw,git`) bundles SHA-256-pinned
+### Bundled Windows developer tools (`make_kit.sh` only)
+
+`--toolset full` (or a comma-separated subset of `python,rust,mingw,git`, currently supported by
+`make_kit.sh`) bundles SHA-256-pinned
 Windows developer tools from `packaging/usb/tools.lock` into `<DIR>/OxideSwarm/tools/` alongside
 `tools/NOTICE.txt` (design 0110): Python embeddable (`python.org`), Rust `x86_64-pc-windows-gnu` at
 the CI version (`1.96.0`), `w64devkit` MinGW-w64 GCC (`--tools-dir <DIR>` supplies local cached tool
@@ -88,11 +93,17 @@ isolation). In that case, connect through iroh P2P instead of a LAN address:
    oxideswarm master --listen 0.0.0.0:8088 --p2p --p2p-ticket-file ~/.oxideswarm/master_ticket.txt
    ```
 
-2. Make the kit from a token that carries the ticket. With no `--master`, the token holds only the
-   ticket:
+2. Make a v1 kit carrying the ticket (by default `oxideswarm usb create` already embeds the
+   master's active P2P ticket when available, or pass `--p2p-ticket-file` explicitly):
 
    ```bash
-   oxideswarm secret join-token --p2p-ticket-file ~/.oxideswarm/master_ticket.txt | bash packaging/usb/make_kit.sh /Volumes/<STICK> --version <VERSION>
+   oxideswarm usb create /Volumes/<STICK> --machines 4 --p2p-ticket-file ~/.oxideswarm/master_ticket.txt --download
+   ```
+
+   Or for a legacy v0 kit (with no `--master`, the token holds only the ticket):
+
+   ```bash
+   oxideswarm secret join-token --p2p-ticket-file ~/.oxideswarm/master_ticket.txt | bash packaging/usb/make_kit.sh /Volumes/<STICK> --version 0.4.9
    ```
 
 The installer saves the ticket, and the worker and the installer's checks connect through it, either
@@ -118,8 +129,9 @@ Each installer does the following, without administrator rights:
 3. It joins the cluster and keeps the installed state in `<folder>/home` (through `OXIDESWARM_HOME`),
    so an existing `~/.oxideswarm` is never read or changed:
    - on **v1 kits**, it runs `oxideswarm join --invite-file invite.oxs --no-doctor` (prompting for the
-     4-word passphrase and pairing check confirmation) and seeds `worker_id.<name>` from
-     `cluster.secret` or `master_key` in `rusty-grid.toml`;
+     4-word passphrase, printing the master fingerprint and 6-digit pairing code, and waiting for
+     admin approval via `oxideswarm members approve` unless the kit was created with `--no-approval`)
+     and seeds `worker_id.<name>` from `cluster.secret` or `master_key` in `rusty-grid.toml`;
    - on **legacy v0 kits**, it pipes `join.token` into `oxideswarm join` on standard input and seeds
      `worker_id.<name>` from `cluster.secret`.
 4. When `kit.json` includes `worker` (or on legacy v0 kits), it starts the worker:
@@ -213,7 +225,14 @@ Double-click `Update OxideSwarm.command` (macOS) or `Update OxideSwarm.cmd` (Win
   - exit `20` (offline/network error) or exit `2` (pre-0.4.9 binary without `update`): falls back to
     unpacking the stick's verified archive;
   - exit `21` (signature, checksum, downgrade, redirect, or size-cap verification failure): **fails
-    closed with exit code `21`** and refuses to fall back to the stick archive;
+    closed with exit code `21`** and refuses to fall back to the stick archive. **Note for `0.4.9`
+    installs:** `v0.4.9` shipped before the offline Ed25519 release signing key ceremony, so when a
+    newer release (`0.4.10+`) is published, an online update check on `0.4.9` exits `10`, stops the
+    worker, and then fails closed with exit `21` (`release signing public key is not yet configured`).
+    Pass `-Offline` once on Windows (`powershell -ExecutionPolicy Bypass -File install.ps1 -Update -Offline`),
+    `--offline` on macOS/Linux (`bash install.sh --update --offline`), or set
+    `OXIDESWARM_USB_ONLINE_UPDATE=off` to install `0.4.10+` from the stick archive; subsequent
+    updates from `0.4.10+` verify online signatures normally;
 - when falling back to the stick, stops the worker (and its LaunchAgent or systemd unit), replaces
   the binaries after the same checksum check, starts it again and waits until the master lists it.
   It does not run the doctor.
@@ -272,7 +291,8 @@ Before it joins, the installer checks that folder the way the worker will: no ot
 rename, delete or re-permission a folder on the way to it, delete or re-permission folders at the
 drive root, or write in the folder itself. When the check fails, it stops with, for example, `your
 Temp folder (C:\Users\<you>\AppData\Local\Temp) lets these accounts change it: ...`, and prints the
-`icacls "<folder>" /remove:g "*<SID>" ...` command that removes those grants. It never runs that
+`icacls "<folder>" /remove:g "*<SID>" ...` command (or `icacls "<folder>" /reset` when explicit
+grants belong to unresolvable SIDs) that removes those grants. It never runs that
 command: changing the permissions of your folders is your decision.
 
 The checks in steps 5 and 7 run with `RUST_LOG=off`, because release 0.1.x writes informational
