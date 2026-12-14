@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, ".."))
@@ -373,6 +374,80 @@ class WorkflowContractTests(unittest.TestCase):
         for line in rel.splitlines():
             if "uses:" in line and not line.lstrip().startswith("#"):
                 self.assertRegex(line, r"@[0-9a-f]{40}\b", f"unpinned action in release.yml: {line}")
+
+
+class Bug143HardeningTests(unittest.TestCase):
+    def test_changed_files_from_pr_merge_fails_closed_on_missing_or_timed_out_git(self):
+        mod = load_ci_changes()
+        with mock.patch.object(mod.subprocess, "run", side_effect=FileNotFoundError("git")):
+            self.assertIsNone(mod.changed_files_from_pr_merge())
+
+        seen_kwargs = []
+
+        def fake_timeout(*args, **kwargs):
+            seen_kwargs.append(kwargs)
+            raise subprocess.TimeoutExpired(cmd=args[0], timeout=kwargs.get("timeout", 0))
+
+        with mock.patch.object(mod.subprocess, "run", side_effect=fake_timeout):
+            self.assertIsNone(mod.changed_files_from_pr_merge())
+        self.assertTrue(seen_kwargs and all(kw.get("timeout", 0) > 0 for kw in seen_kwargs), seen_kwargs)
+
+    def test_is_doc_path_rejects_control_characters(self):
+        mod = load_ci_changes()
+        for bad in ("README.md\n", "docs/guide.md\r", "docs/note.md\x00", "docs/sub\nfile.md"):
+            self.assertFalse(mod.is_doc_path(bad), f"expected False for {bad!r}")
+
+    def test_github_output_refuses_trailing_sep_directory_and_links(self):
+        mod = load_ci_changes()
+        with tempfile.TemporaryDirectory() as tmp:
+            adir = os.path.join(tmp, "adir")
+            os.makedirs(adir)
+            for bad_out in (adir, os.path.join(tmp, "out.txt") + os.sep):
+                with mock.patch.dict(os.environ, {"GITHUB_EVENT_NAME": "push"}):
+                    rc = mod.main(["--github-output", bad_out])
+                self.assertEqual(rc, 2, f"expected exit 2 for {bad_out!r}, got {rc}")
+
+            if os.name == "nt":
+                outside = os.path.join(tmp, "outside")
+                os.makedirs(outside)
+                junc = os.path.join(tmp, "junc_out")
+                res = subprocess.run(
+                    ["cmd.exe", "/C", "mklink", "/J", junc, outside],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                with mock.patch.dict(os.environ, {"GITHUB_EVENT_NAME": "push"}):
+                    rc = mod.main(["--github-output", os.path.join(junc, "gh_out.txt")])
+                self.assertEqual(rc, 2)
+                self.assertFalse(os.path.exists(os.path.join(outside, "gh_out.txt")))
+            else:
+                outside = os.path.join(tmp, "outside")
+                os.makedirs(outside)
+                sentinel = os.path.join(outside, "sentinel.txt")
+                with open(sentinel, "w", encoding="utf-8") as fh:
+                    fh.write("keep")
+                sym_file = os.path.join(tmp, "sym_out.txt")
+                os.symlink(sentinel, sym_file)
+                with mock.patch.dict(os.environ, {"GITHUB_EVENT_NAME": "push"}):
+                    rc = mod.main(["--github-output", sym_file])
+                self.assertEqual(rc, 2)
+                with open(sentinel, encoding="utf-8") as fh:
+                    self.assertEqual(fh.read(), "keep")
+
+                sym_dir = os.path.join(tmp, "sym_out_dir")
+                os.symlink(outside, sym_dir)
+                with mock.patch.dict(os.environ, {"GITHUB_EVENT_NAME": "push"}):
+                    rc = mod.main(["--github-output", os.path.join(sym_dir, "gh_out.txt")])
+                self.assertEqual(rc, 2)
+                self.assertFalse(os.path.exists(os.path.join(outside, "gh_out.txt")))
+
+                if hasattr(os, "mkfifo"):
+                    fifo = os.path.join(tmp, "out.fifo")
+                    os.mkfifo(fifo)
+                    with mock.patch.dict(os.environ, {"GITHUB_EVENT_NAME": "push"}):
+                        rc = mod.main(["--github-output", fifo])
+                    self.assertEqual(rc, 2)
 
 
 if __name__ == "__main__":
