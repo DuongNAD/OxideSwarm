@@ -15,18 +15,7 @@ const MAX_XML_DEPTH: usize = 256;
 /// Returns true if `meta` is a symbolic link or (on Windows) any NTFS reparse point
 /// such as a directory junction or mount point.
 pub fn is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return true;
-        }
-    }
-    false
+    rusty_grid_core::fs_safety::is_link_or_reparse(meta)
 }
 
 /// Checks whether downloading a JUnit XML blob of `output_size` bytes stays within both
@@ -829,26 +818,79 @@ pub fn merge_shard_junit_inputs(
     })
 }
 
+fn has_trailing_sep_or_dot(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.is_empty() {
+        return true;
+    }
+    let is_sep = |b: u8| b == b'/' || (cfg!(windows) && b == b'\\');
+    if is_sep(bytes[bytes.len() - 1]) {
+        return true;
+    }
+    if bytes == b"." || bytes == b".." {
+        return true;
+    }
+    if bytes.len() >= 2 && bytes[bytes.len() - 1] == b'.' && is_sep(bytes[bytes.len() - 2]) {
+        return true;
+    }
+    if bytes.len() >= 3
+        && bytes[bytes.len() - 1] == b'.'
+        && bytes[bytes.len() - 2] == b'.'
+        && is_sep(bytes[bytes.len() - 3])
+    {
+        return true;
+    }
+    false
+}
+
+fn inspect_junit_target_path(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_symlink_or_reparse_point(&meta) {
+                return Err(format!(
+                    "--junit-out '{}': path is a symbolic link or reparse point, which is refused",
+                    path.display()
+                ));
+            }
+            if meta.is_dir() {
+                return Err(format!(
+                    "--junit-out '{}': path exists and is a directory",
+                    path.display()
+                ));
+            }
+            if !meta.is_file() {
+                return Err(format!(
+                    "--junit-out '{}': path exists and is not a regular file",
+                    path.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "--junit-out '{}': cannot inspect target path: {e}",
+            path.display()
+        )),
+    }
+}
+
 /// Checks that `path` and its existing ancestor directories are not symbolic links, creates
 /// missing parent directories safely, and atomically writes `xml` via a sibling temp file.
 pub fn write_junit_atomic(path: &Path, xml: &str) -> Result<(), String> {
     if path.as_os_str().is_empty() {
         return Err("--junit-out path cannot be empty".to_string());
     }
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if is_symlink_or_reparse_point(&meta) {
-            return Err(format!(
-                "--junit-out '{}': path is a symbolic link or reparse point, which is refused",
-                path.display()
-            ));
-        }
-        if meta.is_dir() {
-            return Err(format!(
-                "--junit-out '{}': path exists and is a directory",
-                path.display()
-            ));
-        }
+    if has_trailing_sep_or_dot(path) {
+        return Err(format!(
+            "--junit-out '{}': path has a trailing separator or invalid final component",
+            path.display()
+        ));
     }
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("--junit-out '{}': invalid file name", path.display()))?;
+
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             let mut cur = std::path::PathBuf::new();
@@ -878,13 +920,31 @@ pub fn write_junit_atomic(path: &Path, xml: &str) -> Result<(), String> {
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        std::fs::create_dir(&cur).map_err(|e| {
+                        match std::fs::create_dir(&cur) {
+                            Ok(()) => {}
+                            Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {}
+                            Err(ce) => {
+                                return Err(format!(
+                                    "--junit-out '{}': cannot create parent directory '{}': {ce}",
+                                    path.display(),
+                                    cur.display()
+                                ));
+                            }
+                        }
+                        let meta = std::fs::symlink_metadata(&cur).map_err(|me| {
                             format!(
-                                "--junit-out '{}': cannot create parent directory '{}': {e}",
+                                "--junit-out '{}': cannot verify parent '{}': {me}",
                                 path.display(),
                                 cur.display()
                             )
                         })?;
+                        if is_symlink_or_reparse_point(&meta) || !meta.is_dir() {
+                            return Err(format!(
+                                "--junit-out '{}': parent '{}' is a symbolic link, reparse point, or non-directory",
+                                path.display(),
+                                cur.display()
+                            ));
+                        }
                     }
                     Err(e) => {
                         return Err(format!(
@@ -898,17 +958,19 @@ pub fn write_junit_atomic(path: &Path, xml: &str) -> Result<(), String> {
         }
     }
 
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| format!("--junit-out '{}': invalid file name", path.display()))?;
+    inspect_junit_target_path(path)?;
+
     let tmp = path.with_file_name(format!(".{name}.{}.tmp", uuid::Uuid::new_v4()));
     let write_res = (|| -> std::io::Result<()> {
         use std::io::Write as _;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut f = opts.open(&tmp)?;
         f.write_all(xml.as_bytes())?;
         f.flush()
     })();
@@ -918,6 +980,10 @@ pub fn write_junit_atomic(path: &Path, xml: &str) -> Result<(), String> {
             "--junit-out '{}': failed writing temp file: {e}",
             path.display()
         ));
+    }
+    if let Err(e) = inspect_junit_target_path(path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
     if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
@@ -974,5 +1040,73 @@ mod e5_junit_tests {
             "junction parent must be refused, got: {err}"
         );
         assert!(!outside.join("report.xml").exists());
+    }
+
+    #[test]
+    fn bug113_write_junit_atomic_refuses_trailing_sep_before_creating_parents() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing_dir = tmp.path().join("must_not_be_created");
+        let trailing_slash =
+            std::path::PathBuf::from(format!("{}/", missing_dir.join("report.xml").display()));
+        let err = write_junit_atomic(&trailing_slash, "<testsuites/>").unwrap_err();
+        assert!(
+            err.contains("trailing") || err.contains("directory") || err.contains("invalid"),
+            "expected trailing-separator refusal, got: {err}"
+        );
+        assert!(
+            !missing_dir.exists(),
+            "trailing-separator --junit-out must be rejected before creating parent directories"
+        );
+
+        let trailing_dot =
+            std::path::PathBuf::from(format!("{}/.", missing_dir.join("report.xml").display()));
+        let _ = write_junit_atomic(&trailing_dot, "<testsuites/>").unwrap_err();
+        assert!(
+            !missing_dir.exists(),
+            "trailing '/.' --junit-out must be rejected before creating parent directories"
+        );
+
+        #[cfg(windows)]
+        {
+            let trailing_bslash =
+                std::path::PathBuf::from(format!("{}\\", missing_dir.join("report.xml").display()));
+            let _ = write_junit_atomic(&trailing_bslash, "<testsuites/>").unwrap_err();
+            assert!(
+                !missing_dir.exists(),
+                "trailing-backslash --junit-out must be rejected before creating parent directories"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bug113_write_junit_atomic_refuses_fifo_and_trailing_sep_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fifo = tmp.path().join("report.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("invoke mkfifo");
+        assert!(status.success(), "mkfifo failed: {status:?}");
+
+        let err = write_junit_atomic(&fifo, "<testsuites/>").unwrap_err();
+        assert!(
+            err.contains("not a regular file"),
+            "FIFO target must be refused, got: {err}"
+        );
+        // FIFO must still exist intact (not replaced by rename).
+        let meta = std::fs::symlink_metadata(&fifo).unwrap();
+        assert!(!meta.is_file(), "FIFO must not have been overwritten");
+
+        // Dangling symlink with trailing slash must also be refused cleanly.
+        let dangling = tmp.path().join("dangling_link");
+        std::os::unix::fs::symlink(tmp.path().join("missing_target"), &dangling).unwrap();
+        let dangling_slash = std::path::PathBuf::from(format!("{}/", dangling.display()));
+        let err = write_junit_atomic(&dangling_slash, "<testsuites/>").unwrap_err();
+        assert!(
+            err.contains("trailing") || err.contains("symbolic link"),
+            "trailing-sep dangling symlink must be refused, got: {err}"
+        );
+        assert!(!tmp.path().join("missing_target").exists());
     }
 }
