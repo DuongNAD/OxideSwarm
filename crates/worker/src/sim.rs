@@ -24,6 +24,7 @@ use tokio::time::Instant;
 const RX_CHANNEL_CAPACITY: usize = 64;
 const READ_CHUNK_SIZE: usize = 16 * 1024;
 const MAX_TX_QUEUE_BYTES: usize = 512 * 1024;
+const MAX_LINK_DELAY: Duration = Duration::from_secs(365 * 24 * 3600);
 
 static GLOBAL_STREAM_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -434,15 +435,19 @@ impl DirectionImpairment {
             }
         }
 
-        let delay =
-            self.config.base_latency + self.rng.uniform_duration(self.config.jitter) + extra;
+        let delay = self
+            .config
+            .base_latency
+            .saturating_add(self.rng.uniform_duration(self.config.jitter))
+            .saturating_add(extra)
+            .min(MAX_LINK_DELAY);
         // Fast path avoids creating timer state when zero delay is configured and nothing is queued.
         if delay.is_zero() && self.last_release.is_none_or(|last| last <= now) {
             self.last_release = Some(now);
             return Ok(None);
         }
 
-        let target = now + delay;
+        let target = now.checked_add(delay).unwrap_or(now);
         // Clamp to last_release so per-chunk jitter delays never reorder FIFO byte streams.
         let release_at = match self.last_release {
             Some(last) => target.max(last),
@@ -549,12 +554,17 @@ impl SimulatedLinkStream {
         let rx_impairment = DirectionImpairment::new(config.clone(), rx_seed);
         let tx_impairment = DirectionImpairment::new(config, tx_seed);
 
+        let (rx_drop_tx, rx_drop_rx) = watch::channel(false);
+
         let rx_task = tokio::spawn(run_rx_pump(
             inner_read,
             rx_tx,
             rx_impairment,
             rx_disconnect,
             Arc::clone(&disconnected),
+            Arc::clone(&tx_shared),
+            Arc::clone(&tx_notify),
+            rx_drop_tx,
         ));
         let tx_task = tokio::spawn(run_tx_pump(
             inner_write,
@@ -562,6 +572,7 @@ impl SimulatedLinkStream {
             Arc::clone(&tx_notify),
             tx_impairment,
             tx_disconnect,
+            rx_drop_rx,
             Arc::clone(&disconnected),
         ));
 
@@ -628,22 +639,53 @@ async fn wait_release_or_disconnect(
     }
 }
 
+async fn next_local_drop(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+fn lock_tx(tx_shared: &Mutex<TxShared>) -> std::sync::MutexGuard<'_, TxShared> {
+    tx_shared
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_rx_pump<R>(
     mut inner_read: R,
     rx_tx: mpsc::Sender<io::Result<Vec<u8>>>,
     mut impairment: DirectionImpairment,
     mut disconnect_rx: Option<watch::Receiver<u64>>,
     disconnected: Arc<AtomicBool>,
+    tx_shared: Arc<Mutex<TxShared>>,
+    tx_notify: Arc<Notify>,
+    rx_drop_tx: watch::Sender<bool>,
 ) where
     R: AsyncRead + Unpin,
 {
+    let notify_tx_drop = |msg: String| {
+        disconnected.store(true, Ordering::Release);
+        {
+            let mut guard = lock_tx(&tx_shared);
+            guard.set_error(io::ErrorKind::ConnectionReset, msg);
+        }
+        let _ = rx_drop_tx.send(true);
+        tx_notify.notify_one();
+    };
     let mut buf = vec![0u8; READ_CHUNK_SIZE];
     loop {
         let read_res = tokio::select! {
             biased;
             _ = next_disconnect(&mut disconnect_rx) => {
-                disconnected.store(true, Ordering::Release);
-                let _ = rx_tx.send(Err(disconnect_err())).await;
+                let err = disconnect_err();
+                notify_tx_drop(err.to_string());
+                let _ = rx_tx.send(Err(err)).await;
                 break;
             }
             res = inner_read.read(&mut buf) => res,
@@ -658,21 +700,23 @@ async fn run_rx_pump<R>(
                 let release_at = match impairment.schedule_chunk(Instant::now()) {
                     Ok(t) => t,
                     Err(()) => {
-                        disconnected.store(true, Ordering::Release);
-                        let _ = rx_tx.send(Err(drop_connection_err("rx"))).await;
+                        let err = drop_connection_err("rx");
+                        notify_tx_drop(err.to_string());
+                        let _ = rx_tx.send(Err(err)).await;
                         break;
                     }
                 };
                 if !wait_release_or_disconnect(release_at, &mut disconnect_rx).await {
-                    disconnected.store(true, Ordering::Release);
-                    let _ = rx_tx.send(Err(disconnect_err())).await;
+                    let err = disconnect_err();
+                    notify_tx_drop(err.to_string());
+                    let _ = rx_tx.send(Err(err)).await;
                     break;
                 }
                 let chunk = buf[..n].to_vec();
                 let sent = tokio::select! {
                     biased;
                     _ = next_disconnect(&mut disconnect_rx) => {
-                        disconnected.store(true, Ordering::Release);
+                        notify_tx_drop(disconnect_err().to_string());
                         false
                     }
                     res = rx_tx.send(Ok(chunk)) => res.is_ok(),
@@ -695,6 +739,7 @@ async fn run_tx_pump<W>(
     tx_notify: Arc<Notify>,
     mut impairment: DirectionImpairment,
     mut disconnect_rx: Option<watch::Receiver<u64>>,
+    mut rx_drop_rx: watch::Receiver<bool>,
     disconnected: Arc<AtomicBool>,
 ) where
     W: AsyncWrite + Unpin,
@@ -704,8 +749,8 @@ async fn run_tx_pump<W>(
     loop {
         let notified = tx_notify.notified();
         let (next_chunk, need_flush, need_shutdown, target_flush_seq) = {
-            let mut guard = tx_shared.lock().expect("tx_shared mutex poisoned");
-            if guard.error.is_some() {
+            let mut guard = lock_tx(&tx_shared);
+            if guard.error.is_some() || disconnected.load(Ordering::Acquire) {
                 break;
             }
             if let Some((chunk, seq)) = guard.chunks.pop_front() {
@@ -729,7 +774,7 @@ async fn run_tx_pump<W>(
                 Ok(t) => t,
                 Err(()) => {
                     disconnected.store(true, Ordering::Release);
-                    let mut guard = tx_shared.lock().expect("tx_shared mutex poisoned");
+                    let mut guard = lock_tx(&tx_shared);
                     guard.set_error(
                         io::ErrorKind::ConnectionReset,
                         drop_connection_err("tx").to_string(),
@@ -737,15 +782,23 @@ async fn run_tx_pump<W>(
                     break;
                 }
             };
-            if !wait_release_or_disconnect(release_at, &mut disconnect_rx).await {
+            let released = tokio::select! {
+                biased;
+                _ = next_local_drop(&mut rx_drop_rx) => false,
+                ok = wait_release_or_disconnect(release_at, &mut disconnect_rx) => ok,
+            };
+            if !released {
                 disconnected.store(true, Ordering::Release);
-                let mut guard = tx_shared.lock().expect("tx_shared mutex poisoned");
+                let mut guard = lock_tx(&tx_shared);
                 guard.set_error(io::ErrorKind::ConnectionReset, disconnect_err().to_string());
                 break;
             }
 
             let write_res = tokio::select! {
                 biased;
+                _ = next_local_drop(&mut rx_drop_rx) => {
+                    Err(disconnect_err())
+                }
                 _ = next_disconnect(&mut disconnect_rx) => {
                     disconnected.store(true, Ordering::Release);
                     Err(disconnect_err())
@@ -760,7 +813,7 @@ async fn run_tx_pump<W>(
                     last_written_seq = seq;
                 }
                 Err(err) => {
-                    let mut guard = tx_shared.lock().expect("tx_shared mutex poisoned");
+                    let mut guard = lock_tx(&tx_shared);
                     guard.set_error(err.kind(), err.to_string());
                     break;
                 }
@@ -771,6 +824,9 @@ async fn run_tx_pump<W>(
         if need_flush {
             let flush_res = tokio::select! {
                 biased;
+                _ = next_local_drop(&mut rx_drop_rx) => {
+                    Err(disconnect_err())
+                }
                 _ = next_disconnect(&mut disconnect_rx) => {
                     disconnected.store(true, Ordering::Release);
                     Err(disconnect_err())
@@ -779,7 +835,7 @@ async fn run_tx_pump<W>(
             };
             match flush_res {
                 Ok(()) => {
-                    let mut guard = tx_shared.lock().expect("tx_shared mutex poisoned");
+                    let mut guard = lock_tx(&tx_shared);
                     guard.flushed_seq = guard.flushed_seq.max(target_flush_seq);
                     if guard.chunks.is_empty() && guard.flushed_seq == guard.written_seq {
                         guard.flush_requested = false;
@@ -789,7 +845,7 @@ async fn run_tx_pump<W>(
                     }
                 }
                 Err(err) => {
-                    let mut guard = tx_shared.lock().expect("tx_shared mutex poisoned");
+                    let mut guard = lock_tx(&tx_shared);
                     guard.set_error(err.kind(), err.to_string());
                     break;
                 }
@@ -800,13 +856,16 @@ async fn run_tx_pump<W>(
         if need_shutdown {
             let shutdown_res = tokio::select! {
                 biased;
+                _ = next_local_drop(&mut rx_drop_rx) => {
+                    Err(disconnect_err())
+                }
                 _ = next_disconnect(&mut disconnect_rx) => {
                     disconnected.store(true, Ordering::Release);
                     Err(disconnect_err())
                 }
                 res = inner_write.shutdown() => res,
             };
-            let mut guard = tx_shared.lock().expect("tx_shared mutex poisoned");
+            let mut guard = lock_tx(&tx_shared);
             match shutdown_res {
                 Ok(()) => {
                     guard.shutdown_done = true;
@@ -823,9 +882,12 @@ async fn run_tx_pump<W>(
 
         tokio::select! {
             biased;
+            _ = next_local_drop(&mut rx_drop_rx) => {
+                break;
+            }
             _ = next_disconnect(&mut disconnect_rx) => {
                 disconnected.store(true, Ordering::Release);
-                let mut guard = tx_shared.lock().expect("tx_shared mutex poisoned");
+                let mut guard = lock_tx(&tx_shared);
                 guard.set_error(io::ErrorKind::ConnectionReset, disconnect_err().to_string());
                 break;
             }
@@ -895,7 +957,7 @@ impl AsyncWrite for SimulatedLinkStream {
         if self.disconnected.load(Ordering::Acquire) {
             return Poll::Ready(Err(disconnect_err()));
         }
-        let mut guard = self.tx_shared.lock().expect("tx_shared mutex poisoned");
+        let mut guard = lock_tx(&self.tx_shared);
         if let Some(err) = guard.take_error() {
             return Poll::Ready(Err(err));
         }
@@ -912,21 +974,23 @@ impl AsyncWrite for SimulatedLinkStream {
             guard.caller_waker = Some(cx.waker().clone());
             return Poll::Pending;
         }
+        let available = MAX_TX_QUEUE_BYTES - guard.queued_bytes;
+        let take = buf.len().min(available);
         let next_seq = guard.written_seq.saturating_add(1);
         guard.written_seq = next_seq;
-        guard.queued_bytes += buf.len();
-        guard.chunks.push_back((buf.to_vec(), next_seq));
+        guard.queued_bytes += take;
+        guard.chunks.push_back((buf[..take].to_vec(), next_seq));
         drop(guard);
 
         self.tx_notify.notify_one();
-        Poll::Ready(Ok(buf.len()))
+        Poll::Ready(Ok(take))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if self.disconnected.load(Ordering::Acquire) {
             return Poll::Ready(Err(disconnect_err()));
         }
-        let mut guard = self.tx_shared.lock().expect("tx_shared mutex poisoned");
+        let mut guard = lock_tx(&self.tx_shared);
         if let Some(err) = guard.take_error() {
             return Poll::Ready(Err(err));
         }
@@ -945,7 +1009,7 @@ impl AsyncWrite for SimulatedLinkStream {
         if self.disconnected.load(Ordering::Acquire) {
             return Poll::Ready(Err(disconnect_err()));
         }
-        let mut guard = self.tx_shared.lock().expect("tx_shared mutex poisoned");
+        let mut guard = lock_tx(&self.tx_shared);
         if let Some(err) = guard.take_error() {
             return Poll::Ready(Err(err));
         }
@@ -958,5 +1022,96 @@ impl AsyncWrite for SimulatedLinkStream {
 
         self.tx_notify.notify_one();
         Poll::Pending
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bug159_direction_impairment_saturates_extreme_delays_without_panic() {
+        let cfg = SimulatedLinkConfig {
+            base_latency: Duration::MAX,
+            jitter: Duration::MAX,
+            loss_probability: 1.0,
+            loss_action: LinkLossAction::RetransmitStall,
+            stall_delay: Duration::MAX,
+            ..SimulatedLinkConfig::default()
+        };
+        let mut imp = DirectionImpairment::new(cfg, 42);
+        let now = Instant::now();
+        let release = imp
+            .schedule_chunk(now)
+            .expect("RetransmitStall must not drop connection")
+            .expect("extreme delay must schedule a future instant without panicking");
+        assert!(release > now);
+    }
+
+    #[tokio::test]
+    async fn bug159_simulated_link_stream_caps_single_write_to_max_tx_queue_bytes() {
+        let (client, _server) = tokio::io::duplex(64);
+        let mut sim = SimulatedLinkStream::wrap(client, SimulatedLinkConfig::default());
+        let huge = vec![0x5Au8; MAX_TX_QUEUE_BYTES * 2];
+        let written = sim.write(&huge).await.expect("write should succeed");
+        assert!(
+            written <= MAX_TX_QUEUE_BYTES,
+            "single write queued {written} bytes, exceeding MAX_TX_QUEUE_BYTES ({MAX_TX_QUEUE_BYTES})"
+        );
+        assert_eq!(written, MAX_TX_QUEUE_BYTES);
+    }
+
+    #[tokio::test]
+    async fn bug159_rx_drop_connection_wakes_blocked_tx_shutdown_promptly() {
+        struct PendingShutdownStream {
+            rx: tokio::io::DuplexStream,
+        }
+        impl AsyncRead for PendingShutdownStream {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.rx).poll_read(cx, buf)
+            }
+        }
+        impl AsyncWrite for PendingShutdownStream {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Pending
+            }
+        }
+
+        let (rx_side, mut peer_tx) = tokio::io::duplex(64);
+        let cfg = SimulatedLinkConfig::default()
+            .with_loss_probability(1.0)
+            .with_loss_action(LinkLossAction::DropConnection);
+        let mut sim = SimulatedLinkStream::wrap(PendingShutdownStream { rx: rx_side }, cfg);
+
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let _ = peer_tx.write_all(b"trigger-rx-drop").await;
+        });
+
+        let started = Instant::now();
+        let err = tokio::time::timeout(Duration::from_secs(2), sim.shutdown())
+            .await
+            .expect("RX DropConnection must wake blocked TX shutdown promptly")
+            .expect_err("RX DropConnection must fail TX shutdown with ConnectionReset");
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "RX DropConnection took {:?} to wake TX shutdown (expected < 500ms)",
+            started.elapsed()
+        );
     }
 }
