@@ -43,6 +43,13 @@ pub const DEFAULT_MEASURE_ENTRY_CAP: usize = 2_000_000;
 
 const STATE_FILE: &str = "state.json";
 const STATE_VERSION: u32 = 1;
+const MAX_STATE_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+#[cfg(windows)]
+const WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+#[cfg(not(windows))]
+static STATE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[derive(Debug, thiserror::Error)]
 pub enum WorkspaceError {
@@ -367,13 +374,7 @@ impl WorkspaceStore {
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(lp);
         };
-        let file = match OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .read(true)
-            .open(lock_path)
-        {
+        let file = match open_lock_file_nofollow(lock_path) {
             Ok(f) => f,
             Err(e) => {
                 release(lock_path);
@@ -415,10 +416,6 @@ impl WorkspaceStore {
             return out;
         };
         for entry in rd.flatten() {
-            let Ok(ft) = entry.file_type() else { continue };
-            if !ft.is_dir() {
-                continue;
-            }
             let Some(name) = entry.file_name().to_str().map(str::to_string) else {
                 continue;
             };
@@ -426,6 +423,12 @@ impl WorkspaceStore {
                 continue;
             }
             let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if is_link_like(&meta) || !meta.is_dir() {
+                continue;
+            }
             if let Some(st) = read_state(&path) {
                 out.push(WorkspaceInfo {
                     name,
@@ -447,11 +450,7 @@ impl WorkspaceStore {
                     } else {
                         bytes.max(self.limits.limit_bytes().saturating_add(1))
                     },
-                    last_used_ms: entry
-                        .metadata()
-                        .ok()
-                        .map(|m| mtime_ns(&m) / 1_000_000)
-                        .unwrap_or(0),
+                    last_used_ms: mtime_ns(&meta) / 1_000_000,
                 });
             }
         }
@@ -460,12 +459,7 @@ impl WorkspaceStore {
 
     fn lock_store(&self) -> Result<File, WorkspaceError> {
         let path = self.root.join("store.lock");
-        let f = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .read(true)
-            .open(&path)
+        let f = open_lock_file_nofollow(&path)
             .map_err(io_err(format!("opening {}", path.display())))?;
         f.lock()
             .map_err(io_err(format!("locking {}", path.display())))?;
@@ -536,17 +530,44 @@ fn make_private_dir(dir: &Path) -> Result<(), WorkspaceError> {
 }
 
 fn is_link_like(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
+    rusty_grid_core::fs_safety::is_link_or_reparse(meta)
+}
+
+fn open_lock_file_nofollow(path: &Path) -> std::io::Result<File> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_link_like(&meta) || !meta.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing symbolic link, reparse point, or non-regular lock file",
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let mut opts = OpenOptions::new();
+    opts.create(true).truncate(false).write(true).read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & 0x0400 != 0 {
-            return true;
-        }
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT);
     }
-    false
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if is_link_like(&meta) || !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing symbolic link, reparse point, or non-regular lock file",
+        ));
+    }
+    Ok(file)
 }
 
 fn is_real_dir(path: &Path) -> bool {
@@ -554,7 +575,22 @@ fn is_real_dir(path: &Path) -> bool {
 }
 
 fn read_state(ws_dir: &Path) -> Option<WorkspaceState> {
-    let bytes = fs::read(ws_dir.join(STATE_FILE)).ok()?;
+    read_state_capped(ws_dir, MAX_STATE_FILE_BYTES)
+}
+
+fn read_state_capped(ws_dir: &Path, max_bytes: u64) -> Option<WorkspaceState> {
+    let path = ws_dir.join(STATE_FILE);
+    let (file, meta) = open_regular_file_nofollow(&path).ok()?;
+    if meta.len() > max_bytes {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len().min(max_bytes)).unwrap_or(0));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if (bytes.len() as u64) > max_bytes {
+        return None;
+    }
     let st: WorkspaceState = serde_json::from_slice(&bytes).ok()?;
     (st.version == STATE_VERSION).then_some(st)
 }
@@ -562,6 +598,10 @@ fn read_state(ws_dir: &Path) -> Option<WorkspaceState> {
 /// Counts the bytes under `path` without following links, visiting at most `cap` entries.
 /// Returns the bytes and whether the walk was complete.
 pub fn measure_dir(path: &Path, cap: usize) -> (u64, bool) {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() && !is_link_like(&m) => {}
+        _ => return (0, true),
+    }
     let mut total = 0u64;
     let mut visited = 0usize;
     let mut stack = vec![path.to_path_buf()];
@@ -769,11 +809,11 @@ impl WorkspaceGuard {
             Ok(m) if m.is_dir() && !is_link_like(&m) => {
                 for entry in fs::read_dir(&tmp).map_err(io_err("reading tmp"))?.flatten() {
                     let p = entry.path();
-                    let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-                    let r = if is_dir {
-                        fs::remove_dir_all(&p)
-                    } else {
-                        fs::remove_file(&p)
+                    let r = match fs::symlink_metadata(&p) {
+                        Ok(em) if em.is_dir() && !is_link_like(&em) => fs::remove_dir_all(&p),
+                        Ok(_) => fs::remove_file(&p).or_else(|_| fs::remove_dir(&p)),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                        Err(e) => Err(e),
                     };
                     r.map_err(io_err(format!("emptying {}", p.display())))?;
                 }
@@ -791,17 +831,73 @@ impl WorkspaceGuard {
     }
 
     fn write_state(&self, st: &WorkspaceState) -> Result<(), WorkspaceError> {
-        let tmp = self.dir.join("state.json.tmp");
+        let state_path = self.dir.join(STATE_FILE);
+        match fs::symlink_metadata(&state_path) {
+            Ok(m) if is_link_like(&m) || !m.is_file() => {
+                return Err(WorkspaceError::Path {
+                    path: STATE_FILE.to_string(),
+                    reason: "refusing symbolic link, reparse point, or non-regular state.json"
+                        .to_string(),
+                });
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io_err("inspecting state.json")(e)),
+        }
         let json = serde_json::to_vec(st).map_err(|e| WorkspaceError::Io {
             context: "encoding state.json".to_string(),
             source: std::io::Error::other(e),
         })?;
+        #[cfg(windows)]
         {
-            let mut f = File::create(&tmp).map_err(io_err("writing state.json"))?;
-            f.write_all(&json).map_err(io_err("writing state.json"))?;
-            f.sync_all().map_err(io_err("flushing state.json"))?;
+            rusty_grid_core::private_file::write_private_replace(&state_path, &json)
+                .map_err(io_err("replacing state.json"))
         }
-        fs::rename(&tmp, self.dir.join(STATE_FILE)).map_err(io_err("replacing state.json"))
+        #[cfg(not(windows))]
+        {
+            let mut created: Option<(PathBuf, File)> = None;
+            for _ in 0..8 {
+                let seq = STATE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let tmp = self
+                    .dir
+                    .join(format!(".state.{}.{seq}.tmp", std::process::id()));
+                let mut opts = OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+                }
+                match opts.open(&tmp) {
+                    Ok(f) => {
+                        created = Some((tmp, f));
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(io_err("writing state.json")(e)),
+                }
+            }
+            let (tmp, mut f) = created.ok_or_else(|| {
+                io_err("writing state.json")(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "exhausted unique state temp file attempts",
+                ))
+            })?;
+            let write_res = f
+                .write_all(&json)
+                .map_err(io_err("writing state.json"))
+                .and_then(|()| f.sync_all().map_err(io_err("flushing state.json")));
+            drop(f);
+            if let Err(e) = write_res {
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
+            if let Err(e) = fs::rename(&tmp, &state_path) {
+                let _ = fs::remove_file(&tmp);
+                return Err(io_err("replacing state.json")(e));
+            }
+            Ok(())
+        }
     }
 
     /// Removes everything in the workspace directory but the lock file (a held lock stays). Used by eviction; errors are ignored.
@@ -3583,5 +3679,173 @@ mod tests {
         assert!(trie.contains_dir("F000/A/A"));
         assert!(trie.contains_dir("emptydir/ss_sub"));
         assert!(!trie.contains_dir(&format!("f000/{tail_2040}")));
+    }
+
+    #[test]
+    fn bug97_read_state_capped_enforces_size_limit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let json = serde_json::to_vec(&WorkspaceState::fresh()).expect("encode state");
+        fs::write(dir.path().join(STATE_FILE), &json).expect("write state");
+        assert!(read_state_capped(dir.path(), json.len() as u64).is_some());
+        assert!(
+            read_state_capped(dir.path(), (json.len() as u64).saturating_sub(1)).is_none(),
+            "read_state_capped must reject state.json exceeding the byte limit"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bug97_write_state_and_locks_and_read_state_refuse_symlinks_and_fifos() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("workspaces");
+        let store = WorkspaceStore::open(Some(root.clone()), WorkspaceLimits::default())
+            .expect("open workspace store");
+
+        // 1. Pre-planted symlink at state.json.tmp must NOT overwrite target file.
+        let outside = dir.path().join("outside-sentinel.txt");
+        fs::write(&outside, b"DO NOT OVERWRITE").expect("write sentinel");
+        let guard = store
+            .acquire("proj", Duration::from_secs(1))
+            .expect("acquire proj");
+        let tmp_link = guard.dir.join("state.json.tmp");
+        std::os::unix::fs::symlink(&outside, &tmp_link).expect("symlink state.json.tmp");
+        guard
+            .write_state(&WorkspaceState::fresh())
+            .expect("write_state should use private unique temp file");
+        assert_eq!(
+            fs::read(&outside).expect("read sentinel"),
+            b"DO NOT OVERWRITE",
+            "write_state must not follow pre-planted state.json.tmp symlink"
+        );
+
+        // 2. Symlinked state.json must be ignored by read_state and rejected by write_state.
+        let ext_state = dir.path().join("external-state.json");
+        fs::write(
+            &ext_state,
+            serde_json::to_vec(&WorkspaceState::fresh()).expect("encode state"),
+        )
+        .expect("write external state");
+        let state_path = guard.dir.join(STATE_FILE);
+        fs::remove_file(&state_path).expect("remove real state.json");
+        std::os::unix::fs::symlink(&ext_state, &state_path).expect("symlink state.json");
+        assert!(
+            read_state(&guard.dir).is_none(),
+            "read_state must not follow symlinked state.json"
+        );
+        assert!(
+            guard.write_state(&WorkspaceState::fresh()).is_err(),
+            "write_state must reject symlinked state.json"
+        );
+
+        // 3. Unix FIFO at state.json must return None without blocking.
+        fs::remove_file(&state_path).expect("remove state link");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&state_path)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed: {status:?}");
+        assert!(
+            read_state(&guard.dir).is_none(),
+            "read_state must reject FIFO without blocking"
+        );
+
+        // 4. prepare_tmp must unlink directory symlinks without touching their target.
+        let target_dir = dir.path().join("outside-target-dir");
+        fs::create_dir(&target_dir).expect("create outside-target-dir");
+        let keep_file = target_dir.join("keep.txt");
+        fs::write(&keep_file, b"untouched").expect("write keep.txt");
+        guard.prepare_tmp().expect("initial prepare_tmp");
+        std::os::unix::fs::symlink(&target_dir, guard.tmp_dir().join("dir-link"))
+            .expect("symlink dir in tmp");
+        guard.prepare_tmp().expect("cleanup prepare_tmp");
+        assert!(
+            keep_file.exists(),
+            "prepare_tmp must never recurse into symlinked directories"
+        );
+        drop(guard);
+
+        // 5. Symlinked workspace dir under root is skipped by list() and measure_dir().
+        std::os::unix::fs::symlink(&target_dir, root.join("linked-ws"))
+            .expect("symlink workspace dir");
+        assert!(
+            !store.list().iter().any(|w| w.name == "linked-ws"),
+            "list() must ignore symlinked workspace directories"
+        );
+        assert_eq!(measure_dir(&root.join("linked-ws"), 100), (0, true));
+
+        // 6. Symlinked and FIFO lock files must be rejected by acquire and lock_store.
+        let lock_target = dir.path().join("lock-target.txt");
+        fs::write(&lock_target, b"sentinel").expect("write lock target");
+        let ws2_dir = root.join("proj2");
+        fs::create_dir(&ws2_dir).expect("create proj2 dir");
+        std::os::unix::fs::symlink(&lock_target, ws2_dir.join("lock")).expect("symlink lock");
+        assert!(
+            store.acquire("proj2", Duration::from_millis(50)).is_err(),
+            "acquire must refuse symlinked lock file"
+        );
+
+        let ws3_dir = root.join("proj3");
+        fs::create_dir(&ws3_dir).expect("create proj3 dir");
+        let status = std::process::Command::new("mkfifo")
+            .arg(ws3_dir.join("lock"))
+            .status()
+            .expect("spawn mkfifo for lock");
+        assert!(status.success(), "mkfifo lock failed: {status:?}");
+        assert!(
+            store.acquire("proj3", Duration::from_millis(50)).is_err(),
+            "acquire must refuse FIFO lock file without blocking"
+        );
+
+        std::os::unix::fs::symlink(&lock_target, root.join("store.lock"))
+            .expect("symlink store.lock");
+        assert!(
+            store.lock_store().is_err(),
+            "lock_store must refuse symlinked store.lock"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bug97_list_and_prepare_tmp_and_measure_dir_ignore_ntfs_junctions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("workspaces");
+        let store = WorkspaceStore::open(Some(root.clone()), WorkspaceLimits::default())
+            .expect("open workspace store");
+        let target_dir = dir.path().join("outside-target-dir");
+        fs::create_dir(&target_dir).expect("create outside-target-dir");
+        let keep_file = target_dir.join("keep.txt");
+        fs::write(&keep_file, b"untouched").expect("write keep.txt");
+
+        let ws_junction = root.join("linked-ws");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&ws_junction)
+            .arg(&target_dir)
+            .status()
+            .expect("spawn mklink /J ws");
+        assert!(status.success(), "mklink /J ws failed: {status:?}");
+        assert!(
+            !store.list().iter().any(|w| w.name == "linked-ws"),
+            "list() must ignore NTFS directory junctions"
+        );
+        assert_eq!(measure_dir(&ws_junction, 100), (0, true));
+
+        let guard = store
+            .acquire("proj", Duration::from_secs(1))
+            .expect("acquire proj");
+        guard.prepare_tmp().expect("initial prepare_tmp");
+        let tmp_junction = guard.tmp_dir().join("dir-junction");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&tmp_junction)
+            .arg(&target_dir)
+            .status()
+            .expect("spawn mklink /J tmp");
+        assert!(status.success(), "mklink /J tmp failed: {status:?}");
+        guard.prepare_tmp().expect("cleanup prepare_tmp");
+        assert!(
+            keep_file.exists(),
+            "prepare_tmp must remove NTFS junctions without deleting target contents"
+        );
     }
 }
