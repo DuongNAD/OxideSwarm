@@ -1561,6 +1561,20 @@ impl<'de> Deserialize<'de> for TaskSpec {
     }
 }
 
+fn validate_task_env(env: &HashMap<String, String>) -> Result<(), String> {
+    for (k, v) in env {
+        if k.is_empty() || k.contains('=') || k.contains('\0') {
+            return Err(format!(
+                "Task env variable name '{k}' must be non-empty and cannot contain '=' or NUL bytes"
+            ));
+        }
+        if v.contains('\0') {
+            return Err(format!("Task env value for '{k}' cannot contain NUL bytes"));
+        }
+    }
+    Ok(())
+}
+
 impl TaskSpec {
     pub fn new_command(program: impl Into<String>, args: Vec<String>) -> Self {
         Self::Command {
@@ -1691,15 +1705,37 @@ impl TaskSpec {
     /// Validates internal consistency of the task specification.
     pub fn validate(&self) -> Result<(), String> {
         match self {
-            TaskSpec::Command { program, .. } => {
+            TaskSpec::Command {
+                program, args, env, ..
+            } => {
                 if program.trim().is_empty() {
                     return Err("Command program cannot be empty".to_string());
                 }
+                if program.contains('\0') {
+                    return Err("Command program cannot contain NUL bytes".to_string());
+                }
+                if args.iter().any(|a| a.contains('\0')) {
+                    return Err("Command arguments cannot contain NUL bytes".to_string());
+                }
+                validate_task_env(env)?;
             }
-            TaskSpec::ShellScript { script, .. } => {
+            TaskSpec::ShellScript {
+                script,
+                interpreter,
+                env,
+            } => {
                 if script.trim().is_empty() {
                     return Err("Shell script cannot be empty".to_string());
                 }
+                if let Some(interp) = interpreter {
+                    if interp.trim().is_empty() || interp.contains('\0') {
+                        return Err(
+                            "Shell script interpreter must be non-empty and cannot contain NUL bytes"
+                                .to_string(),
+                        );
+                    }
+                }
+                validate_task_env(env)?;
             }
             TaskSpec::RustCompilation {
                 crate_name,
@@ -1709,8 +1745,27 @@ impl TaskSpec {
                 if crate_name.trim().is_empty() {
                     return Err("Rust compilation crate_name cannot be empty".to_string());
                 }
+                if crate_name.contains('/')
+                    || crate_name.contains('\\')
+                    || crate_name.contains("..")
+                    || crate_name.contains('\0')
+                    || crate_name.chars().any(char::is_control)
+                {
+                    return Err(format!(
+                        "Rust compilation crate_name '{crate_name}' contains disallowed path or control characters"
+                    ));
+                }
                 if source_files.is_empty() {
                     return Err("Rust compilation requires at least one source file".to_string());
+                }
+                let mut seen_sources = std::collections::HashSet::with_capacity(source_files.len());
+                for path in source_files.keys() {
+                    let norm = validate_relative_sandbox_path(path)?;
+                    if !seen_sources.insert(norm.clone()) {
+                        return Err(format!(
+                            "Duplicate Rust compilation source file path '{norm}'"
+                        ));
+                    }
                 }
             }
             TaskSpec::GpuCompute { kernel_name, .. } => {
@@ -2288,6 +2343,7 @@ impl Task {
         self.validate_extensions("master")?;
 
         let mut total_staged: u64 = 0;
+        let mut seen_staged = std::collections::HashSet::with_capacity(self.staged_files.len());
         for file in &self.staged_files {
             if file.data.len() as u64 != file.size {
                 return Err(format!(
@@ -2307,7 +2363,10 @@ impl Task {
             if total_staged > MAX_AGGREGATE_STAGED_BYTES as u64 {
                 return Err("Aggregate staged files size exceeds limit of 32 MiB".to_string());
             }
-            validate_relative_sandbox_path(&file.path)?;
+            let norm = validate_relative_sandbox_path(&file.path)?;
+            if !seen_staged.insert(norm.clone()) {
+                return Err(format!("Duplicate staged file path '{norm}'"));
+            }
         }
 
         for output in &self.expected_outputs {
@@ -4289,5 +4348,111 @@ mod tests {
             .validate()
             .unwrap_err()
             .contains("Aggregate staged files size exceeds"));
+    }
+
+    #[test]
+    fn bug169_rust_compilation_validates_crate_name_and_source_file_paths() {
+        for bad_crate in ["../evil", "a/b", "a\\b", "bad\0name", "bad\nname"] {
+            let mut files = HashMap::new();
+            files.insert("src/lib.rs".to_string(), "pub fn ok() {}".to_string());
+            let spec = TaskSpec::RustCompilation {
+                crate_name: bad_crate.to_string(),
+                source_files: files,
+                compiler_flags: Vec::new(),
+                target_dir: None,
+            };
+            assert!(
+                spec.validate().is_err(),
+                "crate_name {bad_crate:?} must be rejected"
+            );
+        }
+
+        for bad_path in [
+            "../../etc/passwd",
+            "/abs/src/lib.rs",
+            "src/bad\0.rs",
+            "CON.rs",
+            "C:\\evil.rs",
+        ] {
+            let mut files = HashMap::new();
+            files.insert(bad_path.to_string(), "pub fn evil() {}".to_string());
+            let spec = TaskSpec::RustCompilation {
+                crate_name: "ok_crate".to_string(),
+                source_files: files,
+                compiler_flags: Vec::new(),
+                target_dir: None,
+            };
+            assert!(
+                spec.validate().is_err(),
+                "source_files path {bad_path:?} must be rejected"
+            );
+        }
+
+        // Duplicate normalized source paths (e.g. `src/lib.rs` vs `./src/lib.rs` or `src\lib.rs`).
+        let mut dup_files = HashMap::new();
+        dup_files.insert("src/lib.rs".to_string(), "pub fn a() {}".to_string());
+        dup_files.insert("./src\\lib.rs".to_string(), "pub fn b() {}".to_string());
+        let dup_spec = TaskSpec::RustCompilation {
+            crate_name: "ok_crate".to_string(),
+            source_files: dup_files,
+            compiler_flags: Vec::new(),
+            target_dir: None,
+        };
+        assert!(
+            dup_spec.validate().unwrap_err().contains("Duplicate"),
+            "normalized source_files collision must be rejected"
+        );
+    }
+
+    #[test]
+    fn bug169_command_and_shell_script_reject_nul_and_invalid_env_entries() {
+        let nul_prog = TaskSpec::new_command("echo\0bad", vec![]);
+        assert!(nul_prog.validate().unwrap_err().contains("NUL"));
+
+        let nul_arg = TaskSpec::new_command("echo", vec!["ok".into(), "bad\0arg".into()]);
+        assert!(nul_arg.validate().unwrap_err().contains("NUL"));
+
+        for (k, v) in [("", "v"), ("A=B", "v"), ("K\0", "v"), ("K", "v\0bad")] {
+            let mut cmd = TaskSpec::new_command("echo", vec!["hi".into()]);
+            if let TaskSpec::Command { ref mut env, .. } = cmd {
+                env.insert(k.to_string(), v.to_string());
+            }
+            assert!(
+                cmd.validate().is_err(),
+                "Command env ({k:?}, {v:?}) must be rejected"
+            );
+
+            let mut sh = TaskSpec::new_shell_script("echo hi");
+            if let TaskSpec::ShellScript { ref mut env, .. } = sh {
+                env.insert(k.to_string(), v.to_string());
+            }
+            assert!(
+                sh.validate().is_err(),
+                "ShellScript env ({k:?}, {v:?}) must be rejected"
+            );
+        }
+
+        for bad_interp in ["", "   ", "/bin/sh\0bad"] {
+            let sh = TaskSpec::ShellScript {
+                script: "echo hi".to_string(),
+                interpreter: Some(bad_interp.to_string()),
+                env: HashMap::new(),
+            };
+            assert!(
+                sh.validate().is_err(),
+                "ShellScript interpreter {bad_interp:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn bug169_task_validate_rejects_duplicate_normalized_staged_file_paths() {
+        let f1 = StagedFile::new("data/in.txt", Bytes::from_static(b"first"), false);
+        let f2 = StagedFile::new("./data\\in.txt", Bytes::from_static(b"second"), false);
+        let task = command_task().with_staged_files(vec![f1, f2]);
+        let err = task
+            .validate()
+            .expect_err("duplicate normalized staged_files paths must be rejected");
+        assert!(err.contains("Duplicate"), "unexpected error: {err}");
     }
 }
