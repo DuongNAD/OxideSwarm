@@ -29,11 +29,18 @@ Per [design 0059 Security](../../design/0059-first-users.md#security), **never**
 
 1. Assign the next unused label `P1` through `P5` in private offline notes (never commit the name-to-label map).
 2. Send [participant-guide.md](participant-guide.md) and adapt [consent.md](consent.md) beforehand. Wait for explicit consent before starting the timer or running any command.
-3. On the facilitator machine (`P1` / master host), prepare an isolated profile directory and start the dedicated study master (`--auth members` only; add `--p2p` if the participant is on another network):
+3. On the facilitator machine (`P1` / master host), prepare an isolated profile directory and start the dedicated study master (`--auth members` only; add `--p2p --p2p-ticket-file "$OXIDESWARM_HOME/master_ticket.txt"` if the participant is on another network):
 
 ```bash
 export OXIDESWARM_HOME="$(mktemp -d)"
-oxideswarm master --listen 0.0.0.0:<STUDY_PORT> --auth members --p2p --state-dir "$OXIDESWARM_HOME/study-state"
+oxideswarm master --listen 0.0.0.0:<STUDY_PORT> --auth members --p2p --p2p-ticket-file "$OXIDESWARM_HOME/master_ticket.txt" --state-dir "$OXIDESWARM_HOME/study-state"
+```
+
+On Windows PowerShell (keep `OXIDESWARM_HOME` on an NTFS drive such as `C:`, not an exFAT USB drive):
+
+```powershell
+$env:OXIDESWARM_HOME = Join-Path $env:LOCALAPPDATA "oxideswarm-study"
+oxideswarm.exe master --listen 0.0.0.0:<STUDY_PORT> --auth members --p2p --p2p-ticket-file "$env:OXIDESWARM_HOME\master_ticket.txt" --state-dir "$env:OXIDESWARM_HOME\study-state"
 ```
 
 4. On the facilitator machine in a second terminal (using the same `OXIDESWARM_HOME`), generate a single-use invite **right before** step 2 (`join`). Note why `ADOPT-1` grants `worker,client` here (whereas the separate Stage 1 pilot of `design 0094` / `APP-6` uses `--roles worker` only): in `ADOPT-1`, the participant themselves runs `oxideswarm submit` during steps 3 and 4.
@@ -51,7 +58,7 @@ export OXIDESWARM_HOME="<FACILITATOR_OXIDESWARM_HOME>"
 oxideswarm invite --roles worker,client --uses 1 --expires 2h --master <STUDY_MASTER_IP>:<STUDY_PORT> --p2p-ticket-file "$OXIDESWARM_HOME/master_ticket.txt"
 ```
 
-5. Start the facilitator timer in interactive mode (or use subcommands `begin` / `end` / `event` from [`scripts/study_timer.py`](../../../scripts/study_timer.py)):
+5. Start the facilitator timer in interactive mode (or use subcommands `init` / `begin` / `end` / `event` / `own-job` from [`scripts/study_timer.py`](../../../scripts/study_timer.py)):
 
 ```bash
 python3 scripts/study_timer.py run \
