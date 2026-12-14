@@ -5,8 +5,8 @@ use crate::capabilities::WorkerCapabilities;
 use crate::task::{Bytes as TaskBytes, CheckpointData, Task, TaskId, TaskStatus};
 
 use super::{
-    default_protocol_version, ClientMessage, InboundMessage, MasterMessage, ProtocolCapabilities,
-    WorkerMessage,
+    default_protocol_version, ClientMessage, InboundMessage, MasterMessage, OutputStream,
+    ProtocolCapabilities, WorkerMessage,
 };
 
 #[derive(Serialize, Deserialize)]
@@ -99,6 +99,13 @@ enum HumanWorkerMessage {
         worker_id: Uuid,
         running: Vec<TaskId>,
     },
+    TaskOutputChunk {
+        worker_id: Uuid,
+        task_id: TaskId,
+        stream: OutputStream,
+        seq: u64,
+        bytes: TaskBytes,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -177,6 +184,13 @@ enum BinaryWorkerMessage {
     ResumeSession {
         worker_id: Uuid,
         running: Vec<TaskId>,
+    },
+    TaskOutputChunk {
+        worker_id: Uuid,
+        task_id: TaskId,
+        stream: OutputStream,
+        seq: u64,
+        bytes: TaskBytes,
     },
 }
 
@@ -425,6 +439,19 @@ impl From<WorkerMessage> for HumanWorkerMessage {
             WorkerMessage::ResumeSession { worker_id, running } => {
                 HumanWorkerMessage::ResumeSession { worker_id, running }
             }
+            WorkerMessage::TaskOutputChunk {
+                worker_id,
+                task_id,
+                stream,
+                seq,
+                bytes,
+            } => HumanWorkerMessage::TaskOutputChunk {
+                worker_id,
+                task_id,
+                stream,
+                seq,
+                bytes,
+            },
         }
     }
 }
@@ -539,6 +566,19 @@ impl From<HumanWorkerMessage> for WorkerMessage {
             HumanWorkerMessage::ResumeSession { worker_id, running } => {
                 WorkerMessage::ResumeSession { worker_id, running }
             }
+            HumanWorkerMessage::TaskOutputChunk {
+                worker_id,
+                task_id,
+                stream,
+                seq,
+                bytes,
+            } => WorkerMessage::TaskOutputChunk {
+                worker_id,
+                task_id,
+                stream,
+                seq,
+                bytes,
+            },
         }
     }
 }
@@ -653,6 +693,19 @@ impl From<WorkerMessage> for BinaryWorkerMessage {
             WorkerMessage::ResumeSession { worker_id, running } => {
                 BinaryWorkerMessage::ResumeSession { worker_id, running }
             }
+            WorkerMessage::TaskOutputChunk {
+                worker_id,
+                task_id,
+                stream,
+                seq,
+                bytes,
+            } => BinaryWorkerMessage::TaskOutputChunk {
+                worker_id,
+                task_id,
+                stream,
+                seq,
+                bytes,
+            },
         }
     }
 }
@@ -767,6 +820,19 @@ impl From<BinaryWorkerMessage> for WorkerMessage {
             BinaryWorkerMessage::ResumeSession { worker_id, running } => {
                 WorkerMessage::ResumeSession { worker_id, running }
             }
+            BinaryWorkerMessage::TaskOutputChunk {
+                worker_id,
+                task_id,
+                stream,
+                seq,
+                bytes,
+            } => WorkerMessage::TaskOutputChunk {
+                worker_id,
+                task_id,
+                stream,
+                seq,
+                bytes,
+            },
         }
     }
 }

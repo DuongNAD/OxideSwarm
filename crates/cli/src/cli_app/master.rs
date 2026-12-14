@@ -43,6 +43,26 @@ pub(super) fn apply_max_active_mb(
     Ok(config.with_max_active_bytes(bytes))
 }
 
+/// Resolve `--max-live-output-mb` / `OXIDESWARM_MAX_LIVE_OUTPUT_MB` / `[master].max_live_output_mb`
+/// and apply it to `ServerConfig`. `0` is accepted and disables live output buffering.
+pub(super) fn apply_max_live_output_mb(
+    config: ServerConfig,
+    flag: Option<u64>,
+    cfg_val: Option<u64>,
+) -> ServerConfig {
+    let max_live_mb = resolve_u64(
+        flag,
+        &[
+            "OXIDESWARM_MAX_LIVE_OUTPUT_MB",
+            "RUSTY_GRID_MAX_LIVE_OUTPUT_MB",
+        ],
+        cfg_val,
+        (rusty_grid_master::DEFAULT_GLOBAL_LIVE_BUFFER_BYTES / (1024 * 1024)) as u64,
+    );
+    let bytes = usize::try_from(max_live_mb.saturating_mul(1024 * 1024)).unwrap_or(usize::MAX);
+    config.with_max_live_output_bytes(bytes)
+}
+
 /// Resolve `--max-queue-size` / `RUSTY_GRID_MAX_QUEUE_SIZE` / `[master].max_queue_size`
 /// and apply it to `ServerConfig`, refusing `0` because a 0-task cap rejects every task.
 pub(super) fn apply_max_queue_size(
@@ -436,6 +456,11 @@ async fn run_master_inner(
             return ExitCode::FAILURE;
         }
     };
+    server_config = apply_max_live_output_mb(
+        server_config,
+        args.max_live_output_mb,
+        master_cfg.as_ref().and_then(|m| m.max_live_output_mb),
+    );
     server_config = match apply_max_queue_size(
         server_config,
         args.max_queue_size,
