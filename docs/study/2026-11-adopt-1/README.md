@@ -11,8 +11,11 @@
 | [participant-guide.md](participant-guide.md) | Participant | Plain one-page sheet in English and Vietnamese explaining the steps, isolation, data recorded, and how to stop |
 | [facilitator-sheet.md](facilitator-sheet.md) | Facilitator (owner) | Pre-study screening, dedicated study cluster set-up, ordered observation steps, help grading, and D4/D8 tables |
 | [consent.md](consent.md) | Participant and facilitator | Adaptable English and Vietnamese consent text with placeholder markers before first use (see also the draft [contributor-consent.md](../../guides/contributor-consent.md) for friends running a persistent worker) |
+| [measurement-sheet.md](measurement-sheet.md) | Facilitator (owner) | Fillable offline template for pre-study screening counts, per-session `M15`–`M17` measurements (`P1`–`P5`), friction log, and post-session cleanup checks |
 | [`scripts/study_timer.py`](../../../scripts/study_timer.py) | Facilitator (owner) | Standard-library timer and JSON session recorder (enforces `P1`–`P5` labels, `--consent`, and PII checks) and table summarizer |
 | [`tests/test_study_timer.py`](../../../tests/test_study_timer.py) | Contributors / CI | Unit tests for label validation, consent checks, PII filtering, `M15`–`M17` derivation, and summary output |
+
+For USB-kit study sessions, prepare the `v0.4.10` handout folder on the dedicated study master beforehand with `oxideswarm usb create` ([packaging/usb/README.md](../../../packaging/usb/README.md)) so participants receive the pinned `v0.4.10` installer and an encrypted `invite.oxs` file without ever touching a personal cluster secret.
 
 ## How results become the round-one record
 

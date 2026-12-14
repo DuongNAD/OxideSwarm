@@ -51,7 +51,7 @@ export OXIDESWARM_HOME="<FACILITATOR_OXIDESWARM_HOME>"
 oxideswarm invite --code --roles worker,client --master <STUDY_MASTER_IP>:<STUDY_PORT> --expires 10m
 ```
 
-   - Another network (`oxs1-invite:...` via private chat, `--auth members --p2p`):
+   - Another network (`oxs1-invite:...` via private chat over `--p2p`):
 
 ```bash
 export OXIDESWARM_HOME="<FACILITATOR_OXIDESWARM_HOME>"
@@ -88,7 +88,7 @@ Give the participant only [README.md](../../../README.md) (starting at `#install
 
 ### Reference commands for the facilitator and target commands for `file_round_trip`
 
-On the facilitator machine (`P1`) after the participant runs `join` with an `oxs1-invite:...` string (`--auth members`; omit this block for same-LAN `invite --code`, which prompts `Approve? [y/N]` directly in the inviter terminal). Always pass `--master 127.0.0.1:<STUDY_PORT>` when `<STUDY_PORT>` is not `8088`:
+On the facilitator machine (`P1`) after the participant runs `join` with an `oxs1-invite:...` string (omit this block for same-LAN `invite --code`, which prompts `Approve? [y/N]` directly in the inviter terminal). Always pass `--master 127.0.0.1:<STUDY_PORT>` when `<STUDY_PORT>` is not `8088`:
 
 ```bash
 export OXIDESWARM_HOME="<FACILITATOR_OXIDESWARM_HOME>"
