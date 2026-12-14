@@ -6,9 +6,12 @@
 //! `verify_gate::{VerifyGateReport, VerifyRecord}` JSON (where optional fields use `Option<String>`
 //! with `skip_serializing_if = "Option::is_none"`).
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+use rusty_grid_core::blob::open_regular_file_nofollow;
+use rusty_grid_core::fs_safety::is_link_or_reparse;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -619,10 +622,21 @@ fn resolve_base_tip_sha(repo_dir: &Path, remote: &str, base_ref: &str) -> Option
     None
 }
 
+/// Maximum size of a plan file or verify record JSON read by `pr_body` (2 MiB).
+const MAX_PR_BODY_INPUT_BYTES: u64 = 2 * 1024 * 1024;
+
+fn symlink_metadata_no_trailing_sep(path: &Path) -> std::io::Result<std::fs::Metadata> {
+    let inspect = path.components().as_path();
+    if inspect.as_os_str().is_empty() {
+        return std::fs::symlink_metadata(path);
+    }
+    std::fs::symlink_metadata(inspect)
+}
+
 fn read_non_symlink_text(path: &Path, label: &str) -> Result<String, String> {
     let meta = std::fs::symlink_metadata(path)
         .map_err(|e| format!("failed to read {label} '{}': {e}", path.display()))?;
-    if meta.file_type().is_symlink() {
+    if is_link_or_reparse(&meta) {
         return Err(format!("refusing symlinked {label} '{}'", path.display()));
     }
     if !meta.is_file() {
@@ -631,8 +645,30 @@ fn read_non_symlink_text(path: &Path, label: &str) -> Result<String, String> {
             path.display()
         ));
     }
-    std::fs::read_to_string(path)
-        .map_err(|e| format!("failed to read {label} '{}': {e}", path.display()))
+    if meta.len() > MAX_PR_BODY_INPUT_BYTES {
+        return Err(format!(
+            "{label} '{}' exceeds maximum allowed size of {MAX_PR_BODY_INPUT_BYTES} bytes",
+            path.display()
+        ));
+    }
+    let (file, _) = open_regular_file_nofollow(path)
+        .map_err(|e| format!("failed to read {label} '{}': {e}", path.display()))?;
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_PR_BODY_INPUT_BYTES as usize));
+    file.take(MAX_PR_BODY_INPUT_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed to read {label} '{}': {e}", path.display()))?;
+    if (buf.len() as u64) > MAX_PR_BODY_INPUT_BYTES {
+        return Err(format!(
+            "{label} '{}' exceeds maximum allowed size of {MAX_PR_BODY_INPUT_BYTES} bytes",
+            path.display()
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| {
+        format!(
+            "failed to read {label} '{}': invalid UTF-8: {e}",
+            path.display()
+        )
+    })
 }
 
 fn resolve_record_paths(
@@ -643,13 +679,13 @@ fn resolve_record_paths(
     if explicit.is_empty() {
         let dot_ox = repo_dir.join(".oxideswarm");
         if let Ok(meta) = std::fs::symlink_metadata(&dot_ox) {
-            if meta.file_type().is_symlink() {
+            if is_link_or_reparse(&meta) {
                 return Err(format!("refusing symlinked dir {}", dot_ox.display()));
             }
         }
         let verify_dir = repo_dir.join(VERIFY_RECORD_REL_DIR);
         if let Ok(meta) = std::fs::symlink_metadata(&verify_dir) {
-            if meta.file_type().is_symlink() {
+            if is_link_or_reparse(&meta) {
                 return Err(format!("refusing symlinked dir {}", verify_dir.display()));
             }
         }
@@ -788,9 +824,17 @@ fn write_plan_atomic(plan_path: &Path, content: &str) -> Result<(), String> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    if let Ok(meta) = std::fs::symlink_metadata(parent) {
-        if meta.file_type().is_symlink() {
+    if let Ok(meta) = symlink_metadata_no_trailing_sep(parent) {
+        if is_link_or_reparse(&meta) {
             return Err(format!("refusing symlinked dir {}", parent.display()));
+        }
+    }
+    if let Ok(meta) = symlink_metadata_no_trailing_sep(plan_path) {
+        if is_link_or_reparse(&meta) {
+            return Err(format!(
+                "refusing symlinked plan file {}",
+                plan_path.display()
+            ));
         }
     }
     let tmp = parent.join(format!(".plan.toml.tmp.{}", Uuid::new_v4()));
@@ -1475,5 +1519,59 @@ mod tests {
         );
         assert!(reason_body.contains("### Failures"), "{reason_body}");
         assert!(reason_body.contains("no_verify_profiles"), "{reason_body}");
+    }
+
+    #[test]
+    fn bug84_read_non_symlink_text_refuses_oversized_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("big.json");
+        std::fs::write(&big, vec![b'a'; (MAX_PR_BODY_INPUT_BYTES as usize) + 1]).unwrap();
+        let err = read_non_symlink_text(&big, "verify record").unwrap_err();
+        assert!(
+            err.contains("exceeds maximum allowed size"),
+            "oversized input must be refused, got: {err}"
+        );
+    }
+
+    #[test]
+    fn bug84_write_plan_atomic_refuses_linked_parent_and_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let linked_dir = dir.path().join("linked_dir");
+        let created = {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&outside, &linked_dir).is_ok()
+            }
+            #[cfg(windows)]
+            {
+                let status = std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(&linked_dir)
+                    .arg(&outside)
+                    .status();
+                matches!(status, Ok(s) if s.success())
+            }
+        };
+        if created {
+            let err =
+                write_plan_atomic(&linked_dir.join("plan.toml"), "version = 1\n").unwrap_err();
+            assert!(err.contains("symlinked dir"), "got: {err}");
+            assert!(!outside.join("plan.toml").exists());
+        }
+
+        #[cfg(unix)]
+        {
+            let real_dir = dir.path().join("real_dir");
+            std::fs::create_dir(&real_dir).unwrap();
+            let outside_file = outside.join("victim.toml");
+            std::fs::write(&outside_file, "original").unwrap();
+            let link_file = real_dir.join("plan.toml");
+            std::os::unix::fs::symlink(&outside_file, &link_file).unwrap();
+            let err = write_plan_atomic(&link_file, "mutated").unwrap_err();
+            assert!(err.contains("symlinked plan file"), "got: {err}");
+            assert_eq!(std::fs::read_to_string(&outside_file).unwrap(), "original");
+        }
     }
 }
