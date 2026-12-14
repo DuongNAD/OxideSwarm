@@ -655,15 +655,42 @@ pub fn plan_target_with_master_key(
     Ok(plan)
 }
 
-/// Reads the config file at `path` for planning: `None` when it does not exist. A symbolic link is
-/// refused (writing through it would change a file somewhere else, and a rename would replace the
-/// link).
+/// Refuses a symlink or Windows reparse point on `path`'s immediate parent directory or on `path`
+/// itself so `oxideswarm join` never reads, modifies, or creates config/secret files through links.
+fn ensure_no_link_parent_or_target(path: &Path, label: &str) -> GridResult<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Ok(meta) = std::fs::symlink_metadata(parent) {
+            if rusty_grid_core::fs_safety::is_link_or_reparse(&meta) {
+                return Err(GridError::Config(format!(
+                    "{label} directory '{}' is a symbolic link or reparse point; join does not edit through links. Use a real directory",
+                    parent.display()
+                )));
+            }
+        }
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if rusty_grid_core::fs_safety::is_link_or_reparse(&meta) {
+            return Err(GridError::Config(format!(
+                "{label} '{}' is a symbolic link; join does not edit through links. Replace it with a regular file or edit it by hand",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Reads the config file at `path` for planning: `None` when it does not exist. A symbolic link or
+/// Windows reparse point on `path` or its parent directory is refused (writing through it would
+/// change a file somewhere else, and a rename would replace the link).
 pub fn read_config_for_plan(path: &Path) -> GridResult<Option<String>> {
+    ensure_no_link_parent_or_target(path, "config file")?;
     match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => Err(GridError::Config(format!(
-            "config file '{}' is a symbolic link; join does not edit through links. Replace it with a regular file or edit it by hand",
-            path.display()
-        ))),
+        Ok(meta) if rusty_grid_core::fs_safety::is_link_or_reparse(&meta) => {
+            Err(GridError::Config(format!(
+                "config file '{}' is a symbolic link; join does not edit through links. Replace it with a regular file or edit it by hand",
+                path.display()
+            )))
+        }
         Ok(_) => std::fs::read_to_string(path).map(Some).map_err(|e| {
             GridError::Config(format!("cannot read config file '{}': {e}", path.display()))
         }),
@@ -702,9 +729,11 @@ fn write_private_new(path: &Path, data: &[u8]) -> std::io::Result<()> {
 /// Unix: gives `tmp` the mode of the file `path` it will replace (nothing if there is none).
 #[cfg(unix)]
 fn inherit_mode(tmp: &Path, path: &Path) -> std::io::Result<()> {
-    match std::fs::metadata(path) {
-        Ok(meta) => std::fs::set_permissions(tmp, meta.permissions()),
-        Err(_) => Ok(()),
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if !rusty_grid_core::fs_safety::is_link_or_reparse(&meta) => {
+            std::fs::set_permissions(tmp, meta.permissions())
+        }
+        _ => Ok(()),
     }
 }
 
@@ -725,8 +754,10 @@ pub fn apply_plan(
     let err = |what: &str, e: &dyn std::fmt::Display| {
         GridError::Config(format!("{what} '{}': {e}", path.display()))
     };
+    ensure_no_link_parent_or_target(path, "config file")?;
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| err("cannot create the directory of", &e))?;
+        ensure_no_link_parent_or_target(path, "config file")?;
     }
     let mut backup = None;
     if let Some(old) = existing {
@@ -740,7 +771,7 @@ pub fn apply_plan(
             .unwrap_or_else(|| CONFIG_FILE_NAME.to_string());
         let mut candidate = path.with_file_name(format!("{name}.bak-{stamp}"));
         let mut n = 1;
-        while candidate.exists() {
+        while std::fs::symlink_metadata(&candidate).is_ok() {
             candidate = path.with_file_name(format!("{name}.bak-{stamp}-{n}"));
             n += 1;
         }
@@ -748,14 +779,21 @@ pub fn apply_plan(
             .map_err(|e| err("cannot write a backup of", &e))?;
         backup = Some(candidate);
     }
-    let tmp = path.with_extension(format!("toml.{}.tmp", std::process::id()));
-    let _ = std::fs::remove_file(&tmp);
+    let tmp = path.with_extension(format!(
+        "toml.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
     // The temporary file is private from its creation (mode 600; on Windows the protected owner-only
     // DACL, which the renamed file keeps). Only then, on Unix, does it take the mode the owner had
     // given the old file, so no moment exists at which the content is readable more widely than
     // the old file was.
     let result = write_private_new(&tmp, plan.text.as_bytes())
         .and_then(|()| inherit_mode(&tmp, path))
+        .and_then(|()| {
+            ensure_no_link_parent_or_target(path, "config file")
+                .map_err(|e| std::io::Error::other(e.to_string()))
+        })
         .and_then(|()| std::fs::rename(&tmp, path));
     result.map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
@@ -781,7 +819,8 @@ pub fn store_secret(
     secret: &ClusterSecret,
     replace: bool,
 ) -> GridResult<SecretStored> {
-    if !path.exists() {
+    ensure_no_link_parent_or_target(path, "cluster secret file")?;
+    if std::fs::symlink_metadata(path).is_err() {
         secret.save_file(path, false)?;
         return Ok(SecretStored::Created);
     }
@@ -789,8 +828,10 @@ pub fn store_secret(
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            if let Ok(meta) = std::fs::metadata(path) {
-                if meta.permissions().mode() & 0o077 != 0 {
+            if let Ok(meta) = std::fs::symlink_metadata(path) {
+                if !rusty_grid_core::fs_safety::is_link_or_reparse(&meta)
+                    && meta.permissions().mode() & 0o077 != 0
+                {
                     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
                         .map_err(|e| {
                             GridError::Config(format!(
@@ -2777,5 +2818,98 @@ mod tests {
             read_invite_passphrase_from(std::io::Cursor::new(b"\r\n")),
             Err(GridError::Config(m)) if m.contains("cannot be empty")
         ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_bug83_join_refuses_windows_junction_parent_for_config_and_secret() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).expect("create outside");
+        std::fs::write(
+            outside.join("rusty-grid.toml"),
+            "[worker]\nmaster = \"a:1\"\n",
+        )
+        .expect("seed outside config");
+        let junc_home = dir.path().join("junc_home");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junc_home)
+            .arg(&outside)
+            .status()
+            .expect("mklink /J");
+        assert!(status.success(), "mklink /J failed: {status:?}");
+
+        let cfg_path = junc_home.join("rusty-grid.toml");
+        let err_read = read_config_for_plan(&cfg_path)
+            .expect_err("read_config_for_plan must reject NTFS junction parent");
+        assert!(
+            matches!(&err_read, GridError::Config(m) if m.contains("link") || m.contains("junction") || m.contains("reparse")),
+            "unexpected read error: {err_read:?}"
+        );
+
+        let plan = plan_target(None, Some("127.0.0.1:8088"), None, &cfg_path).expect("plan");
+        let err_apply = apply_plan(&cfg_path, None, &plan)
+            .expect_err("apply_plan must reject NTFS junction parent");
+        assert!(
+            matches!(&err_apply, GridError::Config(m) if m.contains("link") || m.contains("junction") || m.contains("reparse")),
+            "unexpected apply error: {err_apply:?}"
+        );
+
+        let secret = ClusterSecret::generate().expect("generate secret");
+        let sec_path = junc_home.join("cluster.secret");
+        let err_sec = store_secret(&sec_path, &secret, true)
+            .expect_err("store_secret must reject NTFS junction parent");
+        assert!(
+            matches!(&err_sec, GridError::Config(m) if m.contains("link") || m.contains("junction") || m.contains("reparse")),
+            "unexpected store_secret error: {err_sec:?}"
+        );
+        assert!(
+            !outside.join("cluster.secret").exists(),
+            "cluster.secret must not be written through NTFS junction"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_bug83_join_refuses_unix_symlink_parent_and_secret_and_skips_dangling_backup() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).expect("create outside");
+        std::fs::write(
+            outside.join("rusty-grid.toml"),
+            "[worker]\nmaster = \"a:1\"\n",
+        )
+        .expect("seed outside config");
+        let link_home = dir.path().join("link_home");
+        std::os::unix::fs::symlink(&outside, &link_home).expect("symlink home");
+
+        let cfg_path = link_home.join("rusty-grid.toml");
+        assert!(read_config_for_plan(&cfg_path).is_err());
+        let plan = plan_target(None, Some("127.0.0.1:8088"), None, &cfg_path).expect("plan");
+        assert!(apply_plan(&cfg_path, None, &plan).is_err());
+
+        let secret = ClusterSecret::generate().expect("generate secret");
+        let sec_path = link_home.join("cluster.secret");
+        assert!(store_secret(&sec_path, &secret, true).is_err());
+        assert!(!outside.join("cluster.secret").exists());
+
+        // Symlinked secret file directly inside a real directory must also be refused.
+        let real_home = dir.path().join("real_home");
+        std::fs::create_dir_all(&real_home).expect("create real_home");
+        let target_sec = outside.join("victim.secret");
+        secret
+            .save_file(&target_sec, false)
+            .expect("save target_sec");
+        let link_sec = real_home.join("cluster.secret");
+        std::os::unix::fs::symlink(&target_sec, &link_sec).expect("symlink secret");
+        assert!(store_secret(&link_sec, &secret, true).is_err());
+
+        // Symlinked config target directly inside a real directory must be refused by apply_plan.
+        let link_cfg = real_home.join("rusty-grid.toml");
+        std::os::unix::fs::symlink(outside.join("rusty-grid.toml"), &link_cfg)
+            .expect("symlink config");
+        let plan2 = plan_target(None, Some("127.0.0.1:8088"), None, &link_cfg).expect("plan2");
+        assert!(apply_plan(&link_cfg, None, &plan2).is_err());
     }
 }
