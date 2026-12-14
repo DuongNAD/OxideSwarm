@@ -20,7 +20,9 @@ import http.server
 import os
 import platform
 import re
+import secrets
 import shutil
+import stat
 import statistics
 import subprocess
 import sys
@@ -158,6 +160,103 @@ def result_path(directory, when, os_facts):
     return path
 
 
+def _is_link_or_reparse(path):
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    if IS_WINDOWS:
+        attrs = getattr(st, "st_file_attributes", 0)
+        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+        if attrs & reparse_flag:
+            return True
+        if getattr(st, "st_reparse_tag", 0):
+            return True
+    return False
+
+
+def write_result_atomic(path, text):
+    """Write benchmark JSON atomically while refusing symlinks, junctions, and non-regular files."""
+    if not isinstance(path, str) or not path.strip():
+        raise ValueError("output path must be a non-empty string")
+    if path.endswith("/") or (IS_WINDOWS and path.endswith("\\")):
+        raise ValueError("output path must not end with a path separator: %r" % (path,))
+    dest = os.path.abspath(path)
+    parent = os.path.dirname(dest)
+    basename = os.path.basename(dest)
+    if not parent or not basename or basename in (".", ".."):
+        raise ValueError("invalid output file path: %r" % (path,))
+
+    # Refuse symlink / NTFS reparse point on the nearest existing ancestor of parent
+    # (safe for macOS /var -> /private/var temporary directories).
+    probe = parent
+    while True:
+        try:
+            st = os.lstat(probe)
+        except FileNotFoundError:
+            next_probe = os.path.dirname(probe)
+            if next_probe == probe:
+                break
+            probe = next_probe
+            continue
+        if _is_link_or_reparse(probe):
+            raise ValueError("refusing symlink or reparse-point parent directory: %s" % probe)
+        if not stat.S_ISDIR(st.st_mode):
+            raise ValueError("output parent is not a directory: %s" % probe)
+        break
+
+    os.makedirs(parent, exist_ok=True)
+    if _is_link_or_reparse(parent):
+        raise ValueError("refusing symlink or reparse-point parent directory: %s" % parent)
+    parent_st = os.lstat(parent)
+    if not stat.S_ISDIR(parent_st.st_mode):
+        raise ValueError("output parent is not a directory: %s" % parent)
+
+    if _is_link_or_reparse(dest):
+        raise ValueError("refusing to overwrite symlink or reparse point: %s" % dest)
+    try:
+        dest_st = os.lstat(dest)
+    except FileNotFoundError:
+        dest_st = None
+    if dest_st is not None:
+        if stat.S_ISDIR(dest_st.st_mode):
+            raise ValueError("refusing to overwrite directory: %s" % dest)
+        if not stat.S_ISREG(dest_st.st_mode):
+            raise ValueError("refusing to overwrite non-regular file: %s" % dest)
+
+    tmp_path = os.path.join(
+        parent, ".%s.tmp.%d.%s" % (basename, os.getpid(), secrets.token_hex(8))
+    )
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    fd = os.open(tmp_path, flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            fd = -1
+            f.write(text.encode("utf-8"))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, dest)
+    except BaseException:
+        if fd != -1:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
 class _ArchiveHttpServer:
     """Serves files from archive_dir under /v<version>/<filename> on 127.0.0.1:0."""
 
@@ -173,17 +272,33 @@ class _ArchiveHttpServer:
                     self.end_headers()
                     return
                 rel = self.path[len(outer.prefix):]
-                if "/" in rel or "\\" in rel or rel in ("", ".", ".."):
+                if "/" in rel or "\\" in rel or "\x00" in rel or rel in ("", ".", ".."):
                     self.send_response(404)
                     self.end_headers()
                     return
                 full = os.path.join(outer.archive_dir, rel)
-                if not os.path.isfile(full):
+                try:
+                    if _is_link_or_reparse(full):
+                        self.send_response(404)
+                        self.end_headers()
+                        return
+                    st = os.lstat(full)
+                    if not stat.S_ISREG(st.st_mode):
+                        self.send_response(404)
+                        self.end_headers()
+                        return
+                    open_flags = (
+                        os.O_RDONLY
+                        | getattr(os, "O_NOFOLLOW", 0)
+                        | getattr(os, "O_BINARY", 0)
+                    )
+                    fd = os.open(full, open_flags)
+                    with os.fdopen(fd, "rb") as f:
+                        data = f.read()
+                except OSError:
                     self.send_response(404)
                     self.end_headers()
                     return
-                with open(full, "rb") as f:
-                    data = f.read()
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
@@ -248,11 +363,30 @@ def _isolated_env(home_dir, tmp_dir, bin_dir, download_base, empty_config, prese
 
 def _tail_text(path, max_bytes=4096):
     try:
+        if _is_link_or_reparse(path):
+            return ""
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode):
+            return ""
         with open(path, "rb") as f:
-            data = f.read()
-        return data[-max_bytes:].decode("utf-8", errors="replace")
+            if st.st_size > max_bytes:
+                f.seek(st.st_size - max_bytes)
+            data = f.read(max_bytes)
+        return data.decode("utf-8", errors="replace")
     except OSError:
         return ""
+
+
+def _spawn_logged(cmd, log_path, env, spawn_kw):
+    with open(log_path, "wb") as log_f:
+        return subprocess.Popen(
+            cmd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=log_f,
+            stderr=subprocess.STDOUT,
+            **spawn_kw,
+        )
 
 
 def run_single_m15(version, download_base, run_idx, work_parent=None):
@@ -261,7 +395,6 @@ def run_single_m15(version, download_base, run_idx, work_parent=None):
         os.makedirs(work_parent, exist_ok=True)
     root = tempfile.mkdtemp(prefix="ox_m15_r%d_" % run_idx, dir=work_parent)
     procs = []
-    logs = []
     master_log_path = os.path.join(root, "master.log")
     worker_log_path = os.path.join(root, "worker.log")
     try:
@@ -320,10 +453,8 @@ def run_single_m15(version, download_base, run_idx, work_parent=None):
         dash_file = os.path.join(root, "dash.port")
         blob_dir = os.path.join(root, "blobs")
         env_master = _isolated_env(home_master, os.path.join(root, "tmp-master"), bin_dir, download_base, empty_cfg)
-        mlog = open(master_log_path, "wb")
-        logs.append(mlog)
         t_m0 = time.perf_counter()
-        master_proc = subprocess.Popen(
+        master_proc = _spawn_logged(
             [
                 oxideswarm, "master",
                 "--listen", "127.0.0.1:0",
@@ -332,7 +463,9 @@ def run_single_m15(version, download_base, run_idx, work_parent=None):
                 "--dashboard-port-file", dash_file,
                 "--blob-dir", blob_dir,
             ],
-            env=env_master, stdin=subprocess.DEVNULL, stdout=mlog, stderr=subprocess.STDOUT, **spawn_kw
+            master_log_path,
+            env_master,
+            spawn_kw,
         )
         procs.append(master_proc)
 
@@ -340,7 +473,6 @@ def run_single_m15(version, download_base, run_idx, work_parent=None):
         deadline = time.perf_counter() + 60.0
         while time.perf_counter() < deadline:
             if master_proc.poll() is not None:
-                mlog.flush()
                 raise RuntimeError("master exited early (code %s):\n%s" % (
                     master_proc.returncode, _tail_text(master_log_path)
                 ))
@@ -365,10 +497,8 @@ def run_single_m15(version, download_base, run_idx, work_parent=None):
             os.chmod(ws_dir, 0o700)
         env_worker = _isolated_env(home_worker, os.path.join(root, "tmp-worker"), bin_dir, download_base, empty_cfg)
         env_client = _isolated_env(home_client, os.path.join(root, "tmp-client"), bin_dir, download_base, empty_cfg)
-        wlog = open(worker_log_path, "wb")
-        logs.append(wlog)
         t_w0 = time.perf_counter()
-        worker_proc = subprocess.Popen(
+        worker_proc = _spawn_logged(
             [
                 oxideswarm, "worker",
                 "--master", master_addr,
@@ -378,7 +508,9 @@ def run_single_m15(version, download_base, run_idx, work_parent=None):
                 "--no-portal",
                 "--no-gpu",
             ],
-            env=env_worker, stdin=subprocess.DEVNULL, stdout=wlog, stderr=subprocess.STDOUT, **spawn_kw
+            worker_log_path,
+            env_worker,
+            spawn_kw,
         )
         procs.append(worker_proc)
 
@@ -386,7 +518,6 @@ def run_single_m15(version, download_base, run_idx, work_parent=None):
         connected = False
         while time.perf_counter() < w_deadline:
             if worker_proc.poll() is not None:
-                wlog.flush()
                 raise RuntimeError("worker exited early (code %s):\n%s" % (
                     worker_proc.returncode, _tail_text(worker_log_path)
                 ))
@@ -436,15 +567,21 @@ def run_single_m15(version, download_base, run_idx, work_parent=None):
     finally:
         for p in reversed(procs):
             if p.poll() is None:
-                p.terminate()
+                try:
+                    p.terminate()
+                except Exception:
+                    pass
         for p in procs:
             try:
                 p.wait(timeout=10)
             except subprocess.TimeoutExpired:
-                p.kill()
-                p.wait()
-        for f in logs:
-            f.close()
+                try:
+                    p.kill()
+                    p.wait(timeout=5)
+                except Exception:
+                    pass
+            except Exception:
+                pass
         shutil.rmtree(root, ignore_errors=True)
 
 
@@ -525,9 +662,7 @@ def main():
         print(text)
         return
     out = args.out or result_path(os.path.join(HERE, "results"), started, os_facts)
-    os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
-    with open(out, "w", encoding="utf-8") as f:
-        f.write(text + "\n")
+    write_result_atomic(out, text + "\n")
     print("wrote", out)
 
 

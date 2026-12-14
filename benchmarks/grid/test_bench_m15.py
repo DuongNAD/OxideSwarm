@@ -7,12 +7,19 @@ Run: python3 benchmarks/grid/test_bench_m15.py
 """
 
 import datetime
+import gc
 import importlib.util
 import json
 import os
 import socket
+import stat
+import subprocess
+import sys
 import tempfile
 import unittest
+import urllib.error
+import urllib.request
+import warnings
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -109,6 +116,210 @@ class BenchM15Tests(unittest.TestCase):
                     iso_home, tmp_dir, bin_dir, "http://127.0.0.1:9999", empty_cfg, preserve_gh_config=True
                 )
                 self.assertEqual(env_exp["GH_CONFIG_DIR"], explicit_gh)
+
+
+class Bug151HardeningTests(unittest.TestCase):
+    def test_archive_http_server_refuses_symlinks_reparse_and_non_regular_files(self):
+        with tempfile.TemporaryDirectory() as td:
+            archive_dir = os.path.join(td, "archives")
+            outside_dir = os.path.join(td, "outside")
+            os.makedirs(archive_dir, exist_ok=True)
+            os.makedirs(outside_dir, exist_ok=True)
+
+            valid = os.path.join(archive_dir, "SHA256SUMS")
+            with open(valid, "wb") as f:
+                f.write(b"deadbeef  oxideswarm.zip\n")
+
+            secret = os.path.join(outside_dir, "secret.txt")
+            with open(secret, "wb") as f:
+                f.write(b"TOP_SECRET\n")
+
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with bench._ArchiveHttpServer(archive_dir, "0.4.10") as srv:
+                with opener.open(srv.base_url + "/v0.4.10/SHA256SUMS", timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.read(), b"deadbeef  oxideswarm.zip\n")
+
+                if os.name == "nt":
+                    junc = os.path.join(archive_dir, "escape_junc")
+                    res = subprocess.run(
+                        ["cmd", "/c", "mklink", "/J", junc, outside_dir],
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+                    try:
+                        with self.assertRaises(urllib.error.HTTPError) as ctx:
+                            opener.open(srv.base_url + "/v0.4.10/escape_junc", timeout=5)
+                        self.assertEqual(ctx.exception.code, 404)
+                        ctx.exception.close()
+                    finally:
+                        subprocess.run(["cmd", "/c", "rmdir", junc], capture_output=True)
+
+                    # Simulate a symlink file entry on Windows (no SeCreateSymbolicLinkPrivilege needed).
+                    fake_lstat = os.stat_result((stat.S_IFLNK | 0o777, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+                    orig_lstat = os.lstat
+
+                    def patched_lstat(p, *a, **kw):
+                        if os.path.basename(p) == "SHA256SUMS":
+                            return fake_lstat
+                        return orig_lstat(p, *a, **kw)
+
+                    with mock.patch.object(bench.os, "lstat", side_effect=patched_lstat):
+                        with self.assertRaises(urllib.error.HTTPError) as ctx:
+                            opener.open(srv.base_url + "/v0.4.10/SHA256SUMS", timeout=5)
+                        self.assertEqual(ctx.exception.code, 404)
+                        ctx.exception.close()
+                else:
+                    link_path = os.path.join(archive_dir, "leak.txt")
+                    os.symlink(secret, link_path)
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        opener.open(srv.base_url + "/v0.4.10/leak.txt", timeout=5)
+                    self.assertEqual(ctx.exception.code, 404)
+                    ctx.exception.close()
+
+                    if hasattr(os, "mkfifo"):
+                        fifo_path = os.path.join(archive_dir, "hang.fifo")
+                        os.mkfifo(fifo_path)
+                        with self.assertRaises(urllib.error.HTTPError) as ctx:
+                            opener.open(srv.base_url + "/v0.4.10/hang.fifo", timeout=5)
+                        self.assertEqual(ctx.exception.code, 404)
+                        ctx.exception.close()
+
+    def test_tail_text_seeks_bounded_and_refuses_links(self):
+        with tempfile.TemporaryDirectory() as td:
+            big_log = os.path.join(td, "master.log")
+            with open(big_log, "wb") as f:
+                f.write(b"X" * (128 * 1024))
+                f.write(b"TAIL_MARKER_BUG151\n")
+
+            read_sizes = []
+            orig_open = open
+
+            class TrackingFile:
+                def __init__(self, inner):
+                    self._inner = inner
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    self._inner.close()
+
+                def seek(self, *a, **kw):
+                    return self._inner.seek(*a, **kw)
+
+                def read(self, n=-1):
+                    read_sizes.append(n)
+                    return self._inner.read(n)
+
+            def wrapped_open(path, mode="r", *a, **kw):
+                return TrackingFile(orig_open(path, mode, *a, **kw))
+
+            with mock.patch("builtins.open", side_effect=wrapped_open):
+                tail = bench._tail_text(big_log, max_bytes=4096)
+
+            self.assertIn("TAIL_MARKER_BUG151", tail)
+            self.assertLessEqual(len(tail), 4096)
+            self.assertTrue(read_sizes and all(0 < n <= 4096 for n in read_sizes))
+
+            if os.name == "nt":
+                fake_lstat = os.stat_result((stat.S_IFLNK | 0o777, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+                with mock.patch.object(bench.os, "lstat", return_value=fake_lstat):
+                    self.assertEqual(bench._tail_text(big_log), "")
+            else:
+                link_log = os.path.join(td, "link.log")
+                os.symlink(big_log, link_log)
+                self.assertEqual(bench._tail_text(link_log), "")
+
+    def test_spawn_logged_closes_parent_fd_immediately_and_on_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            log_path = os.path.join(td, "master.log")
+            fake_proc = mock.MagicMock()
+
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", ResourceWarning)
+                with mock.patch.object(bench.subprocess, "Popen", return_value=fake_proc):
+                    proc = bench._spawn_logged([sys.executable, "--version"], log_path, {}, {})
+                self.assertIs(proc, fake_proc)
+                # Parent handle must already be closed (unlink succeeds on Windows too).
+                os.unlink(log_path)
+
+                err_log = os.path.join(td, "err.log")
+                with mock.patch.object(bench.subprocess, "Popen", side_effect=OSError("boom")):
+                    with self.assertRaises(OSError):
+                        bench._spawn_logged([sys.executable], err_log, {}, {})
+                os.unlink(err_log)
+                gc.collect()
+
+            resource_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
+            self.assertEqual(resource_warnings, [])
+
+    def test_write_result_atomic_valid_nested_and_rejects_bad_targets(self):
+        with tempfile.TemporaryDirectory() as td:
+            target = os.path.join(td, "nested", "m15", "record.json")
+            bench.write_result_atomic(target, '{"ok": 1}\n')
+            with open(target, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), '{"ok": 1}\n')
+
+            bench.write_result_atomic(target, '{"ok": 2}\n')
+            with open(target, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), '{"ok": 2}\n')
+
+            leftovers = [n for n in os.listdir(os.path.dirname(target)) if ".tmp." in n]
+            self.assertEqual(leftovers, [])
+
+            for bad in ("", "   ", os.path.join(td, "d") + os.sep, td + "/"):
+                with self.assertRaises(ValueError):
+                    bench.write_result_atomic(bad, "{}\n")
+
+            existing_dir = os.path.join(td, "existing_dir")
+            os.makedirs(existing_dir, exist_ok=True)
+            with self.assertRaises(ValueError):
+                bench.write_result_atomic(existing_dir, "{}\n")
+
+            if os.name == "nt":
+                real_dir = os.path.join(td, "real_dir")
+                os.makedirs(real_dir, exist_ok=True)
+                junc = os.path.join(td, "junc_dir")
+                res = subprocess.run(
+                    ["cmd", "/c", "mklink", "/J", junc, real_dir],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+                try:
+                    with self.assertRaises(ValueError):
+                        bench.write_result_atomic(junc, "{}\n")
+                    with self.assertRaises(ValueError):
+                        bench.write_result_atomic(os.path.join(junc, "out.json"), "{}\n")
+                    with self.assertRaises(ValueError):
+                        bench.write_result_atomic(os.path.join(junc, "sub", "out.json"), "{}\n")
+                finally:
+                    subprocess.run(["cmd", "/c", "rmdir", junc], capture_output=True)
+            else:
+                real_file = os.path.join(td, "real.json")
+                with open(real_file, "w", encoding="utf-8") as f:
+                    f.write("orig\n")
+                link_file = os.path.join(td, "link.json")
+                os.symlink(real_file, link_file)
+                with self.assertRaises(ValueError):
+                    bench.write_result_atomic(link_file, "new\n")
+
+                real_dir = os.path.join(td, "real_dir")
+                os.makedirs(real_dir, exist_ok=True)
+                link_dir = os.path.join(td, "link_dir")
+                os.symlink(real_dir, link_dir)
+                with self.assertRaises(ValueError):
+                    bench.write_result_atomic(os.path.join(link_dir, "out.json"), "{}\n")
+                with self.assertRaises(ValueError):
+                    bench.write_result_atomic(os.path.join(link_dir, "sub", "out.json"), "{}\n")
+
+                if hasattr(os, "mkfifo"):
+                    fifo = os.path.join(td, "out.fifo")
+                    os.mkfifo(fifo)
+                    with self.assertRaises(ValueError):
+                        bench.write_result_atomic(fifo, "{}\n")
 
 
 if __name__ == "__main__":
