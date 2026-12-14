@@ -1751,7 +1751,7 @@ fn f3_t1_ci_workflow_pins_previous_protocol_and_newest_release() {
     let ci = fs::read_to_string(root().join(".github/workflows/ci.yml")).unwrap();
     assert!(
         ci.contains("release-skew:")
-            && ci.contains("PREVIOUS_PROTOCOL_RELEASE: v0.4.9")
+            && ci.contains("PREVIOUS_PROTOCOL_RELEASE: v0.4.10")
             && ci.contains("gh release view")
             && ci.contains("release_skew.py")
     );
@@ -1845,7 +1845,7 @@ fn f3_t2_version_error_format_and_classifier() {
 #[test]
 fn f3_t2_proto5_p9_p10_asymmetry_in_ci_expectations() {
     let ci = fs::read_to_string(root().join(".github/workflows/ci.yml")).unwrap();
-    assert!(ci.contains("PREVIOUS_PROTOCOL_RELEASE: v0.4.9") && ci.contains("release-skew"));
+    assert!(ci.contains("PREVIOUS_PROTOCOL_RELEASE: v0.4.10") && ci.contains("release-skew"));
     let h = home();
     let s = "import sys; sys.path.insert(0, 'scripts'); import release_skew as rs; assert rs.expected_verdicts((9, 9), (10, 9)) == [rs.REFUSED, rs.WORKS, rs.WORKS] and rs.expected_verdicts((11, 10), (12, 11)) == [rs.REFUSED, rs.WORKS, rs.WORKS]";
     py_ok(h.path(), &["-c", s]);
@@ -2985,7 +2985,7 @@ fn t3_f2_f3_m2_citation_and_skew_ci_contract() {
     let h = home();
     assert!(root().join("CITATION.cff").is_file());
     let ci = fs::read_to_string(root().join(".github/workflows/ci.yml")).unwrap();
-    assert!(ci.contains("PREVIOUS_PROTOCOL_RELEASE: v0.4.9") && ci.contains("release-skew"));
+    assert!(ci.contains("PREVIOUS_PROTOCOL_RELEASE: v0.4.10") && ci.contains("release-skew"));
     py_ok(h.path(), &["tests/test_m1_challenger_hygiene.py"]);
     py_ok(h.path(), &["tests/test_release_skew.py"]);
 }
@@ -3197,7 +3197,7 @@ fn s5b_release_readiness_m2_citation_and_skew_pin_e2e() {
         "CITATION.cff must name the workspace version {version}"
     );
     let ci = fs::read_to_string(root().join(".github/workflows/ci.yml")).unwrap();
-    assert!(ci.contains("PREVIOUS_PROTOCOL_RELEASE: v0.4.9") && ci.contains("release-skew"));
+    assert!(ci.contains("PREVIOUS_PROTOCOL_RELEASE: v0.4.10") && ci.contains("release-skew"));
 }
 
 /// Regression test for `TEST-121`: dropping a `Service` on Windows must terminate
