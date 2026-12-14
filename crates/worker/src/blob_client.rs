@@ -16,7 +16,9 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, Semaphore};
 use tracing::debug;
 
-use rusty_grid_core::blob::{BlobId, InputSource, TreeManifest, MAX_MANIFEST_BYTES};
+use rusty_grid_core::blob::{
+    open_regular_file_nofollow, BlobId, InputSource, TreeManifest, MAX_MANIFEST_BYTES,
+};
 use rusty_grid_core::blob_transfer::{
     download_blob, for_each_concurrently, missing_blobs, upload_blob, BlobChannel, BlobError,
     BlobReply, BlobRequest, MAX_IN_FLIGHT_REQUESTS,
@@ -294,10 +296,20 @@ async fn fetch_one(
     size: u64,
 ) -> Result<u64, BlobError> {
     let path = cache.temp_path();
-    let std_file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let std_file = opts.open(&path)?;
     let mut tmp = TempPartFile {
         path,
         adopted: false,
@@ -375,13 +387,17 @@ async fn upload_one(
     id: BlobId,
     size: u64,
 ) -> Result<u64, BlobError> {
-    let file = tokio::fs::File::open(cache.object_path(&id))
+    let path = cache.object_path(&id);
+    let std_file = tokio::task::spawn_blocking(move || open_regular_file_nofollow(&path))
         .await
+        .map_err(|e| BlobError::Transport(format!("opening output blob {id} failed: {e}")))?
         .map_err(|e| {
             BlobError::Transport(format!(
                 "output blob {id} is no longer in the worker's cache ({e}); raise `worker --blob-cache-mb`"
             ))
-        })?;
+        })?
+        .0;
+    let file = tokio::fs::File::from_std(std_file);
     upload_blob(client, id, size, file).await
 }
 
@@ -966,5 +982,39 @@ mod tests {
             client.pending().is_empty(),
             "timed-out outbound send must clean up its pending waiter"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bug92_upload_one_refuses_symlinked_cache_object() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache = BlobCache::open(&dir.path().join("blobs"), 4096).unwrap();
+        let secret = dir.path().join("secret.txt");
+        let secret_bytes = b"worker-upload-secret";
+        std::fs::write(&secret, secret_bytes).unwrap();
+        let id = BlobId::of(secret_bytes);
+
+        let obj = cache.object_path(&id);
+        std::fs::create_dir_all(obj.parent().unwrap()).unwrap();
+        symlink(&secret, &obj).unwrap();
+
+        let (tx, rx) = mpsc::channel(8);
+        let client = Arc::new(BlobClient::new(tx));
+        let blobs = Arc::new(Mutex::new(HashMap::new()));
+        spawn_master(
+            rx,
+            Arc::clone(&client),
+            Arc::clone(&blobs),
+            Arc::new(AtomicU64::new(0)),
+        );
+
+        let res = upload_one(&client, &cache, id, secret_bytes.len() as u64).await;
+        assert!(
+            res.is_err(),
+            "upload_one must refuse symlinked cache object instead of uploading symlink target"
+        );
+        assert!(blobs.lock().unwrap().is_empty());
     }
 }

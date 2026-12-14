@@ -30,6 +30,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use rusty_grid_core::blob::{hash_reader, open_regular_file_nofollow, BlobHasher, BlobId};
+use rusty_grid_core::fs_safety::is_link_or_reparse;
 use rusty_grid_core::task::TaskId;
 
 /// Default bound of the worker's blob cache: 2 GiB.
@@ -312,9 +313,25 @@ impl BlobCache {
             create_private_dir_all(parent)?;
         }
         let mut inner = self.lock();
+        match std::fs::symlink_metadata(&dest) {
+            Ok(meta) if is_link_or_reparse(&meta) || !meta.is_file() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing symbolic link or non-regular blob destination: {}",
+                        dest.display()
+                    ),
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
         if let Err(e) = std::fs::rename(tmp, &dest) {
             // Windows does not replace an existing file: another task stored the same blob first.
-            if !dest.exists() {
+            let dest_is_regular = std::fs::symlink_metadata(&dest)
+                .is_ok_and(|m| !is_link_or_reparse(&m) && m.is_file());
+            if !dest_is_regular {
                 return Err(e);
             }
             let _ = std::fs::remove_file(tmp);
@@ -405,14 +422,22 @@ impl BlobCache {
     /// Reads a whole blob of at most `limit` bytes and checks it against its id.
     pub fn read_verified(&self, id: &BlobId, limit: u64) -> io::Result<Vec<u8>> {
         let path = self.object_path(id);
-        let size = std::fs::metadata(&path)?.len();
+        let (file, meta) = open_regular_file_nofollow(&path)?;
+        let size = meta.len();
         if size > limit {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("blob {id} has {size} bytes, more than the {limit} allowed here"),
             ));
         }
-        let data = std::fs::read(&path)?;
+        let mut data = Vec::with_capacity(usize::try_from(size.min(limit)).unwrap_or(0));
+        file.take(limit.saturating_add(1)).read_to_end(&mut data)?;
+        if (data.len() as u64) > limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("blob {id} grew past the {limit} bytes allowed here while being read"),
+            ));
+        }
         if BlobId::of(&data) != *id {
             self.drop_corrupt(id);
             return Err(corrupt(id));
@@ -432,7 +457,11 @@ impl BlobCache {
                 self.drop_corrupt(id);
                 return Err(e);
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound && !src.exists() => {
+            Err(e)
+                if e.kind() == io::ErrorKind::NotFound
+                    && std::fs::symlink_metadata(&src)
+                        .is_err_and(|me| me.kind() == io::ErrorKind::NotFound) =>
+            {
                 self.lock().remove(id);
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
@@ -471,7 +500,7 @@ impl BlobCache {
                     if inner.pins.contains_key(id) {
                         continue;
                     }
-                    excess = excess.saturating_sub(inner.entries[id].size.max(1));
+                    excess = excess.saturating_sub(inner.entries[id].size);
                     victims.push(*id);
                 }
                 if victims.is_empty() {
@@ -503,8 +532,8 @@ impl BlobCache {
 impl crate::workspace::BlobSource for BlobCache {
     fn open(&self, id: &BlobId) -> io::Result<Box<dyn Read + Send>> {
         let path = self.object_path(id);
-        match File::open(&path) {
-            Ok(file) => {
+        match open_regular_file_nofollow(&path) {
+            Ok((file, _)) => {
                 self.lock().touch(id);
                 Ok(Box::new(file))
             }
@@ -912,29 +941,37 @@ fn corrupt(id: &BlobId) -> io::Error {
 }
 
 /// Copies `src` to the new file `dest`, hashing on the way, and fails with `InvalidData` unless
-/// the content is blob `id`.
+/// the content is blob `id`. Opens `src` without following symbolic links and removes `dest` if an
+/// I/O or integrity error occurs after creating it.
 fn copy_verified(src: &Path, dest: &Path, id: BlobId) -> io::Result<()> {
-    let mut input = File::open(src)?;
+    let (mut input, _) = open_regular_file_nofollow(src)?;
     let mut output = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(dest)?;
-    let mut hasher = BlobHasher::new();
-    let mut buf = vec![0u8; 256 * 1024];
-    loop {
-        let n = match input.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        };
-        hasher.update(&buf[..n]);
-        output.write_all(&buf[..n])?;
+    let res = (|| -> io::Result<()> {
+        let mut hasher = BlobHasher::new();
+        let mut buf = vec![0u8; 256 * 1024];
+        loop {
+            let n = match input.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            hasher.update(&buf[..n]);
+            output.write_all(&buf[..n])?;
+        }
+        if hasher.finish() != id {
+            return Err(corrupt(&id));
+        }
+        Ok(())
+    })();
+    if res.is_err() {
+        drop(output);
+        let _ = std::fs::remove_file(dest);
     }
-    if hasher.finish() != id {
-        return Err(corrupt(&id));
-    }
-    Ok(())
+    res
 }
 
 /// Copies the open `input` descriptor (rewound to offset 0) to the new file `dest`, hashing on the
@@ -1805,5 +1842,96 @@ mod tests {
             drop(sib);
         }
         assert_eq!(std::fs::read_dir(&owners).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn bug92_evict_to_fit_zero_byte_lru_head_still_reaches_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = BlobCache::open(&dir.path().join("blobs"), 10).unwrap();
+
+        let empty_src = dir.path().join("empty.bin");
+        std::fs::write(&empty_src, b"").unwrap();
+        cache.insert_file(&empty_src, false).unwrap();
+
+        let big_src = dir.path().join("big.bin");
+        std::fs::write(&big_src, b"12345678901").unwrap();
+        cache.insert_file(&big_src, false).unwrap();
+
+        assert_eq!(cache.usage().1, 11);
+        cache.evict_to_fit();
+        assert!(
+            cache.usage().1 <= 10,
+            "evict_to_fit must reach max_bytes even when a 0-byte blob sits at the LRU head, got {} bytes",
+            cache.usage().1
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bug92_read_verified_open_materialize_and_adopt_refuse_symlinks_and_fifo() {
+        use crate::workspace::BlobSource;
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache = BlobCache::open(&dir.path().join("blobs"), 4096).unwrap();
+
+        let secret = dir.path().join("secret.txt");
+        let secret_bytes = b"outside-worker-secret";
+        std::fs::write(&secret, secret_bytes).unwrap();
+
+        let src = dir.path().join("legit.bin");
+        std::fs::write(&src, secret_bytes).unwrap();
+        let (id, _) = cache.insert_file(&src, false).unwrap();
+        let obj = cache.object_path(&id);
+
+        // 1. Replace cached object with a symlink to secret: read_verified, BlobSource::open,
+        //    and materialize must all fail closed.
+        std::fs::remove_file(&obj).unwrap();
+        symlink(&secret, &obj).unwrap();
+        assert!(
+            cache.read_verified(&id, 1024).is_err(),
+            "read_verified must refuse symlinked cache entry"
+        );
+        assert!(
+            BlobSource::open(cache.as_ref(), &id).is_err(),
+            "BlobSource::open must refuse symlinked cache entry"
+        );
+        let mat_dest = dir.path().join("mat_sym.bin");
+        assert!(
+            cache.materialize(&id, &mat_dest, false).is_err(),
+            "materialize must refuse symlinked cache entry"
+        );
+        assert!(!mat_dest.exists());
+
+        // 2. Replace cached object with a FIFO: must fail immediately without blocking.
+        std::fs::remove_file(&obj).unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(&obj)
+            .status()
+            .expect("mkfifo");
+        assert!(status.success());
+        assert!(
+            cache.read_verified(&id, 1024).is_err(),
+            "read_verified must refuse FIFO without blocking"
+        );
+        assert!(
+            BlobSource::open(cache.as_ref(), &id).is_err(),
+            "BlobSource::open must refuse FIFO without blocking"
+        );
+        std::fs::remove_file(&obj).unwrap();
+
+        // 3. adopt() must refuse a pre-planted symlink destination and leave secret untouched.
+        let new_bytes = b"adopt-payload";
+        let new_id = BlobId::of(new_bytes);
+        let new_obj = cache.object_path(&new_id);
+        std::fs::create_dir_all(new_obj.parent().unwrap()).unwrap();
+        symlink(&secret, &new_obj).unwrap();
+        let part = cache.temp_path();
+        std::fs::write(&part, new_bytes).unwrap();
+        assert!(
+            cache.adopt(&part, new_id, new_bytes.len() as u64).is_err(),
+            "adopt must refuse symlinked destination path"
+        );
+        assert_eq!(std::fs::read(&secret).unwrap(), secret_bytes);
     }
 }
