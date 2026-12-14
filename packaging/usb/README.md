@@ -35,12 +35,15 @@ oxideswarm usb create /Volumes/<STICK> --machines 4 --download
 `oxideswarm usb create` generates a random 4-word passphrase (or reads one via `--passphrase-stdin`),
 prints it once on the terminal, writes `invite.oxs` + `kit.json` (storing `version`, `machines`,
 `roles`, `workspaces`, `gpu`, `require_approval`, and `invite_id`), and verifies every archive
-against `SHA256SUMS` (and an optional online `SHA256SUMS` check).
+against `SHA256SUMS` (and an optional online `SHA256SUMS` check). When passing `--archives <DIR>`,
+`<DIR>` must contain `SHA256SUMS` and all four base platform archives
+(`aarch64-apple-darwin.tar.gz`, `x86_64-apple-darwin.tar.gz`, `x86_64-pc-windows-msvc.zip`, and
+`x86_64-unknown-linux-gnu.tar.gz`), plus all four `-gpu` archives when `--gpu` is set.
 
 ### Legacy v0 kit (`make_kit.sh`)
 
 ```bash
-oxideswarm secret join-token --master <MASTER_IP>:8088 | bash packaging/usb/make_kit.sh /Volumes/<STICK> --version 0.4.9
+oxideswarm secret join-token --master <MASTER_IP>:8088 | bash packaging/usb/make_kit.sh /Volumes/<STICK> --version 0.4.10
 ```
 
 `make_kit.sh` downloads the archives of that release from GitHub and checks them against
@@ -103,7 +106,7 @@ isolation). In that case, connect through iroh P2P instead of a LAN address:
    Or for a legacy v0 kit (with no `--master`, the token holds only the ticket):
 
    ```bash
-   oxideswarm secret join-token --p2p-ticket-file ~/.oxideswarm/master_ticket.txt | bash packaging/usb/make_kit.sh /Volumes/<STICK> --version 0.4.9
+   oxideswarm secret join-token --p2p-ticket-file ~/.oxideswarm/master_ticket.txt | bash packaging/usb/make_kit.sh /Volumes/<STICK> --version 0.4.10
    ```
 
 The installer saves the ticket, and the worker and the installer's checks connect through it, either
@@ -113,7 +116,7 @@ directly or through a relay. The master keeps the same ticket across restarts as
 ## Use it on a new machine
 
 - **macOS:** double-click `Install OxideSwarm.command`.
-- **Windows:** double-click `Install OxideSwarm.cmd`.
+- **Windows:** double-click `Install OxideSwarm.cmd` (when testing from a local folder on a non-removable drive such as `E:`, answer `N` to the final eject prompt; system `PATH` and `HKLM` registry are never touched — only per-user `HKCU:\Software\OxideSwarm\UsbKit` and optional per-user logon `Run` keys are written, and `Uninstall OxideSwarm.cmd` removes both).
 - **Linux:** run `bash install.sh` in a terminal opened in the kit folder.
 
 Each installer does the following, without administrator rights:
@@ -131,7 +134,7 @@ Each installer does the following, without administrator rights:
    - on **v1 kits**, it runs `oxideswarm join --invite-file invite.oxs --no-doctor` (prompting for the
      4-word passphrase, printing the master fingerprint and 6-digit pairing code, and waiting for
      admin approval via `oxideswarm members approve` unless the kit was created with `--no-approval`)
-     and seeds `worker_id.<name>` from `cluster.secret` or `master_key` in `rusty-grid.toml`;
+     and seeds `worker_id.<name>` from `cluster.secret` or `master_key` in `rusty-grid.toml` (when `oxideswarm doctor` runs afterward under OXS-AUTH v3 `node.key` enrollment without a shared `cluster.secret`, `PASS C1 Connect: connected without a cluster secret` is expected and confirms authenticated `node.key` connection);
    - on **legacy v0 kits**, it pipes `join.token` into `oxideswarm join` on standard input and seeds
      `worker_id.<name>` from `cluster.secret`.
 4. When `kit.json` includes `worker` (or on legacy v0 kits), it starts the worker:

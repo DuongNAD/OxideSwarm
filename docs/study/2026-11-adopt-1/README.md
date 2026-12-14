@@ -2,7 +2,7 @@
 
 - **Status:** **Planned** (study kit ready; no round-one session has run yet, and nothing in this folder is a result).
 - **Basis:** [Design 0059](../../design/0059-first-users.md) (sections D4 and D8) and [design 0094](../../design/0094-road-to-a-shared-research-grid.md) (Q95 participant pool relation).
-- **Backlog item:** [`ADOPT-1`](../../BACKLOG.md#adopt-1-a-study-of-first-use-in-two-rounds) (`Planned`, exit check `E10` of [design 0088](../../design/0088-evaluation-of-2026-11-17-and-what-finished-means.md) and gate for [`LAUNCH-1`](../../BACKLOG.md); `ADOPT-3` install scripts and `AX-1`/`AX-2` are already implemented in `v0.4.9`, so round one evaluates the `v0.4.9` onboarding path).
+- **Backlog item:** [`ADOPT-1`](../../BACKLOG.md#adopt-1-a-study-of-first-use-in-two-rounds) (`Planned`, exit check `E10` of [design 0088](../../design/0088-evaluation-of-2026-11-17-and-what-finished-means.md) and gate for [`LAUNCH-1`](../../BACKLOG.md); `ADOPT-3` install scripts and `AX-1`/`AX-2` are implemented in `v0.4.10`, so round one evaluates the `v0.4.10` onboarding path).
 
 ## Files in this kit
 

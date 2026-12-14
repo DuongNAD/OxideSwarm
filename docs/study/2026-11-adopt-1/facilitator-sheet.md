@@ -67,7 +67,7 @@ python3 scripts/study_timer.py run \
   --os <PRIMARY_OS_ARCH> \
   --second-os <SECOND_OS_ARCH> \
   --install-method readme \
-  --release 0.4.9 \
+  --release 0.4.10 \
   --consent
 ```
 
@@ -79,7 +79,7 @@ Give the participant only [README.md](../../../README.md) (starting at `#install
 
 | Step ID (`study_timer.py`) | Participant task | What to observe and log |
 |---|---|---|
-| `install` | Start from [`README.md#install`](../../../README.md#install) (`v0.4.9` install script `scripts/install.sh` / `scripts/install.ps1` recommended, or manual archive download from the [Releases page](https://github.com/DuongNAD/OxideSwarm/releases), or USB kit if measuring USB). Install script verifies `SHA256SUMS` and `gh attestation verify` automatically (manual archive path verifies both and handles macOS `xattr -dr com.apple.quarantine` on browser downloads) and prints the `PATH` line. | Where they hesitate (install script vs archive download, `PATH` export, `gh` attestation notice, macOS Gatekeeper / Windows SmartScreen). |
+| `install` | Start from [`README.md#install`](../../../README.md#install) (`v0.4.10` install script `scripts/install.sh` / `scripts/install.ps1` recommended, or manual archive download from the [Releases page](https://github.com/DuongNAD/OxideSwarm/releases), or USB kit if measuring USB). Install script verifies `SHA256SUMS` and `gh attestation verify` automatically (manual archive path verifies both and handles macOS `xattr -dr com.apple.quarantine` on browser downloads) and prints the `PATH` line. | Where they hesitate (install script vs archive download, `PATH` export, `gh` attestation notice, macOS Gatekeeper / Windows SmartScreen). |
 | `join` | Redeem the one-time invite and start `oxideswarm worker --isolation fs` (using a separate `OXIDESWARM_HOME` if needed). **Same-LAN spoken code (`invite --code` / `join --code`):** compare the 6-digit pairing check and type `y` directly in the inviter terminal (no separate `members approve` command). **Another network (`oxs1-invite:...` piped into `oxideswarm join`):** facilitator approves in a second terminal with `oxideswarm members approve <PENDING_ID> --code <NNNNNN> --master 127.0.0.1:<STUDY_PORT>`. | Whether `stdin` piping vs argument causes error, UDP `8087` fallback needed (`--pair-host`), `--isolation fs` host error, or approval delay. |
 | `first_task` | Confirm worker shows up (`oxideswarm workers --master <STUDY_MASTER_IP>:<STUDY_PORT>`, or omit `--master` after `join` saves it) and run the first command task with `--wait`, e.g. `oxideswarm submit --wait -- hostname` (from `README.md#quick-start`). Remind yourself never to paste any printed hostname into notes. | Confusion between master/worker `--master` host or port, missing `--`, misreading `Tasks:` / `Waited:` / `Sum of task times:` (`ADOPT-2` summary). |
 | `file_round_trip` | Create a tiny dummy input file `study_in.txt` (`echo study-input > study_in.txt`), submit a task sending `--input study_in.txt`, copying it to `study_out.txt`, and bringing back `--output study_out.txt --output-dir study_out`. | Difficulty with `--input` syntax, glob/path quoting, `--output-dir` expectation, or Windows `cmd /C` vs Unix `cp`. |
