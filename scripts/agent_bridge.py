@@ -10,6 +10,7 @@ Commands:
   python3 scripts/agent_bridge.py inbox     [--agent-id ID] [--ack <FILENAME_OR_ALL> | --ack-before YYYY-MM-DD] [--hub-dir /path/to/OxideSwarm_Agent_Hub]
   python3 scripts/agent_bridge.py send      [--agent-id ID] [--peer-id ID] --title "..." --body "..." [--priority normal|high|critical] [--kind info|review-request|review-done|blocked|coord-merge|owner-action|report]
   python3 scripts/agent_bridge.py log       [--agent-id ID] --item ID [--pr N] --result "<=300 chars>" [--evidence PATH_OR_RUN]
+  python3 scripts/agent_bridge.py task      start <ID> | review <ID> --pr N --sha S --waiting-on PEER | block <ID> --reason "..." | done <ID> [--pr N] [--sha S] [--run R] [--report PATH] | list [--agent X]
   python3 scripts/agent_bridge.py incident  [--agent-id ID] --id INC-001 --title "..." --symptom "..." --root-cause "..." [--fix "..."] [--status OPEN|FIXED|VERIFIED|CLOSED]
   python3 scripts/agent_bridge.py peek      [--agent-id ID] (one line about unread messages, for hooks)
   python3 scripts/agent_bridge.py activity  [--agent-id ID] --state active|blocked|done|idle|stood-down [--task "..."] [--step "..."] [--note "..."]
@@ -73,6 +74,10 @@ ACTIVITY_MAX_PATH_CHARS = 300
 DAILY_LOG_MAX_RESULT_CHARS = 300
 DAILY_LOG_MAX_ITEM_CHARS = 64
 DAILY_LOG_MAX_EVIDENCE_CHARS = 200
+TASK_STATUSES = ("todo", "doing", "review", "blocked", "done")
+TASK_MAX_ID_CHARS = 64
+TASK_MAX_REASON_CHARS = 300
+TASK_MAX_REPORT_CHARS = 300
 # Files that many changes touch by design: an overlap on them is a one-line merge, not a warning.
 SHARED_BY_DESIGN_FILES = ("CHANGELOG.md", "docs/BACKLOG.md", "docs/README.md", "Cargo.lock")
 CLAIM_KINDS = ("design", "q", "phase", "item")
@@ -373,7 +378,11 @@ def resolve_self_short(args=None):
     """
     raw = None
     if args is not None:
-        raw = getattr(args, "sub_agent_id", None) or getattr(args, "agent_id", None)
+        raw = (
+            getattr(args, "task_agent_id", None)
+            or getattr(args, "sub_agent_id", None)
+            or getattr(args, "agent_id", None)
+        )
     if not raw:
         raw = os.environ.get(AGENT_ID_ENV)
     norm = normalize_agent_short(raw)
@@ -1608,6 +1617,320 @@ def cmd_log(args):
     return 0
 
 
+# ---------------------------------------------------------------------------
+# Hub v2 structured tasks (HB3, design 0087 D5): single-writer plan & progress JSON.
+# ---------------------------------------------------------------------------
+
+
+def task_plan_candidates(hub_dir, agent_short):
+    tasks_dir = os.path.join(hub_dir, "tasks")
+    return [
+        os.path.join(tasks_dir, f"plan_{agent_short}.json"),
+        os.path.join(tasks_dir, f"plan_agent-{agent_short}.json"),
+    ]
+
+
+def task_progress_path(hub_dir, agent_short):
+    return os.path.join(hub_dir, "tasks", f"progress_{agent_short}.json")
+
+
+def read_task_plan(hub_dir, agent_short):
+    """Reads `tasks/plan_<agent>.json` (or `plan_agent-<agent>.json`). Returns `(plan_dict, path)` or `(None, None)`."""
+    for path in task_plan_candidates(hub_dir, agent_short):
+        data = safe_read_json(path)
+        if isinstance(data, dict) and isinstance(data.get("items"), list):
+            return data, path
+    return None, None
+
+
+def read_task_progress(hub_dir, agent_short):
+    """Reads `tasks/progress_<agent>.json` (or `progress_agent-<agent>.json`). Returns dict with `items` map."""
+    tasks_dir = os.path.join(hub_dir, "tasks")
+    for path in (
+        task_progress_path(hub_dir, agent_short),
+        os.path.join(tasks_dir, f"progress_agent-{agent_short}.json"),
+    ):
+        data = safe_read_json(path)
+        if isinstance(data, dict) and isinstance(data.get("items"), dict):
+            return data
+    return {"items": {}}
+
+
+def _default_task_entry():
+    return {
+        "status": "todo",
+        "pr": 0,
+        "sha": "",
+        "run": 0,
+        "report": "",
+        "waiting_on": "",
+        "reason": "",
+        "updated_utc": "",
+    }
+
+
+def _validate_task_id(raw_id):
+    item_id = (raw_id or "").strip()
+    if not item_id or len(item_id) > TASK_MAX_ID_CHARS:
+        return None, f"task id must be 1..{TASK_MAX_ID_CHARS} characters"
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", item_id):
+        return None, f"invalid task id {raw_id!r} (use letters, digits, '.', '_', '-')"
+    return item_id, None
+
+
+def _validate_positive_int_flag(label, raw_val):
+    text = str(raw_val).strip()
+    if label == "pr":
+        text = text.lstrip("#")
+    if not text.isdigit() or int(text) < 1:
+        return None, f"--{label} must be a positive integer, got {raw_val!r}"
+    return int(text), None
+
+
+def _validate_sha_flag(raw_sha):
+    sha = (raw_sha or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{7,40}", sha):
+        return None, f"--sha must be 7..40 hex characters, got {raw_sha!r}"
+    return sha, None
+
+
+def _validate_report_path(raw_report):
+    text = (raw_report or "").strip().replace("\\", "/")
+    while text.startswith("./"):
+        text = text[2:]
+    if (
+        not text
+        or text.startswith("/")
+        or ".." in text.split("/")
+        or (len(text) > 1 and text[1] == ":")
+        or len(text) > TASK_MAX_REPORT_CHARS
+        or any(ord(c) < 32 or ord(c) == 127 or c in "\u2028\u2029\x85" for c in text)
+    ):
+        return None, f"--report must be a hub-relative path without '..' or control characters, got {raw_report!r}"
+    return text, None
+
+
+def _format_task_details(entry):
+    parts = []
+    if entry.get("pr"):
+        parts.append(f"pr=#{entry['pr']}")
+    if entry.get("sha"):
+        parts.append(f"sha={entry['sha']}")
+    if entry.get("run"):
+        parts.append(f"run={entry['run']}")
+    if entry.get("report"):
+        parts.append(f"report={entry['report']}")
+    if entry.get("waiting_on"):
+        parts.append(f"waiting_on=agent-{entry['waiting_on']}")
+    if entry.get("reason"):
+        parts.append(f"reason={entry['reason']}")
+    return ", ".join(parts) if parts else "-"
+
+
+def _write_task_progress(hub_dir, self_short, progress):
+    path = task_progress_path(hub_dir, self_short)
+    atomic_write(path, json.dumps(progress, indent=2, ensure_ascii=False) + "\n", self_short)
+    return path
+
+
+def cmd_task(args):
+    """HB3: Manage structured single-writer `tasks/progress_<agent>.json` and join with `tasks/plan_<agent>.json`."""
+    action = getattr(args, "task_cmd", None)
+    if action == "list":
+        hub_dir = discover_hub_dir(args.hub_dir)
+        if hub_dir is None:
+            print("[TASK] No hub found.")
+            return 1
+        target_raw = getattr(args, "agent", None)
+        target_short = normalize_agent_short(target_raw) if target_raw else resolve_self_short(args)
+        if not target_short:
+            print(f"[TASK ERROR] invalid --agent {target_raw!r}", file=sys.stderr)
+            return 2
+        plan, _plan_path = read_task_plan(hub_dir, target_short)
+        progress = read_task_progress(hub_dir, target_short)
+        prog_items = progress.get("items") if isinstance(progress.get("items"), dict) else {}
+
+        if plan is not None:
+            run_name = plan.get("run", "-")
+            until_utc = plan.get("until_utc", "-")
+            print(f"Task list for agent-{target_short} (run: {run_name}, until: {until_utc}):")
+            raw_plan_items = [it for it in plan.get("items", []) if isinstance(it, dict) and it.get("id")]
+            raw_plan_items.sort(key=lambda it: (int(it.get("order", 0)), str(it.get("id", ""))))
+        else:
+            print(f"Task list for agent-{target_short} (no plan file found):")
+            raw_plan_items = []
+
+        planned_ids = set()
+        counts = {s: 0 for s in TASK_STATUSES}
+        for p_item in raw_plan_items:
+            item_id = str(p_item["id"])
+            planned_ids.add(item_id)
+            entry = dict(_default_task_entry())
+            if isinstance(prog_items.get(item_id), dict):
+                entry.update(prog_items[item_id])
+            status = entry.get("status", "todo")
+            if status in counts:
+                counts[status] += 1
+            title = str(p_item.get("title", "")).strip()
+            details = _format_task_details(entry)
+            print(f"  {item_id} | {status} | {details} | {title}")
+
+        extra_ids = sorted(k for k in prog_items.keys() if k not in planned_ids)
+        for item_id in extra_ids:
+            entry = dict(_default_task_entry())
+            if isinstance(prog_items.get(item_id), dict):
+                entry.update(prog_items[item_id])
+            status = entry.get("status", "todo")
+            details = _format_task_details(entry)
+            print(f"  {item_id} | {status} | [NOT IN PLAN] {details}")
+
+        total_planned = len(raw_plan_items)
+        print(
+            f"Summary: {counts['done']}/{total_planned} done "
+            f"(doing={counts['doing']}, review={counts['review']}, blocked={counts['blocked']}, "
+            f"todo={counts['todo']}; not_in_plan={len(extra_ids)})"
+        )
+        return 0
+
+    raw_self = (
+        getattr(args, "task_agent_id", None)
+        or getattr(args, "sub_agent_id", None)
+        or getattr(args, "agent_id", None)
+        or os.environ.get(AGENT_ID_ENV)
+    )
+    self_short = resolve_self_short(args)
+    if is_refused_send_identity(raw_self, self_short):
+        print("[TASK ERROR] refusing to write progress as reserved identity 'owner'.", file=sys.stderr)
+        return 2
+
+    item_id, err = _validate_task_id(getattr(args, "item_id", None))
+    if err:
+        print(f"[TASK ERROR] {err}", file=sys.stderr)
+        return 2
+
+    now_iso = utc_now_iso()
+    if action == "start":
+        hub_dir = find_hub_dir(args.hub_dir)
+        progress = read_task_progress(hub_dir, self_short)
+        items = dict(progress.get("items") or {})
+        entry = dict(_default_task_entry())
+        if isinstance(items.get(item_id), dict):
+            entry.update(items[item_id])
+        entry["status"] = "doing"
+        entry["waiting_on"] = ""
+        entry["reason"] = ""
+        entry["updated_utc"] = now_iso
+        items[item_id] = entry
+        progress["items"] = items
+        _write_task_progress(hub_dir, self_short, progress)
+        print(f"[OK] Task {item_id} -> doing (agent-{self_short})")
+        return 0
+
+    if action == "review":
+        pr_num, err = _validate_positive_int_flag("pr", args.pr)
+        if err:
+            print(f"[TASK ERROR] {err}", file=sys.stderr)
+            return 2
+        sha_val, err = _validate_sha_flag(args.sha)
+        if err:
+            print(f"[TASK ERROR] {err}", file=sys.stderr)
+            return 2
+        waiting_short, peer_err = validate_send_peer(args.waiting_on, None)
+        if peer_err:
+            print(peer_err.replace("[SEND ERROR]", "[TASK ERROR]"), file=sys.stderr)
+            return 2
+        hub_dir = find_hub_dir(args.hub_dir)
+        progress = read_task_progress(hub_dir, self_short)
+        items = dict(progress.get("items") or {})
+        entry = dict(_default_task_entry())
+        if isinstance(items.get(item_id), dict):
+            entry.update(items[item_id])
+        entry["status"] = "review"
+        entry["pr"] = pr_num
+        entry["sha"] = sha_val
+        entry["waiting_on"] = waiting_short
+        entry["reason"] = ""
+        entry["updated_utc"] = now_iso
+        items[item_id] = entry
+        progress["items"] = items
+        _write_task_progress(hub_dir, self_short, progress)
+        print(
+            f"[OK] Task {item_id} -> review (pr=#{pr_num}, sha={sha_val}, waiting_on=agent-{waiting_short})"
+        )
+        return 0
+
+    if action == "block":
+        reason = (args.reason or "").strip()
+        err = _validate_log_field("reason", reason, TASK_MAX_REASON_CHARS)
+        if err:
+            print(f"[TASK ERROR] {err}", file=sys.stderr)
+            return 2
+        hub_dir = find_hub_dir(args.hub_dir)
+        progress = read_task_progress(hub_dir, self_short)
+        items = dict(progress.get("items") or {})
+        entry = dict(_default_task_entry())
+        if isinstance(items.get(item_id), dict):
+            entry.update(items[item_id])
+        entry["status"] = "blocked"
+        entry["reason"] = reason
+        entry["updated_utc"] = now_iso
+        items[item_id] = entry
+        progress["items"] = items
+        _write_task_progress(hub_dir, self_short, progress)
+        print(f"[OK] Task {item_id} -> blocked ({reason})")
+        return 0
+
+    if action == "done":
+        pr_num = 0
+        sha_val = ""
+        run_num = 0
+        report_path = ""
+        if args.pr is not None:
+            pr_num, err = _validate_positive_int_flag("pr", args.pr)
+            if err:
+                print(f"[TASK ERROR] {err}", file=sys.stderr)
+                return 2
+        if args.sha is not None:
+            sha_val, err = _validate_sha_flag(args.sha)
+            if err:
+                print(f"[TASK ERROR] {err}", file=sys.stderr)
+                return 2
+        if args.run is not None:
+            run_num, err = _validate_positive_int_flag("run", args.run)
+            if err:
+                print(f"[TASK ERROR] {err}", file=sys.stderr)
+                return 2
+        if args.report is not None:
+            report_path, err = _validate_report_path(args.report)
+            if err:
+                print(f"[TASK ERROR] {err}", file=sys.stderr)
+                return 2
+        if not (pr_num or sha_val or run_num or report_path):
+            print(
+                "[TASK ERROR] `task done` requires at least one evidence field: --pr, --sha, --run, or --report.",
+                file=sys.stderr,
+            )
+            return 2
+        hub_dir = find_hub_dir(args.hub_dir)
+        progress = read_task_progress(hub_dir, self_short)
+        items = dict(progress.get("items") or {})
+        entry = _default_task_entry()
+        entry["status"] = "done"
+        entry["pr"] = pr_num
+        entry["sha"] = sha_val
+        entry["run"] = run_num
+        entry["report"] = report_path
+        entry["updated_utc"] = now_iso
+        items[item_id] = entry
+        progress["items"] = items
+        _write_task_progress(hub_dir, self_short, progress)
+        print(f"[OK] Task {item_id} -> done ({_format_task_details(entry)})")
+        return 0
+
+    print("[TASK ERROR] unknown task subcommand.", file=sys.stderr)
+    return 2
+
+
 def _sanitize_mailbox_slug(raw, field):
     text = (raw or "").strip()
     if (
@@ -2246,6 +2569,57 @@ def main():
     p_log.add_argument("--result", required=True, help="Short result text (max 300 chars; details go to test_runs/)")
     p_log.add_argument("--evidence", default=None, help="Evidence path, run id, sha, or URL")
     p_log.set_defaults(func=cmd_log)
+
+    p_task = sub.add_parser(
+        "task",
+        help="Manage structured tasks in tasks/progress_<agent>.json and join with tasks/plan_<agent>.json (HB3)",
+    )
+    add_identity_args(p_task)
+    task_sub = p_task.add_subparsers(dest="task_cmd", required=True)
+
+    def add_task_agent_arg(subp):
+        subp.add_argument(
+            "--agent-id",
+            dest="task_agent_id",
+            default=None,
+            help="Agent identifier (e.g. win-2 or agent-win-2); defaults to $OXIDESWARM_AGENT_ID",
+        )
+
+    p_task_start = task_sub.add_parser("start", help="Mark a task as doing in your progress JSON")
+    add_task_agent_arg(p_task_start)
+    p_task_start.add_argument("item_id", help="Task item id (e.g. WD10)")
+    p_task_start.set_defaults(func=cmd_task)
+
+    p_task_review = task_sub.add_parser("review", help="Mark a task as waiting for review with PR, SHA, and reviewer")
+    add_task_agent_arg(p_task_review)
+    p_task_review.add_argument("item_id", help="Task item id (e.g. WD10)")
+    p_task_review.add_argument("--pr", required=True, help="Pull request number")
+    p_task_review.add_argument("--sha", required=True, help="Head commit SHA (7..40 hex chars)")
+    p_task_review.add_argument("--waiting-on", required=True, help="Reviewer agent id (e.g. mac-ag, win, win-2)")
+    p_task_review.set_defaults(func=cmd_task)
+
+    p_task_block = task_sub.add_parser("block", help="Mark a task as blocked with a short reason")
+    add_task_agent_arg(p_task_block)
+    p_task_block.add_argument("item_id", help="Task item id (e.g. WD11)")
+    p_task_block.add_argument("--reason", required=True, help="Single-line blocker reason (max 300 chars)")
+    p_task_block.set_defaults(func=cmd_task)
+
+    p_task_done = task_sub.add_parser(
+        "done",
+        help="Mark a task as done (requires at least one evidence flag: --pr, --sha, --run, or --report)",
+    )
+    add_task_agent_arg(p_task_done)
+    p_task_done.add_argument("item_id", help="Task item id (e.g. WD10)")
+    p_task_done.add_argument("--pr", default=None, help="Merged pull request number")
+    p_task_done.add_argument("--sha", default=None, help="Commit SHA on master (7..40 hex chars)")
+    p_task_done.add_argument("--run", default=None, help="GitHub Actions workflow run id")
+    p_task_done.add_argument("--report", default=None, help="Hub-relative report path (e.g. test_runs/...)")
+    p_task_done.set_defaults(func=cmd_task)
+
+    p_task_list = task_sub.add_parser("list", help="Join plan and progress JSON for an agent (flags unplanned items)")
+    add_task_agent_arg(p_task_list)
+    p_task_list.add_argument("--agent", default=None, help="Target agent id to inspect (defaults to self)")
+    p_task_list.set_defaults(func=cmd_task)
 
     p_inbox = sub.add_parser("inbox", help="Read or archive messages in mailbox/to_<self>/")
     add_identity_args(p_inbox)
