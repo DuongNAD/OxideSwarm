@@ -809,8 +809,8 @@ async fn run_master_inner(
     if enable_p2p {
         if let Some(ref tf) = p2p_ticket_file {
             tokio::time::sleep(Duration::from_millis(50)).await;
-            if let Ok(ticket) = tokio::fs::read_to_string(tf).await {
-                println!("P2P Connection Ticket: {}", ticket.trim());
+            if let Ok(ticket) = crate::secret_cmd::read_p2p_ticket_file(std::path::Path::new(tf)) {
+                println!("P2P Connection Ticket: {ticket}");
             }
         }
     }
