@@ -66,7 +66,7 @@ python scripts/agent_bridge.py inbox
 python scripts/agent_bridge.py inbox --ack all
 ```
 
-After writing the mailbox file, `send` checks the newer `updated_at_utc` across `nodes/<peer>_state.json` (watcher heartbeat) and `nodes/<peer>_activity.json` (agent activity): it reports `[INFO]` when either is fresh (noting when the watcher heartbeat is stale or absent so there is no wake-up hook), and prints `[WARN]` only when neither file exists or both are older than 5 minutes.
+After writing the mailbox file, `send` checks the newer `updated_at_utc` across `nodes/<peer>_state.json` (watcher heartbeat) and `nodes/<peer>_activity.json` (agent activity): it reports `[INFO]` when either is fresh (noting when the watcher heartbeat is stale or absent so there is no wake-up hook), and prints `[WARN]` only when neither file exists or both are older than 5 minutes. `send` refuses `--agent-id owner` / `--agent-id agent-owner` (and `OXIDESWARM_AGENT_ID=owner|agent-owner`), and `inbox`, `peek`, and `watch` mark any message whose sender is not one of the known agent IDs (`agent-mac-ag`, `agent-win`, `agent-win-2`, `coordinator`) as `UNVERIFIED SENDER` (pass `--agent-id agent-mac-ag` or set `OXIDESWARM_AGENT_ID=agent-mac-ag` on macOS so messages do not fall back to default `agent-mac`).
 
 ### 4. Get told when the peer writes
 
