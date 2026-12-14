@@ -23,9 +23,12 @@ import hashlib
 import ipaddress
 import json
 import logging
+import math
 import os
 import platform
+import secrets
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -115,7 +118,13 @@ def collect_descendants(root_pid: int) -> list:
                             queue.append(child)
                 return descendants
             else:
-                res = subprocess.run(["ps", "-axo", "pid,ppid"], capture_output=True, text=True, check=False)
+                res = subprocess.run(
+                    ["ps", "-axo", "pid,ppid"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=5,
+                )
                 parent_map = {}
                 for line in res.stdout.strip().splitlines():
                     parts = line.split()
@@ -149,7 +158,7 @@ def kill_process_tree(proc) -> None:
     escaped = collect_descendants(pid) if pid else []
     try:
         if platform.system().lower() == "windows":
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True)
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, timeout=5)
         else:
             os.killpg(pid, signal.SIGKILL)
     except Exception:
@@ -157,7 +166,7 @@ def kill_process_tree(proc) -> None:
     for desc_pid in escaped:
         try:
             if platform.system().lower() == "windows":
-                subprocess.run(["taskkill", "/F", "/PID", str(desc_pid)], capture_output=True)
+                subprocess.run(["taskkill", "/F", "/PID", str(desc_pid)], capture_output=True, timeout=5)
             else:
                 os.kill(desc_pid, signal.SIGKILL)
         except Exception:
@@ -169,6 +178,115 @@ def kill_process_tree(proc) -> None:
 
 
 MAX_CAPTURED_OUTPUT_BYTES = 1024 * 1024  # 1 MiB
+DEFAULT_COMMAND_TIMEOUT_MS = 15000
+MAX_COMMAND_TIMEOUT_MS = 24 * 60 * 60 * 1000  # 24 hours
+
+
+def _parse_command_timeout_ms(raw_timeout, default_ms: int = DEFAULT_COMMAND_TIMEOUT_MS) -> int:
+    """Validate incoming command timeout_ms, rejecting booleans/non-finite values and capping at 24h."""
+    if (
+        isinstance(raw_timeout, bool)
+        or not isinstance(raw_timeout, (int, float))
+        or not math.isfinite(raw_timeout)
+        or raw_timeout <= 0
+    ):
+        return default_ms
+    return min(int(raw_timeout), MAX_COMMAND_TIMEOUT_MS)
+
+
+def _is_link_or_reparse(path: str) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    if os.name == "nt":
+        attrs = getattr(st, "st_file_attributes", 0)
+        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+        if attrs & reparse_flag:
+            return True
+        if getattr(st, "st_reparse_tag", 0):
+            return True
+    return False
+
+
+def _write_bytes_atomic(path: str, data: bytes) -> None:
+    """Atomically write binary asset bytes while refusing symlinks, junctions, directories, and FIFOs."""
+    if not isinstance(path, str) or not path.strip():
+        raise ValueError("output_path must be a non-empty string")
+    if path.endswith("/") or (os.name == "nt" and path.endswith("\\")):
+        raise ValueError(f"output_path must not end with a path separator: {path!r}")
+    dest = os.path.abspath(path)
+    parent = os.path.dirname(dest)
+    basename = os.path.basename(dest)
+    if not parent or not basename or basename in (".", ".."):
+        raise ValueError(f"invalid output_path: {path!r}")
+
+    # Refuse symlink / NTFS reparse point on nearest existing ancestor of parent
+    # (safe for macOS /var -> /private/var temporary directories).
+    probe = parent
+    while True:
+        try:
+            st = os.lstat(probe)
+        except FileNotFoundError:
+            next_probe = os.path.dirname(probe)
+            if next_probe == probe:
+                break
+            probe = next_probe
+            continue
+        if _is_link_or_reparse(probe):
+            raise ValueError(f"refusing symlink or reparse-point parent directory: {probe}")
+        if not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"output parent is not a directory: {probe}")
+        break
+
+    os.makedirs(parent, exist_ok=True)
+    if _is_link_or_reparse(parent):
+        raise ValueError(f"refusing symlink or reparse-point parent directory: {parent}")
+    parent_st = os.lstat(parent)
+    if not stat.S_ISDIR(parent_st.st_mode):
+        raise ValueError(f"output parent is not a directory: {parent}")
+
+    if _is_link_or_reparse(dest):
+        raise ValueError(f"refusing to overwrite symlink or reparse point: {dest}")
+    try:
+        dest_st = os.lstat(dest)
+    except FileNotFoundError:
+        dest_st = None
+    if dest_st is not None:
+        if stat.S_ISDIR(dest_st.st_mode):
+            raise ValueError(f"refusing to overwrite directory: {dest}")
+        if not stat.S_ISREG(dest_st.st_mode):
+            raise ValueError(f"refusing to overwrite non-regular file: {dest}")
+
+    tmp_path = os.path.join(parent, f".{basename}.tmp.{os.getpid()}.{secrets.token_hex(8)}")
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    fd = os.open(tmp_path, flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            fd = -1
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, dest)
+    except BaseException:
+        if fd != -1:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 SECRET_ENV_VARS = (
     "OXIDESWARM_SECRET",
@@ -576,7 +694,7 @@ class OxideAgentNode:
         sender = req.get("from")
         cmd_name = req.get("command")
         args = req.get("args") or {}
-        start_time = time.time()
+        start_mono = time.monotonic()
 
         logger.info(f"Executing command '{cmd_name}' from '{sender}' (corr_id={corr_id})")
 
@@ -625,7 +743,7 @@ class OxideAgentNode:
                     else:
                         cmd_str = str(args)
                     raw_timeout = req.get("timeout_ms")
-                    timeout_ms = raw_timeout if (isinstance(raw_timeout, (int, float)) and raw_timeout > 0) else 15000
+                    timeout_ms = _parse_command_timeout_ms(raw_timeout)
                     timeout_s = float(timeout_ms) / 1000.0
 
                     # 1. Environment sanitization
@@ -700,7 +818,7 @@ class OxideAgentNode:
             status = "timeout"
             exit_code = 124
             raw_t = req.get("timeout_ms") if isinstance(req, dict) else None
-            t_ms = int(raw_t) if isinstance(raw_t, (int, float)) and raw_t > 0 else 15000
+            t_ms = _parse_command_timeout_ms(raw_t)
             stderr = f"Command timed out after {t_ms} ms"
         except Exception as e:
             status = "failed"
@@ -709,7 +827,7 @@ class OxideAgentNode:
         finally:
             self.active_commands -= 1
 
-        duration_ms = int((time.time() - start_time) * 1000)
+        duration_ms = max(0, int((time.monotonic() - start_mono) * 1000))
         res = {
             "version": "1.0",
             "correlation_id": corr_id,
@@ -760,9 +878,16 @@ class OxideAgentNode:
         if calc_hash != claimed_hash.lower():
             raise PayloadRejected(f"SHA-256 mismatch: calculated {calc_hash}, expected {claimed_hash}")
 
-        seq = msg.get("sequence_number", 0) or 0
-        total = msg.get("total_chunks", 0) or 0
-        if not isinstance(seq, int) or not isinstance(total, int):
+        raw_seq = msg.get("sequence_number")
+        raw_total = msg.get("total_chunks")
+        seq = 0 if raw_seq is None else raw_seq
+        total = 0 if raw_total is None else raw_total
+        if (
+            isinstance(seq, bool)
+            or isinstance(total, bool)
+            or not isinstance(seq, int)
+            or not isinstance(total, int)
+        ):
             raise PayloadRejected("Invalid chunk metadata")
         effective_total = 1 if (total == 0 and seq == 0) else total
         if effective_total <= 0 or seq < 0 or seq >= effective_total or effective_total > MAX_CHUNKS_PER_TRANSFER:
@@ -1022,24 +1147,30 @@ class OxideAgentNode:
         import base64
         payload = response.get("payload") or {}
         b64_data = payload.get("asset_base64")
-        if not b64_data:
-            raise ValueError("Response payload does not contain 'asset_base64'")
+        if not isinstance(b64_data, str) or not b64_data:
+            raise ValueError("Response payload does not contain valid string 'asset_base64'")
 
-        asset_bytes = base64.b64decode(b64_data)
-        expected_sha256 = payload.get("asset_sha256")
-        if expected_sha256:
+        try:
+            asset_bytes = base64.b64decode(b64_data, validate=True)
+        except Exception as exc:
+            raise ValueError(f"Invalid base64 in 'asset_base64': {exc}") from exc
+
+        if "asset_sha256" in payload and payload["asset_sha256"] is not None:
+            expected_sha256 = payload["asset_sha256"]
+            if (
+                not isinstance(expected_sha256, str)
+                or len(expected_sha256) != 64
+                or not all(c in "0123456789abcdefABCDEF" for c in expected_sha256)
+            ):
+                raise ValueError("Response payload contains invalid 'asset_sha256'")
             actual_sha256 = hashlib.sha256(asset_bytes).hexdigest()
             if actual_sha256.lower() != expected_sha256.lower():
                 raise ValueError(
                     f"Asset SHA-256 verification failed: expected {expected_sha256}, got {actual_sha256}"
                 )
 
-        if output_path:
-            out_dir = os.path.dirname(os.path.abspath(output_path))
-            if out_dir:
-                os.makedirs(out_dir, exist_ok=True)
-            with open(output_path, "wb") as f:
-                f.write(asset_bytes)
+        if output_path is not None:
+            _write_bytes_atomic(output_path, asset_bytes)
             logger.info(f"Verified asset written to {output_path} ({len(asset_bytes)} bytes)")
 
         return asset_bytes
