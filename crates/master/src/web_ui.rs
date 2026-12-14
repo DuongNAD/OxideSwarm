@@ -2411,3 +2411,77 @@ mod tests {
         assert!(valid.is_ok(), "valid 32-char hex nonce must succeed");
     }
 }
+
+/// Fuzzing hooks for `fuzz/fuzz_targets/dashboard_json.rs` (`E4` / `MA4`).
+/// Compiled only when the `fuzzing` feature is enabled.
+#[cfg(feature = "fuzzing")]
+pub mod fuzzing {
+    use super::*;
+    use axum::http::{HeaderMap, HeaderName, HeaderValue, Method};
+
+    /// Parses a `POST /api/tasks` JSON payload, validates it into a `Task`, and runs `Task::validate`.
+    pub fn parse_submit_task_payload(bytes: &[u8]) -> Result<Task, String> {
+        let payload: SubmitTaskPayload =
+            serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        let task = payload.into_task()?;
+        task.validate()?;
+        Ok(task)
+    }
+
+    /// Parses a `POST /api/modes/run` JSON payload.
+    pub fn parse_run_mode_payload(bytes: &[u8]) -> Result<RunModePayload, String> {
+        serde_json::from_slice(bytes).map_err(|e| e.to_string())
+    }
+
+    /// Exercises `api_discovery_probe`'s nonce length + `hex_decode` parser.
+    pub fn parse_discovery_probe_nonce(nonce: &str) -> Option<[u8; 16]> {
+        if nonce.len() != rusty_grid_core::discovery::DISCOVERY_PROBE_NONCE_LEN * 2 {
+            return None;
+        }
+        let decoded = hex_decode(nonce)?;
+        decoded.try_into().ok()
+    }
+
+    /// Exercises the `/ws` WebSocket client text action parser.
+    pub fn parse_ws_client_action(text: &str) -> bool {
+        serde_json::from_str::<serde_json::Value>(text)
+            .ok()
+            .and_then(|val| {
+                val.get("action")
+                    .and_then(|a| a.as_str())
+                    .map(|a| a == "snapshot")
+            })
+            .unwrap_or(false)
+    }
+
+    /// Exercises member-management REST JSON DTOs and pairing/fingerprint validators.
+    pub fn parse_member_payloads(bytes: &[u8]) {
+        members::fuzzing::fuzz_member_parsers(bytes);
+    }
+
+    /// Exercises dashboard auth header/query extraction and RBAC route scope classification.
+    pub fn fuzz_auth_and_routes(
+        header_name: &str,
+        header_val: &str,
+        query: Option<&str>,
+        method_idx: u8,
+        path: &str,
+    ) {
+        let mut headers = HeaderMap::new();
+        if let (Ok(name), Ok(val)) = (
+            HeaderName::from_bytes(header_name.as_bytes()),
+            HeaderValue::from_str(header_val),
+        ) {
+            headers.insert(name, val);
+        }
+        let _ = crate::auth::extract_credential(&headers, query);
+        let method = match method_idx % 5 {
+            0 => Method::GET,
+            1 => Method::POST,
+            2 => Method::DELETE,
+            3 => Method::PUT,
+            _ => Method::OPTIONS,
+        };
+        let _ = crate::auth::route_required_scope(&method, path);
+    }
+}

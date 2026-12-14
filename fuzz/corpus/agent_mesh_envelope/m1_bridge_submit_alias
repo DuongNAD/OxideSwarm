@@ -1,0 +1,1 @@
+{"args":{"args":["hi"],"command":"echo","wait":true},"command":"grid_submit","id":"c2","msg_type":"route_command","node_id":"agent-a","to":"grid"}

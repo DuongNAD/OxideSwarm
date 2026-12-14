@@ -22,6 +22,8 @@ Mutation check: OX_SCRIPT_ROOT=/path/to/an/older/checkout python3 tests/test_lau
 Nothing here touches the real ~/.oxideswarm, needs a built binary, the network or root.
 """
 
+import ast
+import contextlib
 import fnmatch
 import glob
 import hashlib
@@ -91,10 +93,25 @@ exec %(real_ps)s "$@"
 """
 
 
+def free_ports(count):
+    """Allocate ``count`` pairwise-distinct loopback TCP ports simultaneously (TEST-118).
+
+    Holding every probe socket open until all ``count`` binds succeed prevents the kernel
+    from immediately recycling a just-closed ephemeral port back to the next call.
+    """
+    if count < 0:
+        raise ValueError(f"count must be non-negative, got {count}")
+    ports = []
+    with contextlib.ExitStack() as stack:
+        for _ in range(count):
+            s = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+            s.bind(("127.0.0.1", 0))
+            ports.append(s.getsockname()[1])
+    return tuple(ports)
+
+
 def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    return free_ports(1)[0]
 
 
 def pid_alive(pid):
@@ -350,7 +367,7 @@ class ShellLauncherTests(unittest.TestCase):
 
     def test_switch_role_master_flow_and_tracked_stop(self):
         script = self.copy_script("switch_role.sh")
-        cport, dport = free_port(), free_port()
+        cport, dport = free_ports(2)
         state = os.path.join(self.tmp, "state")
         env = dict(OXIDESWARM_HOME=state, OXIDESWARM_CLUSTER_PORT=str(cport), OXIDESWARM_DASHBOARD_PORT=str(dport))
 
@@ -403,8 +420,9 @@ class ShellLauncherTests(unittest.TestCase):
         # lasts 3 s, for the master and for the local worker.
         script = self.copy_script("switch_role.sh")
         state = os.path.join(self.tmp, "state")
-        env = self.exec_race_env(OXIDESWARM_HOME=state, OXIDESWARM_CLUSTER_PORT=str(free_port()),
-                                 OXIDESWARM_DASHBOARD_PORT=str(free_port()), FAKE_EXEC_DELAY="3")
+        cport, dport = free_ports(2)
+        env = self.exec_race_env(OXIDESWARM_HOME=state, OXIDESWARM_CLUSTER_PORT=str(cport),
+                                 OXIDESWARM_DASHBOARD_PORT=str(dport), FAKE_EXEC_DELAY="3")
         res = self.run_script(["bash", script, "master"], **env)
         self.assertEqual(res.returncode, 0, self.launcher_failure(res, state))
         self.assertIn("REGISTERED with Master", res.stdout, self.launcher_failure(res, state))
@@ -435,8 +453,9 @@ class ShellLauncherTests(unittest.TestCase):
         # now names another program (recycled) fails the start, and the launcher never signals it.
         script = self.copy_script("switch_role.sh")
         state = os.path.join(self.tmp, "state")
-        env = self.exec_race_env(OXIDESWARM_HOME=state, OXIDESWARM_CLUSTER_PORT=str(free_port()),
-                                 OXIDESWARM_DASHBOARD_PORT=str(free_port()), FAKE_PS_FOREIGN="1")
+        cport, dport = free_ports(2)
+        env = self.exec_race_env(OXIDESWARM_HOME=state, OXIDESWARM_CLUSTER_PORT=str(cport),
+                                 OXIDESWARM_DASHBOARD_PORT=str(dport), FAKE_PS_FOREIGN="1")
         res = self.run_script(["bash", script, "master", "--no-worker"], **env)
         self.assertEqual(res.returncode, 1, self.launcher_failure(res, state))
         self.assertIn("Master failed to start", res.stdout)
@@ -450,8 +469,9 @@ class ShellLauncherTests(unittest.TestCase):
     def test_switch_role_never_kills_unrelated_processes(self):
         script = self.copy_script("switch_role.sh")
         decoy = self._start_decoy()
+        cport, dport = free_ports(2)
         env = dict(OXIDESWARM_HOME=os.path.join(self.tmp, "state"),
-                   OXIDESWARM_CLUSTER_PORT=str(free_port()), OXIDESWARM_DASHBOARD_PORT=str(free_port()))
+                   OXIDESWARM_CLUSTER_PORT=str(cport), OXIDESWARM_DASHBOARD_PORT=str(dport))
         # switching roles and stopping both stop "whatever this launcher started"; the decoy is not that
         for args in (["master", "--no-worker"], ["worker", "192.0.2.10:8088"], ["stop"]):
             self.run_script(["bash", script] + args, **env)
@@ -460,7 +480,7 @@ class ShellLauncherTests(unittest.TestCase):
 
     def test_switch_role_master_options_p2p_and_lan_dashboard(self):
         script = self.copy_script("switch_role.sh")
-        cport, dport = free_port(), free_port()
+        cport, dport = free_ports(2)
         env = dict(OXIDESWARM_HOME=os.path.join(self.tmp, "state"),
                    OXIDESWARM_CLUSTER_PORT=str(cport), OXIDESWARM_DASHBOARD_PORT=str(dport))
         res = self.run_script(["bash", script, "master", "--p2p", "--dashboard-lan", "--no-worker"], **env)
@@ -5498,11 +5518,6 @@ public class Program {
         self.assertIn("Get-TrackedPid -Name $Name", body)
         self.assertNotRegex(text, r"(?i)taskkill(\.exe)?\s+/IM|Stop-Process\s+-Name")
 
-    def _free_port(self):
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.bind(("127.0.0.1", 0))
-            return s.getsockname()[1]
-
     def _alive(self, pid):
         out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], stdin=subprocess.DEVNULL,
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30).stdout
@@ -5531,10 +5546,11 @@ public class Program {
         fake_exe = os.path.join(tmp, "oxideswarm.exe")
         env = {k: v for k, v in os.environ.items()
                if k.upper() not in ("PSMODULEPATH", "OX_EXTRA_ARGS", "OXIDESWARM_SECRET", "OXIDESWARM_SECRET_FILE")}
+        cport, dport = free_ports(2)
         env.update(
             USERPROFILE=home, HOME=home, OXIDESWARM_HOME=state, TEMP=temp, TMP=temp,
             OXIDESWARM_BIN=fake_exe, FAKE_OX_MARKER_DIR=tmp,
-            OXIDESWARM_CLUSTER_PORT=str(self._free_port()), OXIDESWARM_DASHBOARD_PORT=str(self._free_port()),
+            OXIDESWARM_CLUSTER_PORT=str(cport), OXIDESWARM_DASHBOARD_PORT=str(dport),
         )
         pids = []
         try:
@@ -6549,6 +6565,136 @@ public class Program {
                 env=ps_env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
             )
             shutil.rmtree(tmp, ignore_errors=True)
+
+
+class Test118DistinctPortAllocationTests(unittest.TestCase):
+    """TEST-118: paired cluster/dashboard ports must never collide via sequential free_port()."""
+
+    def test_free_ports_holds_sockets_simultaneously_against_immediate_port_reuse(self):
+        # Simulates a kernel that immediately hands back a just-closed ephemeral port (the
+        # exact collision `50585 == 50585` observed in CI run 48093692064).
+        in_use = set()
+        opened = []
+
+        class RecyclingSocket:
+            def __init__(self, *args, **kwargs):
+                self.port = None
+                self.closed = False
+                opened.append(self)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                self.close()
+                return False
+
+            def bind(self, addr):
+                host, port = addr
+                assert host == "127.0.0.1" and port == 0
+                candidate = 50585
+                while candidate in in_use:
+                    candidate += 1
+                in_use.add(candidate)
+                self.port = candidate
+
+            def getsockname(self):
+                return ("127.0.0.1", self.port)
+
+            def close(self):
+                if not self.closed:
+                    self.closed = True
+                    if self.port is not None:
+                        in_use.discard(self.port)
+
+        orig_socket = socket.socket
+        socket.socket = RecyclingSocket
+        try:
+            ports = free_ports(2)
+            self.assertEqual(ports, (50585, 50586))
+            self.assertEqual(len(set(ports)), 2)
+            self.assertEqual(in_use, set(), "all probe sockets must be closed before returning")
+            self.assertTrue(all(s.closed for s in opened))
+
+            quad = free_ports(4)
+            self.assertEqual(quad, (50585, 50586, 50587, 50588))
+            self.assertEqual(in_use, set())
+        finally:
+            socket.socket = orig_socket
+
+    def test_free_ports_closes_already_bound_sockets_on_mid_allocation_error(self):
+        in_use = set()
+        call_num = 0
+
+        class FailingThirdSocket:
+            def __init__(self, *args, **kwargs):
+                self.port = None
+                self.closed = False
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                self.close()
+                return False
+
+            def bind(self, addr):
+                nonlocal call_num
+                call_num += 1
+                if call_num == 3:
+                    raise OSError("simulated ephemeral exhaustion")
+                port = 51000 + call_num
+                in_use.add(port)
+                self.port = port
+
+            def getsockname(self):
+                return ("127.0.0.1", self.port)
+
+            def close(self):
+                if not self.closed:
+                    self.closed = True
+                    if self.port is not None:
+                        in_use.discard(self.port)
+
+        orig_socket = socket.socket
+        socket.socket = FailingThirdSocket
+        try:
+            with self.assertRaises(OSError):
+                free_ports(3)
+            self.assertEqual(in_use, set(), "previously bound sockets must close if a later bind fails")
+        finally:
+            socket.socket = orig_socket
+
+    def test_free_ports_real_loopback_returns_distinct_rebindable_ports(self):
+        ports = free_ports(6)
+        self.assertEqual(len(ports), 6)
+        self.assertEqual(len(set(ports)), 6)
+        self.assertTrue(all(1 <= p <= 65535 for p in ports))
+        with contextlib.ExitStack() as stack:
+            for port in ports:
+                s = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+                s.bind(("127.0.0.1", port))
+
+    def test_no_test_method_calls_single_free_port_twice(self):
+        tree = ast.parse(read(os.path.abspath(__file__)), filename=__file__)
+        offenders = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.name.startswith("test_"):
+                single_calls = []
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.Call):
+                        fn = sub.func
+                        if isinstance(fn, ast.Name) and fn.id == "free_port":
+                            single_calls.append(sub.lineno)
+                        elif isinstance(fn, ast.Attribute) and fn.attr in ("free_port", "_free_port"):
+                            single_calls.append(sub.lineno)
+                if len(single_calls) > 1:
+                    offenders.append((node.name, single_calls))
+        self.assertEqual(
+            offenders,
+            [],
+            f"tests allocating multiple ports must use free_ports(n), not repeated free_port(): {offenders}",
+        )
 
 
 if __name__ == "__main__":
