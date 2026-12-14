@@ -465,4 +465,49 @@ mod tests {
         }
         assert_eq!(CLOSED_COUNT.load(Ordering::SeqCst), 1);
     }
+
+    #[test]
+    fn test_window_object_dacl_helpers_reject_null_and_invalid_handles() {
+        let err_null_set = set_window_object_protected_dacl(std::ptr::null_mut(), &[])
+            .expect_err("null handle must be rejected by set_window_object_protected_dacl");
+        assert_eq!(err_null_set.kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            err_null_set
+                .to_string()
+                .contains("null window object handle"),
+            "unexpected error: {err_null_set}"
+        );
+
+        let err_null_grant =
+            grant_sid_on_window_object(std::ptr::null_mut(), std::ptr::null_mut(), 0)
+                .expect_err("null handle must be rejected by grant_sid_on_window_object");
+        assert_eq!(err_null_grant.kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            err_null_grant
+                .to_string()
+                .contains("null window object handle"),
+            "unexpected error: {err_null_grant}"
+        );
+
+        // Unaligned handle value `2` can never alias a valid Win32 USER handle or a
+        // pseudo-handle (`GetCurrentProcess() == -1`, `GetCurrentThread() == -2`).
+        let invalid_handle = 2usize as HANDLE;
+        let user = OwnedSid::current_user().expect("current_user SID");
+        let entry = explicit_access(user.as_psid(), 0x0002_00C7, SET_ACCESS, NO_INHERITANCE);
+        let err_bad_set = set_window_object_protected_dacl(invalid_handle, &[entry])
+            .expect_err("invalid handle must fail SetSecurityInfo");
+        assert_eq!(
+            err_bad_set.raw_os_error(),
+            Some(6),
+            "expected ERROR_INVALID_HANDLE (6), got: {err_bad_set}"
+        );
+
+        let err_bad_grant = grant_sid_on_window_object(invalid_handle, user.as_psid(), 0x0002_00C7)
+            .expect_err("invalid handle must fail GetSecurityInfo");
+        assert_eq!(
+            err_bad_grant.raw_os_error(),
+            Some(6),
+            "expected ERROR_INVALID_HANDLE (6), got: {err_bad_grant}"
+        );
+    }
 }

@@ -341,6 +341,17 @@ pub(in crate::isolation) fn resolve_program(
     working_dir: &Path,
     sandbox_dir: &Path,
 ) -> Result<Option<String>, String> {
+    if program.contains('\0') {
+        return Err(format!("program path '{program}' contains a NUL byte"));
+    }
+    if program == ".." {
+        return Err(format!(
+            "program path '{program}' escapes the task sandbox ('..' traversal is not allowed)"
+        ));
+    }
+    if program.is_empty() || program == "." {
+        return Ok(None);
+    }
     let norm_file = |found: &Path| -> String {
         let abs = std::path::absolute(found).unwrap_or_else(|_| found.to_path_buf());
         if !is_reparse_point(&abs) {
@@ -367,6 +378,9 @@ pub(in crate::isolation) fn resolve_program(
     let has_sep = program.contains('/') || program.contains('\\') || program.contains(':');
     if has_sep {
         if p.is_absolute() {
+            if program.ends_with('/') || program.ends_with('\\') {
+                return Ok(None);
+            }
             return Ok(check_with_exts(p));
         }
         if program.starts_with("/bin/") || program.starts_with("/usr/bin/") {
@@ -376,6 +390,10 @@ pub(in crate::isolation) fn resolve_program(
                         "program path '{program}' escapes the task sandbox ('..' traversal is not allowed)"
                     ));
                 }
+            }
+            let last_seg = program.rsplit(['/', '\\']).next().unwrap_or("");
+            if last_seg.is_empty() || last_seg == "." {
+                return Ok(None);
             }
             if let Some(found) = check_with_exts(p) {
                 return Ok(Some(found));
@@ -414,4 +432,311 @@ pub(in crate::isolation) fn resolve_program(
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_strip_verbatim_prefix_and_lexically_resolve_dots_boundaries() {
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share\dir")),
+            PathBuf::from(r"\\server\share\dir")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\C:\Windows\System32")),
+            PathBuf::from(r"C:\Windows\System32")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"C:\plain\path")),
+            PathBuf::from(r"C:\plain\path")
+        );
+
+        assert_eq!(
+            lexically_resolve_dots(Path::new(r"C:\a\b\..\c\.")),
+            PathBuf::from(r"C:\a\c")
+        );
+        assert_eq!(
+            lexically_resolve_dots(Path::new(r"C:\..\..\Windows\System32")),
+            PathBuf::from(r"C:\Windows\System32"),
+            "ParentDir must never pop past RootDir or Prefix"
+        );
+
+        assert!(components_ci_eq(
+            Path::new(r"C:\Users\Alpha\Sandbox"),
+            Path::new(r"c:\users\ALPHA\sandbox")
+        ));
+        assert!(!components_ci_eq(
+            Path::new(r"C:\Users\Alpha"),
+            Path::new(r"C:\Users\Alpha\Extra")
+        ));
+        assert!(!components_ci_eq(
+            Path::new(r"C:\Users\Alpha"),
+            Path::new(r"C:\Users\Beta")
+        ));
+    }
+
+    #[test]
+    fn test_path_starts_with_ci_and_worker_profile_prefix_boundaries() {
+        assert!(!path_starts_with_ci(Path::new(""), Path::new(r"C:\sb")));
+        assert!(!path_starts_with_ci(Path::new(r"C:\sb\a"), Path::new("")));
+        assert!(!path_starts_with_ci(Path::new(""), Path::new("")));
+        assert!(
+            !path_starts_with_ci(Path::new(r"C:\sb_other\file"), Path::new(r"C:\sb")),
+            "sibling prefix C:\\sb_other must not match C:\\sb"
+        );
+        assert!(path_starts_with_ci(
+            Path::new(r"C:\SB\Sub\File"),
+            Path::new(r"c:\sb")
+        ));
+
+        let p_upper = worker_profile_prefix(Path::new(r"C:\NonExistent\Oxide\SandboxBase"));
+        let p_lower = worker_profile_prefix(Path::new(r"c:\nonexistent\oxide\sandboxbase"));
+        let p_other = worker_profile_prefix(Path::new(r"C:\NonExistent\Oxide\OtherBase"));
+        assert_eq!(
+            p_upper, p_lower,
+            "worker_profile_prefix must be case-insensitive"
+        );
+        assert_ne!(
+            p_upper, p_other,
+            "distinct sandbox bases must produce distinct profile prefixes"
+        );
+        let hex = p_upper
+            .strip_prefix("oxideswarm.task.")
+            .expect("prefix format");
+        assert_eq!(hex.len(), 8);
+        assert!(hex.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn test_is_reparse_point_distinguishes_missing_regular_and_junction() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let missing = tmp.path().join("does_not_exist");
+        let regular_dir = tmp.path().join("regular_dir");
+        let regular_file = regular_dir.join("file.txt");
+        let junction = tmp.path().join("dir_junction");
+        std::fs::create_dir(&regular_dir).expect("mkdir");
+        std::fs::write(&regular_file, b"hello").expect("write");
+
+        assert!(!is_reparse_point(&missing));
+        assert!(!is_reparse_point(&regular_dir));
+        assert!(!is_reparse_point(&regular_file));
+
+        let sys_root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let out = std::process::Command::new(sys_root.join("System32").join("cmd.exe"))
+            .args([
+                OsStr::new("/C"),
+                OsStr::new("mklink"),
+                OsStr::new("/J"),
+                junction.as_os_str(),
+                regular_dir.as_os_str(),
+            ])
+            .output()
+            .expect("spawn mklink /J");
+        assert!(out.status.success(), "mklink /J failed: {}", out.status);
+
+        let detected = is_reparse_point(&junction);
+        let _ = std::fs::remove_dir(&junction);
+        assert!(detected, "NTFS junction must be flagged as a reparse point");
+    }
+
+    #[test]
+    fn test_resolve_program_rejects_empty_dot_nul_and_trailing_slash_bug59() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sandbox = tmp.path().join("sandbox");
+        let tools = tmp.path().join("tools");
+        std::fs::create_dir_all(&sandbox).expect("mkdir sandbox");
+        std::fs::create_dir_all(&tools).expect("mkdir tools");
+
+        // Plant `tools\.cmd`, sibling `tools.cmd`, `tools\bin.cmd`, `tools\..cmd`, and
+        // `tools\...cmd`. None of these may be resolved by empty, dot, or trailing-slash names.
+        std::fs::write(tools.join(".cmd"), b"@echo empty\r\n").expect("write");
+        std::fs::write(tmp.path().join("tools.cmd"), b"@echo sibling\r\n").expect("write");
+        std::fs::write(tools.join("bin.cmd"), b"@echo bin\r\n").expect("write");
+        std::fs::write(tools.join("..cmd"), b"@echo dot\r\n").expect("write");
+        std::fs::write(tools.join("...cmd"), b"@echo dotdot\r\n").expect("write");
+
+        let search_path = tools.to_string_lossy().into_owned();
+        let abs_dir_trailing = format!("{}\\", tools.display());
+
+        assert_eq!(
+            resolve_program("", &search_path, &sandbox, &sandbox),
+            Ok(None),
+            "empty program must never resolve tools\\.cmd or sibling tools.cmd"
+        );
+        assert_eq!(
+            resolve_program(&abs_dir_trailing, &search_path, &sandbox, &sandbox),
+            Ok(None),
+            "absolute directory path with trailing slash must never resolve tools\\.cmd"
+        );
+        assert_eq!(
+            resolve_program(".", &search_path, &sandbox, &sandbox),
+            Ok(None),
+            "bare '.' must not resolve '..cmd' inside PATH directory"
+        );
+        assert_eq!(
+            resolve_program("/bin/", &search_path, &sandbox, &sandbox),
+            Ok(None),
+            "trailing-slash '/bin/' must not resolve 'bin.cmd' from PATH"
+        );
+        assert_eq!(
+            resolve_program("/bin/.", &search_path, &sandbox, &sandbox),
+            Ok(None),
+            "'/bin/.' must not resolve 'bin.cmd' from PATH"
+        );
+        assert_eq!(
+            resolve_program("/usr/bin/", &search_path, &sandbox, &sandbox),
+            Ok(None),
+            "trailing-slash '/usr/bin/' must not resolve 'bin.cmd' from PATH"
+        );
+
+        let err_dotdot = resolve_program("..", &search_path, &sandbox, &sandbox)
+            .expect_err("bare '..' must be rejected as path traversal");
+        assert!(err_dotdot.contains(".."), "unexpected error: {err_dotdot}");
+
+        let err_nul = resolve_program("bin\0.cmd", &search_path, &sandbox, &sandbox)
+            .expect_err("program containing NUL byte must be rejected");
+        assert!(err_nul.contains("NUL"), "unexpected error: {err_nul}");
+    }
+
+    #[test]
+    fn test_resolve_program_enforces_sandbox_and_search_path_rules() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sandbox = tmp.path().join("sandbox");
+        let sub = sandbox.join("sub");
+        let bad_dir = tmp.path().join("path_bad");
+        let good_dir = tmp.path().join("path_good");
+        let rel_path_dir = sandbox.join("rel_bin");
+        std::fs::create_dir_all(&sub).expect("mkdir sub");
+        std::fs::create_dir_all(bad_dir.join("mytool.cmd")).expect("mkdir dir named mytool.cmd");
+        std::fs::create_dir_all(&good_dir).expect("mkdir good_dir");
+        std::fs::create_dir_all(&rel_path_dir).expect("mkdir rel_bin");
+
+        // Outside-sandbox executable that relative escapes must never reach.
+        std::fs::write(tmp.path().join("outside.cmd"), b"@echo outside\r\n").expect("write");
+        // Fake .exe without MZ header and non-executable .txt must both be rejected.
+        std::fs::write(bad_dir.join("mytool.exe"), b"not-a-pe-file").expect("write fake exe");
+        std::fs::write(bad_dir.join("plain.txt"), b"not-exec").expect("write txt");
+        // Valid executables inside sandbox and PATH.
+        let good_tool = good_dir.join("mytool.cmd");
+        std::fs::write(&good_tool, b"@echo good\r\n").expect("write good tool");
+        let local_tool = sub.join("local_tool.cmd");
+        std::fs::write(&local_tool, b"@echo local\r\n").expect("write local tool");
+        let rel_tool = rel_path_dir.join("reltool.cmd");
+        std::fs::write(&rel_tool, b"@echo rel\r\n").expect("write rel tool");
+        let cwd_tool = sandbox.join("cwdtool.cmd");
+        std::fs::write(&cwd_tool, b"@echo cwd\r\n").expect("write cwd tool");
+
+        // 1. POSIX `/bin/` and `/usr/bin/` traversal must be rejected.
+        for bad in ["/bin/../outside.cmd", "/usr/bin/a/../../outside.cmd"] {
+            let err = resolve_program(bad, "", &sandbox, &sandbox)
+                .expect_err("POSIX prefix with '..' traversal must fail");
+            assert!(err.contains(".."), "unexpected error for {bad}: {err}");
+        }
+
+        // 2. Relative sandbox escapes and drive-relative paths must be rejected.
+        for bad in [
+            r"..\outside.cmd",
+            r"sub\..\..\outside.cmd",
+            r"C:relative.cmd",
+        ] {
+            assert!(
+                resolve_program(bad, "", &sandbox, &sandbox).is_err(),
+                "path '{bad}' must be rejected"
+            );
+        }
+
+        // 3. Absolute path resolution: valid (exact + ext probe) vs missing / invalid PE / .txt.
+        let found_abs = resolve_program(&good_tool.to_string_lossy(), "", &sandbox, &sandbox)
+            .expect("abs ok")
+            .expect("abs found");
+        assert!(!found_abs.starts_with(r"\\?\"));
+        assert!(components_ci_eq(
+            Path::new(&found_abs),
+            &normalize_win_path(&good_tool)
+        ));
+
+        let good_no_ext = good_dir.join("mytool");
+        let found_ext = resolve_program(&good_no_ext.to_string_lossy(), "", &sandbox, &sandbox)
+            .expect("abs ext probe ok")
+            .expect("abs ext probe found");
+        assert!(components_ci_eq(
+            Path::new(&found_ext),
+            &normalize_win_path(&good_tool)
+        ));
+
+        assert_eq!(
+            resolve_program(
+                &tmp.path().join("missing_tool.exe").to_string_lossy(),
+                "",
+                &sandbox,
+                &sandbox,
+            ),
+            Ok(None)
+        );
+        assert_eq!(
+            resolve_program(
+                &bad_dir.join("mytool.exe").to_string_lossy(),
+                "",
+                &sandbox,
+                &sandbox,
+            ),
+            Ok(None),
+            "PE candidate without MZ header must be rejected"
+        );
+        assert_eq!(
+            resolve_program(
+                &bad_dir.join("plain.txt").to_string_lossy(),
+                "",
+                &sandbox,
+                &sandbox,
+            ),
+            Ok(None),
+            "non-executable .txt file must be rejected"
+        );
+
+        // 4. Relative executable inside sandbox succeeds.
+        let found_rel = resolve_program(r"sub\local_tool", "", &sandbox, &sandbox)
+            .expect("relative inside sandbox ok")
+            .expect("relative inside sandbox found");
+        assert!(components_ci_eq(
+            Path::new(&found_rel),
+            &normalize_win_path(&local_tool)
+        ));
+
+        // 5. Bare search_path skips directories + invalid PE files, resolves relative entries and
+        //    empty entries against working_dir, and returns Ok(None) when absent.
+        let search_path = format!("{};{};rel_bin;", bad_dir.display(), good_dir.display());
+        let found_path = resolve_program("mytool", &search_path, &sandbox, &sandbox)
+            .expect("PATH search ok")
+            .expect("PATH search found");
+        assert!(components_ci_eq(
+            Path::new(&found_path),
+            &normalize_win_path(&good_tool)
+        ));
+
+        let found_rel_path = resolve_program("reltool", &search_path, &sandbox, &sandbox)
+            .expect("relative PATH entry ok")
+            .expect("relative PATH entry found");
+        assert!(components_ci_eq(
+            Path::new(&found_rel_path),
+            &normalize_win_path(&rel_tool)
+        ));
+
+        let found_empty_seg = resolve_program("cwdtool", &search_path, &sandbox, &sandbox)
+            .expect("empty PATH segment ok")
+            .expect("empty PATH segment found");
+        assert!(components_ci_eq(
+            Path::new(&found_empty_seg),
+            &normalize_win_path(&cwd_tool)
+        ));
+
+        assert_eq!(
+            resolve_program("definitely_missing_xyz", &search_path, &sandbox, &sandbox),
+            Ok(None)
+        );
+    }
 }
