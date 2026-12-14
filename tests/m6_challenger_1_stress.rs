@@ -940,15 +940,66 @@ async fn test_adversarial_rapid_concurrent_cancel_storm_30_tasks() {
     cluster.spawn_worker("cancel-w2", 4, 4096, false).await;
     assert!(cluster.wait_for_workers(2, Duration::from_secs(5)).await);
 
-    // Submit 30 tasks with varied durations
+    // Submit 30 tasks with varied durations. On Windows use native Win32 binaries (`cmd.exe`,
+    // `ping.exe`) instead of MSYS2 `sh.exe`/`sleep.exe`/`echo.exe` (`TEST-123`) so rapid
+    // Job Object cancellation during a storm never terminates an MSYS2 child mid-`dll_crt0_1`
+    // shared-memory init and wedges concurrent MSYS2 processes on the runner.
     let mut task_ids = Vec::with_capacity(30);
     for i in 0..30 {
         let task = if i % 3 == 0 {
-            make_echo_task(&format!("instant_{i}"))
+            #[cfg(windows)]
+            {
+                Task::new(
+                    TaskSpec::Command {
+                        program: "cmd.exe".into(),
+                        args: vec!["/C".into(), format!("echo instant_{i}")],
+                        env: HashMap::new(),
+                        working_dir: None,
+                        stdin: None,
+                    },
+                    TaskRequirements::generic(1, 30),
+                )
+            }
+            #[cfg(not(windows))]
+            {
+                make_echo_task(&format!("instant_{i}"))
+            }
         } else if i % 3 == 1 {
-            make_sleep_script_task(0.1)
+            #[cfg(windows)]
+            {
+                Task::new(
+                    TaskSpec::Command {
+                        program: "ping.exe".into(),
+                        args: vec!["-n".into(), "2".into(), "127.0.0.1".into()],
+                        env: HashMap::new(),
+                        working_dir: None,
+                        stdin: None,
+                    },
+                    TaskRequirements::generic(1, 30),
+                )
+            }
+            #[cfg(not(windows))]
+            {
+                make_sleep_script_task(0.1)
+            }
         } else {
-            make_sleep_script_task(0.5)
+            #[cfg(windows)]
+            {
+                Task::new(
+                    TaskSpec::Command {
+                        program: "ping.exe".into(),
+                        args: vec!["-n".into(), "3".into(), "127.0.0.1".into()],
+                        env: HashMap::new(),
+                        working_dir: None,
+                        stdin: None,
+                    },
+                    TaskRequirements::generic(1, 30),
+                )
+            }
+            #[cfg(not(windows))]
+            {
+                make_sleep_script_task(0.5)
+            }
         };
         let id = cluster.master.submit_task(task).await.unwrap();
         task_ids.push(id);
@@ -972,13 +1023,15 @@ async fn test_adversarial_rapid_concurrent_cancel_storm_30_tasks() {
     }
 
     // Wait for all cancellation directives to complete
-    join_all(cancel_handles).await;
+    tokio::time::timeout(SINGLE_TASK_TIMEOUT, join_all(cancel_handles))
+        .await
+        .expect("cancel storm directive tasks must finish within SINGLE_TASK_TIMEOUT");
 
     // Poll until all non-cancelled tasks finish (up to SINGLE_TASK_TIMEOUT under Windows CPU load)
     let storm_deadline = Instant::now() + SINGLE_TASK_TIMEOUT;
     while Instant::now() < storm_deadline {
         let stats = cluster.master.queue_stats().await.unwrap();
-        if stats.queued == 0 && stats.running == 0 {
+        if stats.queued == 0 && stats.scheduled == 0 && stats.running == 0 && stats.retrying == 0 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -1000,11 +1053,19 @@ async fn test_adversarial_rapid_concurrent_cancel_storm_30_tasks() {
 
         match info.state {
             TaskState::Completed => {
-                let res = cluster.master.wait_task(*task_id, None).await.unwrap();
+                let res = cluster
+                    .master
+                    .wait_task(*task_id, Some(SINGLE_TASK_TIMEOUT))
+                    .await
+                    .unwrap();
                 assert_eq!(res.exit_code, 0);
             }
             TaskState::Cancelled => {
-                let res = cluster.master.wait_task(*task_id, None).await.unwrap();
+                let res = cluster
+                    .master
+                    .wait_task(*task_id, Some(SINGLE_TASK_TIMEOUT))
+                    .await
+                    .unwrap();
                 assert_eq!(
                     res.exit_code, EXIT_CODE_CANCELLED,
                     "Cancelled task {i} must have exit code 130"
@@ -1058,7 +1119,11 @@ async fn test_adversarial_cancel_queued_tasks_zero_workers() {
     for id in &task_ids {
         let status = cluster.master.get_task_status(*id).await.unwrap();
         assert_eq!(status, TaskStatus::Cancelled);
-        let res = cluster.master.wait_task(*id, None).await.unwrap();
+        let res = cluster
+            .master
+            .wait_task(*id, Some(SINGLE_TASK_TIMEOUT))
+            .await
+            .unwrap();
         assert_eq!(res.exit_code, EXIT_CODE_CANCELLED);
     }
 

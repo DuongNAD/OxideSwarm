@@ -574,11 +574,14 @@ fn verify_tar_checksum(header: &[u8; 512]) -> Result<(), UpdateError> {
 
 fn parse_tar_size(field: &[u8]) -> Result<u64, UpdateError> {
     if !field.is_empty() && (field[0] & 0x80) != 0 {
-        // Base-256 big-endian tar extension
+        // Base-256 big-endian tar extension (bit 6 is the GNU sign bit; negative sizes are refused).
+        if (field[0] & 0x40) != 0 {
+            return Err(UpdateError::Verify("negative tar base-256 size".into()));
+        }
         let mut val = u64::from(field[0] & 0x7f);
         for &b in &field[1..] {
             val = val
-                .checked_shl(8)
+                .checked_mul(256)
                 .ok_or_else(|| UpdateError::Verify("tar base-256 size overflow".into()))?
                 | u64::from(b);
         }
@@ -709,6 +712,45 @@ mod tests {
             extract_verified_binary(&bad_tar, "bad.tar.gz", &out_dir, "oxideswarm").unwrap_err();
         assert_eq!(
             err.exit_code(),
+            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+        );
+    }
+
+    #[test]
+    fn parse_tar_size_rejects_base256_overflow_and_negative_bug55() {
+        // Valid base-256 sizes (256 bytes and exact u64::MAX) still decode accurately.
+        let b256 = [0x80u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x00];
+        assert_eq!(parse_tar_size(&b256).unwrap(), 256);
+        let max_u64 = [
+            0x80u8, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        ];
+        assert_eq!(parse_tar_size(&max_u64).unwrap(), u64::MAX);
+
+        // 2^64 + 16 previously wrapped silently to Ok(16) because u64::checked_shl(8)
+        // only validates the shift count (< 64) and discards overflowing high bits.
+        let wrap_to_16 = [0x80u8, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 16];
+        let err = parse_tar_size(&wrap_to_16).unwrap_err();
+        assert_eq!(
+            err.exit_code(),
+            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+        );
+
+        // Exact 2^64 must also fail closed.
+        let exact_overflow = [0x80u8, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(
+            parse_tar_size(&exact_overflow).unwrap_err().exit_code(),
+            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+        );
+
+        // Negative GNU base-256 size (sign bit 0x40 set, e.g. -1) must fail closed.
+        let negative_12 = [0xffu8; 12];
+        assert_eq!(
+            parse_tar_size(&negative_12).unwrap_err().exit_code(),
+            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+        );
+        let negative_short = [0xffu8; 4];
+        assert_eq!(
+            parse_tar_size(&negative_short).unwrap_err().exit_code(),
             crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
         );
     }

@@ -1,7 +1,7 @@
 # 0119: Master-driven rolling worker updates (UPD-2, protocol 11)
 
-Status: Draft (Design only; builds nothing; depends on UPD-1 in [PR #623](https://github.com/DuongNAD/OxideSwarm/pull/623) / [PR #624](https://github.com/DuongNAD/OxideSwarm/pull/624), protocol 11 train in [PR #386](https://github.com/DuongNAD/OxideSwarm/pull/386), and owner decisions Q109–Q114)
-Created: 2026-12-06    Updated: 2026-12-06
+Status: Draft (Design only; builds nothing; `UPD-1` [PR #623](https://github.com/DuongNAD/OxideSwarm/pull/623) / [PR #624](https://github.com/DuongNAD/OxideSwarm/pull/624) and protocol 11 [PR #386](https://github.com/DuongNAD/OxideSwarm/pull/386) merged; `Q109`–`Q111` decided on 2026-12-12, `Q112`–`Q114` remain open; Step 2 `UPD-2` is Out under `Q116`)
+Created: 2026-12-06    Updated: 2026-12-13
 
 ## Summary
 

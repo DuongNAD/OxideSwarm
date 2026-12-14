@@ -25,7 +25,7 @@
 ### How to stop or remove everything
 - Press `Ctrl+C` in the worker terminal at any time to disconnect and terminate any running task on your machine.
 - Tell the facilitator you want to stop; no reason is needed.
-- To clean up afterwards, delete the downloaded `oxideswarm` binary folder and only the temporary folder set as `OXIDESWARM_HOME` for the study (never delete an existing `~/.oxideswarm`), and ask the facilitator to revoke your temporary study key (`oxideswarm members revoke`).
+- To clean up afterwards, delete the installed `oxideswarm` binaries (`~/.local/bin/oxideswarm`, `rusty-grid`, `ox-mode` on macOS/Linux; `%LOCALAPPDATA%\OxideSwarm\bin` on Windows, or your unpacked archive folder) and only the temporary folder set as `OXIDESWARM_HOME` for the study (never delete an existing `~/.oxideswarm`). On Windows, if you ran with `--isolation fs`, run `windows/revoke-isolation-acls.ps1` before removing the study folder to clean up temporary read-only toolchain ACL grants. Ask the facilitator to revoke your temporary study key (`oxideswarm members revoke`).
 
 ---
 
@@ -50,4 +50,4 @@
 ### Cách dừng hoặc xóa sạch sau khi thử nghiệm
 - Nhấn `Ctrl+C` trong cửa sổ terminal đang chạy worker bất cứ lúc nào để ngắt kết nối và dừng mọi tác vụ đang chạy trên máy.
 - Báo cho người hướng dẫn nếu bạn muốn dừng giữa chừng; không cần giải thích lý do.
-- Để dọn sạch sau buổi thử nghiệm, chỉ xóa thư mục chứa tệp thực thi `oxideswarm` và thư mục tạm đã đặt làm `OXIDESWARM_HOME` cho buổi thử (không bao giờ xóa `~/.oxideswarm` đang có sẵn), đồng thời nhắc người hướng dẫn thu hồi khóa tạm của máy bạn (`oxideswarm members revoke`).
+- Để dọn sạch sau buổi thử nghiệm, xóa tệp thực thi `oxideswarm` đã cài (`~/.local/bin/oxideswarm`, `rusty-grid`, `ox-mode` trên macOS/Linux; `%LOCALAPPDATA%\OxideSwarm\bin` trên Windows, hoặc thư mục bạn đã giải nén) và chỉ xóa thư mục tạm đã đặt làm `OXIDESWARM_HOME` cho buổi thử (không bao giờ xóa `~/.oxideswarm` đang có sẵn). Trên Windows, nếu bạn chạy với `--isolation fs`, hãy chạy `windows/revoke-isolation-acls.ps1` trước khi xóa thư mục thử nghiệm để thu hồi quyền đọc tạm trên toolchain. Đồng thời nhắc người hướng dẫn thu hồi khóa tạm của máy bạn (`oxideswarm members revoke`).
