@@ -20,8 +20,8 @@ use uuid::Uuid;
 
 use rusty_grid_core::blob::BlobFile;
 use rusty_grid_core::placement::{
-    listed_worker_id, normalize_arch, normalize_os, tag_value, Placement, ARCH_TAG_PREFIX,
-    OS_TAG_PREFIX, REQUIRE_PREFIX, STATE_TAG_PREFIX,
+    listed_supports_workspaces, listed_worker_id, normalize_arch, normalize_os, tag_value,
+    Placement, ARCH_TAG_PREFIX, OS_TAG_PREFIX, REQUIRE_PREFIX, STATE_TAG_PREFIX,
 };
 use rusty_grid_core::protocol::{ClientMessage, ClientResponse, MessageTransport};
 use rusty_grid_core::task::{Task, TaskId, TaskRequirements, TaskResult};
@@ -251,6 +251,31 @@ pub fn pick_targets(
     n: usize,
     any_system: bool,
 ) -> Result<Vec<Target>, String> {
+    pick_targets_with_workspace(
+        workers,
+        placement,
+        requirements,
+        first,
+        n,
+        any_system,
+        false,
+    )
+}
+
+/// Like [`pick_targets`], and when `has_workspace` is true requires each selected worker to
+/// advertise `feat:workspaces`.
+pub fn pick_targets_with_workspace(
+    workers: &[WorkerCapabilities],
+    placement: &Placement,
+    requirements: &TaskRequirements,
+    first: Uuid,
+    n: usize,
+    any_system: bool,
+    has_workspace: bool,
+) -> Result<Vec<Target>, String> {
+    if n == 0 {
+        return Err("--verify needs a number of replicas of at least 1".to_string());
+    }
     let vram = requirements.effective_vram_mb();
     let wanted = (!any_system).then(|| System::of_listed(workers, first));
     let mut fits: Vec<(bool, Target)> = workers
@@ -260,6 +285,7 @@ pub fn pick_targets(
         .filter(|w| !requirements.requires_gpu_or_vram() || w.can_execute_gpu())
         .filter(|w| w.cpu_cores >= requirements.cpu_cores && w.ram_mb >= requirements.ram_mb)
         .filter(|w| vram == 0 || w.vram_mb.is_some_and(|v| v >= vram))
+        .filter(|w| !has_workspace || listed_supports_workspaces(w))
         .filter_map(|w| {
             let id = listed_worker_id(w)?;
             let system = System::of(w);
@@ -273,11 +299,19 @@ pub fn pick_targets(
         .collect();
     fits.sort_by_key(|(busy, _)| *busy);
     if fits.len() < n {
-        let only = match wanted.filter(System::is_known) {
-            Some(system) => format!(
-                " (only workers on {system}, the system of the first run, count; --verify-any-system allows others)"
-            ),
-            None => String::new(),
+        let mut notes = Vec::new();
+        if let Some(system) = wanted.filter(System::is_known) {
+            notes.push(format!(
+                "only workers on {system}, the system of the first run, count; --verify-any-system allows others"
+            ));
+        }
+        if has_workspace {
+            notes.push("workspace tasks require workers with feat:workspaces".to_string());
+        }
+        let only = if notes.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", notes.join("; "))
         };
         return Err(format!(
             "--verify {n} needs {n} other workers that match the task, but only {} connected worker(s) besides the first one do{only}",
@@ -311,7 +345,6 @@ pub async fn run_replicas(
             (index, target, outcome)
         });
     }
-    let mut failure: Option<String> = None;
     while let Some(joined) = set.join_next().await {
         match joined {
             Ok((index, target, Ok(outputs))) => {
@@ -321,15 +354,14 @@ pub async fn run_replicas(
                 });
             }
             Ok((_, target, Err(e))) => {
-                failure.get_or_insert(format!("replica on worker {} failed: {e}", target.name));
+                set.abort_all();
+                return Err(format!("replica on worker {} failed: {e}", target.name));
             }
             Err(e) => {
-                failure.get_or_insert(format!("replica task panicked: {e}"));
+                set.abort_all();
+                return Err(format!("replica task panicked: {e}"));
             }
         }
-    }
-    if let Some(f) = failure {
-        return Err(f);
     }
     Ok(runs.into_iter().flatten().collect())
 }
@@ -339,11 +371,18 @@ async fn replica(
     task: Task,
     timeout: Duration,
 ) -> Result<Vec<BlobFile>, String> {
-    transport
-        .send_msg(&ClientMessage::SubmitTask { task, wait: true })
-        .await
-        .map_err(|e| format!("could not submit: {e}"))?;
-    match tokio::time::timeout(timeout, transport.recv_msg::<ClientResponse>()).await {
+    let deadline = tokio::time::Instant::now() + timeout;
+    match tokio::time::timeout_at(
+        deadline,
+        transport.send_msg(&ClientMessage::SubmitTask { task, wait: true }),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return Err(format!("could not submit: {e}")),
+        Err(_) => return Err(format!("timed out after {}s", timeout.as_secs())),
+    }
+    match tokio::time::timeout_at(deadline, transport.recv_msg::<ClientResponse>()).await {
         Ok(Ok(Some(ClientResponse::TaskCompleted { result, .. }))) => {
             if result.is_success() {
                 Ok(result.outputs)
@@ -383,6 +422,9 @@ where
     C: Fn() -> Fut,
     Fut: std::future::Future<Output = Result<MessageTransport<GridStream>, String>>,
 {
+    if req.replicas == 0 {
+        return Err("--verify needs a number of replicas of at least 1".to_string());
+    }
     let first = Target {
         id: req.first.worker_id,
         name: req
@@ -398,26 +440,35 @@ where
             );
         }
     }
-    let targets = pick_targets(
+    let targets = pick_targets_with_workspace(
         req.workers,
         req.placement,
         &req.template.requirements,
         req.first.worker_id,
         req.replicas,
         req.any_system,
+        req.template.workspace.is_some(),
     )?;
     eprintln!(
         "Verifying on {} other worker(s): {}",
         targets.len(),
         describe_workers(&targets)
     );
+    let timeout = Duration::from_secs(req.template.requirements.timeout_secs.saturating_add(30));
     let mut jobs = Vec::new();
     for target in targets {
-        let transport = connect().await?;
+        let transport = tokio::time::timeout(timeout, connect())
+            .await
+            .map_err(|_| {
+                format!(
+                    "timed out after {}s connecting for replica on worker {}",
+                    timeout.as_secs(),
+                    target.name
+                )
+            })??;
         let task = replica_task(req.template, target.id);
         jobs.push((target, transport, task));
     }
-    let timeout = Duration::from_secs(req.template.requirements.timeout_secs.saturating_add(30));
     let mut runs = vec![Run {
         worker: first,
         outputs: req.first.outputs.clone(),
@@ -430,6 +481,9 @@ where
 /// content is compared; otherwise every declared output any run produced.
 pub fn compare(runs: &[Run], file: Option<&str>) -> Result<Report, String> {
     let first = runs.first().ok_or("no runs to compare")?;
+    if runs.len() < 2 {
+        return Err("at least 2 runs are needed to compare outputs".to_string());
+    }
     let paths: BTreeSet<String> = match file {
         Some(f) => BTreeSet::from([f.to_string()]),
         None => runs
@@ -443,15 +497,22 @@ pub fn compare(runs: &[Run], file: Option<&str>) -> Result<Report, String> {
                 .to_string(),
         );
     }
-    let by_run: Vec<BTreeMap<&str, String>> = runs
-        .iter()
-        .map(|r| {
-            r.outputs
-                .iter()
-                .map(|o| (o.path.as_str(), o.id.to_hex()))
-                .collect()
-        })
-        .collect();
+    let mut by_run: Vec<BTreeMap<&str, String>> = Vec::with_capacity(runs.len());
+    for r in runs {
+        let mut map: BTreeMap<&str, String> = BTreeMap::new();
+        for o in &r.outputs {
+            let hex = o.id.to_hex();
+            if let Some(prev) = map.insert(o.path.as_str(), hex.clone()) {
+                if prev != hex {
+                    return Err(format!(
+                        "worker {} reported conflicting digests for output {}",
+                        r.worker.name, o.path
+                    ));
+                }
+            }
+        }
+        by_run.push(map);
+    }
     let mut differing = Vec::new();
     for path in &paths {
         let digests: Vec<Option<&String>> = by_run.iter().map(|m| m.get(path.as_str())).collect();
@@ -700,5 +761,255 @@ mod tests {
         // Workers that report no system are listed by name only.
         let plain = [run("a", &[("o", b"1")]), run("b", &[("o", b"1")])];
         assert!(compare(&plain, None).unwrap().text().ends_with("(a, b)"));
+    }
+
+    #[tokio::test]
+    async fn bug139_verify_on_workers_requires_workspace_capability_and_nonzero_replicas() {
+        use rusty_grid_core::placement::FEAT_WORKSPACES_TAG;
+        use rusty_grid_core::task::{Bytes, WorkspaceRef};
+
+        let (first_id, first_worker) = listed(
+            "ws-first",
+            &["os:windows", "arch:x86_64", FEAT_WORKSPACES_TAG],
+        );
+        let (_other_id, no_ws_worker) = listed("no-ws-worker", &["os:windows", "arch:x86_64"]);
+        let workers = [first_worker, no_ws_worker];
+
+        let mut template = Task::new(
+            rusty_grid_core::task::TaskSpec::Command {
+                program: "echo".into(),
+                args: vec!["hi".into()],
+                env: Default::default(),
+                working_dir: None,
+                stdin: None,
+            },
+            TaskRequirements::generic(1, 10),
+        );
+        template.workspace = Some(WorkspaceRef {
+            name: "demo".into(),
+            source: None,
+        });
+
+        let first_result = TaskResult {
+            worker_id: first_id,
+            task_id: template.id,
+            exit_code: 0,
+            stdout: Bytes::new(),
+            stderr: Bytes::new(),
+            execution_time_ms: 10,
+            is_gpu_executed: false,
+            device_name: None,
+            error: None,
+            asset_bytes: None,
+            artifacts: Vec::new(),
+            outputs: vec![BlobFile {
+                path: "out.txt".into(),
+                id: BlobId::of(b"ok"),
+                size: 2,
+                executable: false,
+            }],
+        };
+
+        // 1. Zero replicas must fail closed instead of returning a bogus "verified" report.
+        let zero_err = verify_on_workers(
+            Request {
+                workers: &workers,
+                template: &template,
+                placement: &Placement::default(),
+                first: &first_result,
+                first_name: Some("ws-first".into()),
+                replicas: 0,
+                file: None,
+                any_system: true,
+            },
+            || async { Err("should not connect for replicas == 0".to_string()) },
+        )
+        .await
+        .expect_err("replicas == 0 must fail closed instead of reporting verified");
+        assert!(zero_err.contains("at least 1"), "{zero_err}");
+
+        // 2. Workspace task must not pick a worker lacking `feat:workspaces`.
+        let ws_err = verify_on_workers(
+            Request {
+                workers: &workers,
+                template: &template,
+                placement: &Placement::default(),
+                first: &first_result,
+                first_name: Some("ws-first".into()),
+                replicas: 1,
+                file: None,
+                any_system: false,
+            },
+            || async {
+                panic!("must reject non-workspace worker before opening replica connection")
+            },
+        )
+        .await
+        .expect_err("workspace task must refuse replica target lacking feat:workspaces");
+        assert!(
+            ws_err.to_ascii_lowercase().contains("workspace")
+                || ws_err.contains("only 0 connected worker(s)"),
+            "{ws_err}"
+        );
+    }
+
+    #[test]
+    fn bug139_pick_targets_with_workspace_and_zero_replicas() {
+        use rusty_grid_core::placement::FEAT_WORKSPACES_TAG;
+
+        let (first_id, first) = listed("w1", &["os:windows", "arch:x86_64", FEAT_WORKSPACES_TAG]);
+        let (_, plain) = listed("w2-no-ws", &["os:windows", "arch:x86_64"]);
+        let (_, ws_peer) = listed("w3-ws", &["os:windows", "arch:x86_64", FEAT_WORKSPACES_TAG]);
+        let workers = [first, plain, ws_peer];
+        let reqs = TaskRequirements::generic(1, 10);
+
+        let zero_err = pick_targets_with_workspace(
+            &workers,
+            &Placement::default(),
+            &reqs,
+            first_id,
+            0,
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(zero_err.contains("at least 1"), "{zero_err}");
+
+        let picked = pick_targets_with_workspace(
+            &workers,
+            &Placement::default(),
+            &reqs,
+            first_id,
+            1,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].name, "w3-ws");
+
+        let short_err = pick_targets_with_workspace(
+            &workers,
+            &Placement::default(),
+            &reqs,
+            first_id,
+            2,
+            false,
+            true,
+        )
+        .unwrap_err();
+        assert!(short_err.contains("feat:workspaces"), "{short_err}");
+    }
+
+    #[test]
+    fn bug139_compare_rejects_single_run_and_conflicting_duplicate_outputs() {
+        let single = [run("only", &[("out.txt", b"a")])];
+        let single_err = compare(&single, None).unwrap_err();
+        assert!(single_err.contains("at least 2 runs"), "{single_err}");
+
+        let dup = [
+            run("a", &[("out.txt", b"first"), ("out.txt", b"second")]),
+            run("b", &[("out.txt", b"second")]),
+        ];
+        let dup_err = compare(&dup, None).unwrap_err();
+        assert!(dup_err.contains("conflicting digests"), "{dup_err}");
+    }
+
+    #[tokio::test]
+    async fn bug139_run_replicas_enforces_deadline_and_aborts_stalled_peer_on_error() {
+        use tokio::net::{TcpListener, TcpStream};
+
+        let template = Task::new(
+            rusty_grid_core::task::TaskSpec::Command {
+                program: "true".into(),
+                args: vec![],
+                env: Default::default(),
+                working_dir: None,
+                stdin: None,
+            },
+            TaskRequirements::generic(1, 10),
+        );
+
+        // 1. Silent peer triggers timeout cleanly.
+        let silent_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let silent_addr = silent_listener.local_addr().unwrap();
+        let silent_server = tokio::spawn(async move {
+            let (_sock, _) = silent_listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        let client = TcpStream::connect(silent_addr).await.unwrap();
+        let transport = MessageTransport::new(GridStream::Tcp(client));
+        let target = Target {
+            id: Uuid::new_v4(),
+            name: "silent-worker".into(),
+            system: System::default(),
+        };
+        let err = run_replicas(
+            vec![(target, transport, replica_task(&template, Uuid::new_v4()))],
+            Duration::from_millis(80),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        silent_server.abort();
+
+        // 2. Fast-failing replica aborts a stalled peer instead of blocking for the full timeout.
+        let fail_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fail_addr = fail_listener.local_addr().unwrap();
+        let fail_server = tokio::spawn(async move {
+            let (sock, _) = fail_listener.accept().await.unwrap();
+            let mut srv = MessageTransport::new(GridStream::Tcp(sock));
+            let _msg: Option<ClientMessage> = srv.recv_msg().await.unwrap();
+            srv.send_msg(&ClientResponse::Error {
+                message: "boom".into(),
+            })
+            .await
+            .unwrap();
+        });
+        let hang_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hang_addr = hang_listener.local_addr().unwrap();
+        let hang_server = tokio::spawn(async move {
+            let (_sock, _) = hang_listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+
+        let c1 = TcpStream::connect(fail_addr).await.unwrap();
+        let c2 = TcpStream::connect(hang_addr).await.unwrap();
+        let t1 = Target {
+            id: Uuid::new_v4(),
+            name: "fast-fail".into(),
+            system: System::default(),
+        };
+        let t2 = Target {
+            id: Uuid::new_v4(),
+            name: "stalled-peer".into(),
+            system: System::default(),
+        };
+        let started = std::time::Instant::now();
+        let err = run_replicas(
+            vec![
+                (
+                    t1,
+                    MessageTransport::new(GridStream::Tcp(c1)),
+                    replica_task(&template, Uuid::new_v4()),
+                ),
+                (
+                    t2,
+                    MessageTransport::new(GridStream::Tcp(c2)),
+                    replica_task(&template, Uuid::new_v4()),
+                ),
+            ],
+            Duration::from_secs(15),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("fast-fail") && err.contains("boom"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "expected fast abort instead of waiting for stalled peer: {:?}",
+            started.elapsed()
+        );
+        fail_server.abort();
+        hang_server.abort();
     }
 }
