@@ -652,7 +652,8 @@ pub fn available_tools() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "submit",
             description: "Submit a compute workload (command, shell script, GPU compute, or Rust compilation) to the grid cluster with placement constraints, environment variables, staged files, and artifact retrieval.",
-            input_schema: json!({
+            input_schema: {
+                let mut schema = json!({
                 "type": "object",
                 "properties": {
                     "type": {
@@ -796,44 +797,53 @@ pub fn available_tools() -> Vec<ToolDefinition> {
                         "type": "array",
                         "items": { "type": "string" },
                         "description": "Declared output file paths or glob patterns to retrieve upon completion"
-                    },
-                    "verify": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "Implies wait. After the task completes, run it again on this many other matching workers with the same operating system and CPU architecture as the first run (see 'verify_any_system') and compare the declared outputs by BLAKE3 (reply field 'verify': status verified|mismatch, workers with their os and arch, differing files; a mismatch is an error result). Needs 'outputs' or 'verify_file'; not with 'worker'. Only for deterministic tasks"
-                    },
-                    "verify_file": {
-                        "type": "string",
-                        "description": "With 'verify': compare only this sandbox file (e.g. checksums.sha256) byte for byte instead of every declared output"
-                    },
-                    "verify_any_system": {
-                        "type": "boolean",
-                        "description": "With 'verify': let the replicas run on matching workers with another operating system or CPU architecture than the first run (default false: the same deterministic program can give different results on two systems)"
-                    },
-                    "repeatable": {
-                        "type": "boolean",
-                        "description": "Mark this task as safe to re-run speculatively on another worker if a running attempt becomes a straggler (attaches opt:repeatable)"
-                    },
-                    "matrix": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Implies wait. Fan out the task over the Cartesian product of placement or env:<VAR> axes (default limit 64 cells, max 256), e.g. [\"os=macos,linux\", \"tag=fast,gpu\"]. Supported keys: os, arch, worker, iso, tool, tag, and env:<VAR> for command/shell tasks. Unplaced cells are reported immediately without hanging."
-                    },
-                    "max_matrix_cells": {
-                        "type": "integer",
-                        "description": "With 'matrix': maximum expanded cells allowed (default: 64, maximum: 256)"
-                    },
-                    "output_dir": {
-                        "type": "string",
-                        "description": "Local directory inside the working directory to download declared output files into when wait is true (symbolic links and paths outside the working directory are refused)"
-                    },
-                    "max_output_bytes": {
-                        "type": "integer",
-                        "description": "Maximum escaped bytes of stdout and stderr combined to return inline (head + tail, default: 16384)"
                     }
                 },
                 "required": []
-            }),
+            });
+                if let Some(props) = schema["properties"].as_object_mut() {
+                    let extra = json!({
+                        "verify": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "description": "Implies wait. After the task completes, run it again on this many other matching workers with the same operating system and CPU architecture as the first run (see 'verify_any_system') and compare the declared outputs by BLAKE3 (reply field 'verify': status verified|mismatch, workers with their os and arch, differing files; a mismatch is an error result). Needs 'outputs' or 'verify_file'; not with 'worker'. Only for deterministic tasks"
+                        },
+                        "verify_file": {
+                            "type": "string",
+                            "description": "With 'verify': compare only this sandbox file (e.g. checksums.sha256) byte for byte instead of every declared output"
+                        },
+                        "verify_any_system": {
+                            "type": "boolean",
+                            "description": "With 'verify': let the replicas run on matching workers with another operating system or CPU architecture than the first run (default false: the same deterministic program can give different results on two systems)"
+                        },
+                        "repeatable": {
+                            "type": "boolean",
+                            "description": "Mark this task as safe to re-run speculatively on another worker if a running attempt becomes a straggler (attaches opt:repeatable)"
+                        },
+                        "matrix": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Implies wait. Fan out the task over the Cartesian product of placement or env:<VAR> axes (default limit 64 cells, max 256), e.g. [\"os=macos,linux\", \"tag=fast,gpu\"]. Supported keys: os, arch, worker, iso, tool, tag, and env:<VAR> for command/shell tasks. Unplaced cells are reported immediately without hanging."
+                        },
+                        "max_matrix_cells": {
+                            "type": "integer",
+                            "description": "With 'matrix': maximum expanded cells allowed (default: 64, maximum: 256)"
+                        },
+                        "output_dir": {
+                            "type": "string",
+                            "description": "Local directory inside the working directory to download declared output files into when wait is true (symbolic links and paths outside the working directory are refused)"
+                        },
+                        "max_output_bytes": {
+                            "type": "integer",
+                            "description": "Maximum escaped bytes of stdout and stderr combined to return inline (head + tail, default: 16384)"
+                        }
+                    });
+                    if let Value::Object(map) = extra {
+                        props.extend(map);
+                    }
+                }
+                schema
+            },
             annotations: ToolAnnotations {
                 title: "Submit a task",
                 read_only_hint: false,
