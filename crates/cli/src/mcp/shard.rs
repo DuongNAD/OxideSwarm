@@ -37,6 +37,26 @@ use super::{
     DEFAULT_MCP_MAX_OUTPUT_BYTES,
 };
 
+fn rel_within_cwd(cwd: &Path, canon_cwd: &Path, path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return Some(path.to_path_buf());
+    }
+    if let Ok(rel) = path
+        .strip_prefix(cwd)
+        .or_else(|_| path.strip_prefix(canon_cwd))
+    {
+        return Some(rel.to_path_buf());
+    }
+    for anc in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        if let Ok(canon_anc) = std::fs::canonicalize(anc) {
+            if canon_anc == *canon_cwd {
+                return path.strip_prefix(anc).ok().map(Path::to_path_buf);
+            }
+        }
+    }
+    None
+}
+
 fn resolve_mcp_confined_dir(cwd: &Path, raw: &str, label: &str) -> Result<PathBuf, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -50,12 +70,7 @@ fn resolve_mcp_confined_dir(cwd: &Path, raw: &str, label: &str) -> Result<PathBu
     }
     let canon_cwd = std::fs::canonicalize(cwd)
         .map_err(|e| format!("cannot resolve working directory '{}': {e}", cwd.display()))?;
-    let candidate = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        cwd.join(path)
-    };
-    let rel = candidate.strip_prefix(cwd).map_err(|_| {
+    let rel = rel_within_cwd(cwd, &canon_cwd, path).ok_or_else(|| {
         format!(
             "{label} '{trimmed}' is outside the working directory '{}'",
             cwd.display()
@@ -101,23 +116,33 @@ fn resolve_mcp_confined_junit_out(cwd: &Path, raw: &str) -> Result<PathBuf, Stri
     if trimmed.is_empty() {
         return Err("junit_out cannot be empty".to_string());
     }
+    if trimmed.ends_with('/') || trimmed.ends_with('\\') {
+        return Err(format!(
+            "junit_out '{trimmed}' must name a file, not a directory path"
+        ));
+    }
     let path = Path::new(trimmed);
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err(format!(
             "junit_out '{trimmed}' must not contain '..' or leave the working directory"
         ));
     }
-    if path.is_absolute() && path.strip_prefix(cwd).is_err() {
-        return Err(format!(
+    let canon_cwd = std::fs::canonicalize(cwd)
+        .map_err(|e| format!("cannot resolve working directory '{}': {e}", cwd.display()))?;
+    let rel = rel_within_cwd(cwd, &canon_cwd, path).ok_or_else(|| {
+        format!(
             "junit_out '{trimmed}' is outside the working directory '{}'",
             cwd.display()
+        )
+    })?;
+    if rel
+        .components()
+        .any(|c| !matches!(c, Component::CurDir | Component::Normal(_)))
+    {
+        return Err(format!(
+            "junit_out '{trimmed}' is not a relative path inside the working directory"
         ));
     }
-    let rel = if path.is_absolute() {
-        path.strip_prefix(cwd).unwrap()
-    } else {
-        path
-    };
     let file_name = rel
         .file_name()
         .and_then(|n| n.to_str())
@@ -130,14 +155,25 @@ fn resolve_mcp_confined_junit_out(cwd: &Path, raw: &str) -> Result<PathBuf, Stri
         _ => cwd.to_path_buf(),
     };
     let target = parent_dir.join(file_name);
-    if let Ok(meta) = std::fs::symlink_metadata(&target) {
-        if junit::is_symlink_or_reparse_point(&meta) {
-            return Err(format!(
-                "junit_out '{trimmed}' is a symbolic link or reparse point, which is refused"
-            ));
+    match std::fs::symlink_metadata(&target) {
+        Ok(meta) => {
+            if junit::is_symlink_or_reparse_point(&meta) {
+                return Err(format!(
+                    "junit_out '{trimmed}' is a symbolic link or reparse point, which is refused"
+                ));
+            }
+            if meta.is_dir() {
+                return Err(format!("junit_out '{trimmed}' exists and is a directory"));
+            }
+            if !meta.is_file() {
+                return Err(format!(
+                    "junit_out '{trimmed}' exists and is not a regular file"
+                ));
+            }
         }
-        if meta.is_dir() {
-            return Err(format!("junit_out '{trimmed}' exists and is a directory"));
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!("cannot inspect junit_out '{trimmed}': {e}"));
         }
     }
     Ok(target)
@@ -1206,6 +1242,120 @@ mod e5_shard_tests {
         assert!(
             err.contains("symbolic link") || err.contains("reparse"),
             "junction must be refused, got: {err}"
+        );
+    }
+
+    #[test]
+    fn bug127_junit_out_refuses_trailing_sep_rooted_and_drive_relative_without_side_effects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("ws");
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        for trailing in ["report.xml/", "new_sub/report.xml/"] {
+            let err = resolve_mcp_confined_junit_out(&cwd, trailing).unwrap_err();
+            assert!(
+                err.contains("junit_out"),
+                "expected junit_out error for '{trailing}', got: {err}"
+            );
+            assert!(
+                !cwd.join("new_sub").exists(),
+                "refused junit_out '{trailing}' must not create parent directories on disk"
+            );
+        }
+
+        #[cfg(windows)]
+        for win_bad in [
+            "report.xml\\",
+            "new_sub\\report.xml\\",
+            "\\escape.xml",
+            "/escape.xml",
+            "C:escape.xml",
+            "D:new_sub\\escape.xml",
+        ] {
+            let err = resolve_mcp_confined_junit_out(&cwd, win_bad).unwrap_err();
+            assert!(
+                err.contains("junit_out"),
+                "expected junit_out error for '{win_bad}', got: {err}"
+            );
+            assert!(
+                !cwd.join("new_sub").exists(),
+                "refused junit_out '{win_bad}' must not create parent directories on disk"
+            );
+        }
+
+        // Canonicalized in-workspace absolute paths must be accepted consistently (e.g. Windows
+        // `\\?\` or macOS `/private/var` vs `/var`).
+        let real_sub = cwd.join("real_sub");
+        std::fs::create_dir_all(&real_sub).unwrap();
+        let canon_cwd = std::fs::canonicalize(&cwd).unwrap();
+        let dir_ok = resolve_mcp_confined_dir(
+            &cwd,
+            &canon_cwd.join("real_sub").to_string_lossy(),
+            "build_source",
+        );
+        assert!(
+            dir_ok.is_ok(),
+            "canonicalized in-cwd dir must be accepted: {dir_ok:?}"
+        );
+        let junit_ok = resolve_mcp_confined_junit_out(
+            &cwd,
+            &canon_cwd.join("reports").join("out.xml").to_string_lossy(),
+        );
+        assert!(
+            junit_ok.is_ok(),
+            "canonicalized in-cwd junit_out must be accepted: {junit_ok:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bug127_junit_out_refuses_non_regular_fifo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("ws");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let fifo = cwd.join("pipe.xml");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("invoke mkfifo");
+        assert!(status.success(), "mkfifo failed");
+
+        let err = resolve_mcp_confined_junit_out(&cwd, "pipe.xml").unwrap_err();
+        assert!(
+            err.contains("regular file"),
+            "FIFO junit_out must be refused as non-regular file, got: {err}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bug127_junit_out_refuses_ntfs_junction_target() {
+        use std::os::windows::process::CommandExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("ws");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let junction = cwd.join("junc.xml");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&outside)
+            .creation_flags(rusty_grid_core::capabilities::WINDOWS_CREATE_NO_WINDOW)
+            .status()
+            .expect("invoke mklink /J");
+        assert!(status.success(), "mklink /J failed");
+
+        let err = resolve_mcp_confined_junit_out(&cwd, "junc.xml").unwrap_err();
+        assert!(
+            err.contains("symbolic link") || err.contains("reparse"),
+            "junction junit_out must be refused, got: {err}"
+        );
+        let err_trail = resolve_mcp_confined_junit_out(&cwd, "junc.xml\\").unwrap_err();
+        assert!(
+            err_trail.contains("junit_out"),
+            "trailing-sep junction junit_out must be refused, got: {err_trail}"
         );
     }
 }
