@@ -425,7 +425,7 @@ impl WindowsAppContainerGuard {
             release_worker_prefix_guard(&worker_prefix);
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                format!("CreateAppContainerProfile({profile_name}) failed: HRESULT 0x{hr:08x}"),
+                format_create_appcontainer_profile_error(&profile_name, hr),
             ));
         }
 
@@ -830,6 +830,7 @@ pub(super) async fn probe_with_config(
         sandbox_base.to_path_buf()
     };
 
+    tracing::info!("{}", format_toolchain_prep_notice(level));
     let host_clone = host.clone();
     let protected_clone = protected_files.to_vec();
     let base_clone = effective_base.clone();
@@ -1044,6 +1045,24 @@ pub(crate) mod ws_root_recheck_test_hook {
             hook(path);
         }
     }
+}
+
+/// Formats an actionable error when `CreateAppContainerProfile` or SID derivation fails (`BUG-170`).
+fn format_create_appcontainer_profile_error(profile_name: &str, hr: i32) -> String {
+    format!(
+        "CreateAppContainerProfile({profile_name}) failed: HRESULT 0x{hr:08x}. \
+         Next steps: run `windows\\revoke-isolation-acls.ps1` to clear stale `oxideswarm.task.*` profiles, \
+         confirm the worker runs under a standard interactive desktop user account (not LocalSystem or a Windows container), \
+         or pass `--isolation off` on trusted machines"
+    )
+}
+
+/// Formats the startup notice emitted before the potentially slow first-run Windows toolchain ACL walk (`BUG-170`).
+fn format_toolchain_prep_notice(level: IsolationLevel) -> String {
+    format!(
+        "Preparing Windows AppContainer toolchain permissions (--isolation {level}); \
+         first launch may take up to a minute while read-only ACLs are applied"
+    )
 }
 
 #[cfg(test)]
@@ -1272,5 +1291,27 @@ mod tests {
             "BUG-66: unquoted protected path split cmd.exe command and created {}",
             marker.display()
         );
+    }
+
+    #[test]
+    fn bug170_create_appcontainer_profile_error_includes_next_steps() {
+        let msg = format_create_appcontainer_profile_error("oxideswarm.task.abc", -2147024891);
+        assert!(msg.starts_with(
+            "CreateAppContainerProfile(oxideswarm.task.abc) failed: HRESULT 0x80070005"
+        ));
+        assert!(msg.contains("revoke-isolation-acls.ps1"));
+        assert!(msg.contains("standard interactive desktop user"));
+        assert!(msg.contains("--isolation off"));
+    }
+
+    #[test]
+    fn bug170_toolchain_prep_notice_explains_first_launch_wait() {
+        let fs_msg = format_toolchain_prep_notice(IsolationLevel::Fs);
+        assert!(fs_msg.contains("--isolation fs"));
+        assert!(fs_msg.contains("first launch"));
+        assert!(fs_msg.contains("AppContainer"));
+
+        let fs_net_msg = format_toolchain_prep_notice(IsolationLevel::FsNet);
+        assert!(fs_net_msg.contains("--isolation fs+net"));
     }
 }
