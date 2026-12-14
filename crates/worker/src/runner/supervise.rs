@@ -107,6 +107,60 @@ pub(super) fn detect_worker_rustup_toolchain(
     None
 }
 
+fn validate_safe_flag_value(flag: &str, name: &str, val: &str) -> Result<(), String> {
+    if val.is_empty() || val.starts_with('-') {
+        return Err(format!("flag '{flag}' has an invalid value '{val}'"));
+    }
+    if val.contains('\0') || val.chars().any(char::is_control) {
+        return Err(format!(
+            "flag '{flag}' contains disallowed NUL or control characters"
+        ));
+    }
+    if name == "--target"
+        && (val.contains('/')
+            || val.contains('\\')
+            || val.contains("..")
+            || val.to_ascii_lowercase().ends_with(".json"))
+    {
+        return Err(format!(
+            "flag '{flag}' is disallowed: custom target paths or JSON specs are refused"
+        ));
+    }
+    Ok(())
+}
+
+/// Returns `true` when `key` refers to `expected` under this platform's environment variable rules
+/// (case-insensitive on Windows, case-sensitive on Unix).
+fn is_env_key(key: &str, expected: &str) -> bool {
+    #[cfg(windows)]
+    {
+        key.eq_ignore_ascii_case(expected)
+    }
+    #[cfg(not(windows))]
+    {
+        key == expected
+    }
+}
+
+/// Looks up `expected` in a task environment map using platform casing rules (exact match preferred
+/// on Windows, falling back to deterministic ASCII case-insensitive match).
+fn lookup_env_key<'a>(env: &'a HashMap<String, String>, expected: &str) -> Option<&'a str> {
+    if let Some(exact) = env.get(expected) {
+        return Some(exact.as_str());
+    }
+    #[cfg(windows)]
+    {
+        env.iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case(expected))
+            .min_by(|(a, _), (b, _)| a.cmp(b))
+            .map(|(_, v)| v.as_str())
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 /// Validates and filters `compiler_flags` for the `cargo build --offline` path of
 /// `TaskSpec::RustCompilation`.
 ///
@@ -219,16 +273,7 @@ pub(super) fn validate_cargo_compiler_flags(
         }
         if let Some((prefix, val)) = flag.split_once('=') {
             if prefix == "--timings" || SAFE_VALUE_FLAGS.contains(&prefix) {
-                if val.is_empty() {
-                    return Err(format!("flag '{flag}' has an empty value"));
-                }
-                if prefix == "--target"
-                    && (val.contains('/') || val.contains('\\') || val.ends_with(".json"))
-                {
-                    return Err(format!(
-                        "flag '{flag}' is disallowed: custom target paths or JSON specs are refused"
-                    ));
-                }
+                validate_safe_flag_value(flag, prefix, val)?;
                 out.push(flag.to_string());
                 idx += 1;
                 continue;
@@ -238,16 +283,7 @@ pub(super) fn validate_cargo_compiler_flags(
             let Some(val) = compiler_flags.get(idx + 1) else {
                 return Err(format!("flag '{flag}' is missing its value"));
             };
-            if val.is_empty() || val.starts_with('-') {
-                return Err(format!("flag '{flag}' has an invalid value '{val}'"));
-            }
-            if flag == "--target"
-                && (val.contains('/') || val.contains('\\') || val.ends_with(".json"))
-            {
-                return Err(format!(
-                    "flag '--target {val}' is disallowed: custom target paths or JSON specs are refused"
-                ));
-            }
+            validate_safe_flag_value(flag, flag, val)?;
             out.push(flag.to_string());
             out.push(val.clone());
             idx += 2;
@@ -407,13 +443,23 @@ pub(super) fn resolve_workspace_cwd(tree_dir: &Path, sub: &Path) -> Result<PathB
             }
         }
     }
-    if let (Ok(canon_tree), Ok(canon_target)) = (tree_dir.canonicalize(), target.canonicalize()) {
-        if !canon_target.starts_with(&canon_tree) {
-            return Err(format!(
-                "illegal working_dir '{}': resolves outside workspace tree",
-                sub.display()
-            ));
-        }
+    let canon_tree = tree_dir.canonicalize().map_err(|e| {
+        format!(
+            "cannot canonicalize workspace tree root '{}': {e}",
+            tree_dir.display()
+        )
+    })?;
+    let canon_target = target.canonicalize().map_err(|e| {
+        format!(
+            "cannot canonicalize working_dir '{}' in workspace tree: {e}",
+            sub.display()
+        )
+    })?;
+    if !canon_target.starts_with(&canon_tree) {
+        return Err(format!(
+            "illegal working_dir '{}': resolves outside workspace tree",
+            sub.display()
+        ));
     }
     Ok(target)
 }
@@ -521,7 +567,7 @@ impl TaskRunner {
             );
         }
 
-        let effective_path = match env.get("PATH") {
+        let effective_path = match lookup_env_key(env, "PATH") {
             Some(p) => {
                 #[cfg(windows)]
                 {
@@ -533,7 +579,7 @@ impl TaskRunner {
                 }
                 #[cfg(not(windows))]
                 {
-                    p.clone()
+                    p.to_string()
                 }
             }
             None => {
@@ -759,9 +805,9 @@ impl TaskRunner {
 
             cmd.env("PATH", &effective_path);
 
-            // Inject user environment variables (skipping PATH to preserve effective_path)
+            // Inject user environment variables (skipping PATH / Windows case variants to preserve effective_path)
             for (k, v) in env {
-                if k != "PATH" {
+                if !is_env_key(k, "PATH") {
                     #[cfg(windows)]
                     if self.config.isolation != IsolationLevel::Off
                         && (k.eq_ignore_ascii_case("RUSTC") || k.eq_ignore_ascii_case("CARGO"))
@@ -801,7 +847,7 @@ impl TaskRunner {
                     cmd.env_remove(name);
                 }
                 #[cfg(windows)]
-                if !env.contains_key("LIB") {
+                if lookup_env_key(env, "LIB").is_none() {
                     if let Some((_, msvc_lib)) =
                         crate::isolation::windows::resolve_windows_msvc_env()
                     {
@@ -1296,5 +1342,104 @@ mod tests {
             let kind_busy = std::io::Error::new(std::io::ErrorKind::ExecutableFileBusy, "busy");
             assert!(is_transient_etxtbsy(&kind_busy));
         }
+    }
+
+    #[test]
+    fn bug163_validate_cargo_compiler_flags_blocks_case_variant_json_nul_and_dash_values() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bad_cases: &[&[&str]] = &[
+            &["--target=custom.JSON"],
+            &["--target", "Custom.Json"],
+            &["--target=foo\0bar"],
+            &["--target", "foo\0bar"],
+            &["--target=.."],
+            &["--target", ".."],
+            &["--target=-bad"],
+            &["--profile=-bad"],
+            &["--features=ok\0bad"],
+        ];
+        for case in bad_cases {
+            let flags: Vec<String> = case.iter().map(|s| s.to_string()).collect();
+            assert!(
+                validate_cargo_compiler_flags(&flags, tmp.path()).is_err(),
+                "expected flags {flags:?} to be rejected"
+            );
+        }
+
+        // Standard target triples remain accepted in both `--target=val` and `--target val` forms.
+        let ok1 = validate_cargo_compiler_flags(
+            &["--target=x86_64-unknown-linux-gnu".to_string()],
+            tmp.path(),
+        )
+        .expect("standard target= form accepted");
+        assert_eq!(ok1.0, vec!["--target=x86_64-unknown-linux-gnu"]);
+
+        let ok2 = validate_cargo_compiler_flags(
+            &["--target".to_string(), "aarch64-apple-darwin".to_string()],
+            tmp.path(),
+        )
+        .expect("standard target val form accepted");
+        assert_eq!(ok2.0, vec!["--target", "aarch64-apple-darwin"]);
+    }
+
+    #[test]
+    fn bug163_resolve_workspace_cwd_fails_closed_when_tree_root_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing_root = tmp.path().join("does_not_exist");
+        let err = resolve_workspace_cwd(&missing_root, Path::new(".")).expect_err(
+            "missing workspace root must fail closed instead of skipping canonical check",
+        );
+        assert!(
+            err.contains("canonical") || err.contains("working_dir") || err.contains("workspace"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn bug163_windows_case_variant_path_env_is_augmented_not_clobbered() {
+        use crate::runner::RunnerConfig;
+        use crate::sandbox::SandboxConfig;
+        use rusty_grid_core::capabilities::WorkerCapabilities;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let runner = TaskRunner::new(
+            uuid::Uuid::new_v4(),
+            WorkerCapabilities::default(),
+            RunnerConfig::new(SandboxConfig::new(tmp.path().join("sandboxes"))),
+        );
+        let mut env = HashMap::new();
+        env.insert("Path".to_string(), r"C:\ox_bug163_marker".to_string());
+
+        let comspec =
+            std::env::var("COMSPEC").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".to_string());
+        let res = runner
+            .execute_process_supervised(
+                TaskId::from_uuid(uuid::Uuid::new_v4()),
+                tmp.path(),
+                &comspec,
+                &["/C".to_string(), "echo %PATH%".to_string()],
+                tmp.path(),
+                &env,
+                None,
+                Duration::from_secs(10),
+                None,
+                None,
+                Instant::now(),
+            )
+            .await;
+        assert!(
+            res.is_success(),
+            "expected cmd echo to succeed, got exit={} err={:?} stderr={}",
+            res.exit_code,
+            res.error,
+            res.stderr_str()
+        );
+        let out = res.stdout_str().trim().to_ascii_lowercase();
+        let expected = augment_windows_path(r"C:\ox_bug163_marker").to_ascii_lowercase();
+        assert_eq!(
+            out, expected,
+            "case-variant Path must produce the exact augmented Windows PATH (never clobbering it)"
+        );
     }
 }
