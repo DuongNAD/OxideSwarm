@@ -13,9 +13,12 @@ import argparse
 import ctypes
 import datetime as dt
 import json
+import math
 import os
 import platform
 import re
+import secrets
+import stat
 import statistics
 import subprocess
 import sys
@@ -77,6 +80,7 @@ def detect_cpu_model() -> str:
                 ["sysctl", "-n", "machdep.cpu.brand_string"],
                 text=True,
                 stderr=subprocess.DEVNULL,
+                timeout=10,
             ).strip()
             if out:
                 return out
@@ -122,6 +126,7 @@ def detect_ram_gb() -> float | None:
                 ["sysctl", "-n", "hw.memsize"],
                 text=True,
                 stderr=subprocess.DEVNULL,
+                timeout=10,
             ).strip()
             return round(int(out) / (1024**3), 2)
         except Exception:
@@ -217,7 +222,10 @@ def power_state() -> Any:
             for entry in sorted(base.iterdir(), key=lambda p: p.name):
                 status_file = entry / "status"
                 if status_file.is_file():
-                    statuses[entry.name] = status_file.read_text(encoding="utf-8", errors="ignore").strip()
+                    try:
+                        statuses[entry.name] = status_file.read_text(encoding="utf-8", errors="ignore").strip()
+                    except OSError:
+                        continue
             return statuses or "no battery found"
         except OSError:
             return "unknown"
@@ -277,6 +285,8 @@ def build_isolated_env(env_root: Path) -> dict[str, str]:
 
     env["HOME"] = str(home_dir)
     env["USERPROFILE"] = str(home_dir)
+    env["OXIDESWARM_HOME"] = str(home_dir / ".oxideswarm")
+    env["NO_COLOR"] = "1"
     env["TMP"] = str(tmp_dir)
     env["TEMP"] = str(tmp_dir)
     env["TMPDIR"] = str(tmp_dir)
@@ -353,6 +363,7 @@ def run_once(args: argparse.Namespace, run_idx: int) -> dict[str, Any]:
             capture_output=True,
             text=True,
             check=False,
+            timeout=getattr(args, "timeout", 1800),
         )
         if proc.stderr:
             for line in proc.stderr.splitlines():
@@ -423,6 +434,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--base-latency-ms", type=int, default=0, help="One-way simulated link latency (ms).")
     parser.add_argument("--jitter-ms", type=int, default=0, help="Uniform one-way FIFO jitter (ms).")
     parser.add_argument("--loss-prob", type=float, default=0.0, help="Simulated per-chunk packet loss probability.")
+    parser.add_argument("--timeout", type=int, default=1800, help="Per-run driver timeout in seconds (default: 1800).")
     parser.add_argument("--out", type=Path, default=None, help="Explicit output JSON file path.")
     parser.add_argument("--no-write", action="store_true", help="Do not write JSON report to disk.")
     parser.add_argument("--label", default="", help="Optional note stored in the JSON record.")
@@ -449,10 +461,127 @@ def default_result_path(
     return results_dir / f"{stem}.json"
 
 
+def _is_link_or_reparse(path: str) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    if os.name == "nt":
+        attrs = getattr(st, "st_file_attributes", 0)
+        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+        if attrs & reparse_flag:
+            return True
+        if getattr(st, "st_reparse_tag", 0):
+            return True
+    return False
+
+
+def write_result_atomic(path: str | Path, data: bytes) -> None:
+    """Write benchmark JSON bytes atomically while refusing symlinks, junctions, and non-regular files."""
+    raw = os.fspath(path)
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("output path must be a non-empty string")
+    if raw.endswith("/") or (os.name == "nt" and raw.endswith("\\")):
+        raise ValueError(f"output path must not end with a path separator: {raw!r}")
+    dest = os.path.abspath(raw)
+    parent = os.path.dirname(dest)
+    basename = os.path.basename(dest)
+    if not parent or not basename or basename in (".", ".."):
+        raise ValueError(f"invalid output file path: {raw!r}")
+
+    # Refuse symlink / NTFS reparse point on the nearest existing ancestor of parent
+    # (safe for macOS /var -> /private/var temporary directories).
+    probe = parent
+    while True:
+        try:
+            st = os.lstat(probe)
+        except FileNotFoundError:
+            next_probe = os.path.dirname(probe)
+            if next_probe == probe:
+                break
+            probe = next_probe
+            continue
+        if _is_link_or_reparse(probe):
+            raise ValueError(f"refusing symlink or reparse-point parent directory: {probe}")
+        if not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"output parent is not a directory: {probe}")
+        break
+
+    os.makedirs(parent, exist_ok=True)
+    if _is_link_or_reparse(parent):
+        raise ValueError(f"refusing symlink or reparse-point parent directory: {parent}")
+    parent_st = os.lstat(parent)
+    if not stat.S_ISDIR(parent_st.st_mode):
+        raise ValueError(f"output parent is not a directory: {parent}")
+
+    if _is_link_or_reparse(dest):
+        raise ValueError(f"refusing to overwrite symlink or reparse point: {dest}")
+    try:
+        dest_st = os.lstat(dest)
+    except FileNotFoundError:
+        dest_st = None
+    if dest_st is not None:
+        if stat.S_ISDIR(dest_st.st_mode):
+            raise ValueError(f"refusing to overwrite directory: {dest}")
+        if not stat.S_ISREG(dest_st.st_mode):
+            raise ValueError(f"refusing to overwrite non-regular file: {dest}")
+
+    tmp_path = os.path.join(parent, f".{basename}.tmp.{os.getpid()}.{secrets.token_hex(8)}")
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    fd = os.open(tmp_path, flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            fd = -1
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, dest)
+    except BaseException:
+        if fd != -1:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.runs < 1:
         print("error: --runs must be >= 1", file=sys.stderr)
+        return 2
+    if args.workers is not None and args.workers < 1:
+        print("error: --workers must be >= 1", file=sys.stderr)
+        return 2
+    if args.submitters is not None and args.submitters < 1:
+        print("error: --submitters must be >= 1", file=sys.stderr)
+        return 2
+    if args.tasks is not None and args.tasks < 1:
+        print("error: --tasks must be >= 1", file=sys.stderr)
+        return 2
+    if args.base_latency_ms < 0:
+        print("error: --base-latency-ms must be >= 0", file=sys.stderr)
+        return 2
+    if args.jitter_ms < 0:
+        print("error: --jitter-ms must be >= 0", file=sys.stderr)
+        return 2
+    if not math.isfinite(args.loss_prob) or not (0.0 <= args.loss_prob <= 1.0):
+        print("error: --loss-prob must be a finite float in [0.0, 1.0]", file=sys.stderr)
+        return 2
+    if args.timeout < 1:
+        print("error: --timeout must be >= 1", file=sys.stderr)
         return 2
     if not args.bin.is_file():
         print(f"error: master binary not found: {args.bin}", file=sys.stderr)
@@ -503,9 +632,8 @@ def main(argv: list[str] | None = None) -> int:
             cfg,
             workers_fallback=args.workers or 0,
         )
-        out_path.parent.mkdir(parents=True, exist_ok=True)
         out_bytes = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
-        out_path.write_bytes(out_bytes)
+        write_result_atomic(out_path, out_bytes)
         print(f"Wrote SCALE-1 report to {out_path}", file=sys.stderr)
 
     print(json.dumps(payload, indent=2))
