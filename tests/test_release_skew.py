@@ -512,5 +512,199 @@ class ReleaseSkewCiWorkflowTests(unittest.TestCase):
             self.assertIn("v99.99.99-nonexistent", proc.stdout)
 
 
+class Bug136HardeningTests(unittest.TestCase):
+    def test_pair_spawn_closes_parent_log_handle_and_cleanup_removes_dir(self):
+        import gc
+        import sys
+        import warnings
+
+        with tempfile.TemporaryDirectory() as root:
+            pair = skew.Pair("probe", sys.executable, sys.executable, 5, root)
+            pair_dir = pair.dir
+            try:
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always", ResourceWarning)
+                    proc = pair.spawn("probe", sys.executable, ["-c", "print('hello skew')"])
+                    proc.wait(timeout=5)
+                    self.assertIn("hello skew", pair.read_log("probe"))
+                    gc.collect()
+                resource_warns = [w for w in caught if issubclass(w.category, ResourceWarning)]
+                self.assertEqual(resource_warns, [], [str(w.message) for w in resource_warns])
+            finally:
+                pair.cleanup()
+            self.assertFalse(
+                os.path.exists(pair_dir),
+                f"pair.cleanup() left leaked directory behind (likely unclosed log handle): {pair_dir}",
+            )
+
+    def test_pair_env_isolates_temp_and_oxideswarm_home(self):
+        with tempfile.TemporaryDirectory() as root:
+            pair = skew.Pair("env-test", "/bin/true", "/bin/true", 5, root)
+            try:
+                env = pair.env()
+                self.assertEqual(env["TMPDIR"], pair.dir)
+                self.assertEqual(env["TEMP"], pair.dir)
+                self.assertEqual(env["TMP"], pair.dir)
+                self.assertEqual(env["OXIDESWARM_HOME"], os.path.join(pair.home, ".oxideswarm"))
+            finally:
+                pair.cleanup()
+
+    def test_pair_read_log_bounds_memory_and_keeps_tail(self):
+        with tempfile.TemporaryDirectory() as root:
+            pair = skew.Pair("log-test", "/bin/true", "/bin/true", 5, root)
+            try:
+                big_log = os.path.join(pair.dir, "big.log")
+                with open(big_log, "wb") as f:
+                    f.write(b"A" * (300 * 1024) + b"\nTAIL_MARKER\n")
+                pair.logs["big"] = big_log
+                text = pair.read_log("big")
+                self.assertLessEqual(len(text.encode("utf-8")), skew.MAX_LOG_READ_BYTES)
+                self.assertIn("TAIL_MARKER", text)
+            finally:
+                pair.cleanup()
+
+    def test_render_table_escapes_pipes_and_newlines(self):
+        rows = [
+            (
+                "release (v0.4.10|rc1)",
+                "pull\nrequest",
+                skew.BROKEN,
+                "same",
+                "line1\r\nline2 | extra",
+                skew.WORKS,
+            )
+        ]
+        lines = skew.render_table(rows).splitlines()
+        self.assertEqual(len(lines), 3, lines)
+        self.assertEqual(len(lines[0].split("|")), len(lines[2].split("|")))
+        self.assertIn("release (v0.4.10/rc1)", lines[2])
+        self.assertIn("pull request", lines[2])
+        self.assertIn("line1 line2 / extra", lines[2])
+
+    def test_main_rejects_non_positive_timeout_and_unsafe_protocol_or_summary_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rel_bin = MainCliTests._make_executable(tmp, "rel")
+            pr_bin = MainCliTests._make_executable(tmp, "pr")
+            proto_10 = os.path.join(tmp, "proto10.rs")
+            with open(proto_10, "w", encoding="utf-8") as f:
+                f.write(PROTOCOL_RS)
+
+            # Non-positive timeout refused cleanly (exit 2).
+            for bad_timeout in ("0", "-5"):
+                buf_err = io.StringIO()
+                with mock.patch("sys.stderr", buf_err):
+                    rc = skew.main([rel_bin, pr_bin, "--timeout", bad_timeout])
+                self.assertEqual(rc, 2)
+                self.assertIn("timeout", buf_err.getvalue().lower())
+
+            # Oversized protocol.rs (> 2 MiB) refused cleanly (exit 2).
+            huge_proto = os.path.join(tmp, "huge.rs")
+            with open(huge_proto, "wb") as f:
+                f.write(b" " * (2 * 1024 * 1024 + 64))
+            buf_err = io.StringIO()
+            with mock.patch("sys.stderr", buf_err):
+                rc = skew.main(
+                    [rel_bin, pr_bin, "--release-protocol-rs", huge_proto, "--pr-protocol-rs", proto_10]
+                )
+            self.assertEqual(rc, 2)
+
+            # Directory or trailing-separator protocol.rs refused cleanly (exit 2).
+            sub_dir = os.path.join(tmp, "adir")
+            os.makedirs(sub_dir)
+            for bad_proto in (sub_dir, proto_10 + os.sep):
+                buf_err = io.StringIO()
+                with mock.patch("sys.stderr", buf_err):
+                    rc = skew.main(
+                        [rel_bin, pr_bin, "--release-protocol-rs", bad_proto, "--pr-protocol-rs", proto_10]
+                    )
+                self.assertEqual(rc, 2)
+
+            if os.name == "nt":
+                outside = os.path.join(tmp, "outside")
+                os.makedirs(outside)
+                out_proto = os.path.join(outside, "protocol.rs")
+                with open(out_proto, "w", encoding="utf-8") as f:
+                    f.write(PROTOCOL_RS)
+                out_summary = os.path.join(outside, "summary.md")
+                with open(out_summary, "w", encoding="utf-8") as f:
+                    f.write("original\n")
+                junc = os.path.join(tmp, "junc")
+                res = subprocess.run(
+                    ["cmd.exe", "/C", "mklink", "/J", junc, outside],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                # Junction parent for protocol.rs refused (exit 2).
+                buf_err = io.StringIO()
+                with mock.patch("sys.stderr", buf_err):
+                    rc = skew.main(
+                        [
+                            rel_bin,
+                            pr_bin,
+                            "--release-protocol-rs",
+                            os.path.join(junc, "protocol.rs"),
+                            "--pr-protocol-rs",
+                            proto_10,
+                        ]
+                    )
+                self.assertEqual(rc, 2)
+                # Junction parent for GITHUB_STEP_SUMMARY skipped with warning (target untouched).
+                results = [(skew.WORKS, True, None, "task completed", "")] * 3
+                buf_out, buf_err = io.StringIO(), io.StringIO()
+                with mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": os.path.join(junc, "summary.md")}):
+                    with mock.patch.object(skew, "run_pair", side_effect=results):
+                        with redirect_stdout(buf_out), mock.patch("sys.stderr", buf_err):
+                            rc = skew.main(
+                                [rel_bin, pr_bin, "--release-protocol-rs", proto_10, "--pr-protocol-rs", proto_10]
+                            )
+                self.assertEqual(rc, 0)
+                self.assertIn("warning:", buf_err.getvalue())
+                with open(out_summary, encoding="utf-8") as f:
+                    self.assertEqual(f.read(), "original\n")
+            else:
+                outside = os.path.join(tmp, "outside")
+                os.makedirs(outside)
+                out_proto = os.path.join(outside, "protocol.rs")
+                with open(out_proto, "w", encoding="utf-8") as f:
+                    f.write(PROTOCOL_RS)
+                sym_proto = os.path.join(tmp, "sym_proto.rs")
+                os.symlink(out_proto, sym_proto)
+                buf_err = io.StringIO()
+                with mock.patch("sys.stderr", buf_err):
+                    rc = skew.main(
+                        [rel_bin, pr_bin, "--release-protocol-rs", sym_proto, "--pr-protocol-rs", proto_10]
+                    )
+                self.assertEqual(rc, 2)
+
+                if hasattr(os, "mkfifo"):
+                    fifo_proto = os.path.join(tmp, "proto.fifo")
+                    os.mkfifo(fifo_proto)
+                    buf_err = io.StringIO()
+                    with mock.patch("sys.stderr", buf_err):
+                        rc = skew.main(
+                            [rel_bin, pr_bin, "--release-protocol-rs", fifo_proto, "--pr-protocol-rs", proto_10]
+                        )
+                    self.assertEqual(rc, 2)
+
+                out_summary = os.path.join(outside, "summary.md")
+                with open(out_summary, "w", encoding="utf-8") as f:
+                    f.write("original\n")
+                sym_summary = os.path.join(tmp, "sym_summary.md")
+                os.symlink(out_summary, sym_summary)
+                results = [(skew.WORKS, True, None, "task completed", "")] * 3
+                buf_out, buf_err = io.StringIO(), io.StringIO()
+                with mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": sym_summary}):
+                    with mock.patch.object(skew, "run_pair", side_effect=results):
+                        with redirect_stdout(buf_out), mock.patch("sys.stderr", buf_err):
+                            rc = skew.main(
+                                [rel_bin, pr_bin, "--release-protocol-rs", proto_10, "--pr-protocol-rs", proto_10]
+                            )
+                self.assertEqual(rc, 0)
+                self.assertIn("warning:", buf_err.getvalue())
+                with open(out_summary, encoding="utf-8") as f:
+                    self.assertEqual(f.read(), "original\n")
+
+
 if __name__ == "__main__":
     unittest.main()

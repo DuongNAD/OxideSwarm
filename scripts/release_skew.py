@@ -40,9 +40,11 @@ Python standard library only. Every process it starts is stopped by its own hand
 """
 
 import argparse
+import errno
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -50,6 +52,8 @@ import time
 
 WORKER_NAME = "skew-w1"
 LOOPBACK = "127.0.0.1"
+MAX_PROTOCOL_RS_BYTES = 2 * 1024 * 1024
+MAX_LOG_READ_BYTES = 256 * 1024
 
 WORKS = "works"
 REFUSED = "refused with the version error"
@@ -136,6 +140,120 @@ def classify(workers_rc, workers_out, submit_rc, submit_out, worker_log):
     return BROKEN, False, None, "neither completed nor a version error"
 
 
+def _is_link_or_reparse(st):
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    if os.name == "nt":
+        attrs = getattr(st, "st_file_attributes", 0)
+        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+        if attrs & reparse_flag:
+            return True
+    return False
+
+
+def _validate_regular_path(raw_path):
+    raw = os.fspath(raw_path)
+    if not raw or not raw.strip():
+        raise ValueError("path must not be empty")
+    if raw.endswith(os.sep) or (os.altsep is not None and raw.endswith(os.altsep)):
+        raise ValueError(f"path must name a file, not a directory: {raw!r}")
+    base = os.path.basename(raw)
+    if base in ("", ".", ".."):
+        raise ValueError(f"path must name a file: {raw!r}")
+    abs_target = os.path.abspath(raw)
+    parent = os.path.dirname(abs_target)
+    probe = parent
+    while probe:
+        try:
+            st = os.lstat(probe)
+        except FileNotFoundError:
+            next_probe = os.path.dirname(probe)
+            if next_probe == probe:
+                break
+            probe = next_probe
+            continue
+        if _is_link_or_reparse(st):
+            raise ValueError(f"refusing symlink or reparse-point ancestor directory: {probe}")
+        if not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"parent path component is not a directory: {probe}")
+        break
+    return abs_target
+
+
+def _read_text_regular_bounded(path, max_bytes=MAX_PROTOCOL_RS_BYTES):
+    abs_target = _validate_regular_path(path)
+    st = os.lstat(abs_target)
+    if _is_link_or_reparse(st):
+        raise ValueError(f"refusing symlink or reparse point: {abs_target}")
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"refusing non-regular file: {abs_target}")
+    if st.st_size > max_bytes:
+        raise ValueError(f"file exceeds {max_bytes} byte limit: {abs_target}")
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    try:
+        fd = os.open(abs_target, flags)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EISDIR):
+            raise ValueError(f"refusing link or directory: {abs_target}") from exc
+        raise
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise ValueError(f"refusing non-regular file: {abs_target}")
+        if fst.st_size > max_bytes:
+            raise ValueError(f"file exceeds {max_bytes} byte limit: {abs_target}")
+        chunks = []
+        remaining = max_bytes + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+    finally:
+        os.close(fd)
+    if len(raw) > max_bytes:
+        raise ValueError(f"file exceeds {max_bytes} byte limit: {abs_target}")
+    return raw.decode("utf-8")
+
+
+def _append_summary_checked(path, content):
+    abs_target = _validate_regular_path(path)
+    if os.path.lexists(abs_target):
+        st = os.lstat(abs_target)
+        if _is_link_or_reparse(st) or not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"refusing symlink or non-regular summary path: {abs_target}")
+    flags = (
+        os.O_WRONLY
+        | os.O_APPEND
+        | os.O_CREAT
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    try:
+        fd = os.open(abs_target, flags, 0o644)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EISDIR):
+            raise ValueError(f"refusing link or directory summary path: {abs_target}") from exc
+        raise
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise ValueError(f"refusing non-regular summary file: {abs_target}")
+        with os.fdopen(fd, "wb") as f:
+            fd = None
+            f.write(content.encode("utf-8"))
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
 class Pair:
     """One master + worker + client run in a private directory."""
 
@@ -155,10 +273,13 @@ class Pair:
         env.update(
             HOME=self.home,
             USERPROFILE=self.home,
+            OXIDESWARM_HOME=os.path.join(self.home, ".oxideswarm"),
             XDG_CONFIG_HOME=os.path.join(self.home, ".config"),
             XDG_CACHE_HOME=os.path.join(self.home, ".cache"),
             XDG_DATA_HOME=os.path.join(self.home, ".local", "share"),
             TMPDIR=self.dir,
+            TEMP=self.dir,
+            TMP=self.dir,
             NO_COLOR="1",
         )
         return env
@@ -166,10 +287,10 @@ class Pair:
     def spawn(self, name, binary, args):
         log_path = os.path.join(self.dir, name + ".log")
         self.logs[name] = log_path
-        log = open(log_path, "wb")
-        proc = subprocess.Popen(
-            [binary] + args, cwd=self.dir, env=self.env(), stdout=log, stderr=subprocess.STDOUT
-        )
+        with open(log_path, "wb") as log:
+            proc = subprocess.Popen(
+                [binary] + args, cwd=self.dir, env=self.env(), stdout=log, stderr=subprocess.STDOUT
+            )
         self.procs.append(proc)
         return proc
 
@@ -192,8 +313,13 @@ class Pair:
         if not path:
             return ""
         try:
+            st = os.lstat(path)
+            if _is_link_or_reparse(st) or not stat.S_ISREG(st.st_mode):
+                return ""
             with open(path, "rb") as f:
-                return f.read().decode("utf-8", "replace")
+                if st.st_size > MAX_LOG_READ_BYTES:
+                    f.seek(st.st_size - MAX_LOG_READ_BYTES)
+                return f.read(MAX_LOG_READ_BYTES).decode("utf-8", "replace")
         except OSError:
             return ""
 
@@ -201,10 +327,10 @@ class Pair:
         for proc in self.procs:
             if proc.poll() is None:
                 proc.terminate()
-        deadline = time.time() + 5
+        deadline = time.monotonic() + 5
         for proc in self.procs:
             try:
-                proc.wait(timeout=max(0.1, deadline - time.time()))
+                proc.wait(timeout=max(0.1, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
@@ -224,8 +350,8 @@ class Pair:
             ],
         )
         port = None
-        deadline = time.time() + self.timeout
-        while time.time() < deadline and master.poll() is None:
+        deadline = time.monotonic() + self.timeout
+        while time.monotonic() < deadline and master.poll() is None:
             try:
                 with open(port_file) as f:
                     port = f.read().strip()
@@ -244,8 +370,8 @@ class Pair:
         )
         # Wait until the worker is listed or the worker log shows a version refusal.
         workers_rc, workers_out = None, ""
-        deadline = time.time() + self.timeout
-        while time.time() < deadline:
+        deadline = time.monotonic() + self.timeout
+        while time.monotonic() < deadline:
             workers_rc, workers_out = self.run(self.worker_bin, ["workers", "--master", addr])
             if workers_rc == 0 and WORKER_NAME in workers_out:
                 break
@@ -287,6 +413,10 @@ def run_pair(label, master_bin, worker_bin, timeout, root):
         pair.cleanup()
 
 
+def _escape_table_cell(val):
+    return re.sub(r"[\r\n]+", " ", str(val)).replace("|", "/")
+
+
 def render_table(rows):
     """Rows are (master, worker, verdict, versions, detail[, expected])."""
     with_expected = any(len(row) > 5 for row in rows)
@@ -297,10 +427,11 @@ def render_table(rows):
         divider += "---|"
     lines = [header, divider]
     for row in rows:
-        master, worker, verdict, versions, detail = row[:5]
+        master, worker, verdict, versions, detail = (_escape_table_cell(c) for c in row[:5])
         line = f"| {master} | {worker} | {verdict} | {versions} | {detail} |"
         if with_expected:
-            line += f" {row[5] if len(row) > 5 else ''} |"
+            expected_cell = _escape_table_cell(row[5]) if len(row) > 5 else ""
+            line += f" {expected_cell} |"
         lines.append(line)
     return "\n".join(lines)
 
@@ -335,6 +466,9 @@ def main(argv=None):
         help="tag of the release being tested (labels the summary heading and rows)",
     )
     args = parser.parse_args(argv)
+    if args.timeout <= 0:
+        print(f"error: --timeout must be a positive integer (got {args.timeout})", file=sys.stderr)
+        return 2
 
     release_label = f"release ({args.release_tag})" if args.release_tag else "release"
     summary_heading = f"### Release skew ({args.release_tag})" if args.release_tag else "### Release skew"
@@ -349,10 +483,12 @@ def main(argv=None):
     expected = [None, None, None]
     if args.release_protocol_rs:
         try:
-            with open(args.release_protocol_rs, encoding="utf-8") as f:
-                release_constants = parse_protocol_constants(f.read())
-            with open(args.pr_protocol_rs, encoding="utf-8") as f:
-                pr_constants = parse_protocol_constants(f.read())
+            release_constants = parse_protocol_constants(
+                _read_text_regular_bounded(args.release_protocol_rs)
+            )
+            pr_constants = parse_protocol_constants(
+                _read_text_regular_bounded(args.pr_protocol_rs)
+            )
         except (OSError, ValueError) as err:
             print(f"error: cannot read the protocol constants: {err}", file=sys.stderr)
             return 2
@@ -402,9 +538,8 @@ def main(argv=None):
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
         try:
-            with open(summary, "a", encoding="utf-8") as f:
-                f.write(f"{summary_heading}\n\n{table}\n\n")
-        except OSError as err:
+            _append_summary_checked(summary, f"{summary_heading}\n\n{table}\n\n")
+        except (OSError, ValueError) as err:
             print(f"warning: could not write {summary}: {err}", file=sys.stderr)
     if failed:
         print("\nFAILED:", file=sys.stderr)
