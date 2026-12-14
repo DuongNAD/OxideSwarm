@@ -7,7 +7,7 @@ use axum::{
     extract::{
         rejection::JsonRejection,
         ws::{Message, WebSocket, WebSocketUpgrade},
-        Extension, Path, Query, State,
+        ConnectInfo, DefaultBodyLimit, Extension, Path, Query, State,
     },
     http::{header, HeaderName, HeaderValue, Method, StatusCode},
     response::{
@@ -366,7 +366,12 @@ pub fn create_web_ui_router_full(
         .route("/api/invites/{id}", delete(members::api_revoke_invite))
         // Discovery & Rendezvous Probe APIs
         .route("/api/discovery/probe", get(api_discovery_probe))
-        .route("/api/rendezvous/register", post(api_rendezvous_register))
+        .route(
+            "/api/rendezvous/register",
+            post(api_rendezvous_register).layer(DefaultBodyLimit::max(
+                crate::rendezvous::MAX_LEASE_REQUEST_BYTES,
+            )),
+        )
         .route("/api/rendezvous/master", get(api_rendezvous_master))
         // Real-Time Telemetry Streaming
         .route("/ws", get(ws_handler))
@@ -1479,8 +1484,55 @@ pub async fn api_discovery_probe(
 
 pub async fn api_rendezvous_register(
     State(state): State<WebUiState>,
+    headers: axum::http::HeaderMap,
+    uri: axum::http::Uri,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(lease): Json<rusty_grid_core::discovery::RendezvousLease>,
 ) -> Result<StatusCode, (StatusCode, Json<serde_json::Value>)> {
+    if state.cluster_secret.is_none() && state.auth_config.enabled {
+        let peer_addr = peer.map(|Extension(ConnectInfo(addr))| addr);
+        match crate::auth::extract_credential(&headers, uri.query()) {
+            Some(token_str) => match crate::auth::find_token(&state.auth_config, &token_str) {
+                Some(registered)
+                    if registered
+                        .scopes
+                        .iter()
+                        .any(|s| s.allows(crate::auth::AuthScope::Worker)) => {}
+                Some(_) => {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        Json(serde_json::json!({
+                            "error": "Forbidden",
+                            "message": "Token lacks required scope: Worker"
+                        })),
+                    ));
+                }
+                None => {
+                    return Err((
+                        StatusCode::UNAUTHORIZED,
+                        Json(serde_json::json!({
+                            "error": "Unauthorized",
+                            "message": "Invalid Bearer token or API key"
+                        })),
+                    ));
+                }
+            },
+            None => {
+                if crate::auth::dev_bypass_allowed(&state.auth_config, peer_addr, &headers, &uri)
+                    .is_err()
+                {
+                    return Err((
+                        StatusCode::UNAUTHORIZED,
+                        Json(serde_json::json!({
+                            "error": "Unauthorized",
+                            "message": "Rendezvous registration without a cluster secret requires authentication"
+                        })),
+                    ));
+                }
+            }
+        }
+    }
+
     if lease.service != rusty_grid_core::discovery::DISCOVERY_SERVICE_NAME {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -1539,7 +1591,7 @@ pub async fn api_rendezvous_register(
         }
     } else {
         let now = crate::now_utc_secs();
-        if now + crate::rendezvous::LEASE_CLOCK_SKEW_SECS < lease.timestamp
+        if now.saturating_add(crate::rendezvous::LEASE_CLOCK_SKEW_SECS) < lease.timestamp
             || crate::rendezvous::is_lease_expired(&lease, now)
         {
             return Err((
@@ -2164,6 +2216,168 @@ mod tests {
             StatusCode::PAYLOAD_TOO_LARGE,
             "a task larger than max_active_bytes can never fit and must return 413"
         );
+    }
+
+    #[tokio::test]
+    async fn bug61_rendezvous_register_requires_auth_without_secret_and_caps_body_size() {
+        let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let spawn = |auth_cfg: AuthConfig| async move {
+            let router = create_web_ui_router_full(
+                WorkerRegistry::new(),
+                TaskQueue::new(),
+                Arc::new(tokio::sync::Notify::new()),
+                None,
+                None,
+                broadcast::channel(16).0,
+                "127.0.0.1:8088".parse().unwrap(),
+                Some("127.0.0.1:8080".parse().unwrap()),
+                Instant::now(),
+                Arc::new(auth_cfg),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = tokio::spawn(async move {
+                let _ = axum::serve(
+                    listener,
+                    router.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .await;
+            });
+            (addr, handle)
+        };
+
+        let make_lease = |host: &str| {
+            rusty_grid_core::discovery::RendezvousLease::new(
+                "127.0.0.1:8088",
+                "http://127.0.0.1:8080",
+                host,
+                None,
+                0,
+                60,
+            )
+        };
+
+        // 1. Strict auth (no cluster_secret, e.g. --auth members or --auth-token):
+        //    anonymous POST must fail closed (401), Observer must get 403, Worker/Admin succeed,
+        //    and oversized bodies (> MAX_LEASE_REQUEST_BYTES) must fail with 413 pre-handler.
+        let strict_cfg = AuthConfig {
+            enabled: true,
+            dev_mode: false,
+            loopback_bypass: false,
+            ..AuthConfig::new()
+        }
+        .with_token("obs-tok", "observer", &[crate::auth::AuthScope::Observer])
+        .with_token("wrk-tok", "worker", &[crate::auth::AuthScope::Worker])
+        .with_token("adm-tok", "admin", &[crate::auth::AuthScope::Admin]);
+        let (addr, server) = spawn(strict_cfg).await;
+        let base = format!("http://{addr}");
+
+        let anon = client
+            .post(format!("{base}/api/rendezvous/register"))
+            .json(&make_lease("attacker-anon"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            anon.status(),
+            StatusCode::UNAUTHORIZED,
+            "anonymous POST /api/rendezvous/register without cluster_secret must return 401"
+        );
+        let after_anon = client
+            .get(format!("{base}/api/rendezvous/master"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            after_anon.status(),
+            StatusCode::NOT_FOUND,
+            "rejected anonymous registration must not populate rendezvous_registry"
+        );
+
+        let obs = client
+            .post(format!("{base}/api/rendezvous/register"))
+            .bearer_auth("obs-tok")
+            .json(&make_lease("observer-denied"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            obs.status(),
+            StatusCode::FORBIDDEN,
+            "Observer token must be refused (403) when registering a rendezvous lease"
+        );
+
+        let oversized = client
+            .post(format!("{base}/api/rendezvous/register"))
+            .json(&make_lease(
+                &"x".repeat(crate::rendezvous::MAX_LEASE_REQUEST_BYTES + 4096),
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            oversized.status(),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "POST /api/rendezvous/register body above MAX_LEASE_REQUEST_BYTES must return 413"
+        );
+
+        let wrk = client
+            .post(format!("{base}/api/rendezvous/register"))
+            .bearer_auth("wrk-tok")
+            .json(&make_lease("worker-allowed"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrk.status(), StatusCode::OK);
+
+        let adm = client
+            .post(format!("{base}/api/rendezvous/register"))
+            .bearer_auth("adm-tok")
+            .json(&make_lease("admin-allowed"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(adm.status(), StatusCode::OK);
+        server.abort();
+
+        // 2. Dev-mode loopback bypass: same-origin local request succeeds, cross-origin rejected.
+        let (dev_addr, dev_server) = spawn(AuthConfig::dev()).await;
+        let dev_base = format!("http://{dev_addr}");
+        let cross_origin = client
+            .post(format!("{dev_base}/api/rendezvous/register"))
+            .header("Origin", "https://evil.example")
+            .json(&make_lease("cross-origin-denied"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            cross_origin.status(),
+            StatusCode::UNAUTHORIZED,
+            "cross-origin dev-mode POST /api/rendezvous/register must return 401"
+        );
+        let local_dev = client
+            .post(format!("{dev_base}/api/rendezvous/register"))
+            .json(&make_lease("local-dev-allowed"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(local_dev.status(), StatusCode::OK);
+        dev_server.abort();
+
+        // 3. Auth explicitly disabled: unsigned registration remains allowed.
+        let mut disabled = AuthConfig::new();
+        disabled.enabled = false;
+        let (dis_addr, dis_server) = spawn(disabled).await;
+        let dis_resp = client
+            .post(format!("http://{dis_addr}/api/rendezvous/register"))
+            .json(&make_lease("auth-disabled-allowed"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dis_resp.status(), StatusCode::OK);
+        dis_server.abort();
     }
 
     #[tokio::test]

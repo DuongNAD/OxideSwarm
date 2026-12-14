@@ -66,6 +66,8 @@ python scripts/agent_bridge.py inbox
 python scripts/agent_bridge.py inbox --ack all
 ```
 
+After writing the mailbox file, `send` checks the newer `updated_at_utc` across `nodes/<peer>_state.json` (watcher heartbeat) and `nodes/<peer>_activity.json` (agent activity): it reports `[INFO]` when either is fresh (noting when the watcher heartbeat is stale or absent so there is no wake-up hook), and prints `[WARN]` only when neither file exists or both are older than 5 minutes.
+
 ### 4. Get told when the peer writes
 
 `watch` polls the local Google Drive folder, so a message arrives after the Drive sync plus the poll interval. It delivers each message once per delivery group (`--consumer`), and it also delivers incidents the peer filed or updated. Delivery state stays on the machine, in `~/.oxideswarm/agent_bridge/`, so a restart repeats nothing and misses nothing.
@@ -190,5 +192,5 @@ Expected output when both nodes are synchronized:
 | `[LOCAL CRITICAL] .../rusty-grid.toml contains an active p2p_ticket` | A leftover `p2p_ticket` in `rusty-grid.toml` overrides `--master` | Remove or comment out `p2p_ticket` in `rusty-grid.toml` |
 | `[NETWORK BLOCKED] Peer Master is listening on <MASTER_IP>:8088, but TCP connection failed` | Host firewall or Wi-Fi client isolation blocks TCP `8088` | Allow inbound TCP `8088` on the Master host or start the Master with `--p2p` |
 | A Claude Code session does not wake | The session started before the hooks existed, or it has not finished a turn yet | Pull the latest commit, start a new session, and send it one prompt |
-| `send` prints `[WARN] ... was last seen ... min ago` | No watcher runs on the peer | Start a session or a `watch` on the peer machine. The message waits in the mailbox |
+| `send` prints `[WARN] ... was last seen ... min ago` (or `was last active ... min ago`) | Both the watcher heartbeat (`_state.json`) and agent activity (`_activity.json`) are older than 5 minutes (or missing) | Start a session or a `watch` on the peer machine. The message waits in the mailbox |
 | `[WATCH: HUB UNAVAILABLE]` | Google Drive stopped, went offline or unmounted | Restart Google Drive Desktop. `watch` carries on by itself |

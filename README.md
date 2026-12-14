@@ -9,7 +9,17 @@
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg?style=flat-square)](#license)
 [![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey.svg?style=flat-square)](docs/reference.md#platform-support)
 
+[Install](#install) · [Quick start](#quick-start) · [Guides](docs/guides/README.md) · [Reference](docs/reference.md) · [Security](docs/SECURITY.md) · [Roadmap](docs/ROADMAP.md)
+
 </div>
+
+Install `v0.4.9` (user-only, `SHA256SUMS` + provenance verified) and run a build or test on another machine:
+
+```bash
+# macOS / Linux (Windows PowerShell: see #install below)
+curl -fsSLO https://raw.githubusercontent.com/DuongNAD/OxideSwarm/master/scripts/install.sh && bash install.sh
+oxideswarm submit --workspace myproject --require-tool cargo --wait -- cargo test
+```
 
 ## What it does
 
@@ -161,7 +171,7 @@ The full list is in [docs/reference.md](docs/reference.md#status-and-limits), th
 - [docs/README.md](docs/README.md): index of every document and the writing standard
 - [docs/reference.md](docs/reference.md): CLI flags, ports, environment variables, platform support,
   troubleshooting, measured results, development and tests
-- [docs/guides/](docs/guides/): step-by-step guides (two machines, add a machine, MCP, GPU work, relay)
+- [docs/guides/README.md](docs/guides/README.md): step-by-step guides organized into **Use OxideSwarm** and **Maintain OxideSwarm** (two machines, add a machine, Cargo offload, MCP, GPU work, relay, releases)
 - [DEPLOYMENT.md](DEPLOYMENT.md): Agent Mesh deployment and upgrading a running grid
 - [docs/SECURITY.md](docs/SECURITY.md): threat model, cluster secret, ports, who runs tasks
 - [CHANGELOG.md](CHANGELOG.md) and [docs/ROADMAP.md](docs/ROADMAP.md)

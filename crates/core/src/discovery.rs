@@ -1477,6 +1477,26 @@ mod tests {
         assert!(!ip.is_unspecified());
     }
 
+    /// Derives a distinct non-zero test port from an ephemeral `u16` port without overflowing
+    /// when the OS assigns a port near `u16::MAX` (e.g. macOS `49152..=65535`, `TEST-127`).
+    fn offset_test_port(port: u16, offset: u16) -> u16 {
+        port.checked_add(offset)
+            .unwrap_or_else(|| port.saturating_sub(offset).max(1))
+    }
+
+    #[test]
+    fn test_offset_test_port_avoids_u16_overflow_at_high_ephemeral_ports() {
+        for port in (65_520u16..=u16::MAX).chain(1u16..=20) {
+            let cluster_port = offset_test_port(port, 10);
+            let web_ui_port = offset_test_port(port, 2);
+            assert_ne!(cluster_port, 0);
+            assert_ne!(web_ui_port, 0);
+            assert_ne!(cluster_port, port);
+            assert_ne!(web_ui_port, port);
+            assert_ne!(cluster_port, web_ui_port);
+        }
+    }
+
     #[tokio::test]
     #[cfg_attr(miri, ignore = "Miri: opens a network socket")]
     async fn test_udp_discovery_query_response() {
@@ -1485,10 +1505,12 @@ mod tests {
             .await
             .expect("Server socket bind");
         let port = server_socket.local_addr().unwrap().port();
+        let expected_cluster_addr = format!("127.0.0.1:{}", offset_test_port(port, 10));
+        let expected_web_ui_url = format!("http://127.0.0.1:{}", offset_test_port(port, 2));
 
         let beacon = MasterBeacon::new(
-            format!("127.0.0.1:{}", port + 10),
-            format!("http://127.0.0.1:{}", port + 2),
+            expected_cluster_addr.clone(),
+            expected_web_ui_url,
             "Test-Master",
             1,
         );
@@ -1509,7 +1531,7 @@ mod tests {
         assert!(discovered.is_some(), "Client should discover Master beacon");
         let d = discovered.unwrap();
         assert_eq!(d.hostname, "Test-Master");
-        assert_eq!(d.cluster_addr, format!("127.0.0.1:{}", port + 10));
+        assert_eq!(d.cluster_addr, expected_cluster_addr);
 
         let _ = responder_task.await;
     }

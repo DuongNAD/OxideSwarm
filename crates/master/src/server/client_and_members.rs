@@ -20,7 +20,7 @@ use rusty_grid_core::{GridError, GridResult, MessageTransport, WorkerCapabilitie
 use crate::blob_store::BlobStore;
 use crate::mapreduce::MapReduceEngine;
 use crate::member_connections::ConnectionId;
-use crate::queue::{TaskQueue, TaskState};
+use crate::queue::{TaskQueue, TaskResultOrStatus, TaskState, TaskStatusDetail};
 use crate::registry::{WorkerInfo, WorkerRegistry};
 
 use super::handshakes::{check_v3_client_message_role, MasterAuthContext, REFUSAL_DRAIN_TIMEOUT};
@@ -32,9 +32,12 @@ use super::tasks_and_blobs::{
 };
 use super::WaiterMap;
 
-/// Answers `GetTaskStatus` (and the non-terminal half of `GetTaskResult`).
-async fn task_status_response(queue: &TaskQueue, task_id: TaskId) -> ClientResponse {
-    match queue.get_status_detail(&task_id).await {
+/// Maps a pre-snapshotted [`TaskStatusDetail`] (or missing entry) into `ClientResponse`.
+fn task_status_response_from_detail(
+    task_id: TaskId,
+    detail: Option<TaskStatusDetail>,
+) -> ClientResponse {
+    match detail {
         Some(detail) => {
             let info = detail.info;
             let (status, err) = match detail.result_exit_code {
@@ -64,6 +67,11 @@ async fn task_status_response(queue: &TaskQueue, task_id: TaskId) -> ClientRespo
             message: format!("Task {task_id} not found"),
         },
     }
+}
+
+/// Answers `GetTaskStatus`.
+async fn task_status_response(queue: &TaskQueue, task_id: TaskId) -> ClientResponse {
+    task_status_response_from_detail(task_id, queue.get_status_detail(&task_id).await)
 }
 
 /// A worker as `ClusterStatus` and `ListWorkers` report it: its capabilities plus the tags only the
@@ -534,15 +542,18 @@ pub(crate) async fn handle_client_connection<S: AsyncRead + AsyncWrite + Unpin +
             }
             ClientMessage::GetTaskResult { task_id } => {
                 // Non-blocking poll: the retained result of a finished task, its status while it is
-                // still in flight, an error for an id the master does not know (or no longer keeps).
-                let resp = match queue.get_task(&task_id).await {
-                    Some(info) if info.state.is_terminal() => {
-                        match queue.get_result(&task_id).await {
-                            Some(result) => ClientResponse::TaskCompleted { task_id, result },
-                            None => task_status_response(&queue, task_id).await,
-                        }
+                // still in flight, or an error for an id the master does not know (or no longer keeps).
+                // Snapshot result-or-status under one read lock so a concurrent completion never
+                // yields a terminal `TaskStatusInfo` without its `TaskResult` (`TEST-128`).
+                let resp = match queue.get_result_or_status(&task_id).await {
+                    Some(TaskResultOrStatus::Completed(result)) => ClientResponse::TaskCompleted {
+                        task_id,
+                        result: *result,
+                    },
+                    Some(TaskResultOrStatus::Status(detail)) => {
+                        task_status_response_from_detail(task_id, Some(detail))
                     }
-                    _ => task_status_response(&queue, task_id).await,
+                    None => task_status_response_from_detail(task_id, None),
                 };
                 send_client_response(&mut transport, &resp).await?;
             }
