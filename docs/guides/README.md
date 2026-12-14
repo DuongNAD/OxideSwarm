@@ -18,6 +18,7 @@ Step-by-step runbooks for running OxideSwarm clusters and maintaining the projec
 
 - [Offload cargo test to another machine](offload-cargo-test.md) — sync a local Rust checkout into a persistent `--workspaces` worker and reuse `target/` from CLI or MCP.
 - [Connect an MCP coding client to OxideSwarm](mcp-client-setup.md) — wire `oxideswarm mcp` over stdio in Claude Code, Codex, or Cursor.
+- [Let a coding agent test on Windows from a Mac](coding-agent-test-on-windows-from-mac.md) — drive `oxideswarm mcp` from macOS onto an isolated Windows 11 worker (`os: "windows"`, `isolation: "fs"`) with a recorded `v0.4.10` run (`ADOPT-4`).
 - [Run sharded tests across workers](sharded-runs.md) — fan out test suites with `oxideswarm shard`, `OX_SHARD_INDEX` / `OX_SHARD_TOTAL`, and `--junit-out` XML merging.
 - [Rust workspace build-once on the grid](rust-workspace-build-once.md) — build a multi-crate Rust workspace once per `(os, arch)` (`shard --build-once --build-once-mode cargo`) and run test binaries across workers.
 - [Run your test matrix on several machines](test-matrix-on-the-grid.md) — fan out `submit --matrix` cells across OS/arch/tag targets and re-run failed cells.
