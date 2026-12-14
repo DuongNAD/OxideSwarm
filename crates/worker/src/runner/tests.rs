@@ -446,6 +446,213 @@ nonexistent_oxideswarm_crate_w8 = "99.99.99"
     );
 }
 
+#[tokio::test]
+async fn test_rust_compilation_output_copy_ignores_linked_profile_dir_and_targets() {
+    let runner = test_runner(false);
+
+    let external_root = tempfile::tempdir().expect("tempdir for external fixture");
+    let external_dir = external_root.path().join("external_state");
+    std::fs::create_dir_all(&external_dir).expect("create external_state");
+    std::fs::write(external_dir.join("marker.txt"), b"external-state-marker")
+        .expect("write external marker");
+
+    let external_target = external_root.path().join("preserved.txt");
+    std::fs::write(&external_target, b"original-content").expect("write external target");
+
+    let ext_dir_lit = external_dir.to_string_lossy().replace('\\', "\\\\");
+    let ext_file_lit = external_target.to_string_lossy().replace('\\', "\\\\");
+
+    let build_rs = format!(
+        r#"use std::path::PathBuf;
+fn main() {{
+    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+    // OUT_DIR is <target_dir>/debug/build/<pkg>-<hash>/out -> go up 4 levels to <target_dir>.
+    let target_dir = out_dir
+        .ancestors()
+        .nth(4)
+        .expect("target_dir ancestor")
+        .to_path_buf();
+    let release_link = target_dir.join("release");
+    let _ = std::fs::remove_dir_all(&release_link);
+    let _ = std::fs::remove_file(&release_link);
+    let ext_dir = PathBuf::from("{ext_dir_lit}");
+    #[cfg(unix)]
+    {{
+        std::os::unix::fs::symlink(&ext_dir, &release_link).expect("symlink release dir");
+    }}
+    #[cfg(windows)]
+    {{
+        let status = std::process::Command::new("cmd.exe")
+            .args(["/C", "mklink", "/J"])
+            .arg(&release_link)
+            .arg(&ext_dir)
+            .status()
+            .expect("mklink /J");
+        assert!(status.success(), "mklink /J failed");
+    }}
+
+    // Also stage a regular file in target/debug and plant a link at target/<name> pointing outside.
+    let debug_dir = target_dir.join("debug");
+    let _ = std::fs::create_dir_all(&debug_dir);
+    let staged = debug_dir.join("dest_probe");
+    std::fs::write(&staged, b"modified-by-build").expect("write dest_probe");
+    let dst_link = target_dir.join("dest_probe");
+    let ext_file = PathBuf::from("{ext_file_lit}");
+    #[cfg(unix)]
+    {{
+        std::os::unix::fs::symlink(&ext_file, &dst_link).expect("symlink dest_probe");
+    }}
+    #[cfg(windows)]
+    {{
+        let _ = std::os::windows::fs::symlink_file(&ext_file, &dst_link);
+    }}
+}}
+"#
+    );
+
+    let mut sources = HashMap::new();
+    sources.insert(
+        "Cargo.toml".to_string(),
+        "[package]\nname = \"b71_app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n".to_string(),
+    );
+    sources.insert("build.rs".to_string(), build_rs);
+    sources.insert("src/main.rs".to_string(), "fn main() {}\n".to_string());
+
+    let task = Task::new(
+        TaskSpec::RustCompilation {
+            crate_name: "b71_app".to_string(),
+            source_files: sources,
+            compiler_flags: Vec::new(),
+            target_dir: None,
+        },
+        TaskRequirements::generic(1, 60),
+    );
+
+    let res = runner.execute_task(&task, None, None).await;
+    assert!(
+        res.is_success(),
+        "expected cargo build --offline to succeed, got: {res:?}"
+    );
+    assert!(
+        res.outputs.iter().any(|o| o.path.contains("b71_app")),
+        "expected genuine b71_app binary in outputs, got: {:?}",
+        res.outputs
+    );
+    assert!(
+        !res.outputs.iter().any(|o| o.path.contains("marker.txt")),
+        "linked profile directory contents must never be copied into outputs: {:?}",
+        res.outputs
+    );
+    assert!(
+        !res.stdout_str().contains("marker.txt"),
+        "linked profile directory filenames must never appear in artifact summary: {}",
+        res.stdout_str()
+    );
+    let after = std::fs::read(&external_target).expect("read external target after task");
+    assert_eq!(
+        after, b"original-content",
+        "external file targeted by destination link must remain untouched"
+    );
+}
+
+#[test]
+fn test_flatten_rust_compilation_outputs_rejects_linked_out_dir_and_preserves_existing_dest() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let sandbox = root.path().join("sandbox");
+    let external = root.path().join("external");
+    std::fs::create_dir_all(&sandbox).expect("create sandbox");
+    std::fs::create_dir_all(&external).expect("create external");
+
+    // 1. Linked `out_dir` itself must be refused: `.cargo-lock` inside external dir stays intact
+    //    and external filenames are not reported.
+    let ext_lock = external.join(".cargo-lock");
+    std::fs::write(&ext_lock, b"keep-lock").expect("write external lock");
+    std::fs::write(external.join("external_only.bin"), b"data").expect("write external file");
+    let linked_out = sandbox.join("linked_target");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&external, &linked_out).expect("symlink linked_target");
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("cmd.exe")
+            .args(["/C", "mklink", "/J"])
+            .arg(&linked_out)
+            .arg(&external)
+            .status()
+            .expect("mklink /J linked_target");
+        assert!(status.success(), "mklink /J failed");
+    }
+
+    let (safe, listed) = workloads::flatten_and_list_rust_compilation_outputs(
+        &sandbox,
+        &linked_out,
+        "demo",
+        true,
+        1024 * 1024,
+    );
+    assert!(!safe, "linked out_dir must be rejected");
+    assert!(listed.is_empty(), "linked out_dir must not list files");
+    assert!(
+        ext_lock.exists(),
+        ".cargo-lock inside linked out_dir target must not be deleted"
+    );
+
+    // 2. Real `out_dir`: genuine regular artifacts copy cleanly, while pre-existing destination
+    //    files (and destination links where supported) are never overwritten, and size caps hold.
+    let real_out = sandbox.join("target");
+    let debug_dir = real_out.join("debug");
+    std::fs::create_dir_all(&debug_dir).expect("create debug_dir");
+    std::fs::write(debug_dir.join("demo_ok"), b"compiled-bytes").expect("write demo_ok");
+    std::fs::write(debug_dir.join("too_big"), vec![b'x'; 128]).expect("write too_big");
+    std::fs::write(debug_dir.join("existing_dest"), b"new-bytes").expect("write existing_dest");
+    std::fs::write(real_out.join("existing_dest"), b"keep-existing")
+        .expect("write pre-existing dest");
+
+    // 3. Linked file inside `target/debug` and linked destination in `target/` must never be
+    //    copied from or overwritten (always exercised on Unix; exercised on Windows when permitted).
+    let linked_src_target = external.join("linked_src_target.bin");
+    std::fs::write(&linked_src_target, b"outside-src-bytes").expect("write linked_src_target");
+    let linked_src = debug_dir.join("linked_src.bin");
+    let dst_link_target = external.join("dst_link_target.bin");
+    std::fs::write(&dst_link_target, b"outside-dst-bytes").expect("write dst_link_target");
+    std::fs::write(debug_dir.join("dst_link.bin"), b"overwrite-attempt")
+        .expect("write debug dst_link.bin");
+    let dst_link = real_out.join("dst_link.bin");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&linked_src_target, &linked_src).expect("symlink linked_src");
+        std::os::unix::fs::symlink(&dst_link_target, &dst_link).expect("symlink dst_link");
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::os::windows::fs::symlink_file(&linked_src_target, &linked_src);
+        let _ = std::os::windows::fs::symlink_file(&dst_link_target, &dst_link);
+    }
+
+    let (safe2, listed2) = workloads::flatten_and_list_rust_compilation_outputs(
+        &sandbox, &real_out, "demo_ok", true, 64,
+    );
+    assert!(safe2, "real out_dir inside sandbox must be accepted");
+    assert!(listed2.iter().any(|n| n == "demo_ok"), "listed={listed2:?}");
+    assert!(
+        !real_out.join("too_big").exists(),
+        "oversized artifact must not be copied"
+    );
+    assert!(
+        !real_out.join("linked_src.bin").exists(),
+        "linked source inside profile dir must not be copied"
+    );
+    assert_eq!(
+        std::fs::read(&dst_link_target).expect("read dst_link_target"),
+        b"outside-dst-bytes",
+        "destination link target must remain untouched"
+    );
+    assert_eq!(
+        std::fs::read(real_out.join("existing_dest")).expect("read existing_dest"),
+        b"keep-existing",
+        "existing destination must never be overwritten"
+    );
+}
+
 #[cfg(not(feature = "3d"))]
 #[tokio::test]
 async fn test_runner_3d_stubs_fail_cleanly_when_built_without_3d_feature() {

@@ -1,7 +1,7 @@
 # 0118: Remote update: check, verified download, atomic swap, and rolling worker updates
 
-Status: Accepted for Step 1 (`UPD-1`; owner decisions D1–D3 recorded on 2026-12-06; `UPD-1a` core/Unix in progress; `UPD-1b` Windows apply and `UPD-1c` USB kit fallback planned for `0.4.9`; Step 2 master-driven rolling update and `release.yml` signing workflow remain Draft / pending `Q109`–`Q111`)
-Created: 2026-12-06    Updated: 2026-12-06
+Status: Partial — Step 1 implemented (`UPD-1a` `#623`, `UPD-1b` `#622`, `UPD-1c` `#624` shipped in `v0.4.9`; offline owner Ed25519 release signing key ceremony `Q111` / `#651` and Step 2 `UPD-2` remain open; Out under `Q116`)
+Created: 2026-12-06    Updated: 2026-12-13
 
 ## Summary
 
