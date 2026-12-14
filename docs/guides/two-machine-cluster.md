@@ -70,7 +70,7 @@ ipconfig getifaddr en0
 
 The master listens on `0.0.0.0:8088`, keeps the dashboard on `127.0.0.1:8080`, and on its first start creates `~/.oxideswarm/cluster.secret`. The `ipconfig` command prints the Mac's Wi-Fi address, `<MAC_IP>` below; on a direct cable use the static address from step 1. If macOS asks whether `oxideswarm` may accept incoming connections, allow it.
 
-Machines on different networks: start the master with `oxideswarm master --listen 0.0.0.0:8088 --p2p` instead, and pass `--p2p-ticket-file ~/.oxideswarm/master_ticket.txt` when creating a join token or invite ([reference, machines on other networks](../reference.md#machines-on-other-networks-p2p)); then continue with step 6.
+Machines on different networks: start the master with `oxideswarm master --listen 0.0.0.0:8088 --p2p --p2p-ticket-file ~/.oxideswarm/master_ticket.txt` instead, and pass `--p2p-ticket-file ~/.oxideswarm/master_ticket.txt` when creating a join token or invite ([reference, machines on other networks](../reference.md#machines-on-other-networks-p2p)); then continue with step 6.
 
 ### 4. Join Windows with one token (or copy the cluster secret)
 
