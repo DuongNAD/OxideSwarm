@@ -1095,8 +1095,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn bug118_unix_open_regular_nofollow_refuses_fifo_without_blocking() {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
         use std::sync::mpsc;
         use std::time::Duration;
 
@@ -1106,10 +1104,11 @@ mod tests {
         let fifo_path = store.path_for(&id);
         std::fs::create_dir_all(fifo_path.parent().unwrap()).unwrap();
 
-        let c_path = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
-        // SAFETY: c_path is a valid NUL-terminated path pointing into our temp directory.
-        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
-        assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed: {status:?}");
 
         let (tx, rx) = mpsc::channel();
         let path_clone = fifo_path.clone();
