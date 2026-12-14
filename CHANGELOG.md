@@ -5,6 +5,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+- `scripts/agent_bridge.py` relay sender safety (`BUG-122`): `send` now refuses `--agent-id owner` / `--agent-id agent-owner` (including case variants and `OXIDESWARM_AGENT_ID=owner|agent-owner`) with exit code `2` and zero files written, and `inbox`, `peek`, and `watch` (both normal and `--hook` modes) mark any message whose pre-`---` `From:`/`Reported By:` header or `MSG_*_from_<slug>_` filename is not one of the known agent IDs (`agent-mac-ag`, `agent-win`, `agent-win-2`, `coordinator`) as `UNVERIFIED SENDER`.
+
 ## [0.4.10] - 2026-12-14
 
 A zero-wire-change maintenance, offline release-signing (`Q111`), MCP-tasks (`AX-3a`), security, and cross-platform stability release (`PROTOCOL_VERSION_CURRENT = 11`, `PROTOCOL_VERSION_MIN_COMPATIBLE = 10`, `STORE_FORMAT_VERSION = 5`, 45 merged pull requests since `v0.4.9`). Mixes freely with `0.4.9` in either upgrade order without downtime, and continues serving `0.4.0` through `0.4.8` (`protocol 10`) workers and clients under a master-first rolling upgrade. Minimum supported Rust version (MSRV) for building from source is now **1.96** (`Q119`, `#683`).
