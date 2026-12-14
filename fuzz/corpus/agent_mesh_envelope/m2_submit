@@ -1,0 +1,1 @@
+{"args":["ok"],"command":"echo","files":{"a.txt":"aGVsbG8="},"tags":["require:os=linux"],"wait":false}

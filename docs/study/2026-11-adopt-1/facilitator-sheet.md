@@ -29,11 +29,18 @@ Per [design 0059 Security](../../design/0059-first-users.md#security), **never**
 
 1. Assign the next unused label `P1` through `P5` in private offline notes (never commit the name-to-label map).
 2. Send [participant-guide.md](participant-guide.md) and adapt [consent.md](consent.md) beforehand. Wait for explicit consent before starting the timer or running any command.
-3. On the facilitator machine (`P1` / master host), prepare an isolated profile directory and start the dedicated study master (`--auth members` only; add `--p2p` if the participant is on another network):
+3. On the facilitator machine (`P1` / master host), prepare an isolated profile directory and start the dedicated study master (`--auth members` only; add `--p2p --p2p-ticket-file "$OXIDESWARM_HOME/master_ticket.txt"` if the participant is on another network):
 
 ```bash
 export OXIDESWARM_HOME="$(mktemp -d)"
-oxideswarm master --listen 0.0.0.0:<STUDY_PORT> --auth members --p2p --state-dir "$OXIDESWARM_HOME/study-state"
+oxideswarm master --listen 0.0.0.0:<STUDY_PORT> --auth members --p2p --p2p-ticket-file "$OXIDESWARM_HOME/master_ticket.txt" --state-dir "$OXIDESWARM_HOME/study-state"
+```
+
+On Windows PowerShell (keep `OXIDESWARM_HOME` on an NTFS drive such as `C:`, not an exFAT USB drive):
+
+```powershell
+$env:OXIDESWARM_HOME = Join-Path $env:LOCALAPPDATA "oxideswarm-study"
+oxideswarm.exe master --listen 0.0.0.0:<STUDY_PORT> --auth members --p2p --p2p-ticket-file "$env:OXIDESWARM_HOME\master_ticket.txt" --state-dir "$env:OXIDESWARM_HOME\study-state"
 ```
 
 4. On the facilitator machine in a second terminal (using the same `OXIDESWARM_HOME`), generate a single-use invite **right before** step 2 (`join`). Note why `ADOPT-1` grants `worker,client` here (whereas the separate Stage 1 pilot of `design 0094` / `APP-6` uses `--roles worker` only): in `ADOPT-1`, the participant themselves runs `oxideswarm submit` during steps 3 and 4.
@@ -51,7 +58,7 @@ export OXIDESWARM_HOME="<FACILITATOR_OXIDESWARM_HOME>"
 oxideswarm invite --roles worker,client --uses 1 --expires 2h --master <STUDY_MASTER_IP>:<STUDY_PORT> --p2p-ticket-file "$OXIDESWARM_HOME/master_ticket.txt"
 ```
 
-5. Start the facilitator timer in interactive mode (or use subcommands `begin` / `end` / `event` from [`scripts/study_timer.py`](../../../scripts/study_timer.py)):
+5. Start the facilitator timer in interactive mode (or use subcommands `init` / `begin` / `end` / `event` / `own-job` from [`scripts/study_timer.py`](../../../scripts/study_timer.py)):
 
 ```bash
 python3 scripts/study_timer.py run \
@@ -60,7 +67,7 @@ python3 scripts/study_timer.py run \
   --os <PRIMARY_OS_ARCH> \
   --second-os <SECOND_OS_ARCH> \
   --install-method readme \
-  --release <RELEASE_VERSION> \
+  --release 0.4.9 \
   --consent
 ```
 
@@ -72,22 +79,22 @@ Give the participant only [README.md](../../../README.md) (starting at `#install
 
 | Step ID (`study_timer.py`) | Participant task | What to observe and log |
 |---|---|---|
-| `install` | Start from the [Releases page](https://github.com/DuongNAD/OxideSwarm/releases) and [`README.md#install`](../../../README.md#install) (or USB kit if measuring USB). Verify `SHA256SUMS` (and `gh attestation verify` if `gh` is present), unpack, add to `PATH`, handle macOS `xattr -dr com.apple.quarantine` if downloaded by browser. | Where they hesitate (archive target name, `SHA256SUMS` vs `shasum`, missing `PATH`, macOS Gatekeeper / Windows SmartScreen). |
-| `join` | Redeem the one-time invite (`oxideswarm join --code ...` or pipe `oxs1-invite:...` into `oxideswarm join`), verify the 6-digit pairing code, then start `oxideswarm worker --isolation fs` (using a separate `OXIDESWARM_HOME` if needed). Wait on facilitator terminal to approve with `oxideswarm members approve <PENDING_ID> --code <NNNNNN>`. | Whether `stdin` piping vs argument causes error, UDP `8087` fallback needed (`--pair-host`), `--isolation fs` host error, or approval delay. |
-| `first_task` | Confirm worker shows up (`oxideswarm workers`) and run the first command task with `--wait`, e.g. `oxideswarm submit --wait -- hostname` (from `README.md#quick-start`). Remind yourself never to paste any printed hostname into notes. | Confusion between master/worker `--master` host or port, missing `--`, misreading `Waited` / `Sum of task times` (`ADOPT-2` summary). |
+| `install` | Start from [`README.md#install`](../../../README.md#install) (`v0.4.9` install script `scripts/install.sh` / `scripts/install.ps1` recommended, or manual archive download from the [Releases page](https://github.com/DuongNAD/OxideSwarm/releases), or USB kit if measuring USB). Install script verifies `SHA256SUMS` and `gh attestation verify` automatically (manual archive path verifies both and handles macOS `xattr -dr com.apple.quarantine` on browser downloads) and prints the `PATH` line. | Where they hesitate (install script vs archive download, `PATH` export, `gh` attestation notice, macOS Gatekeeper / Windows SmartScreen). |
+| `join` | Redeem the one-time invite and start `oxideswarm worker --isolation fs` (using a separate `OXIDESWARM_HOME` if needed). **Same-LAN spoken code (`invite --code` / `join --code`):** compare the 6-digit pairing check and type `y` directly in the inviter terminal (no separate `members approve` command). **Another network (`oxs1-invite:...` piped into `oxideswarm join`):** facilitator approves in a second terminal with `oxideswarm members approve <PENDING_ID> --code <NNNNNN> --master 127.0.0.1:<STUDY_PORT>`. | Whether `stdin` piping vs argument causes error, UDP `8087` fallback needed (`--pair-host`), `--isolation fs` host error, or approval delay. |
+| `first_task` | Confirm worker shows up (`oxideswarm workers --master <STUDY_MASTER_IP>:<STUDY_PORT>`, or omit `--master` after `join` saves it) and run the first command task with `--wait`, e.g. `oxideswarm submit --wait -- hostname` (from `README.md#quick-start`). Remind yourself never to paste any printed hostname into notes. | Confusion between master/worker `--master` host or port, missing `--`, misreading `Tasks:` / `Waited:` / `Sum of task times:` (`ADOPT-2` summary). |
 | `file_round_trip` | Create a tiny dummy input file `study_in.txt` (`echo study-input > study_in.txt`), submit a task sending `--input study_in.txt`, copying it to `study_out.txt`, and bringing back `--output study_out.txt --output-dir study_out`. | Difficulty with `--input` syntax, glob/path quoting, `--output-dir` expectation, or Windows `cmd /C` vs Unix `cp`. |
 | `own_job` | Try a minimal version of the slow job named during screening (for example a test suite via `--workspace` or a small batch command). Mark skipped if no feasible job exists. | Whether existing flags fit the job (`category`, `ran: yes|no|skipped`) and what stopped them (missing tool probe, environment setup, network denied under `fs+net`). |
 | `stop_worker` | Press `Ctrl+C` in the worker terminal to stop cleanly; verify on facilitator master with `oxideswarm workers` that the worker disconnects, then revoke the temporary member key. | Whether `Ctrl+C` exits promptly, whether participant understands the difference between worker exit and revoking membership. |
 
 ### Reference commands for the facilitator and target commands for `file_round_trip`
 
-On the facilitator machine (`P1`) after the participant runs `join` (`--auth members`):
+On the facilitator machine (`P1`) after the participant runs `join` with an `oxs1-invite:...` string (`--auth members`; omit this block for same-LAN `invite --code`, which prompts `Approve? [y/N]` directly in the inviter terminal). Always pass `--master 127.0.0.1:<STUDY_PORT>` when `<STUDY_PORT>` is not `8088`:
 
 ```bash
 export OXIDESWARM_HOME="<FACILITATOR_OXIDESWARM_HOME>"
-oxideswarm members pending
-oxideswarm members approve <PENDING_ID> --code <NNNNNN>
-oxideswarm workers
+oxideswarm members pending --master 127.0.0.1:<STUDY_PORT>
+oxideswarm members approve <PENDING_ID> --code <NNNNNN> --master 127.0.0.1:<STUDY_PORT>
+oxideswarm workers --master 127.0.0.1:<STUDY_PORT>
 ```
 
 Target command for step `file_round_trip` if the participant gets stuck and asks (`help-level: hint` or `command`):
@@ -110,8 +117,8 @@ On the facilitator machine (`P1`) right after step `stop_worker`:
 
 ```bash
 export OXIDESWARM_HOME="<FACILITATOR_OXIDESWARM_HOME>"
-oxideswarm workers
-oxideswarm members revoke <STUDY_MEMBER_ID>
+oxideswarm workers --master 127.0.0.1:<STUDY_PORT>
+oxideswarm members revoke <STUDY_MEMBER_ID> --master 127.0.0.1:<STUDY_PORT>
 ```
 
 ---
