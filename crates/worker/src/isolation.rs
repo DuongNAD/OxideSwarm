@@ -98,7 +98,9 @@ pub fn inherited_environment(
                 INHERITED_ENV_VARS.contains(&n)
                     || (n.starts_with("LC_") && n.len() > 3)
                     || (cfg!(windows)
-                        && (INHERITED_ENV_VARS.iter().any(|w| w.eq_ignore_ascii_case(n))
+                        && ((n.len() > 3
+                            && n.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("LC_")))
+                            || INHERITED_ENV_VARS.iter().any(|w| w.eq_ignore_ascii_case(n))
                             || WINDOWS_INHERITED_ENV_VARS
                                 .iter()
                                 .any(|w| w.eq_ignore_ascii_case(n))))
@@ -285,11 +287,18 @@ pub fn prepare_environment(
         }
         p.to_string_lossy().into_owned()
     };
-    if !task_env.contains_key("RUSTUP_HOME") {
+    let has_env_key = |name: &str| {
+        if cfg!(windows) {
+            task_env.keys().any(|k| k.eq_ignore_ascii_case(name))
+        } else {
+            task_env.contains_key(name)
+        }
+    };
+    if !has_env_key("RUSTUP_HOME") {
         plan.set
             .push(("RUSTUP_HOME".into(), path_text(&host.rustup_home)));
     }
-    if !task_env.contains_key("CARGO_HOME") {
+    if !has_env_key("CARGO_HOME") {
         plan.set
             .push(("CARGO_HOME".into(), path_text(&host.cargo_home)));
     }
@@ -1176,6 +1185,42 @@ mod tests {
                 .any(|(k, v)| k == "HOME" && v == "/sb/task1"),
             "HOME always moves into the sandbox"
         );
+    }
+
+    #[test]
+    fn test_prepare_and_inherited_env_windows_case_insensitivity() {
+        let mut env = HashMap::new();
+        env.insert("cargo_home".to_string(), "/sb/task1/.cargo".to_string());
+        env.insert("rustup_home".to_string(), "/sb/task1/.rustup".to_string());
+        let plan = prepare_environment(&host(), &env, Path::new("/sb/task1"));
+        if cfg!(windows) {
+            assert!(
+                plan.set.iter().all(|(k, _)| k != "CARGO_HOME"),
+                "Windows must treat lowercase cargo_home as overriding CARGO_HOME"
+            );
+            assert!(
+                plan.set.iter().all(|(k, _)| k != "RUSTUP_HOME"),
+                "Windows must treat lowercase rustup_home as overriding RUSTUP_HOME"
+            );
+        } else {
+            assert!(plan.set.iter().any(|(k, _)| k == "CARGO_HOME"));
+            assert!(plan.set.iter().any(|(k, _)| k == "RUSTUP_HOME"));
+        }
+
+        let os = |s: &str| std::ffi::OsString::from(s);
+        let kept: Vec<String> = inherited_environment([
+            (os("lc_all"), os("C.UTF-8")),
+            (os("lc_"), os("skip")),
+            (os("github_token"), os("secret")),
+        ])
+        .into_iter()
+        .map(|(k, _)| k.to_string_lossy().into_owned())
+        .collect();
+        if cfg!(windows) {
+            assert_eq!(kept, ["lc_all"]);
+        } else {
+            assert!(kept.is_empty());
+        }
     }
 
     #[cfg(unix)]
