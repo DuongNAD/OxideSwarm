@@ -17,7 +17,9 @@ use crate::state::{
 };
 use crate::supervisor::{SupervisorConfig, WorkerSupervisor};
 use rusty_grid_worker::control::{WorkerControlState, WorkerLimitsConfig};
-use std::path::{Path, PathBuf};
+use std::ffi::{OsStr, OsString};
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -58,23 +60,275 @@ pub enum TrayCommand {
     Quit,
 }
 
+fn is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_os_root_dir_alias(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        matches!(path.to_str(), Some("/tmp" | "/var" | "/etc"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+fn path_contains_nul(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().contains(&0)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        path.as_os_str().encode_wide().any(|w| w == 0)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        path.to_string_lossy().contains('\0')
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn is_regular_non_link_file(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.is_empty() || bytes.contains(&0) || bytes.ends_with(b"/") {
+        return false;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    !is_symlink_or_reparse_point(&meta) && meta.is_file()
+}
+
+fn normalize_dir_path(path: &Path) -> Result<PathBuf, String> {
+    if path.as_os_str().is_empty() {
+        return Err("refusing empty directory path".to_string());
+    }
+    if path_contains_nul(path) {
+        return Err(format!(
+            "refusing directory path containing NUL byte '{}'",
+            path.display()
+        ));
+    }
+    #[cfg(windows)]
+    if path.has_root() && !path.is_absolute() {
+        return Err(format!(
+            "refusing drive-relative rooted directory path '{}'",
+            path.display()
+        ));
+    }
+
+    let mut normalized = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::ParentDir => {
+                return Err(format!(
+                    "refusing directory path containing parent traversal '{}'",
+                    path.display()
+                ));
+            }
+            Component::CurDir => {}
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+
+    let absolute = if normalized.is_absolute() {
+        normalized
+    } else {
+        let cwd = std::env::current_dir()
+            .map_err(|e| format!("failed to resolve current directory: {e}"))?;
+        let mut joined = PathBuf::new();
+        for comp in cwd.join(&normalized).components() {
+            match comp {
+                Component::ParentDir => {
+                    return Err(format!(
+                        "refusing directory path containing parent traversal '{}'",
+                        path.display()
+                    ));
+                }
+                Component::CurDir => {}
+                other => joined.push(other.as_os_str()),
+            }
+        }
+        joined
+    };
+
+    if absolute.as_os_str().is_empty() || !absolute.is_absolute() {
+        return Err(format!(
+            "refusing non-absolute directory path '{}'",
+            path.display()
+        ));
+    }
+    Ok(absolute)
+}
+
+/// Validates and (when missing) creates a concrete, non-symlink directory path before launching
+/// the OS file manager. Refuses empty paths, NUL bytes, parent traversals, regular files, and
+/// symlinks / Windows reparse points (including trailing-separator aliases).
+fn prepare_open_dir_path(path: &Path) -> Result<PathBuf, String> {
+    let target = normalize_dir_path(path)?;
+
+    let mut deepest = target.clone();
+    let mut missing: Vec<OsString> = Vec::new();
+    let deepest_meta = loop {
+        match std::fs::symlink_metadata(&deepest) {
+            Ok(meta) => break meta,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                let Some(name) = deepest.file_name().map(OsStr::to_os_string) else {
+                    return Err(format!(
+                        "refusing directory path with missing root '{}'",
+                        target.display()
+                    ));
+                };
+                missing.push(name);
+                let Some(parent) = deepest.parent() else {
+                    return Err(format!(
+                        "refusing directory path with missing ancestor '{}'",
+                        target.display()
+                    ));
+                };
+                deepest = parent.to_path_buf();
+            }
+            Err(err) if err.kind() == ErrorKind::NotADirectory => {
+                return Err(format!(
+                    "refusing to create directory under non-directory path '{}'",
+                    deepest.display()
+                ));
+            }
+            Err(err) => {
+                return Err(format!(
+                    "failed to inspect directory path '{}': {err}",
+                    deepest.display()
+                ));
+            }
+        }
+    };
+
+    if missing.is_empty() {
+        if is_symlink_or_reparse_point(&deepest_meta) {
+            return Err(format!(
+                "refusing to open symlink or reparse point '{}'",
+                target.display()
+            ));
+        }
+        if !deepest_meta.is_dir() {
+            return Err(format!(
+                "refusing to open non-directory path '{}'",
+                target.display()
+            ));
+        }
+        if let Some(parent) = target.parent() {
+            if !is_os_root_dir_alias(parent) {
+                let parent_meta = std::fs::symlink_metadata(parent).map_err(|e| {
+                    format!(
+                        "failed to inspect parent directory '{}': {e}",
+                        parent.display()
+                    )
+                })?;
+                if is_symlink_or_reparse_point(&parent_meta) {
+                    return Err(format!(
+                        "refusing to open directory inside symlink or reparse point '{}'",
+                        parent.display()
+                    ));
+                }
+            }
+        }
+    } else {
+        let alias_ok = is_os_root_dir_alias(&deepest)
+            && std::fs::metadata(&deepest)
+                .map(|m| m.is_dir())
+                .unwrap_or(false);
+        if !alias_ok {
+            if is_symlink_or_reparse_point(&deepest_meta) {
+                return Err(format!(
+                    "refusing to create directory under symlink or reparse point '{}'",
+                    deepest.display()
+                ));
+            }
+            if !deepest_meta.is_dir() {
+                return Err(format!(
+                    "refusing to create directory under non-directory path '{}'",
+                    deepest.display()
+                ));
+            }
+        }
+
+        let mut cur = deepest;
+        for comp in missing.into_iter().rev() {
+            cur.push(comp);
+            match std::fs::create_dir(&cur) {
+                Ok(()) => {}
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+                Err(err) => {
+                    return Err(format!(
+                        "failed to create directory '{}': {err}",
+                        cur.display()
+                    ));
+                }
+            }
+            let meta = std::fs::symlink_metadata(&cur).map_err(|e| {
+                format!(
+                    "failed to inspect created directory '{}': {e}",
+                    cur.display()
+                )
+            })?;
+            if is_symlink_or_reparse_point(&meta) || !meta.is_dir() {
+                return Err(format!(
+                    "refusing symlink or non-directory at '{}'",
+                    cur.display()
+                ));
+            }
+        }
+    }
+
+    let final_meta = std::fs::symlink_metadata(&target)
+        .map_err(|e| format!("failed to inspect directory '{}': {e}", target.display()))?;
+    if is_symlink_or_reparse_point(&final_meta) {
+        return Err(format!(
+            "refusing to open symlink or reparse point '{}'",
+            target.display()
+        ));
+    }
+    if !final_meta.is_dir() {
+        return Err(format!(
+            "refusing to open non-directory path '{}'",
+            target.display()
+        ));
+    }
+    Ok(target)
+}
+
 /// Safely opens an `http://` or `https://` URL using the OS default browser without a shell.
 pub fn open_url(raw: &str) -> Result<(), String> {
     let url = validate_dashboard_url(raw)
         .ok_or_else(|| format!("refusing non-http(s) or malformed URL '{raw}'"))?;
-    launch_os_open(&url)
+    launch_os_open(OsStr::new(&url))
 }
 
 /// Safely opens a local directory path in the system file manager without a shell.
 pub fn open_path(path: &Path) -> Result<(), String> {
-    if let Err(err) = std::fs::create_dir_all(path) {
-        tracing::debug!("create_dir_all({}) skipped: {err}", path.display());
-    }
-    let target = path.to_string_lossy().into_owned();
-    launch_os_open(&target)
+    let target = prepare_open_dir_path(path)?;
+    launch_os_open(target.as_os_str())
 }
 
-fn launch_os_open(arg: &str) -> Result<(), String> {
+fn launch_os_open(arg: &OsStr) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     let program = "explorer.exe";
     #[cfg(target_os = "macos")]
@@ -201,7 +455,10 @@ fn probe_launch_at_login(cfg: Option<&LaunchdConfig>) -> Option<bool> {
     #[cfg(target_os = "macos")]
     {
         let cfg = cfg?;
-        let installed = cfg.plist_path().ok().is_some_and(|p| p.is_file());
+        let installed = cfg
+            .plist_path()
+            .ok()
+            .is_some_and(|p| is_regular_non_link_file(&p));
         Some(installed)
     }
     #[cfg(not(target_os = "macos"))]
@@ -1448,5 +1705,127 @@ mod tests {
                 "{id} should be false"
             );
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bug108_probe_launch_at_login_refuses_symlinked_plist() {
+        let base =
+            std::env::temp_dir().join(format!("ox-tray-bug108-probe-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let target = base.join("outside.plist");
+        std::fs::write(&target, "<plist/>").unwrap();
+        let link = base.join("com.oxideswarm.bug108.plist");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let cfg = LaunchdConfig {
+            label: "com.oxideswarm.bug108".to_string(),
+            tray_bin: PathBuf::from("/usr/local/bin/oxideswarm-tray"),
+            worker_bin: None,
+            worker_name: None,
+            control_socket: None,
+            log_dir: base.join("logs"),
+            oxideswarm_home: None,
+            worker_args: Vec::new(),
+            plist_dir: Some(base.clone()),
+        };
+
+        assert_eq!(
+            probe_launch_at_login(Some(&cfg)),
+            Some(false),
+            "symlinked LaunchAgent plist must not be reported as installed"
+        );
+
+        std::fs::remove_file(&link).unwrap();
+        std::fs::write(&link, "<plist/>").unwrap();
+        assert_eq!(
+            probe_launch_at_login(Some(&cfg)),
+            Some(true),
+            "regular LaunchAgent plist must be reported as installed"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bug108_open_path_refuses_empty_nul_traversal_and_regular_file() {
+        let base =
+            std::env::temp_dir().join(format!("ox-tray-bug108-open-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+
+        assert!(open_path(Path::new("")).is_err());
+        assert!(open_path(Path::new("/tmp/ox\0nul")).is_err());
+        assert!(open_path(&base.join("..").join("escape")).is_err());
+
+        let file_target = base.join("not-a-dir.txt");
+        std::fs::write(&file_target, "payload").unwrap();
+        let file_err = open_path(&file_target).unwrap_err();
+        assert!(
+            file_err.contains("non-directory"),
+            "unexpected error for regular file: {file_err}"
+        );
+        let child_under_file = file_target.join("nested");
+        let ancestor_err = open_path(&child_under_file).unwrap_err();
+        assert!(
+            ancestor_err.contains("non-directory"),
+            "unexpected error for child under regular file: {ancestor_err}"
+        );
+
+        let nested = base.join("fresh").join("logs");
+        let prepared = prepare_open_dir_path(&nested).expect("creates nested real directory");
+        assert!(prepared.is_absolute());
+        assert!(prepared.is_dir());
+
+        let trailing = PathBuf::from(format!("{}/", prepared.display()));
+        let prepared_trailing =
+            prepare_open_dir_path(&trailing).expect("accepts trailing separator on real directory");
+        assert_eq!(prepared_trailing, prepared);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bug108_open_path_refuses_symlink_trailing_sep_and_symlink_ancestor() {
+        let base =
+            std::env::temp_dir().join(format!("ox-tray-bug108-sym-{}", uuid::Uuid::new_v4()));
+        let real_dir = base.join("real");
+        let existing_sub = real_dir.join("existing");
+        std::fs::create_dir_all(&existing_sub).unwrap();
+
+        let dir_link = base.join("dir-link");
+        std::os::unix::fs::symlink(&real_dir, &dir_link).unwrap();
+
+        let err_direct = open_path(&dir_link).unwrap_err();
+        assert!(err_direct.contains("symlink"), "got: {err_direct}");
+
+        let trailing_link = PathBuf::from(format!("{}/", dir_link.display()));
+        let err_trailing = open_path(&trailing_link).unwrap_err();
+        assert!(err_trailing.contains("symlink"), "got: {err_trailing}");
+
+        let dot_link = PathBuf::from(format!("{}/.", dir_link.display()));
+        let err_dot = open_path(&dot_link).unwrap_err();
+        assert!(err_dot.contains("symlink"), "got: {err_dot}");
+
+        let new_under_link = dir_link.join("created-under-link");
+        let err_new = open_path(&new_under_link).unwrap_err();
+        assert!(err_new.contains("symlink"), "got: {err_new}");
+        assert!(
+            !real_dir.join("created-under-link").exists(),
+            "must not create directories through a symlinked ancestor"
+        );
+
+        let existing_under_link = dir_link.join("existing");
+        let err_existing = open_path(&existing_under_link).unwrap_err();
+        assert!(err_existing.contains("symlink"), "got: {err_existing}");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bug108_open_path_refuses_drive_relative_root_and_junction() {
+        assert!(open_path(Path::new("/root,calc")).is_err());
+        assert!(open_path(Path::new(r"\root,calc")).is_err());
     }
 }
