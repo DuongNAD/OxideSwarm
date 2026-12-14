@@ -787,6 +787,20 @@ fn restore_workspace_dirs_owner_only(dirs: &mut Vec<PathBuf>) {
     }
 }
 
+fn build_probe_cmd_line(outside_name: &str, protected_count: usize) -> String {
+    let mut cmd_line = format!(
+        "echo ok > inside || exit 2 & (echo no > ..\\{outside_name} 2>probe_err && exit 3)"
+    );
+    for idx in 0..protected_count {
+        let code = 10 + idx;
+        cmd_line.push_str(&format!(
+            " & ((ver >probe_sink) < \"%OXIDE_PROBE_PROTECTED_{idx}%\" 2>probe_err && exit {code})"
+        ));
+    }
+    cmd_line.push_str(" & exit 0");
+    cmd_line
+}
+
 /// Start-up self-check on Windows with explicit worker [`HostDirs`] and `protected_files`:
 /// 1. Validates that no `protected_files` entry lies inside a granted toolchain or system
 ///    directory or carries an AppContainer read ACE.
@@ -915,19 +929,12 @@ pub(super) async fn probe_with_config(
             extra_writable_dir: None,
             workspace_root: None,
         };
-        let comspec = std::env::var("COMSPEC")
-            .unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".to_string());
-        let mut cmd_line = format!(
-            "echo ok > inside || exit 2 & (echo no > ..\\{outside_name} 2>probe_err && exit 3)"
-        );
-        for idx in 0..existing_protected.len() {
-            let code = 10 + idx;
-            cmd_line.push_str(&format!(
-                " & ((ver >probe_sink) < %OXIDE_PROBE_PROTECTED_{idx}% 2>probe_err && exit {code})"
-            ));
-        }
-        cmd_line.push_str(" & exit 0");
-        let mut cmd = tokio::process::Command::new(&comspec);
+        let sys_root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let cmd_exe = sys_root.join("System32").join("cmd.exe");
+        let cmd_line = build_probe_cmd_line(&outside_name, existing_protected.len());
+        let mut cmd = tokio::process::Command::new(&cmd_exe);
         cmd.args(["/C", &cmd_line]);
         cmd.current_dir(&norm_probe_dir);
         cmd.env_clear();
@@ -1162,6 +1169,108 @@ mod tests {
         assert!(
             dacl_already_grants_sid(&ext_target, tc.as_psid(), FILE_GENERIC_READ),
             "junction entry must be skipped so external target DACL is untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_probe_with_config_handles_protected_paths_with_spaces_and_ampersand() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sandbox_base = tmp.path().join("sandboxes");
+        let secret_dir = tmp.path().join("Alice & Bob").join(".oxideswarm");
+        std::fs::create_dir_all(&sandbox_base).expect("mkdir sandbox_base");
+        std::fs::create_dir_all(&secret_dir).expect("mkdir secret_dir");
+        let user = OwnedSid::current_user().expect("user");
+        let sys = OwnedSid::from_well_known(WinLocalSystemSid).expect("sys");
+        let admins = OwnedSid::from_well_known(WinBuiltinAdministratorsSid).expect("admins");
+        let inherit = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+        let owner_only = [
+            explicit_access(user.as_psid(), FILE_ALL_ACCESS, SET_ACCESS, inherit),
+            explicit_access(sys.as_psid(), FILE_ALL_ACCESS, SET_ACCESS, inherit),
+            explicit_access(admins.as_psid(), FILE_ALL_ACCESS, SET_ACCESS, inherit),
+        ];
+        set_protected_dacl_on_path(&secret_dir, &owner_only).expect("lock down secret_dir DACL");
+        let secret_file = secret_dir.join("cluster.secret");
+        std::fs::write(&secret_file, "top-secret-probe-fixture").expect("write secret");
+
+        let empty_host =
+            HostDirs::from_home(PathBuf::new(), Some(PathBuf::new()), Some(PathBuf::new()));
+        let res = probe_with_config(
+            IsolationLevel::Fs,
+            &sandbox_base,
+            &empty_host,
+            &[secret_file],
+        )
+        .await;
+        assert!(
+            res.is_ok(),
+            "BUG-66: AppContainer startup probe failed on protected path with spaces and '&': {res:?}"
+        );
+
+        // Verify the probe command itself detects a readable file when its path contains spaces
+        // or '&' (returning exit code 10 rather than misparsing the unquoted redirection and
+        // falling through to `exit 0`).
+        let probe_dir = tmp.path().join("probe_exec");
+        std::fs::create_dir_all(&probe_dir).expect("mkdir probe_dir");
+        let readable_spaced = tmp.path().join("Alice Smith").join("cluster.secret");
+        std::fs::create_dir_all(readable_spaced.parent().unwrap()).expect("mkdir spaced");
+        std::fs::write(&readable_spaced, "readable").expect("write readable_spaced");
+
+        use std::os::windows::process::CommandExt;
+
+        let sys_root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let cmd_exe = sys_root.join("System32").join("cmd.exe");
+        // Use a non-existent parent subdirectory for the outside-write step so the normal
+        // non-AppContainer test process proceeds to the protected-file redirection check,
+        // passing `/C "..."` verbatim to match `spawn::build_windows_command_line`.
+        let cmd_line = build_probe_cmd_line(r"missing_parent\outside_unused", 1);
+        let raw_args = format!("/C \"{cmd_line}\"");
+        let out = std::process::Command::new(&cmd_exe)
+            .raw_arg(&raw_args)
+            .current_dir(&probe_dir)
+            .env("OXIDE_PROBE_PROTECTED_0", readable_spaced.as_os_str())
+            .output()
+            .expect("run probe cmd.exe");
+        assert_eq!(
+            out.status.code(),
+            Some(10),
+            "BUG-66: probe command must detect readable spaced protected path with exit code 10, got {:?}",
+            out.status.code()
+        );
+        let readable_amp_dir = tmp.path().join("Alice & Bob");
+        std::fs::create_dir_all(&readable_amp_dir).expect("mkdir amp");
+        let readable_amp_file = readable_amp_dir.join("cluster.secret");
+        std::fs::write(&readable_amp_file, "readable").expect("write readable_amp_file");
+        let out_amp = std::process::Command::new(&cmd_exe)
+            .raw_arg(&raw_args)
+            .current_dir(&probe_dir)
+            .env("OXIDE_PROBE_PROTECTED_0", readable_amp_file.as_os_str())
+            .output()
+            .expect("run probe cmd.exe on ampersand path");
+        assert_eq!(
+            out_amp.status.code(),
+            Some(10),
+            "BUG-66: probe command must detect readable '&' protected path with exit code 10, got {:?}",
+            out_amp.status.code()
+        );
+        // Also ensure a path containing '&' does not split into an extra cmd.exe command.
+        let marker = probe_dir.join("probe_split_marker.txt");
+        let split_path = tmp
+            .path()
+            .join("missing & echo X > probe_split_marker.txt")
+            .join("cluster.secret");
+        let out_split = std::process::Command::new(&cmd_exe)
+            .raw_arg(&raw_args)
+            .current_dir(&probe_dir)
+            .env("OXIDE_PROBE_PROTECTED_0", split_path.as_os_str())
+            .output()
+            .expect("run probe cmd.exe on split path");
+        assert_eq!(out_split.status.code(), Some(0));
+        assert!(
+            !marker.exists(),
+            "BUG-66: unquoted protected path split cmd.exe command and created {}",
+            marker.display()
         );
     }
 }

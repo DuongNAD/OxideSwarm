@@ -180,6 +180,7 @@ impl KeyedRendezvousStore {
                 ));
             }
         } else if !self.config.allow_unsigned
+            || lease.lease_key.is_some()
             || lease.key_signature.is_some()
             || lease.signature.is_some()
         {
@@ -519,5 +520,155 @@ mod tests {
         store.register(unsigned).await.unwrap();
         let found = store.lookup(None, None).await.unwrap();
         assert_eq!(found.cluster_addr, "127.0.0.1:8088");
+    }
+
+    #[tokio::test]
+    async fn bug60_allow_unsigned_refuses_unsigned_lease_on_keyed_slot_and_preserves_signed_lease()
+    {
+        let store = KeyedRendezvousStore::new(KeyedRendezvousConfig {
+            max_leases: 4,
+            max_ttl_secs: 300,
+            allow_unsigned: true,
+            cluster_secret: None,
+        });
+        let sec_a = secret(0xA1);
+        let key_a = derive_rendezvous_key(&sec_a);
+
+        // Cluster A registers a signed keyed lease.
+        let lease_a = signed_lease(&sec_a, "10.0.0.10:8088", Some("ticket-a"), 60);
+        store.register(lease_a).await.unwrap();
+
+        // An unsigned lease naming Cluster A's lease_key MUST be rejected with 401
+        // and MUST NOT overwrite Cluster A's signed lease or strip read auth.
+        let mut hijack = RendezvousLease::new(
+            "198.51.100.99:8088",
+            "",
+            "attacker-master",
+            Some("ticket-evil".to_string()),
+            0,
+            60,
+        );
+        hijack.lease_key = Some(key_a.clone());
+        let err = store
+            .register(hijack)
+            .await
+            .expect_err("unsigned lease targeting a keyed slot must be rejected with 401");
+        assert_eq!(err.0, 401);
+
+        // Unsigned lease targeting an unoccupied keyed slot must also be rejected.
+        let mut unocc = RendezvousLease::new("198.51.100.77:8088", "", "evil", None, 0, 60);
+        unocc.lease_key = Some("ab".repeat(32));
+        assert_eq!(store.register(unocc).await.unwrap_err().0, 401);
+
+        // Cluster A's signed lease remains intact and still requires read auth.
+        assert_eq!(store.lookup(Some(&key_a), None).await, Err(401));
+        let now = crate::now_utc_secs();
+        let auth_a = sign_rendezvous_read_auth(&sec_a, &key_a, now);
+        let got = store.lookup(Some(&key_a), Some(&auth_a)).await.unwrap();
+        assert_eq!(got.cluster_addr, "10.0.0.10:8088");
+        assert_eq!(got.p2p_ticket.as_deref(), Some("ticket-a"));
+    }
+
+    #[tokio::test]
+    async fn test_store_rejects_malformed_fields_bad_addresses_and_invalid_keys() {
+        let store = KeyedRendezvousStore::new(KeyedRendezvousConfig {
+            max_leases: 4,
+            max_ttl_secs: 300,
+            allow_unsigned: true,
+            cluster_secret: None,
+        });
+
+        // Wrong service name -> 400.
+        let mut bad_service = RendezvousLease::new("127.0.0.1:8088", "", "m", None, 0, 60);
+        bad_service.service = "OtherGrid".to_string();
+        assert_eq!(store.register(bad_service).await.unwrap_err().0, 400);
+
+        // Unspecified, multicast, broadcast, and malformed cluster_addr -> 400.
+        for bad_addr in [
+            "0.0.0.0:8088",
+            "[::]:8088",
+            "224.0.0.1:8088",
+            "255.255.255.255:8088",
+            "not-a-host-port",
+            "127.0.0.1:0",
+        ] {
+            let lease = RendezvousLease::new(bad_addr, "", "m", None, 0, 60);
+            assert_eq!(
+                store.register(lease).await.unwrap_err().0,
+                400,
+                "bad cluster_addr={bad_addr}"
+            );
+        }
+
+        // Unsafe web_ui_url -> 400.
+        for bad_url in [
+            "javascript:alert(1)",
+            "ftp://10.0.0.1:8080",
+            "http://user:pass@10.0.0.1:8080",
+            "http://10.0.0.1:8080/path?x=1",
+        ] {
+            let lease = RendezvousLease::new("127.0.0.1:8088", bad_url, "m", None, 0, 60);
+            assert_eq!(
+                store.register(lease).await.unwrap_err().0,
+                400,
+                "bad web_ui_url={bad_url}"
+            );
+        }
+
+        // Zero TTL -> 400.
+        let zero_ttl = RendezvousLease::new("127.0.0.1:8088", "", "m", None, 0, 0);
+        assert_eq!(store.register(zero_ttl).await.unwrap_err().0, 400);
+
+        // Invalid lease_key on register and lookup -> 400.
+        for bad_key in ["../etc/passwd", "space key", &"a".repeat(65)] {
+            let mut lease = RendezvousLease::new("127.0.0.1:8088", "", "m", None, 0, 60);
+            lease.lease_key = Some(bad_key.to_string());
+            assert_eq!(store.register(lease).await.unwrap_err().0, 400);
+            assert_eq!(store.lookup(Some(bad_key), None).await, Err(400));
+        }
+
+        // Expired and far-future unsigned leases -> 400.
+        let mut expired = RendezvousLease::new("127.0.0.1:8088", "", "m", None, 0, 60);
+        expired.timestamp = crate::now_utc_secs().saturating_sub(600);
+        assert_eq!(store.register(expired).await.unwrap_err().0, 400);
+
+        let mut future = RendezvousLease::new("127.0.0.1:8088", "", "m", None, 0, 60);
+        future.timestamp = crate::now_utc_secs().saturating_add(600);
+        assert_eq!(store.register(future).await.unwrap_err().0, 400);
+    }
+
+    #[tokio::test]
+    async fn test_store_pinned_cluster_secret_and_expired_lookup_eviction() {
+        let sec = secret(0x55);
+        let wrong = secret(0x66);
+        let key = derive_rendezvous_key(&sec);
+        let store = KeyedRendezvousStore::new(KeyedRendezvousConfig {
+            max_leases: 4,
+            max_ttl_secs: 300,
+            allow_unsigned: false,
+            cluster_secret: Some(sec.clone()),
+        });
+
+        // Lease signed by wrong secret is rejected with 401.
+        let bad_sig = signed_lease(&wrong, "10.0.0.2:8088", None, 60);
+        assert_eq!(store.register(bad_sig).await.unwrap_err().0, 401);
+
+        // Valid secret-signed lease registers and resolves when key_param is None.
+        let good = signed_lease(&sec, "10.0.0.2:8088", Some("t-pinned"), 60);
+        store.register(good).await.unwrap();
+        let now = crate::now_utc_secs();
+        let auth = sign_rendezvous_read_auth(&sec, &key, now);
+        let got = store.lookup(None, Some(&auth)).await.unwrap();
+        assert_eq!(got.p2p_ticket.as_deref(), Some("t-pinned"));
+
+        // Force lease expiration in the store and confirm lookup evicts it and returns 404.
+        {
+            let mut guard = store.leases.write().await;
+            if let Some(entry) = guard.get_mut(&key) {
+                entry.timestamp = now.saturating_sub(entry.ttl_secs + LEASE_CLOCK_SKEW_SECS + 10);
+            }
+        }
+        assert_eq!(store.lookup(Some(&key), Some(&auth)).await, Err(404));
+        assert!(store.is_empty().await);
     }
 }

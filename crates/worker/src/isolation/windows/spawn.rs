@@ -393,6 +393,101 @@ fn append_windows_quoted_arg(cmd: &mut Vec<u16>, arg: &OsStr, force_quotes: bool
     cmd.push(b'"' as u16);
 }
 
+fn wide_eq_ascii_ignore_case(wide: &[u16], ascii: &[u8]) -> bool {
+    wide.len() == ascii.len()
+        && wide
+            .iter()
+            .zip(ascii.iter())
+            .all(|(&w, &a)| u8::try_from(w).is_ok_and(|b| b.eq_ignore_ascii_case(&a)))
+}
+
+/// Returns `true` when `path` refers to a Windows `.bat` or `.cmd` script, accounting for
+/// Windows path normalization that strips trailing ASCII dots and spaces from file names.
+fn is_batch_script_path(path: &Path) -> bool {
+    let raw_wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if matches!(raw_wide.last().copied(), Some(c) if c == b'\\' as u16 || c == b'/' as u16) {
+        return false;
+    }
+    let Some(file_name) = path.file_name() else {
+        return false;
+    };
+    let mut wide: Vec<u16> = file_name.encode_wide().collect();
+    while matches!(wide.last().copied(), Some(c) if c == b'.' as u16 || c == b' ' as u16) {
+        wide.pop();
+    }
+    let Some(dot_pos) = wide.iter().rposition(|&c| c == b'.' as u16) else {
+        return false;
+    };
+    let ext = &wide[dot_pos + 1..];
+    wide_eq_ascii_ignore_case(ext, b"bat") || wide_eq_ascii_ignore_case(ext, b"cmd")
+}
+
+/// Appends one path or argument for `cmd.exe /d /v:OFF /s /c "..."`, quoting whitespace and
+/// `cmd.exe` metacharacters and refusing characters (`NUL`, `CR`, `LF`, `"`, `%`) that `cmd.exe`
+/// cannot pass literally to a batch script.
+fn append_windows_bat_quoted_arg(
+    cmd: &mut Vec<u16>,
+    arg: &OsStr,
+    force_quotes: bool,
+) -> io::Result<()> {
+    let wide: Vec<u16> = arg.encode_wide().collect();
+    for &c in &wide {
+        if c == 0 || c == b'\r' as u16 || c == b'\n' as u16 || c == b'"' as u16 || c == b'%' as u16
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to spawn Windows batch script with unsupported character (NUL, CR, LF, '\"', or '%') in path or argument",
+            ));
+        }
+    }
+    let needs_quotes = force_quotes
+        || wide.is_empty()
+        || wide.iter().any(|&c| {
+            c == b' ' as u16
+                || c == b'\t' as u16
+                || c == 0x0b
+                || c == 0x0c
+                || c == b'&' as u16
+                || c == b'|' as u16
+                || c == b'<' as u16
+                || c == b'>' as u16
+                || c == b'(' as u16
+                || c == b')' as u16
+                || c == b'^' as u16
+                || c == b'!' as u16
+                || c == b';' as u16
+                || c == b',' as u16
+                || c == b'=' as u16
+                || c == b'\'' as u16
+                || c == b'`' as u16
+        });
+    if !needs_quotes {
+        cmd.extend_from_slice(&wide);
+        return Ok(());
+    }
+    cmd.push(b'"' as u16);
+    cmd.extend_from_slice(&wide);
+    cmd.push(b'"' as u16);
+    Ok(())
+}
+
+fn build_windows_bat_command_line(
+    cmd_exe: &Path,
+    std_cmd: &std::process::Command,
+) -> io::Result<Vec<u16>> {
+    let mut wrapped_cmd = Vec::new();
+    append_windows_quoted_arg(&mut wrapped_cmd, cmd_exe.as_os_str(), true);
+    wrapped_cmd.extend(" /d /v:OFF /s /c \"".encode_utf16());
+    append_windows_bat_quoted_arg(&mut wrapped_cmd, std_cmd.get_program(), true)?;
+    for arg in std_cmd.get_args() {
+        wrapped_cmd.push(b' ' as u16);
+        append_windows_bat_quoted_arg(&mut wrapped_cmd, arg, false)?;
+    }
+    wrapped_cmd.push(b'"' as u16);
+    wrapped_cmd.push(0);
+    Ok(wrapped_cmd)
+}
+
 fn build_windows_command_line(std_cmd: &std::process::Command) -> Vec<u16> {
     let mut cmdline = Vec::new();
     let prog = std_cmd.get_program();
@@ -504,6 +599,19 @@ pub(super) fn spawn_with_security_capabilities(
             ),
         ));
     }
+    let (app_name_wide, mut cmdline) = if is_batch_script_path(prog_path) {
+        let sys_root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let cmd_exe = sys_root.join("System32").join("cmd.exe");
+        let wrapped_cmd = build_windows_bat_command_line(&cmd_exe, std_cmd)?;
+        (to_wide(cmd_exe.as_os_str()), wrapped_cmd)
+    } else {
+        (
+            to_wide(prog_path.as_os_str()),
+            build_windows_command_line(std_cmd),
+        )
+    };
     let (stdin_read, stdin_write) = create_non_inheritable_pipe_pair()?;
     let (stdout_read, stdout_write) = match create_non_inheritable_pipe_pair() {
         Ok(p) => p,
@@ -528,33 +636,6 @@ pub(super) fn spawn_with_security_capabilities(
             }
             return Err(e);
         }
-    };
-    let is_batch_script = prog_path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd"));
-    let (app_name_wide, mut cmdline) = if is_batch_script {
-        let sys_root = std::env::var_os("SystemRoot")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-        let cmd_exe = sys_root.join("System32").join("cmd.exe");
-        let inner_cmdline = build_windows_command_line(std_cmd);
-        let inner_len = inner_cmdline
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(inner_cmdline.len());
-        let mut wrapped_cmd = Vec::new();
-        append_windows_quoted_arg(&mut wrapped_cmd, cmd_exe.as_os_str(), true);
-        wrapped_cmd.extend(" /d /s /c \"".encode_utf16());
-        wrapped_cmd.extend_from_slice(&inner_cmdline[..inner_len]);
-        wrapped_cmd.push(b'"' as u16);
-        wrapped_cmd.push(0);
-        (to_wide(cmd_exe.as_os_str()), wrapped_cmd)
-    } else {
-        (
-            to_wide(prog_path.as_os_str()),
-            build_windows_command_line(std_cmd),
-        )
     };
     let env_block = build_windows_env_block(std_cmd);
     let cwd_wide = std_cmd.get_current_dir().map(|p| to_wide(p.as_os_str()));
@@ -1032,6 +1113,177 @@ mod tests {
             assert!(
                 err_rel.to_string().contains("non-absolute program path"),
                 "unexpected error for {rel}: {err_rel}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_spawn_with_security_capabilities_rejects_invalid_batch_args_before_spawn() {
+        let sc = SECURITY_CAPABILITIES {
+            AppContainerSid: std::ptr::null_mut(),
+            Capabilities: std::ptr::null_mut(),
+            CapabilityCount: 0,
+            Reserved: 0,
+        };
+        let desktop = to_wide(OsStr::new(r"ox_winsta\ox_desk"));
+
+        for (prog, bad_arg) in [
+            (r"C:\sandbox\run.bat", r#"a"&echo extra"#),
+            (r"C:\sandbox\run.cmd", "%SystemRoot%"),
+            (r"C:\sandbox\run.bat", "line1\nline2"),
+            (r"C:\sandbox\run.bat", "line1\rline2"),
+            (r"C:\sandbox\run.bat.", r#"a"&echo extra"#),
+            (r"C:\sandbox\run.cmd ", "%PATH%"),
+        ] {
+            let mut cmd = std::process::Command::new(prog);
+            cmd.arg(bad_arg);
+            let err = match spawn_with_security_capabilities(&cmd, &sc, &desktop, 0) {
+                Err(err) => err,
+                Ok(_) => panic!("batch spawn with {prog} / {bad_arg:?} must be refused"),
+            };
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::InvalidInput,
+                "expected InvalidInput for {prog} with arg {bad_arg:?}, got {err:?}"
+            );
+            assert!(
+                err.raw_os_error().is_none() && err.to_string().contains("batch"),
+                "expected pre-spawn batch validation error (no OS error) for {prog} with arg {bad_arg:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_is_batch_script_path_handles_case_and_trailing_dots_and_spaces() {
+        for yes in [
+            r"C:\dir\run.bat",
+            r"C:\dir\RUN.CMD",
+            r"C:\dir\run.bat.",
+            r"C:\dir\run.bat ",
+            r"C:\dir\run.cmd. . ",
+            r"C:\dir with space\run me.BaT..",
+        ] {
+            assert!(
+                is_batch_script_path(Path::new(yes)),
+                "expected batch script: {yes}"
+            );
+        }
+        for no in [
+            r"C:\dir\tool.exe",
+            r"C:\dir\notes.txt",
+            r"C:\dir\my.bat\tool.exe",
+            r"C:\dir\run.bat\",
+            r"C:\dir\run.batch",
+            r"C:\dir\bat",
+        ] {
+            assert!(
+                !is_batch_script_path(Path::new(no)),
+                "expected non-batch path: {no}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_build_windows_bat_command_line_quotes_metacharacters_and_rejects_invalid_chars() {
+        let cmd_exe = Path::new(r"C:\Windows\System32\cmd.exe");
+        let mut cmd = std::process::Command::new(r"C:\dir with space\run me.bat");
+        cmd.args([
+            "--flag",
+            "hello world",
+            "a&b",
+            "x|y",
+            "(1)",
+            "a^b",
+            "a!b",
+            "k=v",
+            "a;b",
+            "a,b",
+            "",
+        ]);
+        let line = decode_wide_no_nul(
+            &build_windows_bat_command_line(cmd_exe, &cmd).expect("valid batch cmdline"),
+        );
+        assert_eq!(
+            line,
+            r#""C:\Windows\System32\cmd.exe" /d /v:OFF /s /c ""C:\dir with space\run me.bat" --flag "hello world" "a&b" "x|y" "(1)" "a^b" "a!b" "k=v" "a;b" "a,b" """"#
+        );
+
+        for bad_arg in [
+            r#"a"b"#,
+            "%SystemRoot%",
+            "a\nb",
+            "a\rb",
+            "a\0b",
+            r#"foo"&echo extra"#,
+        ] {
+            let mut bad = std::process::Command::new(r"C:\sandbox\run.bat");
+            bad.arg(bad_arg);
+            let err = build_windows_bat_command_line(cmd_exe, &bad)
+                .expect_err("unsupported batch arg must fail");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+
+        for bad_prog in [
+            r#"C:\sandbox\bad"name.bat"#,
+            r"C:\sandbox\%TEMP%\run.bat",
+            "C:\\sandbox\\line\nbreak.bat",
+            "C:\\sandbox\\nul\0.bat",
+        ] {
+            let bad = std::process::Command::new(bad_prog);
+            let err = build_windows_bat_command_line(cmd_exe, &bad)
+                .expect_err("unsupported batch path must fail");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+    }
+
+    #[test]
+    fn test_build_windows_bat_command_line_live_cmd_exe_preserves_metacharacters_literally() {
+        use std::os::windows::process::CommandExt;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("dir with space");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let script = dir.join("run me.bat");
+        std::fs::write(&script, "@echo off\r\necho ARG=%1\r\n").expect("write bat");
+        let marker = tmp.path().join("should_not_exist.txt");
+
+        let sys_root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let cmd_exe = sys_root.join("System32").join("cmd.exe");
+        let prefix = format!("\"{}\" ", cmd_exe.display());
+
+        for arg in [
+            "hello world".to_string(),
+            format!("a&echo EXTRA>{}", marker.display()),
+            format!("a|echo EXTRA>{}", marker.display()),
+        ] {
+            let mut target = std::process::Command::new(&script);
+            target.arg(&arg);
+            let full = decode_wide_no_nul(
+                &build_windows_bat_command_line(&cmd_exe, &target).expect("build bat line"),
+            );
+            let tail = full
+                .strip_prefix(&prefix)
+                .expect("cmdline must begin with quoted cmd.exe");
+            let out = std::process::Command::new(&cmd_exe)
+                .raw_arg(tail)
+                .output()
+                .expect("run cmd.exe");
+            assert!(
+                out.status.success(),
+                "cmd.exe failed for {arg:?}: stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                stdout.contains(&format!("ARG=\"{arg}\"")),
+                "expected literal quoted arg {arg:?} in stdout, got {stdout:?}"
+            );
+            assert!(
+                !marker.exists(),
+                "metacharacter arg {arg:?} unexpectedly created {}",
+                marker.display()
             );
         }
     }

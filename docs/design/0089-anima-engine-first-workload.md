@@ -1,7 +1,7 @@
 # 0089: Anima Engine as the first workload: sweeps, verified results and build offload
 
-Status: Accepted (plan; Q88 and Q89 decided on 2026-11-17 by the owner's delegation)
-Created: 2026-11-17    Updated: 2026-12-05
+Status: Partial (VERIFY-1 `#296` and VERIFY-2 `#312` Implemented; APP-4 Partial; APP-5 Planned; Q88 and Q89 decided on 2026-11-17 by the owner's delegation)
+Created: 2026-11-17    Updated: 2026-12-13
 
 ## Summary
 

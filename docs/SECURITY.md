@@ -122,9 +122,11 @@ Open the cluster port on your firewall only for the networks that should reach i
   and records its key as revoked, so its next OXS-AUTH v3 handshake is refused. At the same moment the master
   closes every connection the member holds, on every lane: its worker sessions (TCP, or both QUIC lanes) and
   its client connections over TCP or a P2P `STREAM_CLIENT` stream (CLI commands such as a waiting
-  `submit --wait`, blob connections, MCP). The tasks running on its workers go back to the queue at once,
-  without the session-resume hold and without their checkpoints. Tasks the member submitted keep running
-  (cancelling them is Planned, design 0051 D5 step 2). Under `--auth both` a revoked machine that also
+  `submit --wait`, blob connections, MCP). All queued, scheduled, retrying, and running tasks submitted by
+  that member over OXS-AUTH v3 are cancelled (broadcasting `CancelTask` to executing workers; submitter
+  attribution persists across master restarts in store format 5, `ENROLL-1c` step 2, [design 0051](design/0051-machine-identity-and-invites.md) D5),
+  and tasks running on the revoked member's own workers go back to the queue at once,
+  without the session-resume hold and without their checkpoints. Under `--auth both` a revoked machine that also
   holds the cluster secret can still connect over v2: rotate the secret as above or run the master with
   `--auth members`.
 * **P2P identity.** The ticket of a P2P master is stable because `~/.oxideswarm/master_key.bin` persists. To

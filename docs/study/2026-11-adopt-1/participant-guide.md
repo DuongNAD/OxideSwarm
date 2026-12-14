@@ -14,7 +14,7 @@
 5. **Stop the worker** cleanly (`Ctrl+C`) and confirm everything stops.
 
 ### How your machine stays protected
-- This study uses a **dedicated temporary cluster**, separate from any personal or production cluster. If you already use OxideSwarm, set `OXIDESWARM_HOME` to a temporary folder so your own configuration is never touched.
+- This study uses a **dedicated temporary cluster**, separate from any personal or production cluster. If you already use OxideSwarm, set `OXIDESWARM_HOME` to a temporary folder so your own configuration is never touched (on Windows PowerShell: `$env:OXIDESWARM_HOME = Join-Path $env:LOCALAPPDATA "oxideswarm-study"`; keep it on an NTFS drive such as `C:`, not an exFAT USB drive).
 - Tasks run with `--isolation fs` (where supported by your OS), restricting file writes to the task's own temporary sandbox and blocking reads of your home folder and SSH keys.
 - You stay in control: only your terminal starts the worker, and pressing `Ctrl+C` ends running tasks immediately.
 
@@ -25,7 +25,7 @@
 ### How to stop or remove everything
 - Press `Ctrl+C` in the worker terminal at any time to disconnect and terminate any running task on your machine.
 - Tell the facilitator you want to stop; no reason is needed.
-- To clean up afterwards, delete the downloaded `oxideswarm` binary folder and only the temporary folder set as `OXIDESWARM_HOME` for the study (never delete an existing `~/.oxideswarm`), and ask the facilitator to revoke your temporary study key (`oxideswarm members revoke`).
+- To clean up afterwards, delete the installed `oxideswarm` binaries (`~/.local/bin/oxideswarm`, `rusty-grid`, `ox-mode` on macOS/Linux; `%LOCALAPPDATA%\OxideSwarm\bin` on Windows, or your unpacked archive folder) and only the temporary folder set as `OXIDESWARM_HOME` for the study (never delete an existing `~/.oxideswarm`). On Windows, if you ran with `--isolation fs`, revoke temporary read-only toolchain ACL grants before removing the study folder: USB-kit participants run `Uninstall OxideSwarm.cmd` (or `revoke-isolation-acls.ps1` from the USB kit), while `install.ps1` / `.zip` participants download `windows/revoke-isolation-acls.ps1` from the repository (or ask the facilitator for a copy) and run it first. Ask the facilitator to revoke your temporary study key (`oxideswarm members revoke`).
 
 ---
 
@@ -39,7 +39,7 @@
 5. **Dừng worker** an toàn bằng `Ctrl+C` và xác nhận các tiến trình tác vụ đã dừng hết.
 
 ### Máy tính của bạn được bảo vệ thế nào
-- Buổi thử nghiệm dùng một **cụm tạm thời riêng**, hoàn toàn tách biệt với cụm cá nhân hay cụm vận hành khác. Nếu máy bạn đã có OxideSwarm sẵn, hãy đặt biến `OXIDESWARM_HOME` sang thư mục tạm để không chạm tới cấu hình cũ.
+- Buổi thử nghiệm dùng một **cụm tạm thời riêng**, hoàn toàn tách biệt với cụm cá nhân hay cụm vận hành khác. Nếu máy bạn đã có OxideSwarm sẵn, hãy đặt biến `OXIDESWARM_HOME` sang thư mục tạm để không chạm tới cấu hình cũ (trên Windows PowerShell: `$env:OXIDESWARM_HOME = Join-Path $env:LOCALAPPDATA "oxideswarm-study"`; hãy đặt trên ổ đĩa NTFS như `C:`, không dùng USB định dạng exFAT).
 - Tác vụ chạy dưới `--isolation fs` (khi hệ điều hành hỗ trợ), chỉ được ghi vào thư mục tạm của chính tác vụ đó và bị chặn đọc thư mục cá nhân hay khóa SSH của bạn.
 - Bạn toàn quyền dừng bất cứ lúc nào: chỉ bạn mới bật worker trên máy mình, và nhấn `Ctrl+C` sẽ dừng ngay các tác vụ đang chạy.
 
@@ -50,4 +50,4 @@
 ### Cách dừng hoặc xóa sạch sau khi thử nghiệm
 - Nhấn `Ctrl+C` trong cửa sổ terminal đang chạy worker bất cứ lúc nào để ngắt kết nối và dừng mọi tác vụ đang chạy trên máy.
 - Báo cho người hướng dẫn nếu bạn muốn dừng giữa chừng; không cần giải thích lý do.
-- Để dọn sạch sau buổi thử nghiệm, chỉ xóa thư mục chứa tệp thực thi `oxideswarm` và thư mục tạm đã đặt làm `OXIDESWARM_HOME` cho buổi thử (không bao giờ xóa `~/.oxideswarm` đang có sẵn), đồng thời nhắc người hướng dẫn thu hồi khóa tạm của máy bạn (`oxideswarm members revoke`).
+- Để dọn sạch sau buổi thử nghiệm, xóa tệp thực thi `oxideswarm` đã cài (`~/.local/bin/oxideswarm`, `rusty-grid`, `ox-mode` trên macOS/Linux; `%LOCALAPPDATA%\OxideSwarm\bin` trên Windows, hoặc thư mục bạn đã giải nén) và chỉ xóa thư mục tạm đã đặt làm `OXIDESWARM_HOME` cho buổi thử (không bao giờ xóa `~/.oxideswarm` đang có sẵn). Trên Windows, nếu bạn chạy với `--isolation fs`, hãy thu hồi quyền đọc tạm trên toolchain trước khi xóa thư mục thử nghiệm: nếu cài từ USB kit thì chạy `Uninstall OxideSwarm.cmd` (hoặc `revoke-isolation-acls.ps1` trong thư mục USB kit); nếu cài bằng `install.ps1` / tệp `.zip` thì tải `windows/revoke-isolation-acls.ps1` từ kho mã nguồn (hoặc xin người hướng dẫn bản sao) và chạy trước. Đồng thời nhắc người hướng dẫn thu hồi khóa tạm của máy bạn (`oxideswarm members revoke`).

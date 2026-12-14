@@ -416,7 +416,7 @@ jobs:
     env:
       # PROTO-5 (design 0083): pinned release one protocol back (protocol 11 while CURRENT=12, MIN=11).
       # Move this pin at each wire change.
-      PREVIOUS_PROTOCOL_RELEASE: v0.4.9
+      PREVIOUS_PROTOCOL_RELEASE: v0.4.10
     permissions:
       contents: read
     steps:
@@ -592,7 +592,22 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [inbound_frame, server_handshake, tree_manifest, aead_record, join_invite, store_journal, mcp_request_line]
+        target:
+          [
+            inbound_frame,
+            server_handshake,
+            tree_manifest,
+            aead_record,
+            join_invite,
+            store_journal,
+            mcp_request_line,
+            discovery_rendezvous,
+            agent_mesh_envelope,
+            update_manifest_and_sums,
+            peer_frames_and_extensions,
+            pair_exchange,
+            dashboard_json,
+          ]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # CI-1: the nightly download failed once (run 44036878952); try it up to four times first, so
