@@ -12,14 +12,17 @@
 //! and the GEMM; nothing is written outside the per-task sandbox.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use uuid::Uuid;
 
 use rusty_grid_core::blob::TaskInput;
+use rusty_grid_core::blob_transfer::BlobChannel;
 use rusty_grid_core::cluster_auth::ClusterSecret;
 use rusty_grid_core::error::GridError;
+use rusty_grid_core::fs_safety::is_link_or_reparse;
 use rusty_grid_core::placement::{
     listed_worker_id, tag_value, IsolationLevel, Placement, ARCH_TAG_PREFIX, ISO_TAG_PREFIX,
     LINK_TAG_PREFIX, OS_TAG_PREFIX, RESERVED_TAG_PREFIXES, STATE_TAG_PREFIX,
@@ -1087,31 +1090,116 @@ fn judge_throughput_raw(
     }
 }
 
+struct ProbeTempGuard(PathBuf);
+
+impl Drop for ProbeTempGuard {
+    fn drop(&mut self) {
+        if let Ok(meta) = std::fs::symlink_metadata(&self.0) {
+            if !is_link_or_reparse(&meta) && meta.is_file() {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+    }
+}
+
+fn strip_trailing_seps(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        out.push(comp.as_os_str());
+    }
+    if out.as_os_str().is_empty() {
+        path.to_path_buf()
+    } else {
+        out
+    }
+}
+
+fn validate_probe_temp_dir(base_dir: &Path) -> Result<PathBuf, String> {
+    if base_dir.as_os_str().is_empty() {
+        return Err("cannot stage the probe file: temp directory path is empty".to_string());
+    }
+    let normalized = {
+        let stripped = strip_trailing_seps(base_dir);
+        #[cfg(target_os = "macos")]
+        if stripped == Path::new("/tmp") {
+            PathBuf::from("/private/tmp")
+        } else {
+            stripped
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            stripped
+        }
+    };
+    let meta = std::fs::symlink_metadata(&normalized).map_err(|e| {
+        format!(
+            "cannot inspect probe temp directory '{}': {e}",
+            normalized.display()
+        )
+    })?;
+    if is_link_or_reparse(&meta) {
+        return Err(format!(
+            "refusing symbolic link or reparse point probe temp directory '{}'",
+            normalized.display()
+        ));
+    }
+    if !meta.is_dir() {
+        return Err(format!(
+            "probe temp path '{}' is not a directory",
+            normalized.display()
+        ));
+    }
+    Ok(normalized)
+}
+
+/// Stages a fresh `size`-byte probe file inside `temp_dir`, uploads it over `connection`, and
+/// removes the temp file on both completion and future cancellation/drop.
+async fn stage_and_upload_probe_in<C: BlobChannel>(
+    connection: &C,
+    temp_dir: &Path,
+    size: usize,
+) -> Result<(crate::blobs::PreparedInputs, Duration), String> {
+    let base = validate_probe_temp_dir(temp_dir)?;
+    let path = base.join(format!("oxideswarm-doctor-{}.bin", Uuid::new_v4()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut file = opts
+        .open(&path)
+        .map_err(|e| format!("cannot stage the probe file: {e}"))?;
+    let _guard = ProbeTempGuard(path.clone());
+    let payload = throughput_payload_of_size(Uuid::new_v4(), size);
+    std::io::Write::write_all(&mut file, &payload)
+        .map_err(|e| format!("cannot stage the probe file: {e}"))?;
+    drop(file);
+    let prepared = crate::blobs::scan_input_paths_with_limits(
+        &[(path, Some(THROUGHPUT_PROBE_FILE.into()))],
+        crate::blobs::InputLimits {
+            max_files: 1,
+            max_bytes: size as u64,
+        },
+    )?;
+    let started = Instant::now();
+    crate::blobs::upload_inputs(connection, &prepared).await?;
+    Ok((prepared, started.elapsed()))
+}
+
 /// Stages a fresh `size`-byte probe file, uploads it over `connection`, and removes the temp file.
 async fn stage_and_upload_probe(
     connection: &crate::blobs::BlobConnection,
     size: usize,
 ) -> Result<(crate::blobs::PreparedInputs, Duration), String> {
-    let path = std::env::temp_dir().join(format!("oxideswarm-doctor-{}.bin", Uuid::new_v4()));
-    let write = {
-        let payload = throughput_payload_of_size(Uuid::new_v4(), size);
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .and_then(|mut f| std::io::Write::write_all(&mut f, &payload))
-    };
-    let outcome = async {
-        write.map_err(|e| format!("cannot stage the probe file: {e}"))?;
-        let prepared =
-            crate::blobs::scan_input_paths(&[(path.clone(), Some(THROUGHPUT_PROBE_FILE.into()))])?;
-        let started = Instant::now();
-        crate::blobs::upload_inputs(connection, &prepared).await?;
-        Ok::<_, String>((prepared, started.elapsed()))
-    }
-    .await;
-    let _ = std::fs::remove_file(&path);
-    outcome
+    stage_and_upload_probe_in(connection, &std::env::temp_dir(), size).await
 }
 
 /// The task that makes a worker fetch and read the probe blob.
@@ -1168,9 +1256,33 @@ async fn throughput_check(
         let connection = crate::blobs::BlobConnection::connect(master_addr, secret)
             .await
             .map_err(|e| e.to_string())?;
-        let full_res = stage_and_upload_probe(&connection, THROUGHPUT_PROBE_BYTES).await;
+        let full_res = match tokio::time::timeout(
+            options.probe_timeout,
+            stage_and_upload_probe(&connection, THROUGHPUT_PROBE_BYTES),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => Err(format!(
+                "timed out uploading the probe blob after {}s",
+                options.probe_timeout.as_secs()
+            )),
+        };
         let relay_res = if full_res.is_ok() && any_relayed {
-            Some(stage_and_upload_probe(&connection, THROUGHPUT_PROBE_RELAY_BYTES).await)
+            Some(
+                match tokio::time::timeout(
+                    options.probe_timeout,
+                    stage_and_upload_probe(&connection, THROUGHPUT_PROBE_RELAY_BYTES),
+                )
+                .await
+                {
+                    Ok(res) => res,
+                    Err(_) => Err(format!(
+                        "timed out uploading the relay probe blob after {}s",
+                        options.probe_timeout.as_secs()
+                    )),
+                },
+            )
         } else {
             None
         };
@@ -1695,12 +1807,11 @@ mod tests {
             throughput_payload(Uuid::new_v4()),
             "differs on every run"
         );
-        let file = std::env::temp_dir().join("oxideswarm-doctor-unit.bin");
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("oxideswarm-doctor-unit.bin");
         std::fs::write(&file, &a[..1024]).unwrap();
         let prepared =
-            crate::blobs::scan_input_paths(&[(file.clone(), Some(THROUGHPUT_PROBE_FILE.into()))])
-                .unwrap();
-        let _ = std::fs::remove_file(&file);
+            crate::blobs::scan_input_paths(&[(file, Some(THROUGHPUT_PROBE_FILE.into()))]).unwrap();
         for os in ["windows", "macos", "linux"] {
             let task = throughput_task(id, os, &prepared.inputs, Duration::from_secs(30));
             task.validate().expect("passes the master's validation");
@@ -2042,5 +2153,130 @@ mod tests {
             "expected Collected::TimedOut on stalled response, got {:?}",
             stalled.get(&stall_task_id)
         );
+    }
+
+    #[tokio::test]
+    async fn bug138_cancelled_stage_and_upload_probe_removes_temp_file() {
+        use std::collections::HashSet;
+        use tokio::net::TcpListener;
+
+        let list_doctor_bins = || -> HashSet<std::ffi::OsString> {
+            std::fs::read_dir(std::env::temp_dir())
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.file_name())
+                .filter(|n| {
+                    let s = n.to_string_lossy();
+                    s.starts_with("oxideswarm-doctor-") && s.ends_with(".bin")
+                })
+                .collect()
+        };
+
+        let before = list_doctor_bins();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut transport = MessageTransport::new(sock);
+            // Read the Missing request and stall without answering so upload_inputs awaits.
+            let _req: Option<ClientMessage> = transport.recv_msg().await.ok().flatten();
+            let _ = done_rx.await;
+        });
+
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let conn =
+            crate::blobs::BlobConnection::new(MessageTransport::new(GridStream::Tcp(stream)));
+        let timed = tokio::time::timeout(
+            Duration::from_millis(120),
+            stage_and_upload_probe(&conn, 1024),
+        )
+        .await;
+        assert!(timed.is_err(), "stalled upload must time out");
+        conn.close().await;
+        let _ = done_tx.send(());
+        let _ = server.await;
+
+        let after = list_doctor_bins();
+        let leaked: Vec<_> = after.difference(&before).cloned().collect();
+        for name in &leaked {
+            let _ = std::fs::remove_file(std::env::temp_dir().join(name));
+        }
+        assert!(
+            leaked.is_empty(),
+            "dropping stage_and_upload_probe mid-upload must not leak temp probe file(s): {leaked:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bug138_stage_and_upload_probe_refuses_linked_or_nondir_temp_dir() {
+        use rusty_grid_core::blob_transfer::{BlobError, BlobReply, BlobRequest};
+
+        struct PanicChannel;
+        impl BlobChannel for PanicChannel {
+            async fn call(&self, req: BlobRequest) -> Result<BlobReply, BlobError> {
+                panic!("invalid temp_dir must fail before touching blob channel: {req:?}");
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let real_dir = root.path().join("real_tmp");
+        std::fs::create_dir(&real_dir).unwrap();
+
+        let not_a_dir = root.path().join("file_tmp");
+        std::fs::write(&not_a_dir, b"x").unwrap();
+        let err_file = stage_and_upload_probe_in(&PanicChannel, &not_a_dir, 64)
+            .await
+            .err()
+            .expect("non-dir temp_dir must fail");
+        assert!(err_file.contains("not a directory"), "{err_file}");
+
+        #[cfg(unix)]
+        {
+            let link_dir = root.path().join("link_tmp");
+            std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+            let err_link = stage_and_upload_probe_in(&PanicChannel, &link_dir, 64)
+                .await
+                .err()
+                .expect("symlink temp_dir must fail");
+            assert!(err_link.contains("symbolic link"), "{err_link}");
+            let link_trailing = PathBuf::from(format!("{}/", link_dir.display()));
+            let err_trailing = stage_and_upload_probe_in(&PanicChannel, &link_trailing, 64)
+                .await
+                .err()
+                .expect("trailing-sep symlink temp_dir must fail");
+            assert!(err_trailing.contains("symbolic link"), "{err_trailing}");
+        }
+
+        #[cfg(windows)]
+        {
+            let junc_dir = root.path().join("junc_tmp");
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&junc_dir)
+                .arg(&real_dir)
+                .status()
+                .expect("mklink /J");
+            assert!(status.success(), "mklink /J failed");
+            let err_junc = stage_and_upload_probe_in(&PanicChannel, &junc_dir, 64)
+                .await
+                .err()
+                .expect("NTFS junction temp_dir must fail");
+            assert!(
+                err_junc.contains("reparse") || err_junc.contains("symbolic link"),
+                "{err_junc}"
+            );
+            let junc_trailing = PathBuf::from(format!("{}\\", junc_dir.display()));
+            let err_trailing = stage_and_upload_probe_in(&PanicChannel, &junc_trailing, 64)
+                .await
+                .err()
+                .expect("trailing-sep NTFS junction temp_dir must fail");
+            assert!(
+                err_trailing.contains("reparse") || err_trailing.contains("symbolic link"),
+                "{err_trailing}"
+            );
+        }
     }
 }
