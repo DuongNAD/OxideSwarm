@@ -517,12 +517,7 @@ impl AgentMeshClient {
         let mut custom_certs = Vec::new();
 
         if let Some(ref ca_path) = self.tls_ca_file {
-            let file_bytes = std::fs::read(ca_path).map_err(|e| {
-                format!(
-                    "failed to read TLS CA certificate file '{}': {e}",
-                    ca_path.display()
-                )
-            })?;
+            let file_bytes = read_tls_ca_file_bounded(ca_path)?;
             for cert in parse_certificates_pem_or_der(&file_bytes)? {
                 custom_store.add(cert.clone()).map_err(|e| {
                     format!("invalid TLS CA certificate in '{}': {e}", ca_path.display())
@@ -1570,6 +1565,83 @@ impl AgentMeshClient {
     }
 }
 
+/// Maximum size accepted for a custom `--tls-ca` / `OXIDE_MESH_TLS_CA` certificate bundle (4 MiB).
+const MAX_TLS_CA_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+fn has_trailing_path_sep(path: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = path.as_os_str().as_bytes();
+        bytes.len() > 1 && bytes.last() == Some(&b'/')
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let units: Vec<u16> = path.as_os_str().encode_wide().collect();
+        units.len() > 1
+            && matches!(
+                units.last().copied(),
+                Some(c) if c == b'/' as u16 || c == b'\\' as u16
+            )
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let s = path.as_os_str().to_string_lossy();
+        s.len() > 1 && s.ends_with(std::path::is_separator)
+    }
+}
+
+fn read_tls_ca_file_bounded(
+    ca_path: &std::path::Path,
+) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+    use std::io::Read as _;
+    let err_fmt = |detail: String| -> Box<dyn std::error::Error + Send + Sync> {
+        format!(
+            "failed to read TLS CA certificate file '{}': {detail}",
+            ca_path.display()
+        )
+        .into()
+    };
+    if ca_path.as_os_str().is_empty() {
+        return Err(err_fmt("path cannot be empty".to_string()));
+    }
+    if has_trailing_path_sep(ca_path) {
+        return Err(err_fmt(
+            "trailing path separator is refused for a regular file".to_string(),
+        ));
+    }
+    let lmeta = std::fs::symlink_metadata(ca_path).map_err(|e| err_fmt(e.to_string()))?;
+    if rusty_grid_core::fs_safety::is_link_or_reparse(&lmeta) {
+        return Err(err_fmt(
+            "path is a symbolic link or reparse point, which is refused".to_string(),
+        ));
+    }
+    if !lmeta.is_file() {
+        return Err(err_fmt("path is not a regular file".to_string()));
+    }
+    let (file, fmeta) = rusty_grid_core::blob::open_regular_file_nofollow(ca_path)
+        .map_err(|e| err_fmt(e.to_string()))?;
+    if fmeta.len() > MAX_TLS_CA_FILE_BYTES {
+        return Err(err_fmt(format!(
+            "{} bytes exceeds the {} byte limit",
+            fmeta.len(),
+            MAX_TLS_CA_FILE_BYTES
+        )));
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_TLS_CA_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| err_fmt(e.to_string()))?;
+    if (buf.len() as u64) > MAX_TLS_CA_FILE_BYTES {
+        return Err(err_fmt(format!(
+            "exceeds the {} byte limit",
+            MAX_TLS_CA_FILE_BYTES
+        )));
+    }
+    Ok(buf)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2483,5 +2555,111 @@ Awqiz2dEoo0u/ek78WOGb2h+PVsKTUeFAnQc7q7C7wIgNOPgPgYWqKkIuGBeQk5C\n\
 
         sender.close().await;
         hub.stop().await;
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bug106_tls_ca_file_refuses_symlinks_trailing_sep_and_oversize() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ca_file = tmp.path().join("ca.pem");
+        std::fs::write(&ca_file, TEST_CA_CERT_PEM).expect("write valid ca.pem");
+
+        // Regular CA file succeeds cleanly.
+        AgentMeshClient::new("ws://127.0.0.1:0", "n1", "macos")
+            .with_tls_ca_file(&ca_file)
+            .validate_tls_config()
+            .expect("regular CA file should succeed");
+
+        // Symlink to valid CA file must be refused.
+        let ca_link = tmp.path().join("ca_link.pem");
+        std::os::unix::fs::symlink(&ca_file, &ca_link).expect("symlink ca.pem");
+        let err_link = AgentMeshClient::new("ws://127.0.0.1:0", "n1", "macos")
+            .with_tls_ca_file(&ca_link)
+            .validate_tls_config()
+            .expect_err("symlinked CA file must be refused");
+        let msg = err_link.to_string();
+        assert!(
+            msg.contains("failed to read TLS CA certificate file")
+                && (msg.contains("symbolic link") || msg.contains("reparse")),
+            "unexpected error: {msg}"
+        );
+
+        // Oversized CA file (> 4 MiB) must be refused before reading unboundedly.
+        let huge_ca = tmp.path().join("huge.pem");
+        std::fs::write(&huge_ca, vec![b'A'; 4 * 1024 * 1024 + 1]).expect("write oversized file");
+        let err_huge = AgentMeshClient::new("ws://127.0.0.1:0", "n1", "macos")
+            .with_tls_ca_file(&huge_ca)
+            .validate_tls_config()
+            .expect_err("oversized CA file must be refused");
+        assert!(
+            err_huge.to_string().contains("exceeds"),
+            "expected size limit error, got: {err_huge}"
+        );
+
+        // Trailing separator on CA file path must be refused.
+        let ca_trailing = PathBuf::from(format!("{}/", ca_file.display()));
+        let err_trailing = AgentMeshClient::new("ws://127.0.0.1:0", "n1", "macos")
+            .with_tls_ca_file(&ca_trailing)
+            .validate_tls_config()
+            .expect_err("trailing-sep CA path must be refused");
+        assert!(
+            err_trailing.to_string().contains("trailing"),
+            "expected trailing separator error, got: {err_trailing}"
+        );
+
+        // Non-regular FIFO must be refused immediately without blocking.
+        let fifo = tmp.path().join("ca.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("invoke mkfifo");
+        assert!(status.success(), "mkfifo failed: {status:?}");
+        let err_fifo = AgentMeshClient::new("ws://127.0.0.1:0", "n1", "macos")
+            .with_tls_ca_file(&fifo)
+            .validate_tls_config()
+            .expect_err("FIFO CA path must be refused");
+        assert!(
+            err_fifo.to_string().contains("regular file"),
+            "expected non-regular file error for FIFO, got: {err_fifo}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bug106_windows_tls_ca_file_refuses_junction_and_trailing_sep() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).expect("mkdir outside");
+        let junc = tmp.path().join("ca_junction");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junc)
+            .arg(&outside)
+            .status()
+            .expect("invoke mklink /J");
+        assert!(status.success(), "mklink /J failed: {status:?}");
+
+        let err = AgentMeshClient::new("ws://127.0.0.1:0", "n1", "windows")
+            .with_tls_ca_file(&junc)
+            .validate_tls_config()
+            .expect_err("junction CA path must be refused");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("failed to read TLS CA certificate file")
+                && (msg.contains("symbolic link") || msg.contains("reparse")),
+            "unexpected error: {msg}"
+        );
+
+        let ca_file = tmp.path().join("ca.pem");
+        std::fs::write(&ca_file, TEST_CA_CERT_PEM).expect("write ca.pem");
+        let ca_trailing = PathBuf::from(format!("{}\\", ca_file.display()));
+        let err_trail = AgentMeshClient::new("ws://127.0.0.1:0", "n1", "windows")
+            .with_tls_ca_file(&ca_trailing)
+            .validate_tls_config()
+            .expect_err("trailing backslash CA path must be refused");
+        assert!(
+            err_trail.to_string().contains("trailing"),
+            "unexpected error: {err_trail}"
+        );
     }
 }
