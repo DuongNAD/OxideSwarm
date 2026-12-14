@@ -10,7 +10,8 @@
 
 #![deny(unsafe_code)]
 
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -209,10 +210,69 @@ pub fn set_cluster_secret_impl(secret_text: &str) -> bool {
     true
 }
 
+fn normalize_path_for_lstat(path: &Path) -> PathBuf {
+    let raw = path.as_os_str().to_string_lossy();
+    let trimmed = raw.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() || (cfg!(windows) && trimmed.len() == 2 && trimmed.as_bytes()[1] == b':')
+    {
+        path.to_path_buf()
+    } else {
+        PathBuf::from(trimmed)
+    }
+}
+
+fn validate_sandbox_base_dir(base_dir: &Path) -> std::io::Result<()> {
+    let target = normalize_path_for_lstat(base_dir);
+    match std::fs::symlink_metadata(&target) {
+        Ok(meta) => {
+            if rusty_grid_core::fs_safety::is_link_or_reparse(&meta) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing symlink or reparse point as sandbox base directory '{}'",
+                        base_dir.display()
+                    ),
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "sandbox base directory '{}' is not a directory",
+                        base_dir.display()
+                    ),
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn write_unique_sandbox_probe(base_dir: &Path) -> std::io::Result<()> {
+    let probe = base_dir.join(format!(
+        ".write_probe_{}_{}",
+        std::process::id(),
+        Uuid::new_v4()
+    ));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let write_res = opts.open(&probe).and_then(|mut f| f.write_all(b"probe"));
+    let _ = std::fs::remove_file(&probe);
+    write_res
+}
+
 /// Same check as the worker's own start-up check (`SandboxConfig::ensure_usable`), without a
 /// runtime: `start_worker_impl` has to answer the app synchronously, and may itself be called
 /// from inside one. For the default base it first creates the private root with mode 700
-/// (design 0021); the app's cache directory is used as given.
+/// (design 0021); the app's cache directory is used as given, refusing symlinks/reparse points
+/// and probing writability via a unique `create_new` file (`BUG-103`).
 fn check_sandbox_usable(sandbox: &SandboxConfig) -> Result<(), SandboxError> {
     sandbox.ensure_private_root_blocking()?;
     let base_dir = &sandbox.base_dir;
@@ -220,10 +280,10 @@ fn check_sandbox_usable(sandbox: &SandboxConfig) -> Result<(), SandboxError> {
         path: base_dir.to_path_buf(),
         source,
     };
+    validate_sandbox_base_dir(base_dir).map_err(unusable)?;
     std::fs::create_dir_all(base_dir).map_err(unusable)?;
-    let probe = base_dir.join(format!(".write_probe_{}", std::process::id()));
-    std::fs::write(&probe, b"probe").map_err(unusable)?;
-    let _ = std::fs::remove_file(&probe);
+    validate_sandbox_base_dir(base_dir).map_err(unusable)?;
+    write_unique_sandbox_probe(base_dir).map_err(unusable)?;
     Ok(())
 }
 
@@ -998,6 +1058,93 @@ mod tests {
             .unwrap()
             .block_on(sandbox.ensure_usable())
             .expect("the worker's own check accepts what the bridge created");
+    }
+
+    #[test]
+    fn bug103_write_unique_sandbox_probe_preserves_predictable_pid_file() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let predictable = temp
+            .path()
+            .join(format!(".write_probe_{}", std::process::id()));
+        std::fs::write(&predictable, b"sentinel").expect("seed predictable pid probe");
+
+        write_unique_sandbox_probe(temp.path()).expect("unique create_new probe succeeds");
+
+        assert_eq!(
+            std::fs::read(&predictable).expect("predictable file intact"),
+            b"sentinel",
+            "write_unique_sandbox_probe must never overwrite or delete .write_probe_<pid>"
+        );
+        let remaining: Vec<_> = std::fs::read_dir(temp.path())
+            .expect("read_dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(
+            remaining.len(),
+            1,
+            "probe must remove its own unique file and leave only the sentinel: {remaining:?}"
+        );
+    }
+
+    #[test]
+    fn bug103_validate_sandbox_base_dir_refuses_regular_file_and_links() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let missing = temp.path().join("does-not-exist-yet");
+        validate_sandbox_base_dir(&missing)
+            .expect("missing base dir allowed before create_dir_all");
+
+        let real_dir = temp.path().join("real_dir");
+        std::fs::create_dir(&real_dir).expect("mkdir");
+        validate_sandbox_base_dir(&real_dir).expect("real dir allowed");
+
+        let file_path = temp.path().join("not_a_dir");
+        std::fs::write(&file_path, b"x").expect("write file");
+        let err = validate_sandbox_base_dir(&file_path).expect_err("regular file must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+        #[cfg(unix)]
+        {
+            let link_dir = temp.path().join("link_dir");
+            std::os::unix::fs::symlink(&real_dir, &link_dir).expect("symlink dir");
+            let err =
+                validate_sandbox_base_dir(&link_dir).expect_err("symlink base dir must be refused");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+            let trailing = PathBuf::from(format!("{}/", link_dir.display()));
+            let err = validate_sandbox_base_dir(&trailing)
+                .expect_err("trailing-sep symlink base dir must be refused");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bug103_check_sandbox_usable_refuses_symlink_base_dir_and_preserves_pid_symlink() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let real_dir = temp.path().join("real");
+        std::fs::create_dir(&real_dir).expect("mkdir real");
+        let link_dir = temp.path().join("link");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).expect("symlink base dir");
+
+        let linked_sandbox = SandboxConfig::with_base_dir(link_dir);
+        assert!(
+            check_sandbox_usable(&linked_sandbox).is_err(),
+            "check_sandbox_usable must refuse symlinked base_dir"
+        );
+
+        let outside = temp.path().join("outside_sentinel");
+        std::fs::write(&outside, b"keep-me").expect("seed outside sentinel");
+        let pid_link = real_dir.join(format!(".write_probe_{}", std::process::id()));
+        std::os::unix::fs::symlink(&outside, &pid_link).expect("symlink predictable probe");
+
+        let valid_sandbox = SandboxConfig::with_base_dir(real_dir);
+        check_sandbox_usable(&valid_sandbox).expect("valid dir succeeds");
+        assert_eq!(
+            std::fs::read(&outside).expect("outside sentinel intact"),
+            b"keep-me",
+            "check_sandbox_usable must not follow a pre-planted .write_probe_<pid> symlink"
+        );
     }
 
     static TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
