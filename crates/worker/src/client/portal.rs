@@ -73,9 +73,10 @@ pub(super) fn url_host(host: &str) -> String {
 fn is_local_only_host(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost")
         || host.eq_ignore_ascii_case("auto")
-        || host
-            .parse::<IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
+        || host.parse::<IpAddr>().is_ok_and(|ip| {
+            let ip = ip.to_canonical();
+            ip.is_loopback() || ip.is_unspecified()
+        })
 }
 
 /// True when `addr` targets a loopback master (`127.x.x.x`, `[::1]`, or `localhost`).
@@ -144,8 +145,9 @@ pub(super) fn portal_master_from_beacon(
     // (it listens on loopback only, or is off). Guessing `http://<cluster host>:8080` would send
     // the visitor to a dead address: report the Master (empty dashboard) and let the portal keep
     // its standby page.
+    let client_is_loopback = client_ip.to_canonical().is_loopback();
     if beacon.web_ui_url.trim().is_empty() {
-        if is_local_only_host(&cluster_host) && !client_ip.is_loopback() {
+        if is_local_only_host(&cluster_host) && !client_is_loopback {
             return None;
         }
         return Some((String::new(), cluster));
@@ -153,13 +155,12 @@ pub(super) fn portal_master_from_beacon(
     let advertised = sanitize_http_origin(&beacon.web_ui_url);
     let ui = match advertised {
         Some(ui)
-            if client_ip.is_loopback()
-                || !origin_host(&ui).is_some_and(|h| is_local_only_host(&h)) =>
+            if client_is_loopback || !origin_host(&ui).is_some_and(|h| is_local_only_host(&h)) =>
         {
             ui
         }
         _ => {
-            if is_local_only_host(&cluster_host) && !client_ip.is_loopback() {
+            if is_local_only_host(&cluster_host) && !client_is_loopback {
                 return None;
             }
             format!(
@@ -206,7 +207,7 @@ async fn resolve_portal_master(
                 let host = portal_host_of(&cluster)?;
                 // The operator configured this address, but a loopback one is only meaningful to
                 // a visitor on this machine.
-                if is_local_only_host(&host) && !client_ip.is_loopback() {
+                if is_local_only_host(&host) && !client_ip.to_canonical().is_loopback() {
                     return None;
                 }
                 Some((

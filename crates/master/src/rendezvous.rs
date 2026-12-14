@@ -88,6 +88,7 @@ pub(crate) fn is_routable_or_loopback_cluster_addr(addr: &str) -> bool {
         .trim_start_matches('[')
         .trim_end_matches(']');
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        let ip = ip.to_canonical();
         if ip.is_multicast()
             || ip.is_unspecified()
             || matches!(ip, std::net::IpAddr::V4(v4) if v4.is_broadcast())
@@ -670,5 +671,33 @@ mod tests {
         }
         assert_eq!(store.lookup(Some(&key), Some(&auth)).await, Err(404));
         assert!(store.is_empty().await);
+    }
+
+    #[test]
+    fn bug64_rendezvous_rejects_ipv4_mapped_unspecified_multicast_and_broadcast() {
+        for bad in [
+            "[::ffff:0.0.0.0]:8088",
+            "[::ffff:224.0.0.1]:8088",
+            "[::ffff:255.255.255.255]:8088",
+            "0.0.0.0:8088",
+            "224.0.0.1:8088",
+            "255.255.255.255:8088",
+        ] {
+            assert!(
+                !is_routable_or_loopback_cluster_addr(bad),
+                "expected {bad} to be rejected"
+            );
+        }
+        for good in [
+            "[::ffff:127.0.0.1]:8088",
+            "[::ffff:10.0.0.5]:8088",
+            "10.0.0.5:8088",
+            "[fd00::1]:8088",
+        ] {
+            assert!(
+                is_routable_or_loopback_cluster_addr(good),
+                "expected {good} to be accepted"
+            );
+        }
     }
 }
