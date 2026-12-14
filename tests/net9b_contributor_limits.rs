@@ -786,12 +786,15 @@ impl MeteredNetworkProbe for GatedMeteredProbe {
 /// Metered probe whose first call blocks until released and then reports a metered network.
 struct FirstCallGatedMeteredProbe {
     started: AtomicU32,
+    started_notify: tokio::sync::Notify,
     release: std::sync::Mutex<bool>,
     cv: std::sync::Condvar,
 }
 impl MeteredNetworkProbe for FirstCallGatedMeteredProbe {
     fn probe_metered(&self) -> MeteredStatus {
-        self.started.fetch_add(1, Ordering::SeqCst);
+        if self.started.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.started_notify.notify_one();
+        }
         let mut released = self.release.lock().unwrap();
         while !*released {
             released = self.cv.wait(released).unwrap();
@@ -813,6 +816,7 @@ async fn net9b_worker_waits_for_first_metered_probe_before_registering() {
     let mut cluster = Net9bCluster::new().await;
     let probe = Arc::new(FirstCallGatedMeteredProbe {
         started: AtomicU32::new(0),
+        started_notify: tokio::sync::Notify::new(),
         release: std::sync::Mutex::new(false),
         cv: std::sync::Condvar::new(),
     });
@@ -832,15 +836,13 @@ async fn net9b_worker_waits_for_first_metered_probe_before_registering() {
             ..Default::default()
         },
     );
-    for _ in 0..600 {
-        if probe.started.load(Ordering::SeqCst) >= 1 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    tokio::time::timeout(WAIT_BOUND, probe.started_notify.notified())
+        .await
+        .expect("first metered probe did not start within WAIT_BOUND");
     assert_eq!(probe.started.load(Ordering::SeqCst), 1);
-    // Longer than the old 1 s wait: the worker must still be waiting for its first probe.
-    tokio::time::sleep(Duration::from_millis(1800)).await;
+    // Longer than the old 1 s wait (while leaving 1.8 s headroom before the 3 s HOST_PROBE_TIMEOUT
+    // ceiling under heavy parallel test load): the worker must still be waiting for its first probe.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
     let listed = cluster.master.list_workers().await.unwrap();
     assert!(
         listed
