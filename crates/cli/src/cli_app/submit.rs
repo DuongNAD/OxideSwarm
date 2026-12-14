@@ -406,10 +406,24 @@ pub fn build_task_spec(args: &SubmitArgs) -> Result<TaskSpec, String> {
 }
 
 /// Reads a file `submit` sends with the task, refusing one above [`MAX_TASK_INPUT_BYTES`].
+const MAX_COMPILE_DIR_DEPTH: usize = 64;
+
 pub(super) fn read_task_input(path: &Path, flag: &str) -> Result<Vec<u8>, String> {
-    let len = std::fs::metadata(path)
-        .map_err(|e| format!("{flag} {}: {e}", path.display()))?
-        .len();
+    use std::io::Read;
+
+    let pre_meta =
+        std::fs::metadata(path).map_err(|e| format!("{flag} {}: {e}", path.display()))?;
+    if !pre_meta.is_file() {
+        return Err(format!("{flag} {}: not a regular file", path.display()));
+    }
+    let file = std::fs::File::open(path).map_err(|e| format!("{flag} {}: {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("{flag} {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{flag} {}: not a regular file", path.display()));
+    }
+    let len = meta.len();
     if len > MAX_TASK_INPUT_BYTES {
         return Err(format!(
             "{flag} {}: {len} bytes, more than the {} MiB a task may carry",
@@ -417,7 +431,45 @@ pub(super) fn read_task_input(path: &Path, flag: &str) -> Result<Vec<u8>, String
             MAX_TASK_INPUT_BYTES / (1024 * 1024)
         ));
     }
-    std::fs::read(path).map_err(|e| format!("{flag} {}: {e}", path.display()))
+    let mut bytes = Vec::with_capacity((len as usize).min(MAX_TASK_INPUT_BYTES as usize));
+    file.take(MAX_TASK_INPUT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("{flag} {}: {e}", path.display()))?;
+    if bytes.len() as u64 > MAX_TASK_INPUT_BYTES {
+        return Err(format!(
+            "{flag} {}: exceeds the {} MiB a task may carry",
+            path.display(),
+            MAX_TASK_INPUT_BYTES / (1024 * 1024)
+        ));
+    }
+    Ok(bytes)
+}
+
+fn read_compile_source_file_nofollow(path: &Path, flag: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+
+    let (file, meta) = rusty_grid_core::blob::open_regular_file_nofollow(path)
+        .map_err(|e| format!("{flag} {}: {e}", path.display()))?;
+    let len = meta.len();
+    if len > MAX_TASK_INPUT_BYTES {
+        return Err(format!(
+            "{flag} {}: {len} bytes, more than the {} MiB a task may carry",
+            path.display(),
+            MAX_TASK_INPUT_BYTES / (1024 * 1024)
+        ));
+    }
+    let mut bytes = Vec::with_capacity((len as usize).min(MAX_TASK_INPUT_BYTES as usize));
+    file.take(MAX_TASK_INPUT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("{flag} {}: {e}", path.display()))?;
+    if bytes.len() as u64 > MAX_TASK_INPUT_BYTES {
+        return Err(format!(
+            "{flag} {}: exceeds the {} MiB a task may carry",
+            path.display(),
+            MAX_TASK_INPUT_BYTES / (1024 * 1024)
+        ));
+    }
+    Ok(bytes)
 }
 
 /// Collects Rust source files and crate metadata from `--source` (or `--input` when `--source`
@@ -539,6 +591,23 @@ fn collect_compile_dir(
     flag_name: &str,
     out: &mut HashMap<String, String>,
 ) -> Result<(), String> {
+    collect_compile_dir_depth(root, current, prefix, flag_name, 0, out)
+}
+
+fn collect_compile_dir_depth(
+    root: &Path,
+    current: &Path,
+    prefix: &str,
+    flag_name: &str,
+    depth: usize,
+    out: &mut HashMap<String, String>,
+) -> Result<(), String> {
+    if depth > MAX_COMPILE_DIR_DEPTH {
+        return Err(format!(
+            "{flag_name} {}: exceeds maximum directory depth of {MAX_COMPILE_DIR_DEPTH}",
+            current.display()
+        ));
+    }
     let mut entries: Vec<std::fs::DirEntry> = std::fs::read_dir(current)
         .map_err(|e| format!("{flag_name} {}: {e}", current.display()))?
         .collect::<Result<Vec<_>, _>>()
@@ -546,26 +615,25 @@ fn collect_compile_dir(
     entries.sort_by_key(|e| e.file_name());
 
     for entry in entries {
-        let file_type = entry
-            .file_type()
-            .map_err(|e| format!("{flag_name} {}: {e}", entry.path().display()))?;
-        if file_type.is_symlink() {
+        let entry_path = entry.path();
+        let meta = std::fs::symlink_metadata(&entry_path)
+            .map_err(|e| format!("{flag_name} {}: {e}", entry_path.display()))?;
+        if rusty_grid_core::fs_safety::is_link_or_reparse(&meta) {
             continue;
         }
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if file_type.is_dir() {
+        if meta.is_dir() {
             if name_str == ".git" || name_str == "target" {
                 continue;
             }
-            collect_compile_dir(root, &entry.path(), prefix, flag_name, out)?;
-        } else if file_type.is_file() {
-            let rel = entry
-                .path()
+            collect_compile_dir_depth(root, &entry_path, prefix, flag_name, depth + 1, out)?;
+        } else if meta.is_file() {
+            let rel = entry_path
                 .strip_prefix(root)
-                .map_err(|e| format!("{flag_name} {}: {e}", entry.path().display()))?
+                .map_err(|e| format!("{flag_name} {}: {e}", entry_path.display()))?
                 .components()
                 .filter_map(|c| match c {
                     std::path::Component::Normal(s) => s.to_str(),
@@ -584,11 +652,11 @@ fn collect_compile_dir(
             if rusty_grid_core::blob::validate_blob_path(&sandbox_rel).is_err() {
                 continue;
             }
-            let bytes = read_task_input(&entry.path(), flag_name)?;
+            let bytes = read_compile_source_file_nofollow(&entry_path, flag_name)?;
             let text = String::from_utf8(bytes).map_err(|_| {
                 format!(
                     "{flag_name} {}: the file is not UTF-8 text",
-                    entry.path().display()
+                    entry_path.display()
                 )
             })?;
             out.insert(sandbox_rel, text);
@@ -1836,5 +1904,75 @@ async fn run_matrix_submit(
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bug76_collect_compile_dir_enforces_depth_cap_skips_links_and_bounds_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("outside.rs"), "pub fn secret() {}").unwrap();
+
+        // 1. read_task_input rejects directories as non-regular files cleanly.
+        let sub = dir.path().join("not_a_file");
+        std::fs::create_dir(&sub).unwrap();
+        let err = read_task_input(&sub, "--input").unwrap_err();
+        assert!(
+            err.contains("not a regular file"),
+            "expected non-regular file rejection, got: {err}"
+        );
+
+        // 2. collect_compile_dir skips linked directories (Unix symlinks or Windows NTFS junctions)
+        //    so files outside the crate root are never collected.
+        let crate_dir = dir.path().join("crate_links");
+        std::fs::create_dir(&crate_dir).unwrap();
+        std::fs::write(crate_dir.join("lib.rs"), "pub fn ok() {}").unwrap();
+        let linked_sub = crate_dir.join("linked_sub");
+        let link_created = {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(outside.path(), &linked_sub).is_ok()
+            }
+            #[cfg(windows)]
+            {
+                let status = std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(&linked_sub)
+                    .arg(outside.path())
+                    .status();
+                matches!(status, Ok(s) if s.success())
+            }
+        };
+        if link_created {
+            let mut out = HashMap::new();
+            collect_compile_dir(&crate_dir, &crate_dir, "", "--source", &mut out).unwrap();
+            assert!(out.contains_key("lib.rs"));
+            assert!(
+                !out.keys().any(|k| k.contains("outside.rs")),
+                "collect_compile_dir must not traverse linked directories: {:?}",
+                out.keys().collect::<Vec<_>>()
+            );
+        }
+
+        // 3. collect_compile_dir rejects directory nesting beyond MAX_COMPILE_DIR_DEPTH (64)
+        //    while staying well below Windows MAX_PATH (260 chars).
+        let deep_root = dir.path().join("d");
+        let mut cursor = deep_root.clone();
+        for _ in 0..65 {
+            cursor = cursor.join("a");
+        }
+        std::fs::create_dir_all(&cursor).unwrap();
+        std::fs::write(cursor.join("l.rs"), "pub fn deep() {}").unwrap();
+        let mut deep_out = HashMap::new();
+        let depth_err =
+            collect_compile_dir(&deep_root, &deep_root, "", "--source", &mut deep_out).unwrap_err();
+        assert!(
+            depth_err.contains("maximum directory depth"),
+            "expected depth limit error, got: {depth_err}"
+        );
     }
 }
