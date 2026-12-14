@@ -13,9 +13,10 @@
 //!   that lives only as long as the process.
 
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
+use rusty_grid_core::fs_safety::is_link_or_reparse;
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -93,24 +94,127 @@ fn parse_id(text: &str) -> Option<Uuid> {
     Uuid::parse_str(text.trim()).ok().filter(|id| !id.is_nil())
 }
 
-#[cfg(windows)]
-fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+fn is_non_regular_or_link(meta: &std::fs::Metadata) -> bool {
+    is_link_or_reparse(meta) || !meta.file_type().is_file()
 }
 
-#[cfg(not(windows))]
-fn is_reparse_point(_meta: &std::fs::Metadata) -> bool {
+/// Returns `true` when `path` is empty, ends with a path separator, or ends with a `.` or `..`
+/// component. Refusing these before `symlink_metadata` / `parent` prevents trailing-separator
+/// link traversal and avoids creating parent directories for malformed paths.
+fn has_trailing_sep_or_dot(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.is_empty() {
+        return true;
+    }
+    let is_sep = |b: u8| b == b'/' || (cfg!(windows) && b == b'\\');
+    if is_sep(bytes[bytes.len() - 1]) {
+        return true;
+    }
+    if bytes == b"." || bytes == b".." {
+        return true;
+    }
+    if bytes.len() >= 2 && bytes[bytes.len() - 1] == b'.' && is_sep(bytes[bytes.len() - 2]) {
+        return true;
+    }
+    if bytes.len() >= 3
+        && bytes[bytes.len() - 1] == b'.'
+        && bytes[bytes.len() - 2] == b'.'
+        && is_sep(bytes[bytes.len() - 3])
+    {
+        return true;
+    }
     false
 }
 
-fn is_non_regular_or_link(meta: &std::fs::Metadata) -> bool {
-    meta.file_type().is_symlink() || is_reparse_point(meta) || !meta.file_type().is_file()
+fn is_macos_root_alias_path(cur: &Path) -> bool {
+    cfg!(target_os = "macos") && matches!(cur.to_str(), Some("/var" | "/tmp" | "/etc"))
+}
+
+/// Walks every parent component of `path`, refusing symlinks, Windows reparse points/junctions,
+/// and non-directory components. When `create_missing` is `true`, missing parent directories are
+/// created one component at a time (setting mode `0700` on Unix at creation time for a final
+/// `.oxideswarm` directory) and re-verified with `symlink_metadata`.
+fn ensure_parent_dirs_no_links(path: &Path, create_missing: bool) -> std::io::Result<()> {
+    if has_trailing_sep_or_dot(path) || path.file_name().is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "worker id path has a trailing separator or missing file name",
+        ));
+    }
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    let comps: Vec<Component<'_>> = parent.components().collect();
+    let last_idx = comps.len().saturating_sub(1);
+    let mut cur = PathBuf::new();
+    for (idx, comp) in comps.into_iter().enumerate() {
+        cur.push(comp);
+        match comp {
+            Component::Prefix(_)
+            | Component::RootDir
+            | Component::CurDir
+            | Component::ParentDir => continue,
+            Component::Normal(_) => {}
+        }
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                let is_macos_alias = is_macos_root_alias_path(&cur);
+                if is_link_or_reparse(&meta) && !is_macos_alias {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "worker id parent directory traverses a symlink or reparse point",
+                    ));
+                }
+                if !(meta.is_dir() || (is_macos_alias && cur.is_dir())) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "worker id parent component is not a directory",
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if !create_missing {
+                    return Err(e);
+                }
+                let create_res = {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::DirBuilderExt;
+                        let mut builder = std::fs::DirBuilder::new();
+                        if idx == last_idx && cur.file_name().is_some_and(|n| n == ".oxideswarm") {
+                            builder.mode(0o700);
+                        }
+                        builder.create(&cur)
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = idx;
+                        let _ = last_idx;
+                        std::fs::create_dir(&cur)
+                    }
+                };
+                match create_res {
+                    Ok(()) => {}
+                    Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(ce) => return Err(ce),
+                }
+                let meta = std::fs::symlink_metadata(&cur)?;
+                if is_link_or_reparse(&meta) || !meta.is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "worker id parent directory is a symlink, reparse point, or non-directory",
+                    ));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// Opens `path` as a regular file without following symlinks/reparse points or blocking on FIFOs.
 fn open_regular_nofollow_nonblock(path: &Path) -> std::io::Result<std::fs::File> {
+    ensure_parent_dirs_no_links(path, false)?;
     let lmeta = std::fs::symlink_metadata(path)?;
     if is_non_regular_or_link(&lmeta) {
         return Err(std::io::Error::new(
@@ -128,7 +232,7 @@ fn open_regular_nofollow_nonblock(path: &Path) -> std::io::Result<std::fs::File>
     }
     let file = opts.open(path)?;
     let fmeta = file.metadata()?;
-    if !fmeta.file_type().is_file() || is_reparse_point(&fmeta) {
+    if is_non_regular_or_link(&fmeta) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "worker id path is not a regular file",
@@ -201,6 +305,7 @@ fn create_exclusive(path: &Path) -> std::io::Result<std::fs::File> {
         .write(true)
         .create_new(true)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(path)
 }
 
@@ -213,28 +318,13 @@ fn create_exclusive(path: &Path) -> std::io::Result<std::fs::File> {
 }
 
 fn create_parent_dir(path: &Path) -> std::io::Result<()> {
-    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
-        return Ok(());
-    };
-    if parent.is_dir() {
-        return Ok(());
-    }
-    std::fs::create_dir_all(parent)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        // Best effort: only the directory this call created is ours to tighten, and only when it
-        // is the dedicated `.oxideswarm` directory (never a shared parent such as /tmp).
-        if parent.file_name().is_some_and(|n| n == ".oxideswarm") {
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-        }
-    }
-    Ok(())
+    ensure_parent_dirs_no_links(path, true)
 }
 
 /// Replaces a corrupt regular id file atomically (write a unique sibling temp file, rename over it).
 /// Refuses symlinks, Windows reparse points, and non-regular files (such as directories).
 fn replace_corrupt(path: &Path, id: Uuid) -> std::io::Result<()> {
+    ensure_parent_dirs_no_links(path, false)?;
     let lmeta = std::fs::symlink_metadata(path)?;
     if is_non_regular_or_link(&lmeta) {
         return Err(std::io::Error::new(
@@ -562,5 +652,133 @@ mod tests {
             "replace_corrupt must refuse Windows junction"
         );
         let _ = std::fs::remove_dir(&junction);
+    }
+
+    #[test]
+    fn bug107_trailing_separator_does_not_create_parent_dirs_or_read_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested_missing = dir.path().join("should_not_be_created");
+        let trailing_slash =
+            PathBuf::from(format!("{}/", nested_missing.join("worker_id").display()));
+        assert_eq!(load_or_create_worker_id(&trailing_slash), None);
+        assert!(
+            !nested_missing.exists(),
+            "trailing-separator worker_id path must be refused before creating parent directories"
+        );
+
+        let trailing_dot =
+            PathBuf::from(format!("{}/.", nested_missing.join("worker_id").display()));
+        assert_eq!(load_or_create_worker_id(&trailing_dot), None);
+        assert!(
+            !nested_missing.exists(),
+            "trailing '/.' worker_id path must be refused before creating parent directories"
+        );
+
+        #[cfg(windows)]
+        {
+            let trailing_bslash =
+                PathBuf::from(format!("{}\\", nested_missing.join("worker_id").display()));
+            assert_eq!(load_or_create_worker_id(&trailing_bslash), None);
+            assert!(
+                !nested_missing.exists(),
+                "trailing-backslash worker_id path must be refused before creating parent directories"
+            );
+        }
+
+        // Also ensure an existing valid worker_id cannot be read/replaced via trailing separator.
+        let valid = dir.path().join("valid_id");
+        let id = load_or_create_worker_id(&valid).expect("create valid id");
+        let valid_trailing = PathBuf::from(format!("{}/", valid.display()));
+        assert_eq!(read_id(&valid_trailing), None);
+        assert_eq!(load_or_create_worker_id(&valid_trailing), None);
+        assert!(replace_corrupt(&valid_trailing, Uuid::new_v4()).is_err());
+        assert_eq!(read_id(&valid), Some(id));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bug107_refuses_symlink_parent_dir_without_writing_or_chmodding_target() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let link_parent = dir.path().join(".oxideswarm");
+        std::os::unix::fs::symlink(&outside, &link_parent).unwrap();
+
+        // Direct child under symlinked parent must be refused without creating outside/worker_id.
+        let via_link = link_parent.join("worker_id");
+        assert_eq!(load_or_create_worker_id(&via_link), None);
+        assert!(
+            !outside.join("worker_id").exists(),
+            "load_or_create_worker_id must not create a file inside a symlinked parent dir"
+        );
+        // Nested missing subdir under symlinked parent must also be refused.
+        let nested_via_link = link_parent.join("sub").join("worker_id");
+        assert_eq!(load_or_create_worker_id(&nested_via_link), None);
+        assert!(
+            !outside.join("sub").exists(),
+            "load_or_create_worker_id must not create subdirectories through a symlinked parent"
+        );
+        // Existing corrupt file inside symlinked parent must not be replaced.
+        std::fs::write(outside.join("corrupt_id"), "not-a-uuid").unwrap();
+        assert_eq!(
+            load_or_create_worker_id(&link_parent.join("corrupt_id")),
+            None
+        );
+        assert!(replace_corrupt(&link_parent.join("corrupt_id"), Uuid::new_v4()).is_err());
+        assert_eq!(
+            std::fs::read_to_string(outside.join("corrupt_id")).unwrap(),
+            "not-a-uuid"
+        );
+        // Outside directory mode must not have been altered by `.oxideswarm` chmod logic.
+        let outside_mode = std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777;
+        assert_eq!(outside_mode, 0o755);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bug107_refuses_windows_junction_parent_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let junc_parent = dir.path().join("junc_parent");
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junc_parent.to_string_lossy(),
+                &outside.to_string_lossy(),
+            ])
+            .status()
+            .expect("invoke mklink /J");
+        assert!(status.success(), "mklink /J must succeed");
+
+        let via_junc = junc_parent.join("worker_id");
+        assert_eq!(
+            load_or_create_worker_id(&via_junc),
+            None,
+            "junction parent must be refused without writing to target dir"
+        );
+        assert!(!outside.join("worker_id").exists());
+
+        let nested_via_junc = junc_parent.join("sub").join("worker_id");
+        assert_eq!(load_or_create_worker_id(&nested_via_junc), None);
+        assert!(!outside.join("sub").exists());
+
+        std::fs::write(outside.join("corrupt_id"), "not-a-uuid").unwrap();
+        assert_eq!(
+            load_or_create_worker_id(&junc_parent.join("corrupt_id")),
+            None
+        );
+        assert!(replace_corrupt(&junc_parent.join("corrupt_id"), Uuid::new_v4()).is_err());
+        assert_eq!(
+            std::fs::read_to_string(outside.join("corrupt_id")).unwrap(),
+            "not-a-uuid"
+        );
+        let _ = std::fs::remove_dir(&junc_parent);
     }
 }
