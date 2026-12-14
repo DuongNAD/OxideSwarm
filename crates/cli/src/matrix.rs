@@ -88,16 +88,40 @@ pub(crate) fn safe_std_deadline(timeout: Duration) -> std::time::Instant {
         .unwrap_or(now)
 }
 
-/// Verifies that `<base_out_dir>/<slug>` is not an existing symbolic link or non-directory entry
-/// before downloading matrix cell outputs or saving artifacts.
+/// Verifies that neither `base_out_dir` nor `<base_out_dir>/<slug>` is an existing symbolic
+/// link, Windows reparse point/junction, or non-directory entry before downloading matrix cell
+/// outputs or saving artifacts.
 pub fn ensure_non_symlink_cell_dir(
     base_out_dir: &std::path::Path,
     slug: &str,
 ) -> Result<PathBuf, String> {
+    match std::fs::symlink_metadata(base_out_dir) {
+        Ok(meta) => {
+            if rusty_grid_core::fs_safety::is_link_or_reparse(&meta) {
+                return Err(format!(
+                    "cell output base directory '{}' is a symbolic link or reparse point, which is refused",
+                    base_out_dir.display()
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(format!(
+                    "cell output base path '{}' exists and is not a directory",
+                    base_out_dir.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "cannot inspect cell output base directory '{}': {e}",
+                base_out_dir.display()
+            ));
+        }
+    }
     let cell_dir = base_out_dir.join(slug);
     match std::fs::symlink_metadata(&cell_dir) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() {
+            if rusty_grid_core::fs_safety::is_link_or_reparse(&meta) {
                 return Err(format!(
                     "cell output directory '{}' is a symbolic link, which is refused",
                     cell_dir.display()
@@ -1982,6 +2006,62 @@ mod tests {
             capped_errors.iter().any(|e| e.contains("wait budget")),
             "expected wait budget error message, got: {capped_errors:?}"
         );
+    }
+
+    #[test]
+    fn bug73_ensure_non_symlink_cell_dir_refuses_linked_base_and_cell_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+
+        let make_dir_link = |target: &std::path::Path, link: &std::path::Path| -> bool {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(target, link).is_ok()
+            }
+            #[cfg(windows)]
+            {
+                let status = std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(link)
+                    .arg(target)
+                    .status();
+                matches!(status, Ok(s) if s.success())
+            }
+        };
+
+        // 1. Linked `base_out_dir` itself must be refused.
+        let linked_base = dir.path().join("linked_base");
+        if make_dir_link(outside.path(), &linked_base) {
+            let err = ensure_non_symlink_cell_dir(&linked_base, "cell-01").unwrap_err();
+            assert!(
+                err.contains("symbolic link") || err.contains("reparse"),
+                "linked base_out_dir must be refused, got: {err}"
+            );
+        }
+
+        // 2. Regular file at `base_out_dir` must be refused.
+        let file_base = dir.path().join("file_base");
+        std::fs::write(&file_base, b"not-a-dir").unwrap();
+        let err = ensure_non_symlink_cell_dir(&file_base, "cell-01").unwrap_err();
+        assert!(err.contains("not a directory"), "got: {err}");
+
+        // 3. Linked `cell_dir` (Unix symlink or Windows NTFS junction) must be refused.
+        let real_base = dir.path().join("real_base");
+        std::fs::create_dir_all(&real_base).unwrap();
+        let linked_cell = real_base.join("cell-link");
+        if make_dir_link(outside.path(), &linked_cell) {
+            let err = ensure_non_symlink_cell_dir(&real_base, "cell-link").unwrap_err();
+            assert!(
+                err.contains("symbolic link") || err.contains("reparse"),
+                "linked cell_dir must be refused, got: {err}"
+            );
+        }
+
+        // 4. Clean non-existent or real cell dir under real base succeeds.
+        assert!(ensure_non_symlink_cell_dir(&real_base, "cell-fresh").is_ok());
+        let existing_cell = real_base.join("cell-existing");
+        std::fs::create_dir(&existing_cell).unwrap();
+        assert!(ensure_non_symlink_cell_dir(&real_base, "cell-existing").is_ok());
     }
 
     use std::collections::HashMap;
