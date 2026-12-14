@@ -7,11 +7,13 @@ design 0058 LV-1 lists as later targets. The crate is outside the Cargo workspac
 root `Cargo.toml`) and has a `Cargo.lock` of its own; a normal `cargo build --workspace` does not
 see it.
 
-The targets call public functions, with one exception: the readers of the master's task store are
-private, so `rusty_grid_master` has a Cargo feature `fuzzing`, off by default, that compiles
-`store::fuzzing` (the journal and snapshot readers on bytes in memory, and the encoders the store
-writes with). Only this crate turns it on; a normal build does not compile it. `rusty_grid_core`
-and `rusty_grid_cli` have no `fuzzing` feature. The two functions of the MCP reader,
+The targets call public functions, with two private-reader exceptions: `rusty_grid_master` has a
+Cargo feature `fuzzing`, off by default, that compiles `store::fuzzing` (the journal and snapshot
+readers on bytes in memory, and the encoders the store writes with) and `cold_results::fuzzing`
+(the cold-result spill frame reader); and `rusty_grid_worker` has a `fuzzing` feature, off by
+default, that compiles `control::fuzzing` (the local control IPC JSON request parser). Only the
+fuzz crate turns these features on; a normal build does not compile them. `rusty_grid_core` and
+`rusty_grid_cli` have no `fuzzing` feature. The two functions of the MCP reader,
 `parse_request_line` and `parse_tool_call` in `rusty_grid_cli::mcp`, are `#[doc(hidden)] pub`:
 `run_stdio_server` calls them, and they were cut out of it for `mcp_request_line`.
 
