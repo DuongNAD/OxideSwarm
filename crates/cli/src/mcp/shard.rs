@@ -33,11 +33,100 @@ use super::submit::{
     prepare_mcp_output_dir_in_dir, scan_mcp_inputs_in_dir, scan_mcp_workspace_in_dir,
 };
 use super::{
-    McpState, ToolCallContext, ToolCallResult, DEFAULT_MASTER_RPC_TIMEOUT,
-    DEFAULT_MCP_MAX_OUTPUT_BYTES,
+    check_opt_bool, check_opt_str, check_opt_u64, McpState, ToolCallContext, ToolCallResult,
+    DEFAULT_MASTER_RPC_TIMEOUT, DEFAULT_MCP_MAX_OUTPUT_BYTES,
 };
 
+const BLOB_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+
+async fn wait_for_cancel(cancel_rx: &mut tokio::sync::watch::Receiver<bool>) {
+    loop {
+        if *cancel_rx.borrow() {
+            return;
+        }
+        if cancel_rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+async fn connect_blob_bounded(
+    target_addr: &str,
+    secret: Option<&rusty_grid_core::cluster_auth::ClusterSecret>,
+    deadline: tokio::time::Instant,
+    ctx: &mut ToolCallContext,
+    label: &str,
+) -> Result<BlobConnection, String> {
+    if ctx.is_cancelled() {
+        ctx.aborted_by_cancel = true;
+        return Err("Shard submission cancelled by client".to_string());
+    }
+    let now = tokio::time::Instant::now();
+    if now >= deadline {
+        return Err(format!(
+            "Timed out connecting to Master at {target_addr} for {label}"
+        ));
+    }
+    let connect_deadline = deadline.min(now + DEFAULT_MASTER_RPC_TIMEOUT);
+    let mut cancel_rx = ctx.cancel_rx.clone();
+    tokio::select! {
+        biased;
+        _ = wait_for_cancel(&mut cancel_rx) => {
+            ctx.aborted_by_cancel = true;
+            Err("Shard submission cancelled by client".to_string())
+        }
+        res = tokio::time::timeout_at(connect_deadline, BlobConnection::connect(target_addr, secret)) => {
+            match res {
+                Ok(Ok(conn)) => Ok(conn),
+                Ok(Err(e)) => Err(format!("Failed to connect to Master for {label}: {e}")),
+                Err(_) => Err(format!("Timed out connecting to Master at {target_addr} for {label}")),
+            }
+        }
+    }
+}
+
+async fn run_blob_io_bounded<T, E, F>(
+    deadline: tokio::time::Instant,
+    ctx: &mut ToolCallContext,
+    label: &str,
+    fut: F,
+) -> Result<T, String>
+where
+    E: std::fmt::Display,
+    F: std::future::Future<Output = Result<T, E>>,
+{
+    if ctx.is_cancelled() {
+        ctx.aborted_by_cancel = true;
+        return Err("Shard submission cancelled by client".to_string());
+    }
+    if tokio::time::Instant::now() >= deadline {
+        return Err(format!("Timed out during {label}"));
+    }
+    let mut cancel_rx = ctx.cancel_rx.clone();
+    tokio::select! {
+        biased;
+        _ = wait_for_cancel(&mut cancel_rx) => {
+            ctx.aborted_by_cancel = true;
+            Err("Shard submission cancelled by client".to_string())
+        }
+        res = tokio::time::timeout_at(deadline, fut) => {
+            match res {
+                Ok(Ok(val)) => Ok(val),
+                Ok(Err(e)) => Err(format!("Failed during {label}: {e}")),
+                Err(_) => Err(format!("Timed out during {label}")),
+            }
+        }
+    }
+}
+
+async fn close_blob_bounded(conn: BlobConnection) {
+    let _ = tokio::time::timeout(BLOB_CLOSE_TIMEOUT, conn.close()).await;
+}
+
 fn resolve_mcp_confined_dir(cwd: &Path, raw: &str, label: &str) -> Result<PathBuf, String> {
+    if raw.contains('\0') {
+        return Err(format!("{label} must not contain NUL bytes"));
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(format!("{label} cannot be empty"));
@@ -97,9 +186,17 @@ fn resolve_mcp_confined_dir(cwd: &Path, raw: &str, label: &str) -> Result<PathBu
 }
 
 fn resolve_mcp_confined_junit_out(cwd: &Path, raw: &str) -> Result<PathBuf, String> {
+    if raw.contains('\0') {
+        return Err("junit_out must not contain NUL bytes".to_string());
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("junit_out cannot be empty".to_string());
+    }
+    if trimmed.ends_with('/') || trimmed.ends_with('\\') {
+        return Err(format!(
+            "junit_out '{trimmed}' must name a file, not a directory"
+        ));
     }
     let path = Path::new(trimmed);
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
@@ -199,23 +296,38 @@ pub(super) async fn tool_shard(
     ctx: &mut ToolCallContext,
 ) -> ToolCallResult {
     let submit_started = Instant::now();
-    let count = match args
-        .get("count")
-        .and_then(Value::as_u64)
-        .and_then(|n| usize::try_from(n).ok())
-    {
-        Some(n) => match validate_shard_count(n) {
-            Ok(valid) => valid,
-            Err(e) => return ToolCallResult::error(e),
-        },
-        None => return ToolCallResult::error("Property 'count' must be a positive integer"),
+    let Some(obj) = args.as_object() else {
+        return ToolCallResult::error("Tool 'arguments' must be a JSON object");
     };
 
-    let build_once = args
+    for bool_key in ["build_once", "fail_fast", "gpu", "repeatable"] {
+        if let Err(e) = check_opt_bool(obj, bool_key) {
+            return ToolCallResult::error(e);
+        }
+    }
+
+    let count = match check_opt_u64(obj, "count") {
+        Ok(Some(n)) => match usize::try_from(n) {
+            Ok(n) => match validate_shard_count(n) {
+                Ok(valid) => valid,
+                Err(e) => return ToolCallResult::error(e),
+            },
+            Err(_) => return ToolCallResult::error("Property 'count' must be a positive integer"),
+        },
+        Ok(None) | Err(_) => {
+            return ToolCallResult::error("Property 'count' must be a positive integer")
+        }
+    };
+
+    let build_once = obj
         .get("build_once")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let build_once_mode = match args.get("build_once_mode").and_then(Value::as_str) {
+    let build_once_mode_raw = match check_opt_str(obj, "build_once_mode") {
+        Ok(v) => v,
+        Err(e) => return ToolCallResult::error(e),
+    };
+    let build_once_mode = match build_once_mode_raw {
         Some(raw) => {
             if !build_once {
                 return ToolCallResult::error(
@@ -229,16 +341,27 @@ pub(super) async fn tool_shard(
         }
         None => BuildOnceBackend::Auto,
     };
-    let fail_fast = args
+    let fail_fast = obj
         .get("fail_fast")
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
-    let task_type = args
-        .get("type")
-        .and_then(Value::as_str)
-        .unwrap_or("command")
-        .to_ascii_lowercase();
+    let task_type_raw = match check_opt_str(obj, "type") {
+        Ok(v) => v,
+        Err(e) => return ToolCallResult::error(e),
+    };
+    let task_type = match task_type_raw {
+        None => "command".to_string(),
+        Some(raw) => {
+            let lower = raw.to_ascii_lowercase();
+            if lower != "command" && lower != "shell" {
+                return ToolCallResult::error(format!(
+                    "Property 'type' must be 'command' or 'shell', got '{raw}'"
+                ));
+            }
+            lower
+        }
+    };
 
     let env_map = match parse_optional_string_map(args, "env") {
         Ok(map) => map,
@@ -247,6 +370,52 @@ pub(super) async fn tool_shard(
 
     let extra_args = match parse_optional_string_array(args, "args") {
         Ok(arr) => arr,
+        Err(e) => return ToolCallResult::error(e),
+    };
+
+    let workspace_obj = match obj.get("workspace") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(ws_obj)) => {
+            let ws_name = match check_opt_str(ws_obj, "name") {
+                Ok(Some(s)) if !s.trim().is_empty() => s.to_string(),
+                Ok(_) => {
+                    return ToolCallResult::error(
+                        "Property 'workspace.name' must be a non-empty string",
+                    )
+                }
+                Err(e) => return ToolCallResult::error(format!("workspace: {e}")),
+            };
+            let ws_cwd = match check_opt_str(ws_obj, "cwd") {
+                Ok(v) => v,
+                Err(e) => return ToolCallResult::error(format!("workspace: {e}")),
+            };
+            let ws_sync_dir = match ws_obj.get("sync_dir") {
+                None => Some("."),
+                Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.as_str()),
+                Some(_) => {
+                    return ToolCallResult::error("Property 'workspace.sync_dir' must be a string")
+                }
+            };
+            Some((ws_name, ws_cwd, ws_sync_dir))
+        }
+        Some(_) => return ToolCallResult::error("Property 'workspace' must be a JSON object"),
+    };
+
+    let script_raw = match check_opt_str(obj, "script") {
+        Ok(v) => v,
+        Err(e) => return ToolCallResult::error(e),
+    };
+    let command_raw = match check_opt_str(obj, "command") {
+        Ok(v) => v,
+        Err(e) => return ToolCallResult::error(e),
+    };
+    let interpreter_raw = match check_opt_str(obj, "interpreter") {
+        Ok(v) => v,
+        Err(e) => return ToolCallResult::error(e),
+    };
+    let stdin_raw = match check_opt_str(obj, "stdin") {
+        Ok(v) => v,
         Err(e) => return ToolCallResult::error(e),
     };
 
@@ -259,17 +428,9 @@ pub(super) async fn tool_shard(
             stdin: None,
         }
     } else if task_type == "shell" {
-        let script = match args
-            .get("script")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-        {
+        let script = match script_raw.filter(|s| !s.trim().is_empty()) {
             Some(s) => s.to_string(),
-            None => match args
-                .get("command")
-                .and_then(Value::as_str)
-                .filter(|c| !c.trim().is_empty())
-            {
+            None => match command_raw.filter(|c| !c.trim().is_empty()) {
                 Some(c) => c.to_string(),
                 None => {
                     return ToolCallResult::error(
@@ -278,21 +439,14 @@ pub(super) async fn tool_shard(
                 }
             },
         };
-        let interpreter = args
-            .get("interpreter")
-            .and_then(Value::as_str)
-            .map(str::to_string);
+        let interpreter = interpreter_raw.map(str::to_string);
         TaskSpec::ShellScript {
             script,
             interpreter,
             env: env_map.clone(),
         }
     } else {
-        let program = match args
-            .get("command")
-            .and_then(Value::as_str)
-            .filter(|c| !c.trim().is_empty())
-        {
+        let program = match command_raw.filter(|c| !c.trim().is_empty()) {
             Some(c) => c.to_string(),
             None => {
                 return ToolCallResult::error(
@@ -300,16 +454,8 @@ pub(super) async fn tool_shard(
                 )
             }
         };
-        let stdin = args
-            .get("stdin")
-            .and_then(Value::as_str)
-            .map(|s| s.as_bytes().to_vec());
-        let working_dir = match args
-            .get("workspace")
-            .and_then(Value::as_object)
-            .and_then(|ws| ws.get("cwd"))
-            .and_then(Value::as_str)
-        {
+        let stdin = stdin_raw.map(|s| s.as_bytes().to_vec());
+        let working_dir = match workspace_obj.as_ref().and_then(|(_, cwd, _)| *cwd) {
             Some(raw_cwd) => match crate::cli_app::normalize_workspace_cwd(raw_cwd) {
                 Ok(dir) => dir,
                 Err(e) => return ToolCallResult::error(e),
@@ -326,19 +472,35 @@ pub(super) async fn tool_shard(
     };
 
     let mut placement_tags = Vec::new();
-    if let Some(level) = args.get("isolation").and_then(Value::as_str) {
+    let isolation_raw = match check_opt_str(obj, "isolation") {
+        Ok(v) => v,
+        Err(e) => return ToolCallResult::error(e),
+    };
+    if let Some(level) = isolation_raw {
         match IsolationLevel::parse_required(level) {
             Ok(parsed) => placement_tags.push(format!("{REQUIRE_PREFIX}iso={parsed}")),
             Err(e) => return ToolCallResult::error(format!("Invalid isolation: {e}")),
         }
     }
-    if let Some(os) = args.get("os").and_then(Value::as_str) {
+    let os_raw = match check_opt_str(obj, "os") {
+        Ok(v) => v,
+        Err(e) => return ToolCallResult::error(e),
+    };
+    if let Some(os) = os_raw {
         placement_tags.push(format!("{REQUIRE_PREFIX}os={os}"));
     }
-    if let Some(arch) = args.get("arch").and_then(Value::as_str) {
+    let arch_raw = match check_opt_str(obj, "arch") {
+        Ok(v) => v,
+        Err(e) => return ToolCallResult::error(e),
+    };
+    if let Some(arch) = arch_raw {
         placement_tags.push(format!("{REQUIRE_PREFIX}arch={arch}"));
     }
-    if let Some(worker) = args.get("worker").and_then(Value::as_str) {
+    let worker_raw = match check_opt_str(obj, "worker") {
+        Ok(v) => v,
+        Err(e) => return ToolCallResult::error(e),
+    };
+    if let Some(worker) = worker_raw {
         placement_tags.push(format!("{REQUIRE_PREFIX}worker={worker}"));
     }
     let req_tags = match parse_optional_string_array(args, "require_tags") {
@@ -360,40 +522,46 @@ pub(super) async fn tool_shard(
         Err(e) => return ToolCallResult::error(format!("Invalid placement constraints: {e}")),
     };
 
-    let cores = args
-        .get("cores")
-        .and_then(Value::as_u64)
-        .map_or(1, |n| usize::try_from(n).unwrap_or(usize::MAX));
-    let ram_mb = args.get("ram_mb").and_then(Value::as_u64).unwrap_or(0);
-    let vram_mb = args
-        .get("vram_mb")
-        .and_then(Value::as_u64)
-        .filter(|&v| v > 0);
-    let gpu = args.get("gpu").and_then(Value::as_bool).unwrap_or(false) || vram_mb.is_some();
-    let default_timeout = if build_once || args.get("workspace").is_some_and(|v| !v.is_null()) {
+    let cores = match check_opt_u64(obj, "cores") {
+        Ok(v) => v.map_or(1, |n| usize::try_from(n).unwrap_or(usize::MAX)),
+        Err(e) => return ToolCallResult::error(e),
+    };
+    let ram_mb = match check_opt_u64(obj, "ram_mb") {
+        Ok(v) => v.unwrap_or(0),
+        Err(e) => return ToolCallResult::error(e),
+    };
+    let vram_mb = match check_opt_u64(obj, "vram_mb") {
+        Ok(v) => v.filter(|&n| n > 0),
+        Err(e) => return ToolCallResult::error(e),
+    };
+    let gpu = obj.get("gpu").and_then(Value::as_bool).unwrap_or(false) || vram_mb.is_some();
+    let default_timeout = if build_once || workspace_obj.is_some() {
         DEFAULT_BUILD_ONCE_TIMEOUT_SECS
     } else {
         DEFAULT_SHARD_TIMEOUT_SECS
     };
-    let timeout_secs = args
-        .get("timeout_secs")
-        .and_then(Value::as_u64)
-        .unwrap_or(default_timeout)
-        .max(1);
-    let explicit_wait_secs = args.get("wait_secs").and_then(Value::as_u64);
+    let timeout_secs = match check_opt_u64(obj, "timeout_secs") {
+        Ok(v) => v.unwrap_or(default_timeout).max(1),
+        Err(e) => return ToolCallResult::error(e),
+    };
+    let explicit_wait_secs = match check_opt_u64(obj, "wait_secs") {
+        Ok(v) => v,
+        Err(e) => return ToolCallResult::error(e),
+    };
     let max_retries = match super::parse_optional_u32(args, "max_retries") {
         Ok(v) => v,
         Err(err) => return err,
     };
-    let repeatable = args
+    let repeatable = obj
         .get("repeatable")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let max_output_bytes = args
-        .get("max_output_bytes")
-        .and_then(Value::as_u64)
-        .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
-        .unwrap_or(DEFAULT_MCP_MAX_OUTPUT_BYTES);
+    let max_output_bytes = match check_opt_u64(obj, "max_output_bytes") {
+        Ok(v) => v
+            .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
+            .unwrap_or(DEFAULT_MCP_MAX_OUTPUT_BYTES),
+        Err(e) => return ToolCallResult::error(e),
+    };
 
     let requirements = TaskRequirements {
         cpu_cores: cores.max(1),
@@ -494,7 +662,7 @@ pub(super) async fn tool_shard(
         return ToolCallResult::error("Shard submission cancelled by client");
     }
 
-    let has_workspace = args.get("workspace").is_some_and(|v| !v.is_null());
+    let has_workspace = workspace_obj.is_some();
     let has_raw_files = !raw_file_specs.is_empty();
     if has_workspace && build_once {
         return ToolCallResult::error(
@@ -527,6 +695,11 @@ pub(super) async fn tool_shard(
         }
         Err(e) => return ToolCallResult::error(format!("Failed to list workers: {e}")),
     };
+
+    if ctx.is_cancelled() {
+        ctx.aborted_by_cancel = true;
+        return ToolCallResult::error("Shard submission cancelled by client");
+    }
 
     let eligible = match filter_eligible_workers_for_build_once(
         &workers,
@@ -578,8 +751,12 @@ pub(super) async fn tool_shard(
 
     let ws_limits = state.workspace_limits;
 
+    let mut run_deadline = safe_deadline(Duration::from_secs(resolve_run_wait_secs(
+        explicit_wait_secs,
+        assignments.len(),
+        timeout_secs,
+    )));
     let mut total_upload: Option<UploadReport> = None;
-    let blob_timeout = Duration::from_secs(timeout_secs).min(DEFAULT_MASTER_RPC_TIMEOUT);
     let mut build_source_scan = None;
     if let Some(ref src_dir) = build_source_dir {
         let scan = match scan_build_source(src_dir, ws_limits) {
@@ -594,54 +771,54 @@ pub(super) async fn tool_shard(
                 ));
             }
         }
-        let conn = match tokio::time::timeout(
-            blob_timeout,
-            BlobConnection::connect(&target_addr, state.secret.as_ref()),
+        let conn = match connect_blob_bounded(
+            &target_addr,
+            state.secret.as_ref(),
+            run_deadline,
+            ctx,
+            "build_source upload",
         )
         .await
         {
-            Ok(Ok(c)) => c,
-            Ok(Err(e)) => {
-                return ToolCallResult::error(format!(
-                    "Failed to connect to Master for build_source upload: {e}"
-                ))
-            }
-            Err(_) => {
-                return ToolCallResult::error(format!(
-                    "Timed out connecting to Master at {target_addr} for build_source upload"
-                ))
-            }
+            Ok(c) => c,
+            Err(e) => return ToolCallResult::error(e),
         };
-        let up_res = upload_build_source(&conn, &scan).await;
-        conn.close().await;
+        let up_res = run_blob_io_bounded(
+            run_deadline,
+            ctx,
+            "build_source upload",
+            upload_build_source(&conn, &scan),
+        )
+        .await;
+        close_blob_bounded(conn).await;
         match up_res {
             Ok(report) => total_upload = Some(report),
-            Err(e) => return ToolCallResult::error(format!("Failed to upload build_source: {e}")),
+            Err(e) => return ToolCallResult::error(e),
         }
         build_source_scan = Some(scan);
     }
 
     if !extra_inputs.inputs.is_empty() {
-        let conn = match tokio::time::timeout(
-            blob_timeout,
-            BlobConnection::connect(&target_addr, state.secret.as_ref()),
+        let conn = match connect_blob_bounded(
+            &target_addr,
+            state.secret.as_ref(),
+            run_deadline,
+            ctx,
+            "input blob upload",
         )
         .await
         {
-            Ok(Ok(c)) => c,
-            Ok(Err(e)) => {
-                return ToolCallResult::error(format!(
-                    "Failed to connect to Master for input blob upload: {e}"
-                ))
-            }
-            Err(_) => {
-                return ToolCallResult::error(format!(
-                    "Timed out connecting to Master at {target_addr} for input blob upload"
-                ))
-            }
+            Ok(c) => c,
+            Err(e) => return ToolCallResult::error(e),
         };
-        let up_res = crate::blobs::upload_inputs(&conn, &extra_inputs).await;
-        conn.close().await;
+        let up_res = run_blob_io_bounded(
+            run_deadline,
+            ctx,
+            "input blob upload",
+            crate::blobs::upload_inputs(&conn, &extra_inputs),
+        )
+        .await;
+        close_blob_bounded(conn).await;
         match up_res {
             Ok(report) => {
                 total_upload = Some(match total_upload {
@@ -653,54 +830,40 @@ pub(super) async fn tool_shard(
                     None => report,
                 });
             }
-            Err(e) => return ToolCallResult::error(format!("Failed to upload input files: {e}")),
+            Err(e) => return ToolCallResult::error(e),
         }
     }
 
-    let workspace_ref = match args.get("workspace").and_then(Value::as_object) {
-        Some(ws_obj) => {
-            let ws_name = ws_obj
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            let sync_dir_opt = match ws_obj.get("sync_dir") {
-                None => Some("."),
-                Some(Value::Null) => None,
-                Some(v) => v.as_str(),
-            };
+    let workspace_ref = match workspace_obj {
+        Some((ws_name, _, sync_dir_opt)) => {
             if let Some(sync_dir) = sync_dir_opt {
                 let scan = match scan_mcp_workspace_in_dir(&cwd, sync_dir, ws_limits) {
                     Ok(s) => s,
                     Err(e) => return ToolCallResult::error(e),
                 };
-                let conn = match tokio::time::timeout(
-                    blob_timeout,
-                    BlobConnection::connect(&target_addr, state.secret.as_ref()),
+                let conn = match connect_blob_bounded(
+                    &target_addr,
+                    state.secret.as_ref(),
+                    run_deadline,
+                    ctx,
+                    "workspace blob upload",
                 )
                 .await
                 {
-                    Ok(Ok(c)) => c,
-                    Ok(Err(e)) => {
-                        return ToolCallResult::error(format!(
-                            "Failed to connect to Master for workspace blob upload: {e}"
-                        ))
-                    }
-                    Err(_) => {
-                        return ToolCallResult::error(format!(
-                        "Timed out connecting to Master at {target_addr} for workspace blob upload"
-                    ))
-                    }
+                    Ok(c) => c,
+                    Err(e) => return ToolCallResult::error(e),
                 };
-                let up_res = crate::blobs::upload_inputs(&conn, &scan.prepared).await;
-                conn.close().await;
+                let up_res = run_blob_io_bounded(
+                    run_deadline,
+                    ctx,
+                    "workspace blob upload",
+                    crate::blobs::upload_inputs(&conn, &scan.prepared),
+                )
+                .await;
+                close_blob_bounded(conn).await;
                 match up_res {
                     Ok(report) => total_upload = Some(report),
-                    Err(e) => {
-                        return ToolCallResult::error(format!(
-                            "Failed to upload workspace files: {e}"
-                        ))
-                    }
+                    Err(e) => return ToolCallResult::error(e),
                 }
                 Some(WorkspaceRef::new(ws_name).with_tree(scan.manifest_id, scan.manifest_len))
             } else {
@@ -731,11 +894,10 @@ pub(super) async fn tool_shard(
     let mut build_once_map = None;
     let mut build_once_list: Vec<BuildOnceOutcome> = Vec::new();
     let mut nextest_config_staged: Option<StagedFile> = None;
-    let mut run_deadline: Option<tokio::time::Instant> = None;
 
     if let Some(ref scan) = build_source_scan {
         let manifest_input = TaskInput::tree(SANDBOX_ROOT, scan.manifest_id, scan.manifest_len);
-        let user_worker = args.get("worker").and_then(Value::as_str);
+        let user_worker = worker_raw;
         let (groups, config_rel_opt) = match plan_build_once_groups_with_mode(
             &assignments,
             &platform_tools,
@@ -777,44 +939,76 @@ pub(super) async fn tool_shard(
             }
         }
 
-        let run_wait_secs = resolve_run_wait_secs(
-            explicit_wait_secs,
-            groups.len() + assignments.len(),
-            timeout_secs,
-        );
-        let shared_deadline = safe_deadline(Duration::from_secs(run_wait_secs));
-        run_deadline = Some(shared_deadline);
+        if explicit_wait_secs.is_none() {
+            let run_wait_secs =
+                resolve_run_wait_secs(None, groups.len() + assignments.len(), timeout_secs);
+            run_deadline = safe_deadline(Duration::from_secs(run_wait_secs));
+        }
+        let shared_deadline = run_deadline;
         let build_once_budget =
             shared_deadline.saturating_duration_since(tokio::time::Instant::now());
 
         let dl_addr = Arc::new(target_addr.clone());
         let dl_secret = Arc::new(state.secret.clone());
+        let dl_cancel = ctx.cancel_rx.clone();
         let download_blob_bytes = Arc::new(move |blob_id: BlobId, expected_size: u64| {
             let addr = Arc::clone(&dl_addr);
             let sec = Arc::clone(&dl_secret);
+            let mut cancel_rx = dl_cancel.clone();
             async move {
                 if expected_size > MAX_CARGO_BUILD_ONCE_MANIFEST_BYTES {
                     return Err(format!(
                         "cargo build-once manifest size {expected_size} exceeds limit {MAX_CARGO_BUILD_ONCE_MANIFEST_BYTES}"
                     ));
                 }
-                let conn = tokio::time::timeout(
-                    blob_timeout,
-                    BlobConnection::connect(&addr, sec.as_ref().as_ref()),
-                )
-                .await
-                .map_err(|_| {
-                    format!(
+                if *cancel_rx.borrow() {
+                    return Err("Shard submission cancelled by client".to_string());
+                }
+                let now = tokio::time::Instant::now();
+                if now >= shared_deadline {
+                    return Err(format!(
                         "Timed out connecting to Master at {addr} for build-once manifest download"
-                    )
-                })?
-                .map_err(|e| {
-                    format!("Failed to connect to Master for build-once manifest download: {e}")
-                })?;
+                    ));
+                }
+                let connect_deadline = shared_deadline.min(now + DEFAULT_MASTER_RPC_TIMEOUT);
+                let conn = tokio::select! {
+                    biased;
+                    _ = wait_for_cancel(&mut cancel_rx) => {
+                        return Err("Shard submission cancelled by client".to_string());
+                    }
+                    res = tokio::time::timeout_at(
+                        connect_deadline,
+                        BlobConnection::connect(&addr, sec.as_ref().as_ref()),
+                    ) => {
+                        res.map_err(|_| {
+                            format!(
+                                "Timed out connecting to Master at {addr} for build-once manifest download"
+                            )
+                        })?
+                        .map_err(|e| {
+                            format!("Failed to connect to Master for build-once manifest download: {e}")
+                        })?
+                    }
+                };
                 let mut buf = Vec::new();
-                let res = download_blob(&conn, blob_id, Some(expected_size), &mut buf).await;
-                conn.close().await;
-                res.map_err(|e| format!("Failed to download build-once manifest blob: {e}"))?;
+                let res = tokio::select! {
+                    biased;
+                    _ = wait_for_cancel(&mut cancel_rx) => {
+                        Err("Shard submission cancelled by client".to_string())
+                    }
+                    dl = tokio::time::timeout_at(
+                        shared_deadline,
+                        download_blob(&conn, blob_id, Some(expected_size), &mut buf),
+                    ) => {
+                        match dl {
+                            Ok(Ok(_)) => Ok(()),
+                            Ok(Err(e)) => Err(format!("Failed to download build-once manifest blob: {e}")),
+                            Err(_) => Err("Timed out downloading build-once manifest blob".to_string()),
+                        }
+                    }
+                };
+                close_blob_bounded(conn).await;
+                res?;
                 Ok(buf)
             }
         });
@@ -857,14 +1051,7 @@ pub(super) async fn tool_shard(
         template = template.with_workspace(ws);
     }
 
-    let shard_wait_budget = match run_deadline {
-        Some(dl) => dl.saturating_duration_since(tokio::time::Instant::now()),
-        None => Duration::from_secs(resolve_run_wait_secs(
-            explicit_wait_secs,
-            assignments.len(),
-            timeout_secs,
-        )),
-    };
+    let shard_wait_budget = run_deadline.saturating_duration_since(tokio::time::Instant::now());
     let (prog_tx, mut prog_rx) = mpsc::unbounded_channel::<ShardProgressEvent>();
     let exec_fut = execute_shards(
         assignments,
@@ -915,16 +1102,28 @@ pub(super) async fn tool_shard(
     let mut junit_inputs = Vec::with_capacity(executions.len());
 
     if any_outputs && (base_out_dir.is_some() || junit_out_path.is_some()) {
-        let dl_timeout = Duration::from_secs(timeout_secs).min(DEFAULT_MASTER_RPC_TIMEOUT);
-        match tokio::time::timeout(
-            dl_timeout,
-            BlobConnection::connect(&target_addr, state.secret.as_ref()),
+        let dl_deadline = run_deadline.max(
+            tokio::time::Instant::now()
+                + Duration::from_secs(timeout_secs).min(DEFAULT_MASTER_RPC_TIMEOUT),
+        );
+        match connect_blob_bounded(
+            &target_addr,
+            state.secret.as_ref(),
+            dl_deadline,
+            ctx,
+            "output download",
         )
         .await
         {
-            Ok(Ok(conn)) => {
+            Ok(conn) => {
                 let mut junit_downloaded_bytes = 0u64;
+                let mut aborted = false;
                 for exec in &mut executions {
+                    if ctx.is_cancelled() {
+                        ctx.aborted_by_cancel = true;
+                        aborted = true;
+                        break;
+                    }
                     let Some(ref result) = exec.result else {
                         continue;
                     };
@@ -932,17 +1131,25 @@ pub(super) async fn tool_shard(
                         if !result.outputs.is_empty() {
                             match ensure_non_symlink_cell_dir(out_dir, &exec.assignment.slug) {
                                 Ok(shard_dir) => {
-                                    match crate::blobs::download_outputs(
-                                        &conn,
-                                        &result.outputs,
-                                        &shard_dir,
+                                    match run_blob_io_bounded(
+                                        dl_deadline,
+                                        ctx,
+                                        "output download",
+                                        crate::blobs::download_outputs(
+                                            &conn,
+                                            &result.outputs,
+                                            &shard_dir,
+                                        ),
                                     )
                                     .await
                                     {
                                         Ok(paths) => exec.saved_outputs = Some(paths),
                                         Err(e) => {
-                                            exec.download_error =
-                                                Some(format!("Failed to download outputs: {e}"));
+                                            if ctx.aborted_by_cancel {
+                                                aborted = true;
+                                                break;
+                                            }
+                                            exec.download_error = Some(e);
                                         }
                                     }
                                 }
@@ -970,23 +1177,31 @@ pub(super) async fn tool_shard(
                                     continue;
                                 }
                                 let mut buf = Vec::new();
-                                match download_blob(&conn, output.id, Some(output.size), &mut buf)
-                                    .await
+                                match run_blob_io_bounded(
+                                    dl_deadline,
+                                    ctx,
+                                    &format!("JUnit blob '{}' download", output.path),
+                                    download_blob(&conn, output.id, Some(output.size), &mut buf),
+                                )
+                                .await
                                 {
                                     Ok(_) => blobs.push(junit::ShardJunitBlob {
                                         path: output.path.clone(),
                                         bytes: buf,
                                     }),
                                     Err(e) => {
-                                        let msg = format!(
-                                            "Failed to download JUnit blob '{}': {e}",
-                                            output.path
-                                        );
-                                        junit_dl_error.get_or_insert_with(|| msg.clone());
-                                        exec.download_error.get_or_insert(msg);
+                                        if ctx.aborted_by_cancel {
+                                            aborted = true;
+                                            break;
+                                        }
+                                        junit_dl_error.get_or_insert_with(|| e.clone());
+                                        exec.download_error.get_or_insert(e);
                                     }
                                 }
                             }
+                        }
+                        if aborted {
+                            break;
                         }
                         let (junit_status, junit_error) = if junit_dl_error.is_some() {
                             (CellStatus::Error, exec.download_error.clone())
@@ -1003,18 +1218,12 @@ pub(super) async fn tool_shard(
                         });
                     }
                 }
-                conn.close().await;
+                close_blob_bounded(conn).await;
+                if aborted {
+                    return ToolCallResult::error("Shard submission cancelled by client");
+                }
             }
-            Ok(Err(e)) => {
-                return ToolCallResult::error(format!(
-                    "Failed to connect to Master for output download: {e}"
-                ))
-            }
-            Err(_) => {
-                return ToolCallResult::error(format!(
-                    "Timed out connecting to Master at {target_addr} for output download"
-                ))
-            }
+            Err(e) => return ToolCallResult::error(e),
         }
     }
 
@@ -1207,5 +1416,243 @@ mod e5_shard_tests {
             err.contains("symbolic link") || err.contains("reparse"),
             "junction must be refused, got: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn bug162_tool_shard_rejects_non_object_and_wrong_scalar_types_upfront() {
+        let state = McpState::new("127.0.0.1:0".to_string(), None);
+        let mut ctx = ToolCallContext::default();
+
+        for bad_root in [json!(123), json!([]), json!("echo")] {
+            let res = tool_shard(&state, &bad_root, &mut ctx).await;
+            assert!(res.is_error, "non-object args must error");
+            let ToolContent::Text { text } = &res.content[0];
+            assert!(
+                text.contains("object"),
+                "expected object error, got: {text}"
+            );
+        }
+
+        for (field, args) in [
+            (
+                "build_once",
+                json!({"count": 2, "command": "echo", "build_once": "true"}),
+            ),
+            (
+                "build_once_mode",
+                json!({"count": 2, "command": "echo", "build_once": true, "build_once_mode": 42}),
+            ),
+            (
+                "fail_fast",
+                json!({"count": 2, "command": "echo", "fail_fast": "yes"}),
+            ),
+            ("type", json!({"count": 2, "command": "echo", "type": 123})),
+            (
+                "type",
+                json!({"count": 2, "command": "echo", "type": "bogus"}),
+            ),
+            (
+                "interpreter",
+                json!({"count": 2, "type": "shell", "script": "echo hi", "interpreter": 9}),
+            ),
+            ("stdin", json!({"count": 2, "command": "echo", "stdin": 42})),
+            (
+                "isolation",
+                json!({"count": 2, "command": "echo", "isolation": 1}),
+            ),
+            ("os", json!({"count": 2, "command": "echo", "os": true})),
+            ("arch", json!({"count": 2, "command": "echo", "arch": 64})),
+            (
+                "worker",
+                json!({"count": 2, "command": "echo", "worker": 7}),
+            ),
+            (
+                "cores",
+                json!({"count": 2, "command": "echo", "cores": "4"}),
+            ),
+            (
+                "ram_mb",
+                json!({"count": 2, "command": "echo", "ram_mb": -1}),
+            ),
+            (
+                "vram_mb",
+                json!({"count": 2, "command": "echo", "vram_mb": "4096"}),
+            ),
+            ("gpu", json!({"count": 2, "command": "echo", "gpu": "yes"})),
+            (
+                "timeout_secs",
+                json!({"count": 2, "command": "echo", "timeout_secs": -5}),
+            ),
+            (
+                "wait_secs",
+                json!({"count": 2, "command": "echo", "wait_secs": "10"}),
+            ),
+            (
+                "repeatable",
+                json!({"count": 2, "command": "echo", "repeatable": "yes"}),
+            ),
+            (
+                "max_output_bytes",
+                json!({"count": 2, "command": "echo", "max_output_bytes": "1024"}),
+            ),
+            (
+                "workspace",
+                json!({"count": 2, "command": "echo", "workspace": "ws1"}),
+            ),
+            (
+                "workspace",
+                json!({"count": 2, "command": "echo", "workspace": {"name": ""}}),
+            ),
+            (
+                "sync_dir",
+                json!({"count": 2, "command": "echo", "workspace": {"name": "ws1", "sync_dir": 123}}),
+            ),
+            (
+                "cwd",
+                json!({"count": 2, "command": "echo", "workspace": {"name": "ws1", "cwd": 42}}),
+            ),
+        ] {
+            let res = tool_shard(&state, &args, &mut ctx).await;
+            assert!(res.is_error, "malformed {field} must error");
+            let ToolContent::Text { text } = &res.content[0];
+            assert!(
+                text.contains(field),
+                "expected '{field}' error upfront (before ListWorkers), got: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn bug162_resolve_mcp_confined_paths_reject_nul_and_trailing_separator() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("ws");
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        let err_dir_nul = resolve_mcp_confined_dir(&cwd, "sub\0dir", "build_source").unwrap_err();
+        assert!(
+            err_dir_nul.contains("NUL"),
+            "NUL byte in dir must be rejected, got: {err_dir_nul}"
+        );
+
+        let err_junit_nul = resolve_mcp_confined_junit_out(&cwd, "out\0.xml").unwrap_err();
+        assert!(
+            err_junit_nul.contains("NUL"),
+            "NUL byte in junit_out must be rejected, got: {err_junit_nul}"
+        );
+
+        for bad_trailing in ["reports/", "reports\\"] {
+            let err = resolve_mcp_confined_junit_out(&cwd, bad_trailing).unwrap_err();
+            assert!(
+                err.contains("file") || err.contains("directory"),
+                "trailing separator '{bad_trailing}' must be rejected as non-file, got: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bug162_tool_shard_blob_upload_honours_deadline_and_cancellation() {
+        use rusty_grid_core::capabilities::WorkerCapabilities;
+        use rusty_grid_core::protocol::{MessageTransport, PROTOCOL_VERSION_CURRENT};
+        use uuid::Uuid;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let worker = WorkerCapabilities {
+            cpu_cores: 4,
+            ram_mb: 8192,
+            tags: vec![
+                format!("id:{}", Uuid::new_v4()),
+                "state:idle".to_string(),
+                "os:linux".to_string(),
+                "arch:x86_64".to_string(),
+            ],
+            ..WorkerCapabilities::default()
+        };
+
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let w = worker.clone();
+                tokio::spawn(async move {
+                    let mut transport = MessageTransport::new(stream);
+                    while let Ok(Some(msg)) = transport.recv_msg::<ClientMessage>().await {
+                        match msg {
+                            ClientMessage::Hello => {
+                                let _ = transport
+                                    .send_msg(&ClientResponse::Hello {
+                                        min_compatible_version: PROTOCOL_VERSION_CURRENT,
+                                    })
+                                    .await;
+                            }
+                            ClientMessage::ListWorkers => {
+                                let _ = transport
+                                    .send_msg(&ClientResponse::WorkerList {
+                                        workers: vec![w.clone()],
+                                    })
+                                    .await;
+                            }
+                            // Stall silently on any blob upload request.
+                            _ => {
+                                tokio::time::sleep(Duration::from_secs(30)).await;
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let state = McpState::new(addr.to_string(), None);
+
+        // 1. Stalled blob upload must time out under explicit wait_secs instead of hanging.
+        let mut ctx_to = ToolCallContext::default();
+        let args_to = json!({
+            "count": 1,
+            "command": "echo",
+            "files": ["Cargo.toml"],
+            "wait_secs": 1
+        });
+        let res_to = tokio::time::timeout(
+            Duration::from_secs(4),
+            tool_shard(&state, &args_to, &mut ctx_to),
+        )
+        .await
+        .expect("stalled blob upload must time out within wait_secs, not hang");
+        assert!(res_to.is_error, "timed-out upload must return error");
+        let ToolContent::Text { text } = &res_to.content[0];
+        assert!(
+            text.to_ascii_lowercase().contains("timed out"),
+            "expected upload timeout error, got: {text}"
+        );
+
+        // 2. Client cancellation during stalled blob upload must abort promptly.
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let mut ctx_cancel = ToolCallContext {
+            cancel_rx,
+            ..ToolCallContext::default()
+        };
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let _ = cancel_tx.send(true);
+        });
+        let args_cancel = json!({
+            "count": 1,
+            "command": "echo",
+            "files": ["Cargo.toml"],
+            "wait_secs": 30
+        });
+        let res_cancel = tokio::time::timeout(
+            Duration::from_secs(4),
+            tool_shard(&state, &args_cancel, &mut ctx_cancel),
+        )
+        .await
+        .expect("cancelled blob upload must abort promptly instead of waiting for wait_secs");
+        assert!(res_cancel.is_error && ctx_cancel.aborted_by_cancel);
+        let ToolContent::Text { text } = &res_cancel.content[0];
+        assert!(
+            text.to_ascii_lowercase().contains("cancelled"),
+            "expected cancellation error, got: {text}"
+        );
+
+        srv.abort();
     }
 }
