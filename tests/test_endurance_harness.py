@@ -3844,5 +3844,172 @@ class EnduranceCiWorkflowTests(unittest.TestCase):
         self.assertRegex(block, r"if:\s*always\(\)\s*\n\s*uses:\s*actions/upload-artifact@[0-9a-f]{40}\s+#")
 
 
+class Bug141RemoteSoakIoTests(unittest.TestCase):
+    def test_load_secret_file_rejects_trailing_sep_oversize_and_links(self):
+        rs = endurance.remote_soak
+        with tempfile.TemporaryDirectory() as tmp:
+            sec_val = secrets.token_hex(32)
+            sec_path = os.path.join(tmp, "run.secret")
+            with open(sec_path, "w", encoding="utf-8") as f:
+                f.write(sec_val + "\n")
+
+            with self.assertRaises(ValueError):
+                rs.load_secret_file(sec_path + os.sep)
+
+            huge_sec = os.path.join(tmp, "huge.secret")
+            with open(huge_sec, "wb") as f:
+                f.write((sec_val + "\n").encode("ascii") + b"# " + b"A" * (64 * 1024 + 128) + b"\n")
+            with self.assertRaises(ValueError):
+                rs.load_secret_file(huge_sec)
+
+            if os.name == "nt":
+                outside = os.path.join(tmp, "outside")
+                os.makedirs(outside)
+                out_sec = os.path.join(outside, "run.secret")
+                with open(out_sec, "w", encoding="utf-8") as f:
+                    f.write(sec_val + "\n")
+                junc = os.path.join(tmp, "junc_dir")
+                res = subprocess.run(
+                    ["cmd.exe", "/C", "mklink", "/J", junc, outside],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                with self.assertRaises(ValueError):
+                    rs.load_secret_file(os.path.join(junc, "run.secret"))
+            else:
+                outside = os.path.join(tmp, "outside")
+                os.makedirs(outside)
+                out_sec = os.path.join(outside, "run.secret")
+                with open(out_sec, "w", encoding="utf-8") as f:
+                    f.write(sec_val + "\n")
+                os.chmod(out_sec, 0o600)
+
+                sym_sec = os.path.join(tmp, "sym.secret")
+                os.symlink(out_sec, sym_sec)
+                with self.assertRaises(ValueError):
+                    rs.load_secret_file(sym_sec)
+
+                sym_dir = os.path.join(tmp, "sym_dir")
+                os.symlink(outside, sym_dir)
+                with self.assertRaises(ValueError):
+                    rs.load_secret_file(os.path.join(sym_dir, "run.secret"))
+
+                if hasattr(os, "mkfifo"):
+                    fifo = os.path.join(tmp, "sec.fifo")
+                    os.mkfifo(fifo)
+                    with self.assertRaises(ValueError):
+                        rs.load_secret_file(fifo)
+
+    def test_control_server_port_file_rejects_dir_trailing_sep_and_links(self):
+        rs = endurance.remote_soak
+        key = rs.derive_control_key(secrets.token_hex(32))
+        with tempfile.TemporaryDirectory() as tmp:
+            ok_pf = os.path.join(tmp, "nested", "ctrl.port")
+            srv_ok = rs.SoakControlServer("127.0.0.1:0", key, expected_count=1, port_file=ok_pf)
+            try:
+                with open(ok_pf, encoding="utf-8") as f:
+                    self.assertEqual(f.read().strip(), srv_ok.connect_addr)
+            finally:
+                srv_ok.stop()
+
+            adir = os.path.join(tmp, "adir")
+            os.makedirs(adir)
+            for bad_pf in (adir, os.path.join(tmp, "bad.port") + os.sep):
+                with self.assertRaises(ValueError):
+                    rs.SoakControlServer("127.0.0.1:0", key, expected_count=1, port_file=bad_pf)
+
+            if os.name == "nt":
+                outside = os.path.join(tmp, "outside")
+                os.makedirs(outside)
+                junc = os.path.join(tmp, "junc_pf")
+                res = subprocess.run(
+                    ["cmd.exe", "/C", "mklink", "/J", junc, outside],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                with self.assertRaises(ValueError):
+                    rs.SoakControlServer(
+                        "127.0.0.1:0", key, expected_count=1, port_file=os.path.join(junc, "ctrl.port")
+                    )
+                self.assertFalse(os.path.exists(os.path.join(outside, "ctrl.port")))
+            else:
+                outside = os.path.join(tmp, "outside")
+                os.makedirs(outside)
+                sentinel = os.path.join(outside, "sentinel.txt")
+                with open(sentinel, "w", encoding="utf-8") as f:
+                    f.write("keep")
+                sym_pf = os.path.join(tmp, "sym.port")
+                os.symlink(sentinel, sym_pf)
+                with self.assertRaises(ValueError):
+                    rs.SoakControlServer("127.0.0.1:0", key, expected_count=1, port_file=sym_pf)
+                with open(sentinel, encoding="utf-8") as f:
+                    self.assertEqual(f.read(), "keep")
+
+                sym_dir = os.path.join(tmp, "sym_pf_dir")
+                os.symlink(outside, sym_dir)
+                with self.assertRaises(ValueError):
+                    rs.SoakControlServer(
+                        "127.0.0.1:0", key, expected_count=1, port_file=os.path.join(sym_dir, "ctrl.port")
+                    )
+                self.assertFalse(os.path.exists(os.path.join(outside, "ctrl.port")))
+
+    def test_start_worker_closes_log_on_popen_error_and_clears_state_on_early_exit(self):
+        import gc
+        import warnings
+
+        rs = endurance.remote_soak
+        with tempfile.TemporaryDirectory() as tmp:
+            sec_path = os.path.join(tmp, "run.secret")
+            with open(sec_path, "w", encoding="utf-8") as f:
+                f.write(secrets.token_hex(32) + "\n")
+            if os.name != "nt":
+                os.chmod(sec_path, 0o600)
+            w_root = os.path.join(tmp, "wroot")
+            os.makedirs(w_root)
+
+            agent = rs.WorkerAgent(
+                endurance,
+                binary=sys.executable,
+                master_addr="127.0.0.1:18500",
+                control_addr="127.0.0.1:18501",
+                secret_file=sec_path,
+                name="win-a",
+                slots=1,
+                work_dir=w_root,
+            )
+            agent._proxy = types.SimpleNamespace(bound_addr="127.0.0.1:18599")
+
+            # 1. Popen OSError closes log_f without ResourceWarning or lingering lock.
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", ResourceWarning)
+                with mock.patch.object(rs.subprocess, "Popen", side_effect=OSError("spawn failed")):
+                    with self.assertRaises(OSError):
+                        agent._start_worker()
+                gc.collect()
+            rwarns = [w for w in caught if issubclass(w.category, ResourceWarning)]
+            self.assertEqual(rwarns, [], [str(w.message) for w in rwarns])
+            self.assertIsNone(agent._worker_proc)
+            self.assertIsNone(agent._worker_log)
+
+            # 2. Early process exit clears _worker_proc and _worker_log and closes log handle.
+            orig_popen = rs.subprocess.Popen
+
+            def _early_exit_popen(_args, **kwargs):
+                return orig_popen(
+                    [sys.executable, "-c", "import sys; print('boom-early'); sys.exit(3)"],
+                    stdout=kwargs.get("stdout"),
+                    stderr=kwargs.get("stderr"),
+                )
+
+            with mock.patch.object(rs.subprocess, "Popen", side_effect=_early_exit_popen):
+                with self.assertRaises(RuntimeError) as ctx:
+                    agent._start_worker()
+            self.assertIn("boom-early", str(ctx.exception))
+            self.assertIsNone(agent._worker_proc)
+            self.assertIsNone(agent._worker_log)
+
+
 if __name__ == "__main__":
     unittest.main()
