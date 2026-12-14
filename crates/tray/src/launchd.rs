@@ -287,6 +287,163 @@ fn best_effort_bootout(runner: &dyn LaunchdRunner, domain: &str, label: &str, pl
     }
 }
 
+static PLIST_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn is_link_or_reparse(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn normalize_path_for_lstat(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    let mut has_normal_or_parent = false;
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir if has_normal_or_parent => {}
+            std::path::Component::Normal(_) | std::path::Component::ParentDir => {
+                has_normal_or_parent = true;
+                out.push(comp);
+            }
+            other => out.push(other),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        path.to_path_buf()
+    } else {
+        out
+    }
+}
+
+fn ensure_real_dir_not_link(dir: &Path, label: &str) -> Result<(), String> {
+    let normalized = normalize_path_for_lstat(dir);
+    match std::fs::symlink_metadata(&normalized) {
+        Ok(meta) => {
+            if is_link_or_reparse(&meta) {
+                return Err(format!(
+                    "refusing symbolic link or reparse-point {label} {}",
+                    dir.display()
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(format!("{label} {} is not a directory", dir.display()));
+            }
+            return Ok(());
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("failed to inspect {label} {}: {e}", dir.display())),
+    }
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("failed to create {label} {}: {e}", dir.display()))?;
+    let meta = std::fs::symlink_metadata(&normalized)
+        .map_err(|e| format!("failed to inspect {label} {}: {e}", dir.display()))?;
+    if is_link_or_reparse(&meta) || !meta.is_dir() {
+        return Err(format!(
+            "refusing symbolic link, reparse-point, or non-directory {label} {}",
+            dir.display()
+        ));
+    }
+    Ok(())
+}
+
+fn inspect_plist_file(plist_path: &Path) -> Result<bool, String> {
+    let normalized = normalize_path_for_lstat(plist_path);
+    match std::fs::symlink_metadata(&normalized) {
+        Ok(meta) => {
+            if is_link_or_reparse(&meta) {
+                return Err(format!(
+                    "refusing symbolic link or reparse-point launchd plist {}",
+                    plist_path.display()
+                ));
+            }
+            if !meta.is_file() {
+                return Err(format!(
+                    "launchd plist path {} is not a regular file",
+                    plist_path.display()
+                ));
+            }
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!(
+            "failed to inspect plist {}: {e}",
+            plist_path.display()
+        )),
+    }
+}
+
+fn write_plist_atomic_private(plist_path: &Path, body: &str) -> Result<(), String> {
+    use std::io::Write;
+
+    let _ = inspect_plist_file(plist_path)?;
+    let parent = plist_path.parent().ok_or_else(|| {
+        format!(
+            "launchd plist path {} has no parent directory",
+            plist_path.display()
+        )
+    })?;
+    let mut created: Option<(PathBuf, std::fs::File)> = None;
+    for _ in 0..8 {
+        let seq = PLIST_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = parent.join(format!(".plist.{}.{seq}.tmp", std::process::id()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp) {
+            Ok(f) => {
+                created = Some((tmp, f));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "failed to write plist {}: {e}",
+                    plist_path.display()
+                ));
+            }
+        }
+    }
+    let (tmp, mut file) = created.ok_or_else(|| {
+        format!(
+            "failed to write plist {}: exhausted unique temp file attempts",
+            plist_path.display()
+        )
+    })?;
+    let write_res = file
+        .write_all(body.as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!(
+            "failed to write plist {}: {e}",
+            plist_path.display()
+        ));
+    }
+    if let Err(e) = std::fs::rename(&tmp, plist_path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!(
+            "failed to write plist {}: {e}",
+            plist_path.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Writes the plist manifest, reloads it into the user GUI launchd domain, and returns status.
 pub fn install_and_start_with(
     cfg: &LaunchdConfig,
@@ -295,24 +452,14 @@ pub fn install_and_start_with(
     let plist_path = cfg.plist_path()?;
     let domain = runner.gui_domain()?;
     if let Some(parent) = plist_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| {
-            format!(
-                "failed to create LaunchAgents dir {}: {e}",
-                parent.display()
-            )
-        })?;
+        ensure_real_dir_not_link(parent, "LaunchAgents dir")?;
     }
-    std::fs::create_dir_all(&cfg.log_dir).map_err(|e| {
-        format!(
-            "failed to create tray log dir {}: {e}",
-            cfg.log_dir.display()
-        )
-    })?;
+    ensure_real_dir_not_link(&cfg.log_dir, "tray log dir")?;
+    let _ = inspect_plist_file(&plist_path)?;
 
     let plist_body = render_launchd_plist(cfg)?;
     best_effort_bootout(runner, &domain, &cfg.label, &plist_path);
-    std::fs::write(&plist_path, plist_body)
-        .map_err(|e| format!("failed to write plist {}: {e}", plist_path.display()))?;
+    write_plist_atomic_private(&plist_path, &plist_body)?;
 
     let plist_str = plist_path.to_string_lossy();
     let boot = runner.run_launchctl(&["bootstrap", &domain, plist_str.as_ref()])?;
@@ -328,7 +475,7 @@ pub fn start_with(
     runner: &dyn LaunchdRunner,
 ) -> Result<LaunchdStatus, String> {
     let plist_path = cfg.plist_path()?;
-    if !plist_path.is_file() {
+    if !inspect_plist_file(&plist_path)? {
         return Err(format!(
             "launchd plist {} is not installed (run with --launchd-install first)",
             plist_path.display()
@@ -366,10 +513,11 @@ pub fn uninstall_with(
     runner: &dyn LaunchdRunner,
 ) -> Result<LaunchdStatus, String> {
     let plist_path = cfg.plist_path()?;
+    let installed = inspect_plist_file(&plist_path)?;
     if let Ok(domain) = runner.gui_domain() {
         best_effort_bootout(runner, &domain, &cfg.label, &plist_path);
     }
-    if plist_path.exists() {
+    if installed {
         std::fs::remove_file(&plist_path)
             .map_err(|e| format!("failed to remove plist {}: {e}", plist_path.display()))?;
     }
@@ -382,7 +530,7 @@ pub fn status_with(
     runner: &dyn LaunchdRunner,
 ) -> Result<LaunchdStatus, String> {
     let plist_path = cfg.plist_path()?;
-    if !plist_path.is_file() {
+    if !inspect_plist_file(&plist_path)? {
         return Ok(LaunchdStatus::NotInstalled { plist_path });
     }
     let domain = runner.gui_domain()?;
@@ -680,6 +828,108 @@ mod tests {
             "plutil -lint failed: stdout={} stderr={}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bug99_launchd_refuses_symlinked_plist_and_dirs_and_writes_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = TempDirGuard::new("ox-launchd-bug99");
+        let cfg = sample_config(&root.0);
+        let plist_path = cfg.plist_path().unwrap();
+        std::fs::create_dir_all(plist_path.parent().unwrap()).unwrap();
+
+        // 1. Live symlink at plist_path is refused by install, start, status, and uninstall.
+        let outside = root.0.join("outside-sentinel.txt");
+        std::fs::write(&outside, b"DO NOT OVERWRITE").unwrap();
+        std::os::unix::fs::symlink(&outside, &plist_path).unwrap();
+
+        let mock = MockLaunchctl::new();
+        for op in [
+            install_and_start_with(&cfg, &mock),
+            start_with(&cfg, &mock),
+            status_with(&cfg, &mock),
+            uninstall_with(&cfg, &mock),
+        ] {
+            let err = op.expect_err("symlinked plist must be rejected");
+            assert!(
+                err.contains("symbolic link") || err.contains("reparse"),
+                "unexpected symlink error: {err}"
+            );
+        }
+        assert_eq!(
+            std::fs::read(&outside).unwrap(),
+            b"DO NOT OVERWRITE",
+            "symlink target must remain untouched"
+        );
+        std::fs::remove_file(&plist_path).unwrap();
+
+        // 2. Dangling symlink at plist_path is also refused.
+        std::os::unix::fs::symlink(root.0.join("missing.plist"), &plist_path).unwrap();
+        assert!(install_and_start_with(&cfg, &mock).is_err());
+        assert!(uninstall_with(&cfg, &mock).is_err());
+        std::fs::remove_file(&plist_path).unwrap();
+
+        // 3. Symlinked log_dir and LaunchAgents dir (including trailing slash) are refused.
+        let real_dir = root.0.join("real-dir");
+        std::fs::create_dir(&real_dir).unwrap();
+        let mut linked_log_cfg = cfg.clone();
+        let linked_log = root.0.join("linked-logs");
+        std::os::unix::fs::symlink(&real_dir, &linked_log).unwrap();
+        linked_log_cfg.log_dir = PathBuf::from(format!("{}/", linked_log.display()));
+        let err = install_and_start_with(&linked_log_cfg, &mock)
+            .expect_err("symlinked log_dir must be rejected");
+        assert!(
+            err.contains("symbolic link") || err.contains("reparse"),
+            "unexpected linked log_dir error: {err}"
+        );
+
+        let mut linked_agents_cfg = cfg.clone();
+        let linked_agents = root.0.join("linked-agents");
+        std::os::unix::fs::symlink(&real_dir, &linked_agents).unwrap();
+        linked_agents_cfg.plist_dir = Some(PathBuf::from(format!("{}/", linked_agents.display())));
+        let err = install_and_start_with(&linked_agents_cfg, &mock)
+            .expect_err("symlinked LaunchAgents dir must be rejected");
+        assert!(
+            err.contains("symbolic link") || err.contains("reparse"),
+            "unexpected linked LaunchAgents error: {err}"
+        );
+
+        // 4. Normal install writes plist atomically with 0600 permissions.
+        install_and_start_with(&cfg, &mock).expect("normal install succeeds");
+        let mode = std::fs::symlink_metadata(&plist_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "installed plist must have 0600 permissions");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bug99_launchd_refuses_windows_reparse_point_dirs() {
+        let root = TempDirGuard::new("ox-launchd-bug99-win");
+        let real_dir = root.0.join("real-dir");
+        std::fs::create_dir(&real_dir).unwrap();
+        let junction = root.0.join("linked-logs");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&real_dir)
+            .status()
+            .expect("spawn mklink /J");
+        assert!(status.success(), "mklink /J failed: {status:?}");
+
+        let mut cfg = sample_config(&root.0);
+        cfg.log_dir = junction;
+        let mock = MockLaunchctl::new();
+        let err = install_and_start_with(&cfg, &mock)
+            .expect_err("reparse-point log_dir must be rejected");
+        assert!(
+            err.contains("symbolic link") || err.contains("reparse"),
+            "unexpected reparse-point error: {err}"
         );
     }
 }
