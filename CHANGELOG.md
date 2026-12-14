@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 - Fuzzing (`E4` / `MA4`): added all six remaining network-facing libFuzzer targets (`discovery_rendezvous`, `agent_mesh_envelope`, `update_manifest_and_sums`, `peer_frames_and_extensions`, `pair_exchange`, `dashboard_json`; 107 seeds, 129 regressions, 25,446,349 combined 30-min `nightly-2026-11-10` ASan executions, 0 crashes), closing both original `fuzz/README.md` open targets (`pair.rs` SPAKE2 and `v3_server_confirm_first_record` `ENROLL`) and wiring all 13 targets into the CI `fuzz` matrix.
 
+### Fixed
+- Launcher test port allocation (`tests/test_launcher_scripts.py`, `TEST-118`): added `free_ports(count)` to hold loopback probe sockets open simultaneously and replaced all six paired cluster/dashboard `free_port()` calls so the OS kernel cannot hand out the same ephemeral port for both cluster and dashboard listeners.
+
 ## [0.4.10] - 2026-12-14
 
 A zero-wire-change maintenance, offline release-signing (`Q111`), MCP-tasks (`AX-3a`), security, and cross-platform stability release (`PROTOCOL_VERSION_CURRENT = 11`, `PROTOCOL_VERSION_MIN_COMPATIBLE = 10`, `STORE_FORMAT_VERSION = 5`, 45 merged pull requests since `v0.4.9`). Mixes freely with `0.4.9` in either upgrade order without downtime, and continues serving `0.4.0` through `0.4.8` (`protocol 10`) workers and clients under a master-first rolling upgrade. Minimum supported Rust version (MSRV) for building from source is now **1.96** (`Q119`, `#683`).
