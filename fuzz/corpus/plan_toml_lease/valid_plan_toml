@@ -1,0 +1,8 @@
+schema_version = 1
+plan_id = "demo-plan"
+
+[[tasks]]
+id = "T-1"
+title = "Build core"
+owned_paths = ["crates/core/**"]
+verify = "cargo test -p rusty_grid_core"

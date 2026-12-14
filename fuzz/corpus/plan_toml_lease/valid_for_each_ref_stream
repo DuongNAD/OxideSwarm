@@ -1,0 +1,4 @@
+refs/oxideswarm/lease/T-10123456789abcdef0123456789abcdef01234567agent_id = "agent-mac-ag"
+claimed_at_unix = 1765600000
+expires_at_unix = 1765603600
+
