@@ -5,6 +5,8 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
+use rusty_grid_core::blob::open_regular_file_nofollow;
+use rusty_grid_core::fs_safety::is_link_or_reparse;
 use rusty_grid_core::mapreduce::{MapFunctionSpec, MapReduceJobSpec, ReduceFunctionSpec};
 use rusty_grid_core::protocol::{ClientMessage, ClientResponse, MAX_FRAME_SIZE};
 
@@ -21,38 +23,42 @@ pub(super) const MAX_MAPREDUCE_SCRIPT_BYTES: usize = 64 * 1024;
 const MAX_MAPREDUCE_INPUT_BYTES: usize = MAX_FRAME_SIZE;
 const TRANSPORT_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
-fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
+fn has_trailing_sep_or_dot(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.is_empty() {
         return true;
     }
-    #[cfg(windows)]
+    let is_sep = |b: u8| b == b'/' || (cfg!(windows) && b == b'\\');
+    if is_sep(bytes[bytes.len() - 1]) {
+        return true;
+    }
+    if bytes == b"." || bytes == b".." {
+        return true;
+    }
+    if bytes.len() >= 2 && bytes[bytes.len() - 1] == b'.' && is_sep(bytes[bytes.len() - 2]) {
+        return true;
+    }
+    if bytes.len() >= 3
+        && bytes[bytes.len() - 1] == b'.'
+        && bytes[bytes.len() - 2] == b'.'
+        && is_sep(bytes[bytes.len() - 3])
     {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
+        return true;
     }
     false
 }
 
-fn open_regular_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
+fn strip_trailing_seps(raw: &str) -> Option<&str> {
+    let is_sep = |c: char| c == '/' || (cfg!(windows) && c == '\\');
+    if !raw.chars().next_back().is_some_and(is_sep) {
+        return None;
     }
-    let file = opts.open(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Err(std::io::Error::new(
-            ErrorKind::InvalidInput,
-            "path is not a regular file",
-        ));
+    let trimmed = raw.trim_end_matches(is_sep);
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
     }
-    Ok(file)
 }
 
 fn is_missing_or_inline_literal_err(err: &std::io::Error) -> bool {
@@ -88,9 +94,14 @@ pub(super) fn read_mapreduce_script(
     path_str: &str,
 ) -> Result<String, String> {
     let path = Path::new(path_str);
+    if has_trailing_sep_or_dot(path) {
+        return Err(format!(
+            "Failed to read {kind} script '{path_str}': refusing path with trailing separator or dot component"
+        ));
+    }
     let meta = std::fs::symlink_metadata(path)
         .map_err(|e| format!("Failed to read {kind} script '{path_str}': {e}"))?;
-    if is_symlink_or_reparse(&meta) {
+    if is_link_or_reparse(&meta) {
         return Err(format!(
             "Failed to read {kind} script '{path_str}': refusing to follow symbolic link or reparse point"
         ));
@@ -107,9 +118,16 @@ pub(super) fn read_mapreduce_script(
             MAX_MAPREDUCE_SCRIPT_BYTES
         ));
     }
-    let file = open_regular_nofollow(path)
+    let (file, opened_meta) = open_regular_file_nofollow(path)
         .map_err(|e| format!("Failed to read {kind} script '{path_str}': {e}"))?;
-    let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_MAPREDUCE_SCRIPT_BYTES));
+    if opened_meta.len() > MAX_MAPREDUCE_SCRIPT_BYTES as u64 {
+        return Err(format!(
+            "Failed to read {kind} script '{path_str}': script size ({} bytes) exceeds maximum inline MapReduce script size ({} bytes); use {cmd_flag} or stage the script onto workers",
+            opened_meta.len(),
+            MAX_MAPREDUCE_SCRIPT_BYTES
+        ));
+    }
+    let mut buf = Vec::with_capacity((opened_meta.len() as usize).min(MAX_MAPREDUCE_SCRIPT_BYTES));
     file.take(MAX_MAPREDUCE_SCRIPT_BYTES as u64 + 1)
         .read_to_end(&mut buf)
         .map_err(|e| format!("Failed to read {kind} script '{path_str}': {e}"))?;
@@ -132,14 +150,29 @@ fn load_mapreduce_inputs_with_limit(
     if inputs.is_empty() {
         return Err("--input requires at least one input dataset or file".to_string());
     }
+    if chunks_per_file == 0 {
+        return Err("--chunks must be at least 1".to_string());
+    }
     let mut chunks = Vec::new();
     let mut total_bytes: usize = 0;
 
     for inp in inputs {
+        if let Some(stripped) = strip_trailing_seps(inp) {
+            if let Ok(meta) = std::fs::symlink_metadata(Path::new(stripped)) {
+                if is_link_or_reparse(&meta) {
+                    return Err(format!(
+                        "Failed to read input file '{inp}': refusing to follow symbolic link or reparse point"
+                    ));
+                }
+                return Err(format!(
+                    "Failed to read input file '{inp}': path has a trailing separator and is not a regular file"
+                ));
+            }
+        }
         let p = Path::new(inp);
         match std::fs::symlink_metadata(p) {
             Ok(meta) => {
-                if is_symlink_or_reparse(&meta) {
+                if is_link_or_reparse(&meta) {
                     return Err(format!(
                         "Failed to read input file '{}': refusing to follow symbolic link or reparse point",
                         p.display()
@@ -160,9 +193,17 @@ fn load_mapreduce_inputs_with_limit(
                         max_total_bytes
                     ));
                 }
-                let file = open_regular_nofollow(p)
+                let (file, opened_meta) = open_regular_file_nofollow(p)
                     .map_err(|e| format!("Failed to read input file '{}': {e}", p.display()))?;
-                let mut buf = Vec::with_capacity((meta.len() as usize).min(remaining));
+                if opened_meta.len() > remaining as u64 {
+                    return Err(format!(
+                        "Failed to read input file '{}': input size ({} bytes) exceeds remaining MapReduce input limit ({} bytes max)",
+                        p.display(),
+                        opened_meta.len(),
+                        max_total_bytes
+                    ));
+                }
+                let mut buf = Vec::with_capacity((opened_meta.len() as usize).min(remaining));
                 file.take(remaining as u64 + 1)
                     .read_to_end(&mut buf)
                     .map_err(|e| format!("Failed to read input file '{}': {e}", p.display()))?;
@@ -796,5 +837,88 @@ mod e5_mapreduce_tests {
             "BEL leaked in failure lines: {fail_lines:?}"
         );
         assert!(fail_lines.contains("err]0;pwnboom"));
+    }
+
+    #[test]
+    fn bug109_load_mapreduce_inputs_refuses_zero_chunks_and_trailing_sep_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("input.txt");
+        std::fs::write(&file, "alpha\nbeta\n").unwrap();
+
+        let err = load_mapreduce_inputs_with_limit(&[file.to_string_lossy().to_string()], 0, 1024)
+            .unwrap_err();
+        assert!(
+            err.contains("at least 1"),
+            "zero chunks_per_file must fail cleanly instead of panicking, got: {err}"
+        );
+
+        let trailing_script = format!("{}/", file.display());
+        let script_err =
+            read_mapreduce_script("mapper", "--map-cmd", &trailing_script).unwrap_err();
+        assert!(
+            script_err.contains("trailing separator"),
+            "trailing separator script path must be refused explicitly, got: {script_err}"
+        );
+        let dot_script = format!("{}/.", dir.path().display());
+        assert!(read_mapreduce_script("mapper", "--map-cmd", &dot_script).is_err());
+
+        // Existing file/dir with trailing separator is refused rather than treated as inline text.
+        let trailing_input_err =
+            load_mapreduce_inputs_with_limit(&[trailing_script], 1, 1024).unwrap_err();
+        assert!(
+            trailing_input_err.contains("trailing separator"),
+            "got: {trailing_input_err}"
+        );
+
+        // Non-existent literal string ending in '/' is still preserved as an inline dataset.
+        let inline_slash =
+            load_mapreduce_inputs_with_limit(&["nonexistent/literal/".to_string()], 1, 1024)
+                .unwrap();
+        assert_eq!(inline_slash, vec!["nonexistent/literal/"]);
+
+        #[cfg(unix)]
+        {
+            let real_dir = dir.path().join("real_dir");
+            std::fs::create_dir(&real_dir).unwrap();
+            let dir_link = dir.path().join("dir_link");
+            std::os::unix::fs::symlink(&real_dir, &dir_link).unwrap();
+            let link_trailing = format!("{}/", dir_link.display());
+
+            let link_input_err =
+                load_mapreduce_inputs_with_limit(std::slice::from_ref(&link_trailing), 1, 1024)
+                    .unwrap_err();
+            assert!(
+                link_input_err.contains("symbolic link"),
+                "trailing-sep symlink dir must be refused as symlink, got: {link_input_err}"
+            );
+            let link_script_err =
+                read_mapreduce_script("mapper", "--map-cmd", &link_trailing).unwrap_err();
+            assert!(
+                link_script_err.contains("trailing separator"),
+                "got: {link_script_err}"
+            );
+
+            // Named FIFO must fail immediately without blocking via O_NONBLOCK.
+            let fifo = dir.path().join("input.fifo");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("invoke mkfifo");
+            assert!(status.success(), "mkfifo must succeed");
+            assert!(open_regular_file_nofollow(&fifo).is_err());
+            let fifo_script_err =
+                read_mapreduce_script("mapper", "--map-cmd", fifo.to_str().unwrap()).unwrap_err();
+            assert!(
+                fifo_script_err.contains("not a regular file"),
+                "got: {fifo_script_err}"
+            );
+            let fifo_input_err =
+                load_mapreduce_inputs_with_limit(&[fifo.to_string_lossy().to_string()], 1, 1024)
+                    .unwrap_err();
+            assert!(
+                fifo_input_err.contains("not a regular file"),
+                "got: {fifo_input_err}"
+            );
+        }
     }
 }
