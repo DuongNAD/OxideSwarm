@@ -558,7 +558,10 @@ pub fn decrypt_invite_oxs(bytes: &[u8], passphrase: &str) -> GridResult<Zeroizin
         plain.len()
     };
     buffer.truncate(plain_len);
-    let text = String::from_utf8(buffer.to_vec()).map_err(|_| {
+    let owned = std::mem::take(&mut *buffer);
+    let text = String::from_utf8(owned).map_err(|e| {
+        let mut raw_plain = e.into_bytes();
+        raw_plain.zeroize();
         GridError::AuthFailed("decrypted invite.oxs payload is not valid UTF-8".into())
     })?;
     Ok(Zeroizing::new(text))
@@ -582,7 +585,10 @@ pub fn parse_user_passphrase<R: Read>(mut reader: R) -> GridResult<Zeroizing<Str
             "passphrase on stdin exceeds {MAX_PASSPHRASE_STDIN_BYTES} bytes"
         )));
     }
-    let text = Zeroizing::new(String::from_utf8(raw.to_vec()).map_err(|_| {
+    let owned = std::mem::take(&mut *raw);
+    let text = Zeroizing::new(String::from_utf8(owned).map_err(|e| {
+        let mut bad = e.into_bytes();
+        bad.zeroize();
         GridError::Config("passphrase read from standard input is not valid UTF-8".into())
     })?);
     let line = text
@@ -590,11 +596,7 @@ pub fn parse_user_passphrase<R: Read>(mut reader: R) -> GridResult<Zeroizing<Str
         .next()
         .unwrap_or("")
         .trim_end_matches(&['\r', '\n'][..]);
-    if text
-        .lines()
-        .nth(1)
-        .is_some_and(|extra| !extra.trim().is_empty())
-    {
+    if text.lines().skip(1).any(|extra| !extra.trim().is_empty()) {
         return Err(GridError::Config(
             "stdin passed extra non-empty lines alongside the passphrase".into(),
         ));
@@ -672,7 +674,16 @@ pub fn parse_sha256sums(sums_text: &str) -> GridResult<BTreeMap<String, String>>
                 idx + 1
             )));
         }
-        map.insert(file.to_string(), hash.to_ascii_lowercase());
+        let hash_lower = hash.to_ascii_lowercase();
+        if let Some(prev) = map.get(file) {
+            if prev != &hash_lower {
+                return Err(GridError::Config(format!(
+                    "conflicting duplicate SHA256SUMS entries for '{file}' on line {}",
+                    idx + 1
+                )));
+            }
+        }
+        map.insert(file.to_string(), hash_lower);
     }
     if map.is_empty() {
         return Err(GridError::Config("SHA256SUMS contains no entries".into()));
@@ -680,7 +691,7 @@ pub fn parse_sha256sums(sums_text: &str) -> GridResult<BTreeMap<String, String>>
     Ok(map)
 }
 
-fn sha256_file_hex(path: &Path) -> GridResult<String> {
+fn open_regular_file_no_follow(path: &Path) -> GridResult<fs::File> {
     let meta = fs::symlink_metadata(path).map_err(|e| {
         GridError::Io(std::io::Error::new(
             e.kind(),
@@ -706,13 +717,31 @@ fn sha256_file_hex(path: &Path) -> GridResult<String> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let mut file = opts.open(path)?;
-    if !file.metadata()?.is_file() {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts.open(path)?;
+    let handle_meta = file.metadata()?;
+    if is_symlink_or_reparse(&handle_meta) {
+        return Err(GridError::Config(format!(
+            "refusing symbolic link or junction at '{}'",
+            path.display()
+        )));
+    }
+    if !handle_meta.is_file() {
         return Err(GridError::Config(format!(
             "'{}' is not a regular file",
             path.display()
         )));
     }
+    Ok(file)
+}
+
+fn sha256_file_hex(path: &Path) -> GridResult<String> {
+    let mut file = open_regular_file_no_follow(path)?;
     let mut ctx = DigestContext::new(&SHA256);
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -744,13 +773,16 @@ pub fn verify_archives_against_sums(
             .get(name)
             .ok_or_else(|| GridError::Config(format!("{name} is not listed in SHA256SUMS")))?;
         let path = archives_dir.join(name);
-        if !path.exists() {
-            return Err(GridError::Config(format!(
-                "missing release archive '{}'",
-                path.display()
-            )));
-        }
-        let actual = sha256_file_hex(&path)?;
+        let actual = match sha256_file_hex(&path) {
+            Ok(h) => h,
+            Err(GridError::Io(ref e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(GridError::Config(format!(
+                    "missing release archive '{}'",
+                    path.display()
+                )));
+            }
+            Err(e) => return Err(e),
+        };
         if &actual != want {
             return Err(GridError::AuthFailed(format!(
                 "SHA-256 checksum mismatch for {name}: expected {want}, got {actual}"
@@ -811,7 +843,7 @@ fn ensure_no_reparse_in_tree_depth(dir: &Path, depth: usize) -> GridResult<()> {
             dir.display()
         )));
     }
-    let meta = fs::symlink_metadata(dir)?;
+    let meta = rusty_grid_core::fs_safety::symlink_metadata_no_trailing_sep(dir)?;
     if is_symlink_or_reparse(&meta) {
         return Err(GridError::Config(format!(
             "refusing symbolic link or reparse point at '{}'",
@@ -844,12 +876,13 @@ struct KitDestinationPlan {
 }
 
 fn validate_kit_destination(dest: &Path, replace: bool) -> GridResult<KitDestinationPlan> {
-    let dest_meta = fs::symlink_metadata(dest).map_err(|e| {
-        GridError::Config(format!(
-            "destination '{}' is not accessible: {e}",
-            dest.display()
-        ))
-    })?;
+    let dest_meta =
+        rusty_grid_core::fs_safety::symlink_metadata_no_trailing_sep(dest).map_err(|e| {
+            GridError::Config(format!(
+                "destination '{}' is not accessible: {e}",
+                dest.display()
+            ))
+        })?;
     if is_symlink_or_reparse(&dest_meta) {
         return Err(GridError::Config(format!(
             "refusing destination '{}': path is a symbolic link or reparse point",
@@ -1231,6 +1264,11 @@ async fn read_chunked_body<R: AsyncReadExt + Unpin>(
         let size_line = std::str::from_utf8(&raw[..line_end])
             .map_err(|_| GridError::Framing("invalid UTF-8 in chunk size line".into()))?;
         let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        if hex_part.is_empty() || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(GridError::Framing(format!(
+                "malformed HTTP chunk size '{hex_part}'"
+            )));
+        }
         let chunk_size = usize::from_str_radix(hex_part, 16)
             .map_err(|_| GridError::Framing(format!("malformed HTTP chunk size '{hex_part}'")))?;
         raw.drain(..line_end + 2);
@@ -1270,7 +1308,8 @@ async fn prepare_verified_archives(
     let required = archive_filenames(release, args.gpu);
 
     if let Some(ref archives_dir) = args.archives {
-        let dir_meta = fs::symlink_metadata(archives_dir).map_err(|e| {
+        let dir_meta = rusty_grid_core::fs_safety::symlink_metadata_no_trailing_sep(archives_dir)
+            .map_err(|e| {
             GridError::Config(format!(
                 "cannot inspect --archives folder '{}': {e}",
                 archives_dir.display()
@@ -1413,15 +1452,39 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> GridResult<()> {
     Ok(())
 }
 
-fn copy_file_contents_only(src: &Path, dst: &Path) -> GridResult<()> {
-    let mut reader = OpenOptions::new().read(true).open(src)?;
-    let mut writer = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(dst)?;
-    std::io::copy(&mut reader, &mut writer)?;
+fn copy_verified_archive(
+    src: &Path,
+    dst: &Path,
+    archive_name: &str,
+    expected_sha256: &str,
+) -> GridResult<()> {
+    let mut reader = open_regular_file_no_follow(src)?;
+    let mut writer = OpenOptions::new().write(true).create_new(true).open(dst)?;
+    let mut ctx = DigestContext::new(&SHA256);
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        ctx.update(&buf[..n]);
+        writer.write_all(&buf[..n])?;
+    }
     writer.sync_all()?;
+    drop(writer);
+
+    let digest = ctx.finish();
+    let mut actual_hex = String::with_capacity(64);
+    for b in digest.as_ref() {
+        use std::fmt::Write as _;
+        let _ = write!(&mut actual_hex, "{b:02x}");
+    }
+    if actual_hex != expected_sha256 {
+        let _ = fs::remove_file(dst);
+        return Err(GridError::AuthFailed(format!(
+            "SHA-256 checksum mismatch while copying {archive_name}: expected {expected_sha256}, got {actual_hex}"
+        )));
+    }
     Ok(())
 }
 
@@ -1458,8 +1521,12 @@ fn write_kit_to_destination(spec: &KitWriteSpec<'_>) -> GridResult<()> {
         archives_dir.join("SHA256SUMS"),
         spec.archives.sums_text.as_bytes(),
     )?;
+    let expected_sums = parse_sha256sums(&spec.archives.sums_text)?;
     for (name, src_path) in &spec.archives.files {
-        copy_file_contents_only(src_path, &archives_dir.join(name))?;
+        let expected_sha256 = expected_sums
+            .get(name)
+            .ok_or_else(|| GridError::Config(format!("{name} is not listed in SHA256SUMS")))?;
+        copy_verified_archive(src_path, &archives_dir.join(name), name, expected_sha256)?;
     }
 
     write_private_file(&stage.path.join("invite.oxs"), spec.invite_oxs)?;
@@ -2469,6 +2536,163 @@ mod tests {
                     "non-NotFound stat error must return GridError::Io, got {res:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn bug80_validate_kit_destination_refuses_trailing_separator_linked_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real_usb");
+        fs::create_dir(&target).unwrap();
+        let linked = dir.path().join("usb_link");
+        let created = {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&target, &linked).is_ok()
+            }
+            #[cfg(windows)]
+            {
+                let status = std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(&linked)
+                    .arg(&target)
+                    .status();
+                matches!(status, Ok(s) if s.success())
+            }
+        };
+        if created {
+            let with_sep =
+                PathBuf::from(format!("{}{}", linked.display(), std::path::MAIN_SEPARATOR));
+            let err = validate_kit_destination(&with_sep, false)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("symbolic link") || err.contains("reparse"),
+                "trailing-separator linked destination must be refused, got: {err}"
+            );
+            let with_dot = linked.join(".");
+            let err_dot = validate_kit_destination(&with_dot, false)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err_dot.contains("symbolic link") || err_dot.contains("reparse"),
+                "trailing-dot linked destination must be refused, got: {err_dot}"
+            );
+        }
+    }
+
+    #[test]
+    fn bug86_parse_sha256sums_rejects_conflicting_duplicates_and_allows_identical() {
+        let h1 = "a".repeat(64);
+        let h2 = "b".repeat(64);
+        let conflicting = format!(
+            "{h1}  oxideswarm-0.4.10-x86_64-unknown-linux-gnu.tar.gz\n\
+             {h2}  oxideswarm-0.4.10-x86_64-unknown-linux-gnu.tar.gz\n"
+        );
+        let err = parse_sha256sums(&conflicting).unwrap_err();
+        assert!(
+            matches!(&err, GridError::Config(msg) if msg.contains("conflicting duplicate")),
+            "conflicting duplicate SHA256SUMS entries must fail closed, got {err:?}"
+        );
+
+        let identical = format!(
+            "{h1}  oxideswarm-0.4.10-x86_64-unknown-linux-gnu.tar.gz\n\
+             {} *oxideswarm-0.4.10-x86_64-unknown-linux-gnu.tar.gz\n",
+            "A".repeat(64)
+        );
+        let parsed = parse_sha256sums(&identical).expect("identical case-folded duplicates ok");
+        assert_eq!(
+            parsed
+                .get("oxideswarm-0.4.10-x86_64-unknown-linux-gnu.tar.gz")
+                .map(String::as_str),
+            Some(h1.as_str())
+        );
+    }
+
+    #[test]
+    fn bug86_parse_user_passphrase_rejects_nonempty_line_after_blank_line() {
+        let input = b"valid-passphrase-123\n\nextra-third-line\n";
+        let err = parse_user_passphrase(&input[..]).unwrap_err();
+        assert!(
+            matches!(&err, GridError::Config(msg) if msg.contains("extra non-empty lines")),
+            "non-empty line after a blank line must be rejected, got {err:?}"
+        );
+
+        let ok_trailing_blanks = b"valid-passphrase-123\n\n   \r\n";
+        let got = parse_user_passphrase(&ok_trailing_blanks[..])
+            .expect("trailing blank/whitespace lines remain accepted");
+        assert_eq!(got.as_str(), "valid-passphrase-123");
+    }
+
+    #[tokio::test]
+    async fn bug86_read_chunked_body_rejects_signed_hex_chunk_size() {
+        let err = read_chunked_body(tokio::io::empty(), b"+5\r\nhello\r\n0\r\n\r\n".to_vec(), 64)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, GridError::Framing(msg) if msg.contains("malformed HTTP chunk size")),
+            "signed '+5' chunk size must be rejected, got {err:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bug86_verify_archives_refuses_dangling_symlink_explicitly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let name = "oxideswarm-0.4.10-x86_64-unknown-linux-gnu.tar.gz".to_string();
+        let link_path = dir.path().join(&name);
+        std::os::unix::fs::symlink(dir.path().join("does-not-exist"), &link_path)
+            .expect("create dangling symlink");
+        let sums = format!("{}  {name}\n", "a".repeat(64));
+        let err = verify_archives_against_sums(dir.path(), &sums, std::slice::from_ref(&name))
+            .unwrap_err();
+        assert!(
+            matches!(&err, GridError::Config(msg) if msg.contains("symbolic link") || msg.contains("junction")),
+            "dangling symlink archive must be refused as symlink rather than missing, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn bug86_copy_verified_archive_checks_digest_cleans_up_and_refuses_symlinks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = dir.path().join("archive.tar.gz");
+        let payload = b"verified-usb-kit-archive-bytes";
+        fs::write(&src, payload).expect("write src");
+        let expected = sha256_file_hex(&src).expect("hash src");
+
+        // 1. Matching digest succeeds and copies exact bytes.
+        let dst_ok = dir.path().join("copied_ok.tar.gz");
+        copy_verified_archive(&src, &dst_ok, "archive.tar.gz", &expected)
+            .expect("matching digest must copy cleanly");
+        assert_eq!(fs::read(&dst_ok).expect("read dst"), payload);
+
+        // 2. Digest mismatch (e.g., TOCTOU mutation between verify and copy) fails closed and removes dst.
+        let dst_bad = dir.path().join("copied_bad.tar.gz");
+        let wrong_digest = "0".repeat(64);
+        let err =
+            copy_verified_archive(&src, &dst_bad, "archive.tar.gz", &wrong_digest).unwrap_err();
+        assert!(
+            matches!(&err, GridError::AuthFailed(msg) if msg.contains("checksum mismatch while copying")),
+            "digest mismatch during copy must fail closed with AuthFailed, got {err:?}"
+        );
+        assert!(
+            !dst_bad.exists(),
+            "partially copied unverified destination must be removed on digest mismatch"
+        );
+
+        // 3. Symlink source is refused without following.
+        #[cfg(unix)]
+        {
+            let link_src = dir.path().join("archive_link.tar.gz");
+            std::os::unix::fs::symlink(&src, &link_src).expect("symlink");
+            let dst_link = dir.path().join("copied_link.tar.gz");
+            let link_err = copy_verified_archive(&link_src, &dst_link, "archive.tar.gz", &expected)
+                .unwrap_err();
+            assert!(
+                matches!(&link_err, GridError::Config(msg) if msg.contains("symbolic link") || msg.contains("junction")),
+                "symlink archive source must be refused, got {link_err:?}"
+            );
+            assert!(!dst_link.exists());
         }
     }
 }

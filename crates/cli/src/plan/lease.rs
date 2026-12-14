@@ -1413,7 +1413,7 @@ pub fn notify_person_blocked(
     outcome: &VerifyLeaseOutcome,
     now_utc: DateTime<Utc>,
 ) -> Result<PathBuf, String> {
-    let hub_meta = std::fs::symlink_metadata(hub_dir)
+    let hub_meta = rusty_grid_core::fs_safety::symlink_metadata_no_trailing_sep(hub_dir)
         .map_err(|e| format!("inspect hub dir {}: {e}", hub_dir.display()))?;
     if is_link_or_reparse(&hub_meta) || !hub_meta.is_dir() {
         return Err(format!(
@@ -1666,6 +1666,58 @@ mod tests {
             assert!(status.success(), "mklink /J failed");
             let err = notify_person_blocked(&linked_hub, &outcome, now).unwrap_err();
             assert!(err.contains("symlink"), "{err}");
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri: filesystem/process test")]
+    fn bug80_notify_person_blocked_refuses_trailing_separator_linked_hub_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside_hub");
+        std::fs::create_dir(&outside).unwrap();
+        let linked = dir.path().join("hub_link");
+        let created = {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&outside, &linked).is_ok()
+            }
+            #[cfg(windows)]
+            {
+                let status = std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(&linked)
+                    .arg(&outside)
+                    .status();
+                matches!(status, Ok(s) if s.success())
+            }
+        };
+        if created {
+            let outcome = VerifyLeaseOutcome {
+                task_id: "TEAM-4".to_string(),
+                holder: "agent-mac-ag".to_string(),
+                person: Some("Alice".to_string()),
+                branch: Some("team/TEAM-4".to_string()),
+                refname: "refs/oxideswarm/lease/TEAM-4".to_string(),
+                old_oid: "0".repeat(40),
+                new_oid: "1".repeat(40),
+                blocked: true,
+                newly_blocked: true,
+                verify_attempts: 3,
+                verify_failures: 3,
+                last_fingerprint: Some("deadbeef1234".to_string()),
+                last_failure: Some("failure".to_string()),
+            };
+            let with_sep =
+                PathBuf::from(format!("{}{}", linked.display(), std::path::MAIN_SEPARATOR));
+            let err = notify_person_blocked(&with_sep, &outcome, Utc::now()).unwrap_err();
+            assert!(
+                err.contains("real directory"),
+                "trailing-separator linked hub dir must be refused, got: {err}"
+            );
+            assert!(
+                !outside.join("mailbox").exists(),
+                "must not write mailbox through trailing-separator linked hub dir"
+            );
         }
     }
 }

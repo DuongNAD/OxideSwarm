@@ -32,6 +32,19 @@ pub fn is_link_or_reparse(meta: &std::fs::Metadata) -> bool {
     }
 }
 
+/// Calls [`std::fs::symlink_metadata`] after stripping trailing path separators and trailing `/.`
+/// components (preserving root `/` and Windows drive roots), so POSIX `lstat` inspects a symbolic
+/// link itself rather than dereferencing `/path/to/symlink/`.
+pub fn symlink_metadata_no_trailing_sep(
+    path: &std::path::Path,
+) -> std::io::Result<std::fs::Metadata> {
+    let inspect = path.components().as_path();
+    if inspect.as_os_str().is_empty() {
+        return std::fs::symlink_metadata(path);
+    }
+    std::fs::symlink_metadata(inspect)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -118,5 +131,46 @@ mod tests {
             "expected NTFS directory junction {} to be flagged as reparse point",
             junction.display()
         );
+    }
+
+    #[test]
+    fn bug80_symlink_metadata_no_trailing_sep_detects_trailing_sep_links() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("real_dir");
+        std::fs::create_dir(&target).expect("create real_dir");
+        let link = dir.path().join("dir_link");
+        let created = {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&target, &link).is_ok()
+            }
+            #[cfg(windows)]
+            {
+                let status = std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(&link)
+                    .arg(&target)
+                    .status();
+                matches!(status, Ok(s) if s.success())
+            }
+        };
+        if created {
+            let with_sep = std::path::PathBuf::from(format!(
+                "{}{}",
+                link.display(),
+                std::path::MAIN_SEPARATOR
+            ));
+            let meta_sep = symlink_metadata_no_trailing_sep(&with_sep).expect("lstat with sep");
+            assert!(
+                is_link_or_reparse(&meta_sep),
+                "trailing-separator link must be detected"
+            );
+            let with_dot = link.join(".");
+            let meta_dot = symlink_metadata_no_trailing_sep(&with_dot).expect("lstat with dot");
+            assert!(
+                is_link_or_reparse(&meta_dot),
+                "trailing-dot link must be detected"
+            );
+        }
     }
 }
