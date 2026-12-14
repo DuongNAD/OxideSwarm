@@ -1,7 +1,7 @@
 # 0094: The road to a shared research grid
 
-Status: Accepted (plan; builds nothing; the owner decided Q94 to Q97 on 2026-11-19)
-Created: 2026-11-19    Updated: 2026-12-05
+Status: Partial (NET-9 `#472`/`#478`/`#481`/`#523` Implemented in `0.4.7`; APP-6 Planned; ECO-9 and NET-10 parked under Q118; Q94 to Q97 decided on 2026-11-19)
+Created: 2026-11-19    Updated: 2026-12-13
 
 ## Summary
 

@@ -1,7 +1,7 @@
 # 0064: Research of 2026-11-13 and the route that follows
 
-Status: Draft (plan; builds nothing; Q54 decided on 2026-11-24, Q56 decided, Q55 open)
-Created: 2026-11-13    Updated: 2026-11-13
+Status: Draft (plan; builds nothing; Q54 decided on 2026-11-24, Q56 decided, Q55 decided Yes on 2026-12-12 — see [design 0109](0109-ax3-live-output-and-mcp-tasks.md) and `Q118`)
+Created: 2026-11-13    Updated: 2026-12-13
 
 ## Summary
 

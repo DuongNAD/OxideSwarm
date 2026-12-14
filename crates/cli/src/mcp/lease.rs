@@ -4,6 +4,8 @@ use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
 
+use rusty_grid_core::fs_safety::is_link_or_reparse;
+
 use super::plan::confine_mcp_path;
 use super::{check_opt_bool, check_opt_str, check_opt_u32, check_opt_u64, ToolCallResult};
 use crate::plan::lease::{
@@ -107,22 +109,6 @@ pub(super) fn validate_task_release_args(
     validate_optional_path_prop(obj, "repo_dir")?;
     check_opt_bool(obj, "force")?;
     Ok(())
-}
-
-fn is_link_or_reparse(meta: &std::fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
 }
 
 fn ensure_confined_worktree_root(cwd: &Path, raw: Option<&str>) -> Result<PathBuf, String> {

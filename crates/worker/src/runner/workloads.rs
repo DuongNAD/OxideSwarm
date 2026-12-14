@@ -1,9 +1,8 @@
 //! Workload-specific task execution handlers (workspace, command, shell, Rust build, 3D, auto-rig).
 
 use std::collections::HashMap;
-#[cfg(windows)]
-use std::path::Path;
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::AtomicU32;
 #[cfg(feature = "3d")]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,7 +13,8 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::info;
 use tracing::warn;
 
-use rusty_grid_core::blob::{TreeManifest, MAX_MANIFEST_BYTES};
+use rusty_grid_core::blob::{open_regular_file_nofollow, TreeManifest, MAX_MANIFEST_BYTES};
+use rusty_grid_core::fs_safety::is_link_or_reparse;
 use rusty_grid_core::protocol::WorkerMessage;
 #[cfg(feature = "3d")]
 use rusty_grid_core::task::Engine3D;
@@ -1014,76 +1014,47 @@ impl TaskRunner {
             )
             .await;
 
-        // On successful compilation, check for generated library / binary artifact; everything
-        // placed directly into the output directory is returned as an output file.
+        // On successful compilation, flatten generated artifacts into `out_dir` without following
+        // links or escaping `sandbox`, then list regular artifacts inside `out_dir`.
         let mut artifact_patterns = Vec::new();
         if res.is_success() {
-            if use_cargo {
-                for meta_name in ["CACHEDIR.TAG", ".rustc_info.json", ".cargo-lock"] {
-                    let _ = tokio::fs::remove_file(out_dir.join(meta_name)).await;
+            let sb_root = sandbox.path().to_path_buf();
+            let out_dir_for_copy = out_dir.clone();
+            let crate_name_owned = crate_name.to_string();
+            let max_copy_bytes = self.config.output_limits.max_bytes;
+            let (out_dir_safe, found_artifacts) = tokio::task::spawn_blocking(move || {
+                flatten_and_list_rust_compilation_outputs(
+                    &sb_root,
+                    &out_dir_for_copy,
+                    &crate_name_owned,
+                    use_cargo,
+                    max_copy_bytes,
+                )
+            })
+            .await
+            .unwrap_or_else(|e| {
+                warn!(task_id = %task.id, error = %e, "build output flattening task failed");
+                (false, Vec::new())
+            });
+
+            if out_dir_safe {
+                if let Some(rel_out_dir) = out_dir
+                    .strip_prefix(sandbox.path())
+                    .ok()
+                    .and_then(|rel| rel.to_str())
+                    .filter(|rel| !rel.is_empty())
+                {
+                    artifact_patterns.push(format!("{}/*", rel_out_dir.replace('\\', "/")));
                 }
-                for profile in ["release", "debug"] {
-                    let profile_dir = out_dir.join(profile);
-                    if let Ok(mut entries) = tokio::fs::read_dir(&profile_dir).await {
-                        while let Ok(Some(entry)) = entries.next_entry().await {
-                            if !entry.file_type().await.is_ok_and(|ft| ft.is_file()) {
-                                continue;
-                            }
-                            let fname = entry.file_name().to_string_lossy().to_string();
-                            if !fname.starts_with('.')
-                                && !fname.ends_with(".d")
-                                && !fname.ends_with(".pdb")
-                                && !fname.ends_with(".exp")
-                                && !fname.ends_with(".ilk")
-                            {
-                                let _ = tokio::fs::copy(entry.path(), out_dir.join(&fname)).await;
-                            }
-                        }
-                    }
+                if !found_artifacts.is_empty() {
+                    let notice = format!(
+                        "\n[rusty_grid: compilation artifacts generated in target/: {}]\n",
+                        found_artifacts.join(", ")
+                    );
+                    let mut combined = BytesMut::from(res.stdout.as_bytes());
+                    combined.extend_from_slice(notice.as_bytes());
+                    res.stdout = combined.freeze().into();
                 }
-            }
-            if let Some(rel_out_dir) = out_dir
-                .strip_prefix(sandbox.path())
-                .ok()
-                .and_then(|rel| rel.to_str())
-                .filter(|rel| !rel.is_empty())
-            {
-                artifact_patterns.push(format!("{}/*", rel_out_dir.replace('\\', "/")));
-            }
-            let mut found_artifacts = Vec::new();
-            if let Ok(mut entries) = tokio::fs::read_dir(&out_dir).await {
-                while let Ok(Some(entry)) = entries.next_entry().await {
-                    if !entry.file_type().await.is_ok_and(|ft| ft.is_file()) {
-                        continue;
-                    }
-                    let fname = entry.file_name().to_string_lossy().to_string();
-                    if fname.ends_with(".rlib")
-                        || fname.ends_with(".dylib")
-                        || fname.ends_with(".so")
-                        || fname.ends_with(".a")
-                        || fname.ends_with(".dll")
-                        || fname == crate_name
-                        || fname == format!("{crate_name}.exe")
-                        || (use_cargo
-                            && !fname.starts_with('.')
-                            && !fname.ends_with(".d")
-                            && !fname.ends_with(".pdb")
-                            && !fname.ends_with(".exp")
-                            && !fname.ends_with(".ilk"))
-                    {
-                        found_artifacts.push(fname);
-                    }
-                }
-            }
-            found_artifacts.sort();
-            if !found_artifacts.is_empty() {
-                let notice = format!(
-                    "\n[rusty_grid: compilation artifacts generated in target/: {}]\n",
-                    found_artifacts.join(", ")
-                );
-                let mut combined = BytesMut::from(res.stdout.as_bytes());
-                combined.extend_from_slice(notice.as_bytes());
-                res.stdout = combined.freeze().into();
             }
         }
 
@@ -1768,4 +1739,214 @@ impl Drop for WorkloadStopOnDrop {
     fn drop(&mut self) {
         self.0.store(true, Ordering::Release);
     }
+}
+
+fn path_within_canon_root(canon_child: &Path, canon_root: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let mut child_it = canon_child.components();
+        for root_comp in canon_root.components() {
+            let Some(child_comp) = child_it.next() else {
+                return false;
+            };
+            if !root_comp
+                .as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&child_comp.as_os_str().to_string_lossy())
+            {
+                return false;
+            }
+        }
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        canon_child.starts_with(canon_root)
+    }
+}
+
+/// Verifies every component from `sandbox_root` to `dir` is a real directory (not a symlink or
+/// Windows reparse point/junction) and that `dir` canonicalizes inside `sandbox_root`.
+fn verify_sandbox_dir_nofollow(sandbox_root: &Path, dir: &Path) -> Option<PathBuf> {
+    let canon_root = std::fs::canonicalize(sandbox_root).ok()?;
+    let rel = dir.strip_prefix(sandbox_root).ok()?;
+    let mut cur = sandbox_root.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(part) => {
+                cur.push(part);
+                let meta = std::fs::symlink_metadata(&cur).ok()?;
+                if is_link_or_reparse(&meta) || !meta.is_dir() {
+                    return None;
+                }
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    let dir_meta = std::fs::symlink_metadata(dir).ok()?;
+    if is_link_or_reparse(&dir_meta) || !dir_meta.is_dir() {
+        return None;
+    }
+    let canon_dir = std::fs::canonicalize(dir).ok()?;
+    path_within_canon_root(&canon_dir, &canon_root).then_some(canon_dir)
+}
+
+fn is_cargo_flattenable_artifact_name(fname: &str) -> bool {
+    !fname.is_empty()
+        && fname != "."
+        && fname != ".."
+        && !fname.contains('/')
+        && !fname.contains('\\')
+        && !fname.contains('\0')
+        && !fname.starts_with('.')
+        && !fname.ends_with(".d")
+        && !fname.ends_with(".pdb")
+        && !fname.ends_with(".exp")
+        && !fname.ends_with(".ilk")
+}
+
+fn remove_regular_file_nofollow(path: &Path) {
+    if std::fs::symlink_metadata(path).is_ok_and(|m| !is_link_or_reparse(&m) && m.is_file()) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn copy_profile_artifact_nofollow(
+    src: &Path,
+    canon_profile: &Path,
+    canon_out: &Path,
+    dst: &Path,
+    max_bytes: u64,
+) {
+    let Ok(src_meta) = std::fs::symlink_metadata(src) else {
+        return;
+    };
+    if is_link_or_reparse(&src_meta) || !src_meta.is_file() {
+        return;
+    }
+    let Ok(canon_src) = std::fs::canonicalize(src) else {
+        return;
+    };
+    if !path_within_canon_root(&canon_src, canon_profile)
+        || !path_within_canon_root(&canon_src, canon_out)
+    {
+        return;
+    }
+    let Ok((src_file, handle_meta)) = open_regular_file_nofollow(src) else {
+        return;
+    };
+    if is_link_or_reparse(&handle_meta) || !handle_meta.is_file() || handle_meta.len() > max_bytes {
+        return;
+    }
+    // Never follow or overwrite an existing destination entry (symlink, junction, or file).
+    if std::fs::symlink_metadata(dst).is_ok() {
+        return;
+    }
+    let Ok(mut dst_file) = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dst)
+    else {
+        return;
+    };
+    let mut limited = src_file.take(max_bytes.saturating_add(1));
+    match std::io::copy(&mut limited, &mut dst_file) {
+        Ok(copied) if copied <= max_bytes => {
+            #[cfg(unix)]
+            {
+                let _ = dst_file.set_permissions(handle_meta.permissions());
+            }
+        }
+        _ => {
+            drop(dst_file);
+            let _ = std::fs::remove_file(dst);
+        }
+    }
+}
+
+/// Validates `out_dir` inside `sandbox_root`, flattens regular build artifacts from
+/// `out_dir/{release,debug}` without following links or overwriting existing targets, and returns
+/// `(out_dir_safe, sorted_artifact_names)`.
+pub(super) fn flatten_and_list_rust_compilation_outputs(
+    sandbox_root: &Path,
+    out_dir: &Path,
+    crate_name: &str,
+    use_cargo: bool,
+    max_copy_bytes: u64,
+) -> (bool, Vec<String>) {
+    let Some(canon_out) = verify_sandbox_dir_nofollow(sandbox_root, out_dir) else {
+        return (false, Vec::new());
+    };
+
+    if use_cargo {
+        for meta_name in ["CACHEDIR.TAG", ".rustc_info.json", ".cargo-lock"] {
+            remove_regular_file_nofollow(&out_dir.join(meta_name));
+        }
+        for profile in ["release", "debug"] {
+            let profile_dir = out_dir.join(profile);
+            let Some(canon_profile) = verify_sandbox_dir_nofollow(sandbox_root, &profile_dir)
+            else {
+                continue;
+            };
+            if !path_within_canon_root(&canon_profile, &canon_out) {
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(&profile_dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let raw_name = entry.file_name();
+                let Some(fname) = raw_name.to_str() else {
+                    continue;
+                };
+                if !is_cargo_flattenable_artifact_name(fname) {
+                    continue;
+                }
+                copy_profile_artifact_nofollow(
+                    &entry.path(),
+                    &canon_profile,
+                    &canon_out,
+                    &out_dir.join(fname),
+                    max_copy_bytes,
+                );
+            }
+        }
+    }
+
+    let Some(canon_out_after) = verify_sandbox_dir_nofollow(sandbox_root, out_dir) else {
+        return (false, Vec::new());
+    };
+    let mut found_artifacts = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(out_dir) {
+        for entry in entries.flatten() {
+            let entry_path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&entry_path) else {
+                continue;
+            };
+            if is_link_or_reparse(&meta) || !meta.is_file() {
+                continue;
+            }
+            let Ok(canon_entry) = std::fs::canonicalize(&entry_path) else {
+                continue;
+            };
+            if !path_within_canon_root(&canon_entry, &canon_out_after) {
+                continue;
+            }
+            let fname = entry.file_name().to_string_lossy().to_string();
+            if fname.ends_with(".rlib")
+                || fname.ends_with(".dylib")
+                || fname.ends_with(".so")
+                || fname.ends_with(".a")
+                || fname.ends_with(".dll")
+                || fname == crate_name
+                || fname == format!("{crate_name}.exe")
+                || (use_cargo && is_cargo_flattenable_artifact_name(&fname))
+            {
+                found_artifacts.push(fname);
+            }
+        }
+    }
+    found_artifacts.sort();
+    (true, found_artifacts)
 }

@@ -500,6 +500,15 @@ pub struct TaskStatusDetail {
     pub result_error: Option<String>,
 }
 
+/// Atomic snapshot returned by [`TaskQueue::get_result_or_status`] for `GetTaskResult` (`TEST-128`).
+#[derive(Debug, Clone)]
+pub enum TaskResultOrStatus {
+    /// Task reached a terminal state and its `TaskResult` was retrieved (from RAM or cold storage).
+    Completed(Box<TaskResult>),
+    /// Task is still in flight, or reached a terminal state with no stored `TaskResult`.
+    Status(TaskStatusDetail),
+}
+
 /// Aggregated statistics of tasks currently managed by `TaskQueue`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct QueueStats {

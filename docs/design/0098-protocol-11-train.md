@@ -1,7 +1,7 @@
 # 0098: Protocol 11 train (BUG-22 base, NET-10, ECO-9)
 
-Status: Draft
-Created: 2026-11-19    Updated: 2026-11-19
+Status: Implemented (Protocol 11 base + `BUG-22` merged in PR `#386` and shipped in `v0.4.9`; follow-on wire PRs `NET-10`/`ECO-9`/`TEAM-6`/`TEAM-7` parked under `Q118`, next wire train moved to Protocol 12 / design `0123` under `Q117`)
+Created: 2026-11-19    Updated: 2026-12-13
 
 ## Summary
 

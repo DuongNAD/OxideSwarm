@@ -6,10 +6,12 @@
 //!
 //! # Protocol Compliance
 //!
-//! Follows the Model Context Protocol (MCP) specification (version `2024-11-05`):
+//! Follows the Model Context Protocol (MCP) specification (`2024-11-05`, with `2026-07-28`
+//! negotiation for `io.modelcontextprotocol/tasks`):
 //! - Lifecycle: `initialize`, `notifications/initialized`, `ping`
 //! - Tools discovery: `tools/list`
-//! - Tool execution: `tools/call`
+//! - Tool execution: `tools/call` (including task-augmented `submit` when `2026-07-28` tasks are negotiated)
+//! - Tasks (`2026-07-28`): `tasks/get`, `tasks/result`, `tasks/cancel`, `tasks/list`
 //!
 //! # Standard Tools
 //!
@@ -67,6 +69,7 @@ pub(crate) mod submit;
 mod submit_matrix;
 mod submit_support;
 mod task_result;
+mod tasks;
 mod verify;
 mod workers;
 mod workspaces;
@@ -76,6 +79,10 @@ pub use submit::{
     stream_was_worker_truncated, truncate_stream_for_llm,
 };
 use submit_support::VerifyArgs;
+pub use tasks::{
+    negotiate_initialize_result, DEFAULT_Q55_WAIT_MS, LEGACY_MCP_PROTOCOL_VERSION, MAX_Q55_WAIT_MS,
+    MCP_TASKS_PROTOCOL_VERSION, SUPPORTED_MCP_VERSIONS,
+};
 
 /// Protocol version advertised in initialize handshake.
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -273,8 +280,15 @@ pub const DEFAULT_MASTER_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 /// so the worker's execution timeout (`exit_code: 124`) completes before the client wait deadline.
 pub use crate::matrix::DEFAULT_WAIT_MARGIN_SECS;
 
-/// Maximum number of async task submission timestamps retained for `task_result` wait timing.
+/// Maximum number of session task entries retained for `task_result` wait timing and `tasks/list`.
 const MAX_SUBMITTED_TIMESTAMPS: usize = 4096;
+
+#[derive(Debug, Clone)]
+pub(crate) struct SubmittedTaskMeta {
+    pub(crate) submitted_at: Instant,
+    pub(crate) output_dir: Option<String>,
+    pub(crate) max_output_bytes: Option<u64>,
+}
 
 pub struct McpState {
     pub master_addr: String,
@@ -283,7 +297,7 @@ pub struct McpState {
     pub workspace_limits: crate::blobs::WorkspaceLimits,
     resolved_master_addr: Mutex<Option<String>>,
     transport: Mutex<Option<MessageTransport<GridStream>>>,
-    submitted_at: Mutex<(VecDeque<TaskId>, HashMap<TaskId, Instant>)>,
+    submitted_at: Mutex<(VecDeque<TaskId>, HashMap<TaskId, SubmittedTaskMeta>)>,
 }
 
 impl McpState {
@@ -300,10 +314,26 @@ impl McpState {
     }
 
     pub(crate) async fn record_submitted(&self, task_id: TaskId, at: Instant) {
+        self.record_submitted_with_options(task_id, at, None, None)
+            .await;
+    }
+
+    pub(crate) async fn record_submitted_with_options(
+        &self,
+        task_id: TaskId,
+        at: Instant,
+        output_dir: Option<String>,
+        max_output_bytes: Option<u64>,
+    ) {
+        let meta = SubmittedTaskMeta {
+            submitted_at: at,
+            output_dir,
+            max_output_bytes,
+        };
         let mut guard = self.submitted_at.lock().await;
         let (order, map) = &mut *guard;
         if let std::collections::hash_map::Entry::Occupied(mut e) = map.entry(task_id) {
-            e.insert(at);
+            e.insert(meta);
             return;
         }
         while order.len() >= MAX_SUBMITTED_TIMESTAMPS {
@@ -312,11 +342,24 @@ impl McpState {
             }
         }
         order.push_back(task_id);
-        map.insert(task_id, at);
+        map.insert(task_id, meta);
     }
 
     pub(crate) async fn submitted_at(&self, task_id: TaskId) -> Option<Instant> {
-        self.submitted_at.lock().await.1.get(&task_id).copied()
+        self.submitted_at
+            .lock()
+            .await
+            .1
+            .get(&task_id)
+            .map(|m| m.submitted_at)
+    }
+
+    pub(crate) async fn submitted_meta(&self, task_id: TaskId) -> Option<SubmittedTaskMeta> {
+        self.submitted_at.lock().await.1.get(&task_id).cloned()
+    }
+
+    pub(crate) async fn list_submitted_task_ids(&self) -> Vec<TaskId> {
+        self.submitted_at.lock().await.0.iter().copied().collect()
     }
 
     pub fn with_workspace_limits(mut self, limits: crate::blobs::WorkspaceLimits) -> Self {
@@ -697,7 +740,13 @@ pub fn available_tools() -> Vec<ToolDefinition> {
                     },
                     "wait_secs": {
                         "type": "integer",
-                        "description": "Whole-run client wait budget in seconds when wait is true or matrix is set (default: tasks * timeout_secs + 5)"
+                        "description": "Whole-run client wait budget in seconds when wait is true or matrix is set (default: tasks * timeout_secs + 5; single-task wait defaults to a 30s Q55 bounded slice unless wait_secs or wait_ms is set)"
+                    },
+                    "wait_ms": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 120000,
+                        "description": "Bounded wait slice in milliseconds (1..=120000; implies wait=true, default 30000 when wait=true without wait_secs). Returns { task_id, status: 'running', state, timed_out: true } promptly if still running when elapsed"
                     },
                     "max_retries": {
                         "type": "integer",
@@ -916,11 +965,17 @@ pub fn available_tools() -> Vec<ToolDefinition> {
                     },
                     "timeout_secs": {
                         "type": "integer",
-                        "description": "Max polling duration when waiting in seconds (default: 60)"
+                        "description": "Max polling duration when waiting in seconds (default: 30s Q55 slice unless wait_secs, timeout_secs, or wait_ms is set)"
                     },
                     "wait_secs": {
                         "type": "integer",
                         "description": "Alias for timeout_secs: client wait deadline in seconds when waiting"
+                    },
+                    "wait_ms": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 120000,
+                        "description": "Bounded wait slice in milliseconds (1..=120000; implies wait=true). Returns { task_id, status: 'running', state, timed_out: true } promptly if still running when elapsed"
                     },
                     "output_dir": {
                         "type": "string",
@@ -1585,6 +1640,13 @@ pub fn validate_tool_arguments(name: &str, args: &Value) -> Result<(), String> {
 
             check_opt_u64(obj, "timeout_secs")?;
             check_opt_u64(obj, "wait_secs")?;
+            let wait_ms = check_opt_u64(obj, "wait_ms")?;
+            if let Some(ms) = wait_ms {
+                tasks::validate_wait_ms(ms)?;
+                if obj.get("wait").and_then(Value::as_bool) == Some(false) {
+                    return Err("Property 'wait_ms' cannot be used with 'wait: false'".to_string());
+                }
+            }
             check_opt_u32(obj, "max_retries")?;
             check_opt_bool(obj, "wait")?;
             check_opt_bool(obj, "live_output")?;
@@ -1597,6 +1659,11 @@ pub fn validate_tool_arguments(name: &str, args: &Value) -> Result<(), String> {
                 return Err("Property 'max_matrix_cells' requires 'matrix'".to_string());
             }
             if let Some(mval) = matrix_val {
+                if wait_ms.is_some() {
+                    return Err(
+                        "Property 'wait_ms' cannot be used together with 'matrix'".to_string()
+                    );
+                }
                 if obj.get("verify").is_some_and(|v| !v.is_null()) {
                     return Err(
                         "Property 'matrix' cannot be used together with 'verify'".to_string()
@@ -1911,6 +1978,12 @@ pub fn validate_tool_arguments(name: &str, args: &Value) -> Result<(), String> {
             check_opt_bool(obj, "wait")?;
             check_opt_u64(obj, "timeout_secs")?;
             check_opt_u64(obj, "wait_secs")?;
+            if let Some(ms) = check_opt_u64(obj, "wait_ms")? {
+                tasks::validate_wait_ms(ms)?;
+                if obj.get("wait").and_then(Value::as_bool) == Some(false) {
+                    return Err("Property 'wait_ms' cannot be used with 'wait: false'".to_string());
+                }
+            }
             check_opt_str(obj, "output_dir")?;
             check_opt_u64(obj, "max_output_bytes")?;
             Ok(())
@@ -2404,16 +2477,7 @@ pub async fn run_stdio_server(state: Arc<McpState>) -> ExitCode {
             "initialize" => {
                 let resp = JsonRpcResponse::success(
                     id,
-                    json!({
-                        "protocolVersion": MCP_PROTOCOL_VERSION,
-                        "capabilities": {
-                            "tools": {}
-                        },
-                        "serverInfo": {
-                            "name": MCP_SERVER_NAME,
-                            "version": MCP_SERVER_VERSION,
-                        }
-                    }),
+                    tasks::negotiate_initialize_result(params.as_ref()),
                 );
                 send_response_line(&out_tx, &resp);
             }
@@ -2426,15 +2490,159 @@ pub async fn run_stdio_server(state: Arc<McpState>) -> ExitCode {
                 let resp = JsonRpcResponse::success(id, json!({ "tools": tools }));
                 send_response_line(&out_tx, &resp);
             }
+            "tasks/get" => {
+                let state_clone = Arc::clone(&state);
+                let out_tx_clone = out_tx.clone();
+                call_tasks.spawn(async move {
+                    let resp = crate::connect::with_client_relay_url(
+                        state_clone.relay_url.clone(),
+                        tasks::handle_tasks_get(&state_clone, id, params.as_ref()),
+                    )
+                    .await;
+                    send_response_line(&out_tx_clone, &resp);
+                });
+            }
+            "tasks/result" => {
+                let id_key = id.as_ref().and_then(request_id_key);
+                if let Some(ref key) = id_key {
+                    let guard = in_flight.lock().await;
+                    if guard.contains_key(key) {
+                        drop(guard);
+                        let resp = JsonRpcResponse::error(
+                            id,
+                            INVALID_REQUEST,
+                            format!("Duplicate in-flight request id: {key}"),
+                            None,
+                        );
+                        send_response_line(&out_tx, &resp);
+                        continue;
+                    }
+                }
+                let (cancel_tx, cancel_rx) = watch::channel(false);
+                let client_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let submitted_task_id = Arc::new(Mutex::new(None));
+                let call_seq = next_call_seq;
+                next_call_seq = next_call_seq.wrapping_add(1);
+                active_cancels
+                    .lock()
+                    .await
+                    .insert(call_seq, cancel_tx.clone());
+                if let Some(ref key) = id_key {
+                    in_flight.lock().await.insert(
+                        key.clone(),
+                        InFlightCall {
+                            cancel_tx: cancel_tx.clone(),
+                            client_cancelled: Arc::clone(&client_cancelled),
+                            submitted_task_id: Arc::clone(&submitted_task_id),
+                        },
+                    );
+                }
+                let mut ctx = ToolCallContext {
+                    cancel_tx,
+                    cancel_rx,
+                    client_cancelled,
+                    aborted_by_cancel: false,
+                    submitted_task_id,
+                    progress_token: None,
+                    out_tx: Some(out_tx.clone()),
+                };
+                let state_clone = Arc::clone(&state);
+                let in_flight_clone = Arc::clone(&in_flight);
+                let active_cancels_clone = Arc::clone(&active_cancels);
+                let out_tx_clone = out_tx.clone();
+                call_tasks.spawn(async move {
+                    let resp = crate::connect::with_client_relay_url(
+                        state_clone.relay_url.clone(),
+                        tasks::handle_tasks_result(&state_clone, id, params.as_ref(), &mut ctx),
+                    )
+                    .await;
+                    active_cancels_clone.lock().await.remove(&call_seq);
+                    if let Some(ref key) = id_key {
+                        in_flight_clone.lock().await.remove(key);
+                    }
+                    if ctx.is_client_cancelled() || ctx.aborted_by_cancel {
+                        return;
+                    }
+                    send_response_line(&out_tx_clone, &resp);
+                });
+            }
+            "tasks/cancel" => {
+                let state_clone = Arc::clone(&state);
+                let out_tx_clone = out_tx.clone();
+                call_tasks.spawn(async move {
+                    let resp = crate::connect::with_client_relay_url(
+                        state_clone.relay_url.clone(),
+                        tasks::handle_tasks_cancel(&state_clone, id, params.as_ref()),
+                    )
+                    .await;
+                    send_response_line(&out_tx_clone, &resp);
+                });
+            }
+            "tasks/list" => {
+                let state_clone = Arc::clone(&state);
+                let out_tx_clone = out_tx.clone();
+                call_tasks.spawn(async move {
+                    let resp = crate::connect::with_client_relay_url(
+                        state_clone.relay_url.clone(),
+                        tasks::handle_tasks_list(&state_clone, id, params.as_ref()),
+                    )
+                    .await;
+                    send_response_line(&out_tx_clone, &resp);
+                });
+            }
             "tools/call" => {
                 let params = params.unwrap_or(Value::Null);
-                let (name, arguments) = match parse_tool_call(&id, &params) {
+                let task_augmented = match params.get("task") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Object(_)) => true,
+                    Some(_) => {
+                        let resp = JsonRpcResponse::error(
+                            id,
+                            INVALID_PARAMS,
+                            "tools/call 'task' parameter must be a JSON object",
+                            None,
+                        );
+                        send_response_line(&out_tx, &resp);
+                        continue;
+                    }
+                };
+                let (name, mut arguments) = match parse_tool_call(&id, &params) {
                     Ok(call) => call,
                     Err(resp) => {
                         send_response_line(&out_tx, &resp);
                         continue;
                     }
                 };
+                if task_augmented {
+                    if name != "submit" {
+                        let resp = JsonRpcResponse::error(
+                            id,
+                            INVALID_PARAMS,
+                            format!(
+                                "Task-augmented tools/call is only supported for 'submit', not '{name}'"
+                            ),
+                            None,
+                        );
+                        send_response_line(&out_tx, &resp);
+                        continue;
+                    }
+                    let has_multi = arguments.get("matrix").is_some_and(|v| !v.is_null())
+                        || arguments.get("verify").is_some_and(|v| !v.is_null());
+                    if has_multi {
+                        let resp = JsonRpcResponse::error(
+                            id,
+                            INVALID_PARAMS,
+                            "Task-augmented tools/call for 'submit' does not support 'matrix' or 'verify'",
+                            None,
+                        );
+                        send_response_line(&out_tx, &resp);
+                        continue;
+                    }
+                    if let Some(obj) = arguments.as_object_mut() {
+                        obj.insert("wait".to_string(), Value::Bool(false));
+                        obj.remove("wait_ms");
+                    }
+                }
 
                 let id_key = id.as_ref().and_then(request_id_key);
                 if let Some(ref key) = id_key {
@@ -2512,14 +2720,30 @@ pub async fn run_stdio_server(state: Arc<McpState>) -> ExitCode {
                     if ctx.is_client_cancelled() || ctx.aborted_by_cancel {
                         return;
                     }
-                    let resp = match serde_json::to_value(&tool_result) {
-                        Ok(val) => JsonRpcResponse::success(id, val),
-                        Err(e) => JsonRpcResponse::error(
-                            id,
-                            INTERNAL_ERROR,
-                            format!("Serialization error: {e}"),
-                            None,
-                        ),
+                    let resp = if task_augmented && name == "submit" && !tool_result.is_error {
+                        if let Some(tid) = *ctx.submitted_task_id.lock().await {
+                            JsonRpcResponse::success(id, tasks::create_task_result(tid))
+                        } else {
+                            match serde_json::to_value(&tool_result) {
+                                Ok(val) => JsonRpcResponse::success(id, val),
+                                Err(e) => JsonRpcResponse::error(
+                                    id,
+                                    INTERNAL_ERROR,
+                                    format!("Serialization error: {e}"),
+                                    None,
+                                ),
+                            }
+                        }
+                    } else {
+                        match serde_json::to_value(&tool_result) {
+                            Ok(val) => JsonRpcResponse::success(id, val),
+                            Err(e) => JsonRpcResponse::error(
+                                id,
+                                INTERNAL_ERROR,
+                                format!("Serialization error: {e}"),
+                                None,
+                            ),
+                        }
                     };
                     send_response_line(&out_tx_clone, &resp);
                 });
