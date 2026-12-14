@@ -39,6 +39,13 @@ pub const MAX_WORKERS_PER_MEMBER: usize = 64;
 /// Maximum length in Unicode scalar values of an enrolled member's name.
 pub const MAX_MEMBER_NAME_CHARS: usize = 64;
 
+/// Maximum accepted size of `members.json` on load (16 MiB, `BUG-88`).
+const MAX_MEMBERS_FILE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Monotonic per-process counter for unique atomic save temp filenames (`BUG-88`).
+#[cfg(not(windows))]
+static MEMBERS_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 /// `via_invite` tag used when the master auto-enrolls the host's own `node.key` as `admin`.
 pub const LOCAL_HOST_INVITE_TAG: &str = "local-host";
 
@@ -607,12 +614,169 @@ fn check_members_file_permissions(_path: &Path) -> GridResult<()> {
     Ok(())
 }
 
-fn write_members_file_atomic(path: &Path, file: &MembersFile) -> GridResult<()> {
+fn strip_trailing_seps_and_curdir(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        out.push(comp.as_os_str());
+    }
+    if out.as_os_str().is_empty() {
+        path.to_path_buf()
+    } else {
+        out
+    }
+}
+
+fn symlink_metadata_no_trailing_sep(path: &Path) -> std::io::Result<std::fs::Metadata> {
+    let trimmed = strip_trailing_seps_and_curdir(path);
+    std::fs::symlink_metadata(&trimmed)
+}
+
+fn ensure_members_parent_not_link(path: &Path) -> GridResult<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        let existed = parent.exists();
+        match symlink_metadata_no_trailing_sep(parent) {
+            Ok(meta) => {
+                if rusty_grid_core::fs_safety::is_link_or_reparse(&meta) {
+                    return Err(GridError::Config(format!(
+                        "refusing symbolic link or reparse point at members directory '{}'",
+                        parent.display()
+                    )));
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(GridError::Config(format!(
+                        "members directory '{}' is not a directory",
+                        parent.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(GridError::Config(format!(
+                    "failed to stat members directory {}: {e}",
+                    parent.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ensure_members_file_not_link(path: &Path) -> GridResult<Option<std::fs::Metadata>> {
+    match symlink_metadata_no_trailing_sep(path) {
+        Ok(meta) => {
+            if rusty_grid_core::fs_safety::is_link_or_reparse(&meta) {
+                return Err(GridError::Config(format!(
+                    "refusing symbolic link or reparse point at members file '{}'",
+                    path.display()
+                )));
+            }
+            if !meta.file_type().is_file() {
+                return Err(GridError::Config(format!(
+                    "failed to read members file '{}': not a regular file",
+                    path.display()
+                )));
+            }
+            Ok(Some(meta))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(GridError::Config(format!(
+            "failed to read members file {}: {e}",
+            path.display()
+        ))),
+    }
+}
+
+fn read_members_file_bounded(path: &Path, max_bytes: usize) -> GridResult<Option<String>> {
+    use std::io::Read;
+
+    ensure_members_parent_not_link(path)?;
+    let Some(meta) = ensure_members_file_not_link(path)? else {
+        return Ok(None);
+    };
+    if meta.len() > max_bytes as u64 {
+        return Err(GridError::Config(format!(
+            "members file {} exceeds maximum allowed size ({} bytes > {max_bytes})",
+            path.display(),
+            meta.len()
+        )));
+    }
+    check_members_file_permissions(path)?;
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = match opts.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(GridError::Config(format!(
+                "failed to read members file {}: {e}",
+                path.display()
+            )));
+        }
+    };
+    let handle_meta = file.metadata().map_err(|e| {
+        GridError::Config(format!(
+            "failed to stat members file {}: {e}",
+            path.display()
+        ))
+    })?;
+    if rusty_grid_core::fs_safety::is_link_or_reparse(&handle_meta)
+        || !handle_meta.file_type().is_file()
+    {
+        return Err(GridError::Config(format!(
+            "refusing symbolic link, reparse point, or non-regular members file '{}'",
+            path.display()
+        )));
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| {
+            GridError::Config(format!(
+                "failed to read members file {}: {e}",
+                path.display()
+            ))
+        })?;
+    if bytes.len() > max_bytes {
+        return Err(GridError::Config(format!(
+            "members file {} exceeds maximum allowed size ({max_bytes} bytes)",
+            path.display()
+        )));
+    }
+    let text = String::from_utf8(bytes).map_err(|e| {
+        GridError::Config(format!(
+            "members file {} is not valid UTF-8: {e}",
+            path.display()
+        ))
+    })?;
+    Ok(Some(text))
+}
+
+fn write_members_file_atomic(path: &Path, file: &MembersFile) -> GridResult<()> {
+    ensure_members_parent_not_link(path)?;
+    let _ = ensure_members_file_not_link(path)?;
+
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         #[cfg(windows)]
         let created = rusty_grid_core::private_file::create_private_dir_all(parent);
-        #[cfg(not(windows))]
+        #[cfg(unix)]
+        let created = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder.create(parent)
+        };
+        #[cfg(not(any(unix, windows)))]
         let created = std::fs::create_dir_all(parent);
         created.map_err(|e| {
             GridError::Config(format!(
@@ -620,15 +784,6 @@ fn write_members_file_atomic(path: &Path, file: &MembersFile) -> GridResult<()> 
                 parent.display()
             ))
         })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if !existed {
-                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-            }
-        }
-        #[cfg(not(unix))]
-        let _ = existed;
     }
 
     let json = serde_json::to_string_pretty(file)
@@ -646,14 +801,17 @@ fn write_members_file_atomic(path: &Path, file: &MembersFile) -> GridResult<()> 
     #[cfg(not(windows))]
     {
         use std::io::Write;
-        let tmp = path.with_file_name(format!(".{MEMBERS_FILE_NAME}.{}.tmp", std::process::id()));
-        let _ = std::fs::remove_file(&tmp);
+        let seq = MEMBERS_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_file_name(format!(
+            ".{MEMBERS_FILE_NAME}.{}.{seq}.tmp",
+            std::process::id()
+        ));
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
         let res = opts
             .open(&tmp)
@@ -1099,18 +1257,9 @@ impl MemberStore {
     /// Loads `members.json` from `path`. If the file does not exist, returns an empty store
     /// configured to save future mutations to `path`.
     pub fn load_file(path: &Path) -> GridResult<Self> {
-        let store = match std::fs::read_to_string(path) {
-            Ok(raw) => {
-                check_members_file_permissions(path)?;
-                Self::from_json_str(&raw, path)?
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::new(),
-            Err(e) => {
-                return Err(GridError::Config(format!(
-                    "failed to read members file {}: {e}",
-                    path.display()
-                )))
-            }
+        let store = match read_members_file_bounded(path, MAX_MEMBERS_FILE_BYTES)? {
+            Some(raw) => Self::from_json_str(&raw, path)?,
+            None => Self::new(),
         };
         Ok(store.with_save_path(path.to_path_buf()))
     }
@@ -5778,5 +5927,137 @@ mod v11_security_error_path_tests {
             "live v2 worker must not be evicted"
         );
         assert!(guard.state.v2_worker_seq.contains_key(&overflow_v2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bug88_load_and_save_refuse_symlinks_and_linked_parent_dirs() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let real_dir = tmp.path().join("real_state");
+        std::fs::create_dir(&real_dir).unwrap();
+        std::fs::set_permissions(&real_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let real_file = real_dir.join(MEMBERS_FILE_NAME);
+        let empty = MembersFile::default();
+        write_members_file_atomic(&real_file, &empty).expect("initial write");
+
+        // 1. Direct symlink `members.json` -> real valid 0600 file must be refused by load_file and write.
+        let link_file = tmp.path().join("link_members.json");
+        symlink(&real_file, &link_file).unwrap();
+        let load_link_err = MemberStore::load_file(&link_file).unwrap_err();
+        assert!(
+            load_link_err.to_string().contains("symbolic link")
+                || load_link_err.to_string().contains("reparse"),
+            "load_file must refuse symlink members.json, got: {load_link_err}"
+        );
+        let save_link_err = write_members_file_atomic(&link_file, &empty).unwrap_err();
+        assert!(
+            save_link_err.to_string().contains("symbolic link")
+                || save_link_err.to_string().contains("reparse"),
+            "write_members_file_atomic must refuse symlink members.json, got: {save_link_err}"
+        );
+
+        // 2. Symlink parent directory `link_dir/members.json` must be refused by both load_file and write.
+        let link_dir = tmp.path().join("link_state");
+        symlink(&real_dir, &link_dir).unwrap();
+        let via_link_dir = link_dir.join(MEMBERS_FILE_NAME);
+        let load_dir_err = MemberStore::load_file(&via_link_dir).unwrap_err();
+        assert!(
+            load_dir_err.to_string().contains("symbolic link")
+                || load_dir_err.to_string().contains("reparse"),
+            "load_file must refuse symlinked parent directory, got: {load_dir_err}"
+        );
+        let save_dir_err = write_members_file_atomic(&via_link_dir, &empty).unwrap_err();
+        assert!(
+            save_dir_err.to_string().contains("symbolic link")
+                || save_dir_err.to_string().contains("reparse"),
+            "write_members_file_atomic must refuse symlinked parent directory, got: {save_dir_err}"
+        );
+    }
+
+    #[test]
+    fn bug88_bounded_load_rejects_oversized_and_concurrent_saves_use_unique_temps() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        // 1. Oversized file rejected before parsing.
+        let nested = tmp.path().join("fresh_nested");
+        let path = nested.join(MEMBERS_FILE_NAME);
+        let empty = MembersFile::default();
+        write_members_file_atomic(&path, &empty).expect("initial save creates private dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::symlink_metadata(&nested)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                dir_mode, 0o700,
+                "newly created members dir must be mode 0700"
+            );
+        }
+        let oversized_err = read_members_file_bounded(&path, 8).unwrap_err();
+        assert!(
+            oversized_err
+                .to_string()
+                .contains("exceeds maximum allowed size"),
+            "oversized members.json must fail closed, got: {oversized_err}"
+        );
+
+        // 2. Concurrent saves from multiple threads in the same process never collide on `.tmp`.
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let p = nested.join(format!("members_{i}.json"));
+                std::thread::spawn(move || {
+                    for _ in 0..4 {
+                        write_members_file_atomic(&p, &MembersFile::default())
+                            .expect("concurrent save must succeed without tmp collision");
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("writer thread");
+        }
+        let leftovers: Vec<_> = std::fs::read_dir(&nested)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "no leftover .tmp files after concurrent saves: {leftovers:?}"
+        );
+
+        // 3. On Unix, a FIFO at `members.json` fails immediately without blocking.
+        #[cfg(unix)]
+        {
+            let fifo = nested.join("fifo_members.json");
+            let mkfifo = if Path::new("/usr/bin/mkfifo").is_file() {
+                "/usr/bin/mkfifo"
+            } else {
+                "mkfifo"
+            };
+            let st = std::process::Command::new(mkfifo)
+                .arg(&fifo)
+                .status()
+                .expect("mkfifo");
+            assert!(st.success(), "mkfifo failed: {st}");
+            let fifo_err = MemberStore::load_file(&fifo).unwrap_err();
+            assert!(
+                fifo_err.to_string().contains("not a regular file"),
+                "FIFO members.json must be refused without blocking, got: {fifo_err}"
+            );
+        }
     }
 }
