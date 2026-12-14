@@ -5,9 +5,11 @@
 //!   and passed to `oxideswarm join` strictly via standard input (never CLI arguments or env vars).
 //! - Membership detection and USB kit discovery fail closed on symlinks and oversized files.
 
+use rusty_grid_core::blob::open_regular_file_nofollow;
+use rusty_grid_core::fs_safety::is_link_or_reparse;
 use serde::Serialize;
 use std::fmt;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -210,26 +212,18 @@ pub struct MembershipStatus {
     pub oxideswarm_home: Option<PathBuf>,
 }
 
-fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
-    }
-    false
-}
-
 fn is_nonempty_regular_file(path: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
     };
-    !is_symlink_or_reparse_point(&meta) && meta.is_file() && meta.len() > 0
+    !is_link_or_reparse(&meta) && meta.is_file() && meta.len() > 0
+}
+
+fn is_real_directory(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    !is_link_or_reparse(&meta) && meta.is_dir()
 }
 
 fn worker_args_supply_explicit_auth(worker_args: &[String]) -> bool {
@@ -261,12 +255,12 @@ pub fn detect_membership_in(
     let explicit_worker_override = worker_args_supply_explicit_auth(worker_args)
         || (check_process_env && env_supplies_explicit_auth());
     let (has_cluster_secret, has_node_key, has_config) = match oxideswarm_home {
-        Some(dir) => (
+        Some(dir) if is_real_directory(dir) => (
             is_nonempty_regular_file(&dir.join("cluster.secret")),
             is_nonempty_regular_file(&dir.join("node.key")),
             is_nonempty_regular_file(&dir.join("rusty-grid.toml")),
         ),
-        None => (false, false, false),
+        _ => (false, false, false),
     };
     MembershipStatus {
         joined: has_cluster_secret || has_node_key || explicit_worker_override,
@@ -293,17 +287,17 @@ pub struct UsbKitSource {
     pub path: PathBuf,
 }
 
-fn inspect_kit_dir(dir: &Path, out: &mut Vec<UsbKitSource>) {
+fn inspect_kit_dir(dir: &Path, out: &mut Vec<UsbKitSource>) -> bool {
     let Ok(dir_meta) = fs::symlink_metadata(dir) else {
-        return;
+        return false;
     };
-    if is_symlink_or_reparse_point(&dir_meta) || !dir_meta.is_dir() {
-        return;
+    if is_link_or_reparse(&dir_meta) || !dir_meta.is_dir() {
+        return false;
     }
 
     let invite_path = dir.join("invite.oxs");
     if let Ok(meta) = fs::symlink_metadata(&invite_path) {
-        if !is_symlink_or_reparse_point(&meta)
+        if !is_link_or_reparse(&meta)
             && meta.is_file()
             && meta.len() > 0
             && meta.len() <= MAX_INVITE_FILE_BYTES
@@ -317,7 +311,7 @@ fn inspect_kit_dir(dir: &Path, out: &mut Vec<UsbKitSource>) {
 
     let token_path = dir.join("join.token");
     if let Ok(meta) = fs::symlink_metadata(&token_path) {
-        if !is_symlink_or_reparse_point(&meta)
+        if !is_link_or_reparse(&meta)
             && meta.is_file()
             && meta.len() > 0
             && meta.len() <= MAX_JOIN_TOKEN_BYTES as u64
@@ -328,6 +322,7 @@ fn inspect_kit_dir(dir: &Path, out: &mut Vec<UsbKitSource>) {
             });
         }
     }
+    true
 }
 
 /// Scans `search_roots` (both directly and one subdirectory deep, for mount roots like `/Volumes`)
@@ -338,13 +333,15 @@ fn inspect_kit_dir(dir: &Path, out: &mut Vec<UsbKitSource>) {
 pub fn discover_usb_kit_sources(search_roots: &[PathBuf]) -> Vec<UsbKitSource> {
     let mut found = Vec::new();
     for root in search_roots {
-        inspect_kit_dir(root, &mut found);
+        if !inspect_kit_dir(root, &mut found) {
+            continue;
+        }
         if let Ok(entries) = fs::read_dir(root) {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if let Ok(meta) = fs::symlink_metadata(&path) {
-                    if !is_symlink_or_reparse_point(&meta) && meta.is_dir() {
-                        inspect_kit_dir(&path, &mut found);
+                    if !is_link_or_reparse(&meta) && meta.is_dir() {
+                        let _ = inspect_kit_dir(&path, &mut found);
                     }
                 }
             }
@@ -388,23 +385,25 @@ pub fn default_usb_mount_roots() -> Vec<PathBuf> {
     }
 }
 
-/// Reads and validates a plaintext `join.token` file once, refusing symlinks and oversized files.
+/// Reads and validates a plaintext `join.token` file once, refusing symlinks, reparse points,
+/// non-regular files, and oversized files without a symlink-follow TOCTOU gap.
 pub fn read_join_token_file(path: &Path) -> Result<(RedactedToken, JoinInputKind), String> {
-    let meta = fs::symlink_metadata(path)
-        .map_err(|e| format!("failed to inspect {}: {e}", path.display()))?;
-    if is_symlink_or_reparse_point(&meta) || !meta.is_file() {
-        return Err(format!(
-            "refusing non-regular or symlinked token file {}",
-            path.display()
-        ));
-    }
+    let (file, meta) = open_regular_file_nofollow(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::InvalidInput {
+            format!(
+                "refusing non-regular or symlinked token file {}: {e}",
+                path.display()
+            )
+        } else {
+            format!("failed to open {}: {e}", path.display())
+        }
+    })?;
     if meta.len() > MAX_JOIN_TOKEN_BYTES as u64 {
         return Err(format!(
             "token file {} exceeds {MAX_JOIN_TOKEN_BYTES} bytes",
             path.display()
         ));
     }
-    let file = File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
     read_join_token_from_reader(file)
 }
 
@@ -1039,7 +1038,7 @@ pub fn run_join_with_invite_file_and_confirm(
             invite_path.display()
         )
     })?;
-    if is_symlink_or_reparse_point(&meta) || !meta.is_file() {
+    if is_link_or_reparse(&meta) || !meta.is_file() {
         return Err(format!(
             "refusing non-regular or symlinked invite file {}",
             invite_path.display()
@@ -1237,5 +1236,113 @@ mod tests {
         assert_eq!(parsed.fingerprint, "03bb-5a72-005f-b1e0");
         assert_eq!(parsed.pairing_code.as_deref(), Some("482910"));
         assert_eq!(parsed.pending_id.as_deref(), Some("req-abc123"));
+    }
+
+    fn create_dir_link_for_test(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).expect("create unix dir symlink");
+        }
+        #[cfg(windows)]
+        {
+            let status = Command::new("cmd.exe")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .expect("spawn cmd /C mklink /J");
+            assert!(status.success(), "mklink /J failed: {status:?}");
+        }
+    }
+
+    #[test]
+    fn bug78_discover_usb_kit_sources_refuses_linked_search_root_and_subdirs() {
+        let base = std::env::temp_dir().join(format!("ox-tray-bug78-usb-{}", uuid::Uuid::new_v4()));
+        let real_root = base.join("real_root");
+        let nested = real_root.join("kit");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("join.token"), "oxs1-join:abc.def\n").unwrap();
+        fs::write(nested.join("invite.oxs"), "encrypted-payload").unwrap();
+
+        let linked_root = base.join("linked_root");
+        create_dir_link_for_test(&real_root, &linked_root);
+
+        let found = discover_usb_kit_sources(std::slice::from_ref(&linked_root));
+        let _ = fs::remove_dir_all(&base);
+        assert!(
+            found.is_empty(),
+            "linked search root must not be traversed into child subdirs; found: {found:?}"
+        );
+    }
+
+    #[test]
+    fn bug78_detect_membership_refuses_linked_oxideswarm_home() {
+        let base =
+            std::env::temp_dir().join(format!("ox-tray-bug78-home-{}", uuid::Uuid::new_v4()));
+        let real_home = base.join("real_home");
+        fs::create_dir_all(&real_home).unwrap();
+        fs::write(real_home.join("cluster.secret"), "secret-value\n").unwrap();
+        fs::write(real_home.join("node.key"), "node-key-value\n").unwrap();
+        fs::write(real_home.join("rusty-grid.toml"), "ok = true\n").unwrap();
+
+        let linked_home = base.join("linked_home");
+        create_dir_link_for_test(&real_home, &linked_home);
+
+        let status = detect_membership_in(Some(&linked_home), &[], false);
+        let _ = fs::remove_dir_all(&base);
+        assert!(
+            !status.joined
+                && !status.has_cluster_secret
+                && !status.has_node_key
+                && !status.has_config,
+            "linked oxideswarm_home must fail closed: {status:?}"
+        );
+    }
+
+    #[test]
+    fn bug78_read_join_token_file_uses_nofollow_and_enforces_size_limit() {
+        let base = std::env::temp_dir().join(format!("ox-tray-bug78-tok-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&base).unwrap();
+
+        let dir_as_token = base.join("dir_token");
+        fs::create_dir_all(&dir_as_token).unwrap();
+        let dir_err = read_join_token_file(&dir_as_token).unwrap_err();
+        assert!(
+            dir_err.contains("non-regular") || dir_err.contains("symlink"),
+            "unexpected dir error: {dir_err}"
+        );
+
+        let oversized = base.join("oversized.token");
+        fs::write(
+            &oversized,
+            format!("oxs1-join:{}", "a".repeat(MAX_JOIN_TOKEN_BYTES + 8)),
+        )
+        .unwrap();
+        let size_err = read_join_token_file(&oversized).unwrap_err();
+        assert!(
+            size_err.contains("exceeds"),
+            "unexpected size error: {size_err}"
+        );
+
+        let valid = base.join("valid.token");
+        fs::write(&valid, "oxs1-join:abc123.deadbeef\n").unwrap();
+        let (_, kind) = read_join_token_file(&valid).expect("valid token file");
+        assert_eq!(kind, JoinInputKind::JoinToken);
+
+        #[cfg(unix)]
+        {
+            let link = base.join("link.token");
+            std::os::unix::fs::symlink(&valid, &link).unwrap();
+            let link_err = read_join_token_file(&link).unwrap_err();
+            assert!(
+                link_err.contains("symlink") || link_err.contains("non-regular"),
+                "unexpected symlink error: {link_err}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

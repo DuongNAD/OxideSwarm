@@ -1,8 +1,10 @@
 //! Child-process supervisor for `oxideswarm worker` (`TRAY-1`, backoff + clean quit).
 
 use crate::state::SupervisorPhase;
-use std::fs::OpenOptions;
-use std::path::PathBuf;
+use rusty_grid_core::fs_safety::is_link_or_reparse;
+use std::fs::{self, File, OpenOptions};
+use std::io;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 use tokio::process::{Child, Command};
@@ -101,6 +103,75 @@ pub struct WorkerSupervisor {
     next_restart_at: Option<Instant>,
     last_exit_code: Option<i32>,
     stopped_by_user: bool,
+}
+
+fn open_worker_log_nofollow(log_path: &Path) -> io::Result<File> {
+    if let Some(parent) = log_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        match fs::symlink_metadata(parent) {
+            Ok(meta) => {
+                if is_link_or_reparse(&meta) || !meta.is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "refusing worker log directory that is a symlink, reparse point, or non-directory: {}",
+                            parent.display()
+                        ),
+                    ));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir_all(parent)?;
+                let meta = fs::symlink_metadata(parent)?;
+                if is_link_or_reparse(&meta) || !meta.is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "refusing worker log directory that is a symlink, reparse point, or non-directory: {}",
+                            parent.display()
+                        ),
+                    ));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    match fs::symlink_metadata(log_path) {
+        Ok(meta) => {
+            if is_link_or_reparse(&meta) || !meta.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing worker log path that is a symlink, reparse point, or non-regular file: {}",
+                        log_path.display()
+                    ),
+                ));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT = 0x0020_0000
+        opts.custom_flags(0x0020_0000);
+    }
+    let file = opts.open(log_path)?;
+    let meta = file.metadata()?;
+    if is_link_or_reparse(&meta) || !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing opened worker log handle that is a reparse point or non-regular file: {}",
+                log_path.display()
+            ),
+        ));
+    }
+    Ok(file)
 }
 
 impl WorkerSupervisor {
@@ -269,10 +340,7 @@ impl WorkerSupervisor {
         cmd.kill_on_drop(true);
 
         if let Some(log_path) = &self.config.log_file {
-            if let Some(parent) = log_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            match OpenOptions::new().create(true).append(true).open(log_path) {
+            match open_worker_log_nofollow(log_path) {
                 Ok(out) => match out.try_clone() {
                     Ok(err) => {
                         cmd.stdout(Stdio::from(out));
@@ -465,5 +533,63 @@ mod tests {
         sup.stop_and_wait().await;
         assert!(!sup.has_windows_job_object());
         assert!(!pid_is_running_windows(second_pid));
+    }
+
+    #[tokio::test]
+    async fn bug78_supervisor_refuses_linked_log_dir_without_creating_target_file() {
+        let base = std::env::temp_dir().join(format!("ox-tray-bug78-sup-{}", uuid::Uuid::new_v4()));
+        let real_dir = base.join("real_logs");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let linked_dir = base.join("linked_logs");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real_dir, &linked_dir).expect("symlink log dir");
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd.exe")
+                .args(["/C", "mklink", "/J"])
+                .arg(&linked_dir)
+                .arg(&real_dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .expect("mklink /J");
+            assert!(status.success(), "mklink /J failed: {status:?}");
+        }
+
+        #[cfg(windows)]
+        let mut cfg = SupervisorConfig::new(
+            PathBuf::from("cmd.exe"),
+            vec!["/C".into(), "echo hello".into()],
+        );
+        #[cfg(not(windows))]
+        let mut cfg = SupervisorConfig::new(PathBuf::from("true"), Vec::new());
+        cfg.prepend_worker_subcommand = false;
+        cfg.log_file = Some(linked_dir.join("worker.log"));
+
+        let mut sup = WorkerSupervisor::new(cfg);
+        let _ = sup.step(Instant::now());
+        sup.stop_and_wait().await;
+
+        let target_created = real_dir.join("worker.log").exists();
+        #[cfg(unix)]
+        {
+            let plain_dir = base.join("plain_logs");
+            std::fs::create_dir_all(&plain_dir).unwrap();
+            let outside = base.join("outside.log");
+            std::fs::write(&outside, "keep-me").unwrap();
+            let linked_file = plain_dir.join("worker.log");
+            std::os::unix::fs::symlink(&outside, &linked_file).unwrap();
+            assert!(
+                open_worker_log_nofollow(&linked_file).is_err(),
+                "open_worker_log_nofollow must refuse symlinked log file"
+            );
+            assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep-me");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(
+            !target_created,
+            "supervisor must not open or create worker.log through a linked log directory"
+        );
     }
 }

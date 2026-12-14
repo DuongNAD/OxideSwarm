@@ -3,10 +3,16 @@
 //! Renders per-user `~/Library/LaunchAgents/<label>.plist` manifests, validates labels, and manages
 //! start-at-login / bootout / kickstart via `/bin/launchctl` without shell invocation or elevation.
 
+use rusty_grid_core::fs_safety::is_link_or_reparse;
 use serde::Serialize;
+use std::fs::OpenOptions;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static PLIST_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Default launchd LaunchAgent label for the contributor menu-bar tray app.
 pub const DEFAULT_LAUNCHD_LABEL: &str = "com.oxideswarm.tray";
@@ -287,6 +293,92 @@ fn best_effort_bootout(runner: &dyn LaunchdRunner, domain: &str, label: &str, pl
     }
 }
 
+fn ensure_real_dir(dir: &Path, label: &str) -> Result<(), String> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if is_link_or_reparse(&meta) || !meta.is_dir() {
+                return Err(format!(
+                    "refusing {label} that is a symlink, reparse point, or non-directory: {}",
+                    dir.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(dir)
+                .map_err(|err| format!("failed to create {label} {}: {err}", dir.display()))?;
+            let meta = std::fs::symlink_metadata(dir)
+                .map_err(|err| format!("failed to inspect {label} {}: {err}", dir.display()))?;
+            if is_link_or_reparse(&meta) || !meta.is_dir() {
+                return Err(format!(
+                    "refusing {label} that is a symlink, reparse point, or non-directory: {}",
+                    dir.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(e) => Err(format!("failed to inspect {label} {}: {e}", dir.display())),
+    }
+}
+
+fn inspect_regular_plist_state(plist_path: &Path) -> Result<bool, String> {
+    match std::fs::symlink_metadata(plist_path) {
+        Ok(meta) => {
+            if is_link_or_reparse(&meta) || !meta.is_file() {
+                return Err(format!(
+                    "refusing launchd plist that is a symlink, reparse point, or non-regular file: {}",
+                    plist_path.display()
+                ));
+            }
+            Ok(true)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!(
+            "failed to inspect plist {}: {e}",
+            plist_path.display()
+        )),
+    }
+}
+
+fn write_plist_atomic(plist_path: &Path, body: &str) -> Result<(), String> {
+    let _ = inspect_regular_plist_state(plist_path)?;
+    let parent = plist_path.parent().ok_or_else(|| {
+        format!(
+            "launchd plist {} has no parent directory",
+            plist_path.display()
+        )
+    })?;
+    let seq = PLIST_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(
+        ".oxideswarm-plist-{}-{seq}.tmp",
+        std::process::id()
+    ));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|e| format!("failed to create temp plist {}: {e}", tmp_path.display()))?;
+    if let Err(e) = file
+        .write_all(body.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to write plist {}: {e}",
+            plist_path.display()
+        ));
+    }
+    drop(file);
+    let _ = inspect_regular_plist_state(plist_path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp_path);
+    })?;
+    std::fs::rename(&tmp_path, plist_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!("failed to install plist {}: {e}", plist_path.display())
+    })
+}
+
 /// Writes the plist manifest, reloads it into the user GUI launchd domain, and returns status.
 pub fn install_and_start_with(
     cfg: &LaunchdConfig,
@@ -294,25 +386,14 @@ pub fn install_and_start_with(
 ) -> Result<LaunchdStatus, String> {
     let plist_path = cfg.plist_path()?;
     let domain = runner.gui_domain()?;
-    if let Some(parent) = plist_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| {
-            format!(
-                "failed to create LaunchAgents dir {}: {e}",
-                parent.display()
-            )
-        })?;
+    if let Some(parent) = plist_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        ensure_real_dir(parent, "LaunchAgents dir")?;
     }
-    std::fs::create_dir_all(&cfg.log_dir).map_err(|e| {
-        format!(
-            "failed to create tray log dir {}: {e}",
-            cfg.log_dir.display()
-        )
-    })?;
+    ensure_real_dir(&cfg.log_dir, "tray log dir")?;
 
     let plist_body = render_launchd_plist(cfg)?;
     best_effort_bootout(runner, &domain, &cfg.label, &plist_path);
-    std::fs::write(&plist_path, plist_body)
-        .map_err(|e| format!("failed to write plist {}: {e}", plist_path.display()))?;
+    write_plist_atomic(&plist_path, &plist_body)?;
 
     let plist_str = plist_path.to_string_lossy();
     let boot = runner.run_launchctl(&["bootstrap", &domain, plist_str.as_ref()])?;
@@ -328,7 +409,7 @@ pub fn start_with(
     runner: &dyn LaunchdRunner,
 ) -> Result<LaunchdStatus, String> {
     let plist_path = cfg.plist_path()?;
-    if !plist_path.is_file() {
+    if !inspect_regular_plist_state(&plist_path)? {
         return Err(format!(
             "launchd plist {} is not installed (run with --launchd-install first)",
             plist_path.display()
@@ -366,10 +447,11 @@ pub fn uninstall_with(
     runner: &dyn LaunchdRunner,
 ) -> Result<LaunchdStatus, String> {
     let plist_path = cfg.plist_path()?;
+    let exists = inspect_regular_plist_state(&plist_path)?;
     if let Ok(domain) = runner.gui_domain() {
         best_effort_bootout(runner, &domain, &cfg.label, &plist_path);
     }
-    if plist_path.exists() {
+    if exists {
         std::fs::remove_file(&plist_path)
             .map_err(|e| format!("failed to remove plist {}: {e}", plist_path.display()))?;
     }
@@ -382,7 +464,7 @@ pub fn status_with(
     runner: &dyn LaunchdRunner,
 ) -> Result<LaunchdStatus, String> {
     let plist_path = cfg.plist_path()?;
-    if !plist_path.is_file() {
+    if !inspect_regular_plist_state(&plist_path)? {
         return Ok(LaunchdStatus::NotInstalled { plist_path });
     }
     let domain = runner.gui_domain()?;
@@ -681,5 +763,71 @@ mod tests {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[test]
+    fn bug78_install_and_start_refuses_linked_plist_dir_and_log_dir() {
+        let root = TempDirGuard::new("ox-launchd-bug78");
+        let real_agents = root.0.join("real_agents");
+        let real_logs = root.0.join("real_logs");
+        std::fs::create_dir_all(&real_agents).unwrap();
+        std::fs::create_dir_all(&real_logs).unwrap();
+
+        let linked_agents = root.0.join("linked_agents");
+        let linked_logs = root.0.join("linked_logs");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&real_agents, &linked_agents).unwrap();
+            std::os::unix::fs::symlink(&real_logs, &linked_logs).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            for (link, target) in [(&linked_agents, &real_agents), (&linked_logs, &real_logs)] {
+                let status = std::process::Command::new("cmd.exe")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(link)
+                    .arg(target)
+                    .status()
+                    .expect("mklink /J");
+                assert!(status.success(), "mklink /J failed: {status:?}");
+            }
+        }
+
+        let mock = MockLaunchctl::new();
+        let mut cfg_agents = sample_config(&root.0);
+        cfg_agents.plist_dir = Some(linked_agents);
+        assert!(
+            install_and_start_with(&cfg_agents, &mock).is_err(),
+            "install_and_start_with must refuse linked plist_dir"
+        );
+        assert!(
+            !real_agents.join("com.oxideswarm.tray.plist").exists(),
+            "plist must not be written through linked plist_dir"
+        );
+
+        let mut cfg_logs = sample_config(&root.0);
+        cfg_logs.log_dir = linked_logs;
+        assert!(
+            install_and_start_with(&cfg_logs, &mock).is_err(),
+            "install_and_start_with must refuse linked log_dir"
+        );
+
+        #[cfg(unix)]
+        {
+            let plain_agents = root.0.join("plain_agents");
+            std::fs::create_dir_all(&plain_agents).unwrap();
+            let outside = root.0.join("outside.plist");
+            std::fs::write(&outside, "keep-me").unwrap();
+            let linked_plist = plain_agents.join("com.oxideswarm.tray.plist");
+            std::os::unix::fs::symlink(&outside, &linked_plist).unwrap();
+
+            let mut cfg_link = sample_config(&root.0);
+            cfg_link.plist_dir = Some(plain_agents);
+            assert!(install_and_start_with(&cfg_link, &mock).is_err());
+            assert!(start_with(&cfg_link, &mock).is_err());
+            assert!(status_with(&cfg_link, &mock).is_err());
+            assert!(uninstall_with(&cfg_link, &mock).is_err());
+            assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep-me");
+        }
     }
 }
