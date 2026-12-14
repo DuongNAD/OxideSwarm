@@ -605,42 +605,144 @@ impl ServerConfig {
     }
 }
 
-/// Atomically writes the bound port number to `path` using a sibling temporary file.
-pub async fn write_port_file(path: &Path, port: u16) -> GridResult<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(|e| GridError::PortFile {
-                    path: path.display().to_string(),
-                    reason: format!("Failed to create parent directory: {e}"),
-                })?;
+fn normalize_runtime_path_for_lstat(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    let mut has_normal_or_parent = false;
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir if has_normal_or_parent => {}
+            std::path::Component::Normal(_) | std::path::Component::ParentDir => {
+                has_normal_or_parent = true;
+                out.push(comp);
+            }
+            other => out.push(other),
         }
     }
+    if out.as_os_str().is_empty() {
+        path.to_path_buf()
+    } else {
+        out
+    }
+}
 
-    let tmp_path = path.with_extension(format!("tmp.{}", std::process::id()));
-    let payload = format!("{}\n", port);
+fn ensure_runtime_target_not_link(path: &Path) -> std::io::Result<()> {
+    let normalized = normalize_runtime_path_for_lstat(path);
+    match std::fs::symlink_metadata(&normalized) {
+        Ok(meta) => {
+            if rusty_grid_core::fs_safety::is_link_or_reparse(&meta) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing symbolic link or reparse-point file",
+                ));
+            }
+            if !meta.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "target path is not a regular file",
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
 
-    tokio::fs::write(&tmp_path, payload.as_bytes())
+fn write_private_atomic_file_sync(path: &Path, payload: &[u8]) -> std::io::Result<()> {
+    ensure_runtime_target_not_link(path)?;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        #[cfg(windows)]
+        rusty_grid_core::private_file::create_private_dir_all(parent)?;
+        #[cfg(not(windows))]
+        std::fs::create_dir_all(parent)?;
+    }
+
+    #[cfg(windows)]
+    {
+        rusty_grid_core::private_file::write_private_replace(path, payload)
+    }
+    #[cfg(not(windows))]
+    {
+        use std::io::Write;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let base_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("runtime");
+        let tmp_path = parent.join(format!(
+            ".{base_name}.{}.{}.tmp",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        let write_res = file.write_all(payload).and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        if let Err(e) = ensure_runtime_target_not_link(path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        if let Err(e) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        Ok(())
+    }
+}
+
+fn remove_regular_runtime_file_sync(path: &Path) {
+    let normalized = normalize_runtime_path_for_lstat(path);
+    if let Ok(meta) = std::fs::symlink_metadata(&normalized) {
+        if !rusty_grid_core::fs_safety::is_link_or_reparse(&meta) && meta.is_file() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+#[cfg(any(feature = "p2p", test))]
+async fn write_p2p_ticket_file(path: &Path, ticket: &str) -> GridResult<()> {
+    let owned_path = path.to_path_buf();
+    let payload = ticket.as_bytes().to_vec();
+    tokio::task::spawn_blocking(move || write_private_atomic_file_sync(&owned_path, &payload))
         .await
-        .map_err(|e| GridError::PortFile {
-            path: tmp_path.display().to_string(),
-            reason: format!("Failed to write temporary port file: {e}"),
-        })?;
+        .map_err(|e| GridError::Io(std::io::Error::other(e)))?
+        .map_err(GridError::Io)
+}
 
-    tokio::fs::rename(&tmp_path, path)
+/// Atomically writes the bound port number to `path` using a private unique sibling temporary file.
+pub async fn write_port_file(path: &Path, port: u16) -> GridResult<()> {
+    let owned_path = path.to_path_buf();
+    let payload = format!("{port}\n").into_bytes();
+    tokio::task::spawn_blocking(move || write_private_atomic_file_sync(&owned_path, &payload))
         .await
         .map_err(|e| GridError::PortFile {
             path: path.display().to_string(),
-            reason: format!("Failed to rename temporary port file to target: {e}"),
-        })?;
-
-    Ok(())
+            reason: format!("Port file write task failed: {e}"),
+        })?
+        .map_err(|e| GridError::PortFile {
+            path: path.display().to_string(),
+            reason: format!("Failed to write port file: {e}"),
+        })
 }
 
-/// Removes the port file if it exists.
+/// Removes the port file if it exists as a regular non-link file.
 pub async fn remove_port_file(path: &Path) {
-    let _ = tokio::fs::remove_file(path).await;
+    let owned_path = path.to_path_buf();
+    let _ =
+        tokio::task::spawn_blocking(move || remove_regular_runtime_file_sync(&owned_path)).await;
 }
 
 /// Master node TCP server accepting worker connections and managing cluster lifecycle.
@@ -873,25 +975,7 @@ impl MasterServer {
             info!(ticket = %ticket, "Master P2P endpoint established");
 
             if let Some(ref ticket_path) = config.p2p_ticket_file {
-                if let Some(parent) = ticket_path.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        #[cfg(windows)]
-                        let _ = rusty_grid_core::private_file::create_private_dir_all(parent);
-                        #[cfg(not(windows))]
-                        let _ = tokio::fs::create_dir_all(parent).await;
-                    }
-                }
-                // Windows: the ticket file gets the protected owner-only DACL as well (SEC-9).
-                #[cfg(windows)]
-                rusty_grid_core::private_file::write_private_replace(
-                    ticket_path,
-                    ticket.as_bytes(),
-                )
-                .map_err(GridError::Io)?;
-                #[cfg(not(windows))]
-                tokio::fs::write(ticket_path, &ticket)
-                    .await
-                    .map_err(GridError::Io)?;
+                write_p2p_ticket_file(ticket_path, &ticket).await?;
                 info!(path = %ticket_path.display(), "Published P2P ticket to file");
             }
 
@@ -907,7 +991,7 @@ impl MasterServer {
             Err(e) => {
                 #[cfg(feature = "p2p")]
                 if let Some(ref ticket_path) = config.p2p_ticket_file {
-                    let _ = tokio::fs::remove_file(ticket_path).await;
+                    remove_port_file(ticket_path).await;
                 }
                 return Err(GridError::Io(e));
             }
@@ -917,7 +1001,7 @@ impl MasterServer {
             Err(e) => {
                 #[cfg(feature = "p2p")]
                 if let Some(ref ticket_path) = config.p2p_ticket_file {
-                    let _ = tokio::fs::remove_file(ticket_path).await;
+                    remove_port_file(ticket_path).await;
                 }
                 return Err(GridError::Io(e));
             }
@@ -927,7 +1011,7 @@ impl MasterServer {
             if let Err(e) = write_port_file(port_path, local_addr.port()).await {
                 #[cfg(feature = "p2p")]
                 if let Some(ref ticket_path) = config.p2p_ticket_file {
-                    let _ = tokio::fs::remove_file(ticket_path).await;
+                    remove_port_file(ticket_path).await;
                 }
                 return Err(e);
             }
@@ -2058,7 +2142,7 @@ impl MasterServer {
         // Clean up P2P ticket file on shutdown only if running in ephemeral mode
         if self.config.ephemeral_key {
             if let Some(ref ticket_path) = self.config.p2p_ticket_file {
-                let _ = tokio::fs::remove_file(ticket_path).await;
+                remove_port_file(ticket_path).await;
             }
         }
 
@@ -2606,5 +2690,116 @@ async fn spawn_master_discovery_service(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod bug100_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bug100_port_and_ticket_files_roundtrip_and_reject_directory_target() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let port_path = dir.path().join("sub").join("master.port");
+        write_port_file(&port_path, 9091)
+            .await
+            .expect("write port file");
+        assert_eq!(std::fs::read_to_string(&port_path).unwrap(), "9091\n");
+
+        let ticket_path = dir.path().join("sub").join("master.ticket");
+        write_p2p_ticket_file(&ticket_path, "node1ticket")
+            .await
+            .expect("write ticket file");
+        assert_eq!(
+            std::fs::read_to_string(&ticket_path).unwrap(),
+            "node1ticket"
+        );
+
+        assert!(
+            write_port_file(dir.path(), 9091).await.is_err(),
+            "directory target must be rejected for port file"
+        );
+        assert!(
+            write_p2p_ticket_file(dir.path(), "node1ticket")
+                .await
+                .is_err(),
+            "directory target must be rejected for ticket file"
+        );
+
+        remove_port_file(&port_path).await;
+        assert!(!port_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bug100_write_port_and_ticket_files_refuse_symlinks_and_set_0600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let port_path = dir.path().join("master.port");
+        let outside = dir.path().join("outside-sentinel.txt");
+        std::fs::write(&outside, b"DO NOT OVERWRITE").expect("write sentinel");
+
+        let predictable_tmp = port_path.with_extension(format!("tmp.{}", std::process::id()));
+        std::os::unix::fs::symlink(&outside, &predictable_tmp).expect("symlink predictable tmp");
+
+        write_port_file(&port_path, 8088)
+            .await
+            .expect("write_port_file should use a unique private temp file");
+        assert_eq!(
+            std::fs::read(&outside).expect("read sentinel"),
+            b"DO NOT OVERWRITE",
+            "write_port_file must not follow predictable tmp symlink"
+        );
+        let port_mode = std::fs::symlink_metadata(&port_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(port_mode, 0o600, "port file must be created with 0600 mode");
+
+        let ticket_path = dir.path().join("master.ticket");
+        write_p2p_ticket_file(&ticket_path, "node1secret")
+            .await
+            .expect("write_p2p_ticket_file succeeds");
+        let ticket_mode = std::fs::symlink_metadata(&ticket_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            ticket_mode, 0o600,
+            "P2P ticket file must be created with 0600 mode"
+        );
+
+        let link_port = dir.path().join("linked.port");
+        std::os::unix::fs::symlink(&outside, &link_port).expect("symlink port file");
+        assert!(
+            write_port_file(&link_port, 8088).await.is_err(),
+            "write_port_file must refuse symlinked destination path"
+        );
+        let link_port_trailing = PathBuf::from(format!("{}/", link_port.display()));
+        assert!(
+            write_port_file(&link_port_trailing, 8088).await.is_err(),
+            "write_port_file must refuse trailing-separator symlinked destination"
+        );
+        assert!(
+            write_p2p_ticket_file(&link_port, "node1secret")
+                .await
+                .is_err(),
+            "write_p2p_ticket_file must refuse symlinked destination path"
+        );
+        assert_eq!(
+            std::fs::read(&outside).expect("read sentinel"),
+            b"DO NOT OVERWRITE",
+            "symlink target must remain untouched"
+        );
+
+        // remove_port_file must leave symlinks untouched (only removes regular files).
+        remove_port_file(&link_port).await;
+        assert!(
+            std::fs::symlink_metadata(&link_port).is_ok(),
+            "remove_port_file must not unlink symlinked path"
+        );
     }
 }
