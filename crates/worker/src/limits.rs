@@ -449,18 +449,39 @@ struct PersistedDailyBudget {
 /// Maximum accepted size of a persisted daily task budget JSON file (64 KiB).
 const MAX_PERSISTED_BUDGET_BYTES: u64 = 64 * 1024;
 
+fn has_trailing_separator(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().last() == Some(&b'/')
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        path.as_os_str()
+            .encode_wide()
+            .last()
+            .is_some_and(|u| u == b'/' as u16 || u == b'\\' as u16)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        path.as_os_str().to_string_lossy().ends_with(['/', '\\'])
+    }
+}
+
 fn check_not_symlink(path: &Path) -> std::io::Result<Option<std::fs::Metadata>> {
+    if path.as_os_str().is_empty() || has_trailing_separator(path) || path.file_name().is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "budget state path '{}' must name a file without trailing separators",
+                path.display()
+            ),
+        ));
+    }
     match std::fs::symlink_metadata(path) {
         Ok(meta) => {
-            #[cfg(windows)]
-            let is_reparse = {
-                use std::os::windows::fs::MetadataExt;
-                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-                (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-            };
-            #[cfg(not(windows))]
-            let is_reparse = false;
-            if meta.file_type().is_symlink() || is_reparse {
+            if rusty_grid_core::fs_safety::is_link_or_reparse(&meta) {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     format!(
@@ -474,6 +495,82 @@ fn check_not_symlink(path: &Path) -> std::io::Result<Option<std::fs::Metadata>> 
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+/// Walks up from `path.parent()` to the nearest existing ancestor and verifies it is a real
+/// directory (not a symlink or Windows reparse point). Stopping at the nearest existing ancestor
+/// rejects reading or creating subdirectories through a symlinked/junction parent without failing
+/// on OS mount symlinks such as macOS `/var -> /private/var`.
+fn verify_budget_nearest_ancestor(path: &Path) -> std::io::Result<()> {
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        if dir.as_os_str().is_empty() {
+            break;
+        }
+        let anc = dir.components().as_path();
+        if anc.as_os_str().is_empty() {
+            break;
+        }
+        match std::fs::symlink_metadata(anc) {
+            Ok(meta) => {
+                if rusty_grid_core::fs_safety::is_link_or_reparse(&meta) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "refusing symbolic link or reparse point ancestor '{}' for '{}'",
+                            dir.display(),
+                            path.display()
+                        ),
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "budget state ancestor '{}' for '{}' is not a directory",
+                            dir.display(),
+                            path.display()
+                        ),
+                    ));
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                cur = dir.parent();
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn ensure_regular_file_metadata(path: &Path, meta: &std::fs::Metadata) -> std::io::Result<()> {
+    if rusty_grid_core::fs_safety::is_link_or_reparse(meta) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "refusing symbolic link or reparse point '{}'",
+                path.display()
+            ),
+        ));
+    }
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("budget state '{}' is not a regular file", path.display()),
+        ));
+    }
+    if meta.len() > MAX_PERSISTED_BUDGET_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "budget state '{}' ({} bytes) exceeds maximum allowed size of {MAX_PERSISTED_BUDGET_BYTES} bytes",
+                path.display(),
+                meta.len()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn read_persisted_budget_bounded(
@@ -498,53 +595,48 @@ fn read_persisted_budget_bounded(
 }
 
 fn load_persisted_budget(path: &Path) -> std::io::Result<Option<PersistedDailyBudget>> {
-    let Some(meta) = check_not_symlink(path)? else {
+    let meta_opt = check_not_symlink(path)?;
+    verify_budget_nearest_ancestor(path)?;
+    let Some(meta) = meta_opt else {
         return Ok(None);
     };
-    if !meta.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("budget state '{}' is not a regular file", path.display()),
-        ));
-    }
-    if meta.len() > MAX_PERSISTED_BUDGET_BYTES {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!(
-                "budget state '{}' ({} bytes) exceeds maximum allowed size of {MAX_PERSISTED_BUDGET_BYTES} bytes",
-                path.display(),
-                meta.len()
-            ),
-        ));
-    }
+    ensure_regular_file_metadata(path, &meta)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-        let uid = meta.uid();
+        let check_unix_owner_mode = |m: &std::fs::Metadata, euid: u32| -> std::io::Result<()> {
+            let uid = m.uid();
+            if uid != euid {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "budget state '{}' owned by uid {uid} (expected {euid})",
+                        path.display()
+                    ),
+                ));
+            }
+            if (m.mode() & 0o077) != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "budget state '{}' has unsafe permissions {:o}; expected 0600",
+                        path.display(),
+                        m.mode() & 0o777
+                    ),
+                ));
+            }
+            Ok(())
+        };
         // SAFETY: `geteuid` is always safe to call and takes no pointers.
         let euid = unsafe { libc::geteuid() };
-        if uid != euid {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!(
-                    "budget state '{}' owned by uid {uid} (expected {euid})",
-                    path.display()
-                ),
-            ));
-        }
-        if (meta.mode() & 0o077) != 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!(
-                    "budget state '{}' has unsafe permissions {:o}; expected 0600",
-                    path.display(),
-                    meta.mode() & 0o777
-                ),
-            ));
-        }
+        check_unix_owner_mode(&meta, euid)?;
         let mut opts = std::fs::OpenOptions::new();
-        opts.read(true).custom_flags(libc::O_NOFOLLOW);
+        opts.read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         let file = opts.open(path)?;
+        let file_meta = file.metadata()?;
+        ensure_regular_file_metadata(path, &file_meta)?;
+        check_unix_owner_mode(&file_meta, euid)?;
         let parsed = read_persisted_budget_bounded(path, file)?;
         Ok(Some(parsed))
     }
@@ -556,19 +648,31 @@ fn load_persisted_budget(path: &Path) -> std::io::Result<Option<PersistedDailyBu
         let mut opts = std::fs::OpenOptions::new();
         opts.read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
         let file = opts.open(path)?;
+        let file_meta = file.metadata()?;
+        ensure_regular_file_metadata(path, &file_meta)?;
         let parsed = read_persisted_budget_bounded(path, file)?;
         Ok(Some(parsed))
     }
     #[cfg(not(any(unix, windows)))]
     {
         let file = std::fs::File::open(path)?;
+        let file_meta = file.metadata()?;
+        ensure_regular_file_metadata(path, &file_meta)?;
         let parsed = read_persisted_budget_bounded(path, file)?;
         Ok(Some(parsed))
     }
 }
 
 fn save_persisted_budget(path: &Path, state: &PersistedDailyBudget) -> std::io::Result<()> {
-    let _ = check_not_symlink(path)?;
+    if let Some(meta) = check_not_symlink(path)? {
+        if !meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("budget state '{}' is not a regular file", path.display()),
+            ));
+        }
+    }
+    verify_budget_nearest_ancestor(path)?;
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         #[cfg(windows)]
         rusty_grid_core::private_file::create_private_dir_all(parent)?;
@@ -582,6 +686,7 @@ fn save_persisted_budget(path: &Path, state: &PersistedDailyBudget) -> std::io::
                 let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
             }
         }
+        verify_budget_nearest_ancestor(path)?;
     }
 
     let bytes = serde_json::to_vec(state)
@@ -2949,5 +3054,101 @@ mod tests {
         let err = check_not_symlink(&junc)
             .expect_err("NTFS junction reparse point must be refused by check_not_symlink");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn bug128_save_and_load_refuse_link_parent_trailing_sep_and_dir_target() {
+        use std::ffi::OsString;
+
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let link_dir = dir.path().join("link_parent");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &link_dir).unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link_dir)
+                .arg(&outside)
+                .creation_flags(rusty_grid_core::capabilities::WINDOWS_CREATE_NO_WINDOW)
+                .status()
+                .expect("mklink /J");
+            assert!(status.success(), "mklink /J failed");
+        }
+
+        let sample = PersistedDailyBudget {
+            day: NaiveDate::from_ymd_opt(2026, 12, 14).unwrap(),
+            used_ms: 42_000,
+        };
+
+        // 1. Direct symlink/junction parent must be refused on both save and load and never write outside.
+        let direct_err = save_persisted_budget(&link_dir.join("budget.json"), &sample)
+            .expect_err("save under link parent must be refused");
+        assert_eq!(direct_err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(
+            !outside.join("budget.json").exists(),
+            "save_persisted_budget wrote through link parent"
+        );
+        save_persisted_budget(&outside.join("existing.json"), &sample)
+            .expect("save under real directory should succeed");
+        let load_link_parent_err = load_persisted_budget(&link_dir.join("existing.json"))
+            .expect_err("load under link parent must be refused");
+        assert_eq!(load_link_parent_err.kind(), std::io::ErrorKind::InvalidData);
+
+        // 2. Nested path under a symlink/junction ancestor must be refused without creating dirs.
+        let nested_err =
+            save_persisted_budget(&link_dir.join("nested").join("budget.json"), &sample)
+                .expect_err("save under nested link ancestor must be refused");
+        assert_eq!(nested_err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(
+            !outside.join("nested").exists(),
+            "save_persisted_budget created dir through link ancestor"
+        );
+
+        // 3. Trailing separators must be refused on both save and load (and never follow link_dir\).
+        let mut link_trailing = OsString::from(link_dir.as_os_str());
+        link_trailing.push(std::path::MAIN_SEPARATOR_STR);
+        let link_trailing_path = PathBuf::from(link_trailing);
+        let load_trailing_err = load_persisted_budget(&link_trailing_path)
+            .expect_err("load with trailing separator on link must be refused");
+        assert_eq!(load_trailing_err.kind(), std::io::ErrorKind::InvalidData);
+
+        let mut file_trailing = OsString::from(dir.path().join("budget.json").as_os_str());
+        file_trailing.push(std::path::MAIN_SEPARATOR_STR);
+        let save_trailing_err = save_persisted_budget(&PathBuf::from(file_trailing), &sample)
+            .expect_err("save with trailing separator must be refused");
+        assert_eq!(save_trailing_err.kind(), std::io::ErrorKind::InvalidData);
+
+        // 4. Existing directory target must be refused upfront as InvalidData with no leftover .tmp.
+        let existing_dir = dir.path().join("existing_dir");
+        std::fs::create_dir(&existing_dir).unwrap();
+        let dir_err = save_persisted_budget(&existing_dir, &sample)
+            .expect_err("saving budget onto an existing directory must fail");
+        assert_eq!(dir_err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bug128_unix_fifo_save_and_load_refuse_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("budget.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("invoke mkfifo");
+        assert!(status.success(), "mkfifo failed");
+
+        let sample = PersistedDailyBudget {
+            day: NaiveDate::from_ymd_opt(2026, 12, 14).unwrap(),
+            used_ms: 1_000,
+        };
+        let load_err = load_persisted_budget(&fifo).expect_err("FIFO load must fail");
+        assert_eq!(load_err.kind(), std::io::ErrorKind::InvalidData);
+        let save_err = save_persisted_budget(&fifo, &sample).expect_err("FIFO save must fail");
+        assert_eq!(save_err.kind(), std::io::ErrorKind::InvalidData);
     }
 }
