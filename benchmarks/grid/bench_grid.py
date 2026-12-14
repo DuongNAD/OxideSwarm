@@ -22,12 +22,15 @@ Read benchmarks/grid/README.md for what each number means and what it does not s
 import argparse
 import concurrent.futures
 import datetime
+import errno
 import json
 import os
 import platform
 import random
 import re
+import secrets
 import shutil
+import stat
 import statistics
 import subprocess
 import sys
@@ -199,16 +202,17 @@ class Cluster:
             and k not in ("OXIDESWARM_SECRET", "OXIDESWARM_SECRET_FILE", "OXIDE_DEV_MODE",
                           "OXIDE_SWARM_DASHBOARD_PORT", "OXIDE_SWARM_DASHBOARD_PORT_FILE")
         }
-        env.update(HOME=home, USERPROFILE=home, RUSTY_GRID_CONFIG=self.empty_config,
-                   RUSTY_GRID_NO_BATTERY="1")
+        env.update(HOME=home, USERPROFILE=home, OXIDESWARM_HOME=os.path.join(home, ".oxideswarm"),
+                   TMPDIR=self.workdir, TEMP=self.workdir, TMP=self.workdir,
+                   RUSTY_GRID_CONFIG=self.empty_config, RUSTY_GRID_NO_BATTERY="1")
         return env
 
     def _spawn(self, name, args):
-        log = open(os.path.join(self.workdir, name + ".log"), "wb")
         kw = {} if IS_WINDOWS else {"start_new_session": True}
-        p = subprocess.Popen([self.binary] + args, stdout=log, stderr=subprocess.STDOUT,
-                             env=self._env(os.path.join(self.workdir, "home-" + name)), **kw)
-        self.procs.append((name, p, log))
+        with open(os.path.join(self.workdir, name + ".log"), "wb") as log:
+            p = subprocess.Popen([self.binary] + args, stdout=log, stderr=subprocess.STDOUT,
+                                 env=self._env(os.path.join(self.workdir, "home-" + name)), **kw)
+        self.procs.append((name, p, None))
         return p
 
     def start(self):
@@ -218,12 +222,13 @@ class Cluster:
             "master", "--listen", "127.0.0.1:0", "--port-file", port_file,
             "--dashboard-port", "0", "--dashboard-port-file", dash_file,
             "--blob-dir", self.blob_dir])
-        deadline = time.time() + 30
-        while time.time() < deadline:
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
             if master.poll() is not None:
                 raise SystemExit("master exited early; see " + os.path.join(self.workdir, "master.log"))
             if os.path.exists(port_file) and os.path.getsize(port_file) > 0:
-                txt = open(port_file).read().strip()
+                with open(port_file, encoding="utf-8", errors="replace") as pf:
+                    txt = pf.read().strip()
                 if txt:
                     self.addr = txt if ":" in txt else "127.0.0.1:" + txt
                     break
@@ -233,8 +238,8 @@ class Cluster:
         for i in range(self.n_workers):
             self._spawn("worker%d" % i, ["worker", "--master", self.addr, "--name", "w%d" % i,
                                           "--no-portal", "--no-gpu"])
-        deadline = time.time() + 60
-        while time.time() < deadline:
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
             r = self.run(["workers", "--json"])
             if r.returncode == 0:
                 try:
@@ -262,7 +267,8 @@ class Cluster:
             except subprocess.TimeoutExpired:
                 p.kill()
                 p.wait()
-            log.close()
+            if log is not None:
+                log.close()
         self.procs = []
 
 
@@ -484,14 +490,16 @@ def hardware():
         info["ram_bytes"] = int(mem) if mem.isdigit() else None
     elif sysname == "Linux":
         try:
-            for line in open("/proc/cpuinfo"):
-                if line.startswith("model name"):
-                    info["cpu_model"] = line.split(":", 1)[1].strip()
-                    break
-            for line in open("/proc/meminfo"):
-                if line.startswith("MemTotal"):
-                    info["ram_bytes"] = int(line.split()[1]) * 1024
-                    break
+            with open("/proc/cpuinfo", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if line.startswith("model name"):
+                        info["cpu_model"] = line.split(":", 1)[1].strip()
+                        break
+            with open("/proc/meminfo", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if line.startswith("MemTotal"):
+                        info["ram_bytes"] = int(line.split()[1]) * 1024
+                        break
         except OSError:
             pass
     elif sysname == "Windows":
@@ -509,11 +517,115 @@ def power_state():
     if platform.system() == "Linux":
         base = "/sys/class/power_supply"
         try:
-            return {n: open(os.path.join(base, n, "status")).read().strip()
-                    for n in os.listdir(base) if os.path.exists(os.path.join(base, n, "status"))} or "no battery found"
+            found = {}
+            for n in os.listdir(base):
+                st_path = os.path.join(base, n, "status")
+                if os.path.exists(st_path):
+                    with open(st_path, encoding="utf-8", errors="replace") as f:
+                        found[n] = f.read().strip()
+            return found or "no battery found"
         except OSError:
             return "unknown"
     return "unknown (not recorded on this platform)"
+
+
+def _is_link_or_reparse(st):
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    attrs = getattr(st, "st_file_attributes", 0)
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+    if attrs and (attrs & reparse_flag):
+        return True
+    return False
+
+
+def write_result_atomic(raw_path, text):
+    raw = os.fspath(raw_path)
+    if not raw or not str(raw).strip():
+        raise ValueError("result path must not be empty")
+    if raw.endswith(os.sep) or (os.altsep is not None and raw.endswith(os.altsep)):
+        raise ValueError("result path must name a file, not a directory: %r" % (raw,))
+    base = os.path.basename(raw)
+    if base in ("", ".", ".."):
+        raise ValueError("result path must name a file: %r" % (raw,))
+    abs_target = os.path.abspath(raw)
+    parent = os.path.dirname(abs_target)
+    if parent:
+        probe = parent
+        missing = []
+        while probe:
+            try:
+                st = os.lstat(probe)
+            except FileNotFoundError:
+                next_probe = os.path.dirname(probe)
+                if next_probe == probe:
+                    break
+                missing.append(os.path.basename(probe))
+                probe = next_probe
+                continue
+            if _is_link_or_reparse(st):
+                raise ValueError("refusing symlink or reparse-point ancestor directory: %s" % probe)
+            if not stat.S_ISDIR(st.st_mode):
+                raise ValueError("parent path component is not a directory: %s" % probe)
+            break
+        cur = probe
+        for part in reversed(missing):
+            cur = os.path.join(cur, part)
+            try:
+                os.mkdir(cur)
+            except FileExistsError:
+                cur_st = os.lstat(cur)
+                if _is_link_or_reparse(cur_st) or not stat.S_ISDIR(cur_st.st_mode):
+                    raise ValueError("refusing non-directory or link parent: %s" % cur) from None
+    if os.path.lexists(abs_target):
+        st = os.lstat(abs_target)
+        if _is_link_or_reparse(st):
+            raise ValueError("refusing symlink or reparse-point result path: %s" % abs_target)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("refusing non-regular result path: %s" % abs_target)
+    data = text.encode("utf-8")
+    open_flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    tmp_path = None
+    fd = None
+    for _ in range(16):
+        cand = os.path.join(parent, ".%s.tmp.%d.%s" % (base, os.getpid(), secrets.token_hex(8)))
+        try:
+            fd = os.open(cand, open_flags, 0o644)
+            tmp_path = cand
+            break
+        except FileExistsError:
+            continue
+    if fd is None or tmp_path is None:
+        raise OSError("could not allocate unique temp file in %s" % parent)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fd = None
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if os.path.lexists(abs_target):
+            post_st = os.lstat(abs_target)
+            if _is_link_or_reparse(post_st) or not stat.S_ISREG(post_st.st_mode):
+                raise ValueError("refusing to replace link or non-regular file: %s" % abs_target)
+        os.replace(tmp_path, abs_target)
+        tmp_path = None
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 def os_info():
@@ -701,9 +813,7 @@ def main():
     out = args.out
     if not out:
         out = result_path(os.path.join(HERE, "results"), started, record["os"], record["hardware"])
-    os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
-    with open(out, "w") as f:
-        f.write(text + "\n")
+    write_result_atomic(out, text + "\n")
     print("wrote", out)
     for row in a_summary:
         print("(a) %d worker(s): %.1f tasks/s (client floor %.1f/s), p50 %.1f ms (floor %.1f), p99 %.1f ms" % (
