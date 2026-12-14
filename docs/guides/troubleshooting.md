@@ -193,7 +193,7 @@ With `invite --code` / `join --code`, pairing either times out waiting for UDP `
 **Fix:**
 
 1. Always pipe join tokens or `oxs1-invite:...` strings on `stdin` (never pass them as a positional argument).
-2. If UDP `8087` discovery does not find the inviter on the LAN, pass `--pair-host <MASTER_IP>` to `oxideswarm join --code`, or fall back to `oxideswarm invite` and pipe `oxs1-invite:...` on `stdin`.
+2. If UDP `8087` discovery does not find the inviter on the LAN, pass `--pair-host <MASTER_IP>:<PAIR_PORT>` to `oxideswarm join --code`, or fall back to `oxideswarm invite` and pipe `oxs1-invite:...` on `stdin`.
 3. If the spoken code was mistyped, generate a fresh `oxideswarm invite --code` on the master and retry.
 
 ### 8. USB kit `invite.oxs` passphrase mismatch or `members revoke` rejects `<PENDING_ID>`
@@ -294,7 +294,7 @@ Summary: <N> passed, 0 warnings, 0 failed, <S> skipped
 | Wide-ACL warning or refused `--state-dir` / sandbox | Copied secret file inherited wide ACLs, or path is on exFAT/shared drive | Move state to a private NTFS folder and run the printed `icacls` command |
 | Gatekeeper or SmartScreen blocks binary | Unsigned release archive (`ECO-5` Planned); macOS browser quarantine flag | Verify `SHA256SUMS` first, then run `xattr -dr com.apple.quarantine` (or use `scripts/install.sh`) |
 | Windows `--isolation fs` drops `tool:cargo` or fails `sh.exe` | Elevated terminal or MSYS2 binary inside AppContainer | Run worker non-elevated, use native Windows tools, revoke ACLs with `windows/revoke-isolation-acls.ps1` |
-| `join` rejects token arg or pairing burns | Token passed as CLI argument, UDP `8087` blocked, or mistyped spoken code | Pipe token on `stdin`, pass `--pair-host <MASTER_IP>`, or mint a new `invite --code` |
+| `join` rejects token arg or pairing burns | Token passed as CLI argument, UDP `8087` blocked, or mistyped spoken code | Pipe token on `stdin`, pass `--pair-host <MASTER_IP>:<PAIR_PORT>`, or mint a new `invite --code` |
 | `no member matching` on `revoke` or kit passphrase fails | Passed `<PENDING_ID>` instead of approved `<MEMBER_ID>`, or wrong kit passphrase | Run `oxideswarm members list` for `<MEMBER_ID>`; re-run `join --invite-file` with exact passphrase |
 | Tasks remain `Queued` | `0` workers, missing tag (`iso:fs`, `tool:cargo`), or worker paused / limited | Check `oxideswarm workers` and `oxideswarm worker status`; resume or adjust limits |
 | `unsupported protocol version` or `update` signature error | Worker upgraded ahead of master, or tampered/mismatched release file | Upgrade master first; never bypass `SHA256SUMS.sig` verification |
