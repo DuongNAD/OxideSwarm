@@ -36,7 +36,6 @@
 //! transport record decrypts ([`v3_server_confirm_first_record`]).
 
 use std::fmt;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -49,8 +48,9 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::cluster_auth::{
     auth_frame, config_detail, error_from_reject, handshake_read_error, hex_decode, hex_encode,
-    random_bytes, recv_auth_frame, reject_peer, send_reject, split_auth_frame, write_private_new,
-    AUTH_VERSION_V3, KIND_HELLO, KIND_REJECT, MAC_LEN, PRE_AUTH_MAX_FRAME, REJECT_AUTH_FAILED,
+    path_exists_no_follow, random_bytes, read_auth_file_bounded, recv_auth_frame, reject_peer,
+    save_auth_file_atomic, send_reject, split_auth_frame, SecretByteBuf, AUTH_VERSION_V3,
+    KIND_HELLO, KIND_REJECT, MAC_LEN, MAX_AUTH_FILE_BYTES, PRE_AUTH_MAX_FRAME, REJECT_AUTH_FAILED,
     REJECT_AUTH_REQUIRED, REJECT_WRONG_MASTER_KEY,
 };
 use crate::error::{GridError, GridResult};
@@ -326,34 +326,18 @@ impl NodeKeypair {
     ///
     /// Warns if the file is readable by other local users.
     pub fn load_file(path: &Path) -> GridResult<Self> {
-        let raw = std::fs::read(path).map_err(|e| {
-            GridError::Config(format!("cannot read key file '{}': {e}", path.display()))
-        })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if let Ok(meta) = std::fs::metadata(path) {
-                let mode = meta.permissions().mode() & 0o777;
-                if mode & 0o077 != 0 {
-                    tracing::warn!(
-                        path = %path.display(),
-                        mode = format!("{mode:04o}"),
-                        "key file is readable by other local users; run: chmod 600 '{}'",
-                        path.display()
-                    );
-                }
-            }
-        }
-        #[cfg(windows)]
-        crate::private_file::warn_if_readable_by_others(path, "identity key file");
+        let raw = read_auth_file_bounded(path, "key file", MAX_AUTH_FILE_BYTES)?;
 
-        if raw.len() == KEY_LEN {
+        if raw.as_slice().len() == KEY_LEN {
             let mut arr = [0u8; KEY_LEN];
-            arr.copy_from_slice(&raw);
-            return Self::from_private_bytes(arr);
+            arr.copy_from_slice(raw.as_slice());
+            let res = Self::from_private_bytes(arr);
+            arr.fill(0);
+            std::hint::black_box(&arr);
+            return res;
         }
 
-        let text = std::str::from_utf8(&raw).map_err(|_| {
+        let text = std::str::from_utf8(raw.as_slice()).map_err(|_| {
             GridError::Config(format!(
                 "key file '{}' is invalid: expected 64 hex characters or 32 raw bytes",
                 path.display()
@@ -376,68 +360,33 @@ impl NodeKeypair {
     /// Writes the private key to `path` as a private file (mode `0600` on Unix, protected
     /// owner/SYSTEM/Administrators DACL on Windows via `private_file.rs`).
     pub fn save_file(&self, path: &Path, overwrite: bool) -> GridResult<()> {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            let existed = parent.exists();
-            #[cfg(windows)]
-            let created = crate::private_file::create_private_dir_all(parent);
-            #[cfg(not(windows))]
-            let created = std::fs::create_dir_all(parent);
-            created.map_err(|e| {
-                GridError::Config(format!(
-                    "cannot create directory '{}': {e}",
-                    parent.display()
-                ))
-            })?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if !existed {
-                    let _ =
-                        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-                }
-            }
-            #[cfg(not(unix))]
-            let _ = existed;
-        }
-
-        let line = format!("{}\n", self.private_hex());
-        if !overwrite {
-            return write_private_new(path, line.as_bytes()).map_err(|e| {
-                if e.kind() == io::ErrorKind::AlreadyExists {
-                    GridError::Config(format!(
-                        "refusing to overwrite existing key file '{}'",
-                        path.display()
-                    ))
-                } else {
-                    GridError::Config(format!("cannot write key file '{}': {e}", path.display()))
-                }
-            });
-        }
-
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| NODE_KEY_FILE_NAME.to_string());
-        let tmp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
-        let _ = std::fs::remove_file(&tmp);
-        write_private_new(&tmp, line.as_bytes())
-            .and_then(|()| std::fs::rename(&tmp, path))
-            .map_err(|e| {
-                let _ = std::fs::remove_file(&tmp);
-                GridError::Config(format!("cannot write key file '{}': {e}", path.display()))
-            })
+        let hex_line = SecretByteBuf::new(format!("{}\n", self.private_hex()).into_bytes());
+        let exists_msg = format!(
+            "refusing to overwrite existing key file '{}'",
+            path.display()
+        );
+        save_auth_file_atomic(
+            path,
+            "key file",
+            NODE_KEY_FILE_NAME,
+            &exists_msg,
+            hex_line.as_slice(),
+            overwrite,
+        )
     }
 
     /// Loads the key pair at `path`, generating and saving a new private file when missing.
     /// Returns `(keypair, created_now)`.
     pub fn load_or_generate_file(path: &Path) -> GridResult<(Self, bool)> {
-        if path.exists() {
+        if path_exists_no_follow(path, "key file")? {
             return Self::load_file(path).map(|k| (k, false));
         }
         let key = Self::generate()?;
         match key.save_file(path, false) {
             Ok(()) => Ok((key, true)),
-            Err(_) if path.exists() => Self::load_file(path).map(|k| (k, false)),
+            Err(_) if path_exists_no_follow(path, "key file")? => {
+                Self::load_file(path).map(|k| (k, false))
+            }
             Err(e) => Err(e),
         }
     }
@@ -2179,6 +2128,51 @@ mod tests {
         assert!(
             !dbg.contains(&hex_encode(pending.handshake_hash())),
             "{dbg}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bug89_node_keypair_refuses_symlinks_linked_parents_and_dangling_links() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let real_dir = tmp.path().join("real_dir");
+        let real_key = real_dir.join(NODE_KEY_FILE_NAME);
+        let kp = NodeKeypair::generate().unwrap();
+        kp.save_file(&real_key, false).unwrap();
+
+        // 1. Direct symlink to real key refused on load and overwrite save.
+        let link_file = tmp.path().join("link.key");
+        symlink(&real_key, &link_file).unwrap();
+        let err_load = NodeKeypair::load_file(&link_file).unwrap_err();
+        assert!(
+            err_load.to_string().contains("symbolic link")
+                || err_load.to_string().contains("reparse"),
+            "load_file must refuse symlink key, got: {err_load}"
+        );
+        let err_save = kp.save_file(&link_file, true).unwrap_err();
+        assert!(
+            err_save.to_string().contains("symbolic link")
+                || err_save.to_string().contains("reparse"),
+            "save_file must refuse symlink key target, got: {err_save}"
+        );
+
+        // 2. Linked parent dir refused on load and save.
+        let link_dir = tmp.path().join("link_dir");
+        symlink(&real_dir, &link_dir).unwrap();
+        let via_link_dir = link_dir.join(NODE_KEY_FILE_NAME);
+        assert!(NodeKeypair::load_file(&via_link_dir).is_err());
+        assert!(kp.save_file(&via_link_dir, true).is_err());
+
+        // 3. Dangling symlink refused by load_or_generate_file.
+        let dangling = tmp.path().join("dangling.key");
+        symlink(tmp.path().join("missing_target"), &dangling).unwrap();
+        let err_gen = NodeKeypair::load_or_generate_file(&dangling).unwrap_err();
+        assert!(
+            err_gen.to_string().contains("symbolic link")
+                || err_gen.to_string().contains("reparse"),
+            "load_or_generate_file must refuse dangling symlink, got: {err_gen}"
         );
     }
 }

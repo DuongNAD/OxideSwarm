@@ -74,6 +74,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -86,6 +87,259 @@ use crate::error::{GridError, GridResult};
 use crate::protocol::{MessageTransport, ProtocolError};
 
 pub use crate::protocol::WIRE_FORMAT_AUTH;
+
+/// Maximum accepted size for a cluster secret or identity key file on disk (64 KiB, `BUG-89`).
+pub(crate) const MAX_AUTH_FILE_BYTES: usize = 64 * 1024;
+
+/// Monotonic per-process counter for unique atomic save temp filenames (`BUG-89`).
+static AUTH_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Heap byte buffer that zeroes itself on drop (pure safe Rust, `BUG-89`).
+pub(crate) struct SecretByteBuf(Vec<u8>);
+
+impl SecretByteBuf {
+    pub(crate) fn new(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for SecretByteBuf {
+    fn drop(&mut self) {
+        self.0.fill(0);
+        std::hint::black_box(&self.0);
+    }
+}
+
+fn strip_trailing_seps_and_curdir(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        out.push(comp.as_os_str());
+    }
+    if out.as_os_str().is_empty() {
+        path.to_path_buf()
+    } else {
+        out
+    }
+}
+
+fn symlink_metadata_no_trailing_sep(path: &Path) -> io::Result<std::fs::Metadata> {
+    let trimmed = strip_trailing_seps_and_curdir(path);
+    std::fs::symlink_metadata(&trimmed)
+}
+
+pub(crate) fn ensure_auth_parent_not_link(path: &Path) -> GridResult<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        match symlink_metadata_no_trailing_sep(parent) {
+            Ok(meta) => {
+                if crate::fs_safety::is_link_or_reparse(&meta) {
+                    return Err(GridError::Config(format!(
+                        "refusing symbolic link or reparse point at directory '{}'",
+                        parent.display()
+                    )));
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(GridError::Config(format!(
+                        "cannot create directory '{}': path exists and is not a directory",
+                        parent.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(GridError::Config(format!(
+                    "cannot inspect directory '{}': {e}",
+                    parent.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn path_exists_no_follow(path: &Path, label: &str) -> GridResult<bool> {
+    ensure_auth_parent_not_link(path)?;
+    match symlink_metadata_no_trailing_sep(path) {
+        Ok(meta) => {
+            if crate::fs_safety::is_link_or_reparse(&meta) {
+                return Err(GridError::Config(format!(
+                    "refusing symbolic link or reparse point at {label} '{}'",
+                    path.display()
+                )));
+            }
+            Ok(true)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(GridError::Config(format!(
+            "cannot read {label} '{}': {e}",
+            path.display()
+        ))),
+    }
+}
+
+pub(crate) fn read_auth_file_bounded(
+    path: &Path,
+    label: &str,
+    max_bytes: usize,
+) -> GridResult<SecretByteBuf> {
+    use std::io::Read;
+
+    ensure_auth_parent_not_link(path)?;
+    let meta = symlink_metadata_no_trailing_sep(path)
+        .map_err(|e| GridError::Config(format!("cannot read {label} '{}': {e}", path.display())))?;
+    if crate::fs_safety::is_link_or_reparse(&meta) {
+        return Err(GridError::Config(format!(
+            "refusing symbolic link or reparse point at {label} '{}'",
+            path.display()
+        )));
+    }
+    if !meta.file_type().is_file() {
+        return Err(GridError::Config(format!(
+            "cannot read {label} '{}': not a regular file",
+            path.display()
+        )));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(GridError::Config(format!(
+            "{label} '{}' exceeds maximum allowed size ({} bytes > {max_bytes})",
+            path.display(),
+            meta.len()
+        )));
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|e| GridError::Config(format!("cannot read {label} '{}': {e}", path.display())))?;
+    let handle_meta = file
+        .metadata()
+        .map_err(|e| GridError::Config(format!("cannot read {label} '{}': {e}", path.display())))?;
+    if crate::fs_safety::is_link_or_reparse(&handle_meta) || !handle_meta.file_type().is_file() {
+        return Err(GridError::Config(format!(
+            "refusing symbolic link, reparse point, or non-regular {label} '{}'",
+            path.display()
+        )));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = handle_meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            tracing::warn!(
+                path = %path.display(),
+                mode = format!("{mode:04o}"),
+                "{label} is accessible by other users; run `chmod 600` on it"
+            );
+        }
+    }
+    #[cfg(windows)]
+    crate::private_file::warn_if_readable_by_others(path, label);
+
+    let mut raw = SecretByteBuf::new(Vec::new());
+    file.take(max_bytes as u64 + 1)
+        .read_to_end(&mut raw.0)
+        .map_err(|e| GridError::Config(format!("cannot read {label} '{}': {e}", path.display())))?;
+    if raw.0.len() > max_bytes {
+        return Err(GridError::Config(format!(
+            "{label} '{}' exceeds maximum allowed size ({max_bytes} bytes)",
+            path.display()
+        )));
+    }
+    Ok(raw)
+}
+
+pub(crate) fn save_auth_file_atomic(
+    path: &Path,
+    label: &str,
+    default_name: &str,
+    already_exists_msg: &str,
+    data: &[u8],
+    overwrite: bool,
+) -> GridResult<()> {
+    ensure_auth_parent_not_link(path)?;
+    match symlink_metadata_no_trailing_sep(path) {
+        Ok(meta) => {
+            if crate::fs_safety::is_link_or_reparse(&meta) {
+                return Err(GridError::Config(format!(
+                    "refusing symbolic link or reparse point at {label} '{}'",
+                    path.display()
+                )));
+            }
+            if !meta.file_type().is_file() {
+                return Err(GridError::Config(format!(
+                    "cannot write {label} '{}': target exists and is not a regular file",
+                    path.display()
+                )));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(GridError::Config(format!(
+                "cannot write {label} '{}': {e}",
+                path.display()
+            )));
+        }
+    }
+
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        #[cfg(windows)]
+        let created = crate::private_file::create_private_dir_all(parent);
+        #[cfg(unix)]
+        let created = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder.create(parent)
+        };
+        #[cfg(not(any(unix, windows)))]
+        let created = std::fs::create_dir_all(parent);
+        created.map_err(|e| {
+            GridError::Config(format!(
+                "cannot create directory '{}': {e}",
+                parent.display()
+            ))
+        })?;
+    }
+
+    if !overwrite {
+        return write_private_new(path, data).map_err(|e| {
+            if e.kind() == io::ErrorKind::AlreadyExists {
+                GridError::Config(already_exists_msg.to_string())
+            } else {
+                GridError::Config(format!("cannot write {label} '{}': {e}", path.display()))
+            }
+        });
+    }
+
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| default_name.to_string());
+    let seq = AUTH_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+    write_private_new(&tmp, data)
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            GridError::Config(format!("cannot write {label} '{}': {e}", path.display()))
+        })
+}
 
 /// Handshake protocol version carried in HELLO for shared-secret auth (OXS-AUTH v2).
 /// Version 2 is the first one that guarantees the AEAD record layer after the handshake.
@@ -238,26 +492,13 @@ impl ClusterSecret {
     ///
     /// On Unix a warning is logged when the file is readable by group or others.
     pub fn load_file(path: &Path) -> GridResult<Self> {
-        let text = std::fs::read_to_string(path).map_err(|e| {
+        let raw = read_auth_file_bounded(path, "cluster secret file", MAX_AUTH_FILE_BYTES)?;
+        let text = std::str::from_utf8(raw.as_slice()).map_err(|e| {
             GridError::Config(format!(
                 "cannot read cluster secret file '{}': {e}",
                 path.display()
             ))
         })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if let Ok(meta) = std::fs::metadata(path) {
-                if meta.permissions().mode() & 0o077 != 0 {
-                    tracing::warn!(
-                        path = %path.display(),
-                        "cluster secret file is accessible by other users; run `chmod 600` on it"
-                    );
-                }
-            }
-        }
-        #[cfg(windows)]
-        crate::private_file::warn_if_readable_by_others(path, "cluster secret file");
         let line = text
             .lines()
             .map(str::trim)
@@ -280,76 +521,34 @@ impl ClusterSecret {
     /// grants only the current user, `SYSTEM` and `Administrators` (`private_file`). With `overwrite == false` an existing file is never touched
     /// and an error is returned; with `true` it is replaced atomically via a private temp file.
     pub fn save_file(&self, path: &Path, overwrite: bool) -> GridResult<()> {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            let existed = parent.exists();
-            // Windows: a directory created here gets the protected owner-only DACL (SEC-9).
-            #[cfg(windows)]
-            let created = crate::private_file::create_private_dir_all(parent);
-            #[cfg(not(windows))]
-            let created = std::fs::create_dir_all(parent);
-            created.map_err(|e| {
-                GridError::Config(format!(
-                    "cannot create directory '{}': {e}",
-                    parent.display()
-                ))
-            })?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if !existed {
-                    let _ =
-                        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-                }
-            }
-            #[cfg(not(unix))]
-            let _ = existed;
-        }
-
-        let line = format!("{}\n", self.to_hex());
-        if !overwrite {
-            return write_private_new(path, line.as_bytes()).map_err(|e| {
-                if e.kind() == io::ErrorKind::AlreadyExists {
-                    GridError::Config(format!(
-                        "refusing to overwrite existing file '{}' (use --force to replace it)",
-                        path.display()
-                    ))
-                } else {
-                    GridError::Config(format!(
-                        "cannot write cluster secret file '{}': {e}",
-                        path.display()
-                    ))
-                }
-            });
-        }
-
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| DEFAULT_SECRET_FILE_NAME.to_string());
-        let tmp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
-        let _ = std::fs::remove_file(&tmp);
-        write_private_new(&tmp, line.as_bytes())
-            .and_then(|()| std::fs::rename(&tmp, path))
-            .map_err(|e| {
-                let _ = std::fs::remove_file(&tmp);
-                GridError::Config(format!(
-                    "cannot write cluster secret file '{}': {e}",
-                    path.display()
-                ))
-            })
+        let hex_line = SecretByteBuf::new(format!("{}\n", self.to_hex()).into_bytes());
+        let exists_msg = format!(
+            "refusing to overwrite existing file '{}' (use --force to replace it)",
+            path.display()
+        );
+        save_auth_file_atomic(
+            path,
+            "cluster secret file",
+            DEFAULT_SECRET_FILE_NAME,
+            &exists_msg,
+            hex_line.as_slice(),
+            overwrite,
+        )
     }
 
     /// Loads the secret stored at `path`, generating and saving a new one when the file does
     /// not exist. Returns the secret and whether it was created by this call.
     pub fn load_or_generate_file(path: &Path) -> GridResult<(Self, bool)> {
-        if path.exists() {
+        if path_exists_no_follow(path, "cluster secret file")? {
             return Self::load_file(path).map(|s| (s, false));
         }
         let secret = Self::generate()?;
         match secret.save_file(path, false) {
             Ok(()) => Ok((secret, true)),
             // Another process created it between the check and the write: use theirs.
-            Err(_) if path.exists() => Self::load_file(path).map(|s| (s, false)),
+            Err(_) if path_exists_no_follow(path, "cluster secret file")? => {
+                Self::load_file(path).map(|s| (s, false))
+            }
             Err(e) => Err(e),
         }
     }
@@ -504,7 +703,7 @@ pub(crate) fn write_private_new(path: &Path, data: &[u8]) -> io::Result<()> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
         opts.open(path)?
     };
@@ -2243,6 +2442,127 @@ mod tests {
                 "expected malformed PROOF detail, got: {detail}"
             ),
             other => panic!("expected AuthFailed(malformed PROOF), got: {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bug89_cluster_secret_refuses_symlinks_linked_parents_and_dangling_links() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let real_dir = tmp.path().join("real_dir");
+        let real_secret = real_dir.join(DEFAULT_SECRET_FILE_NAME);
+        let secret = ClusterSecret::generate().unwrap();
+        secret.save_file(&real_secret, false).unwrap();
+
+        // 1. Direct symlink to real secret refused on load and overwrite save.
+        let link_file = tmp.path().join("link.secret");
+        symlink(&real_secret, &link_file).unwrap();
+        let err_load = ClusterSecret::load_file(&link_file).unwrap_err();
+        assert!(
+            err_load.to_string().contains("symbolic link")
+                || err_load.to_string().contains("reparse"),
+            "load_file must refuse symlink secret, got: {err_load}"
+        );
+        let err_save = secret.save_file(&link_file, true).unwrap_err();
+        assert!(
+            err_save.to_string().contains("symbolic link")
+                || err_save.to_string().contains("reparse"),
+            "save_file must refuse symlink target, got: {err_save}"
+        );
+
+        // 2. Linked parent dir refused on load and save.
+        let link_dir = tmp.path().join("link_dir");
+        symlink(&real_dir, &link_dir).unwrap();
+        let via_link_dir = link_dir.join(DEFAULT_SECRET_FILE_NAME);
+        assert!(ClusterSecret::load_file(&via_link_dir).is_err());
+        assert!(secret.save_file(&via_link_dir, true).is_err());
+
+        // 3. Dangling symlink refused by load_or_generate_file.
+        let dangling = tmp.path().join("dangling.secret");
+        symlink(tmp.path().join("missing_target"), &dangling).unwrap();
+        let err_gen = ClusterSecret::load_or_generate_file(&dangling).unwrap_err();
+        assert!(
+            err_gen.to_string().contains("symbolic link")
+                || err_gen.to_string().contains("reparse"),
+            "load_or_generate_file must refuse dangling symlink, got: {err_gen}"
+        );
+    }
+
+    #[test]
+    fn bug89_bounded_load_oversized_fifo_and_concurrent_saves_use_unique_temps() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let nested = tmp.path().join("fresh_auth_dir");
+        let path = nested.join(DEFAULT_SECRET_FILE_NAME);
+        let secret = ClusterSecret::generate().unwrap();
+        secret.save_file(&path, false).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::symlink_metadata(&nested)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700, "newly created auth dir must be mode 0700");
+        }
+
+        // Oversized secret file fails closed before parsing.
+        let big = nested.join("oversized.secret");
+        std::fs::write(&big, vec![b'a'; MAX_AUTH_FILE_BYTES + 1]).unwrap();
+        let err_big = ClusterSecret::load_file(&big).unwrap_err();
+        assert!(
+            err_big.to_string().contains("exceeds maximum allowed size"),
+            "oversized cluster secret must fail closed, got: {err_big}"
+        );
+
+        // Concurrent same-PID overwrites never collide on `.tmp`.
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let p = nested.join(format!("secret_{i}.key"));
+                let s = ClusterSecret::generate().unwrap();
+                std::thread::spawn(move || {
+                    for _ in 0..4 {
+                        s.save_file(&p, true)
+                            .expect("concurrent overwrite save must succeed");
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("writer thread");
+        }
+        let leftovers: Vec<_> = std::fs::read_dir(&nested)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "no leftover .tmp files after concurrent saves: {leftovers:?}"
+        );
+
+        // On Unix, a FIFO at secret path fails immediately without blocking.
+        #[cfg(unix)]
+        {
+            let fifo = nested.join("fifo.secret");
+            let mkfifo = if Path::new("/usr/bin/mkfifo").is_file() {
+                "/usr/bin/mkfifo"
+            } else {
+                "mkfifo"
+            };
+            let st = std::process::Command::new(mkfifo)
+                .arg(&fifo)
+                .status()
+                .expect("mkfifo");
+            assert!(st.success(), "mkfifo failed: {st}");
+            let err_fifo = ClusterSecret::load_file(&fifo).unwrap_err();
+            assert!(
+                err_fifo.to_string().contains("not a regular file"),
+                "FIFO cluster secret must fail immediately, got: {err_fifo}"
+            );
         }
     }
 }
