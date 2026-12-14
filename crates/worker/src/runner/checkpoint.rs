@@ -56,9 +56,8 @@ pub(crate) const MAX_PROCESS_CHECKPOINT_FILES: usize = 4096;
 /// Maximum relative path byte length in one `OXCP1` entry.
 pub(crate) const MAX_PROCESS_CHECKPOINT_PATH_BYTES: usize = 4096;
 
-/// Maximum directory nesting below the checkpoint root; bounds the directory descriptors the
-/// Unix walk holds open at once.
-#[cfg(unix)]
+/// Maximum directory nesting below the checkpoint root; bounds directory descriptors on Unix and
+/// keeps packed/unpacked checkpoint trees identical across platforms.
 pub(crate) const MAX_PROCESS_CHECKPOINT_DEPTH: usize = 32;
 
 /// Default periodic scan interval for process-task checkpoint emission.
@@ -250,6 +249,15 @@ pub(crate) fn prepare_checkpoint_dir(checkpoint_dir: &Path) -> Result<(), String
         ));
     }
     Ok(())
+}
+
+fn checkpoint_rel_dir_depth(kind: u8, rel_path: &str) -> usize {
+    let slashes = rel_path.bytes().filter(|&b| b == b'/').count();
+    if kind == ENTRY_KIND_EMPTY_DIR {
+        slashes.saturating_add(1)
+    } else {
+        slashes
+    }
 }
 
 fn validate_checkpoint_rel_path(
@@ -559,8 +567,10 @@ fn collect_entries_non_unix(
     seen_folded: &mut HashSet<String>,
     encoded_body_bytes: &mut usize,
 ) -> Result<(), CheckpointError> {
-    let mut stack: Vec<(PathBuf, String)> = vec![(canon_root.to_path_buf(), String::new())];
-    while let Some((dir_path, rel_dir)) = stack.pop() {
+    let mut nodes: usize = 0;
+    let mut stack: Vec<(PathBuf, String, usize)> =
+        vec![(canon_root.to_path_buf(), String::new(), 0)];
+    while let Some((dir_path, rel_dir, depth)) = stack.pop() {
         let dir_meta = std::fs::symlink_metadata(&dir_path).map_err(|e| {
             CheckpointError::Io(format!(
                 "cannot stat checkpoint subdirectory '{}': {e}",
@@ -600,6 +610,12 @@ fn collect_entries_non_unix(
                     dir_path.display()
                 ))
             })?;
+            nodes = nodes.saturating_add(1);
+            if nodes > MAX_PROCESS_CHECKPOINT_FILES {
+                return Err(CheckpointError::LimitExceeded(format!(
+                    "exceeds maximum of {MAX_PROCESS_CHECKPOINT_FILES} entries"
+                )));
+            }
             had_children = true;
 
             let file_name = entry.file_name();
@@ -622,6 +638,11 @@ fn collect_entries_non_unix(
             }
 
             if file_type.is_dir() {
+                if depth >= MAX_PROCESS_CHECKPOINT_DEPTH {
+                    return Err(CheckpointError::LimitExceeded(format!(
+                        "directory '{rel}' is nested deeper than {MAX_PROCESS_CHECKPOINT_DEPTH} levels"
+                    )));
+                }
                 let entry_path = entry.path();
                 let sub_meta = std::fs::symlink_metadata(&entry_path).map_err(|e| {
                     CheckpointError::Io(format!("cannot stat directory '{rel}': {e}"))
@@ -631,7 +652,7 @@ fn collect_entries_non_unix(
                         "directory '{rel}' is a reparse point or untrusted"
                     )));
                 }
-                stack.push((entry_path, rel));
+                stack.push((entry_path, rel, depth + 1));
             } else if file_type.is_file() {
                 if entries.len() >= MAX_PROCESS_CHECKPOINT_FILES {
                     return Err(CheckpointError::LimitExceeded(format!(
@@ -889,6 +910,11 @@ pub(crate) fn unpack_checkpoint_payload(
             CheckpointError::CorruptPayload("OXCP1 entry path is not valid UTF-8".to_string())
         })?;
         validate_checkpoint_rel_path(rel_path, &canon_root, &mut seen_folded)?;
+        if checkpoint_rel_dir_depth(kind, rel_path) > MAX_PROCESS_CHECKPOINT_DEPTH {
+            return Err(CheckpointError::LimitExceeded(format!(
+                "OXCP1 entry '{rel_path}' is nested deeper than {MAX_PROCESS_CHECKPOINT_DEPTH} levels"
+            )));
+        }
 
         if cursor.is_empty() {
             return Err(CheckpointError::CorruptPayload(
@@ -1096,20 +1122,52 @@ fn clear_dir_contents(dir: &Path) -> Result<(), CheckpointError> {
             ))
         })?;
         let path = entry.path();
-        let ft = entry.file_type().map_err(|e| {
-            CheckpointError::Io(format!(
-                "cannot inspect checkpoint entry '{}': {e}",
-                path.display()
-            ))
-        })?;
-        if ft.is_dir() {
-            std::fs::remove_dir_all(&path).map_err(|e| {
-                CheckpointError::Io(format!("cannot remove '{}': {e}", path.display()))
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            let meta = std::fs::symlink_metadata(&path).map_err(|e| {
+                CheckpointError::Io(format!(
+                    "cannot inspect checkpoint entry '{}': {e}",
+                    path.display()
+                ))
             })?;
-        } else {
-            std::fs::remove_file(&path).map_err(|e| {
-                CheckpointError::Io(format!("cannot remove '{}': {e}", path.display()))
+            let attrs = meta.file_attributes();
+            let is_dir_attr = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+            if is_dir_attr && is_reparse {
+                // Remove NTFS directory junctions/symlinks directly without recursing into target.
+                std::fs::remove_dir(&path).map_err(|e| {
+                    CheckpointError::Io(format!("cannot remove '{}': {e}", path.display()))
+                })?;
+            } else if is_dir_attr {
+                std::fs::remove_dir_all(&path).map_err(|e| {
+                    CheckpointError::Io(format!("cannot remove '{}': {e}", path.display()))
+                })?;
+            } else {
+                std::fs::remove_file(&path).map_err(|e| {
+                    CheckpointError::Io(format!("cannot remove '{}': {e}", path.display()))
+                })?;
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let ft = entry.file_type().map_err(|e| {
+                CheckpointError::Io(format!(
+                    "cannot inspect checkpoint entry '{}': {e}",
+                    path.display()
+                ))
             })?;
+            if ft.is_dir() && !ft.is_symlink() {
+                std::fs::remove_dir_all(&path).map_err(|e| {
+                    CheckpointError::Io(format!("cannot remove '{}': {e}", path.display()))
+                })?;
+            } else {
+                std::fs::remove_file(&path).map_err(|e| {
+                    CheckpointError::Io(format!("cannot remove '{}': {e}", path.display()))
+                })?;
+            }
         }
     }
     Ok(())
@@ -1504,5 +1562,115 @@ mod tests {
             let err = pack_checkpoint_dir(&link_root).unwrap_err();
             assert!(matches!(err, CheckpointError::UnsafeEntry(_)), "{err:?}");
         }
+    }
+
+    #[test]
+    fn bug165_pack_refuses_nesting_deeper_than_limit_on_all_platforms() {
+        let src = tempfile::tempdir().unwrap();
+        let cp_dir = src.path().join(PROCESS_CHECKPOINT_DIR_NAME);
+        prepare_checkpoint_dir(&cp_dir).unwrap();
+
+        let mut ok_dir = cp_dir.clone();
+        for i in 0..MAX_PROCESS_CHECKPOINT_DEPTH {
+            ok_dir.push(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&ok_dir).unwrap();
+        std::fs::write(ok_dir.join("leaf.txt"), b"ok").unwrap();
+        assert!(
+            pack_checkpoint_dir(&cp_dir).is_ok(),
+            "directory nesting exactly at depth {MAX_PROCESS_CHECKPOINT_DEPTH} must pack cleanly"
+        );
+
+        let too_deep = ok_dir.join("too_deep");
+        std::fs::create_dir(&too_deep).unwrap();
+        let err = pack_checkpoint_dir(&cp_dir).unwrap_err();
+        assert!(
+            matches!(err, CheckpointError::LimitExceeded(_)),
+            "nesting deeper than {MAX_PROCESS_CHECKPOINT_DEPTH} must return LimitExceeded on every OS, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn bug165_unpack_refuses_payload_exceeding_max_depth() {
+        fn build_single_entry_payload(kind: u8, rel_path: &str, data: &[u8]) -> Vec<u8> {
+            let mut body = Vec::new();
+            body.push(kind);
+            body.extend_from_slice(&(rel_path.len() as u32).to_le_bytes());
+            body.extend_from_slice(rel_path.as_bytes());
+            body.push(0u8); // executable = false
+            body.extend_from_slice(&(data.len() as u64).to_le_bytes());
+            body.extend_from_slice(data);
+            let digest = BlobId::of(&body).0;
+            let mut payload = Vec::with_capacity(OXCP1_HEADER_LEN + body.len());
+            payload.extend_from_slice(OXCP1_MAGIC);
+            payload.extend_from_slice(&0u16.to_le_bytes());
+            payload.extend_from_slice(&1u32.to_le_bytes());
+            payload.extend_from_slice(&digest);
+            payload.extend_from_slice(&body);
+            payload
+        }
+
+        let dst = tempfile::tempdir().unwrap();
+        let cp_dir = dst.path().join(PROCESS_CHECKPOINT_DIR_NAME);
+        prepare_checkpoint_dir(&cp_dir).unwrap();
+
+        // 33 nested parent dirs + file exceeds depth 32.
+        let deep_file = format!(
+            "{}/leaf.txt",
+            (0..33)
+                .map(|i| format!("d{i}"))
+                .collect::<Vec<_>>()
+                .join("/")
+        );
+        let p_file = build_single_entry_payload(ENTRY_KIND_FILE, &deep_file, b"x");
+        let err_file = unpack_checkpoint_payload(&cp_dir, &p_file).unwrap_err();
+        assert!(
+            matches!(err_file, CheckpointError::LimitExceeded(_)),
+            "deep file payload must return LimitExceeded, got {err_file:?}"
+        );
+
+        // 33 nested empty-dir segments exceeds depth 32.
+        let deep_dir = (0..33)
+            .map(|i| format!("e{i}"))
+            .collect::<Vec<_>>()
+            .join("/");
+        let p_dir = build_single_entry_payload(ENTRY_KIND_EMPTY_DIR, &deep_dir, &[]);
+        let err_dir = unpack_checkpoint_payload(&cp_dir, &p_dir).unwrap_err();
+        assert!(
+            matches!(err_dir, CheckpointError::LimitExceeded(_)),
+            "deep empty-dir payload must return LimitExceeded, got {err_dir:?}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bug165_clear_dir_contents_removes_windows_junction_without_touching_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let precious = outside.join("precious.txt");
+        std::fs::write(&precious, b"do-not-delete").unwrap();
+
+        let cp_dir = tmp.path().join(PROCESS_CHECKPOINT_DIR_NAME);
+        prepare_checkpoint_dir(&cp_dir).unwrap();
+        let junc = cp_dir.join("junc_out");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junc)
+            .arg(&outside)
+            .status()
+            .expect("invoke mklink /J");
+        assert!(status.success(), "mklink /J must succeed");
+
+        clear_dir_contents(&cp_dir).expect("clear_dir_contents must remove NTFS junction cleanly");
+        assert!(
+            std::fs::symlink_metadata(&junc).is_err(),
+            "junction entry must be removed from checkpoint_dir"
+        );
+        assert_eq!(
+            std::fs::read(&precious)
+                .expect("target file outside checkpoint_dir must remain intact"),
+            b"do-not-delete"
+        );
     }
 }
