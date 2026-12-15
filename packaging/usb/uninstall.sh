@@ -23,8 +23,32 @@ if [ -z "$ROOT" ]; then
   if [ "$OS" = Darwin ]; then ROOT="$HOME/Library/Application Support/OxideSwarm"
   else ROOT="${XDG_DATA_HOME:-$HOME/.local/share}/oxideswarm"; fi
 fi
+while [ "$ROOT" != "/" ] && [ "${ROOT%/}" != "$ROOT" ]; do
+  ROOT=${ROOT%/}
+done
+case "$ROOT" in
+  ""|"/"|"."|"..")
+    printf 'ERROR: refusing unsafe install root: %s\n' "$ROOT" >&2; exit 1 ;;
+esac
+HOME_NORM=${HOME:-}
+while [ -n "$HOME_NORM" ] && [ "$HOME_NORM" != "/" ] && [ "${HOME_NORM%/}" != "$HOME_NORM" ]; do
+  HOME_NORM=${HOME_NORM%/}
+done
+if [ -n "$HOME_NORM" ] && [ "$ROOT" = "$HOME_NORM" ]; then
+  printf 'ERROR: refusing to remove HOME directory (%s); pass the OxideSwarm install subfolder instead.\n' "$ROOT" >&2
+  exit 1
+fi
+if [ -L "$ROOT" ]; then
+  printf 'ERROR: %s is a symbolic link; not touching it.\n' "$ROOT" >&2; exit 1
+fi
 [ -d "$ROOT" ] || { printf 'Nothing to remove: %s does not exist.\n' "$ROOT"; exit 0; }
+if [ -L "$ROOT/bin" ] || [ -L "$ROOT/bin/oxideswarm" ]; then
+  printf 'ERROR: %s/bin contains a symbolic link; not touching it.\n' "$ROOT" >&2; exit 1
+fi
 [ -f "$ROOT/bin/oxideswarm" ] || { printf 'ERROR: %s does not look like a USB-kit install; not touching it.\n' "$ROOT" >&2; exit 1; }
+if [ -L "$ROOT/home" ] || [ -L "$ROOT/home/node.key" ]; then
+  printf 'ERROR: %s/home contains a symbolic link; not touching it.\n' "$ROOT" >&2; exit 1
+fi
 if [ "$YES" != 1 ]; then
   printf 'Remove the OxideSwarm install in %s? [y/N] ' "$ROOT"
   read -r ans
@@ -49,20 +73,27 @@ else
     rm -f "$XDG_DESKTOP"
   fi
 fi
-if [ -f "$ROOT/run/worker.pid" ]; then
-  PID=$(cat "$ROOT/run/worker.pid" 2>/dev/null || true)
-  # Only a process that runs this install's binary (a PID file can outlive a reboot).
-  case "$(ps -ww -p "$PID" -o command= 2>/dev/null || true)" in
-    *"$ROOT/bin/oxideswarm "*) kill "$PID" 2>/dev/null || true ;;
+if [ ! -L "$ROOT/run" ] && [ ! -L "$ROOT/run/worker.pid" ] && [ -f "$ROOT/run/worker.pid" ]; then
+  PID=$(tr -d ' \t\r\n' < "$ROOT/run/worker.pid" 2>/dev/null || true)
+  case "$PID" in
+    ''|*[!0-9]*|0) PID="" ;;
   esac
-  sleep 1
+  if [ -n "$PID" ]; then
+    # Only a process that runs this install's binary (a PID file can outlive a reboot).
+    case "$(ps -ww -p "$PID" -o command= 2>/dev/null || true)" in
+      *"$ROOT/bin/oxideswarm "*) kill "$PID" 2>/dev/null || true ;;
+    esac
+    sleep 1
+  fi
 fi
 if [ "$KEEP_KEY" = 1 ] && [ -f "$ROOT/home/node.key" ]; then
   rm -f "$ROOT/kit-install.conf" "$ROOT/start-worker.sh"
   rm -rf "${ROOT:?}/bin" "${ROOT:?}/run" "${ROOT:?}/logs" "${ROOT:?}/workspaces"
-  for f in "$ROOT/home/"*; do
-    [ -e "$f" ] || continue
-    [ "$(basename "$f")" = "node.key" ] || rm -rf "$f"
+  for f in "$ROOT/home/"* "$ROOT/home/".*; do
+    base=$(basename "$f")
+    [ "$base" = "." ] || [ "$base" = ".." ] && continue
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    [ "$base" = "node.key" ] || rm -rf "$f"
   done
   printf 'Removed install; kept machine identity key at %s/home/node.key.\n' "$ROOT"
 else
