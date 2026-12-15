@@ -281,30 +281,126 @@ fn client_tls_ca(tls_ca: Option<PathBuf>) -> Option<PathBuf> {
     tls_ca.filter(|p| !p.as_os_str().is_empty())
 }
 
-/// Loads raw bytes for `agent-mesh data` from either `--payload` or `--payload-file` (`-` for stdin).
+/// Loads raw bytes for `agent-mesh data` from either `--payload` or `--payload-file` (`-` for stdin),
+/// enforcing `agent_mesh::DEFAULT_MAX_RECEIVED_BYTES` and rejecting non-regular files without
+/// blocking on Unix FIFOs.
 fn read_data_payload_bytes(
     payload: Option<String>,
     payload_file: Option<&Path>,
 ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+    read_data_payload_bytes_capped(
+        payload,
+        payload_file,
+        agent_mesh::DEFAULT_MAX_RECEIVED_BYTES,
+    )
+}
+
+fn read_data_payload_bytes_capped(
+    payload: Option<String>,
+    payload_file: Option<&Path>,
+    max_bytes: usize,
+) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+    use std::io::Read;
+    let read_limit = (max_bytes as u64).saturating_add(1);
     match (payload, payload_file) {
-        (Some(text), None) => Ok(text.into_bytes()),
+        (Some(text), None) => {
+            if text.len() > max_bytes {
+                return Err(format!(
+                    "data payload ({} bytes) exceeds the maximum transfer size ({max_bytes} bytes)",
+                    text.len()
+                )
+                .into());
+            }
+            Ok(text.into_bytes())
+        }
         (None, Some(path)) => {
             if path == Path::new("-") {
-                use std::io::Read;
                 let mut buf = Vec::new();
                 std::io::stdin()
+                    .take(read_limit)
                     .read_to_end(&mut buf)
                     .map_err(|e| format!("failed to read data payload from stdin: {e}"))?;
+                if buf.len() > max_bytes {
+                    return Err(format!(
+                        "data payload from stdin exceeds the maximum transfer size ({max_bytes} bytes)"
+                    )
+                    .into());
+                }
                 Ok(buf)
             } else {
-                std::fs::read(path).map_err(|e| {
-                    format!("failed to read data payload file '{}': {e}", path.display()).into()
-                })
+                let pre_meta = std::fs::metadata(path).map_err(|e| {
+                    format!(
+                        "failed to inspect data payload file '{}': {e}",
+                        path.display()
+                    )
+                })?;
+                if !pre_meta.is_file() {
+                    return Err(format!(
+                        "data payload file '{}' is not a regular file",
+                        path.display()
+                    )
+                    .into());
+                }
+                let mut opts = std::fs::OpenOptions::new();
+                opts.read(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.custom_flags(libc::O_NONBLOCK);
+                }
+                let file = opts.open(path).map_err(|e| {
+                    format!("failed to read data payload file '{}': {e}", path.display())
+                })?;
+                let meta = file.metadata().map_err(|e| {
+                    format!(
+                        "failed to inspect data payload file '{}': {e}",
+                        path.display()
+                    )
+                })?;
+                if !meta.is_file() {
+                    return Err(format!(
+                        "data payload file '{}' is not a regular file",
+                        path.display()
+                    )
+                    .into());
+                }
+                if meta.len() > max_bytes as u64 {
+                    return Err(format!(
+                        "data payload file '{}' ({} bytes) exceeds the maximum transfer size ({max_bytes} bytes)",
+                        path.display(),
+                        meta.len()
+                    )
+                    .into());
+                }
+                let mut buf =
+                    Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0).min(max_bytes));
+                file.take(read_limit).read_to_end(&mut buf).map_err(|e| {
+                    format!("failed to read data payload file '{}': {e}", path.display())
+                })?;
+                if buf.len() > max_bytes {
+                    return Err(format!(
+                        "data payload file '{}' exceeds the maximum transfer size ({max_bytes} bytes)",
+                        path.display()
+                    )
+                    .into());
+                }
+                Ok(buf)
             }
         }
         (Some(_), Some(_)) => Err("cannot pass both --payload and --payload-file".into()),
         (None, None) => Err("either --payload or --payload-file must be provided".into()),
     }
+}
+
+/// Validates an optional `--token` / `OXIDE_MESH_TOKEN` value for `agent-mesh hub`, failing
+/// closed when explicitly set to an empty or whitespace-only string.
+fn validate_hub_token(token: Option<&str>) -> Result<(), &'static str> {
+    if token.is_some_and(|t| t.trim().is_empty()) {
+        return Err(
+            "--token / OXIDE_MESH_TOKEN is set but empty; an empty token would not protect the hub",
+        );
+    }
+    Ok(())
 }
 
 /// Builds a client for `hub_url`, presenting `token` and `tls_ca` if provided.
@@ -337,15 +433,31 @@ fn grid_master_secret(
     insecure: bool,
     default_secret_file: Option<&Path>,
 ) -> Result<Option<ClusterSecret>, Box<dyn std::error::Error + Send + Sync>> {
-    if let Some(text) = secret.map(str::trim).filter(|s| !s.is_empty()) {
-        let cs =
-            ClusterSecret::from_hex(text).or_else(|_| ClusterSecret::load_file(Path::new(text)))?;
-        return Ok(Some(cs));
+    if let Some(raw) = secret {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(
+                "--secret / OXIDESWARM_SECRET is set but empty; give a valid cluster secret or remove it"
+                    .into(),
+            );
+        }
+        if let Ok(cs) = ClusterSecret::from_hex(trimmed) {
+            return Ok(Some(cs));
+        }
+        // Not hex: treat as a path only if it is a regular file, never echoing the raw value.
+        let path = Path::new(trimmed);
+        if !path.is_file() {
+            return Err(
+                "--secret / OXIDESWARM_SECRET is neither a valid hex cluster secret nor a readable file"
+                    .into(),
+            );
+        }
+        return Ok(Some(ClusterSecret::load_file(path)?));
     }
     if bind_addr.ip().is_loopback() {
         return Ok(None);
     }
-    if let Some(path) = default_secret_file.filter(|p| p.exists()) {
+    if let Some(path) = default_secret_file.filter(|p| p.is_file()) {
         println!(
             "[HUB] Embedded Master Grid uses the cluster secret in {}",
             path.display()
@@ -493,9 +605,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             relay_url,
             max_active_mb,
         } => {
-            if token.as_deref() == Some("") {
-                return Err("--token / OXIDE_MESH_TOKEN is set but empty; an empty token would not protect the hub".into());
-            }
+            validate_hub_token(token.as_deref())?;
             if token.as_deref().is_some_and(|t| t.len() < 16) {
                 eprintln!("[HUB] WARNING: the hub token is shorter than 16 characters; use a long random one (e.g. `openssl rand -hex 24`).");
             }
@@ -1273,5 +1383,87 @@ mod tests {
         assert!(
             resolve_remote_master_secret(None, Some(Path::new("")), Some(&default_path)).is_err()
         );
+    }
+
+    #[test]
+    fn bug94_grid_master_secret_redacts_mistyped_value_and_fails_closed_on_empty() {
+        let mistyped = "deadbeef00112233445566778899aabbccddeeff-mistyped";
+        let err = grid_master_secret(Some(mistyped), addr("0.0.0.0:8089"), true, None)
+            .expect_err("mistyped secret must fail");
+        assert!(
+            !err.to_string().contains(mistyped),
+            "mistyped secret value must never be echoed in error output: {err}"
+        );
+
+        let empty_err = grid_master_secret(Some(""), addr("127.0.0.1:8089"), false, None)
+            .expect_err(
+                "explicit empty --secret must fail closed instead of silently disabling auth",
+            );
+        assert!(empty_err.to_string().contains("empty"), "{empty_err}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let dir_as_default = dir.path().join("not-a-file-dir");
+        std::fs::create_dir(&dir_as_default).unwrap();
+        assert!(
+            grid_master_secret(None, addr("0.0.0.0:8089"), true, Some(&dir_as_default))
+                .expect("directory at default secret path should not fail --insecure")
+                .is_none()
+        );
+
+        assert!(validate_hub_token(Some("")).is_err());
+        assert!(validate_hub_token(Some("   \t\n")).is_err());
+        assert!(validate_hub_token(Some("valid-token-value")).is_ok());
+        assert!(validate_hub_token(None).is_ok());
+    }
+
+    #[test]
+    fn bug94_read_data_payload_bytes_enforces_size_limit_and_regular_files() {
+        let oversized = "x".repeat(agent_mesh::DEFAULT_MAX_RECEIVED_BYTES + 1);
+        let err = match read_data_payload_bytes(Some(oversized), None) {
+            Ok(v) => panic!(
+                "payload exceeding DEFAULT_MAX_RECEIVED_BYTES must be rejected (got {} bytes)",
+                v.len()
+            ),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("maximum"), "{err}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let dir_err = match read_data_payload_bytes(None, Some(dir.path())) {
+            Ok(v) => panic!(
+                "directory payload path must be refused (got {} bytes)",
+                v.len()
+            ),
+            Err(e) => e,
+        };
+        assert!(dir_err.to_string().contains("regular file"), "{dir_err}");
+
+        let over_file = dir.path().join("over.bin");
+        std::fs::write(&over_file, [0xABu8; 65]).unwrap();
+        let over_err = match read_data_payload_bytes_capped(None, Some(&over_file), 64) {
+            Ok(v) => panic!("oversized file must be rejected (got {} bytes)", v.len()),
+            Err(e) => e,
+        };
+        assert!(over_err.to_string().contains("maximum"), "{over_err}");
+        let exact = read_data_payload_bytes_capped(None, Some(&over_file), 65).unwrap();
+        assert_eq!(exact.len(), 65);
+
+        #[cfg(unix)]
+        {
+            let fifo = dir.path().join("pipe.bin");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("mkfifo");
+            assert!(status.success());
+            let fifo_err = match read_data_payload_bytes_capped(None, Some(&fifo), 64) {
+                Ok(v) => panic!(
+                    "FIFO must be refused without blocking (got {} bytes)",
+                    v.len()
+                ),
+                Err(e) => e,
+            };
+            assert!(fifo_err.to_string().contains("regular file"), "{fifo_err}");
+        }
     }
 }

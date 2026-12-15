@@ -1505,4 +1505,174 @@ mod tests {
             assert!(matches!(err, CheckpointError::UnsafeEntry(_)), "{err:?}");
         }
     }
+
+    fn build_signed_oxcp1(flags: u16, entry_count: u32, body: &[u8]) -> Vec<u8> {
+        let digest = BlobId::of(body).0;
+        let mut payload = Vec::with_capacity(OXCP1_HEADER_LEN + body.len());
+        payload.extend_from_slice(OXCP1_MAGIC);
+        payload.extend_from_slice(&flags.to_le_bytes());
+        payload.extend_from_slice(&entry_count.to_le_bytes());
+        payload.extend_from_slice(&digest);
+        payload.extend_from_slice(body);
+        payload
+    }
+
+    fn push_oxcp1_entry(body: &mut Vec<u8>, kind: u8, path: &[u8], exec: u8, data: &[u8]) {
+        body.push(kind);
+        body.extend_from_slice(&(path.len() as u32).to_le_bytes());
+        body.extend_from_slice(path);
+        body.push(exec);
+        body.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        body.extend_from_slice(data);
+    }
+
+    #[test]
+    fn unpack_rejects_bad_flags_limits_entry_framing_and_trailing_bytes_with_valid_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let cp_dir = dir.path().join(PROCESS_CHECKPOINT_DIR_NAME);
+        prepare_checkpoint_dir(&cp_dir).unwrap();
+        std::fs::write(cp_dir.join("sentinel.txt"), b"keep").unwrap();
+
+        // 1. Oversized payload rejected before reading body.
+        let mut oversized = vec![0u8; MAX_PROCESS_CHECKPOINT_BYTES + 1];
+        oversized[..OXCP1_MAGIC.len()].copy_from_slice(OXCP1_MAGIC);
+        assert!(matches!(
+            unpack_checkpoint_payload(&cp_dir, &oversized),
+            Err(CheckpointError::LimitExceeded(_))
+        ));
+        drop(oversized);
+
+        // 2. Non-zero header flags rejected.
+        let bad_flags = build_signed_oxcp1(1, 0, &[]);
+        assert!(matches!(
+            unpack_checkpoint_payload(&cp_dir, &bad_flags),
+            Err(CheckpointError::CorruptPayload(ref m)) if m.contains("unsupported OXCP1 flags")
+        ));
+
+        // 3. Entry count above MAX_PROCESS_CHECKPOINT_FILES rejected.
+        let too_many = build_signed_oxcp1(0, (MAX_PROCESS_CHECKPOINT_FILES as u32) + 1, &[]);
+        assert!(matches!(
+            unpack_checkpoint_payload(&cp_dir, &too_many),
+            Err(CheckpointError::LimitExceeded(_))
+        ));
+
+        // 4. Truncated entry stream (entry_count=1, empty body).
+        let trunc_stream = build_signed_oxcp1(0, 1, &[]);
+        assert!(matches!(
+            unpack_checkpoint_payload(&cp_dir, &trunc_stream),
+            Err(CheckpointError::CorruptPayload(ref m)) if m.contains("truncated OXCP1 entry stream")
+        ));
+
+        // 5. Unknown entry kind.
+        let bad_kind = build_signed_oxcp1(0, 1, &[99]);
+        assert!(matches!(
+            unpack_checkpoint_payload(&cp_dir, &bad_kind),
+            Err(CheckpointError::CorruptPayload(ref m)) if m.contains("unknown OXCP1 entry kind")
+        ));
+
+        // 6. Zero-length and out-of-bounds path length.
+        let mut zero_path = vec![ENTRY_KIND_FILE];
+        zero_path.extend_from_slice(&0u32.to_le_bytes());
+        assert!(matches!(
+            unpack_checkpoint_payload(&cp_dir, &build_signed_oxcp1(0, 1, &zero_path)),
+            Err(CheckpointError::CorruptPayload(ref m)) if m.contains("invalid OXCP1 entry path length")
+        ));
+
+        let mut huge_path = vec![ENTRY_KIND_FILE];
+        huge_path
+            .extend_from_slice(&((MAX_PROCESS_CHECKPOINT_PATH_BYTES as u32) + 1).to_le_bytes());
+        assert!(matches!(
+            unpack_checkpoint_payload(&cp_dir, &build_signed_oxcp1(0, 1, &huge_path)),
+            Err(CheckpointError::CorruptPayload(ref m)) if m.contains("invalid OXCP1 entry path length")
+        ));
+
+        // 7. Invalid UTF-8 entry path.
+        let mut bad_utf8 = Vec::new();
+        push_oxcp1_entry(&mut bad_utf8, ENTRY_KIND_FILE, &[0xFF, 0xFE], 0, b"");
+        assert!(matches!(
+            unpack_checkpoint_payload(&cp_dir, &build_signed_oxcp1(0, 1, &bad_utf8)),
+            Err(CheckpointError::CorruptPayload(ref m)) if m.contains("not valid UTF-8")
+        ));
+
+        // 8. Invalid executable byte (>1 on file, or 1 on empty dir).
+        let mut bad_exec_file = Vec::new();
+        push_oxcp1_entry(&mut bad_exec_file, ENTRY_KIND_FILE, b"a.bin", 2, b"x");
+        assert!(matches!(
+            unpack_checkpoint_payload(&cp_dir, &build_signed_oxcp1(0, 1, &bad_exec_file)),
+            Err(CheckpointError::CorruptPayload(ref m)) if m.contains("invalid OXCP1 executable byte")
+        ));
+
+        let mut bad_exec_dir = Vec::new();
+        push_oxcp1_entry(&mut bad_exec_dir, ENTRY_KIND_EMPTY_DIR, b"d", 1, b"");
+        assert!(matches!(
+            unpack_checkpoint_payload(&cp_dir, &build_signed_oxcp1(0, 1, &bad_exec_dir)),
+            Err(CheckpointError::CorruptPayload(ref m)) if m.contains("invalid OXCP1 executable byte")
+        ));
+
+        // 9. Empty directory entry carrying non-zero payload bytes.
+        let mut dir_with_data = Vec::new();
+        push_oxcp1_entry(&mut dir_with_data, ENTRY_KIND_EMPTY_DIR, b"d", 0, b"nope");
+        assert!(matches!(
+            unpack_checkpoint_payload(&cp_dir, &build_signed_oxcp1(0, 1, &dir_with_data)),
+            Err(CheckpointError::CorruptPayload(ref m)) if m.contains("empty directory entry cannot carry payload")
+        ));
+
+        // 10. Entry data_len exceeding remaining payload.
+        let mut trunc_data = vec![ENTRY_KIND_FILE];
+        trunc_data.extend_from_slice(&5u32.to_le_bytes());
+        trunc_data.extend_from_slice(b"a.txt");
+        trunc_data.push(0);
+        trunc_data.extend_from_slice(&100u64.to_le_bytes());
+        trunc_data.extend_from_slice(b"short");
+        assert!(matches!(
+            unpack_checkpoint_payload(&cp_dir, &build_signed_oxcp1(0, 1, &trunc_data)),
+            Err(CheckpointError::CorruptPayload(ref m)) if m.contains("exceeds remaining payload")
+        ));
+
+        // 11. Trailing bytes after valid entry stream WITH matching BLAKE3 digest.
+        let mut trailing_body = Vec::new();
+        push_oxcp1_entry(&mut trailing_body, ENTRY_KIND_FILE, b"ok.txt", 0, b"hi");
+        trailing_body.extend_from_slice(b"EXTRA");
+        assert!(matches!(
+            unpack_checkpoint_payload(&cp_dir, &build_signed_oxcp1(0, 1, &trailing_body)),
+            Err(CheckpointError::CorruptPayload(ref m)) if m.contains("trailing 5 bytes")
+        ));
+
+        // None of the rejected payloads may disturb the existing checkpoint directory.
+        assert_eq!(std::fs::read(cp_dir.join("sentinel.txt")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn unpack_rejects_case_folded_duplicates_and_file_dir_collisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let cp_dir = dir.path().join(PROCESS_CHECKPOINT_DIR_NAME);
+        prepare_checkpoint_dir(&cp_dir).unwrap();
+        std::fs::write(cp_dir.join("sentinel.txt"), b"keep").unwrap();
+
+        // Case-folded duplicate file paths.
+        let mut dup_body = Vec::new();
+        push_oxcp1_entry(&mut dup_body, ENTRY_KIND_FILE, b"State.json", 0, b"1");
+        push_oxcp1_entry(&mut dup_body, ENTRY_KIND_FILE, b"state.json", 0, b"2");
+        assert!(matches!(
+            unpack_checkpoint_payload(&cp_dir, &build_signed_oxcp1(0, 2, &dup_body)),
+            Err(CheckpointError::UnsafeEntry(_))
+        ));
+
+        // File-vs-parent-directory collision across case folding (`foo` file + `FOO/bar.txt`).
+        let mut collide_body = Vec::new();
+        push_oxcp1_entry(&mut collide_body, ENTRY_KIND_FILE, b"foo", 0, b"file");
+        push_oxcp1_entry(
+            &mut collide_body,
+            ENTRY_KIND_FILE,
+            b"FOO/bar.txt",
+            0,
+            b"child",
+        );
+        assert!(matches!(
+            unpack_checkpoint_payload(&cp_dir, &build_signed_oxcp1(0, 2, &collide_body)),
+            Err(CheckpointError::UnsafeEntry(ref m)) if m.contains("collides as both file and directory")
+        ));
+
+        assert_eq!(std::fs::read(cp_dir.join("sentinel.txt")).unwrap(), b"keep");
+    }
 }

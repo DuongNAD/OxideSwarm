@@ -16,7 +16,7 @@
 //!   falling back cleanly to [`RestartAction::ManualHint`] without failing the completed swap.
 
 use std::fs::{self, OpenOptions};
-use std::io;
+use std::io::{self, Read};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -251,7 +251,7 @@ fn validate_swap_paths(current_exe: &Path) -> Result<&Path, UpdateError> {
         raw_parent
     };
     ensure_not_reparse(parent, "executable directory")?;
-    let parent_meta = fs::symlink_metadata(parent).map_err(|e| {
+    let parent_meta = symlink_metadata_no_trailing_sep(parent).map_err(|e| {
         UpdateError::General(format!(
             "failed inspecting executable directory '{}': {e}",
             parent.display()
@@ -266,12 +266,41 @@ fn validate_swap_paths(current_exe: &Path) -> Result<&Path, UpdateError> {
     Ok(parent)
 }
 
+fn strip_trailing_seps_and_curdir(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        out.push(comp.as_os_str());
+    }
+    if out.as_os_str().is_empty() {
+        path.to_path_buf()
+    } else {
+        out
+    }
+}
+
+fn symlink_metadata_no_trailing_sep(path: &Path) -> io::Result<fs::Metadata> {
+    let trimmed = strip_trailing_seps_and_curdir(path);
+    fs::symlink_metadata(&trimmed)
+}
+
+fn is_real_dir(path: &Path) -> bool {
+    symlink_metadata_no_trailing_sep(path)
+        .map(|meta| !is_reparse_or_symlink(&meta) && meta.file_type().is_dir())
+        .unwrap_or(false)
+}
+
+fn is_real_file(path: &Path) -> bool {
+    symlink_metadata_no_trailing_sep(path)
+        .map(|meta| !is_reparse_or_symlink(&meta) && meta.file_type().is_file())
+        .unwrap_or(false)
+}
+
 fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
 }
 
 fn ensure_not_reparse(path: &Path, label: &str) -> Result<(), UpdateError> {
-    match fs::symlink_metadata(path) {
+    match symlink_metadata_no_trailing_sep(path) {
         Ok(meta) if is_reparse_or_symlink(&meta) => Err(UpdateError::Verify(format!(
             "refusing to update through symlink or reparse point {label} '{}'",
             path.display()
@@ -286,7 +315,7 @@ fn ensure_not_reparse(path: &Path, label: &str) -> Result<(), UpdateError> {
 }
 
 fn ensure_not_reparse_or_dir(path: &Path, label: &str) -> Result<(), UpdateError> {
-    match fs::symlink_metadata(path) {
+    match symlink_metadata_no_trailing_sep(path) {
         Ok(meta) if is_reparse_or_symlink(&meta) => Err(UpdateError::Verify(format!(
             "refusing to update through symlink or reparse point {label} '{}'",
             path.display()
@@ -305,7 +334,7 @@ fn ensure_not_reparse_or_dir(path: &Path, label: &str) -> Result<(), UpdateError
 }
 
 fn ensure_regular_file(path: &Path, label: &str) -> Result<(), UpdateError> {
-    let meta = fs::symlink_metadata(path).map_err(|e| {
+    let meta = symlink_metadata_no_trailing_sep(path).map_err(|e| {
         UpdateError::General(format!(
             "failed inspecting {label} '{}': {e}",
             path.display()
@@ -370,6 +399,7 @@ fn write_sibling_temp(parent: &Path, tag: &str, src: &Path) -> Result<PathBuf, U
     let mut writer = OpenOptions::new()
         .write(true)
         .create_new(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(&tmp_path)
         .map_err(|e| {
             UpdateError::General(format!(
@@ -392,7 +422,7 @@ fn write_sibling_temp(parent: &Path, tag: &str, src: &Path) -> Result<PathBuf, U
 }
 
 fn clear_existing_backup(parent: &Path, prev_path: &Path) -> Result<Option<PathBuf>, UpdateError> {
-    match fs::symlink_metadata(prev_path) {
+    match symlink_metadata_no_trailing_sep(prev_path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => {
             return Err(UpdateError::General(format!(
@@ -447,7 +477,7 @@ fn cleanup_stale_displaced(parent: &Path) {
             continue;
         }
         let path = entry.path();
-        if let Ok(meta) = fs::symlink_metadata(&path) {
+        if let Ok(meta) = symlink_metadata_no_trailing_sep(&path) {
             if !is_reparse_or_symlink(&meta) && meta.file_type().is_file() {
                 let _ = fs::remove_file(&path);
             }
@@ -737,48 +767,50 @@ fn maybe_restart_with_backend<B: WindowsRestartBackend>(
     // 2. Check `windows/oxctl.ps1` tracked PID files under `<state_dir>\run\{master,worker}.pid`.
     if let Some(state_dir) = backend.state_dir() {
         let run_dir = state_dir.join("run");
-        let master_proc = read_live_tracked_role(&run_dir, "master", backend);
-        let worker_proc = read_live_tracked_role(&run_dir, "worker", backend);
-        let oxctl_path = find_oxctl_script(current_exe);
-        let (cluster_port, dashboard_port) = backend.oxctl_ports();
+        if is_real_dir(&state_dir) && is_real_dir(&run_dir) {
+            let master_proc = read_live_tracked_role(&run_dir, "master", backend);
+            let worker_proc = read_live_tracked_role(&run_dir, "worker", backend);
+            let oxctl_path = find_oxctl_script(current_exe);
+            let (cluster_port, dashboard_port) = backend.oxctl_ports();
 
-        let target = if let Some(master_info) = master_proc {
-            Some(("master", master_info, worker_proc))
-        } else {
-            worker_proc.map(|worker_info| ("worker", worker_info, None))
-        };
+            let target = if let Some(master_info) = master_proc {
+                Some(("master", master_info, worker_proc))
+            } else {
+                worker_proc.map(|worker_info| ("worker", worker_info, None))
+            };
 
-        if let Some((role, info, colocated_worker)) = target {
-            if let Some(oxctl) = oxctl_path {
-                if let Some(start_args) = parse_oxctl_restart_args(
-                    role,
-                    &info.args,
-                    colocated_worker.as_ref().map(|w| w.args.as_slice()),
-                    &cluster_port,
-                    &dashboard_port,
-                ) {
-                    let stop_args = vec!["stop".to_string(), role.to_string()];
-                    if backend.run_oxctl(&oxctl, current_exe, &stop_args).is_ok()
-                        && backend.run_oxctl(&oxctl, current_exe, &start_args).is_ok()
-                    {
-                        return RestartAction::ServiceRestarted {
-                            service: format!("oxctl.ps1 ({role})"),
-                        };
+            if let Some((role, info, colocated_worker)) = target {
+                if let Some(oxctl) = oxctl_path {
+                    if let Some(start_args) = parse_oxctl_restart_args(
+                        role,
+                        &info.args,
+                        colocated_worker.as_ref().map(|w| w.args.as_slice()),
+                        &cluster_port,
+                        &dashboard_port,
+                    ) {
+                        let stop_args = vec!["stop".to_string(), role.to_string()];
+                        if backend.run_oxctl(&oxctl, current_exe, &stop_args).is_ok()
+                            && backend.run_oxctl(&oxctl, current_exe, &start_args).is_ok()
+                        {
+                            return RestartAction::ServiceRestarted {
+                                service: format!("oxctl.ps1 ({role})"),
+                            };
+                        }
                     }
+                    return RestartAction::ManualHint {
+                        command: format!(
+                            "Restart your tracked {role} via `{}` (stop {role}, then start {role} with your original options).",
+                            oxctl.display()
+                        ),
+                    };
                 }
                 return RestartAction::ManualHint {
                     command: format!(
-                        "Restart your tracked {role} via `{}` (stop {role}, then start {role} with your original options).",
-                        oxctl.display()
+                        "Restart the running `{role}` process tracked under '{}' to pick up the updated binary.",
+                        run_dir.display()
                     ),
                 };
             }
-            return RestartAction::ManualHint {
-                command: format!(
-                    "Restart the running `{role}` process tracked under '{}' to pick up the updated binary.",
-                    run_dir.display()
-                ),
-            };
         }
     }
 
@@ -792,15 +824,30 @@ fn read_live_tracked_role<B: WindowsRestartBackend>(
     role: &str,
     backend: &B,
 ) -> Option<TrackedProcessInfo> {
+    if !is_real_dir(run_dir) {
+        return None;
+    }
     let pid_path = run_dir.join(format!("{role}.pid"));
-    let meta = fs::symlink_metadata(&pid_path).ok()?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&pid_path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
     if is_reparse_or_symlink(&meta)
         || !meta.file_type().is_file()
         || meta.len() > MAX_PID_FILE_BYTES
     {
         return None;
     }
-    let content = fs::read_to_string(&pid_path).ok()?;
+    let mut buf = Vec::new();
+    file.take(MAX_PID_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > MAX_PID_FILE_BYTES {
+        return None;
+    }
+    let content = String::from_utf8(buf).ok()?;
     let pid: u32 = content.lines().next()?.trim().parse().ok()?;
     if pid == 0 || pid == std::process::id() {
         return None;
@@ -822,21 +869,32 @@ fn is_oxideswarm_image(image_name: &str) -> bool {
 
 fn find_oxctl_script(current_exe: &Path) -> Option<PathBuf> {
     let parent = current_exe.parent()?;
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    if !is_real_dir(parent) {
+        return None;
+    }
     let mut candidates = vec![parent.join("oxctl.ps1")];
     if let Some(p1) = parent.parent() {
-        candidates.push(p1.join("windows").join("oxctl.ps1"));
-        if let Some(p2) = p1.parent() {
-            candidates.push(p2.join("windows").join("oxctl.ps1"));
-        }
-    }
-    for cand in candidates {
-        if let Ok(meta) = fs::symlink_metadata(&cand) {
-            if !is_reparse_or_symlink(&meta) && meta.file_type().is_file() {
-                return Some(cand);
+        if is_real_dir(p1) {
+            let p1_win = p1.join("windows");
+            if is_real_dir(&p1_win) {
+                candidates.push(p1_win.join("oxctl.ps1"));
+            }
+            if let Some(p2) = p1.parent() {
+                if is_real_dir(p2) {
+                    let p2_win = p2.join("windows");
+                    if is_real_dir(&p2_win) {
+                        candidates.push(p2_win.join("oxctl.ps1"));
+                    }
+                }
             }
         }
     }
-    None
+    candidates.into_iter().find(|cand| is_real_file(cand))
 }
 
 fn is_safe_oxctl_param_value(val: &str) -> bool {
@@ -2237,6 +2295,180 @@ mod tests {
                     "co-w1".to_string(),
                 ],
             ]
+        );
+    }
+
+    #[test]
+    fn bug81_find_oxctl_script_refuses_junction_intermediate_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let decoy_win = dir.path().join("decoy-windows");
+        fs::create_dir_all(&decoy_win).unwrap();
+        fs::write(decoy_win.join("oxctl.ps1"), "# untrusted oxctl").unwrap();
+
+        let root = dir.path().join("repo");
+        let target_dir = root.join("target");
+        let release_dir = target_dir.join("release");
+        fs::create_dir_all(&release_dir).unwrap();
+        let exe = release_dir.join("oxideswarm.exe");
+        fs::write(&exe, b"exe").unwrap();
+
+        // 1. Junction at `../windows` must be refused instead of resolving `../windows/oxctl.ps1`.
+        let p1_win_junc = target_dir.join("windows");
+        create_test_junction(&p1_win_junc, &decoy_win);
+        let found_p1 = find_oxctl_script(&exe);
+        let _ = fs::remove_dir(&p1_win_junc);
+        assert_eq!(
+            found_p1, None,
+            "junctioned ../windows directory must not be traversed for oxctl.ps1"
+        );
+
+        // 2. Junction at `../../windows` must also be refused.
+        let p2_win_junc = root.join("windows");
+        create_test_junction(&p2_win_junc, &decoy_win);
+        let found_p2 = find_oxctl_script(&exe);
+        let _ = fs::remove_dir(&p2_win_junc);
+        assert_eq!(
+            found_p2, None,
+            "junctioned ../../windows directory must not be traversed for oxctl.ps1"
+        );
+
+        // 3. Junction at `current_exe.parent()` must refuse sibling `oxctl.ps1`.
+        let real_bin = dir.path().join("real-bin");
+        fs::create_dir_all(&real_bin).unwrap();
+        fs::write(real_bin.join("oxideswarm.exe"), b"exe").unwrap();
+        fs::write(real_bin.join("oxctl.ps1"), "# sibling oxctl").unwrap();
+        let junc_bin = dir.path().join("junc-bin");
+        create_test_junction(&junc_bin, &real_bin);
+        let found_parent = find_oxctl_script(&junc_bin.join("oxideswarm.exe"));
+        let _ = fs::remove_dir(&junc_bin);
+        assert_eq!(
+            found_parent, None,
+            "junctioned parent directory must not be traversed for oxctl.ps1"
+        );
+    }
+
+    #[test]
+    fn bug81_read_live_tracked_role_and_restart_refuse_junction_state_and_run_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("oxideswarm.exe");
+        fs::write(&exe, b"exe").unwrap();
+        fs::write(dir.path().join("oxctl.ps1"), "# dummy").unwrap();
+
+        let mut procs = HashMap::new();
+        procs.insert(
+            7777,
+            TrackedProcessInfo {
+                image_name: "oxideswarm.exe".into(),
+                args: vec![
+                    exe.to_string_lossy().into_owned(),
+                    "worker".into(),
+                    "--master".into(),
+                    "127.0.0.1:8088".into(),
+                ],
+            },
+        );
+
+        // 1. Junction at `<state_dir>\run` must be refused by `read_live_tracked_role`.
+        let decoy_run = dir.path().join("decoy-run");
+        fs::create_dir_all(&decoy_run).unwrap();
+        fs::write(decoy_run.join("worker.pid"), "7777\n").unwrap();
+        let state_real = dir.path().join("state-real");
+        fs::create_dir_all(&state_real).unwrap();
+        let run_junc = state_real.join("run");
+        create_test_junction(&run_junc, &decoy_run);
+        let backend_run_junc = MockRestartBackend {
+            service_state: ScServiceState::NotInstalled,
+            state_dir: Some(state_real),
+            processes: procs.clone(),
+            ..Default::default()
+        };
+        let role_via_junc = read_live_tracked_role(&run_junc, "worker", &backend_run_junc);
+        let restart_run_junc = maybe_restart_with_backend(&exe, false, &backend_run_junc);
+        let _ = fs::remove_dir(&run_junc);
+        assert_eq!(
+            role_via_junc, None,
+            "junctioned run directory must not be traversed when reading worker.pid"
+        );
+        assert!(
+            backend_run_junc.oxctl_calls.borrow().is_empty(),
+            "junctioned run directory must not trigger oxctl restart"
+        );
+        assert!(matches!(restart_run_junc, RestartAction::ManualHint { .. }));
+
+        // 2. Junction at `<state_dir>` itself must also refuse tracked-process restart.
+        let decoy_state = dir.path().join("decoy-state");
+        let decoy_state_run = decoy_state.join("run");
+        fs::create_dir_all(&decoy_state_run).unwrap();
+        fs::write(decoy_state_run.join("worker.pid"), "7777\n").unwrap();
+        let state_junc = dir.path().join("state-junc");
+        create_test_junction(&state_junc, &decoy_state);
+        let backend_state_junc = MockRestartBackend {
+            service_state: ScServiceState::NotInstalled,
+            state_dir: Some(state_junc.clone()),
+            processes: procs,
+            ..Default::default()
+        };
+        let restart_state_junc = maybe_restart_with_backend(&exe, false, &backend_state_junc);
+        let _ = fs::remove_dir(&state_junc);
+        assert!(
+            backend_state_junc.oxctl_calls.borrow().is_empty(),
+            "junctioned state directory must not trigger oxctl restart"
+        );
+        assert!(matches!(
+            restart_state_junc,
+            RestartAction::ManualHint { .. }
+        ));
+    }
+
+    #[test]
+    fn bug81_trailing_sep_and_curdir_on_junction_fail_closed_with_exit_21() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir.path().join("oxideswarm.exe");
+        fs::write(&current, b"v0.4.8").unwrap();
+        let target = dir.path().join("real-target");
+        fs::create_dir(&target).unwrap();
+        let staged_junc = dir.path().join("staged-junc");
+        create_test_junction(&staged_junc, &target);
+
+        let trailing_backslash = PathBuf::from(format!("{}\\", staged_junc.display()));
+        let trailing_dot = staged_junc.join(".");
+        let backend = MockRestartBackend::default();
+
+        let res_no_reparse_slash = ensure_not_reparse(&trailing_backslash, "junction");
+        let res_no_reparse_dot = ensure_not_reparse(&trailing_dot, "junction");
+        let res_apply_slash = apply_binary_swap_with_hooks(
+            &current,
+            &trailing_backslash,
+            true,
+            |s, d| fs::rename(s, d),
+            &backend,
+        );
+        let res_apply_dot = apply_binary_swap_with_hooks(
+            &current,
+            &trailing_dot,
+            true,
+            |s, d| fs::rename(s, d),
+            &backend,
+        );
+        let _ = fs::remove_dir(&staged_junc);
+
+        assert!(
+            matches!(res_no_reparse_slash, Err(UpdateError::Verify(_))),
+            "trailing backslash on junction must fail closed with Verify, got {res_no_reparse_slash:?}"
+        );
+        assert!(
+            matches!(res_no_reparse_dot, Err(UpdateError::Verify(_))),
+            "trailing CurDir on junction must fail closed with Verify, got {res_no_reparse_dot:?}"
+        );
+        assert_eq!(
+            res_apply_slash.unwrap_err().exit_code(),
+            UPDATE_VERIFY_ERROR_EXIT_CODE,
+            "trailing backslash on staged junction must fail with exit 21"
+        );
+        assert_eq!(
+            res_apply_dot.unwrap_err().exit_code(),
+            UPDATE_VERIFY_ERROR_EXIT_CODE,
+            "trailing CurDir on staged junction must fail with exit 21"
         );
     }
 }
