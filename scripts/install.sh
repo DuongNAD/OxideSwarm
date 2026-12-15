@@ -128,12 +128,28 @@ case "${OS_NAME}:${ARCH_NAME}" in
     ;;
 esac
 
+validate_download_base() {
+  _base="$1"
+  case "${_base}" in
+    ''|*[[:space:]]*) return 1 ;;
+    https://?*) return 0 ;;
+    'http://127.0.0.1'|'http://127.0.0.1/'*|'http://127.0.0.1:'*) return 0 ;;
+    'http://localhost'|'http://localhost/'*|'http://localhost:'*) return 0 ;;
+    'http://[::1]'|'http://[::1]/'*|'http://[::1]:'*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 DOWNLOAD_BASE="${OXIDESWARM_DOWNLOAD_BASE:-${DEFAULT_DOWNLOAD_BASE}}"
 while [ "${DOWNLOAD_BASE%/}" != "${DOWNLOAD_BASE}" ]; do
   DOWNLOAD_BASE="${DOWNLOAD_BASE%/}"
 done
 if [ -z "${DOWNLOAD_BASE}" ]; then
   printf 'error: OXIDESWARM_DOWNLOAD_BASE must not be empty\n' >&2
+  exit 2
+fi
+if ! validate_download_base "${DOWNLOAD_BASE}"; then
+  printf 'error: OXIDESWARM_DOWNLOAD_BASE must use https:// (or loopback http:// for local tests): %s\n' "${DOWNLOAD_BASE}" >&2
   exit 2
 fi
 
@@ -175,7 +191,10 @@ download_file() {
   _url="$1"
   _dest="$2"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL "${_url}" -o "${_dest}"
+    case "${_url}" in
+      https://*) curl --proto '=https' --tlsv1.2 -fsSL "${_url}" -o "${_dest}" ;;
+      *) curl --proto '=http' -fsSL "${_url}" -o "${_dest}" ;;
+    esac
   elif command -v wget >/dev/null 2>&1; then
     wget -qO "${_dest}" "${_url}"
   else
@@ -215,7 +234,7 @@ EXPECTED_SHA=$(awk -v fname="${ARCHIVE}" '
     idx = index(line, " ")
     if (idx == 0) idx = index(line, "\t")
     if (idx == 65) {
-      h = substr(line, 1, 64)
+      h = tolower(substr(line, 1, 64))
       rest = substr(line, 66)
       while (substr(rest, 1, 1) == " " || substr(rest, 1, 1) == "\t") {
         rest = substr(rest, 2)
@@ -223,12 +242,18 @@ EXPECTED_SHA=$(awk -v fname="${ARCHIVE}" '
       if (substr(rest, 1, 1) == "*") rest = substr(rest, 2)
       if (substr(rest, 1, 2) == "./") rest = substr(rest, 3)
       if (rest == fname) {
-        print tolower(h)
-        exit
+        if (length(h) != 64 || h ~ /[^0-9a-f]/) exit 2
+        if (seen && h != prev) exit 3
+        prev = h
+        seen = 1
       }
     }
   }
-' "${SUMS_PATH}" | grep -E '^[0-9a-f]{64}$' || true)
+  END { if (seen) print prev }
+' "${SUMS_PATH}") || {
+  printf 'error: malformed or conflicting SHA256SUMS entries for %s\n' "${ARCHIVE}" >&2
+  exit 1
+}
 
 if [ -z "${EXPECTED_SHA}" ]; then
   printf 'error: %s entry not found in SHA256SUMS\n' "${ARCHIVE}" >&2
@@ -267,6 +292,35 @@ else
   printf 'Note: gh CLI not found; skipping provenance attestation check (SHA-256 verified).\n'
 fi
 
+# Inspect tar entries before extraction to reject symlinks, hardlinks, devices, absolute paths, and '..' traversal.
+_tar_verbose=$(tar -tvzf "${ARCHIVE_PATH}") || {
+  printf 'error: failed to inspect archive %s\n' "${ARCHIVE}" >&2
+  exit 1
+}
+if [ -z "${_tar_verbose}" ] || ! printf '%s\n' "${_tar_verbose}" | awk '
+  {
+    t = substr($1, 1, 1)
+    if (t != "-" && t != "d") exit 2
+  }
+'; then
+  printf 'error: refusing unsafe non-regular entry in archive %s\n' "${ARCHIVE}" >&2
+  exit 1
+fi
+_tar_names=$(tar -tzf "${ARCHIVE_PATH}") || {
+  printf 'error: failed to list archive %s\n' "${ARCHIVE}" >&2
+  exit 1
+}
+if [ -z "${_tar_names}" ] || ! printf '%s\n' "${_tar_names}" | awk '
+  {
+    p = $0
+    sub(/\r$/, "", p)
+    if (p ~ /^\// || p ~ /\\/ || p == ".." || p ~ /^\.\.\// || p ~ /\/\.\.\// || p ~ /\/\.\.$/) exit 3
+  }
+'; then
+  printf 'error: refusing unsafe archive entry path in %s\n' "${ARCHIVE}" >&2
+  exit 1
+fi
+
 mkdir -p "${UNPACK_DIR}"
 tar -xzf "${ARCHIVE_PATH}" -C "${UNPACK_DIR}"
 
@@ -293,7 +347,11 @@ fi
 
 mkdir -p "${TARGET_DIR}"
 for bin in oxideswarm rusty-grid ox-mode; do
-  _tmp_bin="${TARGET_DIR}/.${bin}.tmp.$$"
+  if [ -L "${TARGET_DIR}/${bin}" ] || [ -d "${TARGET_DIR}/${bin}" ]; then
+    printf 'error: refusing to overwrite non-regular destination path %s/%s\n' "${TARGET_DIR}" "${bin}" >&2
+    exit 1
+  fi
+  _tmp_bin=$(mktemp "${TARGET_DIR}/.${bin}.tmp.XXXXXX")
   cp "${SRC_DIR}/${bin}" "${_tmp_bin}"
   chmod 0755 "${_tmp_bin}"
   mv -f "${_tmp_bin}" "${TARGET_DIR}/${bin}"
