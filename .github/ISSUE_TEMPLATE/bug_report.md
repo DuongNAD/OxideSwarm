@@ -6,7 +6,7 @@ labels: ["bug"]
 assignees: []
 ---
 
-> **Security & privacy notice:** Do **not** report security vulnerabilities in a public issue. Use [GitHub Private Vulnerability Reporting](https://github.com/DuongNAD/OxideSwarm/security/advisories/new) as described in [`docs/SECURITY.md`](../../docs/SECURITY.md#9-reporting-a-problem). Never include a live cluster secret, dashboard token, join token, P2P ticket, hostname, or real LAN/public IP address (replace IPs with `192.0.2.x` and hostnames with `host-a` / `host-b`).
+> **Security & privacy notice:** Do **not** report security vulnerabilities in a public issue. Use [GitHub Private Vulnerability Reporting](https://github.com/DuongNAD/OxideSwarm/security/advisories/new) as described in [`docs/SECURITY.md`](https://github.com/DuongNAD/OxideSwarm/blob/master/docs/SECURITY.md#9-reporting-a-problem). Never include a live cluster secret, dashboard token, join token, P2P ticket, hostname, or real LAN/public IP address (replace IPs with `192.0.2.x` and hostnames with `host-a` / `host-b`).
 
 ## Environment
 
