@@ -12,25 +12,56 @@ impl Armature {
     /// W_j = W_parent * L_j
     /// where L_j = Mat4::from_trs(local_translation, local_rotation, local_scale).
     pub fn evaluate_forward_kinematics(&self) -> Vec<Mat4> {
-        let mut world_transforms = vec![Mat4::IDENTITY; self.joints.len()];
-        for (i, joint) in self.joints.iter().enumerate() {
-            let rot = Quat::new(
-                joint.local_rotation[0],
-                joint.local_rotation[1],
-                joint.local_rotation[2],
-                joint.local_rotation[3],
-            );
-            let scale = Vec3::new(
-                joint.local_scale[0],
-                joint.local_scale[1],
-                joint.local_scale[2],
-            );
-            let local_transform = Mat4::from_trs(joint.local_translation, rot, scale);
-            let world_transform = match joint.parent {
-                Some(p_idx) => world_transforms[p_idx].mul_mat4(&local_transform),
-                None => local_transform,
+        let n = self.joints.len();
+        let local_transforms: Vec<Mat4> = self
+            .joints
+            .iter()
+            .map(|joint| {
+                let rot = Quat::new(
+                    joint.local_rotation[0],
+                    joint.local_rotation[1],
+                    joint.local_rotation[2],
+                    joint.local_rotation[3],
+                );
+                let scale = Vec3::new(
+                    joint.local_scale[0],
+                    joint.local_scale[1],
+                    joint.local_scale[2],
+                );
+                Mat4::from_trs(joint.local_translation, rot, scale)
+            })
+            .collect();
+
+        // Iterative cycle-safe topological evaluation: tolerates non-topological parent order,
+        // out-of-bounds parent indices, and cycles without panicking or recursing.
+        let mut world_transforms = vec![Mat4::IDENTITY; n];
+        let mut state = vec![0u8; n]; // 0 = unvisited, 1 = on current path, 2 = resolved
+        let mut chain = Vec::new();
+        for start in 0..n {
+            if state[start] == 2 {
+                continue;
+            }
+            chain.clear();
+            let mut cur = start;
+            let base_parent_world = loop {
+                state[cur] = 1;
+                chain.push(cur);
+                match self.joints[cur].parent {
+                    Some(p_idx) if p_idx < n => match state[p_idx] {
+                        2 => break world_transforms[p_idx],
+                        1 => break Mat4::IDENTITY, // cycle broken deterministically
+                        _ => cur = p_idx,
+                    },
+                    _ => break Mat4::IDENTITY,
+                }
             };
-            world_transforms[i] = world_transform;
+            let mut parent_world = base_parent_world;
+            for &idx in chain.iter().rev() {
+                let world = parent_world.mul_mat4(&local_transforms[idx]);
+                world_transforms[idx] = world;
+                state[idx] = 2;
+                parent_world = world;
+            }
         }
         world_transforms
     }
@@ -245,8 +276,15 @@ pub fn build_standard_armature(lm: &AnatomicalLandmarks, preset: RigPreset) -> A
 
 /// Constructs the list of anatomical bone segments used by the skinning engine (Feature F13).
 pub fn build_bone_segments(armature: &Armature, lm: &AnatomicalLandmarks) -> Vec<BoneSegment> {
-    let h = lm.height;
+    let h = if lm.height.is_finite() && lm.height > 0.0 {
+        lm.height
+    } else {
+        0.0
+    };
     let mut segments = Vec::new();
+    if armature.joints.len() < 5 {
+        return segments;
+    }
 
     // Helper closure
     let mut add_segment =
@@ -298,7 +336,7 @@ pub fn build_bone_segments(armature: &Armature, lm: &AnatomicalLandmarks) -> Vec
     );
 
     match armature.preset {
-        RigPreset::Biped => {
+        RigPreset::Biped if armature.joints.len() >= 15 => {
             // Left Leg Segments
             add_segment(
                 5,
@@ -377,7 +415,7 @@ pub fn build_bone_segments(armature: &Armature, lm: &AnatomicalLandmarks) -> Vec
                 LimbSide::Right,
             );
         }
-        RigPreset::Quadruped => {
+        RigPreset::Quadruped if armature.joints.len() >= 19 => {
             // Tail segments (5 -> 6 -> tip)
             add_segment(
                 5,
@@ -426,10 +464,135 @@ pub fn build_bone_segments(armature: &Armature, lm: &AnatomicalLandmarks) -> Vec
                 );
             }
         }
-        RigPreset::Generic => {
-            // Axial segments 0..=4 already added above.
+        RigPreset::Generic | RigPreset::Biped | RigPreset::Quadruped => {
+            // Axial segments 0..=4 already added above (or preset lacks limb joints).
         }
     }
 
     segments
+}
+
+#[cfg(test)]
+mod armature_guard_tests {
+    use super::*;
+
+    fn dummy_landmarks(height: f32) -> AnatomicalLandmarks {
+        AnatomicalLandmarks {
+            height,
+            width: 1.0,
+            depth: 1.0,
+            is_symmetric: true,
+            symmetry_error: 0.0,
+            root: Vec3::ZERO,
+            spine: Vec3::ZERO,
+            chest: Vec3::ZERO,
+            neck: Vec3::ZERO,
+            head: Vec3::ZERO,
+            shoulder_l: Vec3::ZERO,
+            shoulder_r: Vec3::ZERO,
+            elbow_l: Vec3::ZERO,
+            elbow_r: Vec3::ZERO,
+            wrist_l: Vec3::ZERO,
+            wrist_r: Vec3::ZERO,
+            hip_l: Vec3::ZERO,
+            hip_r: Vec3::ZERO,
+            knee_l: Vec3::ZERO,
+            knee_r: Vec3::ZERO,
+            ankle_l: Vec3::ZERO,
+            ankle_r: Vec3::ZERO,
+            quadruped: None,
+        }
+    }
+
+    fn make_joint(index: usize, parent: Option<usize>, local_translation: Vec3) -> Joint {
+        Joint {
+            index,
+            name: format!("j{index}"),
+            parent,
+            children: Vec::new(),
+            rest_world_pos: local_translation,
+            local_translation,
+            local_rotation: [0.0, 0.0, 0.0, 1.0],
+            local_scale: [1.0, 1.0, 1.0],
+            world_transform: Mat4::IDENTITY,
+            inverse_bind_matrix: Mat4::IDENTITY,
+        }
+    }
+
+    #[test]
+    fn evaluate_forward_kinematics_guards_oob_non_topological_and_cyclic_parents() {
+        // Out-of-bounds parent index must not panic.
+        let oob = Armature {
+            preset: RigPreset::Generic,
+            joints: vec![make_joint(0, Some(99), Vec3::new(1.0, 2.0, 3.0))],
+            root_index: 0,
+        };
+        let mats_oob = oob.evaluate_forward_kinematics();
+        assert_eq!(mats_oob.len(), 1);
+        assert!(mats_oob[0].cols.iter().flatten().all(|v| v.is_finite()));
+
+        // Parent placed after child (child=0 -> parent=1) must resolve parent first.
+        let reordered = Armature {
+            preset: RigPreset::Generic,
+            joints: vec![
+                make_joint(0, Some(1), Vec3::new(0.0, 1.0, 0.0)),
+                make_joint(1, None, Vec3::new(2.0, 0.0, 0.0)),
+            ],
+            root_index: 1,
+        };
+        let mats_reordered = reordered.evaluate_forward_kinematics();
+        assert!(
+            (mats_reordered[0].cols[3][0] - 2.0).abs() < 1e-5
+                && (mats_reordered[0].cols[3][1] - 1.0).abs() < 1e-5,
+            "child world translation must compose parent translation even when parent index > child index"
+        );
+
+        // Cyclic parent pointers (0 -> 1 -> 0) must terminate cleanly without stack overflow.
+        let cyclic = Armature {
+            preset: RigPreset::Generic,
+            joints: vec![
+                make_joint(0, Some(1), Vec3::new(1.0, 0.0, 0.0)),
+                make_joint(1, Some(0), Vec3::new(0.0, 1.0, 0.0)),
+            ],
+            root_index: 0,
+        };
+        let mats_cyclic = cyclic.evaluate_forward_kinematics();
+        assert_eq!(mats_cyclic.len(), 2);
+        assert!(mats_cyclic
+            .iter()
+            .all(|m| m.cols.iter().flatten().all(|v| v.is_finite())));
+    }
+
+    #[test]
+    fn build_bone_segments_guards_short_armatures_and_bad_height() {
+        for preset in [RigPreset::Generic, RigPreset::Biped, RigPreset::Quadruped] {
+            let empty = Armature {
+                preset,
+                joints: Vec::new(),
+                root_index: 0,
+            };
+            assert!(
+                build_bone_segments(&empty, &dummy_landmarks(1.8)).is_empty(),
+                "empty armature must produce zero segments without panicking"
+            );
+
+            let short_axial = Armature {
+                preset,
+                joints: (0..5)
+                    .map(|i| make_joint(i, i.checked_sub(1), Vec3::new(0.0, i as f32 * 0.2, 0.0)))
+                    .collect(),
+                root_index: 0,
+            };
+            let segs = build_bone_segments(&short_axial, &dummy_landmarks(f32::NAN));
+            assert_eq!(
+                segs.len(),
+                5,
+                "5-joint armature must emit only the 5 axial segments without panicking on limb indices"
+            );
+            assert!(
+                segs.iter().all(|s| s.radius.is_finite() && s.radius >= 0.0),
+                "segment radii must stay finite and non-negative even when lm.height is NaN"
+            );
+        }
+    }
 }

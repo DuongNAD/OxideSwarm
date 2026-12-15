@@ -5,8 +5,28 @@
 //! - `walk`: cyclic biped locomotion, double-frequency pelvic bounce, antiphase arm/leg swing.
 //! - `turnaround`: 360-degree yaw rotation with alternating foot steps.
 
-use super::math::Quat;
+use super::math::{Quat, Vec3};
 use super::types::{Armature, RigPreset};
+
+fn vec3_is_finite(v: Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+fn sanitize_height(h: f32) -> f32 {
+    if h.is_finite() && h > 0.0 {
+        h
+    } else {
+        0.0
+    }
+}
+
+fn sanitize_root_translation(v: Vec3) -> Vec3 {
+    if vec3_is_finite(v) {
+        v
+    } else {
+        Vec3::ZERO
+    }
+}
 
 /// glTF 2.0 animation channel target path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,6 +97,17 @@ impl ClipSynthesizer {
         armature: &Armature,
         should_stop: &dyn Fn() -> bool,
     ) -> Result<Vec<ProceduralClip>, String> {
+        let Some(root) = armature.joints.first() else {
+            return Err("Cannot synthesize AutoRig animations for an empty armature".to_string());
+        };
+        if !character_height.is_finite() || character_height <= 0.0 {
+            return Err(format!(
+                "Invalid character height {character_height} for AutoRig animation synthesis; expected a finite positive value"
+            ));
+        }
+        if !vec3_is_finite(root.local_translation) {
+            return Err("Root joint local translation contains non-finite coordinates".to_string());
+        }
         let mut clips = Vec::with_capacity(requested.len());
         let mut seen = Vec::with_capacity(requested.len());
         for name in requested {
@@ -126,8 +157,17 @@ impl ClipSynthesizer {
 
         let mut tracks = Vec::new();
 
+        let Some(root) = armature.joints.first() else {
+            return ProceduralClip {
+                name: "idle".to_string(),
+                duration,
+                tracks,
+            };
+        };
+        let h = sanitize_height(h);
+
         // 1. Root / Hips (Index 0): Subtle vertical and lateral micro-bob
-        let rest_root_t = armature.joints[0].local_translation;
+        let rest_root_t = sanitize_root_translation(root.local_translation);
         let mut root_t_vals = Vec::with_capacity(frame_count * 3);
         let mut root_r_vals = Vec::with_capacity(frame_count * 4);
 
@@ -282,8 +322,17 @@ impl ClipSynthesizer {
 
         let mut tracks = Vec::new();
 
+        let Some(root) = armature.joints.first() else {
+            return ProceduralClip {
+                name: "walk".to_string(),
+                duration,
+                tracks,
+            };
+        };
+        let h = sanitize_height(h);
+
         // 1. Root / Hips: 6-DOF cyclic gait (vertical bounce 2phi, lateral shift phi, pelvic yaw/roll)
-        let rest_root_t = armature.joints[0].local_translation;
+        let rest_root_t = sanitize_root_translation(root.local_translation);
         let mut root_t = Vec::with_capacity(frame_count * 3);
         let mut root_r = Vec::with_capacity(frame_count * 4);
 
@@ -547,8 +596,17 @@ impl ClipSynthesizer {
 
         let mut tracks = Vec::new();
 
+        let Some(root) = armature.joints.first() else {
+            return ProceduralClip {
+                name: "turnaround".to_string(),
+                duration,
+                tracks,
+            };
+        };
+        let h = sanitize_height(h);
+
         // 1. Root / Hips: 360-degree yaw rotation with stepping modulation
-        let rest_root_t = armature.joints[0].local_translation;
+        let rest_root_t = sanitize_root_translation(root.local_translation);
         let mut root_t = Vec::with_capacity(frame_count * 3);
         let mut root_r = Vec::with_capacity(frame_count * 4);
 
@@ -682,6 +740,91 @@ impl ClipSynthesizer {
             name: "turnaround".to_string(),
             duration,
             tracks,
+        }
+    }
+}
+
+#[cfg(test)]
+mod anim_synth_guard_tests {
+    use super::*;
+    use crate::autorig::math::{Mat4, Vec3};
+    use crate::autorig::types::Joint;
+
+    fn empty_armature() -> Armature {
+        Armature {
+            preset: RigPreset::Biped,
+            joints: Vec::new(),
+            root_index: 0,
+        }
+    }
+
+    fn single_joint_armature(local_translation: Vec3) -> Armature {
+        Armature {
+            preset: RigPreset::Generic,
+            joints: vec![Joint {
+                index: 0,
+                name: "Root".to_string(),
+                parent: None,
+                children: Vec::new(),
+                rest_world_pos: local_translation,
+                local_translation,
+                local_rotation: [0.0, 0.0, 0.0, 1.0],
+                local_scale: [1.0, 1.0, 1.0],
+                world_transform: Mat4::IDENTITY,
+                inverse_bind_matrix: Mat4::IDENTITY,
+            }],
+            root_index: 0,
+        }
+    }
+
+    #[test]
+    fn anim_synth_checked_rejects_empty_armature_bad_height_and_non_finite_root() {
+        let req = vec!["idle".to_string()];
+
+        let err_empty = ClipSynthesizer::synthesize_all_checked(&req, 1.7, &empty_armature())
+            .expect_err("empty armature must return Err rather than panicking");
+        assert!(err_empty.contains("empty"), "{err_empty}");
+
+        let ok_arm = single_joint_armature(Vec3::new(0.0, 0.9, 0.0));
+        for bad_h in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let err = ClipSynthesizer::synthesize_all_checked(&req, bad_h, &ok_arm)
+                .expect_err("non-positive or non-finite character height must return Err");
+            assert!(err.contains("height"), "{err}");
+        }
+
+        let nan_arm = single_joint_armature(Vec3::new(0.0, f32::NAN, 0.0));
+        let err_root = ClipSynthesizer::synthesize_all_checked(&req, 1.7, &nan_arm)
+            .expect_err("non-finite root local_translation must return Err");
+        assert!(err_root.contains("non-finite"), "{err_root}");
+    }
+
+    #[test]
+    fn anim_synth_direct_synthesizers_never_panic_or_emit_non_finite_values() {
+        let empty = empty_armature();
+        assert!(ClipSynthesizer::synthesize_idle(1.7, &empty)
+            .tracks
+            .is_empty());
+        assert!(ClipSynthesizer::synthesize_walk(1.7, &empty)
+            .tracks
+            .is_empty());
+        assert!(ClipSynthesizer::synthesize_turnaround(1.7, &empty)
+            .tracks
+            .is_empty());
+
+        let nan_arm = single_joint_armature(Vec3::new(f32::NAN, f32::INFINITY, 0.0));
+        for clip in [
+            ClipSynthesizer::synthesize_idle(f32::NAN, &nan_arm),
+            ClipSynthesizer::synthesize_walk(f32::INFINITY, &nan_arm),
+            ClipSynthesizer::synthesize_turnaround(-5.0, &nan_arm),
+        ] {
+            for track in &clip.tracks {
+                assert!(
+                    track.values.iter().all(|v| v.is_finite()),
+                    "clip {} track {:?} emitted non-finite values",
+                    clip.name,
+                    track.path
+                );
+            }
         }
     }
 }
