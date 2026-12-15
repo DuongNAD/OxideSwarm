@@ -218,6 +218,9 @@ pub fn calculate_effective_concurrency(
     bat: BatteryTier,
     therm: ThermalTier,
 ) -> usize {
+    if max_cores == 0 {
+        return 0;
+    }
     let c_bat = match bat {
         BatteryTier::Normal => max_cores,
         BatteryTier::Low => (max_cores / 2).max(1),
@@ -817,7 +820,10 @@ fn detect_system_ram_mb() -> u64 {
                 let parts: Vec<&str> = line.split_whitespace().collect();
                 if parts.len() >= 2 {
                     if let Ok(kb) = parts[1].parse::<u64>() {
-                        return kb / 1024;
+                        let mb = kb / 1024;
+                        if mb > 0 {
+                            return mb;
+                        }
                     }
                 }
             }
@@ -827,13 +833,15 @@ fn detect_system_ram_mb() -> u64 {
     // 3. macOS / Darwin sysctl hw.memsize inspection
     #[cfg(unix)]
     {
-        let mut cmd = std::process::Command::new("sysctl");
+        let mut cmd = crate::cluster_auth::probe_command("sysctl");
         cmd.arg("-n").arg("hw.memsize");
         if let Some(output) = run_host_probe(&mut cmd, "sysctl hw.memsize") {
             if output.status.success() {
                 if let Ok(s) = std::str::from_utf8(&output.stdout) {
                     if let Ok(bytes) = s.trim().parse::<u64>() {
-                        return bytes / (1024 * 1024);
+                        if let Some(mb) = bytes_to_mb(bytes) {
+                            return mb;
+                        }
                     }
                 }
             }
@@ -852,7 +860,7 @@ fn detect_system_ram_mb() -> u64 {
 fn detect_physical_gpu() -> (bool, bool, Option<String>) {
     if std::env::var("RUSTY_GRID_ENABLE_PHYSICAL_GPU").as_deref() == Ok("1") {
         // Optional probe for nvidia-smi
-        let mut cmd = std::process::Command::new("nvidia-smi");
+        let mut cmd = crate::cluster_auth::probe_command("nvidia-smi");
         cmd.arg("--query-gpu=name").arg("--format=csv,noheader");
         if let Some(output) = run_host_probe(&mut cmd, "nvidia-smi --query-gpu=name") {
             if output.status.success() {
@@ -977,7 +985,7 @@ fn detect_battery() -> (Option<u8>, Option<bool>) {
     // 2. macOS pmset fallback
     #[cfg(target_os = "macos")]
     {
-        let mut cmd = std::process::Command::new("pmset");
+        let mut cmd = crate::cluster_auth::probe_command("pmset");
         cmd.arg("-g").arg("batt");
         if let Some(output) = run_host_probe(&mut cmd, "pmset -g batt") {
             let text = String::from_utf8_lossy(&output.stdout);
@@ -990,7 +998,7 @@ fn detect_battery() -> (Option<u8>, Option<bool>) {
 
     // 3. Android dumpsys battery fallback
     if is_android_env() {
-        let mut cmd = std::process::Command::new("/system/bin/dumpsys");
+        let mut cmd = crate::cluster_auth::probe_command("/system/bin/dumpsys");
         cmd.arg("battery");
         if let Some(output) = run_host_probe(&mut cmd, "/system/bin/dumpsys battery") {
             let text = String::from_utf8_lossy(&output.stdout);
@@ -1164,7 +1172,7 @@ fn parse_pmset_batt(text: &str) -> (Option<u8>, Option<bool>) {
 fn detect_thermal_throttling() -> bool {
     // 1. Android dumpsys thermalservice check
     if is_android_env() {
-        let mut cmd = std::process::Command::new("/system/bin/dumpsys");
+        let mut cmd = crate::cluster_auth::probe_command("/system/bin/dumpsys");
         cmd.arg("thermalservice");
         if let Some(output) = run_host_probe(&mut cmd, "/system/bin/dumpsys thermalservice") {
             let text = String::from_utf8_lossy(&output.stdout);
@@ -1232,7 +1240,7 @@ fn cooling_device_indicates_throttling(kind: &str, cur_state: u32) -> bool {
 fn detect_soc_model(is_android: bool) -> String {
     if is_android {
         for prop in &["ro.soc.model", "ro.board.platform", "ro.product.board"] {
-            let mut cmd = std::process::Command::new("getprop");
+            let mut cmd = crate::cluster_auth::probe_command("getprop");
             cmd.arg(prop);
             if let Some(output) = run_host_probe(&mut cmd, &format!("getprop {prop}")) {
                 let val = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -1256,7 +1264,7 @@ fn detect_soc_model(is_android: bool) -> String {
     }
     #[cfg(target_os = "macos")]
     {
-        let mut cmd = std::process::Command::new("sysctl");
+        let mut cmd = crate::cluster_auth::probe_command("sysctl");
         cmd.arg("-n").arg("machdep.cpu.brand_string");
         if let Some(output) = run_host_probe(&mut cmd, "sysctl machdep.cpu.brand_string") {
             let val = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -1270,13 +1278,13 @@ fn detect_soc_model(is_android: bool) -> String {
 
 fn detect_os_version(is_android: bool) -> String {
     if is_android {
-        let mut rel_cmd = std::process::Command::new("getprop");
+        let mut rel_cmd = crate::cluster_auth::probe_command("getprop");
         rel_cmd.arg("ro.build.version.release");
         let release = run_host_probe(&mut rel_cmd, "getprop ro.build.version.release")
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "Unknown".into());
-        let mut sdk_cmd = std::process::Command::new("getprop");
+        let mut sdk_cmd = crate::cluster_auth::probe_command("getprop");
         sdk_cmd.arg("ro.build.version.sdk");
         let sdk = run_host_probe(&mut sdk_cmd, "getprop ro.build.version.sdk")
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
@@ -1286,7 +1294,7 @@ fn detect_os_version(is_android: bool) -> String {
     }
     #[cfg(target_os = "macos")]
     {
-        let mut cmd = std::process::Command::new("sw_vers");
+        let mut cmd = crate::cluster_auth::probe_command("sw_vers");
         cmd.arg("-productVersion");
         if let Some(output) = run_host_probe(&mut cmd, "sw_vers -productVersion") {
             let val = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -1508,12 +1516,16 @@ fn reap_probe_child_detached(mut child: std::process::Child) {
     });
 }
 
-/// Runs `cmd` with stdin/stderr closed and stdout captured, killing the process (and its Unix
-/// process group or Windows Job Object) if it or its stdout pipe does not finish within `timeout`.
+/// Runs `cmd` with stdin/stderr closed, cluster secrets stripped, and stdout captured, killing
+/// the process (and its Unix process group or Windows Job Object) if it or its stdout pipe does
+/// not finish within `timeout`.
 fn run_command_bounded(
     cmd: &mut std::process::Command,
     timeout: std::time::Duration,
 ) -> ProbeExecOutcome {
+    for var in crate::cluster_auth::SECRET_ENV_VARS {
+        cmd.env_remove(var);
+    }
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
@@ -2901,7 +2913,7 @@ fn probe_blender_version_from_path(path: Option<&str>) -> Option<String> {
 /// Inspects host GPU dedicated VRAM in Megabytes.
 pub fn detect_gpu_vram_mb() -> Option<u64> {
     // 1. Probe nvidia-smi
-    let mut cmd = std::process::Command::new("nvidia-smi");
+    let mut cmd = crate::cluster_auth::probe_command("nvidia-smi");
     cmd.arg("--query-gpu=memory.total")
         .arg("--format=csv,noheader,nounits");
     if let Some(output) = run_host_probe(&mut cmd, "nvidia-smi --query-gpu=memory.total") {
@@ -2925,7 +2937,9 @@ pub fn detect_gpu_vram_mb() -> Option<u64> {
             let path = format!("/sys/class/drm/card{card_idx}/device/mem_info_vram_total");
             if let Ok(bytes_str) = std::fs::read_to_string(&path) {
                 if let Ok(bytes) = bytes_str.trim().parse::<u64>() {
-                    return Some(bytes / (1024 * 1024));
+                    if let Some(mb) = bytes_to_mb(bytes) {
+                        return Some(mb);
+                    }
                 }
             }
         }
@@ -2934,27 +2948,33 @@ pub fn detect_gpu_vram_mb() -> Option<u64> {
     None
 }
 
+/// Returns `true` when `dir` is an existing directory containing a CUDA compiler (`bin/nvcc` or
+/// `bin/nvcc.exe`) or header (`include/cuda.h`).
+fn cuda_dir_has_toolkit(dir: &std::path::Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    #[cfg(windows)]
+    let nvcc = dir.join("bin").join("nvcc.exe");
+    #[cfg(not(windows))]
+    let nvcc = dir.join("bin").join("nvcc");
+    nvcc.is_file() || dir.join("include").join("cuda.h").is_file()
+}
+
 /// Discovers whether NVIDIA CUDA toolkit/runtime is available on host.
 pub fn detect_cuda_support(has_gpu: bool) -> bool {
     // 1. Check CUDA_PATH or CUDA_HOME environment variables
     for env_key in &["CUDA_PATH", "CUDA_HOME", "CUDA_ROOT"] {
         if let Ok(cuda_dir) = std::env::var(env_key) {
-            let p = std::path::Path::new(cuda_dir.trim());
-            if p.is_dir() {
-                #[cfg(windows)]
-                let nvcc = p.join("bin").join("nvcc.exe");
-                #[cfg(not(windows))]
-                let nvcc = p.join("bin").join("nvcc");
-
-                if nvcc.is_file() || p.join("include").join("cuda.h").is_file() || p.is_dir() {
-                    return true;
-                }
+            let trimmed = cuda_dir.trim();
+            if !trimmed.is_empty() && cuda_dir_has_toolkit(std::path::Path::new(trimmed)) {
+                return true;
             }
         }
     }
 
     // 2. Probe nvcc compiler on PATH
-    let mut nvcc_cmd = std::process::Command::new("nvcc");
+    let mut nvcc_cmd = crate::cluster_auth::probe_command("nvcc");
     nvcc_cmd.arg("--version");
     if let Some(output) = run_host_probe(&mut nvcc_cmd, "nvcc --version") {
         if output.status.success() {
@@ -2986,7 +3006,7 @@ pub fn detect_cuda_support(has_gpu: bool) -> bool {
 
     // 4. If has_gpu is true and nvidia-smi ran successfully, NVIDIA driver provides CUDA runtime
     if has_gpu {
-        let mut smi_cmd = std::process::Command::new("nvidia-smi");
+        let mut smi_cmd = crate::cluster_auth::probe_command("nvidia-smi");
         if let Some(output) = run_host_probe(&mut smi_cmd, "nvidia-smi") {
             if output.status.success() {
                 return true;
@@ -4825,5 +4845,104 @@ Now drawing from 'AC Power'
             esc_err.contains("escapes the task sandbox"),
             "unexpected escape error: {esc_err}"
         );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri: spawns host subprocess")]
+    fn capabilities_hardening_run_command_bounded_strips_cluster_secrets() {
+        #[cfg(windows)]
+        let mut cmd = {
+            let script = crate::cluster_auth::SECRET_ENV_VARS
+                .iter()
+                .map(|var| format!("(if defined {var} echo LEAK_{var})"))
+                .collect::<Vec<_>>()
+                .join(" & ");
+            let mut c = std::process::Command::new("cmd");
+            c.args(["/C", &format!("{script} & echo DONE")]);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let vars = crate::cluster_auth::SECRET_ENV_VARS.join(" ");
+            let mut c = std::process::Command::new("/bin/sh");
+            c.args([
+                "-c",
+                &format!(
+                    "for v in {vars}; do eval \"val=\\${{$v-}}\"; [ -n \"$val\" ] && echo \"LEAK_$v\"; done; echo DONE"
+                ),
+            ]);
+            c
+        };
+
+        for var in crate::cluster_auth::SECRET_ENV_VARS {
+            cmd.env(var, "must-not-leak-to-probe");
+        }
+
+        let ProbeExecOutcome::Output(out) =
+            run_command_bounded(&mut cmd, std::time::Duration::from_secs(5))
+        else {
+            panic!("expected probe command to complete");
+        };
+        assert!(out.status.success(), "probe script must exit 0");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("DONE"),
+            "probe script must run to completion, got: {stdout:?}"
+        );
+        assert!(
+            !stdout.contains("LEAK_"),
+            "run_command_bounded must strip SECRET_ENV_VARS before spawn, got: {stdout:?}"
+        );
+    }
+
+    #[test]
+    fn capabilities_hardening_effective_concurrency_never_exceeds_zero_max_cores() {
+        for bat in [
+            BatteryTier::Normal,
+            BatteryTier::Low,
+            BatteryTier::SubLow,
+            BatteryTier::Critical,
+        ] {
+            for therm in [
+                ThermalTier::Normal,
+                ThermalTier::Warm,
+                ThermalTier::Hot,
+                ThermalTier::Critical,
+            ] {
+                assert_eq!(
+                    calculate_effective_concurrency(0, bat, therm),
+                    0,
+                    "max_cores=0 must yield 0 concurrency for ({bat:?}, {therm:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri: filesystem access via tempdir")]
+    fn capabilities_hardening_cuda_dir_requires_nvcc_or_header() {
+        let empty = tempfile::tempdir().unwrap();
+        assert!(
+            !cuda_dir_has_toolkit(empty.path()),
+            "an empty directory must not report CUDA toolkit presence"
+        );
+        assert!(
+            !cuda_dir_has_toolkit(&empty.path().join("missing")),
+            "a nonexistent directory must not report CUDA toolkit presence"
+        );
+
+        let with_header = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(with_header.path().join("include")).unwrap();
+        std::fs::write(with_header.path().join("include").join("cuda.h"), b"").unwrap();
+        assert!(cuda_dir_has_toolkit(with_header.path()));
+
+        let with_nvcc = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(with_nvcc.path().join("bin")).unwrap();
+        #[cfg(windows)]
+        let nvcc_name = "nvcc.exe";
+        #[cfg(not(windows))]
+        let nvcc_name = "nvcc";
+        std::fs::write(with_nvcc.path().join("bin").join(nvcc_name), b"").unwrap();
+        assert!(cuda_dir_has_toolkit(with_nvcc.path()));
     }
 }
