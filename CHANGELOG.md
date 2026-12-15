@@ -16,7 +16,7 @@ A zero-wire-change security-hardening, dependency-advisory, fuzzing, and cross-p
 - **Stronger path and file-access safety:** Hardened workspace size checks (`crates/cli/src/size_check.rs`) and `agent_mesh` TLS CA, remote backend, and inbox delivery paths against symlinks, Windows reparse points, FIFOs, and oversize files.
 - **Full network fuzz coverage in CI:** Added the six remaining network-facing libFuzzer targets (`E4` / `MA4`, all 13 targets active in CI; 0 crashes across 8-hour ASan night runs).
 - **Tighter tooling and CI reliability:** Hardened `scripts/agent_bridge.py` sender verification, `scripts/release_skew.py`, `scripts/ci_push_runs.py`, Windows E2E process-tree cleanup, and launcher test port allocation.
-- **Updated release and study documentation:** Synced guides, `docs/guides/cut-a-release.md`, and `ADOPT-1` study materials onto `0.4.10+` (`#718`).
+- **Updated user guides, troubleshooting, and release runbook:** Added `docs/guides/troubleshooting.md` (10 most frequent first-run issues with exact fixes), live-tested macOS/Windows `ADOPT-4` guides, fillable `ADOPT-1` study materials, and `v0.4.10+` signing lessons (`#718`, `#728`).
 
 ### Upgrading from 0.4.10
 
@@ -28,6 +28,7 @@ A zero-wire-change security-hardening, dependency-advisory, fuzzing, and cross-p
 - Fuzzing (`E4` / `MA4`): added all six remaining network-facing libFuzzer targets (`discovery_rendezvous`, `agent_mesh_envelope`, `update_manifest_and_sums`, `peer_frames_and_extensions`, `pair_exchange`, `dashboard_json`; 107 seeds, 129 regressions, 25,446,349 combined 30-min `nightly-2026-11-10` ASan executions, 0 crashes), closing both original `fuzz/README.md` open targets (`pair.rs` SPAKE2 and `v3_server_confirm_first_record` `ENROLL`) and wiring all 13 targets into the CI `fuzz` matrix.
 
 ### Changed
+- Documentation, guides & troubleshooting (`#728`): added `docs/guides/troubleshooting.md`, `docs/guides/coding-agent-test-on-windows-from-mac.md`, and fillable `docs/study/2026-11-adopt-1/measurement-sheet.md`; refreshed `README.md`, `docs/guides/{two-machine-cluster,offload-cargo-test,gpu-workloads,mcp-client-setup,cut-a-release}.md`, and `packaging/usb/README.md` from live `v0.4.10` macOS/Windows runs; and synced `docs/BACKLOG.md`.
 - Documentation & release runbook (`#718`): synced `docs/BACKLOG.md`, `ADOPT-1` study kit materials, and `docs/guides/cut-a-release.md` onto `v0.4.10` signing and release procedures.
 
 ### Fixed

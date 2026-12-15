@@ -6,20 +6,20 @@ A client or MCP coding agent syncs a local Rust checkout into a persistent named
 
 ## Prerequisites
 
-- OxideSwarm `v0.4.9` installed on both machines via `scripts/install.sh` (macOS/Linux) or `scripts/install.ps1` (Windows) and on `PATH` ([two-machine-cluster.md](two-machine-cluster.md)), with `oxideswarm doctor` passing.
+- OxideSwarm `v0.4.10` installed on both machines via `scripts/install.sh` (macOS/Linux) or `scripts/install.ps1` (Windows) and on `PATH` ([two-machine-cluster.md](two-machine-cluster.md)), with `oxideswarm doctor` passing.
 - On the worker machine: the Rust toolchain (`cargo` and `rustc` in `PATH`, probed at worker start-up as `tool:cargo` and `tool:rustc` in `crates/core/src/capabilities.rs`) and free disk space under the workspace store (`--workspace-root`, default `~/Library/Caches/oxideswarm/workspaces` on macOS, `$XDG_CACHE_HOME/oxideswarm/workspaces` or `~/.cache/oxideswarm/workspaces` on Linux, and `%LOCALAPPDATA%\oxideswarm\workspaces` on Windows; `20480` MiB per workspace by default).
 - On the client machine: the repository checkout to test (even at a commit the worker machine does not have) and the cluster secret (`~/.oxideswarm/cluster.secret` or `%USERPROFILE%\.oxideswarm\cluster.secret`).
 - For MCP offload: `oxideswarm mcp` configured in Claude Code, Codex, or Cursor ([mcp-client-setup.md](mcp-client-setup.md)).
 
 ## Steps
 
-### 0. Install OxideSwarm (`v0.4.9`) if not already on `PATH`
+### 0. Install OxideSwarm (`v0.4.10`) if not already on `PATH`
 
 On macOS or Linux:
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/DuongNAD/OxideSwarm/master/scripts/install.sh
-bash install.sh --version 0.4.9
+bash install.sh --version 0.4.10
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
@@ -27,7 +27,7 @@ On Windows (PowerShell):
 
 ```powershell
 Invoke-WebRequest -UseBasicParsing -Uri https://raw.githubusercontent.com/DuongNAD/OxideSwarm/master/scripts/install.ps1 -OutFile install.ps1
-powershell -ExecutionPolicy Bypass -File .\install.ps1 -Version 0.4.9
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -Version 0.4.10
 $env:PATH = "$env:LOCALAPPDATA\OxideSwarm\bin;$env:PATH"
 ```
 
@@ -88,7 +88,7 @@ Expected output on the first (cold) run:
 Workspace 'oxideswarm-dev': <N> files (<SIZE>); sent <M> of <M> blobs (<SIZE>), 0 already on the master
 Stderr:
    Compiling ...
-   Compiling rusty_grid_core v0.4.9 (...)
+   Compiling rusty_grid_core v0.4.10 (...)
     Finished `test` profile [unoptimized + debuginfo] target(s) in <S>s
      Running unittests src/lib.rs (target/debug/deps/rusty_grid_core-...)
 ```
@@ -159,7 +159,7 @@ On the client machine (from the repository root). An MCP client keeps standard i
 }
 ```
 
-`uploaded_bytes` counts only the blobs that the master did not hold yet, so it is `0` when another workspace or an earlier `submit` already sent the same files. `skipped` counts any out-of-tree or chained symbolic links and special files left out of the scan. Output beyond the inline limit (`max_output_bytes`, default 16384) is cut in the middle and marked with `truncated`. On the warm second run with unchanged files, `"uploaded_bytes"` is `0` and neither `"stderr"` nor `"stdout"` contains `Compiling`. Response `id: 3` (`workspaces`) returns the master's affinity table as JSON, with `last_used_utc` in Unix seconds (`[{"name": "oxideswarm-dev", "worker": "<WORKER_UUID>", "last_used_utc": <UNIX_SECONDS>}]`).
+`uploaded_bytes` counts only the blobs that the master did not hold yet, so it is `0` when another workspace or an earlier `submit` already sent the same files. `skipped` counts any out-of-tree or chained symbolic links and special files left out of the scan. Output beyond the inline limit (`max_output_bytes`, default 16384) is cut in the middle and marked with `truncated`. On the warm second run with unchanged files, `"uploaded_bytes"` is `0` and neither `"stderr"` nor `"stdout"` contains `Compiling`. Response `id: 3` (`workspaces`) returns the master's affinity table as JSON, with `last_used_utc` in Unix seconds (`[{"name": "oxideswarm-dev", "worker": "<WORKER_UUID>", "last_used_utc": <UNIX_SECONDS>}]`). Because `oxideswarm mcp` executes pipelined tool calls concurrently, response `id: 3` may arrive before `id: 2`; match responses by their JSON-RPC `id`.
 
 ## Verify
 
@@ -231,11 +231,66 @@ Later the same day the released `v0.1.0` archives repeated the CLI run on the sa
 
 The run also found that a pipe which closes standard input cancels a running MCP call (task exit code `130`). Step 4 above keeps the pipe open for that reason.
 
+### Recorded v0.4.10 LAN run (`2026-12-14`, macOS and Windows, `--isolation fs`)
+
+Run on `2026-12-14` with official signed `v0.4.10` release binaries over a home LAN (`Link: TCP/LAN`, OXS-AUTH v3 `invite --code` / `join --code` with no shared `cluster.secret`):
+
+| Field | Value |
+|---|---|
+| Release | `v0.4.10` (`rusty-grid 0.4.10`, Protocol `11`, Store Format `5`) |
+| Client | macOS (`aarch64`, Apple M5, 10 cores, 32 GiB RAM), enrolled `client` member |
+| Master | Windows 11 (`x86_64`, 20 threads, 48 GB RAM), `--master <MASTER_IP>:8088` |
+| Worker (`--workspaces --isolation fs`) | macOS (`aarch64`, Apple M5, 10 cores, 32 GiB RAM), tags `os:macos`, `arch:aarch64`, `iso:fs`, `tool:cargo`, `feat:workspaces` |
+| Crate | Minimal 2-file workspace (`Cargo.toml` + `src/lib.rs`, 3 unit tests, 708 B; 3 blobs with manifest) |
+
+On the macOS client machine, inside the crate directory:
+
+```bash
+oxideswarm submit \
+  --workspace adopt4-cargo-0410 \
+  --require-tool cargo \
+  --require-isolation fs \
+  --wait \
+  -- cargo test --offline
+oxideswarm workspaces
+```
+
+Recorded results (cold upload + compile versus warm no-change re-run under macOS Seatbelt `--isolation fs`):
+
+| Run | Client wait | Worker execution | Blobs sent | `Compiling` lines | Result |
+|---|---|---|---|---|---|
+| Cold | `1.054 s` | `931 ms` | `3 of 3 blobs (852 B), 0 already on the master` | `1` (`grid_demo v0.1.0`, `Finished` in `0.51 s`) | `Exit Code: 0` (`3 passed; 0 failed`) |
+| Warm | `0.135 s` | `49 ms` | `0 of 3 blobs (0 B), 3 already on the master` | none (`Finished` in `0.00 s`) | `Exit Code: 0` (`3 passed; 0 failed`) |
+
+Recorded warm output and workspace affinity entry:
+
+```text
+Workspace 'adopt4-cargo-0410': 2 files (708 B); sent 0 of 3 blobs (0 B), 3 already on the master
+Task <TASK_UUID> completed successfully.
+Worker: <WORKER_NAME> (<WORKER_UUID>)
+Exit Code: 0
+Execution Time: 49ms
+Tasks: 1 finished, 0 failed, on 1 machines
+Waited: 0.135 s    Sum of task times: 0.049 s
+Stdout:
+running 3 tests
+test tests::clamps_slot_bounds ... ok
+test tests::normalizes_windows_separators ... ok
+test tests::reports_target_os ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+```
+
+```text
+Workspaces (1):
+- adopt4-cargo-0410 -> worker <WORKER_UUID> (last_used_utc: 1797261317)
+```
+
 ## Troubleshooting
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `Warning: no connected worker supports workspaces yet; the task will wait` | No connected worker was started with `--workspaces`, or the worker is running an older binary | Restart the worker with `--workspaces` (`RUSTY_GRID_WORKSPACES=1`) and check `oxideswarm workers` for `feat:workspaces`. |
+| `Warning: no connected worker supports workspaces yet; the task will wait` | No connected worker was started with `--workspaces`, or the worker is running an older binary | Restart the worker with `--workspaces` (`RUSTY_GRID_WORKSPACES=1`) and check `oxideswarm workers --json` for `feat:workspaces`. |
 | `Warning: no connected worker matches the placement constraints (require:tool=cargo)` | No connected worker found `cargo` in `PATH` during its start-up probe (or `HOME`/`USERPROFILE` was overridden without `CARGO_HOME`/`RUSTUP_HOME`) | Install Rust on the worker host, ensure `~/.cargo/bin` (`%USERPROFILE%\.cargo\bin` on Windows) is in `PATH` (and export `CARGO_HOME` and `RUSTUP_HOME` if running under a temporary `HOME`/`USERPROFILE`), then restart the worker. |
 | `workspace source ... has more than 100000 files` or `more than 2147483648 bytes` | A large build or data directory is not listed in `.gitignore` or `.ignore` | Add generated directories to `.gitignore` or `.ignore`, or raise `--workspace-max-files <N>` and `--workspace-max-mb <MB>` on `submit` or `oxideswarm mcp`. |
 | `invalid workspace name '...'` | The workspace name uses uppercase letters, path separators, leading punctuation, or a reserved Windows device name (`con`, `nul`, `com1`, ...) | Use 1 to 64 lowercase ASCII characters from `[a-z0-9][a-z0-9._-]{0,63}` without a trailing `.` or space (`validate_workspace_name` in `crates/core/src/task.rs`). |
