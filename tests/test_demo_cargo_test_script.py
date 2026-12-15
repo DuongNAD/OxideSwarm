@@ -128,7 +128,7 @@ class TestDemoCargoTestScript(unittest.TestCase):
             self.assertIn("OxideSwarm demo", r_help.stdout)
 
             # 2. Unknown flag and bad --isolation fail with exit 2
-            for bad_args in (["--nope"], ["--master"], ["--isolation", "bogus"], ["--os", "plan9"], ["--workspace", "UpperBad"], ["--workspace", "trail."]):
+            for bad_args in (["--nope"], ["--master"], ["--isolation", "bogus"], ["--os", "plan9"], ["--workspace", "UpperBad"], ["--workspace", "trail."], ["--env", "NOEQUALS"], ["--env", "=val"], ["--env", "BAD KEY=1"]):
                 r_bad = subprocess.run([BASH, script_bash, *bad_args], cwd=str(proj), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=15)
                 self.assertEqual(r_bad.returncode, 2, f"{bad_args} -> {r_bad.returncode}: {r_bad.stdout}")
 
@@ -195,10 +195,42 @@ class TestDemoCargoTestScript(unittest.TestCase):
             self.assertEqual(calls[0], f"doctor --master {secret_ticket}")
             self.assertEqual(
                 calls[1],
-                f"submit --workspace demo-custom --require-tool cargo --wait --master {secret_ticket} --require-isolation fs --require-os windows -- cargo test -p rusty_grid_core --lib",
+                f"submit --workspace demo-custom --require-tool cargo --wait --master {secret_ticket} --require-isolation fs --env CARGO_HOME=.cargo-home --require-os windows -- cargo test -p rusty_grid_core --lib",
             )
             self.assertEqual(calls[2], calls[1])
             self.assertEqual(calls[3], "CARGO test -p rusty_grid_core --lib")
+
+
+            # 5b. Explicit --env CARGO_HOME=... overrides default .cargo-home under --isolation fs
+            log_file.unlink()
+            count_file.unlink()
+            r_env = subprocess.run(
+                [
+                    BASH,
+                    script_bash,
+                    "--bin",
+                    to_bash_path(str(fake_ox)),
+                    "--workspace",
+                    "demo-custom",
+                    "--isolation",
+                    "fs",
+                    "--env",
+                    "CARGO_HOME=custom-cargo",
+                    "--env",
+                    "RUST_BACKTRACE=1",
+                ],
+                cwd=str(proj),
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(r_env.returncode, 0, f"stdout:\n{r_env.stdout}\nstderr:\n{r_env.stderr}")
+            env_calls = log_file.read_text(encoding="utf-8").splitlines()
+            self.assertIn("--env CARGO_HOME=custom-cargo", env_calls[1])
+            self.assertIn("--env RUST_BACKTRACE=1", env_calls[1])
+            self.assertNotIn("CARGO_HOME=.cargo-home", env_calls[1])
 
             # 6. Unix symlink --bin is refused
             if not IS_WINDOWS:

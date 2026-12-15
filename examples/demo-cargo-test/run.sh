@@ -32,6 +32,7 @@ Options:
   --isolation <off|fs>        Require worker isolation level (--require-isolation)
   --os <macos|windows|linux>  Require worker OS (--require-os)
   --worker <NAME>             Pin a specific worker (--worker)
+  --env <KEY=VAL>             Pass an environment variable to the remote task (repeatable)
   --bin <PATH>                Path to oxideswarm binary (default: $OXIDESWARM_BIN or PATH)
   -h, --help                  Show this help and exit
 
@@ -143,6 +144,8 @@ REQ_OS=""
 WORKER=""
 BIN_OVERRIDE="${OXIDESWARM_BIN:-}"
 CARGO_ARGS=()
+EXTRA_ENVS=()
+HAS_CARGO_HOME_ENV=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -182,6 +185,26 @@ while [ $# -gt 0 ]; do
         *[[:space:]]*) die_usage "--worker must not contain whitespace" ;;
       esac
       WORKER="$2"
+      shift 2
+      ;;
+    --env)
+      require_value "$1" "$#" "${2:-}"
+      case "$2" in
+        *=*)
+          env_key="${2%%=*}"
+          if [ -z "$env_key" ]; then
+            die_usage "--env key must not be empty (got '$2')"
+          fi
+          case "$env_key" in
+            *[!A-Za-z0-9_]*) die_usage "--env key contains invalid characters: '$env_key'" ;;
+          esac
+          EXTRA_ENVS+=("$2")
+          case "$(printf '%s' "$env_key" | tr '[:lower:]' '[:upper:]')" in
+            CARGO_HOME) HAS_CARGO_HOME_ENV=1 ;;
+          esac
+          ;;
+        *) die_usage "--env must be KEY=VALUE (got '$2')" ;;
+      esac
       shift 2
       ;;
     --bin)
@@ -247,6 +270,14 @@ if [ -n "$MASTER" ]; then
 fi
 if [ "$ISOLATION" = "fs" ]; then
   SUBMIT_BASE+=(--require-isolation fs)
+  if [ "$HAS_CARGO_HOME_ENV" -eq 0 ]; then
+    SUBMIT_BASE+=(--env CARGO_HOME=.cargo-home)
+  fi
+fi
+if [ "${#EXTRA_ENVS[@]}" -gt 0 ]; then
+  for env_pair in "${EXTRA_ENVS[@]}"; do
+    SUBMIT_BASE+=(--env "$env_pair")
+  done
 fi
 if [ -n "$REQ_OS" ]; then
   SUBMIT_BASE+=(--require-os "$REQ_OS")
