@@ -31,6 +31,47 @@ log_success() { echo -e "${GREEN}[OK]${NC} $*"; }
 log_warn()    { echo -e "${YELLOW}[WARN]${NC} $*"; }
 log_error()   { echo -e "${RED}[ERROR]${NC} $*" >&2; }
 
+refuse_symlink() {
+    if [[ -L "$1" ]]; then
+        log_error "Refusing to operate on symbolic link: $1"
+        exit 1
+    fi
+}
+
+require_value() {
+    local flag="$1" argc="$2" val="${3:-}"
+    if [[ "$argc" -lt 2 || -z "$val" ]]; then
+        log_error "${flag} requires a value"
+        show_help >&2
+        exit 1
+    fi
+}
+
+reject_newlines_and_ctrl() {
+    local label="$1" val="$2"
+    case "$val" in
+        *$'\n'*|*$'\r'*)
+            log_error "${label} must not contain newline or carriage return characters."
+            exit 1
+            ;;
+    esac
+    local cleaned
+    cleaned="$(printf '%s' "$val" | tr -d '[:cntrl:]')"
+    if [[ "$cleaned" != "$val" ]]; then
+        log_error "${label} must not contain control characters."
+        exit 1
+    fi
+}
+
+xml_escape() {
+    printf '%s' "$1" | sed \
+        -e 's/&/\&amp;/g' \
+        -e 's/</\&lt;/g' \
+        -e 's/>/\&gt;/g' \
+        -e 's/"/\&quot;/g' \
+        -e "s/'/\&apos;/g"
+}
+
 # Configuration defaults
 SERVICE_LABEL="com.oxideswarm.worker"
 PLIST_PATH="/Library/LaunchDaemons/${SERVICE_LABEL}.plist"
@@ -100,23 +141,28 @@ EOF
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --master)
-            MASTER_ADDR="${2:-}"
+            require_value "$1" "$#" "${2:-}"
+            MASTER_ADDR="$2"
             shift 2
             ;;
         --bin)
-            SOURCE_BIN="${2:-}"
+            require_value "$1" "$#" "${2:-}"
+            SOURCE_BIN="$2"
             shift 2
             ;;
         --p2p-ticket)
-            P2P_TICKET="${2:-}"
+            require_value "$1" "$#" "${2:-}"
+            P2P_TICKET="$2"
             shift 2
             ;;
         --p2p-ticket-file)
-            P2P_TICKET_FILE="${2:-}"
+            require_value "$1" "$#" "${2:-}"
+            P2P_TICKET_FILE="$2"
             shift 2
             ;;
         --secret-file)
-            SECRET_SRC="${2:-}"
+            require_value "$1" "$#" "${2:-}"
+            SECRET_SRC="$2"
             shift 2
             ;;
         --insecure)
@@ -124,7 +170,8 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         --user)
-            RUN_USER_ARG="${2:-}"
+            require_value "$1" "$#" "${2:-}"
+            RUN_USER_ARG="$2"
             shift 2
             ;;
         --run-as-root)
@@ -136,25 +183,30 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         --name)
-            WORKER_NAME="${2:-}"
+            require_value "$1" "$#" "${2:-}"
+            WORKER_NAME="$2"
             shift 2
             ;;
         --config)
-            CONFIG_FILE="${2:-}"
+            require_value "$1" "$#" "${2:-}"
+            CONFIG_FILE="$2"
             shift 2
             ;;
         --bin-dir)
-            BIN_INSTALL_DIR="${2:-}"
+            require_value "$1" "$#" "${2:-}"
+            BIN_INSTALL_DIR="$2"
             DEST_BIN="${BIN_INSTALL_DIR}/${BIN_NAME}"
             DEST_ALIAS="${BIN_INSTALL_DIR}/${ALIAS_NAME}"
             shift 2
             ;;
         --log-dir)
-            LOG_DIR="${2:-}"
+            require_value "$1" "$#" "${2:-}"
+            LOG_DIR="$2"
             shift 2
             ;;
         --work-dir)
-            WORK_DIR="${2:-}"
+            require_value "$1" "$#" "${2:-}"
+            WORK_DIR="$2"
             shift 2
             ;;
         --dry-run)
@@ -193,6 +245,14 @@ fi
 if [[ "$DRY_RUN" == true ]]; then
     log_warn "Running in DRY-RUN mode. No changes will be applied to the system."
 fi
+
+if [[ -n "$MASTER_ADDR" ]]; then reject_newlines_and_ctrl "--master" "$MASTER_ADDR"; fi
+if [[ -n "$WORKER_NAME" ]]; then reject_newlines_and_ctrl "--name" "$WORKER_NAME"; fi
+if [[ -n "$P2P_TICKET" ]]; then reject_newlines_and_ctrl "--p2p-ticket" "$P2P_TICKET"; fi
+reject_newlines_and_ctrl "--bin-dir" "$BIN_INSTALL_DIR"
+reject_newlines_and_ctrl "--log-dir" "$LOG_DIR"
+reject_newlines_and_ctrl "--work-dir" "$WORK_DIR"
+if [[ -n "$CONFIG_FILE" ]]; then reject_newlines_and_ctrl "--config" "$CONFIG_FILE"; fi
 
 # 2. Validate the connection settings
 if [[ -n "$P2P_TICKET_FILE" ]]; then
@@ -271,19 +331,29 @@ if [[ "$RUN_USER" == "root" && "$RUN_AS_ROOT" == false ]]; then
     log_error "Refusing to run the worker as root without --run-as-root."
     exit 1
 fi
-if ! id -u "$RUN_USER" >/dev/null 2>&1; then
+if ! RUN_UID="$(id -u "$RUN_USER" 2>/dev/null)"; then
     log_error "Account '${RUN_USER}' does not exist."
+    exit 1
+fi
+if [[ "$RUN_UID" -eq 0 && "$RUN_AS_ROOT" == false ]]; then
+    log_error "Refusing to run the worker as UID 0 ('${RUN_USER}') without --run-as-root."
     exit 1
 fi
 RUN_GROUP="$(id -gn "$RUN_USER")"
 
 resolve_home() {
-    local h=""
+    local user="$1" h=""
     if command -v dscl >/dev/null 2>&1; then
-        h="$(dscl . -read "/Users/$1" NFSHomeDirectory 2>/dev/null | awk '{print $2}' || true)"
+        h="$(dscl . -read "/Users/${user}" NFSHomeDirectory 2>/dev/null | awk '{print $2}' || true)"
     fi
-    if [[ -z "$h" ]]; then
-        h="$(eval echo "~$1")"
+    if [[ -z "$h" ]] && command -v getent >/dev/null 2>&1; then
+        h="$(getent passwd "${user}" 2>/dev/null | cut -d: -f6 || true)"
+    fi
+    if [[ -z "$h" ]] && command -v python3 >/dev/null 2>&1; then
+        h="$(python3 -c 'import pwd,sys; print(pwd.getpwnam(sys.argv[1]).pw_dir)' "${user}" 2>/dev/null || true)"
+    fi
+    if [[ -z "$h" && "$user" == "$(id -un 2>/dev/null || true)" && -n "${HOME:-}" ]]; then
+        h="${HOME}"
     fi
     echo "$h"
 }
@@ -345,6 +415,8 @@ if [[ -n "$SOURCE_BIN" && -f "$SOURCE_BIN" ]]; then
     log_info "Found worker binary at: ${SOURCE_BIN}"
     BIN_READY=true
     if [[ "$DRY_RUN" == false ]]; then
+        refuse_symlink "${BIN_INSTALL_DIR}"
+        refuse_symlink "${DEST_BIN}"
         mkdir -p "${BIN_INSTALL_DIR}"
         if [[ "$SOURCE_BIN" != "$DEST_BIN" ]]; then
             cp -f "${SOURCE_BIN}" "${DEST_BIN}"
@@ -375,6 +447,9 @@ SCRIPT_DIR_INSTALL="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ENGINES_DIR="$(cd "${SCRIPT_DIR_INSTALL}/../.." 2>/dev/null && pwd)/engines"
 log_info "Configuring system directories..."
 if [[ "$DRY_RUN" == false ]]; then
+    refuse_symlink "${LOG_DIR}"
+    refuse_symlink "${WORK_DIR}"
+    refuse_symlink "${CONFIG_DIR}"
     mkdir -p "${LOG_DIR}" "${WORK_DIR}" "${CONFIG_DIR}"
     if [[ -d "${REPO_ENGINES_DIR}" ]]; then
         mkdir -p "${WORK_DIR}/engines"
@@ -445,11 +520,13 @@ if [[ -n "$CONFIG_FILE" ]]; then
     WORKER_CONFIG_PATH="$CONFIG_FILE"
     log_info "Using caller-supplied worker config: ${WORKER_CONFIG_PATH} (make sure the service account can read it)"
 elif [[ "$DRY_RUN" == false ]]; then
+    refuse_symlink "${WORKER_CONFIG_PATH}"
     ( umask 077; render_worker_config > "${WORKER_CONFIG_PATH}" )
     chown "${RUN_USER}:${RUN_GROUP}" "${WORKER_CONFIG_PATH}"
     chmod 600 "${WORKER_CONFIG_PATH}"
     log_success "Wrote ${WORKER_CONFIG_PATH} (0600, ${RUN_USER})"
     if [[ -n "$SECRET_FOUND" ]]; then
+        refuse_symlink "${SECRET_DEST}"
         ( umask 077; cat "$SECRET_FOUND" > "${SECRET_DEST}" )
         chown "${RUN_USER}:${RUN_GROUP}" "${SECRET_DEST}"
         chmod 600 "${SECRET_DEST}"
@@ -466,22 +543,27 @@ fi
 # 9. Generate and Deploy LaunchDaemon Property List (.plist)
 log_info "Generating LaunchDaemon property list at ${PLIST_PATH}..."
 
-# Build ProgramArguments XML array elements
-PROG_ARGS_XML="        <string>${DEST_BIN}</string>\n        <string>worker</string>\n        <string>--config</string>\n        <string>${WORKER_CONFIG_PATH}</string>"
+# Build XML-escaped LaunchDaemon values
+DEST_BIN_XML="$(xml_escape "${DEST_BIN}")"
+WORKER_CONFIG_XML="$(xml_escape "${WORKER_CONFIG_PATH}")"
+LOG_DIR_XML="$(xml_escape "${LOG_DIR}")"
+WORK_DIR_XML="$(xml_escape "${WORK_DIR}")"
+RUN_HOME_XML="$(xml_escape "${RUN_HOME}")"
+RUN_USER_XML="$(xml_escape "${RUN_USER}")"
 
 if [[ "$RUN_USER" == "root" ]]; then
     USER_XML="    <!-- Running as root (--run-as-root): tasks have full control of this Mac -->"
 else
     USER_XML="    <!-- Unprivileged account: every task the master sends runs with this identity, not as root -->
     <key>UserName</key>
-    <string>${RUN_USER}</string>"
+    <string>${RUN_USER_XML}</string>"
 fi
 
 GEN3D_ENV_XML=""
 if [[ -f "${WORK_DIR}/engines/generative_3d/entrypoint.py" ]] || [[ "$DRY_RUN" == true && -f "${REPO_ENGINES_DIR}/generative_3d/entrypoint.py" ]]; then
     GEN3D_ENV_XML="
         <key>OXIDESWARM_GEN3D_SCRIPT</key>
-        <string>${WORK_DIR}/engines/generative_3d/entrypoint.py</string>"
+        <string>${WORK_DIR_XML}/engines/generative_3d/entrypoint.py</string>"
 fi
 
 PLIST_CONTENT="<?xml version=\"1.0\" encoding=\"UTF-8\"?>
@@ -497,7 +579,10 @@ ${USER_XML}
     <!-- Executable Invocation (ticket and secret path are in the 0600 config, not here) -->
     <key>ProgramArguments</key>
     <array>
-$(echo -e "${PROG_ARGS_XML}")
+        <string>${DEST_BIN_XML}</string>
+        <string>worker</string>
+        <string>--config</string>
+        <string>${WORKER_CONFIG_XML}</string>
     </array>
 
     <!-- Automatic Startup on Boot/Load -->
@@ -514,13 +599,13 @@ $(echo -e "${PROG_ARGS_XML}")
 
     <!-- Headless Standard I/O Log Redirection -->
     <key>StandardOutPath</key>
-    <string>${LOG_DIR}/worker.log</string>
+    <string>${LOG_DIR_XML}/worker.log</string>
     <key>StandardErrorPath</key>
-    <string>${LOG_DIR}/worker.err.log</string>
+    <string>${LOG_DIR_XML}/worker.err.log</string>
 
     <!-- Working Directory Context -->
     <key>WorkingDirectory</key>
-    <string>${WORK_DIR}</string>
+    <string>${WORK_DIR_XML}</string>
 
     <!-- Runtime Environment -->
     <key>EnvironmentVariables</key>
@@ -528,7 +613,7 @@ $(echo -e "${PROG_ARGS_XML}")
         <key>PATH</key>
         <string>/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
         <key>HOME</key>
-        <string>${RUN_HOME}</string>
+        <string>${RUN_HOME_XML}</string>
         <key>RUST_LOG</key>
         <string>info</string>${GEN3D_ENV_XML}
     </dict>
@@ -554,7 +639,8 @@ $(echo -e "${PROG_ARGS_XML}")
 </plist>"
 
 if [[ "$DRY_RUN" == false ]]; then
-    echo "${PLIST_CONTENT}" > "${PLIST_PATH}"
+    refuse_symlink "${PLIST_PATH}"
+    printf '%s\n' "${PLIST_CONTENT}" > "${PLIST_PATH}"
     chown root:wheel "${PLIST_PATH}"
     chmod 644 "${PLIST_PATH}"
     log_success "Deployed property list with strict permissions (root:wheel, 0644; it contains no secrets)"
