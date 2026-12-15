@@ -51,8 +51,35 @@ pub fn bake_texture_atlas_cancellable(
     if should_stop() {
         return Err("Cancelled".to_string());
     }
-    let mut buffer = vec![0u8; (width * height * 4) as usize];
-    let mut mask = vec![false; (width * height) as usize];
+    if width == 0 || height == 0 {
+        return Err(format!(
+            "Invalid texture atlas dimensions {width}x{height}: must be non-zero"
+        ));
+    }
+    let pixel_count = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| format!("Texture atlas dimensions {width}x{height} overflow"))?;
+    let buf_len = pixel_count
+        .checked_mul(4)
+        .ok_or_else(|| format!("Texture atlas dimensions {width}x{height} overflow"))?;
+    if i32::try_from(width).is_err()
+        || i32::try_from(height).is_err()
+        || buf_len > 256 * 1024 * 1024
+    {
+        return Err(format!(
+            "Texture atlas dimensions {width}x{height} exceed supported bounds"
+        ));
+    }
+    let pos_count = mesh.positions.len();
+    for &idx in &mesh.indices {
+        if (idx as usize) >= pos_count {
+            return Err(format!(
+                "Mesh vertex index {idx} out of range (positions={pos_count})"
+            ));
+        }
+    }
+    let mut buffer = vec![0u8; buf_len];
+    let mut mask = vec![false; pixel_count];
 
     let w_f = width as f32;
     let h_f = height as f32;
@@ -210,6 +237,23 @@ fn encode_png_rgba_cancellable(
     if should_stop() {
         return Err("Cancelled".to_string());
     }
+    if width == 0 || height == 0 {
+        return Err(format!(
+            "Invalid PNG dimensions {width}x{height}: must be non-zero"
+        ));
+    }
+    let row_bytes = (width as usize)
+        .checked_mul(4)
+        .ok_or_else(|| format!("PNG dimensions {width}x{height} overflow"))?;
+    let expected_pixels = row_bytes
+        .checked_mul(height as usize)
+        .ok_or_else(|| format!("PNG dimensions {width}x{height} overflow"))?;
+    if pixels.len() != expected_pixels {
+        return Err(format!(
+            "PNG pixel buffer length ({}) does not match expected {expected_pixels} for {width}x{height} RGBA",
+            pixels.len()
+        ));
+    }
     let mut out = Vec::new();
     out.extend_from_slice(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]); // PNG Header
 
@@ -225,15 +269,20 @@ fn encode_png_rgba_cancellable(
     write_chunk_cancellable(&mut out, b"IHDR", &ihdr, should_stop)?;
 
     // 2. IDAT Chunk (zlib stream wrapping scanlines with filter 0)
-    let scanline_len = (width as usize * 4) + 1;
-    let mut raw_data = Vec::with_capacity(scanline_len * height as usize);
+    let scanline_len = row_bytes
+        .checked_add(1)
+        .ok_or_else(|| format!("PNG scanline length overflows for width {width}"))?;
+    let raw_cap = scanline_len
+        .checked_mul(height as usize)
+        .ok_or_else(|| format!("PNG raw buffer overflows for {width}x{height}"))?;
+    let mut raw_data = Vec::with_capacity(raw_cap);
     for y in 0..height as usize {
-        if y % 64 == 0 && should_stop() {
+        if y.is_multiple_of(64) && should_stop() {
             return Err("Cancelled".to_string());
         }
         raw_data.push(0); // Filter type None
-        let start = y * (width as usize * 4);
-        raw_data.extend_from_slice(&pixels[start..start + width as usize * 4]);
+        let start = y * row_bytes;
+        raw_data.extend_from_slice(&pixels[start..start + row_bytes]);
     }
 
     let mut zlib = Vec::new();
@@ -281,7 +330,9 @@ fn write_chunk_cancellable(
     data: &[u8],
     should_stop: &dyn Fn() -> bool,
 ) -> Result<(), String> {
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    let data_len = u32::try_from(data.len())
+        .map_err(|_| "PNG chunk payload exceeds 4 GiB u32 length limit".to_string())?;
+    out.extend_from_slice(&data_len.to_be_bytes());
     out.extend_from_slice(chunk_type);
     out.extend_from_slice(data);
     let mut crc = crc32_update_cancellable(0xFFFFFFFF, chunk_type, should_stop)?;
@@ -309,4 +360,41 @@ fn crc32_update_cancellable(
         }
     }
     Ok(crc)
+}
+
+#[cfg(test)]
+mod bake_hardening_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_zero_or_overflowing_atlas_dimensions() {
+        let mesh = RawMesh::default();
+        let err = bake_texture_atlas_cancellable(&mesh, 0, 16, &ProceduralPbrSampler, &|| false)
+            .expect_err("zero width must return Err");
+        assert!(err.contains("dimensions"), "unexpected err: {err}");
+
+        let err =
+            bake_texture_atlas_cancellable(&mesh, u32::MAX, 4, &ProceduralPbrSampler, &|| false)
+                .expect_err("overflowing dimensions must return Err");
+        assert!(
+            err.contains("overflow") || err.contains("dimensions"),
+            "unexpected err: {err}"
+        );
+    }
+
+    #[test]
+    fn rejects_short_pixel_buffer_in_png_encoder() {
+        let err = encode_png_rgba_cancellable(&[0u8; 4], 4, 4, &|| false)
+            .expect_err("short pixel buffer must return Err instead of panicking");
+        assert!(err.contains("pixel buffer"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn rejects_out_of_range_positions_when_uvs_longer_than_positions() {
+        let mut mesh = RawMesh::new(vec![[0.0, 0.0, 0.0]], vec![0, 1, 2]);
+        mesh.uvs = vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
+        let err = bake_texture_atlas_cancellable(&mesh, 8, 8, &ProceduralPbrSampler, &|| false)
+            .expect_err("oob position index must return Err instead of panicking");
+        assert!(err.contains("out of range"), "unexpected err: {err}");
+    }
 }
