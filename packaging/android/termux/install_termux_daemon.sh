@@ -27,6 +27,48 @@ log_ok()   { echo -e "${GREEN}[OK]${NC} $*"; }
 log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
 log_err()  { echo -e "${RED}[ERROR]${NC} $*" >&2; }
 
+refuse_symlink() {
+    if [ -L "$1" ]; then
+        log_err "Refusing to use symlink path: $1"
+        exit 1
+    fi
+}
+
+show_help() {
+    cat <<EOF
+OxideSwarm Termux Worker Setup & Installer
+
+Usage:
+  bash install_termux_daemon.sh [PATH_TO_RUSTY_GRID_BINARY]
+  bash install_termux_daemon.sh [-h|--help]
+EOF
+}
+
+BIN_ARG=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -h|--help)
+            show_help
+            exit 0
+            ;;
+        -*)
+            log_err "Unknown argument: $1"
+            show_help >&2
+            exit 1
+            ;;
+        *)
+            if [ -z "$BIN_ARG" ]; then
+                BIN_ARG="$1"
+            else
+                log_err "Unexpected extra argument: $1"
+                show_help >&2
+                exit 1
+            fi
+            shift
+            ;;
+    esac
+done
+
 echo -e "${CYAN}${BOLD}"
 echo "=================================================================="
 echo "          OxideSwarm Termux Worker Setup & Installer              "
@@ -59,12 +101,14 @@ fi
 
 # 3. Locate or Install rusty-grid Binary
 log_info "Installing OxideSwarm worker binary (rusty-grid)..."
+mkdir -p "${PREFIX}/bin"
 DEST_BIN="${PREFIX}/bin/rusty-grid"
+refuse_symlink "${DEST_BIN}"
 SOURCE_BIN=""
 
 # Check possible source locations
 CANDIDATES=(
-    "${1:-}"
+    "${BIN_ARG}"
     "${SCRIPT_DIR}/rusty-grid"
     "${SCRIPT_DIR}/../../../target/aarch64-linux-android/release/rusty-grid"
     "/sdcard/Download/rusty-grid"
@@ -73,7 +117,7 @@ CANDIDATES=(
 )
 
 for cand in "${CANDIDATES[@]}"; do
-    if [ -n "$cand" ] && [ -f "$cand" ]; then
+    if [ -n "$cand" ] && [ ! -L "$cand" ] && [ -f "$cand" ]; then
         SOURCE_BIN="$cand"
         break
     fi
@@ -93,11 +137,19 @@ else
     echo -e "  From host PC: ${BOLD}adb push target/aarch64-linux-android/release/rusty-grid /sdcard/Download/${NC}"
     echo -e "  Inside Termux: ${BOLD}cp /sdcard/Download/rusty-grid \$PREFIX/bin/ && chmod +x \$PREFIX/bin/rusty-grid${NC}"
     echo ""
-    read -rp "Enter full path to rusty-grid binary if available (or press Enter to skip): " MANUAL_PATH
-    if [ -n "$MANUAL_PATH" ] && [ -f "$MANUAL_PATH" ]; then
-        cp -f "$MANUAL_PATH" "${DEST_BIN}"
-        chmod 755 "${DEST_BIN}"
-        log_ok "Installed worker binary to ${DEST_BIN}"
+    MANUAL_PATH=""
+    if [ -t 0 ]; then
+        read -rp "Enter full path to rusty-grid binary if available (or press Enter to skip): " MANUAL_PATH || true
+    fi
+    if [ -n "$MANUAL_PATH" ]; then
+        refuse_symlink "$MANUAL_PATH"
+        if [ -f "$MANUAL_PATH" ]; then
+            cp -f "$MANUAL_PATH" "${DEST_BIN}"
+            chmod 755 "${DEST_BIN}"
+            log_ok "Installed worker binary to ${DEST_BIN}"
+        else
+            log_warn "Provided path not found: ${MANUAL_PATH}"
+        fi
     fi
 fi
 
@@ -112,6 +164,8 @@ log_info "Installing start_worker.sh supervisor script..."
 mkdir -p "${HOME}/bin"
 DEST_SUPERVISOR="${PREFIX}/bin/start_worker.sh"
 ALT_SUPERVISOR="${HOME}/bin/start_worker.sh"
+refuse_symlink "${DEST_SUPERVISOR}"
+refuse_symlink "${ALT_SUPERVISOR}"
 
 if [ -f "${SCRIPT_DIR}/start_worker.sh" ]; then
     cp -f "${SCRIPT_DIR}/start_worker.sh" "${DEST_SUPERVISOR}"
@@ -136,11 +190,22 @@ done
 # 5. Configure Default Configuration File
 CONFIG_DIR="${HOME}/.config/oxideswarm"
 CONFIG_FILE="${CONFIG_DIR}/rusty-grid.toml"
+refuse_symlink "${CONFIG_DIR}"
 mkdir -p "${CONFIG_DIR}"
+refuse_symlink "${CONFIG_FILE}"
 
 if [ ! -f "${CONFIG_FILE}" ]; then
     log_info "Generating default configuration at ${CONFIG_FILE}..."
-    cat > "${CONFIG_FILE}" <<EOF
+    DEVICE_SUFFIX=""
+    if command -v getprop >/dev/null 2>&1; then
+        DEVICE_SUFFIX="$(getprop ro.product.model 2>/dev/null | tr ' ' '_' | tr -cd '[:alnum:]_-' || true)"
+    fi
+    if [ -z "${DEVICE_SUFFIX}" ]; then
+        DEVICE_SUFFIX="node"
+    fi
+    (
+        umask 077
+        cat > "${CONFIG_FILE}" <<EOF
 # OxideSwarm Worker Configuration for Android Termux
 [worker]
 # Where this phone connects. Set ONE of the following (start_worker.sh refuses to run without it):
@@ -150,7 +215,7 @@ if [ ! -f "${CONFIG_FILE}" ]; then
 # p2p_ticket = '{"id":"...","addrs":[...]}'
 # Cluster secret copied from the master (default: ~/.oxideswarm/cluster.secret)
 # secret_file = "${HOME}/.oxideswarm/cluster.secret"
-name = "android-termux-$(getprop ro.product.model 2>/dev/null | tr ' ' '_' | tr -cd '[:alnum:]_-' || echo node)"
+name = "android-termux-${DEVICE_SUFFIX}"
 heartbeat_interval_secs = 3
 max_concurrency = 4
 keep_sandboxes = false
@@ -162,6 +227,7 @@ keep_sandboxes = false
 # A phone has no GPU the grid can use: never advertise one (a simulated GPU would attract GPU tasks).
 simulate_gpu = false
 EOF
+    )
     chmod 600 "${CONFIG_FILE}"
     log_ok "Generated configuration file: ${CONFIG_FILE}"
 else
@@ -171,8 +237,10 @@ fi
 # 6. Configure Termux:Boot Auto-Start Hook
 log_info "Configuring Termux:Boot auto-start hook..."
 TERMUX_BOOT_DIR="${HOME}/.termux/boot"
+refuse_symlink "${TERMUX_BOOT_DIR}"
 mkdir -p "${TERMUX_BOOT_DIR}"
 BOOT_HOOK="${TERMUX_BOOT_DIR}/start-oxideswarm"
+refuse_symlink "${BOOT_HOOK}"
 
 if [ -f "${SCRIPT_DIR}/start-oxideswarm" ]; then
     cp -f "${SCRIPT_DIR}/start-oxideswarm" "${BOOT_HOOK}"
@@ -229,7 +297,7 @@ echo -e "  ${BOLD}adb shell \"/system/bin/device_config put activity_manager max
 echo ""
 
 # 10. Verification of Installed Binary
-if [ -x "${DEST_BIN}" ]; then
+if [ -f "${DEST_BIN}" ] && [ -x "${DEST_BIN}" ]; then
     echo -e "${GREEN}${BOLD}Verification:${NC}"
     "${DEST_BIN}" --help | head -n 3 || true
     log_ok "OxideSwarm worker binary is verified executable!"
