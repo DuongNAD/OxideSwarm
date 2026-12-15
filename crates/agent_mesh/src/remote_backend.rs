@@ -45,6 +45,24 @@ pub const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
 pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 /// Polling interval for `wait_task` against a remote Master.
 const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(150);
+/// Safe upper horizon when a caller passes a huge timeout (e.g. `Duration::MAX`) that would
+/// overflow `tokio::time::Instant::add`.
+const MAX_DEADLINE_HORIZON: Duration = Duration::from_secs(10 * 365 * 24 * 3600);
+
+fn bounded_deadline(now: tokio::time::Instant, timeout: Duration) -> tokio::time::Instant {
+    now.checked_add(timeout)
+        .or_else(|| now.checked_add(MAX_DEADLINE_HORIZON))
+        .unwrap_or(now)
+}
+
+fn should_retry_rediscovered_target(
+    old_addr: &str,
+    old_ticket: Option<&str>,
+    fresh_addr: &str,
+    fresh_ticket: Option<&str>,
+) -> bool {
+    fresh_addr != old_addr || fresh_ticket != old_ticket
+}
 
 /// Configuration for [`RemoteMasterBackend`].
 #[derive(Clone)]
@@ -95,6 +113,11 @@ impl RemoteMasterConfig {
         if trimmed.is_empty() {
             return Err(GridError::Config(
                 "--grid-connect / OXIDE_GRID_CONNECT cannot be empty".into(),
+            ));
+        }
+        if self.rpc_timeout.is_zero() {
+            return Err(GridError::Config(
+                "rpc_timeout must be greater than zero".into(),
             ));
         }
         resolve_client_wire_codec()?;
@@ -232,7 +255,8 @@ fn verify_connected_peer_auth(config: &RemoteMasterConfig, peer: SocketAddr) -> 
         && !config.insecure
     {
         return Err(GridError::AuthRequired(format!(
-            "refusing unauthenticated connection to resolved non-loopback Master peer {peer};              configure cluster credentials or pass --insecure"
+            "refusing unauthenticated connection to resolved non-loopback Master peer {peer}; \
+             configure cluster credentials or pass --insecure"
         )));
     }
     Ok(())
@@ -613,7 +637,12 @@ impl RemoteMasterBackend {
                         if let Ok((fresh_addr, fresh_ticket, _)) =
                             self.resolve_target_cached().await
                         {
-                            if fresh_addr != addr {
+                            if should_retry_rediscovered_target(
+                                &addr,
+                                ticket.as_deref(),
+                                &fresh_addr,
+                                fresh_ticket.as_deref(),
+                            ) {
                                 if let Ok(t) = self
                                     .open_and_auth_stream(
                                         &fresh_addr,
@@ -771,20 +800,51 @@ impl GridBackend for RemoteMasterBackend {
         timeout: Duration,
     ) -> BoxGridFuture<'_, TaskResult> {
         Box::pin(async move {
-            let conn_budget = timeout.max(Duration::from_secs(1));
-            let mut transport = self.connect_fresh(Some(conn_budget)).await?;
+            if timeout.is_zero() {
+                return Err(GridError::Timeout {
+                    operation: "submit_and_wait".into(),
+                    duration_secs: 0,
+                });
+            }
+            let deadline = bounded_deadline(tokio::time::Instant::now(), timeout);
+            let conn_remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let mut transport =
+                tokio::time::timeout(conn_remaining, self.connect_fresh(Some(conn_remaining)))
+                    .await
+                    .map_err(|_| GridError::Timeout {
+                        operation: "submit_and_wait".into(),
+                        duration_secs: timeout.as_secs(),
+                    })??;
+
+            let send_remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if send_remaining.is_zero() {
+                transport.close().await;
+                return Err(GridError::Timeout {
+                    operation: "submit_and_wait".into(),
+                    duration_secs: timeout.as_secs(),
+                });
+            }
             let send_res = transport
                 .send_msg_with_idle_timeout(
                     &ClientMessage::SubmitTask { task, wait: true },
-                    self.config.rpc_timeout.min(conn_budget),
+                    self.config.rpc_timeout.min(send_remaining),
                 )
                 .await;
             if let Err(e) = send_res {
                 transport.close().await;
-                return Err(map_protocol_error(e, timeout));
+                return Err(map_protocol_error(e, send_remaining));
+            }
+
+            let recv_remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if recv_remaining.is_zero() {
+                transport.close().await;
+                return Err(GridError::Timeout {
+                    operation: "submit_and_wait".into(),
+                    duration_secs: timeout.as_secs(),
+                });
             }
             let recv_res = transport
-                .recv_msg_with_idle_timeout::<ClientResponse>(timeout)
+                .recv_msg_with_idle_timeout::<ClientResponse>(recv_remaining)
                 .await;
             transport.close().await;
             match recv_res {
@@ -797,7 +857,7 @@ impl GridBackend for RemoteMasterBackend {
                     actual: format!("{other:?}"),
                 }),
                 Ok(None) => Err(GridError::ConnectionClosed),
-                Err(e) => Err(map_protocol_error(e, timeout)),
+                Err(e) => Err(map_protocol_error(e, recv_remaining)),
             }
         })
     }
@@ -879,9 +939,21 @@ impl GridBackend for RemoteMasterBackend {
 
     fn wait_task(&self, task_id: TaskId, timeout: Duration) -> BoxGridFuture<'_, TaskResult> {
         Box::pin(async move {
-            let deadline = tokio::time::Instant::now() + timeout;
-            let conn_budget = timeout.max(Duration::from_secs(1));
-            let mut transport = self.connect_fresh(Some(conn_budget)).await?;
+            if timeout.is_zero() {
+                return Err(GridError::Timeout {
+                    operation: format!("wait_task({task_id})"),
+                    duration_secs: 0,
+                });
+            }
+            let deadline = bounded_deadline(tokio::time::Instant::now(), timeout);
+            let conn_remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let mut transport =
+                tokio::time::timeout(conn_remaining, self.connect_fresh(Some(conn_remaining)))
+                    .await
+                    .map_err(|_| GridError::Timeout {
+                        operation: format!("wait_task({task_id})"),
+                        duration_secs: timeout.as_secs(),
+                    })??;
 
             loop {
                 let now = tokio::time::Instant::now();
@@ -893,7 +965,7 @@ impl GridBackend for RemoteMasterBackend {
                     });
                 }
                 let remaining = deadline.saturating_duration_since(now);
-                let rpc_budget = remaining.min(self.config.rpc_timeout.max(Duration::from_secs(1)));
+                let rpc_budget = remaining.min(self.config.rpc_timeout);
 
                 if let Err(e) = transport
                     .send_msg_with_idle_timeout(
@@ -938,7 +1010,9 @@ impl GridBackend for RemoteMasterBackend {
                                 duration_secs: timeout.as_secs(),
                             });
                         }
-                        let sleep_until = (now + WAIT_POLL_INTERVAL).min(deadline);
+                        let sleep_until = now
+                            .checked_add(WAIT_POLL_INTERVAL)
+                            .map_or(deadline, |t| t.min(deadline));
                         tokio::time::sleep_until(sleep_until).await;
                     }
                     Ok(Some(ClientResponse::Error { message })) => {
@@ -1344,5 +1418,227 @@ mod tests {
         let mut insecure = RemoteMasterConfig::new("localhost:8088");
         insecure.insecure = true;
         assert!(verify_connected_peer_auth(&insecure, "192.0.2.10:8088".parse().unwrap()).is_ok());
+    }
+
+    #[test]
+    fn remote_config_validate_rejects_zero_rpc_timeout_and_formats_peer_auth_error() {
+        let mut cfg = RemoteMasterConfig::new("127.0.0.1:8088");
+        cfg.rpc_timeout = Duration::ZERO;
+        assert!(
+            matches!(cfg.validate(), Err(GridError::Config(_))),
+            "rpc_timeout == 0 must fail validation"
+        );
+
+        let unauth = RemoteMasterConfig::new("localhost:8088");
+        let err = verify_connected_peer_auth(&unauth, "192.0.2.10:8088".parse().unwrap())
+            .expect_err("non-loopback peer without credentials must fail")
+            .to_string();
+        assert!(
+            !err.contains("  "),
+            "peer auth error must not contain collapsed multiline whitespace: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn zero_timeout_fails_immediately_without_connecting() {
+        use rusty_grid_core::task::{TaskRequirements, TaskSpec};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock master");
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_srv = Arc::clone(&accepted);
+        let srv = tokio::spawn(async move {
+            while let Ok((_stream, _)) = listener.accept().await {
+                accepted_srv.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let backend = RemoteMasterBackend::new(RemoteMasterConfig::new(addr.to_string()))
+            .expect("construct RemoteMasterBackend");
+        let task = Task::new(
+            TaskSpec::new_command("echo", vec!["hi".into()]),
+            TaskRequirements::default(),
+        );
+        let submit_err = backend
+            .submit_and_wait(task, 0, Duration::ZERO)
+            .await
+            .expect_err("zero timeout submit_and_wait must time out immediately");
+        assert!(
+            matches!(submit_err, GridError::Timeout { .. }),
+            "expected Timeout, got {submit_err:?}"
+        );
+
+        let wait_err = backend
+            .wait_task(TaskId::new(), Duration::ZERO)
+            .await
+            .expect_err("zero timeout wait_task must time out immediately");
+        assert!(
+            matches!(wait_err, GridError::Timeout { .. }),
+            "expected Timeout, got {wait_err:?}"
+        );
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            0,
+            "zero-timeout calls must not open TCP connections to Master"
+        );
+        srv.abort();
+        backend.close().await;
+    }
+
+    #[tokio::test]
+    async fn submit_and_wait_and_wait_task_bound_slow_handshake_to_single_deadline() {
+        use rusty_grid_core::task::{TaskRequirements, TaskSpec};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stalling mock master");
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                // Hold open without replying to Hello.
+                held.push(stream);
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+
+        let backend = RemoteMasterBackend::new(RemoteMasterConfig::new(addr.to_string()))
+            .expect("construct RemoteMasterBackend");
+        let task = Task::new(
+            TaskSpec::new_command("echo", vec!["hi".into()]),
+            TaskRequirements::default(),
+        );
+
+        let t0 = std::time::Instant::now();
+        let err = backend
+            .submit_and_wait(task, 0, Duration::from_millis(120))
+            .await
+            .expect_err("stalled Hello must time out within budget");
+        let elapsed_submit = t0.elapsed();
+        assert!(
+            matches!(err, GridError::Timeout { .. }),
+            "expected Timeout, got {err:?}"
+        );
+        assert!(
+            elapsed_submit < Duration::from_millis(600),
+            "submit_and_wait overshot 120ms budget: {elapsed_submit:?}"
+        );
+
+        let t1 = std::time::Instant::now();
+        let err_wait = backend
+            .wait_task(TaskId::new(), Duration::from_millis(120))
+            .await
+            .expect_err("stalled Hello in wait_task must time out within budget");
+        let elapsed_wait = t1.elapsed();
+        assert!(
+            matches!(err_wait, GridError::Timeout { .. }),
+            "expected Timeout, got {err_wait:?}"
+        );
+        assert!(
+            elapsed_wait < Duration::from_millis(600),
+            "wait_task overshot 120ms budget: {elapsed_wait:?}"
+        );
+
+        srv.abort();
+        backend.close().await;
+    }
+
+    #[tokio::test]
+    async fn wait_task_handles_duration_max_without_instant_overflow_panic() {
+        use rusty_grid_core::protocol::PROTOCOL_VERSION_MIN_COMPATIBLE;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock master");
+        let addr = listener.local_addr().unwrap();
+        let expected_id = TaskId::new();
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept client");
+            let mut transport =
+                MessageTransport::with_codec(GridStream::Tcp(stream), WireCodec::Bincode);
+            loop {
+                match transport.recv_msg::<ClientMessage>().await {
+                    Ok(Some(ClientMessage::Hello)) => {
+                        transport
+                            .send_msg(&ClientResponse::Hello {
+                                min_compatible_version: PROTOCOL_VERSION_MIN_COMPATIBLE,
+                            })
+                            .await
+                            .expect("send Hello");
+                    }
+                    Ok(Some(ClientMessage::GetTaskResult { task_id })) => {
+                        transport
+                            .send_msg(&ClientResponse::TaskStatusInfo {
+                                task_id,
+                                status: TaskStatus::Cancelled,
+                                state_name: "Cancelled".into(),
+                                assigned_worker: None,
+                                error: Some("cancelled".into()),
+                            })
+                            .await
+                            .expect("send TaskStatusInfo");
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+            transport.close().await;
+        });
+
+        let backend = RemoteMasterBackend::new(RemoteMasterConfig::new(addr.to_string()))
+            .expect("construct RemoteMasterBackend");
+        let result = backend
+            .wait_task(expected_id, Duration::MAX)
+            .await
+            .expect("Duration::MAX must not panic on Instant addition");
+        assert_eq!(result.task_id, expected_id);
+        assert_eq!(result.exit_code, 130);
+        srv.await.expect("mock server task");
+        backend.close().await;
+    }
+
+    #[test]
+    fn should_retry_rediscovered_target_detects_addr_or_ticket_rotation() {
+        assert!(!should_retry_rediscovered_target(
+            "192.0.2.10:8088",
+            None,
+            "192.0.2.10:8088",
+            None
+        ));
+        assert!(!should_retry_rediscovered_target(
+            "192.0.2.10:8088",
+            Some("node1aaa"),
+            "192.0.2.10:8088",
+            Some("node1aaa")
+        ));
+        // Same LAN addr with rotated or newly advertised iroh P2P ticket must retry.
+        assert!(should_retry_rediscovered_target(
+            "192.0.2.10:8088",
+            Some("node1old"),
+            "192.0.2.10:8088",
+            Some("node1new")
+        ));
+        assert!(should_retry_rediscovered_target(
+            "192.0.2.10:8088",
+            None,
+            "192.0.2.10:8088",
+            Some("node1new")
+        ));
+        // Changed address also retries.
+        assert!(should_retry_rediscovered_target(
+            "192.0.2.10:8088",
+            None,
+            "192.0.2.11:8088",
+            None
+        ));
     }
 }
