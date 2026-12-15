@@ -72,12 +72,90 @@ param (
 
 $ErrorActionPreference = "Stop"
 
+function Test-ValidPortString {
+    param([string]$Port)
+    if ([string]::IsNullOrWhiteSpace($Port)) { return $false }
+    if ($Port -notmatch '^[0-9]+$') { return $false }
+    $num = 0
+    if (-not [int]::TryParse($Port, [ref]$num)) { return $false }
+    return ($num -ge 1 -and $num -le 65535)
+}
+
+function Format-QuotedCliArg {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Value,
+        [string]$Label = "argument"
+    )
+    if ($Value -match '[\x00-\x1F"]') {
+        throw "Refusing unsafe $Label containing control characters or embedded double quotes"
+    }
+    # Double any trailing backslashes so Windows CommandLineToArgvW never escapes the closing quote.
+    $escaped = [regex]::Replace($Value, '(\\+)$', '$1$1')
+    return '"' + $escaped + '"'
+}
+
+function Test-SafePathNoReparse {
+    param([string]$TargetPath)
+    if ([string]::IsNullOrWhiteSpace($TargetPath) -or $TargetPath -match '[\x00-\x1F]') {
+        return $false
+    }
+    try {
+        $full = [IO.Path]::GetFullPath($TargetPath).TrimEnd('\')
+        $root = [IO.Path]::GetPathRoot($full).TrimEnd('\')
+    } catch {
+        return $false
+    }
+    $cur = $full
+    while (-not [string]::IsNullOrEmpty($cur)) {
+        $norm = $cur.TrimEnd('\')
+        if ([string]::Equals($norm, $root, [StringComparison]::OrdinalIgnoreCase)) {
+            break
+        }
+        if (Test-Path -LiteralPath $norm) {
+            try {
+                $attrs = [IO.File]::GetAttributes($norm)
+            } catch {
+                return $false
+            }
+            if (($attrs -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                return $false
+            }
+        }
+        $parent = [IO.Path]::GetDirectoryName($norm)
+        if ([string]::Equals($parent, $norm, [StringComparison]::OrdinalIgnoreCase)) {
+            break
+        }
+        $cur = $parent
+    }
+    return $true
+}
+
+function Get-DefaultWorkerName {
+    param([string]$ComputerName)
+    $raw = if (-not [string]::IsNullOrWhiteSpace($ComputerName)) {
+        $ComputerName
+    } else {
+        [System.Net.Dns]::GetHostName()
+    }
+    if ([string]::IsNullOrWhiteSpace($raw)) { $raw = "windows" }
+    return ($raw.ToLowerInvariant() + "-worker")
+}
+
 # The .cmd launchers hand extra arguments over in OX_EXTRA_ARGS (a value starting with "--" is
 # awkward to pass as a -File parameter).
 if (-not $ExtraArgs -and $env:OX_EXTRA_ARGS) { $ExtraArgs = $env:OX_EXTRA_ARGS }
 
 $ClusterPort = if ($env:OXIDESWARM_CLUSTER_PORT) { $env:OXIDESWARM_CLUSTER_PORT } else { "8088" }
 $DashboardPort = if ($env:OXIDESWARM_DASHBOARD_PORT) { $env:OXIDESWARM_DASHBOARD_PORT } else { "8080" }
+if (-not (Test-ValidPortString -Port $ClusterPort)) {
+    [Console]::Error.WriteLine("ERROR: Invalid OXIDESWARM_CLUSTER_PORT '$ClusterPort': expected integer 1..65535.")
+    exit 1
+}
+if (-not (Test-ValidPortString -Port $DashboardPort)) {
+    [Console]::Error.WriteLine("ERROR: Invalid OXIDESWARM_DASHBOARD_PORT '$DashboardPort': expected integer 1..65535.")
+    exit 1
+}
 
 # OXIDESWARM_HOME only moves this launcher's state; when set, the secret file is passed explicitly.
 $StateDir = if ($env:OXIDESWARM_HOME) { $env:OXIDESWARM_HOME } else { Join-Path $env:USERPROFILE ".oxideswarm" }
@@ -116,10 +194,11 @@ function Find-Binary {
 function Get-TrackedPid {
     param ([string]$Name)
     $pidFile = Join-Path $RunDir "$Name.pid"
-    if (-not (Test-Path -LiteralPath $pidFile)) { return $null }
+    if (-not (Test-SafePathNoReparse -TargetPath $pidFile)) { return $null }
+    if (-not (Test-Path -LiteralPath $pidFile -PathType Leaf)) { return $null }
     $text = (Get-Content -LiteralPath $pidFile -ErrorAction SilentlyContinue | Select-Object -First 1)
     $parsed = 0
-    if (-not [int]::TryParse(("$text").Trim(), [ref]$parsed)) { return $null }
+    if (-not [int]::TryParse(("$text").Trim(), [ref]$parsed) -or $parsed -le 0) { return $null }
     $proc = Get-Process -Id $parsed -ErrorAction SilentlyContinue
     if (-not $proc) { return $null }
     # Guard against a recycled PID: it must still be one of our binaries.
@@ -211,34 +290,50 @@ function Start-Tracked {
         [string]$Binary,
         [string]$ArgString
     )
+    if (-not (Test-SafePathNoReparse -TargetPath $RunDir)) {
+        throw "Refusing unsafe symlink or reparse-point run directory: $RunDir"
+    }
     New-Item -ItemType Directory -Force -Path $RunDir | Out-Null
     $out = Join-Path $RunDir "$Name.log"
     $err = Join-Path $RunDir "$Name.err.log"
+    $pidPath = Join-Path $RunDir "$Name.pid"
+    foreach ($f in @($out, $err, "$out.old", "$err.old", $pidPath)) {
+        if (-not (Test-SafePathNoReparse -TargetPath $f)) {
+            throw "Refusing unsafe symlink or reparse-point runtime file: $f"
+        }
+    }
     foreach ($f in @($out, $err)) {
         if (Test-Path -LiteralPath $f) { Move-Item -LiteralPath $f -Destination "$f.old" -Force }
     }
     $proc = Start-Process -FilePath $Binary -ArgumentList $ArgString -WindowStyle Hidden `
         -RedirectStandardOutput $out -RedirectStandardError $err -PassThru
-    Set-Content -LiteralPath (Join-Path $RunDir "$Name.pid") -Value $proc.Id -Encoding ASCII
+    Set-Content -LiteralPath $pidPath -Value $proc.Id -Encoding ASCII
     return $proc
 }
 
-# Whether the log file contains the pattern. The launched process keeps its redirected log open for
-# writing, so open it with shared access (Select-String would fail with "used by another process").
+# Whether the log file's recent tail (bounded to 256 KiB) contains the pattern. The launched
+# process keeps its redirected log open for writing, so open it with shared access.
 function Test-LogContains {
     param (
         [string]$Path,
         [string]$Pattern
     )
-    if (-not (Test-Path -LiteralPath $Path)) { return $false }
+    if (-not (Test-SafePathNoReparse -TargetPath $Path)) { return $false }
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
     $stream = $null
+    $reader = $null
     try {
         $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        $maxTailBytes = 262144
+        if ($stream.Length -gt $maxTailBytes) {
+            [void]$stream.Seek(-$maxTailBytes, [System.IO.SeekOrigin]::End)
+        }
         $reader = New-Object System.IO.StreamReader($stream)
         return (($reader.ReadToEnd()) -match $Pattern)
     } catch {
         return $false
     } finally {
+        if ($reader) { $reader.Dispose() }
         if ($stream) { $stream.Dispose() }
     }
 }
@@ -279,7 +374,10 @@ function Get-LanIp {
 }
 
 function Get-SecretArgs {
-    if ($SecretFile) { return " --secret-file `"$SecretFile`"" }
+    if ($SecretFile) {
+        $q = Format-QuotedCliArg -Value $SecretFile -Label "SecretFile"
+        return " --secret-file $q"
+    }
     return ""
 }
 
@@ -297,8 +395,12 @@ function Start-Master {
     $dashAddr = if ($DashboardLan) { "0.0.0.0:$DashboardPort" } else { "127.0.0.1:$DashboardPort" }
     $argString = "master --listen 0.0.0.0:$ClusterPort --web-ui-addr $dashAddr"
     if ($P2p) {
+        if (-not (Test-SafePathNoReparse -TargetPath $TicketFile)) {
+            throw "Refusing unsafe symlink or reparse-point ticket path: $TicketFile"
+        }
         if (Test-Path -LiteralPath $TicketFile) { Remove-Item -LiteralPath $TicketFile -Force }
-        $argString += " --p2p --p2p-ticket-file `"$TicketFile`""
+        $qTicket = Format-QuotedCliArg -Value $TicketFile -Label "TicketFile"
+        $argString += " --p2p --p2p-ticket-file $qTicket"
     }
     $argString += Get-SecretArgs
     if ($ExtraArgs) { $argString += " $ExtraArgs" }
@@ -331,8 +433,9 @@ function Start-Master {
 
     $workerNote = "not started (-NoWorker)"
     if (-not $NoWorker) {
-        $name = if ($WorkerName) { $WorkerName } else { "$($env:COMPUTERNAME.ToLower())-worker" }
-        $wargs = "worker --master 127.0.0.1:$ClusterPort --name `"$name`"" + (Get-SecretArgs)
+        $name = if ($WorkerName) { $WorkerName } else { Get-DefaultWorkerName -ComputerName $env:COMPUTERNAME }
+        $qName = Format-QuotedCliArg -Value $name -Label "WorkerName"
+        $wargs = "worker --master 127.0.0.1:$ClusterPort --name $qName" + (Get-SecretArgs)
         $wproc = Start-Tracked -Name "worker" -Binary $bin -ArgString $wargs
         Start-Sleep -Seconds 1
         if ($wproc.HasExited) {
@@ -386,8 +489,10 @@ function Start-Master {
 function Start-Worker {
     $bin = Find-Binary
     Stop-Tracked -Name "worker"
-    $name = if ($WorkerName) { $WorkerName } else { "$($env:COMPUTERNAME.ToLower())-worker" }
-    $argString = "worker --master $MasterAddr --name `"$name`"" + (Get-SecretArgs)
+    $name = if ($WorkerName) { $WorkerName } else { Get-DefaultWorkerName -ComputerName $env:COMPUTERNAME }
+    $qMaster = Format-QuotedCliArg -Value $MasterAddr -Label "MasterAddr"
+    $qName = Format-QuotedCliArg -Value $name -Label "WorkerName"
+    $argString = "worker --master $qMaster --name $qName" + (Get-SecretArgs)
     if ($ExtraArgs) { $argString += " $ExtraArgs" }
 
     Write-Host "[OK] Starting OxideSwarm Worker silently in background..."
