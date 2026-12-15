@@ -27,10 +27,20 @@ const PREVIOUS: u32 = 11;
 /// Entries of the current layout that differ from the previous release's, with the reason. A
 /// new entry that changes without being listed fails the test, and so does a listed one that no
 /// longer differs (design 0083 D7.3).
-const DIFFERS_FROM_PREVIOUS: &[(&str, &str)] = &[(
-    "ClientResponse::Hello",
-    "canonical sample carries PROTOCOL_VERSION_MIN_COMPATIBLE (11 in protocol 12 vs 10 in protocol 11); wire layout is unchanged",
-)];
+const DIFFERS_FROM_PREVIOUS: &[(&str, &str)] = &[
+    (
+        "ClientResponse::TaskCompleted",
+        "TaskResult gained `cached: bool` in protocol 12 (CACHE-1, design 0100)",
+    ),
+    (
+        "ClientResponse::Hello",
+        "canonical sample carries PROTOCOL_VERSION_MIN_COMPATIBLE (11 in protocol 12 vs 10 in protocol 11); wire layout is unchanged",
+    ),
+    (
+        "Extension::00001",
+        "registered `action-cache` master-scope task extension in protocol 12 (CACHE-1, design 0100)",
+    ),
+];
 
 fn previous_text() -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(PREVIOUS_WIRE_LAYOUT_FILE);

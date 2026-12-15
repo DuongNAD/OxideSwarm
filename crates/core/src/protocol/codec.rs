@@ -333,12 +333,14 @@ pub fn serialize_v11_client_message(
 
 /// Reads a frame the way a v11 (`v0.4.9`) peer does (a frozen reader for tests, design 0123): a
 /// `MasterMessage` whose accepted `RegisterAck` must carry version 11, and a `ClientResponse`
-/// whose stamp must be 11 unless it is an `Error`. Any other type has the same layout in both
-/// versions and goes through [`deserialize_message`].
+/// whose stamp must be 11 unless it is an `Error` (`TaskCompleted` decoded in its v11 layout
+/// without `TaskResult::cached`). Any other type has the same layout in both versions and goes
+/// through [`deserialize_message`].
 #[cfg(any(test, feature = "test-extensions"))]
 pub fn deserialize_message_as_v11<M: DeserializeOwned + 'static>(
     bytes: &[u8],
 ) -> Result<(M, WireCodec), ProtocolError> {
+    use super::client_resp_mirrors::HumanLegacyV10ClientResponse;
     const V11: u32 = 11;
     let tid = std::any::TypeId::of::<M>();
     if tid == std::any::TypeId::of::<MasterMessage>() {
@@ -363,24 +365,55 @@ pub fn deserialize_message_as_v11<M: DeserializeOwned + 'static>(
         let (stamp, is_error, msg, codec) = match bytes.first().copied() {
             Some(WIRE_FORMAT_BINCODE) => {
                 let slice = &bytes[1..];
-                let bin: BinaryClientResponse =
-                    bincode_exact_deserialize(slice).map_err(ProtocolError::Bincode)?;
-                (
-                    bin.protocol_version(),
-                    bin.is_error(),
-                    ClientResponse::from(bin),
-                    WireCodec::Bincode,
-                )
+                if slice.len() >= 4 && slice[..4] == 1u32.to_le_bytes() {
+                    let legacy: LegacyV10BinaryClientResponse =
+                        bincode_exact_deserialize(slice).map_err(ProtocolError::Bincode)?;
+                    let stamp = legacy.protocol_version();
+                    let msg = legacy
+                        .into_v11_task_completed()
+                        .expect("variant tag 1 is TaskCompleted");
+                    (stamp, false, msg, WireCodec::Bincode)
+                } else {
+                    let bin: BinaryClientResponse =
+                        bincode_exact_deserialize(slice).map_err(ProtocolError::Bincode)?;
+                    (
+                        bin.protocol_version(),
+                        bin.is_error(),
+                        ClientResponse::from(bin),
+                        WireCodec::Bincode,
+                    )
+                }
             }
             Some(WIRE_FORMAT_JSON) => {
                 let val: serde_json::Value = serde_json::from_slice(&bytes[1..])?;
-                let human: HumanClientResponse = serde_json::from_value(val)?;
-                (
-                    human.protocol_version(),
-                    human.is_error(),
-                    ClientResponse::from(human),
-                    WireCodec::Json,
-                )
+                let ty = val.get("type").and_then(|v| v.as_str());
+                if ty == Some("TaskCompleted") {
+                    if val
+                        .get("result")
+                        .and_then(|r| r.as_object())
+                        .is_some_and(|obj| obj.contains_key("cached"))
+                    {
+                        return Err(ProtocolError::Violation(
+                            "v11 ClientResponse::TaskCompleted result must not contain cached"
+                                .into(),
+                        ));
+                    }
+                    let human: HumanLegacyV10ClientResponse = serde_json::from_value(val)?;
+                    (
+                        human.protocol_version(),
+                        false,
+                        ClientResponse::from(human),
+                        WireCodec::Json,
+                    )
+                } else {
+                    let human: HumanClientResponse = serde_json::from_value(val)?;
+                    (
+                        human.protocol_version(),
+                        human.is_error(),
+                        ClientResponse::from(human),
+                        WireCodec::Json,
+                    )
+                }
             }
             Some(tag) => return Err(ProtocolError::InvalidFormatTag(tag)),
             None => return Err(ProtocolError::UnexpectedEof),

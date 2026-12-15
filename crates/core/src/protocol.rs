@@ -874,16 +874,25 @@ pub enum ClientResponse {
 impl ClientResponse {
     /// Returns the response payload adapted for a peer speaking protocol `version`.
     ///
-    /// In the Protocol 12 train base (design 0123), Protocol 11 (`v0.4.9`) already carries
-    /// `ClusterStatus.cancelled_tasks` and shares every base variant layout with Protocol 12.
-    /// Follow-on Protocol 12 wire PRs (`AX-3`, `CACHE-1`, `TEAM-6`, `TEAM-7`) extend this method
-    /// for `version < PROTOCOL_VERSION_CURRENT` whenever they add trailing fields to existing
-    /// variants.
+    /// In Protocol 12 (design 0123, CACHE-1 design 0100), `TaskResult` gained `cached: bool`.
+    /// Protocol 11 (`v0.4.9`) already carries `ClusterStatus.cancelled_tasks` but predates
+    /// `TaskResult::cached`, so for `version < PROTOCOL_VERSION_CURRENT` `TaskCompleted` folds
+    /// `cached = false` (and `serialize_client_response_for_peer` omits `cached` on the wire).
+    /// For `version < 11` (outside the 11..=12 window), `ClusterStatus` also folds
+    /// `cancelled_tasks` into `failed_tasks`.
     pub fn for_peer(&self, version: u32) -> Self {
-        if version >= PROTOCOL_VERSION_MIN_COMPATIBLE {
+        if version >= PROTOCOL_VERSION_CURRENT {
             return self.clone();
         }
         match self {
+            Self::TaskCompleted { task_id, result } => {
+                let mut folded = result.clone();
+                folded.cached = false;
+                Self::TaskCompleted {
+                    task_id: *task_id,
+                    result: folded,
+                }
+            }
             Self::ClusterStatus {
                 total_tasks,
                 pending_tasks,
@@ -895,7 +904,7 @@ impl ClientResponse {
                 max_active_bytes,
                 store_error,
                 cancelled_tasks,
-            } => Self::ClusterStatus {
+            } if version < PROTOCOL_VERSION_MIN_COMPATIBLE => Self::ClusterStatus {
                 total_tasks: *total_tasks,
                 pending_tasks: *pending_tasks,
                 running_tasks: *running_tasks,

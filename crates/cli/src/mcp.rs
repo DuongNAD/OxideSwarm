@@ -651,7 +651,8 @@ pub fn available_tools() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "submit",
             description: "Submit a compute workload (command, shell script, GPU compute, or Rust compilation) to the grid cluster with placement constraints, environment variables, staged files, and artifact retrieval.",
-            input_schema: json!({
+            input_schema: {
+                let mut schema = json!({
                 "type": "object",
                 "properties": {
                     "type": {
@@ -828,7 +829,13 @@ pub fn available_tools() -> Vec<ToolDefinition> {
                     }
                 },
                 "required": []
-            }),
+                });
+                schema["properties"]["cache"] = json!({
+                    "type": "boolean",
+                    "description": "Opt into the master's content-addressed action cache (default false). Requires at least one declared input ('files' or synced 'workspace.sync_dir'); cannot combine with 'verify'. Assumes task outputs depend only on spec and declared inputs — tasks reading network, clocks, randomness, or undeclared host paths may receive stale hits"
+                });
+                schema
+            },
             annotations: ToolAnnotations {
                 title: "Submit a task",
                 read_only_hint: false,
@@ -1709,7 +1716,13 @@ pub fn validate_tool_arguments(name: &str, args: &Value) -> Result<(), String> {
             }
             check_opt_str(obj, "output_dir")?;
             check_opt_u64(obj, "max_output_bytes")?;
+            check_opt_bool(obj, "cache")?;
             VerifyArgs::check(obj)?;
+            if obj.get("cache").and_then(Value::as_bool) == Some(true)
+                && obj.get("verify").is_some_and(|v| !v.is_null())
+            {
+                return Err("Property 'cache' cannot be combined with 'verify'".to_string());
+            }
             Ok(())
         }
         "shard" => {
