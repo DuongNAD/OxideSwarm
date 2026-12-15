@@ -25,6 +25,7 @@ use spake2::{Ed25519Group, Identity, Password, Spake2};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::time::Instant;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::config::{ConfigFile, SecretSection};
 use crate::connect::{
@@ -111,11 +112,17 @@ impl KeyType for KeyLen32 {
     }
 }
 
-#[derive(Clone)]
 struct PairSessionKeys {
     hmac_key: hmac::Key,
     k_i2j: [u8; 32],
     k_j2i: [u8; 32],
+}
+
+impl Drop for PairSessionKeys {
+    fn drop(&mut self) {
+        self.k_i2j.zeroize();
+        self.k_j2i.zeroize();
+    }
 }
 
 #[derive(Debug)]
@@ -506,7 +513,7 @@ where
         &Identity::new(SPAKE2_IDENTITY_JOINER),
         &Identity::new(SPAKE2_IDENTITY_INVITER),
     );
-    let key_k = match state.finish(&msg_j) {
+    let mut key_k = match state.finish(&msg_j) {
         Ok(k) => k,
         Err(e) => {
             return InviterExchangeOutcome::StallOrMalformed(format!(
@@ -514,7 +521,9 @@ where
             ))
         }
     };
-    let keys = match derive_session_keys(&key_k) {
+    let keys_res = derive_session_keys(&key_k);
+    key_k.zeroize();
+    let keys = match keys_res {
         Ok(k) => k,
         Err(e) => return InviterExchangeOutcome::StallOrMalformed(e.to_string()),
     };
@@ -569,10 +578,11 @@ where
         Ok(bytes) => bytes,
         Err(_) => return InviterExchangeOutcome::Burned,
     };
-    let Ok(plain_pending) = open_aead(&keys.k_j2i, 1, AAD_PENDING_V1, &mut sealed_pending) else {
-        return InviterExchangeOutcome::Burned;
-    };
-    let Ok(notice) = serde_json::from_slice::<PairPendingNotice>(plain_pending) else {
+    let parsed_notice = open_aead(&keys.k_j2i, 1, AAD_PENDING_V1, &mut sealed_pending)
+        .ok()
+        .and_then(|plain_pending| serde_json::from_slice::<PairPendingNotice>(plain_pending).ok());
+    sealed_pending.zeroize();
+    let Some(notice) = parsed_notice else {
         return InviterExchangeOutcome::Burned;
     };
 
@@ -585,7 +595,7 @@ async fn run_joiner_exchange_on_stream(
     stream: TcpStream,
     code: &PairCode,
     step_timeout: Duration,
-) -> GridResult<(RedactedString, [u8; 32], TcpStream)> {
+) -> GridResult<(RedactedString, Zeroizing<[u8; 32]>, TcpStream)> {
     run_joiner_exchange_on_io(stream, code, step_timeout).await
 }
 
@@ -593,7 +603,7 @@ async fn run_joiner_exchange_on_io<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     code: &PairCode,
     step_timeout: Duration,
-) -> GridResult<(RedactedString, [u8; 32], S)> {
+) -> GridResult<(RedactedString, Zeroizing<[u8; 32]>, S)> {
     let pw = Password::new(code.spake2_password());
     let (state, msg_j) = Spake2::<Ed25519Group>::start_a(
         &pw,
@@ -609,10 +619,12 @@ async fn run_joiner_exchange_on_io<S: AsyncRead + AsyncWrite + Unpin>(
         .await
         .map_err(|e| GridError::Config(format!("failed receiving inviter SPAKE2 reply: {e}")))?;
 
-    let key_k = state
+    let mut key_k = state
         .finish(&msg_i)
         .map_err(|e| GridError::Config(format!("SPAKE2 key agreement failed: {e:?}")))?;
-    let keys = derive_session_keys(&key_k)?;
+    let keys_res = derive_session_keys(&key_k);
+    key_k.zeroize();
+    let keys = keys_res?;
 
     // Joiner confirms first (`design 0052` D3 step 2).
     let confirm_j = hmac::sign(&keys.hmac_key, CONFIRM_LABEL_JOINER);
@@ -641,12 +653,20 @@ async fn run_joiner_exchange_on_io<S: AsyncRead + AsyncWrite + Unpin>(
         .await
         .map_err(|e| GridError::Config(format!("failed receiving encrypted invite: {e}")))?;
 
-    let plain_invite = open_aead(&keys.k_i2j, 0, AAD_INVITE_V1, &mut sealed_invite)?;
-    let invite_text = std::str::from_utf8(plain_invite)
-        .map_err(|_| GridError::Config("decrypted invite is not valid UTF-8".into()))?
-        .to_string();
+    let invite_res =
+        open_aead(&keys.k_i2j, 0, AAD_INVITE_V1, &mut sealed_invite).and_then(|plain_invite| {
+            std::str::from_utf8(plain_invite)
+                .map(str::to_string)
+                .map_err(|_| GridError::Config("decrypted invite is not valid UTF-8".into()))
+        });
+    sealed_invite.zeroize();
+    let invite_text = invite_res?;
 
-    Ok((RedactedString(invite_text), keys.k_j2i, stream))
+    Ok((
+        RedactedString(invite_text),
+        Zeroizing::new(keys.k_j2i),
+        stream,
+    ))
 }
 
 async fn discover_inviter_tcp_addr(
@@ -676,6 +696,35 @@ async fn discover_inviter_tcp_addr(
     }
 
     let targets = build_discovery_targets(bind_host, udp_port);
+    discover_inviter_over_targets(code, &sock, &targets, udp_port, discovery_timeout).await
+}
+
+/// Returns `true` for per-datagram transient UDP receive errors that must be ignored while
+/// waiting for another peer's reply — most notably Windows `WSAECONNRESET` (`10054`) delivered
+/// when a broadcast/loopback probe hits an unbound port (ICMP Port Unreachable).
+fn is_transient_udp_recv_err(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::WouldBlock
+    ) || err.raw_os_error() == Some(10054)
+}
+
+async fn discover_inviter_over_targets(
+    code: &PairCode,
+    sock: &UdpSocket,
+    targets: &[SocketAddr],
+    udp_port: u16,
+    discovery_timeout: Duration,
+) -> GridResult<String> {
+    if discovery_timeout.is_zero() {
+        return Err(GridError::Config(format!(
+            "no inviter answered for pairing code nameplate {} on UDP port {udp_port} within 0s (pass --pair-host HOST:PORT if broadcasts are blocked)",
+            code.nameplate
+        )));
+    }
     let query = serde_json::to_vec(&PairDiscoveryQuery {
         kind: DISCOVERY_KIND_QUERY.to_string(),
         v: PAIR_PROTOCOL_VERSION,
@@ -683,15 +732,20 @@ async fn discover_inviter_tcp_addr(
     })
     .map_err(|e| GridError::Config(format!("cannot serialize discovery query: {e}")))?;
 
-    let deadline = Instant::now() + discovery_timeout;
+    let bounded_timeout = discovery_timeout.min(PAIR_TOTAL_TIMEOUT);
+    let deadline = Instant::now()
+        .checked_add(bounded_timeout)
+        .unwrap_or_else(Instant::now);
     let mut recv_buf = [0u8; MAX_PAIR_MESSAGE_BYTES];
 
     loop {
-        for target in &targets {
+        for target in targets {
             let _ = sock.send_to(&query, target).await;
         }
 
-        let next_tick = Instant::now() + DISCOVERY_QUERY_INTERVAL;
+        let next_tick = Instant::now()
+            .checked_add(DISCOVERY_QUERY_INTERVAL)
+            .unwrap_or(deadline);
         let wait_until = next_tick.min(deadline);
 
         loop {
@@ -700,7 +754,7 @@ async fn discover_inviter_tcp_addr(
                 return Err(GridError::Config(format!(
                     "no inviter answered for pairing code nameplate {} on UDP port {udp_port} within {}s (pass --pair-host HOST:PORT if broadcasts are blocked)",
                     code.nameplate,
-                    discovery_timeout.as_secs()
+                    bounded_timeout.as_secs()
                 )));
             }
             if now >= wait_until {
@@ -723,7 +777,12 @@ async fn discover_inviter_tcp_addr(
                         return Ok(SocketAddr::new(peer_ip, reply.port).to_string());
                     }
                 }
-                Ok(Err(_)) | Err(_) => break,
+                Ok(Err(e)) if is_transient_udp_recv_err(&e) => continue,
+                Ok(Err(_)) => {
+                    tokio::time::sleep_until(wait_until).await;
+                    break;
+                }
+                Err(_) => break,
             }
         }
     }
@@ -1246,6 +1305,7 @@ pub async fn run_invite_code(
         })
         .await
     {
+        revoke_invite_best_effort(&connect_addr, cluster_secret.as_ref(), &invite_id).await;
         eprintln!("Failed to send ApproveEnrollment request: {e}");
         return ExitCode::FAILURE;
     }
@@ -2888,5 +2948,135 @@ mod tests {
         client.flush().await.unwrap();
         drop(client);
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn discover_inviter_handles_duration_max_without_panicking() {
+        let inviter_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_port = inviter_udp.local_addr().unwrap().port();
+        let code = PairCode::parse("77-rocket-violin").unwrap();
+
+        let responder = tokio::spawn(async move {
+            let mut buf = [0u8; MAX_PAIR_MESSAGE_BYTES];
+            if let Ok((n, peer)) = inviter_udp.recv_from(&mut buf).await {
+                handle_udp_discovery_packet(&inviter_udp, &buf[..n], peer, 77, 45_200).await;
+            }
+        });
+
+        let resolved = discover_inviter_tcp_addr(
+            &code,
+            None,
+            udp_port,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            Duration::MAX,
+        )
+        .await
+        .unwrap();
+        responder.await.unwrap();
+        assert_eq!(resolved, "127.0.0.1:45200");
+    }
+
+    #[tokio::test]
+    async fn discover_inviter_zero_timeout_fails_promptly_without_sending() {
+        let observer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_port = observer.local_addr().unwrap().port();
+        let code = PairCode::parse("77-rocket-violin").unwrap();
+
+        let err = discover_inviter_tcp_addr(
+            &code,
+            None,
+            udp_port,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            Duration::ZERO,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("no inviter answered"));
+
+        let mut buf = [0u8; 64];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), observer.recv_from(&mut buf))
+                .await
+                .is_err(),
+            "Duration::ZERO discovery must not emit UDP queries"
+        );
+    }
+
+    #[tokio::test]
+    async fn discover_inviter_does_not_spin_on_unbound_peer_icmp_reset() {
+        // Bind then drop a loopback UDP socket so `dead_addr` has no listener; on Windows sending
+        // a UDP packet to an unbound loopback port yields WSAECONNRESET (10054) on the next
+        // recv_from, which previously broke the 1s wait loop and spun hundreds of times.
+        let dead_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_sock.local_addr().unwrap();
+        drop(dead_sock);
+
+        let responder_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let responder_addr = responder_sock.local_addr().unwrap();
+        let code = PairCode::parse("77-rocket-violin").unwrap();
+
+        let responder = tokio::spawn(async move {
+            let mut buf = [0u8; MAX_PAIR_MESSAGE_BYTES];
+            let mut count = 0usize;
+            let mut first_peer = None;
+            let mut first_pkt = Vec::new();
+            let stop_at = Instant::now() + Duration::from_millis(180);
+            while Instant::now() < stop_at {
+                let rem = stop_at.saturating_duration_since(Instant::now());
+                match tokio::time::timeout(rem, responder_sock.recv_from(&mut buf)).await {
+                    Ok(Ok((n, peer))) => {
+                        count += 1;
+                        if first_peer.is_none() {
+                            first_peer = Some(peer);
+                            first_pkt = buf[..n].to_vec();
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            if let Some(peer) = first_peer {
+                handle_udp_discovery_packet(&responder_sock, &first_pkt, peer, 77, 45_201).await;
+            }
+            count
+        });
+
+        let client_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let resolved = discover_inviter_over_targets(
+            &code,
+            &client_sock,
+            &[dead_addr, responder_addr],
+            responder_addr.port(),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        let received_queries = responder.await.unwrap();
+        assert_eq!(resolved, "127.0.0.1:45201");
+        assert!(
+            received_queries <= 2,
+            "UDP discovery must not spin on ICMP reset: responder received {received_queries} queries in 180ms (expected <= 2)"
+        );
+    }
+
+    #[test]
+    fn transient_udp_recv_err_classification_matches_icmp_and_non_transient_errors() {
+        for kind in [
+            std::io::ErrorKind::ConnectionReset,
+            std::io::ErrorKind::ConnectionRefused,
+            std::io::ErrorKind::Interrupted,
+            std::io::ErrorKind::WouldBlock,
+        ] {
+            assert!(is_transient_udp_recv_err(&std::io::Error::new(kind, "t")));
+        }
+        assert!(is_transient_udp_recv_err(
+            &std::io::Error::from_raw_os_error(10054)
+        ));
+        for kind in [
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::InvalidInput,
+            std::io::ErrorKind::NotFound,
+        ] {
+            assert!(!is_transient_udp_recv_err(&std::io::Error::new(kind, "nt")));
+        }
     }
 }
