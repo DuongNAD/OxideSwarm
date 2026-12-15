@@ -223,19 +223,26 @@ class TestTermuxStartWorkerGuards(unittest.TestCase):
             )
             self.assertNotEqual(r_dir.returncode, 0, r_dir.stdout)
             self.assertIn("Could not locate executable 'rusty-grid' binary", r_dir.stdout)
+            self.assertFalse(
+                (fake_home / ".local" / "state" / "oxideswarm" / "worker.pid").exists(),
+                "locate_binary failure must exit immediately before writing worker.pid",
+            )
 
             # Unix symlink refusal on PID_FILE during --stop / --status.
             if os.name != "nt":
-                state_dir = fake_home / ".local" / "state" / "oxideswarm"
+                fake_home_sym = tmp_p / "home_sym"
+                state_dir = fake_home_sym / ".local" / "state" / "oxideswarm"
                 state_dir.mkdir(parents=True, exist_ok=True)
                 victim = tmp_p / "victim.txt"
                 victim.write_text("KEEP_ME\n", encoding="ascii")
                 pid_link = state_dir / "worker.pid"
                 os.symlink(victim, pid_link)
 
+                env_sym = dict(env)
+                env_sym["HOME"] = to_bash_path(str(fake_home_sym))
                 r_sym = subprocess.run(
                     [BASH, script_bash, "--stop"],
-                    env=env,
+                    env=env_sym,
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
