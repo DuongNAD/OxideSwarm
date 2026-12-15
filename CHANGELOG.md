@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 - Hub v2 PR A (`scripts/agent_bridge.py`, `WD10` / `HB1` + `HB2` + `HB6`, design `0087` D4): `send` now enforces valid peer ids (`mac-ag`, `win`, `win-2`, `coordinator`, `owner`, refusing retired `mac`), supports `--kind {info,review-request,review-done,blocked,coord-merge,owner-action,report}` in both header and filename, `watch --kinds` filters delivered kinds while leaving others unread for `inbox`, `inbox --ack-before YYYY-MM-DD` archives strictly older UTC messages, new `log --item <ID> [--pr N] --result "<=300 chars>" [--evidence ...]` appends concise lines to `DAILY_<UTC date>.md`, and `activity --show` hides `done`/`stood-down` entries older than 7 days unless `--all` is passed.
 
+### Fixed
+- CLI Windows updater path & restart hardening (`crates/cli/src/update/apply_windows.rs`, `BUG-81`): hardened restart command arguments and Windows reparse-point checks during binary replacement.
+
 ## [0.4.11] - 2026-12-15
 
 A zero-wire-change security-hardening, dependency-advisory, fuzzing, and cross-platform stability release (`PROTOCOL_VERSION_CURRENT = 11`, `PROTOCOL_VERSION_MIN_COMPATIBLE = 10`, `STORE_FORMAT_VERSION = 5`, 14 merged pull requests since `v0.4.10`). Mixes freely with `0.4.9` and `0.4.10` in either upgrade order without downtime, and continues serving `0.4.0` through `0.4.8` (`protocol 10`) workers and clients under a master-first rolling upgrade. This is the first release that `v0.4.10` installs can upgrade to directly with signed `oxideswarm update`.
