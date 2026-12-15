@@ -5,8 +5,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.4.11] - 2026-12-15
+
+A zero-wire-change security-hardening, dependency-advisory, fuzzing, and cross-platform stability release (`PROTOCOL_VERSION_CURRENT = 11`, `PROTOCOL_VERSION_MIN_COMPATIBLE = 10`, `STORE_FORMAT_VERSION = 5`). Mixes freely with `0.4.9` and `0.4.10` in either upgrade order without downtime, and continues serving `0.4.0` through `0.4.8` (`protocol 10`) workers and clients under a master-first rolling upgrade. This is the first release that `v0.4.10` installs can upgrade to directly with signed `oxideswarm update`.
+
+### What changes for users in 0.4.11
+
+- **Automatic signed remote update from `v0.4.10`:** Existing `v0.4.10` clusters can upgrade in place with `oxideswarm update` (verified against the compiled-in offline Ed25519 release key `pubkey_fp=8e96465eced8`).
+- **Security dependency remediation:** Updated `ecdsa` (`0.17.0 -> 0.17.1`) for `RUSTSEC-2026-0675` across the main and fuzz workspaces.
+- **Stronger path and file-access safety:** Hardened workspace size checks (`crates/cli/src/size_check.rs`) and `agent_mesh` TLS CA, remote backend, and inbox delivery paths against symlinks, Windows reparse points, FIFOs, and oversize files.
+- **Full network fuzz coverage in CI:** Added the six remaining network-facing libFuzzer targets (`E4` / `MA4`, all 13 targets active in CI; 0 crashes across 8-hour ASan night runs).
+- **Tighter tooling and CI reliability:** Hardened `scripts/agent_bridge.py` sender verification, `scripts/release_skew.py`, `scripts/ci_push_runs.py`, Windows E2E process-tree cleanup, and launcher test port allocation.
+- **Updated release and study documentation:** Synced guides, `docs/guides/cut-a-release.md`, and `ADOPT-1` study materials onto `0.4.10+` (`#718`).
+
+### Upgrading from 0.4.10
+
+- **No wire or store format change (`mixes freely with 0.4.9 and 0.4.10`):** `0.4.11` keeps protocol `11` (`10..=11`) and master store format `5`, so `0.4.9`, `0.4.10`, and `0.4.11` masters, workers, and clients interoperate in either upgrade order without downtime. Upgrading directly from `0.4.8` or earlier (`protocol 10`, store format `4`) still requires upgrading the master first after a clean stop and keeping a pre-upgrade `--state-dir` backup ([DEPLOYMENT.md](DEPLOYMENT.md) section 3.5).
+- **Signed in-place update from `0.4.10`:** Run `oxideswarm update` (or `scripts/install.sh` / `scripts/install.ps1`, which now default to `0.4.11`; `--version` picks another release).
+- Building from source requires Rust `1.96` or newer (`Q119`).
+
 ### Added
 - Fuzzing (`E4` / `MA4`): added all six remaining network-facing libFuzzer targets (`discovery_rendezvous`, `agent_mesh_envelope`, `update_manifest_and_sums`, `peer_frames_and_extensions`, `pair_exchange`, `dashboard_json`; 107 seeds, 129 regressions, 25,446,349 combined 30-min `nightly-2026-11-10` ASan executions, 0 crashes), closing both original `fuzz/README.md` open targets (`pair.rs` SPAKE2 and `v3_server_confirm_first_record` `ENROLL`) and wiring all 13 targets into the CI `fuzz` matrix.
+
+### Changed
+- Documentation & release runbook (`#718`): synced `docs/BACKLOG.md`, `ADOPT-1` study kit materials, and `docs/guides/cut-a-release.md` onto `v0.4.10` signing and release procedures.
 
 ### Fixed
 - `agent_mesh` security & path hardening bundle 1 (`BUG-106`, `BUG-117`, `BUG-121`): hardened `--tls-ca` file reads against symlinks/reparse points, FIFOs, trailing separators, and oversize files (`client.rs`); enforced strict loopback credential and TLS/token authentication guards in `RemoteGridBackend` (`remote_backend.rs`); and refused symlinked/reparse-point inbox ancestors and non-regular delivery targets (`delivery.rs`).
