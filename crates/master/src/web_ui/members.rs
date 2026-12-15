@@ -540,6 +540,35 @@ pub(super) async fn api_revoke_invite(
     }
 }
 
+#[cfg(feature = "fuzzing")]
+pub(crate) mod fuzzing {
+    use super::*;
+
+    /// Exercises member-management REST JSON DTOs and pairing/fingerprint/field normalizers.
+    pub fn fuzz_member_parsers(bytes: &[u8]) {
+        if let Ok(approve) = serde_json::from_slice::<ApproveMemberPayload>(bytes) {
+            let _ = normalize_pairing_code(&approve.pairing_code);
+            if let Some(fp) = &approve.fingerprint {
+                let _ = normalize_fingerprint(fp);
+            }
+        }
+        if let Ok(rename) = serde_json::from_slice::<RenameMemberPayload>(bytes) {
+            let _ = field_ok(&rename.name);
+        }
+        if let Ok(create) = serde_json::from_slice::<CreateInvitePayload>(bytes) {
+            if let Some(addr) = &create.master_addr {
+                let _ = field_ok(addr);
+            }
+        }
+        let text = String::from_utf8_lossy(bytes);
+        let _ = normalize_pairing_code(&text);
+        let _ = normalize_fingerprint(&text);
+        let _ = field_ok(&text);
+        let encoded = base64url_encode(bytes);
+        assert!(!encoded.contains(['+', '/', '=']));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

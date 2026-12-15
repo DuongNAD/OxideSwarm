@@ -2,7 +2,7 @@
 
 - **Status:** **Planned** (study kit ready; no round-one session has run yet, and nothing in this folder is a result).
 - **Basis:** [Design 0059](../../design/0059-first-users.md) (sections D4 and D8) and [design 0094](../../design/0094-road-to-a-shared-research-grid.md) (Q95 participant pool relation).
-- **Backlog item:** [`ADOPT-1`](../../BACKLOG.md#adopt-1-a-study-of-first-use-in-two-rounds) (`Planned`, gate for [`LAUNCH-1`](../../BACKLOG.md), `ADOPT-3`, `ADOPT-4`, and `AX-1`).
+- **Backlog item:** [`ADOPT-1`](../../BACKLOG.md#adopt-1-a-study-of-first-use-in-two-rounds) (`Planned`, exit check `E10` of [design 0088](../../design/0088-evaluation-of-2026-11-17-and-what-finished-means.md) and gate for [`LAUNCH-1`](../../BACKLOG.md); `ADOPT-3` install scripts and `AX-1`/`AX-2` are already implemented in `v0.4.9`, so round one evaluates the `v0.4.9` onboarding path).
 
 ## Files in this kit
 
@@ -10,7 +10,7 @@
 |---|---|---|
 | [participant-guide.md](participant-guide.md) | Participant | Plain one-page sheet in English and Vietnamese explaining the steps, isolation, data recorded, and how to stop |
 | [facilitator-sheet.md](facilitator-sheet.md) | Facilitator (owner) | Pre-study screening, dedicated study cluster set-up, ordered observation steps, help grading, and D4/D8 tables |
-| [consent.md](consent.md) | Participant and facilitator | Adaptable English and Vietnamese consent text with placeholder markers before first use |
+| [consent.md](consent.md) | Participant and facilitator | Adaptable English and Vietnamese consent text with placeholder markers before first use (see also the draft [contributor-consent.md](../../guides/contributor-consent.md) for friends running a persistent worker) |
 | [`scripts/study_timer.py`](../../../scripts/study_timer.py) | Facilitator (owner) | Standard-library timer and JSON session recorder (enforces `P1`–`P5` labels, `--consent`, and PII checks) and table summarizer |
 | [`tests/test_study_timer.py`](../../../tests/test_study_timer.py) | Contributors / CI | Unit tests for label validation, consent checks, PII filtering, `M15`–`M17` derivation, and summary output |
 

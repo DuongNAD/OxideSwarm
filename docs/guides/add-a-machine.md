@@ -8,7 +8,7 @@ Enrol a second machine on the same local network using a three-part spoken pairi
 
 - An OxideSwarm master running on a LAN-reachable address (`--listen 0.0.0.0:8088`, and `--auth members` or `--auth both`).
 - An admin credential (`cluster.secret` or the master host's auto-enrolled `node.key`) on the machine where you run `oxideswarm invite --code`.
-- The `oxideswarm` binary built or installed on both machines (`README.md`).
+- The `oxideswarm` binary built or installed on both machines (`README.md`). The examples below use `oxideswarm` / `oxideswarm.exe` from `PATH` (for a source build, substitute `./target/release/oxideswarm` or `.\target\release\oxideswarm.exe`).
 - Inbound **UDP port `8087`** and an ephemeral **TCP port** allowed through the inviting machine's local firewall on your private LAN while `invite --code` is waiting.
 - For machines on different networks (not on the same LAN), use an `oxs1-invite:...` string instead ([design 0051](../design/0051-machine-identity-and-invites.md)).
 
@@ -19,7 +19,7 @@ Enrol a second machine on the same local network using a three-part spoken pairi
 On the master (or another enrolled `admin` machine on the LAN):
 
 ```bash
-./target/release/oxideswarm invite --code
+oxideswarm invite --code
 ```
 
 If the master runs on another machine or non-default port, pass `--master <MASTER_IP>:8088`.
@@ -39,19 +39,19 @@ Keep this terminal open.
 On the new machine (macOS or Linux):
 
 ```bash
-./target/release/oxideswarm join --code <CODE>
+oxideswarm join --code <CODE>
 ```
 
 On the new machine (Windows PowerShell):
 
 ```powershell
-.\target\release\oxideswarm.exe join --code <CODE>
+oxideswarm.exe join --code <CODE>
 ```
 
 If Wi-Fi client isolation or a firewall drops UDP broadcasts on port `8087`, pass the `--pair-host <MASTER_IP>:<PAIR_PORT>` hint printed on the first terminal:
 
 ```bash
-./target/release/oxideswarm join --code <CODE> --pair-host <MASTER_IP>:<PAIR_PORT>
+oxideswarm join --code <CODE> --pair-host <MASTER_IP>:<PAIR_PORT>
 ```
 
 If you mistype a word, `join --code` exits before touching the network and suggests the closest word from the 2048-word BIP-0039 list.
@@ -81,13 +81,13 @@ Only after both confirmations succeed does the joining machine write its `~/.oxi
 On the new machine (macOS or Linux; omit `--master`, `join` saved it in `rusty-grid.toml`):
 
 ```bash
-./target/release/oxideswarm worker
+oxideswarm worker
 ```
 
 On the new machine (Windows PowerShell):
 
 ```powershell
-.\target\release\oxideswarm.exe worker
+oxideswarm.exe worker
 ```
 
 ### Approve or manage machines in the web dashboard

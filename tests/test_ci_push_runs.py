@@ -2,7 +2,9 @@
 """Tests of scripts/ci_push_runs.py: classification over recorded JSON (no network, stdlib only)."""
 import importlib.util
 import os
+import subprocess
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("ci_push_runs", os.path.join(HERE, "..", "scripts", "ci_push_runs.py"))
@@ -92,6 +94,69 @@ class Summary(unittest.TestCase):
         line = cpr.format_line(run(77, "failure"), cpr.OTHER, "fuzz")
         self.assertTrue(line.startswith("77  2026-11-16T10:00:00  0123456"))
         self.assertTrue(line.endswith("fuzz"))
+
+
+class Bug137HardeningTests(unittest.TestCase):
+    def test_timestamped_github_actions_failed_test_line_detected(self):
+        for line in (
+            "2026-12-14T07:45:12.1234567Z test foo::bar ... FAILED",
+            "\ufeff2026-12-14T07:45:12Z test crate::mod::case ... FAILED",
+            "2026-12-14T07:45:12.5Z   test indented::case ... FAILED",
+        ):
+            self.assertTrue(cpr.log_has_failed_test(line), f"expected match for {line!r}")
+        # Non-test line ending in FAILED must still not trigger false positive.
+        self.assertFalse(cpr.log_has_failed_test("2026-12-14T07:45:12.123Z download step FAILED"))
+        # End-to-end classify_run with a timestamped FAILED line and no summary footer.
+        jobs = [job(10, "workspace tests (windows-latest)", "failure")]
+        logs = {10: "2026-12-14T07:45:12.1234567Z test worker::smoke ... FAILED"}
+        self.assertEqual(cpr.classify_run(run(55, "failure"), jobs, {}, logs), (cpr.FAILING_TEST, "workspace tests (windows-latest)"))
+
+    def test_invalid_days_or_date_window_rejected(self):
+        with mock.patch.object(cpr, "collect", side_effect=AssertionError("collect must not be called")):
+            for bad_argv in (
+                ["--repo", "DuongNAD/OxideSwarm", "--days", "0"],
+                ["--repo", "DuongNAD/OxideSwarm", "--days", "-3"],
+                ["--repo", "DuongNAD/OxideSwarm", "--since", "2026-12-15", "--until", "2026-12-14"],
+                ["--repo", "DuongNAD/OxideSwarm", "--since", "2026-12-14", "--until", "2026-12-14"],
+                ["--repo", "DuongNAD/OxideSwarm", "--since", "not-a-date"],
+                ["--repo", "DuongNAD/OxideSwarm", "--until", "2026-99-99"],
+            ):
+                with self.assertRaises(RuntimeError, msg=f"expected RuntimeError for {bad_argv}"):
+                    cpr.main(bad_argv)
+
+    def test_fetch_runs_url_encodes_branch_and_workflow(self):
+        seen_paths = []
+
+        def fake_gh_json(path):
+            seen_paths.append(path)
+            return {"workflow_runs": []}
+
+        with mock.patch.object(cpr, "gh_json", side_effect=fake_gh_json):
+            cpr.fetch_runs("DuongNAD/OxideSwarm", "ci.yml", "release/0.4.10-q108", "2026-12-14", "2026-12-15")
+        self.assertEqual(len(seen_paths), 1)
+        self.assertIn("branch=release%2F0.4.10-q108", seen_paths[0])
+
+    def test_gh_handles_missing_binary_and_timeout_cleanly(self):
+        with mock.patch.object(cpr.subprocess, "run", side_effect=FileNotFoundError("gh")):
+            with self.assertRaises(RuntimeError):
+                cpr.gh(["api", "repos/a/b"])
+            self.assertIsNone(cpr.gh(["api", "repos/a/b"], check=False))
+
+        seen_kwargs = []
+
+        def fake_timeout(*args, **kwargs):
+            seen_kwargs.append(kwargs)
+            raise subprocess.TimeoutExpired(cmd=["gh"], timeout=kwargs.get("timeout", 0))
+
+        with mock.patch.object(cpr.subprocess, "run", side_effect=fake_timeout), mock.patch.object(cpr.time, "sleep"):
+            with self.assertRaises(RuntimeError):
+                cpr.gh(["api", "repos/a/b"])
+            self.assertIsNone(cpr.gh(["api", "repos/a/b"], check=False))
+        self.assertTrue(all(kw.get("timeout", 0) > 0 for kw in seen_kwargs), seen_kwargs)
+
+    def test_fetch_annotations_tolerates_malformed_json(self):
+        with mock.patch.object(cpr, "gh", return_value="<html>502 Bad Gateway</html>"):
+            self.assertEqual(cpr.fetch_annotations("DuongNAD/OxideSwarm", 123), [])
 
 
 if __name__ == "__main__":

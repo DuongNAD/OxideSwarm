@@ -1,7 +1,8 @@
 //! Opaque-box 4-tier E2E test suite for OxideSwarm (F1-F7, Tiers 1-4).
 //! Exercises compiled binaries (`oxideswarm`, `rusty-grid`, `ox-mode`), HTTP/1.1 + JSON
 //! dashboard APIs, stdio JSON-RPC (`mcp`), lockfile/doc invariants, and process exit codes
-//! with zero internal Rust library imports and zero `Cargo.toml` modifications.
+//! with zero `Cargo.toml` modifications (reusing only `rusty_grid_core::capabilities` on
+//! Windows for nested kill-on-close Job Object cleanup of spawned test subprocess trees).
 //!
 //! Several scenarios need Unix process control (SIGTERM, `#!/bin/sh` fakes) and keep their body
 //! under `#[cfg(unix)]`; on Windows the helpers they use are then unused.
@@ -106,10 +107,69 @@ fn wait_until(to: Duration, mut pred: impl FnMut() -> bool) -> bool {
     pred()
 }
 
+#[cfg(windows)]
+struct ChildJobGuard(Option<isize>);
+
+#[cfg(windows)]
+impl ChildJobGuard {
+    fn attach(child: &Child) -> Self {
+        use std::os::windows::io::AsRawHandle;
+        Self(
+            rusty_grid_core::capabilities::attach_suspended_process_to_kill_on_close_job(
+                child.as_raw_handle(),
+            ),
+        )
+    }
+
+    fn terminate_and_close(&mut self) {
+        if let Some(job) = self.0.take() {
+            rusty_grid_core::capabilities::terminate_job_object(job);
+            rusty_grid_core::capabilities::close_job_object(job);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ChildJobGuard {
+    fn drop(&mut self) {
+        self.terminate_and_close();
+    }
+}
+
+#[cfg(not(windows))]
+struct ChildJobGuard;
+
+#[cfg(not(windows))]
+impl ChildJobGuard {
+    fn terminate_and_close(&mut self) {}
+}
+
+/// Spawns `c` attached to a Windows nested kill-on-close Job Object (`TEST-121`) so
+/// transitive grandchildren are always terminated on cleanup or test exit; on non-Windows
+/// platforms this delegates directly to `Command::spawn`.
+fn spawn_in_job(c: &mut Command) -> std::io::Result<(Child, ChildJobGuard)> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(
+            rusty_grid_core::capabilities::WINDOWS_CREATE_SUSPENDED
+                | rusty_grid_core::capabilities::WINDOWS_CREATE_NO_WINDOW,
+        );
+        let child = c.spawn()?;
+        let job = ChildJobGuard::attach(&child);
+        Ok((child, job))
+    }
+    #[cfg(not(windows))]
+    {
+        let child = c.spawn()?;
+        Ok((child, ChildJobGuard))
+    }
+}
+
 fn run_to(mut c: Command, to: Duration) -> Output {
     let cmd_dbg = format!("{c:?}");
     c.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut ch = c.spawn().expect("spawn");
+    let (mut ch, mut job) = spawn_in_job(&mut c).expect("spawn");
     let (mut op, mut ep) = (ch.stdout.take().unwrap(), ch.stderr.take().unwrap());
     let oh = std::thread::spawn(move || {
         let mut b = Vec::new();
@@ -127,6 +187,7 @@ fn run_to(mut c: Command, to: Duration) -> Output {
             Some(s) => break s,
             None if start.elapsed() < to => std::thread::sleep(Duration::from_millis(25)),
             None => {
+                job.terminate_and_close();
                 let _ = ch.kill();
                 let _ = ch.wait();
                 panic!(
@@ -136,6 +197,7 @@ fn run_to(mut c: Command, to: Duration) -> Output {
             }
         }
     };
+    job.terminate_and_close();
     Output {
         status,
         stdout: oh.join().unwrap_or_default(),
@@ -379,17 +441,17 @@ fn wait_child(ch: &mut Child) -> std::process::ExitStatus {
 
 struct Service {
     child: Child,
+    job: ChildJobGuard,
     log: PathBuf,
 }
 impl Service {
     fn spawn(mut c: Command, log: PathBuf) -> Self {
         let f = fs::File::create(&log).unwrap();
-        c.stdout(Stdio::from(f.try_clone().unwrap()))
+        c.stdin(Stdio::null())
+            .stdout(Stdio::from(f.try_clone().unwrap()))
             .stderr(Stdio::from(f));
-        Self {
-            child: c.spawn().expect("spawn service"),
-            log,
-        }
+        let (child, job) = spawn_in_job(&mut c).expect("spawn service");
+        Self { child, job, log }
     }
     fn log(&self) -> String {
         fs::read_to_string(&self.log).unwrap_or_default()
@@ -418,6 +480,7 @@ impl Service {
 }
 impl Drop for Service {
     fn drop(&mut self) {
+        self.job.terminate_and_close();
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -810,6 +873,7 @@ fn stop_m(m: MasterGuard, _extra: Option<&Path>) {
 
 struct McpProc {
     child: Child,
+    job: ChildJobGuard,
     stdin: Option<ChildStdin>,
     rx: mpsc::Receiver<Value>,
     log: PathBuf,
@@ -822,7 +886,7 @@ impl McpProc {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::from(fs::File::create(&log).unwrap()));
-        let mut child = c.spawn().unwrap();
+        let (mut child, job) = spawn_in_job(&mut c).unwrap();
         let (stdin, stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
@@ -835,6 +899,7 @@ impl McpProc {
         });
         Self {
             child,
+            job,
             stdin: Some(stdin),
             rx,
             log,
@@ -868,12 +933,15 @@ impl McpProc {
     }
     fn close(mut self) -> std::process::ExitStatus {
         self.stdin.take();
-        wait_child(&mut self.child)
+        let status = wait_child(&mut self.child);
+        self.job.terminate_and_close();
+        status
     }
 }
 impl Drop for McpProc {
     fn drop(&mut self) {
         self.stdin.take();
+        self.job.terminate_and_close();
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -3130,4 +3198,69 @@ fn s5b_release_readiness_m2_citation_and_skew_pin_e2e() {
     );
     let ci = fs::read_to_string(root().join(".github/workflows/ci.yml")).unwrap();
     assert!(ci.contains("v0.3.0") && ci.contains("release-skew"));
+}
+
+/// Regression test for `TEST-121`: dropping a `Service` on Windows must terminate
+/// transitive grandchildren (via a nested kill-on-close Job Object) so they do not
+/// survive test teardown.
+#[cfg(windows)]
+#[test]
+fn test_121_windows_service_drop_terminates_grandchildren() {
+    let h = home();
+    let log = h.path().join("svc-grandchild.log");
+    let started = h.path().join("grandchild.started");
+    let survived = h.path().join("grandchild.survived");
+    let grandchild_bat = h.path().join("grandchild.bat");
+    let parent_bat = h.path().join("parent.bat");
+    fs::write(
+        &grandchild_bat,
+        "@echo off\r\necho STARTED > grandchild.started\r\nping -n 3 127.0.0.1 >NUL\r\necho SURVIVED > grandchild.survived\r\n",
+    )
+    .unwrap();
+    fs::write(
+        &parent_bat,
+        "@echo off\r\nstart /B cmd.exe /C grandchild.bat\r\nping -n 10 127.0.0.1 >NUL\r\n",
+    )
+    .unwrap();
+
+    let mut c = Command::new("cmd.exe");
+    c.current_dir(h.path()).args(["/C", "parent.bat"]);
+    let svc = Service::spawn(c, log);
+    assert!(
+        wait_until(Duration::from_secs(10), || started.exists()),
+        "grandchild never started; svc log:\n{}",
+        svc.log()
+    );
+    drop(svc);
+    // Give an unkilled grandchild time past its 2-second ping to write `survived`.
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(
+        !survived.exists(),
+        "TEST-121: grandchild survived Service::drop and wrote {}",
+        survived.display()
+    );
+}
+
+/// Regression test for `TEST-121`: `run_to` on Windows must terminate surviving
+/// grandchildren once the direct child exits so inherited stdout/stderr pipes close
+/// promptly instead of hanging `oh.join()` / `eh.join()`.
+#[cfg(windows)]
+#[test]
+fn test_121_windows_run_to_terminates_grandchild_holding_pipes() {
+    let mut c = Command::new("cmd.exe");
+    c.stdin(Stdio::null())
+        .args(["/C", "start /B ping -n 10 127.0.0.1 & echo DONE"]);
+    let start = Instant::now();
+    let out = run_to(c, Duration::from_secs(30));
+    let elapsed = start.elapsed();
+    assert!(out.status.success(), "cmd exited {:?}", out.status.code());
+    assert!(
+        txt(&out.stdout).contains("DONE"),
+        "expected DONE in stdout, got: {:?}",
+        txt(&out.stdout)
+    );
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "TEST-121: run_to blocked for {elapsed:?} waiting on orphaned grandchild holding inherited pipes"
+    );
 }

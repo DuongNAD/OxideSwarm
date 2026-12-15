@@ -1,7 +1,7 @@
 # 0121: Worker Sleep Resilience, Wake Detection, Pre-Sleep Notice, and Keep-Awake (PWR-1 to PWR-4)
 
-Status: Accepted (`PWR-1`, `PWR-2`, `PWR-3`, `PWR-4`; owner decided `Q115` on 2026-12-07)
-Created: 2026-12-06    Updated: 2026-12-07
+Status: Implemented (`PWR-1` `#635`, `PWR-2` `#636`, `PWR-3` `#637`/`#644`, and `PWR-4` Windows `#645` shipped in `v0.4.9`; `PWR-4` macOS/Linux `#650` merged on `master`; counted Implemented under `Q116`)
+Created: 2026-12-06    Updated: 2026-12-13
 
 ## Summary
 

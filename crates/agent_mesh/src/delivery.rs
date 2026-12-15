@@ -585,6 +585,58 @@ fn check_inbox_quota(dir: &Path, quota: InboxQuota, incoming: u64) -> Result<(),
     Ok(())
 }
 
+/// Walks up from `inspect_path.parent()` to the nearest existing ancestor and verifies it is a
+/// real directory (not a symlink or Windows reparse point). Stopping at the nearest existing
+/// ancestor rejects creating subdirectories through a symlinked parent without failing on OS mount
+/// symlinks such as macOS `/var -> /private/var`.
+fn verify_inbox_nearest_ancestor(
+    inspect_path: &Path,
+    display_path: &Path,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut cur = inspect_path.parent();
+    while let Some(dir) = cur {
+        if dir.as_os_str().is_empty() {
+            break;
+        }
+        let anc = dir.components().as_path();
+        if anc.as_os_str().is_empty() {
+            break;
+        }
+        match std::fs::symlink_metadata(anc) {
+            Ok(meta) => {
+                if is_link_or_reparse(&meta) {
+                    return Err(format!(
+                        "inbox ancestor directory '{}' for '{}' must not be a symlink or reparse point",
+                        dir.display(),
+                        display_path.display()
+                    )
+                    .into());
+                }
+                if !meta.is_dir() {
+                    return Err(format!(
+                        "inbox ancestor '{}' for '{}' exists and is not a directory",
+                        dir.display(),
+                        display_path.display()
+                    )
+                    .into());
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                cur = dir.parent();
+            }
+            Err(e) => {
+                return Err(format!(
+                    "failed to inspect inbox ancestor directory '{}': {e}",
+                    dir.display()
+                )
+                .into());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Validates and canonicalizes an `--inbox-dir` path before accepting incoming payloads.
 ///
 /// Rejects empty paths, symlinks, and non-directory entries (such as regular files). Creates the
@@ -620,6 +672,7 @@ pub fn validate_inbox_dir(
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            verify_inbox_nearest_ancestor(inspect_path, path)?;
             create_private_dir_all(inspect_path).map_err(|err| {
                 format!(
                     "failed to create inbox directory '{}': {err}",
@@ -677,6 +730,27 @@ fn sanitize_filename_component(raw: &str, max_len: usize) -> String {
     } else {
         trimmed.to_string()
     }
+}
+
+fn ensure_existing_inbox_target_is_regular(path: &Path) -> Result<(), PersistError> {
+    if let Ok(existing_meta) = std::fs::symlink_metadata(path) {
+        if is_link_or_reparse(&existing_meta) {
+            return Err(PersistError::failed(
+                "refusing to overwrite symlink or reparse point in inbox directory",
+            ));
+        }
+        if existing_meta.is_dir() {
+            return Err(PersistError::failed(
+                "refusing to overwrite directory in inbox directory",
+            ));
+        }
+        if !existing_meta.is_file() {
+            return Err(PersistError::failed(
+                "refusing to overwrite non-regular file in inbox directory",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Writes a verified payload into `inbox_dir` atomically (temporary file, `fsync`, rename) as a
@@ -739,18 +813,7 @@ pub(crate) fn persist_payload_atomic(
         ));
     }
 
-    if let Ok(existing_meta) = std::fs::symlink_metadata(&final_path) {
-        if is_link_or_reparse(&existing_meta) {
-            return Err(PersistError::failed(
-                "refusing to overwrite symlink or reparse point in inbox directory",
-            ));
-        }
-        if existing_meta.is_dir() {
-            return Err(PersistError::failed(
-                "refusing to overwrite directory in inbox directory",
-            ));
-        }
-    }
+    ensure_existing_inbox_target_is_regular(&final_path)?;
 
     let tmp_name = format!(".tmp_{}.part", uuid::Uuid::new_v4());
     let tmp_path = inbox_dir.join(&tmp_name);
@@ -784,6 +847,24 @@ pub(crate) fn persist_payload_atomic(
         return Err(PersistError::failed(format!(
             "failed to write inbox file: {e}"
         )));
+    }
+
+    match std::fs::symlink_metadata(inbox_dir) {
+        Ok(meta) if !is_link_or_reparse(&meta) && meta.is_dir() => {}
+        Ok(_) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(PersistError::failed(format!(
+                "inbox directory '{}' is no longer a real directory",
+                inbox_dir.display()
+            )));
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(PersistError::failed(format!(
+                "failed to re-verify inbox directory '{}': {e}",
+                inbox_dir.display()
+            )));
+        }
     }
 
     if let Err(e) = std::fs::rename(&tmp_path, &final_path) {
@@ -1252,5 +1333,42 @@ mod tests {
             DataVerdict::Rejected { code, ref reason }
                 if code == ERR_PAYLOAD_CORRUPT && reason.contains("total_sha256 mismatch")
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bug121_unix_validate_inbox_dir_refuses_symlink_ancestor_on_create() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let link_parent = tmp.path().join("link_parent");
+        symlink(&outside, &link_parent).unwrap();
+
+        let nested_inbox = link_parent.join("nested").join("inbox");
+        assert!(
+            validate_inbox_dir(&nested_inbox).is_err(),
+            "validate_inbox_dir must refuse creating missing subdirectories through a symlinked ancestor"
+        );
+        assert!(
+            !outside.join("nested").exists(),
+            "outside target of symlinked ancestor must remain untouched"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bug121_unix_reject_preexisting_fifo_target_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fifo = tmp.path().join("existing.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo should run on Unix");
+        assert!(status.success(), "mkfifo failed");
+        assert!(
+            ensure_existing_inbox_target_is_regular(&fifo).is_err(),
+            "pre-existing FIFO at inbox target path must be refused"
+        );
     }
 }

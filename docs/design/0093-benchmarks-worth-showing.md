@@ -1,7 +1,7 @@
 # 0093: Benchmarks a newcomer can trust and compare
 
-Status: Draft
-Created: 2026-11-18    Updated: 2026-12-05
+Status: Partial (BENCH-2 `#314` and BENCH-8 `#355` Implemented; BENCH-3 `#349` and BENCH-9 `#354` Partial; BENCH-4 to BENCH-7 Planned; Q90 to Q92 open)
+Created: 2026-11-18    Updated: 2026-12-13
 
 ## Summary
 
