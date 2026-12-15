@@ -10,7 +10,7 @@
       3. Service state is Running (or valid transitioning state).
       4. BinaryPathName points to a valid, existing wrapper or executable.
       5. Failure recovery actions are configured to restart the service on crash.
-      6. Process executes headlessly in Session 0 without an interactive desktop window.
+      6. Service process tree executes headlessly in Session 0 without an interactive desktop window.
       7. Log files are generated in the specified log directory.
       8. The service does not run as LocalSystem (every task inherits the service identity).
       9. The worker log shows the master accepted the registration (a Running service alone
@@ -58,7 +58,105 @@ param (
     [bool]$RequireRunning = $true
 )
 
+Set-StrictMode -Version Latest
 $ErrorActionPreference = "Continue"
+
+# ==============================================================================
+# Security & Parsing Helpers (pure/testable without a registered service)
+# ==============================================================================
+function Test-ValidServiceName {
+    param([string]$Name)
+    if ([string]::IsNullOrWhiteSpace($Name)) { return $false }
+    if ($Name.Length -gt 256) { return $false }
+    if ($Name.Contains('..')) { return $false }
+    return ($Name -match '^[A-Za-z0-9._-]+$')
+}
+
+function Test-IsSystemAccountName {
+    param([string]$AccountName)
+    if ([string]::IsNullOrWhiteSpace($AccountName)) { return $false }
+    $norm = $AccountName.Trim().ToUpperInvariant()
+    return ($norm -eq 'LOCALSYSTEM' -or $norm -eq 'NT AUTHORITY\SYSTEM' -or $norm -eq 'NT AUTHORITY\LOCALSYSTEM')
+}
+
+function Get-ExecutableFromPathName {
+    param ([string]$PathName)
+
+    if ([string]::IsNullOrWhiteSpace($PathName)) { return "" }
+    $trimmed = $PathName.Trim()
+
+    if ($trimmed.StartsWith('"')) {
+        $secondQuote = $trimmed.IndexOf('"', 1)
+        if ($secondQuote -gt 1) {
+            return $trimmed.Substring(1, $secondQuote - 1)
+        }
+    }
+
+    # Unquoted path containing spaces up to an .exe boundary
+    if ($trimmed -match '^(?i)(.+?\.exe)(?:\s|$)') {
+        return $Matches[1]
+    }
+
+    # Unquoted space-separated path
+    $parts = $trimmed.Split(' ')
+    return $parts[0]
+}
+
+function Test-SafeRegularFile {
+    param([string]$FilePath)
+    if ([string]::IsNullOrWhiteSpace($FilePath) -or $FilePath -match '[\x00-\x1F]') {
+        return $false
+    }
+    try {
+        if (-not [IO.Path]::IsPathRooted($FilePath)) {
+            return $false
+        }
+        $full = [IO.Path]::GetFullPath($FilePath).TrimEnd('\')
+        $root = [IO.Path]::GetPathRoot($full).TrimEnd('\')
+    } catch {
+        return $false
+    }
+    if (-not (Test-Path -LiteralPath $full)) {
+        return $false
+    }
+    $anc = [IO.Path]::GetDirectoryName($full)
+    while (-not [string]::IsNullOrEmpty($anc)) {
+        $ancNorm = $anc.TrimEnd('\')
+        if ([string]::Equals($ancNorm, $root, [StringComparison]::OrdinalIgnoreCase)) {
+            break
+        }
+        try {
+            $ancAttrs = [IO.File]::GetAttributes($ancNorm)
+        } catch {
+            return $false
+        }
+        if (($ancAttrs -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            return $false
+        }
+        $nextAnc = [IO.Path]::GetDirectoryName($ancNorm)
+        if ([string]::Equals($nextAnc, $ancNorm, [StringComparison]::OrdinalIgnoreCase)) {
+            break
+        }
+        $anc = $nextAnc
+    }
+    try {
+        $attrs = [IO.File]::GetAttributes($full)
+    } catch {
+        return $false
+    }
+    if (($attrs -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        return $false
+    }
+    if (($attrs -band [IO.FileAttributes]::Directory) -ne 0) {
+        return $false
+    }
+    return $true
+}
+
+if (-not (Test-ValidServiceName -Name $ServiceName)) {
+    [Console]::Error.WriteLine("ERROR: Invalid -ServiceName '$ServiceName': must match ^[A-Za-z0-9._-]+$ (1..256 chars, no '..' or quotes).")
+    exit 1
+}
 
 if ($LogDir) { $LogDir = $LogDir.TrimEnd('\') }
 
@@ -96,27 +194,6 @@ function Add-CheckResult {
     }
 }
 
-# ==============================================================================
-# Helper: Extract executable path from SCM BinaryPathName string
-# ==============================================================================
-function Get-ExecutableFromPathName {
-    param ([string]$PathName)
-
-    if (-not $PathName) { return "" }
-    $trimmed = $PathName.Trim()
-
-    if ($trimmed.StartsWith('"')) {
-        $secondQuote = $trimmed.IndexOf('"', 1)
-        if ($secondQuote -gt 1) {
-            return $trimmed.Substring(1, $secondQuote - 1)
-        }
-    }
-
-    # Unquoted space separated path
-    $parts = $trimmed.Split(' ')
-    return $parts[0]
-}
-
 # Wait for service stabilization if starting
 $initialSvc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
 if ($initialSvc -and $initialSvc.Status -eq 'StartPending') {
@@ -125,7 +202,7 @@ if ($initialSvc -and $initialSvc.Status -eq 'StartPending') {
         Start-Sleep -Seconds 1
         $elapsed++
         $initialSvc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
-        if ($initialSvc.Status -ne 'StartPending') { break }
+        if (-not $initialSvc -or $initialSvc.Status -ne 'StartPending') { break }
     }
 }
 
@@ -164,14 +241,14 @@ if ($cim) {
 
     # 2c. BinaryPathName Check
     $rawPath = $cim.PathName
-    $exePath = Get-ExecutableFromPathName $rawPath
+    $exePath = Get-ExecutableFromPathName -PathName $rawPath
     $exeExists = $false
-    if ($exePath -and (Test-Path $exePath)) {
+    if ($exePath -and (Test-SafeRegularFile -FilePath $exePath)) {
         $exeExists = $true
     }
 
     Add-CheckResult -TestId "SCM-04" -Name "Service Binary Path Valid" -Passed $exeExists -Severity "Error" `
-        -Details "BinaryPathName: '$rawPath'. Resolved executable: '$exePath' (Exists: $exeExists)." `
+        -Details "BinaryPathName: '$rawPath'. Resolved executable: '$exePath' (SafeRegularFile: $exeExists)." `
         -Metadata @{ RawPathName = $rawPath; ExecutablePath = $exePath; Exists = $exeExists }
 } else {
     Add-CheckResult -TestId "SCM-02" -Name "Automatic Startup Configuration" -Passed $false -Severity "Error" `
@@ -199,12 +276,28 @@ Add-CheckResult -TestId "SCM-06" -Name "SCM Crash Recovery Actions" -Passed $has
     -Details $(if ($hasFailureRecovery) { "Auto-restart recovery actions confirmed configured via sc.exe qfailure." } else { "No restart failure action detected via sc.exe qfailure." })
 
 # ==============================================================================
-# Test 4: Headless Session 0 Isolation Check
+# Test 4: Headless Session 0 Isolation Check (scoped to this service PID tree)
 # ==============================================================================
-$workerProcesses = @(Get-Process -Name "rusty-grid", "oxideswarm" -ErrorAction SilentlyContinue)
-$wrapperProcesses = @(Get-Process -Name "OxideSwarmService", "$ServiceName" -ErrorAction SilentlyContinue)
+$targetPids = New-Object 'System.Collections.Generic.List[int]'
+if ($cim -and $cim.ProcessId -and ([int]$cim.ProcessId -gt 0)) {
+    $svcPid = [int]$cim.ProcessId
+    $targetPids.Add($svcPid)
+    $children = @(Get-CimInstance -ClassName Win32_Process -Filter "ParentProcessId=$svcPid" -ErrorAction SilentlyContinue)
+    foreach ($child in $children) {
+        if ($child.ProcessId -and ([int]$child.ProcessId -gt 0)) {
+            $targetPids.Add([int]$child.ProcessId)
+        }
+    }
+}
 
-$allRelated = $workerProcesses + $wrapperProcesses
+$allRelated = @()
+foreach ($targetPid in ($targetPids | Select-Object -Unique)) {
+    $proc = Get-Process -Id $targetPid -ErrorAction SilentlyContinue
+    if ($proc) {
+        $allRelated += $proc
+    }
+}
+
 $sessionZeroCount = 0
 $guiCount = 0
 $totalRelated = $allRelated.Count
@@ -214,7 +307,7 @@ if ($totalRelated -gt 0) {
         if ($p.SessionId -eq 0) {
             $sessionZeroCount++
         }
-        if ($p.MainWindowHandle -and $p.MainWindowHandle -ne 0) {
+        if ($p.MainWindowHandle -and $p.MainWindowHandle -ne [IntPtr]::Zero) {
             $guiCount++
         }
     }
@@ -223,29 +316,27 @@ if ($totalRelated -gt 0) {
     $isHeadless = ($guiCount -eq 0)
 
     Add-CheckResult -TestId "ISO-01" -Name "Session 0 Headless Execution" -Passed ($isSessionZero -and $isHeadless) -Severity "Error" `
-        -Details "Detected $totalRelated process(es): $sessionZeroCount in Session 0 (Session ID 0), $guiCount interactive window handles." `
+        -Details "Detected $totalRelated service process(es): $sessionZeroCount in Session 0 (Session ID 0), $guiCount interactive window handles." `
         -Metadata @{ SessionZeroCount = $sessionZeroCount; GuiWindowCount = $guiCount; TotalProcesses = $totalRelated }
 } else {
     $procPassed = (-not $RequireRunning)
     $procSeverity = if ($RequireRunning) { "Error" } else { "Warning" }
     Add-CheckResult -TestId "ISO-01" -Name "Session 0 Headless Execution" -Passed $procPassed -Severity $procSeverity `
-        -Details "No active 'rusty-grid' or service wrapper processes currently detected in process table."
+        -Details "No active service process detected for '$ServiceName' in process table."
 }
 
 # ==============================================================================
 # Test 5: Log File Output Generation Check
 # ==============================================================================
-$logDirExists = Test-Path $LogDir
+$logDirExists = (-not [string]::IsNullOrWhiteSpace($LogDir)) -and (Test-Path -LiteralPath $LogDir -PathType Container)
 $logFilesFound = 0
 $logFileDetails = @()
 
 if ($logDirExists) {
-    $foundFiles = Get-ChildItem -Path $LogDir -Filter "*.log" -ErrorAction SilentlyContinue
-    if ($foundFiles) {
-        $logFilesFound = $foundFiles.Count
-        foreach ($f in $foundFiles) {
-            $logFileDetails += "$($f.Name) ($($f.Length) bytes, LastWrite: $($f.LastWriteTime))"
-        }
+    $foundFiles = @(Get-ChildItem -LiteralPath $LogDir -Filter "*.log" -File -ErrorAction SilentlyContinue)
+    $logFilesFound = $foundFiles.Count
+    foreach ($f in $foundFiles) {
+        $logFileDetails += "$($f.Name) ($($f.Length) bytes, LastWrite: $($f.LastWriteTime))"
     }
 }
 
@@ -259,7 +350,7 @@ Add-CheckResult -TestId "LOG-01" -Name "Log Directory and Output Streams" -Passe
 # ==============================================================================
 if ($cim) {
     $startName = "$($cim.StartName)"
-    $runsAsSystem = ($startName -eq "LocalSystem" -or $startName -eq "NT AUTHORITY\SYSTEM")
+    $runsAsSystem = Test-IsSystemAccountName -AccountName $startName
     $identityDetails = if ($runsAsSystem) {
         "Service runs as '$startName': every task the master dispatches executes with full control of this PC. Reinstall with -ServiceAccount VirtualAccount."
     } else {
@@ -282,22 +373,24 @@ $errPattern = "Invalid P2P ticket|Authentication required|Authentication failed|
 $fatalPattern = "Authentication required|Authentication failed|refusing to connect"
 $outLogPath = Join-Path $LogDir "worker.out.log"
 $errLogPath = Join-Path $LogDir "worker.err.log"
+$outLogSafe = Test-SafeRegularFile -FilePath $outLogPath
+$errLogSafe = Test-SafeRegularFile -FilePath $errLogPath
 $lastReg = 0
 $lastErr = 0
 $stderrFatal = $false
-if (Test-Path -LiteralPath $outLogPath) {
+if ($outLogSafe) {
     $regHits = @(Select-String -LiteralPath $outLogPath -Pattern $regPattern -ErrorAction SilentlyContinue)
     $errHits = @(Select-String -LiteralPath $outLogPath -Pattern $errPattern -ErrorAction SilentlyContinue)
     if ($regHits.Count -gt 0) { $lastReg = $regHits[-1].LineNumber }
     if ($errHits.Count -gt 0) { $lastErr = $errHits[-1].LineNumber }
 }
-if (Test-Path -LiteralPath $errLogPath) {
+if ($errLogSafe) {
     $stderrFatal = (@(Select-String -LiteralPath $errLogPath -Pattern $fatalPattern -ErrorAction SilentlyContinue).Count -gt 0)
 }
 $registrationSeverity = if ($RequireRunning) { "Error" } else { "Warning" }
-if (-not (Test-Path -LiteralPath $outLogPath) -and -not (Test-Path -LiteralPath $errLogPath)) {
+if (-not $outLogSafe -and -not $errLogSafe) {
     Add-CheckResult -TestId "NET-01" -Name "Worker Registered With Master" -Passed $false -Severity "Warning" `
-        -Details "No worker log in '$LogDir' yet, so registration cannot be confirmed."
+        -Details "No safe regular worker log in '$LogDir' yet, so registration cannot be confirmed."
 } elseif ($lastReg -gt 0 -and $lastReg -ge $lastErr) {
     Add-CheckResult -TestId "NET-01" -Name "Worker Registered With Master" -Passed $true -Severity $registrationSeverity `
         -Details "'$regPattern' found in worker.out.log after the most recent connection error."
