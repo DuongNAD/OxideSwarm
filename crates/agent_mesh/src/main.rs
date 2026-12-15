@@ -13,8 +13,10 @@ use clap::builder::{OsStringValueParser, TypedValueParser};
 use clap::{Parser, Subcommand};
 use rusty_grid_core::cluster_auth::ClusterSecret;
 use rusty_grid_core::error::GridError;
+use rusty_grid_core::fs_safety::is_link_or_reparse;
 use rusty_grid_core::noise_auth::{default_node_key_path, NodeKeypair, PublicKey};
 use rusty_grid_master::server::{MasterServer, ServerConfig};
+use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -33,7 +35,7 @@ pub struct Cli {
     pub command: Commands,
 }
 
-#[derive(Subcommand, Debug)]
+#[derive(Subcommand)]
 pub enum Commands {
     /// Start the OxideRelay WebSocket Hub server
     Hub {
@@ -270,6 +272,168 @@ pub enum Commands {
     },
 }
 
+impl fmt::Debug for Commands {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Hub {
+                listen,
+                token,
+                insecure,
+                grid_master,
+                grid_connect,
+                secret,
+                secret_file,
+                master_key,
+                relay_url,
+                max_active_mb,
+            } => f
+                .debug_struct("Hub")
+                .field("listen", listen)
+                .field("token", &token.as_ref().map(|_| "<redacted>"))
+                .field("insecure", insecure)
+                .field("grid_master", grid_master)
+                .field("grid_connect", grid_connect)
+                .field("secret", &secret.as_ref().map(|_| "<redacted>"))
+                .field("secret_file", secret_file)
+                .field("master_key", master_key)
+                .field("relay_url", relay_url)
+                .field("max_active_mb", max_active_mb)
+                .finish(),
+            Self::Node {
+                hub,
+                id,
+                platform,
+                token,
+                tls_ca,
+                no_shell,
+                inbox_dir,
+                inbox_max_mb,
+                inbox_max_files,
+            } => f
+                .debug_struct("Node")
+                .field("hub", hub)
+                .field("id", id)
+                .field("platform", platform)
+                .field("token", &token.as_ref().map(|_| "<redacted>"))
+                .field("tls_ca", tls_ca)
+                .field("no_shell", no_shell)
+                .field("inbox_dir", inbox_dir)
+                .field("inbox_max_mb", inbox_max_mb)
+                .field("inbox_max_files", inbox_max_files)
+                .finish(),
+            Self::Send {
+                hub,
+                from,
+                to,
+                command,
+                args,
+                timeout_ms,
+                token,
+                tls_ca,
+            } => f
+                .debug_struct("Send")
+                .field("hub", hub)
+                .field("from", from)
+                .field("to", to)
+                .field("command", command)
+                .field("args", args)
+                .field("timeout_ms", timeout_ms)
+                .field("token", &token.as_ref().map(|_| "<redacted>"))
+                .field("tls_ca", tls_ca)
+                .finish(),
+            Self::List {
+                hub,
+                from,
+                token,
+                tls_ca,
+            } => f
+                .debug_struct("List")
+                .field("hub", hub)
+                .field("from", from)
+                .field("token", &token.as_ref().map(|_| "<redacted>"))
+                .field("tls_ca", tls_ca)
+                .finish(),
+            Self::Data {
+                hub,
+                from,
+                to,
+                payload,
+                payload_file,
+                timeout_ms,
+                token,
+                tls_ca,
+            } => f
+                .debug_struct("Data")
+                .field("hub", hub)
+                .field("from", from)
+                .field("to", to)
+                .field("payload", payload)
+                .field("payload_file", payload_file)
+                .field("timeout_ms", timeout_ms)
+                .field("token", &token.as_ref().map(|_| "<redacted>"))
+                .field("tls_ca", tls_ca)
+                .finish(),
+        }
+    }
+}
+
+fn has_trailing_sep_or_dot(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.is_empty() {
+        return true;
+    }
+    let is_sep = |b: u8| b == b'/' || (cfg!(windows) && b == b'\\');
+    if is_sep(bytes[bytes.len() - 1]) {
+        return true;
+    }
+    if bytes == b"." || bytes == b".." {
+        return true;
+    }
+    if bytes.len() >= 2 && bytes[bytes.len() - 1] == b'.' && is_sep(bytes[bytes.len() - 2]) {
+        return true;
+    }
+    bytes.len() >= 3
+        && bytes[bytes.len() - 1] == b'.'
+        && bytes[bytes.len() - 2] == b'.'
+        && is_sep(bytes[bytes.len() - 3])
+}
+
+/// Checks whether an explicit secret file path is a plain regular file without following links.
+fn is_plain_regular_file_nofollow(path: &Path) -> bool {
+    if has_trailing_sep_or_dot(path) {
+        return false;
+    }
+    std::fs::symlink_metadata(path).is_ok_and(|m| !is_link_or_reparse(&m) && m.is_file())
+}
+
+/// Inspects a default secret file path without following symlinks or Windows reparse points.
+/// Returns `Ok(true)` for a plain regular file, `Ok(false)` when missing or a plain directory,
+/// and `Err` when the path is a symlink or reparse point (failing closed).
+fn inspect_default_secret_path(path: &Path) -> Result<bool, String> {
+    if has_trailing_sep_or_dot(path) {
+        return Err(format!(
+            "default cluster secret path '{}' must not end with a trailing separator or '.'/'..' component",
+            path.display()
+        ));
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_link_or_reparse(&meta) {
+                return Err(format!(
+                    "refusing symlink or reparse point at default cluster secret path '{}'",
+                    path.display()
+                ));
+            }
+            Ok(meta.is_file())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!(
+            "failed to inspect default cluster secret path '{}': {e}",
+            path.display()
+        )),
+    }
+}
+
 /// An unset or empty token means "no token" for a client (an empty OXIDE_MESH_TOKEN is how a shell
 /// unsets a variable it cannot remove).
 fn client_token(token: Option<String>) -> Option<String> {
@@ -328,12 +492,26 @@ fn read_data_payload_bytes_capped(
                 }
                 Ok(buf)
             } else {
-                let pre_meta = std::fs::metadata(path).map_err(|e| {
+                if has_trailing_sep_or_dot(path) {
+                    return Err(format!(
+                        "data payload file '{}' must not end with a trailing separator or '.'/'..' component",
+                        path.display()
+                    )
+                    .into());
+                }
+                let pre_meta = std::fs::symlink_metadata(path).map_err(|e| {
                     format!(
                         "failed to inspect data payload file '{}': {e}",
                         path.display()
                     )
                 })?;
+                if is_link_or_reparse(&pre_meta) {
+                    return Err(format!(
+                        "data payload file '{}' is a symlink or reparse point, which is refused",
+                        path.display()
+                    )
+                    .into());
+                }
                 if !pre_meta.is_file() {
                     return Err(format!(
                         "data payload file '{}' is not a regular file",
@@ -346,7 +524,7 @@ fn read_data_payload_bytes_capped(
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::OpenOptionsExt;
-                    opts.custom_flags(libc::O_NONBLOCK);
+                    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
                 }
                 let file = opts.open(path).map_err(|e| {
                     format!("failed to read data payload file '{}': {e}", path.display())
@@ -357,6 +535,13 @@ fn read_data_payload_bytes_capped(
                         path.display()
                     )
                 })?;
+                if is_link_or_reparse(&meta) {
+                    return Err(format!(
+                        "data payload file '{}' is a symlink or reparse point, which is refused",
+                        path.display()
+                    )
+                    .into());
+                }
                 if !meta.is_file() {
                     return Err(format!(
                         "data payload file '{}' is not a regular file",
@@ -444,11 +629,11 @@ fn grid_master_secret(
         if let Ok(cs) = ClusterSecret::from_hex(trimmed) {
             return Ok(Some(cs));
         }
-        // Not hex: treat as a path only if it is a regular file, never echoing the raw value.
+        // Not hex: treat as a path only if it is a plain regular file (no links), never echoing the raw value.
         let path = Path::new(trimmed);
-        if !path.is_file() {
+        if !is_plain_regular_file_nofollow(path) {
             return Err(
-                "--secret / OXIDESWARM_SECRET is neither a valid hex cluster secret nor a readable file"
+                "--secret / OXIDESWARM_SECRET is neither a valid hex cluster secret nor a readable regular file"
                     .into(),
             );
         }
@@ -457,12 +642,14 @@ fn grid_master_secret(
     if bind_addr.ip().is_loopback() {
         return Ok(None);
     }
-    if let Some(path) = default_secret_file.filter(|p| p.is_file()) {
-        println!(
-            "[HUB] Embedded Master Grid uses the cluster secret in {}",
-            path.display()
-        );
-        return Ok(Some(ClusterSecret::load_file(path)?));
+    if let Some(path) = default_secret_file {
+        if inspect_default_secret_path(path)? {
+            println!(
+                "[HUB] Embedded Master Grid uses the cluster secret in {}",
+                path.display()
+            );
+            return Ok(Some(ClusterSecret::load_file(path)?));
+        }
     }
     if insecure {
         return Ok(None);
@@ -496,11 +683,11 @@ fn resolve_remote_master_secret(
         if let Ok(cs) = ClusterSecret::from_hex(trimmed) {
             return Ok(Some(cs));
         }
-        // Not hex: treat it as a path, but never echo the value (it may be a mistyped secret).
+        // Not hex: treat it as a path only if it is a plain regular file (no links), never echoing the value.
         let path = Path::new(trimmed);
-        if !path.is_file() {
+        if !is_plain_regular_file_nofollow(path) {
             return Err(
-                "--secret / OXIDESWARM_SECRET is neither a valid hex cluster secret nor a readable file"
+                "--secret / OXIDESWARM_SECRET is neither a valid hex cluster secret nor a readable regular file"
                     .into(),
             );
         }
@@ -515,8 +702,10 @@ fn resolve_remote_master_secret(
         }
         return Ok(Some(ClusterSecret::load_file(path)?));
     }
-    if let Some(path) = default_secret_file.filter(|p| p.is_file()) {
-        return Ok(Some(ClusterSecret::load_file(path)?));
+    if let Some(path) = default_secret_file {
+        if inspect_default_secret_path(path)? {
+            return Ok(Some(ClusterSecret::load_file(path)?));
+        }
     }
     Ok(None)
 }
@@ -1464,6 +1653,138 @@ mod tests {
                 Err(e) => e,
             };
             assert!(fifo_err.to_string().contains("regular file"), "{fifo_err}");
+        }
+    }
+
+    #[test]
+    fn commands_debug_redacts_token_and_secret() {
+        let secret_token = "mesh-cli-tok-do-not-leak-7744";
+        let secret_cluster = "aa".repeat(32);
+
+        let hub_cli = Cli::try_parse_from([
+            "agent-mesh",
+            "hub",
+            "--token",
+            secret_token,
+            "--secret",
+            &secret_cluster,
+        ])
+        .unwrap();
+        let hub_dbg = format!("{hub_cli:?}");
+        assert!(
+            !hub_dbg.contains(secret_token),
+            "Hub Debug must redact token: {hub_dbg}"
+        );
+        assert!(
+            !hub_dbg.contains(&secret_cluster),
+            "Hub Debug must redact secret: {hub_dbg}"
+        );
+        assert!(hub_dbg.contains("<redacted>"), "{hub_dbg}");
+
+        for argv in [
+            vec!["agent-mesh", "node", "--token", secret_token],
+            vec!["agent-mesh", "send", "--to", "n1", "--token", secret_token],
+            vec!["agent-mesh", "list", "--token", secret_token],
+            vec![
+                "agent-mesh",
+                "data",
+                "--to",
+                "n1",
+                "--payload",
+                "hi",
+                "--token",
+                secret_token,
+            ],
+        ] {
+            let parsed = Cli::try_parse_from(argv).unwrap();
+            let dbg = format!("{parsed:?}");
+            assert!(
+                !dbg.contains(secret_token),
+                "Client command Debug must redact token: {dbg}"
+            );
+            assert!(dbg.contains("<redacted>"), "{dbg}");
+        }
+    }
+
+    #[test]
+    fn read_data_payload_and_secret_helpers_refuse_trailing_sep_and_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let payload = dir.path().join("payload.bin");
+        std::fs::write(&payload, b"hello").unwrap();
+
+        let trailing = PathBuf::from(format!(
+            "{}{}",
+            payload.display(),
+            std::path::MAIN_SEPARATOR
+        ));
+        let trail_err = read_data_payload_bytes_capped(None, Some(&trailing), 64)
+            .expect_err("trailing separator on payload file must be refused");
+        assert!(
+            trail_err.to_string().contains("trailing separator")
+                || trail_err.to_string().contains("regular file"),
+            "{trail_err}"
+        );
+
+        let saved = ClusterSecret::generate().unwrap();
+        let secret_path = dir.path().join("cluster.secret");
+        saved.save_file(&secret_path, false).unwrap();
+
+        #[cfg(unix)]
+        {
+            let link_payload = dir.path().join("payload.link");
+            std::os::unix::fs::symlink(&payload, &link_payload).unwrap();
+            let err = read_data_payload_bytes_capped(None, Some(&link_payload), 64)
+                .expect_err("symlink payload file must be refused");
+            assert!(err.to_string().contains("symlink"), "{err}");
+
+            let link_secret = dir.path().join("secret.link");
+            std::os::unix::fs::symlink(&secret_path, &link_secret).unwrap();
+            assert!(
+                grid_master_secret(
+                    Some(link_secret.to_str().unwrap()),
+                    addr("0.0.0.0:8089"),
+                    false,
+                    None
+                )
+                .is_err(),
+                "symlink explicit --secret path must be refused"
+            );
+            assert!(
+                grid_master_secret(None, addr("0.0.0.0:8089"), true, Some(&link_secret)).is_err(),
+                "symlink default secret path must fail closed"
+            );
+            assert!(
+                resolve_remote_master_secret(None, None, Some(&link_secret)).is_err(),
+                "symlink default remote secret path must fail closed"
+            );
+        }
+
+        #[cfg(windows)]
+        {
+            let target_dir = dir.path().join("target_dir");
+            std::fs::create_dir(&target_dir).unwrap();
+            let junction = dir.path().join("reparse_junction");
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&junction)
+                .arg(&target_dir)
+                .status()
+                .expect("mklink /J");
+            assert!(status.success(), "mklink /J failed");
+            let err = read_data_payload_bytes_capped(None, Some(&junction), 64)
+                .expect_err("Windows junction payload path must be refused");
+            assert!(
+                err.to_string().contains("reparse") || err.to_string().contains("symlink"),
+                "{err}"
+            );
+            assert!(
+                grid_master_secret(None, addr("0.0.0.0:8089"), true, Some(&junction)).is_err(),
+                "Windows junction default secret path must fail closed"
+            );
+            assert!(
+                resolve_remote_master_secret(None, None, Some(&junction)).is_err(),
+                "Windows junction default remote secret path must fail closed"
+            );
         }
     }
 }
