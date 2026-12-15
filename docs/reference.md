@@ -60,6 +60,9 @@ both names printed. `OXIDESWARM_DOWNLOAD_BASE` overrides the download base URL (
 `https://github.com/DuongNAD/OxideSwarm/releases/download`). On macOS (Darwin `27.2.0`), binaries
 fetched by `scripts/install.sh` via `curl` carry `com.apple.provenance` only and no
 `com.apple.quarantine` flag, so `xattr -dr com.apple.quarantine` applies to browser downloads only.
+On Windows 11, files fetched by `scripts/install.ps1` via `Invoke-WebRequest` carry `:$DATA` only
+and no `Zone.Identifier` (Mark-of-the-Web) stream, so SmartScreen does not prompt; `Unblock-File`
+applies to browser-downloaded archives or scripts.
 
 For manual downloads, each release carries one archive per system, `oxideswarm-<version>-<target>.tar.gz` (Linux, macOS) or
 `.zip` (Windows), and a `-gpu` variant built with `--features gpu-wgpu` for a worker whose GPU should
@@ -79,9 +82,10 @@ oxideswarm --help
 ```
 
 ```powershell
-# Windows: compare the hash with the SHA256SUMS line, unpack, add the folder to PATH
+# Windows: compare the hash with the SHA256SUMS line, unblock a browser download, unpack, add to PATH
 (Get-FileHash .\oxideswarm-0.4.11-x86_64-pc-windows-msvc.zip -Algorithm SHA256).Hash
 gh attestation verify .\oxideswarm-0.4.11-x86_64-pc-windows-msvc.zip --repo DuongNAD/OxideSwarm
+Unblock-File -Path .\oxideswarm-0.4.11-x86_64-pc-windows-msvc.zip
 Expand-Archive .\oxideswarm-0.4.11-x86_64-pc-windows-msvc.zip -DestinationPath C:\oxideswarm
 $user = [Environment]::GetEnvironmentVariable('Path', 'User')
 [Environment]::SetEnvironmentVariable('Path', "$user;C:\oxideswarm\oxideswarm-0.4.11-x86_64-pc-windows-msvc", 'User')   # then open a new terminal
