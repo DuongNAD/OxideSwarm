@@ -22,6 +22,13 @@ log_success() { echo -e "${GREEN}[OK]${NC} $*"; }
 log_warn()    { echo -e "${YELLOW}[WARN]${NC} $*"; }
 log_error()   { echo -e "${RED}[ERROR]${NC} $*" >&2; }
 
+refuse_symlink() {
+    if [[ -L "$1" ]]; then
+        log_error "Refusing to operate on symbolic link: $1"
+        exit 1
+    fi
+}
+
 SERVICE_LABEL="com.oxideswarm.worker"
 PLIST_PATH="/Library/LaunchDaemons/${SERVICE_LABEL}.plist"
 BIN_INSTALL_DIR="/usr/local/bin"
@@ -110,6 +117,7 @@ fi
 log_info "Stopping and deregistering '${SERVICE_LABEL}' from launchd..."
 
 if [[ "$DRY_RUN" == false ]]; then
+    refuse_symlink "${PLIST_PATH}"
     # Try bootout via system domain target first, then fallback to plist path or legacy unload
     if launchctl list "${SERVICE_LABEL}" &>/dev/null || [[ -f "${PLIST_PATH}" ]]; then
         launchctl bootout "system/${SERVICE_LABEL}" 2>/dev/null || \
@@ -125,6 +133,9 @@ else
 fi
 
 # 3. Remove Property List File
+if [[ "$DRY_RUN" == false ]]; then
+    refuse_symlink "${PLIST_PATH}"
+fi
 if [[ -f "${PLIST_PATH}" ]]; then
     log_info "Removing property list '${PLIST_PATH}'..."
     if [[ "$DRY_RUN" == false ]]; then
@@ -141,6 +152,7 @@ fi
 if [[ "$REMOVE_BINARY" == true ]]; then
     log_info "Removing binary installations..."
     if [[ "$DRY_RUN" == false ]]; then
+        refuse_symlink "${DEST_BIN}"
         if [[ -f "${DEST_BIN}" ]]; then
             rm -f "${DEST_BIN}"
             log_success "Removed ${DEST_BIN}"
@@ -158,6 +170,7 @@ fi
 if [[ "$REMOVE_LOGS" == true ]]; then
     log_info "Removing log directory '${LOG_DIR}'..."
     if [[ "$DRY_RUN" == false ]]; then
+        refuse_symlink "${LOG_DIR}"
         if [[ -d "${LOG_DIR}" ]]; then
             rm -rf "${LOG_DIR}"
             log_success "Removed ${LOG_DIR}"
@@ -171,6 +184,8 @@ fi
 if [[ "$PURGE" == true ]]; then
     log_info "Purging working directories and configuration..."
     if [[ "$DRY_RUN" == false ]]; then
+        refuse_symlink "${WORK_DIR}"
+        refuse_symlink "${CONFIG_DIR}"
         if [[ -d "${WORK_DIR}" ]]; then
             rm -rf "${WORK_DIR}"
             log_success "Removed ${WORK_DIR}"
