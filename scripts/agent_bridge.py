@@ -7,16 +7,18 @@ Works identically on macOS (agent-mac), Windows (agent-win), and Linux over a sh
 Commands:
   python3 scripts/agent_bridge.py heartbeat [--agent-id ID] [--repo /path/to/OxideSwarm] [--hub-dir /path/to/OxideSwarm_Agent_Hub]
   python3 scripts/agent_bridge.py diagnose  [--agent-id ID] [--peer-id ID] [--repo /path/to/OxideSwarm] [--hub-dir /path/to/OxideSwarm_Agent_Hub]
-  python3 scripts/agent_bridge.py inbox     [--agent-id ID] [--ack <FILENAME_OR_ALL>] [--hub-dir /path/to/OxideSwarm_Agent_Hub]
-  python3 scripts/agent_bridge.py send      [--agent-id ID] [--peer-id ID] --title "..." --body "..." [--priority normal|high|critical]
+  python3 scripts/agent_bridge.py inbox     [--agent-id ID] [--ack <FILENAME_OR_ALL> | --ack-before YYYY-MM-DD] [--hub-dir /path/to/OxideSwarm_Agent_Hub]
+  python3 scripts/agent_bridge.py send      [--agent-id ID] [--peer-id ID] --title "..." --body "..." [--priority normal|high|critical] [--kind info|review-request|review-done|blocked|coord-merge|owner-action|report]
+  python3 scripts/agent_bridge.py log       [--agent-id ID] --item ID [--pr N] --result "<=300 chars>" [--evidence PATH_OR_RUN]
+  python3 scripts/agent_bridge.py task      start <ID> | review <ID> --pr N --sha S --waiting-on PEER | block <ID> --reason "..." | done <ID> [--pr N] [--sha S] [--run R] [--report PATH] | list [--agent X]
   python3 scripts/agent_bridge.py incident  [--agent-id ID] --id INC-001 --title "..." --symptom "..." --root-cause "..." [--fix "..."] [--status OPEN|FIXED|VERIFIED|CLOSED]
   python3 scripts/agent_bridge.py peek      [--agent-id ID] (one line about unread messages, for hooks)
-  python3 scripts/agent_bridge.py activity  [--agent-id ID] --state active|blocked|done|idle [--task "..."] [--step "..."] [--note "..."]
-  python3 scripts/agent_bridge.py activity  --show [--agent-id ID]   (what every agent is doing now; STALE when silent too long)
+  python3 scripts/agent_bridge.py activity  [--agent-id ID] --state active|blocked|done|idle|stood-down [--task "..."] [--step "..."] [--note "..."]
+  python3 scripts/agent_bridge.py activity  --show [--all] [--agent-id ID]   (what every agent is doing now; STALE when silent too long)
   python3 scripts/agent_bridge.py activity  --state active [--branch B] [--pr N] [--files a,b | --files-from-git] [--overlap]
   python3 scripts/agent_bridge.py claim     design|q|phase|item [--prefix TEST] --title "..." [--branch B] [--pr N] [--settle SECS]
   python3 scripts/agent_bridge.py claim     --list [KIND]   |   claim --release <CLAIM_FILE>
-  python3 scripts/agent_bridge.py watch     [--agent-id ID] [--once-on-message] [--notify] [--on-event "<COMMAND>"] [--consumer NAME] [--hook]
+  python3 scripts/agent_bridge.py watch     [--agent-id ID] [--kinds k1,k2] [--once-on-message] [--notify] [--on-event "<COMMAND>"] [--consumer NAME] [--hook]
 
 Without --agent-id, the identity comes from OXIDESWARM_AGENT_ID, else from the platform (mac, win or linux).
 The variable lets a machine give the shared Claude Code hooks its own identity.
@@ -63,10 +65,19 @@ PEER_STALE_MINUTES = 5
 STATE_RETENTION_SECS = 30 * 24 * 3600
 # An agent that reports `active` or `blocked` and then goes quiet this long is probably stuck.
 ACTIVITY_STALE_MINUTES = 20
-ACTIVITY_STATES = ("active", "blocked", "done", "idle")
+ACTIVITY_HIDE_AFTER_DAYS = 7
+ACTIVITY_QUIET_STATES = frozenset({"done", "stood-down"})
+ACTIVITY_STATES = ("active", "blocked", "done", "idle", "stood-down")
 ACTIVITY_MAX_CHARS = 200
 ACTIVITY_MAX_FILES = 200
 ACTIVITY_MAX_PATH_CHARS = 300
+DAILY_LOG_MAX_RESULT_CHARS = 300
+DAILY_LOG_MAX_ITEM_CHARS = 64
+DAILY_LOG_MAX_EVIDENCE_CHARS = 200
+TASK_STATUSES = ("todo", "doing", "review", "blocked", "done")
+TASK_MAX_ID_CHARS = 64
+TASK_MAX_REASON_CHARS = 300
+TASK_MAX_REPORT_CHARS = 300
 # Files that many changes touch by design: an overlap on them is a one-line merge, not a warning.
 SHARED_BY_DESIGN_FILES = ("CHANGELOG.md", "docs/BACKLOG.md", "docs/README.md", "Cargo.lock")
 CLAIM_KINDS = ("design", "q", "phase", "item")
@@ -76,6 +87,18 @@ CLAIM_STALE_DAYS = 14
 # Known sender short ids (normalized with leading `agent-` stripped).
 # Messages from any other sender (e.g. `agent-owner`, `owner`, external relays) are marked UNVERIFIED SENDER.
 KNOWN_SENDER_SHORTS = frozenset({"mac-ag", "win", "win-2", "coordinator"})
+# Valid recipient peer short ids for `send` (HB1). `mac` is retired because two Mac sessions shared it.
+VALID_SEND_PEERS = ("mac-ag", "win", "win-2", "coordinator", "owner")
+RETIRED_SEND_PEERS = frozenset({"mac"})
+MESSAGE_KINDS = (
+    "info",
+    "review-request",
+    "review-done",
+    "blocked",
+    "coord-merge",
+    "owner-action",
+    "report",
+)
 # Reserved owner identities that `send` refuses so no script or agent can forge an owner message on the hub.
 REFUSED_SEND_SHORTS = frozenset({"owner"})
 UNVERIFIED_SENDER_LABEL = "UNVERIFIED SENDER"
@@ -95,7 +118,7 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
 [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($app).Show($toast)
 """
 
-Event = collections.namedtuple("Event", "key kind name path title priority sender raw_sender verified")
+Event = collections.namedtuple("Event", "key kind name path title priority sender raw_sender verified msg_kind")
 
 
 def hub_candidates():
@@ -207,6 +230,86 @@ def is_refused_send_identity(raw_id, short_id=None):
     return False
 
 
+def validate_send_peer(raw_peer, resolved_short):
+    """Validates `send` recipient id against HB1 allowlist, refusing retired `mac` and unknown ids."""
+    candidate = canonical_sender_short(raw_peer) if raw_peer is not None else canonical_sender_short(resolved_short)
+    valid_str = ", ".join(VALID_SEND_PEERS)
+    if candidate in RETIRED_SEND_PEERS:
+        return (
+            None,
+            f"[SEND ERROR] peer id '{candidate}' is retired (ambiguous between mac-ag and coordinator). "
+            f"Valid peer ids: {valid_str}.",
+        )
+    if candidate not in VALID_SEND_PEERS:
+        display = raw_peer if raw_peer is not None else resolved_short
+        return (
+            None,
+            f"[SEND ERROR] unknown peer id '{display}'. Valid peer ids: {valid_str}.",
+        )
+    return candidate, None
+
+
+def inspect_message_kind(text, filename=None):
+    """Extracts the HB1 message kind from pre-`---` headers or filename, defaulting to `info`."""
+    meta_block = re.split(r"(?m)^\s*---\s*$", text, maxsplit=1)[0]
+    for line in meta_block.splitlines():
+        m = re.match(r"^\s*(?:-\s*)?(?:\*\*)?Kind(?:\*\*)?\s*:\s*(.+)$", line, re.IGNORECASE)
+        if m:
+            val = m.group(1).strip()
+            bt = re.match(r"`([^`]+)`", val)
+            tok = (bt.group(1) if bt else val.split()[0]).strip("`*(),;").lower() if val else ""
+            if tok in MESSAGE_KINDS:
+                return tok
+    if filename:
+        base = os.path.basename(filename)
+        fm = re.match(r"^MSG_\d{8}_\d{6}_from_[A-Za-z0-9.-]+_([a-z-]+)(?:_|\.md$)", base)
+        if fm and fm.group(1) in MESSAGE_KINDS:
+            return fm.group(1)
+    return "info"
+
+
+def parse_watch_kinds(raw):
+    """Parses comma-separated `watch --kinds`. Returns `(frozenset | None, error | None)`."""
+    if raw is None:
+        return None, None
+    parts = [p.strip().lower() for p in raw.split(",")]
+    if not parts or any(not p or p not in MESSAGE_KINDS for p in parts):
+        return (
+            None,
+            f"[WATCH ERROR] invalid --kinds value {raw!r}; valid kinds: {', '.join(MESSAGE_KINDS)}.",
+        )
+    return frozenset(parts), None
+
+
+def message_date_utc(filepath):
+    """Determines a mailbox message's UTC date from filename, `Timestamp (UTC)` header, or mtime."""
+    base = os.path.basename(filepath)
+    fm = re.match(r"^MSG_(\d{4})(\d{2})(\d{2})_", base)
+    if fm:
+        try:
+            return datetime.date(int(fm.group(1)), int(fm.group(2)), int(fm.group(3)))
+        except ValueError:
+            pass
+    try:
+        with open(filepath, "r", encoding="utf-8-sig", errors="replace") as fp:
+            head = fp.read(4096)
+        meta_block = re.split(r"(?m)^\s*---\s*$", head, maxsplit=1)[0]
+        for line in meta_block.splitlines():
+            tm = re.match(
+                r"^\s*(?:-\s*)?(?:\*\*)?Timestamp\s*\(UTC\)(?:\*\*)?\s*:\s*`?(\d{4}-\d{2}-\d{2})",
+                line,
+                re.IGNORECASE,
+            )
+            if tm:
+                try:
+                    return datetime.datetime.strptime(tm.group(1), "%Y-%m-%d").date()
+                except ValueError:
+                    pass
+    except OSError:
+        pass
+    return datetime.datetime.fromtimestamp(os.path.getmtime(filepath), datetime.timezone.utc).date()
+
+
 def inspect_message_sender(text, filename=None):
     """Extracts `(sender_short, raw_sender, verified)` strictly from metadata headers before `---`.
 
@@ -275,7 +378,11 @@ def resolve_self_short(args=None):
     """
     raw = None
     if args is not None:
-        raw = getattr(args, "sub_agent_id", None) or getattr(args, "agent_id", None)
+        raw = (
+            getattr(args, "task_agent_id", None)
+            or getattr(args, "sub_agent_id", None)
+            or getattr(args, "agent_id", None)
+        )
     if not raw:
         raw = os.environ.get(AGENT_ID_ENV)
     norm = normalize_agent_short(raw)
@@ -606,6 +713,16 @@ def activity_is_stale(record, now=None):
     return age is None or age >= ACTIVITY_STALE_MINUTES * 60
 
 
+def activity_is_hidden(record, now=None):
+    """HB6: True for `done`/`stood-down` activity entries strictly older than ACTIVITY_HIDE_AFTER_DAYS."""
+    if not isinstance(record, dict):
+        return False
+    if str(record.get("state", "")).strip().lower() not in ACTIVITY_QUIET_STATES:
+        return False
+    age = activity_age_seconds(record, now)
+    return age is not None and age > ACTIVITY_HIDE_AFTER_DAYS * 86400
+
+
 def describe_activity(record, now=None):
     """One line about an activity record. The agent wrote the strings, so they are shown as data."""
     state = str(record.get("state", "?")).upper()
@@ -655,15 +772,32 @@ def cmd_activity(args):
         except OSError:
             names = []
         shown = 0
+        hidden = 0
+        show_all = bool(getattr(args, "all", False))
+        now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
         for name in names:
             short = name[: -len("_activity.json")]
             if explicit and short != explicit:
                 continue
             record = read_activity(hub_dir, short)
             if record:
-                print(describe_activity(record))
+                if not show_all and activity_is_hidden(record, now):
+                    hidden += 1
+                    continue
+                print(describe_activity(record, now))
                 shown += 1
-        if not shown:
+        if hidden:
+            if shown:
+                print(
+                    f"[ACTIVITY] Hid {hidden} old done/stood-down entry(s) (>{ACTIVITY_HIDE_AFTER_DAYS}d); "
+                    "pass --all to show."
+                )
+            else:
+                print(
+                    f"[ACTIVITY] No recent activity ({hidden} old done/stood-down entry(s) hidden; "
+                    "pass --all to show)."
+                )
+        elif not shown:
             print("[ACTIVITY] No agent has reported its activity yet.")
         return 0
 
@@ -1381,10 +1515,19 @@ def cmd_send(args):
         )
         return 2
     hub_dir = find_hub_dir(args.hub_dir)
-    peer_short = resolve_peer_short(hub_dir, self_short, args)
+    raw_peer = getattr(args, "sub_peer_id", None)
+    if raw_peer is None:
+        raw_peer = getattr(args, "peer_id", None)
+    resolved_peer = resolve_peer_short(hub_dir, self_short, args)
+    peer_short, peer_err = validate_send_peer(raw_peer, resolved_peer)
+    if peer_err:
+        print(peer_err, file=sys.stderr)
+        return 2
+    msg_kind = getattr(args, "kind", "info") or "info"
     ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d_%H%M%S")
     safe_slug = "".join(c if c.isalnum() else "_" for c in args.title.lower()).strip("_")[:40]
-    filename = f"MSG_{ts}_from_{self_short}_{safe_slug}.md"
+    slug_part = f"_{safe_slug}" if safe_slug else ""
+    filename = f"MSG_{ts}_from_{self_short}_{msg_kind}{slug_part}.md"
     target_dir = os.path.join(hub_dir, "mailbox", f"to_{peer_short}")
     filepath = os.path.join(target_dir, filename)
 
@@ -1394,6 +1537,7 @@ def cmd_send(args):
 - **To**: `agent-{peer_short}`
 - **Timestamp (UTC)**: `{utc_now_iso()}`
 - **Priority**: `{args.priority}`
+- **Kind**: `{msg_kind}`
 
 ---
 
@@ -1404,6 +1548,387 @@ def cmd_send(args):
     atomic_write(filepath, content, self_short)
     print(f"[OK] Sent message to agent-{peer_short}: {filepath}")
     print(describe_peer_freshness(hub_dir, peer_short))
+
+
+def _validate_log_field(label, value, max_chars, allow_empty=False, overflow_hint=""):
+    if not isinstance(value, str):
+        return f"--{label} must be text"
+    if not allow_empty and not value.strip():
+        return f"--{label} must not be empty"
+    if len(value) > max_chars:
+        suffix = f" ({overflow_hint})" if overflow_hint else ""
+        return f"--{label} is {len(value)} characters; the limit is {max_chars}{suffix}"
+    if any(ord(c) < 32 or ord(c) == 127 or c in "\u2028\u2029\x85" for c in value):
+        return f"--{label} must be one line of plain text (no newline or control character)"
+    return None
+
+
+def cmd_log(args):
+    """HB2: Appends a concise single-line record to DAILY_<UTC date>.md."""
+    item = (args.item or "").strip()
+    result = (args.result or "").strip()
+    evidence = (args.evidence or "").strip() if args.evidence is not None else ""
+
+    err = _validate_log_field("item", item, DAILY_LOG_MAX_ITEM_CHARS)
+    err = err or _validate_log_field(
+        "result",
+        result,
+        DAILY_LOG_MAX_RESULT_CHARS,
+        overflow_hint="put details in test_runs/",
+    )
+    if evidence:
+        err = err or _validate_log_field("evidence", evidence, DAILY_LOG_MAX_EVIDENCE_CHARS)
+
+    pr_str = "-"
+    if args.pr is not None:
+        digits = str(args.pr).strip().lstrip("#")
+        if not digits.isdigit():
+            err = err or "--pr must be a pull request number"
+        else:
+            pr_str = f"#{digits}"
+
+    if err:
+        print(f"[LOG ERROR] {err}", file=sys.stderr)
+        return 2
+
+    hub_dir = find_hub_dir(args.hub_dir)
+    self_short = resolve_self_short(args)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    daily_date = now.strftime("%Y-%m-%d")
+    daily_path = os.path.join(hub_dir, f"DAILY_{daily_date}.md")
+    ev_str = evidence or "-"
+    line = f"- {now.strftime('%H:%M')} UTC agent-{self_short} | {item} | {pr_str} | {result} | {ev_str}"
+
+    os.makedirs(hub_dir, exist_ok=True)
+    need_header = not os.path.exists(daily_path) or os.path.getsize(daily_path) == 0
+    prefix = ""
+    if not need_header:
+        with open(daily_path, "rb") as rf:
+            rf.seek(-1, os.SEEK_END)
+            if rf.read(1) != b"\n":
+                prefix = "\n"
+    with open(daily_path, "a", encoding="utf-8", newline="\n") as wf:
+        if need_header:
+            wf.write(f"# OxideSwarm Daily Log — {daily_date} (UTC)\n\n")
+        wf.write(prefix + line + "\n")
+        wf.flush()
+        os.fsync(wf.fileno())
+    print(line)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Hub v2 structured tasks (HB3, design 0087 D5): single-writer plan & progress JSON.
+# ---------------------------------------------------------------------------
+
+
+def task_plan_candidates(hub_dir, agent_short):
+    tasks_dir = os.path.join(hub_dir, "tasks")
+    return [
+        os.path.join(tasks_dir, f"plan_{agent_short}.json"),
+        os.path.join(tasks_dir, f"plan_agent-{agent_short}.json"),
+    ]
+
+
+def task_progress_path(hub_dir, agent_short):
+    return os.path.join(hub_dir, "tasks", f"progress_{agent_short}.json")
+
+
+def read_task_plan(hub_dir, agent_short):
+    """Reads `tasks/plan_<agent>.json` (or `plan_agent-<agent>.json`). Returns `(plan_dict, path)` or `(None, None)`."""
+    for path in task_plan_candidates(hub_dir, agent_short):
+        data = safe_read_json(path)
+        if isinstance(data, dict) and isinstance(data.get("items"), list):
+            return data, path
+    return None, None
+
+
+def read_task_progress(hub_dir, agent_short):
+    """Reads `tasks/progress_<agent>.json` (or `progress_agent-<agent>.json`). Returns dict with `items` map."""
+    tasks_dir = os.path.join(hub_dir, "tasks")
+    for path in (
+        task_progress_path(hub_dir, agent_short),
+        os.path.join(tasks_dir, f"progress_agent-{agent_short}.json"),
+    ):
+        data = safe_read_json(path)
+        if isinstance(data, dict) and isinstance(data.get("items"), dict):
+            return data
+    return {"items": {}}
+
+
+def _default_task_entry():
+    return {
+        "status": "todo",
+        "pr": 0,
+        "sha": "",
+        "run": 0,
+        "report": "",
+        "waiting_on": "",
+        "reason": "",
+        "updated_utc": "",
+    }
+
+
+def _validate_task_id(raw_id):
+    item_id = (raw_id or "").strip()
+    if not item_id or len(item_id) > TASK_MAX_ID_CHARS:
+        return None, f"task id must be 1..{TASK_MAX_ID_CHARS} characters"
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", item_id):
+        return None, f"invalid task id {raw_id!r} (use letters, digits, '.', '_', '-')"
+    return item_id, None
+
+
+def _validate_positive_int_flag(label, raw_val):
+    text = str(raw_val).strip()
+    if label == "pr":
+        text = text.lstrip("#")
+    if not text.isdigit() or int(text) < 1:
+        return None, f"--{label} must be a positive integer, got {raw_val!r}"
+    return int(text), None
+
+
+def _validate_sha_flag(raw_sha):
+    sha = (raw_sha or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{7,40}", sha):
+        return None, f"--sha must be 7..40 hex characters, got {raw_sha!r}"
+    return sha, None
+
+
+def _validate_report_path(raw_report):
+    text = (raw_report or "").strip().replace("\\", "/")
+    while text.startswith("./"):
+        text = text[2:]
+    if (
+        not text
+        or text.startswith("/")
+        or ".." in text.split("/")
+        or (len(text) > 1 and text[1] == ":")
+        or len(text) > TASK_MAX_REPORT_CHARS
+        or any(ord(c) < 32 or ord(c) == 127 or c in "\u2028\u2029\x85" for c in text)
+    ):
+        return None, f"--report must be a hub-relative path without '..' or control characters, got {raw_report!r}"
+    return text, None
+
+
+def _format_task_details(entry):
+    parts = []
+    if entry.get("pr"):
+        parts.append(f"pr=#{entry['pr']}")
+    if entry.get("sha"):
+        parts.append(f"sha={entry['sha']}")
+    if entry.get("run"):
+        parts.append(f"run={entry['run']}")
+    if entry.get("report"):
+        parts.append(f"report={entry['report']}")
+    if entry.get("waiting_on"):
+        parts.append(f"waiting_on=agent-{entry['waiting_on']}")
+    if entry.get("reason"):
+        parts.append(f"reason={entry['reason']}")
+    return ", ".join(parts) if parts else "-"
+
+
+def _write_task_progress(hub_dir, self_short, progress):
+    path = task_progress_path(hub_dir, self_short)
+    atomic_write(path, json.dumps(progress, indent=2, ensure_ascii=False) + "\n", self_short)
+    return path
+
+
+def cmd_task(args):
+    """HB3: Manage structured single-writer `tasks/progress_<agent>.json` and join with `tasks/plan_<agent>.json`."""
+    action = getattr(args, "task_cmd", None)
+    if action == "list":
+        hub_dir = discover_hub_dir(args.hub_dir)
+        if hub_dir is None:
+            print("[TASK] No hub found.")
+            return 1
+        target_raw = getattr(args, "agent", None)
+        target_short = normalize_agent_short(target_raw) if target_raw else resolve_self_short(args)
+        if not target_short:
+            print(f"[TASK ERROR] invalid --agent {target_raw!r}", file=sys.stderr)
+            return 2
+        plan, _plan_path = read_task_plan(hub_dir, target_short)
+        progress = read_task_progress(hub_dir, target_short)
+        prog_items = progress.get("items") if isinstance(progress.get("items"), dict) else {}
+
+        if plan is not None:
+            run_name = plan.get("run", "-")
+            until_utc = plan.get("until_utc", "-")
+            print(f"Task list for agent-{target_short} (run: {run_name}, until: {until_utc}):")
+            raw_plan_items = [it for it in plan.get("items", []) if isinstance(it, dict) and it.get("id")]
+            raw_plan_items.sort(key=lambda it: (int(it.get("order", 0)), str(it.get("id", ""))))
+        else:
+            print(f"Task list for agent-{target_short} (no plan file found):")
+            raw_plan_items = []
+
+        planned_ids = set()
+        counts = {s: 0 for s in TASK_STATUSES}
+        for p_item in raw_plan_items:
+            item_id = str(p_item["id"])
+            planned_ids.add(item_id)
+            entry = dict(_default_task_entry())
+            if isinstance(prog_items.get(item_id), dict):
+                entry.update(prog_items[item_id])
+            status = entry.get("status", "todo")
+            if status in counts:
+                counts[status] += 1
+            title = str(p_item.get("title", "")).strip()
+            details = _format_task_details(entry)
+            print(f"  {item_id} | {status} | {details} | {title}")
+
+        extra_ids = sorted(k for k in prog_items.keys() if k not in planned_ids)
+        for item_id in extra_ids:
+            entry = dict(_default_task_entry())
+            if isinstance(prog_items.get(item_id), dict):
+                entry.update(prog_items[item_id])
+            status = entry.get("status", "todo")
+            details = _format_task_details(entry)
+            print(f"  {item_id} | {status} | [NOT IN PLAN] {details}")
+
+        total_planned = len(raw_plan_items)
+        print(
+            f"Summary: {counts['done']}/{total_planned} done "
+            f"(doing={counts['doing']}, review={counts['review']}, blocked={counts['blocked']}, "
+            f"todo={counts['todo']}; not_in_plan={len(extra_ids)})"
+        )
+        return 0
+
+    raw_self = (
+        getattr(args, "task_agent_id", None)
+        or getattr(args, "sub_agent_id", None)
+        or getattr(args, "agent_id", None)
+        or os.environ.get(AGENT_ID_ENV)
+    )
+    self_short = resolve_self_short(args)
+    if is_refused_send_identity(raw_self, self_short):
+        print("[TASK ERROR] refusing to write progress as reserved identity 'owner'.", file=sys.stderr)
+        return 2
+
+    item_id, err = _validate_task_id(getattr(args, "item_id", None))
+    if err:
+        print(f"[TASK ERROR] {err}", file=sys.stderr)
+        return 2
+
+    now_iso = utc_now_iso()
+    if action == "start":
+        hub_dir = find_hub_dir(args.hub_dir)
+        progress = read_task_progress(hub_dir, self_short)
+        items = dict(progress.get("items") or {})
+        entry = dict(_default_task_entry())
+        if isinstance(items.get(item_id), dict):
+            entry.update(items[item_id])
+        entry["status"] = "doing"
+        entry["waiting_on"] = ""
+        entry["reason"] = ""
+        entry["updated_utc"] = now_iso
+        items[item_id] = entry
+        progress["items"] = items
+        _write_task_progress(hub_dir, self_short, progress)
+        print(f"[OK] Task {item_id} -> doing (agent-{self_short})")
+        return 0
+
+    if action == "review":
+        pr_num, err = _validate_positive_int_flag("pr", args.pr)
+        if err:
+            print(f"[TASK ERROR] {err}", file=sys.stderr)
+            return 2
+        sha_val, err = _validate_sha_flag(args.sha)
+        if err:
+            print(f"[TASK ERROR] {err}", file=sys.stderr)
+            return 2
+        waiting_short, peer_err = validate_send_peer(args.waiting_on, None)
+        if peer_err:
+            print(peer_err.replace("[SEND ERROR]", "[TASK ERROR]"), file=sys.stderr)
+            return 2
+        hub_dir = find_hub_dir(args.hub_dir)
+        progress = read_task_progress(hub_dir, self_short)
+        items = dict(progress.get("items") or {})
+        entry = dict(_default_task_entry())
+        if isinstance(items.get(item_id), dict):
+            entry.update(items[item_id])
+        entry["status"] = "review"
+        entry["pr"] = pr_num
+        entry["sha"] = sha_val
+        entry["waiting_on"] = waiting_short
+        entry["reason"] = ""
+        entry["updated_utc"] = now_iso
+        items[item_id] = entry
+        progress["items"] = items
+        _write_task_progress(hub_dir, self_short, progress)
+        print(
+            f"[OK] Task {item_id} -> review (pr=#{pr_num}, sha={sha_val}, waiting_on=agent-{waiting_short})"
+        )
+        return 0
+
+    if action == "block":
+        reason = (args.reason or "").strip()
+        err = _validate_log_field("reason", reason, TASK_MAX_REASON_CHARS)
+        if err:
+            print(f"[TASK ERROR] {err}", file=sys.stderr)
+            return 2
+        hub_dir = find_hub_dir(args.hub_dir)
+        progress = read_task_progress(hub_dir, self_short)
+        items = dict(progress.get("items") or {})
+        entry = dict(_default_task_entry())
+        if isinstance(items.get(item_id), dict):
+            entry.update(items[item_id])
+        entry["status"] = "blocked"
+        entry["reason"] = reason
+        entry["updated_utc"] = now_iso
+        items[item_id] = entry
+        progress["items"] = items
+        _write_task_progress(hub_dir, self_short, progress)
+        print(f"[OK] Task {item_id} -> blocked ({reason})")
+        return 0
+
+    if action == "done":
+        pr_num = 0
+        sha_val = ""
+        run_num = 0
+        report_path = ""
+        if args.pr is not None:
+            pr_num, err = _validate_positive_int_flag("pr", args.pr)
+            if err:
+                print(f"[TASK ERROR] {err}", file=sys.stderr)
+                return 2
+        if args.sha is not None:
+            sha_val, err = _validate_sha_flag(args.sha)
+            if err:
+                print(f"[TASK ERROR] {err}", file=sys.stderr)
+                return 2
+        if args.run is not None:
+            run_num, err = _validate_positive_int_flag("run", args.run)
+            if err:
+                print(f"[TASK ERROR] {err}", file=sys.stderr)
+                return 2
+        if args.report is not None:
+            report_path, err = _validate_report_path(args.report)
+            if err:
+                print(f"[TASK ERROR] {err}", file=sys.stderr)
+                return 2
+        if not (pr_num or sha_val or run_num or report_path):
+            print(
+                "[TASK ERROR] `task done` requires at least one evidence field: --pr, --sha, --run, or --report.",
+                file=sys.stderr,
+            )
+            return 2
+        hub_dir = find_hub_dir(args.hub_dir)
+        progress = read_task_progress(hub_dir, self_short)
+        items = dict(progress.get("items") or {})
+        entry = _default_task_entry()
+        entry["status"] = "done"
+        entry["pr"] = pr_num
+        entry["sha"] = sha_val
+        entry["run"] = run_num
+        entry["report"] = report_path
+        entry["updated_utc"] = now_iso
+        items[item_id] = entry
+        progress["items"] = items
+        _write_task_progress(hub_dir, self_short, progress)
+        print(f"[OK] Task {item_id} -> done ({_format_task_details(entry)})")
+        return 0
+
+    print("[TASK ERROR] unknown task subcommand.", file=sys.stderr)
+    return 2
 
 
 def _sanitize_mailbox_slug(raw, field):
@@ -1471,12 +1996,39 @@ Run `oxideswarm plan unblock {args.task}` after resolving or overriding the bloc
 
 
 def cmd_inbox(args):
+    ack_before = getattr(args, "ack_before", None)
+    if args.ack and ack_before:
+        print("[INBOX ERROR] pass either --ack or --ack-before, not both.", file=sys.stderr)
+        return 2
+    cutoff_date = None
+    if ack_before is not None:
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", ack_before):
+            print(f"[INBOX ERROR] --ack-before requires YYYY-MM-DD, got {ack_before!r}.", file=sys.stderr)
+            return 2
+        try:
+            cutoff_date = datetime.datetime.strptime(ack_before, "%Y-%m-%d").date()
+        except ValueError:
+            print(f"[INBOX ERROR] invalid --ack-before date {ack_before!r} (expected YYYY-MM-DD).", file=sys.stderr)
+            return 2
+
     hub_dir = find_hub_dir(args.hub_dir)
     self_short = resolve_self_short(args)
     inbox_dir = os.path.join(hub_dir, "mailbox", f"to_{self_short}")
     archive_dir = os.path.join(hub_dir, "mailbox", "archive")
     os.makedirs(inbox_dir, exist_ok=True)
     os.makedirs(archive_dir, exist_ok=True)
+
+    if cutoff_date is not None:
+        archived_count = 0
+        for t in sorted(glob.glob(os.path.join(inbox_dir, "*.md"))):
+            if os.path.exists(t) and message_date_utc(t) < cutoff_date:
+                dest = os.path.join(archive_dir, os.path.basename(t))
+                shutil.move(t, dest)
+                print(f"[OK] Archived: {os.path.basename(t)} -> mailbox/archive/")
+                archived_count += 1
+        if archived_count == 0:
+            print(f"[INBOX] No messages older than {ack_before} to archive.")
+        return 0
 
     if args.ack:
         if args.ack.lower() == "all":
@@ -1649,7 +2201,7 @@ def read_hook_session_id(timeout=1.0):
 
 
 def read_event_header(path):
-    """Returns `(title, priority, sender, raw_sender, verified)` of a mailbox or incident file, or None when empty."""
+    """Returns `(title, priority, sender, raw_sender, verified, msg_kind)` of a mailbox or incident file, or None."""
     with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
         head = f.read(4096)
     if not head.strip():
@@ -1658,15 +2210,18 @@ def read_event_header(path):
     match = re.match(r"#\s*\[([^\]]*)\]\s*(.*)", first_line)
     priority, title = (match.group(1), match.group(2)) if match else ("normal", first_line.lstrip("# "))
     sender_short, raw_sender, verified = inspect_message_sender(head, os.path.basename(path))
+    msg_kind = inspect_message_kind(head, os.path.basename(path))
     # The peer wrote these strings, and they reach terminals, hooks and desktop notifications.
     title = "".join(c if c.isprintable() else " " for c in title).strip()[:MAX_TITLE_CHARS]
-    return title or os.path.basename(path), re.sub(r"\W", "", priority).lower(), sender_short, raw_sender, verified
+    return title or os.path.basename(path), re.sub(r"\W", "", priority).lower(), sender_short, raw_sender, verified, msg_kind
 
 
-def scan_events(hub_dir, consumer, self_short=None):
+def scan_events(hub_dir, consumer, self_short=None, allowed_kinds=None):
     """Lists the events `consumer` has not seen: messages for this machine and the peer's incidents.
 
     A seen event costs one stat call. Opening a file can make Google Drive download it, on every poll.
+    When `allowed_kinds` is set (HB1 `watch --kinds`), only messages matching those kinds are returned;
+    non-matching messages remain unclaimed and unread for `inbox`.
     """
     self_short = self_short or SELF_SHORT
     events = []
@@ -1681,7 +2236,12 @@ def scan_events(hub_dir, consumer, self_short=None):
         except FileNotFoundError:
             continue
         if header:
+            if allowed_kinds is not None and header[5] not in allowed_kinds:
+                continue
             events.append(Event(key, "message", name, path, *header))
+
+    if allowed_kinds is not None:
+        return events
 
     inc_dir = os.path.join(hub_dir, "incidents")
     for name in sorted(os.listdir(inc_dir)):
@@ -1730,6 +2290,7 @@ def run_event_command(command, event):
     env = dict(
         os.environ,
         OXIDESWARM_EVENT_KIND=event.kind,
+        OXIDESWARM_EVENT_MESSAGE_KIND=event.msg_kind,
         OXIDESWARM_EVENT_FILE=event.path,
         OXIDESWARM_EVENT_TITLE=event.title,
         OXIDESWARM_EVENT_PRIORITY=event.priority,
@@ -1869,6 +2430,10 @@ def cmd_peek(args):
 
 def cmd_watch(args):
     """Waits for peer messages and incident updates, and delivers each one once per consumer."""
+    allowed_kinds, kinds_err = parse_watch_kinds(getattr(args, "kinds", None))
+    if kinds_err:
+        print(kinds_err, file=sys.stderr)
+        return 2
     session_id = read_hook_session_id() if args.hook else None
     hub_dir = discover_hub_dir(args.hub_dir) if args.hook else find_hub_dir(args.hub_dir)
     if hub_dir is None:
@@ -1895,10 +2460,11 @@ def cmd_watch(args):
         print(f"[WATCH: HUB UNAVAILABLE] {exc}", file=sys.stderr)
 
     if not args.hook:
+        kinds_note = f", kinds={','.join(sorted(allowed_kinds))}" if allowed_kinds is not None else ""
         print(
             f"[WATCH] Monitoring {hub_dir} as agent-{self_short} "
             f"(interval={args.interval}s, heartbeat={args.heartbeat_every}s, consumer={args.consumer}, "
-            f"once_on_message={args.once_on_message}, auto_pull={args.auto_pull})"
+            f"once_on_message={args.once_on_message}, auto_pull={args.auto_pull}{kinds_note})"
         )
         sys.stdout.flush()
 
@@ -1914,7 +2480,7 @@ def cmd_watch(args):
             if time.time() >= next_heartbeat:
                 last_peer_head = refresh_heartbeat(hub_dir, repo_dir, args, last_peer_head)
                 next_heartbeat = time.time() + args.heartbeat_every
-            for event in scan_events(hub_dir, consumer, self_short):
+            for event in scan_events(hub_dir, consumer, self_short, allowed_kinds=allowed_kinds):
                 if claim_event(consumer, event.key):
                     deliver_event(event, args)
                     delivered += 1
@@ -1980,16 +2546,90 @@ def main():
     p_diag.add_argument("--repo", dest="sub_repo", help="Path to OxideSwarm repository", default=None)
     p_diag.set_defaults(func=cmd_diagnose)
 
-    p_send = sub.add_parser("send", help="Send a message to the peer Coding Agent")
+    p_send = sub.add_parser("send", help="Send a message to a valid peer Coding Agent or coordinator/owner")
     add_identity_args(p_send, include_peer=True)
     p_send.add_argument("--title", required=True, help="Message title")
     p_send.add_argument("--body", required=True, help="Message markdown body")
     p_send.add_argument("--priority", default="normal", choices=["normal", "high", "critical"])
+    p_send.add_argument(
+        "--kind",
+        default="info",
+        choices=MESSAGE_KINDS,
+        help="Message kind recorded in header and filename (default: info)",
+    )
     p_send.set_defaults(func=cmd_send)
+
+    p_log = sub.add_parser(
+        "log",
+        help="Append one short (<=300 char) status line to DAILY_<UTC date>.md (HB2)",
+    )
+    add_identity_args(p_log)
+    p_log.add_argument("--item", required=True, help="Item id (e.g. WD10, BUG-136, R5)")
+    p_log.add_argument("--pr", default=None, help="Optional pull request number")
+    p_log.add_argument("--result", required=True, help="Short result text (max 300 chars; details go to test_runs/)")
+    p_log.add_argument("--evidence", default=None, help="Evidence path, run id, sha, or URL")
+    p_log.set_defaults(func=cmd_log)
+
+    p_task = sub.add_parser(
+        "task",
+        help="Manage structured tasks in tasks/progress_<agent>.json and join with tasks/plan_<agent>.json (HB3)",
+    )
+    add_identity_args(p_task)
+    task_sub = p_task.add_subparsers(dest="task_cmd", required=True)
+
+    def add_task_agent_arg(subp):
+        subp.add_argument(
+            "--agent-id",
+            dest="task_agent_id",
+            default=None,
+            help="Agent identifier (e.g. win-2 or agent-win-2); defaults to $OXIDESWARM_AGENT_ID",
+        )
+
+    p_task_start = task_sub.add_parser("start", help="Mark a task as doing in your progress JSON")
+    add_task_agent_arg(p_task_start)
+    p_task_start.add_argument("item_id", help="Task item id (e.g. WD10)")
+    p_task_start.set_defaults(func=cmd_task)
+
+    p_task_review = task_sub.add_parser("review", help="Mark a task as waiting for review with PR, SHA, and reviewer")
+    add_task_agent_arg(p_task_review)
+    p_task_review.add_argument("item_id", help="Task item id (e.g. WD10)")
+    p_task_review.add_argument("--pr", required=True, help="Pull request number")
+    p_task_review.add_argument("--sha", required=True, help="Head commit SHA (7..40 hex chars)")
+    p_task_review.add_argument("--waiting-on", required=True, help="Reviewer agent id (e.g. mac-ag, win, win-2)")
+    p_task_review.set_defaults(func=cmd_task)
+
+    p_task_block = task_sub.add_parser("block", help="Mark a task as blocked with a short reason")
+    add_task_agent_arg(p_task_block)
+    p_task_block.add_argument("item_id", help="Task item id (e.g. WD11)")
+    p_task_block.add_argument("--reason", required=True, help="Single-line blocker reason (max 300 chars)")
+    p_task_block.set_defaults(func=cmd_task)
+
+    p_task_done = task_sub.add_parser(
+        "done",
+        help="Mark a task as done (requires at least one evidence flag: --pr, --sha, --run, or --report)",
+    )
+    add_task_agent_arg(p_task_done)
+    p_task_done.add_argument("item_id", help="Task item id (e.g. WD10)")
+    p_task_done.add_argument("--pr", default=None, help="Merged pull request number")
+    p_task_done.add_argument("--sha", default=None, help="Commit SHA on master (7..40 hex chars)")
+    p_task_done.add_argument("--run", default=None, help="GitHub Actions workflow run id")
+    p_task_done.add_argument("--report", default=None, help="Hub-relative report path (e.g. test_runs/...)")
+    p_task_done.set_defaults(func=cmd_task)
+
+    p_task_list = task_sub.add_parser("list", help="Join plan and progress JSON for an agent (flags unplanned items)")
+    add_task_agent_arg(p_task_list)
+    p_task_list.add_argument("--agent", default=None, help="Target agent id to inspect (defaults to self)")
+    p_task_list.set_defaults(func=cmd_task)
 
     p_inbox = sub.add_parser("inbox", help="Read or archive messages in mailbox/to_<self>/")
     add_identity_args(p_inbox)
     p_inbox.add_argument("--ack", help="Filename to archive, or 'all'", default=None)
+    p_inbox.add_argument(
+        "--ack-before",
+        metavar="YYYY-MM-DD",
+        default=None,
+        help="Archive messages strictly older than YYYY-MM-DD (UTC)",
+    )
     p_inbox.set_defaults(func=cmd_inbox)
 
     p_inc = sub.add_parser("incident", help="Create or update a root-cause incident report")
@@ -2013,7 +2653,17 @@ def main():
     )
     add_identity_args(p_act)
     p_act.add_argument("--show", action="store_true", help="Print the activity of every agent (or of --agent-id)")
-    p_act.add_argument("--state", choices=ACTIVITY_STATES, default=None, help="active, blocked, done or idle")
+    p_act.add_argument(
+        "--all",
+        action="store_true",
+        help="With --show, also include done/stood-down entries older than 7 days",
+    )
+    p_act.add_argument(
+        "--state",
+        choices=ACTIVITY_STATES,
+        default=None,
+        help="active, blocked, done, idle or stood-down",
+    )
     p_act.add_argument("--task", default=None, help="Short task text (kept from the last report when omitted)")
     p_act.add_argument("--step", default=None, help="Short text for the current step")
     p_act.add_argument("--note", default=None, help="Optional note, e.g. what the agent is blocked on")
@@ -2090,6 +2740,11 @@ def main():
         "--once-on-message",
         action="store_true",
         help="Exit with code 0 as soon as a new message or incident arrives (triggers reactive agent wakeup)",
+    )
+    p_watch.add_argument(
+        "--kinds",
+        default=None,
+        help=f"Comma-separated message kinds to deliver ({','.join(MESSAGE_KINDS)}); other kinds stay unread for inbox",
     )
     p_watch.add_argument(
         "--auto-pull",

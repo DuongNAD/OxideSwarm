@@ -559,17 +559,19 @@ class Peek(BridgeCase):
 
 
 class Send(BridgeCase):
+    TARGET_PEER = "mac-ag" if PEER == "mac" else PEER
+
     def write_peer_state(self, age_minutes):
         moment = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=age_minutes)
-        with open(os.path.join(self.nodes, f"{PEER}_state.json"), "w", encoding="utf-8") as f:
+        with open(os.path.join(self.nodes, f"{self.TARGET_PEER}_state.json"), "w", encoding="utf-8") as f:
             json.dump({"updated_at_utc": moment.strftime("%Y-%m-%dT%H:%M:%SZ")}, f)
 
     def write_peer_activity(self, age_minutes, state="active"):
         moment = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=age_minutes)
-        with open(os.path.join(self.nodes, f"{PEER}_activity.json"), "w", encoding="utf-8") as f:
+        with open(os.path.join(self.nodes, f"{self.TARGET_PEER}_activity.json"), "w", encoding="utf-8") as f:
             json.dump(
                 {
-                    "agent_id": f"agent-{PEER}",
+                    "agent_id": f"agent-{self.TARGET_PEER}",
                     "state": state,
                     "task": "working",
                     "updated_at_utc": moment.strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -578,7 +580,9 @@ class Send(BridgeCase):
             )
 
     def send(self):
-        return self.run_bridge("send", "--title", "T", "--body", "B").stdout.decode("utf-8")
+        res = self.run_bridge("send", "--peer-id", self.TARGET_PEER, "--title", "T", "--body", "B")
+        self.assertEqual(res.returncode, 0, res.stderr.decode("utf-8", "replace"))
+        return res.stdout.decode("utf-8")
 
     def test_send_warns_when_the_peer_never_published_state(self):
         output = self.send()
@@ -878,12 +882,14 @@ class Diagnose(BridgeCase):
         self.assertIn("Self: agent-mac-b, Peer: agent-mac-a", out_b)
         self.assertIn("STATUS: HEALTHY", out_b)
 
-        # Mailboxes are isolated per agent-id as well.
-        send_res = self.run_bridge("send", "--agent-id", "mac-a", "--title", "Ping", "--body", "From A to B")
+        # Mailboxes are isolated per agent-id as well (HB1: valid peer ids only).
+        send_res = self.run_bridge(
+            "send", "--agent-id", "mac-ag", "--peer-id", "win-2", "--title", "Ping", "--body", "From A to B"
+        )
         self.assertEqual(send_res.returncode, 0, send_res.stderr)
-        inbox_b = self.run_bridge("inbox", "--agent-id", "mac-b").stdout.decode("utf-8")
+        inbox_b = self.run_bridge("inbox", "--agent-id", "win-2").stdout.decode("utf-8")
         self.assertIn("From A to B", inbox_b)
-        inbox_a = self.run_bridge("inbox", "--agent-id", "mac-a").stdout.decode("utf-8")
+        inbox_a = self.run_bridge("inbox", "--agent-id", "mac-ag").stdout.decode("utf-8")
         self.assertIn("No unread messages", inbox_a)
 
     def test_two_simulated_masters_on_one_platform_are_a_split_brain(self):
@@ -1647,6 +1653,591 @@ class RelaySafety(BridgeCase):
         self.assertEqual(self.finish(self.start_bridge(*args_ok))[0], 0)
         with open(out, encoding="utf-8") as f:
             self.assertEqual(json.load(f)["OXIDESWARM_EVENT_VERIFIED"], "1")
+
+
+class HubV2MailRouting(BridgeCase):
+    """HB1: peer id allowlist (refusing retired `mac`), `--kind`, `watch --kinds`, `inbox --ack-before`."""
+
+    def test_send_refuses_retired_mac_and_unknown_peer_ids(self):
+        # Use a fresh hub dir without BridgeCase.setUp()'s platform-dependent `mailbox/to_{SELF}`
+        # (which pre-creates `mailbox/to_mac` on macOS).
+        clean_hub = os.path.join(self.tmp, "clean_hub")
+        os.makedirs(clean_hub)
+        for bad_peer in ("mac", "agent-mac", "MAC", "Agent-Mac", "unknown-bot", "win-99"):
+            res = self.run_bridge(
+                "--hub-dir",
+                clean_hub,
+                "send",
+                "--agent-id",
+                "win-2",
+                "--peer-id",
+                bad_peer,
+                "--title",
+                "Ping",
+                "--body",
+                "Body",
+                use_hub=False,
+            )
+            self.assertEqual(res.returncode, 2, f"expected exit 2 for peer={bad_peer!r}: {res.stdout!r}")
+            err = res.stderr.decode("utf-8", "replace")
+            for valid in ("mac-ag", "win", "win-2", "coordinator", "owner"):
+                self.assertIn(valid, err, f"error for {bad_peer!r} must name valid id {valid}: {err}")
+            if bad_peer.lower() in ("mac", "agent-mac"):
+                self.assertIn("retired", err.lower(), f"retired message expected for {bad_peer!r}: {err}")
+        self.assertFalse(os.path.exists(os.path.join(clean_hub, "mailbox", "to_mac")))
+        self.assertFalse(os.path.exists(os.path.join(clean_hub, "mailbox", "to_unknown-bot")))
+
+    def test_send_accepts_all_valid_peers_and_writes_kind_in_header_and_filename(self):
+        for peer, kind in (
+            ("mac-ag", "review-request"),
+            ("agent-win", "review-done"),
+            ("win-2", "info"),
+            ("coordinator", "blocked"),
+            ("owner", "owner-action"),
+        ):
+            res = self.run_bridge(
+                "send",
+                "--agent-id",
+                "win-2",
+                "--peer-id",
+                peer,
+                "--kind",
+                kind,
+                "--title",
+                f"Check {kind}",
+                "--body",
+                f"Body for {kind}",
+            )
+            self.assertEqual(res.returncode, 0, f"send to {peer} ({kind}) failed: {res.stderr.decode('utf-8', 'replace')}")
+            short_peer = peer[len("agent-") :] if peer.startswith("agent-") else peer
+            box = os.path.join(self.hub, "mailbox", f"to_{short_peer}")
+            files = [f for f in os.listdir(box) if f.endswith(".md")]
+            self.assertEqual(len(files), 1, f"expected 1 file in {box}, got {files}")
+            fname = files[0]
+            self.assertIn(f"_from_win-2_{kind}_", fname)
+            with open(os.path.join(box, fname), encoding="utf-8") as fp:
+                body = fp.read()
+            self.assertIn(f"- **Kind**: `{kind}`", body)
+            # BUG-122 verified sender detection must stay intact with kind in filename.
+            inbox_res = self.run_bridge("inbox", "--agent-id", short_peer)
+            self.assertEqual(inbox_res.returncode, 0)
+            inbox_out = inbox_res.stdout.decode("utf-8", "replace")
+            self.assertNotIn("UNVERIFIED SENDER", inbox_out)
+            self.assertIn(f"Body for {kind}", inbox_out)
+
+    def test_send_defaults_kind_to_info_and_rejects_unknown_kind(self):
+        ok = self.run_bridge(
+            "send", "--agent-id", "win-2", "--peer-id", "mac-ag", "--title", "Default kind", "--body", "Hi"
+        )
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        box = os.path.join(self.hub, "mailbox", "to_mac-ag")
+        fname = os.listdir(box)[0]
+        self.assertIn("_from_win-2_info_", fname)
+        with open(os.path.join(box, fname), encoding="utf-8") as fp:
+            self.assertIn("- **Kind**: `info`", fp.read())
+
+        bad = self.run_bridge(
+            "send", "--agent-id", "win-2", "--peer-id", "mac-ag", "--kind", "spam", "--title", "Bad", "--body", "No"
+        )
+        self.assertNotEqual(bad.returncode, 0)
+
+    def test_watch_kinds_delivers_only_matching_and_leaves_others_unread(self):
+        # Send one `info` message and one `blocked` message to coordinator.
+        r1 = self.run_bridge(
+            "send",
+            "--agent-id",
+            "win-2",
+            "--peer-id",
+            "coordinator",
+            "--kind",
+            "info",
+            "--title",
+            "FYI note",
+            "--body",
+            "Just info.",
+        )
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        r2 = self.run_bridge(
+            "send",
+            "--agent-id",
+            "win-2",
+            "--peer-id",
+            "coordinator",
+            "--kind",
+            "blocked",
+            "--title",
+            "Need help",
+            "--body",
+            "Blocked body.",
+        )
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+
+        # Watch only blocked,coord-merge -> delivers ONLY blocked; info stays unread and unclaimed.
+        res = self.run_bridge(
+            "watch",
+            "--agent-id",
+            "coordinator",
+            "--once-on-message",
+            "--interval",
+            "1",
+            "--heartbeat-every",
+            "3600",
+            "--max-wait",
+            "15",
+            "--consumer",
+            "coord-filter",
+            "--kinds",
+            "blocked,coord-merge",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        out = res.stdout.decode("utf-8", "replace")
+        self.assertIn("Blocked body.", out)
+        self.assertNotIn("Just info.", out)
+
+        # The skipped `info` message must STILL be unread in inbox AND deliverable to an unfiltered watcher!
+        inbox_out = self.run_bridge("inbox", "--agent-id", "coordinator").stdout.decode("utf-8", "replace")
+        self.assertIn("Just info.", inbox_out)
+        self.assertIn("Blocked body.", inbox_out)
+
+        res_info = self.run_bridge(
+            "watch",
+            "--agent-id",
+            "coordinator",
+            "--once-on-message",
+            "--interval",
+            "1",
+            "--heartbeat-every",
+            "3600",
+            "--max-wait",
+            "15",
+            "--consumer",
+            "coord-filter",
+            "--kinds",
+            "info",
+        )
+        self.assertEqual(res_info.returncode, 0, res_info.stderr)
+        self.assertIn("Just info.", res_info.stdout.decode("utf-8", "replace"))
+
+        # Invalid kind in --kinds fails with exit 2.
+        bad_kinds = self.run_bridge(
+            "watch", "--agent-id", "coordinator", "--kinds", "blocked,not-a-kind", "--max-wait", "2"
+        )
+        self.assertEqual(bad_kinds.returncode, 2)
+
+    def test_inbox_ack_before_archives_strictly_older_messages_only(self):
+        box = os.path.join(self.hub, "mailbox", "to_win-2")
+        archive = os.path.join(self.hub, "mailbox", "archive")
+        os.makedirs(box, exist_ok=True)
+        for name, ts in (
+            ("MSG_20261212_235959_from_win_info_old.md", "2026-12-12T23:59:59Z"),
+            ("MSG_20261213_000000_from_win_info_on_cutoff.md", "2026-12-13T00:00:00Z"),
+            ("MSG_20261214_120000_from_win_info_new.md", "2026-12-14T12:00:00Z"),
+            ("legacy_no_date_prefix.md", "2026-12-11T08:00:00Z"),
+        ):
+            with open(os.path.join(box, name), "w", encoding="utf-8", newline="\n") as fp:
+                fp.write(
+                    f"# [NORMAL] {name}\n\n- **From**: `agent-win` (`h`)\n- **Timestamp (UTC)**: `{ts}`\n\n---\n\nBody.\n"
+                )
+
+        res = self.run_bridge("inbox", "--agent-id", "win-2", "--ack-before", "2026-12-13")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        remaining = sorted(os.listdir(box))
+        archived = sorted(os.listdir(archive))
+        self.assertEqual(
+            remaining,
+            ["MSG_20261213_000000_from_win_info_on_cutoff.md", "MSG_20261214_120000_from_win_info_new.md"],
+        )
+        self.assertEqual(
+            archived,
+            ["MSG_20261212_235959_from_win_info_old.md", "legacy_no_date_prefix.md"],
+        )
+
+        # Invalid date format is refused with exit 2 and leaves remaining messages untouched.
+        bad = self.run_bridge("inbox", "--agent-id", "win-2", "--ack-before", "2026-13-40")
+        self.assertEqual(bad.returncode, 2)
+        self.assertEqual(sorted(os.listdir(box)), remaining)
+
+
+class HubV2DailyLog(BridgeCase):
+    """HB2: `log --item <ID> [--pr N] --result "<text>" [--evidence ...]` appends concise DAILY lines."""
+
+    def test_log_appends_formatted_daily_line_with_and_without_optional_fields(self):
+        today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+        daily_path = os.path.join(self.hub, f"DAILY_{today}.md")
+
+        r1 = self.run_bridge(
+            "log",
+            "--agent-id",
+            "win-2",
+            "--item",
+            "WD10",
+            "--pr",
+            "721",
+            "--result",
+            "HB1+HB2+HB6 tests 92/92 x2 PASS",
+            "--evidence",
+            "PR #721",
+        )
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        r2 = self.run_bridge(
+            "log",
+            "--agent-id",
+            "win-2",
+            "--item",
+            "WD5",
+            "--result",
+            "Guides walk passed on v0.4.10",
+        )
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+
+        with open(daily_path, encoding="utf-8") as fp:
+            lines = [ln for ln in fp.read().splitlines() if "agent-win-2 |" in ln]
+        self.assertEqual(len(lines), 2, lines)
+        self.assertRegex(
+            lines[0],
+            r"^- \d{2}:\d{2} UTC agent-win-2 \| WD10 \| #721 \| HB1\+HB2\+HB6 tests 92/92 x2 PASS \| PR #721$",
+        )
+        self.assertRegex(
+            lines[1],
+            r"^- \d{2}:\d{2} UTC agent-win-2 \| WD5 \| - \| Guides walk passed on v0\.4\.10 \| -$",
+        )
+
+    def test_log_refuses_result_over_300_chars_and_accepts_300_chars(self):
+        today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+        daily_path = os.path.join(self.hub, f"DAILY_{today}.md")
+
+        r_bad = self.run_bridge(
+            "log",
+            "--agent-id",
+            "win-2",
+            "--item",
+            "WD10",
+            "--result",
+            "x" * 301,
+        )
+        self.assertEqual(r_bad.returncode, 2)
+        err = r_bad.stderr.decode("utf-8", "replace")
+        self.assertIn("300", err)
+        self.assertIn("test_runs/", err)
+        self.assertFalse(os.path.exists(daily_path))
+
+        r_ok = self.run_bridge(
+            "log",
+            "--agent-id",
+            "win-2",
+            "--item",
+            "WD10",
+            "--result",
+            "x" * 300,
+        )
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+        self.assertTrue(os.path.exists(daily_path))
+
+    def test_log_rejects_multiline_result_and_bad_pr(self):
+        r_nl = self.run_bridge("log", "--agent-id", "win-2", "--item", "WD10", "--result", "line1\nline2")
+        self.assertEqual(r_nl.returncode, 2)
+        self.assertIn("[LOG ERROR]", r_nl.stderr.decode("utf-8", "replace"))
+        r_pr = self.run_bridge("log", "--agent-id", "win-2", "--item", "WD10", "--pr", "abc", "--result", "ok")
+        self.assertEqual(r_pr.returncode, 2)
+        self.assertIn("[LOG ERROR]", r_pr.stderr.decode("utf-8", "replace"))
+
+
+class HubV2ActivityShowQuiet(BridgeCase):
+    """HB6: `activity --show` hides `done`/`stood-down` entries older than 7 days unless `--all`."""
+
+    def write_act(self, short, state, age_days, task="t"):
+        moment = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=age_days)
+        with open(os.path.join(self.nodes, f"{short}_activity.json"), "w", encoding="utf-8") as fp:
+            json.dump(
+                {
+                    "agent_id": f"agent-{short}",
+                    "state": state,
+                    "task": task,
+                    "step": "",
+                    "updated_at_utc": moment.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                },
+                fp,
+            )
+
+    def test_activity_show_hides_old_done_and_stood_down_unless_all(self):
+        self.write_act("old-done", "done", 8, task="old done job")
+        self.write_act("old-stood", "stood-down", 10, task="old stood down")
+        self.write_act("recent-done", "done", 2, task="recent done job")
+        self.write_act("old-active", "active", 9, task="stuck active job")
+
+        res = self.run_bridge("activity", "--show")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        out = res.stdout.decode("utf-8", "replace")
+        self.assertNotIn("agent-old-done", out)
+        self.assertNotIn("agent-old-stood", out)
+        self.assertIn("agent-recent-done", out)
+        self.assertIn("agent-old-active", out)
+        self.assertIn("--all", out)
+
+        res_all = self.run_bridge("activity", "--show", "--all")
+        self.assertEqual(res_all.returncode, 0, res_all.stderr)
+        out_all = res_all.stdout.decode("utf-8", "replace")
+        self.assertIn("agent-old-done", out_all)
+        self.assertIn("agent-old-stood", out_all)
+        self.assertIn("agent-recent-done", out_all)
+        self.assertIn("agent-old-active", out_all)
+
+
+class HubV2Tasks(BridgeCase):
+    """HB3: `tasks/plan_<agent>.json` + `tasks/progress_<agent>.json` and `task` subcommands."""
+
+    def test_task_lifecycle_start_review_block_done_atomic_progress_json(self):
+        # Start item with --agent-id before subcommand
+        r_start = self.run_bridge("--agent-id", "agent-win-2", "task", "start", "WD10")
+        self.assertEqual(r_start.returncode, 0, r_start.stderr.decode("utf-8", "replace"))
+        prog_path = os.path.join(self.hub, "tasks", "progress_win-2.json")
+        self.assertTrue(os.path.isfile(prog_path))
+        self.assertEqual(
+            [f for f in os.listdir(os.path.join(self.hub, "tasks")) if f.endswith(".tmp")],
+            [],
+        )
+        with open(prog_path, encoding="utf-8") as fp:
+            data = json.load(fp)
+        entry = data["items"]["WD10"]
+        self.assertEqual(entry["status"], "doing")
+        self.assertEqual(entry["pr"], 0)
+        self.assertEqual(entry["sha"], "")
+        self.assertEqual(entry["run"], 0)
+        self.assertEqual(entry["report"], "")
+        self.assertEqual(entry["waiting_on"], "")
+        self.assertEqual(entry["reason"], "")
+        self.assertRegex(entry["updated_utc"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+
+        # Review with --agent-id after action subcommand
+        r_rev = self.run_bridge(
+            "task",
+            "review",
+            "WD10",
+            "--agent-id",
+            "win-2",
+            "--pr",
+            "#722",
+            "--sha",
+            "7E2F0234",
+            "--waiting-on",
+            "agent-mac-ag",
+        )
+        self.assertEqual(r_rev.returncode, 0, r_rev.stderr.decode("utf-8", "replace"))
+        with open(prog_path, encoding="utf-8") as fp:
+            entry = json.load(fp)["items"]["WD10"]
+        self.assertEqual(entry["status"], "review")
+        self.assertEqual(entry["pr"], 722)
+        self.assertEqual(entry["sha"], "7e2f0234")
+        self.assertEqual(entry["waiting_on"], "mac-ag")
+        self.assertEqual(entry["reason"], "")
+
+        # Block another item without disturbing WD10
+        r_blk = self.run_bridge(
+            "task",
+            "block",
+            "WD11",
+            "--agent-id",
+            "win-2",
+            "--reason",
+            "waiting for WD10 PR A merge",
+        )
+        self.assertEqual(r_blk.returncode, 0, r_blk.stderr.decode("utf-8", "replace"))
+        with open(prog_path, encoding="utf-8") as fp:
+            items = json.load(fp)["items"]
+        self.assertEqual(items["WD10"]["status"], "review")
+        self.assertEqual(items["WD11"]["status"], "blocked")
+        self.assertEqual(items["WD11"]["reason"], "waiting for WD10 PR A merge")
+
+        # Complete WD10 with full evidence
+        r_done = self.run_bridge(
+            "task",
+            "done",
+            "WD10",
+            "--agent-id",
+            "win-2",
+            "--pr",
+            "722",
+            "--sha",
+            "abcdef01",
+            "--run",
+            "49290001",
+            "--report",
+            "test_runs/wd10.md",
+        )
+        self.assertEqual(r_done.returncode, 0, r_done.stderr.decode("utf-8", "replace"))
+        with open(prog_path, encoding="utf-8") as fp:
+            entry = json.load(fp)["items"]["WD10"]
+        self.assertEqual(entry["status"], "done")
+        self.assertEqual(entry["pr"], 722)
+        self.assertEqual(entry["sha"], "abcdef01")
+        self.assertEqual(entry["run"], 49290001)
+        self.assertEqual(entry["report"], "test_runs/wd10.md")
+        self.assertEqual(entry["waiting_on"], "")
+        self.assertEqual(entry["reason"], "")
+        # Plan files are coordinator-only: task commands must never create one.
+        self.assertFalse(os.path.exists(os.path.join(self.hub, "tasks", "plan_win-2.json")))
+
+    def test_task_done_without_evidence_and_invalid_inputs_are_refused(self):
+        prog_path = os.path.join(self.hub, "tasks", "progress_win-2.json")
+        # task done without any evidence field must be refused with exit 2.
+        r_no_ev = self.run_bridge("task", "done", "WD10", "--agent-id", "win-2")
+        self.assertEqual(r_no_ev.returncode, 2)
+        err = r_no_ev.stderr.decode("utf-8", "replace")
+        self.assertIn("--pr", err)
+        self.assertIn("--report", err)
+        self.assertFalse(os.path.exists(prog_path))
+
+        # Invalid waiting-on peer (retired mac / unknown)
+        r_mac = self.run_bridge(
+            "task",
+            "review",
+            "WD10",
+            "--agent-id",
+            "win-2",
+            "--pr",
+            "722",
+            "--sha",
+            "7e2f0234",
+            "--waiting-on",
+            "mac",
+        )
+        self.assertEqual(r_mac.returncode, 2)
+        self.assertIn("retired", r_mac.stderr.decode("utf-8", "replace").lower())
+
+        # Invalid PR, SHA, run, report path traversal, multiline reason, bad item id, owner agent
+        bad_cases = [
+            ("task", "review", "WD10", "--agent-id", "win-2", "--pr", "0", "--sha", "7e2f0234", "--waiting-on", "mac-ag"),
+            ("task", "review", "WD10", "--agent-id", "win-2", "--pr", "722", "--sha", "not-hex", "--waiting-on", "mac-ag"),
+            ("task", "done", "WD10", "--agent-id", "win-2", "--run", "0"),
+            ("task", "done", "WD10", "--agent-id", "win-2", "--report", "../outside.md"),
+            ("task", "done", "WD10", "--agent-id", "win-2", "--report", "/abs/path.md"),
+            ("task", "block", "WD10", "--agent-id", "win-2", "--reason", "line1\nline2"),
+            ("task", "block", "WD10", "--agent-id", "win-2", "--reason", "   "),
+            ("task", "start", "../bad", "--agent-id", "win-2"),
+            ("task", "start", "WD10", "--agent-id", "owner"),
+        ]
+        for argv in bad_cases:
+            res = self.run_bridge(*argv)
+            self.assertEqual(res.returncode, 2, f"expected exit 2 for {argv!r}, got {res.returncode}: {res.stderr!r}")
+        self.assertFalse(os.path.exists(prog_path))
+
+    def test_task_done_resets_stale_review_evidence_unless_repassed(self):
+        self.assertEqual(
+            self.run_bridge(
+                "task",
+                "review",
+                "WD10",
+                "--agent-id",
+                "win-2",
+                "--pr",
+                "722",
+                "--sha",
+                "deadbeef",
+                "--waiting-on",
+                "mac-ag",
+            ).returncode,
+            0,
+        )
+        self.assertEqual(
+            self.run_bridge(
+                "task",
+                "done",
+                "WD10",
+                "--agent-id",
+                "win-2",
+                "--report",
+                "test_runs/wd10.md",
+            ).returncode,
+            0,
+        )
+        prog_path = os.path.join(self.hub, "tasks", "progress_win-2.json")
+        with open(prog_path, encoding="utf-8") as fp:
+            entry = json.load(fp)["items"]["WD10"]
+        self.assertEqual(entry["status"], "done")
+        self.assertEqual(entry["report"], "test_runs/wd10.md")
+        self.assertEqual(entry["pr"], 0)
+        self.assertEqual(entry["sha"], "")
+        self.assertEqual(entry["run"], 0)
+        self.assertEqual(entry["waiting_on"], "")
+        self.assertEqual(entry["reason"], "")
+
+    def test_task_list_joins_plan_and_progress_and_flags_unplanned_items(self):
+        tasks_dir = os.path.join(self.hub, "tasks")
+        os.makedirs(tasks_dir, exist_ok=True)
+        plan_path = os.path.join(tasks_dir, "plan_win-2.json")
+        plan_text = json.dumps(
+            {
+                "run": "2026-12-14-long",
+                "until_utc": "2026-12-17T17:00:00Z",
+                "items": [
+                    {"id": "WD12", "title": "Hub v2 PR C status", "done_when": "PR C merged", "order": 30},
+                    {"id": "WD10", "title": "Hub v2 PR A mail+log", "done_when": "PR A merged", "order": 10},
+                    {"id": "WD11", "title": "Hub v2 PR B tasks", "done_when": "PR B merged", "order": 20},
+                ],
+            },
+            indent=2,
+        )
+        with open(plan_path, "w", encoding="utf-8", newline="\n") as fp:
+            fp.write(plan_text)
+
+        self.assertEqual(self.run_bridge("task", "done", "WD10", "--agent-id", "win-2", "--pr", "722").returncode, 0)
+        self.assertEqual(self.run_bridge("task", "start", "WD11", "--agent-id", "win-2").returncode, 0)
+        self.assertEqual(
+            self.run_bridge("task", "done", "EXTRA-1", "--agent-id", "win-2", "--report", "test_runs/extra.md").returncode,
+            0,
+        )
+
+        res = self.run_bridge("task", "list", "--agent", "agent-win-2")
+        self.assertEqual(res.returncode, 0, res.stderr.decode("utf-8", "replace"))
+        out = res.stdout.decode("utf-8", "replace")
+        self.assertIn("2026-12-14-long", out)
+        # Verify planned items are sorted by `order`: WD10 (10) -> WD11 (20) -> WD12 (30).
+        idx_10 = out.index("WD10")
+        idx_11 = out.index("WD11")
+        idx_12 = out.index("WD12")
+        self.assertLess(idx_10, idx_11)
+        self.assertLess(idx_11, idx_12)
+        self.assertIn("pr=#722", out)
+        self.assertIn("doing", out)
+        self.assertIn("todo", out)
+        self.assertIn("EXTRA-1", out)
+        self.assertIn("NOT IN PLAN", out)
+        self.assertIn("1/3 done", out)
+        # Plan file remained strictly untouched (coordinator single writer).
+        with open(plan_path, encoding="utf-8") as fp:
+            self.assertEqual(fp.read(), plan_text)
+
+    def test_task_list_supports_agent_prefixed_plan_file_and_missing_plan(self):
+        tasks_dir = os.path.join(self.hub, "tasks")
+        os.makedirs(tasks_dir, exist_ok=True)
+        with open(os.path.join(tasks_dir, "plan_agent-mac-ag.json"), "w", encoding="utf-8", newline="\n") as fp:
+            json.dump(
+                {
+                    "run": "wave-1",
+                    "until_utc": "2026-12-28T17:00:00Z",
+                    "items": [{"id": "V-M1", "title": "BUG drain", "done_when": "drained", "order": 1}],
+                },
+                fp,
+            )
+        self.assertEqual(self.run_bridge("task", "start", "V-M1", "--agent-id", "mac-ag").returncode, 0)
+        res = self.run_bridge("task", "list", "--agent", "mac-ag")
+        self.assertEqual(res.returncode, 0, res.stderr.decode("utf-8", "replace"))
+        out = res.stdout.decode("utf-8", "replace")
+        self.assertIn("V-M1", out)
+        self.assertIn("doing", out)
+        self.assertNotIn("NOT IN PLAN", out)
+
+        # Missing plan file with progress present flags all progress items as NOT IN PLAN.
+        self.assertEqual(
+            self.run_bridge("task", "done", "AD-HOC", "--agent-id", "win", "--pr", "705").returncode,
+            0,
+        )
+        res_no_plan = self.run_bridge("task", "list", "--agent", "win")
+        self.assertEqual(res_no_plan.returncode, 0, res_no_plan.stderr.decode("utf-8", "replace"))
+        out_no_plan = res_no_plan.stdout.decode("utf-8", "replace")
+        self.assertIn("no plan", out_no_plan.lower())
+        self.assertIn("AD-HOC", out_no_plan)
+        self.assertIn("NOT IN PLAN", out_no_plan)
 
 
 if __name__ == "__main__":

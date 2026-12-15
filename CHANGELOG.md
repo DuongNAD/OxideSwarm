@@ -5,7 +5,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- Hub v2 PR B (`scripts/agent_bridge.py`, `WD11` / `HB3`, design `0087` D5): added structured single-writer task tracking (`tasks/plan_<agent>.json` coordinator-only, `tasks/progress_<agent>.json` agent-only atomic writes) with `task start <ID>`, `task review <ID> --pr N --sha S --waiting-on <agent>`, `task block <ID> --reason "..."`, `task done <ID> [--pr N] [--sha S] [--run R] [--report PATH]` (refusing completion without evidence), and `task list [--agent X]` (joining plan and progress and flagging items not in the plan).
+- Hub v2 PR A (`scripts/agent_bridge.py`, `WD10` / `HB1` + `HB2` + `HB6`, design `0087` D4): `send` now enforces valid peer ids (`mac-ag`, `win`, `win-2`, `coordinator`, `owner`, refusing retired `mac`), supports `--kind {info,review-request,review-done,blocked,coord-merge,owner-action,report}` in both header and filename, `watch --kinds` filters delivered kinds while leaving others unread for `inbox`, `inbox --ack-before YYYY-MM-DD` archives strictly older UTC messages, new `log --item <ID> [--pr N] --result "<=300 chars>" [--evidence ...]` appends concise lines to `DAILY_<UTC date>.md`, and `activity --show` hides `done`/`stood-down` entries older than 7 days unless `--all` is passed.
+
 ### Fixed
+- CLI Windows updater path & restart hardening (`crates/cli/src/update/apply_windows.rs`, `BUG-81`): hardened restart command arguments and Windows reparse-point checks during binary replacement.
 - **Core auth key file hardening (BUG-89):** Enforce link, size, zeroizing, and atomic temp guards on `cluster.secret` and `node.key` files.
 
 ## [0.4.11] - 2026-12-15
