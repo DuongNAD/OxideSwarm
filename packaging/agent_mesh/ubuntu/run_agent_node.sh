@@ -8,19 +8,63 @@
 
 set -euo pipefail
 
-HUB_URL="${1:-ws://127.0.0.1:8088/ws}"
-DEFAULT_NODE_ID="node-ubuntu-$(hostname -s | tr '[:upper:]' '[:lower:]')"
-NODE_ID="${2:-$DEFAULT_NODE_ID}"
+RAW_HOST="$(hostname -s 2>/dev/null || hostname 2>/dev/null || printf 'unknown')"
+RAW_HOST="${RAW_HOST%%.*}"
+DEFAULT_NODE_ID="node-ubuntu-$(printf '%s' "$RAW_HOST" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9._-')"
+if [[ -z "$DEFAULT_NODE_ID" || "$DEFAULT_NODE_ID" == "node-ubuntu-" ]]; then
+    DEFAULT_NODE_ID="node-ubuntu-unknown"
+fi
 
+HUB_URL=""
+NODE_ID=""
 NO_SHELL_FLAG=""
 if [[ "${OXIDE_MESH_NO_SHELL:-0}" == "1" ]]; then
     NO_SHELL_FLAG="--no-shell"
 fi
 for arg in "$@"; do
-    if [[ "$arg" == "--no-shell" ]]; then
-        NO_SHELL_FLAG="--no-shell"
-    fi
+    case "$arg" in
+        --no-shell)
+            NO_SHELL_FLAG="--no-shell"
+            ;;
+        -*)
+            echo "[ERROR] Unknown option: $arg" >&2
+            exit 1
+            ;;
+        *)
+            if [[ -z "$HUB_URL" ]]; then
+                HUB_URL="$arg"
+            elif [[ -z "$NODE_ID" ]]; then
+                NODE_ID="$arg"
+            else
+                echo "[ERROR] Unexpected extra argument: $arg" >&2
+                exit 1
+            fi
+            ;;
+    esac
 done
+HUB_URL="${HUB_URL:-ws://127.0.0.1:8088/ws}"
+NODE_ID="${NODE_ID:-$DEFAULT_NODE_ID}"
+
+case "$HUB_URL" in
+    ws://*|wss://*)
+        case "$HUB_URL" in
+            *[[:space:]]*)
+                echo "[ERROR] Invalid Hub URL (contains whitespace): $HUB_URL" >&2
+                exit 1
+                ;;
+        esac
+        ;;
+    *)
+        echo "[ERROR] Invalid Hub URL (must start with ws:// or wss://): $HUB_URL" >&2
+        exit 1
+        ;;
+esac
+case "$NODE_ID" in
+    ''|-*|*[[:space:]]*)
+        echo "[ERROR] Invalid Node ID: $NODE_ID" >&2
+        exit 1
+        ;;
+esac
 
 echo "========================================================"
 echo "   OxideSwarm Ubuntu / Linux Agent Node Runner          "
@@ -35,7 +79,7 @@ echo ""
 
 # A hub that is reachable beyond this machine requires its token (OXIDE_MESH_TOKEN, or --token).
 case "$HUB_URL" in
-    ws://127.0.0.1:*|ws://localhost:*|ws://\[::1\]:*) ;;
+    ws://127.0.0.1:*|ws://127.0.0.1/*|ws://localhost:*|ws://localhost/*|'ws://[::1]:'*|'ws://[::1]/'*) ;;
     *)
         if [[ -z "${OXIDE_MESH_TOKEN:-}" ]]; then
             echo "[WARN] OXIDE_MESH_TOKEN is not set; a hub bound beyond localhost will reject this node (export OXIDE_MESH_TOKEN=<hub token>)."
@@ -47,12 +91,21 @@ case "$HUB_URL" in
         ;;
 esac
 
-# Find binary
+# Find binary (refuse symlinks on local binary or fallback script)
 BINARY=""
-if [[ -f "./target/release/agent-mesh" ]]; then
-    BINARY="./target/release/agent-mesh"
-elif [[ -f "./target/debug/agent-mesh" ]]; then
-    BINARY="./target/debug/agent-mesh"
+for cand in "./target/release/agent-mesh" "./target/debug/agent-mesh"; do
+    if [ -L "$cand" ]; then
+        echo "[ERROR] Refusing symlinked agent binary: $cand" >&2
+        exit 1
+    fi
+    if [[ -f "$cand" ]]; then
+        BINARY="$cand"
+        break
+    fi
+done
+if [ -L "scripts/agent_node.py" ]; then
+    echo "[ERROR] Refusing symlinked fallback script: scripts/agent_node.py" >&2
+    exit 1
 fi
 
 while true; do
