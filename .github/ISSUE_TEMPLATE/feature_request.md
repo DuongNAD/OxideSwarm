@@ -13,3 +13,4 @@ assignees: []
 ## Wire Protocol / CLI / Security Impact
 
 - Does this change `TaskSpec`, `WorkerMessage`, `MasterMessage`, CLI flags, ports, or environment variables?
+- Does it require a design record under `docs/design/` (see [`CONTRIBUTING.md`](../../CONTRIBUTING.md))?
