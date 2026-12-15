@@ -92,10 +92,10 @@ gh attestation verify .\oxideswarm-0.4.10-x86_64-pc-windows-msvc.zip --repo Duon
 Expand-Archive .\oxideswarm-0.4.10-x86_64-pc-windows-msvc.zip -DestinationPath C:\oxideswarm
 ```
 
-The binaries are not signed. On macOS, a browser download carries a quarantine flag that must be
+The binaries are not code-signed or notarized yet (`ECO-5`). On macOS, a browser download carries a quarantine flag that must be
 removed before the first start: `xattr -dr com.apple.quarantine oxideswarm-0.4.10-aarch64-apple-darwin`
 (browser downloads only — verified on macOS Darwin `27.2.0` that binaries fetched via `scripts/install.sh`
-and `curl` carry no `com.apple.quarantine` attribute).
+and `curl` carry no `com.apple.quarantine` attribute). On Windows, a browser-downloaded `.zip` carries a Mark-of-the-Web stream that triggers SmartScreen ("More info" -> "Run anyway") and blocks PowerShell scripts until unblocked; after verifying `SHA256SUMS` (and `gh attestation verify`), run `Unblock-File -Path .\oxideswarm-0.4.10-x86_64-pc-windows-msvc.zip` before `Expand-Archive`.
 Targets, the `-gpu` archives, what the attestation proves and the service installers:
 [docs/reference.md](docs/reference.md#install).
 
