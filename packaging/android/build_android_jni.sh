@@ -45,9 +45,10 @@ API_LEVEL=24
 BUILD_PROFILE="debug"
 CHECK_ONLY=false
 DRY_RUN=false
-CARGO_FLAGS=""
+FEATURE_LISTS=()
 
 usage() {
+    local code="${1:-0}"
     cat <<EOF
 ${BOLD}Usage:${NC} $(basename "$0") [OPTIONS]
 
@@ -64,7 +65,38 @@ ${BOLD}Environment Variables:${NC}
   ANDROID_NDK_HOME      Path to Android NDK root directory (e.g. /path/to/ndk/25.x.x)
   ANDROID_HOME          Path to Android SDK directory
 EOF
-    exit 0
+    exit "${code}"
+}
+
+validate_target() {
+    case "$1" in
+        ''|.*|*..*|*/*|*\\*|*[!A-Za-z0-9._-]*)
+            log_err "Invalid --target value: '$1'"
+            exit 2
+            ;;
+    esac
+}
+
+validate_api_level() {
+    case "$1" in
+        ''|0*|*[!0-9]*)
+            log_err "Invalid --api-level value: '$1' (expected positive integer)"
+            exit 2
+            ;;
+    esac
+    if [[ ${#1} -gt 3 || "$1" -lt 1 ]]; then
+        log_err "Invalid --api-level value: '$1'"
+        exit 2
+    fi
+}
+
+validate_features() {
+    case "$1" in
+        ''|-*|*[!A-Za-z0-9_.,/+:-]*)
+            log_err "Invalid --features value: '$1'"
+            exit 2
+            ;;
+    esac
 }
 
 # Parse command line arguments
@@ -83,23 +115,38 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         --target)
+            if [[ $# -lt 2 ]]; then
+                log_err "--target requires a value"
+                exit 2
+            fi
+            validate_target "$2"
             TARGET="$2"
             shift 2
             ;;
         --api-level)
+            if [[ $# -lt 2 ]]; then
+                log_err "--api-level requires a value"
+                exit 2
+            fi
+            validate_api_level "$2"
             API_LEVEL="$2"
             shift 2
             ;;
         --features)
-            CARGO_FLAGS="${CARGO_FLAGS} --features $2"
+            if [[ $# -lt 2 ]]; then
+                log_err "--features requires a value"
+                exit 2
+            fi
+            validate_features "$2"
+            FEATURE_LISTS+=("$2")
             shift 2
             ;;
         -h|--help)
-            usage
+            usage 0
             ;;
         *)
             log_err "Unknown argument: $1"
-            usage
+            usage 2
             ;;
     esac
 done
@@ -120,7 +167,7 @@ log_ok "Found Cargo: $(cargo --version)"
 # 2. Check Rust target availability
 TARGET_INSTALLED=false
 if command -v rustup &>/dev/null; then
-    if rustup target list | grep -q "${TARGET} (installed)"; then
+    if rustup target list | grep -qxF "${TARGET} (installed)"; then
         log_ok "Rust target '${TARGET}' is installed."
         TARGET_INSTALLED=true
     else
@@ -239,16 +286,20 @@ if [[ -n "$NDK_DIR" ]]; then
     fi
 fi
 
-PROFILE_FLAG=""
+CARGO_ARGS=(build --target "${TARGET}" -p rusty_grid_android_bridge)
 if [[ "$BUILD_PROFILE" == "release" ]]; then
-    PROFILE_FLAG="--release"
+    CARGO_ARGS+=(--release)
 fi
-
-BUILD_CMD="cargo build --target ${TARGET} -p rusty_grid_android_bridge ${PROFILE_FLAG} ${CARGO_FLAGS}"
+if [[ ${#FEATURE_LISTS[@]} -gt 0 ]]; then
+    for _feat in "${FEATURE_LISTS[@]}"; do
+        CARGO_ARGS+=(--features "${_feat}")
+    done
+fi
+BUILD_CMD_DISPLAY="cargo ${CARGO_ARGS[*]}"
 
 if [[ "$DRY_RUN" == true ]]; then
     log_ok "[DRY-RUN] JNI Execution plan confirmed."
-    echo "Command: ${BUILD_CMD}"
+    echo "Command: ${BUILD_CMD_DISPLAY}"
     echo "Destination: ${SCRIPT_DIR}/app/app/src/main/jniLibs/${ABI_NAME}/liboxideworker.so"
     exit 0
 fi
@@ -260,12 +311,13 @@ if [[ -z "$NDK_DIR" ]]; then
     exit 1
 fi
 
-log_info "Executing JNI Build: ${BUILD_CMD}"
-eval "${BUILD_CMD}"
+log_info "Executing JNI Build: ${BUILD_CMD_DISPLAY}"
+cargo "${CARGO_ARGS[@]}"
 
 # Locate compiled .so
-OUTPUT_SO="${WORKSPACE_ROOT}/target/${TARGET}/${BUILD_PROFILE}/liboxideworker.so"
-if [[ -f "$OUTPUT_SO" ]]; then
+TARGET_ROOT="${CARGO_TARGET_DIR:-${WORKSPACE_ROOT}/target}"
+OUTPUT_SO="${TARGET_ROOT}/${TARGET}/${BUILD_PROFILE}/liboxideworker.so"
+if [[ -f "$OUTPUT_SO" && ! -L "$OUTPUT_SO" ]]; then
     # Strip debug symbols if strip binary is available and release build
     if [[ -n "$STRIP_BIN" && -x "$STRIP_BIN" && "$BUILD_PROFILE" == "release" ]]; then
         log_info "Stripping symbols from liboxideworker.so..."
@@ -277,6 +329,10 @@ if [[ -f "$OUTPUT_SO" ]]; then
 
     # Copy to Android Studio project jniLibs
     DEST_DIR="${SCRIPT_DIR}/app/app/src/main/jniLibs/${ABI_NAME}"
+    if [[ -L "${DEST_DIR}" || -L "${DEST_DIR}/liboxideworker.so" ]]; then
+        log_err "Refusing symlink destination under ${DEST_DIR}"
+        exit 1
+    fi
     mkdir -p "${DEST_DIR}"
     cp -f "${OUTPUT_SO}" "${DEST_DIR}/liboxideworker.so"
     log_ok "Deployed library to: ${DEST_DIR}/liboxideworker.so"
