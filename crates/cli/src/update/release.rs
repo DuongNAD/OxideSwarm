@@ -1224,4 +1224,63 @@ mod tests {
             Err(UpdateError::Network(_))
         ));
     }
+
+    #[tokio::test]
+    async fn ma3_release_parser_untested_error_paths() {
+        // 1. SemVer numeric pre-release overflow (u64::MAX + 1).
+        let err = SemVer::parse("1.0.0-18446744073709551616").unwrap_err();
+        assert!(
+            matches!(err, UpdateError::Verify(ref m) if m.contains("numeric pre-release")),
+            "expected numeric pre-release overflow error, got: {err:?}"
+        );
+
+        async fn expect_exchange_err(raw: &[u8]) -> UpdateError {
+            match run_exchange(raw, 16, false).await {
+                Err(e) => e,
+                Ok(_) => panic!("expected exchange_http error"),
+            }
+        }
+
+        // 2. Non-UTF-8 bytes in HTTP response headers -> Network error.
+        let non_utf8_hdr = b"HTTP/1.1 200 OK\r\nX-Bad: \xff\xfe\r\n\r\n";
+        let err = expect_exchange_err(non_utf8_hdr).await;
+        assert!(
+            matches!(err, UpdateError::Network(ref m) if m.contains("not valid UTF-8")),
+            "expected non-UTF-8 header error, got: {err:?}"
+        );
+
+        // 3. Chunk header line longer than 4096 bytes without CRLF -> Network error.
+        let mut long_chunk_hdr =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1;ext=".to_vec();
+        long_chunk_hdr.extend(std::iter::repeat_n(b'a', 4200));
+        let err = expect_exchange_err(&long_chunk_hdr).await;
+        assert!(
+            matches!(err, UpdateError::Network(ref m) if m.contains("chunk header line too long")),
+            "expected long chunk header error, got: {err:?}"
+        );
+
+        // 4. Unexpected EOF inside chunk size header line before CRLF -> Network error.
+        let eof_chunk_hdr = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4";
+        let err = expect_exchange_err(eof_chunk_hdr).await;
+        assert!(
+            matches!(err, UpdateError::Network(ref m) if m.contains("unexpected EOF in chunked")),
+            "expected EOF in chunk header error, got: {err:?}"
+        );
+
+        // 5. Non-UTF-8 bytes in chunk size header line -> Network error.
+        let bad_utf8_chunk_hdr = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\xff\r\n";
+        let err = expect_exchange_err(bad_utf8_chunk_hdr).await;
+        assert!(
+            matches!(err, UpdateError::Network(ref m) if m.contains("invalid UTF-8 in chunk size")),
+            "expected non-UTF-8 chunk size error, got: {err:?}"
+        );
+
+        // 6. Unexpected EOF awaiting trailing CRLF immediately after chunk payload -> Network error.
+        let eof_after_chunk = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki";
+        let err = expect_exchange_err(eof_after_chunk).await;
+        assert!(
+            matches!(err, UpdateError::Network(ref m) if m.contains("awaiting CRLF after HTTP chunk")),
+            "expected EOF awaiting CRLF error, got: {err:?}"
+        );
+    }
 }

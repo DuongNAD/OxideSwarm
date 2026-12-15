@@ -1945,6 +1945,40 @@ Awqiz2dEoo0u/ek78WOGb2h+PVsKTUeFAnQc7q7C7wIgNOPgPgYWqKkIuGBeQk5C\n\
         assert_eq!(certs_bundle[1].as_ref(), certs_text[0].as_ref());
     }
 
+    #[test]
+    fn test_parse_certificates_pem_or_der_rejects_empty_non_cert_and_corrupt_pem() {
+        for empty in [
+            b"".as_slice(),
+            b"   \r\n\t ",
+            b"\xEF\xBB\xBF",
+            b"\xEF\xBB\xBF  \n",
+        ] {
+            let err = parse_certificates_pem_or_der(empty)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("empty"), "{empty:?} -> {err}");
+        }
+
+        let non_cert_pem = b"-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n";
+        let err = parse_certificates_pem_or_der(non_cert_pem)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("no -----BEGIN CERTIFICATE----- block"),
+            "unexpected err: {err}"
+        );
+
+        let corrupt_b64_pem =
+            b"-----BEGIN CERTIFICATE-----\n!!!NOT_BASE64!!!\n-----END CERTIFICATE-----\n";
+        let err = parse_certificates_pem_or_der(corrupt_b64_pem)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("invalid TLS CA PEM certificate"),
+            "unexpected err: {err}"
+        );
+    }
+
     #[tokio::test]
     async fn test_client_wss_connect_via_tls_terminating_proxy() {
         use crate::hub::HubConfig;
