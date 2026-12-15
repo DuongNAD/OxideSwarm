@@ -62,6 +62,9 @@ const FIELD_UNIX_FDS: u8 = 9;
 const MAX_DBUS_BODY_BYTES: usize = 1024 * 1024;
 /// Maximum D-Bus header fields array size.
 const MAX_DBUS_FIELDS_BYTES: usize = 64 * 1024;
+/// Maximum pending/declared `SCM_RIGHTS` Unix file descriptors per D-Bus message/buffer
+/// (prevents unsolicited FD passing from exhausting process FDs).
+const MAX_PENDING_DBUS_FDS: usize = 64;
 /// Socket I/O timeout for synchronous `Hello` / `AddMatch` / `Inhibit` RPCs.
 const DBUS_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -167,7 +170,20 @@ fn read_dbus_string(data: &[u8], pos: &mut usize) -> io::Result<String> {
         .and_then(|e| e.checked_add(1))
         .filter(|&e| e <= data.len())
         .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "truncated dbus string"))?;
-    let s = std::str::from_utf8(&data[*pos..*pos + len])
+    if data[end - 1] != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "dbus string missing NUL terminator",
+        ));
+    }
+    let raw = &data[*pos..*pos + len];
+    if raw.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "dbus string contains interior NUL byte",
+        ));
+    }
+    let s = std::str::from_utf8(raw)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-utf8 dbus string"))?
         .to_string();
     *pos = end;
@@ -188,7 +204,20 @@ fn read_dbus_signature(data: &[u8], pos: &mut usize) -> io::Result<String> {
         .and_then(|e| e.checked_add(1))
         .filter(|&e| e <= data.len())
         .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "truncated dbus signature"))?;
-    let s = std::str::from_utf8(&data[*pos..*pos + len])
+    if data[end - 1] != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "dbus signature missing NUL terminator",
+        ));
+    }
+    let raw = &data[*pos..*pos + len];
+    if raw.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "dbus signature contains interior NUL byte",
+        ));
+    }
+    let s = std::str::from_utf8(raw)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-utf8 dbus signature"))?
         .to_string();
     *pos = end;
@@ -368,6 +397,13 @@ impl DbusClient {
         let mut tmp = [0u8; 4096];
         while self.read_buf.len() < len {
             let n = recv_some_with_fds(self.stream.as_raw_fd(), &mut tmp, &mut self.pending_fds)?;
+            if self.pending_fds.len() > MAX_PENDING_DBUS_FDS {
+                self.pending_fds.clear();
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "D-Bus peer exceeded pending Unix FD limit",
+                ));
+            }
             if n == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
@@ -387,6 +423,12 @@ impl DbusClient {
                 "unsupported non-little-endian D-Bus message",
             ));
         }
+        if header[3] != DBUS_PROTOCOL_VERSION {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsupported D-Bus protocol version {}", header[3]),
+            ));
+        }
         let msg_type = header[1];
         let body_len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
         let fields_len = u32::from_le_bytes(header[12..16].try_into().unwrap()) as usize;
@@ -399,6 +441,7 @@ impl DbusClient {
         let padded_fields_len = align_up(fields_len, 8);
         let fields_bytes = self.read_exact_buffered(padded_fields_len)?;
         let body = self.read_exact_buffered(body_len)?;
+        let fields = &fields_bytes[..fields_len];
 
         let mut reply_serial = None;
         let mut interface = None;
@@ -406,39 +449,40 @@ impl DbusClient {
         let mut unix_fds_count: usize = 0;
 
         let mut pos = 0usize;
-        while pos < fields_len {
+        while pos < fields.len() {
             pos = align_up(pos, 8);
-            if pos >= fields_len {
+            if pos >= fields.len() {
                 break;
             }
-            let code = fields_bytes[pos];
+            let code = fields[pos];
             pos += 1;
-            let sig = read_dbus_signature(&fields_bytes, &mut pos)?;
+            let sig = read_dbus_signature(fields, &mut pos)?;
             match (code, sig.as_str()) {
-                (FIELD_INTERFACE, "s") => {
-                    interface = Some(read_dbus_string(&fields_bytes, &mut pos)?)
-                }
-                (FIELD_MEMBER, "s") => member = Some(read_dbus_string(&fields_bytes, &mut pos)?),
-                (FIELD_REPLY_SERIAL, "u") => {
-                    reply_serial = Some(read_u32_le(&fields_bytes, &mut pos)?)
-                }
-                (FIELD_UNIX_FDS, "u") => {
-                    unix_fds_count = read_u32_le(&fields_bytes, &mut pos)? as usize
-                }
+                (FIELD_INTERFACE, "s") => interface = Some(read_dbus_string(fields, &mut pos)?),
+                (FIELD_MEMBER, "s") => member = Some(read_dbus_string(fields, &mut pos)?),
+                (FIELD_REPLY_SERIAL, "u") => reply_serial = Some(read_u32_le(fields, &mut pos)?),
+                (FIELD_UNIX_FDS, "u") => unix_fds_count = read_u32_le(fields, &mut pos)? as usize,
                 (_, "s") | (_, "o") => {
-                    let _ = read_dbus_string(&fields_bytes, &mut pos)?;
+                    let _ = read_dbus_string(fields, &mut pos)?;
                 }
                 (_, "g") => {
-                    let _ = read_dbus_signature(&fields_bytes, &mut pos)?;
+                    let _ = read_dbus_signature(fields, &mut pos)?;
                 }
                 (_, "u") => {
-                    let _ = read_u32_le(&fields_bytes, &mut pos)?;
+                    let _ = read_u32_le(fields, &mut pos)?;
                 }
                 _ => {
                     // Unknown header field variant: stop scanning remaining optional fields.
                     break;
                 }
             }
+        }
+
+        if unix_fds_count > MAX_PENDING_DBUS_FDS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "D-Bus message exceeds Unix FD limit",
+            ));
         }
 
         let take_fds = unix_fds_count.min(self.pending_fds.len());
@@ -587,8 +631,50 @@ fn create_wakeup_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     unsafe { Ok((OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))) }
 }
 
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Percent-decodes a D-Bus address parameter value (`%XX` hex escapes), rejecting malformed
+/// escapes, embedded NUL bytes (`%00`), and empty results.
+#[allow(dead_code)]
+fn decode_dbus_address_value(raw: &str) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = if bytes[i] == b'%' {
+            let hi = hex_nibble(*bytes.get(i + 1)?)?;
+            let lo = hex_nibble(*bytes.get(i + 2)?)?;
+            i += 3;
+            (hi << 4) | lo
+        } else {
+            let b = bytes[i];
+            i += 1;
+            b
+        };
+        if b == 0 {
+            return None;
+        }
+        out.push(b);
+    }
+    if out.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(OsString::from_vec(out)))
+}
+
 /// Extracts the filesystem socket path from a D-Bus address string such as
-/// `unix:path=/run/dbus/system_bus_socket` (ignoring abstract sockets or non-Unix transports).
+/// `unix:path=/run/dbus/system_bus_socket` (ignoring abstract sockets or non-Unix transports,
+/// and percent-decoding `%XX` escapes per the D-Bus address specification).
 #[allow(dead_code)]
 fn parse_dbus_unix_socket_path(addr: &str) -> Option<PathBuf> {
     for entry in addr.split(';') {
@@ -597,9 +683,10 @@ fn parse_dbus_unix_socket_path(addr: &str) -> Option<PathBuf> {
         };
         for pair in rest.split(',') {
             if let Some(raw_path) = pair.trim().strip_prefix("path=") {
-                if !raw_path.is_empty() {
-                    return Some(PathBuf::from(raw_path));
+                if let Some(decoded) = decode_dbus_address_value(raw_path) {
+                    return Some(decoded);
                 }
+                break;
             }
         }
     }
@@ -1570,6 +1657,135 @@ mod tests {
         assert_eq!(
             classify_linux_power_supply_dir(&ups),
             PowerSource::OnBattery
+        );
+    }
+
+    #[test]
+    fn dbus_address_percent_decoding_and_malformed_escape_rejection() {
+        assert_eq!(
+            parse_dbus_unix_socket_path("unix:path=/tmp/my%20bus/sock%2C1%25ok"),
+            Some(PathBuf::from("/tmp/my bus/sock,1%ok"))
+        );
+        // Truncated escape, non-hex escape, and embedded NUL (`%00`) must be rejected.
+        assert_eq!(parse_dbus_unix_socket_path("unix:path=/tmp/bad%2"), None);
+        assert_eq!(parse_dbus_unix_socket_path("unix:path=/tmp/bad%ZZ"), None);
+        assert_eq!(
+            parse_dbus_unix_socket_path("unix:path=/tmp/bad%00sock"),
+            None
+        );
+        // Malformed first entry falls through to a valid fallback entry separated by `;`.
+        assert_eq!(
+            parse_dbus_unix_socket_path("unix:path=/tmp/bad%00;unix:path=/run/dbus/ok%20sock"),
+            Some(PathBuf::from("/run/dbus/ok sock"))
+        );
+    }
+
+    #[test]
+    fn dbus_parsers_enforce_nul_terminator_and_no_interior_nuls() {
+        // Missing NUL terminator (`'x'` instead of `0`) must fail.
+        let mut pos = 0usize;
+        let bad_str = [3u8, 0, 0, 0, b'a', b'b', b'c', b'x'];
+        assert!(
+            read_dbus_string(&bad_str, &mut pos).is_err(),
+            "D-Bus string without NUL terminator must fail"
+        );
+
+        // Interior NUL byte inside D-Bus string must fail.
+        let mut pos = 0usize;
+        let nul_str = [3u8, 0, 0, 0, b'a', 0, b'c', 0];
+        assert!(
+            read_dbus_string(&nul_str, &mut pos).is_err(),
+            "D-Bus string containing interior NUL must fail"
+        );
+
+        // Signature without NUL terminator or with interior NUL must fail.
+        let mut pos = 0usize;
+        let bad_sig = [1u8, b's', b'x'];
+        assert!(
+            read_dbus_signature(&bad_sig, &mut pos).is_err(),
+            "D-Bus signature without NUL terminator must fail"
+        );
+        let mut pos = 0usize;
+        let nul_sig = [2u8, b's', 0, 0];
+        assert!(
+            read_dbus_signature(&nul_sig, &mut pos).is_err(),
+            "D-Bus signature containing interior NUL must fail"
+        );
+    }
+
+    #[test]
+    fn dbus_recv_message_rejects_bad_protocol_version_padding_overread_and_excess_fds() {
+        use std::os::unix::net::UnixStream;
+
+        // 1. Unsupported protocol version (header[3] = 2) must be rejected.
+        let (mut server, client_sock) = UnixStream::pair().unwrap();
+        let mut bad_ver = [0u8; 16];
+        bad_ver[0] = DBUS_LITTLE_ENDIAN;
+        bad_ver[1] = MSG_TYPE_SIGNAL;
+        bad_ver[3] = 2; // invalid protocol version
+        server.write_all(&bad_ver).unwrap();
+        let mut client = DbusClient {
+            stream: client_sock,
+            next_serial: 1,
+            unix_fds_agreed: false,
+            read_buf: Vec::new(),
+            pending_fds: Vec::new(),
+        };
+        assert!(
+            client.recv_message().is_err(),
+            "D-Bus message with protocol version != 1 must be rejected"
+        );
+
+        // 2. Truncated header field that relies on trailing 8-byte padding bytes must fail.
+        let (mut server2, client_sock2) = UnixStream::pair().unwrap();
+        let mut hdr = [0u8; 16];
+        hdr[0] = DBUS_LITTLE_ENDIAN;
+        hdr[1] = MSG_TYPE_SIGNAL;
+        hdr[3] = DBUS_PROTOCOL_VERSION;
+        // Declare fields_len = 5 (padded_fields_len = 8):
+        // byte 0 = FIELD_REPLY_SERIAL (5), bytes 1..=3 = sig "u" (`[1, b'u', 0]`),
+        // byte 4 = 1st byte of u32 (only 1 of 4 bytes inside fields_len; remaining 3 are in padding!).
+        hdr[12..16].copy_from_slice(&5u32.to_le_bytes());
+        let padded_fields = [FIELD_REPLY_SERIAL, 1, b'u', 0, 42, 0, 0, 0];
+        server2.write_all(&hdr).unwrap();
+        server2.write_all(&padded_fields).unwrap();
+        let mut client2 = DbusClient {
+            stream: client_sock2,
+            next_serial: 1,
+            unix_fds_agreed: false,
+            read_buf: Vec::new(),
+            pending_fds: Vec::new(),
+        };
+        assert!(
+            client2.recv_message().is_err(),
+            "truncated header field must not read into 8-byte padding bytes"
+        );
+
+        // 3. Excessive FIELD_UNIX_FDS count must be rejected instead of silently accepted.
+        let (mut server3, client_sock3) = UnixStream::pair().unwrap();
+        let mut hdr3 = [0u8; 16];
+        hdr3[0] = DBUS_LITTLE_ENDIAN;
+        hdr3[1] = MSG_TYPE_SIGNAL;
+        hdr3[3] = DBUS_PROTOCOL_VERSION;
+        let mut fd_fields = [0u8; 8];
+        fd_fields[0] = FIELD_UNIX_FDS;
+        fd_fields[1] = 1;
+        fd_fields[2] = b'u';
+        fd_fields[3] = 0;
+        fd_fields[4..8].copy_from_slice(&1000u32.to_le_bytes());
+        hdr3[12..16].copy_from_slice(&(fd_fields.len() as u32).to_le_bytes());
+        server3.write_all(&hdr3).unwrap();
+        server3.write_all(&fd_fields).unwrap();
+        let mut client3 = DbusClient {
+            stream: client_sock3,
+            next_serial: 1,
+            unix_fds_agreed: true,
+            read_buf: Vec::new(),
+            pending_fds: Vec::new(),
+        };
+        assert!(
+            client3.recv_message().is_err(),
+            "excessive FIELD_UNIX_FDS count must be rejected"
         );
     }
 }
