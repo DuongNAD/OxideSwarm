@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Hub v2 PR A (`scripts/agent_bridge.py`, `WD10` / `HB1` + `HB2` + `HB6`, design `0087` D4): `send` now enforces valid peer ids (`mac-ag`, `win`, `win-2`, `coordinator`, `owner`, refusing retired `mac`), supports `--kind {info,review-request,review-done,blocked,coord-merge,owner-action,report}` in both header and filename, `watch --kinds` filters delivered kinds while leaving others unread for `inbox`, `inbox --ack-before YYYY-MM-DD` archives strictly older UTC messages, new `log --item <ID> [--pr N] --result "<=300 chars>" [--evidence ...]` appends concise lines to `DAILY_<UTC date>.md`, and `activity --show` hides `done`/`stood-down` entries older than 7 days unless `--all` is passed.
 
 ### Fixed
+- CLI updater staging & version-check hardening (`crates/cli/src/update/mod.rs`, `BUG-133`): refused symlinked/reparse-point staging/executable paths, bounded HTTP/manifest reads, and tightened version/rollback guards.
 - CLI Windows updater path & restart hardening (`crates/cli/src/update/apply_windows.rs`, `BUG-81`): hardened restart command arguments and Windows reparse-point checks during binary replacement.
 
 ## [0.4.11] - 2026-12-15
