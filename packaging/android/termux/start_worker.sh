@@ -383,7 +383,8 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-BINARY=$(locate_binary)
+BINARY=$(locate_binary) || exit 1
+[ -n "$BINARY" ] || exit 1
 
 # The config file decides the target unless --master was given.
 config_has_target() {
