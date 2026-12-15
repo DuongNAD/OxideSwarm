@@ -140,6 +140,45 @@ Verified locally on macOS (`aarch64`, `Apple M5`, 32 GiB unified memory, release
 - `oxideswarm worker limits set --name <WORKER_NAME> no_gpu_tasks true` succeeded (`state=running`), an `--isolation fs` CPU task (`/bin/echo CPU_OK_UNDER_NO_GPU`) exited `0` (`10ms`) while `worker status --json` reported `"no_gpu_tasks": true`, and `no_gpu_tasks false` restored Metal GPU task execution (`512x512` `VERIFIED_OK` in `2ms`).
 - `oxideswarm doctor --json` passed `9/9` checks including `C5` (`512x512 GEMM verified in 3 ms, 89.5 GFLOP/s on Apple M5`).
 
+### Recorded v0.4.10 LAN GPU run (`2026-12-14`, macOS Apple M5 Metal and Windows 11 master, `--isolation fs`)
+
+Run on `2026-12-14` with official signed `v0.4.10` release binaries (`oxideswarm-0.4.10-aarch64-apple-darwin-gpu` on the GPU worker) over a home LAN (`Link: TCP/LAN`, OXS-AUTH v3 enrollment with no shared `cluster.secret`):
+
+| Field | Value |
+|---|---|
+| Release | `v0.4.10` (`rusty-grid 0.4.10`, Protocol `11`, Store Format `5`) |
+| Master | Windows 11 (`x86_64`, 20 threads, 48 GB RAM), `--master <MASTER_IP>:8088` |
+| GPU worker (`--isolation fs --gpu`) | macOS (`aarch64`, Apple M5, 32 GiB unified memory, Metal `vram_mb: 25559`, `usable_vram_mb: 18785`, tags `iso:fs`, `opt:unified-vram`, `opt:usable-vram-mb=18785`) |
+| Client | macOS (`aarch64`) enrolled `client` member (plus Windows 11 master running `doctor` `C5` across LAN to the Apple M5 worker) |
+
+On the client machine:
+
+```bash
+oxideswarm submit --type gpu --gpu --vram-mb 512 --require-isolation fs --matrix-dim 512 --wait
+oxideswarm submit --type gpu --gpu --vram-mb 2048 --require-isolation fs --matrix-dim 2048 --wait
+oxideswarm doctor --expect-workers 2
+```
+
+Recorded outputs:
+
+- `512x512` (`--vram-mb 512 --require-isolation fs`): `Exit Code: 0`, `Waited: 0.064 s`, `Execution Time: 10 ms`, `Device: Apple M5`, `Backend: Metal`, `FLOPs: 268435456`, `max relative error 1.353e-6 (tolerance 6.104e-5)`, `Status: VERIFIED_OK`.
+- `2048x2048` (`--vram-mb 2048 --require-isolation fs`): `Exit Code: 0`, `Waited: 0.277 s`, `Execution Time: 188 ms`, `Device: Apple M5`, `Backend: Metal`, `FLOPs: 17179869184`, `max relative error 2.475e-6 (tolerance 2.441e-4)`, `Status: VERIFIED_OK`.
+- `oxideswarm doctor --expect-workers 2` passed `12/12` checks (`0` warnings, `0` failed, `0` skipped), including `C5 GPU probe`: `512x512 GEMM verified in 10 ms, 26.8 GFLOP/s on Apple M5` (and `24.4`–`26.8 GFLOP/s` when driven across the LAN from the Windows 11 master).
+
+```text
+[GPU COMPUTE WGPU]
+Device: Apple M5
+Backend: Metal
+Kernel: matrix_multiply
+Matrix Dimension: 2048x2048 (FLOPs: 17179869184)
+Work Group Size: 16x16
+Execution Time: 188 ms
+Matrix Trace: 104650291.8438
+Frobenius Norm: 104649317.5121
+Verification: 4096 of 4194304 entries recomputed with an f64 CPU dot product, max relative error 2.475e-6 (tolerance 2.441e-4), 0 non-finite
+Status: VERIFIED_OK
+```
+
 ## Troubleshooting
 
 | Symptom | Cause | Fix |

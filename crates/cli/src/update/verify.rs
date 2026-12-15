@@ -11,11 +11,15 @@ use ring::signature::{UnparsedPublicKey, ED25519};
 use super::release::UpdateHttpPolicy;
 use super::UpdateError;
 
-/// Compiled-in ed25519 verifying key for `SHA256SUMS.sig`.
+/// Compiled-in ed25519 verifying key for `SHA256SUMS.sig` (`Q109`/`Q111`).
 ///
-/// Remains all-zero until the owner generates the offline release signing key (`Q109`/`Q111`).
-/// Production updates fail closed with exit `21` whenever this key is all-zero.
-pub const RELEASE_SIGNING_PUBLIC_KEY: [u8; 32] = [0u8; 32];
+/// Generated offline by the project owner; the private signing key never enters CI or git.
+/// - SHA-256 fingerprint: `sha256:3e288fe208698cf4a12c9249397ce58294be9008b2c33b97249d45acc1f389b8`
+/// - Short key id (`sign_release_checksums.py` `pubkey_fp=`): `8e96465eced8`
+pub const RELEASE_SIGNING_PUBLIC_KEY: [u8; 32] = [
+    0x8e, 0x96, 0x46, 0x5e, 0xce, 0xd8, 0x7e, 0x65, 0xc7, 0x0f, 0x30, 0xd1, 0x76, 0xa8, 0x55, 0x72,
+    0x51, 0xb5, 0x28, 0xbd, 0x33, 0x91, 0xdf, 0x87, 0x0d, 0x12, 0xf0, 0x1d, 0x0c, 0x45, 0x0b, 0xd4,
+];
 
 /// Environment variable allowing a test verifying key strictly against a loopback fake server.
 pub const TEST_PUBKEY_ENV: &str = "OXIDESWARM_UPDATE_TEST_PUBKEY";
@@ -299,6 +303,33 @@ mod tests {
     use ring::signature::{Ed25519KeyPair, KeyPair};
 
     #[test]
+    fn compiled_release_signing_public_key_matches_pinned_fingerprint_and_rejects_forgery() {
+        assert_ne!(RELEASE_SIGNING_PUBLIC_KEY, [0u8; 32]);
+        let digest = ring::digest::digest(&ring::digest::SHA256, &RELEASE_SIGNING_PUBLIC_KEY);
+        let fp_hex: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            fp_hex,
+            "3e288fe208698cf4a12c9249397ce58294be9008b2c33b97249d45acc1f389b8"
+        );
+        let short_id: String = RELEASE_SIGNING_PUBLIC_KEY[..6]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(short_id, "8e96465eced8");
+
+        let err = verify_sha256sums_signature(
+            &RELEASE_SIGNING_PUBLIC_KEY,
+            b"deadbeef  oxideswarm-test.tar.gz\n",
+            &[0u8; 64],
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.exit_code(),
+            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+        );
+    }
+
+    #[test]
     fn non_loopback_rejects_test_pubkey_override() {
         let p = UpdateHttpPolicy::from_override(None).unwrap();
         let err = resolve_verifying_key(&p, Some([7u8; 32])).unwrap_err();
@@ -326,22 +357,26 @@ mod tests {
 
         // Save/restore TEST_PUBKEY_ENV cleanly.
         let saved = std::env::var_os(TEST_PUBKEY_ENV);
-        // Unset env -> placeholder all-zero compiled key must fail closed.
+        // Unset env -> resolves to the compiled-in production verifying key (non-zero).
         std::env::remove_var(TEST_PUBKEY_ENV);
         assert_eq!(
-            resolve_verifying_key(&loopback, None)
-                .unwrap_err()
-                .exit_code(),
-            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+            resolve_verifying_key(&loopback, None).unwrap(),
+            RELEASE_SIGNING_PUBLIC_KEY
+        );
+        assert_eq!(
+            resolve_verifying_key(&prod, None).unwrap(),
+            RELEASE_SIGNING_PUBLIC_KEY
         );
 
-        // Whitespace-only env is ignored and still fails closed on placeholder key.
+        // Whitespace-only env is ignored and still resolves to the compiled-in verifying key.
         std::env::set_var(TEST_PUBKEY_ENV, "   \t ");
         assert_eq!(
-            resolve_verifying_key(&loopback, None)
-                .unwrap_err()
-                .exit_code(),
-            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+            resolve_verifying_key(&loopback, None).unwrap(),
+            RELEASE_SIGNING_PUBLIC_KEY
+        );
+        assert_eq!(
+            resolve_verifying_key(&prod, None).unwrap(),
+            RELEASE_SIGNING_PUBLIC_KEY
         );
 
         // Non-zero hex env key works on loopback, refused off-loopback.

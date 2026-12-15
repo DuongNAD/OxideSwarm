@@ -1,7 +1,7 @@
 # 0059: First users (who gains what, and the order of work that serves them)
 
-Status: Partial (ADOPT-2 implemented in pull request 350, merged; ADOPT-3 implemented in pull request 431, merged; ADOPT-4 partial across pull requests 490, 491, 493, and 556; the owner accepted Q37 on 2026-11-11; Q36, Q38 and Q39 are open)
-Created: 2026-11-10    Updated: 2026-12-05
+Status: Partial (ADOPT-2 implemented in pull request 350, merged; ADOPT-3 implemented in pull request 431, merged; ADOPT-4 partial across pull requests 490, 491, 493, 555, 556, 558, 561, 567, 572, 574, 588, and 590; the owner accepted Q37 on 2026-11-11 and decided Q36 and Q38 on 2026-12-12; Q39 remains open)
+Created: 2026-11-10    Updated: 2026-12-13
 
 ## Summary
 
