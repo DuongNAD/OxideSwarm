@@ -50,7 +50,7 @@ use ring::hmac;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -759,7 +759,14 @@ fn valid_localhost_subdomain_prefix(prefix: &str) -> bool {
 /// True when the `Origin` header value names a loopback host (`localhost`, `127.0.0.0/8`, `::1`).
 /// Anything else - another host, `null`, an unparsable value - is treated as a foreign origin.
 pub fn origin_is_loopback(origin: &str) -> bool {
-    let Some((scheme, rest)) = origin.trim().split_once("://") else {
+    if origin.is_empty()
+        || origin
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return false;
+    }
+    let Some((scheme, rest)) = origin.split_once("://") else {
         return false;
     };
     if !matches!(
@@ -768,25 +775,34 @@ pub fn origin_is_loopback(origin: &str) -> bool {
     ) {
         return false;
     }
-    if rest.is_empty() || rest.contains(['/', '?', '#', '@']) {
+    if rest.is_empty() || rest.contains(['/', '?', '#', '@', '\\']) {
         return false;
     }
-    let host = if let Some(bracketed) = rest.strip_prefix('[') {
-        match bracketed.split_once(']') {
+    if let Some(bracketed) = rest.strip_prefix('[') {
+        let host = match bracketed.split_once(']') {
             Some((h, "")) => h,
             Some((h, tail)) => match tail.strip_prefix(':') {
                 Some(port) if valid_origin_port(port) => h,
                 _ => return false,
             },
             None => return false,
-        }
-    } else {
-        match rest.rsplit_once(':') {
-            Some((h, port)) if valid_origin_port(port) => h,
-            Some(_) => return false,
-            None => rest,
-        }
+        };
+        return host.parse::<Ipv6Addr>().is_ok_and(|v6| {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        });
+    }
+
+    if rest.contains(['[', ']']) {
+        return false;
+    }
+    let host = match rest.rsplit_once(':') {
+        Some((h, port)) if valid_origin_port(port) => h,
+        Some(_) => return false,
+        None => rest,
     };
+    if host.contains(':') {
+        return false;
+    }
 
     if host.eq_ignore_ascii_case("localhost") {
         return true;
@@ -795,13 +811,31 @@ pub fn origin_is_loopback(origin: &str) -> bool {
     if let Some(prefix) = lower.strip_suffix(".localhost") {
         return valid_localhost_subdomain_prefix(prefix);
     }
-    match host.parse::<IpAddr>() {
-        Ok(IpAddr::V4(v4)) => v4.is_loopback(),
-        Ok(IpAddr::V6(v6)) => {
-            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
-        }
-        Err(_) => false,
+    host.parse::<Ipv4Addr>().is_ok_and(|v4| v4.is_loopback())
+}
+
+/// True when `Origin` is absent (native client) or appears exactly once with a loopback origin.
+fn origin_headers_allowed(headers: &HeaderMap) -> bool {
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    let Some(origin) = origins.next() else {
+        return true;
+    };
+    if origins.next().is_some() {
+        return false;
     }
+    origin.to_str().is_ok_and(origin_is_loopback)
+}
+
+/// True when `Sec-Fetch-Site` is absent or appears once as `same-origin` or `none`.
+fn sec_fetch_site_allowed(headers: &HeaderMap) -> bool {
+    let mut sites = headers.get_all("sec-fetch-site").iter();
+    let Some(site) = sites.next() else {
+        return true;
+    };
+    if sites.next().is_some() {
+        return false;
+    }
+    matches!(site.to_str(), Ok("same-origin") | Ok("none"))
 }
 
 async fn ws_handler(
@@ -811,22 +845,20 @@ async fn ws_handler(
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> Response {
     // Cross-site WebSocket hijacking: a page on any website the owner visits can open a socket to
-    // a loopback hub. Browsers always send `Origin`; native clients do not.
-    if let Some(origin) = headers.get(header::ORIGIN) {
-        let allowed = origin.to_str().is_ok_and(origin_is_loopback);
-        if !allowed {
-            warn!(
-                "Hub: refused WebSocket upgrade from {} with foreign Origin {:?}",
-                peer.map(|Extension(ConnectInfo(a))| a.to_string())
-                    .unwrap_or_else(|| "unknown peer".into()),
-                origin
-            );
-            return (
-                StatusCode::FORBIDDEN,
-                "cross-origin WebSocket connections are not allowed",
-            )
-                .into_response();
-        }
+    // a loopback hub. Browsers always send `Origin`; native clients do not. Multiple `Origin`
+    // headers are also refused.
+    if !origin_headers_allowed(&headers) {
+        warn!(
+            "Hub: refused WebSocket upgrade from {} with foreign or duplicate Origin {:?}",
+            peer.map(|Extension(ConnectInfo(a))| a.to_string())
+                .unwrap_or_else(|| "unknown peer".into()),
+            headers.get_all(header::ORIGIN).iter().collect::<Vec<_>>()
+        );
+        return (
+            StatusCode::FORBIDDEN,
+            "cross-origin WebSocket connections are not allowed",
+        )
+            .into_response();
     }
 
     let max = state.config.max_message_bytes;
@@ -1601,34 +1633,56 @@ async fn handle_socket(socket: WebSocket, state: Arc<HubState>, peer: Option<Soc
 }
 
 /// `Authorization: Bearer <token>` check for the read-only REST endpoints.
+/// Refuses ambiguous duplicate `Authorization` headers.
 fn rest_authorized(state: &HubState, headers: &HeaderMap) -> bool {
     let Some(expected) = state.config.auth_token.as_deref() else {
         return true;
     };
-    headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
+    let mut auths = headers.get_all(header::AUTHORIZATION).iter();
+    let Some(auth) = auths.next() else {
+        let _ = secrets_equal("", expected);
+        return false;
+    };
+    if auths.next().is_some() {
+        let _ = secrets_equal("", expected);
+        return false;
+    }
+    auth.to_str()
+        .ok()
         .and_then(|v| v.strip_prefix("Bearer "))
         .is_some_and(|given| secrets_equal(given, expected))
 }
 
-/// The host the request was addressed to: the `Host` header, or the authority of an absolute-form
-/// request URI (HTTP/2 has no `Host` header).
+/// The host the request was addressed to: the single `Host` header (never falling back to
+/// `uri.authority()` if `Host` is malformed or duplicated, and refusing Host/URI authority
+/// mismatches), or the authority of an absolute-form request URI (HTTP/2 has no `Host` header).
 fn request_host(headers: &HeaderMap, uri: &Uri) -> Option<String> {
-    headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned)
-        .or_else(|| uri.authority().map(|a| a.to_string()))
+    let mut hosts = headers.get_all(header::HOST).iter();
+    if let Some(host_hdr) = hosts.next() {
+        if hosts.next().is_some() {
+            return None;
+        }
+        let host_str = host_hdr.to_str().ok()?;
+        if let Some(uri_auth) = uri.authority() {
+            if !uri_auth.as_str().eq_ignore_ascii_case(host_str) {
+                return None;
+            }
+        }
+        Some(host_str.to_owned())
+    } else {
+        uri.authority().map(|a| a.to_string())
+    }
 }
 
-/// DNS-rebinding guard for the read-only REST endpoints of a hub without a token: the request
-/// must have been addressed to a loopback host. Missing or unparsable `Host` fails closed.
+/// DNS-rebinding and cross-origin guard for the read-only REST endpoints of a hub without a token:
+/// requires a loopback `Host`, no foreign or duplicate `Origin`, and no cross-site `Sec-Fetch-Site`.
 fn rest_host_allowed(state: &HubState, headers: &HeaderMap, uri: &Uri) -> bool {
     if state.config.auth_token.is_some() {
         return true;
     }
     request_host(headers, uri).is_some_and(|host| origin_is_loopback(&format!("http://{host}")))
+        && origin_headers_allowed(headers)
+        && sec_fetch_site_allowed(headers)
 }
 
 fn forbidden_host() -> Response {
@@ -2373,5 +2427,120 @@ mod tests {
 
         sender.close().await;
         hub.stop().await;
+    }
+
+    #[test]
+    fn bug110_origin_and_rest_headers_reject_duplicates_and_malformed_brackets() {
+        use axum::http::HeaderValue;
+
+        for bad in [
+            "http://[localhost]",
+            "http://[127.0.0.1]",
+            "http://[127.0.0.1]:8080",
+            "http://::1:8080",
+            " http://localhost:8080",
+            "http://localhost:8080 ",
+            "http://localhost:8080\r\n",
+        ] {
+            assert!(
+                !origin_is_loopback(bad),
+                "{bad:?} must be rejected by origin_is_loopback"
+            );
+        }
+
+        let tokenless = HubState::new();
+        let uri: Uri = "http://127.0.0.1:9000/api/nodes".parse().unwrap();
+
+        let mut dup_host = HeaderMap::new();
+        dup_host.append(header::HOST, HeaderValue::from_static("127.0.0.1:9000"));
+        dup_host.append(header::HOST, HeaderValue::from_static("evil.example"));
+        assert!(
+            !rest_host_allowed(&tokenless, &dup_host, &uri),
+            "duplicate Host headers must be refused"
+        );
+
+        let mut bad_utf8_host = HeaderMap::new();
+        bad_utf8_host.insert(
+            header::HOST,
+            HeaderValue::from_bytes(b"127.0.0.1\xff").unwrap(),
+        );
+        assert!(
+            !rest_host_allowed(&tokenless, &bad_utf8_host, &uri),
+            "non-UTF-8 Host header must not fall back to URI authority"
+        );
+
+        let mut foreign_origin = HeaderMap::new();
+        foreign_origin.insert(header::HOST, HeaderValue::from_static("127.0.0.1:9000"));
+        foreign_origin.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://evil.example"),
+        );
+        assert!(
+            !rest_host_allowed(&tokenless, &foreign_origin, &uri),
+            "foreign Origin on tokenless REST endpoint must be refused"
+        );
+
+        let mut cross_site = HeaderMap::new();
+        cross_site.insert(header::HOST, HeaderValue::from_static("127.0.0.1:9000"));
+        cross_site.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        assert!(
+            !rest_host_allowed(&tokenless, &cross_site, &uri),
+            "cross-site Sec-Fetch-Site on tokenless REST endpoint must be refused"
+        );
+
+        let authed = HubState::with_config(HubConfig::default().with_auth_token("s3cr3t"));
+        let mut dup_auth = HeaderMap::new();
+        dup_auth.append(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer s3cr3t"),
+        );
+        dup_auth.append(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer wrong"),
+        );
+        assert!(
+            !rest_authorized(&authed, &dup_auth),
+            "duplicate Authorization headers must be refused"
+        );
+
+        let mut dup_origin = HeaderMap::new();
+        dup_origin.append(
+            header::ORIGIN,
+            HeaderValue::from_static("http://localhost:8080"),
+        );
+        dup_origin.append(
+            header::ORIGIN,
+            HeaderValue::from_static("https://evil.example"),
+        );
+        assert!(
+            !origin_headers_allowed(&dup_origin),
+            "duplicate Origin headers must be refused for WS and REST"
+        );
+        dup_origin.insert(header::HOST, HeaderValue::from_static("127.0.0.1:9000"));
+        assert!(!rest_host_allowed(&tokenless, &dup_origin, &uri));
+
+        let mut host_mismatch = HeaderMap::new();
+        host_mismatch.insert(header::HOST, HeaderValue::from_static("localhost:9000"));
+        assert!(
+            !rest_host_allowed(&tokenless, &host_mismatch, &uri),
+            "mismatched Host header vs URI authority must be refused"
+        );
+
+        let mut valid_rest = HeaderMap::new();
+        valid_rest.insert(header::HOST, HeaderValue::from_static("127.0.0.1:9000"));
+        valid_rest.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:9000"),
+        );
+        valid_rest.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        assert!(origin_headers_allowed(&valid_rest));
+        assert!(rest_host_allowed(&tokenless, &valid_rest, &uri));
+
+        let mut valid_auth = HeaderMap::new();
+        valid_auth.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer s3cr3t"),
+        );
+        assert!(rest_authorized(&authed, &valid_auth));
     }
 }

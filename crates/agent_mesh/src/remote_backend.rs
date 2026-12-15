@@ -101,6 +101,7 @@ impl RemoteMasterConfig {
         let minimal = resolve_p2p_minimal();
         resolve_p2p_relay_mode(minimal, self.relay_url.as_deref())?;
         if is_auto(trimmed) {
+            let _ = parse_auto_discovery_port(trimmed)?;
             let _ = resolve_rendezvous_url()?;
         }
 
@@ -123,6 +124,48 @@ impl RemoteMasterConfig {
 
 fn is_auto(addr: &str) -> bool {
     addr.eq_ignore_ascii_case("auto") || addr.to_ascii_lowercase().starts_with("auto:")
+}
+
+fn parse_auto_discovery_port(addr: &str) -> GridResult<u16> {
+    if addr.eq_ignore_ascii_case("auto") {
+        return Ok(DEFAULT_DISCOVERY_PORT);
+    }
+    let port_str = addr.split_once(':').map(|(_, p)| p).unwrap_or("");
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(GridError::Config(format!(
+            "invalid discovery port in '{addr}': expected auto or auto:<1..65535>"
+        )));
+    }
+    let port = port_str.parse::<u16>().map_err(|_| {
+        GridError::Config(format!(
+            "invalid discovery port in '{addr}': expected auto or auto:<1..65535>"
+        ))
+    })?;
+    if port == 0 {
+        return Err(GridError::Config(format!(
+            "invalid discovery port in '{addr}': port 0 is not allowed"
+        )));
+    }
+    Ok(port)
+}
+
+fn is_valid_localhost_hostname(host: &str) -> bool {
+    let trimmed = host.strip_suffix('.').unwrap_or(host);
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower != "localhost" && !lower.ends_with(".localhost") {
+        return false;
+    }
+    lower.split('.').all(|label| {
+        let b = label.as_bytes();
+        !b.is_empty()
+            && b.len() <= 63
+            && b[0].is_ascii_alphanumeric()
+            && b[b.len() - 1].is_ascii_alphanumeric()
+            && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-')
+    })
 }
 
 /// Returns `true` when `addr` is an iroh P2P ticket.
@@ -165,19 +208,34 @@ pub fn master_requires_secret(master_addr: &str, via_p2p_ticket: bool) -> bool {
         return true;
     }
     if let Ok(socket) = addr.parse::<SocketAddr>() {
-        return !socket.ip().is_loopback();
+        return !socket.ip().is_loopback() || socket.port() == 0;
     }
-    let host = addr.rsplit_once(':').map_or(addr.as_str(), |(h, _)| h);
-    let host = host
-        .strip_prefix('[')
-        .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(host)
-        .trim_end_matches('.');
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return !ip.is_loopback();
+    let Some((host_part, port_part)) = addr.rsplit_once(':') else {
+        return true;
+    };
+    let port_ok = !port_part.is_empty()
+        && port_part.bytes().all(|b| b.is_ascii_digit())
+        && port_part.parse::<u16>().is_ok_and(|p| p != 0);
+    if !port_ok {
+        return true;
     }
-    let host = host.to_ascii_lowercase();
-    !(host == "localhost" || host.ends_with(".localhost"))
+    if host_part.contains('[') || host_part.contains(']') || host_part.contains(':') {
+        return true;
+    }
+    !is_valid_localhost_hostname(host_part)
+}
+
+fn verify_connected_peer_auth(config: &RemoteMasterConfig, peer: SocketAddr) -> GridResult<()> {
+    if !peer.ip().is_loopback()
+        && config.secret.is_none()
+        && config.v3_auth.is_none()
+        && !config.insecure
+    {
+        return Err(GridError::AuthRequired(format!(
+            "refusing unauthenticated connection to resolved non-loopback Master peer {peer};              configure cluster credentials or pass --insecure"
+        )));
+    }
+    Ok(())
 }
 
 fn resolve_p2p_minimal() -> bool {
@@ -234,10 +292,7 @@ async fn resolve_master_target(
     }
 
     let rendezvous_url = resolve_rendezvous_url()?;
-    let disc_port = addr
-        .split_once(':')
-        .and_then(|(_, port)| port.parse::<u16>().ok())
-        .unwrap_or(DEFAULT_DISCOVERY_PORT);
+    let disc_port = parse_auto_discovery_port(addr)?;
     info!(
         port = disc_port,
         authenticated = secret.is_some(),
@@ -393,6 +448,12 @@ impl RemoteMasterBackend {
                     )));
                 }
             };
+            let peer_addr = stream.peer_addr().map_err(|e| {
+                GridError::ConnectionFailed(format!(
+                    "Failed to inspect Master peer address for {resolved_addr}: {e}"
+                ))
+            })?;
+            verify_connected_peer_auth(&self.config, peer_addr)?;
             let _ = configure_tcp_stream(&stream);
             (resolved_addr.to_string(), GridStream::Tcp(stream), false)
         };
@@ -1213,5 +1274,75 @@ mod tests {
             srv.await.expect("mock server task");
             backend.close().await;
         }
+    }
+
+    #[test]
+    fn bug117_master_requires_secret_and_auto_port_fail_closed() {
+        // Valid loopback targets remain allowed without secret.
+        for ok_loopback in [
+            "127.0.0.1",
+            "127.0.0.1:8088",
+            "::1",
+            "[::1]",
+            "[::1]:8088",
+            "localhost",
+            "localhost:8088",
+            "localhost.:8088",
+            "sub.localhost:8088",
+            "app-1.sub.localhost.:8088",
+        ] {
+            assert!(
+                !master_requires_secret(ok_loopback, false),
+                "valid loopback target '{ok_loopback}' should not require secret"
+            );
+        }
+
+        // Malformed bracketed hosts, bad/zero ports, multiple trailing dots, and invalid labels must fail closed.
+        for bad_target in [
+            "[localhost]:8088",
+            "[127.0.0.1]:8088",
+            "[::1",
+            "::1]",
+            "localhost:0",
+            "127.0.0.1:0",
+            "[::1]:0",
+            "localhost:notaport",
+            "127.0.0.1:notaport",
+            "[::1]:notaport",
+            "localhost..:8088",
+            "sub.localhost..:8088",
+            ".localhost:8088",
+            "foo..localhost:8088",
+            "-bad.localhost:8088",
+            "bad-.localhost:8088",
+            "bad_char.localhost:8088",
+            "127.0.0.1.:8088",
+        ] {
+            assert!(
+                master_requires_secret(bad_target, false),
+                "malformed target '{bad_target}' must require secret (fail closed)"
+            );
+        }
+
+        // RemoteMasterConfig::validate must reject invalid auto:<port> values even with --insecure.
+        for bad_auto in ["auto:", "auto:0", "auto:notaport", "auto:99999"] {
+            let mut cfg = RemoteMasterConfig::new(bad_auto);
+            cfg.insecure = true;
+            assert!(
+                matches!(cfg.validate(), Err(GridError::Config(_))),
+                "invalid auto target '{bad_auto}' must fail validation with Config error"
+            );
+        }
+
+        // Resolved non-loopback TCP peer must be refused without credentials or --insecure.
+        let unauth = RemoteMasterConfig::new("localhost:8088");
+        assert!(verify_connected_peer_auth(&unauth, "127.0.0.1:8088".parse().unwrap()).is_ok());
+        assert!(matches!(
+            verify_connected_peer_auth(&unauth, "192.0.2.10:8088".parse().unwrap()),
+            Err(GridError::AuthRequired(_))
+        ));
+        let mut insecure = RemoteMasterConfig::new("localhost:8088");
+        insecure.insecure = true;
+        assert!(verify_connected_peer_auth(&insecure, "192.0.2.10:8088".parse().unwrap()).is_ok());
     }
 }

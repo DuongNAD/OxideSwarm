@@ -1,7 +1,7 @@
 # 0118: Remote update: check, verified download, atomic swap, and rolling worker updates
 
-Status: Partial — Step 1 implemented (`UPD-1a` `#623`, `UPD-1b` `#622`, `UPD-1c` `#624` shipped in `v0.4.9`; offline owner Ed25519 release signing key ceremony `Q111` / `#651` and Step 2 `UPD-2` remain open; Out under `Q116`)
-Created: 2026-12-06    Updated: 2026-12-13
+Status: Partial — Step 1 implemented (`UPD-1a` `#623`, `UPD-1b` `#622`, `UPD-1c` `#624` shipped in `v0.4.9`; offline owner Ed25519 release signing helper & pinned verifying key `Q111` / `#651` shipped in `v0.4.10`; Step 2 `UPD-2` remains open; Out under `Q116`)
+Created: 2026-12-06    Updated: 2026-12-14
 
 ## Summary
 
