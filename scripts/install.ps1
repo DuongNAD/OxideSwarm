@@ -109,6 +109,23 @@ switch ($rawArch.ToUpperInvariant()) {
     }
 }
 
+function Test-AllowedDownloadBase([string]$BaseUrl) {
+    if ([string]::IsNullOrWhiteSpace($BaseUrl) -or $BaseUrl -match '\s') {
+        return $false
+    }
+    $uri = $null
+    if (-not [Uri]::TryCreate($BaseUrl, [UriKind]::Absolute, [ref]$uri)) {
+        return $false
+    }
+    if ($uri.Scheme -ceq 'https' -and -not [string]::IsNullOrWhiteSpace($uri.Host)) {
+        return $true
+    }
+    if ($uri.Scheme -ceq 'http' -and ($uri.Host -in @('127.0.0.1', 'localhost', '::1', '[::1]'))) {
+        return $true
+    }
+    return $false
+}
+
 $DownloadBase = $env:OXIDESWARM_DOWNLOAD_BASE
 if ([string]::IsNullOrWhiteSpace($DownloadBase)) {
     $DownloadBase = $DefaultDownloadBase
@@ -116,6 +133,9 @@ if ([string]::IsNullOrWhiteSpace($DownloadBase)) {
 $DownloadBase = $DownloadBase.TrimEnd('/')
 if ([string]::IsNullOrWhiteSpace($DownloadBase)) {
     Fail-Install 'OXIDESWARM_DOWNLOAD_BASE must not be empty' 2
+}
+if (-not (Test-AllowedDownloadBase $DownloadBase)) {
+    Fail-Install ("OXIDESWARM_DOWNLOAD_BASE must use https:// (or loopback http:// for local tests): " + $DownloadBase) 2
 }
 
 $ArchiveStem = if ($Gpu) { "oxideswarm-$Version-$Target-gpu" } else { "oxideswarm-$Version-$Target" }
@@ -191,8 +211,11 @@ try {
         if ($line -match '^([0-9A-Fa-f]{64})[ \t]+(\*?)(\./)?(.+)$') {
             $candidateName = $Matches[4]
             if ($candidateName -ceq $ArchiveName) {
-                $ExpectedSha = $Matches[1].ToLowerInvariant()
-                break
+                $candSha = $Matches[1].ToLowerInvariant()
+                if ($ExpectedSha -and ($ExpectedSha -cne $candSha)) {
+                    Fail-Install "conflicting duplicate SHA256SUMS entries for $ArchiveName" 1
+                }
+                $ExpectedSha = $candSha
             }
         }
     }
@@ -237,10 +260,23 @@ try {
     $zip = [IO.Compression.ZipFile]::OpenRead($ArchivePath)
     try {
         foreach ($entry in $zip.Entries) {
+            $unixMode = (($entry.ExternalAttributes -shr 16) -band 0xF000)
+            if ($unixMode -eq 0xA000) {
+                Fail-Install ("refusing symlink entry in archive: " + $entry.FullName) 1
+            }
+            if ($entry.FullName -match '(^|[\\/])\.\.([\\/]|$)' -or $entry.FullName -match '^[A-Za-z]:') {
+                Fail-Install ("refusing unsafe archive entry path: " + $entry.FullName) 1
+            }
             $rel = $entry.FullName -replace '/', [IO.Path]::DirectorySeparatorChar
             $destPath = [IO.Path]::GetFullPath((Join-Path $UnpackDir $rel))
             if (-not $destPath.StartsWith($UnpackFull, [StringComparison]::OrdinalIgnoreCase)) {
                 Fail-Install ("refusing unsafe archive entry outside unpack dir: " + $entry.FullName) 1
+            }
+            if (Test-Path -LiteralPath $destPath) {
+                $existingEntry = Get-Item -LiteralPath $destPath -Force
+                if (($existingEntry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    Fail-Install ("refusing extraction over reparse point: " + $entry.FullName) 1
+                }
             }
             if ([string]::IsNullOrEmpty($entry.Name)) {
                 [void][IO.Directory]::CreateDirectory($destPath)
@@ -291,6 +327,12 @@ try {
     foreach ($b in $Bins) {
         $srcBin = Join-Path $SrcDir $b
         $dstBin = Join-Path $TargetDir $b
+        if (Test-Path -LiteralPath $dstBin) {
+            $existingDst = Get-Item -LiteralPath $dstBin -Force
+            if (($existingDst.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or $existingDst.PSIsContainer) {
+                Fail-Install "refusing to overwrite non-regular destination path: $dstBin" 1
+            }
+        }
         $tmpBin = Join-Path $TargetDir (".$b.tmp.$PID." + [guid]::NewGuid().ToString('N').Substring(0, 8))
         try {
             [IO.File]::Copy($srcBin, $tmpBin, $true)
