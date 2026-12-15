@@ -355,4 +355,136 @@ mod tests {
 
         consumer.join().unwrap();
     }
+
+    #[test]
+    fn windows_callback_handles_full_and_closed_channels_without_blocking() {
+        // 1. Full channel: PBT_APMSUSPEND must not wait for ack_timeout when TrySendError::Full.
+        let (tx_full, mut rx_full) = mpsc::channel(1);
+        tx_full.try_send(SystemPowerEvent::DidWake).unwrap();
+        let ctx_full = WindowsCallbackContext {
+            tx: tx_full,
+            dedup: Mutex::new(ResumeDeduplicator::new(RESUME_DEDUP_WINDOW)),
+            ack_timeout: Duration::from_secs(30),
+        };
+        ctx_full.handle_event(PBT_APMSUSPEND);
+        assert!(matches!(rx_full.try_recv(), Ok(SystemPowerEvent::DidWake)));
+        assert!(
+            rx_full.try_recv().is_err(),
+            "full channel must drop WillSleep cleanly without enqueuing"
+        );
+
+        // 2. Closed channel: PBT_APMSUSPEND and wake events must return immediately without panic.
+        let (tx_closed, rx_closed) = mpsc::channel(1);
+        drop(rx_closed);
+        let ctx_closed = WindowsCallbackContext {
+            tx: tx_closed,
+            dedup: Mutex::new(ResumeDeduplicator::new(RESUME_DEDUP_WINDOW)),
+            ack_timeout: Duration::from_secs(30),
+        };
+        ctx_closed.handle_event(PBT_APMSUSPEND);
+        ctx_closed.handle_event(PBT_APMRESUMEAUTOMATIC);
+        ctx_closed.handle_event(PBT_APMRESUMESUSPEND);
+    }
+
+    #[test]
+    fn windows_callback_returns_after_ack_timeout_when_unacknowledged() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let ctx = WindowsCallbackContext {
+            tx,
+            dedup: Mutex::new(ResumeDeduplicator::new(RESUME_DEDUP_WINDOW)),
+            ack_timeout: Duration::from_millis(5),
+        };
+        // Consumer never drops `ack` before callback returns; callback must still return cleanly.
+        ctx.handle_event(PBT_APMSUSPEND);
+        match rx.try_recv() {
+            Ok(SystemPowerEvent::WillSleep { ack: Some(_guard) }) => {}
+            other => panic!("expected WillSleep with PowerAckGuard, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn windows_callback_ignores_unknown_events_and_handles_standalone_user_wake() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let ctx = WindowsCallbackContext {
+            tx,
+            dedup: Mutex::new(ResumeDeduplicator::new(RESUME_DEDUP_WINDOW)),
+            ack_timeout: Duration::from_millis(5),
+        };
+
+        // Unknown Win32 PBT_* code is a no-op.
+        ctx.handle_event(0xDEAD);
+        assert!(rx.try_recv().is_err());
+
+        // PBT_APMRESUMESUSPEND without a prior suspend is suppressed.
+        ctx.handle_event(PBT_APMRESUMESUSPEND);
+        assert!(rx.try_recv().is_err());
+
+        // SUSPEND followed directly by PBT_APMRESUMESUSPEND (omitted automatic wake) emits once.
+        ctx.handle_event(PBT_APMSUSPEND);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(SystemPowerEvent::WillSleep { .. })
+        ));
+        ctx.handle_event(PBT_APMRESUMESUSPEND);
+        assert!(matches!(rx.try_recv(), Ok(SystemPowerEvent::DidWake)));
+        // A second PBT_APMRESUMESUSPEND in the same cycle is deduplicated.
+        ctx.handle_event(PBT_APMRESUMESUSPEND);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn windows_callback_recovers_from_poisoned_dedup_mutex() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let ctx = WindowsCallbackContext {
+            tx,
+            dedup: Mutex::new(ResumeDeduplicator::new(RESUME_DEDUP_WINDOW)),
+            ack_timeout: Duration::from_millis(5),
+        };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = ctx.dedup.lock().unwrap();
+            panic!("intentional poison");
+        }));
+        assert!(ctx.dedup.is_poisoned());
+
+        ctx.handle_event(PBT_APMSUSPEND);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(SystemPowerEvent::WillSleep { .. })
+        ));
+        // Poisoned automatic wake defaults to emit=true; user wake defaults to emit=false.
+        ctx.handle_event(PBT_APMRESUMEAUTOMATIC);
+        assert!(matches!(rx.try_recv(), Ok(SystemPowerEvent::DidWake)));
+        ctx.handle_event(PBT_APMRESUMESUSPEND);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn windows_keep_awake_backend_reports_error_after_shutdown() {
+        let backend = WindowsKeepAwakeBackend::start().expect("keep-awake thread starts");
+        // Simulate shutdown by closing the command sender while keeping the struct inspectable.
+        backend.tx.lock().unwrap().take();
+        let err_on = backend
+            .set_active(true)
+            .expect_err("set_active(true) after shutdown must error");
+        assert!(err_on.contains("shut down"), "{err_on}");
+        let err_off = backend
+            .set_active(false)
+            .expect_err("set_active(false) after shutdown must error");
+        assert!(err_off.contains("shut down"), "{err_off}");
+        drop(backend);
+    }
+
+    #[test]
+    fn windows_power_listener_registers_unregisters_and_queries_power_source() {
+        let (tx, _rx) = mpsc::channel(4);
+        let listener = WindowsPowerListener::start(tx)
+            .expect("PowerRegisterSuspendResumeNotification succeeds without elevation");
+        drop(listener);
+
+        let src = query_windows_power_source();
+        assert!(matches!(
+            src,
+            PowerSource::Mains | PowerSource::OnBattery | PowerSource::Unknown
+        ));
+    }
 }
