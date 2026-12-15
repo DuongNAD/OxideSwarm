@@ -86,7 +86,7 @@ class TestDemoCargoTestScript(unittest.TestCase):
                 f'  c=0; [ -f "{to_bash_path(str(count_file))}" ] && c=$(cat "{to_bash_path(str(count_file))}")\n'
                 '  c=$((c + 1))\n'
                 f'  printf "%s" "$c" > "{to_bash_path(str(count_file))}"\n'
-                '  if [ "$c" -eq 1 ]; then\n'
+                '  sleep 0.1\n  if [ "$c" -eq 1 ]; then\n'
                 '    echo "Workspace \'demo-custom\': 42 files (1.20 MiB); sent 42 of 42 blobs (1.20 MiB), 0 already on the master" >&2\n'
                 '    echo "Task 00000000-0000-0000-0000-000000000001 completed successfully."\n'
                 '    echo "Worker: win-rig-1 (11111111-1111-1111-1111-111111111111)"\n'
@@ -128,7 +128,7 @@ class TestDemoCargoTestScript(unittest.TestCase):
             self.assertIn("OxideSwarm demo", r_help.stdout)
 
             # 2. Unknown flag and bad --isolation fail with exit 2
-            for bad_args in (["--nope"], ["--master"], ["--isolation", "bogus"], ["--os", "plan9"]):
+            for bad_args in (["--nope"], ["--master"], ["--isolation", "bogus"], ["--os", "plan9"], ["--workspace", "UpperBad"], ["--workspace", "trail."]):
                 r_bad = subprocess.run([BASH, script_bash, *bad_args], cwd=str(proj), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=15)
                 self.assertEqual(r_bad.returncode, 2, f"{bad_args} -> {r_bad.returncode}: {r_bad.stdout}")
 
@@ -182,6 +182,7 @@ class TestDemoCargoTestScript(unittest.TestCase):
             self.assertIn("--- OxideSwarm demo summary ---", r_ok.stdout)
             self.assertIn("Worker:             win-rig-1 (11111111-1111-1111-1111-111111111111)", r_ok.stdout)
             self.assertIn("First run (cold):", r_ok.stdout)
+            self.assertNotIn("First run (cold):   0.00s", r_ok.stdout)
             self.assertIn("remote exec 4.20s", r_ok.stdout)
             self.assertIn("Second run (warm):", r_ok.stdout)
             self.assertIn("remote exec 0.35s", r_ok.stdout)

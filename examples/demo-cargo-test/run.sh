@@ -62,7 +62,7 @@ require_value() {
 
 now_ms() {
   if command -v python3 >/dev/null 2>&1; then
-    python3 -c 'import time; print(int(time.monotonic() * 1000))'
+    python3 -c 'import time; print(int(time.time() * 1000))'
   else
     printf '%s000\n' "$(date +%s)"
   fi
@@ -70,6 +70,9 @@ now_ms() {
 
 format_ms() {
   local ms="$1"
+  if [ "$ms" -lt 0 ]; then
+    ms=0
+  fi
   awk -v m="$ms" 'BEGIN { printf "%.2fs", m / 1000.0 }'
 }
 
@@ -85,8 +88,8 @@ sanitize_workspace_name() {
 
 validate_workspace_name() {
   case "$1" in
-    ''|*[!A-Za-z0-9._-]*|.*|-*|_* )
-      die_usage "invalid --workspace '$1' (must start with alphanumeric and use only A-Za-z0-9._-)"
+    ''|*[!a-z0-9._-]*|.*|-*|_*|*.)
+      die_usage "invalid --workspace '$1' (must start with lowercase alphanumeric, use only a-z0-9._-, and not end with '.')"
       ;;
   esac
   if [ "${#1}" -gt 64 ]; then
@@ -252,10 +255,15 @@ if [ -n "$WORKER" ]; then
   SUBMIT_BASE+=(--worker "$WORKER")
 fi
 
-SUBMIT_CMD=("${SUBMIT_BASE[@]}" -- cargo test)
-if [ "${#CARGO_ARGS[@]}" -gt 0 ]; then
-  SUBMIT_CMD+=("${CARGO_ARGS[@]}")
+if [ "${#CARGO_ARGS[@]}" -gt 0 ] && [ "${CARGO_ARGS[0]}" = "cargo" ]; then
+  REMOTE_CMD=("${CARGO_ARGS[@]}")
+else
+  REMOTE_CMD=(cargo test)
+  if [ "${#CARGO_ARGS[@]}" -gt 0 ]; then
+    REMOTE_CMD+=("${CARGO_ARGS[@]}")
+  fi
 fi
+SUBMIT_CMD=("${SUBMIT_BASE[@]}" -- "${REMOTE_CMD[@]}")
 
 printf '==> [1/3] Checking cluster health (oxideswarm doctor)...\n'
 "$OX_BIN" "${DOCTOR_ARGS[@]}"
@@ -305,17 +313,11 @@ if [ "$COMPARE" -eq 1 ]; then
   if ! command -v cargo >/dev/null 2>&1; then
     die "--compare requested, but 'cargo' was not found on PATH"
   fi
-  printf '\n==> [compare] Running local baseline: cargo test'
-  if [ "${#CARGO_ARGS[@]}" -gt 0 ]; then
-    printf ' %s' "${CARGO_ARGS[@]}"
-  fi
+  printf '\n==> [compare] Running local baseline:'
+  printf ' %s' "${REMOTE_CMD[@]}"
   printf '...\n'
   TL0="$(now_ms)"
-  if [ "${#CARGO_ARGS[@]}" -gt 0 ]; then
-    cargo test "${CARGO_ARGS[@]}"
-  else
-    cargo test
-  fi
+  "${REMOTE_CMD[@]}"
   TL1="$(now_ms)"
   LOCAL_SUMMARY="$(format_ms $((TL1 - TL0)))"
 fi
