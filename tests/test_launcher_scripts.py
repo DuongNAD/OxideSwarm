@@ -6697,5 +6697,197 @@ class Test118DistinctPortAllocationTests(unittest.TestCase):
         )
 
 
+class TestWindowsServiceUninstallHardening(unittest.TestCase):
+    """Security guards for packaging/windows/uninstall_windows_service.ps1 (runs elevated)."""
+
+    def test_uninstall_windows_service_static_security_contract(self):
+        ps1_path = os.path.join(ROOT, "packaging", "windows", "uninstall_windows_service.ps1")
+        raw = pathlib.Path(ps1_path).read_bytes()
+        self.assertIn(b"\r\n", raw, "uninstall_windows_service.ps1 must use CRLF line endings")
+        text = raw.decode("ascii")
+
+        for helper in (
+            "function Test-ValidServiceName",
+            "function Format-ElevatedArgumentList",
+            "function Get-UninstallDeleteSafetyError",
+            "function Remove-SafeManagedTree",
+            "function Remove-SafeManagedFile",
+            "function Test-ExecutableUnderInstallDir",
+        ):
+            self.assertIn(helper, text, f"missing required security helper: {helper}")
+
+        # Must never pass raw -Path with -Recurse to Remove-Item (wildcard & PS 5.1 junction hazard).
+        self.assertIsNone(
+            re.search(r"Remove-Item\b[^\r\n]*-Path\b[^\r\n]*-Recurse", text, re.IGNORECASE),
+            "uninstall_windows_service.ps1 must not call Remove-Item -Path ... -Recurse",
+        )
+        # Must never kill unrelated OxideSwarm processes system-wide by bare process name.
+        self.assertIsNone(
+            re.search(r"Get-Process\s+-Name\b[^\r\n]*Stop-Process", text, re.IGNORECASE),
+            "uninstall_windows_service.ps1 must scope forced process stop to InstallDir, not global Get-Process -Name",
+        )
+        # WinSW invocation must check $LASTEXITCODE before skipping sc.exe delete fallback.
+        self.assertIn("$LASTEXITCODE -eq 0", text)
+        # ProgramData default directory must only be purged when it matches configured service paths.
+        self.assertIn("Test-PathUnderDirectory", text)
+
+    @unittest.skipUnless(IS_WINDOWS, "requires Windows PowerShell 5.1 and NTFS junctions")
+    def test_uninstall_windows_service_helpers_and_junction_guards_live(self):
+        ps1 = os.path.join(ROOT, "packaging", "windows", "uninstall_windows_service.ps1")
+        ps1_esc = ps1.replace("'", "''")
+        with tempfile.TemporaryDirectory(prefix="ox-uninst-") as tmp:
+            tmp_esc = tmp.replace("'", "''")
+            driver = os.path.join(tmp, "test_uninst_helpers.ps1")
+            script = f"""
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$tokens = $null; $errs = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile('{ps1_esc}', [ref]$tokens, [ref]$errs)
+if ($errs.Count -gt 0) {{ throw ("parse errors: " + ($errs -join '; ')) }}
+
+$wanted = @(
+    'Test-ValidServiceName',
+    'Format-ElevatedArgumentList',
+    'Test-PathUnderDirectory',
+    'Get-UninstallDeleteSafetyError',
+    'Remove-SafeManagedTree',
+    'Remove-SafeManagedFile',
+    'Test-ExecutableUnderInstallDir'
+)
+$loaded = @()
+foreach ($fnAst in $ast.FindAll({{ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }}, $true)) {{
+    if ($fnAst.Name -in $wanted) {{
+        . ([scriptblock]::Create($fnAst.Extent.Text))
+        $loaded += $fnAst.Name
+    }}
+}}
+foreach ($w in $wanted) {{
+    if ($w -notin $loaded) {{ throw "missing helper function: $w" }}
+}}
+
+# 1. Service name validation
+if (-not (Test-ValidServiceName 'OxideSwarmWorker')) {{ throw 'valid service name rejected' }}
+if (-not (Test-ValidServiceName 'oxide-worker_2.0')) {{ throw 'valid service name with dash/dot rejected' }}
+foreach ($bad in @('', ' ', '../evil', 'a\\b', 'a/b', 'bad"name', 'bad;cmd', "bad`nname")) {{
+    if (Test-ValidServiceName $bad) {{ throw "invalid service name accepted: $bad" }}
+}}
+
+# 2. Elevated argument list injection refusal
+$okArgs = Format-ElevatedArgumentList -ScriptPath 'C:\\OxideSwarm\\uninstall.ps1' -BoundParams @{{ ServiceName = 'OxideSwarmWorker'; PurgeData = [System.Management.Automation.SwitchParameter]::Present }}
+if ($okArgs -notmatch '-ServiceName "OxideSwarmWorker"' -or $okArgs -notmatch '-PurgeData') {{
+    throw "unexpected arg list: $okArgs"
+}}
+$threwQuote = $false
+try {{
+    [void](Format-ElevatedArgumentList -ScriptPath 'C:\\OxideSwarm\\uninstall.ps1' -BoundParams @{{ InstallDir = 'C:\\x" -Command calc #' }})
+}} catch {{ $threwQuote = $true }}
+if (-not $threwQuote) {{ throw 'embedded quote in elevated arg was not rejected' }}
+
+$threwNewline = $false
+try {{
+    [void](Format-ElevatedArgumentList -ScriptPath "C:\\bad`npath.ps1" -BoundParams @{{}})
+}} catch {{ $threwNewline = $true }}
+if (-not $threwNewline) {{ throw 'newline in script path was not rejected' }}
+
+# 3. Protected roots & drive roots refused
+foreach ($rootBad in @('C:\\', 'D:\\', $env:SystemRoot, $env:ProgramFiles, $env:ProgramData, $env:USERPROFILE, 'relative\\dir')) {{
+    $err = Get-UninstallDeleteSafetyError -TargetPath $rootBad
+    if (-not $err) {{ throw "unsafe root allowed: $rootBad" }}
+}}
+
+# 4. Real NTFS junctions: direct target, nested child, and ancestor must ALL refuse without touching canary
+$base = Join-Path '{tmp_esc}' 'cases'
+New-Item -ItemType Directory -Path $base | Out-Null
+$canary = Join-Path $base 'canary'
+New-Item -ItemType Directory -Path $canary | Out-Null
+$canaryFile = Join-Path $canary 'keep.txt'
+Set-Content -LiteralPath $canaryFile -Value 'CANARY_INTACT' -Encoding Ascii
+
+# (a) Target itself is a junction
+$juncDirect = Join-Path $base 'junc_direct'
+& cmd.exe /c mklink /J $juncDirect $canary | Out-Null
+if ($LASTEXITCODE -ne 0) {{ throw 'mklink /J direct failed' }}
+$okDirect = Remove-SafeManagedTree -TargetPath $juncDirect -Label 'direct'
+if ($okDirect) {{ throw 'direct junction deletion unexpectedly succeeded' }}
+if (-not (Test-Path -LiteralPath $canaryFile)) {{ throw 'canary deleted through direct junction!' }}
+
+# (b) Nested junction inside a managed data sandbox dir
+$sandbox = Join-Path $base 'managed_data'
+New-Item -ItemType Directory -Path (Join-Path $sandbox 'nested') | Out-Null
+$juncNested = Join-Path $sandbox 'nested\\escape_link'
+& cmd.exe /c mklink /J $juncNested $canary | Out-Null
+if ($LASTEXITCODE -ne 0) {{ throw 'mklink /J nested failed' }}
+$okNested = Remove-SafeManagedTree -TargetPath $sandbox -Label 'nested'
+if ($okNested) {{ throw 'nested junction deletion unexpectedly succeeded' }}
+if (-not (Test-Path -LiteralPath $canaryFile)) {{ throw 'canary deleted through nested junction!' }}
+
+# (c) Ancestor is a junction
+$okAnc = Remove-SafeManagedTree -TargetPath (Join-Path $juncDirect 'sub') -Label 'ancestor'
+if ($okAnc) {{ throw 'ancestor junction deletion unexpectedly succeeded' }}
+
+# Cleanup junctions cleanly via rmdir (never deletes target)
+& cmd.exe /c rmdir $juncNested | Out-Null
+& cmd.exe /c rmdir $juncDirect | Out-Null
+
+# 5. LiteralPath wildcard isolation: deleting dir[1] must NOT delete sibling dir1
+$wildTarget = Join-Path $base 'dir[1]'
+$wildSibling = Join-Path $base 'dir1'
+New-Item -ItemType Directory -Path $wildTarget | Out-Null
+New-Item -ItemType Directory -Path $wildSibling | Out-Null
+Set-Content -LiteralPath (Join-Path $wildTarget 'a.txt') -Value 'x' -Encoding Ascii
+Set-Content -LiteralPath (Join-Path $wildSibling 'keep.txt') -Value 'y' -Encoding Ascii
+$okWild = Remove-SafeManagedTree -TargetPath $wildTarget -Label 'literal-bracket'
+if (-not $okWild) {{ throw 'literal dir[1] deletion failed' }}
+if (Test-Path -LiteralPath $wildTarget) {{ throw 'dir[1] still exists' }}
+if (-not (Test-Path -LiteralPath (Join-Path $wildSibling 'keep.txt'))) {{ throw 'sibling dir1 was deleted by wildcard expansion!' }}
+
+# 6. Process scoping prevents prefix collision
+if (-not (Test-ExecutableUnderInstallDir -ExecutablePath 'C:\\Program Files\\OxideSwarm\\bin\\oxideswarm.exe' -InstallDir 'C:\\Program Files\\OxideSwarm')) {{
+    throw 'own executable under InstallDir rejected'
+}}
+if (Test-ExecutableUnderInstallDir -ExecutablePath 'C:\\Program Files\\OxideSwarmOther\\bin\\oxideswarm.exe' -InstallDir 'C:\\Program Files\\OxideSwarm') {{
+    throw 'prefix-collision executable falsely matched'
+}}
+if (Test-ExecutableUnderInstallDir -ExecutablePath 'C:\\Users\\other\\oxideswarm.exe' -InstallDir 'C:\\Program Files\\OxideSwarm') {{
+    throw 'unrelated executable falsely matched'
+}}
+
+# 7. Clean managed tree deletes cleanly and canary stays intact
+$okClean = Remove-SafeManagedTree -TargetPath $sandbox -Label 'clean'
+if (-not $okClean) {{ throw 'clean managed dir removal failed' }}
+if (Test-Path -LiteralPath $sandbox) {{ throw 'clean managed dir still exists' }}
+if ((Get-Content -LiteralPath $canaryFile -Raw).Trim() -ne 'CANARY_INTACT') {{ throw 'canary damaged' }}
+
+Write-Output 'UNINSTALL_HELPERS_PASS'
+"""
+            with open(driver, "w", encoding="ascii", newline="\r\n") as f:
+                f.write(script)
+            res = subprocess.run(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", driver],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout)
+            self.assertIn("UNINSTALL_HELPERS_PASS", res.stdout)
+
+            # Live non-elevated CLI check: invalid ServiceName must fail closed immediately.
+            bad_cli = subprocess.run(
+                [
+                    "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                    "-File", ps1, "-NoElevate", "-ServiceName", "../evil",
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=30,
+            )
+            self.assertNotEqual(bad_cli.returncode, 0, bad_cli.stdout)
+            self.assertIn("ServiceName", bad_cli.stdout)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
