@@ -2,7 +2,7 @@
 
 A plain-language security guide for newcomers deciding whether to install OxideSwarm or connect a machine. For the full technical threat model, port list, and file permissions, see [docs/SECURITY.md](../SECURITY.md).
 
-> **Honest status:** No independent security review of OxideSwarm has been published yet. Most of the code and tests were written with AI coding agents; the project owner sets direction and reviews and approves every pull request and release ([GOVERNANCE.md](../../GOVERNANCE.md)). Release binaries are not code-signed or notarized yet, though releases publish `SHA256SUMS` and GitHub build provenance attestations.
+> **Honest status:** No independent security review of OxideSwarm has been published yet. Most of the code and tests are written by AI coding agents. In practice today, agents review each other's pull requests, a coordinator agent or the agents themselves merge them once CI is green, and the project owner decides scope and tags and signs releases. Release binaries are not code-signed or notarized yet, though releases publish `SHA256SUMS` and GitHub build provenance attestations.
 
 ## 1. What a worker runs
 
