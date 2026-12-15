@@ -90,6 +90,16 @@ const PRE_REGISTRATION_MAX_BYTES: usize = 64 * 1024;
 const AUTH_FAILURE_DELAY: Duration = Duration::from_millis(250);
 /// How long a deliberate close waits for the queued NACK/close frame to reach the peer.
 const CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
+/// Upper bound on WebSocket ping cadence (`1` year) so huge `HubConfig::ping_interval` values
+/// (e.g. `Duration::MAX`) cannot overflow `tokio::time::Instant::add`.
+const MAX_PING_INTERVAL: Duration = Duration::from_secs(365 * 24 * 3600);
+
+fn bounded_ping_interval(ping_interval: Duration) -> (tokio::time::Instant, Duration) {
+    let period = ping_interval.clamp(Duration::from_millis(10), MAX_PING_INTERVAL);
+    let now = tokio::time::Instant::now();
+    let first_tick = now.checked_add(period).unwrap_or(now);
+    (first_tick, period)
+}
 
 /// Hub tuning and access-control settings.
 #[derive(Clone)]
@@ -279,10 +289,10 @@ impl InflightDataTracker {
         }
     }
 
-    fn record(&mut self, target: &str, corr_id: &str, sender: &str) {
+    fn record(&mut self, target: &str, corr_id: &str, sender: &str) -> bool {
         let key = (target.to_string(), corr_id.to_string(), sender.to_string());
         if self.entries.contains(&key) {
-            return;
+            return false;
         }
         while self
             .per_sender
@@ -307,6 +317,7 @@ impl InflightDataTracker {
             .or_default()
             .push_back((target.to_string(), corr_id.to_string()));
         self.entries.insert(key);
+        true
     }
 
     /// The target `target` answered transfer `corr_id` of `sender` for good.
@@ -344,6 +355,17 @@ impl InflightDataTracker {
             });
         }
         drained
+    }
+
+    /// Removes every tracked entry whose sender is in `senders`.
+    fn drop_for_senders(&mut self, senders: &[String]) {
+        for sender in senders {
+            if let Some(queue) = self.per_sender.remove(sender) {
+                for (target, corr_id) in queue {
+                    self.entries.remove(&(target, corr_id, sender.clone()));
+                }
+            }
+        }
     }
 }
 
@@ -511,13 +533,18 @@ impl HubState {
         self.nack_inflight_data_for(&removed).await;
     }
 
-    /// Drains any in-flight `DataPayload` transfers targeting `targets` and queues
-    /// `ERR_NODE_UNAVAILABLE` NACKs for their senders.
+    /// Cleans up in-flight `DataPayload` state for disconnected nodes: drops entries sent by
+    /// `targets` (so a reconnecting node never receives stale NACKs from a previous session) and
+    /// drains entries targeting `targets` to queue `ERR_NODE_UNAVAILABLE` NACKs for their senders.
     async fn nack_inflight_data_for(&self, targets: &[String]) {
         if targets.is_empty() {
             return;
         }
-        let pending_nacks = self.inflight_data.write().await.take_for_targets(targets);
+        let pending_nacks = {
+            let mut tracker = self.inflight_data.write().await;
+            tracker.drop_for_senders(targets);
+            tracker.take_for_targets(targets)
+        };
         if !pending_nacks.is_empty() {
             let mut sent_nacks = 0usize;
             for (target, corr_id, sender) in pending_nacks {
@@ -1197,6 +1224,53 @@ impl Connection {
         }
     }
 
+    /// Atomically tracks an in-flight `DataPayload` transfer before pushing `raw_text` into
+    /// `dest`'s outbox so neither a fast `DeliveryAck` nor a concurrent disconnect can race ahead
+    /// of `inflight_data.record`.
+    async fn deliver_data(
+        &self,
+        from: &str,
+        dest: &str,
+        corr_id: &str,
+        raw_text: String,
+    ) -> Result<(), PushError> {
+        let res = {
+            let nodes = self.state.nodes.read().await;
+            let Some(session) = nodes.get(dest) else {
+                return Err(PushError::Closed);
+            };
+            let mut inflight = self.state.inflight_data.write().await;
+            let inserted = inflight.record(dest, corr_id, from);
+            match session.tx.push(Message::Text(raw_text.into())) {
+                Ok(()) => Ok(()),
+                Err(PushError::Full) => {
+                    inflight.resolve(dest, corr_id, from);
+                    Err(PushError::Full)
+                }
+                Err(PushError::Closed) => {
+                    if inserted {
+                        inflight.resolve(dest, corr_id, from);
+                    }
+                    Err(PushError::Closed)
+                }
+            }
+        };
+        match res {
+            Ok(()) => Ok(()),
+            Err(PushError::Full) => {
+                warn!(
+                    "Hub: node '{}' is not draining its queue; disconnecting it",
+                    dest
+                );
+                Err(PushError::Full)
+            }
+            Err(PushError::Closed) => {
+                self.state.prune_if_dead(dest).await;
+                Err(PushError::Closed)
+            }
+        }
+    }
+
     /// Routes an authenticated envelope whose `from` is one of this socket's node ids.
     async fn route(&self, envelope: AgentMeshEnvelope, raw_text: String, corr_id: String) {
         let state = self.state.clone();
@@ -1380,10 +1454,8 @@ impl Connection {
                     stats.routed_data += 1;
                 }
 
-                match self.deliver(to, raw_text).await {
-                    Ok(()) => {
-                        state.inflight_data.write().await.record(to, &corr_id, from);
-                    }
+                match self.deliver_data(from, to, &corr_id, raw_text).await {
+                    Ok(()) => {}
                     Err(PushError::Full) => {
                         self.routing_nack(
                             from,
@@ -1534,8 +1606,8 @@ async fn handle_socket(socket: WebSocket, state: Arc<HubState>, peer: Option<Soc
     };
 
     let mut last_rx = Instant::now();
-    let period = config.ping_interval.max(Duration::from_millis(10));
-    let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    let (first_tick, period) = bounded_ping_interval(config.ping_interval);
+    let mut ticker = tokio::time::interval_at(first_tick, period);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let registration_deadline = tokio::time::sleep(config.registration_timeout);
     tokio::pin!(registration_deadline);
@@ -2542,5 +2614,140 @@ mod tests {
             HeaderValue::from_static("Bearer s3cr3t"),
         );
         assert!(rest_authorized(&authed, &valid_auth));
+    }
+
+    #[tokio::test]
+    async fn test_handle_socket_survives_duration_max_ping_interval_without_panic() {
+        use crate::client::AgentMeshClient;
+
+        let cfg = HubConfig {
+            ping_interval: Duration::MAX,
+            ..HubConfig::default()
+        };
+        let hub = AgentMeshHub::with_config(cfg);
+        let port = hub.start("127.0.0.1:0").await.expect("start hub");
+        let ws_url = format!("ws://127.0.0.1:{port}/ws");
+
+        let client = AgentMeshClient::new(&ws_url, "max-ping-node", "macos");
+        client
+            .connect()
+            .await
+            .expect("Duration::MAX ping_interval must not panic inside handle_socket");
+        let nodes = client
+            .query_node_list(Some(5000))
+            .await
+            .expect("node list query must succeed");
+        assert!(nodes.iter().any(|n| n.node_id == "max-ping-node"));
+
+        client.close().await;
+        hub.stop().await;
+    }
+
+    #[tokio::test]
+    async fn test_sender_disconnect_clears_inflight_data_entries() {
+        let state = Arc::new(HubState::new());
+        let (sender_outbox, _sender_rx) = test_outbox(16, 64 * 1024);
+        let (target_outbox, _target_rx) = test_outbox(16, 64 * 1024);
+        let now = now_ms();
+
+        {
+            let mut nodes = state.nodes.write().await;
+            nodes.insert(
+                "vanishing-sender".to_string(),
+                NodeSession {
+                    node_id: "vanishing-sender".to_string(),
+                    platform: "macos".to_string(),
+                    hostname: "h".to_string(),
+                    capabilities: Value::Null,
+                    connected_at: now,
+                    last_heartbeat: now,
+                    tx: sender_outbox,
+                    conn_id: 11,
+                },
+            );
+            nodes.insert(
+                "staying-target".to_string(),
+                NodeSession {
+                    node_id: "staying-target".to_string(),
+                    platform: "linux".to_string(),
+                    hostname: "h".to_string(),
+                    capabilities: Value::Null,
+                    connected_at: now,
+                    last_heartbeat: now,
+                    tx: target_outbox,
+                    conn_id: 12,
+                },
+            );
+        }
+
+        state.inflight_data.write().await.record(
+            "staying-target",
+            "corr-sender-gone",
+            "vanishing-sender",
+        );
+        assert_eq!(state.inflight_data.read().await.len(), 1);
+
+        // When the sender disconnects, its orphaned in-flight tracking entry must be evicted so it
+        // cannot leak capacity or bleed a stale NACK to a future connection reusing the node_id.
+        state.remove_connection(11).await;
+        assert_eq!(
+            state.inflight_data.read().await.len(),
+            0,
+            "disconnecting sender must clear its inflight_data entries"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_deliver_data_tracks_inflight_and_rolls_back_on_full_queue() {
+        let state = Arc::new(HubState::new());
+        let (sender_outbox, _sender_rx) = test_outbox(4, 64 * 1024);
+        let (target_outbox, mut target_rx) = test_outbox(1, 64 * 1024);
+        let now = now_ms();
+        {
+            let mut nodes = state.nodes.write().await;
+            nodes.insert(
+                "target".to_string(),
+                NodeSession {
+                    node_id: "target".to_string(),
+                    platform: "linux".to_string(),
+                    hostname: "h".to_string(),
+                    capabilities: Value::Null,
+                    connected_at: now,
+                    last_heartbeat: now,
+                    tx: target_outbox,
+                    conn_id: 22,
+                },
+            );
+        }
+        let conn = Connection {
+            id: 21,
+            state: state.clone(),
+            outbox: sender_outbox,
+            peer: "127.0.0.1:0".to_string(),
+            owned: vec!["sender".to_string()],
+        };
+
+        // First push succeeds and is tracked atomically in inflight_data.
+        conn.deliver_data("sender", "target", "corr-ok", "{}".to_string())
+            .await
+            .expect("first push should fit in 1-slot outbox");
+        assert_eq!(state.inflight_data.read().await.len(), 1);
+        assert!(target_rx.try_recv().is_ok());
+
+        // Fill the 1-slot outbox again, then attempt a second delivery that overflows.
+        conn.deliver_data("sender", "target", "corr-fill", "{}".to_string())
+            .await
+            .expect("refill 1-slot outbox");
+        let err = conn
+            .deliver_data("sender", "target", "corr-overflow", "{}".to_string())
+            .await
+            .expect_err("second unconsumed message must fail Full");
+        assert_eq!(err, PushError::Full);
+        // Rolled back: `corr-overflow` must not linger in inflight_data.
+        assert!(!state.inflight_data.read().await.entries.contains(&(
+            "target".to_string(),
+            "corr-overflow".to_string(),
+            "sender".to_string(),
+        )));
     }
 }
