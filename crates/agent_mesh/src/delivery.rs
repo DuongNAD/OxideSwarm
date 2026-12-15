@@ -1236,6 +1236,105 @@ mod tests {
         assert_eq!(reassembler.total_inflight_bytes, 0);
     }
 
+    #[test]
+    fn test_consumer_rejects_non_latin1_missing_payload_bad_checksum_and_invalid_chunk_meta() {
+        assert_eq!(decode_latin1("ok\u{00ff}"), Some(vec![b'o', b'k', 0xff]));
+        assert_eq!(decode_latin1("wide:\u{0100}"), None);
+        assert_eq!(decode_latin1("emoji:\u{1F680}"), None);
+
+        let mut consumer = DataConsumer::new();
+        let now = Instant::now();
+
+        // Non-DataPayload envelopes are silently dropped.
+        let non_data = AgentMeshEnvelope::new_delivery_ack("src", "dst", "corr", "ok");
+        assert!(matches!(
+            consumer.accept(&non_data, now),
+            DataVerdict::Dropped
+        ));
+
+        // 1. Non-Latin-1 code points in data text.
+        let (mut wide, _) = AgentMeshEnvelope::new_data_payload("src", "dst", b"x");
+        if let AgentMeshEnvelope::DataPayload { ref mut data, .. } = wide {
+            *data = Some("bad\u{0100}".to_string());
+        }
+        assert!(matches!(
+            consumer.accept(&wide, now),
+            DataVerdict::Rejected { code, ref reason }
+                if code == ERR_PAYLOAD_CORRUPT && reason.contains("non-Latin-1")
+        ));
+
+        // 2. Both data and payload absent.
+        let (mut missing, _) = AgentMeshEnvelope::new_data_payload("src", "dst", b"x");
+        if let AgentMeshEnvelope::DataPayload {
+            ref mut data,
+            ref mut payload,
+            ..
+        } = missing
+        {
+            *data = None;
+            *payload = None;
+        }
+        assert!(matches!(
+            consumer.accept(&missing, now),
+            DataVerdict::Rejected { code, ref reason }
+                if code == ERR_PAYLOAD_CORRUPT && reason.contains("Missing data payload")
+        ));
+
+        // 3. Chunk SHA-256 mismatch.
+        let (mut bad_sha, _) = AgentMeshEnvelope::new_data_payload("src", "dst", b"abc");
+        if let AgentMeshEnvelope::DataPayload {
+            ref mut checksum_sha256,
+            ..
+        } = bad_sha
+        {
+            *checksum_sha256 = Some(compute_sha256(b"different"));
+        }
+        assert!(matches!(
+            consumer.accept(&bad_sha, now),
+            DataVerdict::Rejected { code, ref reason }
+                if code == ERR_PAYLOAD_CORRUPT && reason.contains("SHA-256 checksum mismatch")
+        ));
+
+        // 4. Invalid chunk metadata: (total=0, seq=1), (seq >= total), and (total > MAX_CHUNKS_PER_TRANSFER).
+        for (seq, total) in [
+            (1u32, 0u32),
+            (2u32, 2u32),
+            (0u32, MAX_CHUNKS_PER_TRANSFER + 1),
+        ] {
+            let (mut bad_meta, _) = AgentMeshEnvelope::new_data_payload("src", "dst", b"abc");
+            if let AgentMeshEnvelope::DataPayload {
+                ref mut sequence_number,
+                ref mut total_chunks,
+                ..
+            } = bad_meta
+            {
+                *sequence_number = seq;
+                *total_chunks = total;
+            }
+            assert!(matches!(
+                consumer.accept(&bad_meta, now),
+                DataVerdict::Rejected { code, ref reason }
+                    if code == ERR_PAYLOAD_CORRUPT && reason.contains("Invalid chunk metadata")
+            ));
+        }
+
+        // 5. Single-chunk payload carrying a mismatched metadata total_sha256.
+        let (mut bad_total, _) = AgentMeshEnvelope::new_data_payload("src", "dst", b"single");
+        if let AgentMeshEnvelope::DataPayload {
+            ref mut metadata, ..
+        } = bad_total
+        {
+            let mut m = std::collections::HashMap::new();
+            m.insert("total_sha256".to_string(), compute_sha256(b"wrong"));
+            *metadata = Some(m);
+        }
+        assert!(matches!(
+            consumer.accept(&bad_total, now),
+            DataVerdict::Rejected { code, ref reason }
+                if code == ERR_PAYLOAD_CORRUPT && reason.contains("total_sha256 mismatch")
+        ));
+    }
+
     #[cfg(unix)]
     #[test]
     fn bug121_unix_validate_inbox_dir_refuses_symlink_ancestor_on_create() {
