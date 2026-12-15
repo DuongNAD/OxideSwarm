@@ -53,14 +53,41 @@ impl Vec3 {
 
     #[inline(always)]
     pub fn length(self) -> f32 {
-        self.length_sq().sqrt()
+        let sq = self.length_sq();
+        if sq.is_finite() || !self.x.is_finite() || !self.y.is_finite() || !self.z.is_finite() {
+            return sq.sqrt();
+        }
+        // Finite components whose sum of squares overflowed f32::MAX: scale by max component
+        // via division (avoids subnormal underflow on 1.0 / f32::MAX).
+        let scale = self.abs().max_elem();
+        if scale <= 0.0 {
+            return 0.0;
+        }
+        let scaled = self / scale;
+        scale * scaled.length_sq().sqrt()
     }
 
     #[inline(always)]
     pub fn normalize(self) -> Self {
-        let len = self.length();
-        if len > 1e-8 {
-            self * (1.0 / len)
+        if !self.x.is_finite() || !self.y.is_finite() || !self.z.is_finite() {
+            return Self::UP;
+        }
+        let sq = self.length_sq();
+        if sq.is_finite() {
+            let len = sq.sqrt();
+            if len > 1e-8 {
+                return self * (1.0 / len);
+            }
+            return Self::UP;
+        }
+        let scale = self.abs().max_elem();
+        if scale <= 0.0 || !scale.is_finite() {
+            return Self::UP;
+        }
+        let scaled = self / scale;
+        let scaled_len = scaled.length_sq().sqrt();
+        if scaled_len.is_finite() && scaled_len > 1e-8 {
+            scaled * (1.0 / scaled_len)
         } else {
             Self::UP
         }
@@ -173,5 +200,61 @@ impl Neg for Vec3 {
     #[inline(always)]
     fn neg(self) -> Self {
         Self::new(-self.x, -self.y, -self.z)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vec3_normalize_rejects_non_finite_components_without_nan() {
+        for bad in [
+            Vec3::new(f32::INFINITY, 0.0, 0.0),
+            Vec3::new(1.0, f32::NEG_INFINITY, 0.0),
+            Vec3::new(0.0, 0.0, f32::NAN),
+            Vec3::new(f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY),
+        ] {
+            let n = bad.normalize();
+            assert_eq!(n, Vec3::UP, "expected Vec3::UP for {bad:?}, got {n:?}");
+            assert!(n.x.is_finite() && n.y.is_finite() && n.z.is_finite());
+        }
+    }
+
+    #[test]
+    fn vec3_length_and_normalize_handle_large_finite_components_without_overflow() {
+        let huge_x = Vec3::new(1e20, 0.0, 0.0);
+        let len = huge_x.length();
+        assert!(
+            len.is_finite(),
+            "expected finite length for {huge_x:?}, got {len}"
+        );
+        assert!((len - 1e20).abs() <= 1e14, "unexpected length {len}");
+
+        let n_x = huge_x.normalize();
+        assert!(
+            (n_x.x - 1.0).abs() < 1e-6 && n_x.y.abs() < 1e-6 && n_x.z.abs() < 1e-6,
+            "got {n_x:?}"
+        );
+
+        let huge_diag = Vec3::new(f32::MAX, f32::MAX, 0.0);
+        let n_diag = huge_diag.normalize();
+        let expected = std::f32::consts::FRAC_1_SQRT_2;
+        assert!(
+            (n_diag.x - expected).abs() < 1e-5
+                && (n_diag.y - expected).abs() < 1e-5
+                && n_diag.z.abs() < 1e-6,
+            "expected unit diagonal ({expected}, {expected}, 0), got {n_diag:?}"
+        );
+    }
+
+    #[test]
+    fn vec3_length_and_normalize_preserve_normal_and_near_zero_vectors() {
+        let v = Vec3::new(3.0, 4.0, 0.0);
+        assert!((v.length() - 5.0).abs() < 1e-6);
+        let n = v.normalize();
+        assert!((n.x - 0.6).abs() < 1e-6 && (n.y - 0.8).abs() < 1e-6 && n.z.abs() < 1e-6);
+        assert_eq!(Vec3::ZERO.normalize(), Vec3::UP);
+        assert_eq!(Vec3::new(1e-12, 0.0, 0.0).normalize(), Vec3::UP);
     }
 }
