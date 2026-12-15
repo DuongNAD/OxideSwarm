@@ -6,7 +6,7 @@ labels: ["question"]
 assignees: []
 ---
 
-> **Before posting:** Check [Troubleshooting](../../docs/guides/troubleshooting.md), [Security](../../docs/SECURITY.md), and the [Guides index](../../docs/guides/README.md).
+> **Before posting:** Check [Troubleshooting](https://github.com/DuongNAD/OxideSwarm/blob/master/docs/guides/troubleshooting.md), [Security](https://github.com/DuongNAD/OxideSwarm/blob/master/docs/SECURITY.md), and the [Guides index](https://github.com/DuongNAD/OxideSwarm/blob/master/docs/guides/README.md).
 > **Privacy:** Never paste a cluster secret, dashboard token, join token, P2P ticket, real LAN/public IP, or private hostname.
 
 ## What are you trying to do?
