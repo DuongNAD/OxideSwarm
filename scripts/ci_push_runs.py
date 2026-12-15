@@ -19,9 +19,11 @@ Only the standard library and the `gh` CLI (read-only calls) are used. The class
 import argparse
 import datetime
 import json
+import re
 import subprocess
 import sys
 import time
+import urllib.parse
 
 GREEN = {"success", "skipped", "neutral"}
 NOT_ACQUIRED = "The job was not acquired by Runner"
@@ -31,6 +33,9 @@ FAILING_TEST = "failing test"
 NEVER_ACQUIRED = "never acquired"
 CANCELLED = "cancelled"
 OTHER = "other"
+GH_TIMEOUT_SECS = 60
+_GHA_TIMESTAMP_RE = re.compile(r"^\ufeff?\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s+")
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 def annotation_text(annotation):
@@ -42,7 +47,7 @@ def log_has_failed_test(excerpt):
     for line in (excerpt or "").splitlines():
         if any(m in line for m in TEST_FAILURE_MARKERS):
             return True
-        stripped = line.rstrip()
+        stripped = _GHA_TIMESTAMP_RE.sub("", line).strip()
         if stripped.startswith("test ") and stripped.endswith(" FAILED"):
             return True
     return False
@@ -111,16 +116,33 @@ def format_line(run, cls, detail):
 
 # ---- thin gh layer ----------------------------------------------------------------------
 
-def gh(args, check=True):
+def gh(args, check=True, timeout=GH_TIMEOUT_SECS):
     """Run `gh`; a read is retried three times (a 5xx from the API is common)."""
-    p = None
+    last_err = ""
     for attempt in range(3):
-        p = subprocess.run(["gh"] + args, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        try:
+            p = subprocess.run(
+                ["gh"] + args,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+            )
+        except FileNotFoundError:
+            if check:
+                raise RuntimeError("gh CLI not found on PATH") from None
+            return None
+        except subprocess.TimeoutExpired:
+            last_err = f"timed out after {timeout}s"
+            time.sleep(2 * (attempt + 1))
+            continue
         if p.returncode == 0:
             return p.stdout
+        last_err = p.stderr.strip()[:300]
         time.sleep(2 * (attempt + 1))
     if check:
-        raise RuntimeError("gh %s failed: %s" % (" ".join(args[:2]), p.stderr.strip()[:300]))
+        raise RuntimeError("gh %s failed: %s" % (" ".join(args[:2]), last_err))
     return None
 
 
@@ -130,9 +152,11 @@ def gh_json(path):
 
 def fetch_runs(repo, workflow, branch, since, until):
     runs = []
+    q_workflow = urllib.parse.quote(workflow, safe="")
+    q_branch = urllib.parse.quote(branch, safe="")
     for page in range(1, 20):
         data = gh_json("repos/%s/actions/workflows/%s/runs?branch=%s&event=push&per_page=100&page=%d"
-                       % (repo, workflow, branch, page))
+                       % (repo, q_workflow, q_branch, page))
         batch = data.get("workflow_runs") or []
         runs.extend(batch)
         if len(batch) < 100 or (batch and batch[-1]["created_at"] < since):
@@ -152,7 +176,13 @@ def fetch_jobs(repo, run_id):
 
 def fetch_annotations(repo, job_id):
     out = gh(["api", "repos/%s/check-runs/%s/annotations" % (repo, job_id)], check=False)
-    return json.loads(out) if out else []
+    if not out:
+        return []
+    try:
+        parsed = json.loads(out)
+    except json.JSONDecodeError:
+        return []
+    return parsed if isinstance(parsed, list) else []
 
 
 def fetch_log_excerpt(repo, job_id):
@@ -183,6 +213,15 @@ def collect(repo, workflow, branch, since, until):
     return lines, completed
 
 
+def _parse_iso_date(label, value):
+    if not _ISO_DATE_RE.match(value or ""):
+        raise RuntimeError(f"{label} must be YYYY-MM-DD, got {value!r}")
+    try:
+        return datetime.date.fromisoformat(value)
+    except ValueError:
+        raise RuntimeError(f"{label} is not a valid calendar date: {value!r}") from None
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--days", type=int, default=7, help="window length in days (default 7)")
@@ -192,10 +231,16 @@ def main(argv=None):
     ap.add_argument("--branch", default="master")
     ap.add_argument("--workflow", default="ci.yml")
     a = ap.parse_args(argv)
-    repo = a.repo or gh(["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"]).strip()
+    if a.days <= 0:
+        raise RuntimeError(f"--days must be a positive integer, got {a.days}")
     today = datetime.datetime.now(datetime.timezone.utc).date()
-    until = a.until or (today + datetime.timedelta(days=1)).isoformat()
-    since = a.since or (today - datetime.timedelta(days=a.days - 1)).isoformat()
+    until_date = _parse_iso_date("--until", a.until) if a.until is not None else (today + datetime.timedelta(days=1))
+    since_date = _parse_iso_date("--since", a.since) if a.since is not None else (today - datetime.timedelta(days=a.days - 1))
+    if since_date >= until_date:
+        raise RuntimeError(f"empty or inverted date window: --since {since_date} >= --until {until_date}")
+    until = until_date.isoformat()
+    since = since_date.isoformat()
+    repo = a.repo or gh(["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"]).strip()
     lines, completed = collect(repo, a.workflow, a.branch, since, until)
     for run, cls, detail in lines:
         print(format_line(run, cls, detail))

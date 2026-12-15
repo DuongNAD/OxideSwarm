@@ -22,7 +22,7 @@ use rusty_grid_core::noise_auth::{PendingEnrollmentInfo, PublicKey, RedactedStri
 use rusty_grid_core::protocol::{ClientMessage, ClientResponse};
 use serde::{Deserialize, Serialize};
 use spake2::{Ed25519Group, Identity, Password, Spake2};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::time::Instant;
 
@@ -285,8 +285,8 @@ fn open_aead<'a>(
         .map_err(|_| GridError::Config("AEAD authentication failed during pairing".into()))
 }
 
-async fn send_frame_with_timeout(
-    stream: &mut TcpStream,
+async fn send_frame_with_timeout<S: AsyncWrite + Unpin>(
+    stream: &mut S,
     data: &[u8],
     step_timeout: Duration,
 ) -> Result<(), FrameIoError> {
@@ -314,8 +314,8 @@ async fn send_frame_with_timeout(
     })
 }
 
-async fn recv_frame_with_timeout(
-    stream: &mut TcpStream,
+async fn recv_frame_with_timeout<S: AsyncRead + Unpin>(
+    stream: &mut S,
     step_timeout: Duration,
 ) -> Result<Vec<u8>, FrameIoError> {
     tokio::time::timeout(step_timeout, async {
@@ -469,7 +469,30 @@ where
             ))
         }
     };
+    run_inviter_session_on_io(
+        stream,
+        local_ip,
+        code,
+        step_timeout,
+        pending_notice_timeout,
+        build_invite_token,
+    )
+    .await
+}
 
+async fn run_inviter_session_on_io<S, F, Fut>(
+    stream: &mut S,
+    local_ip: IpAddr,
+    code: &PairCode,
+    step_timeout: Duration,
+    pending_notice_timeout: Duration,
+    build_invite_token: F,
+) -> InviterExchangeOutcome
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: FnOnce(IpAddr) -> Fut,
+    Fut: std::future::Future<Output = GridResult<String>>,
+{
     // Step 1 (pre-msg_i): read joiner's SPAKE2 message and verify group element BEFORE sending
     // `msg_i`. Stalls or malformed probes here do NOT burn the short code.
     let msg_j = match recv_frame_with_timeout(stream, step_timeout).await {
@@ -559,10 +582,18 @@ where
 /// Core joiner-side SPAKE2 exchange over TCP. Returns `(invite_token_string, k_j2i, tcp_stream)`
 /// so the caller can deliver the encrypted `PairPendingNotice` once `EnrollPending` returns.
 async fn run_joiner_exchange_on_stream(
-    mut stream: TcpStream,
+    stream: TcpStream,
     code: &PairCode,
     step_timeout: Duration,
 ) -> GridResult<(RedactedString, [u8; 32], TcpStream)> {
+    run_joiner_exchange_on_io(stream, code, step_timeout).await
+}
+
+async fn run_joiner_exchange_on_io<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    code: &PairCode,
+    step_timeout: Duration,
+) -> GridResult<(RedactedString, [u8; 32], S)> {
     let pw = Password::new(code.spake2_password());
     let (state, msg_j) = Spake2::<Ed25519Group>::start_a(
         &pw,
@@ -1354,6 +1385,71 @@ pub async fn run_join_code(
 
     let _ = tokio::time::timeout(Duration::from_millis(500), notice_task).await;
     exit_code
+}
+
+/// Fuzzing hooks for `fuzz/fuzz_targets/pair_exchange.rs` (`E4` / `MA4`, design 0058 LV-1).
+/// Not part of the public CLI API.
+#[doc(hidden)]
+pub mod fuzzing {
+    use super::*;
+
+    /// Parses `--pair-host` inputs.
+    pub fn parse_pair_host(raw: &str) -> Result<String, String> {
+        super::parse_pair_host(raw)
+    }
+
+    /// Decodes a UDP pairing discovery query frame (`PairDiscoveryQuery`).
+    pub fn parse_discovery_query(bytes: &[u8]) -> Option<(String, u8, u16)> {
+        let q: PairDiscoveryQuery = serde_json::from_slice(bytes).ok()?;
+        Some((q.kind, q.v, q.nameplate))
+    }
+
+    /// Decodes a UDP pairing discovery reply frame (`PairDiscoveryReply`).
+    pub fn parse_discovery_reply(bytes: &[u8]) -> Option<(String, u8, u16, u16)> {
+        let r: PairDiscoveryReply = serde_json::from_slice(bytes).ok()?;
+        Some((r.kind, r.v, r.nameplate, r.port))
+    }
+
+    /// Exercises `derive_session_keys` + `open_aead` on arbitrary ciphertext bytes.
+    pub fn try_open_aead(key_material: &[u8], seq: u64, aad: &[u8], buf: &mut [u8]) -> bool {
+        let Ok(keys) = derive_session_keys(key_material) else {
+            return false;
+        };
+        open_aead(&keys.k_i2j, seq, aad, buf).is_ok()
+    }
+
+    /// Runs the inviter-side SPAKE2 + HMAC + AEAD + `PairPendingNotice` exchange on an arbitrary
+    /// in-memory stream (`S: AsyncRead + AsyncWrite + Unpin`). Returns `true` iff paired.
+    pub async fn run_inviter_on_io<S: AsyncRead + AsyncWrite + Unpin>(
+        stream: &mut S,
+        code: &PairCode,
+        invite_text: &str,
+    ) -> bool {
+        let invite_owned = invite_text.to_string();
+        matches!(
+            run_inviter_session_on_io(
+                stream,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                code,
+                Duration::from_millis(50),
+                Duration::from_millis(50),
+                move |_| async move { Ok(invite_owned) },
+            )
+            .await,
+            InviterExchangeOutcome::Paired(_)
+        )
+    }
+
+    /// Runs the joiner-side SPAKE2 + HMAC + AEAD invite exchange on an arbitrary in-memory stream.
+    /// Returns `true` iff an invite was decrypted and decoded as UTF-8.
+    pub async fn run_joiner_on_io<S: AsyncRead + AsyncWrite + Unpin>(
+        stream: S,
+        code: &PairCode,
+    ) -> bool {
+        run_joiner_exchange_on_io(stream, code, Duration::from_millis(50))
+            .await
+            .is_ok()
+    }
 }
 
 #[cfg(test)]
@@ -2453,6 +2549,7 @@ mod tests {
     }
 
     async fn spawn_mock_pair_master<F, Fut>(
+        _env_guard: &tokio::sync::RwLockReadGuard<'static, ()>,
         secret: ClusterSecret,
         handler: F,
     ) -> (String, tokio::task::JoinHandle<()>)
@@ -2460,11 +2557,11 @@ mod tests {
         F: FnOnce(rusty_grid_core::protocol::MessageTransport<TcpStream>) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = ()> + Send + 'static,
     {
+        let codec = crate::connect::resolve_client_wire_codec().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let handle = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            let codec = crate::connect::resolve_client_wire_codec().unwrap();
             let mut transport =
                 rusty_grid_core::protocol::MessageTransport::with_codec(stream, codec);
             let session_key =
@@ -2508,10 +2605,13 @@ mod tests {
 
     #[tokio::test]
     async fn revoke_invite_best_effort_sends_revoke_invite_to_master() {
+        let env_guard = crate::test_env_lock::lock_read_async().await;
         let secret = ClusterSecret::from_bytes(&[0x41u8; 32]).unwrap();
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let (addr, server) =
-            spawn_mock_pair_master(secret.clone(), move |mut transport| async move {
+        let (addr, server) = spawn_mock_pair_master(
+            &env_guard,
+            secret.clone(),
+            move |mut transport| async move {
                 let msg = transport.recv_msg::<ClientMessage>().await.unwrap();
                 let _ = tx.send(msg);
                 transport
@@ -2520,8 +2620,9 @@ mod tests {
                     })
                     .await
                     .unwrap();
-            })
-            .await;
+            },
+        )
+        .await;
 
         crate::connect::with_client_v3_auth(None, async {
             revoke_invite_best_effort(&addr, Some(&secret), "inv-burn-1").await;
@@ -2539,13 +2640,14 @@ mod tests {
 
     #[tokio::test]
     async fn find_pending_enrollment_polls_and_enforces_invite_and_master_fingerprint() {
+        let env_guard = crate::test_env_lock::lock_read_async().await;
         let secret = ClusterSecret::from_bytes(&[0x42u8; 32]).unwrap();
 
         // 1. Poll 1 returns only an unrelated pending entry; poll 2 returns both the distraction
         //    and the target pending entry. Proves polling retries past poll 1 and matches exact
         //    pending_id.
         let (addr_ok, srv_ok) =
-            spawn_mock_pair_master(secret.clone(), |mut transport| async move {
+            spawn_mock_pair_master(&env_guard, secret.clone(), |mut transport| async move {
                 let unrelated = sample_pending("pend-other", "inv-other", "fp-other");
                 let wanted = sample_pending("pend-target", "inv-1", "fp-master");
 
@@ -2582,7 +2684,7 @@ mod tests {
 
         // 2. Invite ID mismatch must be rejected.
         let (addr_inv, srv_inv) =
-            spawn_mock_pair_master(secret.clone(), |mut transport| async move {
+            spawn_mock_pair_master(&env_guard, secret.clone(), |mut transport| async move {
                 let _ = transport.recv_msg::<ClientMessage>().await.unwrap();
                 transport
                     .send_msg(&ClientResponse::PendingEnrollmentsList {
@@ -2614,7 +2716,7 @@ mod tests {
 
         // 3. Master fingerprint mismatch must be rejected (MITM guard).
         let (addr_fp, srv_fp) =
-            spawn_mock_pair_master(secret.clone(), |mut transport| async move {
+            spawn_mock_pair_master(&env_guard, secret.clone(), |mut transport| async move {
                 let _ = transport.recv_msg::<ClientMessage>().await.unwrap();
                 transport
                     .send_msg(&ClientResponse::PendingEnrollmentsList {
@@ -2640,7 +2742,7 @@ mod tests {
 
         // 4. Master error response is surfaced immediately.
         let (addr_err, srv_err) =
-            spawn_mock_pair_master(secret.clone(), |mut transport| async move {
+            spawn_mock_pair_master(&env_guard, secret.clone(), |mut transport| async move {
                 let _ = transport.recv_msg::<ClientMessage>().await.unwrap();
                 transport
                     .send_msg(&ClientResponse::Error {
@@ -2669,5 +2771,41 @@ mod tests {
             master_err.contains("admin scope required"),
             "unexpected master error: {master_err}"
         );
+    }
+
+    #[tokio::test]
+    async fn test129_pair_mock_master_read_lock_excludes_concurrent_wire_codec_mutation() {
+        let secret = ClusterSecret::from_bytes(&[0x43u8; 32]).unwrap();
+        let writer = tokio::spawn(async {
+            let _write = crate::test_env_lock::lock_async().await;
+            let _xml = crate::test_env_lock::ScopedEnvVar::set("RUSTY_GRID_WIRE_CODEC", "xml");
+            tokio::task::yield_now().await;
+        });
+        let reader = tokio::spawn(async move {
+            let env_guard = crate::test_env_lock::lock_read_async().await;
+            let (addr, srv) =
+                spawn_mock_pair_master(&env_guard, secret.clone(), |mut transport| async move {
+                    let _ = transport.recv_msg::<ClientMessage>().await.unwrap();
+                    transport
+                        .send_msg(&ClientResponse::PendingEnrollmentsList {
+                            pending: vec![sample_pending("pend-129", "inv-129", "fp-129")],
+                        })
+                        .await
+                        .unwrap();
+                })
+                .await;
+            let found = crate::connect::with_client_v3_auth(None, async {
+                find_pending_enrollment(&addr, Some(&secret), "pend-129", "inv-129", "fp-129").await
+            })
+            .await
+            .expect(
+                "read-locked pair test must never observe concurrent RUSTY_GRID_WIRE_CODEC=xml",
+            );
+            srv.await.unwrap();
+            assert_eq!(found.pending_id, "pend-129");
+        });
+        let (w, r) = tokio::join!(writer, reader);
+        w.unwrap();
+        r.unwrap();
     }
 }

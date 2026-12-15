@@ -1,7 +1,7 @@
 # 0065: Tests for large transfers and long runs
 
-Status: Partial (TEST-24 and TEST-25 Partial with PRs `#374`, `#381`, `#499`, `#500`, `#537`; TEST-26 Implemented in PR `#382`; Q57–Q59 decided by owner 2026-11-19)
-Created: 2026-11-14    Updated: 2026-12-05
+Status: Partial (TEST-26 Implemented in PR `#382`; TEST-24 8 GiB transfer and TEST-25 24 h Windows loopback soak `#611` met E7 per Q120 on 2026-12-12, with PRs `#374`, `#381`, `#499`, `#500`, `#537`, `#611`; Q57–Q59 decided by owner 2026-11-19)
+Created: 2026-11-14    Updated: 2026-12-13
 
 ## Summary
 
