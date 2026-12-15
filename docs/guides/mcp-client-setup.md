@@ -8,7 +8,7 @@ queries cluster status.
 
 ## Prerequisites
 
-- An OxideSwarm binary (`oxideswarm`) installed from the `v0.4.9` release (`scripts/install.sh` on macOS/Linux writes `~/.local/bin/oxideswarm`; `scripts/install.ps1` on Windows writes `%LOCALAPPDATA%\OxideSwarm\bin\oxideswarm.exe`), or built from source (`cargo build --release --bin oxideswarm`).
+- An OxideSwarm binary (`oxideswarm`) installed from the `v0.4.10` release (`scripts/install.sh` on macOS/Linux writes `~/.local/bin/oxideswarm`; `scripts/install.ps1` on Windows writes `%LOCALAPPDATA%\OxideSwarm\bin\oxideswarm.exe`), or built from source (`cargo build --release --bin oxideswarm`).
 - A running OxideSwarm master (`oxideswarm master` on loopback `127.0.0.1:8088`, or a remote master
   at `<MASTER_IP>:8088`).
 - When connecting to a non-loopback or auto-discovered master: the cluster secret file copied to
@@ -130,7 +130,7 @@ per-tool `title` and `annotations` fields starting in `0.4.10`/current `master` 
 `stderr` logs `[mcp] OxideSwarm MCP Server v... initialized` and clean exit on EOF):
 
 ```text
-{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"tools":{}},"protocolVersion":"2024-11-05","serverInfo":{"name":"oxideswarm","version":"0.4.9"}}}
+{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"tools":{}},"protocolVersion":"2024-11-05","serverInfo":{"name":"oxideswarm","version":"0.4.10"}}}
 {"jsonrpc":"2.0","id":2,"result":{"tools":[{"description":"Query cluster status, worker counts, or execution state of a specific task ID.","inputSchema":...,"name":"status"},...]}}
 {"jsonrpc":"2.0","id":3,"result":{"content":[{"text":"{\n  \"active_bytes\": 0,\n  \"cancelled_tasks\": 0,\n  \"cluster_status\": \"no_workers\",\n  \"completed_tasks\": 0,\n  \"connected_workers\": 0,\n  \"failed_tasks\": 0,\n  \"master\": \"127.0.0.1:8088\",\n  \"max_active_bytes\": 268435456,\n  \"pending_tasks\": 0,\n  \"running_tasks\": 0,\n  \"total_tasks\": 0,\n  \"total_workers\": 0\n}","type":"text"}],"isError":false}}
 ```
