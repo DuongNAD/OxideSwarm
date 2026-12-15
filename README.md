@@ -88,7 +88,7 @@ Add `oxideswarm mcp` as a stdio MCP server in Claude Code, Codex, or Cursor: [do
 ## Status and limits
 
 - **Unsigned binaries:** release archives are verified with `SHA256SUMS` and GitHub build provenance, but are not code-signed or notarized yet.
-- **Security and authorship:** anyone holding `cluster.secret` can run commands on every worker; no independent security audit has been published; most code is written and reviewed by AI coding agents under owner direction and approval (see [How this project is built](#how-this-project-is-built)).
+- **Security and authorship:** anyone holding `cluster.secret` can run commands on every worker; no independent security audit has been published; most code and tests are written and reviewed by AI coding agents while the project owner sets scope and tags/signs releases.
 - **Single master, at-least-once delivery:** no automatic failover; a task can run twice after a worker drops. Upgrade the master first (it accepts peers one protocol version back).
 - **Tested platforms:** CI runs on Apple Silicon macOS, Windows, and Linux, and live Mac + Windows runs are recorded. Intel Macs get a release build without tests; Android does not build yet and the Termux worker has not run on a device.
 - **GPU and LLM scope:** built-in `GpuCompute` is benchmark-only (user GPU work runs as `Command` tasks, [guide](docs/guides/gpu-workloads.md)); multi-node LLM serving is Design only (`0.6.0`).
