@@ -7,26 +7,172 @@ File: engines/autorig/blender_rig.py
 import argparse
 import math
 import os
+import stat
 import sys
+import uuid
 
 VALID_PRESETS = ("biped", "quadruped", "generic")
 VALID_CLIPS = ("idle", "walk", "turnaround")
+VALID_INPUT_EXTS = (".glb", ".gltf", ".obj")
+FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
 
 
-def parse_args():
+def _is_link_or_reparse(st):
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    attrs = getattr(st, "st_file_attributes", 0)
+    return bool(attrs & FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _has_trailing_sep(path_str):
+    if not path_str:
+        return True
+    if path_str.endswith("/"):
+        return True
+    if os.name == "nt" and path_str.endswith("\\"):
+        return True
+    return False
+
+
+def _assert_no_link_ancestors(abs_path, label):
+    cur = os.path.dirname(abs_path)
+    while cur:
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            cur = parent
+            continue
+        if _is_link_or_reparse(st):
+            raise ValueError(f"Refusing {label} traversing symlink or reparse point: {cur}")
+        if not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"Refusing {label} with non-directory ancestor: {cur}")
+        cur = parent
+
+
+def parse_args(argv=None):
     # Detect the '--' separator in sys.argv passed by Blender
-    argv = sys.argv
-    if "--" in argv:
-        argv = argv[argv.index("--") + 1:]
-    else:
-        argv = []
+    raw = list(sys.argv if argv is None else argv)
+    if "--" in raw:
+        raw = raw[raw.index("--") + 1:]
+    elif argv is None:
+        raw = []
 
     parser = argparse.ArgumentParser(description="Blender Headless Auto-Rigging")
     parser.add_argument("--input", type=str, required=True, help="Input mesh file path")
     parser.add_argument("--output", type=str, required=True, help="Output .glb path")
     parser.add_argument("--preset", type=str, default="biped", help="Rig preset (biped, quadruped, generic)")
     parser.add_argument("--animations", type=str, default="idle,walk,turnaround", help="Comma-separated clips")
-    return parser.parse_args(argv)
+    return parser.parse_args(raw)
+
+
+def validate_io_paths(input_raw, output_raw):
+    if not isinstance(input_raw, str) or not input_raw.strip() or "\x00" in input_raw:
+        raise ValueError("Invalid --input path: must be a non-empty string without NUL bytes")
+    if not isinstance(output_raw, str) or not output_raw.strip() or "\x00" in output_raw:
+        raise ValueError("Invalid --output path: must be a non-empty string without NUL bytes")
+    if _has_trailing_sep(input_raw):
+        raise ValueError(f"Refusing --input path with trailing directory separator: {input_raw}")
+    if _has_trailing_sep(output_raw):
+        raise ValueError(f"Refusing --output path with trailing directory separator: {output_raw}")
+
+    if not input_raw.lower().endswith(VALID_INPUT_EXTS):
+        raise ValueError(f"Unsupported mesh format: {input_raw}")
+    if not output_raw.lower().endswith(".glb"):
+        raise ValueError(f"Output path must end with .glb: {output_raw}")
+
+    in_abs = os.path.abspath(input_raw)
+    out_abs = os.path.abspath(output_raw)
+
+    if os.path.normcase(in_abs) == os.path.normcase(out_abs):
+        raise ValueError("Refusing --output identical to --input path")
+
+    _assert_no_link_ancestors(in_abs, "--input")
+    try:
+        in_st = os.lstat(in_abs)
+    except OSError as exc:
+        raise ValueError(f"Cannot inspect --input file '{in_abs}': {exc}") from exc
+    if _is_link_or_reparse(in_st):
+        raise ValueError(f"Refusing symlink or reparse-point --input file: {in_abs}")
+    if not stat.S_ISREG(in_st.st_mode):
+        raise ValueError(f"Refusing non-regular --input path: {in_abs}")
+    if in_st.st_size <= 0:
+        raise ValueError(f"Refusing empty --input file: {in_abs}")
+
+    _assert_no_link_ancestors(out_abs, "--output")
+    try:
+        out_st = os.lstat(out_abs)
+    except FileNotFoundError:
+        out_st = None
+    except OSError as exc:
+        raise ValueError(f"Cannot inspect --output path '{out_abs}': {exc}") from exc
+    if out_st is not None:
+        if _is_link_or_reparse(out_st):
+            raise ValueError(f"Refusing symlink or reparse-point --output file: {out_abs}")
+        if not stat.S_ISREG(out_st.st_mode):
+            raise ValueError(f"Refusing non-regular existing --output path: {out_abs}")
+
+    return in_abs, out_abs
+
+
+def compute_mesh_bounds(bbox_corners):
+    if not bbox_corners:
+        raise ValueError("Mesh has no bounding box corners")
+    xs, ys, zs = [], [], []
+    for corner in bbox_corners:
+        x, y, z = float(corner.x), float(corner.y), float(corner.z)
+        if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+            raise ValueError(f"Mesh contains non-finite bounding-box coordinate: ({x}, {y}, {z})")
+        xs.append(x)
+        ys.append(y)
+        zs.append(z)
+    min_x, max_x = min(xs), max(xs)
+    min_y, max_y = min(ys), max(ys)
+    min_z, max_z = min(zs), max(zs)
+    span_x = max_x - min_x
+    span_y = max_y - min_y
+    span_z = max_z - min_z
+    mid_x = (min_x + max_x) * 0.5
+    mid_y = (min_y + max_y) * 0.5
+    if not all(math.isfinite(v) for v in (span_x, span_y, span_z, mid_x, mid_y)):
+        raise ValueError("Mesh bounding box spans or midpoints overflowed floating-point range")
+    return {
+        "min_x": min_x,
+        "max_x": max_x,
+        "min_y": min_y,
+        "max_y": max_y,
+        "min_z": min_z,
+        "max_z": max_z,
+        "width": max(span_x, 1e-4),
+        "depth": max(span_y, 1e-4),
+        "height": max(span_z, 1e-4),
+        "mid_x": mid_x,
+        "mid_y": mid_y,
+    }
+
+
+def export_glb_atomic(output_abs, write_fn):
+    _assert_no_link_ancestors(output_abs, "--output")
+    out_dir = os.path.dirname(output_abs)
+    os.makedirs(out_dir, exist_ok=True)
+    _assert_no_link_ancestors(output_abs, "--output")
+    base = os.path.basename(output_abs)
+    tmp_path = os.path.join(out_dir, f".{base}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}.glb")
+    try:
+        write_fn(tmp_path)
+        st = os.lstat(tmp_path)
+        if _is_link_or_reparse(st) or not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+            raise RuntimeError(f"Exported temporary GLB is missing, empty, or unsafe: {tmp_path}")
+        os.replace(tmp_path, output_abs)
+    except BaseException:
+        try:
+            if os.path.lexists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 def validate_options(preset_raw, animations_raw):
@@ -237,6 +383,14 @@ def build_generic_bones(edit_bones, min_z, height, mid_x, mid_y):
 
 
 def synthesize_clip_keyframes(armature_obj, preset, clip_name, height, fps=30):
+    if preset not in VALID_PRESETS:
+        raise ValueError(f"Unsupported preset '{preset}'; valid presets: {', '.join(VALID_PRESETS)}")
+    if clip_name not in VALID_CLIPS:
+        raise ValueError(f"Unsupported clip '{clip_name}'; valid clips: {', '.join(VALID_CLIPS)}")
+    if not isinstance(height, (int, float)) or not math.isfinite(height) or height <= 0.0:
+        raise ValueError(f"Height must be finite and positive, got {height!r}")
+    if not isinstance(fps, (int, float)) or not math.isfinite(fps) or fps <= 0.0:
+        raise ValueError(f"FPS must be finite and positive, got {fps!r}")
     root_name = {
         "biped": "Hips",
         "quadruped": "Pelvis",
@@ -352,6 +506,7 @@ def synthesize_clip_keyframes(armature_obj, preset, clip_name, height, fps=30):
 def main():
     args = parse_args()
     preset, requested_clips = validate_options(args.preset, args.animations)
+    input_abs, output_abs = validate_io_paths(args.input, args.output)
 
     import bpy
     import mathutils
@@ -362,17 +517,17 @@ def main():
     bpy.ops.wm.read_factory_settings(use_empty=True)
 
     # 2. Import input mesh
-    print(f"[PROGRESS: 0.15] Importing input mesh from {args.input}...", flush=True)
-    in_lower = args.input.lower()
+    print(f"[PROGRESS: 0.15] Importing input mesh from {input_abs}...", flush=True)
+    in_lower = input_abs.lower()
     if in_lower.endswith(".glb") or in_lower.endswith(".gltf"):
-        bpy.ops.import_scene.gltf(filepath=args.input)
+        bpy.ops.import_scene.gltf(filepath=input_abs)
     elif in_lower.endswith(".obj"):
         if hasattr(bpy.ops.wm, "obj_import"):
-            bpy.ops.wm.obj_import(filepath=args.input)
+            bpy.ops.wm.obj_import(filepath=input_abs)
         else:
-            bpy.ops.import_scene.obj(filepath=args.input)
+            bpy.ops.import_scene.obj(filepath=input_abs)
     else:
-        raise ValueError(f"Unsupported mesh format: {args.input}")
+        raise ValueError(f"Unsupported mesh format: {input_abs}")
 
     mesh_objs = [obj for obj in bpy.context.scene.objects if obj.type == 'MESH']
     if not mesh_objs:
@@ -391,19 +546,14 @@ def main():
     # 3. Compute Bounding Box Landmarks
     print("[PROGRESS: 0.30] Computing mesh bounding box landmarks...", flush=True)
     bbox_corners = [mesh.matrix_world @ mathutils.Vector(corner) for corner in mesh.bound_box]
-    min_x = min(c.x for c in bbox_corners)
-    max_x = max(c.x for c in bbox_corners)
-    min_y = min(c.y for c in bbox_corners)
-    max_y = max(c.y for c in bbox_corners)
-    min_z = min(c.z for c in bbox_corners)
-    max_z = max(c.z for c in bbox_corners)
-
-    # In Blender, Z is Up, Y is Depth, X is Lateral
-    height = max(max_z - min_z, 1e-4)
-    width = max(max_x - min_x, 1e-4)
-    depth = max(max_y - min_y, 1e-4)
-    mid_x = (min_x + max_x) * 0.5
-    mid_y = (min_y + max_y) * 0.5
+    bounds = compute_mesh_bounds(bbox_corners)
+    min_y = bounds["min_y"]
+    min_z = bounds["min_z"]
+    height = bounds["height"]
+    width = bounds["width"]
+    depth = bounds["depth"]
+    mid_x = bounds["mid_x"]
+    mid_y = bounds["mid_y"]
 
     # 4. Construct Preset-Specific Standard Armature
     print(f"[PROGRESS: 0.45] Synthesizing {preset} armature...", flush=True)
@@ -444,23 +594,25 @@ def main():
         armature_obj.animation_data.action = action
         synthesize_clip_keyframes(armature_obj, preset, clip_name, height, fps=30)
 
-    # 7. Export glTF 2.0 Binary (.glb)
-    print(f"[PROGRESS: 0.95] Exporting rigged glTF asset to {args.output}...", flush=True)
-    os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
+    # 7. Export glTF 2.0 Binary (.glb) atomically via sibling temp file
+    print(f"[PROGRESS: 0.95] Exporting rigged glTF asset to {output_abs}...", flush=True)
 
-    bpy.ops.export_scene.gltf(
-        filepath=args.output,
-        export_format='GLB',
-        export_skins=True,
-        export_influence_nb=4,
-        export_all_influences=False,
-        export_animations=True,
-        export_anim_single_armature=True,
-        export_optimize_animation_size=True,
-        export_bake_animation=True
-    )
+    def _export_to(tmp_path):
+        bpy.ops.export_scene.gltf(
+            filepath=tmp_path,
+            export_format='GLB',
+            export_skins=True,
+            export_influence_nb=4,
+            export_all_influences=False,
+            export_animations=True,
+            export_anim_single_armature=True,
+            export_optimize_animation_size=True,
+            export_bake_animation=True
+        )
 
-    print(f"[PROGRESS: 1.00] Rigged glTF asset exported successfully to {args.output}", flush=True)
+    export_glb_atomic(output_abs, _export_to)
+
+    print(f"[PROGRESS: 1.00] Rigged glTF asset exported successfully to {output_abs}", flush=True)
     sys.exit(0)
 
 
