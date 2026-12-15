@@ -457,7 +457,7 @@ fn reap_all_exited_cluster_children() {
 }
 
 fn query_process_start_time(pid: u32) -> Option<u64> {
-    let mut sys = System::new();
+    let mut sys = System::new().ok()?;
     let sys_pid = sysinfo::Pid::from_u32(pid);
     if sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[sys_pid]), true) > 0 {
         if let Some(proc) = sys.process(sys_pid) {
@@ -1285,15 +1285,17 @@ fn is_process_exited_or_zombie(sys: &mut System, pid: u32) -> bool {
         // On Unix/macOS, construct a fresh `System` on each check because calling `refresh_process`
         // on an existing `System` in `sysinfo` 0.30 does not update `ProcessStatus` when a process
         // transitions to `Zombie`, and also check `ps -o stat=`.
-        let mut fresh_sys = System::new();
-        if fresh_sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[sys_pid]), true) == 0 {
-            reap_spawned_cluster_child_after_exit(pid);
-            return true;
-        }
-        if let Some(proc) = fresh_sys.process(sys_pid) {
-            if matches!(proc.status(), sysinfo::ProcessStatus::Zombie) {
+        if let Ok(mut fresh_sys) = System::new() {
+            if fresh_sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[sys_pid]), true) == 0
+            {
                 reap_spawned_cluster_child_after_exit(pid);
                 return true;
+            }
+            if let Some(proc) = fresh_sys.process(sys_pid) {
+                if matches!(proc.status(), sysinfo::ProcessStatus::Zombie) {
+                    reap_spawned_cluster_child_after_exit(pid);
+                    return true;
+                }
             }
         }
         if is_unix_process_zombie_or_gone(pid) {
@@ -1420,7 +1422,16 @@ where
         }
     }
 
-    let mut sys = System::new();
+    let mut sys = match System::new() {
+        Ok(s) => s,
+        Err(err) => {
+            res.duration_ms = start.elapsed().as_millis() as u64;
+            res.success = false;
+            res.exit_code = Some(1);
+            res.stderr = format!("Failed to initialize system process inspector: {err}");
+            return res;
+        }
+    };
     sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
 
     let self_pid = std::process::id();

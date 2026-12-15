@@ -412,7 +412,7 @@ time.sleep(30.0)
         2,
         "Expected fake Blender leader and grandchild PIDs to be recorded"
     );
-    let mut sys = sysinfo::System::new();
+    let mut sys = sysinfo::System::new().expect("sysinfo::System::new");
     assert_all_alive(&mut sys, &pids);
 
     // Send cancellation signal

@@ -1176,7 +1176,7 @@ impl CpuAttributionState {
 
 /// Stateful host CPU sampler that excludes the worker's own active task process trees.
 pub struct WorkerTreeCpuSampler {
-    sys: sysinfo::System,
+    sys: Option<sysinfo::System>,
     last_cpu_refresh: Instant,
     state: CpuAttributionState,
 }
@@ -1204,11 +1204,15 @@ impl WorkerTreeCpuSampler {
 
     /// Initializes a persistent `sysinfo::System` CPU baseline with a custom start grace duration.
     pub fn with_grace(grace: Duration) -> Self {
-        let mut sys = sysinfo::System::new_with_specifics(
+        let sys = sysinfo::System::new_with_specifics(
             sysinfo::RefreshKind::nothing()
-                .with_cpu(sysinfo::CpuRefreshKind::nothing().with_cpu_usage()),
-        );
-        sys.refresh_cpu_specifics(sysinfo::CpuRefreshKind::nothing().with_cpu_usage());
+                .with_cpu(sysinfo::CpuRefreshKind::nothing().with_usage()),
+        )
+        .ok()
+        .map(|mut s| {
+            s.refresh_cpu_specifics(sysinfo::CpuRefreshKind::nothing().with_usage());
+            s
+        });
         Self {
             sys,
             last_cpu_refresh: Instant::now(),
@@ -1259,10 +1263,10 @@ impl WorkerTreeCpuSampler {
             return None;
         }
         self.last_cpu_refresh = now;
-        self.sys
-            .refresh_cpu_specifics(sysinfo::CpuRefreshKind::nothing().with_cpu_usage());
-        let global = self.sys.global_cpu_usage();
-        let logical_cpus = self.sys.cpus().len();
+        let sys = self.sys.as_mut()?;
+        sys.refresh_cpu_specifics(sysinfo::CpuRefreshKind::nothing().with_usage());
+        let global = sys.global_cpu_usage();
+        let logical_cpus = sys.cpus().len();
 
         let live_metas = crate::process_tree::live_task_tree_metas();
         if !self
@@ -1276,15 +1280,14 @@ impl WorkerTreeCpuSampler {
             });
         }
 
-        self.sys.refresh_processes_specifics(
+        sys.refresh_processes_specifics(
             sysinfo::ProcessesToUpdate::All,
             true,
             sysinfo::ProcessRefreshKind::nothing()
                 .with_cpu()
                 .with_environ(sysinfo::UpdateKind::OnlyIfNotSet),
         );
-        let snaps: Vec<ProcessAttributionSnapshot<'_>> = self
-            .sys
+        let snaps: Vec<ProcessAttributionSnapshot<'_>> = sys
             .processes()
             .iter()
             .map(|(pid, proc_info)| {

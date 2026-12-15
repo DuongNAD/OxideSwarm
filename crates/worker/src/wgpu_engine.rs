@@ -1282,7 +1282,7 @@ mod tests {
         let snap = engine
             .query_live_gpu_memory()
             .expect("Metal device must report recommendedMaxWorkingSetSize");
-        let mut sys = sysinfo::System::new();
+        let mut sys = sysinfo::System::new().expect("sysinfo::System::new");
         sys.refresh_memory();
         let total_ram_mb = sys.total_memory() / (1024 * 1024);
         let avail_mb = sys.available_memory() / (1024 * 1024);

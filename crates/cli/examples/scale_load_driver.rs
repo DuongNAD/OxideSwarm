@@ -487,7 +487,9 @@ fn spawn_process_sampler(
     let samples_ref = Arc::clone(&samples);
 
     let handle = std::thread::spawn(move || {
-        let mut sys = System::new();
+        let Ok(mut sys) = System::new() else {
+            return;
+        };
         let sys_pid = Pid::from_u32(pid);
         let refresh = ProcessRefreshKind::nothing().with_memory().with_cpu();
         sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[sys_pid]), true, refresh);

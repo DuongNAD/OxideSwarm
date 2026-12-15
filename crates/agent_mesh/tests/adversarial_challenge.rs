@@ -128,7 +128,7 @@ time.sleep(10)
 
     if let Some(pid) = child_pid_opt {
         println!("Checking if child PID {} is still running...", pid);
-        let mut sys = System::new_all();
+        let mut sys = System::new_all().expect("sysinfo::System::new_all");
         sys.refresh_all();
         let is_running = sys.process(Pid::from(pid as usize)).is_some();
 

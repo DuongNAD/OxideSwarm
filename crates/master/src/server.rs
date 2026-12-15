@@ -1395,7 +1395,7 @@ impl MasterServer {
                 })
                 .unwrap_or_default();
             let hostname =
-                sysinfo::System::host_name().unwrap_or_else(|| "OxideMaster".to_string());
+                sysinfo::System::host_name().unwrap_or_else(|_| "OxideMaster".to_string());
             let reg = handle.registry().clone();
             let sec = config.cluster_secret.clone();
             let rx = shutdown_rx.clone();
@@ -2514,7 +2514,7 @@ async fn spawn_master_discovery_service(
         dashboard_addr,
         rusty_grid_core::discovery::get_local_ip_or_loopback(),
     );
-    let hostname = sysinfo::System::host_name().unwrap_or_else(|| "OxideMaster".to_string());
+    let hostname = sysinfo::System::host_name().unwrap_or_else(|_| "OxideMaster".to_string());
 
     let bind_addr = discovery_bind_addr(listen_ip, discovery_port);
     let socket = match tokio::net::UdpSocket::bind(bind_addr).await {

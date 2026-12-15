@@ -752,7 +752,7 @@ async fn api_status(
         });
     }
 
-    let host_name = sysinfo::System::host_name().unwrap_or_else(|| "OxideSwarm Host".to_string());
+    let host_name = sysinfo::System::host_name().unwrap_or_else(|_| "OxideSwarm Host".to_string());
     let master = MasterUiInfo {
         host: format!("OxideSwarm ({})", host_name),
         role: "MASTER".to_string(),
@@ -1465,7 +1465,7 @@ pub async fn api_discovery_probe(
         })
         .unwrap_or_default();
 
-    let hostname = sysinfo::System::host_name().unwrap_or_else(|| "OxideMaster".to_string());
+    let hostname = sysinfo::System::host_name().unwrap_or_else(|_| "OxideMaster".to_string());
     let worker_count = state.registry.list_workers().await.len();
 
     let mut beacon = rusty_grid_core::discovery::MasterBeacon::new(

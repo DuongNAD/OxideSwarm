@@ -774,7 +774,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             inbox_max_files,
         } => {
             let host_os = std::env::consts::OS.to_string();
-            let hostname = sysinfo::System::host_name().unwrap_or_else(|| "device".to_string());
+            let hostname = sysinfo::System::host_name().unwrap_or_else(|_| "device".to_string());
             let node_id = id.unwrap_or_else(|| format!("node-{}-{}", host_os, hostname));
             let plat = platform.unwrap_or(host_os);
 
