@@ -4,9 +4,11 @@
 //! cryptographic integrity verification (SHA-256), and serialization helpers.
 
 use ring::digest::{digest, SHA256};
+use ring::hmac;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
@@ -112,9 +114,37 @@ pub fn compute_sha256(bytes: &[u8]) -> String {
     d.as_ref().iter().map(|b| format!("{:02x}", b)).collect()
 }
 
+fn decode_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_sha256_hex(hex: &str) -> Option<[u8; 32]> {
+    let raw = hex.as_bytes();
+    if raw.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (slot, pair) in out.iter_mut().zip(raw.chunks_exact(2)) {
+        let hi = decode_hex_nibble(pair[0])?;
+        let lo = decode_hex_nibble(pair[1])?;
+        *slot = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
 pub fn verify_sha256(bytes: &[u8], expected_hex: &str) -> bool {
-    let actual = compute_sha256(bytes);
-    actual.eq_ignore_ascii_case(expected_hex)
+    let Some(expected) = decode_sha256_hex(expected_hex) else {
+        return false;
+    };
+    let actual = digest(&SHA256, bytes);
+    let key = hmac::Key::new(hmac::HMAC_SHA256, b"oxs1-sha256-compare");
+    let expected_tag = hmac::sign(&key, &expected);
+    hmac::verify(&key, actual.as_ref(), expected_tag.as_ref()).is_ok()
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -133,7 +163,10 @@ pub struct NodeDescriptor {
 }
 
 /// Canonical wire envelope for all communication in the OxideSwarm Agent Mesh.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// Implements [`fmt::Debug`] manually so `NodeRegistration::token` is redacted as `"<redacted>"`
+/// and never written to debug logs or panic messages.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum AgentMeshEnvelope {
     #[serde(alias = "node_registration", alias = "register")]
@@ -362,6 +395,263 @@ pub enum AgentMeshEnvelope {
         #[serde(default = "current_time_ms")]
         timestamp: u64,
     },
+}
+
+impl fmt::Debug for AgentMeshEnvelope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NodeRegistration {
+                version,
+                correlation_id,
+                from,
+                to,
+                platform,
+                hostname,
+                capabilities,
+                token,
+                timestamp,
+            } => f
+                .debug_struct("NodeRegistration")
+                .field("version", version)
+                .field("correlation_id", correlation_id)
+                .field("from", from)
+                .field("to", to)
+                .field("platform", platform)
+                .field("hostname", hostname)
+                .field("capabilities", capabilities)
+                .field("token", &token.as_ref().map(|_| "<redacted>"))
+                .field("timestamp", timestamp)
+                .finish(),
+            Self::NodeRegistrationAck {
+                version,
+                correlation_id,
+                from,
+                to,
+                status,
+                assigned_node_id,
+                heartbeat_interval_ms,
+                cluster_id,
+                message,
+                timestamp,
+            } => f
+                .debug_struct("NodeRegistrationAck")
+                .field("version", version)
+                .field("correlation_id", correlation_id)
+                .field("from", from)
+                .field("to", to)
+                .field("status", status)
+                .field("assigned_node_id", assigned_node_id)
+                .field("heartbeat_interval_ms", heartbeat_interval_ms)
+                .field("cluster_id", cluster_id)
+                .field("message", message)
+                .field("timestamp", timestamp)
+                .finish(),
+            Self::NodeList {
+                version,
+                correlation_id,
+                from,
+                to,
+                filter_platform,
+                timestamp,
+            } => f
+                .debug_struct("NodeList")
+                .field("version", version)
+                .field("correlation_id", correlation_id)
+                .field("from", from)
+                .field("to", to)
+                .field("filter_platform", filter_platform)
+                .field("timestamp", timestamp)
+                .finish(),
+            Self::NodeListResponse {
+                version,
+                correlation_id,
+                from,
+                to,
+                nodes,
+                timestamp,
+            } => f
+                .debug_struct("NodeListResponse")
+                .field("version", version)
+                .field("correlation_id", correlation_id)
+                .field("from", from)
+                .field("to", to)
+                .field("nodes", nodes)
+                .field("timestamp", timestamp)
+                .finish(),
+            Self::Heartbeat {
+                version,
+                correlation_id,
+                from,
+                to,
+                cpu_usage_pct,
+                memory_free_mb,
+                active_commands,
+                timestamp,
+            } => f
+                .debug_struct("Heartbeat")
+                .field("version", version)
+                .field("correlation_id", correlation_id)
+                .field("from", from)
+                .field("to", to)
+                .field("cpu_usage_pct", cpu_usage_pct)
+                .field("memory_free_mb", memory_free_mb)
+                .field("active_commands", active_commands)
+                .field("timestamp", timestamp)
+                .finish(),
+            Self::HeartbeatAck {
+                version,
+                correlation_id,
+                from,
+                to,
+                timestamp,
+            } => f
+                .debug_struct("HeartbeatAck")
+                .field("version", version)
+                .field("correlation_id", correlation_id)
+                .field("from", from)
+                .field("to", to)
+                .field("timestamp", timestamp)
+                .finish(),
+            Self::CommandRequest {
+                version,
+                correlation_id,
+                from,
+                to,
+                command,
+                args,
+                payload,
+                timeout_ms,
+                require_ack,
+                timestamp,
+            } => f
+                .debug_struct("CommandRequest")
+                .field("version", version)
+                .field("correlation_id", correlation_id)
+                .field("from", from)
+                .field("to", to)
+                .field("command", command)
+                .field("args", args)
+                .field("payload", payload)
+                .field("timeout_ms", timeout_ms)
+                .field("require_ack", require_ack)
+                .field("timestamp", timestamp)
+                .finish(),
+            Self::CommandResponse {
+                version,
+                correlation_id,
+                from,
+                to,
+                command,
+                status,
+                exit_code,
+                stdout,
+                stderr,
+                execution_duration_ms,
+                payload,
+                error,
+                timestamp,
+            } => f
+                .debug_struct("CommandResponse")
+                .field("version", version)
+                .field("correlation_id", correlation_id)
+                .field("from", from)
+                .field("to", to)
+                .field("command", command)
+                .field("status", status)
+                .field("exit_code", exit_code)
+                .field("stdout", stdout)
+                .field("stderr", stderr)
+                .field("execution_duration_ms", execution_duration_ms)
+                .field("payload", payload)
+                .field("error", error)
+                .field("timestamp", timestamp)
+                .finish(),
+            Self::DataPayload {
+                version,
+                correlation_id,
+                from,
+                to,
+                payload_type,
+                sequence_number,
+                total_chunks,
+                chunk_size_bytes,
+                data,
+                checksum_sha256,
+                payload,
+                metadata,
+                timestamp,
+            } => f
+                .debug_struct("DataPayload")
+                .field("version", version)
+                .field("correlation_id", correlation_id)
+                .field("from", from)
+                .field("to", to)
+                .field("payload_type", payload_type)
+                .field("sequence_number", sequence_number)
+                .field("total_chunks", total_chunks)
+                .field("chunk_size_bytes", chunk_size_bytes)
+                .field("data", data)
+                .field("checksum_sha256", checksum_sha256)
+                .field("payload", payload)
+                .field("metadata", metadata)
+                .field("timestamp", timestamp)
+                .finish(),
+            Self::DeliveryAck {
+                version,
+                correlation_id,
+                from,
+                to,
+                status,
+                timestamp,
+            } => f
+                .debug_struct("DeliveryAck")
+                .field("version", version)
+                .field("correlation_id", correlation_id)
+                .field("from", from)
+                .field("to", to)
+                .field("status", status)
+                .field("timestamp", timestamp)
+                .finish(),
+            Self::DeliveryNack {
+                version,
+                correlation_id,
+                from,
+                to,
+                error_code,
+                reason,
+                timestamp,
+            } => f
+                .debug_struct("DeliveryNack")
+                .field("version", version)
+                .field("correlation_id", correlation_id)
+                .field("from", from)
+                .field("to", to)
+                .field("error_code", error_code)
+                .field("reason", reason)
+                .field("timestamp", timestamp)
+                .finish(),
+            Self::Broadcast {
+                version,
+                correlation_id,
+                from,
+                to,
+                topic,
+                event,
+                data,
+                timestamp,
+            } => f
+                .debug_struct("Broadcast")
+                .field("version", version)
+                .field("correlation_id", correlation_id)
+                .field("from", from)
+                .field("to", to)
+                .field("topic", topic)
+                .field("event", event)
+                .field("data", data)
+                .field("timestamp", timestamp)
+                .finish(),
+        }
+    }
 }
 
 impl AgentMeshEnvelope {
@@ -1008,5 +1298,89 @@ mod tests {
                 "node_id {bad_id:?} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn node_registration_debug_redacts_token_and_preserves_none() {
+        let secret = "mesh-shared-secret-do-not-log-9f8e7d";
+        let with_token = AgentMeshEnvelope::NodeRegistration {
+            version: "1.0".into(),
+            correlation_id: "corr-1".into(),
+            from: "node-win".into(),
+            to: "hub".into(),
+            platform: "windows".into(),
+            hostname: "workstation".into(),
+            capabilities: serde_json::json!({"gpu": true}),
+            token: Some(secret.into()),
+            timestamp: 42,
+        };
+        let dbg_compact = format!("{with_token:?}");
+        let dbg_pretty = format!("{with_token:#?}");
+        assert!(
+            !dbg_compact.contains(secret),
+            "compact Debug must never leak registration token: {dbg_compact}"
+        );
+        assert!(
+            !dbg_pretty.contains(secret),
+            "pretty Debug must never leak registration token: {dbg_pretty}"
+        );
+        assert!(
+            dbg_compact.contains("<redacted>"),
+            "compact Debug must mark present token as <redacted>: {dbg_compact}"
+        );
+        assert!(dbg_compact.contains("node-win"));
+
+        let without_token = AgentMeshEnvelope::NodeRegistration {
+            version: "1.0".into(),
+            correlation_id: "corr-2".into(),
+            from: "node-mac".into(),
+            to: "hub".into(),
+            platform: "macos".into(),
+            hostname: "mbp".into(),
+            capabilities: Value::Null,
+            token: None,
+            timestamp: 43,
+        };
+        let dbg_none = format!("{without_token:?}");
+        assert!(
+            dbg_none.contains("token: None"),
+            "Debug must preserve None when token is absent: {dbg_none}"
+        );
+        assert!(
+            !dbg_none.contains("<redacted>"),
+            "Debug must not report <redacted> when token is None: {dbg_none}"
+        );
+    }
+
+    #[test]
+    fn verify_sha256_accepts_mixed_case_and_rejects_malformed_hex() {
+        let payload = b"constant-time-sha256-check";
+        let hex_lower = compute_sha256(payload);
+        let hex_mixed: String = hex_lower
+            .chars()
+            .enumerate()
+            .map(|(i, c)| {
+                if i % 2 == 0 {
+                    c.to_ascii_uppercase()
+                } else {
+                    c
+                }
+            })
+            .collect();
+        assert!(verify_sha256(payload, &hex_lower));
+        assert!(verify_sha256(payload, &hex_mixed));
+
+        // Flip every byte position to make sure constant-time compare checks all 32 bytes.
+        let mut flipped = hex_lower.as_bytes().to_vec();
+        flipped[63] = if flipped[63] == b'0' { b'1' } else { b'0' };
+        assert!(!verify_sha256(
+            payload,
+            std::str::from_utf8(&flipped).unwrap()
+        ));
+
+        // Odd-length, non-ASCII, and embedded non-hex characters must all return false.
+        assert!(!verify_sha256(payload, &format!("{}é", &hex_lower[..62])));
+        assert!(!verify_sha256(payload, &format!("{}g", &hex_lower[..63])));
+        assert!(!verify_sha256(payload, &format!("{}G", &hex_lower[..63])));
     }
 }
