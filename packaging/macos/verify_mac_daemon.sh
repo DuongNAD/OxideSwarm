@@ -58,7 +58,12 @@ EOF
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --plist)
-            CUSTOM_PLIST="${2:-}"
+            if [[ $# -lt 2 || -z "${2:-}" ]]; then
+                echo -e "${RED}[ERROR]${NC} --plist requires a path argument" >&2
+                show_help
+                exit 1
+            fi
+            CUSTOM_PLIST="$2"
             shift 2
             ;;
         --dry-run|--lint-only|--non-root)
@@ -119,10 +124,15 @@ fi
 info "Target Plist       : ${BOLD}${TARGET_PLIST:-<Not Found>}${NC}"
 info "Verification Mode  : ${BOLD}${MODE}${NC}"
 
-# Test 1: File Existence & Non-Empty
+# Test 1: File Existence & Non-Empty (and not a symlink)
 TOTAL_CHECKS=$((TOTAL_CHECKS + 1))
 echo -n "[CHECK 1] Plist file existence and readability... "
-if [[ -n "$TARGET_PLIST" && -f "$TARGET_PLIST" ]]; then
+if [[ -n "$TARGET_PLIST" && -L "$TARGET_PLIST" ]]; then
+    fail "Refusing symlinked plist path: ${TARGET_PLIST}"
+    FAILED_COUNT=$((FAILED_COUNT + 1))
+    echo -e "\n${BOLD}${RED}Cannot proceed with structural tests on a symlinked plist.${NC}\n"
+    exit 1
+elif [[ -n "$TARGET_PLIST" && -f "$TARGET_PLIST" ]]; then
     if [[ -s "$TARGET_PLIST" ]]; then
         pass "Found file at ${TARGET_PLIST}"
     else
@@ -175,11 +185,12 @@ if [[ "$ARGS_TYPE" == "array" ]]; then
     if [[ "$ARGS_COUNT" -ge 2 ]]; then
         ARGS_JSON=$(plutil -extract ProgramArguments json -o - "$TARGET_PLIST" 2>/dev/null || echo "[]")
         
-        # Verify first argument ends with rusty-grid or oxideswarm
-        EXEC_ARG=$(echo "$ARGS_JSON" | python3 -c 'import sys, json; data=json.load(sys.stdin); print(data[0] if len(data) > 0 else "")' 2>/dev/null || echo "")
-        SUB_ARG=$(echo "$ARGS_JSON" | python3 -c 'import sys, json; data=json.load(sys.stdin); print(data[1] if len(data) > 1 else "")' 2>/dev/null || echo "")
+        # Verify first argument is an absolute path to rusty-grid or oxideswarm
+        EXEC_ARG=$(echo "$ARGS_JSON" | python3 -c 'import sys, json; data=json.load(sys.stdin); print(data[0] if len(data) > 0 else "")' 2>/dev/null | tr -d '\r' || echo "")
+        SUB_ARG=$(echo "$ARGS_JSON" | python3 -c 'import sys, json; data=json.load(sys.stdin); print(data[1] if len(data) > 1 else "")' 2>/dev/null | tr -d '\r' || echo "")
 
-        if [[ "$EXEC_ARG" == *"rusty-grid"* || "$EXEC_ARG" == *"oxideswarm"* ]] && [[ "$SUB_ARG" == "worker" ]]; then
+        EXEC_BASE="${EXEC_ARG##*/}"
+        if [[ "$EXEC_ARG" == /* ]] && [[ "$EXEC_BASE" == "rusty-grid" || "$EXEC_BASE" == "oxideswarm" ]] && [[ "$SUB_ARG" == "worker" ]]; then
             pass "Executable: ${EXEC_ARG} | Subcommand: ${SUB_ARG} (Count: ${ARGS_COUNT} items)"
             if [[ "$VERBOSE" == true ]]; then
                 info "         Full Arguments: ${ARGS_JSON}"
@@ -239,7 +250,7 @@ echo -n "[CHECK 7] Validating key 'ThrottleInterval'... "
 THROTTLE_TYPE=$(plutil -type ThrottleInterval "$TARGET_PLIST" 2>/dev/null || echo "missing")
 if [[ "$THROTTLE_TYPE" == "integer" ]]; then
     THROTTLE_VAL=$(plutil -extract ThrottleInterval raw -o - "$TARGET_PLIST" 2>/dev/null || echo "")
-    if [[ "$THROTTLE_VAL" -ge 1 ]]; then
+    if [[ "$THROTTLE_VAL" =~ ^[0-9]+$ ]] && [[ "$THROTTLE_VAL" -ge 1 ]]; then
         pass "ThrottleInterval = ${THROTTLE_VAL}s (crash storm protection active)"
     else
         fail "ThrottleInterval must be >= 1 second, found: ${THROTTLE_VAL}"
@@ -270,7 +281,7 @@ echo -n "[CHECK 9] Validating ResourceLimits (SoftResourceLimits / HardResourceL
 SOFT_LIMIT=$(plutil -extract SoftResourceLimits.NumberOfFiles raw -o - "$TARGET_PLIST" 2>/dev/null || echo "0")
 HARD_LIMIT=$(plutil -extract HardResourceLimits.NumberOfFiles raw -o - "$TARGET_PLIST" 2>/dev/null || echo "0")
 
-if [[ "$SOFT_LIMIT" -ge 65536 || "$HARD_LIMIT" -ge 65536 ]]; then
+if [[ "$SOFT_LIMIT" =~ ^[0-9]+$ && "$SOFT_LIMIT" -ge 65536 ]] || [[ "$HARD_LIMIT" =~ ^[0-9]+$ && "$HARD_LIMIT" -ge 65536 ]]; then
     pass "NumberOfFiles limits configured (Soft: ${SOFT_LIMIT}, Hard: ${HARD_LIMIT})"
 else
     warn "Resource limits for NumberOfFiles are lower than 65536 (Soft: ${SOFT_LIMIT}, Hard: ${HARD_LIMIT})"
@@ -295,8 +306,8 @@ echo -n "[CHECK 10b] Validating service account (UserName, not root)... "
 USER_TYPE=$(plutil -type UserName "$TARGET_PLIST" 2>/dev/null || echo "missing")
 if [[ "$USER_TYPE" == "string" ]]; then
     USER_VAL=$(plutil -extract UserName raw -o - "$TARGET_PLIST" 2>/dev/null || echo "")
-    if [[ "$USER_VAL" == "root" ]]; then
-        fail "UserName = root: every task the master dispatches runs as root and controls this Mac."
+    if [[ -z "$USER_VAL" || "$USER_VAL" == "root" || "$USER_VAL" == "0" ]]; then
+        fail "UserName = '${USER_VAL:-<empty>}': every task the master dispatches would run as root and control this Mac."
         FAILED_COUNT=$((FAILED_COUNT + 1))
     elif [[ "$USER_VAL" == "REPLACE_WITH_SERVICE_ACCOUNT" ]]; then
         if [[ "$TARGET_PLIST" == "/Library/LaunchDaemons/"* ]]; then
@@ -305,6 +316,9 @@ if [[ "$USER_TYPE" == "string" ]]; then
         else
             pass "UserName is the template placeholder (install_mac_daemon.sh fills in the real account)"
         fi
+    elif ! [[ "$USER_VAL" =~ ^[A-Za-z_][A-Za-z0-9._-]*$ ]]; then
+        fail "UserName '${USER_VAL}' is not a valid POSIX account name."
+        FAILED_COUNT=$((FAILED_COUNT + 1))
     else
         pass "UserName = '${USER_VAL}' (unprivileged service account)"
     fi
