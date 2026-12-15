@@ -279,6 +279,29 @@ pub fn query_dxgi_memory_with<E>(
     dxgi_local_memory_to_snapshot(info, unified_memory)
 }
 
+/// Converts a Metal `MTLDevice` memory reading (`recommendedMaxWorkingSetSize` and
+/// `currentAllocatedSize`) into a [`GpuMemorySnapshot`].
+///
+/// Returns `None` when `working_set_bytes` is below 1 MiB. Floors `working_set_bytes` to MiB and
+/// rounds `current_allocated_bytes` up to MiB (matching [`dxgi_local_memory_to_snapshot`]) so
+/// [`usable_gpu_memory_mb`] never overstates available GPU memory by a partial megabyte.
+pub fn metal_memory_to_snapshot(
+    working_set_bytes: u64,
+    current_allocated_bytes: u64,
+    unified_memory: bool,
+) -> Option<GpuMemorySnapshot> {
+    const MIB: u64 = 1024 * 1024;
+    let working_set_mb = working_set_bytes / MIB;
+    if working_set_mb == 0 {
+        return None;
+    }
+    Some(GpuMemorySnapshot {
+        working_set_mb,
+        current_allocated_mb: current_allocated_bytes.div_ceil(MIB),
+        unified_memory,
+    })
+}
+
 /// Computes live usable GPU memory in MiB from an adapter snapshot and host free RAM.
 ///
 /// For unified-memory GPUs (Apple Silicon Metal), `working_set_mb - current_allocated_mb` is
@@ -394,7 +417,7 @@ pub fn apply_gpu_policy(
                     usable_gpu_memory_mb(mem, None)
                 };
                 if (caps.vram_mb.is_none() || request.allow_probe_vram_override)
-                    && advertised_vram > 0
+                    && mem.working_set_mb > 0
                 {
                     caps.vram_mb = Some(advertised_vram);
                 }
@@ -1068,5 +1091,121 @@ mod tests {
         let d_max = max_bytes.max_supported_dim();
         assert_eq!(d_max, (1u32 << 31) - 1);
         assert!(u128::from(d_max) * u128::from(d_max) * 4 <= u128::from(u64::MAX));
+    }
+
+    #[test]
+    fn apply_gpu_policy_exhausted_discrete_vram_overrides_stale_physical_vram() {
+        let exhausted_dxgi_probe = || {
+            GpuProbeOutcome::Found(GpuProbe {
+                device_name: "NVIDIA GeForce RTX 5060 Ti".to_string(),
+                backend: "Dx12".to_string(),
+                device_type: "DiscreteGpu".to_string(),
+                memory: Some(GpuMemorySnapshot {
+                    working_set_mb: 15_400,
+                    current_allocated_mb: 15_500,
+                    unified_memory: false,
+                }),
+            })
+        };
+
+        // When DXGI reports a valid budget that is fully exhausted (usable == 0), stale physical
+        // nvidia-smi VRAM (16303 MiB) must be replaced with Some(0) rather than advertised as free.
+        let mut auto_vram = caps().with_vram_mb(Some(16_303));
+        let notices = apply_gpu_policy(
+            &mut auto_vram,
+            &GpuRequest {
+                gpu: Some(true),
+                allow_probe_vram_override: true,
+                ..Default::default()
+            },
+            exhausted_dxgi_probe,
+        );
+        assert_eq!(auto_vram.vram_mb, Some(0));
+        assert!(
+            notices[0]
+                .message
+                .contains("usable 0 MiB (budget 15400 MiB, in use 15500 MiB)"),
+            "{}",
+            notices[0].message
+        );
+
+        // When no prior vram_mb was detected, exhausted live DXGI budget still records Some(0).
+        let mut no_prior_vram = caps();
+        apply_gpu_policy(
+            &mut no_prior_vram,
+            &GpuRequest {
+                gpu: Some(true),
+                allow_probe_vram_override: true,
+                ..Default::default()
+            },
+            exhausted_dxgi_probe,
+        );
+        assert_eq!(no_prior_vram.vram_mb, Some(0));
+
+        // Explicit user --vram-mb override is still preserved.
+        let mut explicit_vram = caps().with_vram_mb(Some(12_000));
+        apply_gpu_policy(
+            &mut explicit_vram,
+            &GpuRequest {
+                gpu: Some(true),
+                allow_probe_vram_override: false,
+                ..Default::default()
+            },
+            exhausted_dxgi_probe,
+        );
+        assert_eq!(explicit_vram.vram_mb, Some(12_000));
+
+        // Invalid zero-budget snapshot (working_set_mb == 0) must not clobber fallback physical VRAM.
+        let mut fallback = caps().with_vram_mb(Some(16_303));
+        apply_gpu_policy(
+            &mut fallback,
+            &GpuRequest {
+                gpu: Some(true),
+                allow_probe_vram_override: true,
+                ..Default::default()
+            },
+            || {
+                GpuProbeOutcome::Found(GpuProbe {
+                    device_name: "Unknown GPU".to_string(),
+                    backend: "Vulkan".to_string(),
+                    device_type: "DiscreteGpu".to_string(),
+                    memory: Some(GpuMemorySnapshot {
+                        working_set_mb: 0,
+                        current_allocated_mb: 0,
+                        unified_memory: false,
+                    }),
+                })
+            },
+        );
+        assert_eq!(fallback.vram_mb, Some(16_303));
+    }
+
+    #[test]
+    fn metal_memory_to_snapshot_rounds_conservatively_and_rejects_sub_mib() {
+        const MIB: u64 = 1024 * 1024;
+
+        assert_eq!(metal_memory_to_snapshot(0, 0, true), None);
+        assert_eq!(metal_memory_to_snapshot(MIB - 1, 0, true), None);
+
+        let snap = metal_memory_to_snapshot(21_845 * MIB + 512 * 1024, 1_000 * MIB + 1, true)
+            .expect("valid Metal working set yields snapshot");
+        assert_eq!(
+            snap,
+            GpuMemorySnapshot {
+                working_set_mb: 21_845,
+                current_allocated_mb: 1_001,
+                unified_memory: true,
+            }
+        );
+        assert_eq!(usable_gpu_memory_mb(snap, Some(25_000)), 20_844);
+        assert_eq!(usable_gpu_memory_mb(snap, Some(12_000)), 12_000);
+
+        let exact_zero_alloc = metal_memory_to_snapshot(16_384 * MIB, 0, false).unwrap();
+        assert_eq!(exact_zero_alloc.current_allocated_mb, 0);
+        assert!(!exact_zero_alloc.unified_memory);
+        assert_eq!(usable_gpu_memory_mb(exact_zero_alloc, Some(1_024)), 16_384);
+
+        let saturated = metal_memory_to_snapshot(4_096 * MIB, 4_096 * MIB + 1, true).unwrap();
+        assert_eq!(usable_gpu_memory_mb(saturated, Some(8_192)), 0);
     }
 }

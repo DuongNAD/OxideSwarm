@@ -760,16 +760,9 @@ fn probe_metal_memory(device: &Device) -> Option<GpuMemorySnapshot> {
     let raw_hal = unsafe { device.as_hal::<wgpu::hal::api::Metal>() }?;
     let raw = raw_hal.raw_device();
     let working_set_bytes = raw.recommendedMaxWorkingSetSize();
-    if working_set_bytes == 0 {
-        return None;
-    }
     let allocated_bytes = raw.currentAllocatedSize() as u64;
     let unified_memory = raw.hasUnifiedMemory();
-    Some(GpuMemorySnapshot {
-        working_set_mb: working_set_bytes / (1024 * 1024),
-        current_allocated_mb: allocated_bytes / (1024 * 1024),
-        unified_memory,
-    })
+    crate::gpu::metal_memory_to_snapshot(working_set_bytes, allocated_bytes, unified_memory)
 }
 
 #[cfg(target_os = "windows")]
@@ -830,6 +823,7 @@ fn find_dxgi_adapter3_for_info(
     let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.ok()?;
     let match_pci = info.vendor != 0 && info.device != 0;
     let target_name = info.name.trim();
+    let mut name_fallback = None;
     for index in 0u32.. {
         // SAFETY: `factory` is a valid `IDXGIFactory1`; `EnumAdapters1` returns `Err` when
         // `index` reaches the end of the adapter list (`DXGI_ERROR_NOT_FOUND`).
@@ -844,22 +838,31 @@ fn find_dxgi_adapter3_for_info(
         if (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0 {
             continue;
         }
-        let matched = if match_pci {
-            desc.VendorId == info.vendor && desc.DeviceId == info.device
-        } else {
+        if match_pci && desc.VendorId == info.vendor && desc.DeviceId == info.device {
+            if let Ok(adapter3) = adapter1.cast::<IDXGIAdapter3>() {
+                return Some(adapter3);
+            }
+            continue;
+        }
+        if name_fallback.is_none() && !target_name.is_empty() {
             let nul = desc
                 .Description
                 .iter()
                 .position(|&c| c == 0)
                 .unwrap_or(desc.Description.len());
             let name = String::from_utf16_lossy(&desc.Description[..nul]);
-            name.trim() == target_name
-        };
-        if matched {
-            return adapter1.cast::<IDXGIAdapter3>().ok();
+            if name.trim().eq_ignore_ascii_case(target_name) {
+                if !match_pci {
+                    if let Ok(adapter3) = adapter1.cast::<IDXGIAdapter3>() {
+                        return Some(adapter3);
+                    }
+                } else {
+                    name_fallback = adapter1.cast::<IDXGIAdapter3>().ok();
+                }
+            }
         }
     }
-    None
+    name_fallback
 }
 
 /// Why no engine could be handed out.
