@@ -67,7 +67,7 @@ local runs ([record](benchmarks/sweep/results/2026-11-18-w1-two-machines-lan.jso
 
 The two-step commands above install `v0.4.11` into `~/.local/bin` (macOS/Linux) or `%LOCALAPPDATA%\OxideSwarm\bin` (Windows) with no background service. Both `scripts/install.sh` and `scripts/install.ps1` verify `SHA256SUMS` before unpacking, run `gh attestation verify` when `gh` is logged in (warning and continuing after `SHA256SUMS` otherwise), and accept `--version`, `--dir`, `--gpu`, `--dry-run` (Windows: `-Version`, `-Dir`, `-Gpu`, `-DryRun`), plus `OXIDESWARM_DOWNLOAD_BASE` for mirrors or tests.
 
-**Unsigned binaries:** Release binaries are not code-signed or notarized yet (`ECO-5`). On macOS, binaries fetched via `scripts/install.sh` / `curl` carry no `com.apple.quarantine` flag, while browser downloads need `xattr -dr com.apple.quarantine <DIR>`. On Windows, a browser-downloaded `.zip` carries Mark-of-the-Web (SmartScreen "More info" -> "Run anyway"; run `Unblock-File` before `Expand-Archive`).
+**Unsigned binaries:** Release binaries are not code-signed or notarized yet (`ECO-5`). Binaries fetched via `scripts/install.sh` (macOS/Linux) or `scripts/install.ps1` (Windows) carry no quarantine or Mark-of-the-Web flag; browser downloads need `xattr -dr com.apple.quarantine <DIR>` on macOS or `Unblock-File` before `Expand-Archive` on Windows (otherwise Gatekeeper blocks or SmartScreen prompts "More info" -> "Run anyway").
 
 Manual archive downloads (`SHA256SUMS`, `gh attestation verify`), `-gpu` builds, background-service installers, and building from source (`cargo build --release --bin oxideswarm`, Rust 1.96+): [docs/reference.md#install](docs/reference.md#install).
 
