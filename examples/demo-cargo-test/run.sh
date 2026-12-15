@@ -245,8 +245,8 @@ if [ -n "$MASTER" ]; then
   DOCTOR_ARGS+=(--master "$MASTER")
   SUBMIT_BASE+=(--master "$MASTER")
 fi
-if [ -n "$ISOLATION" ]; then
-  SUBMIT_BASE+=(--require-isolation "$ISOLATION")
+if [ "$ISOLATION" = "fs" ]; then
+  SUBMIT_BASE+=(--require-isolation fs)
 fi
 if [ -n "$REQ_OS" ]; then
   SUBMIT_BASE+=(--require-os "$REQ_OS")
