@@ -7,15 +7,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [0.4.11] - 2026-12-15
 
-A zero-wire-change security-hardening, dependency-advisory, fuzzing, and cross-platform stability release (`PROTOCOL_VERSION_CURRENT = 11`, `PROTOCOL_VERSION_MIN_COMPATIBLE = 10`, `STORE_FORMAT_VERSION = 5`). Mixes freely with `0.4.9` and `0.4.10` in either upgrade order without downtime, and continues serving `0.4.0` through `0.4.8` (`protocol 10`) workers and clients under a master-first rolling upgrade. This is the first release that `v0.4.10` installs can upgrade to directly with signed `oxideswarm update`.
+A zero-wire-change security-hardening, dependency-advisory, fuzzing, and cross-platform stability release (`PROTOCOL_VERSION_CURRENT = 11`, `PROTOCOL_VERSION_MIN_COMPATIBLE = 10`, `STORE_FORMAT_VERSION = 5`, 14 merged pull requests since `v0.4.10`). Mixes freely with `0.4.9` and `0.4.10` in either upgrade order without downtime, and continues serving `0.4.0` through `0.4.8` (`protocol 10`) workers and clients under a master-first rolling upgrade. This is the first release that `v0.4.10` installs can upgrade to directly with signed `oxideswarm update`.
 
 ### What changes for users in 0.4.11
 
 - **Automatic signed remote update from `v0.4.10`:** Existing `v0.4.10` clusters can upgrade in place with `oxideswarm update` (verified against the compiled-in offline Ed25519 release key `pubkey_fp=8e96465eced8`).
 - **Security dependency remediation:** Updated `ecdsa` (`0.17.0 -> 0.17.1`) for `RUSTSEC-2026-0675` across the main and fuzz workspaces.
-- **Stronger path and file-access safety:** Hardened workspace size checks (`crates/cli/src/size_check.rs`) and `agent_mesh` TLS CA, remote backend, and inbox delivery paths against symlinks, Windows reparse points, FIFOs, and oversize files.
+- **Stronger path, auth, and HTTP safety:** Hardened workspace size checks (`crates/cli/src/size_check.rs`) and `agent_mesh` TLS CA, remote backend, inbox delivery, hub `Origin`/`Host`/`Authorization` headers, and CLI secret/payload guards against symlinks, Windows reparse points, FIFOs, and oversize inputs (`#721`, `#722`, `#723`).
 - **Full network fuzz coverage in CI:** Added the six remaining network-facing libFuzzer targets (`E4` / `MA4`, all 13 targets active in CI; 0 crashes across 8-hour ASan night runs).
-- **Tighter tooling and CI reliability:** Hardened `scripts/agent_bridge.py` sender verification, `scripts/release_skew.py`, `scripts/ci_push_runs.py`, Windows E2E process-tree cleanup, and launcher test port allocation.
+- **Tighter tooling, parser, and CI reliability:** Hardened `scripts/agent_bridge.py` sender verification, `scripts/release_skew.py`, `scripts/ci_push_runs.py`, Windows E2E process-tree cleanup, launcher test port allocation, and added 12-module `MA3` parser error-path regression suites (`#704`, `#706`).
 - **Updated user guides, troubleshooting, and release runbook:** Added `docs/guides/troubleshooting.md` (10 most frequent first-run issues with exact fixes), live-tested macOS/Windows `ADOPT-4` guides, fillable `ADOPT-1` study materials, and `v0.4.10+` signing lessons (`#718`, `#728`).
 
 ### Upgrading from 0.4.10
@@ -25,6 +25,7 @@ A zero-wire-change security-hardening, dependency-advisory, fuzzing, and cross-p
 - Building from source requires Rust `1.96` or newer (`Q119`).
 
 ### Added
+- Parser error-path regression tests (`MA3`, `#704`, `#706`): added comprehensive malformed-input, boundary, and symlink-guard regression test suites across 12 modules (`core/task/extension`, `worker/{control,runner/checkpoint}`, `master/web_ui/members`, `cli/{join,pair,plan,shard/junit,update/release}`, and `agent_mesh/{client,delivery,protocol}`).
 - Fuzzing (`E4` / `MA4`): added all six remaining network-facing libFuzzer targets (`discovery_rendezvous`, `agent_mesh_envelope`, `update_manifest_and_sums`, `peer_frames_and_extensions`, `pair_exchange`, `dashboard_json`; 107 seeds, 129 regressions, 25,446,349 combined 30-min `nightly-2026-11-10` ASan executions, 0 crashes), closing both original `fuzz/README.md` open targets (`pair.rs` SPAKE2 and `v3_server_confirm_first_record` `ENROLL`) and wiring all 13 targets into the CI `fuzz` matrix.
 
 ### Changed
