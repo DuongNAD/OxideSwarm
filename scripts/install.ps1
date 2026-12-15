@@ -120,7 +120,7 @@ function Test-AllowedDownloadBase([string]$BaseUrl) {
     if ($uri.Scheme -ceq 'https' -and -not [string]::IsNullOrWhiteSpace($uri.Host)) {
         return $true
     }
-    if ($uri.Scheme -ceq 'http' -and ($uri.Host -in @('127.0.0.1', 'localhost', '::1', '[::1]'))) {
+    if ($uri.Scheme -ceq 'http' -and ($uri.IsLoopback -or ($uri.DnsSafeHost -in @('127.0.0.1', 'localhost', '::1')))) {
         return $true
     }
     return $false
