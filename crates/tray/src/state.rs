@@ -148,17 +148,66 @@ pub fn classify_pause_reason(state: WorkerControlState, reason: Option<&str>) ->
     }
 }
 
-/// Validates that a dashboard URL is a clean `http://` or `https://` target without control chars.
+/// Maximum accepted length for a dashboard URL handed to the OS launcher.
+const MAX_DASHBOARD_URL_BYTES: usize = 2048;
+
+fn parse_valid_port(raw_port: &str) -> bool {
+    !raw_port.is_empty()
+        && raw_port.bytes().all(|b| b.is_ascii_digit())
+        && raw_port.parse::<u16>().is_ok_and(|p| p > 0)
+}
+
+fn is_valid_dashboard_authority(authority: &str) -> bool {
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some((addr_str, after_bracket)) = rest.split_once(']') else {
+            return false;
+        };
+        if addr_str.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        return match after_bracket {
+            "" => true,
+            tail => tail.strip_prefix(':').is_some_and(parse_valid_port),
+        };
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+    {
+        return false;
+    }
+    port.is_none_or(parse_valid_port)
+}
+
+/// Validates that a dashboard URL is a clean, bounded `http://` or `https://` target with a valid
+/// host/port authority and no userinfo (`@`), control chars, whitespace, backslashes, or shell/HTML
+/// quote characters before handing it to the OS URL launcher (`explorer.exe`/`open`/`xdg-open`).
 pub fn validate_dashboard_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_DASHBOARD_URL_BYTES
+        || trimmed.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || matches!(c, '\\' | '"' | '\'' | '<' | '>' | '`')
+        })
+    {
         return None;
     }
     let rest = trimmed
         .strip_prefix("https://")
         .or_else(|| trimmed.strip_prefix("http://"))?;
-    let host = rest.split(&['/', '?', '#'][..]).next().unwrap_or("");
-    if host.is_empty() {
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if !is_valid_dashboard_authority(authority) {
         return None;
     }
     Some(trimmed.to_string())
@@ -696,6 +745,47 @@ mod tests {
         assert_eq!(validate_dashboard_url("javascript:alert(1)"), None);
         assert_eq!(validate_dashboard_url("http://127.0.0.1:8080/a b"), None);
         assert_eq!(validate_dashboard_url("https://"), None);
+    }
+
+    #[test]
+    fn validate_dashboard_url_rejects_userinfo_backslashes_quotes_bad_ports_and_oversize() {
+        // Valid IPv4, hostname, IPv6, query, and release URLs remain accepted.
+        assert_eq!(
+            validate_dashboard_url("http://[::1]:8080/dashboard?tab=workers#top"),
+            Some("http://[::1]:8080/dashboard?tab=workers#top".to_string())
+        );
+        assert_eq!(
+            validate_dashboard_url("https://github.com/DuongNAD/OxideSwarm/releases"),
+            Some("https://github.com/DuongNAD/OxideSwarm/releases".to_string())
+        );
+
+        // Userinfo (@), backslashes, quotes/metachars, empty host, invalid ports, and >2048 B refused.
+        for bad in [
+            "http://127.0.0.1:8080@evil.example/",
+            "https://user:pass@example.org/",
+            "http://127.0.0.1:8080/\\evil\\share",
+            "http://127.0.0.1:8080/\"&calc.exe",
+            "http://127.0.0.1:8080/'test",
+            "http://127.0.0.1:8080/<script>",
+            "http://127.0.0.1:8080/`id`",
+            "http://:8080/",
+            "http://127.0.0.1:0/",
+            "http://127.0.0.1:70000/",
+            "http://127.0.0.1:abc/",
+            "http://127.0.0.1:/",
+            "http://[not-ipv6]:8080/",
+            "http://[::1:8080/",
+            "http://[::1]extra/",
+            "http://bad_host!/",
+        ] {
+            assert_eq!(
+                validate_dashboard_url(bad),
+                None,
+                "must reject malformed/unsafe dashboard URL: {bad:?}"
+            );
+        }
+        let huge = format!("https://example.org/{}", "a".repeat(2050));
+        assert_eq!(validate_dashboard_url(&huge), None);
     }
 
     #[test]
