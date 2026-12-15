@@ -428,7 +428,7 @@ pub(crate) async fn run_straggler_pass(
             .filter(|w| {
                 w.worker_id != cand.primary_worker_id
                     && !cand.view.avoid.contains(&w.worker_id)
-                    && (!requires_gpu || w.capabilities.can_execute_gpu())
+                    && (!requires_gpu || (w.capabilities.can_execute_gpu() && !w.gpu_paused))
                     && (!cand.view.requires_blender || w.capabilities.has_blender)
                     && w.features.contains(cand.view.required_features)
                     && statically_fits_with_vram(req, req_vram, w)
@@ -454,9 +454,8 @@ pub(crate) async fn run_straggler_pass(
                     return false;
                 }
                 if req_vram > 0
-                    && w.capabilities
-                        .vram_mb
-                        .is_some_and(|cap| cap.saturating_sub(load.vram_mb) < req_vram)
+                    && w.usable_vram_mb()
+                        .is_none_or(|cap| cap.saturating_sub(load.vram_mb) < req_vram)
                 {
                     return false;
                 }
@@ -475,10 +474,12 @@ pub(crate) async fn run_straggler_pass(
                 let load_b = loads.get(&b.worker_id).map_or(0, |l| l.tasks);
                 let gpu_spill_a = config.scheduler_config.preserve_gpu_for_gpu_tasks
                     && !requires_gpu
-                    && a.capabilities.can_execute_gpu();
+                    && a.capabilities.can_execute_gpu()
+                    && !a.gpu_paused;
                 let gpu_spill_b = config.scheduler_config.preserve_gpu_for_gpu_tasks
                     && !requires_gpu
-                    && b.capabilities.can_execute_gpu();
+                    && b.capabilities.can_execute_gpu()
+                    && !b.gpu_paused;
                 avg_a
                     .total_cmp(&avg_b)
                     .then_with(|| gpu_spill_a.cmp(&gpu_spill_b))
@@ -2255,6 +2256,211 @@ mod tests {
         match rx_cpu
             .try_recv()
             .expect("CPU worker must receive speculative copy")
+        {
+            MasterMessage::AssignTask { task } => assert_eq!(task.id, task_id),
+            other => panic!("unexpected message: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn straggler_pass_skips_gpu_paused_worker_and_preserves_only_unpaused_gpu() {
+        use crate::speed::{mutate_shared_speed_book, new_shared_speed_book, TaskKey};
+        use rusty_grid_core::task::{Task, TaskRequirements, TaskSpec};
+
+        let registry = WorkerRegistry::new();
+        let queue = TaskQueue::new();
+        let sb = new_shared_speed_book();
+        registry.set_speed_book(Arc::clone(&sb));
+
+        let w_primary = Uuid::new_v4();
+        let w_gpu_paused = Uuid::new_v4();
+        let w_gpu_ok = Uuid::new_v4();
+
+        let (tx_p, _rx_p) = mpsc::channel(8);
+        let reg_p = registry
+            .register_session(
+                w_primary,
+                WorkerCapabilities::new("primary-gpu", 4, 8192, true, false, None),
+                rusty_grid_core::protocol::ProtocolCapabilities::empty(),
+                "127.0.0.1:9620".parse().unwrap(),
+                tx_p,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let (tx_paused, mut rx_paused) = mpsc::channel(8);
+        let reg_paused = registry
+            .register_session(
+                w_gpu_paused,
+                WorkerCapabilities::new("gpu-paused", 4, 8192, true, false, None),
+                rusty_grid_core::protocol::ProtocolCapabilities::empty(),
+                "127.0.0.1:9621".parse().unwrap(),
+                tx_paused,
+                None,
+            )
+            .await
+            .unwrap();
+        registry
+            .record_gpu_pause_holdback(&w_gpu_paused, Some(reg_paused.session_id))
+            .await
+            .expect("gpu pause holdback must register");
+
+        let (tx_ok, mut rx_ok) = mpsc::channel(8);
+        registry
+            .register(
+                w_gpu_ok,
+                WorkerCapabilities::new("gpu-ok", 4, 8192, true, false, None),
+                "127.0.0.1:9622".parse().unwrap(),
+                tx_ok,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let mut task = Task::new(
+            TaskSpec::new_command("echo", vec!["gpu-straggler".into()]),
+            TaskRequirements::new(1, 512, true, 60),
+        );
+        task.tags.push("opt:repeatable".into());
+        let key = TaskKey::for_task(&task);
+        mutate_shared_speed_book(&sb, |book| {
+            // Make w_gpu_paused faster so only the gpu_paused guard can prevent dispatch to it.
+            book.record_sample(w_gpu_paused, key, 5, 60);
+            book.record_sample(w_gpu_ok, key, 10, 60);
+        });
+
+        let task_id = queue.submit(task).await.unwrap();
+        queue
+            .schedule_tasks_batch_in_sessions(&[(task_id, w_primary, reg_p.session_id)])
+            .await;
+        queue
+            .mark_running_from(w_primary, Some(reg_p.session_id), &task_id)
+            .await
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let cfg = ReaperConfig::default()
+            .with_straggler_min_elapsed(Duration::from_millis(20))
+            .with_straggler_multiplier(1.5);
+        run_straggler_pass(&registry, &queue, &cfg).await;
+
+        assert!(
+            rx_paused.try_recv().is_err(),
+            "gpu_paused worker must not receive speculative GPU straggler copy"
+        );
+        match rx_ok
+            .try_recv()
+            .expect("unpaused GPU worker must receive speculative GPU copy")
+        {
+            MasterMessage::AssignTask { task } => assert_eq!(task.id, task_id),
+            other => panic!("unexpected message: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn straggler_pass_enforces_usable_vram_for_unified_memory_workers() {
+        use crate::speed::{mutate_shared_speed_book, new_shared_speed_book, TaskKey};
+        use rusty_grid_core::placement::OPT_UNIFIED_VRAM_TAG;
+        use rusty_grid_core::task::{Task, TaskRequirements, TaskSpec};
+
+        let registry = WorkerRegistry::new();
+        let queue = TaskQueue::new();
+        let sb = new_shared_speed_book();
+        registry.set_speed_book(Arc::clone(&sb));
+
+        let w_primary = Uuid::new_v4();
+        let w_unified_tight = Uuid::new_v4();
+        let w_discrete_ok = Uuid::new_v4();
+
+        let mut caps_p = WorkerCapabilities::new("primary-vram", 4, 32_768, true, false, None);
+        caps_p.vram_mb = Some(16_384);
+        let (tx_p, _rx_p) = mpsc::channel(8);
+        let reg_p = registry
+            .register_session(
+                w_primary,
+                caps_p,
+                rusty_grid_core::protocol::ProtocolCapabilities::empty(),
+                "127.0.0.1:9630".parse().unwrap(),
+                tx_p,
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Unified-memory worker with 24 GiB static VRAM but only 4 GiB live available RAM ->
+        // usable_vram_mb() == Some(4096) < 8192 required VRAM.
+        let mut caps_unified =
+            WorkerCapabilities::new("unified-tight", 4, 32_768, true, false, None);
+        caps_unified.vram_mb = Some(24_576);
+        caps_unified.tags.push(OPT_UNIFIED_VRAM_TAG.into());
+        let (tx_u, mut rx_u) = mpsc::channel(8);
+        let reg_u = registry
+            .register_session(
+                w_unified_tight,
+                caps_unified,
+                rusty_grid_core::protocol::ProtocolCapabilities::empty(),
+                "127.0.0.1:9631".parse().unwrap(),
+                tx_u,
+                None,
+            )
+            .await
+            .unwrap();
+        registry
+            .record_heartbeat(&w_unified_tight, 0, 1, 5.0, 4_096, Some(reg_u.session_id))
+            .await
+            .unwrap();
+
+        let mut caps_d = WorkerCapabilities::new("discrete-ok", 4, 32_768, true, false, None);
+        caps_d.vram_mb = Some(16_384);
+        let (tx_d, mut rx_d) = mpsc::channel(8);
+        registry
+            .register(
+                w_discrete_ok,
+                caps_d,
+                "127.0.0.1:9632".parse().unwrap(),
+                tx_d,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let mut req = TaskRequirements::new(1, 512, true, 60);
+        req.vram_mb = Some(8_192);
+        let mut task = Task::new(
+            TaskSpec::new_command("echo", vec!["vram-straggler".into()]),
+            req,
+        );
+        task.tags.push("opt:repeatable".into());
+        let key = TaskKey::for_task(&task);
+        mutate_shared_speed_book(&sb, |book| {
+            // Make unified-tight faster so only usable_vram_mb() can skip it.
+            book.record_sample(w_unified_tight, key, 5, 60);
+            book.record_sample(w_discrete_ok, key, 10, 60);
+        });
+
+        let task_id = queue.submit(task).await.unwrap();
+        queue
+            .schedule_tasks_batch_in_sessions(&[(task_id, w_primary, reg_p.session_id)])
+            .await;
+        queue
+            .mark_running_from(w_primary, Some(reg_p.session_id), &task_id)
+            .await
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let cfg = ReaperConfig::default()
+            .with_straggler_min_elapsed(Duration::from_millis(20))
+            .with_straggler_multiplier(1.5);
+        run_straggler_pass(&registry, &queue, &cfg).await;
+
+        assert!(
+            rx_u.try_recv().is_err(),
+            "unified-memory worker with usable_vram_mb < req_vram must be skipped"
+        );
+        match rx_d
+            .try_recv()
+            .expect("discrete GPU worker with sufficient usable VRAM must receive speculative copy")
         {
             MasterMessage::AssignTask { task } => assert_eq!(task.id, task_id),
             other => panic!("unexpected message: {other:?}"),
