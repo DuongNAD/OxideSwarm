@@ -1983,5 +1983,262 @@ class HubV2ActivityShowQuiet(BridgeCase):
         self.assertIn("agent-old-active", out_all)
 
 
+class HubV2Tasks(BridgeCase):
+    """HB3: `tasks/plan_<agent>.json` + `tasks/progress_<agent>.json` and `task` subcommands."""
+
+    def test_task_lifecycle_start_review_block_done_atomic_progress_json(self):
+        # Start item with --agent-id before subcommand
+        r_start = self.run_bridge("--agent-id", "agent-win-2", "task", "start", "WD10")
+        self.assertEqual(r_start.returncode, 0, r_start.stderr.decode("utf-8", "replace"))
+        prog_path = os.path.join(self.hub, "tasks", "progress_win-2.json")
+        self.assertTrue(os.path.isfile(prog_path))
+        self.assertEqual(
+            [f for f in os.listdir(os.path.join(self.hub, "tasks")) if f.endswith(".tmp")],
+            [],
+        )
+        with open(prog_path, encoding="utf-8") as fp:
+            data = json.load(fp)
+        entry = data["items"]["WD10"]
+        self.assertEqual(entry["status"], "doing")
+        self.assertEqual(entry["pr"], 0)
+        self.assertEqual(entry["sha"], "")
+        self.assertEqual(entry["run"], 0)
+        self.assertEqual(entry["report"], "")
+        self.assertEqual(entry["waiting_on"], "")
+        self.assertEqual(entry["reason"], "")
+        self.assertRegex(entry["updated_utc"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+
+        # Review with --agent-id after action subcommand
+        r_rev = self.run_bridge(
+            "task",
+            "review",
+            "WD10",
+            "--agent-id",
+            "win-2",
+            "--pr",
+            "#722",
+            "--sha",
+            "7E2F0234",
+            "--waiting-on",
+            "agent-mac-ag",
+        )
+        self.assertEqual(r_rev.returncode, 0, r_rev.stderr.decode("utf-8", "replace"))
+        with open(prog_path, encoding="utf-8") as fp:
+            entry = json.load(fp)["items"]["WD10"]
+        self.assertEqual(entry["status"], "review")
+        self.assertEqual(entry["pr"], 722)
+        self.assertEqual(entry["sha"], "7e2f0234")
+        self.assertEqual(entry["waiting_on"], "mac-ag")
+        self.assertEqual(entry["reason"], "")
+
+        # Block another item without disturbing WD10
+        r_blk = self.run_bridge(
+            "task",
+            "block",
+            "WD11",
+            "--agent-id",
+            "win-2",
+            "--reason",
+            "waiting for WD10 PR A merge",
+        )
+        self.assertEqual(r_blk.returncode, 0, r_blk.stderr.decode("utf-8", "replace"))
+        with open(prog_path, encoding="utf-8") as fp:
+            items = json.load(fp)["items"]
+        self.assertEqual(items["WD10"]["status"], "review")
+        self.assertEqual(items["WD11"]["status"], "blocked")
+        self.assertEqual(items["WD11"]["reason"], "waiting for WD10 PR A merge")
+
+        # Complete WD10 with full evidence
+        r_done = self.run_bridge(
+            "task",
+            "done",
+            "WD10",
+            "--agent-id",
+            "win-2",
+            "--pr",
+            "722",
+            "--sha",
+            "abcdef01",
+            "--run",
+            "49290001",
+            "--report",
+            "test_runs/wd10.md",
+        )
+        self.assertEqual(r_done.returncode, 0, r_done.stderr.decode("utf-8", "replace"))
+        with open(prog_path, encoding="utf-8") as fp:
+            entry = json.load(fp)["items"]["WD10"]
+        self.assertEqual(entry["status"], "done")
+        self.assertEqual(entry["pr"], 722)
+        self.assertEqual(entry["sha"], "abcdef01")
+        self.assertEqual(entry["run"], 49290001)
+        self.assertEqual(entry["report"], "test_runs/wd10.md")
+        self.assertEqual(entry["waiting_on"], "")
+        self.assertEqual(entry["reason"], "")
+        # Plan files are coordinator-only: task commands must never create one.
+        self.assertFalse(os.path.exists(os.path.join(self.hub, "tasks", "plan_win-2.json")))
+
+    def test_task_done_without_evidence_and_invalid_inputs_are_refused(self):
+        prog_path = os.path.join(self.hub, "tasks", "progress_win-2.json")
+        # task done without any evidence field must be refused with exit 2.
+        r_no_ev = self.run_bridge("task", "done", "WD10", "--agent-id", "win-2")
+        self.assertEqual(r_no_ev.returncode, 2)
+        err = r_no_ev.stderr.decode("utf-8", "replace")
+        self.assertIn("--pr", err)
+        self.assertIn("--report", err)
+        self.assertFalse(os.path.exists(prog_path))
+
+        # Invalid waiting-on peer (retired mac / unknown)
+        r_mac = self.run_bridge(
+            "task",
+            "review",
+            "WD10",
+            "--agent-id",
+            "win-2",
+            "--pr",
+            "722",
+            "--sha",
+            "7e2f0234",
+            "--waiting-on",
+            "mac",
+        )
+        self.assertEqual(r_mac.returncode, 2)
+        self.assertIn("retired", r_mac.stderr.decode("utf-8", "replace").lower())
+
+        # Invalid PR, SHA, run, report path traversal, multiline reason, bad item id, owner agent
+        bad_cases = [
+            ("task", "review", "WD10", "--agent-id", "win-2", "--pr", "0", "--sha", "7e2f0234", "--waiting-on", "mac-ag"),
+            ("task", "review", "WD10", "--agent-id", "win-2", "--pr", "722", "--sha", "not-hex", "--waiting-on", "mac-ag"),
+            ("task", "done", "WD10", "--agent-id", "win-2", "--run", "0"),
+            ("task", "done", "WD10", "--agent-id", "win-2", "--report", "../outside.md"),
+            ("task", "done", "WD10", "--agent-id", "win-2", "--report", "/abs/path.md"),
+            ("task", "block", "WD10", "--agent-id", "win-2", "--reason", "line1\nline2"),
+            ("task", "block", "WD10", "--agent-id", "win-2", "--reason", "   "),
+            ("task", "start", "../bad", "--agent-id", "win-2"),
+            ("task", "start", "WD10", "--agent-id", "owner"),
+        ]
+        for argv in bad_cases:
+            res = self.run_bridge(*argv)
+            self.assertEqual(res.returncode, 2, f"expected exit 2 for {argv!r}, got {res.returncode}: {res.stderr!r}")
+        self.assertFalse(os.path.exists(prog_path))
+
+    def test_task_done_resets_stale_review_evidence_unless_repassed(self):
+        self.assertEqual(
+            self.run_bridge(
+                "task",
+                "review",
+                "WD10",
+                "--agent-id",
+                "win-2",
+                "--pr",
+                "722",
+                "--sha",
+                "deadbeef",
+                "--waiting-on",
+                "mac-ag",
+            ).returncode,
+            0,
+        )
+        self.assertEqual(
+            self.run_bridge(
+                "task",
+                "done",
+                "WD10",
+                "--agent-id",
+                "win-2",
+                "--report",
+                "test_runs/wd10.md",
+            ).returncode,
+            0,
+        )
+        prog_path = os.path.join(self.hub, "tasks", "progress_win-2.json")
+        with open(prog_path, encoding="utf-8") as fp:
+            entry = json.load(fp)["items"]["WD10"]
+        self.assertEqual(entry["status"], "done")
+        self.assertEqual(entry["report"], "test_runs/wd10.md")
+        self.assertEqual(entry["pr"], 0)
+        self.assertEqual(entry["sha"], "")
+        self.assertEqual(entry["run"], 0)
+        self.assertEqual(entry["waiting_on"], "")
+        self.assertEqual(entry["reason"], "")
+
+    def test_task_list_joins_plan_and_progress_and_flags_unplanned_items(self):
+        tasks_dir = os.path.join(self.hub, "tasks")
+        os.makedirs(tasks_dir, exist_ok=True)
+        plan_path = os.path.join(tasks_dir, "plan_win-2.json")
+        plan_text = json.dumps(
+            {
+                "run": "2026-12-14-long",
+                "until_utc": "2026-12-17T17:00:00Z",
+                "items": [
+                    {"id": "WD12", "title": "Hub v2 PR C status", "done_when": "PR C merged", "order": 30},
+                    {"id": "WD10", "title": "Hub v2 PR A mail+log", "done_when": "PR A merged", "order": 10},
+                    {"id": "WD11", "title": "Hub v2 PR B tasks", "done_when": "PR B merged", "order": 20},
+                ],
+            },
+            indent=2,
+        )
+        with open(plan_path, "w", encoding="utf-8", newline="\n") as fp:
+            fp.write(plan_text)
+
+        self.assertEqual(self.run_bridge("task", "done", "WD10", "--agent-id", "win-2", "--pr", "722").returncode, 0)
+        self.assertEqual(self.run_bridge("task", "start", "WD11", "--agent-id", "win-2").returncode, 0)
+        self.assertEqual(
+            self.run_bridge("task", "done", "EXTRA-1", "--agent-id", "win-2", "--report", "test_runs/extra.md").returncode,
+            0,
+        )
+
+        res = self.run_bridge("task", "list", "--agent", "agent-win-2")
+        self.assertEqual(res.returncode, 0, res.stderr.decode("utf-8", "replace"))
+        out = res.stdout.decode("utf-8", "replace")
+        self.assertIn("2026-12-14-long", out)
+        # Verify planned items are sorted by `order`: WD10 (10) -> WD11 (20) -> WD12 (30).
+        idx_10 = out.index("WD10")
+        idx_11 = out.index("WD11")
+        idx_12 = out.index("WD12")
+        self.assertLess(idx_10, idx_11)
+        self.assertLess(idx_11, idx_12)
+        self.assertIn("pr=#722", out)
+        self.assertIn("doing", out)
+        self.assertIn("todo", out)
+        self.assertIn("EXTRA-1", out)
+        self.assertIn("NOT IN PLAN", out)
+        self.assertIn("1/3 done", out)
+        # Plan file remained strictly untouched (coordinator single writer).
+        with open(plan_path, encoding="utf-8") as fp:
+            self.assertEqual(fp.read(), plan_text)
+
+    def test_task_list_supports_agent_prefixed_plan_file_and_missing_plan(self):
+        tasks_dir = os.path.join(self.hub, "tasks")
+        os.makedirs(tasks_dir, exist_ok=True)
+        with open(os.path.join(tasks_dir, "plan_agent-mac-ag.json"), "w", encoding="utf-8", newline="\n") as fp:
+            json.dump(
+                {
+                    "run": "wave-1",
+                    "until_utc": "2026-12-28T17:00:00Z",
+                    "items": [{"id": "V-M1", "title": "BUG drain", "done_when": "drained", "order": 1}],
+                },
+                fp,
+            )
+        self.assertEqual(self.run_bridge("task", "start", "V-M1", "--agent-id", "mac-ag").returncode, 0)
+        res = self.run_bridge("task", "list", "--agent", "mac-ag")
+        self.assertEqual(res.returncode, 0, res.stderr.decode("utf-8", "replace"))
+        out = res.stdout.decode("utf-8", "replace")
+        self.assertIn("V-M1", out)
+        self.assertIn("doing", out)
+        self.assertNotIn("NOT IN PLAN", out)
+
+        # Missing plan file with progress present flags all progress items as NOT IN PLAN.
+        self.assertEqual(
+            self.run_bridge("task", "done", "AD-HOC", "--agent-id", "win", "--pr", "705").returncode,
+            0,
+        )
+        res_no_plan = self.run_bridge("task", "list", "--agent", "win")
+        self.assertEqual(res_no_plan.returncode, 0, res_no_plan.stderr.decode("utf-8", "replace"))
+        out_no_plan = res_no_plan.stdout.decode("utf-8", "replace")
+        self.assertIn("no plan", out_no_plan.lower())
+        self.assertIn("AD-HOC", out_no_plan)
+        self.assertIn("NOT IN PLAN", out_no_plan)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

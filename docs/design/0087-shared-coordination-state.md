@@ -125,6 +125,14 @@ Amended at the owner's request (2026-12-14) so coordination state stays compact 
 - **HB2 (short daily logs):** `log --item <ID> [--pr N] --result "<text>" [--evidence <path|run id|URL>]` appends `- HH:MM UTC <agent> | <item> | <PR> | <result> | <evidence>` to `DAILY_<UTC date>.md` and refuses `--result` longer than 300 characters (directing long output to `test_runs/`).
 - **HB6 (quieter `activity --show`):** `activity --show` hides `done` and `stood-down` entries older than 7 days unless `--all` is passed (`activity --state` also accepts `stood-down`).
 
+### D5 Hub v2 — structured single-writer plan and progress files (HB3)
+
+Replaces hand-written per-agent Markdown `TASKS_*.md` tables with two machine-readable single-writer JSON files under `tasks/`:
+
+- `tasks/plan_<agent>.json` (written by the coordinator only; read-only to agents): `{"run": "...", "until_utc": "...", "items": [{"id": "WD10", "title": "...", "done_when": "...", "order": 10}]}`.
+- `tasks/progress_<agent>.json` (written atomically via `atomic_write` by that agent only through `agent_bridge.py task`): `{"items": {"<ID>": {"status": "todo|doing|review|blocked|done", "pr": 0, "sha": "", "run": 0, "report": "", "waiting_on": "", "reason": "", "updated_utc": "..."}}}`.
+- Commands: `task start <ID>`, `task review <ID> --pr N --sha S --waiting-on <agent>` (validating `--waiting-on` against the HB1 allowlist), `task block <ID> --reason "..."`, `task done <ID> [--pr N] [--sha S] [--run R] [--report PATH]` (refused with exit `2` when no evidence flag is provided; resets stale review evidence unless explicitly supplied so HB5 checks only final completion evidence), and `task list [--agent X]` (joins plan sorted by `order` with progress and explicitly flags progress items not present in the plan as `[NOT IN PLAN]`). Readers also accept `plan_agent-<agent>.json` / `progress_agent-<agent>.json` as fallback filenames.
+
 ## Compatibility
 
 Hub only; the grid, its wire format and its files are untouched. An agent on an older checkout keeps
@@ -156,6 +164,7 @@ them (AGENT_RULES.md Rule 2). A claim cannot remove another agent's claim; delet
 | HB1 | Mail routing: valid peer allowlist (refuse retired `mac`), `send --kind`, `watch --kinds`, `inbox --ack-before` (D4) | `scripts/agent_bridge.py`, `tests/test_agent_bridge.py`, `docs/design/0087-shared-coordination-state.md`, `docs/guides/multi-agent-collaboration.md` | Unit tests pass on Windows and macOS; `send` rejects `mac`/unknown ids and `watch --kinds` leaves unmatched mail unread | Implemented (Hub v2 PR A) |
 | HB2 | Short daily log writer `log` with 300-character result cap (D4) | `scripts/agent_bridge.py`, `tests/test_agent_bridge.py`, `docs/design/0087-shared-coordination-state.md`, `docs/guides/multi-agent-collaboration.md` | Unit tests verify exact format, 300-char acceptance, and >300-char refusal | Implemented (Hub v2 PR A) |
 | HB6 | Quieter `activity --show` hiding `done`/`stood-down` older than 7 days unless `--all` (D4) | `scripts/agent_bridge.py`, `tests/test_agent_bridge.py`, `docs/design/0087-shared-coordination-state.md`, `docs/guides/multi-agent-collaboration.md` | Unit tests verify old `done`/`stood-down` entries hide by default and appear with `--all` | Implemented (Hub v2 PR A) |
+| HB3 | Structured single-writer `tasks/plan_<agent>.json` + `tasks/progress_<agent>.json` and `task` subcommands (D5) | `scripts/agent_bridge.py`, `tests/test_agent_bridge.py`, `docs/design/0087-shared-coordination-state.md`, `docs/guides/multi-agent-collaboration.md` | Unit tests verify atomic progress updates, refusal of `task done` without evidence, and `task list` joining plan+progress with unplanned flagging | Implemented (Hub v2 PR B) |
 
 ## Decisions for the owner
 
@@ -180,3 +189,4 @@ them (AGENT_RULES.md Rule 2). A claim cannot remove another agent's claim; delet
   `CHANGELOG.md` and a warning for `scripts/agent_bridge.py`. The race of two machines inside the Drive delay
   is covered by unit tests only. Status Implemented.
 - 2026-12-14: Amended with D4 (Hub v2 PR A: `HB1` mail routing, `HB2` short daily `log`, and `HB6` quieter `activity --show --all`) per owner request for easier coordinator assignment and verification.
+- 2026-12-14: Amended with D5 (Hub v2 PR B: `HB3` structured single-writer `tasks/plan_<agent>.json` and `tasks/progress_<agent>.json` with `task start|review|block|done|list`).
