@@ -49,8 +49,86 @@ pub fn export_rigged_glb_cancellable(
     if mesh.positions.is_empty() || mesh.indices.is_empty() {
         return Err("Cannot export empty skinned mesh".to_string());
     }
+    if !mesh.indices.len().is_multiple_of(3) {
+        return Err(format!(
+            "glTF triangle indices length ({}) must be a multiple of 3",
+            mesh.indices.len()
+        ));
+    }
+    if armature.joints.is_empty() {
+        return Err("Cannot export skinned mesh with empty armature".to_string());
+    }
     if skin_weights.joints.len() != mesh.positions.len() {
         return Err("Skin weights vertex count does not match mesh vertex count".to_string());
+    }
+    if skin_weights.weights.len() != mesh.positions.len() {
+        return Err("Skin weights count does not match mesh vertex count".to_string());
+    }
+    if !mesh.normals.is_empty() && mesh.normals.len() != mesh.positions.len() {
+        return Err(format!(
+            "glTF normals count ({}) must match positions count ({})",
+            mesh.normals.len(),
+            mesh.positions.len()
+        ));
+    }
+    if !mesh.uvs.is_empty() && mesh.uvs.len() != mesh.positions.len() {
+        return Err(format!(
+            "glTF uvs count ({}) must match positions count ({})",
+            mesh.uvs.len(),
+            mesh.positions.len()
+        ));
+    }
+    for (idx, p) in mesh.positions.iter().enumerate() {
+        if !(p[0].is_finite() && p[1].is_finite() && p[2].is_finite()) {
+            return Err(format!(
+                "Cannot export non-finite vertex position at index {idx}"
+            ));
+        }
+    }
+    for (idx, n) in mesh.normals.iter().enumerate() {
+        if !(n[0].is_finite() && n[1].is_finite() && n[2].is_finite()) {
+            return Err(format!(
+                "Cannot export non-finite vertex normal at index {idx}"
+            ));
+        }
+    }
+    for (idx, uv) in mesh.uvs.iter().enumerate() {
+        if !(uv[0].is_finite() && uv[1].is_finite()) {
+            return Err(format!("Cannot export non-finite vertex uv at index {idx}"));
+        }
+    }
+    let pos_count = mesh.positions.len();
+    for &idx in &mesh.indices {
+        if (idx as usize) >= pos_count {
+            return Err(format!(
+                "glTF vertex index {idx} out of range (positions={pos_count})"
+            ));
+        }
+    }
+    let joint_count = armature.joints.len();
+    for (v_idx, js) in skin_weights.joints.iter().enumerate() {
+        for &j in js {
+            if (j as usize) >= joint_count {
+                return Err(format!(
+                    "Skin joint index {j} at vertex {v_idx} out of range (joints={joint_count})"
+                ));
+            }
+        }
+    }
+    for (v_idx, ws) in skin_weights.weights.iter().enumerate() {
+        if !ws.iter().all(|w| w.is_finite()) {
+            return Err(format!(
+                "Cannot export non-finite skin weight at vertex {v_idx}"
+            ));
+        }
+    }
+    if let Some(mat) = material {
+        if !mat.base_color_factor.iter().all(|c| c.is_finite())
+            || !mat.metallic_factor.is_finite()
+            || !mat.roughness_factor.is_finite()
+        {
+            return Err("Cannot export material with non-finite PBR factors".to_string());
+        }
     }
 
     let mut bin_data = Vec::new();
@@ -272,6 +350,41 @@ pub fn export_rigged_glb_cancellable(
         let mut channels = Vec::new();
 
         for track in &clip.tracks {
+            if track.target_joint >= joint_count {
+                return Err(format!(
+                    "Animation track target_joint {} out of range (joints={joint_count})",
+                    track.target_joint
+                ));
+            }
+            if track.timestamps.is_empty() {
+                return Err("Animation track timestamps cannot be empty".to_string());
+            }
+            let (vec_type, comp_count) = match track.path {
+                AnimationTargetPath::Translation | AnimationTargetPath::Scale => ("VEC3", 3),
+                AnimationTargetPath::Rotation => ("VEC4", 4),
+            };
+            if track.values.len() != track.timestamps.len() * comp_count {
+                return Err(format!(
+                    "Animation track values length ({}) does not match timestamps ({}) * {comp_count}",
+                    track.values.len(),
+                    track.timestamps.len()
+                ));
+            }
+            for (k, &t) in track.timestamps.iter().enumerate() {
+                if !t.is_finite() {
+                    return Err(format!(
+                        "Animation track has non-finite timestamp at keyframe {k}"
+                    ));
+                }
+                if k > 0 && t < track.timestamps[k - 1] {
+                    return Err(format!(
+                        "Animation track timestamps must be monotonically non-decreasing (keyframe {k})"
+                    ));
+                }
+            }
+            if !track.values.iter().all(|v| v.is_finite()) {
+                return Err("Animation track contains non-finite keyframe values".to_string());
+            }
             // A. Timestamp Input Accessor (SCALAR, FLOAT)
             let time_offset = bin_data.len();
             let time_len = track.timestamps.len() * 4;
@@ -285,8 +398,8 @@ pub fn export_rigged_glb_cancellable(
                 "byteOffset": time_offset,
                 "byteLength": time_len
             }));
-            let min_t = track.timestamps.first().copied().unwrap_or(0.0);
-            let max_t = track.timestamps.last().copied().unwrap_or(0.0);
+            let min_t = track.timestamps[0];
+            let max_t = *track.timestamps.last().unwrap();
             let time_acc_idx = accessors.len();
             accessors.push(json!({
                 "bufferView": time_bv_idx,
@@ -299,10 +412,6 @@ pub fn export_rigged_glb_cancellable(
             }));
 
             // B. Values Output Accessor
-            let (vec_type, comp_count) = match track.path {
-                AnimationTargetPath::Translation | AnimationTargetPath::Scale => ("VEC3", 3),
-                AnimationTargetPath::Rotation => ("VEC4", 4),
-            };
             let val_offset = bin_data.len();
             let val_len = track.values.len() * 4;
             for &v in &track.values {
@@ -389,6 +498,16 @@ pub fn export_rigged_glb_cancellable(
                 "name": "CharacterMaterial",
                 "pbrMetallicRoughness": {
                     "baseColorTexture": { "index": 0 },
+                    "baseColorFactor": mat.base_color_factor,
+                    "metallicFactor": mat.metallic_factor,
+                    "roughnessFactor": mat.roughness_factor
+                },
+                "doubleSided": false
+            }));
+        } else {
+            materials.push(json!({
+                "name": "CharacterMaterial",
+                "pbrMetallicRoughness": {
                     "baseColorFactor": mat.base_color_factor,
                     "metallicFactor": mat.metallic_factor,
                     "roughnessFactor": mat.roughness_factor
@@ -516,7 +635,7 @@ pub fn export_rigged_glb_cancellable(
         .map_err(|e| format!("Failed to serialize glTF JSON: {e}"))?;
 
     // Pad JSON Chunk with space characters (0x20) to 4-byte boundary
-    while json_bytes.len() % 4 != 0 {
+    while !json_bytes.len().is_multiple_of(4) {
         json_bytes.push(0x20);
     }
 
@@ -525,22 +644,33 @@ pub fn export_rigged_glb_cancellable(
 
     // Calculate Total Container Length:
     // 12 (Header) + 8 (Chunk 0 Header) + json_len + 8 (Chunk 1 Header) + bin_len
-    let total_len = 12 + 8 + json_bytes.len() + 8 + bin_data.len();
+    let total_len = 12usize
+        .checked_add(8)
+        .and_then(|v| v.checked_add(json_bytes.len()))
+        .and_then(|v| v.checked_add(8))
+        .and_then(|v| v.checked_add(bin_data.len()))
+        .ok_or_else(|| "GLB container total length overflows usize".to_string())?;
+    let total_len_u32 = u32::try_from(total_len)
+        .map_err(|_| "GLB container exceeds 4 GiB u32 header limit".to_string())?;
+    let json_len_u32 = u32::try_from(json_bytes.len())
+        .map_err(|_| "GLB JSON chunk exceeds u32 limit".to_string())?;
+    let bin_len_u32 =
+        u32::try_from(bin_data.len()).map_err(|_| "GLB BIN chunk exceeds u32 limit".to_string())?;
 
     let mut glb = Vec::with_capacity(total_len);
 
     // Header (12 bytes)
     glb.extend_from_slice(&GLB_MAGIC.to_le_bytes());
     glb.extend_from_slice(&GLB_VERSION.to_le_bytes());
-    glb.extend_from_slice(&(total_len as u32).to_le_bytes());
+    glb.extend_from_slice(&total_len_u32.to_le_bytes());
 
     // Chunk 0: JSON
-    glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&json_len_u32.to_le_bytes());
     glb.extend_from_slice(&CHUNK_TYPE_JSON.to_le_bytes());
     glb.extend_from_slice(&json_bytes);
 
     // Chunk 1: BIN
-    glb.extend_from_slice(&(bin_data.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&bin_len_u32.to_le_bytes());
     glb.extend_from_slice(&CHUNK_TYPE_BIN.to_le_bytes());
     glb.extend_from_slice(&bin_data);
 
@@ -552,5 +682,142 @@ pub fn export_rigged_glb_cancellable(
 fn pad_to_4(buf: &mut Vec<u8>) {
     while buf.len() % 4 != 0 {
         buf.push(0);
+    }
+}
+
+#[cfg(test)]
+mod gltf_export_hardening_tests {
+    use super::*;
+    use crate::autorig::anim_synth::AnimationTrack;
+    use crate::autorig::math::{Mat4, Vec3};
+    use crate::autorig::types::{Joint, RigPreset};
+
+    fn sample_rig() -> (RawMesh, Armature, SkinWeights) {
+        let mesh = RawMesh::new(
+            vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            vec![0, 1, 2],
+        );
+        let armature = Armature {
+            preset: RigPreset::Generic,
+            joints: vec![Joint {
+                index: 0,
+                name: "Root".to_string(),
+                parent: None,
+                children: Vec::new(),
+                rest_world_pos: Vec3::ZERO,
+                local_translation: Vec3::ZERO,
+                local_rotation: [0.0, 0.0, 0.0, 1.0],
+                local_scale: [1.0, 1.0, 1.0],
+                world_transform: Mat4::IDENTITY,
+                inverse_bind_matrix: Mat4::IDENTITY,
+            }],
+            root_index: 0,
+        };
+        let skin = SkinWeights {
+            joints: vec![[0, 0, 0, 0]; 3],
+            weights: vec![[1.0, 0.0, 0.0, 0.0]; 3],
+        };
+        (mesh, armature, skin)
+    }
+
+    fn parse_glb_json(glb: &[u8]) -> serde_json::Value {
+        let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        let json_str = std::str::from_utf8(&glb[20..20 + json_len]).unwrap();
+        serde_json::from_str(json_str).unwrap()
+    }
+
+    #[test]
+    fn rejects_empty_armature_and_mismatched_skin_weights() {
+        let (mesh, mut armature, mut skin) = sample_rig();
+        armature.joints.clear();
+        let err = export_rigged_glb(&mesh, &armature, &skin, &[], None)
+            .expect_err("empty armature must fail");
+        assert!(err.contains("armature"), "unexpected err: {err}");
+
+        let (mesh, armature, _) = sample_rig();
+        skin.weights.pop();
+        let err = export_rigged_glb(&mesh, &armature, &skin, &[], None)
+            .expect_err("weights count mismatch must fail");
+        assert!(err.contains("weights"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn rejects_oob_joint_and_vertex_indices_and_non_finite_data() {
+        let (mut mesh, armature, mut skin) = sample_rig();
+        skin.joints[0] = [5, 0, 0, 0];
+        let err = export_rigged_glb(&mesh, &armature, &skin, &[], None)
+            .expect_err("oob joint index must fail");
+        assert!(err.contains("joint index"), "unexpected err: {err}");
+
+        let (_, _, skin) = sample_rig();
+        mesh.indices = vec![0, 1, 70_000];
+        let err = export_rigged_glb(&mesh, &armature, &skin, &[], None)
+            .expect_err("oob vertex index must fail");
+        assert!(err.contains("out of range"), "unexpected err: {err}");
+
+        let (mut mesh, armature, skin) = sample_rig();
+        mesh.positions[0][0] = f32::NAN;
+        let err = export_rigged_glb(&mesh, &armature, &skin, &[], None)
+            .expect_err("NaN position must fail");
+        assert!(err.contains("non-finite"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn rejects_invalid_animation_track_bounds_and_order() {
+        let (mesh, armature, skin) = sample_rig();
+        let bad_clip = ProceduralClip {
+            name: "bad".to_string(),
+            duration: 1.0,
+            tracks: vec![AnimationTrack {
+                target_joint: 9,
+                path: AnimationTargetPath::Translation,
+                timestamps: vec![0.0, 1.0],
+                values: vec![0.0; 6],
+            }],
+        };
+        let err = export_rigged_glb(&mesh, &armature, &skin, &[bad_clip], None)
+            .expect_err("oob animation target_joint must fail");
+        assert!(err.contains("target_joint"), "unexpected err: {err}");
+
+        let non_mono_clip = ProceduralClip {
+            name: "non_mono".to_string(),
+            duration: 1.0,
+            tracks: vec![AnimationTrack {
+                target_joint: 0,
+                path: AnimationTargetPath::Translation,
+                timestamps: vec![1.0, 0.5],
+                values: vec![0.0; 6],
+            }],
+        };
+        let err = export_rigged_glb(&mesh, &armature, &skin, &[non_mono_clip], None)
+            .expect_err("non-monotonic timestamps must fail");
+        assert!(err.contains("monotonic"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn untextured_baked_material_preserves_pbr_factors() {
+        let (mesh, armature, skin) = sample_rig();
+        let mat = BakedMaterial {
+            base_color_png: Vec::new(),
+            base_color_factor: [0.25, 0.5, 0.75, 1.0],
+            metallic_factor: 0.25,
+            roughness_factor: 0.75,
+            ..BakedMaterial::default()
+        };
+        let glb = export_rigged_glb(&mesh, &armature, &skin, &[], Some(&mat))
+            .expect("untextured BakedMaterial should export");
+        let gltf = parse_glb_json(&glb);
+        assert_eq!(
+            gltf["materials"][0]["pbrMetallicRoughness"]["baseColorFactor"],
+            json!([0.25, 0.5, 0.75, 1.0])
+        );
+        assert_eq!(
+            gltf["materials"][0]["pbrMetallicRoughness"]["metallicFactor"],
+            json!(0.25)
+        );
+        assert_eq!(
+            gltf["materials"][0]["pbrMetallicRoughness"]["roughnessFactor"],
+            json!(0.75)
+        );
     }
 }
