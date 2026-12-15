@@ -32,6 +32,61 @@ pub fn pack_glb_cancellable(
     if mesh.positions.is_empty() || mesh.indices.is_empty() {
         return Err("Cannot pack empty mesh into glTF".to_string());
     }
+    if !mesh.indices.len().is_multiple_of(3) {
+        return Err(format!(
+            "glTF triangle indices length ({}) must be a multiple of 3",
+            mesh.indices.len()
+        ));
+    }
+    if !mesh.normals.is_empty() && mesh.normals.len() != mesh.positions.len() {
+        return Err(format!(
+            "glTF normals count ({}) must match positions count ({})",
+            mesh.normals.len(),
+            mesh.positions.len()
+        ));
+    }
+    if !mesh.uvs.is_empty() && mesh.uvs.len() != mesh.positions.len() {
+        return Err(format!(
+            "glTF uvs count ({}) must match positions count ({})",
+            mesh.uvs.len(),
+            mesh.positions.len()
+        ));
+    }
+    for (idx, p) in mesh.positions.iter().enumerate() {
+        if !(p[0].is_finite() && p[1].is_finite() && p[2].is_finite()) {
+            return Err(format!(
+                "Cannot pack non-finite vertex position at index {idx}"
+            ));
+        }
+    }
+    for (idx, n) in mesh.normals.iter().enumerate() {
+        if !(n[0].is_finite() && n[1].is_finite() && n[2].is_finite()) {
+            return Err(format!(
+                "Cannot pack non-finite vertex normal at index {idx}"
+            ));
+        }
+    }
+    for (idx, uv) in mesh.uvs.iter().enumerate() {
+        if !(uv[0].is_finite() && uv[1].is_finite()) {
+            return Err(format!("Cannot pack non-finite vertex uv at index {idx}"));
+        }
+    }
+    let pos_count = mesh.positions.len();
+    for &idx in &mesh.indices {
+        if (idx as usize) >= pos_count {
+            return Err(format!(
+                "glTF vertex index {idx} out of range (positions={pos_count})"
+            ));
+        }
+    }
+    if let Some(mat) = material {
+        if !mat.base_color_factor.iter().all(|c| c.is_finite())
+            || !mat.metallic_factor.is_finite()
+            || !mat.roughness_factor.is_finite()
+        {
+            return Err("Cannot pack material with non-finite PBR factors".to_string());
+        }
+    }
 
     let mut bin_data = Vec::new();
     let mut buffer_views = Vec::new();
@@ -221,6 +276,16 @@ pub fn pack_glb_cancellable(
                 },
                 "doubleSided": false
             }));
+        } else {
+            materials.push(json!({
+                "name": "PbrBaseMaterial",
+                "pbrMetallicRoughness": {
+                    "baseColorFactor": mat.base_color_factor,
+                    "metallicFactor": mat.metallic_factor,
+                    "roughnessFactor": mat.roughness_factor
+                },
+                "doubleSided": false
+            }));
         }
     } else {
         // Fallback standard material if no texture provided
@@ -296,28 +361,39 @@ pub fn pack_glb_cancellable(
         .map_err(|e| format!("Failed to serialize glTF JSON: {e}"))?;
 
     // Pad JSON Chunk with space characters (0x20) to a 4-byte boundary
-    while json_bytes.len() % 4 != 0 {
+    while !json_bytes.len().is_multiple_of(4) {
         json_bytes.push(0x20);
     }
 
     // Calculate Total Container Length:
     // 12 (Header) + 8 (Chunk 0 Header) + json_len + 8 (Chunk 1 Header) + bin_len
-    let total_len = 12 + 8 + json_bytes.len() + 8 + bin_data.len();
+    let total_len = 12usize
+        .checked_add(8)
+        .and_then(|v| v.checked_add(json_bytes.len()))
+        .and_then(|v| v.checked_add(8))
+        .and_then(|v| v.checked_add(bin_data.len()))
+        .ok_or_else(|| "GLB container total length overflows usize".to_string())?;
+    let total_len_u32 = u32::try_from(total_len)
+        .map_err(|_| "GLB container exceeds 4 GiB u32 header limit".to_string())?;
+    let json_len_u32 = u32::try_from(json_bytes.len())
+        .map_err(|_| "GLB JSON chunk exceeds u32 limit".to_string())?;
+    let bin_len_u32 =
+        u32::try_from(bin_data.len()).map_err(|_| "GLB BIN chunk exceeds u32 limit".to_string())?;
 
     let mut glb = Vec::with_capacity(total_len);
 
     // 1. Header (12 bytes)
     glb.extend_from_slice(&GLB_MAGIC.to_le_bytes());
     glb.extend_from_slice(&GLB_VERSION.to_le_bytes());
-    glb.extend_from_slice(&(total_len as u32).to_le_bytes());
+    glb.extend_from_slice(&total_len_u32.to_le_bytes());
 
     // 2. Chunk 0: JSON
-    glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&json_len_u32.to_le_bytes());
     glb.extend_from_slice(&CHUNK_TYPE_JSON.to_le_bytes());
     glb.extend_from_slice(&json_bytes);
 
     // 3. Chunk 1: BIN
-    glb.extend_from_slice(&(bin_data.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&bin_len_u32.to_le_bytes());
     glb.extend_from_slice(&CHUNK_TYPE_BIN.to_le_bytes());
     glb.extend_from_slice(&bin_data);
 
@@ -329,5 +405,96 @@ pub fn pack_glb_cancellable(
 fn pad_to_4(buf: &mut Vec<u8>) {
     while buf.len() % 4 != 0 {
         buf.push(0);
+    }
+}
+
+#[cfg(test)]
+mod gltf_pack_hardening_tests {
+    use super::*;
+
+    fn unit_triangle() -> RawMesh {
+        RawMesh::new(
+            vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            vec![0, 1, 2],
+        )
+    }
+
+    fn parse_glb_json(glb: &[u8]) -> serde_json::Value {
+        assert!(glb.len() >= 20);
+        let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        let json_str = std::str::from_utf8(&glb[20..20 + json_len]).unwrap();
+        serde_json::from_str(json_str).unwrap()
+    }
+
+    #[test]
+    fn empty_material_png_still_emits_valid_material_zero() {
+        let mesh = unit_triangle();
+        let mat = BakedMaterial {
+            base_color_png: Vec::new(),
+            base_color_factor: [0.25, 0.5, 0.75, 1.0],
+            metallic_factor: 0.2,
+            roughness_factor: 0.8,
+            ..BakedMaterial::default()
+        };
+        let glb = pack_glb(&mesh, Some(&mat)).expect("untextured BakedMaterial should pack");
+        let gltf = parse_glb_json(&glb);
+        let mats = gltf["materials"].as_array().expect("materials array");
+        assert_eq!(mats.len(), 1, "material index 0 must exist in materials");
+        assert!(gltf.get("textures").is_none());
+        assert_eq!(
+            mats[0]["pbrMetallicRoughness"]["baseColorFactor"],
+            json!([0.25, 0.5, 0.75, 1.0])
+        );
+    }
+
+    #[test]
+    fn rejects_out_of_range_vertex_index() {
+        let mesh = RawMesh::new(
+            vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            vec![0, 1, 70_000],
+        );
+        let err = pack_glb(&mesh, None).expect_err("out-of-range index must be rejected");
+        assert!(err.contains("out of range"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn rejects_non_multiple_of_three_indices() {
+        let mesh = RawMesh::new(
+            vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            vec![0, 1],
+        );
+        let err = pack_glb(&mesh, None).expect_err("truncated triangle indices must fail");
+        assert!(err.contains("multiple of 3"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn rejects_mismatched_attribute_counts() {
+        let mut mesh = unit_triangle();
+        mesh.normals = vec![[0.0, 0.0, 1.0]];
+        let err = pack_glb(&mesh, None).expect_err("mismatched normal count must fail");
+        assert!(err.contains("normals"), "unexpected err: {err}");
+
+        let mut mesh = unit_triangle();
+        mesh.uvs = vec![[0.0, 0.0]];
+        let err = pack_glb(&mesh, None).expect_err("mismatched uv count must fail");
+        assert!(err.contains("uvs"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn rejects_non_finite_geometry_and_material_factors() {
+        let mesh = RawMesh::new(
+            vec![[f32::NAN, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            vec![0, 1, 2],
+        );
+        let err = pack_glb(&mesh, None).expect_err("NaN position must fail");
+        assert!(err.contains("non-finite"), "unexpected err: {err}");
+
+        let mesh = unit_triangle();
+        let mat = BakedMaterial {
+            roughness_factor: f32::NAN,
+            ..BakedMaterial::default()
+        };
+        let err = pack_glb(&mesh, Some(&mat)).expect_err("NaN roughness must fail");
+        assert!(err.contains("non-finite"), "unexpected err: {err}");
     }
 }
