@@ -43,7 +43,7 @@ against `SHA256SUMS` (and an optional online `SHA256SUMS` check). When passing `
 ### Legacy v0 kit (`make_kit.sh`)
 
 ```bash
-oxideswarm secret join-token --master <MASTER_IP>:8088 | bash packaging/usb/make_kit.sh /Volumes/<STICK> --version 0.4.10
+oxideswarm secret join-token --master <MASTER_IP>:8088 | bash packaging/usb/make_kit.sh /Volumes/<STICK> --version 0.4.11
 ```
 
 `make_kit.sh` downloads the archives of that release from GitHub and checks them against
@@ -106,7 +106,7 @@ isolation). In that case, connect through iroh P2P instead of a LAN address:
    Or for a legacy v0 kit (with no `--master`, the token holds only the ticket):
 
    ```bash
-   oxideswarm secret join-token --p2p-ticket-file ~/.oxideswarm/master_ticket.txt | bash packaging/usb/make_kit.sh /Volumes/<STICK> --version 0.4.10
+   oxideswarm secret join-token --p2p-ticket-file ~/.oxideswarm/master_ticket.txt | bash packaging/usb/make_kit.sh /Volumes/<STICK> --version 0.4.11
    ```
 
 The installer saves the ticket, and the worker and the installer's checks connect through it, either

@@ -7,7 +7,7 @@ Build, tag, verify, and publish a versioned OxideSwarm release for Linux, macOS,
 ## Prerequisites
 
 - Maintainer access on [DuongNAD/OxideSwarm](https://github.com/DuongNAD/OxideSwarm). Today only the owner holds merge rights to protected `master` and tag-push rights (`LV-15`; see [Accounts and secrets](#accounts-and-secrets)).
-- Git, GitHub CLI (`gh`, authenticated with `repo` and `workflow` scope), `python3` (on Windows, invoke Python as `python` or `py -3`), OpenSSL `3.x` (on macOS, stock `/usr/bin/openssl` is LibreSSL and lacks `ED25519`, so install `brew install openssl@3` and put its `bin` directory first on `PATH`; on Windows, prepend Git for Windows OpenSSL `3.x`, typically `C:\Program Files\Git\usr\bin`, to `$env:PATH` if `openssl` is not already available), and the Rust toolchain matching `rust-version` in [Cargo.toml](../../Cargo.toml).
+- Git, GitHub CLI (`gh`, authenticated with `repo` and `workflow` scope), `python3` (on Windows, invoke Python as `python` or `py -3`), OpenSSL `3.x` (on macOS, stock `/usr/bin/openssl` is LibreSSL and lacks `ED25519`, so install `brew install openssl@3` and put its `bin` directory first on `PATH`; on Windows, run `openssl version` first and prepend Git for Windows OpenSSL `3.x`, typically `C:\Program Files\Git\usr\bin`, to `$env:PATH` whenever `openssl` is missing or older than `3.x`), and the Rust toolchain used by CI (`1.96.0` in [.github/workflows/ci.yml](../../.github/workflows/ci.yml); `rust-version` in [Cargo.toml](../../Cargo.toml) is the MSRV).
 - For archive checks: `shasum` (`macOS`) or `sha256sum` (`Linux`), and PowerShell (`Get-FileHash`, `Expand-Archive`) on `Windows`.
 - A test machine on macOS (`aarch64-apple-darwin` or `x86_64-apple-darwin`) and a test machine on Windows (`x86_64-pc-windows-msvc`) to run the release smoke checks.
 - An isolated temporary directory on each test machine so checks never touch an existing cluster, `~/.oxideswarm`, or ports `8088` and `8080`.
@@ -33,6 +33,15 @@ grep -n -E "PROTOCOL_VERSION_(CURRENT|MIN_COMPATIBLE)" crates/core/src/protocol.
 grep -n "STORE_FORMAT_VERSION" crates/master/src/store.rs
 ```
 
+PowerShell 5.1 equivalent:
+
+```powershell
+git fetch origin --tags
+git diff v<PREV> origin/master -- crates/core/src/protocol.rs crates/master/src/store.rs | Select-String -Pattern '^[-+].*(PROTOCOL_VERSION_(CURRENT|MIN_COMPATIBLE)|STORE_FORMAT_VERSION)'
+Select-String -Path crates/core/src/protocol.rs -Pattern 'PROTOCOL_VERSION_(CURRENT|MIN_COMPATIBLE)'
+Select-String -Path crates/master/src/store.rs -Pattern 'STORE_FORMAT_VERSION'
+```
+
 ### 2. Get the owner's go-ahead and prepare the release pull request
 
 1. Ask the owner for explicit approval to cut `<X.Y.Z>` and record the date and exact quote (`"<OWNER_APPROVAL>"`) for the pull request description (matching pull requests `321` and `339`).
@@ -44,9 +53,10 @@ grep -n "STORE_FORMAT_VERSION" crates/master/src/store.rs
    - [CHANGELOG.md](../../CHANGELOG.md): move the items under `## [Unreleased]` into `## [<X.Y.Z>] - <YYYY-MM-DD>`, write a summary paragraph naming protocol and store compatibility, and add `### Upgrading from <PREV>`. Leave an empty `## [Unreleased]` section at the top.
    - [README.md](../../README.md): update all `v<PREV>` / `<PREV>` installer, archive, and `xattr` references in `Install` (verify with `git grep "<PREV>" README.md`).
    - [docs/reference.md](../reference.md): update all `v<PREV>` / `<PREV>` installer defaults (`--version`), archive, `sudo install`, Windows `Path`, and `xattr` references in `Install`, plus `OxideSwarm <X.Y.Z> covers the user story above` in `Status and limits` (verify with `git grep "<PREV>" docs/reference.md`).
+   - [packaging/usb/README.md](../../packaging/usb/README.md): update the `make_kit.sh ... --version <PREV>` example commands to `<X.Y.Z>` (keep historical `0.4.10+` signing-boundary notes intact).
    - [DEPLOYMENT.md](../../DEPLOYMENT.md): update the protocol release range line in section `3.5`.
    - [ROADMAP.md](../ROADMAP.md): update `- Releases (<YYYY-MM-DD>):` under `## Today`, the release summary paragraph under `## Where the project stands`, and add a row to the `Releases` table (no status-log entry).
-   - [BACKLOG.md](../BACKLOG.md): append one dated line `Release <X.Y.Z> prepared (<wire and contents summary>)` to `## Status log`.
+   - [BACKLOG.md](../BACKLOG.md): append one dated line `Release <X.Y.Z> prepared (<wire and contents summary>)` to `## Status log` (or note explicitly in the pull request if `BACKLOG.md` is updated in a separate docs PR; whenever `BACKLOG.md` is edited, run the `backlog` test below).
 
 On the release author's workstation:
 
@@ -67,7 +77,7 @@ cargo test --locked -p rusty_grid_cli --test e2e_opaque_suite s5b_release_readin
 On the release author's workstation:
 
 ```bash
-git add Cargo.toml Cargo.lock fuzz/Cargo.lock CITATION.cff scripts/install.sh scripts/install.ps1 CHANGELOG.md README.md docs/reference.md DEPLOYMENT.md docs/ROADMAP.md docs/BACKLOG.md
+git add Cargo.toml Cargo.lock fuzz/Cargo.lock CITATION.cff scripts/install.sh scripts/install.ps1 CHANGELOG.md README.md docs/reference.md packaging/usb/README.md DEPLOYMENT.md docs/ROADMAP.md docs/BACKLOG.md
 git commit -m "release: prepare <X.Y.Z> (no wire change)"
 git push -u origin <AUTHOR>/release-<X.Y.Z>
 gh pr create --title "release: prepare <X.Y.Z> (no wire change)" --body "Release preparation for <X.Y.Z>, approved by the owner in chat on <YYYY-MM-DD> (\"<OWNER_APPROVAL>\"). No wire change: protocol <P>, store format <S>; it mixes freely with <PREV>.\n\n- Versions: Cargo.toml, Cargo.lock, fuzz/Cargo.lock\n- CHANGELOG.md, README.md, docs/reference.md, DEPLOYMENT.md, docs/ROADMAP.md, docs/BACKLOG.md\n\nAfter merge: tag v<X.Y.Z> on the merge commit, then run the Mac and Windows release checks."
@@ -77,7 +87,7 @@ gh pr create --title "release: prepare <X.Y.Z> (no wire change)" --body "Release
 
 **Owner-only step today.** Merging into protected `master` and pushing a `v*` tag require repository maintainer/admin rights held by the owner until step 3 of `LV-15` grants a second maintainer those rights. Even once a second maintainer holds merge and tag rights, tagging still waits for the owner's explicit yes until the owner changes that rule. Publishing the GitHub release itself is done automatically by the `publish` job's `GITHUB_TOKEN` (`contents: write`).
 
-After CI and Release checks pass and reviews are green, merge the pull request to `master`, read the exact merge commit SHA, create an annotated tag `v<X.Y.Z>` with `-m "OxideSwarm <X.Y.Z>"`, and push the tag. For `0.4.x` releases under `Q108` ([docs/ROADMAP.md](../ROADMAP.md)), pin a branch `release/<X.Y.Z>-q108` at that release-preparation merge commit so its three consecutive green CI runs can finish while `master` moves forward, then tag that exact commit once the third green run passes. Dispatch the three `Q108` runs on `release/<X.Y.Z>-q108` via `gh workflow run ci.yml --ref release/<X.Y.Z>-q108` while keeping repository queued runs low (`<= 12`). Once `v<X.Y.Z>` is tagged and all machines pass post-release archive checks, delete the temporary pin branch (`git push origin :release/<X.Y.Z>-q108`) so stale release branches do not accumulate. Pushing `v<X.Y.Z>` triggers [.github/workflows/release.yml](../../.github/workflows/release.yml):
+After CI and Release checks pass and reviews are green, squash-merge the pull request to `master`, read the exact merge commit SHA, create an annotated tag `v<X.Y.Z>` with `-m "OxideSwarm <X.Y.Z>"`, and push the tag. For `0.4.x` releases under `Q108` ([docs/ROADMAP.md](../ROADMAP.md)), pin a branch `release/<X.Y.Z>-q108` at that release-preparation merge commit so its three consecutive green CI runs can finish while `master` moves forward, then tag that exact commit once the third green run passes. Pushing `release/<X.Y.Z>-q108` automatically triggers Run 1/3 (`push` event); dispatch Runs 2/3 and 3/3 via `gh workflow run ci.yml --ref release/<X.Y.Z>-q108` while keeping repository queued runs low (`<= 12`). Once `v<X.Y.Z>` is tagged and all machines pass post-release archive checks, delete the temporary pin branch (`git push origin :release/<X.Y.Z>-q108`) so stale release branches do not accumulate. Pushing `v<X.Y.Z>` triggers [.github/workflows/release.yml](../../.github/workflows/release.yml):
 
 1. `build` compiles release binaries (`--locked`, with and without `--features gpu-wgpu`) and packages `oxideswarm`, `rusty-grid`, `ox-mode`, licences, and scripts for eight targets (`x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-pc-windows-msvc`, each standard and `-gpu`).
 2. `checksums` downloads all eight archives, writes `SHA256SUMS`, verifies `sha256sum -c SHA256SUMS`, and runs `actions/attest` to record one signed SLSA build provenance attestation covering all eight archives.
@@ -86,7 +96,7 @@ After CI and Release checks pass and reviews are green, merge the pull request t
 On the owner's workstation:
 
 ```bash
-gh pr merge <PR_NUMBER> --merge
+gh pr merge <PR_NUMBER> --squash
 git fetch origin
 MERGE_SHA="$(gh pr view <PR_NUMBER> --json mergeCommit --jq .mergeCommit.oid)"
 git tag -a v<X.Y.Z> "$MERGE_SHA" -m "OxideSwarm <X.Y.Z>"
@@ -115,6 +125,29 @@ shasum -a 256 -c SHA256SUMS          # Linux: sha256sum -c SHA256SUMS
 for archive in oxideswarm-*.tar.gz oxideswarm-*.zip; do
   gh attestation verify "$archive" --repo DuongNAD/OxideSwarm
 done
+```
+
+On Windows (PowerShell 5.1):
+
+```powershell
+$ErrorActionPreference = 'Stop'
+New-Item -ItemType Directory -Force -Path "<VERIFY_DIR>" | Out-Null
+Set-Location "<VERIFY_DIR>"
+gh release download v<X.Y.Z> --repo DuongNAD/OxideSwarm
+if ($LASTEXITCODE -ne 0) { throw "gh release download failed ($LASTEXITCODE)" }
+$verified = 0
+Get-Content SHA256SUMS | ForEach-Object {
+    if ($_ -match '^([0-9a-fA-F]{64})\s+\*?(.+)$') {
+        $actual = (Get-FileHash -Path $Matches[2].Trim() -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actual -ne $Matches[1].ToLowerInvariant()) { throw "SHA256 mismatch for $($Matches[2].Trim())" }
+        $verified++
+    }
+}
+if ($verified -ne 8) { throw "Expected 8 SHA256SUMS entries, verified $verified" }
+Get-ChildItem -File | Where-Object { $_.Name -like 'oxideswarm-*.tar.gz' -or $_.Name -like 'oxideswarm-*.zip' } | ForEach-Object {
+    gh attestation verify $_.Name --repo DuongNAD/OxideSwarm
+    if ($LASTEXITCODE -ne 0) { throw "gh attestation verify failed for $($_.Name) ($LASTEXITCODE)" }
+}
 ```
 
 ### 4b. Sign `SHA256SUMS` offline and upload `SHA256SUMS.sig` (`Q109`/`Q111`)
@@ -152,6 +185,25 @@ rm -f SHA256SUMS.tampered
 #    (8 archives + unchanged SHA256SUMS + SHA256SUMS.sig):
 gh release upload "v<X.Y.Z>" SHA256SUMS.sig --repo DuongNAD/OxideSwarm
 gh release view "v<X.Y.Z>" --repo DuongNAD/OxideSwarm --json assets --jq '.assets | length, .[].name'
+```
+
+On Windows (PowerShell 5.1, inside `<VERIFY_DIR>` with `<REPO_DIR>` checked out at `v<X.Y.Z>`):
+
+```powershell
+$ErrorActionPreference = 'Stop'
+if (Test-Path "C:\Program Files\Git\usr\bin\openssl.exe") { $env:PATH = "C:\Program Files\Git\usr\bin;$env:PATH" }
+openssl version   # confirm OpenSSL 3.x
+python "<REPO_DIR>\scripts\sign_release_checksums.py" sign --sums SHA256SUMS --out SHA256SUMS.sig --key-file "<OFFLINE_KEY_DIR>\oxideswarm-release-ed25519.pem" --verify-source "<REPO_DIR>\crates\cli\src\update\verify.rs"
+if ($LASTEXITCODE -ne 0) { throw "sign failed ($LASTEXITCODE)" }
+python "<REPO_DIR>\scripts\sign_release_checksums.py" verify --sums SHA256SUMS --sig SHA256SUMS.sig --verify-source "<REPO_DIR>\crates\cli\src\update\verify.rs"
+if ($LASTEXITCODE -ne 0) { throw "verify failed ($LASTEXITCODE)" }
+$b = [System.IO.File]::ReadAllBytes((Join-Path $PWD "SHA256SUMS")); $b[0] = $b[0] -bxor 0x01
+[System.IO.File]::WriteAllBytes((Join-Path $PWD "SHA256SUMS.tampered"), $b)
+python "<REPO_DIR>\scripts\sign_release_checksums.py" verify --sums SHA256SUMS.tampered --sig SHA256SUMS.sig --verify-source "<REPO_DIR>\crates\cli\src\update\verify.rs"
+$tamperRc = $LASTEXITCODE; Remove-Item -Force SHA256SUMS.tampered
+if ($tamperRc -ne 21) { throw "Expected tampered verify exit 21, got $tamperRc" }
+gh release upload "v<X.Y.Z>" SHA256SUMS.sig --repo DuongNAD/OxideSwarm
+if ($LASTEXITCODE -ne 0) { throw "gh release upload failed ($LASTEXITCODE)" }
 ```
 
 #### Verify `SHA256SUMS.sig` with the `0.4.9` client and with the signed `<X.Y.Z>` client
@@ -288,6 +340,7 @@ On the Windows (`x86_64`) test machine:
 $ErrorActionPreference = 'Stop'
 $RepoDir = (Get-Location).Path
 $TestRoot = Join-Path $env:LOCALAPPDATA "OxideSwarm\ox-rel-smoke-$([guid]::NewGuid().ToString('N').Substring(0,8))"
+# If C: free space is tight, point $TestRoot to a private folder on a secondary fixed NTFS drive instead (never FAT/exFAT).
 New-Item -ItemType Directory -Force -Path "$TestRoot\home","$TestRoot\tmp","$TestRoot\blobs","$TestRoot\sb1","$TestRoot\sb2","$TestRoot\verify" | Out-Null
 
 $origLocation = Get-Location
@@ -335,6 +388,7 @@ try {
     if (-not (Test-Path "$TestRoot\master.port")) { throw "master did not write port file" }
     $MasterAddr = "127.0.0.1:$((Get-Content "$TestRoot\master.port").Trim())"
 
+    # Pass "--isolation","fs" as well when verifying Windows AppContainer isolation on NTFS (matches Step 5 on macOS).
     $w1 = Start-Process -FilePath $Bin -ArgumentList "worker","--master",$MasterAddr,"--name","smoke-w1","--no-gpu","--no-portal","--sandbox-base-dir","$TestRoot\sb1" -PassThru -WindowStyle Hidden
     $w2 = Start-Process -FilePath $Bin -ArgumentList "worker","--master",$MasterAddr,"--name","smoke-w2","--no-gpu","--no-portal","--sandbox-base-dir","$TestRoot\sb2" -PassThru -WindowStyle Hidden
 
