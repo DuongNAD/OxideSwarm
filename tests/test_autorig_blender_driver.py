@@ -205,6 +205,27 @@ class TestBlenderRigHardening(unittest.TestCase):
             self.assertEqual(out_path.read_bytes(), b"glTF\x02\x00\x00\x00RIGGED")
             self.assertEqual([p.name for p in out_path.parent.iterdir()], ["result.glb"])
 
+    def test_darwin_system_root_symlinks_allowed_but_other_links_rejected(self):
+        from unittest import mock
+
+        with mock.patch.object(self.mod.sys, "platform", "darwin"):
+            with mock.patch.object(self.mod.os, "readlink", side_effect=lambda p: {
+                "/var": "private/var",
+                "/tmp": "private/tmp",
+                "/etc": "/private/etc",
+                "/Users/attacker/link": "/private/var",
+            }[p]):
+                self.assertTrue(self.mod._is_darwin_system_root_symlink("/var"))
+                self.assertTrue(self.mod._is_darwin_system_root_symlink("/tmp"))
+                self.assertTrue(self.mod._is_darwin_system_root_symlink("/etc"))
+                self.assertFalse(self.mod._is_darwin_system_root_symlink("/Users/attacker/link"))
+            with mock.patch.object(self.mod.os, "readlink", return_value="/evil"):
+                self.assertFalse(self.mod._is_darwin_system_root_symlink("/var"))
+
+        with mock.patch.object(self.mod.sys, "platform", "linux"):
+            with mock.patch.object(self.mod.os, "readlink", return_value="private/var"):
+                self.assertFalse(self.mod._is_darwin_system_root_symlink("/var"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

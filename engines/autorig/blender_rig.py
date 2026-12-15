@@ -15,6 +15,11 @@ VALID_PRESETS = ("biped", "quadruped", "generic")
 VALID_CLIPS = ("idle", "walk", "turnaround")
 VALID_INPUT_EXTS = (".glb", ".gltf", ".obj")
 FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+_DARWIN_SYSTEM_ROOT_SYMLINKS = {
+    "/var": ("private/var", "/private/var"),
+    "/tmp": ("private/tmp", "/private/tmp"),
+    "/etc": ("private/etc", "/private/etc"),
+}
 
 
 def _is_link_or_reparse(st):
@@ -22,6 +27,19 @@ def _is_link_or_reparse(st):
         return True
     attrs = getattr(st, "st_file_attributes", 0)
     return bool(attrs & FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _is_darwin_system_root_symlink(path_str):
+    if sys.platform != "darwin":
+        return False
+    expected = _DARWIN_SYSTEM_ROOT_SYMLINKS.get(path_str)
+    if expected is None:
+        return False
+    try:
+        target = os.readlink(path_str)
+    except OSError:
+        return False
+    return target in expected
 
 
 def _has_trailing_sep(path_str):
@@ -46,6 +64,9 @@ def _assert_no_link_ancestors(abs_path, label):
             cur = parent
             continue
         if _is_link_or_reparse(st):
+            if _is_darwin_system_root_symlink(cur):
+                cur = parent
+                continue
             raise ValueError(f"Refusing {label} traversing symlink or reparse point: {cur}")
         if not stat.S_ISDIR(st.st_mode):
             raise ValueError(f"Refusing {label} with non-directory ancestor: {cur}")
