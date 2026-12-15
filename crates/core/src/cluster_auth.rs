@@ -2447,6 +2447,10 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "Miri: ring detects CPU features in C and assembly and touches host filesystem"
+    )]
     fn bug89_cluster_secret_refuses_symlinks_linked_parents_and_dangling_links() {
         use std::os::unix::fs::symlink;
 
@@ -2491,6 +2495,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "Miri: ring detects CPU features in C and assembly and touches host filesystem"
+    )]
     fn bug89_bounded_load_oversized_fifo_and_concurrent_saves_use_unique_temps() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let nested = tmp.path().join("fresh_auth_dir");
