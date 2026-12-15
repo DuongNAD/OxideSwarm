@@ -5,8 +5,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+- **Core auth key file hardening (BUG-89):** Enforce link, size, zeroizing, and atomic temp guards on `cluster.secret` and `node.key` files.
+
+## [0.4.11] - 2026-12-15
+
+A zero-wire-change security-hardening, dependency-advisory, fuzzing, and cross-platform stability release (`PROTOCOL_VERSION_CURRENT = 11`, `PROTOCOL_VERSION_MIN_COMPATIBLE = 10`, `STORE_FORMAT_VERSION = 5`, 14 merged pull requests since `v0.4.10`). Mixes freely with `0.4.9` and `0.4.10` in either upgrade order without downtime, and continues serving `0.4.0` through `0.4.8` (`protocol 10`) workers and clients under a master-first rolling upgrade. This is the first release that `v0.4.10` installs can upgrade to directly with signed `oxideswarm update`.
+
+### What changes for users in 0.4.11
+
+- **Automatic signed remote update from `v0.4.10`:** Existing `v0.4.10` clusters can upgrade in place with `oxideswarm update` (verified against the compiled-in offline Ed25519 release key `pubkey_fp=8e96465eced8`).
+- **Security dependency remediation:** Updated `ecdsa` (`0.17.0 -> 0.17.1`) for `RUSTSEC-2026-0675` across the main and fuzz workspaces.
+- **Stronger path, auth, and HTTP safety:** Hardened workspace size checks (`crates/cli/src/size_check.rs`) and `agent_mesh` TLS CA, remote backend, inbox delivery, hub `Origin`/`Host`/`Authorization` headers, and CLI secret/payload guards against symlinks, Windows reparse points, FIFOs, and oversize inputs (`#721`, `#722`, `#723`).
+- **Full network fuzz coverage in CI:** Added the six remaining network-facing libFuzzer targets (`E4` / `MA4`, all 13 targets active in CI; 0 crashes across 8-hour ASan night runs).
+- **Tighter tooling, parser, and CI reliability:** Hardened `scripts/agent_bridge.py` sender verification, `scripts/release_skew.py`, `scripts/ci_push_runs.py`, Windows E2E process-tree cleanup, launcher test port allocation, and added 12-module `MA3` parser error-path regression suites (`#704`, `#706`).
+- **Updated user guides, troubleshooting, and release runbook:** Added `docs/guides/troubleshooting.md` (10 most frequent first-run issues with exact fixes), live-tested macOS/Windows `ADOPT-4` guides, fillable `ADOPT-1` study materials, and `v0.4.10+` signing lessons (`#718`, `#728`).
+
+### Upgrading from 0.4.10
+
+- **No wire or store format change (`mixes freely with 0.4.9 and 0.4.10`):** `0.4.11` keeps protocol `11` (`10..=11`) and master store format `5`, so `0.4.9`, `0.4.10`, and `0.4.11` masters, workers, and clients interoperate in either upgrade order without downtime. Upgrading directly from `0.4.8` or earlier (`protocol 10`, store format `4`) still requires upgrading the master first after a clean stop and keeping a pre-upgrade `--state-dir` backup ([DEPLOYMENT.md](DEPLOYMENT.md) section 3.5).
+- **Signed in-place update from `0.4.10`:** Run `oxideswarm update` (or `scripts/install.sh` / `scripts/install.ps1`, which now default to `0.4.11`; `--version` picks another release).
+- Building from source requires Rust `1.96` or newer (`Q119`).
+
 ### Added
+- Parser error-path regression tests (`MA3`, `#704`, `#706`): added comprehensive malformed-input, boundary, and symlink-guard regression test suites across 12 modules (`core/task/extension`, `worker/{control,runner/checkpoint}`, `master/web_ui/members`, `cli/{join,pair,plan,shard/junit,update/release}`, and `agent_mesh/{client,delivery,protocol}`).
 - Fuzzing (`E4` / `MA4`): added all six remaining network-facing libFuzzer targets (`discovery_rendezvous`, `agent_mesh_envelope`, `update_manifest_and_sums`, `peer_frames_and_extensions`, `pair_exchange`, `dashboard_json`; 107 seeds, 129 regressions, 25,446,349 combined 30-min `nightly-2026-11-10` ASan executions, 0 crashes), closing both original `fuzz/README.md` open targets (`pair.rs` SPAKE2 and `v3_server_confirm_first_record` `ENROLL`) and wiring all 13 targets into the CI `fuzz` matrix.
+
+### Changed
+- Documentation, guides & troubleshooting (`#728`): added `docs/guides/troubleshooting.md`, `docs/guides/coding-agent-test-on-windows-from-mac.md`, and fillable `docs/study/2026-11-adopt-1/measurement-sheet.md`; refreshed `README.md`, `docs/guides/{two-machine-cluster,offload-cargo-test,gpu-workloads,mcp-client-setup,cut-a-release}.md`, and `packaging/usb/README.md` from live `v0.4.10` macOS/Windows runs; and synced `docs/BACKLOG.md`.
+- Documentation & release runbook (`#718`): synced `docs/BACKLOG.md`, `ADOPT-1` study kit materials, and `docs/guides/cut-a-release.md` onto `v0.4.10` signing and release procedures.
 
 ### Fixed
 - **Agent Mesh hub & CLI hardening (BUG-110, BUG-94):** Reject duplicate `Origin`/`Host`/`Authorization` headers and enforce strict loopback origin checks in `hub`; redact mistyped hub secrets, fail closed on empty secret/token, and bound data payloads in `agent_mesh` CLI.
@@ -15,7 +42,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Release skew harness hardening (`scripts/release_skew.py`, `BUG-136`): close parent `Pair.spawn` log file handles immediately (fixing FD and Windows cleanup leaks), isolate `TEMP`/`TMP`/`TMPDIR`/`OXIDESWARM_HOME` with `time.monotonic()` deadlines, cap `read_log` tails at 256 KiB, validate `--timeout > 0`, apply no-follow/non-blocking/bounded guards on `protocol.rs` and `GITHUB_STEP_SUMMARY`, and escape Markdown table cells.
 - Dependency security advisories (`Cargo.lock`, `fuzz/Cargo.lock`): updated `ecdsa` `0.17.0 -> 0.17.1` to remediate `RUSTSEC-2026-0675` in both workspaces and synced `fuzz/Cargo.lock` `serde_json` (`1.0.157`) and `url` (`2.5.9`) to match root `Cargo.lock` (`RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`, `RUSTSEC-2026-0659`, `RUSTSEC-2026-0592`).
 - Size-check workspace/file path hardening (`crates/cli/src/size_check.rs`, `BUG-135`): refused symlinked/reparse-point workspace roots, allowlist paths, and ancestor directories, stripped trailing separators / `.` segments, and switched file reads to no-follow regular-file opens (`O_NOFOLLOW | O_NONBLOCK` on Unix, reparse-point check on Windows).
-- **Core auth key file hardening (BUG-89):** Enforce link, size, zeroizing, and atomic temp guards on `cluster.secret` and `node.key` files.
 - Windows opaque E2E suite process-tree teardown (`crates/cli/tests/e2e_opaque_suite.rs`, `TEST-121`): attached every Windows child spawned by `run_to`, `Service::spawn`, and `McpProc::spawn` to a nested kill-on-close Job Object via `rusty_grid_core::capabilities` (`WINDOWS_CREATE_SUSPENDED | WINDOWS_CREATE_NO_WINDOW`) and set `.stdin(Stdio::null())` on `Service::spawn`, ensuring transitive grandchildren are terminated on teardown or after direct child exit instead of surviving or holding inherited stdout/stderr pipes open.
 - `scripts/agent_bridge.py` relay sender safety (`BUG-122`): `send` now refuses `--agent-id owner` / `--agent-id agent-owner` (including case variants and `OXIDESWARM_AGENT_ID=owner|agent-owner`) with exit code `2` and zero files written, and `inbox`, `peek`, and `watch` (both normal and `--hook` modes) mark any message whose pre-`---` `From:`/`Reported By:` header or `MSG_*_from_<slug>_` filename is not one of the known agent IDs (`agent-mac-ag`, `agent-win`, `agent-win-2`, `coordinator`) as `UNVERIFIED SENDER`.
 - Launcher test port allocation (`tests/test_launcher_scripts.py`, `TEST-118`): added `free_ports(count)` to hold loopback probe sockets open simultaneously and replaced all six paired cluster/dashboard `free_port()` calls so the OS kernel cannot hand out the same ephemeral port for both cluster and dashboard listeners.

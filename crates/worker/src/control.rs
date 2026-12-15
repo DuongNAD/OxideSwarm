@@ -3478,4 +3478,86 @@ mod tests {
         );
         mock_srv.await.unwrap();
     }
+
+    #[tokio::test]
+    async fn ma3_control_stream_and_pause_parser_error_paths() {
+        let now = Utc::now();
+        // 1. parse_pause_until rejects empty, zero durations, bad clock, unknown units, bad RFC3339.
+        for bad in [
+            "",
+            "   ",
+            "0s",
+            "0m",
+            "0h",
+            "0d",
+            "25:99",
+            "10w",
+            "not-a-time",
+        ] {
+            assert!(
+                parse_pause_until(bad, now).is_err(),
+                "parse_pause_until({bad:?}) must be rejected"
+            );
+        }
+
+        // Helper driving process_control_stream over an in-memory duplex pair.
+        async fn exchange_control(payload: &[u8]) -> String {
+            use tokio::io::AsyncReadExt;
+            let (mut client, server) = tokio::io::duplex(MAX_CONTROL_LINE_BYTES * 2);
+            let handle = test_handle(WorkerLimitsConfig::default(), None);
+            let srv = tokio::spawn(process_control_stream(server, handle));
+            if !payload.is_empty() {
+                client.write_all(payload).await.unwrap();
+            }
+            client.shutdown().await.unwrap();
+            let mut reply = String::new();
+            client.read_to_string(&mut reply).await.unwrap();
+            srv.await.unwrap();
+            reply
+        }
+
+        // 2. Clean EOF (0 bytes) closes silently without emitting an error frame.
+        assert!(exchange_control(b"").await.is_empty());
+
+        // 3. Oversized request line (> MAX_CONTROL_LINE_BYTES) returns byte-limit error.
+        let huge = format!("{}\n", "x".repeat(MAX_CONTROL_LINE_BYTES + 16));
+        let huge_resp: ControlResponse =
+            serde_json::from_str(exchange_control(huge.as_bytes()).await.trim()).unwrap();
+        assert!(
+            matches!(huge_resp, ControlResponse::Error { ref message } if message.contains("byte limit")),
+            "expected byte limit error, got: {huge_resp:?}"
+        );
+
+        // 4. Request line terminated by EOF without trailing '\n' returns byte-limit/framing error.
+        let no_nl = exchange_control(br#"{"cmd":"status"}"#).await;
+        let no_nl_resp: ControlResponse = serde_json::from_str(no_nl.trim()).unwrap();
+        assert!(
+            matches!(no_nl_resp, ControlResponse::Error { ref message } if message.contains("byte limit")),
+            "expected framing error without newline, got: {no_nl_resp:?}"
+        );
+
+        // 5. Malformed JSON line returns invalid control request error.
+        let bad_json = exchange_control(b"{not-json}\n").await;
+        let bad_json_resp: ControlResponse = serde_json::from_str(bad_json.trim()).unwrap();
+        assert!(
+            matches!(bad_json_resp, ControlResponse::Error { ref message } if message.contains("invalid control request")),
+            "expected invalid control request error, got: {bad_json_resp:?}"
+        );
+
+        // 6. Unknown LimitsSet key returns ControlResponse::Error.
+        let bad_limit = format!(
+            "{}\n",
+            serde_json::to_string(&ControlRequest::LimitsSet {
+                key: "nonexistent_limit_key".to_string(),
+                value: "42".to_string(),
+            })
+            .unwrap()
+        );
+        let bad_limit_resp: ControlResponse =
+            serde_json::from_str(exchange_control(bad_limit.as_bytes()).await.trim()).unwrap();
+        assert!(
+            matches!(bad_limit_resp, ControlResponse::Error { .. }),
+            "expected error for unknown limit key, got: {bad_limit_resp:?}"
+        );
+    }
 }

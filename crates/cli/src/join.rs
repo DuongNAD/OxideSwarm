@@ -2778,4 +2778,78 @@ mod tests {
             Err(GridError::Config(m)) if m.contains("cannot be empty")
         ));
     }
+
+    #[test]
+    fn ma3_join_token_decode_rejects_structural_and_semantic_errors() {
+        // Missing prefix -> NotAToken.
+        for not_tok in ["", "   \n\t ", "oxs1-invite:abc.def", "OXS1-JOIN:abc.def"] {
+            assert_eq!(
+                JoinToken::decode(not_tok).unwrap_err(),
+                TokenError::NotAToken
+            );
+        }
+
+        // Structural corruption -> Corrupt.
+        let s = secret();
+        let bad_hex_json = serde_json::to_vec(&Payload {
+            m: Some("10.0.0.1:8088".into()),
+            t: None,
+            s: "not-hex-secret".into(),
+        })
+        .unwrap();
+        let bad_hex_b64 = URL_SAFE_NO_PAD.encode(&bad_hex_json);
+        let bad_hex_tag = tag_of(&s, &bad_hex_b64);
+
+        let non_json_b64 = URL_SAFE_NO_PAD.encode(b"not json at all");
+        let non_json_tag = tag_of(&s, &non_json_b64);
+
+        let missing_s_b64 = URL_SAFE_NO_PAD.encode(br#"{"m":"10.0.0.1:8088"}"#);
+        let missing_s_tag = tag_of(&s, &missing_s_b64);
+
+        let valid_encoded = token().encode();
+        let (valid_prefix_payload, valid_tag) = valid_encoded.rsplit_once('.').unwrap();
+        let upper_tag_tok = format!("{valid_prefix_payload}.{}", valid_tag.to_ascii_uppercase());
+
+        for corrupt in [
+            format!("{TOKEN_PREFIX}no_dot_separator"),
+            format!("{TOKEN_PREFIX}!!!not_base64!!!.{}", "00".repeat(TAG_BYTES)),
+            format!("{TOKEN_PREFIX}{non_json_b64}.{non_json_tag}"),
+            format!("{TOKEN_PREFIX}{missing_s_b64}.{missing_s_tag}"),
+            format!("{TOKEN_PREFIX}{bad_hex_b64}.{bad_hex_tag}"),
+            format!("{valid_prefix_payload}."),
+            format!("{valid_prefix_payload}.deadbeef"),
+            upper_tag_tok,
+        ] {
+            assert_eq!(
+                JoinToken::decode(&corrupt).unwrap_err(),
+                TokenError::Corrupt,
+                "corrupt token must fail as Corrupt"
+            );
+        }
+
+        // Surrounding whitespace on a valid token is accepted.
+        let padded = format!("  \t{valid_encoded}\r\n ");
+        assert_eq!(JoinToken::decode(&padded).unwrap().master, token().master);
+
+        // Semantic field validation errors (empty/oversized/whitespace master or ticket) -> Invalid.
+        let oversized = "a".repeat(MAX_FIELD_LEN + 1);
+        for (master, ticket, expected_substr) in [
+            (Some(String::new()), None, "master address"),
+            (Some(oversized.clone()), None, "master address"),
+            (None, Some(String::new()), "P2P ticket"),
+            (None, Some("ticket\twith\ttab".into()), "P2P ticket"),
+            (None, Some(oversized), "P2P ticket"),
+        ] {
+            let t = JoinToken {
+                master,
+                ticket,
+                secret: secret(),
+            };
+            let err = JoinToken::decode(&t.encode()).unwrap_err();
+            assert!(
+                matches!(err, TokenError::Invalid(why) if why.contains(expected_substr)),
+                "expected TokenError::Invalid containing {expected_substr:?}, got {err:?}"
+            );
+        }
+    }
 }
