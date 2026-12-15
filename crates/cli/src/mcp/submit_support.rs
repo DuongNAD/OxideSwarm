@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use rusty_grid_core::placement::{
-    listed_supports_workspaces, tag_value, Placement, STATE_TAG_PREFIX,
+    listed_supports_workspaces, listed_usable_vram_mb, tag_value, Placement, STATE_TAG_PREFIX,
 };
 use rusty_grid_core::protocol::{ClientMessage, ClientResponse};
 use rusty_grid_core::task::TaskRequirements;
@@ -86,13 +86,14 @@ pub(super) async fn check_matching_worker_warning(
     let req_vram = requirements.effective_vram_mb();
     let any_matches = workers.iter().any(|w| {
         let connected = tag_value(&w.tags, STATE_TAG_PREFIX) != Some("disconnected");
+        let usable_vram = listed_usable_vram_mb(&w.tags).or(w.vram_mb);
         connected
             && (!has_workspace || listed_supports_workspaces(w))
             && placement.matches_listed(w)
             && (!requirements.requires_gpu_or_vram() || w.can_execute_gpu())
             && w.cpu_cores >= requirements.cpu_cores
             && w.ram_mb >= requirements.ram_mb
-            && (req_vram == 0 || w.vram_mb.is_some_and(|v| v >= req_vram))
+            && (req_vram == 0 || usable_vram.is_some_and(|v| v >= req_vram))
     });
 
     if any_matches {
@@ -351,6 +352,156 @@ mod e5_submit_support_tests {
         assert!(
             warning.is_some(),
             "must warn when workspace-capable worker lacks GPU and GPU worker lacks workspace support"
+        );
+    }
+
+    async fn serve_worker_list_once(
+        workers: Vec<WorkerCapabilities>,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let mut transport = MessageTransport::new(stream);
+            match transport.recv_msg::<ClientMessage>().await.expect("hello") {
+                Some(ClientMessage::Hello) => {
+                    transport
+                        .send_msg(&ClientResponse::Hello {
+                            min_compatible_version: PROTOCOL_VERSION_CURRENT,
+                        })
+                        .await
+                        .expect("send hello");
+                }
+                other => panic!("expected Hello, got {other:?}"),
+            }
+            match transport
+                .recv_msg::<ClientMessage>()
+                .await
+                .expect("list workers")
+            {
+                Some(ClientMessage::ListWorkers) => {
+                    transport
+                        .send_msg(&ClientResponse::WorkerList { workers })
+                        .await
+                        .expect("send workers");
+                }
+                other => panic!("expected ListWorkers, got {other:?}"),
+            }
+        });
+        (addr, server)
+    }
+
+    #[tokio::test]
+    async fn check_matching_worker_warning_uses_clamped_usable_vram_tag() {
+        let _env_guard = crate::test_env_lock::lock_read_async().await;
+        let mut unified = sample_worker("mac-unified", true, false);
+        unified.vram_mb = Some(24_576);
+        unified
+            .tags
+            .push(rusty_grid_core::placement::OPT_UNIFIED_VRAM_TAG.to_string());
+        unified.tags.push(format!(
+            "{}4096",
+            rusty_grid_core::placement::OPT_USABLE_VRAM_MB_PREFIX
+        ));
+
+        let (addr, server) = serve_worker_list_once(vec![unified]).await;
+        let state = McpState::new(addr.to_string(), None);
+        let req = TaskRequirements {
+            gpu_required: true,
+            vram_mb: Some(16_384),
+            ..Default::default()
+        };
+        let warning = check_matching_worker_warning(
+            &state,
+            &Placement::default(),
+            &req,
+            false,
+            Duration::from_secs(5),
+        )
+        .await;
+        server.await.expect("server");
+
+        assert!(
+            warning.is_some(),
+            "must warn when master-computed opt:usable-vram-mb (4096) is below requested vram_mb (16384)"
+        );
+    }
+
+    #[tokio::test]
+    async fn check_matching_worker_warning_accepts_usable_vram_tag_without_raw_vram() {
+        let _env_guard = crate::test_env_lock::lock_read_async().await;
+        let mut worker = sample_worker("gpu-usable-tag-only", true, false);
+        worker.vram_mb = None;
+        worker.tags.push(format!(
+            "{}12288",
+            rusty_grid_core::placement::OPT_USABLE_VRAM_MB_PREFIX
+        ));
+
+        let (addr, server) = serve_worker_list_once(vec![worker]).await;
+        let state = McpState::new(addr.to_string(), None);
+        let req = TaskRequirements {
+            gpu_required: true,
+            vram_mb: Some(8_192),
+            ..Default::default()
+        };
+        let warning = check_matching_worker_warning(
+            &state,
+            &Placement::default(),
+            &req,
+            false,
+            Duration::from_secs(5),
+        )
+        .await;
+        server.await.expect("server");
+
+        assert!(
+            warning.is_none(),
+            "must not warn when opt:usable-vram-mb (12288) satisfies requested vram_mb (8192), got: {warning:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn check_matching_worker_warning_falls_back_to_raw_vram_when_tag_absent() {
+        let _env_guard = crate::test_env_lock::lock_read_async().await;
+        let worker = sample_worker("legacy-gpu", true, false); // vram_mb = Some(8_192), no usable tag
+
+        let (addr_ok, server_ok) = serve_worker_list_once(vec![worker.clone()]).await;
+        let state_ok = McpState::new(addr_ok.to_string(), None);
+        let req_ok = TaskRequirements {
+            gpu_required: true,
+            vram_mb: Some(8_192),
+            ..Default::default()
+        };
+        let warn_ok = check_matching_worker_warning(
+            &state_ok,
+            &Placement::default(),
+            &req_ok,
+            false,
+            Duration::from_secs(5),
+        )
+        .await;
+        server_ok.await.expect("server_ok");
+        assert!(warn_ok.is_none(), "expected no warning, got: {warn_ok:?}");
+
+        let (addr_short, server_short) = serve_worker_list_once(vec![worker]).await;
+        let state_short = McpState::new(addr_short.to_string(), None);
+        let req_short = TaskRequirements {
+            gpu_required: true,
+            vram_mb: Some(12_288),
+            ..Default::default()
+        };
+        let warn_short = check_matching_worker_warning(
+            &state_short,
+            &Placement::default(),
+            &req_short,
+            false,
+            Duration::from_secs(5),
+        )
+        .await;
+        server_short.await.expect("server_short");
+        assert!(
+            warn_short.is_some(),
+            "expected warning when raw vram_mb (8192) is below requested 12288"
         );
     }
 }
