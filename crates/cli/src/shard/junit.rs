@@ -975,4 +975,223 @@ mod e5_junit_tests {
         );
         assert!(!outside.join("report.xml").exists());
     }
+
+    #[test]
+    fn parse_xml_rejects_oversized_empty_unclosed_and_trailing_inputs() {
+        let oversized = " ".repeat(MAX_JUNIT_XML_BYTES + 1);
+        let err = parse_xml(&oversized).unwrap_err();
+        assert!(err.contains("exceeds maximum allowed size"), "{err}");
+        drop(oversized);
+
+        for empty in ["", "   \n\t ", "\u{FEFF}", "\u{FEFF} \r\n "] {
+            let err = parse_xml(empty).unwrap_err();
+            assert!(err.contains("empty XML document"), "{empty:?} -> {err}");
+        }
+
+        let err = parse_xml("<?xml version=\"1.0\"").unwrap_err();
+        assert!(err.contains("unclosed XML processing instruction"), "{err}");
+
+        let err = parse_xml("<!-- unclosed comment").unwrap_err();
+        assert!(err.contains("unclosed XML comment"), "{err}");
+
+        let err = parse_xml("<!DOCTYPE suite [ <!ENTITY x \">\"> ").unwrap_err();
+        assert!(err.contains("unclosed <!DOCTYPE"), "{err}");
+
+        for trailing in ["<testsuite/><extra/>", "<testsuite/>trailing"] {
+            let err = parse_xml(trailing).unwrap_err();
+            assert!(
+                err.contains("unexpected trailing content"),
+                "{trailing} -> {err}"
+            );
+        }
+
+        // Valid BOM + PI + comment + DOCTYPE with quoted '>' inside internal subset parses cleanly.
+        let valid = "\u{FEFF}<?xml version=\"1.0\"?>\n<!-- ok --><!DOCTYPE testsuite [ <!ENTITY gt \">\"> ]><testsuite name='ok'/>";
+        let root = parse_xml(valid).unwrap();
+        assert_eq!(root.name, "testsuite");
+        assert_eq!(root.attr("name"), Some("ok"));
+    }
+
+    #[test]
+    fn parse_xml_rejects_malformed_elements_attributes_cdata_and_depth_limit() {
+        let mut at_limit = String::new();
+        for _ in 0..=MAX_XML_DEPTH {
+            at_limit.push_str("<a>");
+        }
+        for _ in 0..=MAX_XML_DEPTH {
+            at_limit.push_str("</a>");
+        }
+        assert!(parse_xml(&at_limit).is_ok());
+
+        let over_limit = format!("<a>{at_limit}</a>");
+        let err = parse_xml(&over_limit).unwrap_err();
+        assert!(err.contains("maximum depth"), "{err}");
+
+        let err = parse_xml("<testsuite></other>").unwrap_err();
+        assert!(err.contains("mismatched closing tag"), "{err}");
+
+        let err = parse_xml("<testsuite><testcase/>").unwrap_err();
+        assert!(err.contains("unclosed XML element"), "{err}");
+
+        let err = parse_xml("<testsuite><![CDATA[never closed").unwrap_err();
+        assert!(err.contains("unclosed <![CDATA["), "{err}");
+
+        let err = parse_xml("<testsuite><!-- inner unclosed").unwrap_err();
+        assert!(err.contains("unclosed XML comment"), "{err}");
+
+        let err = parse_xml("<testsuite><?pi inner unclosed").unwrap_err();
+        assert!(err.contains("unclosed XML processing instruction"), "{err}");
+
+        let err = parse_xml("<testsuite name=\"bad<val\"/>").unwrap_err();
+        assert!(err.contains("unescaped '<'"), "{err}");
+
+        let err = parse_xml("<testsuite name=unquoted/>").unwrap_err();
+        assert!(err.contains("expected quote"), "{err}");
+
+        let err = parse_xml("<testsuite name=\"unclosed").unwrap_err();
+        assert!(err.contains("unclosed XML attribute value"), "{err}");
+
+        // CDATA containing `]]>` must be split during serialization and re-parse cleanly.
+        let mut root = XmlElement::new("testsuite");
+        root.children
+            .push(XmlNode::CData("before]]>after".to_string()));
+        let mut serialized = String::new();
+        serialize_root(&root, &mut serialized);
+        assert!(serialized.contains("]]]]><![CDATA[>"), "{serialized}");
+        let reparsed = parse_xml(&serialized).unwrap();
+        let combined: String = reparsed
+            .children
+            .iter()
+            .filter_map(|n| match n {
+                XmlNode::CData(s) | XmlNode::Text(s) => Some(s.as_str()),
+                XmlNode::Element(_) => None,
+            })
+            .collect();
+        assert_eq!(combined, "before]]>after");
+    }
+
+    #[test]
+    fn decode_entities_rejects_unterminated_unknown_and_invalid_numeric_refs() {
+        assert_eq!(
+            decode_entities("&lt;&gt;&amp;&quot;&apos;&#65;&#x42;&#X43;").unwrap(),
+            "<>&\"'ABC"
+        );
+
+        let err = decode_entities("prefix &amp").unwrap_err();
+        assert!(err.contains("unterminated XML entity"), "{err}");
+
+        let err = decode_entities("&nbsp;").unwrap_err();
+        assert!(err.contains("unknown XML entity"), "{err}");
+
+        for bad_hex in ["&#x;", "&#xZZ;", "&#xFFFFFFFFF;"] {
+            let err = decode_entities(bad_hex).unwrap_err();
+            assert!(err.contains("invalid hex XML entity"), "{bad_hex} -> {err}");
+        }
+
+        for bad_dec in ["&#;", "&#abc;", "&#99999999999999999999;"] {
+            let err = decode_entities(bad_dec).unwrap_err();
+            assert!(
+                err.contains("invalid decimal XML entity"),
+                "{bad_dec} -> {err}"
+            );
+        }
+
+        for bad_scalar in ["&#xD800;", "&#55296;", "&#x110000;", "&#1114112;"] {
+            let err = decode_entities(bad_scalar).unwrap_err();
+            assert!(
+                err.contains("invalid Unicode scalar"),
+                "{bad_scalar} -> {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn extract_suites_and_merge_handle_invalid_root_utf8_and_non_finite_time() {
+        let wrong_root = parse_xml("<report/>").unwrap();
+        let err = extract_suites(&wrong_root).unwrap_err();
+        assert!(err.contains("unexpected JUnit root element"), "{err}");
+
+        // Stray <testcase> directly inside <testsuites> is wrapped into a "default" testsuite.
+        let stray_root =
+            parse_xml("<testsuites><testcase name=\"loose\" time=\"1.25\"/></testsuites>").unwrap();
+        let suites = extract_suites(&stray_root).unwrap();
+        assert_eq!(suites.len(), 1);
+        assert_eq!(suites[0].name, "testsuite");
+        assert_eq!(suites[0].attr("name"), Some("default"));
+
+        // Non-finite or negative suite time falls back to finite non-negative testcase times.
+        let weird_time = parse_xml(
+            "<testsuite name=\"s\" time=\"NaN\"><testcase name=\"a\" time=\"-5.0\"/><testcase name=\"b\" time=\"inf\"/><testcase name=\"c\" time=\"0.75\"/></testsuite>",
+        )
+        .unwrap();
+        let counts = compute_suite_counts(&weird_time);
+        assert_eq!(counts.tests, 3);
+        assert!((counts.time_secs - 0.75).abs() < 1e-9);
+
+        // Invalid UTF-8 blob synthesizes an error suite and records a parse error.
+        let merged = merge_shard_junit_inputs(
+            vec![ShardJunitInput {
+                shard_index: 2,
+                status: CellStatus::Completed,
+                duration_ms: 500,
+                stderr_excerpt: String::new(),
+                error: None,
+                blobs: vec![ShardJunitBlob {
+                    path: "bad.xml".to_string(),
+                    bytes: vec![0xFF, 0xFE, 0x80],
+                }],
+            }],
+            "*.xml",
+        )
+        .unwrap();
+        assert_eq!(merged.parse_errors.len(), 1);
+        assert!(merged.parse_errors[0].contains("not valid UTF-8"));
+        assert_eq!(merged.synthesized_shards, vec![2]);
+        assert_eq!(merged.errors, 1);
+        assert!(parse_xml(&merged.xml).is_ok());
+    }
+
+    #[test]
+    fn write_junit_atomic_and_budget_overflow_reject_unsafe_inputs() {
+        let mut total = u64::MAX;
+        let err = check_junit_blob_budget(1, &mut total).unwrap_err();
+        assert!(err.contains("overflow"), "{err}");
+        assert_eq!(total, u64::MAX);
+
+        let err = write_junit_atomic(Path::new(""), "<testsuites/>").unwrap_err();
+        assert!(err.contains("cannot be empty"), "{err}");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir_target = tmp.path().join("existing_dir");
+        std::fs::create_dir(&dir_target).unwrap();
+        let err = write_junit_atomic(&dir_target, "<testsuites/>").unwrap_err();
+        assert!(err.contains("exists and is a directory"), "{err}");
+
+        let file_parent = tmp.path().join("not_a_dir");
+        std::fs::write(&file_parent, b"x").unwrap();
+        let err = write_junit_atomic(&file_parent.join("report.xml"), "<testsuites/>").unwrap_err();
+        assert!(err.contains("is not a directory"), "{err}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let outside = tmp.path().join("outside");
+            std::fs::create_dir(&outside).unwrap();
+            let outside_file = outside.join("victim.xml");
+            std::fs::write(&outside_file, b"original").unwrap();
+
+            let link_file = tmp.path().join("link.xml");
+            symlink(&outside_file, &link_file).unwrap();
+            let err = write_junit_atomic(&link_file, "<testsuites/>").unwrap_err();
+            assert!(err.contains("symbolic link"), "{err}");
+            assert_eq!(std::fs::read(&outside_file).unwrap(), b"original");
+
+            let link_dir = tmp.path().join("link_dir");
+            symlink(&outside, &link_dir).unwrap();
+            let err = write_junit_atomic(&link_dir.join("new.xml"), "<testsuites/>").unwrap_err();
+            assert!(err.contains("symbolic link"), "{err}");
+            assert!(!outside.join("new.xml").exists());
+        }
+    }
 }

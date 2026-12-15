@@ -913,4 +913,100 @@ mod tests {
             other => panic!("expected CommandRequest, got {other:?}"),
         }
     }
+
+    #[test]
+    fn ma3_from_json_str_rejects_malformed_envelopes_and_normalizes_aliases() {
+        // Malformed JSON, non-object JSON values, missing/unknown type tags, missing required
+        // fields, and wrong field types must all return Err without panicking.
+        for bad in [
+            "",
+            "{",
+            "null",
+            "123",
+            r#""Heartbeat""#,
+            "[]",
+            "{}",
+            r#"{"type":"NoSuchVariant","from":"a"}"#,
+            r#"{"msg_type":"NoSuchVariant","from":"a"}"#,
+            r#"{"type":123,"from":"a"}"#,
+            r#"{"type":"CommandRequest","from":"a","to":"b"}"#,
+            r#"{"type":"CommandRequest","from":"a","command":"ls"}"#,
+            r#"{"type":"Register","from":"a"}"#,
+            r#"{"type":"DataPayload","from":"a","to":"b","sequence_number":-1,"total_chunks":1}"#,
+            r#"{"type":"Heartbeat","from":"a","timestamp":"not-a-u64"}"#,
+            r#"{"type":"Broadcast","from":"a","topic":42,"payload":{}}"#,
+        ] {
+            assert!(
+                AgentMeshEnvelope::from_json_str(bad).is_err(),
+                "expected error for malformed envelope JSON: {bad}"
+            );
+        }
+
+        // Deeply nested JSON exceeding serde_json's recursion limit must return Err cleanly.
+        let deep = format!("{}{}{}", "[".repeat(200), "0", "]".repeat(200));
+        assert!(AgentMeshEnvelope::from_json_str(&deep).is_err());
+
+        // When both canonical and legacy alias keys appear, canonical keys win and legacy keys
+        // are stripped (`type` over `msg_type`, `correlation_id` over `id`, `from` over `node_id`).
+        let mut val: Value = serde_json::json!({
+            "type": "Heartbeat",
+            "msg_type": "UnknownAlias",
+            "correlation_id": "canon-corr",
+            "id": "legacy-id",
+            "from": "canon-from",
+            "node_id": "legacy-node"
+        });
+        AgentMeshEnvelope::normalize_json_value(&mut val);
+        assert_eq!(val["type"], "Heartbeat");
+        assert_eq!(val["correlation_id"], "canon-corr");
+        assert_eq!(val["from"], "canon-from");
+        assert!(val.get("msg_type").is_none());
+        assert!(val.get("id").is_none());
+        assert!(val.get("node_id").is_none());
+
+        // Non-object JSON values passed to normalize_json_value are left untouched without panic.
+        let mut arr: Value = serde_json::json!([1, 2, 3]);
+        AgentMeshEnvelope::normalize_json_value(&mut arr);
+        assert_eq!(arr, serde_json::json!([1, 2, 3]));
+    }
+
+    #[test]
+    fn ma3_verify_sha256_and_validate_node_id_reject_edge_inputs() {
+        let digest_lower = compute_sha256(b"ma3-payload");
+        assert!(verify_sha256(b"ma3-payload", &digest_lower));
+        assert!(verify_sha256(
+            b"ma3-payload",
+            &digest_lower.to_ascii_uppercase()
+        ));
+        for bad_hex in [
+            "",
+            &digest_lower[..63],
+            &format!("{digest_lower}0"),
+            &format!(" {digest_lower}"),
+            &format!("{digest_lower}\n"),
+            &"z".repeat(64),
+        ] {
+            assert!(
+                !verify_sha256(b"ma3-payload", bad_hex),
+                "bad sha256 {bad_hex:?} must not verify"
+            );
+        }
+
+        // Control characters (CR, TAB, BEL, DEL) and case-insensitive reserved hub ids must fail.
+        for bad_id in [
+            "node\rcarriage",
+            "node\ttab",
+            "node\x07bell",
+            "node\x7fdel",
+            "Grid",
+            "Grid-Master",
+            "ALL",
+            "Hub",
+        ] {
+            assert!(
+                validate_node_id(bad_id).is_err(),
+                "node_id {bad_id:?} must be rejected"
+            );
+        }
+    }
 }

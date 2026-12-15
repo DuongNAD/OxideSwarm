@@ -77,7 +77,7 @@ gh pr create --title "release: prepare <X.Y.Z> (no wire change)" --body "Release
 
 **Owner-only step today.** Merging into protected `master` and pushing a `v*` tag require repository maintainer/admin rights held by the owner until step 3 of `LV-15` grants a second maintainer those rights. Even once a second maintainer holds merge and tag rights, tagging still waits for the owner's explicit yes until the owner changes that rule. Publishing the GitHub release itself is done automatically by the `publish` job's `GITHUB_TOKEN` (`contents: write`).
 
-After CI and Release checks pass and reviews are green, merge the pull request to `master`, read the exact merge commit SHA, create an annotated tag `v<X.Y.Z>` with `-m "OxideSwarm <X.Y.Z>"`, and push the tag. For `0.4.x` releases under `Q108` ([docs/ROADMAP.md](../ROADMAP.md)), pin a branch `release/<X.Y.Z>-q108` at that release-preparation merge commit so its three consecutive green CI runs can finish while `master` moves forward, then tag that exact commit once the third green run passes. Pushing `v<X.Y.Z>` triggers [.github/workflows/release.yml](../../.github/workflows/release.yml):
+After CI and Release checks pass and reviews are green, merge the pull request to `master`, read the exact merge commit SHA, create an annotated tag `v<X.Y.Z>` with `-m "OxideSwarm <X.Y.Z>"`, and push the tag. For `0.4.x` releases under `Q108` ([docs/ROADMAP.md](../ROADMAP.md)), pin a branch `release/<X.Y.Z>-q108` at that release-preparation merge commit so its three consecutive green CI runs can finish while `master` moves forward, then tag that exact commit once the third green run passes. Dispatch the three `Q108` runs on `release/<X.Y.Z>-q108` via `gh workflow run ci.yml --ref release/<X.Y.Z>-q108` while keeping repository queued runs low (`<= 12`). Once `v<X.Y.Z>` is tagged and all machines pass post-release archive checks, delete the temporary pin branch (`git push origin :release/<X.Y.Z>-q108`) so stale release branches do not accumulate. Pushing `v<X.Y.Z>` triggers [.github/workflows/release.yml](../../.github/workflows/release.yml):
 
 1. `build` compiles release binaries (`--locked`, with and without `--features gpu-wgpu`) and packages `oxideswarm`, `rusty-grid`, `ox-mode`, licences, and scripts for eight targets (`x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-pc-windows-msvc`, each standard and `-gpu`).
 2. `checksums` downloads all eight archives, writes `SHA256SUMS`, verifies `sha256sum -c SHA256SUMS`, and runs `actions/attest` to record one signed SLSA build provenance attestation covering all eight archives.
@@ -134,15 +134,24 @@ python3 "<REPO_DIR>/scripts/sign_release_checksums.py" sign \
   --key-file "<OFFLINE_KEY_DIR>/oxideswarm-release-ed25519.pem" \
   --verify-source "<REPO_DIR>/crates/cli/src/update/verify.rs"
 
-# 2. Verify SHA256SUMS.sig locally against the compiled-in verifying key:
+# 2. Verify SHA256SUMS.sig locally against the compiled-in verifying key (note: flag is --sums, not --in):
 python3 "<REPO_DIR>/scripts/sign_release_checksums.py" verify \
   --sums SHA256SUMS \
   --sig SHA256SUMS.sig \
   --verify-source "<REPO_DIR>/crates/cli/src/update/verify.rs"
 
-# 3. Upload SHA256SUMS.sig to the GitHub Release (10 assets total: 8 archives + SHA256SUMS + SHA256SUMS.sig):
+# 2b. Confirm fail-closed behavior on a 1-byte tampered copy (must exit 21):
+python3 -c 'b = bytearray(open("SHA256SUMS", "rb").read()); b[0] ^= 0x01; open("SHA256SUMS.tampered", "wb").write(b)'
+python3 "<REPO_DIR>/scripts/sign_release_checksums.py" verify \
+  --sums SHA256SUMS.tampered \
+  --sig SHA256SUMS.sig \
+  --verify-source "<REPO_DIR>/crates/cli/src/update/verify.rs" && exit 1 || true
+rm -f SHA256SUMS.tampered
+
+# 3. Upload SHA256SUMS.sig to the GitHub Release and confirm 10 assets total
+#    (8 archives + unchanged SHA256SUMS + SHA256SUMS.sig):
 gh release upload "v<X.Y.Z>" SHA256SUMS.sig --repo DuongNAD/OxideSwarm
-gh release view "v<X.Y.Z>" --repo DuongNAD/OxideSwarm --json assets --jq '.assets[].name'
+gh release view "v<X.Y.Z>" --repo DuongNAD/OxideSwarm --json assets --jq '.assets | length, .[].name'
 ```
 
 #### Verify `SHA256SUMS.sig` with the `0.4.9` client and with the signed `<X.Y.Z>` client
@@ -222,9 +231,15 @@ On the macOS (`<ARCH>`) test machine:
   mkdir -p "$TEST_ROOT/home" "$TEST_ROOT/blobs" "$TEST_ROOT/sb1" "$TEST_ROOT/sb2" "$TEST_ROOT/verify"
   cd "$TEST_ROOT"
 
-  gh release download v<X.Y.Z> --repo DuongNAD/OxideSwarm -p "oxideswarm-<X.Y.Z>-<ARCH>-apple-darwin.tar.gz" -p SHA256SUMS
+  # Ensure OpenSSL 3.x is first on PATH (macOS /usr/bin/openssl is LibreSSL without ED25519):
+  export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+  gh release download v<X.Y.Z> --repo DuongNAD/OxideSwarm -p "oxideswarm-<X.Y.Z>-<ARCH>-apple-darwin.tar.gz" -p SHA256SUMS -p SHA256SUMS.sig
   shasum -a 256 -c SHA256SUMS --ignore-missing
   gh attestation verify "oxideswarm-<X.Y.Z>-<ARCH>-apple-darwin.tar.gz" --repo DuongNAD/OxideSwarm   # releases after v0.4.3
+  python3 "<REPO_DIR>/scripts/sign_release_checksums.py" verify \
+    --sums SHA256SUMS \
+    --sig SHA256SUMS.sig \
+    --verify-source "<REPO_DIR>/crates/cli/src/update/verify.rs"
   tar -xzf "oxideswarm-<X.Y.Z>-<ARCH>-apple-darwin.tar.gz"
   xattr -dr com.apple.quarantine "oxideswarm-<X.Y.Z>-<ARCH>-apple-darwin"   # no-op when downloaded via gh
 
@@ -238,9 +253,9 @@ On the macOS (`<ARCH>`) test machine:
   for _ in $(seq 1 50); do [ -s "$TEST_ROOT/master.port" ] && break; sleep 0.2; done
   MASTER_ADDR="127.0.0.1:$(cat "$TEST_ROOT/master.port")"
 
-  "$BIN" worker --master "$MASTER_ADDR" --name smoke-w1 --no-gpu --no-portal --sandbox-base-dir "$TEST_ROOT/sb1" > "$TEST_ROOT/w1.log" 2>&1 &
+  "$BIN" worker --master "$MASTER_ADDR" --name smoke-w1 --isolation fs --no-gpu --no-portal --sandbox-base-dir "$TEST_ROOT/sb1" > "$TEST_ROOT/w1.log" 2>&1 &
   W1_PID=$!
-  "$BIN" worker --master "$MASTER_ADDR" --name smoke-w2 --no-gpu --no-portal --sandbox-base-dir "$TEST_ROOT/sb2" > "$TEST_ROOT/w2.log" 2>&1 &
+  "$BIN" worker --master "$MASTER_ADDR" --name smoke-w2 --isolation fs --no-gpu --no-portal --sandbox-base-dir "$TEST_ROOT/sb2" > "$TEST_ROOT/w2.log" 2>&1 &
   W2_PID=$!
 
   sleep 2
@@ -251,6 +266,16 @@ On the macOS (`<ARCH>`) test machine:
   kill "$W2_PID" "$W1_PID" "$MASTER_PID"
   wait "$W2_PID" "$W1_PID" "$MASTER_PID" 2>/dev/null || true
 )
+```
+
+Optional Apple Silicon `-gpu` archive smoke check (verifies `C5` GPU GEMM on Metal/wgpu under `--isolation fs`):
+
+```bash
+gh release download v<X.Y.Z> --repo DuongNAD/OxideSwarm -p "oxideswarm-<X.Y.Z>-aarch64-apple-darwin-gpu.tar.gz"
+shasum -a 256 -c SHA256SUMS --ignore-missing
+gh attestation verify "oxideswarm-<X.Y.Z>-aarch64-apple-darwin-gpu.tar.gz" --repo DuongNAD/OxideSwarm
+# Unpack, start one worker with `--gpu --isolation fs`, and run:
+# "$GPU_BIN" doctor --master "$MASTER_ADDR" --expect-workers 1 --skip-spread --skip-throughput --json
 ```
 
 ### 6. Run the Windows archive smoke check
@@ -333,6 +358,15 @@ try {
 }
 ```
 
+### 6b. Mixed-version compatibility smoke check
+
+When `PROTOCOL_VERSION_MIN_COMPATIBLE < PROTOCOL_VERSION_CURRENT`, run this 4-pair loopback check against the previous release (`v<PREV>`) and the oldest compatible protocol release (`v<MIN>`, for example `v0.4.8` on protocol `10`):
+
+- `v<PREV>` worker & CLI -> `v<X.Y.Z>` master: connects and runs `submit --wait` (`exit 0`).
+- `v<X.Y.Z>` worker & CLI -> `v<PREV>` master: connects and runs `submit --wait` (`exit 0`, when both share `PROTOCOL_VERSION_CURRENT`).
+- `v<MIN>` worker (`proto:<MIN>`) -> `v<X.Y.Z>` master (`<MIN>..=<CURRENT>`): connects tagged `proto:<MIN>` and runs `submit --wait`.
+- `v<X.Y.Z>` worker & CLI (`proto:<CURRENT>`) -> `v<MIN>` master (supports `..=<MIN>`): refused cleanly with an explicit `Incompatible protocol version` error and `0` connected workers.
+
 ### 7. Check post-release changelog lines
 
 After the release merges, check [CHANGELOG.md](../../CHANGELOG.md) on `origin/master` so any newly merged pull requests placed their entries under `## [Unreleased]` rather than under the released `## [<X.Y.Z>]` section ([CLAUDE.md](../../CLAUDE.md)).
@@ -401,3 +435,6 @@ Remaining owner-side steps before closing `LV-15` ([design 0058](../design/0058-
 | `submit --verify 1` fails with fewer than 1 other worker | Only one worker connected to the smoke master, or both workers shared the same worker ID | Start two workers with distinct `--name` values and separate `--sandbox-base-dir` paths |
 | Second worker fails to bind port `8080` | Standby portal collides with the first worker or another process on `:8080` | Pass `--no-portal` to both smoke workers and `--dashboard-port 0` to the master |
 | Windows smoke worker exits with `Task sandboxes cannot use '...' safely` | `%TEMP%` (or `AppData` on multi-account hosts) carries write ACEs for another account or leftover SID (`ensure_private_dir`) | Keep `$TestRoot` under `%LOCALAPPDATA%` as above, or use a private folder directly under the drive root (for example `C:\OxideSwarm\rel-smoke`) when `AppData` itself is shared |
+| `oxideswarm update --check` exits `20` (`UnknownIssuer`) or `gh attestation verify` fails x509 on a machine behind a corporate/local TLS proxy | Local TLS interception / custom root CA not trusted by bundled rustls or Go x509 verifier | Run direct checks on a clean host without TLS interception; as an auxiliary check on the proxied host, inspect GitHub REST `/repos/DuongNAD/OxideSwarm/attestations/sha256:<digest>` and test `oxideswarm update` against a loopback `OXIDESWARM_UPDATE_BASE_URL` serving the real signed `v<X.Y.Z>` assets |
+| `oxideswarm-0.4.9 update --yes` exits `21` (`release signing public key is not yet configured in this build`) | Expected on `v0.4.9`, which shipped with the placeholder `[0u8; 32]` key before `Q109`/`Q111` | Perform one manual upgrade to `v0.4.10+` via `install.sh` / `install.ps1` or verified archive swap; `v0.4.10+` embeds `pubkey_fp=8e96465eced8` for automatic signed updates |
+| `sign_release_checksums.py verify` fails on macOS with unknown algorithm `ED25519` | Stock `/usr/bin/openssl` on macOS is LibreSSL, not OpenSSL 3.x | Install `brew install openssl@3` and put `/opt/homebrew/bin` (Apple Silicon) or `/usr/local/bin` (Intel) first on `PATH` |

@@ -585,6 +585,58 @@ fn check_inbox_quota(dir: &Path, quota: InboxQuota, incoming: u64) -> Result<(),
     Ok(())
 }
 
+/// Walks up from `inspect_path.parent()` to the nearest existing ancestor and verifies it is a
+/// real directory (not a symlink or Windows reparse point). Stopping at the nearest existing
+/// ancestor rejects creating subdirectories through a symlinked parent without failing on OS mount
+/// symlinks such as macOS `/var -> /private/var`.
+fn verify_inbox_nearest_ancestor(
+    inspect_path: &Path,
+    display_path: &Path,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut cur = inspect_path.parent();
+    while let Some(dir) = cur {
+        if dir.as_os_str().is_empty() {
+            break;
+        }
+        let anc = dir.components().as_path();
+        if anc.as_os_str().is_empty() {
+            break;
+        }
+        match std::fs::symlink_metadata(anc) {
+            Ok(meta) => {
+                if is_link_or_reparse(&meta) {
+                    return Err(format!(
+                        "inbox ancestor directory '{}' for '{}' must not be a symlink or reparse point",
+                        dir.display(),
+                        display_path.display()
+                    )
+                    .into());
+                }
+                if !meta.is_dir() {
+                    return Err(format!(
+                        "inbox ancestor '{}' for '{}' exists and is not a directory",
+                        dir.display(),
+                        display_path.display()
+                    )
+                    .into());
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                cur = dir.parent();
+            }
+            Err(e) => {
+                return Err(format!(
+                    "failed to inspect inbox ancestor directory '{}': {e}",
+                    dir.display()
+                )
+                .into());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Validates and canonicalizes an `--inbox-dir` path before accepting incoming payloads.
 ///
 /// Rejects empty paths, symlinks, and non-directory entries (such as regular files). Creates the
@@ -620,6 +672,7 @@ pub fn validate_inbox_dir(
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            verify_inbox_nearest_ancestor(inspect_path, path)?;
             create_private_dir_all(inspect_path).map_err(|err| {
                 format!(
                     "failed to create inbox directory '{}': {err}",
@@ -677,6 +730,27 @@ fn sanitize_filename_component(raw: &str, max_len: usize) -> String {
     } else {
         trimmed.to_string()
     }
+}
+
+fn ensure_existing_inbox_target_is_regular(path: &Path) -> Result<(), PersistError> {
+    if let Ok(existing_meta) = std::fs::symlink_metadata(path) {
+        if is_link_or_reparse(&existing_meta) {
+            return Err(PersistError::failed(
+                "refusing to overwrite symlink or reparse point in inbox directory",
+            ));
+        }
+        if existing_meta.is_dir() {
+            return Err(PersistError::failed(
+                "refusing to overwrite directory in inbox directory",
+            ));
+        }
+        if !existing_meta.is_file() {
+            return Err(PersistError::failed(
+                "refusing to overwrite non-regular file in inbox directory",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Writes a verified payload into `inbox_dir` atomically (temporary file, `fsync`, rename) as a
@@ -739,18 +813,7 @@ pub(crate) fn persist_payload_atomic(
         ));
     }
 
-    if let Ok(existing_meta) = std::fs::symlink_metadata(&final_path) {
-        if is_link_or_reparse(&existing_meta) {
-            return Err(PersistError::failed(
-                "refusing to overwrite symlink or reparse point in inbox directory",
-            ));
-        }
-        if existing_meta.is_dir() {
-            return Err(PersistError::failed(
-                "refusing to overwrite directory in inbox directory",
-            ));
-        }
-    }
+    ensure_existing_inbox_target_is_regular(&final_path)?;
 
     let tmp_name = format!(".tmp_{}.part", uuid::Uuid::new_v4());
     let tmp_path = inbox_dir.join(&tmp_name);
@@ -784,6 +847,24 @@ pub(crate) fn persist_payload_atomic(
         return Err(PersistError::failed(format!(
             "failed to write inbox file: {e}"
         )));
+    }
+
+    match std::fs::symlink_metadata(inbox_dir) {
+        Ok(meta) if !is_link_or_reparse(&meta) && meta.is_dir() => {}
+        Ok(_) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(PersistError::failed(format!(
+                "inbox directory '{}' is no longer a real directory",
+                inbox_dir.display()
+            )));
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(PersistError::failed(format!(
+                "failed to re-verify inbox directory '{}': {e}",
+                inbox_dir.display()
+            )));
+        }
     }
 
     if let Err(e) = std::fs::rename(&tmp_path, &final_path) {
@@ -1153,5 +1234,141 @@ mod tests {
         reassembler.prune_expired(later + ttl + Duration::from_millis(1));
         assert!(reassembler.inflight.is_empty());
         assert_eq!(reassembler.total_inflight_bytes, 0);
+    }
+
+    #[test]
+    fn test_consumer_rejects_non_latin1_missing_payload_bad_checksum_and_invalid_chunk_meta() {
+        assert_eq!(decode_latin1("ok\u{00ff}"), Some(vec![b'o', b'k', 0xff]));
+        assert_eq!(decode_latin1("wide:\u{0100}"), None);
+        assert_eq!(decode_latin1("emoji:\u{1F680}"), None);
+
+        let mut consumer = DataConsumer::new();
+        let now = Instant::now();
+
+        // Non-DataPayload envelopes are silently dropped.
+        let non_data = AgentMeshEnvelope::new_delivery_ack("src", "dst", "corr", "ok");
+        assert!(matches!(
+            consumer.accept(&non_data, now),
+            DataVerdict::Dropped
+        ));
+
+        // 1. Non-Latin-1 code points in data text.
+        let (mut wide, _) = AgentMeshEnvelope::new_data_payload("src", "dst", b"x");
+        if let AgentMeshEnvelope::DataPayload { ref mut data, .. } = wide {
+            *data = Some("bad\u{0100}".to_string());
+        }
+        assert!(matches!(
+            consumer.accept(&wide, now),
+            DataVerdict::Rejected { code, ref reason }
+                if code == ERR_PAYLOAD_CORRUPT && reason.contains("non-Latin-1")
+        ));
+
+        // 2. Both data and payload absent.
+        let (mut missing, _) = AgentMeshEnvelope::new_data_payload("src", "dst", b"x");
+        if let AgentMeshEnvelope::DataPayload {
+            ref mut data,
+            ref mut payload,
+            ..
+        } = missing
+        {
+            *data = None;
+            *payload = None;
+        }
+        assert!(matches!(
+            consumer.accept(&missing, now),
+            DataVerdict::Rejected { code, ref reason }
+                if code == ERR_PAYLOAD_CORRUPT && reason.contains("Missing data payload")
+        ));
+
+        // 3. Chunk SHA-256 mismatch.
+        let (mut bad_sha, _) = AgentMeshEnvelope::new_data_payload("src", "dst", b"abc");
+        if let AgentMeshEnvelope::DataPayload {
+            ref mut checksum_sha256,
+            ..
+        } = bad_sha
+        {
+            *checksum_sha256 = Some(compute_sha256(b"different"));
+        }
+        assert!(matches!(
+            consumer.accept(&bad_sha, now),
+            DataVerdict::Rejected { code, ref reason }
+                if code == ERR_PAYLOAD_CORRUPT && reason.contains("SHA-256 checksum mismatch")
+        ));
+
+        // 4. Invalid chunk metadata: (total=0, seq=1), (seq >= total), and (total > MAX_CHUNKS_PER_TRANSFER).
+        for (seq, total) in [
+            (1u32, 0u32),
+            (2u32, 2u32),
+            (0u32, MAX_CHUNKS_PER_TRANSFER + 1),
+        ] {
+            let (mut bad_meta, _) = AgentMeshEnvelope::new_data_payload("src", "dst", b"abc");
+            if let AgentMeshEnvelope::DataPayload {
+                ref mut sequence_number,
+                ref mut total_chunks,
+                ..
+            } = bad_meta
+            {
+                *sequence_number = seq;
+                *total_chunks = total;
+            }
+            assert!(matches!(
+                consumer.accept(&bad_meta, now),
+                DataVerdict::Rejected { code, ref reason }
+                    if code == ERR_PAYLOAD_CORRUPT && reason.contains("Invalid chunk metadata")
+            ));
+        }
+
+        // 5. Single-chunk payload carrying a mismatched metadata total_sha256.
+        let (mut bad_total, _) = AgentMeshEnvelope::new_data_payload("src", "dst", b"single");
+        if let AgentMeshEnvelope::DataPayload {
+            ref mut metadata, ..
+        } = bad_total
+        {
+            let mut m = std::collections::HashMap::new();
+            m.insert("total_sha256".to_string(), compute_sha256(b"wrong"));
+            *metadata = Some(m);
+        }
+        assert!(matches!(
+            consumer.accept(&bad_total, now),
+            DataVerdict::Rejected { code, ref reason }
+                if code == ERR_PAYLOAD_CORRUPT && reason.contains("total_sha256 mismatch")
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bug121_unix_validate_inbox_dir_refuses_symlink_ancestor_on_create() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let link_parent = tmp.path().join("link_parent");
+        symlink(&outside, &link_parent).unwrap();
+
+        let nested_inbox = link_parent.join("nested").join("inbox");
+        assert!(
+            validate_inbox_dir(&nested_inbox).is_err(),
+            "validate_inbox_dir must refuse creating missing subdirectories through a symlinked ancestor"
+        );
+        assert!(
+            !outside.join("nested").exists(),
+            "outside target of symlinked ancestor must remain untouched"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bug121_unix_reject_preexisting_fifo_target_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fifo = tmp.path().join("existing.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo should run on Unix");
+        assert!(status.success(), "mkfifo failed");
+        assert!(
+            ensure_existing_inbox_target_is_regular(&fifo).is_err(),
+            "pre-existing FIFO at inbox target path must be refused"
+        );
     }
 }
