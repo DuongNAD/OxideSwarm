@@ -37,6 +37,14 @@ TARGETS="aarch64-apple-darwin.tar.gz x86_64-apple-darwin.tar.gz x86_64-pc-window
 
 fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
+validate_version() {
+  case "$1" in
+    ''|*[!0-9A-Za-z._-]*|*..*|.*|*.) fail "invalid --version '$1' (expected semver like 0.4.11)" ;;
+  esac
+  printf '%s\n' "$1" | grep -Eq '^[0-9]+\.[0-9]+(\.[0-9]+)?(-[0-9A-Za-z.-]+)?$' \
+    || fail "invalid --version '$1' (expected semver like 0.4.11)"
+}
+
 sha256_file() {
   if command -v shasum >/dev/null 2>&1; then
     shasum -a 256 "$1" | awk '{print tolower($1)}'
@@ -47,7 +55,7 @@ sha256_file() {
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --version) [ $# -ge 2 ] || fail "--version needs a value"; VERSION=${2#v}; shift ;;
+    --version) [ $# -ge 2 ] || fail "--version needs a value"; VERSION=${2#v}; [ -n "$VERSION" ] || fail "--version needs a non-empty value"; shift ;;
     --archives) [ $# -ge 2 ] || fail "--archives needs a value"; ARCHIVES=$2; shift ;;
     --replace) REPLACE=1 ;;
     --no-autostart) NO_AUTOSTART=1 ;;
@@ -122,23 +130,41 @@ if [ "$GPU" = 1 ]; then
 fi
 [ -t 0 ] && fail "pipe the join token in: oxideswarm secret join-token --master <MASTER_IP>:8088 | bash make_kit.sh $DEST"
 
-TOKEN=$(head -c 8192)
-TOKEN=$(printf '%s' "$TOKEN" | tr -d ' \r\n\t')
+RAW_TOKEN=$(head -c 8193)
+[ "${#RAW_TOKEN}" -le 8192 ] || fail "join token exceeds 8192 bytes"
+TOKEN=$(printf '%s' "$RAW_TOKEN" | tr -d ' \r\n\t')
+TOKEN_NO_CNTRL=$(printf '%s' "$TOKEN" | tr -d '[:cntrl:]')
+[ "$TOKEN_NO_CNTRL" = "$TOKEN" ] || fail "join token contains control characters"
 case "$TOKEN" in
-  oxs1-join:*) ;;
-  *) fail "standard input is not a join token (it must start with oxs1-join:)" ;;
+  oxs1-join:?*) ;;
+  *) fail "standard input is not a join token (it must start with oxs1-join: and have a payload)" ;;
 esac
 
 if [ -z "$VERSION" ]; then
   command -v oxideswarm >/dev/null 2>&1 || fail "pass --version (no oxideswarm on PATH to ask)"
   VERSION=$(oxideswarm --version | awk '{print $NF}')
 fi
+validate_version "$VERSION"
 
-KIT="$DEST/OxideSwarm"
+if [ -n "$ARCHIVES" ]; then
+  [ -d "$ARCHIVES" ] || fail "--archives $ARCHIVES is not a folder"
+  [ -f "$ARCHIVES/SHA256SUMS" ] || fail "missing SHA256SUMS in --archives folder: $ARCHIVES"
+  for t in $TARGETS; do
+    [ -f "$ARCHIVES/oxideswarm-$VERSION-$t" ] || fail "missing archive in --archives: oxideswarm-$VERSION-$t"
+  done
+fi
+
+DEST_CLEAN=$DEST
+while [ "$DEST_CLEAN" != "/" ] && [ "${DEST_CLEAN%/}" != "$DEST_CLEAN" ]; do
+  DEST_CLEAN=${DEST_CLEAN%/}
+done
+[ -L "$DEST_CLEAN" ] && fail "$DEST is a symbolic link; not touching it"
+KIT="$DEST_CLEAN/OxideSwarm"
+[ -L "$KIT" ] && fail "$KIT is a symbolic link; not touching it"
 if [ -e "$KIT" ]; then
   [ "$REPLACE" = 1 ] || fail "$KIT already exists (use --replace)"
-  [ -L "$KIT" ] && fail "$KIT is a symbolic link; not touching it"
-  [ -f "$KIT/install.sh" ] || fail "$KIT does not look like a kit; not replacing it"
+  [ -d "$KIT" ] || fail "$KIT is not a folder; not replacing it"
+  [ ! -L "$KIT/install.sh" ] && [ -f "$KIT/install.sh" ] || fail "$KIT does not look like a kit; not replacing it"
   rm -rf "$KIT"
 fi
 mkdir -p "$KIT/archives"
@@ -162,17 +188,32 @@ if [ -n "$ARCHIVES" ]; then
   done
 else
   BASE="https://github.com/$REPO/releases/download/v$VERSION"
-  curl -fsSL -o "$KIT/archives/SHA256SUMS" "$BASE/SHA256SUMS" || fail "cannot download $BASE/SHA256SUMS"
+  curl --proto '=https' --tlsv1.2 -fsSL -o "$KIT/archives/SHA256SUMS" "$BASE/SHA256SUMS" || fail "cannot download $BASE/SHA256SUMS"
   for t in $TARGETS; do
     printf 'downloading oxideswarm-%s-%s\n' "$VERSION" "$t"
-    curl -fsSL -o "$KIT/archives/oxideswarm-$VERSION-$t" "$BASE/oxideswarm-$VERSION-$t" \
+    curl --proto '=https' --tlsv1.2 -fsSL -o "$KIT/archives/oxideswarm-$VERSION-$t" "$BASE/oxideswarm-$VERSION-$t" \
       || fail "cannot download oxideswarm-$VERSION-$t"
   done
 fi
 
 for t in $TARGETS; do
   name="oxideswarm-$VERSION-$t"
-  expected=$(awk -v n="$name" '$2 == n {print $1}' "$KIT/archives/SHA256SUMS")
+  expected=$(awk -v n="$name" '
+    {
+      sub(/\r$/, "")
+      if ($0 ~ /^[[:space:]]*$/ || $0 ~ /^[[:space:]]*#/) next
+      hash = tolower($1)
+      fname = $2
+      sub(/^\*/, "", fname)
+      if (fname == n) {
+        if (length(hash) != 64 || hash ~ /[^0-9a-f]/) exit 2
+        if (seen && hash != prev) exit 3
+        prev = hash
+        seen = 1
+      }
+    }
+    END { if (seen) print prev }
+  ' "$KIT/archives/SHA256SUMS") || fail "malformed or conflicting SHA256SUMS entry for $name"
   [ -n "$expected" ] || fail "$name is not listed in SHA256SUMS"
   actual=$(sha256_file "$KIT/archives/$name")
   [ "$expected" = "$actual" ] || fail "checksum mismatch for $name"
@@ -212,7 +253,14 @@ if [ -n "$SELECTED_TOOLS" ]; then
       *) continue ;;
     esac
     case "$_l_file" in
-      ''|*/*|*\\*|*..*) fail "unsafe filename '$_l_file' in $TOOLS_LOCK" ;;
+      ''|-*|.*|*/*|*\\*|*..*) fail "unsafe filename '$_l_file' in $TOOLS_LOCK" ;;
+    esac
+    case "$_l_url" in
+      https://?*)
+        case "$_l_url" in
+          *[[:space:]]*) fail "unsafe URL '$_l_url' in $TOOLS_LOCK for $_l_file" ;;
+        esac ;;
+      *) fail "tool URL must use https:// in $TOOLS_LOCK for $_l_file (got: $_l_url)" ;;
     esac
     _l_sha=$(printf '%s' "$_l_sha" | tr -d ' \r\n\t' | tr '[:upper:]' '[:lower:]')
     case "$_l_sha" in
@@ -239,7 +287,7 @@ if [ -n "$SELECTED_TOOLS" ]; then
         printf 'downloading %s\n' "$_l_file"
         _tmp_dl="$_tools_cache/.$_l_file.tmp.$$"
         rm -f "$_tmp_dl"
-        curl -fsSL -o "$_tmp_dl" "$_l_url" || { rm -f "$_tmp_dl"; fail "cannot download $_l_url"; }
+        curl --proto '=https' --tlsv1.2 -fsSL -o "$_tmp_dl" "$_l_url" || { rm -f "$_tmp_dl"; fail "cannot download $_l_url"; }
         _dl_sha=$(sha256_file "$_tmp_dl")
         if [ "$_dl_sha" != "$_l_sha" ]; then
           rm -f "$_tmp_dl"
