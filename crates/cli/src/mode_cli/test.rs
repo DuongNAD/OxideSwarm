@@ -12,6 +12,15 @@ use super::{
     CLR_RESET,
 };
 
+/// Constructs a `cargo` command for workflow-mode actions with sensitive cluster authentication
+/// environment variables (`SECRET_ENV_VARS`) stripped so build scripts, proc macros, and test
+/// binaries never inherit Master/Worker secrets.
+pub(super) fn cargo_mode_command(workspace_root: &Path, args: &[&str]) -> Command {
+    let mut cmd = rusty_grid_core::cluster_auth::probe_command("cargo");
+    cmd.args(args).current_dir(workspace_root);
+    cmd
+}
+
 /// Sums `passed;` and `failed;` counts across every `test result:` summary line in `cargo test` output.
 pub fn parse_cargo_test_counts(stdout: &str) -> (usize, usize) {
     let mut passed_tests: usize = 0;
@@ -35,11 +44,11 @@ pub fn run_quick_tests(workspace_root: &Path) -> ModeExecutionResult {
     let start = Instant::now();
     let mut res = ModeExecutionResult::new(WorkflowMode::Test, "quick");
 
-    let cmd_res = rusty_grid_core::process_spawn::output_std(
-        Command::new("cargo")
-            .args(["test", "--workspace", "--lib", "--", "--nocapture"])
-            .current_dir(workspace_root),
+    let mut cmd = cargo_mode_command(
+        workspace_root,
+        &["test", "--workspace", "--lib", "--", "--nocapture"],
     );
+    let cmd_res = rusty_grid_core::process_spawn::output_std(&mut cmd);
 
     res.duration_ms = start.elapsed().as_millis() as u64;
 
@@ -68,11 +77,11 @@ pub fn run_full_tests(workspace_root: &Path) -> ModeExecutionResult {
     let start = Instant::now();
     let mut res = ModeExecutionResult::new(WorkflowMode::Test, "full");
 
-    let cmd_res = rusty_grid_core::process_spawn::output_std(
-        Command::new("cargo")
-            .args(["test", "--workspace", "--", "--nocapture"])
-            .current_dir(workspace_root),
+    let mut cmd = cargo_mode_command(
+        workspace_root,
+        &["test", "--workspace", "--", "--nocapture"],
     );
+    let cmd_res = rusty_grid_core::process_spawn::output_std(&mut cmd);
 
     res.duration_ms = start.elapsed().as_millis() as u64;
 
@@ -134,24 +143,21 @@ pub fn evaluate_lint_outcomes(
 pub fn run_lints(workspace_root: &Path) -> ModeExecutionResult {
     let start = Instant::now();
 
-    let clippy_out = rusty_grid_core::process_spawn::output_std(
-        Command::new("cargo")
-            .args([
-                "clippy",
-                "--workspace",
-                "--all-targets",
-                "--",
-                "-D",
-                "warnings",
-            ])
-            .current_dir(workspace_root),
+    let mut clippy_cmd = cargo_mode_command(
+        workspace_root,
+        &[
+            "clippy",
+            "--workspace",
+            "--all-targets",
+            "--",
+            "-D",
+            "warnings",
+        ],
     );
+    let clippy_out = rusty_grid_core::process_spawn::output_std(&mut clippy_cmd);
 
-    let fmt_out = rusty_grid_core::process_spawn::output_std(
-        Command::new("cargo")
-            .args(["fmt", "--all", "--", "--check"])
-            .current_dir(workspace_root),
-    );
+    let mut fmt_cmd = cargo_mode_command(workspace_root, &["fmt", "--all", "--", "--check"]);
+    let fmt_out = rusty_grid_core::process_spawn::output_std(&mut fmt_cmd);
 
     let duration_ms = start.elapsed().as_millis() as u64;
 
@@ -259,11 +265,9 @@ where
 pub fn run_flaky_detection(workspace_root: &Path, iterations: usize) -> ModeExecutionResult {
     run_flaky_detection_with(iterations, |_i| {
         let iter_start = Instant::now();
-        let cmd = rusty_grid_core::process_spawn::output_std(
-            Command::new("cargo")
-                .args(["test", "--workspace", "--lib", "--quiet"])
-                .current_dir(workspace_root),
-        );
+        let mut cargo_cmd =
+            cargo_mode_command(workspace_root, &["test", "--workspace", "--lib", "--quiet"]);
+        let cmd = rusty_grid_core::process_spawn::output_std(&mut cargo_cmd);
         let elapsed = iter_start.elapsed().as_millis() as u64;
         let ok = cmd.as_ref().map(|o| o.status.success()).unwrap_or(false);
         (ok, elapsed)
@@ -306,5 +310,35 @@ pub(super) async fn run_test_menu(workspace_root: &Path) {
             render_execution_result(&res);
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cargo_mode_command_strips_cluster_secret_env_vars_and_sets_args() {
+        let dir = tempfile::tempdir().unwrap();
+        let cmd = cargo_mode_command(dir.path(), &["clippy", "--workspace", "--all-targets"]);
+        assert_eq!(cmd.get_program(), std::ffi::OsStr::new("cargo"));
+        assert_eq!(cmd.get_current_dir(), Some(dir.path()));
+        let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
+        assert_eq!(
+            args,
+            vec![
+                std::ffi::OsStr::new("clippy"),
+                std::ffi::OsStr::new("--workspace"),
+                std::ffi::OsStr::new("--all-targets"),
+            ]
+        );
+        let envs: std::collections::HashMap<_, _> = cmd.get_envs().collect();
+        for var in rusty_grid_core::cluster_auth::SECRET_ENV_VARS {
+            assert_eq!(
+                envs.get(std::ffi::OsStr::new(var)),
+                Some(&None),
+                "cargo_mode_command must explicitly strip {var}"
+            );
+        }
     }
 }

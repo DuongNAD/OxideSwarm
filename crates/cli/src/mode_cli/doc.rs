@@ -3,7 +3,6 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Instant;
 
 use chrono::Utc;
@@ -65,11 +64,9 @@ pub fn run_doc_build(workspace_root: &Path) -> ModeExecutionResult {
     let start = Instant::now();
     let mut res = ModeExecutionResult::new(WorkflowMode::Doc, "build");
 
-    let cmd_res = rusty_grid_core::process_spawn::output_std(
-        Command::new("cargo")
-            .args(["doc", "--workspace", "--no-deps"])
-            .current_dir(workspace_root),
-    );
+    let mut cmd =
+        super::test::cargo_mode_command(workspace_root, &["doc", "--workspace", "--no-deps"]);
+    let cmd_res = rusty_grid_core::process_spawn::output_std(&mut cmd);
 
     res.duration_ms = start.elapsed().as_millis() as u64;
 
@@ -630,5 +627,23 @@ mod tests {
             !spec.contains("leaked_outside_pkg"),
             "export_specification must not read Cargo.toml outside workspace_root:\n{spec}"
         );
+    }
+
+    #[test]
+    fn doc_build_cargo_command_strips_cluster_secret_env_vars() {
+        let dir = tempfile::tempdir().unwrap();
+        let cmd = crate::mode_cli::test::cargo_mode_command(
+            dir.path(),
+            &["doc", "--workspace", "--no-deps"],
+        );
+        let envs: std::collections::HashMap<_, _> = cmd.get_envs().collect();
+        for var in rusty_grid_core::cluster_auth::SECRET_ENV_VARS {
+            assert_eq!(
+                envs.get(std::ffi::OsStr::new(var)),
+                Some(&None),
+                "doc cargo command must strip {var}"
+            );
+        }
+        assert_eq!(cmd.get_current_dir(), Some(dir.path()));
     }
 }
