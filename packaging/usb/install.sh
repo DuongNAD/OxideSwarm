@@ -24,6 +24,7 @@ set -eu
 KIT_DIR=$(cd "$(dirname "$0")" && pwd)
 NAME=""
 ROOT=""
+ROOT_EXPLICIT=0
 AUTOSTART=1
 WORKSPACES=1
 WORKSPACES_EXPLICIT=0
@@ -71,8 +72,8 @@ rollback_fresh_install() {
   [ "$ROLLBACK_ARMED" = 1 ] || return 0
   ROLLBACK_ARMED=0
   [ "$FRESH_INSTALL" = 1 ] || return 0
-  if [ -n "${RUN_DIR:-}" ] && [ -f "$RUN_DIR/worker.pid" ]; then
-    _rb_pid=$(cat "$RUN_DIR/worker.pid" 2>/dev/null || true)
+  if [ -n "${RUN_DIR:-}" ]; then
+    _rb_pid=$(read_valid_pid "$RUN_DIR/worker.pid" 2>/dev/null || true)
     if [ -n "$_rb_pid" ]; then
       case "$(ps -ww -p "$_rb_pid" -o command= 2>/dev/null || true)" in
         *"${ROOT:-}/bin/oxideswarm "*) kill "$_rb_pid" 2>/dev/null || true ;;
@@ -135,13 +136,60 @@ fail() {
   fail_code 1 "$@"
 }
 
+xml_escape() {
+  printf '%s\n' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g' -e "s/'/\&apos;/g"
+}
+
+refuse_symlink() {
+  if [ -L "$1" ]; then
+    fail "refusing symlink path: $1"
+  fi
+}
+
+read_valid_pid() {
+  _pid_file=$1
+  [ -f "$_pid_file" ] && [ ! -L "$_pid_file" ] || return 1
+  _pid_val=$(tr -d ' \t\r\n' < "$_pid_file" 2>/dev/null || true)
+  case "$_pid_val" in
+    ''|0*|*[!0-9]*) return 1 ;;
+    *) { [ "${#_pid_val}" -le 9 ] && [ "$_pid_val" -gt 1 ]; } || return 1 ;;
+  esac
+  printf '%s\n' "$_pid_val"
+}
+
+validate_tar_archive() {
+  _arch=$1
+  _list_paths=$(tar -tzf "$_arch" 2>/dev/null) || fail "cannot list archive $_arch"
+  if printf '%s\n' "$_list_paths" | awk '
+    { sub(/\r$/, "") }
+    /^\/|^[A-Za-z]:/ { bad = 1 }
+    /(^|\/)\.\.(\/|$)/ { bad = 1 }
+    END { exit !bad }'; then
+    fail "refusing archive $_arch: unsafe member path"
+  fi
+  _list_verbose=$(tar -tvzf "$_arch" 2>/dev/null) || fail "cannot inspect archive $_arch"
+  if printf '%s\n' "$_list_verbose" | awk '
+    /^[lhcbp]/ { bad = 1 }
+    END { exit !bad }'; then
+    fail "refusing archive $_arch: contains symlink, hardlink, or special file"
+  fi
+}
+
 while [ $# -gt 0 ]; do
   case "$1" in
-    --name) [ $# -ge 2 ] || fail "--name needs a value"; NAME=$2; shift ;;
-    --install-root) [ $# -ge 2 ] || fail "--install-root needs a value"; ROOT=$2; shift ;;
+    --name)
+      [ $# -ge 2 ] || fail "--name needs a value"
+      case "$2" in
+        ''|*[!A-Za-z0-9_.-]*) fail "invalid --name '$2': use only letters, digits, '.', '_' and '-'" ;;
+      esac
+      NAME=$2; shift ;;
+    --install-root)
+      [ $# -ge 2 ] || fail "--install-root needs a value"
+      [ -n "$2" ] || fail "--install-root cannot be empty"
+      ROOT=$2; ROOT_EXPLICIT=1; shift ;;
     --no-autostart) AUTOSTART=0 ;;
-    --no-workspaces) WORKSPACES=0; WORKSPACES_EXPLICIT=1 ;;
-    --workspaces) WORKSPACES=1; WORKSPACES_EXPLICIT=1 ;;
+    --no-workspaces) [ "$WORKSPACES_EXPLICIT" = 1 ] && [ "$WORKSPACES" = 1 ] && fail "--workspaces and --no-workspaces cannot be used together"; WORKSPACES=0; WORKSPACES_EXPLICIT=1 ;;
+    --workspaces) [ "$WORKSPACES_EXPLICIT" = 1 ] && [ "$WORKSPACES" = 0 ] && fail "--workspaces and --no-workspaces cannot be used together"; WORKSPACES=1; WORKSPACES_EXPLICIT=1 ;;
     --update) UPDATE=1 ;;
     --offline) OFFLINE=1 ;;
     --gpu) [ "$GPU" = 0 ] && fail "--gpu and --no-gpu cannot be used together"; GPU=1; GPU_EXPLICIT=1 ;;
@@ -176,13 +224,20 @@ case "$OS/$ARCH" in
   *) fail "this kit has no build for $OS/$ARCH" ;;
 esac
 
-if [ -z "$ROOT" ]; then
+if [ "$ROOT_EXPLICIT" = 0 ] && [ -z "$ROOT" ]; then
   if [ "$OS" = Darwin ]; then
     ROOT="$HOME/Library/Application Support/OxideSwarm"
   else
     ROOT="${XDG_DATA_HOME:-$HOME/.local/share}/oxideswarm"
   fi
 fi
+while [ "$ROOT" != "/" ] && [ "${ROOT%/}" != "$ROOT" ]; do
+  ROOT=${ROOT%/}
+done
+case "$ROOT" in
+  ""|"/"|"."|"..") fail "refusing unsafe install root: ${ROOT:-<empty>}" ;;
+esac
+refuse_symlink "$ROOT"
 
 INVITE_FILE="$KIT_DIR/invite.oxs"
 KIT_JSON="$KIT_DIR/kit.json"
@@ -245,9 +300,10 @@ XDG_DESKTOP="${XDG_CONFIG_HOME:-$HOME/.config}/autostart/oxideswarm-usb-worker.d
 # Whether this install's worker is started at login now (a LaunchAgent, systemd user unit, or
 # XDG autostart entry that runs this install's binary/launcher).
 has_autostart() {
-  { [ -f "$PLIST" ] && grep -qF "$ROOT/bin/oxideswarm" "$PLIST"; } ||
-    { [ -f "$UNIT" ] && grep -qF "$ROOT/bin/oxideswarm" "$UNIT"; } ||
-    { [ -f "$XDG_DESKTOP" ] && grep -qF "$ROOT/start-worker.sh" "$XDG_DESKTOP"; }
+  _bin_xml=$(xml_escape "$ROOT/bin/oxideswarm")
+  { [ -f "$PLIST" ] && [ ! -L "$PLIST" ] && { grep -qF "$_bin_xml" "$PLIST" || grep -qF "$ROOT/bin/oxideswarm" "$PLIST"; }; } ||
+    { [ -f "$UNIT" ] && [ ! -L "$UNIT" ] && grep -qF "$ROOT/bin/oxideswarm" "$UNIT"; } ||
+    { [ -f "$XDG_DESKTOP" ] && [ ! -L "$XDG_DESKTOP" ] && grep -qF "$ROOT/start-worker.sh" "$XDG_DESKTOP"; }
 }
 INSTALLED_GPU=""
 EXPLICIT_FLAVOUR_SWITCH=0
@@ -333,16 +389,24 @@ lookup_sum_entry() {
   _sums_file=$1
   _target_name=$2
   awk -v n="$_target_name" '
+    { sub(/\r$/, "") }
     /^[[:space:]]*(#|$)/ { next }
     {
       h = $1
       f = $2
       sub(/^\*/, "", f)
-      if (f == n && h ~ /^[0-9a-fA-F]{64}$/) {
-        print tolower(h)
-        exit
+      if (f == n && length(h) == 64 && h ~ /^[0-9a-fA-F]+$/) {
+        lh = tolower(h)
+        if (found && lh != prev) {
+          print "CONFLICT"
+          conflict = 1
+          exit 0
+        }
+        found = 1
+        prev = lh
       }
-    }' "$_sums_file"
+    }
+    END { if (!conflict && found) print prev }' "$_sums_file"
 }
 
 verify_online_sums() {
@@ -384,7 +448,7 @@ verify_online_sums() {
           fail "refusing online SHA256SUMS URL with embedded credentials" ;;
       esac
       if command -v curl >/dev/null 2>&1; then
-        if curl -fsSL --proto =https --connect-timeout 5 --max-time 12 -o "$_online_tmp" "$_online_url" 2>/dev/null; then
+        if curl -fsSL --proto =https --proto-redir =https --tlsv1.2 --connect-timeout 5 --max-time 12 -o "$_online_tmp" "$_online_url" 2>/dev/null; then
           _fetched=1
         fi
       fi
@@ -404,6 +468,7 @@ verify_online_sums() {
 
   _online_expected=$(lookup_sum_entry "$_online_tmp" "$_v_name")
   rm -f "$_online_tmp"
+  [ "$_online_expected" != "CONFLICT" ] || fail "conflicting entries for $_v_name in online SHA256SUMS"
   [ -n "$_online_expected" ] || fail "$_v_name is not listed in online SHA256SUMS"
   [ "$_online_expected" = "$_v_expected" ] || fail "online SHA256SUMS mismatch for $_v_name (stick $_v_expected vs online $_online_expected); refusing tampered kit"
   say "  online:  $_v_name matches online SHA256SUMS"
@@ -418,6 +483,7 @@ verify_stick_archive() {
   [ -f "$ARCHIVE" ] || fail "no archive for $TARGET in $KIT_DIR/archives"
   ARCHIVE_NAME=$(basename "$ARCHIVE")
   EXPECTED=$(lookup_sum_entry "$KIT_DIR/archives/SHA256SUMS" "$ARCHIVE_NAME")
+  [ "$EXPECTED" != "CONFLICT" ] || fail "conflicting SHA256SUMS entries for $ARCHIVE_NAME"
   [ -n "$EXPECTED" ] || fail "$ARCHIVE_NAME is not listed in SHA256SUMS"
   if command -v shasum >/dev/null 2>&1; then
     ACTUAL=$(shasum -a 256 "$ARCHIVE" | awk '{print tolower($1)}')
@@ -445,19 +511,21 @@ stop_tracked_worker() {
     fi
   fi
   if [ -f "$RUN_DIR/worker.pid" ]; then
-    _old_pid=$(cat "$RUN_DIR/worker.pid" 2>/dev/null || true)
+    _old_pid=$(read_valid_pid "$RUN_DIR/worker.pid" 2>/dev/null || true)
     # A PID file can outlive a reboot, and its number then names another process: only one that runs
     # this install's binary is stopped.
-    case "$(ps -ww -p "$_old_pid" -o command= 2>/dev/null || true)" in
-      *"$BIN_DIR/oxideswarm "*) ;;
-      *) _old_pid="" ;;
-    esac
+    if [ -n "$_old_pid" ]; then
+      case "$(ps -ww -p "$_old_pid" -o command= 2>/dev/null || true)" in
+        *"$BIN_DIR/oxideswarm "*) ;;
+        *) _old_pid="" ;;
+      esac
+    fi
     if [ -n "$_old_pid" ] && kill -0 "$_old_pid" 2>/dev/null; then
       say "  stopping the worker started earlier (PID $_old_pid)"
       kill "$_old_pid" 2>/dev/null || true
       sleep 2
     fi
-    rm -f "$RUN_DIR/worker.pid"
+    [ -L "$RUN_DIR/worker.pid" ] || rm -f "$RUN_DIR/worker.pid"
   fi
 }
 
@@ -466,6 +534,10 @@ BIN_DIR="$ROOT/bin"
 STATE="$ROOT/home"
 RUN_DIR="$ROOT/run"
 LOG_DIR="$ROOT/logs"
+refuse_symlink "$BIN_DIR"
+refuse_symlink "$STATE"
+refuse_symlink "$RUN_DIR"
+refuse_symlink "$LOG_DIR"
 if [ -d "$ROOT" ]; then PREEXISTING_ROOT=1; fi
 if [ "$UPDATE" != 1 ] && [ ! -e "$BIN_DIR/oxideswarm" ] && [ ! -e "$STATE/node.key" ] && [ ! -e "$STATE/cluster.secret" ]; then
   FRESH_INSTALL=1
@@ -476,6 +548,7 @@ chmod 700 "$STATE"
 # The logs can outlive a rolled-back install (BUG-31), so they are this user's only.
 chmod 700 "$LOG_DIR" 2>/dev/null || true
 INSTALL_LOG_ACTIVE="$LOG_DIR/install.log"
+refuse_symlink "$INSTALL_LOG_ACTIVE"
 {
   printf '=== OxideSwarm USB installer run (%s) ===\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date)"
   if [ -n "$INSTALL_LOG_TMP" ] && [ -f "$INSTALL_LOG_TMP" ]; then
@@ -545,13 +618,16 @@ if [ "$UPDATED_ONLINE" = 0 ]; then
     verify_stick_archive
   fi
   stop_tracked_worker
+  validate_tar_archive "$ARCHIVE"
   TMP=$(mktemp -d "${TMPDIR:-/tmp}/oxideswarm-usb.XXXXXX")
   tar -xzf "$ARCHIVE" -C "$TMP"
   SRC=$(find "$TMP" -type f -name oxideswarm | head -n 1)
   [ -n "$SRC" ] || fail "the archive holds no oxideswarm binary"
   SRC_DIR=$(dirname "$SRC")
   for b in oxideswarm rusty-grid ox-mode; do
-    if [ -f "$SRC_DIR/$b" ]; then
+    if [ -f "$SRC_DIR/$b" ] && [ ! -L "$SRC_DIR/$b" ]; then
+      refuse_symlink "$BIN_DIR/$b"
+      refuse_symlink "$BIN_DIR/$b.new"
       cp "$SRC_DIR/$b" "$BIN_DIR/$b.new"
       chmod 755 "$BIN_DIR/$b.new"
       mv -f "$BIN_DIR/$b.new" "$BIN_DIR/$b"
@@ -805,7 +881,7 @@ if [ "$ONLINE_ALREADY_CURRENT" = 1 ]; then
     fi
   fi
   if [ "$KEEP_RUNNING_WORKER" = 0 ] && [ -f "$RUN_DIR/worker.pid" ]; then
-    _cur_pid=$(cat "$RUN_DIR/worker.pid" 2>/dev/null || true)
+    _cur_pid=$(read_valid_pid "$RUN_DIR/worker.pid" 2>/dev/null || true)
     if [ -n "$_cur_pid" ] && kill -0 "$_cur_pid" 2>/dev/null; then
       case "$(ps -ww -p "$_cur_pid" -o command= 2>/dev/null || true)" in
         *"$BIN_DIR/oxideswarm "*)
@@ -849,6 +925,7 @@ if [ "$KIT_HAS_WORKER" = 1 ]; then
     GPU_USED=1
   fi
 fi
+refuse_symlink "$ROOT/kit-install.conf"
 printf 'name=%s\ngpu=%s\nworkspaces=%s\nisolation=%s\nslots=%s\nworker=%s\nclient=%s\n' \
   "$NAME" "$GPU_USED" "$WORKSPACES" "$ISOLATION" "$SLOTS_SET" "$KIT_HAS_WORKER" "$KIT_HAS_CLIENT" > "$ROOT/kit-install.conf"
 
@@ -863,25 +940,35 @@ if [ "$AUTOSTART" = 1 ]; then
     fi
   elif [ "$OS" = Darwin ]; then
     mkdir -p "$HOME/Library/LaunchAgents"
+    refuse_symlink "$PLIST"
+    _bin_xml=$(xml_escape "$BIN")
+    _state_xml=$(xml_escape "$STATE")
+    _root_xml=$(xml_escape "$ROOT")
+    _wlog_xml=$(xml_escape "$LOG_DIR/worker.log")
     {
       printf '<?xml version="1.0" encoding="UTF-8"?>\n'
       printf '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
       printf '<plist version="1.0"><dict>\n'
       printf '  <key>Label</key><string>com.oxideswarm.usb-worker</string>\n'
       printf '  <key>ProgramArguments</key><array>\n'
-      printf '    <string>%s</string>\n' "$BIN"
-      for a in $WORKER_ARGS --isolation "$ISOLATION"; do printf '    <string>%s</string>\n' "$a"; done
+      printf '    <string>%s</string>\n' "$_bin_xml"
+      for a in $WORKER_ARGS --isolation "$ISOLATION"; do printf '    <string>%s</string>\n' "$(xml_escape "$a")"; done
       printf '  </array>\n'
-      printf '  <key>EnvironmentVariables</key><dict><key>OXIDESWARM_HOME</key><string>%s</string></dict>\n' "$STATE"
-      printf '  <key>WorkingDirectory</key><string>%s</string>\n' "$ROOT"
+      printf '  <key>EnvironmentVariables</key><dict><key>OXIDESWARM_HOME</key><string>%s</string></dict>\n' "$_state_xml"
+      printf '  <key>WorkingDirectory</key><string>%s</string>\n' "$_root_xml"
       printf '  <key>RunAtLoad</key><true/>\n'
       printf '  <key>KeepAlive</key><true/>\n'
-      printf '  <key>StandardOutPath</key><string>%s</string>\n' "$LOG_DIR/worker.log"
-      printf '  <key>StandardErrorPath</key><string>%s</string>\n' "$LOG_DIR/worker.log"
+      printf '  <key>StandardOutPath</key><string>%s</string>\n' "$_wlog_xml"
+      printf '  <key>StandardErrorPath</key><string>%s</string>\n' "$_wlog_xml"
       printf '</dict></plist>\n'
     } > "$PLIST"
     CREATED_AUTOSTART_MAC=1
-    kill "$(cat "$RUN_DIR/worker.pid")" 2>/dev/null || true
+    _ho_pid=$(read_valid_pid "$RUN_DIR/worker.pid" 2>/dev/null || true)
+    if [ -n "$_ho_pid" ]; then
+      case "$(ps -ww -p "$_ho_pid" -o command= 2>/dev/null || true)" in
+        *"$BIN_DIR/oxideswarm "*) kill "$_ho_pid" 2>/dev/null || true ;;
+      esac
+    fi
     rm -f "$RUN_DIR/worker.pid"
     sleep 2
     launchctl bootout "gui/$(id -u)/com.oxideswarm.usb-worker" 2>/dev/null || true
@@ -890,6 +977,7 @@ if [ "$AUTOSTART" = 1 ]; then
   elif command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
     UNIT_DIR=$(dirname "$UNIT")
     mkdir -p "$UNIT_DIR"
+    refuse_symlink "$UNIT_DIR/oxideswarm-usb-worker.service"
     {
       printf '[Unit]\nDescription=OxideSwarm worker (USB kit)\n\n[Service]\n'
       printf 'Environment=OXIDESWARM_HOME=%s\n' "$STATE"
@@ -898,7 +986,12 @@ if [ "$AUTOSTART" = 1 ]; then
       printf 'Restart=on-failure\n\n[Install]\nWantedBy=default.target\n'
     } > "$UNIT_DIR/oxideswarm-usb-worker.service"
     CREATED_AUTOSTART_SYS=1
-    kill "$(cat "$RUN_DIR/worker.pid")" 2>/dev/null || true
+    _ho_pid=$(read_valid_pid "$RUN_DIR/worker.pid" 2>/dev/null || true)
+    if [ -n "$_ho_pid" ]; then
+      case "$(ps -ww -p "$_ho_pid" -o command= 2>/dev/null || true)" in
+        *"$BIN_DIR/oxideswarm "*) kill "$_ho_pid" 2>/dev/null || true ;;
+      esac
+    fi
     rm -f "$RUN_DIR/worker.pid"
     sleep 2
     systemctl --user daemon-reload
@@ -906,6 +999,7 @@ if [ "$AUTOSTART" = 1 ]; then
     say "  autostart: systemd user unit oxideswarm-usb-worker"
   else
     START_SCRIPT="$ROOT/start-worker.sh"
+    refuse_symlink "$START_SCRIPT"
     {
       printf '#!/bin/sh\nset -eu\n'
       printf 'ROOT_DIR=$(cd "$(dirname "$0")" && pwd)\n'
@@ -913,8 +1007,9 @@ if [ "$AUTOSTART" = 1 ]; then
       printf 'RUN_DIR="$ROOT_DIR/run"\n'
       printf 'LOG_DIR="$ROOT_DIR/logs"\n'
       printf 'mkdir -p "$RUN_DIR" "$LOG_DIR"\n'
-      printf 'if [ -f "$RUN_DIR/worker.pid" ]; then\n'
-      printf '  OLD_PID=$(cat "$RUN_DIR/worker.pid" 2>/dev/null || true)\n'
+      printf 'if [ -f "$RUN_DIR/worker.pid" ] && [ ! -L "$RUN_DIR/worker.pid" ]; then\n'
+      printf '  OLD_PID=$(tr -d '"'"' \\t\\r\\n'"'"' < "$RUN_DIR/worker.pid" 2>/dev/null || true)\n'
+      printf '  case "$OLD_PID" in '"'"''"'"'|0*|*[!0-9]*) OLD_PID="" ;; *) { [ "${#OLD_PID}" -le 9 ] && [ "$OLD_PID" -gt 1 ]; } || OLD_PID="" ;; esac\n'
       printf '  if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then\n'
       printf '    case "$(ps -ww -p "$OLD_PID" -o command= 2>/dev/null || true)" in\n'
       printf '      *"$ROOT_DIR/bin/oxideswarm "*) exit 0 ;;\n'
@@ -928,6 +1023,7 @@ if [ "$AUTOSTART" = 1 ]; then
     chmod 755 "$START_SCRIPT"
     XDG_AUTO_DIR=$(dirname "$XDG_DESKTOP")
     mkdir -p "$XDG_AUTO_DIR"
+    refuse_symlink "$XDG_DESKTOP"
     {
       printf '[Desktop Entry]\n'
       printf 'Type=Application\n'
