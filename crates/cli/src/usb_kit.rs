@@ -845,10 +845,18 @@ struct KitDestinationPlan {
 
 fn validate_kit_destination(dest: &Path, replace: bool) -> GridResult<KitDestinationPlan> {
     let dest_meta = fs::symlink_metadata(dest).map_err(|e| {
-        GridError::Config(format!(
-            "destination '{}' is not accessible: {e}",
-            dest.display()
-        ))
+        if e.kind() == std::io::ErrorKind::NotFound {
+            GridError::Config(format!(
+                "destination '{}' is not accessible: {e}. Create the destination directory first \
+                 or pass your mounted USB drive root (for example E:\\ on Windows or /Volumes/USB on macOS)",
+                dest.display()
+            ))
+        } else {
+            GridError::Config(format!(
+                "destination '{}' is not accessible: {e}",
+                dest.display()
+            ))
+        }
     })?;
     if is_symlink_or_reparse(&dest_meta) {
         return Err(GridError::Config(format!(
@@ -2470,5 +2478,19 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn vw5_missing_usb_destination_error_includes_next_step() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let missing = tmp.path().join("does-not-exist-kit-dir");
+        let err = validate_kit_destination(&missing, false).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("is not accessible"), "{msg}");
+        assert!(
+            msg.contains("Create the destination directory first"),
+            "{msg}"
+        );
+        assert!(msg.contains("mounted USB drive root"), "{msg}");
     }
 }

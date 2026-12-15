@@ -694,6 +694,30 @@ fn probe_task(
     Some(Task::new(spec, requirements.with_max_retries(0)).with_placement(&pin))
 }
 
+/// Describes the authentication state reported by `doctor` check `C1` (`V-W5`).
+fn describe_c1_auth(has_secret: bool, encrypted: bool) -> &'static str {
+    if has_secret {
+        "connected and authenticated"
+    } else if encrypted {
+        "connected and authenticated (OXS-AUTH v3)"
+    } else {
+        "connected without a cluster secret"
+    }
+}
+
+/// Formats `doctor` check `C2` with an actionable next-step hint when too few workers are online (`V-W5`).
+fn describe_c2_missing_workers(connected: usize, expected: usize) -> String {
+    if connected == 0 {
+        format!(
+            "0 connected, at least {expected} expected (start a worker with `oxideswarm worker`, or wait ~60s on first Windows `--isolation fs` launch while toolchain ACLs are prepared)"
+        )
+    } else {
+        format!(
+            "{connected} connected, at least {expected} expected (start another worker with `oxideswarm worker`)"
+        )
+    }
+}
+
 /// Runs every check against the master at `master_addr`.
 pub async fn run_doctor(
     master_addr: &str,
@@ -750,11 +774,7 @@ async fn run_checks(
         Outcome::Pass,
         format!(
             "{} in {} ms",
-            if secret.is_some() {
-                "connected and authenticated"
-            } else {
-                "connected without a cluster secret"
-            },
+            describe_c1_auth(secret.is_some(), transport.is_encrypted()),
             started.elapsed().as_millis()
         ),
     );
@@ -787,11 +807,7 @@ async fn run_checks(
     let (outcome, detail) = if connected.len() < options.expect_workers {
         (
             Outcome::Fail,
-            format!(
-                "{} connected, at least {} expected",
-                connected.len(),
-                options.expect_workers
-            ),
+            describe_c2_missing_workers(connected.len(), options.expect_workers),
         )
     } else if !shared.is_empty() {
         (
@@ -2042,5 +2058,33 @@ mod tests {
             "expected Collected::TimedOut on stalled response, got {:?}",
             stalled.get(&stall_task_id)
         );
+    }
+
+    #[test]
+    fn vw5_c1_and_c2_messages_reflect_v3_auth_and_next_steps() {
+        assert_eq!(describe_c1_auth(true, true), "connected and authenticated");
+        assert_eq!(
+            describe_c1_auth(false, true),
+            "connected and authenticated (OXS-AUTH v3)"
+        );
+        assert_eq!(
+            describe_c1_auth(false, false),
+            "connected without a cluster secret"
+        );
+
+        let zero = describe_c2_missing_workers(0, 1);
+        assert!(
+            zero.starts_with("0 connected, at least 1 expected"),
+            "{zero}"
+        );
+        assert!(zero.contains("oxideswarm worker"), "{zero}");
+        assert!(zero.contains("--isolation fs"), "{zero}");
+
+        let partial = describe_c2_missing_workers(1, 2);
+        assert!(
+            partial.starts_with("1 connected, at least 2 expected"),
+            "{partial}"
+        );
+        assert!(partial.contains("oxideswarm worker"), "{partial}");
     }
 }

@@ -397,6 +397,18 @@ pub struct SecretShowArgs {
     pub dashboard_token: bool,
 }
 
+/// Platform-native default secret path text for user-facing error hints (`V-W5`).
+fn default_secret_path_hint() -> &'static str {
+    #[cfg(windows)]
+    {
+        r"%USERPROFILE%\.oxideswarm\cluster.secret"
+    }
+    #[cfg(not(windows))]
+    {
+        "~/.oxideswarm/cluster.secret"
+    }
+}
+
 /// Creates a new secret file. Returns the path written. Never overwrites without `force`.
 ///
 /// `default_path` is where the file goes when `out` is not given (the caller passes
@@ -409,10 +421,12 @@ pub fn generate_secret_file(
     let path = match (out, default_path) {
         (Some(out), _) => out.to_path_buf(),
         (None, Some(default)) => default,
-        (None, None) => return Err(GridError::Config(
-            "cannot determine the home directory for ~/.oxideswarm/cluster.secret; pass --out PATH"
-                .into(),
-        )),
+        (None, None) => {
+            return Err(GridError::Config(format!(
+                "cannot determine the home directory for {}; pass --out PATH",
+                default_secret_path_hint()
+            )))
+        }
     };
     ClusterSecret::generate()?.save_file(&path, force)?;
     Ok(path)
@@ -429,10 +443,22 @@ pub fn render_secret(secret: &ClusterSecret, dashboard_token: bool) -> String {
 
 /// How other machines obtain the secret, in one line (shown after generating a file).
 pub fn share_instruction(path: &Path) -> String {
-    format!(
-        "To let other machines join: copy {} to ~/.oxideswarm/cluster.secret there (mode 600), or run them with --secret-file PATH or {ENV_SECRET}=<secret> (see `oxideswarm secret show`)",
-        path.display()
-    )
+    #[cfg(windows)]
+    {
+        format!(
+            "To let other machines join: copy {} to {} there (or enroll with `oxideswarm invite --code` / `oxideswarm usb create`), or run them with --secret-file PATH or {ENV_SECRET}=<secret> (see `oxideswarm secret show`)",
+            path.display(),
+            default_secret_path_hint()
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        format!(
+            "To let other machines join: copy {} to {} there (mode 600), or run them with --secret-file PATH or {ENV_SECRET}=<secret> (see `oxideswarm secret show`)",
+            path.display(),
+            default_secret_path_hint()
+        )
+    }
 }
 
 /// The secret this machine would use, whichever command it is for: the flags, environment and
@@ -1299,6 +1325,17 @@ mod tests {
         assert!(text.contains("--secret-file"));
         assert!(text.contains(ENV_SECRET));
         assert!(!text.contains('\n'), "one line");
+        #[cfg(windows)]
+        {
+            assert!(
+                text.contains(r"%USERPROFILE%\.oxideswarm\cluster.secret"),
+                "{text}"
+            );
+            assert!(text.contains("oxideswarm invite --code"), "{text}");
+            assert!(!text.contains("mode 600"), "{text}");
+        }
+        #[cfg(not(windows))]
+        assert!(text.contains("~/.oxideswarm/cluster.secret"), "{text}");
     }
 
     // --- master policy ----------------------------------------------------------------------

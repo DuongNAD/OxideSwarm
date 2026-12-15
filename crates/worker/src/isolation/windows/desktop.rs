@@ -253,9 +253,8 @@ pub(super) fn create_per_task_desktop(
             let alt_winsta_raw =
                 CreateWindowStationW(std::ptr::null(), 0, 0x000F_037F, std::ptr::null());
             if alt_winsta_raw.is_null() {
-                return Err(format!(
-                    "CreateWindowStationW failed: {}",
-                    io::Error::last_os_error()
+                return Err(format_create_window_station_error(
+                    &io::Error::last_os_error(),
                 ));
             }
             let alt_winsta = ScopedWin32Handle::new(alt_winsta_raw, close_window_station);
@@ -422,6 +421,15 @@ pub(super) fn create_per_task_desktop(
     Ok((alt_desk, to_wide(OsStr::new(&full_desktop))))
 }
 
+/// Formats an actionable error when `CreateWindowStationW` fails in a restricted session (`V-W5`).
+fn format_create_window_station_error(err: &io::Error) -> String {
+    format!(
+        "CreateWindowStationW failed: {err}. Next steps: verify the Windows account/session permits \
+         window-station creation (WINSTA_ALL_ACCESS / standard interactive desktop logon) or pass \
+         `--isolation off` on trusted machines if AppContainer desktops are restricted in this session"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -464,5 +472,14 @@ mod tests {
             let _guard = ScopedWin32Handle::new(std::ptr::null_mut(), count_close);
         }
         assert_eq!(CLOSED_COUNT.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn vw5_create_window_station_error_includes_next_steps() {
+        let err = io::Error::from(io::ErrorKind::PermissionDenied);
+        let msg = format_create_window_station_error(&err);
+        assert!(msg.starts_with("CreateWindowStationW failed:"), "{msg}");
+        assert!(msg.contains("WINSTA_ALL_ACCESS"), "{msg}");
+        assert!(msg.contains("--isolation off"), "{msg}");
     }
 }

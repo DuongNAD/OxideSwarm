@@ -423,8 +423,9 @@ pub async fn open_raw_master_stream(
                     );
                     return connect_p2p_ticket_stream(ticket, minimal, relay_url).await;
                 }
-                return Err(GridError::ConnectionFailed(format!(
-                    "Failed to connect to Master at {addr}: {e}"
+                return Err(GridError::ConnectionFailed(format_tcp_connect_failure(
+                    &addr,
+                    &e.to_string(),
                 )));
             }
             Err(_) => {
@@ -436,9 +437,9 @@ pub async fn open_raw_master_stream(
                     );
                     return connect_p2p_ticket_stream(ticket, minimal, relay_url).await;
                 }
-                return Err(GridError::ConnectionFailed(format!(
-                    "Failed to connect to Master at {addr}: timed out after {}s",
-                    CONNECT_TIMEOUT.as_secs()
+                return Err(GridError::ConnectionFailed(format_tcp_connect_failure(
+                    &addr,
+                    &format!("timed out after {}s", CONNECT_TIMEOUT.as_secs()),
                 )));
             }
         };
@@ -584,21 +585,22 @@ pub async fn connect_master_with_relay(
                     {
                         Ok(Ok(s)) => s,
                         Ok(Err(e)) => {
-                            return Err(GridError::ConnectionFailed(format!(
-                                "Failed to connect to Master at {addr}: {e}"
+                            return Err(GridError::ConnectionFailed(format_tcp_connect_failure(
+                                &addr,
+                                &e.to_string(),
                             )))
                         }
                         Err(_) => {
-                            return Err(GridError::ConnectionFailed(format!(
-                                "Failed to connect to Master at {addr}: timed out after {}s",
-                                CONNECT_TIMEOUT.as_secs()
+                            return Err(GridError::ConnectionFailed(format_tcp_connect_failure(
+                                &addr,
+                                &format!("timed out after {}s", CONNECT_TIMEOUT.as_secs()),
                             )))
                         }
                     };
                     let _ = configure_tcp_stream(&stream2);
                     transport = MessageTransport::with_codec(GridStream::Tcp(stream2), codec);
                 }
-                Err(other) => return Err(other),
+                Err(other) => return Err(map_v3_member_auth_error(other)),
             }
         }
     }
@@ -646,12 +648,39 @@ pub async fn connect_master_with_relay(
     }
 }
 
+/// Formats a TCP connect error or timeout with an actionable next-step hint (`V-W5`).
+fn format_tcp_connect_failure(addr: &str, detail: &str) -> String {
+    format!(
+        "Failed to connect to Master at {addr}: {detail}. \
+         Check that `oxideswarm master` is running (with `--listen 0.0.0.0:<port>` for LAN access) \
+         and that the firewall allows inbound TCP on that port"
+    )
+}
+
+/// Replaces the generic v2 cluster-secret wording when an OXS-AUTH v3 enrolled member key is
+/// rejected by the master (`V-W5`).
+fn map_v3_member_auth_error(err: GridError) -> GridError {
+    match err {
+        GridError::AuthFailed(ref detail) if detail.contains("rejected the cluster secret") => {
+            GridError::AuthFailed(
+                "the master rejected this machine's enrolled member key (revoked or not enrolled); \
+                 ask the cluster admin for a new invite and re-run `oxideswarm join`"
+                    .to_string(),
+            )
+        }
+        other => other,
+    }
+}
+
 /// One-line, actionable text for an authentication error from `master_addr`, or `None` for any
 /// other error.
 pub fn describe_auth_error(master_addr: &str, err: &GridError) -> Option<String> {
     match err {
         GridError::AuthRequired(detail) => Some(format!(
             "Authentication required: {detail} (Master: {master_addr}; you can also pass --secret-file PATH)"
+        )),
+        GridError::AuthFailed(detail) if detail.contains("enrolled member key") => Some(format!(
+            "Authentication failed: {detail} (Master: {master_addr})."
         )),
         GridError::AuthFailed(detail) => Some(format!(
             "Authentication failed: {detail} (Master: {master_addr}). Master and client must use the same cluster secret: --secret-file PATH, OXIDESWARM_SECRET, or ~/.oxideswarm/cluster.secret"
@@ -1002,6 +1031,25 @@ mod tests {
         assert!(text.contains("same cluster secret"), "{text}");
 
         assert!(describe_auth_error("x", &GridError::ConnectionClosed).is_none());
+
+        let v3_rejected = map_v3_member_auth_error(GridError::AuthFailed(
+            "the master rejected the cluster secret (authentication failed)".into(),
+        ));
+        let v3_text = describe_auth_error("10.0.0.7:8088", &v3_rejected).unwrap();
+        assert!(v3_text.contains("enrolled member key"), "{v3_text}");
+        assert!(v3_text.contains("oxideswarm join"), "{v3_text}");
+        assert!(!v3_text.contains("same cluster secret"), "{v3_text}");
+    }
+
+    #[test]
+    fn vw5_tcp_connect_failure_includes_master_and_firewall_hint() {
+        let msg = format_tcp_connect_failure("192.168.1.10:8088", "timed out after 5s");
+        assert!(
+            msg.starts_with("Failed to connect to Master at 192.168.1.10:8088: timed out after 5s"),
+            "{msg}"
+        );
+        assert!(msg.contains("oxideswarm master"), "{msg}");
+        assert!(msg.contains("firewall"), "{msg}");
     }
 
     #[tokio::test]

@@ -460,6 +460,18 @@ impl Drop for EchoOff {
     }
 }
 
+/// Platform-native clipboard pipe example shown in `oxideswarm join` hints (`V-W5`).
+fn clipboard_pipe_example() -> &'static str {
+    #[cfg(windows)]
+    {
+        "Get-Clipboard | oxideswarm join"
+    }
+    #[cfg(not(windows))]
+    {
+        "pbpaste | oxideswarm join"
+    }
+}
+
 /// Prompts on stderr and reads one line from the terminal on standard input with echo off, so a
 /// pasted token is not shown on screen. Fails (rather than reading with echo) when echo cannot be
 /// turned off.
@@ -468,7 +480,8 @@ pub fn read_token_hidden() -> GridResult<String> {
     use std::io::{BufRead, Write};
     let guard = EchoOff::stdin().map_err(|e| {
         GridError::Config(format!(
-            "cannot turn off terminal echo ({e}); pipe the token in instead, for example `pbpaste | oxideswarm join`"
+            "cannot turn off terminal echo ({e}); pipe the token in instead, for example `{}`",
+            clipboard_pipe_example()
         ))
     })?;
     eprint!("Paste the join token (it will not be shown): ");
@@ -952,7 +965,10 @@ pub async fn run_join(
     config: Option<&ConfigFile>,
 ) -> ExitCode {
     if !args.refused_argument.is_empty() {
-        eprintln!("A join token must not be given as an argument: it would stay in your shell history and be visible in the process list. Pipe it in instead, for example `pbpaste | oxideswarm join`, or `ssh master oxideswarm secret join-token | oxideswarm join`.");
+        eprintln!(
+            "A join token must not be given as an argument: it would stay in your shell history and be visible in the process list. Pipe it in instead, for example `{}`, or `ssh master oxideswarm secret join-token | oxideswarm join`.",
+            clipboard_pipe_example()
+        );
         return ExitCode::FAILURE;
     }
     if args.code.is_some() {
@@ -2851,5 +2867,15 @@ mod tests {
                 "expected TokenError::Invalid containing {expected_substr:?}, got {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn vw5_clipboard_pipe_example_matches_host_platform() {
+        let example = clipboard_pipe_example();
+        assert!(example.ends_with("| oxideswarm join"), "{example}");
+        #[cfg(windows)]
+        assert!(example.starts_with("Get-Clipboard"), "{example}");
+        #[cfg(not(windows))]
+        assert!(example.starts_with("pbpaste"), "{example}");
     }
 }
