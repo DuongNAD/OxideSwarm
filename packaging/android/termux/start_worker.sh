@@ -40,6 +40,28 @@ if [ -z "${OXIDESWARM_GEN3D_SCRIPT:-}" ] && [ -f "${ENGINES_DIR}/generative_3d/e
     export OXIDESWARM_GEN3D_SCRIPT="${ENGINES_DIR}/generative_3d/entrypoint.py"
 fi
 
+refuse_symlink() {
+    if [ -L "$1" ]; then
+        log_err "Refusing to use symlink path: $1"
+        exit 1
+    fi
+}
+
+is_valid_pid() {
+    case "${1:-}" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "$1" -gt 1 ] 2>/dev/null
+}
+
+write_pid_file() {
+    local target="$1" val="$2"
+    refuse_symlink "$STATE_DIR"
+    refuse_symlink "$target"
+    printf '%s\n' "$val" > "$target"
+}
+
+refuse_symlink "$STATE_DIR"
 mkdir -p "${CONFIG_DIR}" "${STATE_DIR}" "${SANDBOX_DIR}"
 
 log_info() { echo -e "${BLUE}[INFO]${NC} $(date '+%Y-%m-%d %H:%M:%S') $*"; }
@@ -83,18 +105,19 @@ ${BOLD}Options:${NC}
   --simulate-gpu        Advertise simulated GPU capabilities (testing only: GPU tasks will then
                         be routed to this phone and run on the CPU)
 EOF
-    exit 0
+    exit "${1:-0}"
 }
 
 # Locate rusty-grid binary
 locate_binary() {
-    if [ -x "${PREFIX:-/data/data/com.termux/files/usr}/bin/rusty-grid" ]; then
+    local cand=""
+    if [ -f "${PREFIX:-/data/data/com.termux/files/usr}/bin/rusty-grid" ] && [ -x "${PREFIX:-/data/data/com.termux/files/usr}/bin/rusty-grid" ]; then
         echo "${PREFIX:-/data/data/com.termux/files/usr}/bin/rusty-grid"
-    elif [ -x "${HOME}/bin/rusty-grid" ]; then
+    elif [ -f "${HOME}/bin/rusty-grid" ] && [ -x "${HOME}/bin/rusty-grid" ]; then
         echo "${HOME}/bin/rusty-grid"
-    elif command -v rusty-grid >/dev/null 2>&1; then
-        command -v rusty-grid
-    elif [ -x "./rusty-grid" ]; then
+    elif cand="$(command -v rusty-grid 2>/dev/null)" && [ -f "$cand" ] && [ -x "$cand" ]; then
+        echo "$cand"
+    elif [ -f "./rusty-grid" ] && [ -x "./rusty-grid" ]; then
         echo "./rusty-grid"
     else
         log_err "Could not locate executable 'rusty-grid' binary."
@@ -121,9 +144,13 @@ release_wake_lock() {
 }
 
 rotate_logs_if_needed() {
+    refuse_symlink "$LOG_FILE"
+    refuse_symlink "${LOG_FILE}.old"
     if [ -f "$LOG_FILE" ]; then
         local size_bytes
         size_bytes=$(wc -c < "$LOG_FILE" 2>/dev/null || stat -c %s "$LOG_FILE" 2>/dev/null || echo 0)
+        size_bytes=$(printf '%s' "$size_bytes" | tr -dc '0-9')
+        size_bytes="${size_bytes:-0}"
         # 20 MB max log size
         if [ "$size_bytes" -gt 20971520 ]; then
             mv "$LOG_FILE" "${LOG_FILE}.old"
@@ -133,16 +160,17 @@ rotate_logs_if_needed() {
 }
 
 read_pid_file() {
+    refuse_symlink "$1"
     if [ -f "$1" ]; then
         tr -d '[:space:]' < "$1" 2>/dev/null || true
     fi
 }
 
-# True when PID is alive and (where /proc allows the check) still one of our processes,
-# so a recycled PID is never signalled.
+# True when PID is a valid positive PID (>1), alive, and (where /proc allows the check)
+# still one of our processes, so a recycled or malformed PID is never signalled.
 pid_alive() {
     local pid="$1" cmdline
-    [ -n "$pid" ] || return 1
+    is_valid_pid "$pid" || return 1
     kill -0 "$pid" 2>/dev/null || return 1
     if [ -r "/proc/${pid}/cmdline" ]; then
         cmdline="$(tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null || true)"
@@ -168,8 +196,15 @@ wait_for_exit() {
 
 get_status() {
     local pid child
+    refuse_symlink "$PID_FILE"
+    refuse_symlink "$CHILD_PID_FILE"
     pid="$(read_pid_file "$PID_FILE")"
     child="$(read_pid_file "$CHILD_PID_FILE")"
+    if [ -n "$pid" ] && ! is_valid_pid "$pid"; then
+        log_warn "Invalid supervisor PID file value (${pid}); removing."
+        rm -f "$PID_FILE"
+        return 1
+    fi
     if [ -n "$pid" ] && pid_alive "$pid"; then
         echo -e "${GREEN}${BOLD}● OxideSwarm Worker is ACTIVE${NC} (supervisor PID: ${pid}, worker PID: ${child:-starting})"
 
@@ -210,8 +245,19 @@ get_status() {
 
 stop_worker() {
     local pid child
+    refuse_symlink "$PID_FILE"
+    refuse_symlink "$CHILD_PID_FILE"
     pid="$(read_pid_file "$PID_FILE")"
     child="$(read_pid_file "$CHILD_PID_FILE")"
+
+    if [ -n "$pid" ] && ! is_valid_pid "$pid"; then
+        log_warn "Ignoring invalid supervisor PID value ($pid) in $PID_FILE."
+        pid=""
+    fi
+    if [ -n "$child" ] && ! is_valid_pid "$child"; then
+        log_warn "Ignoring invalid worker PID value ($child) in $CHILD_PID_FILE."
+        child=""
+    fi
 
     if [ -n "$pid" ] && pid_alive "$pid"; then
         log_info "Stopping supervisor (PID $pid); it forwards the stop to the worker (PID ${child:-?})..."
@@ -235,7 +281,7 @@ stop_worker() {
         fi
     fi
 
-    if [ -n "$pid" ] || [ -n "$child" ]; then
+    if [ -f "$PID_FILE" ] || [ -f "$CHILD_PID_FILE" ]; then
         rm -f "$PID_FILE" "$CHILD_PID_FILE"
         log_ok "OxideSwarm worker stopped."
     else
@@ -271,6 +317,7 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         --logs)
+            refuse_symlink "$LOG_FILE"
             if [ -f "$LOG_FILE" ]; then
                 exec tail -n 50 -f "$LOG_FILE"
             else
@@ -279,11 +326,19 @@ while [[ $# -gt 0 ]]; do
             fi
             ;;
         --master)
-            MASTER_ADDR="${2:?--master needs HOST:8088}"
+            if [ $# -lt 2 ] || [ -z "${2:-}" ] || [[ "$2" == -* ]] || [[ "$2" =~ [[:space:]] ]]; then
+                log_err "--master requires a valid HOST:PORT address"
+                exit 1
+            fi
+            MASTER_ADDR="$2"
             shift 2
             ;;
         --secret-file)
-            SECRET_FILE="${2:?--secret-file needs a PATH}"
+            if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+                log_err "--secret-file requires a PATH"
+                exit 1
+            fi
+            SECRET_FILE="$2"
             shift 2
             ;;
         --insecure)
@@ -291,15 +346,27 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         --name)
-            WORKER_NAME="${2:?--name needs a value}"
+            if [ $# -lt 2 ] || [ -z "${2:-}" ] || [[ "$2" == -* ]]; then
+                log_err "--name requires a value"
+                exit 1
+            fi
+            WORKER_NAME="$2"
             shift 2
             ;;
         --cores)
-            CORES="${2:?--cores needs a value}"
+            if [ $# -lt 2 ] || ! [[ "${2:-}" =~ ^[1-9][0-9]*$ ]]; then
+                log_err "--cores requires a positive integer"
+                exit 1
+            fi
+            CORES="$2"
             shift 2
             ;;
         --ram-mb)
-            RAM_MB="${2:?--ram-mb needs a value}"
+            if [ $# -lt 2 ] || ! [[ "${2:-}" =~ ^[1-9][0-9]*$ ]]; then
+                log_err "--ram-mb requires a positive integer"
+                exit 1
+            fi
+            RAM_MB="$2"
             shift 2
             ;;
         --simulate-gpu)
@@ -307,11 +374,11 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         -h|--help)
-            usage
+            usage 0
             ;;
         *)
             log_err "Unknown argument: $1"
-            usage
+            usage 1
             ;;
     esac
 done
@@ -382,6 +449,7 @@ run_supervision_loop() {
     acquire_wake_lock
 
     CHILD_PID=""
+    SLEEP_PID=""
     SHUTTING_DOWN=false
 
     # Forward the stop to the worker: a plain `exit` would leave the child running, and bash only
@@ -390,11 +458,19 @@ run_supervision_loop() {
     on_stop_signal() {
         SHUTTING_DOWN=true
         log_info "Stop requested; terminating worker loop..."
-        if [ -n "$CHILD_PID" ] && kill -0 "$CHILD_PID" 2>/dev/null; then
+        if [ -n "$SLEEP_PID" ] && is_valid_pid "$SLEEP_PID" && kill -0 "$SLEEP_PID" 2>/dev/null; then
+            kill -TERM "$SLEEP_PID" 2>/dev/null || true
+        fi
+        if [ -n "$CHILD_PID" ] && is_valid_pid "$CHILD_PID" && kill -0 "$CHILD_PID" 2>/dev/null; then
             kill -TERM "$CHILD_PID" 2>/dev/null || true
             wait_for_exit "$CHILD_PID" 5 || kill -KILL "$CHILD_PID" 2>/dev/null || true
         fi
-        rm -f "$CHILD_PID_FILE"
+        if [ ! -L "$CHILD_PID_FILE" ]; then
+            rm -f "$CHILD_PID_FILE"
+        fi
+        if [ ! -L "$PID_FILE" ] && [ "$(cat "$PID_FILE" 2>/dev/null || true)" = "$$" ]; then
+            rm -f "$PID_FILE"
+        fi
         release_wake_lock
         exit 0
     }
@@ -417,11 +493,14 @@ run_supervision_loop() {
         log_ok "Spawning worker engine process..."
         "$BINARY" "${WORKER_ARGS[@]}" &
         CHILD_PID=$!
-        echo "$CHILD_PID" > "$CHILD_PID_FILE"
+        write_pid_file "$CHILD_PID_FILE" "$CHILD_PID"
         wait "$CHILD_PID"
         local exit_code=$?
         CHILD_PID=""
-        rm -f "$CHILD_PID_FILE"
+        if [ ! -L "$CHILD_PID_FILE" ]; then
+            rm -f "$CHILD_PID_FILE"
+        fi
+        [ "$SHUTTING_DOWN" = true ] && break
 
         local end_ts
         end_ts=$(date +%s)
@@ -447,7 +526,10 @@ run_supervision_loop() {
 
         log_info "Restarting worker in ${backoff} seconds (failure count: ${consecutive_failures})..."
         sleep "$backoff" &
-        wait $!
+        SLEEP_PID=$!
+        wait "$SLEEP_PID" || true
+        SLEEP_PID=""
+        [ "$SHUTTING_DOWN" = true ] && break
     done
 }
 
@@ -461,6 +543,7 @@ if [ "$MODE" = "daemon" ]; then
 
     log_info "Launching worker in background daemon mode..."
     rotate_logs_if_needed
+    refuse_symlink "$LOG_FILE"
 
     # Re-run this script as the supervisor, forwarding exactly the options that were given.
     DAEMON_ARGS=("--foreground" "--name" "${WORKER_NAME}")
@@ -474,7 +557,7 @@ if [ "$MODE" = "daemon" ]; then
     nohup "$0" "${DAEMON_ARGS[@]}" >> "${LOG_FILE}" 2>&1 &
 
     DAEMON_PID=$!
-    echo "$DAEMON_PID" > "$PID_FILE"
+    write_pid_file "$PID_FILE" "$DAEMON_PID"
 
     log_ok "Worker daemon spawned with PID ${DAEMON_PID}."
     log_info "Logs are streaming to: ${LOG_FILE}"
@@ -484,6 +567,6 @@ if [ "$MODE" = "daemon" ]; then
     exit 0
 else
     # Foreground execution
-    echo "$$" > "$PID_FILE"
+    write_pid_file "$PID_FILE" "$$"
     run_supervision_loop
 fi
