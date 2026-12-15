@@ -202,7 +202,44 @@ if ([string]::IsNullOrWhiteSpace($ManifestPath)) {
     }
 }
 
+function Test-PathHasReparseComponent([string]$CandidatePath) {
+    if ([string]::IsNullOrWhiteSpace($CandidatePath)) { return $false }
+    try {
+        $cur = [IO.Path]::GetFullPath($CandidatePath).TrimEnd('\', '/')
+    } catch {
+        return $false
+    }
+    while ($cur) {
+        if (Test-Path -LiteralPath $cur) {
+            try {
+                $it = Get-Item -LiteralPath $cur -Force -ErrorAction Stop
+                if (($it.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    return $true
+                }
+            } catch {
+                return $true
+            }
+        }
+        $parent = Split-Path -Parent $cur
+        if (-not $parent -or $parent -eq $cur) { break }
+        $cur = $parent.TrimEnd('\', '/')
+        if ($cur -match '^[A-Za-z]:$') { break }
+    }
+    return $false
+}
+
 Write-Host "ManifestPath: $ManifestPath"
+if (Test-PathHasReparseComponent $ManifestPath) {
+    Write-Warning "Refusing reparse point manifest path: $ManifestPath"
+    exit 1
+}
+if (Test-Path -LiteralPath $ManifestPath) {
+    $mItem = Get-Item -LiteralPath $ManifestPath -Force
+    if ($mItem.PSIsContainer) {
+        Write-Warning "Refusing directory manifest path: $ManifestPath"
+        exit 1
+    }
+}
 
 $targetPaths = New-Object System.Collections.Generic.List[string]
 $sddlRestores = New-Object System.Collections.Generic.List[pscustomobject]
@@ -250,8 +287,15 @@ try {
 if (-not $cimQueryFailed -and -not [string]::IsNullOrWhiteSpace($env:OXIDESWARM_REVOKE_WORKER_SCOPE_ROOT)) {
     $scopePrefix = [IO.Path]::GetFullPath($env:OXIDESWARM_REVOKE_WORKER_SCOPE_ROOT).TrimEnd('\', '/') + '\'
     $runningWorkers = @($runningWorkers | Where-Object {
-        (-not [string]::IsNullOrWhiteSpace($_.ExecutablePath) -and [IO.Path]::GetFullPath($_.ExecutablePath).StartsWith($scopePrefix, [StringComparison]::OrdinalIgnoreCase)) -or
-        (-not [string]::IsNullOrWhiteSpace($_.CommandLine) -and $_.CommandLine.IndexOf($scopePrefix, [StringComparison]::OrdinalIgnoreCase) -ge 0)
+        $exeMatches = $false
+        if (-not [string]::IsNullOrWhiteSpace($_.ExecutablePath)) {
+            try {
+                $exeMatches = [IO.Path]::GetFullPath($_.ExecutablePath).StartsWith($scopePrefix, [StringComparison]::OrdinalIgnoreCase)
+            } catch {
+                $exeMatches = $false
+            }
+        }
+        $exeMatches -or (-not [string]::IsNullOrWhiteSpace($_.CommandLine) -and $_.CommandLine.IndexOf($scopePrefix, [StringComparison]::OrdinalIgnoreCase) -ge 0)
     })
 }
 $lockHeld = $false
@@ -326,23 +370,34 @@ foreach ($restore in $sddlRestores) {
 }
 
 foreach ($target in $targetPaths) {
-    if (-not (Test-Path -LiteralPath $target)) {
-        Write-Host "Skipping missing path: $target"
+    if ($target -match '[*?]') {
+        Write-Warning "Refusing wildcard or invalid path for icacls: $target"
         continue
     }
-    $item = Get-Item -LiteralPath $target -Force
-    if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-        Write-Host "Skipping reparse point: $target"
+    $targetFull = $null
+    try {
+        $targetFull = [IO.Path]::GetFullPath($target)
+    } catch {
+        Write-Warning "Refusing wildcard or invalid path for icacls: $target"
+        continue
+    }
+    if (-not (Test-Path -LiteralPath $targetFull)) {
+        Write-Host "Skipping missing path: $targetFull"
+        continue
+    }
+    $item = Get-Item -LiteralPath $targetFull -Force
+    if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0 -or (Test-PathHasReparseComponent $targetFull)) {
+        Write-Host "Skipping reparse point: $targetFull"
         continue
     }
     if ($DryRun) {
-        Write-Host "[DryRun] icacls `"$target`" /remove `"*$toolchainSid`" /c /q"
+        Write-Host "[DryRun] icacls `"$targetFull`" /remove `"*$toolchainSid`" /c /q"
     } else {
-        Write-Host "Revoking *$toolchainSid on: $target"
+        Write-Host "Revoking *$toolchainSid on: $targetFull"
         $global:LASTEXITCODE = 0
-        & icacls.exe $target /remove "*$toolchainSid" /c /q | Out-Null
+        & icacls.exe $targetFull /remove "*$toolchainSid" /c /q | Out-Null
         if ($LASTEXITCODE -ne 0) {
-            Write-Warning "icacls /remove exited with code $LASTEXITCODE on: $target"
+            Write-Warning "icacls /remove exited with code $LASTEXITCODE on: $targetFull"
             $failures++
         }
     }
@@ -357,7 +412,12 @@ if (Test-Path -LiteralPath $packagesDir) {
                 Write-Host "[DryRun] DeleteAppContainerProfile($prefix)"
             } else {
                 $hr = [OxideSwarmIsolationNative]::DeleteAppContainerProfile($prefix)
-                Write-Host "Deleted leftover AppContainer profile $prefix (HRESULT 0x$($hr.ToString('x8')))"
+                if ($hr -ne 0 -and $hr -ne -2147024894) {
+                    Write-Warning "Failed to delete AppContainer profile $prefix (HRESULT 0x$($hr.ToString('x8')))"
+                    $failures++
+                } else {
+                    Write-Host "Deleted leftover AppContainer profile $prefix (HRESULT 0x$($hr.ToString('x8')))"
+                }
             }
         }
     }
