@@ -285,8 +285,8 @@ pub fn validate_protected_files_outside_toolchains(
             forbidden_roots.push(("isolation read dir", extra_dir.clone()));
         }
     }
-    if let Some((_, _, grant_roots)) = discover_msvc_details() {
-        for r in grant_roots {
+    if let Some(details) = discover_msvc_details() {
+        for r in details.grant_roots {
             forbidden_roots.push(("MSVC/Windows SDK toolchain", r));
         }
     }

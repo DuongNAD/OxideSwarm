@@ -650,7 +650,7 @@ pub fn available_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "submit",
-            description: "Submit a compute workload (command, shell script, GPU compute, or Rust compilation) to the grid cluster with placement constraints, environment variables, staged files, and artifact retrieval.",
+            description: "Submit a compute workload (command, shell script, GPU compute, or single-crate Rust compile) to the grid cluster. For Cargo projects (e.g. cargo test), use type 'command' with command 'cargo', tools ['cargo'], and a persistent 'workspace' ({ name: '<lowercase>', sync_dir: '.' }) to sync only changed files and reuse remote target/.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -774,7 +774,7 @@ pub fn available_tools() -> Vec<ToolDefinition> {
                         "properties": {
                             "name": {
                                 "type": "string",
-                                "description": "Workspace name ([A-Za-z0-9][A-Za-z0-9._-]{0,63})"
+                                "description": "Workspace name (lowercase: [a-z0-9][a-z0-9._-]{0,63})"
                             },
                             "sync_dir": {
                                 "type": "string",
@@ -4082,6 +4082,28 @@ mod tests {
         assert!(
             fut_size <= 16 * 1024,
             "call_tool future must stay small enough for 2 MiB Linux test stacks, got {fut_size} bytes"
+        );
+    }
+
+    #[test]
+    fn test_submit_tool_schema_advertises_lowercase_workspace_name_and_cargo_hint() {
+        let tools = available_tools();
+        let submit = tools
+            .iter()
+            .find(|t| t.name == "submit")
+            .expect("submit tool must be registered");
+        assert!(
+            submit.description.contains("workspace"),
+            "submit description should mention persistent workspace: {}",
+            submit.description
+        );
+        let ws_name_desc = submit.input_schema["properties"]["workspace"]["properties"]["name"]
+            ["description"]
+            .as_str()
+            .expect("workspace.name description must exist");
+        assert!(
+            ws_name_desc.contains("[a-z0-9]") && !ws_name_desc.contains("[A-Za-z0-9]"),
+            "workspace.name schema must advertise lowercase-only pattern matching validate_workspace_name: {ws_name_desc}"
         );
     }
 }

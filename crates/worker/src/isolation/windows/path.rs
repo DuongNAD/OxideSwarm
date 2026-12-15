@@ -10,7 +10,15 @@ use windows_sys::Win32::Storage::FileSystem::{GetLongPathNameW, FILE_ATTRIBUTE_R
 
 const WINDOWS_EXEC_EXTS: &[&str] = &[".com", ".exe", ".bat", ".cmd"];
 
-static MSVC_ENV_CACHE: OnceLock<Option<(PathBuf, String, Vec<PathBuf>)>> = OnceLock::new();
+#[derive(Clone, Debug)]
+pub(super) struct MsvcDetails {
+    pub(super) bin: PathBuf,
+    pub(super) lib: String,
+    pub(super) include: Option<String>,
+    pub(super) grant_roots: Vec<PathBuf>,
+}
+
+static MSVC_ENV_CACHE: OnceLock<Option<MsvcDetails>> = OnceLock::new();
 
 pub(super) fn to_wide(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(std::iter::once(0)).collect()
@@ -245,7 +253,39 @@ fn query_vswhere_install_paths() -> Vec<PathBuf> {
     Vec::new()
 }
 
-pub(super) fn discover_msvc_details() -> Option<(PathBuf, String, Vec<PathBuf>)> {
+fn discover_windows_kits_include_dirs(
+    kits_root: &Path,
+    preferred_sdk_ver: Option<&OsStr>,
+) -> Vec<PathBuf> {
+    let inc_base = kits_root.join("Include");
+    let mut candidate_ver_dir: Option<PathBuf> = preferred_sdk_ver
+        .map(|ver| inc_base.join(ver))
+        .filter(|d| d.join("ucrt").join("stddef.h").is_file());
+    if candidate_ver_dir.is_none() {
+        if let Ok(entries) = std::fs::read_dir(&inc_base) {
+            let mut vers: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            vers.sort();
+            candidate_ver_dir = vers
+                .into_iter()
+                .rev()
+                .find(|v| v.join("ucrt").join("stddef.h").is_file());
+        }
+    }
+    let Some(ver_dir) = candidate_ver_dir else {
+        return Vec::new();
+    };
+    ["ucrt", "um", "shared", "winrt", "cppwinrt"]
+        .into_iter()
+        .map(|sub| ver_dir.join(sub))
+        .filter(|p| p.is_dir())
+        .collect()
+}
+
+pub(super) fn discover_msvc_details() -> Option<MsvcDetails> {
     MSVC_ENV_CACHE
         .get_or_init(|| {
             let mut vs_roots = query_vswhere_install_paths();
@@ -315,8 +355,35 @@ pub(super) fn discover_msvc_details() -> Option<(PathBuf, String, Vec<PathBuf>)>
                 ucrt_lib.display(),
                 um_lib.display()
             );
+
+            let mut inc_dirs = Vec::new();
+            let msvc_inc = msvc_ver_dir.join("include");
+            if msvc_inc.is_dir() {
+                inc_dirs.push(msvc_inc);
+            }
+            inc_dirs.extend(discover_windows_kits_include_dirs(
+                &kits_root,
+                sdk_ver_dir.file_name(),
+            ));
+            let include = if inc_dirs.is_empty() {
+                None
+            } else {
+                Some(
+                    inc_dirs
+                        .iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .join(";"),
+                )
+            };
+
             let grant_roots = vec![matched_vs_root, kits_root];
-            Some((msvc_bin, lib_str, grant_roots))
+            Some(MsvcDetails {
+                bin: msvc_bin,
+                lib: lib_str,
+                include,
+                grant_roots,
+            })
         })
         .clone()
 }
@@ -326,8 +393,15 @@ pub(super) fn discover_msvc_details() -> Option<(PathBuf, String, Vec<PathBuf>)>
 /// inside an AppContainer can locate `link.exe` and Windows SDK `.lib` files via `PATH` and
 /// `LIB`.
 pub fn resolve_windows_msvc_env() -> Option<(PathBuf, String)> {
-    let (bin, lib, _) = discover_msvc_details()?;
-    Some((bin, lib))
+    let details = discover_msvc_details()?;
+    Some((details.bin, details.lib))
+}
+
+/// Resolves the host MSVC and Windows Kits `INCLUDE` search path once on Windows so C/C++
+/// build scripts (`cc-rs`, `ring`, etc.) inside an AppContainer can locate standard headers
+/// such as `stddef.h` without COM `SetupConfiguration` access.
+pub fn resolve_windows_msvc_include() -> Option<String> {
+    discover_msvc_details()?.include
 }
 
 /// Resolves `program` against `working_dir` (for relative paths inside `sandbox_dir`) and
@@ -414,4 +488,45 @@ pub(in crate::isolation) fn resolve_program(
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discover_windows_kits_include_dirs_prefers_matching_sdk_and_falls_back() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let inc = tmp.path().join("Include");
+        for ver in ["10.0.19041.0", "10.0.26100.0"] {
+            for sub in ["ucrt", "um", "shared"] {
+                std::fs::create_dir_all(inc.join(ver).join(sub)).unwrap();
+            }
+            std::fs::write(inc.join(ver).join("ucrt").join("stddef.h"), b"/* ok */\n").unwrap();
+        }
+        // Preferred version exists -> picks 10.0.19041.0.
+        let picked =
+            discover_windows_kits_include_dirs(tmp.path(), Some(OsStr::new("10.0.19041.0")));
+        assert_eq!(picked.len(), 3);
+        assert!(picked[0].ends_with(Path::new("10.0.19041.0").join("ucrt")));
+
+        // Preferred version missing -> falls back to newest version with ucrt/stddef.h.
+        let fallback =
+            discover_windows_kits_include_dirs(tmp.path(), Some(OsStr::new("10.0.99999.0")));
+        assert_eq!(fallback.len(), 3);
+        assert!(fallback[0].ends_with(Path::new("10.0.26100.0").join("ucrt")));
+    }
+
+    #[test]
+    fn resolve_windows_msvc_include_contains_stddef_when_msvc_present() {
+        if resolve_windows_msvc_env().is_some() {
+            let inc = resolve_windows_msvc_include()
+                .expect("MSVC host must also resolve Windows Kits INCLUDE path");
+            assert!(
+                inc.split(';')
+                    .any(|dir| Path::new(dir).join("stddef.h").is_file()),
+                "resolved INCLUDE must contain a directory with stddef.h: {inc}"
+            );
+        }
+    }
 }

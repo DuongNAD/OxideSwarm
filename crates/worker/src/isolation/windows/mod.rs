@@ -59,7 +59,7 @@ pub(super) use acl::{explicit_access, set_protected_dacl_on_path};
 pub(super) use path::resolve_program;
 pub use path::{
     is_reparse_point, normalize_win_path, path_starts_with_ci, resolve_windows_msvc_env,
-    worker_profile_prefix,
+    resolve_windows_msvc_include, worker_profile_prefix,
 };
 pub use spawn::{is_process_elevated, AppContainerChild};
 pub use toolchain::{
@@ -349,8 +349,11 @@ impl WindowsAppContainerGuard {
                 && path_starts_with_ci(prog_path, &jail.host.cargo_home);
             let in_rustup = !jail.host.rustup_home.as_os_str().is_empty()
                 && path_starts_with_ci(prog_path, &jail.host.rustup_home);
-            let in_msvc = discover_msvc_details().is_some_and(|(_, _, roots)| {
-                roots.iter().any(|r| path_starts_with_ci(prog_path, r))
+            let in_msvc = discover_msvc_details().is_some_and(|details| {
+                details
+                    .grant_roots
+                    .iter()
+                    .any(|r| path_starts_with_ci(prog_path, r))
             });
             let sys_root = std::env::var_os("SystemRoot")
                 .map(PathBuf::from)
@@ -830,6 +833,10 @@ pub(super) async fn probe_with_config(
         sandbox_base.to_path_buf()
     };
 
+    tracing::info!(
+        level = %level,
+        "Preparing Windows isolation toolchain ACLs (first run may take up to a minute on large Cargo/Rustup caches)..."
+    );
     let host_clone = host.clone();
     let protected_clone = protected_files.to_vec();
     let base_clone = effective_base.clone();

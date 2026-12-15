@@ -801,11 +801,20 @@ impl TaskRunner {
                     cmd.env_remove(name);
                 }
                 #[cfg(windows)]
-                if !env.contains_key("LIB") {
-                    if let Some((_, msvc_lib)) =
-                        crate::isolation::windows::resolve_windows_msvc_env()
-                    {
-                        cmd.env("LIB", msvc_lib);
+                {
+                    if !env.keys().any(|k| k.eq_ignore_ascii_case("LIB")) {
+                        if let Some((_, msvc_lib)) =
+                            crate::isolation::windows::resolve_windows_msvc_env()
+                        {
+                            cmd.env("LIB", msvc_lib);
+                        }
+                    }
+                    if !env.keys().any(|k| k.eq_ignore_ascii_case("INCLUDE")) {
+                        if let Some(msvc_include) =
+                            crate::isolation::windows::resolve_windows_msvc_include()
+                        {
+                            cmd.env("INCLUDE", msvc_include);
+                        }
                     }
                 }
             }
@@ -818,6 +827,24 @@ impl TaskRunner {
                     .to_string();
                 for name in ["TMPDIR", "TEMP", "TMP"] {
                     cmd.env(name, &tmp_str);
+                }
+                if !env
+                    .keys()
+                    .any(|k| k.eq_ignore_ascii_case("CARGO_TARGET_DIR"))
+                {
+                    cmd.env(
+                        "CARGO_TARGET_DIR",
+                        eff_sandbox_path
+                            .join("target")
+                            .to_string_lossy()
+                            .to_string(),
+                    );
+                }
+                if !env
+                    .keys()
+                    .any(|k| k.eq_ignore_ascii_case("CARGO_BUILD_TARGET_DIR"))
+                {
+                    cmd.env_remove("CARGO_BUILD_TARGET_DIR");
                 }
                 for (k, v) in &ws_ctx.task_env {
                     if *k == crate::workspace::ENV_WORKSPACE_DIR {
