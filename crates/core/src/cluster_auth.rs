@@ -2389,6 +2389,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(miri, ignore = "Miri: touches host filesystem and permissions")]
     fn test131_unix_load_file_accepts_loose_mode_secret_file() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
