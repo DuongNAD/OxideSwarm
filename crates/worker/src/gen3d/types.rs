@@ -34,21 +34,40 @@ impl RawMesh {
         self.positions.len()
     }
 
-    /// Computes the exact axis-aligned bounding box [min, max].
+    /// Computes the exact axis-aligned bounding box `[min, max]`, ignoring non-finite vertex
+    /// coordinates and falling back to `0.0` on any axis without finite samples so glTF 2.0
+    /// `POSITION` accessor bounds and skinning height calculations stay finite.
     pub fn compute_aabb(&self) -> ([f32; 3], [f32; 3]) {
         if self.positions.is_empty() {
             return ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]);
         }
         let mut min = [f32::INFINITY; 3];
         let mut max = [f32::NEG_INFINITY; 3];
+        let mut seen = [false; 3];
         for p in &self.positions {
             for i in 0..3 {
-                if p[i] < min[i] {
-                    min[i] = p[i];
+                let v = p[i];
+                if !v.is_finite() {
+                    continue;
                 }
-                if p[i] > max[i] {
-                    max[i] = p[i];
+                if !seen[i] {
+                    min[i] = v;
+                    max[i] = v;
+                    seen[i] = true;
+                } else {
+                    if v < min[i] {
+                        min[i] = v;
+                    }
+                    if v > max[i] {
+                        max[i] = v;
+                    }
                 }
+            }
+        }
+        for i in 0..3 {
+            if !seen[i] {
+                min[i] = 0.0;
+                max[i] = 0.0;
             }
         }
         (min, max)
@@ -93,4 +112,43 @@ pub struct GenerationStats {
     pub execution_time_ms: u64,
     pub aabb_min: [f32; 3],
     pub aabb_max: [f32; 3],
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_aabb_ignores_non_finite_positions_and_defaults_empty_axes_to_zero() {
+        let mesh = RawMesh::new(
+            vec![
+                [f32::NAN, f32::INFINITY, -2.5],
+                [f32::NAN, f32::NEG_INFINITY, 4.25],
+            ],
+            Vec::new(),
+        );
+        let (min, max) = mesh.compute_aabb();
+        assert!(
+            min.iter().all(|v| v.is_finite()) && max.iter().all(|v| v.is_finite()),
+            "AABB bounds must stay glTF-finite, got min={min:?} max={max:?}"
+        );
+        assert_eq!(min, [0.0, 0.0, -2.5]);
+        assert_eq!(max, [0.0, 0.0, 4.25]);
+    }
+
+    #[test]
+    fn compute_aabb_computes_exact_finite_bounds_across_mixed_samples() {
+        let mesh = RawMesh::new(
+            vec![
+                [f32::NEG_INFINITY, 1.0, f32::NAN],
+                [-3.0, f32::INFINITY, 2.0],
+                [5.0, -1.5, f32::NEG_INFINITY],
+            ],
+            Vec::new(),
+        );
+        let (min, max) = mesh.compute_aabb();
+        assert_eq!(min, [-3.0, -1.5, 2.0]);
+        assert_eq!(max, [5.0, 1.0, 2.0]);
+        assert_eq!(RawMesh::default().compute_aabb(), ([0.0; 3], [0.0; 3]));
+    }
 }
