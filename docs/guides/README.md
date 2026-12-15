@@ -9,6 +9,7 @@ Step-by-step runbooks for running OxideSwarm clusters and maintaining the projec
 - [Run a macOS machine and a Windows machine as one cluster](two-machine-cluster.md) — install `v0.4.10`, connect two machines, and verify with `oxideswarm doctor`.
 - [Add a machine on a LAN with a short code](add-a-machine.md) — enrol machines with a spoken pairing code (`invite --code` / `join --code`) or an encrypted USB setup kit (`oxideswarm usb create`).
 - [Troubleshoot first-run problems](troubleshooting.md) — diagnose and fix common first-run setup, firewall, authentication, Windows ACL/AppContainer, pairing, and upgrade issues verified on `v0.4.10`.
+- [How OxideSwarm compares to other tools](how-it-compares.md) — sourced, neutral comparison with distcc, sccache-dist, Bazel/BuildBuddy, cargo-remote/SSH, Ray/Dask, HTCondor/Nomad, and BOINC.
 - [Run a self-hosted iroh relay](self-hosted-relay.md) — operate your own `iroh-relay` and point master, workers, and clients at it with `--relay-url`.
 - [Pause a worker and control contributed compute](contributor-controls.md) — pause/resume with uncharged hand-back, set CPU/hours/daily-budget/battery/metered limits, and toggle `no_gpu_tasks`.
 - [What running an OxideSwarm worker means on your machine (Draft)](contributor-consent.md) — plain contributor consent sheet covering what runs, under which account, isolation, power/network use, and how to stop or uninstall.
