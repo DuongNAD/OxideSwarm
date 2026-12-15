@@ -547,4 +547,172 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn ma3_extension_parser_and_validator_error_paths() {
+        // 1. JSON hex decoding refuses odd length, invalid ASCII, and non-ASCII UTF-8.
+        for bad_json in [
+            r#"{"id":1,"critical":false,"bytes":"abc"}"#,
+            r#"{"id":1,"critical":false,"bytes":"zz"}"#,
+            r#"{"id":1,"critical":false,"bytes":"éé"}"#,
+        ] {
+            let err = serde_json::from_str::<Extension>(bad_json)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("not valid hexadecimal"),
+                "expected invalid hex error for {bad_json}, got: {err}"
+            );
+        }
+
+        let base_task = || {
+            Task::new(
+                TaskSpec::new_command("echo", vec!["ok".to_string()]),
+                TaskRequirements::generic(1, 30),
+            )
+        };
+
+        // 2. More than MAX_EXTENSIONS_PER_LIST in Task or Requirements list is rejected.
+        let mut too_many_task = base_task();
+        for i in 1..=(MAX_EXTENSIONS_PER_LIST as u16 + 1) {
+            too_many_task.extensions.push(Extension {
+                id: 0x9000 + i,
+                critical: false,
+                bytes: vec![],
+            });
+        }
+        assert!(too_many_task
+            .validate_extensions("master")
+            .unwrap_err()
+            .contains("Task list"));
+
+        let mut too_many_req = base_task();
+        for i in 1..=(MAX_EXTENSIONS_PER_LIST as u16 + 1) {
+            too_many_req.requirements.extensions.push(Extension {
+                id: 0x9100 + i,
+                critical: false,
+                bytes: vec![],
+            });
+        }
+        assert!(too_many_req
+            .validate_extensions("master")
+            .unwrap_err()
+            .contains("Requirements list"));
+
+        // 3. Extension id 0, single extension > MAX_EXTENSION_BYTES, and duplicate id in list.
+        let mut id_zero = base_task();
+        id_zero.extensions.push(Extension {
+            id: 0,
+            critical: false,
+            bytes: vec![],
+        });
+        assert!(id_zero
+            .validate_extensions("master")
+            .unwrap_err()
+            .contains("extension id 0 is invalid"));
+
+        let mut oversized_one = base_task();
+        oversized_one.extensions.push(Extension {
+            id: 0x9200,
+            critical: false,
+            bytes: vec![0u8; MAX_EXTENSION_BYTES + 1],
+        });
+        assert!(oversized_one
+            .validate_extensions("master")
+            .unwrap_err()
+            .contains(&format!("limit is {MAX_EXTENSION_BYTES}")));
+
+        let mut duplicate = base_task();
+        duplicate.extensions.push(Extension {
+            id: 0x9201,
+            critical: false,
+            bytes: vec![1],
+        });
+        duplicate.extensions.push(Extension {
+            id: 0x9201,
+            critical: false,
+            bytes: vec![2],
+        });
+        assert!(duplicate
+            .validate_extensions("master")
+            .unwrap_err()
+            .contains("appears more than once"));
+
+        // 4. Combined total across Task + Requirements exceeding MAX_TASK_EXTENSION_BYTES
+        //    (each single entry is <= MAX_EXTENSION_BYTES).
+        let mut over_total = base_task();
+        for i in 0..3u16 {
+            over_total.extensions.push(Extension {
+                id: 0x9300 + i,
+                critical: false,
+                bytes: vec![0u8; MAX_EXTENSION_BYTES],
+            });
+        }
+        for i in 0..2u16 {
+            over_total.requirements.extensions.push(Extension {
+                id: 0x9400 + i,
+                critical: false,
+                bytes: vec![0u8; MAX_EXTENSION_BYTES],
+            });
+        }
+        assert!(over_total
+            .validate_extensions("master")
+            .unwrap_err()
+            .contains(&format!("limit is {MAX_TASK_EXTENSION_BYTES}")));
+
+        // 5. Known registry entry in wrong list, wrong critical flag, and failing decode ([0xFF]).
+        let mut wrong_list = base_task();
+        wrong_list.extensions.push(Extension {
+            id: 0x8004, // Requirements-only
+            critical: true,
+            bytes: vec![],
+        });
+        assert!(wrong_list
+            .validate_extensions("master")
+            .unwrap_err()
+            .contains("belongs in the Requirements list"));
+
+        let mut wrong_critical = base_task();
+        wrong_critical.extensions.push(Extension {
+            id: 0x8001, // non-critical hint
+            critical: true,
+            bytes: vec![],
+        });
+        assert!(wrong_critical
+            .validate_extensions("master")
+            .unwrap_err()
+            .contains("must have critical = false"));
+
+        let mut bad_decode = base_task();
+        bad_decode.extensions.push(Extension {
+            id: 0x8001,
+            critical: false,
+            bytes: vec![0xFF],
+        });
+        assert!(bad_decode
+            .validate_extensions("master")
+            .unwrap_err()
+            .contains("0xFF is invalid"));
+
+        // 6. Unknown critical id is rejected naming the enforcer; unknown non-critical passes.
+        let mut unknown_crit = base_task();
+        unknown_crit.extensions.push(Extension {
+            id: 0x7777,
+            critical: true,
+            bytes: vec![],
+        });
+        let crit_err = unknown_crit.validate_extensions("worker").unwrap_err();
+        assert!(
+            crit_err.contains("worker does not support"),
+            "expected enforcer name in error, got: {crit_err}"
+        );
+
+        let mut unknown_noncrit = base_task();
+        unknown_noncrit.extensions.push(Extension {
+            id: 0x7778,
+            critical: false,
+            bytes: vec![1, 2, 3],
+        });
+        assert!(unknown_noncrit.validate_extensions("worker").is_ok());
+    }
 }
