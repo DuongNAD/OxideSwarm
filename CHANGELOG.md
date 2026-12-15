@@ -5,6 +5,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Wire change (protocol 12)
+- Bumped `PROTOCOL_VERSION_CURRENT` to `12` and `PROTOCOL_VERSION_MIN_COMPATIBLE` to `11` ([design 0123](docs/design/0123-protocol-12-train.md)), promoting release `v0.4.10`'s wire layout (identical to `v0.4.9`, protocol `11`) to `crates/core/tests/data/wire_layout_previous.txt` and opening the shared protocol `12` train for the `0.5.0` wire pull requests (`#516` `AX-3b`, `#412` `CACHE-1`). Implemented the `design 0076 D1` rule 3 release-tag baseline check in `crates/core/src/wire_layout_tests.rs` and `.github/workflows/ci.yml` so follow-on protocol `12` PRs stacked onto an unreleased protocol `12` base branch compare against the latest `vX.Y.Z` release tag (`v0.4.10`) instead of requiring a new protocol version per PR. `0.4.0`–`0.4.8` (`protocol 10`) peers are now refused outside the `11..=12` window; operators must upgrade `proto:10` peers to `0.4.9`–`0.4.10` (`proto:11`) first, then upgrade and restart the master before rolling `proto:11` workers and clients (`DEPLOYMENT.md` section 3.5).
+
 ### Added
 - Hub v2 PR A (`scripts/agent_bridge.py`, `WD10` / `HB1` + `HB2` + `HB6`, design `0087` D4): `send` now enforces valid peer ids (`mac-ag`, `win`, `win-2`, `coordinator`, `owner`, refusing retired `mac`), supports `--kind {info,review-request,review-done,blocked,coord-merge,owner-action,report}` in both header and filename, `watch --kinds` filters delivered kinds while leaving others unread for `inbox`, `inbox --ack-before YYYY-MM-DD` archives strictly older UTC messages, new `log --item <ID> [--pr N] --result "<=300 chars>" [--evidence ...]` appends concise lines to `DAILY_<UTC date>.md`, and `activity --show` hides `done`/`stood-down` entries older than 7 days unless `--all` is passed.
 
