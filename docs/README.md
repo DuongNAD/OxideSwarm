@@ -11,6 +11,7 @@ before adding or changing a document.
 | [reference.md](reference.md) | Reference: install details, cluster set-up, troubleshooting, platform support, the full status and limits, CLI flags, ports, environment variables, Agent Mesh summary, development and tests | Users, contributors |
 | [guides/README.md](guides/README.md) | Index of all runbooks and guides, grouped into "Use OxideSwarm" and "Maintain OxideSwarm" | Users, contributors |
 | [guides/two-machine-cluster.md](guides/two-machine-cluster.md) | Runbook: a macOS machine and a Windows machine as one cluster, verified with `oxideswarm doctor` | Users |
+| [guides/is-it-safe.md](guides/is-it-safe.md) | Plain-language security guide for newcomers: what workers run, encryption, `--isolation fs\|fs+net` per OS, leaving a cluster, and reporting vulnerabilities (`LAUNCH-5`) | Users |
 | [guides/add-a-machine.md](guides/add-a-machine.md) | Runbook: add machines via pairing code (`JOIN-2`) or a USB setup kit (`USB-1`) | Users |
 | [guides/troubleshooting.md](guides/troubleshooting.md) | Runbook: diagnose and fix common first-run setup, firewall, authentication, Windows ACL/AppContainer, pairing, and upgrade issues verified on `v0.4.10` | Users |
 | [guides/self-hosted-relay.md](guides/self-hosted-relay.md) | Runbook: run a self-hosted `iroh-relay` server and point master, worker, and clients at it with `--relay-url` | Users |
@@ -40,6 +41,7 @@ before adding or changing a document.
 | [guides/stability-0.4.x-handoff.md](guides/stability-0.4.x-handoff.md) | Prompts for coding agents: the remaining work of the 0.4.x stability milestone (Q80), one self-contained prompt per item (TEST-85, BUG-35, TEST-41, TEST-69, the CI streak, TEST-24, TEST-25) | Owner, coding agents |
 | [guides/post-0.4.6-handoff.md](guides/post-0.4.6-handoff.md) | Handoff and single-Mac queue: verified root causes across open defects and PRs, owner merge order after 0.4.6, Mac-doable work (M1 to M10), and items waiting on Windows, multiple machines, or the owner | Owner, coding agents |
 | [fuzz/README.md](../fuzz/README.md) | Runbook: the `cargo fuzz` targets for the frame reader, the server handshake and `TreeManifest::decode` (`LV-1`), the encrypted record layer, join tokens and invites, the master's journal and snapshot readers, and the JSON-RPC reader of `oxideswarm mcp` (`LV-18`), how to run them, the one-hour and five-minute records, open targets | Contributors, coding agents |
+| [SECURITY.md](../SECURITY.md) | Repository security policy, supported versions, and private vulnerability reporting pointer (`LAUNCH-5`) | Users, reviewers |
 | [SECURITY.md](SECURITY.md) | Threat model, cluster secret, ports, tokens, who runs tasks | Users, reviewers |
 | [guides/openssf-best-practices-checklist.md](guides/openssf-best-practices-checklist.md) | Supply-chain audit (`LV-5`) and OpenSSF Best Practices (Passing level) evidence checklist for the owner | Owner, reviewers |
 | [guides/repo-housekeeping.md](guides/repo-housekeeping.md) | Deferred owner checklist (Q116, 2026-12-12): delete merged branches, protect `master`, handle Dependabot, park feature pull requests | Owner |
