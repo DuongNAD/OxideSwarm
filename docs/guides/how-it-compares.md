@@ -52,7 +52,7 @@ This page compares OxideSwarm with established distributed build, remote executi
   - Proven at very large monorepo and CI team scale across multi-platform worker fleets (Linux, macOS, GPU).
 - **Where OxideSwarm differs:**
   - OxideSwarm does not require migrating a project's build system to Bazel (`BUILD` / `MODULE.bazel` / explicit hermetic toolchains): it syncs an existing `Cargo.toml` (or CMake/Python/Node) checkout into a persistent worker workspace and runs your normal `cargo test`.
-  - OxideSwarm ships as one self-contained binary with zero external database, Kubernetes cluster, or hosted SaaS dependency, aimed at personal/small-team grids of 2–20 machines.
+  - OxideSwarm ships as one self-contained binary with zero external database, Kubernetes cluster, or hosted SaaS dependency.
 - **When to pick Bazel + BuildBuddy:** You need strict hermeticity, fine-grained action-level parallelism, organization-wide shared remote caching, or a managed/enterprise RBE service.
 
 ---
@@ -77,7 +77,7 @@ This page compares OxideSwarm with established distributed build, remote executi
   - Rich Python-native programming models: Ray provides stateless Tasks (`@ray.remote`), stateful Actors, a distributed object store, and AI libraries (Ray Data, Train, Tune, Serve); Dask provides parallel NumPy/Pandas DataFrames/Arrays, task graphs (`dask.delayed`), and `concurrent.futures`-style Futures with peer-to-peer worker data sharing.
   - Mature integrations with Kubernetes (KubeRay / KubeCluster), cloud autoscalers (AWS/GCP/Azure), and HPC schedulers (SLURM/PBS).
 - **Where OxideSwarm differs:**
-  - OxideSwarm is language-agnostic and process-oriented (a single static Rust binary with no Python runtime requirement on cluster nodes), designed for CLI builds, cross-OS test matrices, content-addressed file staging, OS sandboxing (`--isolation fs`), and coding-agent MCP workflows rather than in-memory Python object graphs or distributed ML training.
+  - OxideSwarm is language-agnostic and process-oriented (a single Rust binary with no Python runtime requirement on cluster nodes), designed for CLI builds, cross-OS test matrices, content-addressed file staging, OS sandboxing (`--isolation fs`), and coding-agent MCP workflows rather than in-memory Python object graphs or distributed ML training.
 - **When to pick Ray or Dask:** You are scaling Python numerical computing, Pandas/NumPy pipelines, hyperparameter sweeps, or distributed ML training/serving.
 
 ---
@@ -89,7 +89,7 @@ This page compares OxideSwarm with established distributed build, remote executi
   - **HTCondor:** Decades of High-Throughput Computing (HTC) maturity for university and research pools, expressive ClassAd matchmaking, massive batch job queues, checkpointing ecosystems, and multi-user accounting.
   - **HashiCorp Nomad:** Enterprise-grade single-binary orchestrator for long-running services, containers, legacy apps, and batch jobs via HCL jobspecs across multi-region on-prem, cloud, and edge fleets with mature ACLs, Consul/Vault integration, and rolling deployments.
 - **Where OxideSwarm differs:**
-  - OxideSwarm targets zero-config personal and small-team developer grids (no HCL jobspecs, Consul/Vault, or admin pool setup): spoken LAN pairing codes, built-in P2P NAT traversal (`--p2p`), persistent developer workspaces that sync local git worktrees with BLAKE3 deduplication, contributor desktop controls (pause/resume/battery/quiet hours), and first-class MCP tools for coding agents.
+  - OxideSwarm targets zero-config personal and small-team developer grids (no HCL jobspecs, Consul/Vault, or admin pool setup): spoken LAN pairing codes, built-in P2P NAT traversal (`--p2p`), persistent developer workspaces that sync a local project directory with BLAKE3 deduplication, contributor desktop controls (pause/resume, hours, battery and CPU limits), and first-class MCP tools for coding agents.
   - OxideSwarm does **not** manage long-running production microservices, service discovery, or enterprise multi-tenant clusters.
 - **When to pick HTCondor or Nomad:** You are operating institutional research clusters (HTCondor) or deploying production services, containers, and multi-team infrastructure (Nomad).
 
@@ -101,5 +101,5 @@ This page compares OxideSwarm with established distributed build, remote executi
 - **What BOINC does better:**
   - Proven public volunteer-computing platform built at UC Berkeley for recruiting millions of untrusted consumer PCs and mobile devices to run signed, project-specific scientific applications (astrophysics, molecular biology, climate science) with credit systems and massive asynchronous scale.
 - **Where OxideSwarm differs:**
-  - OxideSwarm is designed for **your own** enrolled machines (authenticated via OXS-AUTH v3 invites or a shared cluster secret) running interactive developer builds, tests, and ad-hoc commands in seconds rather than public volunteer campaigns running pre-packaged scientific apps.
+  - OxideSwarm is designed for **your own** enrolled machines (authenticated via OXS-AUTH v3 invites or a shared cluster secret) running interactive developer builds, tests, and ad-hoc commands rather than public volunteer campaigns running pre-packaged scientific apps.
 - **When to pick BOINC:** You are running a public citizen-science project that needs to distribute signed scientific workunits to untrusted volunteers across the internet.
