@@ -7,7 +7,7 @@
 //! at most once per submission.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,6 +15,7 @@ use serde_json::{json, Map, Value};
 use tokio::sync::{mpsc, watch, Semaphore};
 use uuid::Uuid;
 
+use rusty_grid_core::fs_safety::is_link_or_reparse;
 use rusty_grid_core::placement::{
     listed_supports_workspaces, listed_worker_id, normalize_arch, normalize_os, tag_value,
     validate_tool_name, validate_user_tag, IsolationLevel, Placement, REQUIRE_PREFIX,
@@ -88,18 +89,60 @@ pub(crate) fn safe_std_deadline(timeout: Duration) -> std::time::Instant {
         .unwrap_or(now)
 }
 
-/// Verifies that `<base_out_dir>/<slug>` is not an existing symbolic link or non-directory entry
-/// before downloading matrix cell outputs or saving artifacts.
+fn symlink_metadata_no_trailing_sep(path: &Path) -> std::io::Result<std::fs::Metadata> {
+    let inspect = path.components().as_path();
+    if inspect.as_os_str().is_empty() {
+        return std::fs::symlink_metadata(path);
+    }
+    std::fs::symlink_metadata(inspect)
+}
+
+/// Verifies that `slug` is a single normal path component and neither `base_out_dir` nor
+/// `<base_out_dir>/<slug>` is an existing symbolic link, Windows reparse point, or non-directory
+/// entry before downloading matrix cell outputs or saving artifacts.
 pub fn ensure_non_symlink_cell_dir(
     base_out_dir: &std::path::Path,
     slug: &str,
 ) -> Result<PathBuf, String> {
+    let mut comps = Path::new(slug).components();
+    let single_normal = matches!(comps.next(), Some(Component::Normal(_)))
+        && comps.next().is_none()
+        && !slug.contains('/')
+        && !slug.contains('\\');
+    if !single_normal {
+        return Err(format!(
+            "cell output slug '{slug}' must be a single path component"
+        ));
+    }
+    match symlink_metadata_no_trailing_sep(base_out_dir) {
+        Ok(meta) => {
+            if is_link_or_reparse(&meta) {
+                return Err(format!(
+                    "cell output base directory '{}' is a symbolic link or reparse point, which is refused",
+                    base_out_dir.display()
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(format!(
+                    "cell output base path '{}' exists and is not a directory",
+                    base_out_dir.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "cannot inspect cell output base directory '{}': {e}",
+                base_out_dir.display()
+            ));
+        }
+    }
     let cell_dir = base_out_dir.join(slug);
     match std::fs::symlink_metadata(&cell_dir) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() {
+            if is_link_or_reparse(&meta) {
                 return Err(format!(
-                    "cell output directory '{}' is a symbolic link, which is refused",
+                    "cell output directory '{}' is a symbolic link or reparse point, which is refused",
                     cell_dir.display()
                 ));
             }
@@ -1982,6 +2025,64 @@ mod tests {
             capped_errors.iter().any(|e| e.contains("wait budget")),
             "expected wait budget error message, got: {capped_errors:?}"
         );
+    }
+
+    #[test]
+    fn bug84_ensure_non_symlink_cell_dir_refuses_traversal_and_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("out");
+        std::fs::create_dir(&base).unwrap();
+
+        for bad_slug in ["", ".", "..", "../escape", "a/b", "a\\b", "/abs"] {
+            let err = ensure_non_symlink_cell_dir(&base, bad_slug).unwrap_err();
+            assert!(
+                err.contains("single path component"),
+                "slug '{bad_slug}' must be rejected, got: {err}"
+            );
+        }
+
+        let file_base = dir.path().join("not_a_dir");
+        std::fs::write(&file_base, b"x").unwrap();
+        let err = ensure_non_symlink_cell_dir(&file_base, "cell-00").unwrap_err();
+        assert!(err.contains("not a directory"), "got: {err}");
+
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let linked_base = dir.path().join("linked_out");
+        let linked_cell = base.join("cell-link");
+        let created = {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&outside, &linked_base).is_ok()
+                    && std::os::unix::fs::symlink(&outside, &linked_cell).is_ok()
+            }
+            #[cfg(windows)]
+            {
+                let s1 = std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(&linked_base)
+                    .arg(&outside)
+                    .status();
+                let s2 = std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(&linked_cell)
+                    .arg(&outside)
+                    .status();
+                matches!(s1, Ok(s) if s.success()) && matches!(s2, Ok(s) if s.success())
+            }
+        };
+        if created {
+            let with_sep = PathBuf::from(format!(
+                "{}{}",
+                linked_base.display(),
+                std::path::MAIN_SEPARATOR
+            ));
+            let err_base = ensure_non_symlink_cell_dir(&with_sep, "cell-00").unwrap_err();
+            assert!(err_base.contains("symbolic link"), "got: {err_base}");
+
+            let err_cell = ensure_non_symlink_cell_dir(&base, "cell-link").unwrap_err();
+            assert!(err_cell.contains("symbolic link"), "got: {err_cell}");
+        }
     }
 
     use std::collections::HashMap;

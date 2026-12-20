@@ -245,6 +245,14 @@ fn is_executable(meta: &std::fs::Metadata) -> bool {
 
 use rusty_grid_core::fs_safety::is_link_or_reparse;
 
+fn symlink_metadata_no_trailing_sep(path: &Path) -> std::io::Result<std::fs::Metadata> {
+    let inspect = path.components().as_path();
+    if inspect.as_os_str().is_empty() {
+        return std::fs::symlink_metadata(path);
+    }
+    std::fs::symlink_metadata(inspect)
+}
+
 /// Hashes the files and directories named by `specs` (`LOCAL[:SANDBOX]`) into task inputs.
 /// Used by CLI `submit --input` (no file-count or byte-size limit; top-level symlinks are
 /// followed while symlinks inside directories are skipped).
@@ -280,7 +288,7 @@ fn scan_input_paths_inner(
     let mut prepared = PreparedInputs::default();
     for (local, dest) in specs {
         let meta = if nofollow {
-            let symlink_meta = std::fs::symlink_metadata(local)
+            let symlink_meta = symlink_metadata_no_trailing_sep(local)
                 .map_err(|e| format!("--input {}: {e}", local.display()))?;
             if is_link_or_reparse(&symlink_meta) {
                 return Err(format!(
@@ -522,7 +530,7 @@ pub fn scan_workspace_source(
     root: &Path,
     limits: WorkspaceLimits,
 ) -> Result<WorkspaceScan, String> {
-    let meta = std::fs::symlink_metadata(root)
+    let meta = symlink_metadata_no_trailing_sep(root)
         .map_err(|e| format!("workspace source {}: {e}", root.display()))?;
     if is_link_or_reparse(&meta) || !meta.is_dir() {
         return Err(format!(
@@ -2122,5 +2130,48 @@ mod tests {
             leftover.is_empty(),
             "dropping download_outputs mid-transfer must remove open .part files: {leftover:?}"
         );
+    }
+
+    #[test]
+    fn bug84_scan_input_and_workspace_refuse_trailing_sep_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), b"top-secret").unwrap();
+        let linked = dir.path().join("linked_dir");
+        let created = {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&outside, &linked).is_ok()
+            }
+            #[cfg(windows)]
+            {
+                let status = std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(&linked)
+                    .arg(&outside)
+                    .status();
+                matches!(status, Ok(s) if s.success())
+            }
+        };
+        if created {
+            let with_sep =
+                PathBuf::from(format!("{}{}", linked.display(), std::path::MAIN_SEPARATOR));
+            let with_dot = linked.join(".");
+            for candidate in [&with_sep, &with_dot] {
+                let err_in = scan_input_paths_with_limits(
+                    &[(candidate.clone(), None)],
+                    InputLimits::default(),
+                )
+                .err()
+                .expect("bounded --input must refuse trailing-separator/dot link");
+                assert!(err_in.contains("symbolic link"), "got: {err_in}");
+
+                let err_ws = scan_workspace_source(candidate, WorkspaceLimits::default())
+                    .err()
+                    .expect("workspace source must refuse trailing-separator/dot link");
+                assert!(err_ws.contains("not a directory"), "got: {err_ws}");
+            }
+        }
     }
 }

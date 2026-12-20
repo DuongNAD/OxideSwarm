@@ -33,6 +33,7 @@ use rusty_grid_core::blob::{
     TaskInput, TreeManifest,
 };
 use rusty_grid_core::blob_transfer::{for_each_concurrently, missing_blobs, upload_blob};
+use rusty_grid_core::fs_safety::is_link_or_reparse;
 use rusty_grid_core::placement::{
     advertised_slots, listed_worker_id, normalize_arch, normalize_os, tag_value, Placement,
     ARCH_TAG_PREFIX, OS_TAG_PREFIX, REQUIRE_PREFIX, TOOL_TAG_PREFIX,
@@ -444,10 +445,25 @@ pub fn resolve_build_once_backend(
     }
 }
 
-/// Validates that `source_dir` exists, is a directory, and contains `Cargo.toml`.
+fn symlink_metadata_no_trailing_sep(path: &Path) -> std::io::Result<std::fs::Metadata> {
+    let inspect = path.components().as_path();
+    if inspect.as_os_str().is_empty() {
+        return std::fs::symlink_metadata(path);
+    }
+    std::fs::symlink_metadata(inspect)
+}
+
+/// Validates that `source_dir` exists, is a plain directory (not a symlink or Windows reparse
+/// point), and contains a regular non-link `Cargo.toml`.
 pub fn validate_build_source(source_dir: &Path) -> Result<(), String> {
-    let meta = std::fs::symlink_metadata(source_dir)
+    let meta = symlink_metadata_no_trailing_sep(source_dir)
         .map_err(|e| format!("--build-source '{}': {e}", source_dir.display()))?;
+    if is_link_or_reparse(&meta) {
+        return Err(format!(
+            "--build-source '{}': symbolic link or reparse point is refused",
+            source_dir.display()
+        ));
+    }
     if !meta.is_dir() {
         return Err(format!(
             "--build-source '{}': must be a directory",
@@ -455,12 +471,18 @@ pub fn validate_build_source(source_dir: &Path) -> Result<(), String> {
         ));
     }
     let cargo_toml = source_dir.join("Cargo.toml");
-    let toml_meta = std::fs::metadata(&cargo_toml).map_err(|e| {
+    let toml_meta = std::fs::symlink_metadata(&cargo_toml).map_err(|e| {
         format!(
             "--build-once requires a Cargo project with Cargo.toml in '{}': {e}",
             source_dir.display()
         )
     })?;
+    if is_link_or_reparse(&toml_meta) {
+        return Err(format!(
+            "--build-once refuses symbolic link or reparse point '{}'",
+            cargo_toml.display()
+        ));
+    }
     if !toml_meta.is_file() {
         return Err(format!(
             "--build-once requires '{}' to be a regular file",
@@ -565,11 +587,18 @@ pub fn scan_build_source(root: &Path, limits: WorkspaceLimits) -> Result<BuildSo
             skipped.push(format!("{} ({e})", path.display()));
             continue;
         }
-        if file_type.is_dir() {
-            continue;
-        }
         if file_type.is_symlink() {
             skipped.push(format!("{} (symbolic links are skipped)", path.display()));
+            continue;
+        }
+        #[cfg(windows)]
+        if let Ok(sym_meta) = std::fs::symlink_metadata(path) {
+            if is_link_or_reparse(&sym_meta) {
+                skipped.push(format!("{} (symbolic links are skipped)", path.display()));
+                continue;
+            }
+        }
+        if file_type.is_dir() {
             continue;
         }
         if !file_type.is_file() {
@@ -4002,5 +4031,63 @@ mod tests {
             "Cargo shard tasks must not require tool:cargo: {:?}",
             a.placement.tools
         );
+    }
+
+    #[test]
+    fn bug84_validate_build_source_refuses_linked_dir_and_cargo_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_src = dir.path().join("real_src");
+        std::fs::create_dir(&real_src).unwrap();
+        std::fs::write(real_src.join("Cargo.toml"), "[package]\nname = \"a\"\n").unwrap();
+        assert!(validate_build_source(&real_src).is_ok());
+
+        let linked_dir = dir.path().join("linked_src");
+        let dir_link_created = {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&real_src, &linked_dir).is_ok()
+            }
+            #[cfg(windows)]
+            {
+                let status = std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(&linked_dir)
+                    .arg(&real_src)
+                    .status();
+                matches!(status, Ok(s) if s.success())
+            }
+        };
+        if dir_link_created {
+            let with_sep = PathBuf::from(format!(
+                "{}{}",
+                linked_dir.display(),
+                std::path::MAIN_SEPARATOR
+            ));
+            let with_dot = linked_dir.join(".");
+            for candidate in [&linked_dir, &with_sep, &with_dot] {
+                let err = validate_build_source(candidate).unwrap_err();
+                assert!(
+                    err.contains("symbolic link") || err.contains("reparse"),
+                    "linked build source '{}' must be refused, got: {err}",
+                    candidate.display()
+                );
+            }
+        }
+
+        #[cfg(unix)]
+        {
+            let link_toml_dir = dir.path().join("link_toml_src");
+            std::fs::create_dir(&link_toml_dir).unwrap();
+            std::os::unix::fs::symlink(
+                real_src.join("Cargo.toml"),
+                link_toml_dir.join("Cargo.toml"),
+            )
+            .unwrap();
+            let err = validate_build_source(&link_toml_dir).unwrap_err();
+            assert!(
+                err.contains("symbolic link") || err.contains("reparse"),
+                "symlinked Cargo.toml must be refused, got: {err}"
+            );
+        }
     }
 }
