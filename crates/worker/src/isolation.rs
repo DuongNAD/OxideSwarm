@@ -1251,6 +1251,9 @@ mod tests {
         // the pasteboard deny comes after the allow (last match wins).
         let deny_all = at("(deny mach-lookup)\n");
         let allow_mtl = at("(global-name \"com.apple.MTLCompilerService\")");
+        let allow_trust = at("(global-name \"com.apple.trustd.agent\")");
+        assert!(deny_all < allow_trust);
+        assert!(!fs.contains("com.apple.SecurityServer"));
         let pasteboard = at("(deny mach-lookup (global-name-prefix \"com.apple.pasteboard\"))");
         assert!(deny_all < allow_mtl && allow_mtl < pasteboard);
         assert!(fs.contains("(deny job-creation)\n"));
