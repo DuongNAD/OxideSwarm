@@ -133,6 +133,47 @@ fn sandbox_path(root: &Path, rel: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// Normalizes trailing separators and trailing `.` components before calling `symlink_metadata`,
+/// preventing OS path lookup from silently following a symlink or Windows NTFS junction when the
+/// caller passes `dir/` or `dir/.` (`BUG-126`).
+fn normalize_root_for_symlink_metadata(path: &Path) -> PathBuf {
+    let mut comps: Vec<std::path::Component<'_>> = path.components().collect();
+    while comps.len() > 1 {
+        let is_trailing_dot = matches!(comps.last(), Some(std::path::Component::CurDir))
+            || matches!(
+                comps.last(),
+                Some(std::path::Component::Normal(s)) if *s == "."
+            );
+        if is_trailing_dot {
+            comps.pop();
+        } else {
+            break;
+        }
+    }
+    comps.into_iter().collect()
+}
+
+/// Validates that `root` itself is a real directory (never a symbolic link, Windows reparse
+/// point/junction, or non-directory) before staging inputs or collecting outputs (`BUG-126`).
+fn validate_real_sandbox_root(root: &Path) -> Result<PathBuf, String> {
+    let probe = normalize_root_for_symlink_metadata(root);
+    let meta = std::fs::symlink_metadata(&probe)
+        .map_err(|e| format!("cannot read the task sandbox: {e}"))?;
+    if is_link_or_reparse(&meta) {
+        return Err(format!(
+            "task sandbox '{}' is a symbolic link or reparse point (refusing to traverse outside sandbox)",
+            probe.display()
+        ));
+    }
+    if !meta.is_dir() {
+        return Err(format!(
+            "task sandbox '{}' is not a directory",
+            probe.display()
+        ));
+    }
+    Ok(probe)
+}
+
 /// Places every input of a task into the sandbox at `root`. All blobs must already be in
 /// `cache` (the worker fetches them before the run). Returns the number of files placed.
 pub fn materialize_inputs(
@@ -140,14 +181,23 @@ pub fn materialize_inputs(
     inputs: &[TaskInput],
     cache: &BlobCache,
 ) -> Result<usize, String> {
+    let root = validate_real_sandbox_root(root)?;
     let mut placed = 0;
     for input in inputs {
         match &input.source {
             InputSource::File { id, executable, .. } => {
-                place(root, &input.path, id, *executable, cache)?;
+                place(&root, &input.path, id, *executable, cache)?;
                 placed += 1;
             }
             InputSource::Tree { manifest, .. } => {
+                if input.path != rusty_grid_core::blob::SANDBOX_ROOT
+                    && is_reserved_checkpoint_rel(&input.path)
+                {
+                    return Err(format!(
+                        "input '{}' targets the reserved checkpoint directory",
+                        input.path
+                    ));
+                }
                 let bytes = cache
                     .read_verified(manifest, MAX_MANIFEST_BYTES)
                     .map_err(|e| format!("input '{}': directory manifest: {e}", input.path))?;
@@ -155,7 +205,7 @@ pub fn materialize_inputs(
                     .map_err(|e| format!("input '{}': {e}", input.path))?;
                 for file in tree.files() {
                     let rel = join_blob_path(&input.path, &file.path);
-                    place(root, &rel, &file.id, file.executable, cache)?;
+                    place(&root, &rel, &file.id, file.executable, cache)?;
                     placed += 1;
                 }
             }
@@ -171,6 +221,11 @@ fn place(
     executable: bool,
     cache: &BlobCache,
 ) -> Result<(), String> {
+    if is_reserved_checkpoint_rel(rel) {
+        return Err(format!(
+            "input '{rel}' targets the reserved checkpoint directory"
+        ));
+    }
     let dest = sandbox_path(root, rel).map_err(|e| format!("input '{rel}': {e}"))?;
     ensure_safe_parent_dirs(root, rel)?;
     if let Ok(meta) = std::fs::symlink_metadata(&dest) {
@@ -257,7 +312,7 @@ fn collect_outputs_inner(
         .iter()
         .map(|p| OutputPattern::parse(p))
         .collect::<Result<Vec<_>, _>>()?;
-    let root = root
+    let root = validate_real_sandbox_root(root)?
         .canonicalize()
         .map_err(|e| format!("cannot read the task sandbox: {e}"))?;
 
@@ -1485,5 +1540,142 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("symbolic link"), "{err}");
         assert!(!outside.join("pwn.txt").exists());
+    }
+
+    #[test]
+    fn bug126_materialize_inputs_refuses_reserved_checkpoint_paths() {
+        let (dir, sandbox, cache) = setup();
+        let payload = cache_blob(&cache, dir.path(), b"poison");
+
+        for rel in [
+            ".oxideswarm_checkpoint/state.bin",
+            ".OXIDESWARM_CHECKPOINT/state.bin",
+            ".oxideswarm_chec\u{212a}point/state.bin",
+            ".oxideswarm_checkpoint",
+        ] {
+            let err =
+                materialize_inputs(&sandbox, &[TaskInput::file(rel, payload, 6, false)], &cache)
+                    .unwrap_err();
+            assert!(
+                err.contains("reserved checkpoint directory"),
+                "expected reserved checkpoint error for '{rel}', got: {err}"
+            );
+            assert!(
+                !sandbox.join(".oxideswarm_checkpoint").exists(),
+                "input '{rel}' must not create reserved checkpoint path"
+            );
+        }
+
+        // Also refused inside a TreeManifest mounted at SANDBOX_ROOT or directly at the reserved dir.
+        let tree = TreeManifest::new(vec![BlobFile {
+            path: ".oxideswarm_checkpoint/from_tree.bin".to_string(),
+            id: payload,
+            size: 6,
+            executable: false,
+        }])
+        .unwrap();
+        let encoded = tree.encode();
+        let manifest_id = cache_blob(&cache, dir.path(), &encoded);
+        let tree_err = materialize_inputs(
+            &sandbox,
+            &[TaskInput::tree(
+                SANDBOX_ROOT,
+                manifest_id,
+                encoded.len() as u64,
+            )],
+            &cache,
+        )
+        .unwrap_err();
+        assert!(
+            tree_err.contains("reserved checkpoint directory"),
+            "tree entry under reserved checkpoint dir must be refused: {tree_err}"
+        );
+        assert!(!sandbox.join(".oxideswarm_checkpoint").exists());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn bug126_root_link_or_non_dir_with_trailing_sep_is_refused() {
+        use std::ffi::OsString;
+
+        let (dir, _sandbox, cache) = setup();
+        let outside = dir.path().join("outside-root");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), b"host secret").unwrap();
+
+        let link_root = dir.path().join("link-sandbox");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &link_root).unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link_root)
+                .arg(&outside)
+                .creation_flags(rusty_grid_core::capabilities::WINDOWS_CREATE_NO_WINDOW)
+                .status()
+                .expect("cmd mklink /J");
+            assert!(status.success(), "mklink /J failed");
+        }
+
+        let mut trailing_sep = OsString::from(link_root.as_os_str());
+        trailing_sep.push(std::path::MAIN_SEPARATOR_STR);
+        let trailing_dot = link_root.join(".");
+        let variants = [link_root.clone(), PathBuf::from(trailing_sep), trailing_dot];
+
+        let payload = cache_blob(&cache, dir.path(), b"pwn");
+        for root_variant in &variants {
+            let mat_err = materialize_inputs(
+                root_variant,
+                &[TaskInput::file("pwn.txt", payload, 3, false)],
+                &cache,
+            )
+            .unwrap_err();
+            assert!(
+                mat_err.contains("symbolic link") || mat_err.contains("reparse"),
+                "materialize_inputs must reject link root '{}': {mat_err}",
+                root_variant.display()
+            );
+            assert!(
+                !outside.join("pwn.txt").exists(),
+                "materialize_inputs wrote through link root '{}'",
+                root_variant.display()
+            );
+
+            let col_err = collect_outputs(
+                root_variant,
+                &["secret.txt".to_string()],
+                &cache,
+                OutputLimits::default(),
+                false,
+            )
+            .unwrap_err();
+            assert!(
+                col_err.contains("symbolic link") || col_err.contains("reparse"),
+                "collect_outputs must reject link root '{}': {col_err}",
+                root_variant.display()
+            );
+        }
+
+        // Passing a regular file as sandbox root must also be rejected clearly.
+        let regular_file = dir.path().join("not-a-dir.txt");
+        std::fs::write(&regular_file, b"x").unwrap();
+        let file_mat_err = materialize_inputs(
+            &regular_file,
+            &[TaskInput::file("a.txt", payload, 3, false)],
+            &cache,
+        )
+        .unwrap_err();
+        assert!(file_mat_err.contains("not a directory"), "{file_mat_err}");
+        let file_col_err = collect_outputs(
+            &regular_file,
+            &["a.txt".to_string()],
+            &cache,
+            OutputLimits::default(),
+            false,
+        )
+        .unwrap_err();
+        assert!(file_col_err.contains("not a directory"), "{file_col_err}");
     }
 }

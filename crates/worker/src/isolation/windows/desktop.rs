@@ -8,7 +8,10 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::windows::ffi::OsStringExt;
 use std::sync::OnceLock;
-use windows_sys::Win32::Foundation::{LocalFree, ERROR_SUCCESS, HANDLE, HLOCAL};
+use windows_sys::Win32::Foundation::{
+    LocalFree, SetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND,
+    ERROR_SUCCESS, HANDLE, HLOCAL,
+};
 use windows_sys::Win32::Security::Authorization::{
     GetSecurityInfo, SetEntriesInAclW, SetSecurityInfo, EXPLICIT_ACCESS_W, GRANT_ACCESS,
     SET_ACCESS, SE_WINDOW_OBJECT,
@@ -36,6 +39,12 @@ extern "system" {
         dwflags: u32,
         dwdesiredaccess: u32,
         lpsa: *const SECURITY_ATTRIBUTES,
+    ) -> HANDLE;
+    fn OpenDesktopW(
+        lpszdesktop: *const u16,
+        dwflags: u32,
+        finherit: i32,
+        dwdesiredaccess: u32,
     ) -> HANDLE;
     pub(super) fn CloseDesktop(hdesktop: HANDLE) -> i32;
     fn GetUserObjectInformationW(
@@ -91,6 +100,30 @@ fn close_desktop(handle: HANDLE) {
     unsafe {
         let _ = CloseDesktop(handle);
     }
+}
+
+/// RAII guard that restores the process Window Station on drop so no early return can leave
+/// the worker attached to the non-interactive Window Station.
+struct WindowStationRestoreGuard(HANDLE);
+
+impl Drop for WindowStationRestoreGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` is the process's original `HWINSTA` from `GetProcessWindowStation`.
+            unsafe {
+                let _ = SetProcessWindowStation(self.0);
+            }
+        }
+    }
+}
+
+fn validate_non_interactive_winsta_name(winsta_name: &str) -> Result<(), String> {
+    if winsta_name.is_empty() || winsta_name.eq_ignore_ascii_case("WinSta0") {
+        return Err(format!(
+            "refusing to modify or spawn isolated tasks on interactive/unnamed Window Station '{winsta_name}'"
+        ));
+    }
+    Ok(())
 }
 
 fn set_window_object_protected_dacl(
@@ -282,6 +315,7 @@ pub(super) fn create_per_task_desktop(
             let winsta_name = OsString::from_wide(&buf[..len])
                 .to_string_lossy()
                 .into_owned();
+            validate_non_interactive_winsta_name(&winsta_name)?;
 
             const WINSTA_TASK_MASK: u32 = 0x0002_0123;
             grant_sid_on_window_object(alt_winsta.as_raw(), user_sid.as_psid(), 0x000F_037F)
@@ -310,6 +344,7 @@ pub(super) fn create_per_task_desktop(
             if !winsta_name.eq_ignore_ascii_case("WinSta0") {
                 let orig_winsta = GetProcessWindowStation();
                 if !orig_winsta.is_null() && SetProcessWindowStation(alt_winsta.as_raw()) != 0 {
+                    let _restore_winsta = WindowStationRestoreGuard(orig_winsta);
                     let wide_default = to_wide(OsStr::new("Default"));
                     let default_desk_raw = CreateDesktopW(
                         wide_default.as_ptr(),
@@ -319,7 +354,7 @@ pub(super) fn create_per_task_desktop(
                         0x000F_01FF,
                         std::ptr::null(),
                     );
-                    let _ = SetProcessWindowStation(orig_winsta);
+                    drop(_restore_winsta);
                     if !default_desk_raw.is_null() {
                         let default_desk = ScopedWin32Handle::new(default_desk_raw, close_desktop);
                         const DESKTOP_TASK_MASK: u32 = 0x0002_00C7;
@@ -364,8 +399,9 @@ pub(super) fn create_per_task_desktop(
     let wide_desk_name = to_wide(OsStr::new(&desk_name));
 
     // SAFETY: Under `WINDOWS_SPAWN_LOCK`, `alt_winsta_raw` comes from `WORKER_WINSTA`,
-    // `wide_desk_name` is NUL-terminated for `CreateDesktopW`, `orig_winsta` is restored,
-    // and the returned desktop handle is wrapped in `ScopedWin32Handle(CloseDesktop)` immediately.
+    // `wide_desk_name` is NUL-terminated for `CreateDesktopW`, `WindowStationRestoreGuard`
+    // restores `orig_winsta` on every exit path, and the returned desktop handle is wrapped in
+    // `ScopedWin32Handle(CloseDesktop)` immediately.
     let alt_desk = unsafe {
         let orig_winsta = GetProcessWindowStation();
         if orig_winsta.is_null() {
@@ -374,6 +410,32 @@ pub(super) fn create_per_task_desktop(
         if SetProcessWindowStation(alt_winsta_raw) == 0 {
             return Err(io::Error::last_os_error());
         }
+        let _restore_winsta = WindowStationRestoreGuard(orig_winsta);
+        // `CreateDesktopW` opens an existing desktop silently without setting
+        // `ERROR_ALREADY_EXISTS`, so probe with `OpenDesktopW` first under `WINDOWS_SPAWN_LOCK`
+        // and proceed only when the desktop does not exist (`ERROR_FILE_NOT_FOUND`).
+        const DESKTOP_READOBJECTS: u32 = 0x0001;
+        SetLastError(0);
+        let existing_desk = OpenDesktopW(wide_desk_name.as_ptr(), 0, 0, DESKTOP_READOBJECTS);
+        if !existing_desk.is_null() {
+            let _ = CloseDesktop(existing_desk);
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("refusing to share already-existing private desktop '{desk_name}'"),
+            ));
+        }
+        let open_err = io::Error::last_os_error();
+        if open_err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("refusing to open inaccessible existing private desktop '{desk_name}'"),
+            ));
+        }
+        if open_err.raw_os_error() != Some(ERROR_FILE_NOT_FOUND as i32) {
+            return Err(open_err);
+        }
+
+        SetLastError(0);
         let desk = CreateDesktopW(
             wide_desk_name.as_ptr(),
             std::ptr::null(),
@@ -382,16 +444,19 @@ pub(super) fn create_per_task_desktop(
             0x000F_01FF,
             std::ptr::null(),
         );
-        let desk_err = if desk.is_null() {
-            Some(io::Error::last_os_error())
-        } else {
-            None
-        };
-        let _ = SetProcessWindowStation(orig_winsta);
-        if let Some(e) = desk_err {
-            return Err(e);
+        let create_last_err = io::Error::last_os_error();
+        drop(_restore_winsta);
+        if desk.is_null() {
+            return Err(create_last_err);
         }
-        ScopedWin32Handle::new(desk, close_desktop)
+        let scoped = ScopedWin32Handle::new(desk, close_desktop);
+        if create_last_err.raw_os_error() == Some(ERROR_ALREADY_EXISTS as i32) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("refusing to share already-existing private desktop '{desk_name}'"),
+            ));
+        }
+        scoped
     };
 
     const DESKTOP_TASK_MASK: u32 = 0x0002_00C7;
@@ -464,5 +529,46 @@ mod tests {
             let _guard = ScopedWin32Handle::new(std::ptr::null_mut(), count_close);
         }
         assert_eq!(CLOSED_COUNT.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn test_bug124_create_per_task_desktop_refuses_reusing_live_desktop_name() {
+        assert!(validate_non_interactive_winsta_name("WinSta0").is_err());
+        assert!(validate_non_interactive_winsta_name("winsta0").is_err());
+        assert!(validate_non_interactive_winsta_name("").is_err());
+        assert!(validate_non_interactive_winsta_name("Service-0x0-3e7$").is_ok());
+
+        let user_sid = OwnedSid::current_user().expect("current_user");
+        let run_token = uuid::Uuid::new_v4();
+        let (first_desk, first_wide) =
+            create_per_task_desktop(user_sid.as_psid(), run_token).expect("first desktop");
+        let full_name = OsString::from_wide(&first_wide[..first_wide.len().saturating_sub(1)])
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            !full_name.to_ascii_lowercase().starts_with("winsta0\\"),
+            "private desktop must never reside on interactive WinSta0: {full_name}"
+        );
+        assert!(
+            full_name.contains(&format!("ox_desk_{}_", std::process::id())),
+            "unexpected private desktop name: {full_name}"
+        );
+
+        let dup_res = create_per_task_desktop(user_sid.as_psid(), run_token);
+        drop(first_desk);
+        let err = match dup_res {
+            Err(e) => e,
+            Ok((dup_desk, _)) => {
+                drop(dup_desk);
+                panic!(
+                    "BUG-124: create_per_task_desktop must refuse reusing a live desktop name instead of silently sharing it"
+                );
+            }
+        };
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::AlreadyExists,
+            "expected AlreadyExists when desktop name already exists, got {err:?}"
+        );
     }
 }
