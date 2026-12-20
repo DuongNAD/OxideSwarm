@@ -91,18 +91,52 @@ pub fn rollback_binary_swap(
 fn validate_swap_paths(current_exe: &Path) -> Result<&Path, UpdateError> {
     ensure_not_symlink(current_exe)?;
     ensure_regular_file(current_exe, "current executable")?;
-    let parent = current_exe.parent().ok_or_else(|| {
+    let raw_parent = current_exe.parent().ok_or_else(|| {
         UpdateError::General(format!(
             "executable '{}' has no parent directory",
             current_exe.display()
         ))
     })?;
+    let parent = if raw_parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        raw_parent
+    };
     ensure_not_symlink(parent)?;
+    let parent_meta = symlink_metadata_no_trailing_sep(parent).map_err(|e| {
+        UpdateError::General(format!(
+            "failed inspecting executable directory '{}': {e}",
+            parent.display()
+        ))
+    })?;
+    if !parent_meta.file_type().is_dir() {
+        return Err(UpdateError::General(format!(
+            "executable directory '{}' is not a directory",
+            parent.display()
+        )));
+    }
     Ok(parent)
 }
 
+fn strip_trailing_seps_and_curdir(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        out.push(comp.as_os_str());
+    }
+    if out.as_os_str().is_empty() {
+        path.to_path_buf()
+    } else {
+        out
+    }
+}
+
+fn symlink_metadata_no_trailing_sep(path: &Path) -> io::Result<fs::Metadata> {
+    let trimmed = strip_trailing_seps_and_curdir(path);
+    fs::symlink_metadata(&trimmed)
+}
+
 fn ensure_not_symlink(path: &Path) -> Result<(), UpdateError> {
-    match fs::symlink_metadata(path) {
+    match symlink_metadata_no_trailing_sep(path) {
         Ok(meta) if meta.file_type().is_symlink() => Err(UpdateError::Verify(format!(
             "refusing to update through symlink '{}'",
             path.display()
@@ -117,7 +151,7 @@ fn ensure_not_symlink(path: &Path) -> Result<(), UpdateError> {
 }
 
 fn ensure_regular_file(path: &Path, label: &str) -> Result<(), UpdateError> {
-    let meta = fs::symlink_metadata(path).map_err(|e| {
+    let meta = symlink_metadata_no_trailing_sep(path).map_err(|e| {
         UpdateError::General(format!(
             "failed inspecting {label} '{}': {e}",
             path.display()
@@ -148,9 +182,18 @@ fn write_sibling_temp(parent: &Path, tag: &str, src: &Path) -> Result<PathBuf, U
 
     let mut reader = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(src)
         .map_err(|e| UpdateError::General(format!("failed opening '{}': {e}", src.display())))?;
+    let src_meta = reader
+        .metadata()
+        .map_err(|e| UpdateError::General(format!("failed inspecting '{}': {e}", src.display())))?;
+    if !src_meta.file_type().is_file() {
+        return Err(UpdateError::General(format!(
+            "'{}' is not a regular file",
+            src.display()
+        )));
+    }
     let mut writer = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -174,6 +217,16 @@ fn write_sibling_temp(parent: &Path, tag: &str, src: &Path) -> Result<PathBuf, U
     Ok(tmp_path)
 }
 
+fn resolve_unix_system_exe(candidates: &[&str], fallback: &str) -> PathBuf {
+    for candidate in candidates {
+        let p = Path::new(candidate);
+        if p.is_file() {
+            return p.to_path_buf();
+        }
+    }
+    PathBuf::from(fallback)
+}
+
 fn maybe_restart_unix(no_restart: bool) -> RestartAction {
     if no_restart {
         return RestartAction::Skipped;
@@ -182,14 +235,15 @@ fn maybe_restart_unix(no_restart: bool) -> RestartAction {
     #[cfg(target_os = "macos")]
     {
         if let Some(uid) = current_uid_string() {
+            let launchctl = resolve_unix_system_exe(&["/bin/launchctl"], "launchctl");
             for label in ["com.oxideswarm.worker", "com.oxideswarm.tray"] {
                 let target = format!("gui/{uid}/{label}");
-                let loaded = Command::new("launchctl")
+                let loaded = Command::new(&launchctl)
                     .args(["print", &target])
                     .output()
                     .is_ok_and(|o| o.status.success());
                 if loaded {
-                    let kicked = Command::new("launchctl")
+                    let kicked = Command::new(&launchctl)
                         .args(["kickstart", "-k", &target])
                         .output()
                         .is_ok_and(|o| o.status.success());
@@ -203,13 +257,15 @@ fn maybe_restart_unix(no_restart: bool) -> RestartAction {
 
     #[cfg(target_os = "linux")]
     {
+        let systemctl =
+            resolve_unix_system_exe(&["/usr/bin/systemctl", "/bin/systemctl"], "systemctl");
         for unit in ["oxideswarm-worker.service", "oxideswarm-master.service"] {
-            let active = Command::new("systemctl")
+            let active = Command::new(&systemctl)
                 .args(["--user", "is-active", "--quiet", unit])
                 .status()
                 .is_ok_and(|s| s.success());
             if active {
-                let restarted = Command::new("systemctl")
+                let restarted = Command::new(&systemctl)
                     .args(["--user", "restart", unit])
                     .status()
                     .is_ok_and(|s| s.success());
@@ -229,7 +285,8 @@ fn maybe_restart_unix(no_restart: bool) -> RestartAction {
 
 #[cfg(target_os = "macos")]
 fn current_uid_string() -> Option<String> {
-    let out = Command::new("id").arg("-u").output().ok()?;
+    let id_bin = resolve_unix_system_exe(&["/usr/bin/id", "/bin/id"], "id");
+    let out = Command::new(&id_bin).arg("-u").output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -406,5 +463,81 @@ mod tests {
         assert!(!actual.is_empty());
         assert!(actual.bytes().all(|b| b.is_ascii_digit()));
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn bug87_trailing_sep_and_curdir_on_symlink_fail_closed_with_exit_21() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir.path().join("oxideswarm");
+        fs::write(&current, b"v0.4.9").unwrap();
+        let target = dir.path().join("real-target");
+        fs::create_dir(&target).unwrap();
+        let link_dir = dir.path().join("staged-link");
+        symlink(&target, &link_dir).unwrap();
+
+        let trailing_slash = PathBuf::from(format!("{}/", link_dir.display()));
+        let trailing_dot = link_dir.join(".");
+
+        let err_ns_slash = ensure_not_symlink(&trailing_slash).unwrap_err();
+        let err_ns_dot = ensure_not_symlink(&trailing_dot).unwrap_err();
+        let err_reg_slash = ensure_regular_file(&trailing_slash, "staged").unwrap_err();
+        let err_reg_dot = ensure_regular_file(&trailing_dot, "staged").unwrap_err();
+        let err_swap_slash = apply_binary_swap(&current, &trailing_slash, true).unwrap_err();
+        let err_swap_dot = apply_binary_swap(&current, &trailing_dot, true).unwrap_err();
+
+        for (label, err) in [
+            ("ensure_not_symlink trailing /", err_ns_slash),
+            ("ensure_not_symlink trailing /.", err_ns_dot),
+            ("ensure_regular_file trailing /", err_reg_slash),
+            ("ensure_regular_file trailing /.", err_reg_dot),
+            ("apply_binary_swap trailing /", err_swap_slash),
+            ("apply_binary_swap trailing /.", err_swap_dot),
+        ] {
+            assert_eq!(
+                err.exit_code(),
+                crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE,
+                "{label} must fail closed with UpdateError::Verify (exit 21), got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bug87_write_sibling_temp_refuses_fifo_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("staged.fifo");
+        let mkfifo = resolve_unix_system_exe(&["/usr/bin/mkfifo", "/bin/mkfifo"], "mkfifo");
+        let status = Command::new(&mkfifo).arg(&fifo).status().expect("mkfifo");
+        assert!(status.success(), "mkfifo failed: {status}");
+
+        let err = write_sibling_temp(dir.path(), "fifo", &fifo).unwrap_err();
+        assert!(
+            matches!(&err, UpdateError::General(msg) if msg.contains("not a regular file")),
+            "FIFO must fail immediately as non-regular file, got {err:?}"
+        );
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "FIFO rejection must leave no sibling .tmp file: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn bug87_resolve_unix_system_exe_prefers_absolute_system_path() {
+        let id_bin = resolve_unix_system_exe(&["/usr/bin/id", "/bin/id"], "id");
+        assert!(
+            id_bin.is_absolute() && id_bin.is_file(),
+            "id should resolve to an absolute system binary: {id_bin:?}"
+        );
+        #[cfg(target_os = "macos")]
+        {
+            let launchctl = resolve_unix_system_exe(&["/bin/launchctl"], "launchctl");
+            assert_eq!(launchctl, PathBuf::from("/bin/launchctl"));
+        }
+        let fallback = resolve_unix_system_exe(&["/nonexistent/oxideswarm-tool"], "fallback-bin");
+        assert_eq!(fallback, PathBuf::from("fallback-bin"));
     }
 }
