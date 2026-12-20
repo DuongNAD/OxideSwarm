@@ -124,6 +124,9 @@ struct KeepAwakeState {
     enabled: bool,
     active_tasks: usize,
     power_source: PowerSource,
+    /// Monotonic counter bumped whenever `power_source` is updated so a slow out-of-lock
+    /// `probe_power_source()` call cannot overwrite a newer `set_power_source` / probe reading.
+    power_source_epoch: u64,
     suspended: bool,
     held: bool,
 }
@@ -170,6 +173,7 @@ impl KeepAwakeController {
                 enabled,
                 active_tasks: 0,
                 power_source: PowerSource::Unknown,
+                power_source_epoch: 0,
                 suspended: false,
                 held: false,
             }),
@@ -229,35 +233,46 @@ impl KeepAwakeController {
         )
     }
 
+    fn apply_probed_power_source(guard: &mut KeepAwakeState, probed: Option<(u64, PowerSource)>) {
+        if let Some((expected_epoch, src)) = probed {
+            if guard.power_source_epoch == expected_epoch {
+                guard.power_source = src;
+                guard.power_source_epoch = guard.power_source_epoch.wrapping_add(1);
+            }
+        }
+    }
+
     /// Enables or disables keep-awake while working (live-updated by CLI/tray `limits set`).
     pub fn set_enabled(&self, enabled: bool) {
-        let need_probe = {
+        let probe_epoch = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            enabled && !guard.suspended && guard.active_tasks > 0
+            (enabled && !guard.suspended && guard.active_tasks > 0)
+                .then_some(guard.power_source_epoch)
         };
-        let probed = need_probe.then(|| self.probe.probe_power_source());
+        let probed = probe_epoch.map(|epoch| (epoch, self.probe.probe_power_source()));
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.enabled = enabled;
-        if let Some(src) = probed {
-            guard.power_source = src;
-        }
+        Self::apply_probed_power_source(&mut guard, probed);
         self.reconcile_locked(&mut guard);
     }
 
-    /// Updates the current active task count. Transitions from `0` to `> 0` immediately probe the
-    /// host power source so an assertion is acquired without waiting for the periodic tick;
-    /// transitions back to `0` immediately release any held assertion.
+    /// Updates the current active task count. Transitions from `0` to `> 0` (or while active and
+    /// not yet held) immediately probe the host power source so an assertion is acquired without
+    /// waiting for the periodic tick; transitions back to `0` immediately release any held
+    /// assertion.
     pub fn set_active_tasks(&self, count: usize) {
-        let need_probe = {
+        let probe_epoch = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            count > 0 && guard.active_tasks == 0 && guard.enabled && !guard.suspended
+            (count > 0
+                && guard.enabled
+                && !guard.suspended
+                && (guard.active_tasks == 0 || !guard.held))
+                .then_some(guard.power_source_epoch)
         };
-        let probed = need_probe.then(|| self.probe.probe_power_source());
+        let probed = probe_epoch.map(|epoch| (epoch, self.probe.probe_power_source()));
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.active_tasks = count;
-        if let Some(src) = probed {
-            guard.power_source = src;
-        }
+        Self::apply_probed_power_source(&mut guard, probed);
         self.reconcile_locked(&mut guard);
     }
 
@@ -270,19 +285,20 @@ impl KeepAwakeController {
     /// currently held. When `allow_probe` is `false` (used in synchronous `Drop` guards), never
     /// invokes the OS power probe.
     pub fn sync_active_tasks(&self, counter: &AtomicUsize, allow_probe: bool) {
-        let need_probe = allow_probe && {
+        let probe_epoch = if allow_probe {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            counter.load(Ordering::SeqCst) > 0
+            (counter.load(Ordering::SeqCst) > 0
                 && guard.enabled
                 && !guard.suspended
-                && (guard.active_tasks == 0 || !guard.held)
+                && (guard.active_tasks == 0 || !guard.held))
+                .then_some(guard.power_source_epoch)
+        } else {
+            None
         };
-        let probed = need_probe.then(|| self.probe.probe_power_source());
+        let probed = probe_epoch.map(|epoch| (epoch, self.probe.probe_power_source()));
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.active_tasks = counter.load(Ordering::SeqCst);
-        if let Some(src) = probed {
-            guard.power_source = src;
-        }
+        Self::apply_probed_power_source(&mut guard, probed);
         self.reconcile_locked(&mut guard);
     }
 
@@ -290,22 +306,32 @@ impl KeepAwakeController {
     pub fn set_power_source(&self, source: PowerSource) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.power_source = source;
+        guard.power_source_epoch = guard.power_source_epoch.wrapping_add(1);
         self.reconcile_locked(&mut guard);
     }
 
     /// Re-probes the host's AC/battery state when enabled and working so unplugging AC power
-    /// mid-task releases the keep-awake assertion promptly.
+    /// mid-task releases the keep-awake assertion promptly. When idle, disabled, or suspended,
+    /// avoids invoking the OS power probe while still retrying release if a prior backend release
+    /// failed transiently.
     pub fn refresh_power_source(&self) {
-        let need_probe = {
-            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.enabled && !guard.suspended && guard.active_tasks > 0
+        let probe_epoch = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.enabled && !guard.suspended && guard.active_tasks > 0 {
+                Some(guard.power_source_epoch)
+            } else {
+                if guard.held {
+                    self.reconcile_locked(&mut guard);
+                }
+                None
+            }
         };
-        if !need_probe {
+        let Some(epoch) = probe_epoch else {
             return;
-        }
+        };
         let src = self.probe.probe_power_source();
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.power_source = src;
+        Self::apply_probed_power_source(&mut guard, Some((epoch, src)));
         self.reconcile_locked(&mut guard);
     }
 
@@ -313,16 +339,15 @@ impl KeepAwakeController {
     /// Setting `suspended = true` immediately releases any held assertion so suspend is never
     /// impeded.
     pub fn set_suspended(&self, suspended: bool) {
-        let need_probe = {
+        let probe_epoch = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            !suspended && guard.enabled && guard.active_tasks > 0
+            (!suspended && guard.enabled && guard.active_tasks > 0)
+                .then_some(guard.power_source_epoch)
         };
-        let probed = need_probe.then(|| self.probe.probe_power_source());
+        let probed = probe_epoch.map(|epoch| (epoch, self.probe.probe_power_source()));
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.suspended = suspended;
-        if let Some(src) = probed {
-            guard.power_source = src;
-        }
+        Self::apply_probed_power_source(&mut guard, probed);
         self.reconcile_locked(&mut guard);
     }
 
@@ -365,9 +390,10 @@ impl KeepAwakeController {
                     error = %err,
                     "Failed to update OS keep-awake idle-sleep assertion"
                 );
-                if !desired {
-                    guard.held = false;
-                }
+                // Keep `guard.held` unchanged on failure: if releasing (`desired == false`) failed
+                // transiently, the OS assertion may still be held, so leaving `guard.held = true`
+                // ensures subsequent reconciliations (`refresh_power_source`, `set_suspended`,
+                // `release`, and `Drop`) retry releasing it instead of leaking it permanently.
             }
         }
     }
@@ -689,5 +715,199 @@ mod tests {
         assert!(!ctrl2.is_held());
         assert_eq!(backend2.history(), vec![true, false]);
         assert_eq!(probe2.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn bug161_failed_release_keeps_held_and_retries_on_subsequent_reconcile_and_refresh() {
+        use std::sync::atomic::AtomicBool;
+
+        struct FlakyReleaseBackend {
+            fail_next_release: AtomicBool,
+            history: Mutex<Vec<(bool, bool)>>,
+        }
+
+        impl FlakyReleaseBackend {
+            fn new() -> Self {
+                Self {
+                    fail_next_release: AtomicBool::new(true),
+                    history: Mutex::new(Vec::new()),
+                }
+            }
+
+            fn arm_release_failure(&self) {
+                self.fail_next_release.store(true, Ordering::SeqCst);
+            }
+
+            fn history(&self) -> Vec<(bool, bool)> {
+                self.history.lock().unwrap().clone()
+            }
+        }
+
+        impl KeepAwakeBackend for FlakyReleaseBackend {
+            fn set_active(&self, active: bool) -> Result<(), String> {
+                if !active && self.fail_next_release.swap(false, Ordering::SeqCst) {
+                    self.history.lock().unwrap().push((false, false));
+                    return Err("transient OS release failure".to_string());
+                }
+                self.history.lock().unwrap().push((active, true));
+                Ok(())
+            }
+        }
+
+        struct CountingProbe {
+            mode: AtomicU8,
+            calls: AtomicUsize,
+        }
+
+        impl CountingProbe {
+            fn new(src: PowerSource) -> Self {
+                let m = match src {
+                    PowerSource::Mains => 0,
+                    PowerSource::OnBattery => 1,
+                    PowerSource::Unknown => 2,
+                };
+                Self {
+                    mode: AtomicU8::new(m),
+                    calls: AtomicUsize::new(0),
+                }
+            }
+        }
+
+        impl PowerSourceProbe for CountingProbe {
+            fn probe_power_source(&self) -> PowerSource {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                match self.mode.load(Ordering::Acquire) {
+                    0 => PowerSource::Mains,
+                    1 => PowerSource::OnBattery,
+                    _ => PowerSource::Unknown,
+                }
+            }
+        }
+
+        // Case 1: Transient release error on idle leaves `held == true`, and periodic
+        // `refresh_power_source()` retries release without invoking the OS power probe.
+        let backend = Arc::new(FlakyReleaseBackend::new());
+        let probe = Arc::new(CountingProbe::new(PowerSource::Mains));
+        let ctrl = KeepAwakeController::new(true, backend.clone(), probe.clone());
+
+        ctrl.set_active_tasks(1);
+        assert!(ctrl.is_held());
+        assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
+
+        ctrl.set_active_tasks(0);
+        assert!(
+            ctrl.is_held(),
+            "failed backend release must keep held=true so subsequent reconciles retry"
+        );
+        assert_eq!(backend.history(), vec![(true, true), (false, false)]);
+
+        ctrl.refresh_power_source();
+        assert!(
+            !ctrl.is_held(),
+            "refresh_power_source must retry releasing a still-held assertion when idle"
+        );
+        assert_eq!(
+            probe.calls.load(Ordering::SeqCst),
+            1,
+            "idle release retry must not invoke the OS power probe"
+        );
+        assert_eq!(
+            backend.history(),
+            vec![(true, true), (false, false), (false, true)]
+        );
+
+        // Case 2: Transient release error on battery transition is retried on Drop.
+        backend.arm_release_failure();
+        {
+            let ctrl2 = KeepAwakeController::new(true, backend.clone(), probe.clone());
+            ctrl2.set_active_tasks(1);
+            assert!(ctrl2.is_held());
+            ctrl2.set_power_source(PowerSource::OnBattery);
+            assert!(
+                ctrl2.is_held(),
+                "failed release on battery must keep held=true so Drop retries release"
+            );
+        }
+        assert_eq!(
+            backend.history(),
+            vec![
+                (true, true),
+                (false, false),
+                (false, true),
+                (true, true),
+                (false, false),
+                (false, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn bug161_stale_probe_cannot_clobber_newer_battery_state() {
+        use std::sync::Barrier;
+
+        struct BlockingMainsProbe {
+            entered: Arc<Barrier>,
+            release: Arc<Barrier>,
+        }
+
+        impl PowerSourceProbe for BlockingMainsProbe {
+            fn probe_power_source(&self) -> PowerSource {
+                self.entered.wait();
+                self.release.wait();
+                PowerSource::Mains
+            }
+        }
+
+        let backend = Arc::new(RecordingBackend::new());
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let probe = Arc::new(BlockingMainsProbe {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        });
+        let ctrl = Arc::new(KeepAwakeController::new(true, backend.clone(), probe));
+
+        let ctrl_t = Arc::clone(&ctrl);
+        let handle = std::thread::spawn(move || {
+            ctrl_t.set_active_tasks(1);
+        });
+
+        // While the task-start probe is in flight, a newer power reading observes battery.
+        entered.wait();
+        ctrl.set_power_source(PowerSource::OnBattery);
+        release.wait();
+
+        handle.join().expect("probe thread joined");
+        assert!(
+            !ctrl.is_held(),
+            "stale Mains probe must not overwrite newer OnBattery state and acquire keep-awake"
+        );
+        assert!(
+            backend.history().is_empty(),
+            "backend must never acquire keep-awake on battery, got {:?}",
+            backend.history()
+        );
+    }
+
+    #[test]
+    fn bug161_set_active_tasks_reprobes_when_unheld_after_battery_transition() {
+        let backend = Arc::new(RecordingBackend::new());
+        let probe = Arc::new(FakePowerProbe::new(PowerSource::OnBattery));
+        let ctrl = KeepAwakeController::new(true, backend.clone(), probe.clone());
+
+        // Task 1 starts on battery: must not hold.
+        ctrl.set_active_tasks(1);
+        assert!(!ctrl.is_held());
+        assert_eq!(backend.history(), Vec::<bool>::new());
+
+        // AC power is plugged back in before task 2 starts: set_active_tasks(2) must re-probe
+        // while unheld (consistent with sync_active_tasks) and acquire keep-awake.
+        probe.set(PowerSource::Mains);
+        ctrl.set_active_tasks(2);
+        assert!(
+            ctrl.is_held(),
+            "set_active_tasks should re-probe when active and not yet held"
+        );
+        assert_eq!(backend.history(), vec![true]);
     }
 }

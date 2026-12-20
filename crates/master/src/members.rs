@@ -561,7 +561,8 @@ fn check_members_file_permissions(path: &Path) -> GridResult<()> {
 #[cfg(windows)]
 fn check_members_file_permissions(path: &Path) -> GridResult<()> {
     use rusty_grid_core::private_file::{
-        current_user_sid, open_acl_or_volume_message_for_aces, open_grants, read_dacl,
+        current_user_sid, open_acl_or_volume_message_for_aces,
+        open_dir_acl_or_volume_message_for_aces, open_grants, read_dacl,
     };
     let user_sid = current_user_sid().map_err(|e| {
         GridError::Config(format!(
@@ -587,7 +588,7 @@ fn check_members_file_permissions(path: &Path) -> GridResult<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         if let Ok((dir_aces, _)) = read_dacl(parent) {
             let dir_offenders = open_grants(&dir_aces, &user_sid);
-            if let Some(msg) = open_acl_or_volume_message_for_aces(
+            if let Some(msg) = open_dir_acl_or_volume_message_for_aces(
                 parent,
                 "members directory",
                 &dir_aces,
@@ -3412,6 +3413,10 @@ mod tests {
             err.contains("allow group/others access"),
             "unexpected error for 0640: {err}"
         );
+        assert!(
+            err.contains(&format!("fix with: chmod 600 {}", path.display())),
+            "the refusal must name the exact fix command: {err}"
+        );
 
         // Group-writable (0620) members.json is refused.
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o620)).unwrap();
@@ -3428,6 +3433,10 @@ mod tests {
         assert!(
             err.contains("parent directory") && err.contains("allowing group/others write access"),
             "unexpected error: {err}"
+        );
+        assert!(
+            err.contains(&format!("fix with: chmod 700 {}", dir.path().display())),
+            "the refusal must name the exact fix command: {err}"
         );
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     }
