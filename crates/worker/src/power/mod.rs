@@ -100,9 +100,17 @@ impl Drop for PowerAckGuard {
     }
 }
 
+/// Upper bound on [`PowerAckWaiter::wait_timeout`] horizon (`1` year) so huge timeouts
+/// (e.g. `Duration::MAX`) cannot overflow `Instant::add`.
+const MAX_ACK_WAIT_HORIZON: Duration = Duration::from_secs(365 * 24 * 3600);
+
+/// Maximum single `Condvar::wait_timeout` slice (`1` hour) so Windows `SleepConditionVariableSRW`
+/// millisecond bounds (`u32::MAX` ms) can never truncate long waits prematurely.
+const MAX_ACK_CVAR_SLICE: Duration = Duration::from_secs(3600);
+
 impl std::fmt::Debug for PowerAckGuard {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let acknowledged = self.state.0.lock().map(|g| *g).unwrap_or(false);
+        let acknowledged = *self.state.0.lock().unwrap_or_else(|e| e.into_inner());
         f.debug_struct("PowerAckGuard")
             .field("acknowledged", &acknowledged)
             .finish()
@@ -126,7 +134,11 @@ impl PowerAckWaiter {
         if timeout.is_zero() {
             return false;
         }
-        let deadline = Instant::now() + timeout;
+        let now = Instant::now();
+        let deadline = now
+            .checked_add(timeout)
+            .or_else(|| now.checked_add(MAX_ACK_WAIT_HORIZON))
+            .unwrap_or(now);
         while !*done {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 return *done;
@@ -134,11 +146,12 @@ impl PowerAckWaiter {
             if remaining.is_zero() {
                 return *done;
             }
+            let slice = remaining.min(MAX_ACK_CVAR_SLICE);
             let (guard, wait_res) = cvar
-                .wait_timeout(done, remaining)
+                .wait_timeout(done, slice)
                 .unwrap_or_else(|e| e.into_inner());
             done = guard;
-            if wait_res.timed_out() {
+            if wait_res.timed_out() && Instant::now() >= deadline {
                 return *done;
             }
         }
@@ -147,7 +160,7 @@ impl PowerAckWaiter {
 
     /// Returns `true` if the paired [`PowerAckGuard`] has already been dropped.
     pub fn is_acknowledged(&self) -> bool {
-        self.state.0.lock().map(|g| *g).unwrap_or(false)
+        *self.state.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -391,5 +404,41 @@ mod tests {
         {
             assert!(started.is_none());
         }
+    }
+
+    #[test]
+    fn power_ack_waiter_handles_duration_max_without_instant_overflow_panic() {
+        let (guard, waiter) = PowerAckGuard::pair();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            guard.acknowledge();
+        });
+        assert!(
+            waiter.wait_timeout(Duration::MAX),
+            "Duration::MAX must not panic on Instant addition and must observe guard drop"
+        );
+        assert!(waiter.is_acknowledged());
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn power_ack_guard_and_waiter_recover_from_poisoned_mutex() {
+        let (guard, waiter) = PowerAckGuard::pair();
+        let state = Arc::clone(&waiter.state);
+        let _ = std::thread::spawn(move || {
+            let mut done = state.0.lock().unwrap();
+            *done = true;
+            panic!("intentional poison");
+        })
+        .join();
+        assert!(
+            waiter.is_acknowledged(),
+            "is_acknowledged must recover poisoned mutex consistently with wait_timeout"
+        );
+        assert!(waiter.wait_timeout(Duration::ZERO));
+        assert!(
+            format!("{guard:?}").contains("acknowledged: true"),
+            "Debug impl must recover poisoned mutex"
+        );
     }
 }

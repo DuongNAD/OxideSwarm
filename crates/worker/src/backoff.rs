@@ -82,27 +82,39 @@ impl ExponentialBackoff {
         } else {
             self.config.factor
         };
-        let max_ms = self.config.max.as_millis() as f64;
-        let capped_ms = if self.config.initial.is_zero() || self.config.max.is_zero() {
+        let max_ns = self.config.max.as_nanos() as f64;
+        let capped_ns = if self.config.initial.is_zero() || self.config.max.is_zero() {
             0.0
         } else {
-            let base_ms = (self.config.initial.as_millis() as f64) * factor.powi(exponent);
-            if base_ms.is_finite() {
-                base_ms.min(max_ms).max(0.0)
+            let base_ns = (self.config.initial.as_nanos() as f64) * factor.powi(exponent);
+            if base_ns.is_finite() {
+                base_ns.min(max_ns).max(0.0)
             } else {
-                max_ms
+                max_ns
             }
         };
 
         let jitter = Self::random_jitter_fraction(self.config.jitter_ratio);
-        let delay_ms = capped_ms * (1.0 + jitter);
-        let bounded_ms = if delay_ms.is_finite() && delay_ms >= 0.0 {
-            delay_ms
+        let delay_ns = capped_ns * (1.0 + jitter);
+        let bounded_ns = if delay_ns.is_finite() && delay_ns >= 0.0 {
+            delay_ns
         } else {
-            capped_ms
+            capped_ns
         };
 
-        Duration::from_millis(bounded_ms as u64)
+        Self::duration_from_f64_nanos(bounded_ns)
+    }
+
+    fn duration_from_f64_nanos(nanos: f64) -> Duration {
+        if !nanos.is_finite() || nanos <= 0.0 {
+            return Duration::ZERO;
+        }
+        let rounded = nanos.round();
+        if rounded <= u64::MAX as f64 {
+            Duration::from_nanos(rounded as u64)
+        } else {
+            Duration::try_from_secs_f64(rounded / 1_000_000_000.0).unwrap_or(Duration::MAX)
+        }
     }
 
     /// Resets the attempt counter back to 0 (called upon successful handshake).
@@ -306,5 +318,51 @@ mod tests {
                 "attempt 2 for factor={bad_factor}"
             );
         }
+    }
+
+    #[test]
+    fn sub_millisecond_initial_and_max_do_not_collapse_to_zero() {
+        let mut backoff = ExponentialBackoff::new(BackoffConfig {
+            initial: Duration::from_micros(500),
+            max: Duration::from_millis(5),
+            factor: 2.0,
+            jitter_ratio: 0.0,
+        });
+        assert_eq!(backoff.next_delay(), Duration::from_micros(500));
+        assert_eq!(backoff.next_delay(), Duration::from_millis(1));
+        assert_eq!(backoff.next_delay(), Duration::from_millis(2));
+        assert_eq!(backoff.next_delay(), Duration::from_millis(4));
+        assert_eq!(backoff.next_delay(), Duration::from_millis(5));
+
+        let mut tiny_max = ExponentialBackoff::new(BackoffConfig {
+            initial: Duration::from_millis(10),
+            max: Duration::from_micros(250),
+            factor: 2.0,
+            jitter_ratio: 0.0,
+        });
+        assert_eq!(tiny_max.next_delay(), Duration::from_micros(250));
+
+        let mut ns = ExponentialBackoff::new(BackoffConfig {
+            initial: Duration::from_nanos(1),
+            max: Duration::from_nanos(8),
+            factor: 2.0,
+            jitter_ratio: 0.0,
+        });
+        assert_eq!(ns.next_delay(), Duration::from_nanos(1));
+        assert_eq!(ns.next_delay(), Duration::from_nanos(2));
+        assert_eq!(ns.next_delay(), Duration::from_nanos(4));
+        assert_eq!(ns.next_delay(), Duration::from_nanos(8));
+        assert_eq!(ns.next_delay(), Duration::from_nanos(8));
+    }
+
+    #[test]
+    fn extreme_max_duration_does_not_panic_or_zero() {
+        let mut huge = ExponentialBackoff::new(BackoffConfig {
+            initial: Duration::MAX,
+            max: Duration::MAX,
+            factor: 2.0,
+            jitter_ratio: 0.0,
+        });
+        assert!(huge.next_delay() >= Duration::from_secs(1_000_000_000));
     }
 }
