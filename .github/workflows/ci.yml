@@ -387,6 +387,7 @@ jobs:
       - if: runner.os != 'macOS'
         run: python tests/test_launcher_scripts.py
       - run: python tests/test_m1_challenger_hygiene.py
+      - run: python tests/test_demo_cargo_test_script.py
       - run: python tests/test_release_skew.py
       - run: python tests/test_bench_grid.py
       - run: python -B benchmarks/grid/test_bench_shard.py
