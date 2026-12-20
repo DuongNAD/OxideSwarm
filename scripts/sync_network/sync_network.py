@@ -14,6 +14,9 @@ import sys
 import os
 import glob
 import json
+import math
+import secrets
+import stat
 import time
 import socket
 import argparse
@@ -25,6 +28,7 @@ from urllib.error import URLError, HTTPError
 
 DEFAULT_PORT = 8085
 SESSION_TTL = 180.0  # seconds
+MAX_SYNC_READ_BYTES = 1 * 1024 * 1024  # 1 MiB
 
 def find_sync_dir(cli_dir=None):
     """Locate Google Drive OxideSwarm_Sync directory, handling Unicode, Windows paths, and symlinks."""
@@ -104,10 +108,9 @@ def get_local_lan_ip():
     """Detect local outgoing LAN IP via kernel routing query without sending packets."""
     for target in [("8.8.8.8", 80), ("192.168.1.1", 80), ("1.1.1.1", 80)]:
         try:
-            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            s.connect(target)
-            ip = s.getsockname()[0]
-            s.close()
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.connect(target)
+                ip = s.getsockname()[0]
             if ip and not ip.startswith("127."):
                 return ip
         except Exception:
@@ -126,35 +129,145 @@ def get_local_lan_ip():
 LOCAL_IP = get_local_lan_ip()
 NODE_ID = f"{PLATFORM_SHORT}-{LOCAL_IP.replace('.', '-')}"
 
-def atomic_write(filepath, content):
-    """Write atomically to prevent partial reads by Google Drive sync."""
-    parent = os.path.dirname(filepath)
-    if parent and not os.path.exists(parent):
-        os.makedirs(parent, exist_ok=True)
+def _is_link_or_reparse(path):
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    if os.name == "nt":
+        attrs = getattr(st, "st_file_attributes", 0)
+        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+        if attrs & reparse_flag:
+            return True
+        if getattr(st, "st_reparse_tag", 0):
+            return True
+    return False
 
-    tmp_path = f"{filepath}.{NODE_ID}.{int(time.time() * 1000)}.tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        f.write(content)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp_path, filepath)
+
+def atomic_write(filepath, content):
+    """Write atomically to prevent partial reads by Google Drive sync while refusing symlinks/junctions/FIFOs."""
+    if not isinstance(filepath, str) or not filepath.strip():
+        raise ValueError("filepath must be a non-empty string")
+    if filepath.endswith("/") or (os.name == "nt" and filepath.endswith("\\")):
+        raise ValueError(f"filepath must not end with a path separator: {filepath!r}")
+    dest = os.path.abspath(filepath)
+    parent = os.path.dirname(dest)
+    basename = os.path.basename(dest)
+    if not parent or not basename or basename in (".", ".."):
+        raise ValueError(f"invalid filepath: {filepath!r}")
+
+    # Refuse symlink / NTFS reparse point on nearest existing ancestor of parent
+    # (safe for macOS /var -> /private/var temporary directories).
+    probe = parent
+    while True:
+        try:
+            st = os.lstat(probe)
+        except FileNotFoundError:
+            next_probe = os.path.dirname(probe)
+            if next_probe == probe:
+                break
+            probe = next_probe
+            continue
+        if _is_link_or_reparse(probe):
+            raise ValueError(f"refusing symlink or reparse-point parent directory: {probe}")
+        if not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"output parent is not a directory: {probe}")
+        break
+
+    os.makedirs(parent, exist_ok=True)
+    if _is_link_or_reparse(parent):
+        raise ValueError(f"refusing symlink or reparse-point parent directory: {parent}")
+    parent_st = os.lstat(parent)
+    if not stat.S_ISDIR(parent_st.st_mode):
+        raise ValueError(f"output parent is not a directory: {parent}")
+
+    if _is_link_or_reparse(dest):
+        raise ValueError(f"refusing to overwrite symlink or reparse point: {dest}")
+    try:
+        dest_st = os.lstat(dest)
+    except FileNotFoundError:
+        dest_st = None
+    if dest_st is not None:
+        if stat.S_ISDIR(dest_st.st_mode):
+            raise ValueError(f"refusing to overwrite directory: {dest}")
+        if not stat.S_ISREG(dest_st.st_mode):
+            raise ValueError(f"refusing to overwrite non-regular file: {dest}")
+
+    tmp_path = os.path.join(parent, f".{basename}.tmp.{os.getpid()}.{secrets.token_hex(8)}")
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    fd = os.open(tmp_path, flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            fd = -1
+            f.write(content.encode("utf-8"))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, dest)
+    except BaseException:
+        if fd != -1:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
 
 def safe_read(filepath, retries=3, delay=0.2):
-    """Read file with utf-8-sig to cleanly strip Windows PowerShell BOM and retry locks."""
-    for attempt in range(retries):
+    """Read regular file with utf-8-sig, refusing symlinks/reparse/FIFOs and enforcing MAX_SYNC_READ_BYTES."""
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    for _attempt in range(max(1, int(retries))):
         try:
-            if not os.path.exists(filepath):
+            if _is_link_or_reparse(filepath):
                 return None
-            size = os.path.getsize(filepath)
-            if size == 0:
-                time.sleep(delay)
+            st = os.lstat(filepath)
+            if not stat.S_ISREG(st.st_mode):
+                return None
+            if st.st_size > MAX_SYNC_READ_BYTES:
+                return None
+            if st.st_size == 0:
+                if delay > 0:
+                    time.sleep(delay)
                 continue
-            with open(filepath, "r", encoding="utf-8-sig") as f:
-                content = f.read()
+            fd = os.open(filepath, open_flags)
+            try:
+                fst = os.fstat(fd)
+                if not stat.S_ISREG(fst.st_mode) or fst.st_size > MAX_SYNC_READ_BYTES:
+                    return None
+                with os.fdopen(fd, "rb") as f:
+                    fd = -1
+                    raw = f.read(MAX_SYNC_READ_BYTES + 1)
+            finally:
+                if fd != -1:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+            if len(raw) > MAX_SYNC_READ_BYTES:
+                return None
+            content = raw.decode("utf-8-sig")
             if content.strip():
                 return content
+        except FileNotFoundError:
+            return None
         except Exception:
-            time.sleep(delay)
+            if delay > 0:
+                time.sleep(delay)
     return None
 
 def categorize_socket_error(err):
@@ -377,14 +490,20 @@ EPOCH_MS={int(time.time() * 1000)}
     server.on_ping_callback = on_ping
     print(f"[SERVER] Listening on 0.0.0.0:{port}... (Ctrl+C to stop)")
 
-    t_start = time.time()
+    t_start = time.monotonic()
     try:
         while True:
+            if timeout is not None:
+                remaining = timeout - (time.monotonic() - t_start)
+                if remaining <= 0:
+                    print(f"[SERVER] Timeout of {timeout}s reached. Shutting down server.")
+                    break
+                server.timeout = min(1.0, max(0.05, remaining))
             server.handle_request()
             if max_pings and ping_count[0] >= max_pings:
                 print(f"[SERVER] Reached max pings ({max_pings}). Shutting down server.")
                 break
-            if timeout and (time.time() - t_start) >= timeout:
+            if timeout is not None and (time.monotonic() - t_start) >= timeout:
                 print(f"[SERVER] Timeout of {timeout}s reached. Shutting down server.")
                 break
     except KeyboardInterrupt:
@@ -477,11 +596,11 @@ EPOCH_MS={int(time.time() * 1000)}
     last_err = None
     for attempt in range(1, max_retries + 1):
         print(f"[CLIENT] [{attempt}/{max_retries}] Pinging {url}...")
-        t0 = time.time()
+        t0 = time.monotonic()
         try:
             req = Request(url, headers={"User-Agent": f"OxideSwarmSync/{NODE_ID}"})
             with urlopen(req, timeout=4.0) as resp:
-                rtt_ms = (time.time() - t0) * 1000.0
+                rtt_ms = (time.monotonic() - t0) * 1000.0
                 if resp.status == 200:
                     payload = json.loads(resp.read().decode("utf-8"))
                     if payload.get("status") == "PONG":
@@ -664,6 +783,20 @@ def scan_sync_directory(sync_dir):
 
     print("=" * 60)
 
+def validate_cli_args(args):
+    """Validate CLI numeric bounds before binding or sleeping."""
+    if not (1 <= args.port <= 65535):
+        raise ValueError(f"--port must be in 1..65535, got {args.port!r}")
+    if args.max_pings is not None and args.max_pings < 1:
+        raise ValueError(f"--max-pings must be >= 1, got {args.max_pings!r}")
+    if args.timeout is not None and (
+        not math.isfinite(args.timeout) or args.timeout <= 0
+    ):
+        raise ValueError(f"--timeout must be a finite number > 0, got {args.timeout!r}")
+    if not math.isfinite(args.observe_time) or args.observe_time < 0:
+        raise ValueError(f"--observe-time must be a finite number >= 0, got {args.observe_time!r}")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="OxideSwarm Cross-Machine Network Protocol")
     parser.add_argument("--mode", choices=["auto", "server", "client", "scan", "publish"], default="auto",
@@ -677,6 +810,11 @@ if __name__ == "__main__":
                         help="Auto mode: seconds to wait for the peer's claim to appear in the shared folder "
                              "(cloud sync can take longer than the old 3 s; a shorter window lets both machines elect SERVER)")
     args = parser.parse_args()
+    try:
+        validate_cli_args(args)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        sys.exit(2)
 
     sync_path = find_sync_dir(args.sync_dir)
 
