@@ -1,12 +1,13 @@
 //! Windows SID management, DACL/SDDL manipulation, and ACL grant manifest logging.
 
 use super::path::{
-    components_ci_eq, expected_lexical_long_path, is_reparse_point, normalize_win_path,
-    strip_verbatim_prefix, to_wide,
+    components_ci_eq, expected_lexical_long_path, normalize_win_path, strip_verbatim_prefix,
+    to_wide,
 };
 use std::ffi::{OsStr, OsString};
 use std::io;
-use std::os::windows::ffi::OsStringExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use windows_sys::Win32::Foundation::{
     CloseHandle, LocalFree, ERROR_SUCCESS, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
@@ -14,14 +15,13 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Security::Authorization::{
     ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
     ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW,
-    GetNamedSecurityInfoW, GetSecurityInfo, SetEntriesInAclW, SetNamedSecurityInfoW,
-    SetSecurityInfo, EXPLICIT_ACCESS_W, SDDL_REVISION_1, SE_FILE_OBJECT, TRUSTEE_IS_SID,
-    TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+    GetNamedSecurityInfoW, GetSecurityInfo, SetEntriesInAclW, SetSecurityInfo, EXPLICIT_ACCESS_W,
+    SDDL_REVISION_1, SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::{
     AclSizeInformation, CreateWellKnownSid, DeleteAce, DeriveCapabilitySidsFromName, EqualSid,
     GetAce, GetAclInformation, GetLengthSid, GetSecurityDescriptorControl,
-    GetSecurityDescriptorDacl, GetTokenInformation, IsValidSid, SetFileSecurityW, TokenUser,
+    GetSecurityDescriptorDacl, GetTokenInformation, IsValidSid, SetKernelObjectSecurity, TokenUser,
     ACCESS_ALLOWED_ACE, ACE_FLAGS, ACE_HEADER, ACL, ACL_SIZE_INFORMATION,
     DACL_SECURITY_INFORMATION, INHERITED_ACE, INHERIT_ONLY_ACE,
     PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_MAX_SID_SIZE,
@@ -472,20 +472,30 @@ pub fn dacl_already_denies_sid(path: &Path, target_sid: PSID, required_mask: u32
     dacl_has_ace(path, target_sid, ACCESS_DENIED_ACE_TYPE, required_mask, 0)
 }
 
-/// Merges `entries` into `path`'s existing DACL without disturbing existing ACEs or
-/// inheritance. Refuses to operate on symlinks or NTFS junctions (`is_reparse_point`).
-pub(super) fn merge_entries_on_path(path: &Path, entries: &[EXPLICIT_ACCESS_W]) -> io::Result<()> {
-    if !path.exists() || entries.is_empty() || is_reparse_point(path) {
+fn merge_entries_on_path_inner(
+    path: &Path,
+    entries: &[EXPLICIT_ACCESS_W],
+    unprotect: bool,
+) -> io::Result<()> {
+    if entries.is_empty() {
         return Ok(());
     }
-    let wide_path = to_wide(path.as_os_str());
+    let Some((handle, _)) = open_verified_dacl_handle(
+        path,
+        ExpectedHandleKind::DirectoryOrSingleLinkFile {
+            allow_missing: true,
+        },
+    )?
+    else {
+        return Ok(());
+    };
     let mut old_dacl: *mut ACL = std::ptr::null_mut();
     let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-    // SAFETY: `wide_path` is NUL-terminated UTF-16 alive for this call; `old_dacl` borrows from `sd`,
-    // which owns the descriptor buffer freed via `LocalFree` below.
+    // SAFETY: `handle.0` is a verified open handle with `READ_CONTROL | WRITE_DAC`; `old_dacl`
+    // borrows from `sd`, which owns the descriptor buffer freed via `LocalFree` below.
     let rc = unsafe {
-        GetNamedSecurityInfoW(
-            wide_path.as_ptr(),
+        GetSecurityInfo(
+            handle.0,
             SE_FILE_OBJECT,
             DACL_SECURITY_INFORMATION,
             std::ptr::null_mut(),
@@ -497,7 +507,7 @@ pub(super) fn merge_entries_on_path(path: &Path, entries: &[EXPLICIT_ACCESS_W]) 
     };
     if rc != ERROR_SUCCESS {
         if !sd.is_null() {
-            // SAFETY: `sd` was allocated by `GetNamedSecurityInfoW` above and is freed once here.
+            // SAFETY: `sd` was allocated by `GetSecurityInfo` above and is freed once here.
             unsafe {
                 LocalFree(sd as HLOCAL);
             }
@@ -532,19 +542,25 @@ pub(super) fn merge_entries_on_path(path: &Path, entries: &[EXPLICIT_ACCESS_W]) 
         return Err(io::Error::from_raw_os_error(rc as i32));
     }
 
-    // SAFETY: `wide_path` is live NUL-terminated UTF-16 and `new_dacl` was allocated by `SetEntriesInAclW`.
+    let sec_info = if unprotect {
+        DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION
+    } else {
+        DACL_SECURITY_INFORMATION
+    };
+    // SAFETY: `handle.0` is a verified open handle with `WRITE_DAC` and `new_dacl` was allocated
+    // by `SetEntriesInAclW`.
     let set_rc = unsafe {
-        SetNamedSecurityInfoW(
-            wide_path.as_ptr(),
+        SetSecurityInfo(
+            handle.0,
             SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
+            sec_info,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             new_dacl,
             std::ptr::null(),
         )
     };
-    // SAFETY: `new_dacl` and `sd` are no longer referenced after `SetNamedSecurityInfoW` and are each freed once.
+    // SAFETY: `new_dacl` and `sd` are no longer referenced after `SetSecurityInfo` and are each freed once.
     unsafe {
         if !new_dacl.is_null() {
             LocalFree(new_dacl as HLOCAL);
@@ -559,94 +575,21 @@ pub(super) fn merge_entries_on_path(path: &Path, entries: &[EXPLICIT_ACCESS_W]) 
     Ok(())
 }
 
-/// Merges `entries` into `path`'s existing DACL while also clearing `SE_DACL_PROTECTED`
-/// (`UNPROTECTED_DACL_SECURITY_INFORMATION`) so inheritable ACEs from `path`'s parent
-/// directory propagate cleanly. Refuses to operate on symlinks or NTFS junctions.
+/// Merges `entries` into `path`'s existing DACL through a verified no-follow handle
+/// (`open_verified_dacl_handle` + `GetSecurityInfo`/`SetSecurityInfo`), refusing symlinks,
+/// NTFS junctions, ancestor reparse points, and multi-link files.
+pub(super) fn merge_entries_on_path(path: &Path, entries: &[EXPLICIT_ACCESS_W]) -> io::Result<()> {
+    merge_entries_on_path_inner(path, entries, false)
+}
+
+/// Merges `entries` into `path`'s existing DACL through a verified no-follow handle while also
+/// clearing `SE_DACL_PROTECTED` (`UNPROTECTED_DACL_SECURITY_INFORMATION`) so inheritable ACEs
+/// from `path`'s parent directory propagate cleanly.
 pub(super) fn merge_entries_on_path_unprotected(
     path: &Path,
     entries: &[EXPLICIT_ACCESS_W],
 ) -> io::Result<()> {
-    if !path.exists() || entries.is_empty() || is_reparse_point(path) {
-        return Ok(());
-    }
-    let wide_path = to_wide(path.as_os_str());
-    let mut old_dacl: *mut ACL = std::ptr::null_mut();
-    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-    // SAFETY: `wide_path` is NUL-terminated UTF-16 alive for this call; `old_dacl` borrows from `sd`,
-    // which is freed via `LocalFree` below.
-    let rc = unsafe {
-        GetNamedSecurityInfoW(
-            wide_path.as_ptr(),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &mut old_dacl,
-            std::ptr::null_mut(),
-            &mut sd,
-        )
-    };
-    if rc != ERROR_SUCCESS {
-        if !sd.is_null() {
-            // SAFETY: `sd` was allocated by `GetNamedSecurityInfoW` above and is freed once here.
-            unsafe {
-                LocalFree(sd as HLOCAL);
-            }
-        }
-        return Err(io::Error::from_raw_os_error(rc as i32));
-    }
-
-    let entry_count = match checked_acl_entry_count(entries.len()) {
-        Ok(c) => c,
-        Err(e) => {
-            if !sd.is_null() {
-                // SAFETY: `sd` is freed once here on invalid entry count.
-                unsafe {
-                    LocalFree(sd as HLOCAL);
-                }
-            }
-            return Err(e);
-        }
-    };
-    let mut new_dacl: *mut ACL = std::ptr::null_mut();
-    // SAFETY: `entries.as_ptr()` points to `entry_count` initialized `EXPLICIT_ACCESS_W` values,
-    // `old_dacl` is null or inside live `sd`, and `new_dacl` receives an ACL freed below.
-    let rc = unsafe { SetEntriesInAclW(entry_count, entries.as_ptr(), old_dacl, &mut new_dacl) };
-    if rc != ERROR_SUCCESS {
-        if !sd.is_null() {
-            // SAFETY: `sd` is freed once here on `SetEntriesInAclW` failure.
-            unsafe {
-                LocalFree(sd as HLOCAL);
-            }
-        }
-        return Err(io::Error::from_raw_os_error(rc as i32));
-    }
-
-    // SAFETY: `wide_path` is live NUL-terminated UTF-16 and `new_dacl` was allocated by `SetEntriesInAclW`.
-    let set_rc = unsafe {
-        SetNamedSecurityInfoW(
-            wide_path.as_ptr(),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            new_dacl,
-            std::ptr::null(),
-        )
-    };
-    // SAFETY: `new_dacl` and `sd` are no longer needed after `SetNamedSecurityInfoW` and are each freed once.
-    unsafe {
-        if !new_dacl.is_null() {
-            LocalFree(new_dacl as HLOCAL);
-        }
-        if !sd.is_null() {
-            LocalFree(sd as HLOCAL);
-        }
-    }
-    if set_rc != ERROR_SUCCESS {
-        return Err(io::Error::from_raw_os_error(set_rc as i32));
-    }
-    Ok(())
+    merge_entries_on_path_inner(path, entries, true)
 }
 
 /// RAII wrapper closing an owned Win32 kernel `HANDLE` on drop.
@@ -668,6 +611,7 @@ impl Drop for OwnedHandle {
 pub(super) enum ExpectedHandleKind {
     Directory { allow_missing: bool },
     SingleLinkFile { allow_missing: bool },
+    DirectoryOrSingleLinkFile { allow_missing: bool },
 }
 
 fn final_path_from_handle(handle: HANDLE) -> io::Result<PathBuf> {
@@ -718,6 +662,29 @@ fn final_path_from_handle(handle: HANDLE) -> io::Result<PathBuf> {
     Ok(strip_verbatim_prefix(PathBuf::from(path)))
 }
 
+fn verify_single_link_count(path: &Path, n_links: u32) -> io::Result<()> {
+    if n_links == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to set DACL on '{}' because it reported nNumberOfLinks == 0 (cannot confirm a single hard link, nlink == 1)",
+                path.display()
+            ),
+        ));
+    }
+    if n_links != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to set DACL on '{}' because it has {} hard links (must be a single-link regular file, nlink == 1)",
+                path.display(),
+                n_links
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Opens `path` without following a final reparse point (`FILE_FLAG_BACKUP_SEMANTICS |
 /// FILE_FLAG_OPEN_REPARSE_POINT`), reads `GetFileInformationByHandle` to verify non-reparse type
 /// and (for files) `nNumberOfLinks == 1`, and compares `GetFinalPathNameByHandleW` against the
@@ -729,7 +696,8 @@ pub(super) fn open_verified_dacl_handle(
 ) -> io::Result<Option<(OwnedHandle, BY_HANDLE_FILE_INFORMATION)>> {
     let allow_missing = match expect {
         ExpectedHandleKind::Directory { allow_missing }
-        | ExpectedHandleKind::SingleLinkFile { allow_missing } => allow_missing,
+        | ExpectedHandleKind::SingleLinkFile { allow_missing }
+        | ExpectedHandleKind::DirectoryOrSingleLinkFile { allow_missing } => allow_missing,
     };
     let wide_path = to_wide(path.as_os_str());
     // SAFETY: `wide_path` is a NUL-terminated UTF-16 `Vec<u16>` alive across `CreateFileW`.
@@ -793,24 +761,11 @@ pub(super) fn open_verified_dacl_handle(
                     ),
                 ));
             }
-            if info.nNumberOfLinks == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!(
-                        "refusing to set DACL on '{}' because it reported nNumberOfLinks == 0 (cannot confirm a single hard link, nlink == 1)",
-                        path.display()
-                    ),
-                ));
-            }
-            if info.nNumberOfLinks != 1 {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!(
-                        "refusing to set DACL on '{}' because it has {} hard links (must be a single-link regular file, nlink == 1)",
-                        path.display(),
-                        info.nNumberOfLinks
-                    ),
-                ));
+            verify_single_link_count(path, info.nNumberOfLinks)?;
+        }
+        ExpectedHandleKind::DirectoryOrSingleLinkFile { .. } => {
+            if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+                verify_single_link_count(path, info.nNumberOfLinks)?;
             }
         }
     }
@@ -1045,11 +1000,18 @@ pub fn get_path_dacl_sddl(path: &Path) -> io::Result<String> {
 }
 
 /// Restores `path`'s DACL (including its `SE_DACL_PROTECTED` vs unprotected inheritance state)
-/// from an SDDL string previously captured by [`get_path_dacl_sddl`].
+/// from an SDDL string previously captured by [`get_path_dacl_sddl`], through a verified
+/// no-follow handle (`open_verified_dacl_handle` + `SetSecurityInfo`/`SetKernelObjectSecurity`).
 pub fn restore_path_dacl_sddl(path: &Path, sddl: &str) -> io::Result<()> {
-    if !path.exists() || is_reparse_point(path) {
+    let Some((handle, _)) = open_verified_dacl_handle(
+        path,
+        ExpectedHandleKind::DirectoryOrSingleLinkFile {
+            allow_missing: true,
+        },
+    )?
+    else {
         return Ok(());
-    }
+    };
     let wide_sddl = to_wide(OsStr::new(sddl));
     let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
     let mut sd_size: u32 = 0;
@@ -1089,7 +1051,7 @@ pub fn restore_path_dacl_sddl(path: &Path, sddl: &str) -> io::Result<()> {
     }
 
     // When restoring an unprotected DACL (`UNPROTECTED_DACL_SECURITY_INFORMATION`), remove
-    // any `INHERITED_ACE` entries from `dacl` before calling `SetNamedSecurityInfoW` so
+    // any `INHERITED_ACE` entries from `dacl` before calling `SetSecurityInfo` so
     // Windows re-computes inherited ACEs cleanly from the parent without duplicating them.
     if !is_protected && !dacl.is_null() {
         let mut acl_info = ACL_SIZE_INFORMATION::default();
@@ -1126,11 +1088,11 @@ pub fn restore_path_dacl_sddl(path: &Path, sddl: &str) -> io::Result<()> {
         } else {
             UNPROTECTED_DACL_SECURITY_INFORMATION
         };
-    let wide_path = to_wide(path.as_os_str());
-    // SAFETY: `wide_path` is NUL-terminated UTF-16 and `dacl` (if non-null) stays live inside `sd`.
+    // SAFETY: `handle.0` is a verified open handle with `WRITE_DAC` and `dacl` (if non-null)
+    // stays live inside `sd`.
     let set_rc = unsafe {
-        SetNamedSecurityInfoW(
-            wide_path.as_ptr(),
+        SetSecurityInfo(
+            handle.0,
             SE_FILE_OBJECT,
             sec_info,
             std::ptr::null_mut(),
@@ -1139,18 +1101,18 @@ pub fn restore_path_dacl_sddl(path: &Path, sddl: &str) -> io::Result<()> {
             std::ptr::null(),
         )
     };
-    // SAFETY: `sd` is no longer borrowed by `dacl` after `SetNamedSecurityInfoW` and is freed once here.
+    // SAFETY: `sd` is no longer borrowed by `dacl` after `SetSecurityInfo` and is freed once here.
     unsafe {
         LocalFree(sd as HLOCAL);
     }
     if set_rc != ERROR_SUCCESS {
         return Err(io::Error::from_raw_os_error(set_rc as i32));
     }
-    // `SetNamedSecurityInfoW` always sets `SE_DACL_AUTO_INHERITED` (`AI`). If the original
+    // `SetSecurityInfo` always sets `SE_DACL_AUTO_INHERITED` (`AI`). If the original
     // SDDL did not have `AI` (e.g. `D:(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;OICIID;FA;;;LA)`
-    // on `windows-latest`), apply the exact parsed security descriptor via `SetFileSecurityW`
-    // so `get_path_dacl_sddl` matches `sddl` byte-for-byte.
-    if get_path_dacl_sddl(path).ok().as_deref() != Some(sddl) {
+    // on `windows-latest`), apply the exact parsed security descriptor to the verified handle via
+    // `SetKernelObjectSecurity` so `get_path_dacl_sddl` matches `sddl` byte-for-byte.
+    if get_handle_dacl_sddl(handle.0).ok().as_deref() != Some(sddl) {
         let mut raw_sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
         let mut raw_size: u32 = 0;
         // SAFETY: `wide_sddl` is a live NUL-terminated UTF-16 buffer; `raw_sd` receives a `LocalAlloc`
@@ -1164,10 +1126,10 @@ pub fn restore_path_dacl_sddl(path: &Path, sddl: &str) -> io::Result<()> {
             )
         };
         if raw_ok != 0 && !raw_sd.is_null() {
-            // SAFETY: `wide_path` is live NUL-terminated UTF-16 and `raw_sd` is a valid security
-            // descriptor freed once via `LocalFree` after `SetFileSecurityW` returns.
+            // SAFETY: `handle.0` is a verified open handle with `WRITE_DAC` and `raw_sd` is a valid
+            // security descriptor freed once via `LocalFree` after `SetKernelObjectSecurity` returns.
             unsafe {
-                let _ = SetFileSecurityW(wide_path.as_ptr(), sec_info, raw_sd);
+                let _ = SetKernelObjectSecurity(handle.0, sec_info, raw_sd);
                 LocalFree(raw_sd as HLOCAL);
             }
         }
@@ -1176,19 +1138,25 @@ pub fn restore_path_dacl_sddl(path: &Path, sddl: &str) -> io::Result<()> {
 }
 
 /// Removes all explicit (non-inherited) ACEs — both `ACCESS_ALLOWED_ACE_TYPE` and
-/// `ACCESS_DENIED_ACE_TYPE` — for `target_sid` from `path`'s DACL (`DeleteAce`).
+/// `ACCESS_DENIED_ACE_TYPE` — for `target_sid` from `path`'s DACL (`DeleteAce`) through a
+/// verified no-follow handle (`open_verified_dacl_handle` + `GetSecurityInfo`/`SetSecurityInfo`).
 pub(super) fn remove_sid_aces_from_path(path: &Path, target_sid: PSID) -> io::Result<()> {
-    if !path.exists() || is_reparse_point(path) {
+    let Some((handle, _)) = open_verified_dacl_handle(
+        path,
+        ExpectedHandleKind::DirectoryOrSingleLinkFile {
+            allow_missing: true,
+        },
+    )?
+    else {
         return Ok(());
-    }
-    let wide_path = to_wide(path.as_os_str());
+    };
     let mut dacl: *mut ACL = std::ptr::null_mut();
     let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-    // SAFETY: `wide_path` is NUL-terminated UTF-16 alive for this call; `dacl` points into `sd`,
-    // which is freed via `LocalFree` below.
+    // SAFETY: `handle.0` is a verified open handle with `READ_CONTROL | WRITE_DAC`; `dacl`
+    // points into `sd`, which is freed via `LocalFree` below.
     let rc = unsafe {
-        GetNamedSecurityInfoW(
-            wide_path.as_ptr(),
+        GetSecurityInfo(
+            handle.0,
             SE_FILE_OBJECT,
             DACL_SECURITY_INFORMATION,
             std::ptr::null_mut(),
@@ -1200,7 +1168,7 @@ pub(super) fn remove_sid_aces_from_path(path: &Path, target_sid: PSID) -> io::Re
     };
     if rc != ERROR_SUCCESS {
         if !sd.is_null() {
-            // SAFETY: `sd` was allocated by `GetNamedSecurityInfoW` above and is freed once here.
+            // SAFETY: `sd` was allocated by `GetSecurityInfo` above and is freed once here.
             unsafe {
                 LocalFree(sd as HLOCAL);
             }
@@ -1254,10 +1222,11 @@ pub(super) fn remove_sid_aces_from_path(path: &Path, target_sid: PSID) -> io::Re
 
     let mut set_rc = ERROR_SUCCESS;
     if removed_any {
-        // SAFETY: `wide_path` is NUL-terminated UTF-16 and `dacl` remains valid inside still-live `sd`.
+        // SAFETY: `handle.0` is a verified open handle with `WRITE_DAC` and `dacl` remains valid
+        // inside still-live `sd`.
         set_rc = unsafe {
-            SetNamedSecurityInfoW(
-                wide_path.as_ptr(),
+            SetSecurityInfo(
+                handle.0,
                 SE_FILE_OBJECT,
                 DACL_SECURITY_INFORMATION,
                 std::ptr::null_mut(),
@@ -1279,6 +1248,45 @@ pub(super) fn remove_sid_aces_from_path(path: &Path, target_sid: PSID) -> io::Re
     Ok(())
 }
 
+fn verify_manifest_nearest_ancestor(manifest: &Path) -> io::Result<()> {
+    let mut cur = manifest.parent();
+    while let Some(dir) = cur {
+        if dir.as_os_str().is_empty() {
+            break;
+        }
+        let anc = dir.components().as_path();
+        if anc.as_os_str().is_empty() {
+            break;
+        }
+        match std::fs::symlink_metadata(anc) {
+            Ok(meta) => {
+                if rusty_grid_core::fs_safety::is_link_or_reparse(&meta) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "refusing ACL grant manifest under symlink or reparse point ancestor '{}'",
+                            dir.display()
+                        ),
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "ACL grant manifest ancestor '{}' is not a directory",
+                            dir.display()
+                        ),
+                    ));
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => cur = dir.parent(),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /// Appends `line` (terminated by `\n`) to `manifest_path` under an exclusive OS file lock
 /// (`File::lock`), reading the current file contents while locked so concurrent workers sharing
 /// `OXIDESWARM_HOME` cannot duplicate entries or interleave partial `writeln!` buffers.
@@ -1293,8 +1301,39 @@ where
     let Some(manifest) = manifest_path else {
         return Ok(());
     };
-    if let Some(parent) = manifest.parent() {
+    let has_trailing_sep = manifest
+        .as_os_str()
+        .encode_wide()
+        .last()
+        .is_some_and(|u| u == b'/' as u16 || u == b'\\' as u16);
+    if manifest.as_os_str().is_empty() || has_trailing_sep || manifest.file_name().is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "ACL grant manifest path '{}' must name a file without trailing separators",
+                manifest.display()
+            ),
+        ));
+    }
+    verify_manifest_nearest_ancestor(manifest)?;
+    match std::fs::symlink_metadata(manifest) {
+        Ok(meta) => {
+            if rusty_grid_core::fs_safety::is_link_or_reparse(&meta) || !meta.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "refusing symlink, reparse point, or non-regular ACL grant manifest '{}'",
+                        manifest.display()
+                    ),
+                ));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    if let Some(parent) = manifest.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
+        verify_manifest_nearest_ancestor(manifest)?;
     }
     use std::io::{Read, Seek, SeekFrom, Write};
     let mut file = std::fs::OpenOptions::new()
@@ -1302,7 +1341,18 @@ where
         .write(true)
         .create(true)
         .truncate(false)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(manifest)?;
+    let opened_meta = file.metadata()?;
+    if rusty_grid_core::fs_safety::is_link_or_reparse(&opened_meta) || !opened_meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "refusing symlink, reparse point, or non-regular ACL grant manifest '{}'",
+                manifest.display()
+            ),
+        ));
+    }
     file.lock()?;
     let mut existing = String::new();
     file.read_to_string(&mut existing)?;
@@ -1508,5 +1558,78 @@ mod tests {
             vec![existing_norm.as_str(), new_norm.as_str()],
             "new grant must start on its own line even when existing manifest lacked trailing LF"
         );
+    }
+
+    #[test]
+    fn bug131_dacl_mutators_refuse_ancestor_junction_hardlink_and_link_manifest() {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::Security::Authorization::GRANT_ACCESS;
+        use windows_sys::Win32::Security::{CONTAINER_INHERIT_ACE, OBJECT_INHERIT_ACE};
+        use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_READ;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let outside = tmp.path().join("outside");
+        let outside_child = outside.join("child");
+        std::fs::create_dir_all(&outside_child).expect("create outside/child");
+        let orig_sddl = get_path_dacl_sddl(&outside_child).expect("capture outside/child SDDL");
+
+        let junc = tmp.path().join("junc");
+        let status = std::process::Command::new("cmd.exe")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junc)
+            .arg(&outside)
+            .creation_flags(rusty_grid_core::capabilities::WINDOWS_CREATE_NO_WINDOW)
+            .status()
+            .expect("invoke mklink /J");
+        assert!(status.success(), "mklink /J failed: {status:?}");
+
+        let via_junc = junc.join("child");
+        let tc_sid = OwnedSid::oxideswarm_toolchain().expect("derive toolchain sid");
+        let grant = explicit_access(
+            tc_sid.as_psid(),
+            FILE_GENERIC_READ,
+            GRANT_ACCESS,
+            CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE,
+        );
+
+        // 1. merge_entries_on_path through ancestor junction must fail and leave outside/child untouched.
+        let merge_err = merge_entries_on_path(&via_junc, &[grant])
+            .expect_err("merge_entries_on_path through ancestor junction must fail");
+        assert_eq!(merge_err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            !dacl_already_grants_sid(&outside_child, tc_sid.as_psid(), FILE_GENERIC_READ),
+            "merge_entries_on_path mutated DACL of target outside ancestor junction"
+        );
+
+        // 2. merge_entries_on_path_unprotected through ancestor junction must fail.
+        let unprot_err = merge_entries_on_path_unprotected(&via_junc, &[grant])
+            .expect_err("merge_entries_on_path_unprotected through ancestor junction must fail");
+        assert_eq!(unprot_err.kind(), io::ErrorKind::PermissionDenied);
+
+        // 3. restore_path_dacl_sddl through ancestor junction must fail.
+        let restore_err = restore_path_dacl_sddl(&via_junc, &orig_sddl)
+            .expect_err("restore_path_dacl_sddl through ancestor junction must fail");
+        assert_eq!(restore_err.kind(), io::ErrorKind::PermissionDenied);
+
+        // 4. remove_sid_aces_from_path through ancestor junction must fail.
+        let remove_err = remove_sid_aces_from_path(&via_junc, tc_sid.as_psid())
+            .expect_err("remove_sid_aces_from_path through ancestor junction must fail");
+        assert_eq!(remove_err.kind(), io::ErrorKind::PermissionDenied);
+
+        // 5. Hard-linked file (nlink == 2) must be refused by merge_entries_on_path.
+        let file_a = tmp.path().join("orig.txt");
+        let file_b = tmp.path().join("hardlink.txt");
+        std::fs::write(&file_a, b"secret").expect("write orig.txt");
+        std::fs::hard_link(&file_a, &file_b).expect("create hard link");
+        let hl_err = merge_entries_on_path(&file_b, &[grant])
+            .expect_err("merge_entries_on_path on hard-linked file must fail");
+        assert_eq!(hl_err.kind(), io::ErrorKind::PermissionDenied);
+
+        // 6. Manifest under NTFS junction parent must be refused without writing outside.
+        let manifest_via_junc = junc.join("windows_acl_grants.txt");
+        let man_err = record_acl_grant(Some(&manifest_via_junc), &outside_child)
+            .expect_err("record_acl_grant under NTFS junction parent must fail");
+        assert_eq!(man_err.kind(), io::ErrorKind::InvalidData);
+        assert!(!outside.join("windows_acl_grants.txt").exists());
     }
 }
