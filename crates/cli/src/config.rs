@@ -472,6 +472,162 @@ pub fn default_oxideswarm_dir() -> Option<PathBuf> {
     }
 }
 
+const MAX_CONFIG_FILE_BYTES: u64 = 1024 * 1024;
+
+#[cfg(windows)]
+const WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+fn normalize_path_for_lstat(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    let mut has_normal_or_parent = false;
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir if has_normal_or_parent => {}
+            std::path::Component::Normal(_) | std::path::Component::ParentDir => {
+                has_normal_or_parent = true;
+                out.push(comp);
+            }
+            other => out.push(other),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        path.to_path_buf()
+    } else {
+        out
+    }
+}
+
+fn ensure_config_dir_not_link(dir: &Path) -> GridResult<()> {
+    let normalized = normalize_path_for_lstat(dir);
+    match std::fs::symlink_metadata(&normalized) {
+        Ok(meta) => {
+            if rusty_grid_core::fs_safety::is_link_or_reparse(&meta) {
+                return Err(GridError::Config(format!(
+                    "Refusing symbolic link or reparse-point configuration directory: {}",
+                    dir.display()
+                )));
+            }
+            if !meta.is_dir() {
+                return Err(GridError::Config(format!(
+                    "Configuration directory '{}' is not a directory",
+                    dir.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(GridError::Config(format!(
+            "Failed to inspect configuration directory '{}': {e}",
+            dir.display()
+        ))),
+    }
+}
+
+fn read_config_file_bounded(path: &Path) -> GridResult<String> {
+    use std::io::Read;
+
+    let normalized = normalize_path_for_lstat(path);
+    match std::fs::symlink_metadata(&normalized) {
+        Ok(meta) => {
+            if rusty_grid_core::fs_safety::is_link_or_reparse(&meta) {
+                return Err(GridError::Config(format!(
+                    "Refusing symbolic link or reparse-point configuration file: {}",
+                    path.display()
+                )));
+            }
+            if !meta.is_file() {
+                return Err(GridError::Config(format!(
+                    "Configuration path '{}' is not a regular file",
+                    path.display()
+                )));
+            }
+            if meta.len() > MAX_CONFIG_FILE_BYTES {
+                return Err(GridError::Config(format!(
+                    "Configuration file '{}' ({} bytes) exceeds {} byte limit",
+                    path.display(),
+                    meta.len(),
+                    MAX_CONFIG_FILE_BYTES
+                )));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(GridError::Config(format!(
+                "Configuration file not found at: {}",
+                path.display()
+            )));
+        }
+        Err(e) => {
+            return Err(GridError::Config(format!(
+                "Failed to inspect configuration file '{}': {e}",
+                path.display()
+            )));
+        }
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = match opts.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(GridError::Config(format!(
+                "Configuration file not found at: {}",
+                path.display()
+            )));
+        }
+        Err(e) => {
+            return Err(GridError::Config(format!(
+                "Failed to read configuration file '{}': {e}",
+                path.display()
+            )));
+        }
+    };
+    let meta = file.metadata().map_err(|e| {
+        GridError::Config(format!(
+            "Failed to inspect configuration file '{}': {e}",
+            path.display()
+        ))
+    })?;
+    if rusty_grid_core::fs_safety::is_link_or_reparse(&meta) || !meta.is_file() {
+        return Err(GridError::Config(format!(
+            "Configuration path '{}' is not a regular file",
+            path.display()
+        )));
+    }
+    let mut bytes =
+        Vec::with_capacity(usize::try_from(meta.len().min(MAX_CONFIG_FILE_BYTES)).unwrap_or(0));
+    file.take(MAX_CONFIG_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| {
+            GridError::Config(format!(
+                "Failed to read configuration file '{}': {e}",
+                path.display()
+            ))
+        })?;
+    if (bytes.len() as u64) > MAX_CONFIG_FILE_BYTES {
+        return Err(GridError::Config(format!(
+            "Configuration file '{}' exceeds {} byte limit",
+            path.display(),
+            MAX_CONFIG_FILE_BYTES
+        )));
+    }
+    String::from_utf8(bytes).map_err(|e| {
+        GridError::Config(format!(
+            "Failed to read configuration file '{}': invalid UTF-8 ({e})",
+            path.display()
+        ))
+    })
+}
+
 /// Attempts to load configuration file from `--config`, `RUSTY_GRID_CONFIG`, or
 /// `~/.oxideswarm/rusty-grid.toml` (or `$OXIDESWARM_HOME/rusty-grid.toml`).
 ///
@@ -481,12 +637,30 @@ pub fn default_oxideswarm_dir() -> Option<PathBuf> {
 pub fn load_config_file(explicit_path: Option<&Path>) -> GridResult<Option<ConfigFile>> {
     let env_config = std::env::var_os("RUSTY_GRID_CONFIG");
     let oxideswarm_dir = default_oxideswarm_dir();
-    let (path_to_load, skipped_cwd_candidate) = resolve_config_file_selection(
+    load_config_file_with(
         explicit_path,
         env_config.as_deref(),
         Path::new("."),
         oxideswarm_dir.as_deref(),
-    );
+    )
+}
+
+pub(crate) fn load_config_file_with(
+    explicit_path: Option<&Path>,
+    env_config: Option<&std::ffi::OsStr>,
+    working_dir: &Path,
+    oxideswarm_dir: Option<&Path>,
+) -> GridResult<Option<ConfigFile>> {
+    let is_auto_user_config =
+        explicit_path.is_none() && env_config.filter(|v| !v.is_empty()).is_none();
+    if is_auto_user_config {
+        if let Some(dir) = oxideswarm_dir {
+            ensure_config_dir_not_link(dir)?;
+        }
+    }
+
+    let (path_to_load, skipped_cwd_candidate) =
+        resolve_config_file_selection(explicit_path, env_config, working_dir, oxideswarm_dir);
     if let Some(candidate) = skipped_cwd_candidate {
         eprintln!(
             "Skipping config file ./{candidate} in the working directory (pass --config <PATH> or RUSTY_GRID_CONFIG to load it)."
@@ -498,19 +672,7 @@ pub fn load_config_file(explicit_path: Option<&Path>) -> GridResult<Option<Confi
         None => return Ok(None),
     };
 
-    if !path.exists() {
-        return Err(GridError::Config(format!(
-            "Configuration file not found at: {}",
-            path.display()
-        )));
-    }
-
-    let content = std::fs::read_to_string(&path).map_err(|e| {
-        GridError::Config(format!(
-            "Failed to read configuration file '{}': {e}",
-            path.display()
-        ))
-    })?;
+    let content = read_config_file_bounded(&path)?;
 
     let is_json = path.extension().and_then(|s| s.to_str()) == Some("json");
     if is_json {
@@ -546,6 +708,17 @@ pub fn load_config_file(explicit_path: Option<&Path>) -> GridResult<Option<Confi
 }
 
 fn is_same_file(a: &Path, b: &Path) -> bool {
+    let a_meta = match std::fs::symlink_metadata(a) {
+        Ok(m) if !rusty_grid_core::fs_safety::is_link_or_reparse(&m) => m,
+        _ => return false,
+    };
+    let b_meta = match std::fs::symlink_metadata(b) {
+        Ok(m) if !rusty_grid_core::fs_safety::is_link_or_reparse(&m) => m,
+        _ => return false,
+    };
+    if !a_meta.is_file() || !b_meta.is_file() {
+        return false;
+    }
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
         (Ok(ca), Ok(cb)) => ca == cb,
         _ => false,
@@ -562,16 +735,16 @@ pub(crate) fn resolve_config_file_selection(
 ) -> (Option<PathBuf>, Option<&'static str>) {
     if let Some(p) = explicit_path {
         (Some(p.to_path_buf()), None)
-    } else if let Some(env_path) = env_config {
+    } else if let Some(env_path) = env_config.filter(|v| !v.is_empty()) {
         (Some(PathBuf::from(env_path)), None)
     } else {
         let user_config = oxideswarm_dir
             .map(|d| d.join("rusty-grid.toml"))
-            .filter(|user_config| user_config.exists());
+            .filter(|user_config| std::fs::symlink_metadata(user_config).is_ok());
         let mut skipped = None;
         for candidate in ["rusty-grid.toml", "rusty-grid.json"] {
             let candidate_path = working_dir.join(candidate);
-            if candidate_path.exists() {
+            if std::fs::symlink_metadata(&candidate_path).is_ok() {
                 let same_as_loaded = user_config
                     .as_deref()
                     .is_some_and(|loaded| is_same_file(&candidate_path, loaded));
@@ -1385,5 +1558,179 @@ hold_ends_tasks = true
             ..Default::default()
         };
         assert!(resolve_worker_limits_from(&bad_hours, None, |_| None).is_err());
+    }
+
+    #[test]
+    fn bug96_load_config_file_rejects_oversized_and_empty_env() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let oversized = dir.path().join("oversized.toml");
+        // Valid TOML comments exceeding 1 MiB must be rejected before unbounded allocation/parsing.
+        let mut payload = String::with_capacity(1024 * 1024 + 64);
+        while payload.len() <= 1024 * 1024 {
+            payload.push_str("# padding line for bug96 size limit test\n");
+        }
+        std::fs::write(&oversized, &payload).expect("write oversized toml");
+        let err = load_config_file(Some(&oversized))
+            .expect_err("oversized config file must be rejected")
+            .to_string();
+        assert!(
+            err.contains("exceeds") || err.contains("limit"),
+            "unexpected oversized error: {err}"
+        );
+
+        let (selected, skipped) = resolve_config_file_selection(
+            None,
+            Some(std::ffi::OsStr::new("")),
+            dir.path(),
+            Some(dir.path()),
+        );
+        assert_eq!(selected, None, "empty RUSTY_GRID_CONFIG must be ignored");
+        assert_eq!(skipped, None);
+
+        let err = load_config_file(Some(dir.path()))
+            .expect_err("directory config path must be rejected")
+            .to_string();
+        assert!(
+            err.contains("not a regular file"),
+            "unexpected directory error: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bug96_load_config_file_rejects_symlinks_dangling_links_dirs_and_fifos() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("real.toml");
+        std::fs::write(&target, "[worker]\nmaster = \"127.0.0.1:9000\"\n").expect("write target");
+
+        let link = dir.path().join("link.toml");
+        std::os::unix::fs::symlink(&target, &link).expect("create file symlink");
+        let err = load_config_file(Some(&link))
+            .expect_err("symlinked config file must be rejected")
+            .to_string();
+        assert!(
+            err.contains("symbolic link") || err.contains("reparse"),
+            "unexpected symlink error: {err}"
+        );
+
+        // Trailing separator on a symlink must still be rejected as a symlink.
+        let link_trailing = PathBuf::from(format!("{}/", link.display()));
+        let err = load_config_file(Some(&link_trailing))
+            .expect_err("trailing-sep symlinked config file must be rejected")
+            .to_string();
+        assert!(
+            err.contains("symbolic link") || err.contains("reparse"),
+            "unexpected trailing-sep symlink error: {err}"
+        );
+
+        let dangling = dir.path().join("dangling.toml");
+        std::os::unix::fs::symlink(dir.path().join("missing.toml"), &dangling)
+            .expect("create dangling symlink");
+        let err = load_config_file(Some(&dangling))
+            .expect_err("dangling symlink config file must be rejected")
+            .to_string();
+        assert!(
+            err.contains("symbolic link") || err.contains("reparse"),
+            "dangling symlink must not be masked as not found: {err}"
+        );
+
+        // Auto-discovered dangling symlink under OXIDESWARM_HOME must be selected and rejected.
+        let ox_home = tempfile::tempdir().expect("tempdir ox_home");
+        let home_link = ox_home.path().join("rusty-grid.toml");
+        std::os::unix::fs::symlink(ox_home.path().join("missing.toml"), &home_link)
+            .expect("create dangling home link");
+        let (selected, _) =
+            resolve_config_file_selection(None, None, dir.path(), Some(ox_home.path()));
+        assert_eq!(
+            selected.as_deref(),
+            Some(home_link.as_path()),
+            "dangling auto-discovered config link must be surfaced for fail-closed rejection"
+        );
+        let err = load_config_file_with(None, None, dir.path(), Some(ox_home.path()))
+            .expect_err("auto-discovered dangling symlink must fail closed")
+            .to_string();
+        assert!(
+            err.contains("symbolic link") || err.contains("reparse"),
+            "unexpected auto-discovered dangling symlink error: {err}"
+        );
+
+        // Symlinked OXIDESWARM_HOME directory (including with trailing slash) must be rejected.
+        let real_home = tempfile::tempdir().expect("tempdir real_home");
+        std::fs::write(
+            real_home.path().join("rusty-grid.toml"),
+            "[worker]\nmaster = \"127.0.0.1:9001\"\n",
+        )
+        .expect("write real home config");
+        let linked_home = dir.path().join("linked_home");
+        std::os::unix::fs::symlink(real_home.path(), &linked_home).expect("symlink home dir");
+        let linked_home_trailing = PathBuf::from(format!("{}/", linked_home.display()));
+        let err = load_config_file_with(None, None, dir.path(), Some(&linked_home_trailing))
+            .expect_err("symlinked auto-config dir must be rejected")
+            .to_string();
+        assert!(
+            err.contains("symbolic link") || err.contains("reparse"),
+            "unexpected symlinked dir error: {err}"
+        );
+
+        // Working-directory symlink pointing at user config must still trigger the skip notice.
+        let cwd = tempfile::tempdir().expect("tempdir cwd");
+        let cwd_link = cwd.path().join("rusty-grid.toml");
+        std::os::unix::fs::symlink(real_home.path().join("rusty-grid.toml"), &cwd_link)
+            .expect("symlink cwd config");
+        let (selected, skipped) =
+            resolve_config_file_selection(None, None, cwd.path(), Some(real_home.path()));
+        assert_eq!(
+            selected.as_deref(),
+            Some(real_home.path().join("rusty-grid.toml").as_path())
+        );
+        assert_eq!(
+            skipped,
+            Some("rusty-grid.toml"),
+            "working-directory symlink must not suppress the skip notice"
+        );
+
+        // Unix FIFO must be rejected immediately without blocking.
+        let fifo = dir.path().join("config.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed: {status:?}");
+        let err = load_config_file(Some(&fifo))
+            .expect_err("FIFO config path must be rejected without blocking")
+            .to_string();
+        assert!(
+            err.contains("not a regular file"),
+            "unexpected FIFO error: {err}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bug96_load_config_file_rejects_windows_reparse_point_dir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real_home = dir.path().join("real_home");
+        std::fs::create_dir(&real_home).expect("create real_home");
+        std::fs::write(
+            real_home.join("rusty-grid.toml"),
+            "[worker]\nmaster = \"127.0.0.1:9001\"\n",
+        )
+        .expect("write real home config");
+        let junction = dir.path().join("home_junction");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&real_home)
+            .status()
+            .expect("spawn mklink /J");
+        assert!(status.success(), "mklink /J failed: {status:?}");
+
+        let err = load_config_file_with(None, None, dir.path(), Some(&junction))
+            .expect_err("reparse-point auto-config dir must be rejected")
+            .to_string();
+        assert!(
+            err.contains("symbolic link") || err.contains("reparse"),
+            "unexpected reparse-point dir error: {err}"
+        );
     }
 }
