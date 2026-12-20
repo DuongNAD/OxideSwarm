@@ -126,25 +126,26 @@ icacls "%USERPROFILE%\.oxideswarm\cluster.secret" /inheritance:r /grant:r "%USER
 
 **Symptom:**
 
-- macOS refuses to run a browser-downloaded binary ("cannot be opened because the developer cannot be verified").
-- Windows SmartScreen prompts before running `oxideswarm.exe` or a USB kit `.cmd` script.
+- macOS refuses to run a browser-downloaded binary (`"oxideswarm" Not Opened` / `"Apple could not verify 'oxideswarm' is free of malware"` or `"cannot be opened because the developer cannot be verified"`).
+- Windows Defender SmartScreen shows **"Windows protected your PC"** before running a browser-downloaded `oxideswarm.exe` extracted via File Explorer, or PowerShell `RemoteSigned` blocks a browser-downloaded `install.ps1` (`is not digitally signed`).
 
 **Cause:**
 
-- Release archives are not yet code-signed or notarized (`ECO-5`, Planned). macOS sets `com.apple.quarantine` on browser downloads (binaries fetched by `scripts/install.sh` or `curl` carry no quarantine attribute).
+- Release archives are not yet code-signed or notarized (`ECO-5`, Planned).
+- Browsers attach `com.apple.quarantine` on macOS and NTFS `Zone.Identifier` (`ZoneId=3`, Mark-of-the-Web) on Windows. By contrast, verified on `v0.4.11`, the one-line installers (`curl` + `scripts/install.sh` on macOS and `Invoke-WebRequest` + `scripts/install.ps1` on Windows) attach **neither** `com.apple.quarantine` nor `Zone.Identifier` and run without OS blocks.
 
 **Fix:**
 
 1. Always verify `SHA256SUMS` (and `gh attestation verify` when `gh` is installed) before running the binary ([README.md](../../README.md#install)).
-2. On macOS, install with `scripts/install.sh` or clear the browser quarantine attribute on the unpacked folder:
+2. On **macOS**, use `scripts/install.sh` or clear the browser quarantine attribute on the unpacked folder (or click **Done** -> **System Settings -> Privacy & Security -> Open Anyway**):
 
 On the macOS machine:
 
 ```bash
-xattr -dr com.apple.quarantine oxideswarm-0.4.10-aarch64-apple-darwin
+xattr -dr com.apple.quarantine oxideswarm-0.4.11-aarch64-apple-darwin
 ```
 
-3. On Windows, confirm the `Get-FileHash` SHA-256 matches `SHA256SUMS`, then unblock the browser-downloaded `.zip` before extracting (`Unblock-File -Path .\oxideswarm-0.4.10-x86_64-pc-windows-msvc.zip`) or choose **More info -> Run anyway** in SmartScreen.
+3. On **Windows**, use `Invoke-WebRequest` + `powershell -ExecutionPolicy Bypass -File .\install.ps1` (avoids Mark-of-the-Web). For a browser-downloaded `.zip`, verify `Get-FileHash` against `SHA256SUMS` first, then run `Unblock-File -Path .\oxideswarm-0.4.11-x86_64-pc-windows-msvc.zip` before extracting with File Explorer (or click **More info -> Run anyway** in SmartScreen after confirming `App: oxideswarm.exe`). For a browser-downloaded `.ps1`, pass `-ExecutionPolicy Bypass` or run `Unblock-File` first.
 
 ### 6. Windows `--isolation fs` (AppContainer) failures: Administrator shell, MSYS2 `sh.exe`, or ACL cleanup
 
@@ -293,7 +294,7 @@ Summary: <N> passed, 0 warnings, 0 failed, <S> skipped
 | `Invalid P2P ticket` or `./rusty-grid.toml` skipped | Stale `p2p_ticket` in `<OXIDESWARM_HOME>/rusty-grid.toml`; working-directory config ignored by default | Remove stale `p2p_ticket` or isolate `OXIDESWARM_HOME`; pass `--config <PATH>` explicitly |
 | Exit `6` (`Authentication required`) | Missing or mismatched `cluster.secret`, or `--auth members` set before enrolling an admin key | Run one master, enrol via `invite`/`join`, keep default `--auth both` while bootstrapping |
 | Wide-ACL warning or refused `--state-dir` / sandbox | Copied secret file inherited wide ACLs, or path is on exFAT/shared drive | Move state to a private NTFS folder and run the printed `icacls` command |
-| Gatekeeper or SmartScreen blocks binary | Unsigned release archive (`ECO-5` Planned); macOS browser quarantine flag | Verify `SHA256SUMS` first, then run `xattr -dr com.apple.quarantine` (or use `scripts/install.sh`) |
+| Gatekeeper or SmartScreen blocks binary | Unsigned release archive (`ECO-5` Planned); browser quarantine / Mark-of-the-Web | Verify `SHA256SUMS` first, then run `xattr -dr com.apple.quarantine` (macOS) or `Unblock-File` (Windows) — or use `install.sh` / `install.ps1` |
 | Windows `--isolation fs` drops `tool:cargo` or fails `sh.exe` | Elevated terminal or MSYS2 binary inside AppContainer | Run worker non-elevated, use native Windows tools, revoke ACLs with `windows/revoke-isolation-acls.ps1` |
 | `join` rejects token arg or pairing burns | Token passed as CLI argument, UDP `8087` blocked, or mistyped spoken code | Pipe token on `stdin`, pass `--pair-host <MASTER_IP>:<PAIR_PORT>`, or mint a new `invite --code` |
 | `no member matching` on `revoke` or kit passphrase fails | Passed `<PENDING_ID>` instead of approved `<MEMBER_ID>`, or wrong kit passphrase | Run `oxideswarm members list` for `<MEMBER_ID>`; re-run `join --invite-file` with exact passphrase |
