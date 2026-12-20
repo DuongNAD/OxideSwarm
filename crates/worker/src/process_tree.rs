@@ -331,6 +331,12 @@ impl ConfiguredCommand {
                     .spawn_in_appcontainer(cmd, self.windows_creation_flags)
                     .map(SpawnedChild::AppContainer)
             } else {
+                // Acquire `WINDOWS_SPAWN_LOCK` so a non-AppContainer spawn cannot race with
+                // `spawn_with_security_capabilities`'s brief stdio handle-inheritance or
+                // `SetProcessWindowStation` window (M5, N7, BUG-125).
+                let _spawn_guard = crate::isolation::windows::WINDOWS_SPAWN_LOCK
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 cmd.spawn().map(SpawnedChild::Tokio)
             }
         }
@@ -1786,18 +1792,33 @@ impl ProcessTree {
             }
             None => {
                 #[cfg(windows)]
-                let leader = {
-                    let stored = self.fallback_leader_pid.swap(0, Ordering::AcqRel);
-                    live_leader.or_else(|| (stored != 0).then_some(stored))
-                };
-                #[cfg(not(windows))]
-                let leader = live_leader;
-                kill_by_leader(leader);
-                #[cfg(windows)]
-                if let Some(fb) = &self.fallback_app_container {
-                    if let Ok(mut ac) = fb.lock() {
-                        drop(ac.take());
+                {
+                    // Always clear `fallback_leader_pid` so a subsequent `Drop` never re-kills an
+                    // already-handled or already-reaped PID. Only invoke `taskkill` when the
+                    // caller passed a still-live leader (`Some(pid)`); when `live_leader` is
+                    // `None` (the direct child already exited), its PID may have been recycled by
+                    // an unrelated process (BUG-125). Await completion before releasing
+                    // `fallback_app_container` so AppContainer profile/sandbox teardown never
+                    // races a still-running child.
+                    self.fallback_leader_pid.store(0, Ordering::Release);
+                    let fb = self.fallback_app_container.clone();
+                    if live_leader.is_some() || fb.is_some() {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if let Some(pid) = live_leader {
+                                kill_by_leader_sync(pid);
+                            }
+                            if let Some(fb) = fb {
+                                if let Ok(mut ac) = fb.lock() {
+                                    drop(ac.take());
+                                }
+                            }
+                        })
+                        .await;
                     }
+                }
+                #[cfg(not(windows))]
+                {
+                    kill_by_leader(live_leader);
                 }
             }
         }
@@ -1820,49 +1841,78 @@ impl Drop for ProcessTree {
             #[cfg(windows)]
             {
                 let pid = self.fallback_leader_pid.swap(0, Ordering::AcqRel);
-                if pid != 0 {
-                    kill_by_leader(Some(pid));
+                let fb = self.fallback_app_container.take();
+                if pid != 0 || fb.is_some() {
+                    let cleanup = move || {
+                        if pid != 0 {
+                            kill_by_leader_sync(pid);
+                        }
+                        if let Some(fb) = fb {
+                            if let Ok(mut ac) = fb.lock() {
+                                drop(ac.take());
+                            }
+                        }
+                    };
+                    match tokio::runtime::Handle::try_current() {
+                        Ok(runtime) => {
+                            runtime.spawn_blocking(cleanup);
+                        }
+                        Err(_) => cleanup(),
+                    }
                 }
-            }
-        }
-        #[cfg(windows)]
-        if let Some(fb) = self.fallback_app_container.take() {
-            if let Ok(mut ac) = fb.lock() {
-                drop(ac.take());
             }
         }
     }
 }
 
 #[cfg(windows)]
-fn kill_by_leader(live_leader: Option<u32>) {
-    let Some(pid) = live_leader else {
-        return;
+const TASKKILL_CREATION_FLAGS: u32 = rusty_grid_core::capabilities::WINDOWS_CREATE_NO_WINDOW;
+
+#[cfg(windows)]
+fn build_taskkill_command(pid: u32) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    let mut cmd = std::process::Command::new("taskkill");
+    cmd.args(["/F", "/T", "/PID", &pid.to_string()])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(TASKKILL_CREATION_FLAGS);
+    cmd
+}
+
+#[cfg(windows)]
+fn kill_by_leader_sync(pid: u32) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
     };
-    let taskkill = move || {
-        // Acquire `WINDOWS_SPAWN_LOCK` so `taskkill` cannot race with the brief pipe-inheritance
-        // or `SetProcessWindowStation` window in `spawn_with_security_capabilities` (M5, N7).
-        let mut child = {
-            let _spawn_guard = crate::isolation::windows::WINDOWS_SPAWN_LOCK
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            std::process::Command::new("taskkill")
-                .args(["/F", "/T", "/PID", &pid.to_string()])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-        };
-        if let Ok(ref mut c) = child {
-            let _ = c.wait();
-        }
+
+    // Pin the leader process object before invoking `taskkill` so we wait on the exact process
+    // that existed when teardown began (preventing PID-reuse races) and close the asynchronous
+    // `TerminateProcess` kernel-teardown window after `taskkill.exe` exits (BUG-125).
+    // SAFETY: `OpenProcess` with `PROCESS_SYNCHRONIZE` has no memory preconditions and returns
+    // either null or a valid handle owned by this function.
+    let leader_handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+
+    // Acquire `WINDOWS_SPAWN_LOCK` so `taskkill` cannot race with the brief pipe-inheritance
+    // or `SetProcessWindowStation` window in `spawn_with_security_capabilities` (M5, N7).
+    let mut child = {
+        let _spawn_guard = crate::isolation::windows::WINDOWS_SPAWN_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        build_taskkill_command(pid).spawn()
     };
-    // Starting and waiting for a process must not happen on a runtime thread.
-    match tokio::runtime::Handle::try_current() {
-        Ok(runtime) => {
-            runtime.spawn_blocking(taskkill);
+    if let Ok(ref mut c) = child {
+        let _ = c.wait();
+    }
+
+    if !leader_handle.is_null() {
+        // SAFETY: `leader_handle` is a non-null handle returned by `OpenProcess` above and is
+        // closed exactly once right after the bounded wait.
+        unsafe {
+            let _ = WaitForSingleObject(leader_handle, 5_000);
+            let _ = CloseHandle(leader_handle);
         }
-        Err(_) => taskkill(),
     }
 }
 
@@ -2354,5 +2404,189 @@ mod tests {
             .expect_err("nonexistent binary must fail to spawn");
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
         drop(fail_prepared);
+    }
+
+    #[cfg(windows)]
+    fn spawn_windows_sleeper() -> std::process::Child {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("cmd")
+            .args(["/C", "ping -n 30 127.0.0.1 >nul"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(rusty_grid_core::capabilities::WINDOWS_CREATE_NO_WINDOW)
+            .spawn()
+            .expect("spawn Windows sleeper child")
+    }
+
+    /// BUG-125: calling `kill_async(None)` on an untracked fallback `ProcessTree` (normal child
+    /// exit where the leader was already reaped) must clear `fallback_leader_pid` without firing
+    /// `taskkill /F /T /PID <stored>`, so a recycled PID belonging to an unrelated process is
+    /// never killed.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn test_windows_fallback_kill_async_none_does_not_kill_stored_pid() {
+        let mut bystander = spawn_windows_sleeper();
+        let pid = bystander.id();
+        let tree = ProcessTree {
+            inner: None,
+            fallback_leader_pid: std::sync::atomic::AtomicU32::new(pid),
+            fallback_app_container: None,
+        };
+
+        tree.kill_async(None).await;
+        // Wait past typical `taskkill.exe` startup/execution time so an un-awaited fallback kill
+        // would visibly hit `bystander`.
+        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+        let alive_after_kill_none = bystander.try_wait().expect("try_wait").is_none();
+        let cleared_pid = tree.fallback_leader_pid.load(Ordering::Acquire);
+        drop(tree);
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        let alive_after_drop = bystander.try_wait().expect("try_wait after drop").is_none();
+
+        let _ = bystander.kill();
+        let _ = bystander.wait();
+
+        assert!(
+            alive_after_kill_none,
+            "kill_async(None) must not kill stored fallback_leader_pid ({pid})"
+        );
+        assert_eq!(
+            cleared_pid, 0,
+            "kill_async(None) must disarm fallback_leader_pid before Drop"
+        );
+        assert!(
+            alive_after_drop,
+            "dropping ProcessTree after kill_async(None) must not kill bystander ({pid})"
+        );
+    }
+
+    /// BUG-125: calling `kill_async(Some(pid))` on an untracked fallback `ProcessTree` must await
+    /// `taskkill /F /T /PID` completion before returning so teardown (such as AppContainer profile
+    /// and sandbox removal) never races a still-running child process.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn test_windows_fallback_kill_async_some_awaits_termination_before_returning() {
+        let mut child = spawn_windows_sleeper();
+        let pid = child.id();
+        let tree = ProcessTree {
+            inner: None,
+            fallback_leader_pid: std::sync::atomic::AtomicU32::new(pid),
+            fallback_app_container: None,
+        };
+
+        tree.kill_async(Some(pid)).await;
+        let exited_immediately = child.try_wait().expect("try_wait").is_some();
+
+        let _ = child.kill();
+        let _ = child.wait();
+
+        assert!(
+            exited_immediately,
+            "kill_async(Some(pid)) must wait for taskkill to terminate child ({pid}) before returning"
+        );
+    }
+
+    /// BUG-125: tracked Windows Job Object `ProcessTree` registers `root_pid` + `RUSTY_GRID_RUN_TOKEN`
+    /// in `live_task_tree_metas()`, reports `request_stop() == false`, and terminates + unregisters
+    /// on `kill_async`.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn test_windows_tracked_job_object_lifecycle_and_live_meta() {
+        let mut cmd = tokio::process::Command::new("cmd");
+        cmd.args(["/C", "ping -n 30 127.0.0.1 >nul"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let mut prepared = configure_command(
+            &mut cmd,
+            ProcessPriority::BelowNormal,
+            rusty_grid_core::TaskId::new(),
+        );
+        let expected_env = format!("RUSTY_GRID_RUN_TOKEN={}", prepared.run_token());
+        let mut child = prepared.spawn(&mut cmd).expect("spawn Windows child");
+        let pid = child.id().expect("child pid");
+        let tree = prepared.attach(&child);
+
+        assert!(
+            tree.is_tracked(),
+            "Windows task must attach to a Job Object"
+        );
+        assert!(
+            !tree.request_stop(),
+            "Windows has no polite group signal; request_stop must return false"
+        );
+        let metas = live_task_tree_metas();
+        assert!(
+            metas
+                .iter()
+                .any(|m| m.root_pid == Some(pid)
+                    && m.run_token_env.as_deref() == Some(&expected_env)),
+            "live_task_tree_metas must include tracked Windows root_pid={pid} and run_token"
+        );
+
+        tree.kill_async(Some(pid)).await;
+        let status = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait())
+            .await
+            .expect("Job Object kill must terminate child promptly")
+            .expect("wait child");
+        assert!(!status.success(), "terminated sleeper must not exit 0");
+        assert!(
+            !live_task_tree_metas()
+                .iter()
+                .any(|m| m.run_token_env.as_deref() == Some(&expected_env)),
+            "kill_async must unregister the Job Object from LIVE"
+        );
+    }
+
+    /// BUG-125: dropping an untracked fallback `ProcessTree` without calling `kill_async` (e.g.
+    /// when a task future is aborted) still terminates `fallback_leader_pid` via `taskkill /F /T`.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn test_windows_fallback_drop_kills_unhandled_live_leader() {
+        let mut child = spawn_windows_sleeper();
+        let pid = child.id();
+        let tree = ProcessTree {
+            inner: None,
+            fallback_leader_pid: std::sync::atomic::AtomicU32::new(pid),
+            fallback_app_container: None,
+        };
+
+        drop(tree);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut exited = false;
+        while std::time::Instant::now() < deadline {
+            if child.try_wait().expect("try_wait").is_some() {
+                exited = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+
+        let _ = child.kill();
+        let _ = child.wait();
+
+        assert!(
+            exited,
+            "dropping unhandled fallback ProcessTree must terminate child ({pid})"
+        );
+    }
+
+    /// BUG-125: `build_taskkill_command` configures `/F /T /PID <pid>` with
+    /// `WINDOWS_CREATE_NO_WINDOW` so fallback teardown never flashes a console window (design 0108).
+    #[cfg(windows)]
+    #[test]
+    fn test_windows_taskkill_command_uses_create_no_window_and_force_tree_args() {
+        assert_eq!(
+            TASKKILL_CREATION_FLAGS,
+            rusty_grid_core::capabilities::WINDOWS_CREATE_NO_WINDOW
+        );
+        let cmd = build_taskkill_command(424_242);
+        assert_eq!(cmd.get_program(), "taskkill");
+        let args: Vec<&str> = cmd
+            .get_args()
+            .map(|a| a.to_str().expect("utf-8 taskkill arg"))
+            .collect();
+        assert_eq!(args, vec!["/F", "/T", "/PID", "424242"]);
     }
 }
