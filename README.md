@@ -56,7 +56,7 @@ Run it again: only changed files travel, and the worker reuses its `target/` dir
 - **Respects contributor machines.** Pause or resume with uncharged task hand-back, set CPU, hours, battery, and GPU limits (`oxideswarm worker limits`, [guide](docs/guides/contributor-controls.md)), or run the `oxideswarm-tray` desktop tray app.
 - **Works across networks.** Direct TCP on a LAN, or `master --p2p` (iroh QUIC NAT/relay traversal) with no router port forwarding. Traffic beyond loopback is authenticated and encrypted.
 - **Isolates tasks.** With `worker --isolation fs`, a task can write only its own sandbox and cannot
-  read the cluster secret, on macOS, Linux and Windows.
+  read the cluster secret, on macOS, Linux and Windows ([Is it safe?](docs/guides/is-it-safe.md)).
 
 **Measured (2026-11-18):** a Mac and a Windows PC together ran the CPU workload W1 1.37 times as fast
 as the faster machine alone (0.73 of their combined local throughput), and all 360 results matched the
@@ -87,11 +87,18 @@ Add `oxideswarm mcp` as a stdio MCP server in Claude Code, Codex, or Cursor: [do
 
 ## Status and limits
 
-- **Unsigned binaries:** release archives are verified with `SHA256SUMS` and GitHub build provenance, but are not code-signed or notarized yet.
-- **Security and authorship:** anyone holding `cluster.secret` can run commands on every worker; no independent security audit has been published; most code and tests are written and reviewed by AI coding agents while the project owner sets scope and tags/signs releases.
-- **Single master, at-least-once delivery:** no automatic failover; a task can run twice after a worker drops. Upgrade the master first (it accepts peers one protocol version back).
-- **Tested platforms:** CI runs on Apple Silicon macOS, Windows, and Linux, and live Mac + Windows runs are recorded. Intel Macs get a release build without tests; Android does not build yet and the Termux worker has not run on a device.
-- **GPU and LLM scope:** built-in `GpuCompute` is benchmark-only (user GPU work runs as `Command` tasks, [guide](docs/guides/gpu-workloads.md)); multi-node LLM serving is Design only (`0.6.0`).
+Read this before you install. Every line names the file that backs it.
+
+- **Not code-signed by Apple or Microsoft.** Release binaries are neither signed nor notarized (`ECO-5` in [docs/ROADMAP.md](docs/ROADMAP.md)), so macOS Gatekeeper and Windows SmartScreen may warn on a browser download. The installers verify `SHA256SUMS` and GitHub build provenance. Releases from `v0.4.10` also carry `SHA256SUMS.sig`, signed offline with the project's own Ed25519 key ([docs/guides/cut-a-release.md](docs/guides/cut-a-release.md)).
+- **Not on Homebrew, winget or crates.io.** Install with `scripts/install.sh` / `scripts/install.ps1` or build from source; the crates are `publish = false` in [Cargo.toml](Cargo.toml).
+- **No independent security review.** None has been published ([docs/SECURITY.md](docs/SECURITY.md), [SECURITY.md](SECURITY.md)). Anyone who holds `cluster.secret` can run commands on every worker.
+- **Isolation is off by default.** A task runs as the worker's own OS account unless you pass `worker --isolation fs` (or `fs+net`) ([docs/SECURITY.md](docs/SECURITY.md), [docs/reference.md](docs/reference.md#status-and-limits)).
+- **Android has never run on a device.** The Android app does not build yet (`AND-1`) and the Termux worker has not run on a phone ([docs/reference.md](docs/reference.md#platform-support)).
+- **No speed record against other tools.** The only recorded timings compare OxideSwarm with itself ([benchmarks/sweep](benchmarks/sweep/README.md), [offload guide](docs/guides/offload-cargo-test.md)); nothing here claims it is faster than distcc, sccache, Bazel or anything else.
+- **One maintainer, mostly agent-written code.** The project has one human owner ([GOVERNANCE.md](GOVERNANCE.md)). Most code and tests are written by AI coding agents, who also review each other's pull requests; the owner sets scope and tags and signs releases ([docs/guides/is-it-safe.md](docs/guides/is-it-safe.md)).
+- **Single master, at-least-once delivery.** No automatic failover, and a task can run twice after a worker drops. Upgrade the master first; it accepts peers one protocol version back.
+- **Tested platforms.** CI runs on Linux, Apple Silicon macOS and Windows, and live Mac + Windows runs are recorded. Intel Macs get a release build without tests.
+- **GPU and LLM scope.** Built-in `GpuCompute` is benchmark-only (user GPU work runs as `Command` tasks, [guide](docs/guides/gpu-workloads.md)); multi-node LLM serving is Design only (`0.6.0`, [design 0067](docs/design/0067-multi-node-llm-serving-and-admission.md)).
 
 Full list: [docs/reference.md#status-and-limits](docs/reference.md#status-and-limits). Plan: [docs/ROADMAP.md](docs/ROADMAP.md).
 
@@ -102,7 +109,8 @@ Full list: [docs/reference.md#status-and-limits](docs/reference.md#status-and-li
   troubleshooting, measured results, development and tests
 - [docs/guides/README.md](docs/guides/README.md): step-by-step guides organized into **Use OxideSwarm** and **Maintain OxideSwarm** (two machines, add a machine, Cargo offload, MCP, GPU work, relay, releases)
 - [DEPLOYMENT.md](DEPLOYMENT.md): Agent Mesh deployment and upgrading a running grid
-- [docs/SECURITY.md](docs/SECURITY.md): threat model, cluster secret, ports, who runs tasks
+- [docs/guides/is-it-safe.md](docs/guides/is-it-safe.md): plain-language security overview for newcomers
+- [docs/SECURITY.md](docs/SECURITY.md) & [SECURITY.md](SECURITY.md): threat model, cluster secret, ports, who runs tasks, and vulnerability reporting
 - [CHANGELOG.md](CHANGELOG.md) and [docs/ROADMAP.md](docs/ROADMAP.md)
 
 ## How this project is built

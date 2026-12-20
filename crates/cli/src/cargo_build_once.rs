@@ -424,7 +424,9 @@ pub fn build_cargo_builder_task_spec(
 
 /// Pure-`std` cross-platform Rust helper compiled once on the builder worker with `rustc` and
 /// reused as a content-addressed `BlobFile` on shard workers (`build` and `run` subcommands).
-pub const CARGO_BUILD_ONCE_HELPER_RS: &str = r#"
+pub const CARGO_BUILD_ONCE_HELPER_RS: &str = concat!(
+    include_str!("etxtbsy_retry.rs"),
+    r#"
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
@@ -689,22 +691,6 @@ fn compute_rel_manifest_dir(cwd_canon: &Path, manifest_path: &str) -> String {
             .collect::<Vec<_>>()
             .join("/"),
         Err(_) => ".".to_string(),
-    }
-}
-
-fn run_output_retry_etxtbsy(cmd: &mut Command) -> std::io::Result<std::process::Output> {
-    let mut attempt = 0u32;
-    loop {
-        match cmd.output() {
-            Ok(out) => return Ok(out),
-            Err(e)
-                if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 5 =>
-            {
-                std::thread::sleep(std::time::Duration::from_millis(10u64 << attempt));
-                attempt += 1;
-            }
-            Err(e) => return Err(e),
-        }
     }
 }
 
@@ -1056,7 +1042,8 @@ fn main() -> ExitCode {
         }
     }
 }
-"#;
+"#
+);
 
 #[cfg(test)]
 mod tests {
@@ -1333,5 +1320,99 @@ fn main() {
         assert!(empty.entries.is_empty());
         let oob = build_cargo_shard_plan(&manifest, 3, 2, None, &[]);
         assert!(oob.entries.is_empty());
+    }
+
+    #[test]
+    fn shared_etxtbsy_retry_helper_sync_and_embedded_parity_test120() {
+        use std::time::Duration;
+
+        // Embedded standalone helper reuses the single crates/cli/src/etxtbsy_retry.rs source.
+        assert!(CARGO_BUILD_ONCE_HELPER_RS.contains("fn run_output_retry_etxtbsy"));
+        assert!(CARGO_BUILD_ONCE_HELPER_RS.contains("const ETXTBSY_MAX_RETRIES: u32 = 5;"));
+
+        let mut attempts = 0u32;
+        let mut sleeps = Vec::new();
+        let val = crate::etxtbsy_retry::retry_etxtbsy_with_sleep(
+            || {
+                attempts += 1;
+                if attempts <= 3 {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::ExecutableFileBusy,
+                        "busy",
+                    ))
+                } else {
+                    Ok(42u32)
+                }
+            },
+            |d| sleeps.push(d),
+        )
+        .expect("transient ETXTBSY must succeed on retry");
+        assert_eq!(val, 42);
+        assert_eq!(attempts, 4);
+        assert_eq!(
+            sleeps,
+            vec![
+                Duration::from_millis(10),
+                Duration::from_millis(20),
+                Duration::from_millis(40),
+            ]
+        );
+
+        let mut non_busy_attempts = 0u32;
+        let mut non_busy_sleeps = Vec::new();
+        let err = crate::etxtbsy_retry::retry_etxtbsy_with_sleep(
+            || -> std::io::Result<()> {
+                non_busy_attempts += 1;
+                Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing"))
+            },
+            |d| non_busy_sleeps.push(d),
+        )
+        .expect_err("NotFound must not retry");
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(non_busy_attempts, 1);
+        assert!(non_busy_sleeps.is_empty());
+
+        let mut exhaust_attempts = 0u32;
+        let mut exhaust_sleeps = Vec::new();
+        let err = crate::etxtbsy_retry::retry_etxtbsy_with_sleep(
+            || -> std::io::Result<()> {
+                exhaust_attempts += 1;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::ExecutableFileBusy,
+                    "still busy",
+                ))
+            },
+            |d| exhaust_sleeps.push(d),
+        )
+        .expect_err("persistent ETXTBSY must fail after max retries");
+        assert_eq!(err.kind(), std::io::ErrorKind::ExecutableFileBusy);
+        assert_eq!(
+            exhaust_attempts,
+            crate::etxtbsy_retry::ETXTBSY_MAX_RETRIES + 1
+        );
+        assert_eq!(
+            exhaust_sleeps,
+            vec![
+                Duration::from_millis(10),
+                Duration::from_millis(20),
+                Duration::from_millis(40),
+                Duration::from_millis(80),
+                Duration::from_millis(160),
+            ]
+        );
+
+        let mut cmd = if cfg!(windows) {
+            let mut c = std::process::Command::new("cmd");
+            c.args(["/C", "echo etxtbsy-ok"]);
+            c
+        } else {
+            let mut c = std::process::Command::new("/bin/echo");
+            c.arg("etxtbsy-ok");
+            c
+        };
+        let out = crate::etxtbsy_retry::run_output_retry_etxtbsy(&mut cmd)
+            .expect("run_output_retry_etxtbsy must succeed on real command");
+        assert!(out.status.success());
+        assert!(String::from_utf8_lossy(&out.stdout).contains("etxtbsy-ok"));
     }
 }
