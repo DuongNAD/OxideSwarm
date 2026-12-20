@@ -997,6 +997,24 @@ def extract_task_id(doc: dict[str, Any] | None, stdout: str, stderr: str) -> str
     return None
 
 
+def normalize_require_isolation(value: str | None) -> str | None:
+    """Normalize `--require-isolation` values for `oxideswarm submit`.
+
+    `oxideswarm submit --require-isolation` only accepts `fs` or `fs+net`
+    (every worker is at least `off`), so `""`, `"off"`, and `"none"` (any case)
+    clear the flag instead of forwarding an invalid value.
+    """
+    if value is None:
+        return None
+    stripped = str(value).strip()
+    lower = stripped.lower()
+    if lower in ("", "off", "none"):
+        return None
+    if lower in ("fs", "fs+net"):
+        return lower
+    return stripped
+
+
 def build_submit_command(
     binary: str,
     unit: dict[str, Any],
@@ -1026,7 +1044,8 @@ def build_submit_command(
     if unit.get("verify_any_system"):
         cmd.append("--verify-any-system")
 
-    iso = require_isolation_override if require_isolation_override is not None else unit.get("require_isolation")
+    raw_iso = require_isolation_override if require_isolation_override is not None else unit.get("require_isolation")
+    iso = normalize_require_isolation(raw_iso)
     if iso:
         cmd.extend(["--require-isolation", iso])
     for tag in unit.get("require_tags") or []:
@@ -1798,7 +1817,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--limit", type=int, help="Run at most N pending units in this invocation")
     ap.add_argument("--expect-workers", type=int, help="Pass --expect-workers N to `doctor --json`")
     ap.add_argument("--skip-doctor", action="store_true", help="Skip `oxideswarm doctor --json` before running")
-    ap.add_argument("--require-isolation", help="Override `defaults.require_isolation` for every unit")
+    ap.add_argument(
+        "--require-isolation",
+        help="Override `defaults.require_isolation` for every unit (`fs`, `fs+net`, or `off`/`none`/empty to clear)",
+    )
     ap.add_argument(
         "--interrupt-grace-secs",
         type=float,
