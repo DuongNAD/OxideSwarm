@@ -10,6 +10,7 @@ Checks:
 
 import datetime
 import os
+import pathlib
 import re
 import subprocess
 import unittest
@@ -25,11 +26,17 @@ REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 FENCE_CHARS = ("```", "~~~")
 
 
+def git_in_repo_cmd(repo_root: str, *args: str):
+    """Builds a git command with safe.directory scoped to repo_root for isolated-HOME / exFAT runs."""
+    safe_dir = pathlib.Path(repo_root).resolve().as_posix()
+    return ["git", "-c", f"safe.directory={safe_dir}", *args]
+
+
 def tracked_files_with_suffix(repo_root: str, suffix: str):
     """Returns tracked files ending with `suffix` via `git ls-files`, falling back to os.walk."""
     try:
         out = subprocess.check_output(
-            ["git", "ls-files"],
+            git_in_repo_cmd(repo_root, "ls-files"),
             cwd=repo_root,
             text=True,
             stderr=subprocess.DEVNULL,
@@ -524,7 +531,7 @@ class TestMilestone1EmpiricalStress(unittest.TestCase):
             ".gitattributes must pin *.cff (or CITATION.cff) with text eol=lf.",
         )
         out = subprocess.check_output(
-            ["git", "check-attr", "text", "eol", "--", "CITATION.cff"],
+            git_in_repo_cmd(self.repo_root, "check-attr", "text", "eol", "--", "CITATION.cff"),
             cwd=self.repo_root,
             text=True,
         )
