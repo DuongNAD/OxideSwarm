@@ -56,10 +56,10 @@ Press `Ctrl+C` in any running master or worker terminal, quit the tray app (`oxi
 
 ### Linux
 
-1. Stop and disable any user service you installed:
+1. Stop and disable any user service you installed (the shipped USB kit unit is `oxideswarm-usb-worker.service`; or run `bash packaging/usb/uninstall.sh`):
    ```bash
-   systemctl --user disable --now oxideswarm-worker 2>/dev/null || true
-   rm -f ~/.config/systemd/user/oxideswarm-worker.service && systemctl --user daemon-reload
+   systemctl --user disable --now oxideswarm-usb-worker.service oxideswarm-worker.service 2>/dev/null || true
+   rm -f ~/.config/systemd/user/oxideswarm-usb-worker.service ~/.config/systemd/user/oxideswarm-worker.service && systemctl --user daemon-reload
    ```
 2. Delete binaries, cache, and state:
    ```bash
