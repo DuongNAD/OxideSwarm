@@ -13,6 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 - Self-update staged binary `--version` smoke check (`crates/cli/src/update/extract.rs`, `crates/cli/src/etxtbsy_retry.rs`, `crates/cli/src/cargo_build_once.rs`, `TEST-120`): moved `run_output_retry_etxtbsy` and its exponential backoff policy (`5` retries, `10–160 ms`) into shared pure-`std` `crates/cli/src/etxtbsy_retry.rs` (reused by `CARGO_BUILD_ONCE_HELPER_RS` via `include_str!` with zero copy) and applied it to `smoke_check_binary` (via `spawn_tokio`) so transient Linux `ETXTBSY` (`os error 26`) races under parallel test forks no longer flake `update_e2e`.
 - CLI Windows updater path & restart hardening (`crates/cli/src/update/apply_windows.rs`, `BUG-81`): hardened restart command arguments and Windows reparse-point checks during binary replacement.
+- **Core auth key file hardening (BUG-89):** Enforce link, size, zeroizing, and atomic temp guards on `cluster.secret` and `node.key` files.
 
 ## [0.4.11] - 2026-12-15
 
