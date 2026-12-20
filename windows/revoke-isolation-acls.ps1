@@ -12,10 +12,12 @@
     `DeriveCapabilitySidsFromName` in `kernelbase.dll`).
 
     Stop the worker before running this script. Running this script removes the
-    `oxideswarm.toolchain` SID (both allow and deny ACEs) from every path listed in the manifest,
-    restores the original DACL SDDL on `sandbox_base`, and deletes leftover `oxideswarm.task.*`
-    AppContainer profiles so that turning off isolation or uninstalling OxideSwarm leaves zero
-    permanent ACL changes behind.
+    `oxideswarm.toolchain` SID (both allow and deny ACEs, including explicit ACEs on
+    non-reparse protected descendants) from every path listed in the manifest,
+    restores the original DACL SDDL on `sandbox_base`, deletes leftover `oxideswarm.task.*`
+    AppContainer profiles (with retry backoff) and stale worker lock files, and clears
+    the manifest (or deletes it with `-RemoveManifest`) so that turning off isolation or
+    uninstalling OxideSwarm leaves zero permanent ACL changes behind.
 
     Supports both Windows PowerShell 5.1 (`powershell.exe`, invoked by the `.cmd` launchers) and
     PowerShell 7+ (`pwsh`).
@@ -73,6 +75,40 @@ public static class OxideSwarmIsolationNative {
 
     [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool ConvertSidToStringSidW(IntPtr Sid, out IntPtr StringSid);
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool ConvertStringSidToSidW(string StringSid, out IntPtr Sid);
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+    private static extern uint GetNamedSecurityInfoW(
+        string pObjectName,
+        int ObjectType,
+        uint SecurityInfo,
+        out IntPtr ppsidOwner,
+        out IntPtr ppsidGroup,
+        out IntPtr ppDacl,
+        out IntPtr ppSacl,
+        out IntPtr ppSecurityDescriptor);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ACL_SIZE_INFORMATION {
+        public uint AceCount;
+        public uint AclBytesInUse;
+        public uint AclBytesFree;
+    }
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool GetAclInformation(
+        IntPtr pAcl,
+        ref ACL_SIZE_INFORMATION pAclInformation,
+        uint nAclInformationLength,
+        int dwAclInformationClass);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool GetAce(IntPtr pAcl, uint dwAceIndex, out IntPtr pAce);
+
+    [DllImport("advapi32.dll")]
+    private static extern bool EqualSid(IntPtr pSid1, IntPtr pSid2);
 
     [DllImport("kernel32.dll")]
     private static extern IntPtr LocalFree(IntPtr hMem);
@@ -140,6 +176,112 @@ public static class OxideSwarmIsolationNative {
         }
     }
 
+    // Truncates the ACL grant manifest to 0 bytes under a blocking exclusive LockFileEx lock
+    // (LOCKFILE_EXCLUSIVE_LOCK = 2), matching append_manifest_line_if_absent's File::lock().
+    // Returns false if the file does not exist.
+    public static bool TruncateManifestExclusiveLocked(string path) {
+        System.IO.FileStream fs;
+        try {
+            fs = new System.IO.FileStream(
+                path,
+                System.IO.FileMode.Open,
+                System.IO.FileAccess.ReadWrite,
+                System.IO.FileShare.ReadWrite | System.IO.FileShare.Delete);
+        } catch (System.IO.FileNotFoundException) {
+            return false;
+        } catch (System.IO.DirectoryNotFoundException) {
+            return false;
+        }
+        using (fs) {
+            OVERLAPPED ov = new OVERLAPPED();
+            if (!LockFileEx(fs.SafeFileHandle, 2u, 0, 0xFFFFFFFFu, 0xFFFFFFFFu, ref ov)) {
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            }
+            try {
+                fs.SetLength(0);
+                fs.Flush(true);
+                return true;
+            } finally {
+                UnlockFileEx(fs.SafeFileHandle, 0, 0xFFFFFFFFu, 0xFFFFFFFFu, ref ov);
+            }
+        }
+    }
+
+    private static bool HasExplicitSidAce(string path, IntPtr targetSid) {
+        IntPtr owner, group, dacl, sacl, sd;
+        uint rc = GetNamedSecurityInfoW(path, 1, 4u, out owner, out group, out dacl, out sacl, out sd);
+        if (rc != 0) {
+            if (sd != IntPtr.Zero) LocalFree(sd);
+            return false;
+        }
+        try {
+            if (dacl == IntPtr.Zero) return false;
+            ACL_SIZE_INFORMATION aclInfo = new ACL_SIZE_INFORMATION();
+            if (!GetAclInformation(dacl, ref aclInfo, (uint)Marshal.SizeOf(typeof(ACL_SIZE_INFORMATION)), 2)) {
+                return false;
+            }
+            for (uint i = 0; i < aclInfo.AceCount; i++) {
+                IntPtr acePtr;
+                if (!GetAce(dacl, i, out acePtr) || acePtr == IntPtr.Zero) continue;
+                byte aceType = Marshal.ReadByte(acePtr, 0);
+                byte aceFlags = Marshal.ReadByte(acePtr, 1);
+                if ((aceType == 0 || aceType == 1) && (aceFlags & 0x10) == 0) {
+                    IntPtr aceSid = IntPtr.Add(acePtr, 8);
+                    if (EqualSid(aceSid, targetSid)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        } finally {
+            if (sd != IntPtr.Zero) LocalFree(sd);
+        }
+    }
+
+    // Walks non-reparse descendants of rootDir (never traversing junctions or symlinks) and
+    // returns every descendant that carries an explicit (non-inherited) allow or deny ACE for
+    // sidString.
+    public static string[] FindNonReparseDescendantsWithExplicitSid(string rootDir, string sidString) {
+        IntPtr targetSid;
+        if (!ConvertStringSidToSidW(sidString, out targetSid) || targetSid == IntPtr.Zero) {
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        }
+        try {
+            var matches = new System.Collections.Generic.List<string>();
+            var stack = new System.Collections.Generic.Stack<string>();
+            stack.Push(rootDir);
+            while (stack.Count > 0) {
+                string dir = stack.Pop();
+                string[] entries;
+                try {
+                    entries = System.IO.Directory.GetFileSystemEntries(dir);
+                } catch {
+                    continue;
+                }
+                foreach (string entry in entries) {
+                    System.IO.FileAttributes attrs;
+                    try {
+                        attrs = System.IO.File.GetAttributes(entry);
+                    } catch {
+                        continue;
+                    }
+                    if ((attrs & System.IO.FileAttributes.ReparsePoint) != 0) {
+                        continue;
+                    }
+                    if (HasExplicitSidAce(entry, targetSid)) {
+                        matches.Add(entry);
+                    }
+                    if ((attrs & System.IO.FileAttributes.Directory) != 0) {
+                        stack.Push(entry);
+                    }
+                }
+            }
+            return matches.ToArray();
+        } finally {
+            LocalFree(targetSid);
+        }
+    }
+
     public static string GetToolchainCapabilitySid() {
         IntPtr groupSids = IntPtr.Zero;
         uint groupCount = 0;
@@ -202,7 +344,44 @@ if ([string]::IsNullOrWhiteSpace($ManifestPath)) {
     }
 }
 
+function Test-PathHasReparseComponent([string]$CandidatePath) {
+    if ([string]::IsNullOrWhiteSpace($CandidatePath)) { return $false }
+    try {
+        $cur = [IO.Path]::GetFullPath($CandidatePath).TrimEnd('\', '/')
+    } catch {
+        return $false
+    }
+    while ($cur) {
+        if (Test-Path -LiteralPath $cur) {
+            try {
+                $it = Get-Item -LiteralPath $cur -Force -ErrorAction Stop
+                if (($it.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    return $true
+                }
+            } catch {
+                return $true
+            }
+        }
+        $parent = Split-Path -Parent $cur
+        if (-not $parent -or $parent -eq $cur) { break }
+        $cur = $parent.TrimEnd('\', '/')
+        if ($cur -match '^[A-Za-z]:$') { break }
+    }
+    return $false
+}
+
 Write-Host "ManifestPath: $ManifestPath"
+if (Test-PathHasReparseComponent $ManifestPath) {
+    Write-Warning "Refusing reparse point manifest path: $ManifestPath"
+    exit 1
+}
+if (Test-Path -LiteralPath $ManifestPath) {
+    $mItem = Get-Item -LiteralPath $ManifestPath -Force
+    if ($mItem.PSIsContainer) {
+        Write-Warning "Refusing directory manifest path: $ManifestPath"
+        exit 1
+    }
+}
 
 $targetPaths = New-Object System.Collections.Generic.List[string]
 $sddlRestores = New-Object System.Collections.Generic.List[pscustomobject]
@@ -250,20 +429,49 @@ try {
 if (-not $cimQueryFailed -and -not [string]::IsNullOrWhiteSpace($env:OXIDESWARM_REVOKE_WORKER_SCOPE_ROOT)) {
     $scopePrefix = [IO.Path]::GetFullPath($env:OXIDESWARM_REVOKE_WORKER_SCOPE_ROOT).TrimEnd('\', '/') + '\'
     $runningWorkers = @($runningWorkers | Where-Object {
-        (-not [string]::IsNullOrWhiteSpace($_.ExecutablePath) -and [IO.Path]::GetFullPath($_.ExecutablePath).StartsWith($scopePrefix, [StringComparison]::OrdinalIgnoreCase)) -or
-        (-not [string]::IsNullOrWhiteSpace($_.CommandLine) -and $_.CommandLine.IndexOf($scopePrefix, [StringComparison]::OrdinalIgnoreCase) -ge 0)
+        $exeMatches = $false
+        if (-not [string]::IsNullOrWhiteSpace($_.ExecutablePath)) {
+            try {
+                $exeMatches = [IO.Path]::GetFullPath($_.ExecutablePath).StartsWith($scopePrefix, [StringComparison]::OrdinalIgnoreCase)
+            } catch {
+                $exeMatches = $false
+            }
+        }
+        $exeMatches -or (-not [string]::IsNullOrWhiteSpace($_.CommandLine) -and $_.CommandLine.IndexOf($scopePrefix, [StringComparison]::OrdinalIgnoreCase) -ge 0)
     })
 }
 $lockHeld = $false
-if (-not [string]::IsNullOrWhiteSpace($env:TEMP) -and (Test-Path -LiteralPath $env:TEMP)) {
-    foreach ($lf in Get-ChildItem -LiteralPath $env:TEMP -Filter "oxideswarm.task.*.lock" -File -Force -ErrorAction SilentlyContinue) {
+$staleLockFiles = New-Object System.Collections.Generic.List[string]
+$seenTempDirs = New-Object System.Collections.Generic.HashSet[string]([StringComparer]::OrdinalIgnoreCase)
+foreach ($rawTempDir in @($env:TMP, $env:TEMP)) {
+    if ([string]::IsNullOrWhiteSpace($rawTempDir) -or -not (Test-Path -LiteralPath $rawTempDir)) {
+        continue
+    }
+    $tempItem = Get-Item -LiteralPath $rawTempDir -Force -ErrorAction SilentlyContinue
+    if ($null -eq $tempItem -or -not $tempItem.PSIsContainer -or (($tempItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+        continue
+    }
+    $normTempDir = [IO.Path]::GetFullPath($rawTempDir).TrimEnd('\', '/')
+    if (-not $seenTempDirs.Add($normTempDir)) {
+        continue
+    }
+    foreach ($lf in Get-ChildItem -LiteralPath $rawTempDir -Filter "oxideswarm.task.*.lock" -File -Force -ErrorAction SilentlyContinue) {
+        if (($lf.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            continue
+        }
         try {
             $fs = [System.IO.File]::Open($lf.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
             $fs.Close()
+            if (-not $staleLockFiles.Contains($lf.FullName)) {
+                $staleLockFiles.Add($lf.FullName)
+            }
         } catch {
             $lockHeld = $true
             break
         }
+    }
+    if ($lockHeld) {
+        break
     }
 }
 
@@ -326,24 +534,55 @@ foreach ($restore in $sddlRestores) {
 }
 
 foreach ($target in $targetPaths) {
-    if (-not (Test-Path -LiteralPath $target)) {
-        Write-Host "Skipping missing path: $target"
+    if ($target -match '[*?]') {
+        Write-Warning "Refusing wildcard or invalid path for icacls: $target"
         continue
     }
-    $item = Get-Item -LiteralPath $target -Force
-    if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-        Write-Host "Skipping reparse point: $target"
+    $targetFull = $null
+    try {
+        $targetFull = [IO.Path]::GetFullPath($target)
+    } catch {
+        Write-Warning "Refusing wildcard or invalid path for icacls: $target"
+        continue
+    }
+    if (-not (Test-Path -LiteralPath $targetFull)) {
+        Write-Host "Skipping missing path: $targetFull"
+        continue
+    }
+    $item = Get-Item -LiteralPath $targetFull -Force
+    if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0 -or (Test-PathHasReparseComponent $targetFull)) {
+        Write-Host "Skipping reparse point: $targetFull"
         continue
     }
     if ($DryRun) {
-        Write-Host "[DryRun] icacls `"$target`" /remove `"*$toolchainSid`" /c /q"
+        Write-Host "[DryRun] icacls `"$targetFull`" /remove `"*$toolchainSid`" /c /q"
     } else {
-        Write-Host "Revoking *$toolchainSid on: $target"
+        Write-Host "Revoking *$toolchainSid on: $targetFull"
         $global:LASTEXITCODE = 0
-        & icacls.exe $target /remove "*$toolchainSid" /c /q | Out-Null
+        & icacls.exe $targetFull /remove "*$toolchainSid" /c /q | Out-Null
         if ($LASTEXITCODE -ne 0) {
-            Write-Warning "icacls /remove exited with code $LASTEXITCODE on: $target"
+            Write-Warning "icacls /remove exited with code $LASTEXITCODE on: $targetFull"
             $failures++
+        }
+    }
+    if ($item.PSIsContainer) {
+        $explicitDescendants = [OxideSwarmIsolationNative]::FindNonReparseDescendantsWithExplicitSid($targetFull, $toolchainSid)
+        foreach ($child in $explicitDescendants) {
+            $childItem = Get-Item -LiteralPath $child -Force -ErrorAction SilentlyContinue
+            if ($null -eq $childItem -or (($childItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+                continue
+            }
+            if ($DryRun) {
+                Write-Host "[DryRun] icacls `"$child`" /remove `"*$toolchainSid`" /c /q"
+            } else {
+                Write-Host "Revoking explicit descendant *$toolchainSid on: $child"
+                $global:LASTEXITCODE = 0
+                & icacls.exe $child /remove "*$toolchainSid" /c /q | Out-Null
+                if ($LASTEXITCODE -ne 0) {
+                    Write-Warning "icacls /remove exited with code $LASTEXITCODE on: $child"
+                    $failures++
+                }
+            }
         }
     }
 }
@@ -351,13 +590,25 @@ foreach ($target in $targetPaths) {
 $packagesDir = Join-Path $env:LOCALAPPDATA "Packages"
 if (Test-Path -LiteralPath $packagesDir) {
     Get-ChildItem -LiteralPath $packagesDir -Directory -Force -ErrorAction SilentlyContinue | ForEach-Object {
+        if (($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            return
+        }
         $prefix = ($_.Name -split '_')[0]
         if ($prefix.StartsWith("oxideswarm.task.")) {
             if ($DryRun) {
                 Write-Host "[DryRun] DeleteAppContainerProfile($prefix)"
             } else {
                 $hr = [OxideSwarmIsolationNative]::DeleteAppContainerProfile($prefix)
-                Write-Host "Deleted leftover AppContainer profile $prefix (HRESULT 0x$($hr.ToString('x8')))"
+                for ($attempt = 0; $attempt -lt 50 -and $hr -ne 0 -and $hr -ne -2147024894 -and (Test-Path -LiteralPath $_.FullName); $attempt++) {
+                    Start-Sleep -Milliseconds 50
+                    $hr = [OxideSwarmIsolationNative]::DeleteAppContainerProfile($prefix)
+                }
+                if ($hr -eq 0 -or $hr -eq -2147024894 -or -not (Test-Path -LiteralPath $_.FullName)) {
+                    Write-Host "Deleted leftover AppContainer profile $prefix (HRESULT 0x$($hr.ToString('x8')))"
+                } else {
+                    Write-Warning "Failed to delete leftover AppContainer profile $prefix (HRESULT 0x$($hr.ToString('x8')))"
+                    $failures++
+                }
             }
         }
     }
@@ -368,8 +619,26 @@ if ($failures -gt 0) {
     exit 1
 }
 
+if (-not $DryRun) {
+    foreach ($lockPath in $staleLockFiles) {
+        $lockItem = Get-Item -LiteralPath $lockPath -Force -ErrorAction SilentlyContinue
+        if ($null -ne $lockItem -and -not $lockItem.PSIsContainer -and (($lockItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0)) {
+            Remove-Item -LiteralPath $lockPath -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 if ($RemoveManifest -and -not $DryRun -and (Test-Path -LiteralPath $ManifestPath)) {
     Remove-Item -LiteralPath $ManifestPath -Force
     Write-Host "Removed manifest: $ManifestPath"
+} elseif (-not $DryRun -and $null -ne $manifestLines) {
+    try {
+        if ([OxideSwarmIsolationNative]::TruncateManifestExclusiveLocked($ManifestPath)) {
+            Write-Host "Cleared manifest: $ManifestPath"
+        }
+    } catch {
+        Write-Warning "Failed to clear manifest $($ManifestPath): $($_.Exception.Message)"
+        exit 1
+    }
 }
 exit 0
