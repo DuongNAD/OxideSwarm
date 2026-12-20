@@ -33,6 +33,7 @@ use crate::runner::EXIT_CODE_GENERAL_ERROR;
 use super::tasks::BufferedTaskResult;
 use super::{
     current_evacuation_reason, AbortOnDrop, WorkerClient, MOBILE_TELEMETRY_CHECK_INTERVAL,
+    TASK_DRAIN_TIMEOUT,
 };
 
 /// How long a closing session lets its writers flush the farewell message.
@@ -2027,17 +2028,12 @@ impl WorkerClient {
                         let evac_reason = current_evacuation_reason();
                         if evac_reason.is_none() {
                             let drained = self
-                                .drain_active_tasks_for_shutdown(Duration::from_secs(2))
+                                .drain_active_tasks_for_shutdown(TASK_DRAIN_TIMEOUT)
                                 .await;
                             if drained > 0 {
-                                let flush_deadline =
-                                    tokio::time::Instant::now() + Duration::from_millis(500);
-                                while session.data_tx.capacity() < session.data_tx.max_capacity()
-                                    && !session.data_tx.is_closed()
-                                    && tokio::time::Instant::now() < flush_deadline
-                                {
-                                    tokio::time::sleep(Duration::from_millis(5)).await;
-                                }
+                                session
+                                    .flush_data_queue_briefly(Duration::from_secs(2))
+                                    .await;
                             }
                         }
                         let reason = evac_reason

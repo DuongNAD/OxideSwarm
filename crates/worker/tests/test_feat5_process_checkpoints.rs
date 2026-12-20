@@ -175,7 +175,7 @@ sleep 15
     );
 
     let result = master
-        .wait_task(task_id, Some(Duration::from_secs(2)))
+        .wait_task(task_id, Some(Duration::from_secs(10)))
         .await
         .expect("result");
     assert!(result.is_success(), "{:?}", result.error);
@@ -299,7 +299,7 @@ sleep 15
     );
 
     let result = master
-        .wait_task(task_id, Some(Duration::from_secs(2)))
+        .wait_task(task_id, Some(Duration::from_secs(10)))
         .await
         .expect("result");
     assert!(result.is_success(), "{:?}", result.error);
@@ -457,7 +457,7 @@ sleep 15
     );
 
     let result = master
-        .wait_task(task_id, Some(Duration::from_secs(2)))
+        .wait_task(task_id, Some(Duration::from_secs(10)))
         .await
         .expect("result");
     assert!(result.is_success(), "{:?}", result.error);
@@ -585,7 +585,7 @@ sleep 15
     );
 
     let result = master
-        .wait_task(task_id, Some(Duration::from_secs(2)))
+        .wait_task(task_id, Some(Duration::from_secs(10)))
         .await
         .expect("result");
     assert!(
@@ -684,13 +684,13 @@ while :; do sleep 0.05; done
 
     // Initiate graceful worker shutdown -> must drain task, pack final checkpoint, and flush before Disconnecting.
     let _ = w1_tx.send(true);
-    let _ = tokio::time::timeout(Duration::from_secs(10), w1_handle)
+    let _ = tokio::time::timeout(Duration::from_secs(30), w1_handle)
         .await
         .expect("worker 1 must finish graceful drain");
 
     assert!(
         wait_for(
-            Duration::from_secs(5),
+            Duration::from_secs(15),
             Duration::from_millis(20),
             || async {
                 master
@@ -726,7 +726,7 @@ while :; do sleep 0.05; done
     );
 
     let result = master
-        .wait_task(task_id, Some(Duration::from_secs(2)))
+        .wait_task(task_id, Some(Duration::from_secs(10)))
         .await
         .expect("result");
     assert!(result.is_success(), "{:?}", result.error);

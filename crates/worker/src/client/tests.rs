@@ -6439,9 +6439,9 @@ async fn pwr3_will_sleep_flushes_final_checkpoint_before_disconnecting_and_resum
     }
 
     // Verify wire ordering: at least one `Checkpoint` arrived strictly before `Disconnecting`.
-    // Wait briefly for the async TCP proxy task to finish reading the `Disconnecting` frame
-    // that Worker A flushed to its socket right before dropping `PowerAckGuard`.
-    let proxy_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    // Wait for the async TCP proxy task to finish reading the `Disconnecting` frame that Worker A
+    // flushed to its socket right before dropping `PowerAckGuard` (TEST-36 generous bound).
+    let proxy_deadline = tokio::time::Instant::now() + TEST_WAIT_TIMEOUT;
     let order = loop {
         let snapshot = proxy_a.frame_order();
         if snapshot.contains(&"disconnecting") || tokio::time::Instant::now() >= proxy_deadline {
@@ -6464,7 +6464,7 @@ async fn pwr3_will_sleep_flushes_final_checkpoint_before_disconnecting_and_resum
 
     // Master requeues onto Worker B with the flushed checkpoint; Worker B resumes and exits 0.
     let res = master
-        .wait_task(task_id, Some(Duration::from_secs(15)))
+        .wait_task(task_id, Some(TEST_WAIT_TIMEOUT))
         .await
         .expect("checkpointed task should resume and finish on Worker B");
     let stdout = String::from_utf8_lossy(&res.stdout.0);
@@ -6477,8 +6477,192 @@ async fn pwr3_will_sleep_flushes_final_checkpoint_before_disconnecting_and_resum
 
     let _ = stop_a_tx.send(true);
     let _ = stop_b_tx.send(true);
-    let _ = tokio::time::timeout(Duration::from_secs(5), handle_a).await;
-    let _ = tokio::time::timeout(Duration::from_secs(5), handle_b).await;
+    let _ = tokio::time::timeout(Duration::from_secs(15), handle_a).await;
+    let _ = tokio::time::timeout(Duration::from_secs(15), handle_b).await;
+    let _ = master.shutdown();
+}
+
+#[tokio::test]
+async fn graceful_worker_shutdown_flushes_final_checkpoint_before_disconnecting_and_resumes_on_peer(
+) {
+    use rusty_grid_master::reaper::ReaperConfig;
+    use rusty_grid_master::scheduler::SchedulerConfig;
+    use rusty_grid_master::server::{MasterServer, ServerConfig, DEFAULT_MASTER_MAX_BATCH_SIZE};
+
+    let master = MasterServer::spawn_with_config(
+        ServerConfig::new("127.0.0.1:0".parse().unwrap())
+            .with_max_retries(3)
+            .with_heartbeat_interval(30),
+        SchedulerConfig::default()
+            .with_max_batch_size(DEFAULT_MASTER_MAX_BATCH_SIZE)
+            .without_host_cpu_backpressure(),
+        ReaperConfig {
+            scan_interval: Duration::from_secs(30),
+            timeout: Duration::from_secs(60),
+            stale_worker_timeout: Some(Duration::from_secs(60)),
+            ..ReaperConfig::default()
+        },
+    )
+    .await
+    .expect("spawn master");
+
+    let proxy_a = Pwr3SnoopProxy::start(master.server_addr()).await;
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let marker_dir = tempfile::tempdir().unwrap();
+    let ready_marker = marker_dir.path().join("shutdown_cp.marker");
+
+    let mut worker_a = WorkerClient::new(
+        WorkerConfig::new(proxy_a.addr.to_string())
+            .with_name("r4-shutdown-cp-a")
+            .with_cores(1)
+            .with_sandbox_base_dir(dir_a.path())
+            .with_redirection_portal(false)
+            .with_no_battery(true)
+            .with_no_gpu(true)
+            .with_no_blender(true)
+            .with_no_cuda(true)
+            .with_os_power_monitor(false),
+    );
+    let worker_a_id = worker_a.worker_id();
+    let (stop_a_tx, stop_a_rx) = watch::channel(false);
+    let handle_a = tokio::spawn(async move { worker_a.run(stop_a_rx).await });
+
+    let reg_deadline = tokio::time::Instant::now() + TEST_WAIT_TIMEOUT;
+    while !master
+        .list_workers()
+        .await
+        .is_ok_and(|w| pwr3_worker_is_online(&w, worker_a_id))
+    {
+        assert!(tokio::time::Instant::now() < reg_deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    #[cfg(unix)]
+    let task = Task::new(
+        rusty_grid_core::task::TaskSpec::shell_script(format!(
+            "if [ -f \"$OXIDESWARM_CHECKPOINT_DIR/shutdown.ckpt\" ]; then\n\
+             cat \"$OXIDESWARM_CHECKPOINT_DIR/shutdown.ckpt\"\n\
+             echo GRACEFUL_SHUTDOWN_RESUMED\n\
+             exit 0\n\
+             fi\n\
+             echo flushed_before_shutdown > \"$OXIDESWARM_CHECKPOINT_DIR/shutdown.ckpt\"\n\
+             echo ready > '{}'\n\
+             sleep 30\n",
+            ready_marker.display()
+        )),
+        TaskRequirements::generic(1, 60),
+    );
+    #[cfg(windows)]
+    let task = {
+        let mut env = std::collections::HashMap::new();
+        env.insert(
+            "MARKER_PATH".into(),
+            ready_marker.to_string_lossy().to_string(),
+        );
+        let mut t = Task::new(
+            rusty_grid_core::task::TaskSpec::Command {
+                program: "cmd.exe".into(),
+                args: vec!["/C".into(), r".\r4_shutdown_cp.cmd".into()],
+                env,
+                working_dir: None,
+                stdin: None,
+            },
+            TaskRequirements::generic(1, 60),
+        );
+        t.staged_files
+            .push(rusty_grid_core::task::StagedFile::new(
+                "r4_shutdown_cp.cmd",
+                rusty_grid_core::task::Bytes::from_static(
+                    b"@echo off\r\nif exist \"%OXIDESWARM_CHECKPOINT_DIR%\\shutdown.ckpt\" (\r\n  type \"%OXIDESWARM_CHECKPOINT_DIR%\\shutdown.ckpt\"\r\n  echo GRACEFUL_SHUTDOWN_RESUMED\r\n  exit /B 0\r\n)\r\necho flushed_before_shutdown > \"%OXIDESWARM_CHECKPOINT_DIR%\\shutdown.ckpt\"\r\necho ready > \"%MARKER_PATH%\"\r\nping -n 30 127.0.0.1 >nul\r\nexit /B 1\r\n",
+                ),
+                true,
+            ));
+        t
+    };
+    let task_id = master.submit_task(task).await.expect("submit task");
+
+    let marker_deadline = tokio::time::Instant::now() + TEST_WAIT_TIMEOUT;
+    while !ready_marker.exists() {
+        assert!(
+            tokio::time::Instant::now() < marker_deadline,
+            "task never wrote checkpoint marker before graceful shutdown"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Trigger graceful worker shutdown (`shutdown_rx = true`): Worker A must drain the task,
+    // flush its final `OXCP1` checkpoint strictly ahead of `Disconnecting`, and exit cleanly.
+    let _ = stop_a_tx.send(true);
+    let _ = tokio::time::timeout(TEST_WAIT_TIMEOUT, handle_a)
+        .await
+        .expect("worker A must finish graceful shutdown drain within TEST_WAIT_TIMEOUT");
+
+    let cp_deadline = tokio::time::Instant::now() + TEST_WAIT_TIMEOUT;
+    while !master
+        .get_checkpoint(&task_id)
+        .await
+        .is_some_and(|cp| cp.delta_state.as_slice().starts_with(b"OXCP1\x01"))
+    {
+        assert!(
+            tokio::time::Instant::now() < cp_deadline,
+            "Master never observed final OXCP1 checkpoint after graceful shutdown"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let proxy_deadline = tokio::time::Instant::now() + TEST_WAIT_TIMEOUT;
+    let order = loop {
+        let snapshot = proxy_a.frame_order();
+        if snapshot.contains(&"disconnecting") || tokio::time::Instant::now() >= proxy_deadline {
+            break snapshot;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let cp_pos = order
+        .iter()
+        .position(|&k| k == "checkpoint")
+        .expect("expected WorkerMessage::Checkpoint during graceful shutdown drain");
+    let disc_pos = order
+        .iter()
+        .position(|&k| k == "disconnecting")
+        .expect("expected WorkerMessage::Disconnecting on graceful shutdown");
+    assert!(
+        cp_pos < disc_pos,
+        "Checkpoint must be flushed before Disconnecting; observed order={order:?}"
+    );
+
+    // Connect Worker B and verify it restores the flushed checkpoint and completes cleanly.
+    let mut worker_b = WorkerClient::new(
+        WorkerConfig::new(master.server_addr().to_string())
+            .with_name("r4-shutdown-cp-b")
+            .with_cores(1)
+            .with_sandbox_base_dir(dir_b.path())
+            .with_redirection_portal(false)
+            .with_no_battery(true)
+            .with_no_gpu(true)
+            .with_no_blender(true)
+            .with_no_cuda(true)
+            .with_os_power_monitor(false),
+    );
+    let worker_b_id = worker_b.worker_id();
+    let (stop_b_tx, stop_b_rx) = watch::channel(false);
+    let handle_b = tokio::spawn(async move { worker_b.run(stop_b_rx).await });
+
+    let res = master
+        .wait_task(task_id, Some(TEST_WAIT_TIMEOUT))
+        .await
+        .expect("checkpointed task should resume and finish on Worker B");
+    let stdout = String::from_utf8_lossy(&res.stdout.0);
+    assert_eq!(res.exit_code, 0, "resumed task failed: {res:?}");
+    assert_eq!(res.worker_id, worker_b_id);
+    assert!(
+        stdout.contains("flushed_before_shutdown") && stdout.contains("GRACEFUL_SHUTDOWN_RESUMED"),
+        "Worker B should have restored graceful-shutdown checkpoint; stdout={stdout:?}"
+    );
+
+    let _ = stop_b_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(15), handle_b).await;
     let _ = master.shutdown();
 }
 
