@@ -33,8 +33,26 @@ impl MultiChartBoxUnwrapper {
         if should_stop() {
             return Err("Cancelled".to_string());
         }
+        if atlas_size == 0 {
+            return Err("UV unwrap atlas_size must be non-zero".to_string());
+        }
         if mesh.positions.is_empty() || mesh.indices.is_empty() {
             return Ok(mesh.clone());
+        }
+        for (idx, p) in mesh.positions.iter().enumerate() {
+            if !(p[0].is_finite() && p[1].is_finite() && p[2].is_finite()) {
+                return Err(format!(
+                    "Cannot unwrap mesh with non-finite vertex position at index {idx}"
+                ));
+            }
+        }
+        let pos_count = mesh.positions.len();
+        for &idx in &mesh.indices {
+            if (idx as usize) >= pos_count {
+                return Err(format!(
+                    "Mesh vertex index {idx} out of range (positions={pos_count})"
+                ));
+            }
         }
 
         let num_faces = mesh.indices.len() / 3;
@@ -195,5 +213,47 @@ fn project_2d(p: [f32; 3], chart: usize) -> (f32, f32) {
         3 => (p[0], p[2]),  // -Y
         4 => (p[0], p[1]),  // +Z
         _ => (-p[0], p[1]), // -Z
+    }
+}
+
+#[cfg(test)]
+mod uv_hardening_tests {
+    use super::*;
+
+    fn unit_triangle() -> RawMesh {
+        RawMesh::new(
+            vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            vec![0, 1, 2],
+        )
+    }
+
+    #[test]
+    fn rejects_zero_atlas_size() {
+        let mesh = unit_triangle();
+        let err = MultiChartBoxUnwrapper
+            .unwrap_cancellable(&mesh, 4, 0, &|| false)
+            .expect_err("zero atlas_size must return Err");
+        assert!(err.contains("atlas_size"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn rejects_out_of_range_indices_and_non_finite_positions() {
+        let bad_idx = RawMesh::new(
+            vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            vec![0, 1, 99],
+        );
+        let err = MultiChartBoxUnwrapper
+            .unwrap_cancellable(&bad_idx, 4, 512, &|| false)
+            .expect_err("oob index must return Err instead of panicking");
+        assert!(err.contains("out of range"), "unexpected err: {err}");
+
+        let nan_mesh = RawMesh::new(
+            vec![[f32::NAN, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            vec![0, 1, 2],
+        );
+        let err = MultiChartBoxUnwrapper
+            .unwrap_cancellable(&nan_mesh, 4, 512, &|| false)
+            .expect_err("NaN position must return Err");
+        assert!(err.contains("non-finite"), "unexpected err: {err}");
     }
 }

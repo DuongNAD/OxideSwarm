@@ -38,6 +38,11 @@ pub fn extract_isosurface_cancellable(
     if should_stop() {
         return Err("Cancelled".to_string());
     }
+    if resolution == 0 || resolution > 256 {
+        return Err(format!(
+            "Invalid Marching Cubes grid resolution {resolution}: must be between 1 and 256"
+        ));
+    }
     let (min_b, max_b) = preset.bounds();
 
     let nx = resolution;
@@ -221,4 +226,20 @@ pub fn extract_isosurface_cancellable(
         indices,
         colors: None,
     })
+}
+
+#[cfg(test)]
+mod marching_cubes_hardening_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_zero_and_excessive_resolution() {
+        let err = extract_isosurface(&SdfPreset::TestOrb, 0)
+            .expect_err("zero resolution must be rejected cleanly");
+        assert!(err.contains("resolution"), "unexpected err: {err}");
+
+        let err = extract_isosurface(&SdfPreset::TestOrb, usize::MAX)
+            .expect_err("excessive resolution must be rejected without overflow");
+        assert!(err.contains("resolution"), "unexpected err: {err}");
+    }
 }

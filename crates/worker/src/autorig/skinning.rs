@@ -57,6 +57,31 @@ pub fn compute_skin_weights_cancellable(
     if bones.is_empty() {
         return Err("Cannot compute skin weights without bones".to_string());
     }
+    if !config.gaussian_sigma.is_finite() || config.gaussian_sigma <= 0.0 {
+        return Err(format!(
+            "Invalid SkinningConfig gaussian_sigma ({}): must be finite and > 0",
+            config.gaussian_sigma
+        ));
+    }
+    if !config.sagittal_transition_width.is_finite() || config.sagittal_transition_width < 0.0 {
+        return Err(format!(
+            "Invalid SkinningConfig sagittal_transition_width ({}): must be finite and >= 0",
+            config.sagittal_transition_width
+        ));
+    }
+    if !config.geodesic_gap_ratio.is_finite() || config.geodesic_gap_ratio < 0.0 {
+        return Err(format!(
+            "Invalid SkinningConfig geodesic_gap_ratio ({}): must be finite and >= 0",
+            config.geodesic_gap_ratio
+        ));
+    }
+    for (idx, p) in mesh.positions.iter().enumerate() {
+        if !(p[0].is_finite() && p[1].is_finite() && p[2].is_finite()) {
+            return Err(format!(
+                "Cannot compute skin weights for non-finite vertex position at index {idx}"
+            ));
+        }
+    }
 
     let (min_bb, max_bb) = mesh.compute_aabb();
     let bbox_width = (max_bb[0] - min_bb[0]).max(1e-4);
@@ -227,6 +252,9 @@ pub fn compute_skin_weights_cancellable(
 
 #[inline(always)]
 fn smooth_sagittal_barrier(signed_dist: f32, half_width: f32) -> f32 {
+    if !half_width.is_finite() || half_width <= 0.0 {
+        return if signed_dist >= 0.0 { 1.0 } else { 0.0 };
+    }
     if signed_dist >= half_width {
         1.0
     } else if signed_dist <= -half_width {
@@ -359,4 +387,56 @@ fn dijkstra_shortest_paths_cancellable(
         }
     }
     Ok(dist)
+}
+
+#[cfg(test)]
+mod skinning_hardening_tests {
+    use super::*;
+
+    fn sample_mesh_and_bone() -> (RawMesh, Vec<BoneSegment>) {
+        let mesh = RawMesh::new(
+            vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            vec![0, 1, 2],
+        );
+        let bones = vec![BoneSegment {
+            joint_index: 0,
+            start: Vec3::ZERO,
+            end: Vec3::new(0.0, 1.0, 0.0),
+            radius: 0.2,
+            side: LimbSide::Axial,
+        }];
+        (mesh, bones)
+    }
+
+    #[test]
+    fn rejects_invalid_skinning_config_and_non_finite_positions() {
+        let (mesh, bones) = sample_mesh_and_bone();
+        let bad_sigma = SkinningConfig {
+            gaussian_sigma: 0.0,
+            ..SkinningConfig::default()
+        };
+        let err = compute_skin_weights(&mesh, &bones, &bad_sigma)
+            .expect_err("zero gaussian_sigma must fail");
+        assert!(err.contains("gaussian_sigma"), "unexpected err: {err}");
+
+        let bad_sag = SkinningConfig {
+            sagittal_transition_width: -0.1,
+            ..SkinningConfig::default()
+        };
+        let err = compute_skin_weights(&mesh, &bones, &bad_sag)
+            .expect_err("negative sagittal_transition_width must fail");
+        assert!(err.contains("sagittal"), "unexpected err: {err}");
+
+        let (mut nan_mesh, bones) = sample_mesh_and_bone();
+        nan_mesh.positions[1][0] = f32::INFINITY;
+        let err = compute_skin_weights(&nan_mesh, &bones, &SkinningConfig::default())
+            .expect_err("non-finite vertex position must fail");
+        assert!(err.contains("non-finite"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn smooth_sagittal_barrier_handles_zero_half_width_without_nan() {
+        assert_eq!(smooth_sagittal_barrier(0.0, 0.0), 1.0);
+        assert_eq!(smooth_sagittal_barrier(-0.01, 0.0), 0.0);
+    }
 }

@@ -27,6 +27,13 @@ pub fn extract_landmarks_cancellable(
                 .to_string(),
         );
     }
+    for (idx, p) in mesh.positions.iter().enumerate() {
+        if !(p[0].is_finite() && p[1].is_finite() && p[2].is_finite()) {
+            return Err(format!(
+                "Cannot extract landmarks from mesh with non-finite vertex position at index {idx}"
+            ));
+        }
+    }
 
     let n = mesh.positions.len() as f32;
     let inv_n = 1.0 / n;
@@ -213,7 +220,7 @@ pub fn extract_landmarks_cancellable(
         if idx % 4096 == 0 && should_stop() {
             return Err("Cancelled".to_string());
         }
-        let rel_y = (p[1] - min_pos[1]).clamp(0.0, height - 1e-4);
+        let rel_y = (p[1] - min_pos[1]).clamp(0.0, (height - 1e-4).max(0.0));
         let k = ((rel_y / delta_y) as usize).min(K - 1);
         slice_counts[k] += 1;
 
@@ -367,4 +374,28 @@ pub fn extract_landmarks_cancellable(
         wrist_r: to_world(center_x + wrist_x_offset, y_wrist, center_z),
         quadruped,
     })
+}
+
+#[cfg(test)]
+mod landmark_hardening_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_non_finite_positions() {
+        let mut positions = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [0.0, 1.0, 1.0],
+            [1.0, 1.0, 1.0],
+        ];
+        positions[3][1] = f32::NAN;
+        let mesh = RawMesh::new(positions, vec![0, 1, 2]);
+        let err = extract_landmarks(&mesh, RigPreset::Biped)
+            .expect_err("NaN vertex position must be rejected");
+        assert!(err.contains("non-finite"), "unexpected err: {err}");
+    }
 }

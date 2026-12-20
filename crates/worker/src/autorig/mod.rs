@@ -230,6 +230,15 @@ where
     .map(|outcome| outcome.glb_bytes)
 }
 
+/// Safe upper bound on AutoRig timeout horizon (`1` year) so huge durations (e.g. `Duration::MAX`)
+/// cannot overflow `tokio::time::Instant::add` or `tokio::time::sleep`.
+const MAX_AUTORIG_TIMEOUT: Duration = Duration::from_secs(365 * 24 * 3600);
+
+fn bounded_autorig_deadline(now: tokio::time::Instant, timeout: Duration) -> tokio::time::Instant {
+    let clamped = timeout.min(MAX_AUTORIG_TIMEOUT);
+    now.checked_add(clamped).unwrap_or(now)
+}
+
 /// Supervised asynchronous entry point with honest provider routing, timeout, PID, and cancellation.
 #[allow(clippy::too_many_arguments)]
 pub async fn auto_rig_mesh_async_supervised<F>(
@@ -260,7 +269,12 @@ where
     }
 
     let formatted_timeout_secs = timeout.as_secs().max(u64::from(!timeout.is_zero()));
-    let deadline = tokio::time::Instant::now() + timeout;
+    if timeout.is_zero() {
+        return Err(WorkerError::TimedOut(format!(
+            "Task timed out after {formatted_timeout_secs}s",
+        )));
+    }
+    let deadline = bounded_autorig_deadline(tokio::time::Instant::now(), timeout);
 
     if matches!(provider, AutoRigProvider::Blender | AutoRigProvider::Auto) {
         if let Some(blender_bin) =
@@ -391,5 +405,80 @@ where
                 Err(e) => Err(WorkerError::AutoRig(format!("Join error: {e}"))),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runner::{RunnerConfig, TaskRunner};
+    use crate::sandbox::SandboxConfig;
+    use rusty_grid_core::capabilities::WorkerCapabilities;
+    use rusty_grid_core::task::{Bytes, TaskId};
+    use uuid::Uuid;
+
+    fn test_runner_without_blender() -> TaskRunner {
+        let dir = std::env::temp_dir().join(format!("autorig_mod_test_{}", Uuid::new_v4()));
+        let mut cfg = RunnerConfig::new(SandboxConfig::new(dir));
+        cfg.blender_path = Some("nonexistent-blender-binary-ox".to_string());
+        TaskRunner::new(
+            Uuid::new_v4(),
+            WorkerCapabilities::new("test-autorig-worker", 4, 8192, false, false, None),
+            cfg,
+        )
+    }
+
+    #[tokio::test]
+    async fn auto_rig_mesh_async_supervised_handles_duration_max_without_instant_overflow_panic() {
+        let runner = test_runner_without_blender();
+        let spec = AutoRigSpec {
+            input_mesh: Bytes(tokio_util::bytes::Bytes::from_static(b"not-a-valid-mesh")),
+            rig_preset: "biped".to_string(),
+            embed_animations: Vec::new(),
+            preferred_provider: Some("builtin".to_string()),
+        };
+        let err = auto_rig_mesh_async_supervised(
+            &runner,
+            TaskId::new(),
+            &spec,
+            Duration::MAX,
+            None,
+            None,
+            Instant::now(),
+            |_, _, _| {},
+        )
+        .await
+        .expect_err("invalid mesh should return AutoRig error, not panic on Duration::MAX");
+        assert!(
+            matches!(err, WorkerError::AutoRig(_)),
+            "expected AutoRig parse error, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_rig_mesh_async_supervised_zero_timeout_fails_before_blender_probe() {
+        let runner = test_runner_without_blender();
+        let spec = AutoRigSpec {
+            input_mesh: Bytes(tokio_util::bytes::Bytes::from_static(b"v 0 0 0\n")),
+            rig_preset: "biped".to_string(),
+            embed_animations: Vec::new(),
+            preferred_provider: Some("blender".to_string()),
+        };
+        let err = auto_rig_mesh_async_supervised(
+            &runner,
+            TaskId::new(),
+            &spec,
+            Duration::ZERO,
+            None,
+            None,
+            Instant::now(),
+            |_, _, _| {},
+        )
+        .await
+        .expect_err("zero timeout must time out upfront before probing Blender");
+        assert!(
+            matches!(err, WorkerError::TimedOut(_)),
+            "expected TimedOut, got {err:?}"
+        );
     }
 }

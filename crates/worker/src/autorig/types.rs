@@ -218,17 +218,39 @@ impl SkinWeights {
         (min, max)
     }
 
-    /// Computes accessor min and max bounds for WEIGHTS_0.
+    /// Computes accessor min and max bounds for WEIGHTS_0, ignoring non-finite entries and falling
+    /// back to `0.0` for any channel without finite samples so glTF JSON bounds stay finite.
     pub fn compute_weights_bounds(&self) -> ([f32; 4], [f32; 4]) {
         if self.weights.is_empty() {
             return ([0.0; 4], [0.0; 4]);
         }
         let mut min = [f32::INFINITY; 4];
         let mut max = [f32::NEG_INFINITY; 4];
+        let mut seen = [false; 4];
         for w in &self.weights {
             for k in 0..4 {
-                min[k] = min[k].min(w[k]);
-                max[k] = max[k].max(w[k]);
+                let v = w[k];
+                if !v.is_finite() {
+                    continue;
+                }
+                if !seen[k] {
+                    min[k] = v;
+                    max[k] = v;
+                    seen[k] = true;
+                } else {
+                    if v < min[k] {
+                        min[k] = v;
+                    }
+                    if v > max[k] {
+                        max[k] = v;
+                    }
+                }
+            }
+        }
+        for k in 0..4 {
+            if !seen[k] {
+                min[k] = 0.0;
+                max[k] = 0.0;
             }
         }
         (min, max)
@@ -263,5 +285,28 @@ impl From<String> for WorkerError {
 impl From<&str> for WorkerError {
     fn from(s: &str) -> Self {
         WorkerError::AutoRig(s.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_weights_bounds_ignores_non_finite_and_avoids_infinities() {
+        let sw = SkinWeights {
+            joints: vec![[0, 1, 2, 3], [0, 1, 2, 3]],
+            weights: vec![
+                [f32::NAN, f32::INFINITY, 0.25, -0.5],
+                [f32::NAN, f32::NEG_INFINITY, 0.75, f32::NAN],
+            ],
+        };
+        let (min, max) = sw.compute_weights_bounds();
+        assert!(
+            min.iter().all(|v| v.is_finite()) && max.iter().all(|v| v.is_finite()),
+            "weights bounds must always be glTF-finite, got min={min:?} max={max:?}"
+        );
+        assert_eq!(min, [0.0, 0.0, 0.25, -0.5]);
+        assert_eq!(max, [0.0, 0.0, 0.75, -0.5]);
     }
 }
