@@ -1108,7 +1108,13 @@ fn test_client(dir: &std::path::Path, cores: usize) -> WorkerClient {
         WorkerConfig::new("127.0.0.1:9999")
             .with_cores(cores)
             .with_sandbox_base_dir(dir)
-            .with_no_battery(true),
+            .with_no_battery(true)
+            .with_no_gpu(true)
+            .with_no_blender(true)
+            .with_no_cuda(true)
+            .with_os_power_monitor(false)
+            .with_os_keep_awake(false)
+            .with_redirection_portal(false),
     )
 }
 
@@ -1253,9 +1259,12 @@ async fn test_cancel_all_active_tasks_kills_processes_and_sends_nothing() {
     }
     wait_all_running(&mut rx, &ids).await;
     for id in &ids {
-        // The `Running` report precedes the spawn of the child by a moment.
+        // The `Running` report precedes the spawn of the child by a moment; wait by condition
+        // up to the generous `TEST_WAIT_TIMEOUT` bound rather than a tight 2 s wall-clock loop
+        // (TEST-36).
+        let pid_deadline = tokio::time::Instant::now() + TEST_WAIT_TIMEOUT;
         let mut pid = 0;
-        for _ in 0..100 {
+        while tokio::time::Instant::now() < pid_deadline {
             pid = client.active_task_table().read().await[id]
                 .child_pid
                 .load(Ordering::Acquire);
@@ -1264,7 +1273,10 @@ async fn test_cancel_all_active_tasks_kills_processes_and_sends_nothing() {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert_ne!(pid, 0, "child process never started");
+        assert_ne!(
+            pid, 0,
+            "child process for task {id} never started within {TEST_WAIT_TIMEOUT:?}"
+        );
         assert!(process_alive(pid));
         pids.push(pid);
     }
