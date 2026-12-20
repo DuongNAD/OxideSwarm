@@ -1674,6 +1674,9 @@ class UsbKitTests(unittest.TestCase):
         for needle in ("function Test-SandboxBase", "your Temp folder", "lets these accounts change it",
                        "/remove:g", "$PrivateRoot -and $Isolation -eq 'fs'", "RUSTY_GRID_SANDBOX_BASE_DIR"):
             self.assertIn(needle, text)
+        # FLD-4: the refusal names the offending entry and both ways out.
+        for needle in ("offending entry:", "Two ways out: install to another drive with -InstallRoot", "/reset"):
+            self.assertIn(needle, text)
         self.assertNotRegex(text, r"(?mi)^\s*(&\s*)?['\"]?icacls(\.exe)?['\"]?\s")
         self.assertNotRegex(text, r"(?i)Start-Process[^\n]*icacls")
         check = text.index("Test-SandboxBase $SandboxBase")
