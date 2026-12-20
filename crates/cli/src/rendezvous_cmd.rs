@@ -79,31 +79,59 @@ async fn wait_for_shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-/// Runs `oxideswarm rendezvous` (`FEAT-7`).
-pub async fn run_rendezvous(args: RendezvousArgs, secret_opts: SecretOpts) -> ExitCode {
+/// Validates CLI arguments for `oxideswarm rendezvous` before binding any socket or writing
+/// `--port-file`, returning actionable guidance for invalid inputs (`V-W5`).
+pub(crate) fn validate_rendezvous_args(args: &RendezvousArgs) -> Result<SocketAddr, String> {
     if args.max_leases == 0 {
-        eprintln!("--max-leases must be >= 1");
-        return ExitCode::FAILURE;
+        return Err(
+            "--max-leases must be >= 1 (pass a positive lease cap, e.g. --max-leases 64)"
+                .to_string(),
+        );
     }
     if args.max_ttl_secs == 0 {
-        eprintln!("--max-ttl-secs must be >= 1");
-        return ExitCode::FAILURE;
+        return Err(
+            "--max-ttl-secs must be >= 1 (pass a positive TTL in seconds, e.g. --max-ttl-secs 300)"
+                .to_string(),
+        );
     }
 
-    let listen_addr: SocketAddr = match args.listen.trim().parse() {
+    let listen_addr: SocketAddr = args.listen.trim().parse().map_err(|e| {
+        format!(
+            "Invalid --listen address '{}': {e} (expected IP:PORT, e.g. 127.0.0.1:8090 or 0.0.0.0:8090)",
+            args.listen
+        )
+    })?;
+
+    if args.allow_unsigned && !listen_addr.ip().is_loopback() && !args.insecure {
+        return Err(format!(
+            "Refusing to run `oxideswarm rendezvous --allow-unsigned` on non-loopback address {listen_addr} without --insecure. Unsigned leases let any reachable host overwrite the default discovery slot; bind to 127.0.0.1:<port>, remove --allow-unsigned, or pass --insecure to acknowledge the risk."
+        ));
+    }
+
+    if let Some(ref port_path) = args.port_file {
+        let raw = port_path.to_string_lossy();
+        let trimmed = raw.trim();
+        let has_trailing_sep = raw.ends_with('/') || raw.ends_with('\\');
+        if trimmed.is_empty() || has_trailing_sep {
+            return Err(format!(
+                "Invalid --port-file '{}': pass a non-empty file path (not a directory), e.g. --port-file rendezvous.port",
+                port_path.display()
+            ));
+        }
+    }
+
+    Ok(listen_addr)
+}
+
+/// Runs `oxideswarm rendezvous` (`FEAT-7`).
+pub async fn run_rendezvous(args: RendezvousArgs, secret_opts: SecretOpts) -> ExitCode {
+    let listen_addr = match validate_rendezvous_args(&args) {
         Ok(addr) => addr,
-        Err(e) => {
-            eprintln!("Invalid --listen address '{}': {e}", args.listen);
+        Err(msg) => {
+            eprintln!("{msg}");
             return ExitCode::FAILURE;
         }
     };
-
-    if args.allow_unsigned && !listen_addr.ip().is_loopback() && !args.insecure {
-        eprintln!(
-            "Refusing to run `oxideswarm rendezvous --allow-unsigned` on non-loopback address {listen_addr} without --insecure. Unsigned leases let any reachable host overwrite the default discovery slot."
-        );
-        return ExitCode::FAILURE;
-    }
 
     // Only pin a ClusterSecret when explicitly requested via `--secret` or `--secret-file`.
     // Never auto-load `~/.oxideswarm/cluster.secret` here so a standalone registry can serve
@@ -130,7 +158,7 @@ pub async fn run_rendezvous(args: RendezvousArgs, secret_opts: SecretOpts) -> Ex
     let handle = match spawn_rendezvous_server(listen_addr, config).await {
         Ok(h) => h,
         Err(e) => {
-            eprintln!("Failed to start rendezvous server on {listen_addr}: {e}");
+            eprintln!("Failed to start rendezvous server on {listen_addr}: {e} (check whether another process is already bound to that port or try --listen 127.0.0.1:0)");
             return ExitCode::FAILURE;
         }
     };
@@ -157,4 +185,88 @@ pub async fn run_rendezvous(args: RendezvousArgs, secret_opts: SecretOpts) -> Ex
     }
     handle.shutdown().await;
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_args() -> RendezvousArgs {
+        RendezvousArgs {
+            listen: "127.0.0.1:8090".to_string(),
+            port_file: None,
+            max_leases: DEFAULT_MAX_LEASES,
+            max_ttl_secs: DEFAULT_MAX_TTL_SECS,
+            allow_unsigned: false,
+            insecure: false,
+        }
+    }
+
+    #[test]
+    fn validate_rendezvous_args_accepts_loopback_and_ipv6() {
+        let addr = validate_rendezvous_args(&valid_args()).expect("valid default args");
+        assert_eq!(addr, "127.0.0.1:8090".parse::<SocketAddr>().unwrap());
+
+        let mut v6 = valid_args();
+        v6.listen = " [::1]:0 ".to_string();
+        v6.allow_unsigned = true;
+        let addr6 = validate_rendezvous_args(&v6).expect("loopback IPv6 unsigned allowed");
+        assert!(addr6.ip().is_loopback());
+    }
+
+    #[test]
+    fn validate_rendezvous_args_rejects_zero_limits_and_bad_listen_with_hints() {
+        let mut zero_leases = valid_args();
+        zero_leases.max_leases = 0;
+        let err = validate_rendezvous_args(&zero_leases).unwrap_err();
+        assert!(err.contains("--max-leases must be >= 1"));
+        assert!(err.contains("--max-leases 64"));
+
+        let mut zero_ttl = valid_args();
+        zero_ttl.max_ttl_secs = 0;
+        let err = validate_rendezvous_args(&zero_ttl).unwrap_err();
+        assert!(err.contains("--max-ttl-secs must be >= 1"));
+        assert!(err.contains("--max-ttl-secs 300"));
+
+        let mut bad_listen = valid_args();
+        bad_listen.listen = "not-a-socket".to_string();
+        let err = validate_rendezvous_args(&bad_listen).unwrap_err();
+        assert!(err.contains("Invalid --listen address"));
+        assert!(err.contains("127.0.0.1:8090"));
+    }
+
+    #[test]
+    fn validate_rendezvous_args_guards_non_loopback_unsigned_unless_insecure() {
+        let mut args = valid_args();
+        args.listen = "0.0.0.0:8090".to_string();
+        args.allow_unsigned = true;
+        let err = validate_rendezvous_args(&args).unwrap_err();
+        assert!(err.contains("without --insecure"));
+        assert!(err.contains("127.0.0.1:<port>"));
+
+        args.insecure = true;
+        let addr = validate_rendezvous_args(&args).expect("--insecure allows non-loopback");
+        assert_eq!(addr.port(), 8090);
+    }
+
+    #[test]
+    fn validate_rendezvous_args_rejects_empty_or_directory_port_file() {
+        for bad in ["", "   ", "dir/", "dir\\"] {
+            let mut args = valid_args();
+            args.port_file = Some(PathBuf::from(bad));
+            let err = validate_rendezvous_args(&args).unwrap_err();
+            assert!(
+                err.contains("Invalid --port-file") && err.contains("rendezvous.port"),
+                "unexpected error for {bad:?}: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn run_rendezvous_returns_failure_before_binding_on_invalid_args() {
+        let mut args = valid_args();
+        args.port_file = Some(PathBuf::from(""));
+        let code = run_rendezvous(args, SecretOpts::default()).await;
+        assert_eq!(code, ExitCode::FAILURE);
+    }
 }

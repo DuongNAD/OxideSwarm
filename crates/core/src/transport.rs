@@ -26,10 +26,50 @@ static PENDING_P2P_CLIENT_CLOSES: std::sync::Mutex<Vec<tokio::task::JoinHandle<(
 
 #[cfg(feature = "p2p")]
 fn register_pending_p2p_client_close(handle: tokio::task::JoinHandle<()>) {
-    if let Ok(mut pending) = PENDING_P2P_CLIENT_CLOSES.lock() {
-        pending.retain(|h| !h.is_finished());
-        pending.push(handle);
+    let mut pending = PENDING_P2P_CLIENT_CLOSES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    pending.retain(|h| !h.is_finished());
+    pending.push(handle);
+}
+
+#[cfg(feature = "p2p")]
+fn spawn_or_block_endpoint_close(
+    endpoint: iroh::Endpoint,
+    closed_tx: Option<tokio::sync::watch::Sender<bool>>,
+) {
+    struct NotifyClosedOnDrop(Option<tokio::sync::watch::Sender<bool>>);
+    impl Drop for NotifyClosedOnDrop {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(true);
+            }
+        }
     }
+
+    if endpoint.is_closed() {
+        if let Some(tx) = closed_tx {
+            let _ = tx.send(true);
+        }
+        return;
+    }
+
+    let notify = NotifyClosedOnDrop(closed_tx);
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let join = handle.spawn(async move {
+            let _notify = notify;
+            endpoint.close().await;
+        });
+        register_pending_p2p_client_close(join);
+    } else if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        let _notify = notify;
+        rt.block_on(endpoint.close());
+    }
+    // If no runtime is active and building a fallback runtime failed, `notify` drops here and
+    // still signals `closed_tx` so concurrent `close().await` callers do not stall.
 }
 
 /// Awaits any in-flight background `iroh::Endpoint::close()` tasks spawned when a
@@ -109,25 +149,7 @@ impl P2pClientGuard {
             return;
         }
         self.conn.close(0u32.into(), b"client done");
-        if self.endpoint.is_closed() {
-            let _ = self.closed_tx.send(true);
-            return;
-        }
-        let ep = self.endpoint.clone();
-        let closed_tx = self.closed_tx.clone();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let join = handle.spawn(async move {
-                ep.close().await;
-                let _ = closed_tx.send(true);
-            });
-            register_pending_p2p_client_close(join);
-        } else if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            rt.block_on(ep.close());
-            let _ = closed_tx.send(true);
-        }
+        spawn_or_block_endpoint_close(self.endpoint.clone(), Some(self.closed_tx.clone()));
     }
 
     /// Closes the QUIC connection and awaits graceful shutdown of the underlying
@@ -464,17 +486,17 @@ pub fn validate_relay_url(raw: &str) -> crate::GridResult<iroh::RelayUrl> {
             "Invalid relay URL: URL cannot be empty (expected https://<host>[:<port>])".into(),
         ));
     }
-    if trimmed.chars().any(char::is_whitespace) {
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(crate::GridError::Config(
-            "Invalid relay URL: URL must not contain whitespace".into(),
+            "Invalid relay URL: URL must not contain whitespace or control characters".into(),
         ));
     }
     let has_at_in_authority = trimmed
         .find("://")
         .map(|idx| {
-            let after_scheme = &trimmed[idx + 3..];
+            let after_scheme = trimmed[idx + 3..].trim_start_matches(['/', '\\']);
             let authority_end = after_scheme
-                .find(['/', '?', '#'])
+                .find(['/', '\\', '?', '#'])
                 .unwrap_or(after_scheme.len());
             after_scheme[..authority_end].contains('@')
         })
@@ -484,10 +506,21 @@ pub fn validate_relay_url(raw: &str) -> crate::GridResult<iroh::RelayUrl> {
             "Invalid relay URL: URL must not contain user:password credentials".into(),
         ));
     }
+    if trimmed.contains('\\') {
+        return Err(crate::GridError::Config(
+            "Invalid relay URL: URL must not contain backslashes".into(),
+        ));
+    }
     let parsed: iroh::RelayUrl = trimmed.parse().map_err(|e| {
-        crate::GridError::Config(format!(
-            "Invalid relay URL '{trimmed}': must be a valid https:// relay URL ({e})"
-        ))
+        if trimmed.contains('@') {
+            crate::GridError::Config(format!(
+                "Invalid relay URL: must be a valid https:// relay URL ({e})"
+            ))
+        } else {
+            crate::GridError::Config(format!(
+                "Invalid relay URL '{trimmed}': must be a valid https:// relay URL ({e})"
+            ))
+        }
     })?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(crate::GridError::Config(
@@ -503,6 +536,11 @@ pub fn validate_relay_url(raw: &str) -> crate::GridResult<iroh::RelayUrl> {
     if parsed.host_str().is_none_or(|h| h.is_empty()) {
         return Err(crate::GridError::Config(format!(
             "Invalid relay URL '{trimmed}': missing host"
+        )));
+    }
+    if parsed.port() == Some(0) {
+        return Err(crate::GridError::Config(format!(
+            "Invalid relay URL '{trimmed}': port must be non-zero"
         )));
     }
     if parsed.query().is_some() || parsed.fragment().is_some() {
@@ -663,35 +701,79 @@ pub async fn connect_p2p_client_stream_with_relay(
     minimal_preset: bool,
     relay_url: Option<&str>,
 ) -> crate::GridResult<GridStream> {
+    // Ensures an ephemeral iroh endpoint bound in this function is still closed in the background
+    // if the caller cancels/drops the future mid-dial or mid-stream-open.
+    struct PendingConnectGuard {
+        endpoint: Option<iroh::Endpoint>,
+        conn: Option<iroh::endpoint::Connection>,
+    }
+    impl Drop for PendingConnectGuard {
+        fn drop(&mut self) {
+            if let Some(conn) = self.conn.take() {
+                conn.close(0u32.into(), b"client connect cancelled");
+            }
+            if let Some(ep) = self.endpoint.take() {
+                spawn_or_block_endpoint_close(ep, None);
+            }
+        }
+    }
+
     let endpoint = bind_p2p_endpoint_with_relay(minimal_preset, relay_url).await?;
-    let conn = match dial_p2p_endpoint(&endpoint, node_addr, connect_timeout).await {
+    let mut guard = PendingConnectGuard {
+        endpoint: Some(endpoint),
+        conn: None,
+    };
+    let conn = match dial_p2p_endpoint(
+        guard.endpoint.as_ref().expect("endpoint present"),
+        node_addr,
+        connect_timeout,
+    )
+    .await
+    {
         Ok(c) => c,
         Err(e) => {
-            endpoint.close().await;
+            if let Some(ep) = guard.endpoint.take() {
+                ep.close().await;
+            }
             return Err(e);
         }
     };
+    guard.conn = Some(conn);
     let opened = tokio::time::timeout(
         connect_timeout,
-        open_p2p_tagged_stream(&conn, STREAM_CLIENT, "client"),
+        open_p2p_tagged_stream(
+            guard.conn.as_ref().expect("conn present"),
+            STREAM_CLIENT,
+            "client",
+        ),
     )
     .await;
     let (send, recv) = match opened {
         Ok(Ok(pair)) => pair,
         Ok(Err(e)) => {
-            conn.close(0u32.into(), b"client stream open failed");
-            endpoint.close().await;
+            if let Some(conn) = guard.conn.take() {
+                conn.close(0u32.into(), b"client stream open failed");
+            }
+            if let Some(ep) = guard.endpoint.take() {
+                ep.close().await;
+            }
             return Err(e);
         }
         Err(_) => {
-            conn.close(0u32.into(), b"client stream open timeout");
-            endpoint.close().await;
+            if let Some(conn) = guard.conn.take() {
+                conn.close(0u32.into(), b"client stream open timeout");
+            }
+            if let Some(ep) = guard.endpoint.take() {
+                ep.close().await;
+            }
             return Err(crate::GridError::Timeout {
                 operation: "p2p_open_streams".into(),
                 duration_secs: connect_timeout.as_secs(),
             });
         }
     };
+    let conn = guard.conn.take().expect("conn present");
+    let endpoint = guard.endpoint.take().expect("endpoint present");
     Ok(GridStream::P2p(BiStream::with_p2p_guard(
         recv, send, conn, endpoint,
     )))
@@ -1034,5 +1116,70 @@ mod tests {
             "expected minimal+relay conflict error, got: {err}"
         );
         assert!(p2p_endpoint_builder(true, Some("https://relay.example.com")).is_err());
+    }
+
+    #[cfg(feature = "p2p")]
+    #[test]
+    fn test_validate_relay_url_refuses_multi_slash_and_backslash_credentials_without_leaking() {
+        for tricky in [
+            "https:///alice:hunter2@relay.example.com:badport",
+            "https://\\alice:hunter2@relay.example.com:badport",
+            "https://alice:hunter2\\@relay.example.com",
+        ] {
+            let err = validate_relay_url(tricky)
+                .expect_err(&format!("expected '{tricky}' to be refused"))
+                .to_string();
+            assert!(
+                !err.contains("hunter2"),
+                "error for '{tricky}' must not echo password: {err}"
+            );
+        }
+    }
+
+    #[cfg(feature = "p2p")]
+    #[test]
+    fn test_validate_relay_url_refuses_control_chars_backslashes_and_zero_port() {
+        for bad in [
+            "https://relay.example.com:0",
+            "https://relay.example.com/\x00",
+            "https://relay.example.com/\x1b",
+            "https://relay.example.com\\sub",
+        ] {
+            assert!(
+                validate_relay_url(bad).is_err(),
+                "expected '{bad:?}' to be refused"
+            );
+        }
+    }
+
+    #[cfg(feature = "p2p")]
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "Miri: opens a network socket")]
+    async fn test_cancelled_p2p_connect_schedules_endpoint_close() {
+        drain_pending_p2p_client_closes().await;
+        // Grab an ephemeral peer EndpointAddr and close it immediately so dialing stalls until
+        // our timeout cancels `connect_p2p_client_stream` mid-dial.
+        let server_ep = bind_p2p_endpoint(true).await.unwrap();
+        let addr = server_ep.addr();
+        server_ep.close().await;
+
+        let res = tokio::time::timeout(
+            Duration::from_millis(500),
+            connect_p2p_client_stream(addr, Duration::from_secs(10), true),
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "dialing a closed peer address must stay pending until cancelled"
+        );
+        let pending_count = PENDING_P2P_CLIENT_CLOSES
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len();
+        drain_pending_p2p_client_closes().await;
+        assert!(
+            pending_count >= 1,
+            "cancelling connect_p2p_client_stream mid-dial must schedule background endpoint close"
+        );
     }
 }
