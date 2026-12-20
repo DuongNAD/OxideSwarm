@@ -111,17 +111,14 @@ oxideswarm submit \
 
 ### 8. Or run the cold + warm demo script with a local comparison
 
-From any Rust repository root, `examples/demo-cargo-test/README.md` wraps steps 5–7 and prints a 5-line timing and sync summary:
+From any Rust repository root, `examples/demo-cargo-test/run.sh` ([README](../../examples/demo-cargo-test/README.md)) wraps steps 5–7 and prints a 5-line timing and sync summary:
 
 ```bash
 # macOS / Linux
 bash examples/demo-cargo-test/run.sh --master <MASTER_IP>:8088 --compare -- -p rusty_grid_core --lib
 ```
 
-```powershell
-# Windows (PowerShell)
-.\examples\demo-cargo-test\run.ps1 --master <MASTER_IP>:8088 --compare -- -p rusty_grid_core --lib
-```
+The script needs `bash` (macOS, Linux, or Git Bash on Windows); on Windows PowerShell, run steps 5–7 by hand. It requires [`examples/demo-cargo-test/run.sh`](../../examples/demo-cargo-test/run.sh), which lands with the DEMO-2 pull request.
 
 ## Verify
 
