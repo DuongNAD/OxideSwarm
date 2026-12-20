@@ -170,15 +170,44 @@ fn decode_action_cache(bytes: &[u8]) -> Result<(), String> {
     }
 }
 
+/// Registry id of the non-critical worker-scoped `"live-output"` task extension (AX-3, design 0109).
+///
+/// Id `1` is allocated to `CACHE-1` (`action-cache`, design 0100) and id `2` is reserved for
+/// `TOOL-2` (`tool-packs`, design 0110) on the protocol 12 train (design 0123).
+pub const LIVE_OUTPUT_EXTENSION_ID: u16 = 3;
+/// Payload byte enabling opt-in live stdout/stderr streaming (AX-3, design 0109 D1).
+pub const LIVE_OUTPUT_EXT_ENABLED: u8 = 0x01;
+
+fn decode_live_output(bytes: &[u8]) -> Result<(), String> {
+    if bytes == [LIVE_OUTPUT_EXT_ENABLED] {
+        Ok(())
+    } else {
+        Err(format!(
+            "live-output extension expects exactly [0x{LIVE_OUTPUT_EXT_ENABLED:02x}], got {} byte(s)",
+            bytes.len()
+        ))
+    }
+}
+
 /// The extensions this build knows; the wire layout test records this table.
-pub const EXTENSION_REGISTRY: &[ExtensionInfo] = &[ExtensionInfo {
-    id: ACTION_CACHE_EXTENSION_ID,
-    name: "action-cache",
-    list: ExtensionList::Task,
-    critical: false,
-    scope: ExtensionScope::Master,
-    decode: decode_action_cache,
-}];
+pub const EXTENSION_REGISTRY: &[ExtensionInfo] = &[
+    ExtensionInfo {
+        id: ACTION_CACHE_EXTENSION_ID,
+        name: "action-cache",
+        list: ExtensionList::Task,
+        critical: false,
+        scope: ExtensionScope::Master,
+        decode: decode_action_cache,
+    },
+    ExtensionInfo {
+        id: LIVE_OUTPUT_EXTENSION_ID,
+        name: "live-output",
+        list: ExtensionList::Task,
+        critical: false,
+        scope: ExtensionScope::Worker,
+        decode: decode_live_output,
+    },
+];
 
 /// Test-only registry (experimental id range), visible to this crate's tests and, through the
 /// `test-extensions` feature, to the dev-dependencies of the master and worker crates.
@@ -345,6 +374,28 @@ fn check_extension_lists(
 }
 
 impl Task {
+    /// Attaches the non-critical `"live-output"` extension so a protocol 12 worker streams live
+    /// stdout/stderr chunks during execution (AX-3, design 0109 D1).
+    pub fn with_live_output(mut self) -> Self {
+        if !self.has_live_output() {
+            self.extensions.push(Extension {
+                id: LIVE_OUTPUT_EXTENSION_ID,
+                critical: false,
+                bytes: vec![LIVE_OUTPUT_EXT_ENABLED],
+            });
+        }
+        self
+    }
+
+    /// True when the task carries the valid `"live-output"` extension (`[0x01]`).
+    pub fn has_live_output(&self) -> bool {
+        self.extensions.iter().any(|e| {
+            e.id == LIVE_OUTPUT_EXTENSION_ID
+                && !e.critical
+                && e.bytes.as_slice() == [LIVE_OUTPUT_EXT_ENABLED]
+        })
+    }
+
     /// Every extension of the task, `Task` list first.
     pub fn all_extensions(&self) -> impl Iterator<Item = &Extension> {
         self.extensions

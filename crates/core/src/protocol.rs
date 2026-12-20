@@ -32,8 +32,17 @@ pub use codec::{deserialize_message_as_v11, serialize_v11_client_message};
 
 /// Maximum allowable frame size in bytes (64 MB).
 pub const MAX_FRAME_SIZE: usize = 64 * 1024 * 1024;
+/// Maximum payload bytes carried in one `TaskOutputChunk` frame (`16 KiB`, AX-3, design 0109 D1).
+pub const MAX_LIVE_OUTPUT_CHUNK_BYTES: usize = 16 * 1024;
 /// Length prefix field width in bytes (4-byte unsigned big-endian integer).
 pub const LENGTH_FIELD_BYTES: usize = 4;
+
+/// Output stream discriminator for incremental live task output chunks (AX-3, design 0109 D1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OutputStream {
+    Stdout,
+    Stderr,
+}
 
 /// Wire protocol format discriminator identifiers.
 pub const WIRE_FORMAT_JSON: u8 = 0x01;
@@ -131,6 +140,8 @@ impl ProtocolCapabilities {
     /// `oxideswarm-tree/2` directory manifests carrying symbolic links or empty directories
     /// (design 0039 W11).
     pub const TREE_V2: Self = Self(1 << 13);
+    /// Live task stdout/stderr chunk streaming (`WorkerMessage::TaskOutputChunk`, AX-3, design 0109).
+    pub const LIVE_OUTPUT: Self = Self(1 << 14);
 
     pub const fn all_supported() -> Self {
         Self(
@@ -145,7 +156,8 @@ impl ProtocolCapabilities {
                 | Self::BLOB_TRANSFER.0
                 | Self::THREE_D.0
                 | Self::SESSION_RESUME.0
-                | Self::TREE_V2.0,
+                | Self::TREE_V2.0
+                | Self::LIVE_OUTPUT.0,
         )
     }
 
@@ -364,6 +376,15 @@ pub enum WorkerMessage {
         worker_id: Uuid,
         running: Vec<TaskId>,
     },
+    /// Incremental live stdout/stderr chunk emitted by a worker during task execution
+    /// (AX-3, design 0109, protocol 12). Appended last so existing positional indices do not move.
+    TaskOutputChunk {
+        worker_id: Uuid,
+        task_id: TaskId,
+        stream: OutputStream,
+        seq: u64,
+        bytes: TaskBytes,
+    },
 }
 
 impl WorkerMessage {
@@ -391,6 +412,7 @@ impl WorkerMessage {
             Self::UnknownVariant { .. } => "UnknownVariant",
             Self::BlobRequest { .. } => "BlobRequest",
             Self::ResumeSession { .. } => "ResumeSession",
+            Self::TaskOutputChunk { .. } => "TaskOutputChunk",
         }
     }
 
@@ -408,6 +430,7 @@ impl WorkerMessage {
             Self::UnknownVariant { .. } => Uuid::nil(),
             Self::BlobRequest { .. } => Uuid::nil(),
             Self::ResumeSession { worker_id, .. } => *worker_id,
+            Self::TaskOutputChunk { worker_id, .. } => *worker_id,
         }
     }
 }
@@ -739,6 +762,13 @@ pub enum ClientMessage {
     /// Releases a non-live `worker_id` claim so an enrolled member can register with that ID
     /// (design 0051 D5/D6; requires `admin` role).
     ReleaseWorkerId { worker_id: Uuid },
+    /// Requests buffered and optional live output chunks for a running or recently finished task
+    /// (AX-3, design 0109, protocol 12). Appended last so existing positional indices do not move.
+    SubscribeTaskOutput {
+        task_id: TaskId,
+        after_seq: Option<u64>,
+        follow: bool,
+    },
 }
 
 /// Responses sent from the Master node to the CLI client.
@@ -869,15 +899,35 @@ pub enum ClientResponse {
     WorkerIdReleased {
         worker_id: Uuid,
     },
+    /// One buffered or live output chunk in reply to `ClientMessage::SubscribeTaskOutput`
+    /// (AX-3, design 0109, protocol 12). Appended last so existing positional indices do not move.
+    TaskOutputChunk {
+        task_id: TaskId,
+        stream: OutputStream,
+        /// Master-monotonic broker sequence across task retries/failover (`1, 2, ...`).
+        seq: u64,
+        /// Attempt-scoped retry epoch starting at `1`.
+        attempt: u32,
+        dropped_bytes: u64,
+        bytes: TaskBytes,
+    },
+    /// Marks the end of a `SubscribeTaskOutput` stream (replay finished or task reached terminal
+    /// state; AX-3, design 0109, protocol 12).
+    TaskOutputEnd {
+        task_id: TaskId,
+        dropped_bytes: u64,
+        terminal_status: Option<TaskStatus>,
+    },
 }
 
 impl ClientResponse {
     /// Returns the response payload adapted for a peer speaking protocol `version`.
     ///
-    /// In Protocol 12 (design 0123, CACHE-1 design 0100), `TaskResult` gained `cached: bool`.
-    /// Protocol 11 (`v0.4.9`) already carries `ClusterStatus.cancelled_tasks` but predates
-    /// `TaskResult::cached`, so for `version < PROTOCOL_VERSION_CURRENT` `TaskCompleted` folds
-    /// `cached = false` (and `serialize_client_response_for_peer` omits `cached` on the wire).
+    /// In Protocol 12 (design 0123, CACHE-1 design 0100, AX-3 design 0109), `TaskResult` gained
+    /// `cached: bool` and live output streaming added `TaskOutputChunk` / `TaskOutputEnd`.
+    /// For `version < PROTOCOL_VERSION_CURRENT` (`< 12`), protocol-12-only live output streaming
+    /// responses degrade to an explicit protocol-12 error and `TaskCompleted` folds
+    /// `cached = false` (while `serialize_client_response_for_peer` omits `cached` on the wire).
     /// For `version < 11` (outside the 11..=12 window), `ClusterStatus` also folds
     /// `cancelled_tasks` into `failed_tasks`.
     pub fn for_peer(&self, version: u32) -> Self {
@@ -885,6 +935,9 @@ impl ClientResponse {
             return self.clone();
         }
         match self {
+            Self::TaskOutputChunk { .. } | Self::TaskOutputEnd { .. } => Self::Error {
+                message: "Live task output streaming requires protocol 12 or newer".to_string(),
+            },
             Self::TaskCompleted { task_id, result } => {
                 let mut folded = result.clone();
                 folded.cached = false;

@@ -101,6 +101,8 @@ pub struct MasterFileConfig {
     pub max_retained_mb: Option<u64>,
     /// Megabytes of active (non-terminal) task payloads the master queue holds at once (default 256).
     pub max_active_mb: Option<u64>,
+    /// Megabytes of in-memory live task output the master buffers globally (default 32; 0 disables live buffering; `master --max-live-output-mb`).
+    pub max_live_output_mb: Option<u64>,
     /// Tasks of one `mapreduce` job in flight at once.
     pub mapreduce_parallelism: Option<usize>,
     /// Open connections the grid port accepts at once.

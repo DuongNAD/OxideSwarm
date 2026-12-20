@@ -29,17 +29,45 @@ const PREVIOUS: u32 = 11;
 /// longer differs (design 0083 D7.3).
 const DIFFERS_FROM_PREVIOUS: &[(&str, &str)] = &[
     (
-        "ClientResponse::TaskCompleted",
-        "TaskResult gained `cached: bool` in protocol 12 (CACHE-1, design 0100)",
+        "ClientMessage::SubscribeTaskOutput",
+        "added in protocol 12 for live output streaming (AX-3, design 0109)",
     ),
     (
         "ClientResponse::Hello",
         "canonical sample carries PROTOCOL_VERSION_MIN_COMPATIBLE (11 in protocol 12 vs 10 in protocol 11); wire layout is unchanged",
     ),
     (
+        "ClientResponse::TaskCompleted",
+        "TaskResult gained `cached: bool` in protocol 12 (CACHE-1, design 0100)",
+    ),
+    (
+        "ClientResponse::TaskOutputChunk",
+        "added in protocol 12 for live output streaming (AX-3, design 0109)",
+    ),
+    (
+        "ClientResponse::TaskOutputEnd",
+        "added in protocol 12 for live output streaming (AX-3, design 0109)",
+    ),
+    (
         "Extension::00001",
         "registered `action-cache` master-scope task extension in protocol 12 (CACHE-1, design 0100)",
     ),
+    (
+        "Extension::00003",
+        "added non-critical `live-output` task extension in protocol 12 (AX-3, design 0109)",
+    ),
+    (
+        "WorkerMessage::TaskOutputChunk",
+        "added in protocol 12 for live output streaming (AX-3, design 0109)",
+    ),
+];
+
+/// Message variants introduced in protocol 12 that did not exist in the frozen v11 layout.
+const ADDED_IN_CURRENT: &[&str] = &[
+    "WorkerMessage::TaskOutputChunk",
+    "ClientMessage::SubscribeTaskOutput",
+    "ClientResponse::TaskOutputChunk",
+    "ClientResponse::TaskOutputEnd",
 ];
 
 fn previous_text() -> String {
@@ -90,6 +118,13 @@ fn peer_to_master_previous_bytes_decode_to_the_canonical_samples() {
 
     for (variant, expected) in worker_messages() {
         let key = format!("WorkerMessage::{variant}");
+        if ADDED_IN_CURRENT.contains(&key.as_str()) {
+            assert!(
+                !previous.contains_key(&key),
+                "{key} is listed in ADDED_IN_CURRENT but exists in the previous file"
+            );
+            continue;
+        }
         let hex = previous
             .get(&key)
             .unwrap_or_else(|| panic!("{key} is not in the previous file"));
@@ -102,6 +137,13 @@ fn peer_to_master_previous_bytes_decode_to_the_canonical_samples() {
 
     for (variant, expected) in client_messages() {
         let key = format!("ClientMessage::{variant}");
+        if ADDED_IN_CURRENT.contains(&key.as_str()) {
+            assert!(
+                !previous.contains_key(&key),
+                "{key} is listed in ADDED_IN_CURRENT but exists in the previous file"
+            );
+            continue;
+        }
         let hex = previous
             .get(&key)
             .unwrap_or_else(|| panic!("{key} is not in the previous file"));
@@ -182,6 +224,22 @@ fn master_to_peer_current_samples_encode_as_the_previous_bytes() {
 
     for (variant, resp) in client_responses() {
         let key = format!("ClientResponse::{variant}");
+        if ADDED_IN_CURRENT.contains(&key.as_str()) {
+            assert!(
+                !previous.contains_key(&key),
+                "{key} is listed in ADDED_IN_CURRENT but exists in the previous file"
+            );
+            // Protocol-12-only responses must downgrade to a v11-readable `ClientResponse::Error`.
+            let frame = serialize_message_for_peer(&resp, WireCodec::Bincode, PREVIOUS).unwrap();
+            let (read, _) = deserialize_message_as_v11::<ClientResponse>(&frame)
+                .unwrap_or_else(|e| panic!("{key}: the v11 reader: {e}"));
+            assert!(
+                matches!(read, ClientResponse::Error { .. }),
+                "{key}: expected v11 downgrade to Error, got {read:?}"
+            );
+            assert_eq!(read, resp.for_peer(PREVIOUS), "{key}: the v11 reader");
+            continue;
+        }
         let recorded = previous
             .get(&key)
             .unwrap_or_else(|| panic!("{key} is not in the previous file"));

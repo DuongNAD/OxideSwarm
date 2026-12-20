@@ -874,6 +874,10 @@ pub(super) async fn tool_submit(
     let wait = verify.replicas.is_some()
         || explicit_wait_ms.is_some()
         || args.get("wait").and_then(Value::as_bool).unwrap_or(false);
+    let live_output = args
+        .get("live_output")
+        .and_then(Value::as_bool)
+        .unwrap_or(wait);
     let submit_output_dir = args
         .get("output_dir")
         .and_then(Value::as_str)
@@ -1331,6 +1335,10 @@ pub(super) async fn tool_submit(
         )
         .await;
     }
+
+    if live_output {
+        task = task.with_live_output();
+    }
     let task_id = task.id;
     let verify_template = verify.replicas.map(|_| task.clone());
     *ctx.submitted_task_id.lock().await = Some(task_id);
@@ -1588,11 +1596,13 @@ pub(super) async fn tool_submit(
                     }
                     _ => ("Unknown".to_string(), "unknown".to_string()),
                 };
+                let tail = Box::pin(super::logs::fetch_live_tail_for_task(state, task_id)).await;
                 let mut body = json!({
                     "task_id": task_id.to_string(),
                     "status": status_str,
                     "state": state_name,
                     "timed_out": true,
+                    "tail": tail,
                 });
                 if let Some(w) = warning {
                     body["warning"] = Value::String(w);
