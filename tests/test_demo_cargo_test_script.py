@@ -195,7 +195,7 @@ class TestDemoCargoTestScript(unittest.TestCase):
             self.assertEqual(calls[0], f"doctor --master {secret_ticket}")
             self.assertEqual(
                 calls[1],
-                f"submit --workspace demo-custom --require-tool cargo --wait --master {secret_ticket} --require-isolation fs --env CARGO_HOME=.cargo-home --require-os windows -- cargo test -p rusty_grid_core --lib",
+                f"submit --workspace demo-custom --require-tool cargo --wait --master {secret_ticket} --require-isolation fs --env CARGO_HOME=.cargo-home --os windows -- cargo test -p rusty_grid_core --lib",
             )
             self.assertEqual(calls[2], calls[1])
             self.assertEqual(calls[3], "CARGO test -p rusty_grid_core --lib")

@@ -1,9 +1,8 @@
 # Demo: offload `cargo test` to a second machine
 
-Run `cargo test` from any Rust repository on another machine in your OxideSwarm
-grid twice — once cold (syncing files and building `target/` remotely) and once
-warm (reusing remote `target/` with zero unchanged blobs re-uploaded) — then
-print a 5-line timing and sync summary.
+Run `cargo test` from any Rust repository on another grid machine
+twice (cold sync and build, then warm reuse of remote `target/`) and print a
+5-line timing and sync summary.
 
 ## Prerequisites
 
@@ -30,9 +29,11 @@ bash examples/demo-cargo-test/run.sh --os windows --isolation fs --compare
 | `--master <ADDR\|TICKET>` | Saved config / `OXIDESWARM_MASTER` | Master address or P2P ticket (never printed in summary) |
 | `--workspace <NAME>` | `demo-<dirname>` | Remote workspace name |
 | `--compare` | Off | Also run the same `cargo test` locally as a baseline |
-| `--isolation <off\|fs>` | Unset | Forward `--require-isolation <LEVEL>` |
-| `--os <macos\|windows\|linux>` | Unset | Forward `--require-os <OS>` |
+| `--isolation <off\|fs>` | Unset | Forward `--require-isolation fs` (`off` adds nothing) (also sets `CARGO_HOME=.cargo-home`) |
+| `--os <macos\|windows\|linux>` | Unset | Forward `--os <OS>` |
 | `--worker <NAME>` | Unset | Pin a specific remote worker (`--worker`) |
+| `--env <KEY=VAL>` | Unset | Pass an environment variable to the remote task (repeatable) |
+| `--bin <PATH>` | `OXIDESWARM_BIN` or `PATH` | Path to the `oxideswarm` binary |
 | `-- <ARGS...>` | *(none)* | Extra arguments passed to `cargo test` |
 
 No new CLI commands are needed: the script only invokes `oxideswarm doctor` and

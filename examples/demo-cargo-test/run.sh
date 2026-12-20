@@ -11,7 +11,7 @@
 #   --compare                Also run the same `cargo test` locally as a baseline
 #   --isolation <off|fs>     Require worker isolation level (`--require-isolation`)
 #   --os <macos|windows|linux>
-#                            Pin remote worker OS (`--require-os`)
+#                            Pin remote worker OS (`--os`)
 #   --worker <NAME>          Pin a specific remote worker (`--worker`)
 #   --bin <PATH>             Path to the `oxideswarm` binary (default: OXIDESWARM_BIN or PATH)
 #   -h, --help               Show this help text and exit
@@ -30,7 +30,7 @@ Options:
   --workspace <NAME>          Remote workspace name (default: demo-<dirname>)
   --compare                   Also run `cargo test` locally for a wall-clock comparison
   --isolation <off|fs>        Require worker isolation level (--require-isolation)
-  --os <macos|windows|linux>  Require worker OS (--require-os)
+  --os <macos|windows|linux>  Require worker OS (--os)
   --worker <NAME>             Pin a specific worker (--worker)
   --env <KEY=VAL>             Pass an environment variable to the remote task (repeatable)
   --bin <PATH>                Path to oxideswarm binary (default: $OXIDESWARM_BIN or PATH)
@@ -280,7 +280,7 @@ if [ "${#EXTRA_ENVS[@]}" -gt 0 ]; then
   done
 fi
 if [ -n "$REQ_OS" ]; then
-  SUBMIT_BASE+=(--require-os "$REQ_OS")
+  SUBMIT_BASE+=(--os "$REQ_OS")
 fi
 if [ -n "$WORKER" ]; then
   SUBMIT_BASE+=(--worker "$WORKER")
