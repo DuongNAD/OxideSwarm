@@ -19,6 +19,7 @@ pub fn sd_box(p: Vec3, b: Vec3) -> f32 {
 
 #[inline(always)]
 pub fn sd_round_box(p: Vec3, b: Vec3, r: f32) -> f32 {
+    let r = if r.is_finite() { r.max(0.0) } else { 0.0 };
     sd_box(p, b - Vec3::new(r, r, r)) - r
 }
 
@@ -53,6 +54,15 @@ pub fn sd_torus(p: Vec3, major_r: f32, minor_r: f32) -> f32 {
 
 #[inline(always)]
 pub fn sd_ellipsoid(p: Vec3, r: Vec3) -> f32 {
+    if !r.x.is_finite()
+        || !r.y.is_finite()
+        || !r.z.is_finite()
+        || r.x <= 0.0
+        || r.y <= 0.0
+        || r.z <= 0.0
+    {
+        return p.length();
+    }
     let scaled = Vec3::new(p.x / r.x, p.y / r.y, p.z / r.z);
     (scaled.length() - 1.0) * r.min_elem()
 }
@@ -76,12 +86,18 @@ pub fn op_subtract(d1: f32, d2: f32) -> f32 {
 
 #[inline(always)]
 pub fn op_smin(d1: f32, d2: f32, k: f32) -> f32 {
+    if !k.is_finite() || k <= 0.0 {
+        return op_union(d1, d2);
+    }
     let h = (0.5 + 0.5 * (d2 - d1) / k).clamp(0.0, 1.0);
     d2 * (1.0 - h) + d1 * h - k * h * (1.0 - h)
 }
 
 #[inline(always)]
 pub fn op_ssub(d1: f32, d2: f32, k: f32) -> f32 {
+    if !k.is_finite() || k <= 0.0 {
+        return op_subtract(d1, d2);
+    }
     let h = (0.5 - 0.5 * (d1 + d2) / k).clamp(0.0, 1.0);
     d1 * (1.0 - h) + (-d2) * h + k * h * (1.0 - h)
 }
@@ -327,4 +343,53 @@ fn eval_test_orb(p: Vec3) -> f32 {
 
     let toruses = op_union(op_union(torus_xz, torus_xy), torus_yz);
     op_smin(sphere, toruses, 0.05)
+}
+
+#[cfg(test)]
+mod sdf_guard_tests {
+    use super::*;
+
+    #[test]
+    fn smooth_ops_guard_zero_negative_and_non_finite_k() {
+        let eq_zero_k = op_smin(1.0, 1.0, 0.0);
+        assert!(eq_zero_k.is_finite() && (eq_zero_k - 1.0).abs() < 1e-6);
+        let neg_k = op_smin(1.0, 2.0, -0.5);
+        assert!(neg_k.is_finite() && (neg_k - 1.0).abs() < 1e-6);
+        let nan_k = op_smin(1.0, 2.0, f32::NAN);
+        assert!(nan_k.is_finite() && (nan_k - 1.0).abs() < 1e-6);
+
+        let sub_zero_k = op_ssub(1.0, -1.0, 0.0);
+        assert!(sub_zero_k.is_finite() && (sub_zero_k - 1.0).abs() < 1e-6);
+        let sub_neg_k = op_ssub(0.5, -2.0, -0.25);
+        assert!(sub_neg_k.is_finite() && (sub_neg_k - 2.0).abs() < 1e-6);
+        let sub_nan_k = op_ssub(0.5, -2.0, f32::NAN);
+        assert!(sub_nan_k.is_finite() && (sub_nan_k - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn ellipsoid_and_round_box_guard_zero_negative_and_non_finite_radii() {
+        let e_zero = sd_ellipsoid(Vec3::ZERO, Vec3::ZERO);
+        assert!(e_zero.is_finite(), "sd_ellipsoid(0, 0) returned {e_zero}");
+        let e_partial_zero = sd_ellipsoid(Vec3::new(0.0, 0.5, 0.0), Vec3::new(0.0, 1.0, 1.0));
+        assert!(
+            e_partial_zero.is_finite(),
+            "sd_ellipsoid partial zero radius returned {e_partial_zero}"
+        );
+        let e_neg = sd_ellipsoid(Vec3::new(1.0, 0.0, 0.0), Vec3::new(-1.0, 1.0, 1.0));
+        assert!(
+            e_neg.is_finite(),
+            "sd_ellipsoid negative radius returned {e_neg}"
+        );
+
+        let rb_nan = sd_round_box(Vec3::ZERO, Vec3::ONE, f32::NAN);
+        assert!(
+            rb_nan.is_finite(),
+            "sd_round_box NaN radius returned {rb_nan}"
+        );
+        let rb_neg = sd_round_box(Vec3::ZERO, Vec3::ONE, -0.5);
+        assert!(
+            (rb_neg - sd_box(Vec3::ZERO, Vec3::ONE)).abs() < 1e-6,
+            "sd_round_box negative radius should clamp to hard box, got {rb_neg}"
+        );
+    }
 }
