@@ -309,7 +309,7 @@ pub use middleware::*;
 #[cfg(feature = "dashboard")]
 mod middleware {
     use super::*;
-    use std::net::{IpAddr, SocketAddr};
+    use std::net::SocketAddr;
     use std::sync::Arc;
 
     use axum::{
@@ -323,32 +323,39 @@ mod middleware {
 
     /// Extracts token from `Authorization: Bearer <token>`, `X-API-Key: <key>`, or URL query `?token=<token>`.
     ///
+    /// Ambiguous duplicate `Authorization` or `X-API-Key` headers fail closed (`None`).
+    ///
     /// The query form exists because browsers cannot set headers on WebSocket/EventSource
     /// requests; the dashboard sends `Referrer-Policy: no-referrer` so it does not leak.
     pub fn extract_credential(headers: &HeaderMap, query: Option<&str>) -> Option<String> {
-        if let Some(auth_val) = headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-        {
-            if let Some(token) = auth_val
-                .strip_prefix("Bearer ")
-                .or_else(|| auth_val.strip_prefix("bearer "))
-            {
-                let trimmed = token.trim();
-                if !trimmed.is_empty() {
-                    return Some(trimmed.to_string());
+        let mut auths = headers.get_all(header::AUTHORIZATION).iter();
+        if let Some(auth_hdr) = auths.next() {
+            if auths.next().is_some() {
+                return None;
+            }
+            if let Ok(auth_val) = auth_hdr.to_str() {
+                if let Some(token) = auth_val
+                    .strip_prefix("Bearer ")
+                    .or_else(|| auth_val.strip_prefix("bearer "))
+                {
+                    let trimmed = token.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_string());
+                    }
                 }
             }
         }
 
-        if let Some(key_val) = headers
-            .get("X-API-Key")
-            .or_else(|| headers.get("x-api-key"))
-            .and_then(|v| v.to_str().ok())
-        {
-            let trimmed = key_val.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
+        let mut api_keys = headers.get_all("x-api-key").iter();
+        if let Some(key_hdr) = api_keys.next() {
+            if api_keys.next().is_some() {
+                return None;
+            }
+            if let Ok(key_val) = key_hdr.to_str() {
+                let trimmed = key_val.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
             }
         }
 
@@ -409,24 +416,55 @@ mod middleware {
         }
     }
 
-    /// Host part of an authority (`host`, `host:port`, `[v6]`, `[v6]:port`).
-    fn authority_host(authority: &str) -> &str {
-        match authority.strip_prefix('[') {
-            Some(rest) => rest.split(']').next().unwrap_or(""),
-            None => authority
-                .rsplit_once(':')
-                .map(|(host, _port)| host)
-                .unwrap_or(authority),
-        }
+    /// True when `port` is a valid non-zero TCP port (`1..=65535`).
+    fn valid_authority_port(port: &str) -> bool {
+        !port.is_empty()
+            && port.bytes().all(|b| b.is_ascii_digit())
+            && port.parse::<u16>().is_ok_and(|p| p > 0)
     }
 
-    /// True for `localhost` and for any loopback IP literal (including IPv4-mapped `::ffff:127.x`).
-    fn is_loopback_host(host: &str) -> bool {
+    /// True when `authority` is a strictly well-formed loopback authority (`localhost`,
+    /// `127.0.0.0/8`, `[::1]`, or IPv4-mapped `[::ffff:127.x.x.x]`) with an optional valid
+    /// non-zero port. Rejects userinfo, paths, whitespace, unclosed/non-IPv6 brackets, unbracketed
+    /// IPv6, and malformed ports.
+    fn is_valid_loopback_authority(authority: &str) -> bool {
+        if authority.is_empty()
+            || authority
+                .bytes()
+                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+            || authority.contains(['/', '?', '#', '@', '\\'])
+        {
+            return false;
+        }
+        if let Some(rest) = authority.strip_prefix('[') {
+            let host = match rest.split_once(']') {
+                Some((h, "")) => h,
+                Some((h, tail)) => match tail.strip_prefix(':') {
+                    Some(port) if valid_authority_port(port) => h,
+                    _ => return false,
+                },
+                None => return false,
+            };
+            return host.parse::<std::net::Ipv6Addr>().is_ok_and(|v6| {
+                v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+            });
+        }
+
+        if authority.contains(['[', ']']) {
+            return false;
+        }
+        let host = match authority.rsplit_once(':') {
+            Some((h, port)) if valid_authority_port(port) => h,
+            Some(_) => return false,
+            None => authority,
+        };
+        if host.contains(':') {
+            return false;
+        }
         host.eq_ignore_ascii_case("localhost")
             || host
-                .parse::<IpAddr>()
-                .map(|ip| ip.to_canonical().is_loopback())
-                .unwrap_or(false)
+                .parse::<std::net::Ipv4Addr>()
+                .is_ok_and(|v4| v4.is_loopback())
     }
 
     /// True when any header suggests the request travelled through a proxy: `X-Forwarded-*`,
@@ -442,7 +480,7 @@ mod middleware {
     /// True if `origin` is the plain-HTTP origin of exactly the authority the request was sent to
     /// and that authority is a loopback host, i.e. the page that issued the request was served by
     /// this very listener on a loopback address.
-    fn is_same_loopback_origin(origin: &str, host_header: &str) -> bool {
+    pub(super) fn is_same_loopback_origin(origin: &str, host_header: &str) -> bool {
         let Some(authority) = origin
             .get(..7)
             .filter(|scheme| scheme.eq_ignore_ascii_case("http://"))
@@ -450,10 +488,7 @@ mod middleware {
         else {
             return false;
         };
-        if authority.is_empty() || authority.contains(['/', '?', '#', '@', ' ']) {
-            return false;
-        }
-        is_loopback_host(authority_host(authority)) && authority.eq_ignore_ascii_case(host_header)
+        is_valid_loopback_authority(authority) && authority.eq_ignore_ascii_case(host_header)
     }
 
     /// Decides whether an unauthenticated request may be treated as a local developer (Admin).
@@ -479,14 +514,25 @@ mod middleware {
         if !peer.ip().to_canonical().is_loopback() {
             return Err("peer is not a loopback address");
         }
-        let host = headers
-            .get(header::HOST)
-            .and_then(|v| v.to_str().ok())
-            .or_else(|| uri.authority().map(|a| a.as_str()));
-        let Some(host) = host else {
-            return Err("missing Host header");
+        let mut hosts = headers.get_all(header::HOST).iter();
+        let host = if let Some(host_hdr) = hosts.next() {
+            if hosts.next().is_some() {
+                return Err("multiple Host headers");
+            }
+            let host_str = host_hdr.to_str().map_err(|_| "malformed Host header")?;
+            if let Some(uri_auth) = uri.authority() {
+                if !uri_auth.as_str().eq_ignore_ascii_case(host_str) {
+                    return Err("Host header does not match request URI authority");
+                }
+            }
+            host_str
+        } else {
+            let Some(uri_auth) = uri.authority() else {
+                return Err("missing Host header");
+            };
+            uri_auth.as_str()
         };
-        if !is_loopback_host(authority_host(host)) {
+        if !is_valid_loopback_authority(host) {
             return Err("Host header is not a loopback name");
         }
         if has_forwarding_headers(headers) {
@@ -502,7 +548,11 @@ mod middleware {
                 _ => return Err("cross-origin request"),
             }
         }
-        if let Some(site) = headers.get("sec-fetch-site") {
+        let mut sites = headers.get_all("sec-fetch-site").iter();
+        if let Some(site) = sites.next() {
+            if sites.next().is_some() {
+                return Err("multiple Sec-Fetch-Site headers");
+            }
             if !matches!(site.to_str(), Ok("same-origin") | Ok("none")) {
                 return Err("browser marks the request as cross-site");
             }
@@ -978,6 +1028,91 @@ mod tests {
         }
 
         #[test]
+        fn bug111_dev_bypass_and_credentials_reject_malformed_authorities_and_duplicate_headers() {
+            use axum::http::header;
+            let dev = AuthConfig::dev();
+            let p = peer("127.0.0.1:1");
+
+            for bad_host in [
+                "127.0.0.1:80@evil.example",
+                "localhost:evil.example",
+                "localhost:0",
+                "localhost:99999",
+                "localhost:",
+                "[::1]evil.example",
+                "[::1",
+                "[::1]:0",
+                "[::1]:notaport",
+                "[localhost]",
+                "[127.0.0.1]",
+                "::1:8080",
+            ] {
+                assert!(
+                    allowed(&dev, p, &[("host", bad_host)]).is_err(),
+                    "malformed Host {bad_host:?} must be refused"
+                );
+            }
+
+            let abs_uri: Uri = "http://127.0.0.1:8080/api/status".parse().unwrap();
+
+            let mut dup_host = HeaderMap::new();
+            dup_host.append(header::HOST, HeaderValue::from_static("127.0.0.1:8080"));
+            dup_host.append(header::HOST, HeaderValue::from_static("evil.example"));
+            assert!(
+                dev_bypass_allowed(&dev, p, &dup_host, &abs_uri).is_err(),
+                "duplicate Host headers must be refused"
+            );
+
+            let mut bad_utf8_host = HeaderMap::new();
+            bad_utf8_host.insert(
+                header::HOST,
+                HeaderValue::from_bytes(b"127.0.0.1\xff").unwrap(),
+            );
+            assert!(
+                dev_bypass_allowed(&dev, p, &bad_utf8_host, &abs_uri).is_err(),
+                "non-UTF-8 Host header must not fall back to URI authority"
+            );
+
+            let mismatch_host = headers(&[("host", "localhost:8080")]);
+            assert!(
+                dev_bypass_allowed(&dev, p, &mismatch_host, &abs_uri).is_err(),
+                "Host/URI authority mismatch must be refused"
+            );
+
+            let mut dup_sfs = headers(&[("host", "127.0.0.1:8080")]);
+            dup_sfs.append("sec-fetch-site", HeaderValue::from_static("same-origin"));
+            dup_sfs.append("sec-fetch-site", HeaderValue::from_static("cross-site"));
+            assert!(
+                dev_bypass_allowed(&dev, p, &dup_sfs, &uri()).is_err(),
+                "duplicate Sec-Fetch-Site headers must be refused"
+            );
+
+            let mut dup_auth = HeaderMap::new();
+            dup_auth.append(
+                header::AUTHORIZATION,
+                HeaderValue::from_static("Bearer good"),
+            );
+            dup_auth.append(
+                header::AUTHORIZATION,
+                HeaderValue::from_static("Bearer bad"),
+            );
+            assert_eq!(
+                extract_credential(&dup_auth, None),
+                None,
+                "duplicate Authorization headers must fail closed"
+            );
+
+            let mut dup_key = HeaderMap::new();
+            dup_key.append("x-api-key", HeaderValue::from_static("good"));
+            dup_key.append("x-api-key", HeaderValue::from_static("bad"));
+            assert_eq!(
+                extract_credential(&dup_key, None),
+                None,
+                "duplicate X-API-Key headers must fail closed"
+            );
+        }
+
+        #[test]
         fn test_route_required_scope_covers_every_dashboard_route() {
             // Only the static SPA shell and discovery/rendezvous routes are public.
             assert_eq!(route_required_scope(&Method::GET, "/"), None);
@@ -1257,7 +1392,14 @@ mod tests {
         let uri: Uri = "/api/status".parse().unwrap();
         let err =
             dev_bypass_allowed(&AuthConfig::dev(), Some(loopback()), &headers, &uri).unwrap_err();
-        assert_eq!(err, "cross-origin request");
+        assert_eq!(err, "Host header is not a loopback name");
+        assert!(
+            !middleware::is_same_loopback_origin(
+                "http://127.0.0.1:8080/evil",
+                "127.0.0.1:8080/evil"
+            ),
+            "is_same_loopback_origin must also independently reject injected delimiters"
+        );
     }
 
     #[cfg(feature = "dashboard")]
