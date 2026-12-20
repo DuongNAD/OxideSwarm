@@ -1983,5 +1983,706 @@ class HubV2ActivityShowQuiet(BridgeCase):
         self.assertIn("agent-old-active", out_all)
 
 
+class HubV2Tasks(BridgeCase):
+    """HB3: `tasks/plan_<agent>.json` + `tasks/progress_<agent>.json` and `task` subcommands."""
+
+    def test_task_lifecycle_start_review_block_done_atomic_progress_json(self):
+        # Start item with --agent-id before subcommand
+        r_start = self.run_bridge("--agent-id", "agent-win-2", "task", "start", "WD10")
+        self.assertEqual(r_start.returncode, 0, r_start.stderr.decode("utf-8", "replace"))
+        prog_path = os.path.join(self.hub, "tasks", "progress_win-2.json")
+        self.assertTrue(os.path.isfile(prog_path))
+        self.assertEqual(
+            [f for f in os.listdir(os.path.join(self.hub, "tasks")) if f.endswith(".tmp")],
+            [],
+        )
+        with open(prog_path, encoding="utf-8") as fp:
+            data = json.load(fp)
+        entry = data["items"]["WD10"]
+        self.assertEqual(entry["status"], "doing")
+        self.assertEqual(entry["pr"], 0)
+        self.assertEqual(entry["sha"], "")
+        self.assertEqual(entry["run"], 0)
+        self.assertEqual(entry["report"], "")
+        self.assertEqual(entry["waiting_on"], "")
+        self.assertEqual(entry["reason"], "")
+        self.assertRegex(entry["updated_utc"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+
+        # Review with --agent-id after action subcommand
+        r_rev = self.run_bridge(
+            "task",
+            "review",
+            "WD10",
+            "--agent-id",
+            "win-2",
+            "--pr",
+            "#722",
+            "--sha",
+            "7E2F0234",
+            "--waiting-on",
+            "agent-mac-ag",
+        )
+        self.assertEqual(r_rev.returncode, 0, r_rev.stderr.decode("utf-8", "replace"))
+        with open(prog_path, encoding="utf-8") as fp:
+            entry = json.load(fp)["items"]["WD10"]
+        self.assertEqual(entry["status"], "review")
+        self.assertEqual(entry["pr"], 722)
+        self.assertEqual(entry["sha"], "7e2f0234")
+        self.assertEqual(entry["waiting_on"], "mac-ag")
+        self.assertEqual(entry["reason"], "")
+
+        # Block another item without disturbing WD10
+        r_blk = self.run_bridge(
+            "task",
+            "block",
+            "WD11",
+            "--agent-id",
+            "win-2",
+            "--reason",
+            "waiting for WD10 PR A merge",
+        )
+        self.assertEqual(r_blk.returncode, 0, r_blk.stderr.decode("utf-8", "replace"))
+        with open(prog_path, encoding="utf-8") as fp:
+            items = json.load(fp)["items"]
+        self.assertEqual(items["WD10"]["status"], "review")
+        self.assertEqual(items["WD11"]["status"], "blocked")
+        self.assertEqual(items["WD11"]["reason"], "waiting for WD10 PR A merge")
+
+        # Complete WD10 with full evidence
+        r_done = self.run_bridge(
+            "task",
+            "done",
+            "WD10",
+            "--agent-id",
+            "win-2",
+            "--pr",
+            "722",
+            "--sha",
+            "abcdef01",
+            "--run",
+            "49290001",
+            "--report",
+            "test_runs/wd10.md",
+        )
+        self.assertEqual(r_done.returncode, 0, r_done.stderr.decode("utf-8", "replace"))
+        with open(prog_path, encoding="utf-8") as fp:
+            entry = json.load(fp)["items"]["WD10"]
+        self.assertEqual(entry["status"], "done")
+        self.assertEqual(entry["pr"], 722)
+        self.assertEqual(entry["sha"], "abcdef01")
+        self.assertEqual(entry["run"], 49290001)
+        self.assertEqual(entry["report"], "test_runs/wd10.md")
+        self.assertEqual(entry["waiting_on"], "")
+        self.assertEqual(entry["reason"], "")
+        # Plan files are coordinator-only: task commands must never create one.
+        self.assertFalse(os.path.exists(os.path.join(self.hub, "tasks", "plan_win-2.json")))
+
+    def test_task_done_without_evidence_and_invalid_inputs_are_refused(self):
+        prog_path = os.path.join(self.hub, "tasks", "progress_win-2.json")
+        # task done without any evidence field must be refused with exit 2.
+        r_no_ev = self.run_bridge("task", "done", "WD10", "--agent-id", "win-2")
+        self.assertEqual(r_no_ev.returncode, 2)
+        err = r_no_ev.stderr.decode("utf-8", "replace")
+        self.assertIn("--pr", err)
+        self.assertIn("--report", err)
+        self.assertFalse(os.path.exists(prog_path))
+
+        # Invalid waiting-on peer (retired mac / unknown)
+        r_mac = self.run_bridge(
+            "task",
+            "review",
+            "WD10",
+            "--agent-id",
+            "win-2",
+            "--pr",
+            "722",
+            "--sha",
+            "7e2f0234",
+            "--waiting-on",
+            "mac",
+        )
+        self.assertEqual(r_mac.returncode, 2)
+        self.assertIn("retired", r_mac.stderr.decode("utf-8", "replace").lower())
+
+        # Invalid PR, SHA, run, report path traversal, multiline reason, bad item id, owner agent
+        bad_cases = [
+            ("task", "review", "WD10", "--agent-id", "win-2", "--pr", "0", "--sha", "7e2f0234", "--waiting-on", "mac-ag"),
+            ("task", "review", "WD10", "--agent-id", "win-2", "--pr", "722", "--sha", "not-hex", "--waiting-on", "mac-ag"),
+            ("task", "done", "WD10", "--agent-id", "win-2", "--run", "0"),
+            ("task", "done", "WD10", "--agent-id", "win-2", "--report", "../outside.md"),
+            ("task", "done", "WD10", "--agent-id", "win-2", "--report", "/abs/path.md"),
+            ("task", "block", "WD10", "--agent-id", "win-2", "--reason", "line1\nline2"),
+            ("task", "block", "WD10", "--agent-id", "win-2", "--reason", "   "),
+            ("task", "start", "../bad", "--agent-id", "win-2"),
+            ("task", "start", "WD10", "--agent-id", "owner"),
+        ]
+        for argv in bad_cases:
+            res = self.run_bridge(*argv)
+            self.assertEqual(res.returncode, 2, f"expected exit 2 for {argv!r}, got {res.returncode}: {res.stderr!r}")
+        self.assertFalse(os.path.exists(prog_path))
+
+    def test_task_done_resets_stale_review_evidence_unless_repassed(self):
+        self.assertEqual(
+            self.run_bridge(
+                "task",
+                "review",
+                "WD10",
+                "--agent-id",
+                "win-2",
+                "--pr",
+                "722",
+                "--sha",
+                "deadbeef",
+                "--waiting-on",
+                "mac-ag",
+            ).returncode,
+            0,
+        )
+        self.assertEqual(
+            self.run_bridge(
+                "task",
+                "done",
+                "WD10",
+                "--agent-id",
+                "win-2",
+                "--report",
+                "test_runs/wd10.md",
+            ).returncode,
+            0,
+        )
+        prog_path = os.path.join(self.hub, "tasks", "progress_win-2.json")
+        with open(prog_path, encoding="utf-8") as fp:
+            entry = json.load(fp)["items"]["WD10"]
+        self.assertEqual(entry["status"], "done")
+        self.assertEqual(entry["report"], "test_runs/wd10.md")
+        self.assertEqual(entry["pr"], 0)
+        self.assertEqual(entry["sha"], "")
+        self.assertEqual(entry["run"], 0)
+        self.assertEqual(entry["waiting_on"], "")
+        self.assertEqual(entry["reason"], "")
+
+    def test_task_list_joins_plan_and_progress_and_flags_unplanned_items(self):
+        tasks_dir = os.path.join(self.hub, "tasks")
+        os.makedirs(tasks_dir, exist_ok=True)
+        plan_path = os.path.join(tasks_dir, "plan_win-2.json")
+        plan_text = json.dumps(
+            {
+                "run": "2026-12-14-long",
+                "until_utc": "2026-12-17T17:00:00Z",
+                "items": [
+                    {"id": "WD12", "title": "Hub v2 PR C status", "done_when": "PR C merged", "order": 30},
+                    {"id": "WD10", "title": "Hub v2 PR A mail+log", "done_when": "PR A merged", "order": 10},
+                    {"id": "WD11", "title": "Hub v2 PR B tasks", "done_when": "PR B merged", "order": 20},
+                ],
+            },
+            indent=2,
+        )
+        with open(plan_path, "w", encoding="utf-8", newline="\n") as fp:
+            fp.write(plan_text)
+
+        self.assertEqual(self.run_bridge("task", "done", "WD10", "--agent-id", "win-2", "--pr", "722").returncode, 0)
+        self.assertEqual(self.run_bridge("task", "start", "WD11", "--agent-id", "win-2").returncode, 0)
+        self.assertEqual(
+            self.run_bridge("task", "done", "EXTRA-1", "--agent-id", "win-2", "--report", "test_runs/extra.md").returncode,
+            0,
+        )
+
+        res = self.run_bridge("task", "list", "--agent", "agent-win-2")
+        self.assertEqual(res.returncode, 0, res.stderr.decode("utf-8", "replace"))
+        out = res.stdout.decode("utf-8", "replace")
+        self.assertIn("2026-12-14-long", out)
+        # Verify planned items are sorted by `order`: WD10 (10) -> WD11 (20) -> WD12 (30).
+        idx_10 = out.index("WD10")
+        idx_11 = out.index("WD11")
+        idx_12 = out.index("WD12")
+        self.assertLess(idx_10, idx_11)
+        self.assertLess(idx_11, idx_12)
+        self.assertIn("pr=#722", out)
+        self.assertIn("doing", out)
+        self.assertIn("todo", out)
+        self.assertIn("EXTRA-1", out)
+        self.assertIn("NOT IN PLAN", out)
+        self.assertIn("1/3 done", out)
+        # Plan file remained strictly untouched (coordinator single writer).
+        with open(plan_path, encoding="utf-8") as fp:
+            self.assertEqual(fp.read(), plan_text)
+
+    def test_task_list_supports_agent_prefixed_plan_file_and_missing_plan(self):
+        tasks_dir = os.path.join(self.hub, "tasks")
+        os.makedirs(tasks_dir, exist_ok=True)
+        with open(os.path.join(tasks_dir, "plan_agent-mac-ag.json"), "w", encoding="utf-8", newline="\n") as fp:
+            json.dump(
+                {
+                    "run": "wave-1",
+                    "until_utc": "2026-12-28T17:00:00Z",
+                    "items": [{"id": "V-M1", "title": "BUG drain", "done_when": "drained", "order": 1}],
+                },
+                fp,
+            )
+        self.assertEqual(self.run_bridge("task", "start", "V-M1", "--agent-id", "mac-ag").returncode, 0)
+        res = self.run_bridge("task", "list", "--agent", "mac-ag")
+        self.assertEqual(res.returncode, 0, res.stderr.decode("utf-8", "replace"))
+        out = res.stdout.decode("utf-8", "replace")
+        self.assertIn("V-M1", out)
+        self.assertIn("doing", out)
+        self.assertNotIn("NOT IN PLAN", out)
+
+        # Missing plan file with progress present flags all progress items as NOT IN PLAN.
+        self.assertEqual(
+            self.run_bridge("task", "done", "AD-HOC", "--agent-id", "win", "--pr", "705").returncode,
+            0,
+        )
+        res_no_plan = self.run_bridge("task", "list", "--agent", "win")
+        self.assertEqual(res_no_plan.returncode, 0, res_no_plan.stderr.decode("utf-8", "replace"))
+        out_no_plan = res_no_plan.stdout.decode("utf-8", "replace")
+        self.assertIn("no plan", out_no_plan.lower())
+        self.assertIn("AD-HOC", out_no_plan)
+        self.assertIn("NOT IN PLAN", out_no_plan)
+
+
+class HubV2StatusAndVerify(BridgeCase):
+    """HB4 (`status`, `--gh`, `--write`) and HB5 (`status --verify`)."""
+
+    def make_gh_stub(self, fixtures):
+        bin_dir = os.path.join(self.tmp, "stub_bin")
+        os.makedirs(bin_dir, exist_ok=True)
+        fixtures_path = os.path.join(bin_dir, "gh_fixtures.json")
+        with open(fixtures_path, "w", encoding="utf-8", newline="\n") as fp:
+            json.dump(fixtures, fp)
+        stub_py = os.path.join(bin_dir, "gh_stub.py")
+        with open(stub_py, "w", encoding="utf-8", newline="\n") as fp:
+            fp.write(
+                "import json, sys\n"
+                f"FIX = json.load(open({fixtures_path!r}, encoding='utf-8'))\n"
+                "args = sys.argv[1:]\n"
+                "if not args or args[0] != 'api':\n"
+                "    sys.stderr.write(f'unexpected gh args: {args!r}\\n')\n"
+                "    sys.exit(2)\n"
+                "endpoint = ''\n"
+                "params = {}\n"
+                "i = 1\n"
+                "while i < len(args):\n"
+                "    a = args[i]\n"
+                "    if a in ('-X', '--method') and i + 1 < len(args):\n"
+                "        i += 2\n"
+                "    elif a in ('-f', '-F', '--raw-field', '--field') and i + 1 < len(args):\n"
+                "        k, _, v = args[i + 1].partition('=')\n"
+                "        params[k] = v\n"
+                "        i += 2\n"
+                "    elif a.startswith('-'):\n"
+                "        i += 1\n"
+                "    else:\n"
+                "        endpoint = a.lstrip('/')\n"
+                "        i += 1\n"
+                "key = endpoint\n"
+                "if params:\n"
+                "    q = '&'.join(f'{k}={params[k]}' for k in sorted(params))\n"
+                "    if f'{endpoint}?{q}' in FIX:\n"
+                "        key = f'{endpoint}?{q}'\n"
+                "if key not in FIX:\n"
+                "    sys.stderr.write(f'HTTP 404: {key}\\n')\n"
+                "    sys.exit(1)\n"
+                "entry = FIX[key]\n"
+                "if isinstance(entry, dict) and entry.get('_error'):\n"
+                "    sys.stderr.write(entry['_error'] + '\\n')\n"
+                "    sys.exit(1)\n"
+                "sys.stdout.write(json.dumps(entry))\n"
+            )
+        if os.name == "nt":
+            gh_cmd = os.path.join(bin_dir, "gh.cmd")
+            with open(gh_cmd, "w", encoding="utf-8", newline="\r\n") as fp:
+                fp.write(f'@echo off\r\n"{sys.executable}" "{stub_py}" %*\r\n')
+        else:
+            gh_sh = os.path.join(bin_dir, "gh")
+            with open(gh_sh, "w", encoding="utf-8", newline="\n") as fp:
+                fp.write(f"#!/bin/sh\nexec \"{sys.executable}\" \"{stub_py}\" \"$@\"\n")
+            os.chmod(gh_sh, 0o755)
+        env = dict(self.env)
+        env["PATH"] = bin_dir + os.pathsep + env.get("PATH", "")
+        return env
+
+    def iso_ago(self, minutes=0, days=0):
+        moment = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=days, minutes=minutes)
+        return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def write_activity_file(self, short, state, task, minutes_ago):
+        with open(os.path.join(self.nodes, f"{short}_activity.json"), "w", encoding="utf-8", newline="\n") as fp:
+            json.dump(
+                {
+                    "agent_id": f"agent-{short}",
+                    "state": state,
+                    "task": task,
+                    "step": "",
+                    "updated_at_utc": self.iso_ago(minutes=minutes_ago),
+                },
+                fp,
+            )
+
+    def test_status_local_view_stale_60m_blocked_review_wait_30m_mailboxes_merge_queue_and_60_line_cap(self):
+        self.write_activity_file("win-2", "active", "WD12 build", minutes_ago=5)
+        self.write_activity_file("mac-ag", "active", "stuck review", minutes_ago=75)
+        self.write_activity_file("old-agent", "done", "ancient task", minutes_ago=10 * 24 * 60)
+
+        tasks_dir = os.path.join(self.hub, "tasks")
+        os.makedirs(tasks_dir, exist_ok=True)
+        with open(os.path.join(tasks_dir, "plan_win-2.json"), "w", encoding="utf-8", newline="\n") as fp:
+            json.dump(
+                {
+                    "run": "2026-12-14-long",
+                    "until_utc": "2026-12-17T17:00:00Z",
+                    "items": [
+                        {"id": "WD10", "title": "PR A", "done_when": "merged", "order": 10},
+                        {"id": "WD11", "title": "PR B", "done_when": "merged", "order": 20},
+                        {"id": "WD12", "title": "PR C", "done_when": "merged", "order": 30},
+                        {"id": "WD13", "title": "Fresh rev", "done_when": "merged", "order": 40},
+                    ],
+                },
+                fp,
+            )
+        with open(os.path.join(tasks_dir, "progress_win-2.json"), "w", encoding="utf-8", newline="\n") as fp:
+            json.dump(
+                {
+                    "items": {
+                        "WD10": {
+                            "status": "done",
+                            "pr": 722,
+                            "sha": "abcdef01",
+                            "run": 49290001,
+                            "report": "",
+                            "waiting_on": "",
+                            "reason": "",
+                            "updated_utc": self.iso_ago(minutes=20),
+                        },
+                        "WD11": {
+                            "status": "blocked",
+                            "pr": 0,
+                            "sha": "",
+                            "run": 0,
+                            "report": "",
+                            "waiting_on": "",
+                            "reason": "waiting on firewall rule",
+                            "updated_utc": self.iso_ago(minutes=15),
+                        },
+                        "WD12": {
+                            "status": "review",
+                            "pr": 723,
+                            "sha": "12345678",
+                            "run": 0,
+                            "report": "",
+                            "waiting_on": "mac-ag",
+                            "reason": "",
+                            "updated_utc": self.iso_ago(minutes=45),
+                        },
+                        "WD13": {
+                            "status": "review",
+                            "pr": 724,
+                            "sha": "23456789",
+                            "run": 0,
+                            "report": "",
+                            "waiting_on": "win",
+                            "reason": "",
+                            "updated_utc": self.iso_ago(minutes=10),
+                        },
+                    }
+                },
+                fp,
+            )
+
+        # Mailboxes: 2 unread for mac-ag, 1 unread for coordinator
+        for box, count in (("to_mac-ag", 2), ("to_coordinator", 1)):
+            d = os.path.join(self.hub, "mailbox", box)
+            os.makedirs(d, exist_ok=True)
+            for idx in range(count):
+                with open(os.path.join(d, f"MSG_20261214_12000{idx}_from_win-2_info_m.md"), "w", encoding="utf-8") as fp:
+                    fp.write("# [NORMAL] m\n")
+
+        # Today's DAILY with two MERGE-QUEUE lines: status must show only the newest.
+        today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+        with open(os.path.join(self.hub, f"DAILY_{today}.md"), "w", encoding="utf-8", newline="\n") as fp:
+            fp.write(
+                "- 10:00 UTC agent-win | MERGE-QUEUE | v27 | OLD_QUEUE_LINE | #705\n"
+                "- 12:38 UTC agent-win | MERGE-QUEUE | v28 | 1) #722 2) #719 3) #720 | #722\n"
+            )
+
+        res = self.run_bridge("status")
+        self.assertEqual(res.returncode, 0, res.stderr.decode("utf-8", "replace"))
+        out = res.stdout.decode("utf-8", "replace")
+        lines = out.splitlines()
+        self.assertLessEqual(len(lines), 60, f"status exceeded 60 lines: {len(lines)}")
+        self.assertIn("agent-win-2", out)
+        self.assertIn("1/4", out)
+        self.assertIn("agent-mac-ag", out)
+        self.assertIn("STALE", out)
+        self.assertNotIn("agent-old-agent", out)
+        self.assertIn("waiting on firewall rule", out)
+        # WD12 review wait (45m > 30m) shown; WD13 (10m <= 30m) not shown under review waits.
+        self.assertIn("WD12", out)
+        self.assertIn("waiting on agent-mac-ag", out)
+        self.assertNotIn("waiting on agent-win", out)
+        self.assertIn("mac-ag=2", out)
+        self.assertIn("coordinator=1", out)
+        self.assertIn("1) #722 2) #719 3) #720", out)
+        self.assertNotIn("OLD_QUEUE_LINE", out)
+
+        # Stress 60-line cap with 70 blocked items.
+        many_items = {
+            f"BLK-{i:02d}": {
+                "status": "blocked",
+                "pr": 0,
+                "sha": "",
+                "run": 0,
+                "report": "",
+                "waiting_on": "",
+                "reason": f"blocker reason {i}",
+                "updated_utc": self.iso_ago(minutes=5),
+            }
+            for i in range(70)
+        }
+        with open(os.path.join(tasks_dir, "progress_win-2.json"), "w", encoding="utf-8", newline="\n") as fp:
+            json.dump({"items": many_items}, fp)
+        res_cap = self.run_bridge("status")
+        self.assertEqual(res_cap.returncode, 0)
+        cap_lines = res_cap.stdout.decode("utf-8", "replace").splitlines()
+        self.assertLessEqual(len(cap_lines), 60, f"status exceeded 60 lines under overflow: {len(cap_lines)}")
+
+    def test_status_write_is_coordinator_only(self):
+        status_md = os.path.join(self.hub, "STATUS.md")
+        r_bad = self.run_bridge("status", "--write", "--agent-id", "win-2")
+        self.assertEqual(r_bad.returncode, 2)
+        self.assertIn("coordinator", r_bad.stderr.decode("utf-8", "replace").lower())
+        self.assertFalse(os.path.exists(status_md))
+
+        r_ok = self.run_bridge("status", "--write", "--agent-id", "coordinator")
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr.decode("utf-8", "replace"))
+        self.assertTrue(os.path.isfile(status_md))
+        with open(status_md, "rb") as fp:
+            raw_written = fp.read()
+        self.assertNotIn(b"\r\n", raw_written)
+        self.assertEqual(
+            raw_written.decode("utf-8").splitlines(),
+            r_ok.stdout.decode("utf-8", "replace").splitlines(),
+        )
+
+    def test_status_gh_uses_stub_on_path(self):
+        env = self.make_gh_stub(
+            {
+                "repos/DuongNAD/OxideSwarm/pulls?per_page=100&state=open": [
+                    {"number": 719, "draft": False},
+                    {"number": 720, "draft": False},
+                    {"number": 542, "draft": True},
+                ],
+                "repos/DuongNAD/OxideSwarm/actions/runs?branch=master&event=push&per_page=1": {
+                    "workflow_runs": [
+                        {
+                            "id": 49286753994,
+                            "status": "completed",
+                            "conclusion": "success",
+                            "head_sha": "1cce9e4f00000000000000000000000000000000",
+                        }
+                    ]
+                },
+                "repos/DuongNAD/OxideSwarm/releases/latest": {
+                    "tag_name": "v0.4.10",
+                    "assets": [{"name": f"a{i}"} for i in range(10)],
+                },
+            }
+        )
+        res = self.run_bridge("status", "--gh", "--repo-slug", "DuongNAD/OxideSwarm", env=env)
+        self.assertEqual(res.returncode, 0, res.stderr.decode("utf-8", "replace"))
+        out = res.stdout.decode("utf-8", "replace")
+        self.assertLessEqual(len(out.splitlines()), 60)
+        self.assertIn("Open PRs: 3 (2 ready, 1 draft)", out)
+        self.assertIn("49286753994", out)
+        self.assertIn("success", out)
+        self.assertIn("v0.4.10", out)
+        self.assertIn("10 assets", out)
+
+    def test_status_verify_passes_when_all_claims_match_and_fails_with_mismatch_lines(self):
+        tasks_dir = os.path.join(self.hub, "tasks")
+        reports_dir = os.path.join(self.hub, "test_runs")
+        os.makedirs(tasks_dir, exist_ok=True)
+        os.makedirs(reports_dir, exist_ok=True)
+        with open(os.path.join(reports_dir, "wd10.md"), "w", encoding="utf-8", newline="\n") as fp:
+            fp.write("# WD10 report\nPASS\n")
+        with open(os.path.join(reports_dir, "empty.md"), "w", encoding="utf-8", newline="\n") as fp:
+            fp.write("")
+
+        fixtures = {
+            "repos/DuongNAD/OxideSwarm/pulls/722": {"number": 722, "state": "closed", "merged": True},
+            "repos/DuongNAD/OxideSwarm/pulls/723": {"number": 723, "state": "open", "merged": False},
+            "repos/DuongNAD/OxideSwarm/commits/abcdef01": {"sha": "abcdef0100000000000000000000000000000000"},
+            "repos/DuongNAD/OxideSwarm/commits/12345678": {"sha": "1234567800000000000000000000000000000000"},
+            "repos/DuongNAD/OxideSwarm/actions/runs/49290001": {"id": 49290001, "conclusion": "success"},
+            "repos/DuongNAD/OxideSwarm/actions/runs/49290002": {"id": 49290002, "conclusion": "failure"},
+        }
+        env = self.make_gh_stub(fixtures)
+
+        # Case 1: every claim matches -> exit 0, no MISMATCH lines.
+        with open(os.path.join(tasks_dir, "progress_win-2.json"), "w", encoding="utf-8", newline="\n") as fp:
+            json.dump(
+                {
+                    "items": {
+                        "WD10": {
+                            "status": "done",
+                            "pr": 722,
+                            "sha": "abcdef01",
+                            "run": 49290001,
+                            "report": "test_runs/wd10.md",
+                            "waiting_on": "",
+                            "reason": "",
+                            "updated_utc": self.iso_ago(minutes=5),
+                        },
+                        "WD11": {
+                            "status": "review",
+                            "pr": 723,
+                            "sha": "12345678",
+                            "run": 0,
+                            "report": "",
+                            "waiting_on": "mac-ag",
+                            "reason": "",
+                            "updated_utc": self.iso_ago(minutes=5),
+                        },
+                    }
+                },
+                fp,
+            )
+        r_ok = self.run_bridge("status", "--verify", "--repo-slug", "DuongNAD/OxideSwarm", env=env)
+        self.assertEqual(r_ok.returncode, 0, r_ok.stdout.decode("utf-8", "replace") + r_ok.stderr.decode("utf-8", "replace"))
+        self.assertNotIn("MISMATCH ", r_ok.stdout.decode("utf-8", "replace"))
+
+        # Case 2: planted mismatches across PR state, SHA, run conclusion, missing/empty report, and empty evidence.
+        with open(os.path.join(tasks_dir, "progress_win-2.json"), "w", encoding="utf-8", newline="\n") as fp:
+            json.dump(
+                {
+                    "items": {
+                        "BAD-PR": {
+                            "status": "done",
+                            "pr": 723,
+                            "sha": "",
+                            "run": 0,
+                            "report": "",
+                            "waiting_on": "",
+                            "reason": "",
+                            "updated_utc": self.iso_ago(minutes=5),
+                        },
+                        "BAD-REV": {
+                            "status": "review",
+                            "pr": 722,
+                            "sha": "",
+                            "run": 0,
+                            "report": "",
+                            "waiting_on": "mac-ag",
+                            "reason": "",
+                            "updated_utc": self.iso_ago(minutes=5),
+                        },
+                        "BAD-SHA": {
+                            "status": "done",
+                            "pr": 0,
+                            "sha": "deadbeef",
+                            "run": 0,
+                            "report": "",
+                            "waiting_on": "",
+                            "reason": "",
+                            "updated_utc": self.iso_ago(minutes=5),
+                        },
+                        "BAD-RUN": {
+                            "status": "done",
+                            "pr": 0,
+                            "sha": "",
+                            "run": 49290002,
+                            "report": "",
+                            "waiting_on": "",
+                            "reason": "",
+                            "updated_utc": self.iso_ago(minutes=5),
+                        },
+                        "BAD-RPT-MISS": {
+                            "status": "done",
+                            "pr": 0,
+                            "sha": "",
+                            "run": 0,
+                            "report": "test_runs/missing.md",
+                            "waiting_on": "",
+                            "reason": "",
+                            "updated_utc": self.iso_ago(minutes=5),
+                        },
+                        "BAD-RPT-EMPTY": {
+                            "status": "done",
+                            "pr": 0,
+                            "sha": "",
+                            "run": 0,
+                            "report": "test_runs/empty.md",
+                            "waiting_on": "",
+                            "reason": "",
+                            "updated_utc": self.iso_ago(minutes=5),
+                        },
+                        "NO-EVID": {
+                            "status": "done",
+                            "pr": 0,
+                            "sha": "",
+                            "run": 0,
+                            "report": "",
+                            "waiting_on": "",
+                            "reason": "",
+                            "updated_utc": self.iso_ago(minutes=5),
+                        },
+                    }
+                },
+                fp,
+            )
+        r_bad = self.run_bridge("status", "--verify", "--repo-slug", "DuongNAD/OxideSwarm", env=env)
+        self.assertEqual(r_bad.returncode, 1)
+        out_bad = r_bad.stdout.decode("utf-8", "replace")
+        for item_id in ("BAD-PR", "BAD-REV", "BAD-SHA", "BAD-RUN", "BAD-RPT-MISS", "BAD-RPT-EMPTY", "NO-EVID"):
+            self.assertIn(f"MISMATCH win-2 {item_id}:", out_bad, f"missing mismatch line for {item_id}:\n{out_bad}")
+
+    def test_status_verify_rejects_crafted_pr_sha_run_without_invoking_gh(self):
+        # Write a gh stub that logs every invocation to prove crafted hub JSON never calls gh api.
+        bin_dir = os.path.join(self.tmp, "guard_bin")
+        os.makedirs(bin_dir, exist_ok=True)
+        calls_log = os.path.join(self.tmp, "gh_calls.log")
+        stub_py = os.path.join(bin_dir, "gh_guard.py")
+        with open(stub_py, "w", encoding="utf-8", newline="\n") as fp:
+            fp.write(
+                "import sys\n"
+                f"with open({calls_log!r}, 'a', encoding='utf-8') as f:\n"
+                "    f.write(' '.join(sys.argv[1:]) + '\\n')\n"
+                "sys.stdout.write('{\"merged\": true, \"state\": \"closed\", \"sha\": \"ok\", \"conclusion\": \"success\"}')\n"
+            )
+        if os.name == "nt":
+            with open(os.path.join(bin_dir, "gh.cmd"), "w", encoding="utf-8", newline="\r\n") as fp:
+                fp.write(f'@echo off\r\n"{sys.executable}" "{stub_py}" %*\r\n')
+        else:
+            gh_sh = os.path.join(bin_dir, "gh")
+            with open(gh_sh, "w", encoding="utf-8", newline="\n") as fp:
+                fp.write(f'#!/bin/sh\nexec "{sys.executable}" "{stub_py}" "$@"\n')
+            os.chmod(gh_sh, 0o755)
+        env = dict(self.env)
+        env["PATH"] = bin_dir + os.pathsep + env.get("PATH", "")
+
+        tasks_dir = os.path.join(self.hub, "tasks")
+        os.makedirs(tasks_dir, exist_ok=True)
+        with open(os.path.join(tasks_dir, "progress_win-2.json"), "w", encoding="utf-8", newline="\n") as fp:
+            json.dump(
+                {
+                    "items": {
+                        "CRAFT-SHA": {"status": "done", "pr": 0, "sha": "../pulls/1", "run": 0, "report": "", "updated_utc": self.iso_ago(minutes=2)},
+                        "CRAFT-PR-STR": {"status": "done", "pr": "1?foo=bar", "sha": "", "run": 0, "report": "", "updated_utc": self.iso_ago(minutes=2)},
+                        "CRAFT-PR-BOOL": {"status": "done", "pr": True, "sha": "", "run": 0, "report": "", "updated_utc": self.iso_ago(minutes=2)},
+                        "CRAFT-RUN-NEG": {"status": "done", "pr": 0, "sha": "", "run": -5, "report": "", "updated_utc": self.iso_ago(minutes=2)},
+                        "CRAFT-RUN-STR": {"status": "done", "pr": 0, "sha": "", "run": "1/cancel", "report": "", "updated_utc": self.iso_ago(minutes=2)},
+                        "CRAFT-RPT-TYPE": {"status": "done", "pr": 0, "sha": "", "run": 0, "report": 123, "updated_utc": self.iso_ago(minutes=2)},
+                    }
+                },
+                fp,
+            )
+
+        res = self.run_bridge("status", "--verify", "--repo-slug", "DuongNAD/OxideSwarm", env=env)
+        self.assertEqual(res.returncode, 1)
+        out = res.stdout.decode("utf-8", "replace")
+        for item_id in ("CRAFT-SHA", "CRAFT-PR-STR", "CRAFT-PR-BOOL", "CRAFT-RUN-NEG", "CRAFT-RUN-STR", "CRAFT-RPT-TYPE"):
+            self.assertIn(f"MISMATCH win-2 {item_id}: invalid ", out, f"missing invalid mismatch for {item_id}:\n{out}")
+        self.assertFalse(os.path.exists(calls_log), "gh must not be invoked for crafted pr/sha/run values")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

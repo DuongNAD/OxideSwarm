@@ -416,7 +416,7 @@ jobs:
     env:
       # PROTO-5 (design 0083): pinned release one protocol back (protocol 11 while CURRENT=12, MIN=11).
       # Move this pin at each wire change.
-      PREVIOUS_PROTOCOL_RELEASE: v0.4.10
+      PREVIOUS_PROTOCOL_RELEASE: v0.4.11
     permissions:
       contents: read
     steps:

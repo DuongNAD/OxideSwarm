@@ -45,7 +45,7 @@ oxideswarm submit --workspace myproject --require-tool cargo --wait -- cargo tes
   machines on other networks connect through NAT or a relay (iroh QUIC), with no router ports to
   open. Traffic beyond loopback is authenticated and encrypted.
 - **Isolates tasks.** With `worker --isolation fs`, a task can write only its own sandbox and cannot
-  read the cluster secret, on macOS, Linux and Windows.
+  read the cluster secret, on macOS, Linux and Windows ([Is it safe?](docs/guides/is-it-safe.md)).
 
 **Measured (2026-11-18):** a Mac and a Windows PC together ran the CPU workload W1 1.37 times as fast
 as the faster machine alone (0.73 of their combined local throughput), and all 360 results matched the
@@ -173,7 +173,8 @@ The full list is in [docs/reference.md](docs/reference.md#status-and-limits), th
   troubleshooting, measured results, development and tests
 - [docs/guides/README.md](docs/guides/README.md): step-by-step guides organized into **Use OxideSwarm** and **Maintain OxideSwarm** (two machines, add a machine, Cargo offload, MCP, GPU work, relay, releases)
 - [DEPLOYMENT.md](DEPLOYMENT.md): Agent Mesh deployment and upgrading a running grid
-- [docs/SECURITY.md](docs/SECURITY.md): threat model, cluster secret, ports, who runs tasks
+- [docs/guides/is-it-safe.md](docs/guides/is-it-safe.md): plain-language security overview for newcomers
+- [docs/SECURITY.md](docs/SECURITY.md) & [SECURITY.md](SECURITY.md): threat model, cluster secret, ports, who runs tasks, and vulnerability reporting
 - [CHANGELOG.md](CHANGELOG.md) and [docs/ROADMAP.md](docs/ROADMAP.md)
 
 ## How this project is built
