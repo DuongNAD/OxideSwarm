@@ -166,7 +166,33 @@ python3 scripts/agent_bridge.py activity --overlap          # compare the record
 
 `--files-from-git` takes `git diff --name-only origin/master...HEAD` plus the uncommitted and untracked paths; `--files a,b,c` names them by hand. `--overlap` (also run when you start with `--state active` and give files) prints each path that another agent, active or blocked and not STALE, also reports, with its branch and pull request. `CHANGELOG.md`, `docs/BACKLOG.md`, `docs/README.md` and `Cargo.lock` print as "shared, expect a one-line merge". An agent whose record has no files prints as "files unknown". It never blocks and always exits 0. Without a hub, both commands print one notice and exit 0. Design record: 0087.
 
-### 7. Never cancel a run for a push on `master`
+### 7. Track structured task progress (`task`)
+
+Each agent tracks its assigned program items in a single-writer JSON file `tasks/progress_<id>.json` (atomic write) joined against the coordinator-owned `tasks/plan_<id>.json` ([design 0087](../design/0087-shared-coordination-state.md) D5):
+
+```bash
+python3 scripts/agent_bridge.py task start WD10 --agent-id win-2
+python3 scripts/agent_bridge.py task review WD10 --agent-id win-2 --pr 722 --sha 7e2f0234 --waiting-on mac-ag
+python3 scripts/agent_bridge.py task block WD11 --agent-id win-2 --reason "waiting for PR A merge"
+python3 scripts/agent_bridge.py task done WD10 --agent-id win-2 --pr 722 --sha abcdef01 --run 49290001
+python3 scripts/agent_bridge.py task list --agent win-2
+```
+
+`task done` requires at least one evidence flag (`--pr`, `--sha`, `--run`, or `--report`) and exits `2` without one. `task review` validates `--waiting-on` against the valid peer allowlist (refusing retired `mac`). `task list [--agent X]` joins `tasks/plan_<id>.json` (sorted by `order`) with `tasks/progress_<id>.json` and flags progress entries not in the plan as `[NOT IN PLAN]`.
+
+### 8. Coordinator one-screen status and claim verification (`status`)
+
+The coordinator checks cluster progress in one screen (at most 60 lines) and mechanically verifies every `done` or `review` progress claim without reading `DAILY_*.md` ([design 0087](../design/0087-shared-coordination-state.md) D6):
+
+```bash
+python3 scripts/agent_bridge.py status
+python3 scripts/agent_bridge.py status --gh --verify
+python3 scripts/agent_bridge.py status --agent-id coordinator --gh --verify --write
+```
+
+`status` summarizes each agent's activity age (`STALE` after 60 minutes), current item, plan `done/total`, blocked items with reasons, review waits older than 30 minutes and on whom, unread mailbox counts, and the newest `MERGE-QUEUE` line from today's `DAILY_<UTC date>.md`. `--gh` adds open PR counts, the newest `master` push CI run and conclusion, and the latest release tag and asset count via `gh api`. `--verify` checks every `done`/`review` item's PR state (`MERGED` for `done`, `OPEN` for `review`), commit SHA on origin, workflow run `success` conclusion, and non-empty hub report file, printing one `MISMATCH <agent> <item>: <why>` line per failure and exiting `1` when any claim mismatches. `--write` writes `STATUS.md` atomically in the hub root and is restricted to `--agent-id coordinator`.
+
+### 9. Never cancel a run for a push on `master`
 
 No agent or session cancels a CI run for a push on `master`, by hand, with `gh run cancel` or through the API, even when a newer push makes it look superfluous. Leave it. Only runs for pull requests are cancelled, by the workflow itself (`concurrency` in `.github/workflows/ci.yml`). A cancelled run tests nothing for its commit and counts against the exit check of Q80. To see what a window of runs holds, run `python3 scripts/ci_push_runs.py --days 7`: it prints every run for a push on `master` that is not green with its class (failing test, job never acquired, cancelled by an account, other). A macOS job that was never acquired is rerun by the coordinator (`gh run rerun <RUN_ID> --failed`), not cancelled. Design record: 0088 (CI-1).
 
