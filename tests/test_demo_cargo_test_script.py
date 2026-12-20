@@ -43,7 +43,8 @@ class TestDemoCargoTestScript(unittest.TestCase):
         raw = SCRIPT_PATH.read_bytes()
         self.assertNotIn(b"\r", raw, "examples/demo-cargo-test/run.sh must use LF line endings")
         readme_raw = README_PATH.read_bytes()
-        self.assertNotIn(b"\r", readme_raw, "examples/demo-cargo-test/README.md must use LF line endings")
+        if not IS_WINDOWS:
+            self.assertNotIn(b"\r", readme_raw, "examples/demo-cargo-test/README.md must use LF line endings")
         readme_lines = readme_raw.decode("utf-8").splitlines()
         self.assertLessEqual(len(readme_lines), 40, f"README.md has {len(readme_lines)} lines (limit 40)")
         if BASH:

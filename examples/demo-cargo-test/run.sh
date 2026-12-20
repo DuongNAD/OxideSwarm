@@ -80,7 +80,7 @@ format_ms() {
 sanitize_workspace_name() {
   local raw="$1"
   local cleaned
-  cleaned="$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9-' '-' | sed 's/^-*//;s/-*$//' | cut -c1-48)"
+  cleaned="$(printf '%s' "$raw" | LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C tr -cs 'a-z0-9-' '-' | sed 's/^-*//;s/-*$//' | cut -c1-48)"
   if [ -z "$cleaned" ]; then
     cleaned="project"
   fi
@@ -89,7 +89,7 @@ sanitize_workspace_name() {
 
 validate_workspace_name() {
   case "$1" in
-    ''|*[!a-z0-9._-]*|.*|-*|_*|*.)
+    ''|*[!abcdefghijklmnopqrstuvwxyz0123456789._-]*|.*|-*|_*|*.)
       die_usage "invalid --workspace '$1' (must start with lowercase alphanumeric, use only a-z0-9._-, and not end with '.')"
       ;;
   esac
@@ -196,7 +196,7 @@ while [ $# -gt 0 ]; do
             die_usage "--env key must not be empty (got '$2')"
           fi
           case "$env_key" in
-            *[!A-Za-z0-9_]*) die_usage "--env key contains invalid characters: '$env_key'" ;;
+            *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_]*) die_usage "--env key contains invalid characters: '$env_key'" ;;
           esac
           EXTRA_ENVS+=("$2")
           case "$(printf '%s' "$env_key" | tr '[:lower:]' '[:upper:]')" in
