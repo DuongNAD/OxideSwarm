@@ -7,6 +7,7 @@ Step-by-step runbooks for running OxideSwarm clusters and maintaining the projec
 ### Set up a cluster and add machines
 
 - [Run a macOS machine and a Windows machine as one cluster](two-machine-cluster.md) — install `v0.4.10`, connect two machines, and verify with `oxideswarm doctor`.
+- [Is OxideSwarm safe to run?](is-it-safe.md) — plain-language guide to what workers run, encryption, `--isolation fs|fs+net` per OS, leaving a cluster, and reporting vulnerabilities.
 - [Add a machine on a LAN with a short code](add-a-machine.md) — enrol machines with a spoken pairing code (`invite --code` / `join --code`) or an encrypted USB setup kit (`oxideswarm usb create`).
 - [Troubleshoot first-run problems](troubleshooting.md) — diagnose and fix common first-run setup, firewall, authentication, Windows ACL/AppContainer, pairing, and upgrade issues verified on `v0.4.10`.
 - [Run a self-hosted iroh relay](self-hosted-relay.md) — operate your own `iroh-relay` and point master, workers, and clients at it with `--relay-url`.

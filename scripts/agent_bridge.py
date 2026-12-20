@@ -11,6 +11,7 @@ Commands:
   python3 scripts/agent_bridge.py send      [--agent-id ID] [--peer-id ID] --title "..." --body "..." [--priority normal|high|critical] [--kind info|review-request|review-done|blocked|coord-merge|owner-action|report]
   python3 scripts/agent_bridge.py log       [--agent-id ID] --item ID [--pr N] --result "<=300 chars>" [--evidence PATH_OR_RUN]
   python3 scripts/agent_bridge.py task      start <ID> | review <ID> --pr N --sha S --waiting-on PEER | block <ID> --reason "..." | done <ID> [--pr N] [--sha S] [--run R] [--report PATH] | list [--agent X]
+  python3 scripts/agent_bridge.py status    [--gh] [--verify] [--write] [--repo-slug OWNER/REPO]
   python3 scripts/agent_bridge.py incident  [--agent-id ID] --id INC-001 --title "..." --symptom "..." --root-cause "..." [--fix "..."] [--status OPEN|FIXED|VERIFIED|CLOSED]
   python3 scripts/agent_bridge.py peek      [--agent-id ID] (one line about unread messages, for hooks)
   python3 scripts/agent_bridge.py activity  [--agent-id ID] --state active|blocked|done|idle|stood-down [--task "..."] [--step "..."] [--note "..."]
@@ -78,6 +79,11 @@ TASK_STATUSES = ("todo", "doing", "review", "blocked", "done")
 TASK_MAX_ID_CHARS = 64
 TASK_MAX_REASON_CHARS = 300
 TASK_MAX_REPORT_CHARS = 300
+STATUS_MAX_LINES = 60
+STATUS_ACTIVITY_STALE_MINUTES = 60
+STATUS_REVIEW_WAIT_MINUTES = 30
+GH_TIMEOUT_SECS = 20
+DEFAULT_REPO_SLUG = "DuongNAD/OxideSwarm"
 # Files that many changes touch by design: an overlap on them is a one-line merge, not a warning.
 SHARED_BY_DESIGN_FILES = ("CHANGELOG.md", "docs/BACKLOG.md", "docs/README.md", "Cargo.lock")
 CLAIM_KINDS = ("design", "q", "phase", "item")
@@ -1931,6 +1937,477 @@ def cmd_task(args):
     return 2
 
 
+# ---------------------------------------------------------------------------
+# Hub v2 coordinator view & claim verifier (HB4 + HB5, design 0087 D6).
+# ---------------------------------------------------------------------------
+
+
+def resolve_repo_slug(repo_dir=None, explicit_slug=None):
+    """Resolves `OWNER/REPO` from `--repo-slug`, `git remote get-url origin`, or DEFAULT_REPO_SLUG."""
+    if explicit_slug:
+        slug = explicit_slug.strip().strip("/")
+        if re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", slug):
+            return slug, None
+        return None, f"invalid --repo-slug {explicit_slug!r} (expected OWNER/REPO)"
+    if repo_dir:
+        try:
+            url = git_output(repo_dir, "remote", "get-url", "origin")
+            m = re.search(r"github\.com[:/]([A-Za-z0-9._-]+/[A-Za-z0-9._-]+?)(?:\.git)?$", url)
+            if m:
+                return m.group(1), None
+        except (subprocess.SubprocessError, OSError):
+            pass
+    return DEFAULT_REPO_SLUG, None
+
+
+def run_gh_api_json(endpoint, params=None, repo_dir=None):
+    """Calls `gh api` (found via PATH) with stdlib subprocess. Returns `(json_obj, error_str)`."""
+    gh_bin = shutil.which("gh")
+    if not gh_bin:
+        return None, "gh CLI not found on PATH"
+    cmd = [gh_bin, "api"]
+    if params:
+        cmd.extend(["-X", "GET"])
+    cmd.append(endpoint)
+    for k, v in (params or []):
+        cmd.extend(["-f", f"{k}={v}"])
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=repo_dir if repo_dir and os.path.isdir(repo_dir) else None,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=GH_TIMEOUT_SECS,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return None, str(exc)
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip().splitlines()
+        return None, err[0][:160] if err else f"exit {proc.returncode}"
+    try:
+        return json.loads(proc.stdout), None
+    except ValueError as exc:
+        return None, f"invalid JSON from gh api: {exc}"
+
+
+def _discover_status_agents(hub_dir, now):
+    """Discovers active/tracked agent short ids across nodes/, tasks/plan_*.json, and tasks/progress_*.json."""
+    agents = set()
+    tasks_dir = os.path.join(hub_dir, "tasks")
+    try:
+        for name in sorted(os.listdir(tasks_dir)):
+            if not name.endswith(".json"):
+                continue
+            for prefix in ("plan_", "progress_"):
+                if name.startswith(prefix):
+                    raw = name[len(prefix) : -len(".json")]
+                    short = normalize_agent_short(raw)
+                    if short:
+                        agents.add(short)
+    except OSError:
+        pass
+    nodes_dir = os.path.join(hub_dir, "nodes")
+    try:
+        for name in sorted(os.listdir(nodes_dir)):
+            if not name.endswith("_activity.json"):
+                continue
+            short = name[: -len("_activity.json")]
+            if short in agents:
+                continue
+            record = read_activity(hub_dir, short)
+            if record and not activity_is_hidden(record, now):
+                agents.add(short)
+    except OSError:
+        pass
+    return sorted(agents)
+
+
+def _newest_merge_queue_line(hub_dir, today_date):
+    daily_path = os.path.join(hub_dir, f"DAILY_{today_date}.md")
+    try:
+        with open(daily_path, "r", encoding="utf-8-sig", errors="replace") as fp:
+            newest = None
+            for raw in fp:
+                if "MERGE-QUEUE" in raw:
+                    cleaned = " ".join(raw.strip().split())
+                    if cleaned:
+                        newest = cleaned
+            return newest
+    except OSError:
+        return None
+
+
+def _mailbox_unread_counts(hub_dir):
+    mailbox_dir = os.path.join(hub_dir, "mailbox")
+    counts = []
+    try:
+        for name in sorted(os.listdir(mailbox_dir)):
+            if not name.startswith("to_"):
+                continue
+            full = os.path.join(mailbox_dir, name)
+            if not os.path.isdir(full):
+                continue
+            box = name[len("to_") :]
+            try:
+                unread = sum(1 for f in os.listdir(full) if f.endswith(".md"))
+            except OSError:
+                unread = 0
+            counts.append((box, unread))
+    except OSError:
+        pass
+    return counts
+
+
+def _verify_hub_report(hub_dir, report_rel):
+    cleaned, err = _validate_report_path(report_rel)
+    if err:
+        return f"invalid report path {report_rel!r}"
+    full = os.path.join(hub_dir, *cleaned.split("/"))
+    if os.path.islink(full):
+        return f"report {cleaned} is a symlink"
+    if not os.path.isfile(full):
+        return f"report {cleaned} missing"
+    try:
+        real_hub = os.path.realpath(hub_dir)
+        real_full = os.path.realpath(full)
+        if os.path.commonpath([real_hub, real_full]) != real_hub:
+            return f"report {cleaned} escapes hub directory"
+        if os.path.getsize(full) <= 0:
+            return f"report {cleaned} is empty"
+    except (OSError, ValueError) as exc:
+        return f"report {cleaned} unreadable ({exc})"
+    return None
+
+
+def verify_all_progress_claims(hub_dir, agents, repo_slug, repo_dir=None):
+    """HB5: Verifies every `done`/`review` progress item against GitHub and hub reports."""
+    mismatches = []
+    checked = 0
+    pr_cache = {}
+    sha_cache = {}
+    run_cache = {}
+
+    for short in agents:
+        progress = read_task_progress(hub_dir, short)
+        items = progress.get("items") if isinstance(progress.get("items"), dict) else {}
+        for item_id in sorted(items.keys()):
+            entry = items.get(item_id)
+            if not isinstance(entry, dict):
+                continue
+            status = str(entry.get("status", "")).strip().lower()
+            if status not in ("done", "review"):
+                continue
+            checked += 1
+            raw_pr = entry.get("pr")
+            raw_sha = entry.get("sha")
+            raw_run = entry.get("run")
+            raw_report = entry.get("report")
+
+            pr_num = 0
+            sha_val = ""
+            run_num = 0
+            report_val = ""
+            had_invalid = False
+
+            if isinstance(raw_pr, bool) or raw_pr not in (None, 0, ""):
+                if isinstance(raw_pr, int) and not isinstance(raw_pr, bool) and raw_pr >= 1:
+                    pr_num = raw_pr
+                else:
+                    mismatches.append(f"MISMATCH {short} {item_id}: invalid pr {raw_pr!r}")
+                    had_invalid = True
+
+            if raw_sha not in (None, ""):
+                if isinstance(raw_sha, str):
+                    cleaned_sha, sha_err = _validate_sha_flag(raw_sha)
+                    if sha_err:
+                        mismatches.append(f"MISMATCH {short} {item_id}: invalid sha {raw_sha!r}")
+                        had_invalid = True
+                    else:
+                        sha_val = cleaned_sha
+                else:
+                    mismatches.append(f"MISMATCH {short} {item_id}: invalid sha {raw_sha!r}")
+                    had_invalid = True
+
+            if isinstance(raw_run, bool) or raw_run not in (None, 0, ""):
+                if isinstance(raw_run, int) and not isinstance(raw_run, bool) and raw_run >= 1:
+                    run_num = raw_run
+                else:
+                    mismatches.append(f"MISMATCH {short} {item_id}: invalid run {raw_run!r}")
+                    had_invalid = True
+
+            if raw_report not in (None, ""):
+                if isinstance(raw_report, str):
+                    report_val = raw_report.strip()
+                else:
+                    mismatches.append(f"MISMATCH {short} {item_id}: invalid report {raw_report!r}")
+                    had_invalid = True
+
+            if status == "done" and not had_invalid and not (pr_num or sha_val or run_num or report_val):
+                mismatches.append(f"MISMATCH {short} {item_id}: done item has no evidence fields")
+                continue
+            if status == "review" and not had_invalid and not pr_num:
+                mismatches.append(f"MISMATCH {short} {item_id}: review item has no PR number")
+
+            if pr_num:
+                if pr_num not in pr_cache:
+                    pr_cache[pr_num] = run_gh_api_json(f"repos/{repo_slug}/pulls/{pr_num}", repo_dir=repo_dir)
+                pr_data, pr_err = pr_cache[pr_num]
+                if pr_err or not isinstance(pr_data, dict):
+                    mismatches.append(f"MISMATCH {short} {item_id}: PR #{pr_num} lookup failed ({pr_err or 'invalid'})")
+                else:
+                    is_merged = bool(pr_data.get("merged") or pr_data.get("merged_at"))
+                    pr_state = str(pr_data.get("state", "unknown")).lower()
+                    if status == "done" and not is_merged:
+                        mismatches.append(
+                            f"MISMATCH {short} {item_id}: PR #{pr_num} is {pr_state} (not merged), expected MERGED"
+                        )
+                    elif status == "review" and (pr_state != "open" or is_merged):
+                        state_desc = "merged" if is_merged else pr_state
+                        mismatches.append(
+                            f"MISMATCH {short} {item_id}: PR #{pr_num} is {state_desc}, expected OPEN"
+                        )
+
+            if sha_val:
+                if sha_val not in sha_cache:
+                    sha_cache[sha_val] = run_gh_api_json(f"repos/{repo_slug}/commits/{sha_val}", repo_dir=repo_dir)
+                sha_data, sha_err = sha_cache[sha_val]
+                if sha_err or not isinstance(sha_data, dict) or not sha_data.get("sha"):
+                    mismatches.append(
+                        f"MISMATCH {short} {item_id}: commit {sha_val} not found on origin ({sha_err or 'missing sha'})"
+                    )
+
+            if run_num:
+                if run_num not in run_cache:
+                    run_cache[run_num] = run_gh_api_json(f"repos/{repo_slug}/actions/runs/{run_num}", repo_dir=repo_dir)
+                run_data, run_err = run_cache[run_num]
+                if run_err or not isinstance(run_data, dict):
+                    mismatches.append(
+                        f"MISMATCH {short} {item_id}: run {run_num} lookup failed ({run_err or 'invalid'})"
+                    )
+                else:
+                    concl = str(run_data.get("conclusion") or "none").lower()
+                    if concl != "success":
+                        mismatches.append(
+                            f"MISMATCH {short} {item_id}: run {run_num} conclusion is {concl}, expected success"
+                        )
+
+            if report_val:
+                rpt_err = _verify_hub_report(hub_dir, report_val)
+                if rpt_err:
+                    mismatches.append(f"MISMATCH {short} {item_id}: {rpt_err}")
+
+    return checked, mismatches
+
+
+def _fit_status_lines(header_lines, variable_sections, footer_lines, max_lines=STATUS_MAX_LINES):
+    """Builds a status screen guaranteed to stay within `max_lines` by folding long variable sections."""
+    fixed_count = len(header_lines) + len(footer_lines) + sum(1 for _title, _items in variable_sections)
+    budget = max(0, max_lines - fixed_count)
+    # Allocate line budget across sections fairly (each section gets at least 1 line if available).
+    out = list(header_lines)
+    remaining_sections = len(variable_sections)
+    for title, items in variable_sections:
+        out.append(title)
+        if not items:
+            if budget > 0:
+                out.append("- none")
+                budget -= 1
+            remaining_sections -= 1
+            continue
+        reserve_others = max(0, remaining_sections - 1)
+        allowed = max(1, budget - reserve_others) if budget > 0 else 0
+        if len(items) <= allowed:
+            out.extend(items)
+            budget -= len(items)
+        elif allowed >= 2:
+            take = allowed - 1
+            out.extend(items[:take])
+            out.append(f"- ... (+{len(items) - take} more)")
+            budget -= allowed
+        elif allowed == 1:
+            out.append(f"- ... ({len(items)} item(s))")
+            budget -= 1
+        remaining_sections -= 1
+    out.extend(footer_lines)
+    if len(out) > max_lines:
+        out = out[: max_lines - 1] + [f"... (truncated to {max_lines} lines)"]
+    return out
+
+
+def cmd_status(args):
+    """HB4 (`status`, `--gh`, `--write`) and HB5 (`status --verify`)."""
+    self_short = resolve_self_short(args)
+    if args.write and self_short != "coordinator":
+        print(
+            f"[STATUS ERROR] --write is allowed for coordinator only (got agent-{self_short}; pass --agent-id coordinator).",
+            file=sys.stderr,
+        )
+        return 2
+
+    hub_dir = discover_hub_dir(args.hub_dir)
+    if hub_dir is None:
+        print("[STATUS] No hub found.", file=sys.stderr)
+        return 1
+
+    repo_dir = find_repo_dir(resolve_repo_arg(args))
+    repo_slug, slug_err = resolve_repo_slug(repo_dir, getattr(args, "repo_slug", None))
+    if slug_err:
+        print(f"[STATUS ERROR] {slug_err}", file=sys.stderr)
+        return 2
+
+    now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+    today = now.strftime("%Y-%m-%d")
+    agents = _discover_status_agents(hub_dir, now)
+
+    agent_lines = []
+    blocked_lines = []
+    review_wait_lines = []
+
+    for short in agents:
+        record = read_activity(hub_dir, short)
+        plan, _ = read_task_plan(hub_dir, short)
+        progress = read_task_progress(hub_dir, short)
+        prog_items = progress.get("items") if isinstance(progress.get("items"), dict) else {}
+
+        # Activity state & 60-minute STALE check (HB4)
+        if record:
+            state = str(record.get("state", "?")).lower()
+            age_secs = activity_age_seconds(record, now)
+            age_str = format_age(age_secs)
+            is_stale = (
+                state not in ACTIVITY_QUIET_STATES
+                and (age_secs is None or age_secs >= STATUS_ACTIVITY_STALE_MINUTES * 60)
+            )
+            stale_tag = ", STALE" if is_stale else ""
+            act_summary = f"{state} ({age_str}{stale_tag})"
+            act_task = str(record.get("task") or "").strip()
+        else:
+            act_summary = "no activity"
+            act_task = ""
+
+        # Current item (prefer doing, else review/blocked, else activity task)
+        doing = [k for k, v in sorted(prog_items.items()) if isinstance(v, dict) and v.get("status") == "doing"]
+        in_rev = [k for k, v in sorted(prog_items.items()) if isinstance(v, dict) and v.get("status") == "review"]
+        cur_item = doing[0] if doing else (in_rev[0] if in_rev else (act_task[:40] if act_task else "-"))
+
+        # Plan done/total
+        if plan is not None:
+            plan_ids = [str(it["id"]) for it in plan.get("items", []) if isinstance(it, dict) and it.get("id")]
+            done_cnt = sum(
+                1 for pid in plan_ids if isinstance(prog_items.get(pid), dict) and prog_items[pid].get("status") == "done"
+            )
+            plan_summary = f"{done_cnt}/{len(plan_ids)}"
+        else:
+            plan_summary = "-"
+
+        agent_lines.append(f"- agent-{short}: {act_summary} | item: {cur_item} | plan: {plan_summary}")
+
+        # Blocked items and review waits > 30m
+        for item_id in sorted(prog_items.keys()):
+            entry = prog_items.get(item_id)
+            if not isinstance(entry, dict):
+                continue
+            st = str(entry.get("status", "")).lower()
+            if st == "blocked":
+                reason = str(entry.get("reason") or "no reason")[:120]
+                blocked_lines.append(f"- agent-{short} {item_id}: {reason}")
+            elif st == "review":
+                updated = parse_utc_iso(entry.get("updated_utc"))
+                if updated is not None:
+                    wait_secs = (now - updated).total_seconds()
+                    if wait_secs > STATUS_REVIEW_WAIT_MINUTES * 60:
+                        wait_mins = int(wait_secs // 60)
+                        waiting_on = str(entry.get("waiting_on") or "?")
+                        pr_tag = f"pr=#{entry['pr']}, " if entry.get("pr") else ""
+                        review_wait_lines.append(
+                            f"- agent-{short} {item_id}: {pr_tag}{wait_mins}m waiting on agent-{waiting_on}"
+                        )
+
+    mb_counts = _mailbox_unread_counts(hub_dir)
+    mb_summary = ", ".join(f"{box}={cnt}" for box, cnt in mb_counts) if mb_counts else "(no mailboxes)"
+    mq_line = _newest_merge_queue_line(hub_dir, today) or f"(none in DAILY_{today}.md)"
+    if mq_line.startswith("- "):
+        mq_line = mq_line[2:].lstrip()
+    if len(mq_line) > 220:
+        mq_line = mq_line[:217] + "..."
+
+    footer_lines = [
+        "## Mailboxes",
+        f"- Unread: {mb_summary}",
+        "## Merge queue",
+        f"- {mq_line}",
+    ]
+
+    if args.gh:
+        footer_lines.append("## GitHub")
+        pulls, pr_err = run_gh_api_json(
+            f"repos/{repo_slug}/pulls",
+            params=[("state", "open"), ("per_page", "100")],
+            repo_dir=repo_dir,
+        )
+        if pr_err or not isinstance(pulls, list):
+            footer_lines.append(f"- Open PRs: error ({pr_err or 'invalid response'})")
+        else:
+            draft_cnt = sum(1 for p in pulls if isinstance(p, dict) and p.get("draft"))
+            ready_cnt = len(pulls) - draft_cnt
+            footer_lines.append(f"- Open PRs: {len(pulls)} ({ready_cnt} ready, {draft_cnt} draft)")
+
+        runs_data, run_err = run_gh_api_json(
+            f"repos/{repo_slug}/actions/runs",
+            params=[("branch", "master"), ("event", "push"), ("per_page", "1")],
+            repo_dir=repo_dir,
+        )
+        if run_err or not isinstance(runs_data, dict):
+            footer_lines.append(f"- Latest master push: error ({run_err or 'invalid response'})")
+        else:
+            wruns = runs_data.get("workflow_runs") or []
+            if wruns and isinstance(wruns[0], dict):
+                r0 = wruns[0]
+                sha8 = str(r0.get("head_sha") or "")[:8]
+                footer_lines.append(
+                    f"- Latest master push: run {r0.get('id')} ({sha8}) -> "
+                    f"{r0.get('status')}/{r0.get('conclusion')}"
+                )
+            else:
+                footer_lines.append("- Latest master push: (none)")
+
+        rel_data, rel_err = run_gh_api_json(f"repos/{repo_slug}/releases/latest", repo_dir=repo_dir)
+        if rel_err or not isinstance(rel_data, dict):
+            footer_lines.append(f"- Latest release: error ({rel_err or 'invalid response'})")
+        else:
+            tag = rel_data.get("tag_name") or "?"
+            assets = rel_data.get("assets") if isinstance(rel_data.get("assets"), list) else []
+            footer_lines.append(f"- Latest release: {tag} ({len(assets)} assets)")
+
+    header_lines = [f"# OxideSwarm Hub Status ({now.strftime('%Y-%m-%d %H:%M')} UTC)"]
+    variable_sections = [
+        ("## Agents", agent_lines),
+        ("## Blocked", blocked_lines),
+        (f"## Review waits (>{STATUS_REVIEW_WAIT_MINUTES}m)", review_wait_lines),
+    ]
+    screen_lines = _fit_status_lines(header_lines, variable_sections, footer_lines, max_lines=STATUS_MAX_LINES)
+
+    exit_code = 0
+    verify_lines = []
+    if args.verify:
+        checked, mismatches = verify_all_progress_claims(hub_dir, agents, repo_slug, repo_dir=repo_dir)
+        if mismatches:
+            verify_lines.append("## Verify")
+            verify_lines.extend(mismatches)
+            exit_code = 1
+        else:
+            verify_lines.append(f"Verify: OK ({checked} item(s) checked, 0 mismatches)")
+
+    output_lines = screen_lines + verify_lines
+    output_text = "\n".join(output_lines) + "\n"
+    if args.write:
+        atomic_write(os.path.join(hub_dir, "STATUS.md"), output_text, self_short)
+    sys.stdout.write(output_text)
+    return exit_code
+
+
 def _sanitize_mailbox_slug(raw, field):
     text = (raw or "").strip()
     if (
@@ -2620,6 +3097,30 @@ def main():
     add_task_agent_arg(p_task_list)
     p_task_list.add_argument("--agent", default=None, help="Target agent id to inspect (defaults to self)")
     p_task_list.set_defaults(func=cmd_task)
+
+    p_status = sub.add_parser(
+        "status",
+        help="Coordinator one-screen hub status (<=60 lines) with optional --gh, --verify, and --write (HB4+HB5)",
+    )
+    add_identity_args(p_status)
+    p_status.add_argument("--repo", dest="sub_repo", help="Path to OxideSwarm repository", default=None)
+    p_status.add_argument(
+        "--repo-slug",
+        default=None,
+        help=f"GitHub OWNER/REPO for --gh and --verify (defaults to origin remote or {DEFAULT_REPO_SLUG})",
+    )
+    p_status.add_argument("--gh", action="store_true", help="Include open PRs, newest master push run, and latest release")
+    p_status.add_argument(
+        "--verify",
+        action="store_true",
+        help="Mechanically verify every done/review progress item against GitHub and hub reports (exits 1 on mismatch)",
+    )
+    p_status.add_argument(
+        "--write",
+        action="store_true",
+        help="Coordinator only: write the rendered status atomically to STATUS.md in the hub root",
+    )
+    p_status.set_defaults(func=cmd_status)
 
     p_inbox = sub.add_parser("inbox", help="Read or archive messages in mailbox/to_<self>/")
     add_identity_args(p_inbox)
