@@ -2808,4 +2808,85 @@ mod tests {
         w.unwrap();
         r.unwrap();
     }
+
+    #[tokio::test]
+    async fn ma3_pair_parsers_and_partial_frame_header_reject_malformed_inputs() {
+        // parse_pair_host error branches: missing colon, empty port, negative/non-numeric/overflow
+        // port, bracketed IPv6 without port or overflow port, IPv4 port 0.
+        for bad in [
+            "127.0.0.1",
+            "studio.local",
+            "studio.local:",
+            "studio.local:-1",
+            "studio.local:abc",
+            "studio.local:65536",
+            "127.0.0.1:0",
+            "[::1]",
+            "[::1]:65536",
+            "host\tname:51234",
+            "host\nname:51234",
+        ] {
+            assert!(
+                parse_pair_host(bad).is_err(),
+                "parse_pair_host({bad:?}) must fail"
+            );
+        }
+        assert_eq!(parse_pair_host("[::1]:51234").unwrap(), "[::1]:51234");
+
+        // Serde error paths on untrusted PairDiscoveryQuery, PairDiscoveryReply, and
+        // PairPendingNotice JSON payloads (truncated, wrong types, integer overflow, missing keys).
+        for bad_query in [
+            "",
+            "[]",
+            "{}",
+            r#"{"kind":"oxs-pair-query","v":256,"nameplate":1}"#,
+            r#"{"kind":"oxs-pair-query","v":1,"nameplate":65536}"#,
+            r#"{"kind":"oxs-pair-query","v":1,"nameplate":-1}"#,
+            r#"{"kind":123,"v":1,"nameplate":1}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<PairDiscoveryQuery>(bad_query).is_err(),
+                "bad PairDiscoveryQuery must fail: {bad_query}"
+            );
+        }
+        for bad_reply in [
+            "",
+            "{}",
+            r#"{"kind":"oxs-pair","v":1,"nameplate":1}"#,
+            r#"{"kind":"oxs-pair","v":1,"nameplate":1,"port":65536}"#,
+            r#"{"kind":"oxs-pair","v":1,"nameplate":1,"port":"51234"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<PairDiscoveryReply>(bad_reply).is_err(),
+                "bad PairDiscoveryReply must fail: {bad_reply}"
+            );
+        }
+        for bad_notice in [
+            "",
+            "{}",
+            r#"{"pending_id":"p1","pairing_code":"123456"}"#,
+            r#"{"pending_id":42,"pairing_code":"123456","master_fingerprint":"fp"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<PairPendingNotice>(bad_notice).is_err(),
+                "bad PairPendingNotice must fail: {bad_notice}"
+            );
+        }
+
+        // Partial 4-byte length prefix (EOF after 2 bytes) must fail as Closed cleanly.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let err = recv_frame_with_timeout(&mut s, Duration::from_secs(2))
+                .await
+                .unwrap_err();
+            assert!(matches!(err, FrameIoError::Closed));
+        });
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(&[0x00, 0x00]).await.unwrap();
+        client.flush().await.unwrap();
+        drop(client);
+        server.await.unwrap();
+    }
 }

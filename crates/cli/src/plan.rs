@@ -2685,4 +2685,259 @@ owned_paths = ["docs/other.md"]
         assert!(snap.text.contains("recent merges:"), "{}", snap.text);
         assert!(snap.line_count <= MAX_SNAPSHOT_LINES);
     }
+
+    #[test]
+    fn ma3_read_plan_text_and_parse_plan_reject_size_type_symlink_and_utf8_errors() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. parse_plan rejects text exceeding MAX_PLAN_BYTES before TOML parsing.
+        let oversized_text = " ".repeat(MAX_PLAN_BYTES + 1);
+        let too_big_err = parse_plan_typed(&oversized_text).unwrap_err();
+        assert_eq!(too_big_err.kind, PlanDiagnosticKind::PlanTooLarge);
+        assert!(
+            too_big_err.message.contains("exceeds the plan size limit"),
+            "{}",
+            too_big_err.message
+        );
+
+        // 2. read_plan_text rejects missing path.
+        let missing_err = read_plan_text(&dir.path().join("missing.toml")).unwrap_err();
+        assert_eq!(missing_err.kind, PlanDiagnosticKind::PlanUnreadable);
+        assert!(
+            missing_err.message.contains("cannot read plan file"),
+            "{}",
+            missing_err.message
+        );
+
+        // 3. read_plan_text rejects a directory (non-regular file).
+        let subdir = dir.path().join("plan_dir");
+        std::fs::create_dir(&subdir).unwrap();
+        let dir_err = read_plan_text(&subdir).unwrap_err();
+        assert_eq!(dir_err.kind, PlanDiagnosticKind::PlanUnreadable);
+        assert!(
+            dir_err.message.contains("not a regular file"),
+            "{}",
+            dir_err.message
+        );
+
+        // 4. read_plan_text rejects an oversized file (> MAX_PLAN_BYTES).
+        let oversized_file = dir.path().join("oversized.toml");
+        std::fs::write(&oversized_file, vec![b'a'; MAX_PLAN_BYTES + 1]).unwrap();
+        let file_big_err = read_plan_text(&oversized_file).unwrap_err();
+        assert_eq!(file_big_err.kind, PlanDiagnosticKind::PlanTooLarge);
+
+        // 5. read_plan_text rejects invalid UTF-8 bytes.
+        let bad_utf8 = dir.path().join("bad_utf8.toml");
+        std::fs::write(&bad_utf8, [0xff, 0xfe, 0xfd]).unwrap();
+        let utf8_err = read_plan_text(&bad_utf8).unwrap_err();
+        assert_eq!(utf8_err.kind, PlanDiagnosticKind::PlanUnreadable);
+        assert!(
+            utf8_err.message.contains("not valid UTF-8"),
+            "{}",
+            utf8_err.message
+        );
+
+        // 6. read_plan_text refuses symbolic links.
+        #[cfg(unix)]
+        {
+            let real_plan = dir.path().join("real.toml");
+            std::fs::write(&real_plan, sample_valid_plan()).unwrap();
+            let link_plan = dir.path().join("link.toml");
+            std::os::unix::fs::symlink(&real_plan, &link_plan).unwrap();
+            let link_err = read_plan_text(&link_plan).unwrap_err();
+            assert_eq!(link_err.kind, PlanDiagnosticKind::PlanUnreadable);
+            assert!(
+                link_err.message.contains("symbolic link"),
+                "{}",
+                link_err.message
+            );
+        }
+    }
+
+    #[test]
+    fn ma3_validate_task_id_profile_tags_and_matrix_reject_malformed_inputs() {
+        // Task ID edge cases (git ref safety & ASCII bounds).
+        assert!(validate_task_id("A").is_ok());
+        assert!(validate_task_id(&"A".repeat(64)).is_ok());
+        assert!(validate_task_id("T1.a_b-c").is_ok());
+        for bad_id in [
+            "",
+            &"A".repeat(65),
+            "-lead",
+            ".lead",
+            "_lead",
+            "bad/slash",
+            "bad space",
+            "bad@char",
+            "a..b",
+            "trail.",
+            "foo.lock",
+        ] {
+            assert!(
+                validate_task_id(bad_id).is_err(),
+                "expected task id '{bad_id}' to fail"
+            );
+        }
+
+        // Profile require tag error branches.
+        for bad_tag in [
+            "",
+            "   ",
+            "os:",
+            "os:solaris",
+            "arch:mips",
+            "iso:bogus",
+            "tool:bad/tool",
+            "tag:bad tag",
+            "worker:bad worker",
+            "worker:bad\nctrl",
+            "feat:gpu",
+            "opt:fast",
+            "gpu:cuda",
+            "bad bare tag",
+        ] {
+            assert!(
+                validate_profile_require_tag(bad_tag).is_err(),
+                "expected require tag '{bad_tag}' to fail"
+            );
+        }
+        assert!(validate_profile_require_tag("feat:workspaces").is_ok());
+        assert!(validate_profile_require_tag("opt:repeatable").is_ok());
+
+        // Matrix axis validation error branches.
+        let matrix_err_cases: &[(&str, &[&str])] = &[
+            ("os", &[]),
+            ("os", &["linux,macos"]),
+            ("os", &["linux=1"]),
+            ("os", &["linux\0"]),
+            ("os", &["solaris"]),
+            ("os", &["linux", "Linux"]),
+            ("arch", &["mips"]),
+            ("iso", &["bogus"]),
+            ("tool", &["bad/tool"]),
+            ("tag", &["bad tag"]),
+            ("worker", &[""]),
+            ("worker", &["bad worker"]),
+            ("worker", &["W1", "w1"]),
+            ("env:", &["1"]),
+            ("env: A", &["1"]),
+            ("env:A=B", &["1"]),
+            ("env:A,B", &["1"]),
+            ("env:FOO", &[""]),
+            ("env:FOO", &["1", "1"]),
+            ("unknown_axis", &["x"]),
+        ];
+        for (axis, vals) in matrix_err_cases {
+            let owned: Vec<String> = vals.iter().map(|s| (*s).to_string()).collect();
+            assert!(
+                validate_matrix_entry(axis, &owned).is_err(),
+                "expected matrix ({axis:?}, {vals:?}) to fail"
+            );
+        }
+    }
+
+    #[test]
+    fn ma3_read_lease_entries_skips_invalid_oversized_and_corrupt_refs_and_bounds_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(repo)
+                .env(
+                    "GIT_CONFIG_GLOBAL",
+                    if cfg!(windows) { "NUL" } else { "/dev/null" },
+                )
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+                .output()
+                .expect("git must be installed");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        git(&["init", "-b", "master"]);
+        std::fs::write(repo.join("README.md"), "ok\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+        let tree_sha = git(&["rev-parse", "HEAD^{tree}"]);
+
+        // 1. Invalid ref task id (starts with '-') is skipped.
+        let valid_body = toml::to_string(&LeaseRecord {
+            task_id: String::new(),
+            holder: "agent-a".to_string(),
+            person: None,
+            branch: None,
+            owned_paths: vec!["src/a.rs".to_string()],
+            expires_at: "2099-01-01T00:00:00Z".to_string(),
+            blocked: false,
+            verify_attempts: 0,
+            verify_failures: 0,
+            last_failure: None,
+            last_fingerprint: None,
+        })
+        .unwrap();
+        let c_bad_id = git(&["commit-tree", &tree_sha, "-m", &valid_body]);
+        git(&["update-ref", "refs/oxideswarm/lease/-invalid", &c_bad_id]);
+
+        // 2. Corrupt TOML lease body is skipped.
+        let c_bad_toml = git(&["commit-tree", &tree_sha, "-m", "not valid = [toml"]);
+        git(&["update-ref", "refs/oxideswarm/lease/T-corrupt", &c_bad_toml]);
+
+        // 3. Oversized lease body (> MAX_LEASE_BODY_BYTES) is skipped.
+        let huge_body = format!(
+            "task_id = \"T-huge\"\nholder = \"{}\"\nexpires_at = \"2099-01-01T00:00:00Z\"\n",
+            "x".repeat(MAX_LEASE_BODY_BYTES + 64)
+        );
+        let c_huge = git(&["commit-tree", &tree_sha, "-m", &huge_body]);
+        git(&["update-ref", "refs/oxideswarm/lease/T-huge", &c_huge]);
+
+        // 4. Valid ref with empty task_id falls back to ref_task_id, and bound=true caps
+        //    owned_paths at MAX_SNAPSHOT_LEASE_PATHS & truncates long fields while bound=false
+        //    preserves full owned_paths.
+        let many_paths: Vec<String> = (0..(MAX_SNAPSHOT_LEASE_PATHS + 5))
+            .map(|i| format!("crates/mod_{i}/file.rs"))
+            .collect();
+        let long_holder = format!("agent\n{}", "h".repeat(MAX_SNAPSHOT_FIELD_CHARS + 20));
+        let ok_body = toml::to_string(&LeaseRecord {
+            task_id: String::new(),
+            holder: long_holder.clone(),
+            person: None,
+            branch: None,
+            owned_paths: many_paths.clone(),
+            expires_at: "2099-01-01T00:00:00Z".to_string(),
+            blocked: false,
+            verify_attempts: 0,
+            verify_failures: 0,
+            last_failure: None,
+            last_fingerprint: None,
+        })
+        .unwrap();
+        let c_ok = git(&["commit-tree", &tree_sha, "-m", &ok_body]);
+        git(&["update-ref", "refs/oxideswarm/lease/T-ok", &c_ok]);
+
+        let bounded = read_lease_entries(repo, LEASE_REF_PREFIX, true).unwrap();
+        assert_eq!(bounded.len(), 1, "only T-ok should survive: {bounded:?}");
+        let (_, b_lease) = bounded.get("T-ok").unwrap();
+        assert_eq!(b_lease.task_id, "T-ok");
+        assert_eq!(b_lease.owned_paths.len(), MAX_SNAPSHOT_LEASE_PATHS);
+        assert!(!b_lease.holder.contains('\n'));
+        assert!(b_lease.holder.ends_with("..."));
+        assert!(b_lease.holder.chars().count() <= MAX_SNAPSHOT_FIELD_CHARS);
+
+        let unbounded = read_lease_entries(repo, LEASE_REF_PREFIX, false).unwrap();
+        assert_eq!(unbounded.len(), 1);
+        let (_, u_lease) = unbounded.get("T-ok").unwrap();
+        assert_eq!(u_lease.task_id, "T-ok");
+        assert_eq!(u_lease.owned_paths.len(), MAX_SNAPSHOT_LEASE_PATHS + 5);
+        assert_eq!(u_lease.holder, long_holder);
+    }
 }

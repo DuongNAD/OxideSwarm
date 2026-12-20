@@ -6,8 +6,10 @@ Step-by-step runbooks for running OxideSwarm clusters and maintaining the projec
 
 ### Set up a cluster and add machines
 
-- [Run a macOS machine and a Windows machine as one cluster](two-machine-cluster.md) — install `v0.4.9`, connect two machines, and verify with `oxideswarm doctor`.
+- [Run a macOS machine and a Windows machine as one cluster](two-machine-cluster.md) — install `v0.4.10`, connect two machines, and verify with `oxideswarm doctor`.
+- [Is OxideSwarm safe to run?](is-it-safe.md) — plain-language guide to what workers run, encryption, `--isolation fs|fs+net` per OS, leaving a cluster, and reporting vulnerabilities.
 - [Add a machine on a LAN with a short code](add-a-machine.md) — enrol machines with a spoken pairing code (`invite --code` / `join --code`) or an encrypted USB setup kit (`oxideswarm usb create`).
+- [Troubleshoot first-run problems](troubleshooting.md) — diagnose and fix common first-run setup, firewall, authentication, Windows ACL/AppContainer, pairing, and upgrade issues verified on `v0.4.10`.
 - [Run a self-hosted iroh relay](self-hosted-relay.md) — operate your own `iroh-relay` and point master, workers, and clients at it with `--relay-url`.
 - [Pause a worker and control contributed compute](contributor-controls.md) — pause/resume with uncharged hand-back, set CPU/hours/daily-budget/battery/metered limits, and toggle `no_gpu_tasks`.
 - [What running an OxideSwarm worker means on your machine (Draft)](contributor-consent.md) — plain contributor consent sheet covering what runs, under which account, isolation, power/network use, and how to stop or uninstall.
@@ -17,6 +19,7 @@ Step-by-step runbooks for running OxideSwarm clusters and maintaining the projec
 
 - [Offload cargo test to another machine](offload-cargo-test.md) — sync a local Rust checkout into a persistent `--workspaces` worker and reuse `target/` from CLI or MCP.
 - [Connect an MCP coding client to OxideSwarm](mcp-client-setup.md) — wire `oxideswarm mcp` over stdio in Claude Code, Codex, or Cursor.
+- [Let a coding agent test on Windows from a Mac](coding-agent-test-on-windows-from-mac.md) — drive `oxideswarm mcp` from macOS onto an isolated Windows 11 worker (`os: "windows"`, `isolation: "fs"`) with a recorded `v0.4.10` run (`ADOPT-4`).
 - [Run sharded tests across workers](sharded-runs.md) — fan out test suites with `oxideswarm shard`, `OX_SHARD_INDEX` / `OX_SHARD_TOTAL`, and `--junit-out` XML merging.
 - [Rust workspace build-once on the grid](rust-workspace-build-once.md) — build a multi-crate Rust workspace once per `(os, arch)` (`shard --build-once --build-once-mode cargo`) and run test binaries across workers.
 - [Run your test matrix on several machines](test-matrix-on-the-grid.md) — fan out `submit --matrix` cells across OS/arch/tag targets and re-run failed cells.
