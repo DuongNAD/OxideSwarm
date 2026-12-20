@@ -113,10 +113,11 @@ set "OX_TICKET=%TICKET%"
 set "OX_TICKET_IN=%TICKET_FILE%"
 set "OX_TICKET_OUT=%TEMP%\oxideswarm-ticket-%RANDOM%%RANDOM%.txt"
 powershell -NoProfile -ExecutionPolicy Bypass -Command "try { if ($env:OX_TICKET_IN) { $t = Get-Content -LiteralPath $env:OX_TICKET_IN -Raw } else { $t = $env:OX_TICKET }; $t = $t.Trim().TrimStart([char]0xFEFF).Trim(); $o = ConvertFrom-Json -InputObject $t; if (-not $o.id) { exit 3 }; if ($t.Contains([string][char]39)) { exit 4 }; [IO.File]::WriteAllText($env:OX_TICKET_OUT, $t) } catch { exit 3 }"
+set "OX_TICKET_RC=%errorlevel%"
 set "OX_TICKET="
 set "OX_TICKET_IN="
-if errorlevel 4 goto ticket_quote
-if errorlevel 1 goto ticket_invalid
+if "%OX_TICKET_RC%"=="4" goto ticket_quote
+if not "%OX_TICKET_RC%"=="0" goto ticket_invalid
 echo [OK] Validated P2P Ticket format.
 if defined TICKET_TEMP if defined TICKET_FILE del "%TICKET_FILE%" >nul 2>&1
 
