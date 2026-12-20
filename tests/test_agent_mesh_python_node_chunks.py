@@ -19,11 +19,15 @@ Runs without a hub: a fake WebSocket records what the node sends. Standard libra
 """
 
 import asyncio
+import base64
 import hashlib
 import json
 import os
+import subprocess
 import sys
+import tempfile
 import unittest
+from unittest import mock
 import uuid
 
 current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -224,12 +228,160 @@ class ChunkReassemblerBoundsTests(unittest.TestCase):
         self.assertEqual(agent_node.CHUNK_ASSEMBLY_TTL_S, 60.0)
 
 
+class Bug155HardeningTests(unittest.TestCase):
+    def test_parse_command_timeout_ms_rejects_bool_non_finite_and_caps(self):
+        self.assertEqual(agent_node._parse_command_timeout_ms(True), 15000)
+        self.assertEqual(agent_node._parse_command_timeout_ms(False), 15000)
+        self.assertEqual(agent_node._parse_command_timeout_ms(float("inf")), 15000)
+        self.assertEqual(agent_node._parse_command_timeout_ms(float("nan")), 15000)
+        self.assertEqual(agent_node._parse_command_timeout_ms(-100), 15000)
+        self.assertEqual(agent_node._parse_command_timeout_ms(0), 15000)
+        self.assertEqual(agent_node._parse_command_timeout_ms(2500), 2500)
+        self.assertEqual(
+            agent_node._parse_command_timeout_ms(10**12),
+            agent_node.MAX_COMMAND_TIMEOUT_MS,
+        )
+
+    def test_verify_data_payload_rejects_bool_and_non_int_chunk_metadata(self):
+        for bad_fields in (
+            {"sequence_number": True, "total_chunks": 1},
+            {"sequence_number": 0, "total_chunks": True},
+            {"sequence_number": False, "total_chunks": 1},
+            {"sequence_number": 0, "total_chunks": "1"},
+        ):
+            node = new_node()
+            _, envs = make_chunks("s", "py-consumer", b"hello", 1024)
+            envs[0].update(bad_fields)
+            replies = deliver(node, envs)
+            self.assertEqual(len(replies), 1)
+            self.assertEqual(replies[0]["type"], "DeliveryNack", bad_fields)
+            self.assertEqual(replies[0]["error_code"], "ERR_PAYLOAD_CORRUPT")
+            self.assertEqual(len(node.received_data_payloads), 0)
+
+    def test_handle_command_request_uses_monotonic_duration(self):
+        node = new_node()
+        wall_vals = [2000.0, 1900.0]
+
+        def fake_wall():
+            return wall_vals.pop(0) if len(wall_vals) > 1 else wall_vals[0]
+
+        req = {
+            "type": "CommandRequest",
+            "correlation_id": "c-mono",
+            "from": "s",
+            "to": "py-consumer",
+            "command": "ping",
+            "args": {},
+        }
+        with mock.patch.object(agent_node.time, "time", side_effect=fake_wall):
+            replies = deliver(node, [req])
+        self.assertEqual(len(replies), 1)
+        self.assertEqual(replies[0]["status"], "success")
+        self.assertGreaterEqual(replies[0]["execution_duration_ms"], 0)
+
+    def test_extract_and_verify_asset_strict_b64_sha_and_atomic_no_follow(self):
+        node = new_node()
+        raw = b"GLB-BINARY-DATA"
+        b64 = base64.b64encode(raw).decode("ascii")
+        sha = hashlib.sha256(raw).hexdigest()
+
+        with self.assertRaises(ValueError):
+            node.extract_and_verify_asset({"payload": {"asset_base64": 123}})
+        with self.assertRaises(ValueError):
+            node.extract_and_verify_asset({"payload": {"asset_base64": "not!valid!b64"}})
+        with self.assertRaises(ValueError):
+            node.extract_and_verify_asset({"payload": {"asset_base64": b64, "asset_sha256": ""}})
+        with self.assertRaises(ValueError):
+            node.extract_and_verify_asset({"payload": {"asset_base64": b64, "asset_sha256": 999}})
+
+        valid_resp = {"payload": {"asset_base64": b64, "asset_sha256": sha}}
+        with tempfile.TemporaryDirectory() as td:
+            target = os.path.join(td, "nested", "asset.glb")
+            got = node.extract_and_verify_asset(valid_resp, output_path=target)
+            self.assertEqual(got, raw)
+            with open(target, "rb") as f:
+                self.assertEqual(f.read(), raw)
+            leftovers = [n for n in os.listdir(os.path.dirname(target)) if ".tmp." in n]
+            self.assertEqual(leftovers, [])
+
+            for bad in ("   ", os.path.join(td, "d") + os.sep, td + "/"):
+                with self.assertRaises(ValueError):
+                    node.extract_and_verify_asset(valid_resp, output_path=bad)
+
+            existing_dir = os.path.join(td, "existing_dir")
+            os.makedirs(existing_dir, exist_ok=True)
+            with self.assertRaises(ValueError):
+                node.extract_and_verify_asset(valid_resp, output_path=existing_dir)
+
+            if os.name == "nt":
+                real_dir = os.path.join(td, "real_dir")
+                os.makedirs(real_dir, exist_ok=True)
+                junc = os.path.join(td, "junc_dir")
+                res = subprocess.run(
+                    ["cmd", "/c", "mklink", "/J", junc, real_dir],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+                try:
+                    with self.assertRaises(ValueError):
+                        node.extract_and_verify_asset(valid_resp, output_path=junc)
+                    with self.assertRaises(ValueError):
+                        node.extract_and_verify_asset(
+                            valid_resp, output_path=os.path.join(junc, "a.glb")
+                        )
+                    with self.assertRaises(ValueError):
+                        node.extract_and_verify_asset(
+                            valid_resp, output_path=os.path.join(junc, "sub", "a.glb")
+                        )
+                finally:
+                    subprocess.run(["cmd", "/c", "rmdir", junc], capture_output=True)
+            else:
+                real_file = os.path.join(td, "real.glb")
+                with open(real_file, "wb") as f:
+                    f.write(b"orig")
+                link_file = os.path.join(td, "link.glb")
+                os.symlink(real_file, link_file)
+                with self.assertRaises(ValueError):
+                    node.extract_and_verify_asset(valid_resp, output_path=link_file)
+
+                real_dir = os.path.join(td, "real_dir")
+                os.makedirs(real_dir, exist_ok=True)
+                link_dir = os.path.join(td, "link_dir")
+                os.symlink(real_dir, link_dir)
+                with self.assertRaises(ValueError):
+                    node.extract_and_verify_asset(
+                        valid_resp, output_path=os.path.join(link_dir, "a.glb")
+                    )
+                with self.assertRaises(ValueError):
+                    node.extract_and_verify_asset(
+                        valid_resp, output_path=os.path.join(link_dir, "sub", "a.glb")
+                    )
+
+                if hasattr(os, "mkfifo"):
+                    fifo = os.path.join(td, "a.fifo")
+                    os.mkfifo(fifo)
+                    with self.assertRaises(ValueError):
+                        node.extract_and_verify_asset(valid_resp, output_path=fifo)
+
+    def test_kill_process_tree_passes_timeout_to_taskkill(self):
+        fake_proc = mock.MagicMock()
+        fake_proc.pid = 999999
+        with mock.patch.object(agent_node, "collect_descendants", return_value=[]), \
+             mock.patch.object(agent_node.platform, "system", return_value="Windows"), \
+             mock.patch.object(agent_node.subprocess, "run") as run_mock:
+            agent_node.kill_process_tree(fake_proc)
+        self.assertTrue(run_mock.called)
+        self.assertIsNotNone(run_mock.call_args.kwargs.get("timeout"))
+
+
 async def run_python_node_chunk_tests() -> bool:
     """Entry point for tests/run_mesh_simulation_tests.py."""
     loader = unittest.TestLoader()
     suite = unittest.TestSuite()
     suite.addTests(loader.loadTestsFromTestCase(PythonNodeChunkDeliveryTests))
     suite.addTests(loader.loadTestsFromTestCase(ChunkReassemblerBoundsTests))
+    suite.addTests(loader.loadTestsFromTestCase(Bug155HardeningTests))
     # The cases call asyncio.run themselves, so run them off the caller's event loop.
     result = await asyncio.get_running_loop().run_in_executor(
         None, lambda: unittest.TextTestRunner(verbosity=2).run(suite)
