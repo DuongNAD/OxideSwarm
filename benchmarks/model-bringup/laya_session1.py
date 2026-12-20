@@ -35,7 +35,9 @@ import math
 import os
 import platform
 import re
+import secrets
 import shutil
+import stat
 import statistics
 import subprocess
 import sys
@@ -68,6 +70,8 @@ QUESTIONS = {
 WARM_UP_TEXT = "Open the settings window."
 HERE = os.path.dirname(os.path.abspath(__file__))
 PACKAGES = ("laya", "torch", "transformers", "tokenizers", "huggingface_hub", "numpy")
+MAX_SENTENCES_BYTES = 16 * 1024 * 1024  # 16 MiB
+DEFAULT_PHASE_TIMEOUT_S = 3600.0
 
 MISSING_PACKAGE = """\
 The Python package `laya` is not installed for this interpreter:
@@ -126,16 +130,115 @@ def sha256_file(path):
     return digest.hexdigest()
 
 
+def _is_link_or_reparse(path):
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    if os.name == "nt":
+        attrs = getattr(st, "st_file_attributes", 0)
+        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+        if attrs & reparse_flag:
+            return True
+        if getattr(st, "st_reparse_tag", 0):
+            return True
+    return False
+
+
+def write_json_atomic(path, payload, *, ensure_ascii=True, indent=None):
+    """Write UTF-8 JSON atomically while refusing symlinks, junctions, directories, and FIFOs."""
+    if not isinstance(path, str) or not path.strip():
+        raise ValueError("output JSON path must be a non-empty string")
+    if path.endswith("/") or (os.name == "nt" and path.endswith("\\")):
+        raise ValueError(f"output JSON path must not end with a path separator: {path!r}")
+    dest = os.path.abspath(path)
+    parent = os.path.dirname(dest)
+    basename = os.path.basename(dest)
+    if not parent or not basename or basename in (".", ".."):
+        raise ValueError(f"invalid output JSON path: {path!r}")
+
+    # Refuse symlink / NTFS reparse point on nearest existing ancestor of parent
+    # (safe for macOS /var -> /private/var temporary directories).
+    probe = parent
+    while True:
+        try:
+            st = os.lstat(probe)
+        except FileNotFoundError:
+            next_probe = os.path.dirname(probe)
+            if next_probe == probe:
+                break
+            probe = next_probe
+            continue
+        if _is_link_or_reparse(probe):
+            raise ValueError(f"refusing symlink or reparse-point parent directory: {probe}")
+        if not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"output parent is not a directory: {probe}")
+        break
+
+    os.makedirs(parent, exist_ok=True)
+    if _is_link_or_reparse(parent):
+        raise ValueError(f"refusing symlink or reparse-point parent directory: {parent}")
+    parent_st = os.lstat(parent)
+    if not stat.S_ISDIR(parent_st.st_mode):
+        raise ValueError(f"output parent is not a directory: {parent}")
+
+    if _is_link_or_reparse(dest):
+        raise ValueError(f"refusing to overwrite symlink or reparse point: {dest}")
+    try:
+        dest_st = os.lstat(dest)
+    except FileNotFoundError:
+        dest_st = None
+    if dest_st is not None:
+        if stat.S_ISDIR(dest_st.st_mode):
+            raise ValueError(f"refusing to overwrite directory: {dest}")
+        if not stat.S_ISREG(dest_st.st_mode):
+            raise ValueError(f"refusing to overwrite non-regular file: {dest}")
+
+    text = json.dumps(payload, ensure_ascii=ensure_ascii, indent=indent) + "\n"
+    tmp_path = os.path.join(parent, f".{basename}.tmp.{os.getpid()}.{secrets.token_hex(8)}")
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    fd = os.open(tmp_path, flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            fd = -1
+            f.write(text.encode("utf-8"))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, dest)
+    except BaseException:
+        if fd != -1:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
 def dir_bytes(path):
-    """Bytes of the regular files under `path`. Links are not followed, so nothing counts twice."""
+    """Bytes of the regular files under `path`. Links and non-regular files are skipped."""
     total = 0
     for root, _dirs, files in os.walk(path):
         for name in files:
+            full = os.path.join(root, name)
             try:
-                info = os.lstat(os.path.join(root, name))
+                if _is_link_or_reparse(full):
+                    continue
+                info = os.lstat(full)
             except OSError:
                 continue
-            if not os.path.islink(os.path.join(root, name)):
+            if stat.S_ISREG(info.st_mode):
                 total += info.st_size
     return total
 
@@ -143,17 +246,46 @@ def dir_bytes(path):
 def load_sentences(path):
     rows = []
     try:
-        with open(path, encoding="utf-8") as handle:
-            for number, line in enumerate(handle, 1):
-                line = line.strip()
-                if not line:
-                    continue
-                row = json.loads(line)
-                if not isinstance(row.get("text"), str) or row.get("expected") not in LABELS:
-                    fail(f"{path}:{number}: need \"text\" and \"expected\" in {LABELS}")
-                rows.append({"id": row.get("id", number), "text": row["text"],
-                             "expected": row["expected"]})
-    except (OSError, json.JSONDecodeError) as err:
+        if _is_link_or_reparse(path):
+            fail(f"cannot read the sentences file {path}: refusing symlink or reparse point")
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode):
+            fail(f"cannot read the sentences file {path}: not a regular file")
+        if st.st_size > MAX_SENTENCES_BYTES:
+            fail(f"cannot read the sentences file {path}: exceeds {MAX_SENTENCES_BYTES} byte limit")
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
+        fd = os.open(path, flags)
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode):
+                fail(f"cannot read the sentences file {path}: not a regular file")
+            if fst.st_size > MAX_SENTENCES_BYTES:
+                fail(f"cannot read the sentences file {path}: exceeds {MAX_SENTENCES_BYTES} byte limit")
+            with os.fdopen(fd, "rb") as handle:
+                fd = -1
+                raw = handle.read(MAX_SENTENCES_BYTES + 1)
+        finally:
+            if fd != -1:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        if len(raw) > MAX_SENTENCES_BYTES:
+            fail(f"cannot read the sentences file {path}: exceeds {MAX_SENTENCES_BYTES} byte limit")
+        for number, line in enumerate(raw.decode("utf-8").splitlines(), 1):
+            line = line.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            if not isinstance(row, dict) or not isinstance(row.get("text"), str) or row.get("expected") not in LABELS:
+                fail(f"{path}:{number}: need object with \"text\" and \"expected\" in {LABELS}")
+            rows.append({"id": row.get("id", number), "text": row["text"],
+                         "expected": row["expected"]})
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as err:
         fail(f"cannot read the sentences file {path}: {err}")
     if not rows:
         fail(f"{path} holds no sentence")
@@ -347,8 +479,7 @@ def run_child(args):
         raise
     except Exception as err:  # noqa: BLE001 - the parent reports whatever the library raised
         result = {"error": f"{type(err).__name__}: {err}"}
-    with open(args.result_file, "w", encoding="utf-8") as handle:
-        json.dump(result, handle)
+    write_json_atomic(args.result_file, result)
     return 1 if "error" in result else 0
 
 
@@ -365,7 +496,11 @@ def spawn_phase(phase, args, env, work_dir):
     if args.device:
         command += ["--device", args.device]
     started = time.perf_counter()
-    done = subprocess.run(command, env=env, check=False)
+    timeout_s = getattr(args, "phase_timeout", DEFAULT_PHASE_TIMEOUT_S)
+    try:
+        done = subprocess.run(command, env=env, check=False, timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        fail(f"the {phase} phase timed out after {timeout_s} s")
     wall_s = time.perf_counter() - started
     if not os.path.exists(result_file):
         fail(f"the {phase} phase ended with exit code {done.returncode} and left no result")
@@ -542,10 +677,7 @@ def run_parent(args):
     if not out_path and args.backend == "laya" and not args.no_write:
         out_path = default_out_path(record["machine"], args.backend)
     if out_path and not args.no_write:
-        os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
-        with open(out_path, "w", encoding="utf-8") as handle:
-            json.dump(record, handle, ensure_ascii=False, indent=2)
-            handle.write("\n")
+        write_json_atomic(out_path, record, ensure_ascii=False, indent=2)
         print(f"\nrecord           {out_path}")
     else:
         print("\nrecord           not written")
@@ -592,12 +724,16 @@ def parse_args(argv):
                              "results/<UTC date>-laya-<os>-<arch>-<cpu>.json; a stub run writes "
                              "none unless this is given)")
     parser.add_argument("--no-write", action="store_true", help="print the summary only")
+    parser.add_argument("--phase-timeout", type=float, default=DEFAULT_PHASE_TIMEOUT_S,
+                        help="per-phase subprocess timeout in seconds (default: %(default)s)")
     parser.add_argument("--phase", choices=("load", "decide"), default=None,
                         help=argparse.SUPPRESS)
     parser.add_argument("--result-file", default=None, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.warm_loads < 0 or args.repeats < 0:
         parser.error("--warm-loads and --repeats must not be negative")
+    if not math.isfinite(args.phase_timeout) or args.phase_timeout <= 0:
+        parser.error("--phase-timeout must be a finite number > 0")
     if args.phase and not args.result_file:
         parser.error("--phase needs --result-file")
     args.sentences = os.path.abspath(args.sentences)
