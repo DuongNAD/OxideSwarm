@@ -579,16 +579,89 @@ pub fn parse_plan(toml_str: &str) -> Result<PlanFile, String> {
     parse_plan_typed(toml_str).map_err(|e| e.message)
 }
 
-/// Reads a plan file: a regular file only (no symbolic link, FIFO or device), at most
-/// [`MAX_PLAN_BYTES`] bytes.
+fn has_trailing_sep_or_dot(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.is_empty() {
+        return true;
+    }
+    let is_sep = |b: u8| b == b'/' || (cfg!(windows) && b == b'\\');
+    if is_sep(bytes[bytes.len() - 1]) {
+        return true;
+    }
+    if bytes == b"." || bytes == b".." {
+        return true;
+    }
+    if bytes.len() >= 2 && bytes[bytes.len() - 1] == b'.' && is_sep(bytes[bytes.len() - 2]) {
+        return true;
+    }
+    if bytes.len() >= 3
+        && bytes[bytes.len() - 1] == b'.'
+        && bytes[bytes.len() - 2] == b'.'
+        && is_sep(bytes[bytes.len() - 3])
+    {
+        return true;
+    }
+    false
+}
+
+fn is_macos_root_alias_path(cur: &Path) -> bool {
+    cfg!(target_os = "macos") && matches!(cur.to_str(), Some("/var" | "/tmp" | "/etc"))
+}
+
+/// Reads a plan file: a regular file only (no symbolic link, reparse point, FIFO or device), at
+/// most [`MAX_PLAN_BYTES`] bytes, without traversing symlinked or reparse-point parent directories.
 fn read_plan_text(path: &Path) -> Result<String, PlanLoadError> {
+    use rusty_grid_core::fs_safety::is_link_or_reparse;
     use std::io::Read;
+    use std::path::Component;
+
     let unreadable = |what: String| PlanLoadError::new(PlanDiagnosticKind::PlanUnreadable, what);
+    if has_trailing_sep_or_dot(path) || path.file_name().is_none() {
+        return Err(unreadable(format!(
+            "plan file '{}' has a trailing separator or invalid final component",
+            path.display()
+        )));
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let mut cur = PathBuf::new();
+        for comp in parent.components() {
+            cur.push(comp);
+            match comp {
+                Component::Prefix(_)
+                | Component::RootDir
+                | Component::CurDir
+                | Component::ParentDir => continue,
+                Component::Normal(_) => {}
+            }
+            let pmeta = std::fs::symlink_metadata(&cur).map_err(|e| {
+                unreadable(format!(
+                    "cannot inspect parent '{}' of plan file '{}': {e}",
+                    cur.display(),
+                    path.display()
+                ))
+            })?;
+            let is_macos_alias = is_macos_root_alias_path(&cur);
+            if is_link_or_reparse(&pmeta) && !is_macos_alias {
+                return Err(unreadable(format!(
+                    "plan file '{}' traverses symbolic link or reparse point parent '{}', which is refused",
+                    path.display(),
+                    cur.display()
+                )));
+            }
+            if !(pmeta.is_dir() || (is_macos_alias && cur.is_dir())) {
+                return Err(unreadable(format!(
+                    "parent '{}' of plan file '{}' is not a directory",
+                    cur.display(),
+                    path.display()
+                )));
+            }
+        }
+    }
     let meta = std::fs::symlink_metadata(path)
         .map_err(|e| unreadable(format!("cannot read plan file '{}': {e}", path.display())))?;
-    if meta.file_type().is_symlink() {
+    if is_link_or_reparse(&meta) {
         return Err(unreadable(format!(
-            "plan file '{}' is a symbolic link, which is refused",
+            "plan file '{}' is a symbolic link or reparse point, which is refused",
             path.display()
         )));
     }
@@ -618,7 +691,7 @@ fn read_plan_text(path: &Path) -> Result<String, PlanLoadError> {
     let opened = file
         .metadata()
         .map_err(|e| unreadable(format!("cannot read plan file '{}': {e}", path.display())))?;
-    if !opened.is_file() {
+    if !opened.is_file() || is_link_or_reparse(&opened) {
         return Err(unreadable(format!(
             "plan file '{}' is not a regular file",
             path.display()
@@ -2939,5 +3012,84 @@ owned_paths = ["docs/other.md"]
         assert_eq!(u_lease.task_id, "T-ok");
         assert_eq!(u_lease.owned_paths.len(), MAX_SNAPSHOT_LEASE_PATHS + 5);
         assert_eq!(u_lease.holder, long_holder);
+    }
+
+    #[test]
+    fn bug115_load_plan_refuses_trailing_separator_and_dot_on_valid_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let ox = dir.path().join(".oxideswarm");
+        std::fs::create_dir_all(&ox).unwrap();
+        let plan_path = ox.join("plan.toml");
+        std::fs::write(&plan_path, "[project]\nbase = \"master\"\n").unwrap();
+
+        // Sanity: plain valid path loads cleanly.
+        assert_eq!(load_plan(&plan_path).unwrap().project.base, "master");
+
+        let trailing_slash = PathBuf::from(format!("{}/", plan_path.display()));
+        let err = load_plan(&trailing_slash).unwrap_err();
+        assert!(
+            err.contains("trailing separator"),
+            "expected explicit trailing-separator refusal, got: {err}"
+        );
+
+        let trailing_dot = PathBuf::from(format!("{}/.", plan_path.display()));
+        let err = load_plan(&trailing_dot).unwrap_err();
+        assert!(
+            err.contains("trailing separator"),
+            "expected explicit trailing '/.' refusal, got: {err}"
+        );
+
+        #[cfg(windows)]
+        {
+            let trailing_bslash = PathBuf::from(format!("{}\\", plan_path.display()));
+            let err = load_plan(&trailing_bslash).unwrap_err();
+            assert!(
+                err.contains("trailing separator"),
+                "expected explicit trailing-backslash refusal, got: {err}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bug115_load_plan_refuses_symlink_parent_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("plan.toml"), "[project]\nbase = \"master\"\n").unwrap();
+
+        let link_dir = dir.path().join("link_dir");
+        std::os::unix::fs::symlink(&outside, &link_dir).unwrap();
+
+        let err = load_plan(&link_dir.join("plan.toml")).unwrap_err();
+        assert!(
+            err.contains("symbolic link") || err.contains("reparse"),
+            "symlink parent dir must be refused, got: {err}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bug115_load_plan_refuses_windows_junction_parent_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("plan.toml"), "[project]\nbase = \"master\"\n").unwrap();
+
+        let junc_dir = dir.path().join("junc_dir");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junc_dir)
+            .arg(&outside)
+            .status()
+            .expect("invoke mklink /J");
+        assert!(status.success(), "mklink /J failed: {status:?}");
+
+        let err = load_plan(&junc_dir.join("plan.toml")).unwrap_err();
+        assert!(
+            err.contains("symbolic link") || err.contains("reparse"),
+            "Windows junction parent dir must be refused, got: {err}"
+        );
+        let _ = std::fs::remove_dir(&junc_dir);
     }
 }
