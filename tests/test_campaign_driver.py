@@ -1182,6 +1182,73 @@ class Bug154HardeningTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         driver.atomic_write_json(fifo, {"ok": 1})
 
+    def test_atomic_write_json_allows_symlinked_system_temp_root_but_refuses_nested_links(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            real_tmp = root / "real_tmp"
+            outside = root / "outside"
+            outside_sub = outside / "existing_sub"
+            real_tmp.mkdir()
+            outside_sub.mkdir(parents=True)
+
+            alias_tmp = root / "alias_tmp"
+            nested_link = real_tmp / "evil_link"
+            untrusted_link = root / "untrusted_link"
+            links_to_clean: list[Path] = []
+
+            def _make_dir_link(link_path: Path, target_path: Path) -> None:
+                if os.name == "nt":
+                    res = subprocess.run(
+                        ["cmd", "/c", "mklink", "/J", str(link_path), str(target_path)],
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+                else:
+                    os.symlink(target_path, link_path)
+                links_to_clean.append(link_path)
+
+            try:
+                _make_dir_link(alias_tmp, real_tmp)
+                _make_dir_link(nested_link, outside)
+                _make_dir_link(untrusted_link, outside)
+
+                with mock.patch.object(driver.tempfile, "gettempdir", return_value=str(alias_tmp)):
+                    driver.atomic_write_json(alias_tmp / "record.json", {"direct": True})
+                    self.assertEqual(
+                        json.loads((real_tmp / "record.json").read_text(encoding="utf-8")),
+                        {"direct": True},
+                    )
+
+                    driver.atomic_write_json(alias_tmp / "nested" / "record.json", {"nested": True})
+                    self.assertEqual(
+                        json.loads((real_tmp / "nested" / "record.json").read_text(encoding="utf-8")),
+                        {"nested": True},
+                    )
+
+                    for bad in (
+                        alias_tmp / "evil_link" / "record.json",
+                        alias_tmp / "evil_link" / "missing_sub" / "record.json",
+                        alias_tmp / "evil_link" / "existing_sub" / "record.json",
+                        untrusted_link / "record.json",
+                    ):
+                        with self.assertRaises(ValueError):
+                            driver.atomic_write_json(bad, {"ok": 1})
+                    self.assertFalse((outside / "record.json").exists())
+                    self.assertFalse((outside / "missing_sub").exists())
+                    self.assertFalse((outside_sub / "record.json").exists())
+
+                    if os.name != "nt":
+                        sentinel = outside / "sentinel.json"
+                        sentinel.write_text('{"keep": true}\n', encoding="utf-8")
+                        os.symlink(sentinel, real_tmp / "sym.json")
+                        with self.assertRaises(ValueError):
+                            driver.atomic_write_json(alias_tmp / "sym.json", {"ok": 1})
+            finally:
+                if os.name == "nt":
+                    for link_path in reversed(links_to_clean):
+                        subprocess.run(["cmd", "/c", "rmdir", str(link_path)], capture_output=True)
+
     def test_load_resume_and_orphans_refuse_links_and_non_regular_files(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             rec = Path(td) / "record.json"

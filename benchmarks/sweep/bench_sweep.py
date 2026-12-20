@@ -527,7 +527,56 @@ def _is_link_or_reparse(st):
     reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
     if attrs and (attrs & reparse_flag):
         return True
+    if getattr(st, "st_reparse_tag", 0):
+        return True
     return False
+
+
+def _resolve_system_temp_prefix(abs_target):
+    """Resolve a known OS/system temp root symlink prefix once (e.g. macOS `/tmp -> /private/tmp`)."""
+    candidates = []
+    try:
+        td = tempfile.gettempdir()
+        if td:
+            candidates.append(td)
+    except Exception:
+        pass
+    if os.name != "nt":
+        candidates.extend(("/tmp", "/var/tmp"))
+
+    best = None
+    for raw_root in candidates:
+        root_abs = os.path.abspath(raw_root)
+        if os.path.dirname(root_abs) == root_abs:
+            continue
+        root_abs = root_abs.rstrip("\\/")
+        if not root_abs:
+            continue
+        try:
+            rel = os.path.relpath(abs_target, root_abs)
+        except ValueError:
+            continue
+        if (
+            rel in (".", "..")
+            or rel.startswith(".." + os.sep)
+            or (os.altsep is not None and rel.startswith(".." + os.altsep))
+        ):
+            continue
+        try:
+            real_root = os.path.realpath(root_abs)
+            real_st = os.lstat(real_root)
+        except OSError:
+            continue
+        if _is_link_or_reparse(real_st) or not stat.S_ISDIR(real_st.st_mode):
+            continue
+        root_len = len(os.path.normcase(root_abs))
+        if best is None or root_len > best[0]:
+            best = (root_len, real_root, rel)
+
+    if best is None:
+        return abs_target, None
+    _, real_root, rel = best
+    return os.path.join(real_root, rel), real_root
 
 
 def write_result_atomic(raw_path, text):
@@ -539,7 +588,7 @@ def write_result_atomic(raw_path, text):
     base = os.path.basename(raw)
     if base in ("", ".", ".."):
         raise ValueError("result path must name a file: %r" % (raw,))
-    abs_target = os.path.abspath(raw)
+    abs_target, canonical_temp_root = _resolve_system_temp_prefix(os.path.abspath(raw))
     parent = os.path.dirname(abs_target)
     if parent:
         probe = parent
@@ -559,6 +608,19 @@ def write_result_atomic(raw_path, text):
             if not stat.S_ISDIR(st.st_mode):
                 raise ValueError("parent path component is not a directory: %s" % probe)
             break
+        if canonical_temp_root is not None:
+            norm_stop = os.path.normcase(canonical_temp_root)
+            anc = probe
+            while anc and os.path.normcase(anc) != norm_stop:
+                anc_st = os.lstat(anc)
+                if _is_link_or_reparse(anc_st):
+                    raise ValueError("refusing symlink or reparse-point ancestor directory: %s" % anc)
+                if not stat.S_ISDIR(anc_st.st_mode):
+                    raise ValueError("parent path component is not a directory: %s" % anc)
+                next_anc = os.path.dirname(anc)
+                if next_anc == anc:
+                    break
+                anc = next_anc
         cur = probe
         for part in reversed(missing):
             cur = os.path.join(cur, part)

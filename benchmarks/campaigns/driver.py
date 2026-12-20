@@ -41,6 +41,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -1604,20 +1605,71 @@ def compute_per_participant(
     return out
 
 
+def _resolve_system_temp_prefix(abs_target: str) -> tuple[str, str | None]:
+    """Resolve a known OS/system temp root symlink prefix once (e.g. macOS `/tmp -> /private/tmp`).
+
+    Only canonicalizes the matched system temp root itself; any symlink or NTFS reparse point
+    below that root (or outside a system temp root) remains intact and is refused downstream.
+    """
+    candidates: list[str] = []
+    try:
+        td = tempfile.gettempdir()
+        if td:
+            candidates.append(td)
+    except Exception:
+        pass
+    if os.name != "nt":
+        candidates.extend(("/tmp", "/var/tmp"))
+
+    best: tuple[int, str, str] | None = None
+    for raw_root in candidates:
+        root_abs = os.path.abspath(raw_root)
+        if os.path.dirname(root_abs) == root_abs:
+            continue
+        root_abs = root_abs.rstrip("\\/")
+        if not root_abs:
+            continue
+        try:
+            rel = os.path.relpath(abs_target, root_abs)
+        except ValueError:
+            continue
+        if (
+            rel in (".", "..")
+            or rel.startswith(".." + os.sep)
+            or (os.altsep is not None and rel.startswith(".." + os.altsep))
+        ):
+            continue
+        try:
+            real_root = os.path.realpath(root_abs)
+            real_st = os.lstat(real_root)
+        except OSError:
+            continue
+        if _is_link_or_reparse(real_root) or not stat.S_ISDIR(real_st.st_mode):
+            continue
+        root_len = len(os.path.normcase(root_abs))
+        if best is None or root_len > best[0]:
+            best = (root_len, real_root, rel)
+
+    if best is None:
+        return abs_target, None
+    _, real_root, rel = best
+    return os.path.join(real_root, rel), real_root
+
+
 def atomic_write_json(path: str | os.PathLike[str], payload: dict[str, Any]) -> None:
     raw = os.fspath(path)
     if not isinstance(raw, str) or not raw.strip():
         raise ValueError("output JSON path must be a non-empty string")
     if raw.endswith("/") or (os.name == "nt" and raw.endswith("\\")):
         raise ValueError(f"output JSON path must not end with a path separator: {raw!r}")
-    target = os.path.abspath(raw)
+    target, canonical_temp_root = _resolve_system_temp_prefix(os.path.abspath(raw))
     parent = os.path.dirname(target)
     basename = os.path.basename(target)
     if not parent or not basename or basename in (".", ".."):
         raise ValueError(f"invalid output JSON path: {raw!r}")
 
     # Refuse symlink / NTFS reparse point on the nearest existing ancestor of parent
-    # (safe for macOS /var -> /private/var temporary directories).
+    # (and on every existing ancestor below a canonicalized system temp root).
     probe = parent
     while True:
         try:
@@ -1633,6 +1685,20 @@ def atomic_write_json(path: str | os.PathLike[str], payload: dict[str, Any]) -> 
         if not stat.S_ISDIR(st.st_mode):
             raise ValueError(f"output parent is not a directory: {probe}")
         break
+
+    if canonical_temp_root is not None:
+        norm_stop = os.path.normcase(canonical_temp_root)
+        anc = probe
+        while anc and os.path.normcase(anc) != norm_stop:
+            if _is_link_or_reparse(anc):
+                raise ValueError(f"refusing symlink or reparse-point parent directory: {anc}")
+            anc_st = os.lstat(anc)
+            if not stat.S_ISDIR(anc_st.st_mode):
+                raise ValueError(f"output parent is not a directory: {anc}")
+            next_anc = os.path.dirname(anc)
+            if next_anc == anc:
+                break
+            anc = next_anc
 
     os.makedirs(parent, exist_ok=True)
     if _is_link_or_reparse(parent):

@@ -4010,6 +4010,99 @@ class Bug141RemoteSoakIoTests(unittest.TestCase):
             self.assertIsNone(agent._worker_proc)
             self.assertIsNone(agent._worker_log)
 
+    def test_symlinked_system_temp_root_allowed_while_nested_and_untrusted_links_refused(self):
+        rs = endurance.remote_soak
+        with tempfile.TemporaryDirectory() as tmp:
+            real_tmp = os.path.join(tmp, "real_tmp")
+            outside = os.path.join(tmp, "outside")
+            outside_sub = os.path.join(outside, "existing_sub")
+            os.makedirs(real_tmp)
+            os.makedirs(outside_sub)
+
+            alias_tmp = os.path.join(tmp, "alias_tmp")
+            nested_link = os.path.join(real_tmp, "evil_link")
+            untrusted_link = os.path.join(tmp, "untrusted_link")
+            links_to_clean = []
+
+            def _make_dir_link(link_path: str, target_path: str) -> None:
+                if os.name == "nt":
+                    res = subprocess.run(
+                        ["cmd.exe", "/C", "mklink", "/J", link_path, target_path],
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+                else:
+                    os.symlink(target_path, link_path)
+                links_to_clean.append(link_path)
+
+            try:
+                _make_dir_link(alias_tmp, real_tmp)
+                _make_dir_link(nested_link, outside)
+                _make_dir_link(untrusted_link, outside)
+
+                sec_val = secrets.token_hex(32)
+                real_sec = os.path.join(real_tmp, "run.secret")
+                with open(real_sec, "w", encoding="utf-8") as f:
+                    f.write(sec_val + "\n")
+                if os.name != "nt":
+                    os.chmod(real_sec, 0o600)
+
+                outside_sec = os.path.join(outside, "run.secret")
+                with open(outside_sec, "w", encoding="utf-8") as f:
+                    f.write(sec_val + "\n")
+                outside_sub_sec = os.path.join(outside_sub, "run.secret")
+                with open(outside_sub_sec, "w", encoding="utf-8") as f:
+                    f.write(sec_val + "\n")
+
+                with mock.patch.object(rs.tempfile, "gettempdir", return_value=alias_tmp):
+                    # Symlinked/junctioned system temp root works for secret load & atomic port writes.
+                    alias_sec = os.path.join(alias_tmp, "run.secret")
+                    loaded_path, loaded_sec = rs.load_secret_file(alias_sec)
+                    self.assertEqual(loaded_path, os.path.abspath(alias_sec))
+                    self.assertEqual(loaded_sec, sec_val)
+
+                    alias_pf = os.path.join(alias_tmp, "ctrl.port")
+                    rs._write_text_atomic_checked(alias_pf, "127.0.0.1:18501\n")
+                    with open(os.path.join(real_tmp, "ctrl.port"), encoding="utf-8") as f:
+                        self.assertEqual(f.read(), "127.0.0.1:18501\n")
+
+                    alias_nested_pf = os.path.join(alias_tmp, "nested", "ctrl.port")
+                    rs._write_text_atomic_checked(alias_nested_pf, "127.0.0.1:18502\n")
+                    with open(os.path.join(real_tmp, "nested", "ctrl.port"), encoding="utf-8") as f:
+                        self.assertEqual(f.read(), "127.0.0.1:18502\n")
+
+                    # Untrusted nested link inside symlinked temp root (direct, missing sub, existing sub) is refused.
+                    for bad_sec in (
+                        os.path.join(alias_tmp, "evil_link", "run.secret"),
+                        os.path.join(alias_tmp, "evil_link", "existing_sub", "run.secret"),
+                        os.path.join(untrusted_link, "run.secret"),
+                    ):
+                        with self.assertRaises(ValueError):
+                            rs.load_secret_file(bad_sec)
+
+                    for bad_pf in (
+                        os.path.join(alias_tmp, "evil_link", "p.port"),
+                        os.path.join(alias_tmp, "evil_link", "missing_sub", "p.port"),
+                        os.path.join(alias_tmp, "evil_link", "existing_sub", "p.port"),
+                        os.path.join(untrusted_link, "p.port"),
+                    ):
+                        with self.assertRaises(ValueError):
+                            rs._write_text_atomic_checked(bad_pf, "127.0.0.1:1\n")
+                    self.assertFalse(os.path.exists(os.path.join(outside, "p.port")))
+                    self.assertFalse(os.path.exists(os.path.join(outside, "missing_sub")))
+                    self.assertFalse(os.path.exists(os.path.join(outside_sub, "p.port")))
+
+                    if os.name != "nt":
+                        sym_sec = os.path.join(real_tmp, "sym.secret")
+                        os.symlink(outside_sec, sym_sec)
+                        with self.assertRaises(ValueError):
+                            rs.load_secret_file(os.path.join(alias_tmp, "sym.secret"))
+            finally:
+                if os.name == "nt":
+                    for link_path in reversed(links_to_clean):
+                        subprocess.run(["cmd.exe", "/C", "rmdir", link_path], capture_output=True)
+
 
 if __name__ == "__main__":
     unittest.main()

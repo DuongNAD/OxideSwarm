@@ -485,6 +485,74 @@ class Bug148HardeningTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         bench_sweep.write_result_atomic(fifo, "{}\n")
 
+    def test_write_result_atomic_allows_symlinked_system_temp_root_but_refuses_nested_links(self) -> None:
+        import subprocess
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            real_tmp = os.path.join(tmp, "real_tmp")
+            outside = os.path.join(tmp, "outside")
+            outside_sub = os.path.join(outside, "existing_sub")
+            os.makedirs(real_tmp)
+            os.makedirs(outside_sub)
+
+            alias_tmp = os.path.join(tmp, "alias_tmp")
+            nested_link = os.path.join(real_tmp, "evil_link")
+            untrusted_link = os.path.join(tmp, "untrusted_link")
+            links_to_clean = []
+
+            def _make_dir_link(link_path: str, target_path: str) -> None:
+                if os.name == "nt":
+                    res = subprocess.run(
+                        ["cmd.exe", "/C", "mklink", "/J", link_path, target_path],
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+                else:
+                    os.symlink(target_path, link_path)
+                links_to_clean.append(link_path)
+
+            try:
+                _make_dir_link(alias_tmp, real_tmp)
+                _make_dir_link(nested_link, outside)
+                _make_dir_link(untrusted_link, outside)
+
+                with mock.patch.object(bench_sweep.tempfile, "gettempdir", return_value=alias_tmp):
+                    direct_out = os.path.join(alias_tmp, "out.json")
+                    bench_sweep.write_result_atomic(direct_out, '{"direct": true}\n')
+                    with open(os.path.join(real_tmp, "out.json"), encoding="utf-8") as f:
+                        self.assertEqual(f.read(), '{"direct": true}\n')
+
+                    nested_out = os.path.join(alias_tmp, "nested", "out.json")
+                    bench_sweep.write_result_atomic(nested_out, '{"nested": true}\n')
+                    with open(os.path.join(real_tmp, "nested", "out.json"), encoding="utf-8") as f:
+                        self.assertEqual(f.read(), '{"nested": true}\n')
+
+                    for bad in (
+                        os.path.join(alias_tmp, "evil_link", "out.json"),
+                        os.path.join(alias_tmp, "evil_link", "missing_sub", "out.json"),
+                        os.path.join(alias_tmp, "evil_link", "existing_sub", "out.json"),
+                        os.path.join(untrusted_link, "out.json"),
+                    ):
+                        with self.assertRaises(ValueError):
+                            bench_sweep.write_result_atomic(bad, "{}\n")
+                    self.assertFalse(os.path.exists(os.path.join(outside, "out.json")))
+                    self.assertFalse(os.path.exists(os.path.join(outside, "missing_sub")))
+                    self.assertFalse(os.path.exists(os.path.join(outside_sub, "out.json")))
+
+                    if os.name != "nt":
+                        sentinel = os.path.join(outside, "sentinel.json")
+                        with open(sentinel, "w", encoding="utf-8") as f:
+                            f.write("keep")
+                        os.symlink(sentinel, os.path.join(real_tmp, "sym.json"))
+                        with self.assertRaises(ValueError):
+                            bench_sweep.write_result_atomic(os.path.join(alias_tmp, "sym.json"), "{}\n")
+            finally:
+                if os.name == "nt":
+                    for link_path in reversed(links_to_clean):
+                        subprocess.run(["cmd.exe", "/C", "rmdir", link_path], capture_output=True)
+
 
 if __name__ == "__main__":
     unittest.main()

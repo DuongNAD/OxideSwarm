@@ -166,7 +166,60 @@ def _is_link_or_reparse(st: os.stat_result) -> bool:
     reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
     if attrs and (attrs & reparse_flag):
         return True
+    if getattr(st, "st_reparse_tag", 0):
+        return True
     return False
+
+
+def _resolve_system_temp_prefix(abs_target: str) -> Tuple[str, Optional[str]]:
+    """Resolve a known OS/system temp root symlink prefix once (e.g. macOS `/tmp -> /private/tmp`).
+
+    Only canonicalizes the matched system temp root itself; any symlink or NTFS reparse point
+    below that root (or outside a system temp root) remains intact and is refused downstream.
+    """
+    candidates: List[str] = []
+    try:
+        td = tempfile.gettempdir()
+        if td:
+            candidates.append(td)
+    except Exception:
+        pass
+    if os.name != "nt":
+        candidates.extend(("/tmp", "/var/tmp"))
+
+    best: Optional[Tuple[int, str, str]] = None
+    for raw_root in candidates:
+        root_abs = os.path.abspath(raw_root)
+        if os.path.dirname(root_abs) == root_abs:
+            continue
+        root_abs = root_abs.rstrip("\\/")
+        if not root_abs:
+            continue
+        try:
+            rel = os.path.relpath(abs_target, root_abs)
+        except ValueError:
+            continue
+        if (
+            rel in (".", "..")
+            or rel.startswith(".." + os.sep)
+            or (os.altsep is not None and rel.startswith(".." + os.altsep))
+        ):
+            continue
+        try:
+            real_root = os.path.realpath(root_abs)
+            real_st = os.lstat(real_root)
+        except OSError:
+            continue
+        if _is_link_or_reparse(real_st) or not stat.S_ISDIR(real_st.st_mode):
+            continue
+        root_len = len(os.path.normcase(root_abs))
+        if best is None or root_len > best[0]:
+            best = (root_len, real_root, rel)
+
+    if best is None:
+        return abs_target, None
+    _, real_root, rel = best
+    return os.path.join(real_root, rel), real_root
 
 
 def _validate_regular_file_path(raw_path: str, *, create_parent: bool) -> str:
@@ -178,7 +231,7 @@ def _validate_regular_file_path(raw_path: str, *, create_parent: bool) -> str:
     base = os.path.basename(raw)
     if base in ("", ".", ".."):
         raise ValueError("path must name a file: %r" % (raw,))
-    abs_target = os.path.abspath(raw)
+    abs_target, canonical_temp_root = _resolve_system_temp_prefix(os.path.abspath(raw))
     parent = os.path.dirname(abs_target)
     if parent:
         probe = parent
@@ -198,6 +251,19 @@ def _validate_regular_file_path(raw_path: str, *, create_parent: bool) -> str:
             if not stat.S_ISDIR(st.st_mode):
                 raise ValueError("parent path component is not a directory: %s" % probe)
             break
+        if canonical_temp_root is not None:
+            norm_stop = os.path.normcase(canonical_temp_root)
+            anc = probe
+            while anc and os.path.normcase(anc) != norm_stop:
+                anc_st = os.lstat(anc)
+                if _is_link_or_reparse(anc_st):
+                    raise ValueError("refusing symlink or reparse-point ancestor directory: %s" % anc)
+                if not stat.S_ISDIR(anc_st.st_mode):
+                    raise ValueError("parent path component is not a directory: %s" % anc)
+                next_anc = os.path.dirname(anc)
+                if next_anc == anc:
+                    break
+                anc = next_anc
         if create_parent and missing:
             cur = probe
             for part in reversed(missing):
@@ -270,6 +336,7 @@ def load_secret_file(path: str) -> Tuple[str, str]:
     """Read a cluster secret from `path` matching `ClusterSecret::load_file`, warning on wide permissions."""
     if not path or not str(path).strip():
         raise ValueError("--secret-file is required")
+    caller_abs = os.path.abspath(str(path))
     abs_path = _validate_regular_file_path(str(path), create_parent=False)
     try:
         st = os.lstat(abs_path)
@@ -323,7 +390,7 @@ def load_secret_file(path: str) -> Tuple[str, str]:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise ValueError("secret file '%s' is not valid UTF-8" % abs_path) from exc
-    return abs_path, parse_cluster_secret_text(text, abs_path)
+    return caller_abs, parse_cluster_secret_text(text, abs_path)
 
 
 def parse_host_port(addr: str, default_port: int = 0) -> Tuple[str, int]:
