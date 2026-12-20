@@ -47,9 +47,9 @@ pub(crate) use client_and_members::handle_client_connection;
 pub(crate) use client_and_members::revoke_member_with_teardown;
 #[cfg(feature = "dashboard")]
 pub(crate) use client_and_members::run_member_store_blocking;
+pub use client_and_members::ENROLL_CONFIRM_TIMEOUT_SECS;
 use client_and_members::{
     run_member_store_blocking as run_member_store_blocking_inner, spawn_member_store_resync,
-    ENROLL_CONFIRM_TIMEOUT_SECS,
 };
 #[cfg(any(feature = "p2p", test))]
 use handshakes::handle_multiplexed_connection;

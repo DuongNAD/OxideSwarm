@@ -829,7 +829,9 @@ pub(crate) async fn handle_client_connection<S: AsyncRead + AsyncWrite + Unpin +
     Ok(())
 }
 
-pub(super) const ENROLL_CONFIRM_TIMEOUT_SECS: u64 = 120;
+/// Seconds the joining machine has, after an admin approves, to confirm with `y` before the
+/// enrollment is rolled back.
+pub const ENROLL_CONFIRM_TIMEOUT_SECS: u64 = 120;
 
 /// How often the master retries flushing `members.json` when an earlier rollback, resync, or
 /// bookkeeping write failed (`S1`, `NIT 2`).
