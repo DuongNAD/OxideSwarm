@@ -81,7 +81,6 @@ pub struct Histogram {
     bounds_nanos: Vec<u128>,
     /// One slot per upper bound plus one overflow (`+Inf` tail) slot.
     buckets: Vec<AtomicU64>,
-    count: AtomicU64,
     sum_nanos: AtomicU64,
 }
 
@@ -109,7 +108,6 @@ impl Histogram {
             bounds,
             bounds_nanos,
             buckets,
-            count: AtomicU64::new(0),
             sum_nanos: AtomicU64::new(0),
         }
     }
@@ -123,22 +121,28 @@ impl Histogram {
             .position(|&bound| nanos <= bound)
             .unwrap_or(self.bounds_nanos.len());
         self.buckets[idx].fetch_add(1, Ordering::Relaxed);
-        self.count.fetch_add(1, Ordering::Relaxed);
         let clamped = u64::try_from(nanos).unwrap_or(u64::MAX);
         saturating_fetch_add(&self.sum_nanos, clamped);
     }
 
     /// Reads an instantaneous snapshot of buckets, count, and sum.
+    ///
+    /// Derives `count` directly from the snapped `bucket_counts` so the Prometheus invariant
+    /// `_bucket{le="+Inf"} == _count` always holds even under concurrent `observe` calls.
     pub fn snapshot(&self) -> HistogramSnapshot {
-        let bucket_counts = self
+        let bucket_counts: Vec<u64> = self
             .buckets
             .iter()
             .map(|b| b.load(Ordering::Relaxed))
             .collect();
+        let count = bucket_counts
+            .iter()
+            .copied()
+            .fold(0u64, u64::saturating_add);
         HistogramSnapshot {
             bounds: self.bounds,
             bucket_counts,
-            count: self.count.load(Ordering::Relaxed),
+            count,
             sum_secs: self.sum_nanos.load(Ordering::Relaxed) as f64 / 1_000_000_000.0,
         }
     }
@@ -367,9 +371,14 @@ fn write_histogram(out: &mut String, name: &str, help: &str, snap: &HistogramSna
         .copied()
         .unwrap_or(0);
     cumulative = cumulative.saturating_add(overflow);
+    let sum_secs = if snap.sum_secs.is_finite() && snap.sum_secs >= 0.0 {
+        snap.sum_secs
+    } else {
+        0.0
+    };
     let _ = writeln!(out, "{name}_bucket{{le=\"+Inf\"}} {cumulative}");
-    let _ = writeln!(out, "{name}_sum {:.9}", snap.sum_secs);
-    let _ = writeln!(out, "{name}_count {}", snap.count);
+    let _ = writeln!(out, "{name}_sum {sum_secs:.9}");
+    let _ = writeln!(out, "{name}_count {cumulative}");
 }
 
 /// Renders master telemetry in Prometheus text exposition format (`0.0.4`).
@@ -787,6 +796,44 @@ mod tests {
             snap.sum_secs > 1.8e10,
             "sum_secs must saturate at u64::MAX ns instead of wrapping, got {}",
             snap.sum_secs
+        );
+    }
+
+    #[test]
+    fn histogram_snapshot_and_render_keep_inf_bucket_equal_to_count() {
+        let hist = Histogram::default();
+        // Simulate a concurrent observe() that incremented a bucket before a separate count atomic.
+        hist.buckets[0].fetch_add(1, Ordering::Relaxed);
+        let snap = hist.snapshot();
+        let sum_buckets: u64 = snap.bucket_counts.iter().copied().sum();
+        assert_eq!(
+            snap.count, sum_buckets,
+            "snapshot count must match sum of bucket_counts to uphold Prometheus +Inf == _count"
+        );
+
+        let mut rendered = String::new();
+        let skewed = HistogramSnapshot {
+            bounds: DEFAULT_LATENCY_BUCKETS_SECS,
+            bucket_counts: {
+                let mut v = vec![0u64; DEFAULT_LATENCY_BUCKETS_SECS.len() + 1];
+                v[0] = 3;
+                v
+            },
+            count: 2,
+            sum_secs: f64::NAN,
+        };
+        write_histogram(&mut rendered, "test_skew_seconds", "help", &skewed);
+        assert!(
+            rendered.contains("test_skew_seconds_bucket{le=\"+Inf\"} 3\n"),
+            "rendered:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("test_skew_seconds_count 3\n"),
+            "rendered _count must equal +Inf bucket:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("NaN"),
+            "rendered _sum must never emit NaN:\n{rendered}"
         );
     }
 }
