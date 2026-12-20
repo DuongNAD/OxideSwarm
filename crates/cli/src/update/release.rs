@@ -189,11 +189,10 @@ fn parse_numeric_part(part: &str, raw: &str) -> Result<u64, UpdateError> {
 
 /// Returns `true` when `host` is a loopback address (`127.0.0.1`, `::1`, `[::1]`, or `localhost`).
 pub fn is_loopback_host(host: &str) -> bool {
-    let bare = host
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_ascii_lowercase();
-    bare == "127.0.0.1" || bare == "::1" || bare == "localhost"
+    host == "127.0.0.1"
+        || host == "::1"
+        || host == "[::1]"
+        || host.eq_ignore_ascii_case("localhost")
 }
 
 /// Network and redirect security policy for release fetches (`design 0118` D3).
@@ -216,6 +215,16 @@ impl UpdateHttpPolicy {
         if !parsed.username().is_empty() || parsed.password().is_some() {
             return Err(UpdateError::Verify(
                 "update base URL must not contain embedded credentials".into(),
+            ));
+        }
+        if parsed.query().is_some() || parsed.fragment().is_some() {
+            return Err(UpdateError::Verify(
+                "update base URL must not contain a query string or fragment".into(),
+            ));
+        }
+        if parsed.port() == Some(0) {
+            return Err(UpdateError::Verify(
+                "update base URL must not use port 0".into(),
             ));
         }
         let host = parsed
@@ -262,6 +271,9 @@ impl UpdateHttpPolicy {
                 "refusing URL with embedded credentials".into(),
             ));
         }
+        if next.port() == Some(0) {
+            return Err(UpdateError::Verify("refusing URL with port 0".into()));
+        }
         let scheme = next.scheme();
         if prev_was_https && scheme != "https" {
             return Err(UpdateError::Verify(format!(
@@ -295,7 +307,8 @@ impl UpdateHttpPolicy {
             )));
         }
         let host_lower = host.to_ascii_lowercase();
-        let allowed_github = ALLOWED_GITHUB_HOSTS.contains(&host_lower.as_str());
+        let allowed_github =
+            ALLOWED_GITHUB_HOSTS.contains(&host_lower.as_str()) && next_port == Some(443);
         if !(allowed_github || matches_base) {
             return Err(UpdateError::Verify(format!(
                 "refusing URL/redirect to non-allowlisted host '{host}'"
@@ -471,6 +484,15 @@ where
             path_query
         };
 
+        if path_query.bytes().any(|b| b == b'\r' || b == b'\n')
+            || host_header.bytes().any(|b| b == b'\r' || b == b'\n')
+            || accept.bytes().any(|b| b == b'\r' || b == b'\n')
+        {
+            return Err(UpdateError::Verify(
+                "refusing HTTP request parameter containing CR/LF".into(),
+            ));
+        }
+
         let req = format!(
             "GET {path_query} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: oxideswarm-cli/{}\r\nAccept: {accept}\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
             env!("CARGO_PKG_VERSION")
@@ -605,28 +627,49 @@ where
         .map_err(|_| UpdateError::Network("HTTP headers are not valid UTF-8".into()))?;
     let mut lines = head_str.split("\r\n");
     let status_line = lines.next().unwrap_or("");
-    let status_code: u16 = status_line
-        .split_whitespace()
-        .nth(1)
+    let mut status_parts = status_line.split_whitespace();
+    let http_version = status_parts.next().unwrap_or("");
+    if http_version != "HTTP/1.0" && http_version != "HTTP/1.1" {
+        return Err(UpdateError::Network(format!(
+            "malformed HTTP status line '{status_line}'"
+        )));
+    }
+    let status_code: u16 = status_parts
+        .next()
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| {
             UpdateError::Network(format!("malformed HTTP status line '{status_line}'"))
         })?;
 
     let mut headers: HashMap<String, String> = HashMap::new();
+    let mut duplicate_location = false;
+    let mut duplicate_content_length = false;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if key == "location" && headers.contains_key("location") {
+                duplicate_location = true;
+            }
+            if key == "content-length" && headers.contains_key("content-length") {
+                duplicate_content_length = true;
+            }
             headers
-                .entry(k.trim().to_ascii_lowercase())
+                .entry(key)
                 .and_modify(|existing| {
                     existing.push_str(", ");
-                    existing.push_str(v.trim());
+                    existing.push_str(val);
                 })
-                .or_insert_with(|| v.trim().to_string());
+                .or_insert_with(|| val.to_string());
         }
     }
 
     if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
+        if duplicate_location {
+            return Err(UpdateError::Verify(format!(
+                "HTTP {status_code} redirect contained duplicate Location headers"
+            )));
+        }
         let location = headers.get("location").ok_or_else(|| {
             UpdateError::Verify(format!(
                 "HTTP {status_code} redirect without Location header"
@@ -646,16 +689,46 @@ where
         )));
     }
 
-    let is_chunked = headers
-        .get("transfer-encoding")
-        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+    if duplicate_content_length {
+        return Err(UpdateError::Verify(
+            "ambiguous response with duplicate Content-Length headers".into(),
+        ));
+    }
+    if let Some(ce) = headers.get("content-encoding") {
+        if !ce.trim().eq_ignore_ascii_case("identity") {
+            return Err(UpdateError::Verify(format!(
+                "unsupported Content-Encoding '{ce}'"
+            )));
+        }
+    }
+    let is_chunked = match headers.get("transfer-encoding") {
+        Some(te) => {
+            if te.trim().eq_ignore_ascii_case("chunked") {
+                true
+            } else {
+                return Err(UpdateError::Verify(format!(
+                    "unsupported Transfer-Encoding '{te}'"
+                )));
+            }
+        }
+        None => false,
+    };
     let content_length = headers
         .get("content-length")
         .map(|v| {
+            if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(UpdateError::Verify(format!("invalid Content-Length '{v}'")));
+            }
             v.parse::<usize>()
                 .map_err(|_| UpdateError::Verify(format!("invalid Content-Length '{v}'")))
         })
         .transpose()?;
+
+    if is_chunked && content_length.is_some() {
+        return Err(UpdateError::Verify(
+            "ambiguous response with both Transfer-Encoding and Content-Length".into(),
+        ));
+    }
 
     if let Some(len) = content_length {
         if len > max_bytes {
@@ -675,6 +748,13 @@ where
                     "download exceeds limit ({max_bytes} bytes)"
                 )));
             }
+            if let Some(expected) = content_length {
+                if leftover.len() > expected {
+                    return Err(UpdateError::Network(format!(
+                        "response body from {url} exceeds declared Content-Length ({expected} bytes)"
+                    )));
+                }
+            }
             on_chunk(&leftover)?;
             total += leftover.len();
         }
@@ -689,6 +769,13 @@ where
                 return Err(UpdateError::Verify(format!(
                     "download exceeds limit ({max_bytes} bytes)"
                 )));
+            }
+            if let Some(expected) = content_length {
+                if total.saturating_add(n) > expected {
+                    return Err(UpdateError::Network(format!(
+                        "response body from {url} exceeds declared Content-Length ({expected} bytes)"
+                    )));
+                }
             }
             on_chunk(&chunk[..n])?;
             total += n;
@@ -744,11 +831,17 @@ where
         let size_line = std::str::from_utf8(&raw[..line_end])
             .map_err(|_| UpdateError::Network("invalid UTF-8 in chunk size line".into()))?;
         let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        if hex_part.is_empty() || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(UpdateError::Network(format!(
+                "malformed HTTP chunk size '{hex_part}'"
+            )));
+        }
         let chunk_size = usize::from_str_radix(hex_part, 16)
             .map_err(|_| UpdateError::Network(format!("malformed HTTP chunk size '{hex_part}'")))?;
         raw.drain(..line_end + 2);
 
         if chunk_size == 0 {
+            consume_chunked_trailers(&mut stream, &mut raw, &mut tmp).await?;
             return Ok(());
         }
         if chunk_size > max_bytes.saturating_sub(total) {
@@ -798,6 +891,50 @@ where
             return Err(UpdateError::Network("missing CRLF after HTTP chunk".into()));
         }
         raw.drain(..2);
+    }
+}
+
+async fn consume_chunked_trailers<R>(
+    stream: &mut R,
+    raw: &mut Vec<u8>,
+    tmp: &mut [u8],
+) -> Result<(), UpdateError>
+where
+    R: AsyncRead + Unpin,
+{
+    const MAX_TRAILER_BYTES: usize = 4096;
+    let mut consumed = 0usize;
+    loop {
+        let line_end = loop {
+            if let Some(pos) = raw.windows(2).position(|w| w == b"\r\n") {
+                break pos;
+            }
+            if consumed.saturating_add(raw.len()) > MAX_TRAILER_BYTES {
+                return Err(UpdateError::Network(
+                    "HTTP chunked trailers too large".into(),
+                ));
+            }
+            let n = stream
+                .read(tmp)
+                .await
+                .map_err(|e| UpdateError::Network(format!("chunked trailer read failed: {e}")))?;
+            if n == 0 {
+                return Err(UpdateError::Network(
+                    "unexpected EOF awaiting HTTP chunked terminator".into(),
+                ));
+            }
+            raw.extend_from_slice(&tmp[..n]);
+        };
+        consumed = consumed.saturating_add(line_end + 2);
+        if consumed > MAX_TRAILER_BYTES {
+            return Err(UpdateError::Network(
+                "HTTP chunked trailers too large".into(),
+            ));
+        }
+        raw.drain(..line_end + 2);
+        if line_end == 0 {
+            return Ok(());
+        }
     }
 }
 
@@ -1281,6 +1418,171 @@ mod tests {
         assert!(
             matches!(err, UpdateError::Network(ref m) if m.contains("awaiting CRLF after HTTP chunk")),
             "expected EOF awaiting CRLF error, got: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bug114_update_http_policy_and_response_framing_guards() {
+        // 1. Malformed bracketed loopback hosts must be rejected.
+        for bad_host in [
+            "[localhost]",
+            "[127.0.0.1]",
+            "[[::1]]",
+            "[::1",
+            "::1]",
+            "localhost]",
+        ] {
+            assert!(
+                !is_loopback_host(bad_host),
+                "malformed loopback host '{bad_host}' must be rejected"
+            );
+        }
+
+        // 2. Base URLs with query/fragment or port 0, and non-443 GitHub allowlist redirects, must be rejected.
+        assert!(
+            UpdateHttpPolicy::from_override(Some("https://mirror.example/api?foo=bar")).is_err()
+        );
+        assert!(UpdateHttpPolicy::from_override(Some("https://mirror.example/api#frag")).is_err());
+        assert!(UpdateHttpPolicy::from_override(Some("http://127.0.0.1:0/")).is_err());
+        let def = UpdateHttpPolicy::from_override(None).unwrap();
+        assert!(def
+            .validate_url(
+                &Url::parse("https://objects.githubusercontent.com:8443/a").unwrap(),
+                true
+            )
+            .is_err());
+        assert!(def
+            .validate_url(
+                &Url::parse("https://objects.githubusercontent.com:0/a").unwrap(),
+                true
+            )
+            .is_err());
+
+        // 3. Non-HTTP status line prefix must fail.
+        assert!(matches!(
+            run_exchange(b"GARBAGE 200 OK\r\nContent-Length: 2\r\n\r\nhi", 16, false).await,
+            Err(UpdateError::Network(_))
+        ));
+
+        // 4. Duplicate Location header on redirect must fail with Verify.
+        assert!(matches!(
+            run_exchange(
+                b"HTTP/1.1 302 Found\r\nLocation: /a\r\nLocation: /b\r\n\r\n",
+                16,
+                false
+            )
+            .await,
+            Err(UpdateError::Verify(_))
+        ));
+
+        // 5. Conflicting Transfer-Encoding + Content-Length must fail.
+        assert!(matches!(
+            run_exchange(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+                16,
+                false
+            )
+            .await,
+            Err(UpdateError::Verify(_))
+        ));
+
+        // 6. Unsupported Transfer-Encoding or Content-Encoding must fail closed.
+        assert!(matches!(
+            run_exchange(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\nraw",
+                16,
+                false
+            )
+            .await,
+            Err(UpdateError::Verify(_))
+        ));
+        assert!(matches!(
+            run_exchange(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n3\r\nraw\r\n0\r\n\r\n",
+                16,
+                false
+            )
+            .await,
+            Err(UpdateError::Verify(_))
+        ));
+        assert!(matches!(
+            run_exchange(
+                b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 3\r\n\r\nraw",
+                16,
+                false
+            )
+            .await,
+            Err(UpdateError::Verify(_))
+        ));
+        // Explicit identity Content-Encoding remains valid.
+        let (_, id_body) = run_exchange(
+            b"HTTP/1.1 200 OK\r\nContent-Encoding: identity\r\nContent-Length: 2\r\n\r\nok",
+            16,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(id_body, b"ok");
+
+        // 7. Signed chunk size (`+4`) and truncated zero-chunk terminator (`0\r\n` with EOF) must fail.
+        assert!(matches!(
+            run_exchange(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n+4\r\nWiki\r\n0\r\n\r\n",
+                16,
+                false
+            )
+            .await,
+            Err(UpdateError::Network(_))
+        ));
+        assert!(matches!(
+            run_exchange(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n0\r\n",
+                16,
+                false
+            )
+            .await,
+            Err(UpdateError::Network(_))
+        ));
+        // Chunked response with optional trailer headers terminated by CRLF CRLF must still succeed.
+        let (_, tr_body) = run_exchange(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n0\r\nX-Trailer: ok\r\n\r\n",
+            16,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(tr_body, b"Wiki");
+
+        // 8. Body exceeding declared Content-Length must fail before writing excess bytes to sink.
+        let (mut server, client) = tokio::io::duplex(4096);
+        let writer = tokio::spawn(async move {
+            let mut req_buf = [0u8; 512];
+            let _ = server.read(&mut req_buf).await;
+            let _ = server
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n12345678")
+                .await;
+            let _ = server.shutdown().await;
+        });
+        let url = Url::parse("http://127.0.0.1:8080/test").unwrap();
+        let mut received = Vec::new();
+        let res = exchange_http(
+            client,
+            "GET /test HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n",
+            &url,
+            16,
+            false,
+            &mut |c| {
+                received.extend_from_slice(c);
+                Ok(())
+            },
+        )
+        .await;
+        let _ = writer.await;
+        assert!(matches!(res, Err(UpdateError::Network(_))));
+        assert!(
+            received.len() <= 4,
+            "sink received {} bytes exceeding Content-Length 4",
+            received.len()
         );
     }
 }
