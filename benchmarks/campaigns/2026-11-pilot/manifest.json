@@ -14,8 +14,8 @@
     "runner_ready": true,
     "runner_note": "Anima-Engine PR 167 (merge commit 963f436e) adds run_esel1_experiment --trial: one seed and one parameter set per run, no staged files, deterministic out/trial/verify_checksums.txt. The organiser builds one release binary per os/arch at workload.commit and fills runner_sha256 before the dry run; until then driver.py --runner refuses the <fill-before-run> placeholders. Never fill a hash from a participant's own build.",
     "runner_sha256": {
-      "macos/aarch64": "<fill-before-run>",
-      "windows/x86_64": "<fill-before-run>"
+      "macos/aarch64": "0e0d59a6c78a8448da2bf22618fd2cc56053932e8c19c8e2ed066fa2b74a2eb4",
+      "windows/x86_64": "633b768586bc0c0ad84c4da4a908ffe5e63d83817b2a75d38bef5ef4b8393f6c"
     }
   },
   "defaults": {
