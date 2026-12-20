@@ -272,6 +272,12 @@ python3 benchmarks/campaigns/driver.py \
   --record benchmarks/campaigns/2026-11-pilot/results/<YYYY-MM-DD>-dry-run.json
 ```
 
+#### Windows notes for Phase A stand-in runs and cleanup (rehearsed on `v0.4.11`)
+
+- **Pass `--command python` on Windows (`F2`):** [`dry_run_manifest.json`](dry_run_manifest.json) defaults to `"command": "python3"` for Unix parity. On Windows, `python3` frequently hits the Microsoft Store App Execution Alias (`%LOCALAPPDATA%\Microsoft\WindowsApps\python3.exe`) instead of an installed interpreter, so pass `--command python` on `driver.py` for Windows Phase A stand-in runs. Phase B stages the native `run_esel1_experiment.exe` binary and does not use Python.
+- **Allowlist per-user Python under `--isolation fs` (`F3`):** When a Windows worker runs Phase A Python stand-in tasks under `--isolation fs` (or `fs+net`) with a per-user `%LOCALAPPDATA%\Programs\Python\...` installation, start the worker with `--isolation-read-dir "<PYTHON_INSTALL_DIR>"` (or use a machine-wide Python install), because Win32 AppContainer does not auto-grant read access to per-user `%LOCALAPPDATA%` Python directories. Phase B's self-contained `run_esel1_experiment.exe` staged inside the task sandbox does not require Python or `--isolation-read-dir`.
+- **Stop workers and keep `...\sandboxes` paths before ACL cleanup (`F5`):** Stop all local `oxideswarm worker` processes before running `windows/revoke-isolation-acls.ps1` (or `scripts\windows\revoke-isolation-acls.ps1` from an unpacked release archive) so its active-worker safety guard does not skip revocation, and keep the default `%LOCALAPPDATA%\oxideswarm\sandboxes` directory (or a custom directory named `...\sandboxes`) so SDDL restoration runs without warning.
+
 ### Step 3: Per-system Anima Engine sweep
 
 The organiser runs one `driver.py` per shard, each with `--runner` and the `--runner-system <OS>/<ARCH>` of the pool that serves it, and its own `--record` file, so every unit receives the right binary and a same-system `--verify 1` replica. All of them run on the organiser machine: `--runner` names a local copy of each system's binary, whose hash the driver checks before staging it.
@@ -363,3 +369,4 @@ You are lending spare CPU time on your computer to run a batch of short determin
 | Worker waits at approval | `P1` has not run `oxideswarm members approve` yet | Send your 6-digit code and pending ID to `P1` |
 | Worker refuses to start with `--isolation fs+net` | Sandbox backend unsupported on this OS setup | Switch to `--isolation fs` as instructed by `P1`, or check `oxideswarm doctor` |
 | Port `8080` address already in use | Another personal worker already serves the standby portal | Add `--no-portal` to your `oxideswarm worker` command |
+| Windows Phase A stand-in fails to launch Python or ACL revoke warns/skips | `python3` hits the Store alias, per-user `%LOCALAPPDATA%` Python needs an allowlist, or a worker is still running | Pass `--command python`, add `--isolation-read-dir "<PYTHON_INSTALL_DIR>"` for per-user Python under `--isolation fs`, stop all local workers before running `revoke-isolation-acls.ps1`, and keep default/named `...\sandboxes` paths |
