@@ -73,7 +73,7 @@
 //!   the server should answer with `send_reject(t, REJECT_NO_SECRET)` and close.
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -110,7 +110,7 @@ impl SecretByteBuf {
 impl Drop for SecretByteBuf {
     fn drop(&mut self) {
         self.0.fill(0);
-        std::hint::black_box(&self.0);
+        std::hint::black_box(self.0.as_slice());
     }
 }
 
@@ -131,28 +131,51 @@ fn symlink_metadata_no_trailing_sep(path: &Path) -> io::Result<std::fs::Metadata
     std::fs::symlink_metadata(&trimmed)
 }
 
+fn is_macos_root_alias_path(cur: &Path) -> bool {
+    cfg!(target_os = "macos") && matches!(cur.to_str(), Some("/var" | "/tmp" | "/etc"))
+}
+
 pub(crate) fn ensure_auth_parent_not_link(path: &Path) -> GridResult<()> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        match symlink_metadata_no_trailing_sep(parent) {
+    let trimmed = strip_trailing_seps_and_curdir(path);
+    let Some(parent) = trimmed.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    let mut cur = PathBuf::new();
+    let mut saw_missing = false;
+    for comp in parent.components() {
+        cur.push(comp.as_os_str());
+        if matches!(comp, Component::Prefix(_) | Component::RootDir) {
+            continue;
+        }
+        if saw_missing && matches!(comp, Component::ParentDir) {
+            return Err(GridError::Config(format!(
+                "refusing '..' after missing directory component '{}'",
+                cur.display()
+            )));
+        }
+        match std::fs::symlink_metadata(&cur) {
             Ok(meta) => {
-                if crate::fs_safety::is_link_or_reparse(&meta) {
+                let is_macos_root_alias = is_macos_root_alias_path(&cur);
+                if crate::fs_safety::is_link_or_reparse(&meta) && !is_macos_root_alias {
                     return Err(GridError::Config(format!(
                         "refusing symbolic link or reparse point at directory '{}'",
-                        parent.display()
+                        cur.display()
                     )));
                 }
-                if !meta.file_type().is_dir() {
+                if !(meta.file_type().is_dir() || (is_macos_root_alias && cur.is_dir())) {
                     return Err(GridError::Config(format!(
                         "cannot create directory '{}': path exists and is not a directory",
-                        parent.display()
+                        cur.display()
                     )));
                 }
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                saw_missing = true;
+            }
             Err(e) => {
                 return Err(GridError::Config(format!(
                     "cannot inspect directory '{}': {e}",
-                    parent.display()
+                    cur.display()
                 )));
             }
         }
@@ -187,8 +210,9 @@ pub(crate) fn read_auth_file_bounded(
 ) -> GridResult<SecretByteBuf> {
     use std::io::Read;
 
-    ensure_auth_parent_not_link(path)?;
-    let meta = symlink_metadata_no_trailing_sep(path)
+    let trimmed = strip_trailing_seps_and_curdir(path);
+    ensure_auth_parent_not_link(&trimmed)?;
+    let meta = std::fs::symlink_metadata(&trimmed)
         .map_err(|e| GridError::Config(format!("cannot read {label} '{}': {e}", path.display())))?;
     if crate::fs_safety::is_link_or_reparse(&meta) {
         return Err(GridError::Config(format!(
@@ -224,7 +248,7 @@ pub(crate) fn read_auth_file_bounded(
         opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let file = opts
-        .open(path)
+        .open(&trimmed)
         .map_err(|e| GridError::Config(format!("cannot read {label} '{}': {e}", path.display())))?;
     let handle_meta = file
         .metadata()
@@ -251,7 +275,8 @@ pub(crate) fn read_auth_file_bounded(
     #[cfg(windows)]
     crate::private_file::warn_if_readable_by_others(path, label);
 
-    let mut raw = SecretByteBuf::new(Vec::new());
+    let initial_cap = (meta.len().min(max_bytes as u64) as usize).saturating_add(1);
+    let mut raw = SecretByteBuf::new(Vec::with_capacity(initial_cap));
     file.take(max_bytes as u64 + 1)
         .read_to_end(&mut raw.0)
         .map_err(|e| GridError::Config(format!("cannot read {label} '{}': {e}", path.display())))?;
@@ -468,19 +493,22 @@ impl ClusterSecret {
     pub fn generate() -> GridResult<Self> {
         let mut bytes = [0u8; GENERATED_SECRET_BYTES];
         random_bytes(&mut bytes)?;
-        Self::from_bytes(&bytes)
+        let res = Self::from_bytes(&bytes);
+        bytes.fill(0);
+        std::hint::black_box(&bytes);
+        res
     }
 
     /// Parses the hex text form (surrounding whitespace is ignored, case-insensitive).
     /// Error messages never echo the input.
     pub fn from_hex(text: &str) -> GridResult<Self> {
         let text = text.trim();
-        let bytes = hex_decode(text).ok_or_else(|| {
+        let bytes = SecretByteBuf::new(hex_decode(text).ok_or_else(|| {
             GridError::Config(
                 "cluster secret must be an even number of hexadecimal characters".to_string(),
             )
-        })?;
-        Self::from_bytes(&bytes)
+        })?);
+        Self::from_bytes(bytes.as_slice())
     }
 
     /// Lowercase hex text form, as stored in secret files and exported to other machines.
@@ -521,7 +549,7 @@ impl ClusterSecret {
     /// grants only the current user, `SYSTEM` and `Administrators` (`private_file`). With `overwrite == false` an existing file is never touched
     /// and an error is returned; with `true` it is replaced atomically via a private temp file.
     pub fn save_file(&self, path: &Path, overwrite: bool) -> GridResult<()> {
-        let hex_line = SecretByteBuf::new(format!("{}\n", self.to_hex()).into_bytes());
+        let hex_line = encode_secret_hex_line(&self.0.bytes);
         let exists_msg = format!(
             "refusing to overwrite existing file '{}' (use --force to replace it)",
             path.display()
@@ -732,6 +760,19 @@ pub(crate) fn hex_encode(bytes: &[u8]) -> String {
         out.push(DIGITS[(b & 0x0f) as usize] as char);
     }
     out
+}
+
+/// Encodes raw secret bytes directly into a zeroizing newline-terminated lowercase hex buffer
+/// without allocating an unzeroized intermediate `String` (`BUG-173`).
+pub(crate) fn encode_secret_hex_line(bytes: &[u8]) -> SecretByteBuf {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = Vec::with_capacity(bytes.len() * 2 + 1);
+    for b in bytes {
+        out.push(DIGITS[(b >> 4) as usize]);
+        out.push(DIGITS[(b & 0x0f) as usize]);
+    }
+    out.push(b'\n');
+    SecretByteBuf::new(out)
 }
 
 #[allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
@@ -2572,5 +2613,124 @@ mod tests {
                 "FIFO cluster secret must fail immediately, got: {err_fifo}"
             );
         }
+    }
+
+    #[test]
+    fn bug173_encode_secret_hex_line_matches_to_hex_without_extra_copy() {
+        let bytes = [
+            0x0a, 0xbc, 0xde, 0xf0, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf1, 0x23, 0x45,
+            0x67, 0x89,
+        ];
+        let secret = ClusterSecret::from_bytes(&bytes).unwrap();
+        let line = encode_secret_hex_line(&secret.0.bytes);
+        assert_eq!(line.as_slice(), format!("{}\n", secret.to_hex()).as_bytes());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "Miri: ring detects CPU features in C and assembly and touches host filesystem"
+    )]
+    fn bug173_cluster_secret_refuses_symlinked_grandparent_ancestors() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let real_root = tmp.path().join("real_root");
+        let real_sub = real_root.join("sub");
+        let real_secret = real_sub.join(DEFAULT_SECRET_FILE_NAME);
+        let secret = ClusterSecret::generate().unwrap();
+        secret.save_file(&real_secret, false).unwrap();
+
+        let link_root = tmp.path().join("link_root");
+        symlink(&real_root, &link_root).unwrap();
+
+        // Existing subdirectory beneath symlinked grandparent must be refused.
+        let nested_existing = link_root.join("sub").join(DEFAULT_SECRET_FILE_NAME);
+        for res in [
+            ClusterSecret::load_file(&nested_existing).map(|_| ()),
+            secret.save_file(&nested_existing, true),
+            ClusterSecret::load_or_generate_file(&nested_existing).map(|_| ()),
+        ] {
+            let err = res.expect_err("grandparent symlink with existing subdir must be refused");
+            assert!(
+                err.to_string().contains("symbolic link") || err.to_string().contains("reparse"),
+                "unexpected error: {err}"
+            );
+        }
+
+        // Missing subdirectory beneath symlinked grandparent must be refused without creating it.
+        let nested_missing = link_root.join("new_sub").join(DEFAULT_SECRET_FILE_NAME);
+        assert!(secret.save_file(&nested_missing, false).is_err());
+        assert!(ClusterSecret::load_or_generate_file(&nested_missing).is_err());
+        assert!(
+            !real_root.join("new_sub").exists(),
+            "refused save through symlinked grandparent must not create nested subdir"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "Miri: ring detects CPU features in C and assembly and touches host filesystem"
+    )]
+    fn bug173_cluster_secret_refuses_windows_ntfs_junction_parent_and_ancestor() {
+        use std::os::windows::process::CommandExt;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let real_root = tmp.path().join("real_root");
+        let real_sub = real_root.join("sub");
+        let real_secret = real_sub.join(DEFAULT_SECRET_FILE_NAME);
+        let secret = ClusterSecret::generate().unwrap();
+        secret.save_file(&real_secret, false).unwrap();
+
+        let junc_root = tmp.path().join("junc_root");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junc_root)
+            .arg(&real_root)
+            .creation_flags(crate::capabilities::WINDOWS_CREATE_NO_WINDOW)
+            .status()
+            .expect("spawn cmd /C mklink /J");
+        assert!(status.success(), "mklink /J failed: {status:?}");
+
+        // 1. Direct NTFS junction parent dir.
+        let direct = junc_root.join(DEFAULT_SECRET_FILE_NAME);
+        for res in [
+            ClusterSecret::load_file(&direct).map(|_| ()),
+            secret.save_file(&direct, false),
+            ClusterSecret::load_or_generate_file(&direct).map(|_| ()),
+        ] {
+            let err = res.expect_err("NTFS junction parent must be refused");
+            assert!(
+                err.to_string().contains("symbolic link") || err.to_string().contains("reparse"),
+                "unexpected error: {err}"
+            );
+        }
+
+        // 2. Existing subdirectory beneath NTFS junction grandparent.
+        let nested_existing = junc_root.join("sub").join(DEFAULT_SECRET_FILE_NAME);
+        for res in [
+            ClusterSecret::load_file(&nested_existing).map(|_| ()),
+            secret.save_file(&nested_existing, true),
+            ClusterSecret::load_or_generate_file(&nested_existing).map(|_| ()),
+        ] {
+            let err =
+                res.expect_err("NTFS junction grandparent with existing subdir must be refused");
+            assert!(
+                err.to_string().contains("symbolic link") || err.to_string().contains("reparse"),
+                "unexpected error: {err}"
+            );
+        }
+
+        // 3. Missing subdirectory beneath NTFS junction grandparent must not be created.
+        let nested_missing = junc_root.join("new_sub").join(DEFAULT_SECRET_FILE_NAME);
+        assert!(secret.save_file(&nested_missing, false).is_err());
+        assert!(ClusterSecret::load_or_generate_file(&nested_missing).is_err());
+        assert!(
+            !real_root.join("new_sub").exists(),
+            "refused save through NTFS junction grandparent must not create nested subdir"
+        );
     }
 }

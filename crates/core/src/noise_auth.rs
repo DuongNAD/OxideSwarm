@@ -47,11 +47,11 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::cluster_auth::{
-    auth_frame, config_detail, error_from_reject, handshake_read_error, hex_decode, hex_encode,
-    path_exists_no_follow, random_bytes, read_auth_file_bounded, recv_auth_frame, reject_peer,
-    save_auth_file_atomic, send_reject, split_auth_frame, SecretByteBuf, AUTH_VERSION_V3,
-    KIND_HELLO, KIND_REJECT, MAC_LEN, MAX_AUTH_FILE_BYTES, PRE_AUTH_MAX_FRAME, REJECT_AUTH_FAILED,
-    REJECT_AUTH_REQUIRED, REJECT_WRONG_MASTER_KEY,
+    auth_frame, config_detail, encode_secret_hex_line, error_from_reject, handshake_read_error,
+    hex_decode, hex_encode, path_exists_no_follow, random_bytes, read_auth_file_bounded,
+    recv_auth_frame, reject_peer, save_auth_file_atomic, send_reject, split_auth_frame,
+    SecretByteBuf, AUTH_VERSION_V3, KIND_HELLO, KIND_REJECT, MAC_LEN, MAX_AUTH_FILE_BYTES,
+    PRE_AUTH_MAX_FRAME, REJECT_AUTH_FAILED, REJECT_AUTH_REQUIRED, REJECT_WRONG_MASTER_KEY,
 };
 use crate::error::{GridError, GridResult};
 use crate::protocol::{
@@ -260,7 +260,10 @@ impl NodeKeypair {
     pub fn generate() -> GridResult<Self> {
         let mut priv_bytes = [0u8; KEY_LEN];
         random_bytes(&mut priv_bytes)?;
-        Self::from_private_bytes(priv_bytes)
+        let res = Self::from_private_bytes(priv_bytes);
+        priv_bytes.fill(0);
+        std::hint::black_box(&priv_bytes);
+        res
     }
 
     /// Constructs a [`NodeKeypair`] from a 32-byte X25519 private key and derives its public key.
@@ -275,21 +278,24 @@ impl NodeKeypair {
         if trimmed.is_empty() {
             return Err(GridError::Config("private key is empty".into()));
         }
-        let bytes = hex_decode(trimmed).ok_or_else(|| {
+        let bytes = SecretByteBuf::new(hex_decode(trimmed).ok_or_else(|| {
             GridError::Config(
                 "private key must be 64 hexadecimal characters (0-9, a-f)".to_string(),
             )
-        })?;
-        if bytes.len() != KEY_LEN {
+        })?);
+        if bytes.as_slice().len() != KEY_LEN {
             return Err(GridError::Config(format!(
                 "private key must be {KEY_LEN} bytes ({} hex characters), got {} bytes",
                 KEY_LEN * 2,
-                bytes.len()
+                bytes.as_slice().len()
             )));
         }
         let mut arr = [0u8; KEY_LEN];
-        arr.copy_from_slice(&bytes);
-        Self::from_private_bytes(arr)
+        arr.copy_from_slice(bytes.as_slice());
+        let res = Self::from_private_bytes(arr);
+        arr.fill(0);
+        std::hint::black_box(&arr);
+        res
     }
 
     /// Returns the public key.
@@ -317,7 +323,8 @@ impl NodeKeypair {
         &self.0.private
     }
 
-    /// Encodes the private key as 64 lowercase hex characters for saving to a private key file.
+    /// Encodes the private key as 64 lowercase hex characters (test helper).
+    #[cfg(test)]
     fn private_hex(&self) -> String {
         hex_encode(&self.0.private)
     }
@@ -360,7 +367,7 @@ impl NodeKeypair {
     /// Writes the private key to `path` as a private file (mode `0600` on Unix, protected
     /// owner/SYSTEM/Administrators DACL on Windows via `private_file.rs`).
     pub fn save_file(&self, path: &Path, overwrite: bool) -> GridResult<()> {
-        let hex_line = SecretByteBuf::new(format!("{}\n", self.private_hex()).into_bytes());
+        let hex_line = encode_secret_hex_line(&self.0.private);
         let exists_msg = format!(
             "refusing to overwrite existing key file '{}'",
             path.display()
@@ -2177,6 +2184,112 @@ mod tests {
             err_gen.to_string().contains("symbolic link")
                 || err_gen.to_string().contains("reparse"),
             "load_or_generate_file must refuse dangling symlink, got: {err_gen}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "Miri: ring detects CPU features in C and assembly and touches host filesystem"
+    )]
+    fn bug173_node_keypair_refuses_symlinked_grandparent_ancestors() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let real_root = tmp.path().join("real_root");
+        let real_sub = real_root.join("sub");
+        let real_key = real_sub.join(NODE_KEY_FILE_NAME);
+        let kp = NodeKeypair::generate().unwrap();
+        kp.save_file(&real_key, false).unwrap();
+
+        let link_root = tmp.path().join("link_root");
+        symlink(&real_root, &link_root).unwrap();
+
+        let nested_existing = link_root.join("sub").join(NODE_KEY_FILE_NAME);
+        for res in [
+            NodeKeypair::load_file(&nested_existing).map(|_| ()),
+            kp.save_file(&nested_existing, true),
+            NodeKeypair::load_or_generate_file(&nested_existing).map(|_| ()),
+        ] {
+            let err = res.expect_err("grandparent symlink with existing subdir must be refused");
+            assert!(
+                err.to_string().contains("symbolic link") || err.to_string().contains("reparse"),
+                "unexpected error: {err}"
+            );
+        }
+
+        let nested_missing = link_root.join("new_sub").join(NODE_KEY_FILE_NAME);
+        assert!(kp.save_file(&nested_missing, false).is_err());
+        assert!(NodeKeypair::load_or_generate_file(&nested_missing).is_err());
+        assert!(
+            !real_root.join("new_sub").exists(),
+            "refused save through symlinked grandparent must not create nested subdir"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "Miri: ring detects CPU features in C and assembly and touches host filesystem"
+    )]
+    fn bug173_node_keypair_refuses_windows_ntfs_junction_parent_and_ancestor() {
+        use std::os::windows::process::CommandExt;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let real_root = tmp.path().join("real_root");
+        let real_sub = real_root.join("sub");
+        let real_key = real_sub.join(NODE_KEY_FILE_NAME);
+        let kp = NodeKeypair::generate().unwrap();
+        kp.save_file(&real_key, false).unwrap();
+
+        let junc_root = tmp.path().join("junc_root");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junc_root)
+            .arg(&real_root)
+            .creation_flags(crate::capabilities::WINDOWS_CREATE_NO_WINDOW)
+            .status()
+            .expect("spawn cmd /C mklink /J");
+        assert!(status.success(), "mklink /J failed: {status:?}");
+
+        // 1. Direct NTFS junction parent dir.
+        let direct = junc_root.join(NODE_KEY_FILE_NAME);
+        for res in [
+            NodeKeypair::load_file(&direct).map(|_| ()),
+            kp.save_file(&direct, false),
+            NodeKeypair::load_or_generate_file(&direct).map(|_| ()),
+        ] {
+            let err = res.expect_err("NTFS junction parent must be refused");
+            assert!(
+                err.to_string().contains("symbolic link") || err.to_string().contains("reparse"),
+                "unexpected error: {err}"
+            );
+        }
+
+        // 2. Existing subdirectory beneath NTFS junction grandparent.
+        let nested_existing = junc_root.join("sub").join(NODE_KEY_FILE_NAME);
+        for res in [
+            NodeKeypair::load_file(&nested_existing).map(|_| ()),
+            kp.save_file(&nested_existing, true),
+            NodeKeypair::load_or_generate_file(&nested_existing).map(|_| ()),
+        ] {
+            let err =
+                res.expect_err("NTFS junction grandparent with existing subdir must be refused");
+            assert!(
+                err.to_string().contains("symbolic link") || err.to_string().contains("reparse"),
+                "unexpected error: {err}"
+            );
+        }
+
+        // 3. Missing subdirectory beneath NTFS junction grandparent must not be created.
+        let nested_missing = junc_root.join("new_sub").join(NODE_KEY_FILE_NAME);
+        assert!(kp.save_file(&nested_missing, false).is_err());
+        assert!(NodeKeypair::load_or_generate_file(&nested_missing).is_err());
+        assert!(
+            !real_root.join("new_sub").exists(),
+            "refused save through NTFS junction grandparent must not create nested subdir"
         );
     }
 }
