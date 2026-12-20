@@ -149,6 +149,9 @@ pub fn parse_progress_marker(line: &str) -> Option<(f32, String)> {
             let num_str = trimmed[10..end_bracket].trim();
             let clean_str = num_str.trim_end_matches('%').trim();
             if let Ok(mut val) = clean_str.parse::<f32>() {
+                if !val.is_finite() {
+                    return None;
+                }
                 if val > 1.0 {
                     val /= 100.0;
                 }
@@ -230,5 +233,70 @@ mod tests {
             Some("Custom-Mock-Engine-v2".to_string())
         );
         assert_eq!(parse_engine_marker("No engine marker here"), None);
+        assert_eq!(parse_engine_marker("[ENGINE:   ]"), None);
+        assert_eq!(parse_engine_marker("[DEVICE: ] trailing"), None);
+        assert_eq!(parse_engine_marker("[ENGINE]   "), None);
+        assert_eq!(
+            parse_engine_marker("[ENGINE] MyCustomEngine"),
+            Some("MyCustomEngine".to_string())
+        );
+        assert_eq!(
+            parse_engine_marker("[DEVICE] RTX-5060-Ti"),
+            Some("RTX-5060-Ti".to_string())
+        );
+    }
+
+    #[test]
+    fn test_parse_progress_marker_rejects_non_finite_and_malformed() {
+        assert_eq!(parse_progress_marker("[PROGRESS: NaN] bad"), None);
+        assert_eq!(parse_progress_marker("[PROGRESS: inf] bad"), None);
+        assert_eq!(parse_progress_marker("[PROGRESS: -inf] bad"), None);
+        assert_eq!(parse_progress_marker("[PROGRESS: infinity%] bad"), None);
+        assert_eq!(parse_progress_marker("[PROGRESS: ] empty"), None);
+        assert_eq!(parse_progress_marker("[PROGRESS: 50 unclosed"), None);
+        assert_eq!(
+            parse_progress_marker("[PROGRESS: -10%] clamped"),
+            Some((0.0, "clamped".to_string()))
+        );
+        assert_eq!(
+            parse_progress_marker("[PROGRESS: 150%] clamped"),
+            Some((1.0, "clamped".to_string()))
+        );
+    }
+
+    #[test]
+    fn test_to_clean_absolute_path_handles_missing_dirs_and_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert_eq!(to_clean_absolute_path(dir.path()), None);
+        let missing = dir.path().join("does-not-exist.py");
+        assert_eq!(to_clean_absolute_path(&missing), None);
+
+        let file = dir.path().join("entry.py");
+        std::fs::write(&file, "print('ok')\n").expect("write file");
+        let clean = to_clean_absolute_path(&file).expect("existing file must resolve");
+        assert!(clean.is_absolute());
+        assert_eq!(clean.file_name().and_then(|n| n.to_str()), Some("entry.py"));
+        #[cfg(windows)]
+        {
+            let clean_str = clean.to_string_lossy();
+            assert!(
+                !clean_str.starts_with(r"\\?\"),
+                "Windows clean path must strip verbatim prefix: {clean_str}"
+            );
+            let verbatim = PathBuf::from(format!(r"\\?\{}", clean_str));
+            let stripped = to_clean_absolute_path(&verbatim)
+                .expect("verbatim-prefixed file path must still resolve");
+            assert!(
+                !stripped.to_string_lossy().starts_with(r"\\?\"),
+                "verbatim prefix must be stripped"
+            );
+        }
+    }
+
+    #[test]
+    fn test_probe_python_returns_false_for_missing_binary() {
+        assert!(!probe_python(
+            "oxideswarm-definitely-nonexistent-python-binary-9f8e7d6c"
+        ));
     }
 }
