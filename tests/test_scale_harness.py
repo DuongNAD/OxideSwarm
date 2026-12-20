@@ -6,9 +6,12 @@ from __future__ import annotations
 import json
 import os
 import platform
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -96,6 +99,137 @@ class ScaleHarnessTests(unittest.TestCase):
             REPO_ROOT / "tests" / "test_scale_harness.py",
         ):
             self.assertNotIn(b"\r\n", path.read_bytes(), f"CRLF detected in {path}")
+
+
+class Bug152HardeningTests(unittest.TestCase):
+    def test_build_isolated_env_sets_oxideswarm_home_and_no_color(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            with mock.patch.dict(
+                os.environ,
+                {"OXIDESWARM_SECRET": "leak", "RUSTY_GRID_CONFIG": "/bad"},
+                clear=False,
+            ):
+                env = scale_harness.build_isolated_env(root)
+            self.assertNotIn("OXIDESWARM_SECRET", env)
+            self.assertNotIn("RUSTY_GRID_CONFIG", env)
+            self.assertEqual(env["OXIDESWARM_HOME"], str(root / "home" / ".oxideswarm"))
+            self.assertEqual(env["NO_COLOR"], "1")
+
+    def test_main_rejects_invalid_numeric_bounds_before_running(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fake_bin = Path(td) / "oxideswarm"
+            fake_drv = Path(td) / "scale_load_driver"
+            fake_bin.write_bytes(b"bin")
+            fake_drv.write_bytes(b"drv")
+            base = ["--bin", str(fake_bin), "--driver", str(fake_drv), "--no-write"]
+
+            bad_cases = [
+                ["--workers", "0"],
+                ["--submitters", "0"],
+                ["--tasks", "0"],
+                ["--base-latency-ms", "-1"],
+                ["--jitter-ms", "-1"],
+                ["--loss-prob", "-0.1"],
+                ["--loss-prob", "1.5"],
+                ["--loss-prob", "nan"],
+                ["--timeout", "0"],
+            ]
+            with mock.patch.object(
+                scale_harness,
+                "run_once",
+                side_effect=AssertionError("run_once must not be called for invalid args"),
+            ):
+                for extra in bad_cases:
+                    rc = scale_harness.main(base + extra)
+                    self.assertEqual(rc, 2, f"expected rc=2 for {extra}, got {rc}")
+
+    def test_darwin_sysctl_and_run_once_enforce_timeouts(self) -> None:
+        seen_timeouts: list[object] = []
+
+        def fake_check_output(cmd, **kw):
+            seen_timeouts.append((cmd, kw.get("timeout")))
+            if "hw.memsize" in cmd:
+                return "17179869184\n"
+            return "Apple M3\n"
+
+        with mock.patch.object(scale_harness.platform, "system", return_value="Darwin"), \
+             mock.patch.object(scale_harness.subprocess, "check_output", side_effect=fake_check_output):
+            self.assertEqual(scale_harness.detect_cpu_model(), "Apple M3")
+            self.assertEqual(scale_harness.detect_ram_gb(), 16.0)
+        self.assertEqual(len(seen_timeouts), 2)
+        for _cmd, t in seen_timeouts:
+            self.assertIsNotNone(t)
+            self.assertGreater(t, 0)
+
+        args = scale_harness.parse_args(["--quick", "--timeout", "123"])
+        fake_res = mock.MagicMock(returncode=0, stdout='{"ok": true}', stderr="")
+        with mock.patch.object(scale_harness.subprocess, "run", return_value=fake_res) as run_mock:
+            out = scale_harness.run_once(args, 1)
+        self.assertEqual(out, {"ok": True})
+        self.assertEqual(run_mock.call_args.kwargs.get("timeout"), 123)
+
+    def test_write_result_atomic_valid_nested_and_rejects_bad_targets(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / "nested" / "scale" / "report.json"
+            scale_harness.write_result_atomic(target, b'{"v": 1}\n')
+            self.assertEqual(target.read_bytes(), b'{"v": 1}\n')
+
+            scale_harness.write_result_atomic(target, b'{"v": 2}\n')
+            self.assertEqual(target.read_bytes(), b'{"v": 2}\n')
+            leftovers = [p.name for p in target.parent.iterdir() if ".tmp." in p.name]
+            self.assertEqual(leftovers, [])
+
+            for bad in ("", "   ", os.path.join(td, "d") + os.sep, td + "/"):
+                with self.assertRaises(ValueError):
+                    scale_harness.write_result_atomic(bad, b"{}\n")
+
+            existing_dir = Path(td) / "existing_dir"
+            existing_dir.mkdir(exist_ok=True)
+            with self.assertRaises(ValueError):
+                scale_harness.write_result_atomic(existing_dir, b"{}\n")
+
+            if os.name == "nt":
+                real_dir = Path(td) / "real_dir"
+                real_dir.mkdir(exist_ok=True)
+                junc = Path(td) / "junc_dir"
+                res = subprocess.run(
+                    ["cmd", "/c", "mklink", "/J", str(junc), str(real_dir)],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+                try:
+                    with self.assertRaises(ValueError):
+                        scale_harness.write_result_atomic(junc, b"{}\n")
+                    with self.assertRaises(ValueError):
+                        scale_harness.write_result_atomic(junc / "out.json", b"{}\n")
+                    with self.assertRaises(ValueError):
+                        scale_harness.write_result_atomic(junc / "sub" / "out.json", b"{}\n")
+                finally:
+                    subprocess.run(["cmd", "/c", "rmdir", str(junc)], capture_output=True)
+            else:
+                real_file = Path(td) / "real.json"
+                real_file.write_bytes(b"orig\n")
+                link_file = Path(td) / "link.json"
+                os.symlink(real_file, link_file)
+                with self.assertRaises(ValueError):
+                    scale_harness.write_result_atomic(link_file, b"new\n")
+
+                real_dir = Path(td) / "real_dir"
+                real_dir.mkdir(exist_ok=True)
+                link_dir = Path(td) / "link_dir"
+                os.symlink(real_dir, link_dir)
+                with self.assertRaises(ValueError):
+                    scale_harness.write_result_atomic(link_dir / "out.json", b"{}\n")
+                with self.assertRaises(ValueError):
+                    scale_harness.write_result_atomic(link_dir / "sub" / "out.json", b"{}\n")
+
+                if hasattr(os, "mkfifo"):
+                    fifo = Path(td) / "out.fifo"
+                    os.mkfifo(fifo)
+                    with self.assertRaises(ValueError):
+                        scale_harness.write_result_atomic(fifo, b"{}\n")
 
 
 if __name__ == "__main__":
