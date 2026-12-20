@@ -10,9 +10,11 @@ use clap::Parser;
 use tokio::sync::watch;
 
 use rusty_grid_core::blob::{
-    validate_output_patterns, BlobId, OutputPattern, TaskInput, SANDBOX_ROOT,
+    open_regular_file_nofollow, validate_output_patterns, BlobId, OutputPattern, TaskInput,
+    SANDBOX_ROOT,
 };
 use rusty_grid_core::blob_transfer::download_blob;
+use rusty_grid_core::fs_safety::is_link_or_reparse;
 use rusty_grid_core::placement::{IsolationLevel, Placement, OPT_REPEATABLE_TAG, REQUIRE_PREFIX};
 use rusty_grid_core::protocol::{ClientMessage, ClientResponse};
 use rusty_grid_core::task::{StagedFile, Task, TaskRequirements, TaskSpec, WorkspaceRef};
@@ -319,18 +321,81 @@ pub struct ShardArgs {
     pub args: Vec<String>,
 }
 
+fn has_trailing_path_sep(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = path.as_os_str().as_bytes();
+        bytes.len() > 1 && bytes.last() == Some(&b'/')
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let units: Vec<u16> = path.as_os_str().encode_wide().collect();
+        units.len() > 1
+            && matches!(
+                units.last().copied(),
+                Some(c) if c == b'/' as u16 || c == b'\\' as u16
+            )
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let s = path.as_os_str().to_string_lossy();
+        s.len() > 1 && s.ends_with(std::path::is_separator)
+    }
+}
+
 fn read_bounded_file(path: &Path, flag: &str) -> Result<Vec<u8>, String> {
-    let len = std::fs::metadata(path)
-        .map_err(|e| format!("{flag} '{}': {e}", path.display()))?
-        .len();
-    if len > MAX_TASK_INPUT_BYTES {
+    read_bounded_file_with_limit(path, flag, MAX_TASK_INPUT_BYTES)
+}
+
+fn read_bounded_file_with_limit(path: &Path, flag: &str, limit: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    if path.as_os_str().is_empty() {
+        return Err(format!("{flag}: path cannot be empty"));
+    }
+    if has_trailing_path_sep(path) {
         return Err(format!(
-            "{flag} '{}': {len} bytes exceeds the {} MiB limit",
-            path.display(),
-            MAX_TASK_INPUT_BYTES / MIB
+            "{flag} '{}': trailing path separator is refused for a regular file",
+            path.display()
         ));
     }
-    std::fs::read(path).map_err(|e| format!("{flag} '{}': {e}", path.display()))
+    let lmeta =
+        std::fs::symlink_metadata(path).map_err(|e| format!("{flag} '{}': {e}", path.display()))?;
+    if is_link_or_reparse(&lmeta) {
+        return Err(format!(
+            "{flag} '{}': path is a symbolic link or reparse point, which is refused",
+            path.display()
+        ));
+    }
+    if !lmeta.is_file() {
+        return Err(format!(
+            "{flag} '{}': path is not a regular file",
+            path.display()
+        ));
+    }
+    let (file, fmeta) = open_regular_file_nofollow(path)
+        .map_err(|e| format!("{flag} '{}': {e}", path.display()))?;
+    if fmeta.len() > limit {
+        return Err(format!(
+            "{flag} '{}': {} bytes exceeds the {} byte limit",
+            path.display(),
+            fmeta.len(),
+            limit
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("{flag} '{}': {e}", path.display()))?;
+    if (buf.len() as u64) > limit {
+        return Err(format!(
+            "{flag} '{}': exceeds the {} byte limit",
+            path.display(),
+            limit
+        ));
+    }
+    Ok(buf)
 }
 
 fn parse_env_pairs(pairs: &[String]) -> Result<HashMap<String, String>, String> {
@@ -379,22 +444,43 @@ fn validate_junit_out_path(path: &Path) -> Result<(), String> {
     if path.as_os_str().is_empty() {
         return Err("--junit-out cannot be empty".to_string());
     }
+    if has_trailing_path_sep(path) {
+        return Err(format!(
+            "--junit-out '{}': trailing path separator is refused for a file path",
+            path.display()
+        ));
+    }
     if path.file_name().and_then(|n| n.to_str()).is_none() {
         return Err(format!(
             "--junit-out '{}': invalid file name",
             path.display()
         ));
     }
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if junit::is_symlink_or_reparse_point(&meta) {
-            return Err(format!(
-                "--junit-out '{}': path is a symbolic link or reparse point, which is refused",
-                path.display()
-            ));
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_link_or_reparse(&meta) {
+                return Err(format!(
+                    "--junit-out '{}': path is a symbolic link or reparse point, which is refused",
+                    path.display()
+                ));
+            }
+            if meta.is_dir() {
+                return Err(format!(
+                    "--junit-out '{}': path exists and is a directory",
+                    path.display()
+                ));
+            }
+            if !meta.is_file() {
+                return Err(format!(
+                    "--junit-out '{}': path exists and is not a regular file",
+                    path.display()
+                ));
+            }
         }
-        if meta.is_dir() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
             return Err(format!(
-                "--junit-out '{}': path exists and is a directory",
+                "--junit-out '{}': cannot inspect path: {e}",
                 path.display()
             ));
         }
@@ -1603,6 +1689,80 @@ mod tests {
             ensure_non_symlink_shard_output_dir(Some(&bad_cell_base), "shard-01").unwrap_err();
         assert!(err_cell.contains("symbolic link"), "{err_cell}");
     }
+
+    #[test]
+    fn test_bug101_read_bounded_file_and_junit_out_guards() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("script.sh");
+        std::fs::write(&target, b"#!/bin/sh\necho ok\n").unwrap();
+
+        // Regular file still loads cleanly.
+        let bytes = read_bounded_file(&target, "--script-file").expect("regular file");
+        assert_eq!(bytes, b"#!/bin/sh\necho ok\n");
+
+        // Symlink input must be refused rather than followed.
+        let sym = tmp.path().join("script_link.sh");
+        std::os::unix::fs::symlink(&target, &sym).unwrap();
+        let err_sym = read_bounded_file(&sym, "--script-file").unwrap_err();
+        assert!(
+            err_sym.contains("symbolic link") || err_sym.contains("reparse"),
+            "expected symlink refusal, got: {err_sym}"
+        );
+
+        // Trailing separator on --junit-out (e.g. dangling symlink with trailing '/') must be refused.
+        let dangling = tmp.path().join("dangling_junit.xml");
+        std::os::unix::fs::symlink(tmp.path().join("missing_target.xml"), &dangling).unwrap();
+        let dangling_trailing = PathBuf::from(format!("{}/", dangling.display()));
+        let err_trailing = validate_junit_out_path(&dangling_trailing).unwrap_err();
+        assert!(
+            err_trailing.contains("trailing")
+                || err_trailing.contains("symbolic link")
+                || err_trailing.contains("directory"),
+            "expected trailing-sep/symlink refusal, got: {err_trailing}"
+        );
+
+        // Non-regular FIFO target at --junit-out must be refused.
+        let fifo = tmp.path().join("junit.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("invoke mkfifo");
+        assert!(status.success(), "mkfifo failed: {status:?}");
+        let err_fifo_junit = validate_junit_out_path(&fifo).unwrap_err();
+        assert!(
+            err_fifo_junit.contains("regular file"),
+            "expected non-regular file refusal for --junit-out FIFO, got: {err_fifo_junit}"
+        );
+
+        // Non-regular FIFO input at read_bounded_file must be refused without blocking.
+        let err_fifo_read = read_bounded_file(&fifo, "--stdin-file").unwrap_err();
+        assert!(
+            err_fifo_read.contains("regular file"),
+            "expected non-regular file refusal for FIFO input, got: {err_fifo_read}"
+        );
+
+        // Trailing separator on regular file input is refused.
+        let target_trailing = PathBuf::from(format!("{}/", target.display()));
+        let err_trail_read = read_bounded_file(&target_trailing, "--script-file").unwrap_err();
+        assert!(
+            err_trail_read.contains("trailing"),
+            "expected trailing separator refusal, got: {err_trail_read}"
+        );
+
+        // Directory input is refused.
+        let err_dir_read = read_bounded_file(tmp.path(), "--script-file").unwrap_err();
+        assert!(
+            err_dir_read.contains("regular file"),
+            "expected directory refusal, got: {err_dir_read}"
+        );
+
+        // Size cap enforcement via handle-bounded read.
+        let err_cap = read_bounded_file_with_limit(&target, "--script-file", 4).unwrap_err();
+        assert!(
+            err_cap.contains("exceeds"),
+            "expected size limit error, got: {err_cap}"
+        );
+    }
 }
 
 #[cfg(all(test, windows))]
@@ -1633,6 +1793,21 @@ mod e5_win_shard_path_tests {
         assert!(
             err_junit.contains("symbolic link") || err_junit.contains("reparse"),
             "{err_junit}"
+        );
+
+        let err_junit_trailing =
+            validate_junit_out_path(&PathBuf::from(format!("{}\\", junc.display()))).unwrap_err();
+        assert!(
+            err_junit_trailing.contains("trailing")
+                || err_junit_trailing.contains("symbolic link")
+                || err_junit_trailing.contains("reparse"),
+            "{err_junit_trailing}"
+        );
+
+        let err_read = read_bounded_file(&junc, "--script-file").unwrap_err();
+        assert!(
+            err_read.contains("symbolic link") || err_read.contains("reparse"),
+            "{err_read}"
         );
 
         let err_cell = ensure_non_symlink_shard_output_dir(Some(tmp.path()), "junc").unwrap_err();
