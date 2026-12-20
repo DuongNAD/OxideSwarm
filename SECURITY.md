@@ -2,12 +2,12 @@
 
 ## Supported Versions
 
-Security fixes are applied to the `master` branch and shipped in the next `0.4.x` release. Older releases do not receive backported security patches.
+Security fixes are applied to the `master` branch and shipped in the next release. Older releases do not receive backported security patches.
 
 | Version | Supported |
 | :--- | :--- |
-| Latest `0.4.x` (`master`) | Yes |
-| Earlier `0.4.x` / `< 0.4.0` | No — upgrade to the latest release |
+| Latest release (`master`) | Yes |
+| Earlier releases | No — upgrade to the latest release |
 
 ## Reporting a Vulnerability
 
@@ -15,9 +15,7 @@ Security fixes are applied to the `master` branch and shipped in the next `0.4.x
 
 Report vulnerabilities privately through **GitHub Private Vulnerability Reporting**:
 
-- <https://github.com/DuongNAD/OxideSwarm/security/advisories/new> (**Security -> Report a vulnerability** in this repository)
-
-*(Note for maintainers: ensure **Private vulnerability reporting** is enabled under **Settings -> Code security** so reporters can submit advisories directly.)*
+- <https://github.com/DuongNAD/OxideSwarm/security/advisories/new> (**Security -> Report a vulnerability** in this repository; GitHub Private Vulnerability Reporting is enabled)
 
 Please include:
 

@@ -2,7 +2,7 @@
 
 A plain-language security guide for newcomers deciding whether to install OxideSwarm or connect a machine. For the full technical threat model, port list, and file permissions, see [docs/SECURITY.md](../SECURITY.md).
 
-> **Honest status:** No independent security review of OxideSwarm has been published yet. Most of the code and tests are written by AI coding agents. In practice today, agents review each other's pull requests, a coordinator agent or the agents themselves merge them once CI is green, and the project owner decides scope and tags and signs releases. Release binaries are not code-signed or notarized yet, though releases publish `SHA256SUMS` and GitHub build provenance attestations.
+> **Honest status:** No independent security review of OxideSwarm has been published yet. Most of the code and tests are written by AI coding agents. In practice today, agents review each other's pull requests, a coordinator agent or the agents themselves merge them once CI is green, and the project owner decides scope and tags and signs releases. Release binaries are not code-signed or notarized yet, though releases publish `SHA256SUMS`, an offline Ed25519 signature (`SHA256SUMS.sig`), and GitHub build provenance attestations.
 
 ## 1. What a worker runs
 
@@ -45,7 +45,7 @@ By default (`--isolation off`), a task runs **unconfined** as the worker's OS us
 ## 6. How to leave a cluster
 
 1. **Stop the worker:** press `Ctrl+C` in its terminal, run `oxideswarm worker pause`, or stop the USB kit's user-level autostart entry (`Uninstall OxideSwarm` removes it cleanly).
-2. **Delete local keys and state:** remove `~/.oxideswarm/cluster.secret`, `~/.oxideswarm/node.key` (on Windows, `%USERPROFILE%\.oxideswarm\`), or run the USB kit uninstaller (`uninstall.sh` / `uninstall.ps1`). On Windows, if you used `--isolation fs`, run `windows/revoke-isolation-acls.ps1` first to remove recorded read-only toolchain ACL grants.
+2. **Delete local keys and state:** remove `~/.oxideswarm/cluster.secret`, `~/.oxideswarm/node.key` (on Windows, `%USERPROFILE%\.oxideswarm\`), or run the USB kit uninstaller (`uninstall.sh` / `uninstall.ps1`). On Windows, if you used `--isolation fs`, run `scripts\windows\revoke-isolation-acls.ps1` from an unpacked release archive (or `windows\revoke-isolation-acls.ps1` from a source checkout) first to remove recorded read-only toolchain ACL grants.
 3. **Revoke on the master:** run `oxideswarm members revoke <ID>` (closes active connections immediately and cancels that member's tasks). If the departing machine held the shared `cluster.secret`, rotate it on the master with `oxideswarm secret generate --force`, redistribute the new file, and restart master and workers.
 
 ## 7. How to report a vulnerability
