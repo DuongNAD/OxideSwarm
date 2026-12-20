@@ -11,16 +11,20 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import errno
 import io
 import json
 import os
 import re
+import secrets
+import stat
 import statistics
 import sys
 import time
 from typing import Any, Callable, Iterable, TextIO
 
 SCHEMA_VERSION = "adopt1-session/1"
+MAX_RECORD_BYTES = 1024 * 1024
 ALLOWED_PARTICIPANTS = ("P1", "P2", "P3", "P4", "P5")
 ORDERED_STEPS = (
     "install",
@@ -49,7 +53,7 @@ ALLOWED_REPEAT_USE = ("yes", "no", "unknown")
 _IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 _EMAIL_RE = re.compile(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b")
 _USER_PATH_RE = re.compile(
-    r"(?:^|[\s\"'(=])(?:/Users/[^/\s\"']+|/home/[^/\s\"']+|[A-Za-z]:\\Users\\[^\\\s\"']+)",
+    r"(?:^|[\s\"'(=])(?:/Users/[^/\s\"']+|/home/[^/\s\"']+|[A-Za-z]:[/\\]Users[/\\][^/\\\s\"']+)",
     re.IGNORECASE,
 )
 
@@ -94,23 +98,173 @@ def validate_step(step_id: str) -> str:
     return step_id
 
 
-def atomic_write_json(path: str | os.PathLike[str], data: dict[str, Any]) -> None:
-    target = os.fspath(path)
-    parent = os.path.dirname(os.path.abspath(target))
+def _is_link_or_reparse(st: os.stat_result) -> bool:
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    if os.name == "nt":
+        attrs = getattr(st, "st_file_attributes", 0)
+        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+        if attrs & reparse_flag:
+            return True
+    return False
+
+
+def _validate_record_path(path: str | os.PathLike[str], *, create_parent: bool) -> str:
+    raw = os.fspath(path)
+    if not raw or not raw.strip():
+        raise ValueError("record path must not be empty")
+    if raw.endswith(os.sep) or (os.altsep is not None and raw.endswith(os.altsep)):
+        raise ValueError(f"record path must be a file path, not a directory path: {raw!r}")
+    base = os.path.basename(raw)
+    if base in ("", ".", ".."):
+        raise ValueError(f"record path must name a file: {raw!r}")
+
+    abs_target = os.path.abspath(raw)
+    parent = os.path.dirname(abs_target)
     if parent:
-        os.makedirs(parent, exist_ok=True)
-    tmp_path = f"{target}.tmp.{os.getpid()}"
-    payload = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
-    with open(tmp_path, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write(payload)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp_path, target)
+        probe = parent
+        missing_parts: list[str] = []
+        while probe:
+            try:
+                st = os.lstat(probe)
+            except FileNotFoundError:
+                next_probe = os.path.dirname(probe)
+                if next_probe == probe:
+                    break
+                missing_parts.append(os.path.basename(probe))
+                probe = next_probe
+                continue
+            if _is_link_or_reparse(st):
+                raise ValueError(f"refusing symlink or reparse-point ancestor directory: {probe}")
+            if not stat.S_ISDIR(st.st_mode):
+                raise ValueError(f"parent path component is not a directory: {probe}")
+            break
+
+        if create_parent and missing_parts:
+            cur = probe
+            for part in reversed(missing_parts):
+                cur = os.path.join(cur, part)
+                try:
+                    os.mkdir(cur)
+                except FileExistsError:
+                    cur_st = os.lstat(cur)
+                    if _is_link_or_reparse(cur_st) or not stat.S_ISDIR(cur_st.st_mode):
+                        raise ValueError(f"refusing non-directory or link parent: {cur}") from None
+    return abs_target
+
+
+def atomic_write_json(path: str | os.PathLike[str], data: dict[str, Any]) -> None:
+    abs_target = _validate_record_path(path, create_parent=True)
+    try:
+        target_st = os.lstat(abs_target)
+    except FileNotFoundError:
+        target_st = None
+    if target_st is not None:
+        if _is_link_or_reparse(target_st):
+            raise ValueError(f"refusing to write symlink or reparse point: {abs_target}")
+        if not stat.S_ISREG(target_st.st_mode):
+            raise ValueError(f"refusing to write non-regular file: {abs_target}")
+
+    parent = os.path.dirname(abs_target)
+    base = os.path.basename(abs_target)
+    payload_bytes = (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    if len(payload_bytes) > MAX_RECORD_BYTES:
+        raise ValueError(f"session record exceeds {MAX_RECORD_BYTES} bytes limit")
+
+    open_flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    tmp_path: str | None = None
+    fd: int | None = None
+    for _ in range(16):
+        candidate = os.path.join(parent, f".{base}.tmp.{os.getpid()}.{secrets.token_hex(8)}")
+        try:
+            fd = os.open(candidate, open_flags, 0o600)
+            tmp_path = candidate
+            break
+        except FileExistsError:
+            continue
+    if fd is None or tmp_path is None:
+        raise OSError(f"could not allocate unique temp file in {parent}")
+
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fd = None
+            fh.write(payload_bytes)
+            fh.flush()
+            os.fsync(fh.fileno())
+        try:
+            post_st = os.lstat(abs_target)
+        except FileNotFoundError:
+            post_st = None
+        if post_st is not None:
+            if _is_link_or_reparse(post_st):
+                raise ValueError(f"refusing to replace symlink or reparse point: {abs_target}")
+            if not stat.S_ISREG(post_st.st_mode):
+                raise ValueError(f"refusing to replace non-regular file: {abs_target}")
+        os.replace(tmp_path, abs_target)
+        tmp_path = None
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 def load_record(path: str | os.PathLike[str]) -> dict[str, Any]:
-    with open(path, "r", encoding="utf-8") as fh:
-        record = json.load(fh)
+    abs_target = _validate_record_path(path, create_parent=False)
+    st = os.lstat(abs_target)
+    if _is_link_or_reparse(st):
+        raise ValueError(f"refusing to read symlink or reparse point: {abs_target}")
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"refusing to read non-regular file: {abs_target}")
+    if st.st_size > MAX_RECORD_BYTES:
+        raise ValueError(f"session record exceeds {MAX_RECORD_BYTES} bytes limit: {abs_target}")
+
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    try:
+        fd = os.open(abs_target, open_flags)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EISDIR):
+            raise ValueError(f"refusing to read link or directory: {abs_target}") from exc
+        raise
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise ValueError(f"refusing to read non-regular file: {abs_target}")
+        if fst.st_size > MAX_RECORD_BYTES:
+            raise ValueError(f"session record exceeds {MAX_RECORD_BYTES} bytes limit: {abs_target}")
+        chunks: list[bytes] = []
+        remaining = MAX_RECORD_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+    finally:
+        os.close(fd)
+
+    if len(raw) > MAX_RECORD_BYTES:
+        raise ValueError(f"session record exceeds {MAX_RECORD_BYTES} bytes limit: {abs_target}")
+
+    record = json.loads(raw.decode("utf-8"))
     if not isinstance(record, dict) or record.get("schema") != SCHEMA_VERSION:
         raise ValueError(f"unsupported or corrupt session record: {path}")
     validate_participant(str(record.get("participant", "")))
@@ -197,8 +351,13 @@ def init_session(
 ) -> dict[str, Any]:
     if not consent:
         raise ValueError("consent must be confirmed (--consent) before initializing a session")
-    if os.path.exists(record_path) and not force:
-        raise FileExistsError(f"record already exists (pass --force to overwrite): {record_path}")
+    abs_target = _validate_record_path(record_path, create_parent=False)
+    if os.path.lexists(abs_target):
+        st = os.lstat(abs_target)
+        if _is_link_or_reparse(st) or not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"refusing to overwrite link or non-regular path: {abs_target}")
+        if not force:
+            raise FileExistsError(f"record already exists (pass --force to overwrite): {record_path}")
     validate_participant(participant)
     if install_method not in ALLOWED_INSTALL_METHODS:
         raise ValueError(
@@ -422,24 +581,40 @@ def run_interactive(
 
     for step_id in ORDERED_STEPS:
         out.write(f"\n[{step_id}] {STEP_LABELS[step_id]}\n")
-        out.write("Press Enter to START, 's [note]' to skip, or 'q' to quit: ")
-        out.flush()
-        raw_start = inp.readline()
-        if raw_start == "":
+        quit_all = False
+        skipped_step = False
+        while True:
+            out.write("Press Enter to START, 's [note]' to skip, or 'q' to quit: ")
+            out.flush()
+            raw_start = inp.readline()
+            if raw_start == "":
+                quit_all = True
+                break
+            cmd_start = raw_start.strip()
+            if cmd_start.lower() == "q":
+                quit_all = True
+                break
+            if cmd_start.lower() == "s" or cmd_start.lower().startswith("s "):
+                note = cmd_start[1:].strip() if len(cmd_start) > 1 else ""
+                try:
+                    record = end_step(
+                        record_path,
+                        step_id,
+                        outcome="skipped",
+                        note=note,
+                        now_utc=now_utc,
+                        monotonic=monotonic,
+                    )
+                except ValueError as exc:
+                    out.write(f"Error: {exc}\n")
+                    out.flush()
+                    continue
+                skipped_step = True
+                break
             break
-        cmd_start = raw_start.strip()
-        if cmd_start.lower() == "q":
+        if quit_all:
             break
-        if cmd_start.lower() == "s" or cmd_start.lower().startswith("s "):
-            note = cmd_start[1:].strip() if len(cmd_start) > 1 else ""
-            record = end_step(
-                record_path,
-                step_id,
-                outcome="skipped",
-                note=note,
-                now_utc=now_utc,
-                monotonic=monotonic,
-            )
+        if skipped_step:
             continue
 
         record = begin_step(record_path, step_id, now_utc=now_utc, monotonic=monotonic)
@@ -507,25 +682,33 @@ def run_interactive(
                 continue
             if lower == "f" or lower.startswith("f "):
                 note = action[1:].strip() if len(action) > 1 else ""
-                record = end_step(
-                    record_path,
-                    step_id,
-                    outcome="failed",
-                    note=note,
-                    now_utc=now_utc,
-                    monotonic=monotonic,
-                )
+                try:
+                    record = end_step(
+                        record_path,
+                        step_id,
+                        outcome="failed",
+                        note=note,
+                        now_utc=now_utc,
+                        monotonic=monotonic,
+                    )
+                except ValueError as exc:
+                    out.write(f"Error: {exc}\n")
+                    continue
                 break
             if lower == "s" or lower.startswith("s "):
                 note = action[1:].strip() if len(action) > 1 else ""
-                record = end_step(
-                    record_path,
-                    step_id,
-                    outcome="skipped",
-                    note=note,
-                    now_utc=now_utc,
-                    monotonic=monotonic,
-                )
+                try:
+                    record = end_step(
+                        record_path,
+                        step_id,
+                        outcome="skipped",
+                        note=note,
+                        now_utc=now_utc,
+                        monotonic=monotonic,
+                    )
+                except ValueError as exc:
+                    out.write(f"Error: {exc}\n")
+                    continue
                 break
             out.write(
                 "Unrecognized input. Use Enter, 'p <note>', 'h <level> <note>', 'f [note]', 's [note]', or 'q'.\n"
@@ -641,7 +824,7 @@ def summarize_records(paths: Iterable[str | os.PathLike[str]]) -> dict[str, Any]
 
 def format_markdown_summary(summary: dict[str, Any]) -> str:
     def _esc(val: Any) -> str:
-        return str(val).replace("|", "/")
+        return re.sub(r"[\r\n]+", " ", str(val)).replace("|", "/")
 
     lines = [
         "| Participant | Date | OS pair | Start method | Release | M15 first result (min) | M16 unaided | Own job (step 4) | Stops or help | M17 repeat (14 d) |",

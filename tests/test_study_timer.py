@@ -406,5 +406,207 @@ class SummarizeAndCliTests(unittest.TestCase):
             self.assertEqual(payload["sessions"][0]["participant"], "P4")
 
 
+class Bug134HardeningTests(unittest.TestCase):
+    def test_forward_slash_windows_user_paths_rejected(self):
+        for sample in (
+            "checked C:/Users/example/doc/file.txt",
+            'config had "d:/users/bob/.oxideswarm/rusty-grid.toml"',
+            "(E:/Users/person/project)",
+        ):
+            with self.assertRaises(ValueError, msg=f"expected rejection for {sample!r}"):
+                study_timer.validate_safe_text("note", sample)
+
+    def test_interactive_run_recovers_from_pii_errors_in_skip_and_fail_notes(self):
+        clock = FakeClock()
+        scripted_lines = [
+            # Step 1 (install): start prompt rejects unsafe skip note, then accepts safe skip
+            "s skipped after checking C:/Users/alice/bin",
+            "s already installed before session",
+            # Step 2 (join): enter step, reject unsafe fail note, reject unsafe skip note, then fail cleanly
+            "",
+            "f timeout talking to 192.0.2.55",
+            "s path /Users/alice/Desktop failed",
+            "f firewall blocked LAN pairing",
+            # Step 3 (first_task): quit cleanly
+            "q",
+        ]
+
+        class SteppingInput:
+            def __init__(self, lines):
+                self._lines = list(lines)
+
+            def readline(self) -> str:
+                if not self._lines:
+                    return ""
+                clock.advance(10.0)
+                return self._lines.pop(0) + "\n"
+
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as td:
+            rec = os.path.join(td, "p5.json")
+            result = study_timer.run_interactive(
+                rec,
+                "P5",
+                "windows/x86_64",
+                "readme",
+                "0.4.10",
+                consent=True,
+                now_utc=clock.now_utc,
+                monotonic=clock.monotonic,
+                input_stream=SteppingInput(scripted_lines),
+                output_stream=out,
+            )
+            transcript = out.getvalue()
+            self.assertGreaterEqual(transcript.count("Error:"), 3, transcript)
+            self.assertEqual(result["steps"]["install"]["outcome"], "skipped")
+            self.assertEqual(result["steps"]["install"]["note"], "already installed before session")
+            self.assertEqual(result["steps"]["join"]["outcome"], "failed")
+            self.assertEqual(result["steps"]["join"]["note"], "firewall blocked LAN pairing")
+            self.assertEqual(result["steps"]["first_task"]["status"], "pending")
+
+    def test_json_io_refuses_trailing_sep_directory_oversize_and_links(self):
+        with tempfile.TemporaryDirectory() as td:
+            rec = os.path.join(td, "p1.json")
+            study_timer.init_session(rec, "P1", "windows/x86_64", "readme", "0.4.10", consent=True)
+
+            # Trailing separator refused on write and read.
+            with self.assertRaises(ValueError):
+                study_timer.atomic_write_json(rec + os.sep, {"schema": study_timer.SCHEMA_VERSION})
+            with self.assertRaises(ValueError):
+                study_timer.load_record(rec + os.sep)
+
+            # Existing directory refused as record path.
+            dir_path = os.path.join(td, "not_a_file")
+            os.makedirs(dir_path)
+            with self.assertRaises(ValueError):
+                study_timer.atomic_write_json(dir_path, {"schema": study_timer.SCHEMA_VERSION})
+            with self.assertRaises(ValueError):
+                study_timer.load_record(dir_path)
+
+            # Oversized record (> 1 MiB) refused without unbounded JSON parse.
+            huge = os.path.join(td, "huge.json")
+            with open(huge, "wb") as fh:
+                fh.write(b" " * (1024 * 1024 + 64))
+            with self.assertRaises(ValueError):
+                study_timer.load_record(huge)
+
+            # Pre-planted predictable .tmp.<pid> file is not overwritten by atomic_write_json.
+            predictable_tmp = f"{rec}.tmp.{os.getpid()}"
+            with open(predictable_tmp, "w", encoding="utf-8") as fh:
+                fh.write("sentinel")
+            study_timer.atomic_write_json(rec, study_timer.load_record(rec))
+            with open(predictable_tmp, "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "sentinel")
+
+            if os.name == "nt":
+                outside = os.path.join(td, "outside")
+                os.makedirs(outside)
+                outside_rec = os.path.join(outside, "p2.json")
+                study_timer.init_session(
+                    outside_rec, "P2", "windows/x86_64", "readme", "0.4.10", consent=True
+                )
+                junc = os.path.join(td, "junc_dir")
+                res = subprocess.run(
+                    ["cmd.exe", "/C", "mklink", "/J", junc, outside],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                junc_rec = os.path.join(junc, "p2.json")
+                with self.assertRaises(ValueError):
+                    study_timer.load_record(junc_rec)
+                with self.assertRaises(ValueError):
+                    study_timer.init_session(
+                        os.path.join(junc, "new.json"),
+                        "P3",
+                        "windows/x86_64",
+                        "readme",
+                        "0.4.10",
+                        consent=True,
+                    )
+                with self.assertRaises(ValueError):
+                    study_timer.init_session(
+                        os.path.join(junc, "nested_new", "new.json"),
+                        "P3",
+                        "windows/x86_64",
+                        "readme",
+                        "0.4.10",
+                        consent=True,
+                    )
+                self.assertFalse(os.path.exists(os.path.join(outside, "new.json")))
+                self.assertFalse(os.path.exists(os.path.join(outside, "nested_new")))
+            else:
+                outside = os.path.join(td, "outside")
+                os.makedirs(outside)
+                outside_rec = os.path.join(outside, "p2.json")
+                study_timer.init_session(
+                    outside_rec, "P2", "linux/x86_64", "readme", "0.4.10", consent=True
+                )
+                sym_file = os.path.join(td, "sym_p2.json")
+                os.symlink(outside_rec, sym_file)
+                with self.assertRaises(ValueError):
+                    study_timer.load_record(sym_file)
+                with self.assertRaises(ValueError):
+                    study_timer.atomic_write_json(sym_file, {"schema": study_timer.SCHEMA_VERSION})
+
+                sym_dir = os.path.join(td, "sym_dir")
+                os.symlink(outside, sym_dir)
+                with self.assertRaises(ValueError):
+                    study_timer.load_record(os.path.join(sym_dir, "p2.json"))
+                with self.assertRaises(ValueError):
+                    study_timer.init_session(
+                        os.path.join(sym_dir, "new.json"),
+                        "P3",
+                        "linux/x86_64",
+                        "readme",
+                        "0.4.10",
+                        consent=True,
+                    )
+                with self.assertRaises(ValueError):
+                    study_timer.init_session(
+                        os.path.join(sym_dir, "nested_new", "new.json"),
+                        "P3",
+                        "linux/x86_64",
+                        "readme",
+                        "0.4.10",
+                        consent=True,
+                    )
+                self.assertFalse(os.path.exists(os.path.join(outside, "new.json")))
+                self.assertFalse(os.path.exists(os.path.join(outside, "nested_new")))
+
+                if hasattr(os, "mkfifo"):
+                    fifo = os.path.join(td, "record.fifo")
+                    os.mkfifo(fifo)
+                    with self.assertRaises(ValueError):
+                        study_timer.load_record(fifo)
+                    with self.assertRaises(ValueError):
+                        study_timer.atomic_write_json(fifo, {"schema": study_timer.SCHEMA_VERSION})
+
+    def test_markdown_summary_escapes_newlines_and_pipes(self):
+        with tempfile.TemporaryDirectory() as td:
+            rec = os.path.join(td, "p1.json")
+            clock = FakeClock()
+            study_timer.init_session(
+                rec, "P1", "windows/x86_64", "readme", "0.4.10", consent=True, now_utc=clock.now_utc
+            )
+            study_timer.begin_step(rec, "install", now_utc=clock.now_utc, monotonic=clock.monotonic)
+            clock.advance(30.0)
+            study_timer.record_event(
+                rec,
+                "install",
+                kind="pause",
+                note="line one\nline two | extra\r\nline three",
+                now_utc=clock.now_utc,
+                monotonic=clock.monotonic,
+            )
+            study_timer.end_step(rec, "install", now_utc=clock.now_utc, monotonic=clock.monotonic)
+            study_timer.record_own_job(rec, "Rust\nbuild | test", "yes")
+            md = study_timer.format_markdown_summary(study_timer.summarize_records([rec]))
+            p1_rows = [ln for ln in md.splitlines() if ln.startswith("| P1 |")]
+            self.assertEqual(len(p1_rows), 1, md)
+            self.assertIn("line one line two / extra line three", p1_rows[0])
+            self.assertIn("Rust build / test (yes)", p1_rows[0])
+
+
 if __name__ == "__main__":
     unittest.main()
