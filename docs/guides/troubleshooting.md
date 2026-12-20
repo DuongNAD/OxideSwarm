@@ -264,6 +264,105 @@ Even with a worker connected, `oxideswarm submit --wait` waits until timeout if 
 1. Check every machine with `oxideswarm --version`, upgrade the **master first**, then upgrade workers and clients ([cut-a-release.md](cut-a-release.md)).
 2. If `oxideswarm update` fails signature or checksum verification, stop and check the download URL or network path; never bypass checksum or signature checks.
 
+### 11. Tasks under `--isolation fs` cannot access user folders, WMI, or Docker (`FLD-1`)
+
+**Symptom:**
+
+- Under `--isolation fs`, a task fails with `Access is denied` or `Operation not permitted` when reading user folders, `%LOCALAPPDATA%`, or Windows CIM/WMI (`Get-CimInstance`), or writes large temporary files onto `C:` instead of another drive.
+- Container commands (`docker build`, `docker ps`) fail to reach the Docker daemon (`docker.sock` on macOS/Linux or `//./pipe/docker_engine` on Windows) inside an isolated task.
+
+**Cause:**
+
+- By design, `--isolation fs` restricts filesystem reads and writes to the task sandbox, the active workspace, and explicitly allowed read-only toolchains ([is-it-safe.md](is-it-safe.md)). Windows AppContainer tokens have no access to `%LOCALAPPDATA%` or WMI, default sandboxes live under `%TEMP%`, and container daemon sockets/named pipes are blocked so a confined task cannot escape through Docker.
+
+**Fix:**
+
+1. To expose a narrow read-only runtime (such as a specific Python or SDK version folder), restart the worker with `--isolation-read-dir <DIR>` ([docs/reference.md](../reference.md#oxideswarm-worker-flags)); broad home folders and credential paths are refused. To move Windows sandboxes off `C:`, pass `--sandbox-base-dir <PRIVATE_DIR>` on another private NTFS drive.
+2. For container builds that need the Docker daemon, start a separate worker on an owner-trusted machine with `--isolation off --tag test-runner` (or another tag) and route only those jobs with `oxideswarm submit --require-tag test-runner`. Tasks on an `--isolation off` worker run unconfined as that OS user and can read personal files and `~/.oxideswarm/cluster.secret` ([is-it-safe.md](is-it-safe.md)).
+
+### 12. Multi-line scripts submitted from PowerShell 5.1 or `cmd.exe` arrive truncated or misquoted (`FLD-2`)
+
+**Symptom:**
+
+- A multi-line script passed inline after `--command bash -- -lc "..."` or `-- powershell -Command "..."` from Windows PowerShell 5.1 or `cmd.exe` arrives truncated or fails with quoting/syntax errors on the worker.
+
+**Cause:**
+
+- Windows PowerShell 5.1 and `cmd.exe` mangle quotes and split newlines when invoking native binaries before `oxideswarm.exe` receives the arguments. In addition, `--script-file` is accepted only for `--type shell` tasks (passing it with `--command` is refused).
+
+**Fix:**
+
+1. Save the script to a local file (up to `32 MiB`) and submit it as a shell task with `--type shell --script-file <FILE>` (adding `--interpreter <PROG>` for `bash`, `python3`, or `powershell`):
+
+On the client machine:
+
+```powershell
+oxideswarm submit --type shell --os macos --interpreter bash --script-file .\job.sh --wait
+oxideswarm submit --type shell --os windows --interpreter powershell --script-file .\job.ps1 --wait
+```
+
+2. For short one-liners targeting Windows `powershell`, pass base64-encoded UTF-16LE via `-EncodedCommand`. To feed a local file to a command's standard input instead of executing it as a script, use `--stdin-file <FILE>`.
+
+### 13. Master dashboard fails to bind `127.0.0.1:8080` on Windows (`os error 10013`) (`FLD-6`)
+
+**Observed `v0.4.11` output:**
+
+```text
+WARN rusty_grid_master::server: Web UI port binding failed; continuing master RPC without Web UI error=An attempt was made to access a socket in a way forbidden by its access permissions. (os error 10013) addr=127.0.0.1:8080
+```
+
+**Cause:**
+
+- Windows Hyper-V, WSL2, or WinNAT excluded port ranges frequently reserve TCP `8080` (`WSAEACCES` / `os error 10013`), or another local program is already listening on `127.0.0.1:8080`. Master RPC on port `8088` continues running without the dashboard; OxideSwarm does not silently switch dashboard ports.
+
+**Fix:**
+
+1. Start the master with a free loopback dashboard port using `--dashboard-port <FREE_PORT>` (or `--web-ui-addr 127.0.0.1:<FREE_PORT>`):
+
+On the Windows master machine:
+
+```powershell
+oxideswarm master --dashboard-port 18080
+```
+
+2. To inspect Windows excluded TCP port ranges (read-only), run `netsh interface ipv4 show excludedportrange protocol=tcp`.
+
+### 14. macOS USB kit `.command` or `.sh` files lose execute permissions after repacking on Windows (`FLD-7`)
+
+**Symptom:**
+
+- Double-clicking a macOS `.command` launcher or running a `.sh` script from a kit folder copied via a `.zip` archive fails with `Permission denied` or *"you do not have appropriate access privileges"*.
+
+**Cause:**
+
+- OxideSwarm's own kit builders (`oxideswarm usb create` and `packaging/usb/make_kit.sh`) set Unix mode `0755` on `.sh` and `.command` files directly. Repacking a kit folder into a `.zip` on Windows with PowerShell `Compress-Archive` strips Unix execute bits from zip entries.
+
+**Fix:**
+
+1. Build or distribute kits directly with `oxideswarm usb create` ([packaging/usb/README.md](../../packaging/usb/README.md)) or pack archives with a Unix-mode-preserving tool (for example Python `zipfile` setting `0o755 << 16` external attributes, or `zip`/`tar` on macOS/Linux).
+2. On macOS, restore execute permissions on an already-unpacked kit directory:
+
+On the macOS machine:
+
+```bash
+chmod +x *.command *.sh
+```
+
+### 15. `pip install` or TLS verification fails inside macOS `--isolation fs` (`OSStatus -26276`) (`FLD-8`)
+
+**Symptom:**
+
+- Inside a macOS `--isolation fs` or `fs+net` task on `v0.4.11`, `pip install` (Python `pip` 25+, which defaults to `truststore`) or `security verify-cert` fails TLS certificate verification (`OSStatus -26276`).
+
+**Cause:**
+
+- macOS `SecTrustEvaluate` queries the per-user Mach service `com.apple.trustd.agent` to validate system certificate chains. In `v0.4.11`, the Seatbelt profile denied that lookup (`FLD-8` adds `com.apple.trustd.agent` while keeping `com.apple.SecurityServer` and `~/Library/Keychains` denied).
+
+**Fix:**
+
+1. Upgrade the macOS worker to a release containing `FLD-8` (`com.apple.trustd.agent` allowed in `crates/worker/src/isolation/macos.rs`) so `pip install` works under `--isolation fs` without extra flags.
+2. On `v0.4.11` macOS workers as a temporary workaround, pass `--use-deprecated=legacy-certs` to `pip` so it uses bundled `certifi` certificates instead of macOS `truststore`.
+
 ## Verify
 
 On the client or master machine, run `oxideswarm doctor` and a short waited task after applying the fix:
@@ -299,3 +398,8 @@ Summary: <N> passed, 0 warnings, 0 failed, <S> skipped
 | `no member matching` on `revoke` or kit passphrase fails | Passed `<PENDING_ID>` instead of approved `<MEMBER_ID>`, or wrong kit passphrase | Run `oxideswarm members list` for `<MEMBER_ID>`; re-run `join --invite-file` with exact passphrase |
 | Tasks remain `Queued` | `0` workers, missing tag (`iso:fs`, `tool:cargo`), or worker paused / limited | Check `oxideswarm workers` and `oxideswarm worker status`; resume or adjust limits |
 | `unsupported protocol version` or `update` signature error | Worker upgraded ahead of master, or tampered/mismatched release file | Upgrade master first; never bypass `SHA256SUMS.sig` verification |
+| `--isolation fs` blocks user folders, WMI, or Docker | Sandbox confines reads/writes and blocks container daemon sockets by design (`FLD-1`) | Use `--isolation-read-dir` for narrow runtimes or a separate tagged `--isolation off` worker for Docker |
+| Multi-line script truncated from PowerShell 5.1 / `cmd.exe` | Shell argument quoting strips quotes/newlines before `oxideswarm.exe` (`FLD-2`) | Use `oxideswarm submit --type shell --script-file <FILE>` (or `-EncodedCommand` for Windows PowerShell) |
+| Dashboard bind fails on Windows `127.0.0.1:8080` (`os error 10013`) | Port `8080` is in a Windows excluded range or already in use (`FLD-6`) | Restart master with `--dashboard-port <FREE_PORT>` (or `--web-ui-addr 127.0.0.1:<FREE_PORT>`) |
+| macOS kit `.command`/`.sh` loses execute bit (`Permission denied`) | Repacking a kit with Windows `Compress-Archive` drops Unix mode `0755` (`FLD-7`) | Use `oxideswarm usb create` / mode-preserving `zipfile`, or run `chmod +x *.command *.sh` on macOS |
+| `pip install` TLS fails in macOS `--isolation fs` (`OSStatus -26276`) | `v0.4.11` Seatbelt profile blocks Mach lookup `com.apple.trustd.agent` (`FLD-8`) | Upgrade worker past `FLD-8`, or pass `--use-deprecated=legacy-certs` to `pip` on `v0.4.11` |
