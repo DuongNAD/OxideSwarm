@@ -1,0 +1,99 @@
+name: Tester trial report
+description: Share your results trying OxideSwarm on your own machines (M15/M16 trial feedback)
+title: "[TESTER] "
+labels: ["tester-report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for trying OxideSwarm! Short, honest answers help us find setup friction.
+
+        > **Privacy & security:** Never post a cluster secret, dashboard token, join token, pairing code, P2P ticket, real LAN/public IP address, or personal hostname. Replace IPs with `192.0.2.x` and machine names with `host-a` / `host-b`. Report security vulnerabilities privately via [GitHub Private Vulnerability Reporting](https://github.com/DuongNAD/OxideSwarm/security/advisories/new).
+
+  - type: input
+    id: version
+    attributes:
+      label: OxideSwarm version
+      description: Output of `oxideswarm --version`
+      placeholder: "oxideswarm 0.4.11"
+    validations:
+      required: true
+
+  - type: textarea
+    id: machines_os
+    attributes:
+      label: OS of each machine
+      description: List the OS and architecture of the master and each worker you used (no real hostnames).
+      placeholder: |
+        - Master: macOS 15 (arm64)
+        - Worker 1: Windows 11 (x86_64)
+    validations:
+      required: true
+
+  - type: input
+    id: m15_minutes
+    attributes:
+      label: "M15: Minutes from the release page to your first result"
+      description: Approximate total minutes from opening the GitHub Releases page to getting your first remote task result (write `did not reach` if you stopped earlier).
+      placeholder: "12"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: m16_needed_help
+    attributes:
+      label: "M16: Did you need help to reach the first result?"
+      description: Answer Yes if you had to ask someone or search outside the linked guide.
+      options:
+        - "No"
+        - "Yes"
+        - "Did not reach first result"
+    validations:
+      required: true
+
+  - type: textarea
+    id: m16_where
+    attributes:
+      label: If you needed help, where did you need it?
+      description: Describe the step, prompt, or error message where you got stuck or needed help.
+      placeholder: "e.g., Windows SmartScreen prompt, firewall rule, join code expired, or leave blank if No."
+    validations:
+      required: false
+
+  - type: input
+    id: stopped_step
+    attributes:
+      label: Step where you stopped
+      description: If you did not finish, which step did you stop at? Write `completed` if you finished the path.
+      placeholder: "completed (or e.g., Step 4: oxideswarm join)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: use_again
+    attributes:
+      label: Would you use OxideSwarm again next week?
+      options:
+        - "Yes"
+        - "No"
+        - "Maybe"
+    validations:
+      required: true
+
+  - type: textarea
+    id: doctor_output
+    attributes:
+      label: Optional `oxideswarm doctor` output (REMOVE IPs AND HOSTNAMES FIRST)
+      description: "**Reminder: before posting, remove all real IP addresses (replace with `192.0.2.x`), hostnames (replace with `host-a`/`host-b`), tickets, and tokens.**"
+      placeholder: "Paste redacted `oxideswarm doctor` output here (optional)."
+      render: text
+    validations:
+      required: false
+
+  - type: textarea
+    id: extra_notes
+    attributes:
+      label: Anything else confusing, broken, or useful? (optional)
+      description: Optional short notes on docs, error messages, or uninstall steps.
+    validations:
+      required: false
