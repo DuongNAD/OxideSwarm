@@ -180,7 +180,19 @@ python3 scripts/agent_bridge.py task list --agent win-2
 
 `task done` requires at least one evidence flag (`--pr`, `--sha`, `--run`, or `--report`) and exits `2` without one. `task review` validates `--waiting-on` against the valid peer allowlist (refusing retired `mac`). `task list [--agent X]` joins `tasks/plan_<id>.json` (sorted by `order`) with `tasks/progress_<id>.json` and flags progress entries not in the plan as `[NOT IN PLAN]`.
 
-### 8. Never cancel a run for a push on `master`
+### 8. Coordinator one-screen status and claim verification (`status`)
+
+The coordinator checks cluster progress in one screen (at most 60 lines) and mechanically verifies every `done` or `review` progress claim without reading `DAILY_*.md` ([design 0087](../design/0087-shared-coordination-state.md) D6):
+
+```bash
+python3 scripts/agent_bridge.py status
+python3 scripts/agent_bridge.py status --gh --verify
+python3 scripts/agent_bridge.py status --agent-id coordinator --gh --verify --write
+```
+
+`status` summarizes each agent's activity age (`STALE` after 60 minutes), current item, plan `done/total`, blocked items with reasons, review waits older than 30 minutes and on whom, unread mailbox counts, and the newest `MERGE-QUEUE` line from today's `DAILY_<UTC date>.md`. `--gh` adds open PR counts, the newest `master` push CI run and conclusion, and the latest release tag and asset count via `gh api`. `--verify` checks every `done`/`review` item's PR state (`MERGED` for `done`, `OPEN` for `review`), commit SHA on origin, workflow run `success` conclusion, and non-empty hub report file, printing one `MISMATCH <agent> <item>: <why>` line per failure and exiting `1` when any claim mismatches. `--write` writes `STATUS.md` atomically in the hub root and is restricted to `--agent-id coordinator`.
+
+### 9. Never cancel a run for a push on `master`
 
 No agent or session cancels a CI run for a push on `master`, by hand, with `gh run cancel` or through the API, even when a newer push makes it look superfluous. Leave it. Only runs for pull requests are cancelled, by the workflow itself (`concurrency` in `.github/workflows/ci.yml`). A cancelled run tests nothing for its commit and counts against the exit check of Q80. To see what a window of runs holds, run `python3 scripts/ci_push_runs.py --days 7`: it prints every run for a push on `master` that is not green with its class (failing test, job never acquired, cancelled by an account, other). A macOS job that was never acquired is rerun by the coordinator (`gh run rerun <RUN_ID> --failed`), not cancelled. Design record: 0088 (CI-1).
 
