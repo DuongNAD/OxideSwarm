@@ -371,5 +371,120 @@ class HygieneTests(unittest.TestCase):
             self.assertNotIn(b"\r\n", path.read_bytes(), f"CRLF detected in {path}")
 
 
+class Bug148HardeningTests(unittest.TestCase):
+    def test_loopback_cluster_spawn_closes_log_immediately_and_on_popen_error(self) -> None:
+        import gc
+        import shutil
+        import warnings
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as root:
+            wd = os.path.join(root, "wd")
+            os.makedirs(wd)
+            cluster = bench_sweep.LoopbackCluster(sys.executable, wd, 1, 2)
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", ResourceWarning)
+                proc = cluster._spawn("probe", ["-c", "print('sweep-ok')"])
+                proc.wait(timeout=5)
+                with mock.patch.object(bench_sweep.subprocess, "Popen", side_effect=OSError("spawn fail")):
+                    with self.assertRaises(OSError):
+                        cluster._spawn("bad", ["-c", "print('x')"])
+                cluster.stop()
+                gc.collect()
+            rwarns = [w for w in caught if issubclass(w.category, ResourceWarning)]
+            self.assertEqual(rwarns, [], [str(w.message) for w in rwarns])
+            shutil.rmtree(wd)
+            self.assertFalse(os.path.exists(wd))
+
+    def test_loopback_cluster_start_uses_monotonic_deadlines(self) -> None:
+        import types
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as root:
+            cluster = bench_sweep.LoopbackCluster("fake-bin", root, 1, 2)
+            port_file = os.path.join(root, "master.port")
+            with open(port_file, "w", encoding="utf-8") as f:
+                f.write("127.0.0.1:18899\n")
+
+            class FakeProc:
+                def poll(self):
+                    return None
+
+            with (
+                mock.patch.object(bench_sweep.time, "time", side_effect=AssertionError("time.time must not be used")),
+                mock.patch.object(cluster, "_spawn", return_value=FakeProc()),
+                mock.patch.object(
+                    cluster,
+                    "run",
+                    return_value=types.SimpleNamespace(returncode=0, stdout='[{"name":"w0"}]'),
+                ),
+            ):
+                cluster.start()
+            self.assertEqual(cluster.addr, "127.0.0.1:18899")
+
+    def test_write_result_atomic_and_refuses_dir_trailing_sep_and_links(self) -> None:
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ok_out = os.path.join(tmp, "nested", "res.json")
+            bench_sweep.write_result_atomic(ok_out, '{"ok": true}\n')
+            with open(ok_out, "rb") as f:
+                self.assertEqual(f.read(), b'{"ok": true}\n')
+
+            adir = os.path.join(tmp, "adir")
+            os.makedirs(adir)
+            for bad in ("", adir, os.path.join(tmp, "res.json") + os.sep):
+                with self.assertRaises(ValueError):
+                    bench_sweep.write_result_atomic(bad, "{}\n")
+
+            if os.name == "nt":
+                outside = os.path.join(tmp, "outside")
+                os.makedirs(outside)
+                junc = os.path.join(tmp, "junc_out")
+                res = subprocess.run(
+                    ["cmd.exe", "/C", "mklink", "/J", junc, outside],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                for bad in (
+                    os.path.join(junc, "res.json"),
+                    os.path.join(junc, "sub", "res.json"),
+                ):
+                    with self.assertRaises(ValueError):
+                        bench_sweep.write_result_atomic(bad, "{}\n")
+                self.assertFalse(os.path.exists(os.path.join(outside, "res.json")))
+                self.assertFalse(os.path.exists(os.path.join(outside, "sub")))
+            else:
+                outside = os.path.join(tmp, "outside")
+                os.makedirs(outside)
+                sentinel = os.path.join(outside, "sentinel.json")
+                with open(sentinel, "w", encoding="utf-8") as f:
+                    f.write("keep")
+                sym_file = os.path.join(tmp, "sym.json")
+                os.symlink(sentinel, sym_file)
+                with self.assertRaises(ValueError):
+                    bench_sweep.write_result_atomic(sym_file, "{}\n")
+                with open(sentinel, encoding="utf-8") as f:
+                    self.assertEqual(f.read(), "keep")
+
+                sym_dir = os.path.join(tmp, "sym_dir")
+                os.symlink(outside, sym_dir)
+                for bad in (
+                    os.path.join(sym_dir, "res.json"),
+                    os.path.join(sym_dir, "sub", "res.json"),
+                ):
+                    with self.assertRaises(ValueError):
+                        bench_sweep.write_result_atomic(bad, "{}\n")
+                self.assertFalse(os.path.exists(os.path.join(outside, "res.json")))
+                self.assertFalse(os.path.exists(os.path.join(outside, "sub")))
+
+                if hasattr(os, "mkfifo"):
+                    fifo = os.path.join(tmp, "res.fifo")
+                    os.mkfifo(fifo)
+                    with self.assertRaises(ValueError):
+                        bench_sweep.write_result_atomic(fifo, "{}\n")
+
+
 if __name__ == "__main__":
     unittest.main()
