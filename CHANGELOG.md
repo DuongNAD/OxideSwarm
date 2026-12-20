@@ -38,6 +38,7 @@ A zero-wire-change security-hardening, dependency-advisory, fuzzing, and cross-p
 - Fuzzing (`E4` / `MA4`): added all six remaining network-facing libFuzzer targets (`discovery_rendezvous`, `agent_mesh_envelope`, `update_manifest_and_sums`, `peer_frames_and_extensions`, `pair_exchange`, `dashboard_json`; 107 seeds, 129 regressions, 25,446,349 combined 30-min `nightly-2026-11-10` ASan executions, 0 crashes), closing both original `fuzz/README.md` open targets (`pair.rs` SPAKE2 and `v3_server_confirm_first_record` `ENROLL`) and wiring all 13 targets into the CI `fuzz` matrix.
 
 ### Changed
+- `submit --script-file` and `--stdin-file` help, [reference](docs/reference.md) and the two-machine guide (`crates/cli/src/cli_app.rs`, `FLD-2`, docs only): say that `--script-file` is the way to run a multi-line script without quoting it in PowerShell 5.1 or `cmd.exe`.
 - Documentation, guides & troubleshooting (`#728`): added `docs/guides/troubleshooting.md`, `docs/guides/coding-agent-test-on-windows-from-mac.md`, and fillable `docs/study/2026-11-adopt-1/measurement-sheet.md`; refreshed `README.md`, `docs/guides/{two-machine-cluster,offload-cargo-test,gpu-workloads,mcp-client-setup,cut-a-release}.md`, and `packaging/usb/README.md` from live `v0.4.10` macOS/Windows runs; and synced `docs/BACKLOG.md`.
 - Documentation & release runbook (`#718`): synced `docs/BACKLOG.md`, `ADOPT-1` study kit materials, and `docs/guides/cut-a-release.md` onto `v0.4.10` signing and release procedures.
 
