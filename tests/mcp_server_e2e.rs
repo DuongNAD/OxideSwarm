@@ -489,7 +489,10 @@ async fn test_mcp_server_full_lifecycle_and_stdout_hygiene() {
     );
     let doctor_resp = mcp.read_json_response();
     assert_eq!(doctor_resp["id"], 9);
-    assert_eq!(doctor_resp["result"]["isError"], false);
+    assert_eq!(
+        doctor_resp["result"]["isError"], false,
+        "MCP doctor returned isError=true: {doctor_resp}"
+    );
     let doctor_text = doctor_resp["result"]["content"][0]["text"]
         .as_str()
         .unwrap();

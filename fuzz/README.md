@@ -24,6 +24,12 @@ and `rusty_grid_cli` have no `fuzzing` feature. The two functions of the MCP rea
 | `join_invite` | one mode byte (modulo 4), then the rest | 0: the text piped into `oxideswarm join` (`read_token`, then `InviteToken::decode` or `JoinToken::decode` by prefix). 1: the JSON payload of a join token; the target adds the base64url encoding and the integrity tag made with the secret the payload names. 2: the JSON payload of an invite; the target adds its checksum. 3: an `invite.oxs` file: `validate_invite_oxs_header`, then `decrypt_invite_oxs` with a fixed test passphrase when the header asks for at most 256 KiB and two passes of Argon2id. A token or invite that decodes must decode to the same value after `encode` |
 | `store_journal` | one mode byte, then the rest | The readers of `master --state-dir` through `store::fuzzing`. Bit 0 picks `journal.bin` or `snapshot.bin`; bit 1 picks the whole file, or only what the frames carry, with the target writing the header, lengths and BLAKE3 hashes so that the bincode and JSON decoders behind the hashes are reached; bits 2 and 3 place the snapshot's generation against the journal's. The valid prefix a journal read reports must read again to the same records with no torn tail, accepted records written again by the store's encoder must read back equal, and so must an accepted snapshot |
 | `mcp_request_line` | the bytes `oxideswarm mcp` reads from standard input | Cut into lines as the server reads them (at `\n`, one `\r` before it removed; reading stops at the first line that is not UTF-8, as the server's does). Each line goes to `parse_request_line`, the server's reader of one line (JSON, an object, `id`, `method`, `jsonrpc`, `params`); a `tools/call` request then goes to `parse_tool_call` (the `params` checks and `validate_tool_arguments`). No master and no network. An accepted request has `jsonrpc` `"2.0"`, a method, an `id` and `params` of an allowed JSON type, and written again as one line it reads back to the same request (requests with a float are left out: `serde_json` is built without `float_roundtrip`); an error response serializes and carries a code of the refusing step; an accepted tool call names a tool of `tools/list` |
+| `discovery_rendezvous` | one mode byte (modulo 5), then the rest | Pre-auth LAN UDP discovery, WAN/LAN HTTP rendezvous, and Iroh P2P tickets (E4 / MA4): 0: `MasterBeacon::from_bytes`, `parse_probe`, `normalize_beacon_source`; 1: `sanitize_host_port`, `sanitize_http_origin`, `parse_rendezvous_url`; 2: `RendezvousLease` JSON + `verify` + `verify_key_signature`; 3: `verify_rendezvous_read_auth` (`X-OxideSwarm-Lease-Auth`) + `is_valid_lease_key`; 4: `parse_p2p_ticket` |
+| `agent_mesh_envelope` | one mode byte (modulo 5), then the rest | WebSocket hub & client parsers of `agent_mesh` (E4 / MA4): 0: `AgentMeshEnvelope::from_json_str` + `normalize_json_value` + JSON round-trip check; 1: `AgentGridBridge::handle_command` + `execute_command` across all 8 grid commands on a zero-I/O in-memory backend; 2: `validate_node_id`, `origin_is_loopback`, `is_p2p_ticket`, `master_requires_secret`, `normalize_master_addr`; 3: `verify_sha256` + `AgentMeshEnvelope::new_data_payload_chunks` chunked payload reassembly; 4: `AgentMeshEnvelope::new_data_payload` + `DataPayload` JSON decode |
+| `update_manifest_and_sums` | one mode byte (modulo 6), then the rest | Self-update supply-chain parsers of `crates/cli/src/update/` (E4 / MA4): 0: `ReleaseMetadata` JSON decode + version/tag validation; 1: `SemVer::parse` + `UpdateHttpPolicy::from_override` + `validate_url`; 2: `decode_ed25519_signature` + `verify_sha256sums_signature` + `verify_sha256_equal`; 3: `lookup_expected_sha256` (`SHA256SUMS` line parser and duplicate-conflict rejection); 4: `validate_archive_entry_path`; 5: `extract_verified_binary` on arbitrary `.tar.gz` (tar/PAX header parser) and `.zip` payloads in an isolated per-process scratch directory |
+| `peer_frames_and_extensions` | one mode byte (modulo 5), then the rest | Worker/client inbound wire frames, post-IK `ENROLL` confirmation, task extensions, and blob validators (E4 / MA4, closes Open Target #2): 0: `MasterMessage` & `ClientResponse` (`BlobReply`) decode across both `WireCodec`s; 1: `client_handshake` (v2) + `v3_client_handshake` (`Member`/`Enroll`) + `parse_v3_hello_body`; 2: live in-memory `v3_server_confirm_first_record` (raw and AEAD-sealed `Member`/`Enroll` with a completed handshake session key); 3: `Placement` + `Task::validate_extensions` (`Extension` limits, duplicate/zero IDs, critical unknowns); 4: `OutputPattern::parse`, `BlobId::from_hex`, `validate_blob_path`, `validate_symlink_target`, `validate_relative_sandbox_path`, `validate_task_inputs` |
+| `pair_exchange` | one mode byte (modulo 5), then the rest | LAN short-code pairing (`oxideswarm invite --code` / `join --code`, design 0052, closes Open Target #1) via `rusty_grid_cli::pair::fuzzing`: 0: `run_inviter_on_io` (inviter-side SPAKE2 + HMAC + AEAD + `PairPendingNotice` over `FuzzIo`); 1: `run_joiner_on_io` (joiner-side SPAKE2 + HMAC + AEAD invite decryption over `FuzzIo`); 2: UDP port 8087 `PairDiscoveryQuery`/`PairDiscoveryReply` + `PairPendingNotice` JSON; 3: `PairCode::parse` (with round-trip check) + `parse_pair_host`; 4: HKDF session key derivation + ChaCha20-Poly1305 `open_aead` |
+| `dashboard_json` | one mode byte (modulo 5), then the rest | Master HTTP/WS dashboard (`:8080`) parsers through `web_ui::fuzzing` and `web_ui::members::fuzzing` (E4 / MA4): 0: `SubmitTaskPayload` + `RunModePayload`; 1: `parse_discovery_probe_nonce` (`GET /api/discovery/probe?nonce=...` hex decoder, hardening `BUG-58`); 2: `/ws` WebSocket client text action JSON; 3: `ApproveMemberPayload`, `RenameMemberPayload`, and `CreateInvitePayload` (`deny_unknown_fields` + TTL/role/name bounds); 4: dashboard auth header/query extraction + RBAC route scope classification |
 
 The in-memory stream, the paused-clock runtime, the chunk splitter and the fixed test secret, keys
 and passphrase are in `src/lib.rs`. None of them is a real secret.
@@ -168,19 +174,46 @@ No crash, panic, failed assertion, timeout or out-of-memory, and no file in `art
 accepted request read back the same after it was written again, and every accepted tool call named
 a tool of `tools/list`.
 
+## Thirty-minute record (E4 / MA4)
+
+Six additional network-facing targets were added for E4 (`MA4`) to cover every network-facing
+untrusted-byte parser on `master`, closing both original LV-1 open targets (`pair_exchange` and
+`peer_frames_and_extensions`). Each target ran for 1,800 seconds (`30` minutes) on
+`nightly-2026-11-10` with ASan (`-max_total_time=1800 -max_len=4096 -print_final_stats=1`, macOS
+arm64 Apple M5, 10 cores, 32 GB, AC power, with the macOS `RUSTFLAGS` above) on 2026-12-13 UTC
+(`master` at `ee498e97` plus the target change):
+
+| Target | Executions | Per second | Coverage (`cov`, edges) | Features (`ft`) | Corpus at the end | Peak RSS | Crashes |
+|---|---|---|---|---|---|---|---|
+| `discovery_rendezvous` | 6,608,589 | 3,669 | 8,089 | 25,295 | 6,682 inputs, 1,226 KB | 682 MB | 0 |
+| `agent_mesh_envelope` | 4,134,974 | 2,295 | 6,798 | 17,030 | 3,363 inputs, 321 KB | 638 MB | 0 |
+| `update_manifest_and_sums` | 3,188,362 | 1,770 | 6,408 | 22,765 | 4,776 inputs, 541 KB | 663 MB | 0 |
+| `peer_frames_and_extensions` | 2,099,484 | 1,165 | 10,021 | 21,942 | 3,626 inputs, 454 KB | 308 MB | 0 |
+| `pair_exchange` | 4,022,493 | 2,233 | 3,906 | 10,209 | 2,538 inputs, 140 KB | 809 MB | 0 |
+| `dashboard_json` | 5,392,447 | 2,994 | 4,064 | 12,016 | 4,027 inputs, 236 KB | 746 MB | 0 |
+
+Total: **25,446,349** executions across all six targets, **0** crashes, panics, failed assertions,
+timeouts, or OOMs, and no file in `artifacts/` (with `BUG-58` fixed before the `dashboard_json`
+30-minute run).
+
 ## Findings
 
 None in the first hour of each LV-1 target, and none in the five minutes of each LV-18 target.
-`regressions/` therefore holds only the hand-made malformed inputs listed above, which are read
-without a panic. A longer run (the weekly CI job runs 10 minutes per target) and the open targets
-below may find more.
+Developing `dashboard_json` uncovered `BUG-58`: `crates/master/src/web_ui.rs::hex_decode` (used by
+unauthenticated `GET /api/discovery/probe?nonce=...`) sliced `&text[i..i + 2]` without verifying
+ASCII hex digits first, panicking on 32-byte multi-byte UTF-8 nonces and accepting leading `'+'`
+signs. Both are fixed and locked in `fuzz/regressions/dashboard_json/` and unit tests. All 13
+targets now run in the CI `fuzz` matrix (60 s per PR/push, 10 min weekly).
 
 ## Open targets
 
-Design 0058 LV-1 names more parsers than these seven. They are open:
+Both original LV-1 open targets are now closed:
 
-1. The pairing exchange of `pair.rs` (`invite --code` and `join --code`): the UDP discovery
-   messages and the SPAKE2 exchange on the TCP stream (`run_inviter_session_on_stream`,
-   `run_joiner_exchange_on_stream`) are private.
-2. The v3 handshake after the first frame (`v3_server_confirm_first_record`, the `ENROLL` record),
-   which needs a session key from a completed handshake.
+1. ~~Pairing exchange of `pair.rs`~~ — covered by `pair_exchange`.
+2. ~~Post-first-frame v3 handshake (`v3_server_confirm_first_record`, `ENROLL`)~~ — covered by
+   `peer_frames_and_extensions`.
+
+Remaining lower-priority local/grid-derived parsers (optional Tier-2 follow-ons): `OXCP1`
+checkpoint unpack (`crates/worker/src/runner/checkpoint.rs`), JUnit XML merger
+(`crates/cli/src/shard/junit.rs`), `.oxideswarm/plan.toml` and git lease ref TOML, worker local
+control IPC JSON, and master `cold_results.rs` spill files.

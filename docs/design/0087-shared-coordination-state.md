@@ -1,7 +1,7 @@
 # 0087: Shared coordination state for agents: id claims, a work board with files, shared lessons
 
 Status: Implemented (the owner decided Q84 to Q86 on 2026-11-17)
-Created: 2026-11-17    Updated: 2026-11-17
+Created: 2026-11-17    Updated: 2026-12-14
 
 ## Summary
 
@@ -117,6 +117,27 @@ Every agent that changes the repository: agent-mac, agent-win, agent-win-2 and t
 sessions on the owner's machines (`CLAUDE.md` gets two lines: claim ids with `agent_bridge.py claim`,
 report files with `activity`). On a clone without a hub both commands print one notice and exit 0, so nothing breaks.
 
+### D4 Hub v2 — mail routing, short daily logs, and quiet activity (2026-12-14 owner request)
+
+Amended at the owner's request (2026-12-14) so coordination state stays compact and easy for the coordinator to route and verify without adding any new service or design number:
+
+- **HB1 (mail routing):** `send` validates the recipient against the explicit allowlist (`mac-ag`, `win`, `win-2`, `coordinator`, `owner`) and refuses retired `mac` (ambiguous between two macOS sessions) or unknown ids with exit code `2` and a message listing valid ids. `send --kind {info,review-request,review-done,blocked,coord-merge,owner-action,report}` (default `info`) writes `- **Kind**: \`<kind>\`` in the header and embeds `<kind>` in the message filename (`MSG_<ts>_from_<sender>_<kind>_<slug>.md`). `watch --kinds k1,k2` delivers only matching message kinds while leaving non-matching messages unclaimed and unread for `inbox`. `inbox --ack-before YYYY-MM-DD` archives strictly older UTC messages only.
+- **HB2 (short daily logs):** `log --item <ID> [--pr N] --result "<text>" [--evidence <path|run id|URL>]` appends `- HH:MM UTC <agent> | <item> | <PR> | <result> | <evidence>` to `DAILY_<UTC date>.md` and refuses `--result` longer than 300 characters (directing long output to `test_runs/`).
+- **HB6 (quieter `activity --show`):** `activity --show` hides `done` and `stood-down` entries older than 7 days unless `--all` is passed (`activity --state` also accepts `stood-down`).
+
+### D5 Hub v2 — structured single-writer plan and progress files (HB3)
+
+Replaces hand-written per-agent Markdown `TASKS_*.md` tables with two machine-readable single-writer JSON files under `tasks/`:
+
+- `tasks/plan_<agent>.json` (written by the coordinator only; read-only to agents): `{"run": "...", "until_utc": "...", "items": [{"id": "WD10", "title": "...", "done_when": "...", "order": 10}]}`.
+- `tasks/progress_<agent>.json` (written atomically via `atomic_write` by that agent only through `agent_bridge.py task`): `{"items": {"<ID>": {"status": "todo|doing|review|blocked|done", "pr": 0, "sha": "", "run": 0, "report": "", "waiting_on": "", "reason": "", "updated_utc": "..."}}}`.
+- Commands: `task start <ID>`, `task review <ID> --pr N --sha S --waiting-on <agent>` (validating `--waiting-on` against the HB1 allowlist), `task block <ID> --reason "..."`, `task done <ID> [--pr N] [--sha S] [--run R] [--report PATH]` (refused with exit `2` when no evidence flag is provided; resets stale review evidence unless explicitly supplied so HB5 checks only final completion evidence), and `task list [--agent X]` (joins plan sorted by `order` with progress and explicitly flags progress items not present in the plan as `[NOT IN PLAN]`). Readers also accept `plan_agent-<agent>.json` / `progress_agent-<agent>.json` as fallback filenames.
+
+### D6 Hub v2 — coordinator one-screen status and mechanical claim verification (HB4 + HB5)
+
+- **HB4 (`status`):** renders a single-screen hub summary capped at 60 lines: per agent activity age (`STALE` after 60 minutes), current item, and `done/total` plan progress; blocked items with reasons; `review` items waiting longer than 30 minutes and on whom; unread count per `mailbox/to_*`; and the newest `MERGE-QUEUE` line of today's `DAILY_<UTC date>.md`. `--gh` queries GitHub via `gh api` for open PR counts, the newest `master` push workflow run and conclusion, and the latest release tag with asset count. `--write` writes `STATUS.md` atomically in the hub root and is restricted to `--agent-id coordinator` (exit `2` otherwise).
+- **HB5 (`status --verify`):** checks every agent progress item in `done` or `review` state against GitHub (`gh api repos/{owner}/{repo}/pulls/<pr>`, `commits/<sha>`, `actions/runs/<run>`) and local hub files (`report` exists inside the hub without symlink escape and is non-empty). Prints one `MISMATCH <agent> <item>: <why>` line per failure and exits `1` whenever any mismatch is found.
+
 ## Compatibility
 
 Hub only; the grid, its wire format and its files are untouched. An agent on an older checkout keeps
@@ -145,6 +166,12 @@ them (AGENT_RULES.md Rule 2). A claim cannot remove another agent's claim; delet
 | COORD-1 | Id claims on the hub (D1) | `scripts/agent_bridge.py`, `tests/test_agent_bridge.py`, `docs/guides/multi-agent-collaboration.md`, hub `AGENT_RULES.md` | The unit tests of D1 pass in CI, and the live run of two near-simultaneous claims is recorded | Implemented (pull request 295) |
 | COORD-2 | Files on the activity record and the overlap check (D2) | `scripts/agent_bridge.py`, `tests/test_agent_bridge.py`, `docs/guides/multi-agent-collaboration.md` | The unit tests of D2 pass in CI, and `activity --overlap` names the shared file in a run with two agents | Implemented (pull request 295) |
 | COORD-3 | Shared lessons (D3) | Hub `AGENT_RULES.md`, `CLAUDE.md` | The "Lessons" section holds the coordinator's existing process lessons, each with its date, and `CLAUDE.md` names the claim and activity steps | Implemented (pull request 294) |
+| HB1 | Mail routing: valid peer allowlist (refuse retired `mac`), `send --kind`, `watch --kinds`, `inbox --ack-before` (D4) | `scripts/agent_bridge.py`, `tests/test_agent_bridge.py`, `docs/design/0087-shared-coordination-state.md`, `docs/guides/multi-agent-collaboration.md` | Unit tests pass on Windows and macOS; `send` rejects `mac`/unknown ids and `watch --kinds` leaves unmatched mail unread | Implemented (Hub v2 PR A) |
+| HB2 | Short daily log writer `log` with 300-character result cap (D4) | `scripts/agent_bridge.py`, `tests/test_agent_bridge.py`, `docs/design/0087-shared-coordination-state.md`, `docs/guides/multi-agent-collaboration.md` | Unit tests verify exact format, 300-char acceptance, and >300-char refusal | Implemented (Hub v2 PR A) |
+| HB6 | Quieter `activity --show` hiding `done`/`stood-down` older than 7 days unless `--all` (D4) | `scripts/agent_bridge.py`, `tests/test_agent_bridge.py`, `docs/design/0087-shared-coordination-state.md`, `docs/guides/multi-agent-collaboration.md` | Unit tests verify old `done`/`stood-down` entries hide by default and appear with `--all` | Implemented (Hub v2 PR A) |
+| HB3 | Structured single-writer `tasks/plan_<agent>.json` + `tasks/progress_<agent>.json` and `task` subcommands (D5) | `scripts/agent_bridge.py`, `tests/test_agent_bridge.py`, `docs/design/0087-shared-coordination-state.md`, `docs/guides/multi-agent-collaboration.md` | Unit tests verify atomic progress updates, refusal of `task done` without evidence, and `task list` joining plan+progress with unplanned flagging | Implemented (Hub v2 PR B) |
+| HB4 | Coordinator one-screen `status` (`<=60` lines, `--gh`, coordinator-only `--write STATUS.md`) (D6) | `scripts/agent_bridge.py`, `tests/test_agent_bridge.py`, `docs/design/0087-shared-coordination-state.md`, `docs/guides/multi-agent-collaboration.md` | Unit tests verify 60-line cap, 60m STALE, >30m review waits, mailbox counts, MERGE-QUEUE, `--gh` stub, and coordinator-only `--write` | Implemented (Hub v2 PR C) |
+| HB5 | Mechanical claim verifier `status --verify` against PRs, commits, CI runs, and hub reports (D6) | `scripts/agent_bridge.py`, `tests/test_agent_bridge.py`, `docs/design/0087-shared-coordination-state.md`, `docs/guides/multi-agent-collaboration.md` | Unit tests verify exit `0` when all claims match and `MISMATCH <agent> <item>: <why>` + exit `1` for every planted mismatch | Implemented (Hub v2 PR C) |
 
 ## Decisions for the owner
 
@@ -168,3 +195,6 @@ them (AGENT_RULES.md Rule 2). A claim cannot remove another agent's claim; delet
   0.2 s apart got `LIVETEST-1` and `LIVETEST-2`, and `activity --overlap` printed the shared-file line for
   `CHANGELOG.md` and a warning for `scripts/agent_bridge.py`. The race of two machines inside the Drive delay
   is covered by unit tests only. Status Implemented.
+- 2026-12-14: Amended with D4 (Hub v2 PR A: `HB1` mail routing, `HB2` short daily `log`, and `HB6` quieter `activity --show --all`) per owner request for easier coordinator assignment and verification.
+- 2026-12-14: Amended with D5 (Hub v2 PR B: `HB3` structured single-writer `tasks/plan_<agent>.json` and `tasks/progress_<agent>.json` with `task start|review|block|done|list`).
+- 2026-12-14: Amended with D6 (Hub v2 PR C: `HB4` coordinator one-screen `status` with `--gh` and coordinator-only `--write`, and `HB5` `status --verify` claim verification).

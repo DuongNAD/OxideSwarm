@@ -8,8 +8,24 @@ use rusty_grid_core::task::{Task, TaskId, TaskResult};
 use crate::cold_results::ColdResultSummary;
 
 use super::{
-    QueueStats, RetryAttempt, TaskEntry, TaskInfo, TaskQueue, TaskState, TaskStatusDetail,
+    QueueStats, RetryAttempt, TaskEntry, TaskInfo, TaskQueue, TaskResultOrStatus, TaskState,
+    TaskStatusDetail,
 };
+
+fn entry_status_detail(entry: &TaskEntry) -> TaskStatusDetail {
+    let (result_exit_code, result_error) = if let Some(ref res) = entry.result {
+        (Some(res.exit_code), res.error.clone())
+    } else if let Some(ref cold) = entry.cold_result {
+        (Some(cold.exit_code), cold.error.clone())
+    } else {
+        (None, None)
+    };
+    TaskStatusDetail {
+        info: entry.to_info(),
+        result_exit_code,
+        result_error,
+    }
+}
 
 impl TaskQueue {
     // --- Queries ---
@@ -24,19 +40,46 @@ impl TaskQueue {
     /// spilled cold result files from disk.
     pub async fn get_status_detail(&self, task_id: &TaskId) -> Option<TaskStatusDetail> {
         let inner = self.inner.read().await;
-        let entry = inner.tasks.get(task_id)?;
-        let (result_exit_code, result_error) = if let Some(ref res) = entry.result {
-            (Some(res.exit_code), res.error.clone())
-        } else if let Some(ref cold) = entry.cold_result {
-            (Some(cold.exit_code), cold.error.clone())
-        } else {
-            (None, None)
+        inner.tasks.get(task_id).map(entry_status_detail)
+    }
+
+    /// Atomically snapshots either a finished task's [`TaskResult`] (reading spilled cold storage
+    /// if needed) or its current [`TaskStatusDetail`] under a single queue read lock (`TEST-128`).
+    ///
+    /// Closing the two-lock gap between `get_task` and `get_status_detail` ensures a task that
+    /// completes concurrently with a `GetTaskResult` poll never produces a terminal
+    /// `TaskStatusInfo` without its `TaskResult`.
+    pub async fn get_result_or_status(&self, task_id: &TaskId) -> Option<TaskResultOrStatus> {
+        let (cold_lookup, fallback_detail) = {
+            let inner = self.inner.read().await;
+            let entry = inner.tasks.get(task_id)?;
+            if entry.state.is_terminal() {
+                if let Some(ref res) = entry.result {
+                    return Some(TaskResultOrStatus::Completed(Box::new(res.clone())));
+                }
+                if entry.cold_result.is_some() {
+                    (inner.cold_results.clone(), Some(entry_status_detail(entry)))
+                } else {
+                    return Some(TaskResultOrStatus::Status(entry_status_detail(entry)));
+                }
+            } else {
+                return Some(TaskResultOrStatus::Status(entry_status_detail(entry)));
+            }
         };
-        Some(TaskStatusDetail {
-            info: entry.to_info(),
-            result_exit_code,
-            result_error,
-        })
+        if let Some(cold_lookup) = cold_lookup {
+            let tid = *task_id;
+            match tokio::task::spawn_blocking(move || cold_lookup.get(&tid)).await {
+                Ok(Ok(Some(res))) => return Some(TaskResultOrStatus::Completed(Box::new(res))),
+                Ok(Ok(None)) => {}
+                Ok(Err(err)) => {
+                    tracing::warn!(task_id = %task_id.0, error = %err, "Failed to read cold task result");
+                }
+                Err(err) => {
+                    tracing::warn!(task_id = %task_id.0, error = %err, "Cold result reader task panicked");
+                }
+            }
+        }
+        fallback_detail.map(TaskResultOrStatus::Status)
     }
 
     /// Retrieves full task specification.

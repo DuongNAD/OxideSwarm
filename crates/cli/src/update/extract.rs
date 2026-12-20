@@ -90,18 +90,53 @@ pub async fn smoke_check_binary(
     staged_exe: &Path,
     expected_version: &str,
 ) -> Result<String, UpdateError> {
-    let child = tokio::process::Command::new(staged_exe)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| {
-            UpdateError::Verify(format!(
-                "failed to execute staged binary '{}' for --version check: {e}",
-                staged_exe.display()
-            ))
-        })?;
+    smoke_check_binary_with_spawner(
+        staged_exe,
+        expected_version,
+        || {
+            let mut cmd = tokio::process::Command::new(staged_exe);
+            cmd.arg("--version")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            rusty_grid_core::process_spawn::spawn_tokio(&mut cmd)
+        },
+        tokio::time::sleep,
+    )
+    .await
+}
+
+async fn smoke_check_binary_with_spawner<F, S, Fut>(
+    staged_exe: &Path,
+    expected_version: &str,
+    mut spawn_fn: F,
+    mut sleep_fn: S,
+) -> Result<String, UpdateError>
+where
+    F: FnMut() -> std::io::Result<tokio::process::Child>,
+    S: FnMut(Duration) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let mut attempt = 0u32;
+    let child = loop {
+        match spawn_fn() {
+            Ok(child) => break child,
+            Err(e)
+                if crate::etxtbsy_retry::is_etxtbsy(&e)
+                    && attempt < crate::etxtbsy_retry::ETXTBSY_MAX_RETRIES =>
+            {
+                sleep_fn(crate::etxtbsy_retry::etxtbsy_backoff(attempt)).await;
+                attempt += 1;
+            }
+            Err(e) => {
+                return Err(UpdateError::Verify(format!(
+                    "failed to execute staged binary '{}' for --version check: {e}",
+                    staged_exe.display()
+                )));
+            }
+        }
+    };
 
     let out = tokio::time::timeout(SMOKE_CHECK_TIMEOUT, child.wait_with_output())
         .await
@@ -574,11 +609,14 @@ fn verify_tar_checksum(header: &[u8; 512]) -> Result<(), UpdateError> {
 
 fn parse_tar_size(field: &[u8]) -> Result<u64, UpdateError> {
     if !field.is_empty() && (field[0] & 0x80) != 0 {
-        // Base-256 big-endian tar extension
+        // Base-256 big-endian tar extension (bit 6 is the GNU sign bit; negative sizes are refused).
+        if (field[0] & 0x40) != 0 {
+            return Err(UpdateError::Verify("negative tar base-256 size".into()));
+        }
         let mut val = u64::from(field[0] & 0x7f);
         for &b in &field[1..] {
             val = val
-                .checked_shl(8)
+                .checked_mul(256)
                 .ok_or_else(|| UpdateError::Verify("tar base-256 size overflow".into()))?
                 | u64::from(b);
         }
@@ -709,6 +747,45 @@ mod tests {
             extract_verified_binary(&bad_tar, "bad.tar.gz", &out_dir, "oxideswarm").unwrap_err();
         assert_eq!(
             err.exit_code(),
+            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+        );
+    }
+
+    #[test]
+    fn parse_tar_size_rejects_base256_overflow_and_negative_bug55() {
+        // Valid base-256 sizes (256 bytes and exact u64::MAX) still decode accurately.
+        let b256 = [0x80u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x00];
+        assert_eq!(parse_tar_size(&b256).unwrap(), 256);
+        let max_u64 = [
+            0x80u8, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        ];
+        assert_eq!(parse_tar_size(&max_u64).unwrap(), u64::MAX);
+
+        // 2^64 + 16 previously wrapped silently to Ok(16) because u64::checked_shl(8)
+        // only validates the shift count (< 64) and discards overflowing high bits.
+        let wrap_to_16 = [0x80u8, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 16];
+        let err = parse_tar_size(&wrap_to_16).unwrap_err();
+        assert_eq!(
+            err.exit_code(),
+            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+        );
+
+        // Exact 2^64 must also fail closed.
+        let exact_overflow = [0x80u8, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(
+            parse_tar_size(&exact_overflow).unwrap_err().exit_code(),
+            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+        );
+
+        // Negative GNU base-256 size (sign bit 0x40 set, e.g. -1) must fail closed.
+        let negative_12 = [0xffu8; 12];
+        assert_eq!(
+            parse_tar_size(&negative_12).unwrap_err().exit_code(),
+            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+        );
+        let negative_short = [0xffu8; 4];
+        assert_eq!(
+            parse_tar_size(&negative_short).unwrap_err().exit_code(),
             crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
         );
     }
@@ -953,5 +1030,113 @@ mod tests {
             smoke_check_binary(&dir.path().join("missing"), "0.4.9").await,
             Err(UpdateError::Verify(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn smoke_check_binary_retries_transient_etxtbsy_test120() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_path = dir.path().join("staged-oxideswarm");
+        let mut attempts = 0u32;
+        let mut sleeps = Vec::new();
+
+        let out = smoke_check_binary_with_spawner(
+            &fake_path,
+            "0.4.9",
+            || {
+                attempts += 1;
+                if attempts <= 2 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::ExecutableFileBusy,
+                        "Text file busy (os error 26)",
+                    ));
+                }
+                let mut cmd = if cfg!(windows) {
+                    let mut c = tokio::process::Command::new("cmd");
+                    c.args(["/C", "echo oxideswarm 0.4.9"]);
+                    c
+                } else {
+                    let mut c = tokio::process::Command::new("/bin/echo");
+                    c.arg("oxideswarm 0.4.9");
+                    c
+                };
+                cmd.stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .kill_on_drop(true);
+                rusty_grid_core::process_spawn::spawn_tokio(&mut cmd)
+            },
+            |d| {
+                sleeps.push(d);
+                std::future::ready(())
+            },
+        )
+        .await
+        .expect("transient ETXTBSY must retry and succeed");
+        assert!(out.contains("0.4.9"), "got: {out}");
+        assert_eq!(attempts, 3);
+        assert_eq!(
+            sleeps,
+            vec![Duration::from_millis(10), Duration::from_millis(20)]
+        );
+
+        // Non-ETXTBSY spawn error must fail immediately without sleeping/retrying.
+        let mut non_busy_attempts = 0u32;
+        let mut non_busy_sleeps = Vec::new();
+        let err = smoke_check_binary_with_spawner(
+            &fake_path,
+            "0.4.9",
+            || {
+                non_busy_attempts += 1;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "permission denied",
+                ))
+            },
+            |d| {
+                non_busy_sleeps.push(d);
+                std::future::ready(())
+            },
+        )
+        .await
+        .expect_err("PermissionDenied must not retry");
+        assert!(matches!(err, UpdateError::Verify(_)));
+        assert_eq!(non_busy_attempts, 1);
+        assert!(non_busy_sleeps.is_empty());
+
+        // Persistent ETXTBSY must exhaust ETXTBSY_MAX_RETRIES (6 total attempts) and fail closed.
+        let mut exhaust_attempts = 0u32;
+        let mut exhaust_sleeps = Vec::new();
+        let err = smoke_check_binary_with_spawner(
+            &fake_path,
+            "0.4.9",
+            || {
+                exhaust_attempts += 1;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::ExecutableFileBusy,
+                    "Text file busy (os error 26)",
+                ))
+            },
+            |d| {
+                exhaust_sleeps.push(d);
+                std::future::ready(())
+            },
+        )
+        .await
+        .expect_err("persistent ETXTBSY must fail closed after max retries");
+        assert!(matches!(err, UpdateError::Verify(ref m) if m.contains("Text file busy")));
+        assert_eq!(
+            exhaust_attempts,
+            crate::etxtbsy_retry::ETXTBSY_MAX_RETRIES + 1
+        );
+        assert_eq!(
+            exhaust_sleeps,
+            vec![
+                Duration::from_millis(10),
+                Duration::from_millis(20),
+                Duration::from_millis(40),
+                Duration::from_millis(80),
+                Duration::from_millis(160),
+            ]
+        );
     }
 }
