@@ -1212,6 +1212,48 @@ class Bug154HardeningTests(unittest.TestCase):
                     os.mkfifo(sidecar)
                     self.assertEqual(driver._load_orphans(rec), {})
 
+    def test_require_isolation_off_none_empty_omits_submit_flag(self) -> None:
+        unit = {
+            "id": "u001",
+            "command": "python",
+            "args": ["standin_workload.py"],
+            "inputs": [],
+            "outputs": ["out/smoke/**"],
+            "env": {},
+            "verify": 1,
+            "verify_file": "out/smoke/verify_checksums.txt",
+            "verify_any_system": False,
+            "require_isolation": "fs",
+            "require_tags": [],
+            "os": "windows",
+            "arch": "x86_64",
+            "timeout_secs": 120,
+        }
+        # Default from manifest preserves --require-isolation fs
+        cmd_default = driver.build_submit_command("oxideswarm", unit)
+        self.assertIn("--require-isolation", cmd_default)
+        self.assertEqual(cmd_default[cmd_default.index("--require-isolation") + 1], "fs")
+
+        # Clearing overrides (`off`, `none`, `""`, case/whitespace variants) omit the flag
+        for override in ("off", "OFF", " none ", "", "   "):
+            cmd = driver.build_submit_command(
+                "oxideswarm", unit, require_isolation_override=override
+            )
+            self.assertNotIn("--require-isolation", cmd, f"override={override!r}")
+
+        # `fs` / `fs+net` overrides are preserved and normalized
+        cmd_fsnet = driver.build_submit_command(
+            "oxideswarm", unit, require_isolation_override=" FS+NET "
+        )
+        self.assertIn("--require-isolation", cmd_fsnet)
+        self.assertEqual(cmd_fsnet[cmd_fsnet.index("--require-isolation") + 1], "fs+net")
+
+        # Manifest-level `off`/`none` also omits the flag instead of failing submit CLI
+        unit_off = dict(unit, require_isolation="off")
+        self.assertNotIn("--require-isolation", driver.build_submit_command("oxideswarm", unit_off))
+        unit_none = dict(unit, require_isolation="none")
+        self.assertNotIn("--require-isolation", driver.build_submit_command("oxideswarm", unit_none))
+
 
 if __name__ == "__main__":
     unittest.main()
