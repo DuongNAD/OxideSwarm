@@ -982,14 +982,14 @@ pub struct SubmitArgs {
     #[arg(
         long,
         value_name = "PATH",
-        help = "Command tasks: send this local file as the program's standard input (at most 32 MiB)"
+        help = "Command tasks: send this local file as the program's standard input (at most 32 MiB); to run a multi-line script, see --script-file"
     )]
     pub stdin_file: Option<PathBuf>,
 
     #[arg(
         long,
         value_name = "PATH",
-        help = "Shell tasks: send this local file as the script (at most 32 MiB), instead of --command or words after --"
+        help = "Shell tasks: send this local file as the script (at most 32 MiB), instead of --command or words after --; use it for multi-line scripts so you do not have to quote them in PowerShell or cmd.exe"
     )]
     pub script_file: Option<PathBuf>,
 
