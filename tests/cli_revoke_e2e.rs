@@ -5,7 +5,8 @@
 //! `client` roles. After `oxideswarm members revoke <revoked>`:
 //! 1. every connection of the revoked member ends at once: its worker session (TCP, or the two
 //!    QUIC lanes), a `submit --wait` that is still waiting, a client connection that holds a
-//!    `GetTaskResult` answer, a `BlobConnection`, and P2P `STREAM_CLIENT` connections;
+//!    `GetTaskResult` answer, a `BlobConnection`, an `oxideswarm mcp` server's pooled and blocking
+//!    client lanes, and P2P `STREAM_CLIENT` connections;
 //! 2. the task that ran on the revoked member's worker is requeued at once and runs on the kept
 //!    member's worker, although the master holds disconnected workers' tasks for 3,600 s;
 //! 3. the revoked member's next OXS-AUTH v3 handshake is refused;
@@ -14,8 +15,10 @@
 //! Every wait is a condition with a 30 s bound; no test sleeps for a fixed time.
 
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Output, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use rusty_grid_cli::blobs::BlobConnection;
@@ -958,6 +961,274 @@ fn revoke_cancels_revoked_members_own_task_on_its_own_worker_instead_of_requeuin
         }),
         "kept worker was not free to run kept's task (status={:?}):\n{}",
         task_status(&rt, &mut kept_conn, kept_id),
+        cluster.logs()
+    );
+}
+
+/// Live `oxideswarm mcp` stdio child process for end-to-end MCP revocation verification (`R3` / `E4`).
+struct McpClient {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    rx: mpsc::Receiver<serde_json::Value>,
+    stderr_log: PathBuf,
+}
+
+impl McpClient {
+    fn spawn(member: &Member, addr: &str, master_key_hex: &str, label: &str) -> Self {
+        let stderr_log = member.home.path().join(format!("{label}.stderr.log"));
+        let err_file = fs::File::create(&stderr_log).expect("create mcp stderr log");
+        let mut cmd = cli(member.home.path());
+        cmd.args(["--master-key", master_key_hex, "mcp", "--master", addr])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(err_file));
+        let mut child = cmd.spawn().expect("spawn oxideswarm mcp");
+        let stdin = child.stdin.take().expect("mcp stdin");
+        let stdout = child.stdout.take().expect("mcp stdout");
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines() {
+                let Ok(line) = line else { break };
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                    if tx.send(val).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        let mut client = Self {
+            child,
+            stdin: Some(stdin),
+            rx,
+            stderr_log,
+        };
+        client.initialize();
+        client
+    }
+
+    fn stderr(&self) -> String {
+        fs::read_to_string(&self.stderr_log).unwrap_or_default()
+    }
+
+    fn send(&mut self, msg: &serde_json::Value) {
+        let line = serde_json::to_string(msg).expect("serialize JSON-RPC message");
+        let stdin = self.stdin.as_mut().expect("mcp stdin open");
+        writeln!(stdin, "{line}").expect("write JSON-RPC line");
+        stdin.flush().expect("flush mcp stdin");
+    }
+
+    fn recv_id(&self, expected_id: u64, timeout: Duration) -> serde_json::Value {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for MCP JSON-RPC response id={expected_id}; stderr:\n{}",
+                self.stderr()
+            );
+            match self.rx.recv_timeout(remaining) {
+                Ok(val) => {
+                    if val.get("id").and_then(|v| v.as_u64()) == Some(expected_id) {
+                        return val;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    panic!(
+                        "timed out waiting for MCP JSON-RPC response id={expected_id}; stderr:\n{}",
+                        self.stderr()
+                    );
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    panic!(
+                        "MCP stdout closed before JSON-RPC response id={expected_id}; stderr:\n{}",
+                        self.stderr()
+                    );
+                }
+            }
+        }
+    }
+
+    fn initialize(&mut self) {
+        self.send(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "cli-revoke-e2e", "version": "1.0" }
+            }
+        }));
+        let resp = self.recv_id(1, BOUND);
+        assert!(
+            resp.get("result").is_some(),
+            "MCP initialize failed: {resp}\nstderr:\n{}",
+            self.stderr()
+        );
+        self.send(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }));
+    }
+
+    fn call_tool_async(&mut self, id: u64, name: &str, arguments: serde_json::Value) {
+        self.send(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {
+                "name": name,
+                "arguments": arguments
+            }
+        }));
+    }
+
+    fn call_tool(
+        &mut self,
+        id: u64,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> serde_json::Value {
+        self.call_tool_async(id, name, arguments);
+        self.recv_id(id, BOUND)
+    }
+}
+
+impl Drop for McpClient {
+    fn drop(&mut self) {
+        self.stdin.take();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn mcp_tool_is_error(resp: &serde_json::Value) -> bool {
+    resp.get("error").is_some()
+        || resp
+            .pointer("/result/isError")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+}
+
+fn mcp_tool_text(resp: &serde_json::Value) -> String {
+    resp.pointer("/result/content/0/text")
+        .and_then(|v| v.as_str())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| resp.to_string())
+}
+
+#[test]
+fn revoke_closes_mcp_pooled_and_blocking_client_lanes() {
+    let rt = Runtime::new().unwrap();
+    let revoked = Member::new();
+    let kept = Member::new();
+    let cluster = Cluster::start(&[("revoked", &revoked), ("kept", &kept)], false);
+    let addr = cluster.addr.clone();
+    let master_pub = cluster.master_pub;
+    let master_key_hex = cluster.master_key_hex();
+
+    let mut kept_conn = connect_as(&rt, &kept, master_pub, &addr);
+
+    // 1. Start live `oxideswarm mcp` stdio servers for both the revoked and kept members.
+    //    An initial `status` tool call establishes each server's pooled `MemberLane::ClientTcp`
+    //    transport inside `McpState`.
+    let mut revoked_mcp = McpClient::spawn(&revoked, &addr, &master_key_hex, "mcp-revoked");
+    let mut kept_mcp = McpClient::spawn(&kept, &addr, &master_key_hex, "mcp-kept");
+
+    let init_revoked_status = revoked_mcp.call_tool(2, "status", serde_json::json!({}));
+    assert!(
+        !mcp_tool_is_error(&init_revoked_status),
+        "revoked member's MCP status failed before revocation: {init_revoked_status}\n{}\n{}",
+        revoked_mcp.stderr(),
+        cluster.logs()
+    );
+    let init_kept_status = kept_mcp.call_tool(2, "status", serde_json::json!({}));
+    assert!(
+        !mcp_tool_is_error(&init_kept_status),
+        "kept member's MCP status failed before revocation: {init_kept_status}\n{}\n{}",
+        kept_mcp.stderr(),
+        cluster.logs()
+    );
+
+    // 2. Open a second MCP client lane for `revoked` via an in-flight blocking `submit`
+    //    (`wait: true`, `wait_ms: 120000`) targeting a nonexistent worker so its dedicated TCP
+    //    connection stays open and waiting on the master alongside the pooled `status` connection.
+    revoked_mcp.call_tool_async(
+        3,
+        "submit",
+        serde_json::json!({
+            "command": "echo",
+            "args": ["never-runs"],
+            "worker": "no-such-worker",
+            "wait": true,
+            "wait_ms": 120_000
+        }),
+    );
+    assert!(
+        wait_for(BOUND, || total_tasks(&rt, &mut kept_conn) == 1),
+        "revoked member's MCP `submit` did not reach the master:\n{}\n{}",
+        revoked_mcp.stderr(),
+        cluster.logs()
+    );
+
+    // 3. Revoke `revoked`: both its pooled MCP connection and its blocking MCP `submit`
+    //    connection must be closed immediately (`disconnected 2 session(s)`).
+    let stdout = cluster.revoke(&revoked);
+    assert!(
+        stdout.contains(&format!(
+            "Revoked member {} (disconnected 2 session(s))",
+            revoked.id()
+        )),
+        "unexpected revoke output (expected 2 MCP client sessions closed): {stdout}\n{}\n{}",
+        revoked_mcp.stderr(),
+        cluster.logs()
+    );
+
+    // 4. The in-flight blocking MCP `submit` must fail immediately instead of hanging for 120 s.
+    let submit_resp = revoked_mcp.recv_id(3, BOUND);
+    assert!(
+        mcp_tool_is_error(&submit_resp),
+        "blocking MCP `submit` must fail when its master lane is closed by revoke: {submit_resp}\n{}",
+        cluster.logs()
+    );
+    let submit_err = mcp_tool_text(&submit_resp);
+    assert!(
+        submit_err.contains("Master closed connection")
+            || submit_err.contains("Communication error"),
+        "unexpected blocking MCP `submit` error text: {submit_err}\n{}",
+        cluster.logs()
+    );
+
+    // 5. A subsequent `status` tool call on the SAME running `revoked_mcp` server sees its pooled
+    //    connection closed and is refused when attempting a fresh OXS-AUTH v3 handshake.
+    let post_revoke_status = revoked_mcp.call_tool(4, "status", serde_json::json!({}));
+    assert!(
+        mcp_tool_is_error(&post_revoke_status),
+        "revoked member's MCP `status` must fail after revocation: {post_revoke_status}\n{}\n{}",
+        revoked_mcp.stderr(),
+        cluster.logs()
+    );
+    let refusal = format!("peer member {} (public key", revoked.id());
+    assert!(
+        wait_for(BOUND, || {
+            let log = cluster.master.log();
+            log.contains(&closed_line(&revoked, "client (TCP)")) && log.contains(&refusal)
+        }),
+        "master log must record closed MCP client lane and subsequent v3 refusal:\n{}",
+        cluster.logs()
+    );
+
+    // 6. The kept member's live `oxideswarm mcp` server remains unaffected and answers `status`.
+    let kept_after = kept_mcp.call_tool(3, "status", serde_json::json!({}));
+    assert!(
+        !mcp_tool_is_error(&kept_after),
+        "kept member's MCP server must continue answering after another member is revoked: {kept_after}\n{}\n{}",
+        kept_mcp.stderr(),
         cluster.logs()
     );
 }
