@@ -20,8 +20,10 @@ import json
 import os
 import platform
 import re
+import secrets
 import shutil
 import socket
+import stat
 import statistics
 import subprocess
 import sys
@@ -285,7 +287,9 @@ class RemoteCluster:
             f.write("")
         home = os.path.join(workdir, "home-client")
         ox_home = os.path.join(home, ".oxideswarm")
+        tmp_dir = os.path.join(home, "tmp")
         os.makedirs(ox_home, exist_ok=True)
+        os.makedirs(tmp_dir, exist_ok=True)
         env = {
             k: v
             for k, v in os.environ.items()
@@ -298,6 +302,9 @@ class RemoteCluster:
             HOME=home,
             USERPROFILE=home,
             OXIDESWARM_HOME=ox_home,
+            TMPDIR=tmp_dir,
+            TEMP=tmp_dir,
+            TMP=tmp_dir,
             RUSTY_GRID_CONFIG=self.empty_config,
             RUSTY_GRID_NO_BATTERY="1",
             RUSTY_GRID_DISABLE_DISCOVERY="1",
@@ -424,11 +431,16 @@ def power_state():
     if platform.system() == "Linux":
         base = "/sys/class/power_supply"
         try:
-            return {
-                n: open(os.path.join(base, n, "status")).read().strip()
-                for n in os.listdir(base)
-                if os.path.exists(os.path.join(base, n, "status"))
-            } or "no battery found"
+            statuses = {}
+            for n in os.listdir(base):
+                status_path = os.path.join(base, n, "status")
+                if os.path.exists(status_path):
+                    try:
+                        with open(status_path, "r", encoding="utf-8", errors="replace") as f:
+                            statuses[n] = f.read().strip()
+                    except OSError:
+                        continue
+            return statuses or "no battery found"
         except OSError:
             return "unknown"
     return "unknown"
@@ -480,6 +492,122 @@ def load_avg():
         return None
 
 
+MAX_LOG_TAIL_BYTES = 256 * 1024
+
+
+def _is_link_or_reparse(path):
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    if IS_WINDOWS:
+        attrs = getattr(st, "st_file_attributes", 0)
+        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+        if attrs & reparse_flag:
+            return True
+        if getattr(st, "st_reparse_tag", 0):
+            return True
+    return False
+
+
+def _read_log_tail(log_path, max_bytes=MAX_LOG_TAIL_BYTES, tail_chars=1000):
+    try:
+        if _is_link_or_reparse(log_path):
+            return ""
+        st = os.lstat(log_path)
+        if not stat.S_ISREG(st.st_mode):
+            return ""
+        with open(log_path, "rb") as f:
+            if st.st_size > max_bytes:
+                f.seek(st.st_size - max_bytes)
+            data = f.read(max_bytes)
+        return data.decode("utf-8", errors="replace")[-tail_chars:]
+    except OSError:
+        return ""
+
+
+def write_result_atomic(path, text):
+    """Write benchmark JSON atomically while refusing symlinks, junctions, and non-regular files."""
+    if not isinstance(path, str) or not path.strip():
+        raise ValueError("output path must be a non-empty string")
+    if path.endswith("/") or (IS_WINDOWS and path.endswith("\\")):
+        raise ValueError(f"output path must not end with a path separator: {path!r}")
+    dest = os.path.abspath(path)
+    parent = os.path.dirname(dest)
+    basename = os.path.basename(dest)
+    if not parent or not basename or basename in (".", ".."):
+        raise ValueError(f"invalid output file path: {path!r}")
+
+    # Refuse symlink / NTFS reparse point on the nearest existing ancestor of parent
+    # (safe for macOS /var -> /private/var temporary directories).
+    probe = parent
+    while True:
+        try:
+            st = os.lstat(probe)
+        except FileNotFoundError:
+            next_probe = os.path.dirname(probe)
+            if next_probe == probe:
+                break
+            probe = next_probe
+            continue
+        if _is_link_or_reparse(probe):
+            raise ValueError(f"refusing symlink or reparse-point parent directory: {probe}")
+        if not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"output parent is not a directory: {probe}")
+        break
+
+    os.makedirs(parent, exist_ok=True)
+    if _is_link_or_reparse(parent):
+        raise ValueError(f"refusing symlink or reparse-point parent directory: {parent}")
+    parent_st = os.lstat(parent)
+    if not stat.S_ISDIR(parent_st.st_mode):
+        raise ValueError(f"output parent is not a directory: {parent}")
+
+    if _is_link_or_reparse(dest):
+        raise ValueError(f"refusing to overwrite symlink or reparse point: {dest}")
+    try:
+        dest_st = os.lstat(dest)
+    except FileNotFoundError:
+        dest_st = None
+    if dest_st is not None:
+        if stat.S_ISDIR(dest_st.st_mode):
+            raise ValueError(f"refusing to overwrite directory: {dest}")
+        if not stat.S_ISREG(dest_st.st_mode):
+            raise ValueError(f"refusing to overwrite non-regular file: {dest}")
+
+    tmp_path = os.path.join(
+        parent, f".{basename}.tmp.{os.getpid()}.{secrets.token_hex(8)}"
+    )
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    fd = os.open(tmp_path, flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            fd = -1
+            f.write(text.encode("utf-8"))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, dest)
+    except BaseException:
+        if fd != -1:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
 def build_profile(binary):
     p = binary.replace("\\", "/").lower()
     return "release" if "/release/" in p else "debug" if "/debug/" in p else "unknown"
@@ -504,7 +632,8 @@ class Cluster:
         self.env = self._env(os.path.join(workdir, "home-client"))
 
     def _env(self, home):
-        os.makedirs(home, exist_ok=True)
+        tmp_dir = os.path.join(home, "tmp")
+        os.makedirs(tmp_dir, exist_ok=True)
         env = {
             k: v
             for k, v in os.environ.items()
@@ -518,6 +647,9 @@ class Cluster:
             HOME=home,
             USERPROFILE=home,
             OXIDESWARM_HOME=os.path.join(home, ".oxideswarm"),
+            TMPDIR=tmp_dir,
+            TEMP=tmp_dir,
+            TMP=tmp_dir,
             RUSTY_GRID_CONFIG=self.empty_config,
             RUSTY_GRID_NO_BATTERY="1",
             RUSTY_GRID_DISABLE_DISCOVERY="1",
@@ -527,16 +659,17 @@ class Cluster:
         return env
 
     def _spawn(self, name, args):
-        log = open(os.path.join(self.workdir, name + ".log"), "wb")
+        log_path = os.path.join(self.workdir, name + ".log")
         kw = {} if IS_WINDOWS else {"start_new_session": True}
-        p = subprocess.Popen(
-            [self.binary] + args,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            env=self._env(os.path.join(self.workdir, "home-" + name)),
-            **kw,
-        )
-        self.procs.append((name, p, log))
+        with open(log_path, "wb") as log:
+            p = subprocess.Popen(
+                [self.binary] + args,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                env=self._env(os.path.join(self.workdir, "home-" + name)),
+                **kw,
+            )
+        self.procs.append((name, p, None))
         return p
 
     def start(self):
@@ -558,14 +691,18 @@ class Cluster:
                 self.blob_dir,
             ],
         )
-        deadline = time.time() + 30
-        while time.time() < deadline:
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
             if master.poll() is not None:
                 raise SystemExit(
                     "master exited early; see " + os.path.join(self.workdir, "master.log")
                 )
             if os.path.exists(port_file) and os.path.getsize(port_file) > 0:
-                txt = open(port_file).read().strip()
+                try:
+                    with open(port_file, "r", encoding="utf-8", errors="replace") as pf:
+                        txt = pf.read().strip()
+                except OSError:
+                    txt = ""
                 if txt:
                     self.addr = txt if ":" in txt else "127.0.0.1:" + txt
                     break
@@ -588,8 +725,8 @@ class Cluster:
                     "--no-gpu",
                 ],
             )
-        deadline = time.time() + 60
-        while time.time() < deadline:
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
             r = self.run(["workers", "--json"])
             if r.returncode == 0:
                 try:
@@ -599,13 +736,10 @@ class Cluster:
                     pass
             for name, p, log in self.procs:
                 if p.poll() is not None:
-                    log.flush()
+                    if log is not None:
+                        log.flush()
                     log_path = os.path.join(self.workdir, name + ".log")
-                    tail = ""
-                    try:
-                        tail = open(log_path, errors="replace").read()[-1000:]
-                    except OSError:
-                        pass
+                    tail = _read_log_tail(log_path)
                     raise SystemExit(f"{name} exited early ({p.returncode}); log:\n{tail}")
             time.sleep(0.1)
         raise SystemExit("workers did not register within 60 s")
@@ -632,10 +766,11 @@ class Cluster:
                     p.wait(timeout=5)
                 except Exception:
                     pass
-            try:
-                log.close()
-            except Exception:
-                pass
+            if log is not None:
+                try:
+                    log.close()
+                except Exception:
+                    pass
         self.procs.clear()
 
 
@@ -1040,9 +1175,7 @@ def run_remote_mode(args, binary, tmp, started, load_before):
         out_dir = os.path.join(HERE, "results")
         os.makedirs(out_dir, exist_ok=True)
         out_path = args.out or result_path(out_dir, started, os_facts, hw)
-        with open(out_path, "w") as f:
-            json.dump(record, f, indent=2)
-            f.write("\n")
+        write_result_atomic(out_path, json.dumps(record, indent=2) + "\n")
         print(f"Wrote record to {out_path}")
         print(f"R2 savings ({len(workers)}w vs 1w): {r2_eval['savings_pct']}% (stop rule triggered: {r2_eval['stop_rule_triggered']})")
         for sc_key, ev in m1_evals.items():
@@ -1173,9 +1306,7 @@ def main():
             out_dir = os.path.join(HERE, "results")
             os.makedirs(out_dir, exist_ok=True)
             out_path = args.out or result_path(out_dir, started, os_facts, hw)
-            with open(out_path, "w") as f:
-                json.dump(record, f, indent=2)
-                f.write("\n")
+            write_result_atomic(out_path, json.dumps(record, indent=2) + "\n")
             print(f"Wrote record to {out_path}")
             print(f"R2 savings (3w vs 1w): {r2_eval['savings_pct']}% (stop rule triggered: {r2_eval['stop_rule_triggered']})")
             print(f"M1 ratio (3w / 1w): {m1_eval['ratio_3w_to_1w']}x (target <= 0.50 met: {m1_eval['target_met']})")
