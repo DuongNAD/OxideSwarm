@@ -221,6 +221,10 @@ pub struct GpuRequest {
     /// replaces an auto-detected physical `caps.vram_mb` (such as `nvidia-smi memory.total`).
     /// Leave false when `--vram-mb` / `RUSTY_GRID_VRAM_MB` was set explicitly by the user.
     pub allow_probe_vram_override: bool,
+    /// Explicit CUDA capability override (`--cuda`, `--no-cuda`, `--no-gpu`, or `RUSTY_GRID_CUDA` /
+    /// `OXIDE_SWARM_CUDA` / `RUSTY_GRID_NO_CUDA` / `OXIDE_SWARM_NO_CUDA`). `None` lets the CUDA
+    /// probe decide once a real GPU adapter is found.
+    pub cuda_override: Option<bool>,
 }
 
 /// Live memory reading from a GPU adapter (design 0067 D2, FEAT-9b).
@@ -327,6 +331,7 @@ fn clear_gpu(caps: &mut WorkerCapabilities) {
     caps.is_simulated_gpu = false;
     caps.gpu_device_name = None;
     caps.vram_mb = None;
+    caps.has_cuda = false;
     caps.tags.retain(|t| t != OPT_UNIFIED_VRAM_TAG);
 }
 
@@ -347,6 +352,18 @@ pub fn apply_gpu_policy(
     caps: &mut WorkerCapabilities,
     request: &GpuRequest,
     probe: impl FnOnce() -> GpuProbeOutcome,
+) -> Vec<GpuNotice> {
+    let prior_cuda = caps.has_cuda;
+    apply_gpu_policy_with_cuda(caps, request, probe, |_| prior_cuda)
+}
+
+/// Same as [`apply_gpu_policy`], plus a `cuda_probe` callback invoked only when a real physical
+/// GPU adapter is found and `request.cuda_override` is `None`.
+pub fn apply_gpu_policy_with_cuda(
+    caps: &mut WorkerCapabilities,
+    request: &GpuRequest,
+    probe: impl FnOnce() -> GpuProbeOutcome,
+    cuda_probe: impl FnOnce(&GpuProbe) -> bool,
 ) -> Vec<GpuNotice> {
     if request.no_gpu {
         clear_gpu(caps);
@@ -381,6 +398,10 @@ pub fn apply_gpu_policy(
         GpuProbeOutcome::Found(found) => {
             caps.has_gpu = true;
             caps.is_simulated_gpu = false;
+            caps.has_cuda = match request.cuda_override {
+                Some(explicit_cuda) => explicit_cuda,
+                None => cuda_probe(&found),
+            };
             caps.tags.retain(|t| t != OPT_UNIFIED_VRAM_TAG);
             let label = request
                 .gpu_name
@@ -1068,5 +1089,64 @@ mod tests {
         let d_max = max_bytes.max_supported_dim();
         assert_eq!(d_max, (1u32 << 31) - 1);
         assert!(u128::from(d_max) * u128::from(d_max) * 4 <= u128::from(u64::MAX));
+    }
+
+    #[test]
+    fn apply_gpu_policy_with_cuda_probes_on_autodetected_nvidia_and_honors_overrides() {
+        let nvidia = || found("NVIDIA GeForce RTX 4060 Laptop GPU");
+
+        // Default CLI auto-detect (gpu: None, auto_detect: true, cuda_override: None):
+        // cuda_probe receives the real adapter name (not --gpu-name) and sets has_cuda = true.
+        let mut auto = caps();
+        let mut probed_adapter = None;
+        apply_gpu_policy_with_cuda(
+            &mut auto,
+            &GpuRequest {
+                auto_detect: true,
+                gpu_name: Some("custom-label".into()),
+                ..Default::default()
+            },
+            nvidia,
+            |p| {
+                probed_adapter = Some(p.device_name.clone());
+                true
+            },
+        );
+        assert!(auto.has_gpu && auto.has_cuda);
+        assert_eq!(
+            probed_adapter.as_deref(),
+            Some("NVIDIA GeForce RTX 4060 Laptop GPU")
+        );
+
+        // Explicit --no-cuda and --cuda skip cuda_probe.
+        for (override_val, expected) in [(false, false), (true, true)] {
+            let mut c = caps();
+            apply_gpu_policy_with_cuda(
+                &mut c,
+                &GpuRequest {
+                    auto_detect: true,
+                    cuda_override: Some(override_val),
+                    ..Default::default()
+                },
+                nvidia,
+                |_| panic!("cuda_probe must not run with explicit cuda_override"),
+            );
+            assert_eq!((c.has_gpu, c.has_cuda), (true, expected));
+        }
+
+        // Refused GPU clears stale has_cuda back to false.
+        let mut refused = caps().with_cuda(true);
+        refused.has_gpu = true;
+        apply_gpu_policy_with_cuda(
+            &mut refused,
+            &GpuRequest {
+                gpu: Some(true),
+                cuda_override: Some(true),
+                ..Default::default()
+            },
+            || GpuProbeOutcome::NoAdapter,
+            |_| panic!("cuda_probe must not run when no adapter was found"),
+        );
+        assert!(!refused.has_gpu && !refused.has_cuda);
     }
 }
