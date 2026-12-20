@@ -162,9 +162,10 @@ fn load_glb_mesh_cancellable(
     }
 
     let total_len = u32::from_le_bytes([data[8], data[9], data[10], data[11]]) as usize;
-    if data.len() < total_len {
+    if total_len < 20 || data.len() < total_len {
         return Err("GLB byte length mismatch".to_string());
     }
+    let data = &data[..total_len];
 
     // Chunk 0: JSON
     let mut offset = 12;
@@ -213,15 +214,11 @@ fn load_glb_mesh_cancellable(
         ]);
         if bin_type == CHUNK_TYPE_BIN {
             offset += 8;
-            if let Some(bin_end) = offset.checked_add(bin_len) {
-                if bin_end <= data.len() {
-                    &data[offset..bin_end]
-                } else {
-                    &data[offset..]
-                }
-            } else {
-                &data[offset..]
-            }
+            let bin_end = offset
+                .checked_add(bin_len)
+                .filter(|&end| end <= data.len())
+                .ok_or_else(|| "Truncated BIN chunk in GLB".to_string())?;
+            &data[offset..bin_end]
         } else {
             &[]
         }
@@ -273,32 +270,40 @@ fn load_glb_mesh_cancellable(
     let positions =
         read_vec3_accessor(pos_acc_idx, accessors, buffer_views, bin_slice, should_stop)?;
 
-    // Read optional normals
+    // Read optional normals (propagate cancellation; drop malformed or length-mismatched optional data)
     let normals = if let Some(norm_acc_idx) = attributes
         .get("NORMAL")
         .and_then(|idx| idx.as_u64())
         .and_then(|idx| usize::try_from(idx).ok())
     {
-        read_vec3_accessor(
+        match read_vec3_accessor(
             norm_acc_idx,
             accessors,
             buffer_views,
             bin_slice,
             should_stop,
-        )
-        .unwrap_or_default()
+        ) {
+            Ok(v) if v.len() == positions.len() => v,
+            Ok(_) => Vec::new(),
+            Err(e) if e == "Cancelled" => return Err(e),
+            Err(_) => Vec::new(),
+        }
     } else {
         Vec::new()
     };
 
-    // Read optional UVs
+    // Read optional UVs (propagate cancellation; drop malformed or length-mismatched optional data)
     let uvs = if let Some(uv_acc_idx) = attributes
         .get("TEXCOORD_0")
         .and_then(|idx| idx.as_u64())
         .and_then(|idx| usize::try_from(idx).ok())
     {
-        read_vec2_accessor(uv_acc_idx, accessors, buffer_views, bin_slice, should_stop)
-            .unwrap_or_default()
+        match read_vec2_accessor(uv_acc_idx, accessors, buffer_views, bin_slice, should_stop) {
+            Ok(v) if v.len() == positions.len() => v,
+            Ok(_) => Vec::new(),
+            Err(e) if e == "Cancelled" => return Err(e),
+            Err(_) => Vec::new(),
+        }
     } else {
         Vec::new()
     };
@@ -306,7 +311,18 @@ fn load_glb_mesh_cancellable(
     // Read indices
     let indices = if let Some(idx_acc_val) = prim.get("indices").and_then(|i| i.as_u64()) {
         let idx_acc = usize::try_from(idx_acc_val).map_err(|_| "Invalid indices accessor index")?;
-        read_indices_accessor(idx_acc, accessors, buffer_views, bin_slice, should_stop)?
+        let parsed =
+            read_indices_accessor(idx_acc, accessors, buffer_views, bin_slice, should_stop)?;
+        for &idx in &parsed {
+            if (idx as usize) >= positions.len() {
+                return Err(format!(
+                    "GLB index {} out of range (vertex count {})",
+                    idx,
+                    positions.len()
+                ));
+            }
+        }
+        parsed
     } else {
         (0..positions.len() as u32).collect()
     };
@@ -360,6 +376,61 @@ fn json_u64_to_usize(val: Option<&Value>, default: usize, label: &str) -> Result
     }
 }
 
+fn resolve_buffer_view_bounds(
+    bv: &Value,
+    acc_byte_offset: usize,
+    bin_len: usize,
+    label: &str,
+) -> Result<(usize, usize), String> {
+    let bv_byte_offset = json_u64_to_usize(bv.get("byteOffset"), 0, "bufferView.byteOffset")?;
+    let upper_bound = if let Some(bv_len_val) = bv.get("byteLength") {
+        let bv_len = json_u64_to_usize(Some(bv_len_val), 0, "bufferView.byteLength")?;
+        let bv_end = bv_byte_offset
+            .checked_add(bv_len)
+            .ok_or_else(|| format!("Buffer offset overflow while reading {label}"))?;
+        if bv_end > bin_len {
+            return Err(format!("BufferView overrun while reading {label}"));
+        }
+        bv_end
+    } else {
+        bin_len
+    };
+    let total_offset = bv_byte_offset
+        .checked_add(acc_byte_offset)
+        .ok_or_else(|| format!("Buffer offset overflow while reading {label}"))?;
+    Ok((total_offset, upper_bound))
+}
+
+fn validate_optional_accessor_schema(
+    acc: &Value,
+    expected_component: u32,
+    expected_type: &str,
+    label: &str,
+) -> Result<(), String> {
+    if let Some(comp_val) = acc.get("componentType") {
+        let comp = comp_val
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| format!("Invalid componentType while reading {label}"))?;
+        if comp != expected_component {
+            return Err(format!(
+                "Unsupported componentType {comp} while reading {label} (expected {expected_component})"
+            ));
+        }
+    }
+    if let Some(ty_val) = acc.get("type") {
+        let ty = ty_val
+            .as_str()
+            .ok_or_else(|| format!("Invalid accessor type while reading {label}"))?;
+        if ty != expected_type {
+            return Err(format!(
+                "Unsupported accessor type '{ty}' while reading {label} (expected '{expected_type}')"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn read_vec3_accessor(
     acc_idx: usize,
     accessors: &[Value],
@@ -368,6 +439,7 @@ fn read_vec3_accessor(
     should_stop: &dyn Fn() -> bool,
 ) -> Result<Vec<[f32; 3]>, String> {
     let acc = accessors.get(acc_idx).ok_or("Invalid accessor index")?;
+    validate_optional_accessor_schema(acc, 5126, "VEC3", "Vec3 accessor")?;
     let count_raw = acc
         .get("count")
         .and_then(|c| c.as_u64())
@@ -381,11 +453,8 @@ fn read_vec3_accessor(
     let acc_byte_offset = json_u64_to_usize(acc.get("byteOffset"), 0, "accessor.byteOffset")?;
 
     let bv = buffer_views.get(bv_idx).ok_or("Invalid bufferView index")?;
-    let bv_byte_offset = json_u64_to_usize(bv.get("byteOffset"), 0, "bufferView.byteOffset")?;
-
-    let total_offset = bv_byte_offset
-        .checked_add(acc_byte_offset)
-        .ok_or("Buffer offset overflow while reading Vec3 accessor")?;
+    let (total_offset, upper_bound) =
+        resolve_buffer_view_bounds(bv, acc_byte_offset, bin.len(), "Vec3 accessor")?;
     let byte_stride = json_u64_to_usize(bv.get("byteStride"), 12, "bufferView.byteStride")?;
 
     validate_accessor_range(
@@ -393,7 +462,7 @@ fn read_vec3_accessor(
         count,
         byte_stride,
         12,
-        bin.len(),
+        upper_bound,
         "Vec3 accessor",
     )?;
 
@@ -416,6 +485,11 @@ fn read_vec3_accessor(
             bin[start + 10],
             bin[start + 11],
         ]);
+        if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+            return Err(format!(
+                "Non-finite float in GLB Vec3 accessor at element {i}"
+            ));
+        }
         out.push([x, y, z]);
     }
     Ok(out)
@@ -429,6 +503,7 @@ fn read_vec2_accessor(
     should_stop: &dyn Fn() -> bool,
 ) -> Result<Vec<[f32; 2]>, String> {
     let acc = accessors.get(acc_idx).ok_or("Invalid accessor index")?;
+    validate_optional_accessor_schema(acc, 5126, "VEC2", "Vec2 accessor")?;
     let count_raw = acc
         .get("count")
         .and_then(|c| c.as_u64())
@@ -442,11 +517,8 @@ fn read_vec2_accessor(
     let acc_byte_offset = json_u64_to_usize(acc.get("byteOffset"), 0, "accessor.byteOffset")?;
 
     let bv = buffer_views.get(bv_idx).ok_or("Invalid bufferView index")?;
-    let bv_byte_offset = json_u64_to_usize(bv.get("byteOffset"), 0, "bufferView.byteOffset")?;
-
-    let total_offset = bv_byte_offset
-        .checked_add(acc_byte_offset)
-        .ok_or("Buffer offset overflow while reading Vec2 accessor")?;
+    let (total_offset, upper_bound) =
+        resolve_buffer_view_bounds(bv, acc_byte_offset, bin.len(), "Vec2 accessor")?;
     let byte_stride = json_u64_to_usize(bv.get("byteStride"), 8, "bufferView.byteStride")?;
 
     validate_accessor_range(
@@ -454,7 +526,7 @@ fn read_vec2_accessor(
         count,
         byte_stride,
         8,
-        bin.len(),
+        upper_bound,
         "Vec2 accessor",
     )?;
 
@@ -471,6 +543,11 @@ fn read_vec2_accessor(
             bin[start + 6],
             bin[start + 7],
         ]);
+        if !u.is_finite() || !v.is_finite() {
+            return Err(format!(
+                "Non-finite float in GLB Vec2 accessor at element {i}"
+            ));
+        }
         out.push([u, v]);
     }
     Ok(out)
@@ -484,15 +561,26 @@ fn read_indices_accessor(
     should_stop: &dyn Fn() -> bool,
 ) -> Result<Vec<u32>, String> {
     let acc = accessors.get(acc_idx).ok_or("Invalid accessor index")?;
+    if let Some(ty_val) = acc.get("type") {
+        let ty = ty_val.as_str().ok_or("Invalid indices accessor type")?;
+        if ty != "SCALAR" {
+            return Err(format!(
+                "Unsupported indices accessor type '{ty}' (expected 'SCALAR')"
+            ));
+        }
+    }
     let count_raw = acc
         .get("count")
         .and_then(|c| c.as_u64())
         .ok_or("Missing count")?;
     let count = usize::try_from(count_raw).map_err(|_| "Accessor count exceeds usize range")?;
-    let comp_type = acc
-        .get("componentType")
-        .and_then(|t| t.as_u64())
-        .unwrap_or(5123) as u32;
+    let comp_type = match acc.get("componentType") {
+        None => 5123u32,
+        Some(v) => v
+            .as_u64()
+            .and_then(|raw| u32::try_from(raw).ok())
+            .ok_or("Invalid index componentType")?,
+    };
     let bv_raw = acc
         .get("bufferView")
         .and_then(|b| b.as_u64())
@@ -501,15 +589,12 @@ fn read_indices_accessor(
     let acc_byte_offset = json_u64_to_usize(acc.get("byteOffset"), 0, "accessor.byteOffset")?;
 
     let bv = buffer_views.get(bv_idx).ok_or("Invalid bufferView index")?;
-    let bv_byte_offset = json_u64_to_usize(bv.get("byteOffset"), 0, "bufferView.byteOffset")?;
-
-    let total_offset = bv_byte_offset
-        .checked_add(acc_byte_offset)
-        .ok_or("Buffer offset overflow while reading indices accessor")?;
+    let (total_offset, upper_bound) =
+        resolve_buffer_view_bounds(bv, acc_byte_offset, bin.len(), "indices accessor")?;
 
     if comp_type == 5123 {
         // UNSIGNED_SHORT (16-bit)
-        validate_accessor_range(total_offset, count, 2, 2, bin.len(), "u16 indices")?;
+        validate_accessor_range(total_offset, count, 2, 2, upper_bound, "u16 indices")?;
         let mut out = Vec::with_capacity(count);
         for i in 0..count {
             if i % 8192 == 0 && should_stop() {
@@ -522,7 +607,7 @@ fn read_indices_accessor(
         Ok(out)
     } else if comp_type == 5125 {
         // UNSIGNED_INT (32-bit)
-        validate_accessor_range(total_offset, count, 4, 4, bin.len(), "u32 indices")?;
+        validate_accessor_range(total_offset, count, 4, 4, upper_bound, "u32 indices")?;
         let mut out = Vec::with_capacity(count);
         for i in 0..count {
             if i % 8192 == 0 && should_stop() {
@@ -734,5 +819,155 @@ fn resolve_obj_index(idx: i32, len: usize) -> Option<usize> {
         }
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod glb_hardening_tests {
+    use super::*;
+
+    fn make_glb(json: &Value, bin: &[u8], bin_len_override: Option<u32>) -> Vec<u8> {
+        let mut json_bytes = serde_json::to_vec(json).unwrap();
+        while !json_bytes.len().is_multiple_of(4) {
+            json_bytes.push(b' ');
+        }
+        let mut bin_bytes = bin.to_vec();
+        while !bin_bytes.len().is_multiple_of(4) {
+            bin_bytes.push(0);
+        }
+        let total_len = (12 + 8 + json_bytes.len() + 8 + bin_bytes.len()) as u32;
+        let mut out = Vec::with_capacity(total_len as usize);
+        out.extend_from_slice(&GLB_MAGIC.to_le_bytes());
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&total_len.to_le_bytes());
+        out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&CHUNK_TYPE_JSON.to_le_bytes());
+        out.extend_from_slice(&json_bytes);
+        let declared_bin_len = bin_len_override.unwrap_or(bin_bytes.len() as u32);
+        out.extend_from_slice(&declared_bin_len.to_le_bytes());
+        out.extend_from_slice(&CHUNK_TYPE_BIN.to_le_bytes());
+        out.extend_from_slice(&bin_bytes);
+        out
+    }
+
+    fn valid_tri_bin() -> Vec<u8> {
+        let mut bin = Vec::new();
+        for f in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        bin
+    }
+
+    #[test]
+    fn glb_rejects_non_finite_positions_and_oob_indices() {
+        let mut nan_bin = valid_tri_bin();
+        nan_bin[0..4].copy_from_slice(&f32::NAN.to_le_bytes());
+        let glb_nan = make_glb(
+            &serde_json::json!({
+                "asset": { "version": "2.0" },
+                "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }],
+                "accessors": [{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" }],
+                "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": 36 }]
+            }),
+            &nan_bin,
+            None,
+        );
+        let err = load_mesh_from_bytes(&glb_nan).unwrap_err();
+        assert!(
+            err.contains("Non-finite"),
+            "expected Non-finite error, got {err}"
+        );
+
+        let mut oob_bin = valid_tri_bin();
+        for idx in [0u16, 1, 99] {
+            oob_bin.extend_from_slice(&idx.to_le_bytes());
+        }
+        let glb_oob = make_glb(
+            &serde_json::json!({
+                "asset": { "version": "2.0" },
+                "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 }, "indices": 1 }] }],
+                "accessors": [
+                    { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" },
+                    { "bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR" }
+                ],
+                "bufferViews": [
+                    { "buffer": 0, "byteOffset": 0, "byteLength": 36 },
+                    { "buffer": 0, "byteOffset": 36, "byteLength": 6 }
+                ]
+            }),
+            &oob_bin,
+            None,
+        );
+        let err = load_mesh_from_bytes(&glb_oob).unwrap_err();
+        assert!(
+            err.contains("out of range"),
+            "expected out of range error, got {err}"
+        );
+    }
+
+    #[test]
+    fn glb_rejects_truncated_bin_chunk_buffer_view_overrun_and_bad_component_type() {
+        let bin = valid_tri_bin();
+        // 1. Truncated BIN chunk header (declared 1024 bytes when only 36 exist)
+        let glb_trunc = make_glb(
+            &serde_json::json!({
+                "asset": { "version": "2.0" },
+                "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }],
+                "accessors": [{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" }],
+                "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": 36 }]
+            }),
+            &bin,
+            Some(1024),
+        );
+        assert!(load_mesh_from_bytes(&glb_trunc).is_err());
+
+        // 2. Accessor reads past bufferView.byteLength (12 < 36) even though bin has 36 bytes
+        let glb_bv_overrun = make_glb(
+            &serde_json::json!({
+                "asset": { "version": "2.0" },
+                "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }],
+                "accessors": [{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" }],
+                "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": 12 }]
+            }),
+            &bin,
+            None,
+        );
+        assert!(load_mesh_from_bytes(&glb_bv_overrun).is_err());
+
+        // 3. Wrong componentType on POSITION (5123 UNSIGNED_SHORT instead of 5126 FLOAT)
+        let glb_bad_comp = make_glb(
+            &serde_json::json!({
+                "asset": { "version": "2.0" },
+                "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }],
+                "accessors": [{ "bufferView": 0, "componentType": 5123, "count": 3, "type": "VEC3" }],
+                "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": 36 }]
+            }),
+            &bin,
+            None,
+        );
+        assert!(load_mesh_from_bytes(&glb_bad_comp).is_err());
+
+        // 4. u64->u32 truncation on index componentType (0x1_0000_1403 aliases 5123 if cast via `as u32`)
+        let mut idx_bin = valid_tri_bin();
+        for idx in [0u16, 1, 2] {
+            idx_bin.extend_from_slice(&idx.to_le_bytes());
+        }
+        let glb_trunc_comp = make_glb(
+            &serde_json::json!({
+                "asset": { "version": "2.0" },
+                "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 }, "indices": 1 }] }],
+                "accessors": [
+                    { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" },
+                    { "bufferView": 1, "componentType": (1u64 << 32) | 5123u64, "count": 3, "type": "SCALAR" }
+                ],
+                "bufferViews": [
+                    { "buffer": 0, "byteOffset": 0, "byteLength": 36 },
+                    { "buffer": 0, "byteOffset": 36, "byteLength": 6 }
+                ]
+            }),
+            &idx_bin,
+            None,
+        );
+        assert!(load_mesh_from_bytes(&glb_trunc_comp).is_err());
     }
 }
