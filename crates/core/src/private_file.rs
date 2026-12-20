@@ -579,8 +579,8 @@ pub fn ensure_volume_keeps_permissions(_path: &Path, _what: &str) -> Result<(), 
 mod win {
     use super::{
         claim_warning_for_path, is_trusted_owner_sid, no_permissions_volume_message,
-        open_acl_warning, open_acl_warning_for_aces, open_grants, private_sddl,
-        volume_keeps_permissions, DaclAce, FILE_PERSISTENT_ACLS,
+        open_acl_dir_warning_for_aces, open_acl_warning, open_acl_warning_for_aces, open_grants,
+        private_sddl, volume_keeps_permissions, DaclAce, FILE_PERSISTENT_ACLS,
     };
     use std::ffi::c_void;
     use std::fs::File;
