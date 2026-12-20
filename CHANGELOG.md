@@ -12,8 +12,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 - macOS `--isolation fs` / `fs+net` system TLS trust (`crates/worker/src/isolation/macos.rs`, `FLD-8`): the Seatbelt profile now also allows the Mach lookup `com.apple.trustd.agent`, so clients that verify certificates through the macOS trust store (`truststore`, which recent `pip` uses by default, Security.framework, `security verify-cert`) no longer fail with `OSStatus -26276` inside a task and `pip install` works without `--use-deprecated=legacy-certs`. Every other Mach lookup (including `com.apple.SecurityServer`) and the user's `~/Library/Keychains` stay denied; covered by `test_system_trust_evaluation_works_under_fs_and_keychains_stay_denied`.
+- Join approval deadline text (`crates/cli/src/join.rs`, `crates/cli/src/members_cmd.rs`, `FLD-5`): after an admin approves, both `oxideswarm join` and `oxideswarm members approve` now say the joining machine must type `y` within 2 minutes and print the local clock time at which the request expires; the 120 s value is unchanged (`ENROLL_CONFIRM_TIMEOUT_SECS` is now `pub`).
 - Self-update staged binary `--version` smoke check (`crates/cli/src/update/extract.rs`, `crates/cli/src/etxtbsy_retry.rs`, `crates/cli/src/cargo_build_once.rs`, `TEST-120`): moved `run_output_retry_etxtbsy` and its exponential backoff policy (`5` retries, `10–160 ms`) into shared pure-`std` `crates/cli/src/etxtbsy_retry.rs` (reused by `CARGO_BUILD_ONCE_HELPER_RS` via `include_str!` with zero copy) and applied it to `smoke_check_binary` (via `spawn_tokio`) so transient Linux `ETXTBSY` (`os error 26`) races under parallel test forks no longer flake `update_e2e`.
 - CLI Windows updater path & restart hardening (`crates/cli/src/update/apply_windows.rs`, `BUG-81`): hardened restart command arguments and Windows reparse-point checks during binary replacement.
+- **Core auth key file hardening (BUG-89):** Enforce link, size, zeroizing, and atomic temp guards on `cluster.secret` and `node.key` files.
 
 ## [0.4.11] - 2026-12-15
 
