@@ -1388,7 +1388,8 @@ pub async fn run_join_code(
 }
 
 /// Fuzzing hooks for `fuzz/fuzz_targets/pair_exchange.rs` (`E4` / `MA4`, design 0058 LV-1).
-/// Not part of the public CLI API.
+/// Compiled only when `rusty_grid_cli`'s `fuzzing` feature is enabled; not part of the public CLI API.
+#[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub mod fuzzing {
     use super::*;

@@ -7,15 +7,17 @@ design 0058 LV-1 lists as later targets. The crate is outside the Cargo workspac
 root `Cargo.toml`) and has a `Cargo.lock` of its own; a normal `cargo build --workspace` does not
 see it.
 
-The targets call public functions, with two private-reader exceptions: `rusty_grid_master` has a
+The targets call public functions, with three private-reader exceptions: `rusty_grid_master` has a
 Cargo feature `fuzzing`, off by default, that compiles `store::fuzzing` (the journal and snapshot
-readers on bytes in memory, and the encoders the store writes with) and `cold_results::fuzzing`
-(the cold-result spill frame reader); and `rusty_grid_worker` has a `fuzzing` feature, off by
-default, that compiles `control::fuzzing` (the local control IPC JSON request parser). Only the
-fuzz crate turns these features on; a normal build does not compile them. `rusty_grid_core` and
-`rusty_grid_cli` have no `fuzzing` feature. The two functions of the MCP reader,
-`parse_request_line` and `parse_tool_call` in `rusty_grid_cli::mcp`, are `#[doc(hidden)] pub`:
-`run_stdio_server` calls them, and they were cut out of it for `mcp_request_line`.
+readers on bytes in memory, and the encoders the store writes with), `web_ui::fuzzing`, and
+`cold_results::fuzzing` (the cold-result spill frame reader); `rusty_grid_worker` has a `fuzzing`
+feature, off by default, that compiles `control::fuzzing` (the local control IPC JSON request
+parser) and `runner::checkpoint_fuzzing`; and `rusty_grid_cli` has a `fuzzing` feature, off by
+default, that compiles `plan::fuzzing` and `pair::fuzzing`. Only the fuzz crate turns these
+features on; a normal build does not compile them. `rusty_grid_core` has no `fuzzing` feature. The
+two functions of the MCP reader, `parse_request_line` and `parse_tool_call` in
+`rusty_grid_cli::mcp`, are `#[doc(hidden)] pub`: `run_stdio_server` calls them, and they were cut
+out of it for `mcp_request_line`.
 
 | Target | Input | What runs |
 |---|---|---|
@@ -30,11 +32,11 @@ fuzz crate turns these features on; a normal build does not compile them. `rusty
 | `agent_mesh_envelope` | one mode byte (modulo 5), then the rest | WebSocket hub & client parsers of `agent_mesh` (E4 / MA4): 0: `AgentMeshEnvelope::from_json_str` + `normalize_json_value` + JSON round-trip check; 1: `AgentGridBridge::handle_command` + `execute_command` across all 8 grid commands on a zero-I/O in-memory backend; 2: `validate_node_id`, `origin_is_loopback`, `is_p2p_ticket`, `master_requires_secret`, `normalize_master_addr`; 3: `verify_sha256` + `AgentMeshEnvelope::new_data_payload_chunks` chunked payload reassembly; 4: `AgentMeshEnvelope::new_data_payload` + `DataPayload` JSON decode |
 | `update_manifest_and_sums` | one mode byte (modulo 6), then the rest | Self-update supply-chain parsers of `crates/cli/src/update/` (E4 / MA4): 0: `ReleaseMetadata` JSON decode + version/tag validation; 1: `SemVer::parse` + `UpdateHttpPolicy::from_override` + `validate_url`; 2: `decode_ed25519_signature` + `verify_sha256sums_signature` + `verify_sha256_equal`; 3: `lookup_expected_sha256` (`SHA256SUMS` line parser and duplicate-conflict rejection); 4: `validate_archive_entry_path`; 5: `extract_verified_binary` on arbitrary `.tar.gz` (tar/PAX header parser) and `.zip` payloads in an isolated per-process scratch directory |
 | `peer_frames_and_extensions` | one mode byte (modulo 5), then the rest | Worker/client inbound wire frames, post-IK `ENROLL` confirmation, task extensions, and blob validators (E4 / MA4, closes Open Target #2): 0: `MasterMessage` & `ClientResponse` (`BlobReply`) decode across both `WireCodec`s; 1: `client_handshake` (v2) + `v3_client_handshake` (`Member`/`Enroll`) + `parse_v3_hello_body`; 2: live in-memory `v3_server_confirm_first_record` (raw and AEAD-sealed `Member`/`Enroll` with a completed handshake session key); 3: `Placement` + `Task::validate_extensions` (`Extension` limits, duplicate/zero IDs, critical unknowns); 4: `OutputPattern::parse`, `BlobId::from_hex`, `validate_blob_path`, `validate_symlink_target`, `validate_relative_sandbox_path`, `validate_task_inputs` |
-| `pair_exchange` | one mode byte (modulo 5), then the rest | LAN short-code pairing (`oxideswarm invite --code` / `join --code`, design 0052, closes Open Target #1) via `rusty_grid_cli::pair::fuzzing`: 0: `run_inviter_on_io` (inviter-side SPAKE2 + HMAC + AEAD + `PairPendingNotice` over `FuzzIo`); 1: `run_joiner_on_io` (joiner-side SPAKE2 + HMAC + AEAD invite decryption over `FuzzIo`); 2: UDP port 8087 `PairDiscoveryQuery`/`PairDiscoveryReply` + `PairPendingNotice` JSON; 3: `PairCode::parse` (with round-trip check) + `parse_pair_host`; 4: HKDF session key derivation + ChaCha20-Poly1305 `open_aead` |
+| `pair_exchange` | one mode byte (modulo 5), then the rest | LAN short-code pairing (`oxideswarm invite --code` / `join --code`, design 0052, closes Open Target #1) via `rusty_grid_cli::pair::fuzzing` (behind `rusty_grid_cli`'s opt-in `fuzzing` feature): 0: `run_inviter_on_io` (inviter-side SPAKE2 + HMAC + AEAD + `PairPendingNotice` over `FuzzIo`); 1: `run_joiner_on_io` (joiner-side SPAKE2 + HMAC + AEAD invite decryption over `FuzzIo`); 2: UDP port 8087 `PairDiscoveryQuery`/`PairDiscoveryReply` + `PairPendingNotice` JSON; 3: `PairCode::parse` (with round-trip check) + `parse_pair_host`; 4: HKDF session key derivation + ChaCha20-Poly1305 `open_aead` |
 | `dashboard_json` | one mode byte (modulo 5), then the rest | Master HTTP/WS dashboard (`:8080`) parsers through `web_ui::fuzzing` and `web_ui::members::fuzzing` (E4 / MA4): 0: `SubmitTaskPayload` + `RunModePayload`; 1: `parse_discovery_probe_nonce` (`GET /api/discovery/probe?nonce=...` hex decoder, hardening `BUG-58`); 2: `/ws` WebSocket client text action JSON; 3: `ApproveMemberPayload`, `RenameMemberPayload`, and `CreateInvitePayload` (`deny_unknown_fields` + TTL/role/name bounds); 4: dashboard auth header/query extraction + RBAC route scope classification |
 | `oxcp1_checkpoint` | one mode byte, then raw `OXCP1` bytes (even) or `[flags: u16 LE][entry_count: u32 LE][body]` (odd, wrapped with valid `OXCP1\x01` magic and BLAKE3 digest) | `rusty_grid_worker::runner::checkpoint_fuzzing::unpack_payload` against a clean scratch subdirectory (behind `rusty_grid_worker`'s opt-in `fuzzing` feature); asserts that unpacking untrusted checkpoint payloads never escapes the destination directory |
 | `junit_xml` | raw bytes / UTF-8 XML plus a mode byte selecting shard statuses | `rusty_grid_cli::shard::junit::{decode_entities, parse_xml, merge_shard_junit_inputs}` across multi-shard completed/failed/timed-out/cancelled/error inputs, verifying that every merged XML document remains parseable by `parse_xml` |
-| `plan_toml_lease` | UTF-8 text | `rusty_grid_cli::plan::parse_plan` (`.oxideswarm/plan.toml`) and `rusty_grid_cli::plan::fuzzing::fuzz_lease_inputs` (`git for-each-ref` RS/US record streams, direct `LeaseRecord` TOML bodies, `bound_lease`, `sanitize_inline`, and `validate_task_id`) |
+| `plan_toml_lease` | UTF-8 text | `rusty_grid_cli::plan::parse_plan` (`.oxideswarm/plan.toml`) and `rusty_grid_cli::plan::fuzzing::fuzz_lease_inputs` (behind `rusty_grid_cli`'s opt-in `fuzzing` feature: `git for-each-ref` RS/US record streams, direct `LeaseRecord` TOML bodies, `bound_lease`, `sanitize_inline`, and `validate_task_id`) |
 | `worker_control_ipc` | raw line bytes | `rusty_grid_worker::control::fuzzing::{fuzz_control_parsers, fuzz_control_stream}` (behind `rusty_grid_worker`'s opt-in `fuzzing` feature): `ControlRequest`/`ControlResponse` JSON round-trips, `ControlHandle::handle_request` in memory, `parse_pause_until`, and `process_control_stream` over an in-memory `tokio::io::duplex` stream |
 | `cold_results_spill` | one mode byte, then raw `OXCR` spill bytes (even) or raw bincode payload wrapped with a valid `OXCR` header and BLAKE3 digest (odd) | `rusty_grid_master::cold_results::fuzzing::{decode_raw, decode_with_valid_header}` exercising magic/version/length/BLAKE3 validation and `bincode::deserialize::<TaskResult>` in memory |
 
@@ -47,7 +49,7 @@ and passphrase are in `src/lib.rs`. None of them is a real secret.
 
 ```bash
 cd fuzz
-cargo fuzz build -s none                                   # builds the seven targets
+cargo fuzz build -s none                                   # builds all 18 targets
 cargo fuzz run inbound_frame -s none -- -max_total_time=60 -max_len=4096
 cargo fuzz run aead_record -s none -- -max_total_time=60 -max_len=4096
 ```
@@ -67,7 +69,7 @@ same flag for every `cargo fuzz` command (a different `RUSTFLAGS` rebuilds every
 export RUSTFLAGS="-Clink-arg=-Wl,-undefined,dynamic_lookup"   # macOS only
 ```
 
-The seven target binaries built this way have no undefined Rust symbols (`nm -u`). Linux links
+The 18 target binaries built this way have no undefined Rust symbols (`nm -u`). Linux links
 shared libraries with undefined symbols by default and needs no flag.
 
 `cargo fuzz run` writes the inputs it finds into `fuzz/corpus/<target>/`, next to the committed
@@ -118,7 +120,7 @@ cargo fuzz run tree_manifest -s none /tmp/work/tree_manifest corpus/tree_manifes
 
 ## CI
 
-The `fuzz` job (Linux) builds the seven targets on a pinned nightly (`nightly-2026-11-10`), runs the
+The `fuzz` job (Linux) builds all 18 targets on a pinned nightly (`nightly-2026-11-10`), runs the
 inputs of `regressions/`, then fuzzes each target for 60 seconds on pull requests and pushes, and
 for 10 minutes on the weekly schedule. A finding fails the job and uploads the crash input as the
 artifact `fuzz-artifacts-<target>`: minimise it locally with `cargo fuzz tmin`, and add it to
@@ -233,7 +235,8 @@ the CI `fuzz` matrix (60 s per PR/push, 10 min weekly).
 
 ## Open targets
 
-None — every Rust parser of untrusted bytes on `master` (all 7 original LV-1/LV-18 targets, all 6
-E4 Tier-1 network-facing targets, and all 5 E4 Tier-2 local/grid-derived targets) has a CI
-`cargo-fuzz` target above. (The only remaining non-Rust metadata parser is the shell/PowerShell
-`kit.json` reader in `packaging/usb/install.{sh,ps1}`, tested by `tests/test_launcher_scripts.py`.)
+None listed in LV-1/E4 — every Rust parser listed in LV-1/LV-18 and E4 (all 7 original
+LV-1/LV-18 targets, all 6 E4 Tier-1 network-facing targets, and all 5 E4 Tier-2
+local/grid-derived targets) has a CI `cargo-fuzz` target above. (The remaining non-Rust metadata
+parser in that inventory is the shell/PowerShell `kit.json` reader in `packaging/usb/install.{sh,ps1}`,
+tested by `tests/test_launcher_scripts.py`.)

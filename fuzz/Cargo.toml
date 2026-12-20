@@ -16,9 +16,9 @@ libfuzzer-sys = "0.4"
 rusty_grid_core = { path = "../crates/core", default-features = false }
 # `store_journal`: the task store readers, exposed by the `fuzzing` feature (LV-18).
 rusty_grid_master = { path = "../crates/master", default-features = false, features = ["fuzzing"] }
-# `join_invite`: the join token, invite and `invite.oxs` parsers (all public); `mcp_request_line`:
-# the MCP line reader (`#[doc(hidden)] pub`); `pair_exchange`: `pair::fuzzing` (`#[doc(hidden)] pub`).
-rusty_grid_cli = { path = "../crates/cli" }
+# `join_invite`: public parsers; `mcp_request_line`: `#[doc(hidden)] pub` MCP line reader;
+# `pair_exchange` & `plan_toml_lease`: internal hooks exposed by `rusty_grid_cli`'s `fuzzing` feature.
+rusty_grid_cli = { path = "../crates/cli", features = ["fuzzing"] }
 # `agent_mesh_envelope`: Agent Mesh WebSocket envelopes, origin checks, and bridge command parsers.
 agent_mesh = { path = "../crates/agent_mesh" }
 # Tier-2 targets (`oxcp1_checkpoint`, `worker_control_ipc`): worker checkpoint/control hooks.

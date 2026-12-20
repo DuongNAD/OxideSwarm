@@ -67,6 +67,8 @@ gpu-wgpu = ["rusty_grid_worker/gpu-wgpu"]
 3d = ["rusty_grid_worker/3d"]
 # Opt-in OpenTelemetry OTLP/HTTP trace export (`OTEL_EXPORTER_OTLP_*`).
 otel = ["rusty_grid_master/otel"]
+# Exposes internal `plan::fuzzing` and `pair::fuzzing` hooks for `fuzz/` targets; off by default.
+fuzzing = []
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.61", features = [

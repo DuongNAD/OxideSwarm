@@ -1518,6 +1518,7 @@ pub(crate) fn read_lease_entries(
     Some(parse_lease_entries_from_raw(&raw, prefix, bound))
 }
 
+#[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub mod fuzzing {
     use super::*;
@@ -2970,5 +2971,14 @@ owned_paths = ["docs/other.md"]
         assert_eq!(u_lease.task_id, "T-ok");
         assert_eq!(u_lease.owned_paths.len(), MAX_SNAPSHOT_LEASE_PATHS + 5);
         assert_eq!(u_lease.holder, long_holder);
+    }
+
+    #[cfg(feature = "fuzzing")]
+    #[test]
+    fn fuzz_lease_inputs_handles_valid_and_malformed_streams() {
+        fuzzing::fuzz_lease_inputs("");
+        fuzzing::fuzz_lease_inputs("refs/oxideswarm/lease/T-1\x1fdeadbeef\x1fholder = \"a\"\n\x1e");
+        fuzzing::fuzz_lease_inputs("holder = \"agent\"\nexpires_at = \"2099-01-01T00:00:00Z\"\n");
+        fuzzing::fuzz_lease_inputs("\x1e\x1f\0not valid toml [[[");
     }
 }
