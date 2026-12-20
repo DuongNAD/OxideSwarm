@@ -29,7 +29,7 @@ bash examples/demo-cargo-test/run.sh --os windows --isolation fs --compare
 | `--master <ADDR\|TICKET>` | Saved config / `OXIDESWARM_MASTER` | Master address or P2P ticket (never printed in summary) |
 | `--workspace <NAME>` | `demo-<dirname>` | Remote workspace name |
 | `--compare` | Off | Also run the same `cargo test` locally as a baseline |
-| `--isolation <off\|fs>` | Unset | Forward `--require-isolation fs` (`off` adds nothing) (also sets `CARGO_HOME=.cargo-home`) |
+| `--isolation <off\|fs>` | Unset | Forward `--require-isolation fs` (`off` adds nothing; sets `CARGO_HOME=.cargo-home` for `--os macos\|linux`) |
 | `--os <macos\|windows\|linux>` | Unset | Forward `--os <OS>` |
 | `--worker <NAME>` | Unset | Pin a specific remote worker (`--worker`) |
 | `--env <KEY=VAL>` | Unset | Pass an environment variable to the remote task (repeatable) |

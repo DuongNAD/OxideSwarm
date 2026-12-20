@@ -270,7 +270,8 @@ if [ -n "$MASTER" ]; then
 fi
 if [ "$ISOLATION" = "fs" ]; then
   SUBMIT_BASE+=(--require-isolation fs)
-  if [ "$HAS_CARGO_HOME_ENV" -eq 0 ]; then
+  # Windows workers under --isolation fs reject relative CARGO_HOME paths; auto-inject only for Unix targets.
+  if [ "$HAS_CARGO_HOME_ENV" -eq 0 ] && { [ "$REQ_OS" = "macos" ] || [ "$REQ_OS" = "linux" ]; }; then
     SUBMIT_BASE+=(--env CARGO_HOME=.cargo-home)
   fi
 fi
