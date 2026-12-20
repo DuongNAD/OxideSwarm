@@ -1113,6 +1113,10 @@ if ($KitHasWorker) {
     if ($baseProblem) {
         $why = Format-SandboxBaseProblem $baseProblem
         Say "  The worker keeps its task folders in $SandboxBase and would refuse them: $why."
+        foreach ($h in @($baseProblem.holders)) {
+            $origin = if ($h.inherited) { "inherited from a folder above" } else { "set on the folder itself" }
+            Say "    offending entry: $($h.name) ($($h.sid)) can change $($baseProblem.dir), $origin"
+        }
         $fix = Get-SandboxBaseFix $baseProblem
         if ($fix) {
             Say "  To remove those grants, run this yourself in a Command Prompt (this installer never changes permissions):"
@@ -1120,6 +1124,9 @@ if ($KitHasWorker) {
         }
         if (@(@($baseProblem.holders) | Where-Object { $_.inherited }).Count -gt 0) {
             Say "  Some of these entries are inherited from a folder above $($baseProblem.dir); remove them there."
+        }
+        if (@($baseProblem.holders).Count -gt 0) {
+            Say "  Two ways out: install to another drive with -InstallRoot, or reset the permissions of $($baseProblem.dir) to their defaults by running this yourself: icacls `"$($baseProblem.dir)`" /reset"
         }
         if ($PrivateRoot -and $Isolation -eq 'fs') {
             Say "  Or install without -Isolation fs (task folders then stay in $(Join-Path $InstallRoot 'work')), or on another drive with -InstallRoot."

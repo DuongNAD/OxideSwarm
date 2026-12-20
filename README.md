@@ -98,7 +98,7 @@ Read this before you install. Every line names the file that backs it.
 - **One maintainer, mostly agent-written code.** The project has one human owner ([GOVERNANCE.md](GOVERNANCE.md)). Most code and tests are written by AI coding agents, who also review each other's pull requests; the owner sets scope and tags and signs releases ([docs/guides/is-it-safe.md](docs/guides/is-it-safe.md)).
 - **Single master, at-least-once delivery.** No automatic failover, and a task can run twice after a worker drops. Upgrade the master first; it accepts peers one protocol version back.
 - **Tested platforms.** CI runs on Linux, Apple Silicon macOS and Windows, and live Mac + Windows runs are recorded. Intel Macs get a release build without tests.
-- **GPU and LLM scope.** Built-in `GpuCompute` is benchmark-only (user GPU work runs as `Command` tasks, [guide](docs/guides/gpu-workloads.md)); multi-node LLM serving is Design only (`0.6.0`, [design 0067](docs/design/0067-multi-node-llm-serving-and-admission.md)).
+- **GPU and LLM scope.** Built-in `GpuCompute` is benchmark only (user GPU work runs as `Command` tasks, [guide](docs/guides/gpu-workloads.md)); multi-node LLM serving is Design only (`0.6.0`, [design 0067](docs/design/0067-multi-node-llm-serving-and-admission.md)).
 
 Full list: [docs/reference.md#status-and-limits](docs/reference.md#status-and-limits). Plan: [docs/ROADMAP.md](docs/ROADMAP.md).
 

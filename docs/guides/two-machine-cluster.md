@@ -125,7 +125,8 @@ On the Mac:
 ```bash
 # Only on the Windows worker
 oxideswarm submit --os windows --wait --command cmd -- /C ver
-# A local Python script, shipped with the task, run on the Mac
+# A local script, shipped with the task, run on the Mac. Prefer --script-file to
+# quoting a multi-line script on the command line (PowerShell 5.1 and cmd.exe mangle quotes)
 oxideswarm submit --type shell --os macos --interpreter python3 --script-file job.py --wait
 # Local input data as standard input
 oxideswarm submit --os macos --stdin-file data.txt --wait --command wc -- -l

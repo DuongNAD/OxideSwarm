@@ -1258,6 +1258,14 @@ async fn run_members_inner(
                     "Approved member {safe_name} ({member_id}) with roles: {}",
                     format_roles(&roles)
                 );
+                println!(
+                    "{}",
+                    enroll_confirm_deadline_notice(
+                        chrono::Local::now(),
+                        rusty_grid_master::server::ENROLL_CONFIRM_TIMEOUT_SECS,
+                        false
+                    )
+                );
             }
             ExitCode::SUCCESS
         }
@@ -1370,6 +1378,29 @@ fn render_members_list(members: &[MemberEntry], json: bool) {
     }
 }
 
+/// Text that tells both sides how long the joining machine has to answer `y` after an admin
+/// approves (design 0048 enrollment; the master rolls the enrollment back after `secs`).
+/// `joiner` selects the wording for the joining machine instead of the admin.
+pub(crate) fn enroll_confirm_deadline_notice(
+    now: chrono::DateTime<chrono::Local>,
+    secs: u64,
+    joiner: bool,
+) -> String {
+    let deadline = now + chrono::Duration::seconds(secs as i64);
+    let minutes = secs.div_ceil(60);
+    let unit = if minutes == 1 { "minute" } else { "minutes" };
+    let at = deadline.format("%H:%M");
+    if joiner {
+        format!(
+            "Approved by the admin: type y within {minutes} {unit}; this request expires at {at} (local time), after which the enrollment is rolled back and the admin must approve again."
+        )
+    } else {
+        format!(
+            "The joining machine must type y within {minutes} {unit}; this request expires at {at} (local time), after which the enrollment is rolled back and you must approve again."
+        )
+    }
+}
+
 fn render_pending_list(pending: &[PendingEnrollmentInfo], json: bool) {
     if json {
         println!(
@@ -1412,6 +1443,21 @@ fn render_pending_list(pending: &[PendingEnrollmentInfo], json: bool) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn enroll_deadline_notice_names_minutes_and_clock_time() {
+        use chrono::TimeZone;
+        let now = chrono::Local
+            .with_ymd_and_hms(2026, 12, 20, 9, 5, 30)
+            .unwrap();
+        let joiner = super::enroll_confirm_deadline_notice(now, 120, true);
+        assert!(joiner.contains("type y within 2 minutes"), "{joiner}");
+        assert!(joiner.contains("expires at 09:07 (local time)"), "{joiner}");
+        let admin = super::enroll_confirm_deadline_notice(now, 120, false);
+        assert!(admin.contains("within 2 minutes"), "{admin}");
+        assert!(admin.contains("expires at 09:07"), "{admin}");
+        assert!(super::enroll_confirm_deadline_notice(now, 60, true).contains("1 minute;"));
+    }
+
     use super::*;
     use rusty_grid_core::noise_auth::NodeKeypair;
 
