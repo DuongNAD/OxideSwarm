@@ -110,11 +110,16 @@ where
 /// `SpawnFailed`. Stops immediately once any candidate executes (success, non-zero exit, or
 /// timeout) so at most one `nvidia-smi` process is ever waited on.
 pub(super) fn run_nvidia_smi_probe(args: &[&str], label: &str) -> NvidiaSmiExec {
-    let mut candidates = vec![(PathBuf::from("nvidia-smi"), false)];
     #[cfg(windows)]
-    for fallback in windows_nvidia_smi_fallbacks_with_env(|k| std::env::var(k).ok()) {
-        candidates.push((fallback, true));
-    }
+    let candidates = {
+        let mut candidates = vec![(PathBuf::from("nvidia-smi"), false)];
+        for fallback in windows_nvidia_smi_fallbacks_with_env(|k| std::env::var(k).ok()) {
+            candidates.push((fallback, true));
+        }
+        candidates
+    };
+    #[cfg(not(windows))]
+    let candidates = [(PathBuf::from("nvidia-smi"), false)];
 
     for (program, require_file) in candidates {
         if require_file && !program.is_file() {
