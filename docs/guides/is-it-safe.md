@@ -35,6 +35,22 @@ By default (`--isolation off`), a task runs **unconfined** as the worker's OS us
 | **Linux** | Landlock + `seccomp` (`CLONE_NEWUSER\|CLONE_NEWNET` under `fs+net`) | Allowlists filesystem access to the task sandbox, workspace, and toolchain paths; blocks host secrets and personal files; `fs+net` removes network access. | Requires kernel Landlock and user-namespace support for `fs+net`. |
 | **Windows** | Per-task Win32 AppContainer + NTFS DACLs + private Desktop | Blocks reads/writes outside the task sandbox, workspace, and declared read-only toolchains; blocks user profile, clipboard, and other windows; `fs+net` omits network capability SIDs. Toolchain read ACLs are logged in `windows_acl_grants.txt` for reversible cleanup. | Running `cargo` / `--workspaces` inside AppContainer requires a **non-elevated** worker (an elevated worker drops `tool:cargo`). |
 
+### Windows tool compatibility under `--isolation fs` and `fs+net`
+
+Verified live on Windows 11 (`x86_64`) with signed `v0.4.11` (`oxideswarm submit --wait --require-isolation fs|fs+net`):
+
+| Tool / Command | `--isolation fs` | `--isolation fs+net` | Observed behavior |
+| :--- | :--- | :--- | :--- |
+| `rustc --version`, offline `cargo build` / `cargo test` | Works | Works | `RUSTUP_HOME` / `CARGO_HOME` receive read-only `oxideswarm.toolchain` ACLs; writes stay inside the task sandbox. |
+| `git --version`, `git status` (synced repo) | Works | Works | Local git commands on files synced via `--input` or `--workspace` succeed. |
+| `git clone` (HTTPS) | Fails (`exit 128`) | Blocked (`exit 128`) | Under `fs`, fetch completes then ref-lock creation fails (`Unable to create '.../refs/remotes/origin/HEAD.lock': No such file or directory`); sync repos with `--input` / `--workspace` instead. Under `fs+net`, DNS fails (`Could not resolve host`). |
+| `python -c ...` | Works* | Works* | *Per-user installs under `%LOCALAPPDATA%\Programs\Python\...` require worker `--isolation-read-dir <python-dir>` so AppContainers can read the runtime. |
+| `python -m pip install --no-cache-dir --target <dir> ...` | Works* | Blocked (`exit 1`) | *Same `--isolation-read-dir` prerequisite for per-user Python; write into the sandbox with `--target` or a sandbox venv. Under `fs+net`, fails with `[Errno 11001] getaddrinfo failed`. |
+| `node -v`, `cmake --version`, basic `powershell` | Works | Works | Binaries under `C:\Program Files` and `C:\Windows\System32` run cleanly. |
+| `npm --version` (`npm.cmd` / `cmd /c npm`) | Fails (`exit 1`) | Fails (`exit 1`) | `npm.cmd` fails with `Access is denied.` (and `cmd /c npm` reports `'npm' is not recognized`); invoke `node` directly or use a separate `--isolation off` worker when `npm` CLI is required. |
+| `powershell` `Get-CimInstance` (WMI / CIM) | Blocked (`exit 1`) | Blocked (`exit 1`) | Fails with `Access to a CIM resource was not available to the client` (`CimException`). |
+| `docker version` / `\\.\pipe\docker_engine` | Blocked (`exit 1`) | Blocked (`exit 1`) | Refused pre-spawn if `docker.exe` is under `%LOCALAPPDATA%` (`lies outside ... directories readable by AppContainers`), and direct named-pipe access to `\\.\pipe\docker_engine` returns `Access to the path is denied.` Container builds require a separate `--isolation off` worker. |
+
 **Not blocked on any OS:** RAM and disk usage are **not capped** — a runaway task can exhaust memory or fill the disk. CPU priority is lowered (`nice 10` / `BELOW_NORMAL`), and child process trees are terminated on timeout, cancel, or worker crash (Windows Job Objects; Unix process groups + lifeline pipe).
 
 ## 5. What must never be exposed to untrusted networks
