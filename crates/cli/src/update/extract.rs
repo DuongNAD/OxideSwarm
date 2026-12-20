@@ -16,8 +16,155 @@ pub const MAX_EXTRACTED_FILE_BYTES: u64 = 128 * 1024 * 1024;
 pub const MAX_EXTRACTED_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 /// Maximum number of archive entries permitted.
 pub const MAX_ARCHIVE_ENTRIES: usize = 256;
+/// Maximum central directory size allocated when parsing a `.zip` archive (4 MiB).
+const MAX_ZIP_CENTRAL_DIR_BYTES: u64 = 4 * 1024 * 1024;
 /// Timeout for the pre-swap `<staged_exe> --version` smoke check.
 pub const SMOKE_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+fn has_trailing_separator(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().last() == Some(&b'/')
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        path.as_os_str()
+            .encode_wide()
+            .last()
+            .is_some_and(|u| u == b'/' as u16 || u == b'\\' as u16)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        path.as_os_str().to_string_lossy().ends_with(['/', '\\'])
+    }
+}
+
+fn validate_expected_exe_name(name: &str) -> Result<(), UpdateError> {
+    if name.is_empty() || name.contains('\0') || name.contains('/') || name.contains('\\') {
+        return Err(UpdateError::Verify(format!(
+            "refusing unsafe target executable name '{name}'"
+        )));
+    }
+    let mut comps = Path::new(name).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(()),
+        _ => Err(UpdateError::Verify(format!(
+            "refusing unsafe target executable name '{name}'"
+        ))),
+    }
+}
+
+fn validate_real_dest_dir(dest_dir: &Path) -> Result<(), UpdateError> {
+    if dest_dir.as_os_str().is_empty() {
+        return Err(UpdateError::Verify(
+            "extraction destination directory path is empty".into(),
+        ));
+    }
+    let inspect = {
+        let normalized = dest_dir.components().as_path();
+        if normalized.as_os_str().is_empty() {
+            dest_dir
+        } else {
+            normalized
+        }
+    };
+    let meta = std::fs::symlink_metadata(inspect).map_err(|e| {
+        UpdateError::Verify(format!(
+            "cannot inspect extraction directory '{}': {e}",
+            dest_dir.display()
+        ))
+    })?;
+    if rusty_grid_core::fs_safety::is_link_or_reparse(&meta) {
+        return Err(UpdateError::Verify(format!(
+            "refusing symbolic link or reparse point extraction directory '{}'",
+            dest_dir.display()
+        )));
+    }
+    if !meta.is_dir() {
+        return Err(UpdateError::Verify(format!(
+            "extraction destination '{}' is not a directory",
+            dest_dir.display()
+        )));
+    }
+    Ok(())
+}
+
+fn open_regular_archive_file(archive_path: &Path) -> Result<File, UpdateError> {
+    if archive_path.as_os_str().is_empty()
+        || has_trailing_separator(archive_path)
+        || archive_path.file_name().is_none()
+    {
+        return Err(UpdateError::Verify(format!(
+            "refusing invalid archive path '{}'",
+            archive_path.display()
+        )));
+    }
+    let meta = std::fs::symlink_metadata(archive_path)
+        .map_err(|e| UpdateError::Verify(format!("cannot inspect archive: {e}")))?;
+    if rusty_grid_core::fs_safety::is_link_or_reparse(&meta) {
+        return Err(UpdateError::Verify(format!(
+            "refusing symbolic link or reparse point archive '{}'",
+            archive_path.display()
+        )));
+    }
+    if !meta.is_file() {
+        return Err(UpdateError::Verify(format!(
+            "refusing non-regular archive path '{}'",
+            archive_path.display()
+        )));
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts
+        .open(archive_path)
+        .map_err(|e| UpdateError::Verify(format!("cannot open archive: {e}")))?;
+    let file_meta = file
+        .metadata()
+        .map_err(|e| UpdateError::Verify(format!("cannot stat opened archive: {e}")))?;
+    if rusty_grid_core::fs_safety::is_link_or_reparse(&file_meta) || !file_meta.is_file() {
+        return Err(UpdateError::Verify(format!(
+            "refusing non-regular or link archive '{}'",
+            archive_path.display()
+        )));
+    }
+    Ok(file)
+}
+
+struct RemoveOnDrop(Option<PathBuf>);
+
+impl RemoveOnDrop {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
 
 /// Validates an archive member path, refusing traversal, absolute paths, and drive prefixes.
 pub fn validate_archive_entry_path(raw: &str) -> Result<PathBuf, UpdateError> {
@@ -74,6 +221,8 @@ pub fn extract_verified_binary(
     dest_dir: &Path,
     expected_exe_name: &str,
 ) -> Result<PathBuf, UpdateError> {
+    validate_expected_exe_name(expected_exe_name)?;
+    validate_real_dest_dir(dest_dir)?;
     if archive_name.ends_with(".tar.gz") || archive_name.ends_with(".tgz") {
         extract_from_tar_gz(archive_path, dest_dir, expected_exe_name)
     } else if archive_name.ends_with(".zip") {
@@ -90,6 +239,28 @@ pub async fn smoke_check_binary(
     staged_exe: &Path,
     expected_version: &str,
 ) -> Result<String, UpdateError> {
+    if staged_exe.as_os_str().is_empty()
+        || has_trailing_separator(staged_exe)
+        || staged_exe.file_name().is_none()
+    {
+        return Err(UpdateError::Verify(format!(
+            "refusing invalid staged binary path '{}'",
+            staged_exe.display()
+        )));
+    }
+    let meta = std::fs::symlink_metadata(staged_exe).map_err(|e| {
+        UpdateError::Verify(format!(
+            "failed to inspect staged binary '{}' before --version check: {e}",
+            staged_exe.display()
+        ))
+    })?;
+    if rusty_grid_core::fs_safety::is_link_or_reparse(&meta) || !meta.is_file() {
+        return Err(UpdateError::Verify(format!(
+            "refusing symlink, reparse point, or non-regular staged binary '{}'",
+            staged_exe.display()
+        )));
+    }
+
     smoke_check_binary_with_spawner(
         staged_exe,
         expected_version,
@@ -100,6 +271,8 @@ pub async fn smoke_check_binary(
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .kill_on_drop(true);
+            #[cfg(windows)]
+            cmd.creation_flags(rusty_grid_core::capabilities::WINDOWS_CREATE_NO_WINDOW);
             rusty_grid_core::process_spawn::spawn_tokio(&mut cmd)
         },
         tokio::time::sleep,
@@ -186,14 +359,14 @@ fn extract_from_tar_gz(
     dest_dir: &Path,
     expected_exe_name: &str,
 ) -> Result<PathBuf, UpdateError> {
-    let f = File::open(archive_path)
-        .map_err(|e| UpdateError::Verify(format!("cannot open archive: {e}")))?;
+    let f = open_regular_archive_file(archive_path)?;
     let mut gz = GzDecoder::new(f);
     let mut header = [0u8; 512];
     let mut entries = 0usize;
     let mut total_bytes = 0u64;
     let mut pax_path: Option<String> = None;
     let mut extracted_path: Option<PathBuf> = None;
+    let mut cleanup_guard: Option<RemoveOnDrop> = None;
 
     loop {
         if !read_exact_or_eof(&mut gz, &mut header)? {
@@ -281,11 +454,15 @@ fn extract_from_tar_gz(
                 )));
             }
             let out_path = dest_dir.join(expected_exe_name);
-            let mut out_file = create_staged_exe_file(&out_path)?;
-            copy_exact_bounded(&mut gz, &mut out_file, size)?;
-            out_file
-                .flush()
-                .map_err(|e| UpdateError::General(format!("flush staged binary: {e}")))?;
+            let guard = RemoveOnDrop::new(out_path.clone());
+            {
+                let mut out_file = create_staged_exe_file(&out_path)?;
+                copy_exact_bounded(&mut gz, &mut out_file, size)?;
+                out_file
+                    .flush()
+                    .map_err(|e| UpdateError::General(format!("flush staged binary: {e}")))?;
+            }
+            cleanup_guard = Some(guard);
             extracted_path = Some(out_path);
         } else {
             skip_tar_bytes(&mut gz, size)?;
@@ -293,11 +470,15 @@ fn extract_from_tar_gz(
         skip_tar_padding(&mut gz, size)?;
     }
 
-    extracted_path.ok_or_else(|| {
+    let path = extracted_path.ok_or_else(|| {
         UpdateError::Verify(format!(
             "executable '{expected_exe_name}' not found inside tar.gz archive"
         ))
-    })
+    })?;
+    if let Some(ref mut guard) = cleanup_guard {
+        guard.disarm();
+    }
+    Ok(path)
 }
 
 fn extract_from_zip(
@@ -305,8 +486,7 @@ fn extract_from_zip(
     dest_dir: &Path,
     expected_exe_name: &str,
 ) -> Result<PathBuf, UpdateError> {
-    let mut f = File::open(archive_path)
-        .map_err(|e| UpdateError::Verify(format!("cannot open zip archive: {e}")))?;
+    let mut f = open_regular_archive_file(archive_path)?;
     let file_len = f
         .metadata()
         .map_err(|e| UpdateError::Verify(format!("stat zip archive: {e}")))?
@@ -337,6 +517,11 @@ fn extract_from_zip(
     if entry_count > MAX_ARCHIVE_ENTRIES {
         return Err(UpdateError::Verify(format!(
             "zip archive has {entry_count} entries (limit {MAX_ARCHIVE_ENTRIES})"
+        )));
+    }
+    if cd_size > MAX_ZIP_CENTRAL_DIR_BYTES {
+        return Err(UpdateError::Verify(format!(
+            "zip central directory size {cd_size} exceeds limit ({MAX_ZIP_CENTRAL_DIR_BYTES} bytes)"
         )));
     }
     if cd_offset.saturating_add(cd_size) > file_len {
@@ -472,25 +657,30 @@ fn extract_from_zip(
         .map_err(|e| UpdateError::Verify(format!("seek zip entry data: {e}")))?;
 
     let out_path = dest_dir.join(expected_exe_name);
-    let mut out_file = create_staged_exe_file(&out_path)?;
-    let bounded_in = f.take(comp_size);
-    let actual_crc = match method {
-        0 => copy_and_crc32(bounded_in, &mut out_file, uncomp_size)?,
-        8 => copy_and_crc32(DeflateDecoder::new(bounded_in), &mut out_file, uncomp_size)?,
-        other => {
-            return Err(UpdateError::Verify(format!(
-                "unsupported zip compression method {other}"
-            )));
-        }
+    let mut cleanup_guard = RemoveOnDrop::new(out_path.clone());
+    let actual_crc = {
+        let mut out_file = create_staged_exe_file(&out_path)?;
+        let bounded_in = f.take(comp_size);
+        let crc = match method {
+            0 => copy_and_crc32(bounded_in, &mut out_file, uncomp_size)?,
+            8 => copy_and_crc32(DeflateDecoder::new(bounded_in), &mut out_file, uncomp_size)?,
+            other => {
+                return Err(UpdateError::Verify(format!(
+                    "unsupported zip compression method {other}"
+                )));
+            }
+        };
+        out_file
+            .flush()
+            .map_err(|e| UpdateError::General(format!("flush extracted zip binary: {e}")))?;
+        crc
     };
-    out_file
-        .flush()
-        .map_err(|e| UpdateError::General(format!("flush extracted zip binary: {e}")))?;
     if actual_crc != expected_crc {
         return Err(UpdateError::Verify(format!(
             "zip CRC-32 mismatch for '{expected_exe_name}' (got 0x{actual_crc:08x}, expected 0x{expected_crc:08x})"
         )));
     }
+    cleanup_guard.disarm();
     Ok(out_path)
 }
 
@@ -500,7 +690,12 @@ fn create_staged_exe_file(path: &Path) -> Result<File, UpdateError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o755);
+        opts.mode(0o755).custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     opts.open(path).map_err(|e| {
         UpdateError::General(format!(
@@ -1138,5 +1333,146 @@ mod tests {
                 Duration::from_millis(160),
             ]
         );
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn bug130_extract_refuses_link_dest_dir_invalid_exe_name_and_cleans_corrupt_zip_output() {
+        use std::ffi::OsString;
+
+        let dir = tempfile::tempdir().unwrap();
+        let good_zip = dir.path().join("good.zip");
+        std::fs::write(
+            &good_zip,
+            pack_zip_entries(&[("oxideswarm.exe", b"MZ-test")]),
+        )
+        .unwrap();
+
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let dest_link = dir.path().join("dest_link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &dest_link).unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let status = std::process::Command::new("cmd.exe")
+                .args(["/C", "mklink", "/J"])
+                .arg(&dest_link)
+                .arg(&outside)
+                .creation_flags(rusty_grid_core::capabilities::WINDOWS_CREATE_NO_WINDOW)
+                .status()
+                .expect("invoke mklink /J");
+            assert!(status.success(), "mklink /J failed: {status:?}");
+        }
+
+        // 1. Symlink / NTFS junction dest_dir (both bare and trailing-sep) must be refused.
+        let err = extract_verified_binary(&good_zip, "good.zip", &dest_link, "oxideswarm.exe")
+            .expect_err("link dest_dir must be refused");
+        assert!(matches!(err, UpdateError::Verify(_)), "got {err:?}");
+        assert!(
+            !outside.join("oxideswarm.exe").exists(),
+            "must not extract into symlink/junction dest_dir target"
+        );
+
+        let mut link_trailing = OsString::from(dest_link.as_os_str());
+        link_trailing.push(std::path::MAIN_SEPARATOR_STR);
+        let err_trailing = extract_verified_binary(
+            &good_zip,
+            "good.zip",
+            &PathBuf::from(link_trailing),
+            "oxideswarm.exe",
+        )
+        .expect_err("trailing-sep link dest_dir must be refused");
+        assert!(
+            matches!(err_trailing, UpdateError::Verify(_)),
+            "got {err_trailing:?}"
+        );
+        assert!(!outside.join("oxideswarm.exe").exists());
+
+        // 2. Non-single-component expected_exe_name must be refused.
+        let real_out = dir.path().join("real_out");
+        std::fs::create_dir(&real_out).unwrap();
+        for bad_name in [
+            "",
+            ".",
+            "..",
+            "../evil.exe",
+            "sub/oxideswarm.exe",
+            "a\\b.exe",
+        ] {
+            let err_name = extract_verified_binary(&good_zip, "good.zip", &real_out, bad_name)
+                .expect_err("unsafe expected_exe_name must be refused");
+            assert!(
+                matches!(err_name, UpdateError::Verify(_)),
+                "expected Verify for '{bad_name}', got {err_name:?}"
+            );
+        }
+
+        // 3. Corrupt CRC-32 extraction must remove partial output file on failure.
+        let mut crc_bytes = pack_zip_entries(&[("oxideswarm.exe", b"MZ-corrupt-payload")]);
+        let cd_pos = crc_bytes
+            .windows(4)
+            .position(|w| w == [0x50, 0x4b, 0x01, 0x02])
+            .unwrap();
+        crc_bytes[cd_pos + 16] ^= 0xff;
+        let bad_crc = dir.path().join("bad_crc.zip");
+        std::fs::write(&bad_crc, &crc_bytes).unwrap();
+        let out_crc = dir.path().join("out_crc_cleanup");
+        std::fs::create_dir(&out_crc).unwrap();
+        let crc_err = extract_verified_binary(&bad_crc, "bad_crc.zip", &out_crc, "oxideswarm.exe")
+            .expect_err("corrupt CRC-32 must fail");
+        assert!(matches!(crc_err, UpdateError::Verify(_)));
+        assert!(
+            !out_crc.join("oxideswarm.exe").exists(),
+            "failed zip extraction must not leave corrupt staged binary on disk"
+        );
+
+        // 4. tar.gz failure after extracting target (e.g. duplicate target entry) must clean up.
+        let dup_tar = dir.path().join("dup_after.tar.gz");
+        std::fs::write(
+            &dup_tar,
+            pack_tar_gz_entries(&[
+                ("oxideswarm", b"ELF-first", b'0', 0o755),
+                ("rel/oxideswarm", b"ELF-second", b'0', 0o755),
+            ]),
+        )
+        .unwrap();
+        let out_tar_dup = dir.path().join("out_tar_dup_cleanup");
+        std::fs::create_dir(&out_tar_dup).unwrap();
+        let tar_dup_err =
+            extract_verified_binary(&dup_tar, "dup_after.tar.gz", &out_tar_dup, "oxideswarm")
+                .expect_err("duplicate target tar entry must fail");
+        assert!(matches!(tar_dup_err, UpdateError::Verify(_)));
+        assert!(
+            !out_tar_dup.join("oxideswarm").exists(),
+            "failed tar.gz extraction must not leave staged binary on disk"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bug130_extract_refuses_unix_fifo_and_symlink_archive_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+
+        let fifo = dir.path().join("archive.zip");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("invoke mkfifo");
+        assert!(status.success(), "mkfifo failed");
+        let fifo_err = extract_verified_binary(&fifo, "archive.zip", &out, "oxideswarm")
+            .expect_err("FIFO archive must fail without blocking");
+        assert!(matches!(fifo_err, UpdateError::Verify(_)));
+
+        let good = dir.path().join("real.zip");
+        std::fs::write(&good, pack_zip_entries(&[("oxideswarm", b"ELF")])).unwrap();
+        let link = dir.path().join("link.zip");
+        std::os::unix::fs::symlink(&good, &link).unwrap();
+        let link_err = extract_verified_binary(&link, "link.zip", &out, "oxideswarm")
+            .expect_err("symlink archive must fail");
+        assert!(matches!(link_err, UpdateError::Verify(_)));
     }
 }
