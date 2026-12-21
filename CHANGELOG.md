@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Agent Mesh executor hardening (BUG-168):** Guard `shell_exec` command/env/cwd inputs and require typed arguments for `sha256_verify`.
 - CLI MCP tool validation and path hardening bundle 1 (`crates/cli/src/mcp.rs`, `crates/cli/src/mcp/{doctor,workers,verify,plan}.rs`, `BUG-142`, `BUG-144`, `BUG-146`, `BUG-153`): advertised and enforced numeric bounds (`expect_workers` `0..=1024`, `timeout_secs` `1..=3600`, `gpu_dim` `1..=8192`, `spread_tasks` `1..=1024`) and propagated target-discovery errors in `doctor`; validated args, normalized OS/arch filters, and counted simulated GPUs via `can_execute_gpu` in `workers`; enforced upfront defense-in-depth argument validation and bounds in `verify`; and hardened `plan_snapshot` arg/base-ref validation, `confine_mcp_path` trailing-separator/NUL/link guards, and blocking Git execution via `spawn_blocking`.
 - Scheduler placement error guidance (`crates/core/src/error.rs`, `BUG-171`, `V-W5`): added actionable `oxideswarm workers` next-step guidance to `GridError::NoEligibleWorker` so first-time users can immediately inspect connected workers' OS, GPU, tool, and isolation tags.
 - Core `MapReduceResult` binary deserialization & placement tag validation (`crates/core/src/mapreduce.rs`, `crates/core/src/placement.rs`): failed closed on malformed or non-object `output_json` in binary `MapReduceResult` frames (`TryFrom`) and rejected control characters and reserved `require:` prefixes in user tags and placement constraints.
