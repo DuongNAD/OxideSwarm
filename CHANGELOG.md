@@ -5,6 +5,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+- Benchmark grid & sweep harness hardening (`benchmarks/grid/bench_grid.py`, `benchmarks/sweep/bench_sweep.py`, `BUG-145`, `BUG-148`): closed parent log FDs immediately on spawn, switched polling/timeouts to `time.monotonic()` with isolated temp/home environments, enforced CLI bounds, and wrote JSON results atomically without following symlinks or Windows reparse points.
+
 ## [0.5.0] - 2026-12-21
 
 A protocol 12 release for coding agents and machines working on one project: live task output (`oxideswarm submit --follow`, `oxideswarm logs`, MCP `task_logs`) and an opt-in content-addressed action cache (`submit --cache`), plus security-hardening and Windows and macOS field fixes (`PROTOCOL_VERSION_CURRENT = 12`, `PROTOCOL_VERSION_MIN_COMPATIBLE = 11`, `STORE_FORMAT_VERSION = 6`). With the one-version window open (`11..=12`), a `0.5.0` master serves `0.4.9`, `0.4.10` and `0.4.11` (`protocol 11`) workers and clients, and refuses `0.4.0` through `0.4.8` (`protocol 10`) peers. A `0.5.0` worker or client is refused by an older master, so upgrade the master first.
