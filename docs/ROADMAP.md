@@ -691,6 +691,95 @@ are open.
 **Exit check:** the second round of the study is recorded, with measures M15 to M17 of design
 0059.
 
+### Proposal of 2026-12-21: an operating-system layer for AI agents
+
+Design only. Not decided. The owner asked on 2026-12-21 to record this proposal, which came from a
+conversation outside the project. It adds no item, no decision and no design record: the feature
+freeze of Q116 holds until `0.5.0`. After `0.5.0`, a design record may carry it if the owner keeps it.
+
+**The idea.** OxideSwarm grows into a distributed operating-system layer for AI agents and
+computing. It runs on top of Windows, macOS and Linux. It manages agents, compute, storage,
+identity and permissions across the machines of one person or group, the way an operating system
+manages processes and devices on one machine. Phase H already calls the long-term system "an
+operating system for a planet-sized cluster, not a desktop OS"; this proposal puts agents at its
+centre.
+
+**Not a kernel.** The proposal keeps the host operating systems. This matches Q104 of
+[design 0114](design/0114-llm-worker-host.md): no OxideSwarm kernel or unikernel, reopened only if
+HOST-1 shows a gap of more than 25 % that a tuned headless Linux does not close. A minimal Linux
+image for dedicated nodes already has items: IMG-1 to IMG-4 of bet E.
+
+**Mapping of operating-system concepts.**
+
+| Operating-system concept | Proposed OxideSwarm part | What exists on `master` | Status |
+|---|---|---|---|
+| Process | An AI agent with a lifecycle | Agents are outside processes that call `oxideswarm mcp` (`crates/cli/src/mcp.rs`) or join the Agent Mesh (`crates/agent_mesh`) | Design only |
+| Scheduler | Agent and compute scheduler | `WorkloadScheduler` places tasks, not agents (`crates/master/src/scheduler.rs`) | Partial |
+| Memory | Shared agent memory and KV cache | Content-addressed blobs and workspaces (design 0006, design 0039) | Design only |
+| File system | Distributed storage | Blob store and persistent workspaces (`blob_store.rs`, `worker/src/workspace.rs`) | Partial |
+| User account | Human and agent identity | A key per machine (ENROLL-1, Partial). Agent ids in plan leases are labels, not keys (TEAM-1 to TEAM-5) | Partial |
+| Permissions | Per-agent permissions | Dashboard scopes (`crates/master/src/auth.rs`) and placement tags. No per-agent scope | Design only |
+| Device driver | Compute backend | Command, GPU (`wgpu`), 3D and model-server tasks | Partial |
+| Task manager | Agent and resource monitor | Dashboard, `oxideswarm status`, Prometheus metrics (ECO-4) | Partial |
+| App store | Agent and skill registry | None | Design only |
+
+**Agent sharing.** The part the proposal ranks first: a person lends what an agent can do, not
+control of the machine. A coding agent may review code; a research agent may summarise papers; a
+model server may answer requests. Each owner keeps control of the device, the data and the agent.
+Two outside protocols are candidates: [MCP](https://modelcontextprotocol.io/specification/2025-06-18/server/tools)
+for tools, which the project already serves, and [A2A](https://a2a-protocol.org/latest/specification/)
+for agents that advertise skills and hand work to each other. A2A is not evaluated yet.
+
+**Conditions before agents are shared beyond one owner.** The Agent Mesh today runs `shell_exec` as
+the node's OS user, has no OS sandbox on the node, and sends `ws://` traffic in clear text unless a
+TLS proxy sits in front ([DEPLOYMENT.md](../DEPLOYMENT.md), [SECURITY.md](SECURITY.md)). The
+proposal lists what sharing needs, in line with the
+[excessive agency](https://genai.owasp.org/llmrisk/llm062025-excessive-agency/) risk of OWASP:
+
+1. An identity of its own for each agent, a key rather than a label.
+2. Least privilege for each task.
+3. Isolated execution: FEAT-3 for grid tasks; nothing yet for mesh nodes.
+4. Budgets of CPU, GPU, memory and time: per-participant quotas (ECO-9, parked) and contributor
+   controls (NET-9).
+5. Revocation and an emergency stop: member revocation of ENROLL-1c.
+6. A visible activity log: the audit log of ECO-3.
+7. Private memory for each user.
+
+**Why a person installs it first.** The proposal names a personal reason before any shared one: use a
+light laptop to reach the GPU of a desktop at home, let an assistant hand work to it, lend idle time and
+control who may use it. Contributing compute to research campaigns stays voluntary and opt-in.
+
+**Proposed order.** Personal agent management, then controlled agent sharing, then language models
+across machines, then links between agent clusters, then the shared research grid of
+[design 0094](design/0094-road-to-a-shared-research-grid.md).
+
+**Conflicts with accepted decisions.** These must be settled before a design record:
+
+- Q3 keeps agent work on MCP, not on new grid features for the Agent Mesh (MESH-3 is not built).
+  An agent manager on the mesh reopens Q3.
+- "Distributed LLM" must say what it promises. Design 0038 splits one model over machines for
+  capacity only (G2): one request is not faster than on one machine, and expert parallelism across
+  machines is a non-goal. Bet D serves one small model per machine behind a gateway. A KV cache shared
+  across machines has no design. A first measurement agrees with design 0038: one 139,031-parameter
+  decoder split over two local processes on one Mac needed ten exchanges per ten-token answer, so with
+  a requested 10 ms wait per exchange the median answer took 134 ms, against 15 ms when the whole model
+  ran on the second process
+  ([record of 2026-12-21](../benchmarks/model-bringup/split-local/2026-12-21-decoder.md); a toy model,
+  CPU only, simulated waits, no LAN). The proposal therefore prefers the whole model on one machine that
+  has room, and a split only when no machine can hold it.
+- Agent sharing between strangers is Stage 2 or later of design 0094, after verification (NET-3)
+  and sandboxes for strangers' code (NET-1, NET-5).
+
+**Proposed names.** "OxideSwarm OS" as a long-term label: OxideSwarm Desktop (Windows, macOS,
+Linux), OxideSwarm Node OS (a minimal Linux for dedicated machines, IMG-1 to IMG-4) and OxideSwarm
+Cluster (labs, universities, companies). The proposal keeps the name OxideSwarm. The owner has not
+decided on a label.
+
+**Neighbouring projects of the owner.** Lyra, the owner's assistant (a separate repository), as the
+interface people talk to; Anima Engine as the simulation workload of research campaigns (APP-6).
+
+**Exit check:** none. The owner either drops the proposal or asks for a design record after `0.5.0`.
+
 ## What waits, and why
 
 | Area | Items | Why it waits | Plan |
@@ -1008,3 +1097,4 @@ Q64 to Q67 in [design 0076](design/0076-protocol-compatibility-and-release-train
 - 2026-12-12: The owner approved the decision list of the review of 2026-12-12 ("Duyệt hết"). Decided Q19, Q36, Q38, Q55, Q109, Q110 (yes), Q111 (the owner signs `SHA256SUMS.sig` offline, not in GitHub Actions) and closed Q22 and Q81 as superseded. New: Q116 (TRAY-1..4, UPD-1, PWR-3, PWR-4, BUG-22, BUG-49 and CI-3 are outside the finish line of design 0088; feature freeze until `0.5.0`), Q117 (Option A of 2026-12-08 for protocol 12 recorded; pull request 668 merges only inside the `0.5.0` window), Q118 (AX-3 splits into AX-3a and AX-3b, CACHE-1 stays, TEAM-6, TEAM-7, NET-10 and ECO-9 are parked), Q119 (MSRV 1.96) and Q120 (E7 met). `0.4.9` is recorded as released on 2026-12-08. The repository housekeeping (merged branches, branch protection, Dependabot, parked pull requests) is deferred by the owner and written down in [guides/repo-housekeeping.md](guides/repo-housekeeping.md).
 - 2026-12-13: Recorded the Q103 `master` push CI window count (4 consecutive all-green push runs `48108028988`, `48214957430`, `48215002800`, `48215032596`, and 11 runs with zero failing tests since `48093692064` on 2026-12-08 15:27Z after claiming `TEST-118` and `TEST-119`) and aligned "Where the project stands" with the shipped `0.4.9` release.
 - 2026-12-13 (WB18/WB24): Synced day-progress rows in `BACKLOG.md` and `ROADMAP.md`: `AX-3a` (`#691`, MCP `2026-07-28` tasks + `Q55` bounded `wait_ms`, no wire change), `P1.4` (`#687` shared `fs_safety::is_link_or_reparse`; `#692` MCP open), `BUG-57` (`#686`), `BUG-58` (`#689`), `TEST-104` (`#513`, 20/20 Windows loop), and `TEST-119` (`#695`) Implemented; linked `CACHE-1` (`#412` Draft), `BUG-55` (`#694`), `BUG-56` (`#685`), `BUG-60` (`#696`), `BUG-61` (`#697`), `TEST-118` (`#690`), `MA4` 6-target fuzz PR (`#693`), and `Q111` offline signing rework (`#651` Draft); added `TEST-120`–`TEST-125` and `BUG-59`–`BUG-72`.
+- 2026-12-21: Recorded the proposal of an operating-system layer for AI agents in the Phases section ("Proposal of 2026-12-21"), as the owner asked, with the local split-decoder measurement of the same day (`benchmarks/model-bringup/split-local/`). Design only; no item, decision or design record is added while Q116 holds.
