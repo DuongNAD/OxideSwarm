@@ -33,7 +33,7 @@ Press `Ctrl+C` in any running master or worker terminal, quit the tray app (`oxi
 
 ### Windows
 
-1. If you ran a worker with `--isolation fs`, revoke recorded read-only toolchain ACL grants first: `powershell -ExecutionPolicy Bypass -File windows\revoke-isolation-acls.ps1` (if you used a USB kit, double-click `Uninstall OxideSwarm.cmd` instead).
+1. If you ran a worker with `--isolation fs`, revoke recorded read-only toolchain ACL grants first: `powershell -ExecutionPolicy Bypass -File scripts\windows\revoke-isolation-acls.ps1` (if you used a USB kit, double-click `Uninstall OxideSwarm.cmd` instead).
 2. Stop/remove any optional service or logon entry you installed: `sc.exe stop OxideSwarmWorker`, `sc.exe delete OxideSwarmWorker`, and remove any `OxideSwarm` entry under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
 3. Delete binaries, cache, and state:
    ```powershell
