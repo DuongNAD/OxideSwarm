@@ -12,7 +12,7 @@ A protocol 12 release for coding agents and machines working on one project: liv
 ### What changes for users in 0.5.0
 
 - **Live output:** `oxideswarm submit --follow` streams a task's stdout and stderr while it runs, `oxideswarm logs <TASK_ID>` reads or follows them later (`--tail`, `--tail-bytes`, `--json`), and the MCP `task_logs` tool returns the same. Workers on `0.4.9` to `0.4.11` do not stream; `logs` then falls back to the finished result.
-- **Action cache:** `oxideswarm submit --cache` asks the master to reuse the stored result of an identical earlier task instead of running it again. It is opt-in, needs `--input`, `--stage-file` or a synced workspace source, and its size is set with `master --action-cache-mb` (default 512).
+- **Action cache:** `oxideswarm submit --cache` asks the master to reuse the stored result of an identical earlier task instead of running it again. It is opt-in, needs at least one `--input` or a synced `--workspace`, cannot be combined with `--verify`, and its size is set with `master --action-cache-mb` (default 512).
 - **Live output memory budget:** `master --max-live-output-mb` (default 32, `0` turns live buffering off) is counted on top of the existing active and retained budgets.
 - **Master store format 6:** the master writes store format `6`; stop an older master cleanly before upgrading (see below).
 - **Wire window:** peers on `0.4.0` to `0.4.8` can no longer connect to a `0.5.0` master.
