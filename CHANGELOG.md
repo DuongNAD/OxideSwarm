@@ -10,6 +10,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `oxideswarm submit --help`: the `--cache` help text no longer names a `--stage-file` flag, which does not exist; it now says the cache needs at least one `--input` or a synced `--workspace`.
 - `CHANGELOG.md` (0.5.0 entry) and `DEPLOYMENT.md` section 3.5: the `proto:<n>` tag of a worker appears in `oxideswarm workers --json`, not in the plain `oxideswarm workers` table (found by the Windows audit of 2026-12-21).
 
+### Changed
+
+- Documentation matches `0.5.0`: all 14 MCP tools (a test now checks the lists), the tray app is built from source, `CACHE-1` and `AX-3` are Implemented, and the comparison and grid benchmark pages are current (`DOC-12`).
+
 ## [0.5.0] - 2026-12-21
 
 A protocol 12 release for coding agents and machines working on one project: live task output (`oxideswarm submit --follow`, `oxideswarm logs`, MCP `task_logs`) and an opt-in content-addressed action cache (`submit --cache`), plus security-hardening and Windows and macOS field fixes (`PROTOCOL_VERSION_CURRENT = 12`, `PROTOCOL_VERSION_MIN_COMPATIBLE = 11`, `STORE_FORMAT_VERSION = 6`). With the one-version window open (`11..=12`), a `0.5.0` master serves `0.4.9`, `0.4.10` and `0.4.11` (`protocol 11`) workers and clients, and refuses `0.4.0` through `0.4.8` (`protocol 10`) peers. A `0.5.0` worker or client is refused by an older master, so upgrade the master first.
