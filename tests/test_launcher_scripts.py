@@ -885,6 +885,14 @@ class UsbKitTests(unittest.TestCase):
             f.write("\n".join(sums) + "\n")
         self.stick = os.path.join(self.tmp, "stick")
         os.makedirs(self.stick)
+        # uninstall.sh asks launchd / systemd to remove the per-user entry, and a private HOME does
+        # not keep those calls away from the session of the person who runs the tests.
+        self.stubs = os.path.join(self.tmp, "no-service-manager")
+        os.makedirs(self.stubs)
+        for tool in ("launchctl", "systemctl"):
+            with open(os.path.join(self.stubs, tool), "w", newline="\n") as f:
+                f.write("#!/bin/sh\nexit 1\n")
+            os.chmod(os.path.join(self.stubs, tool), 0o755)
 
     def _cleanup(self):
         listing = subprocess.run(["ps", "-axo", "pid=,command="], stdout=subprocess.PIPE, text=True).stdout
@@ -898,7 +906,7 @@ class UsbKitTests(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def env(self):
-        return {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": self.home, "TMPDIR": self.tmp,
+        return {"PATH": self.stubs + ":/usr/bin:/bin:/usr/sbin:/sbin", "HOME": self.home, "TMPDIR": self.tmp,
                 "FAKE_ARGS_LOG": self.args_log, "OXIDESWARM_USB_ONLINE_SUMS_URL": "off"}
 
     def make_kit(self, token=KIT_TOKEN, extra=()):
@@ -1427,6 +1435,51 @@ class UsbKitTests(unittest.TestCase):
         res = subprocess.run(["bash", os.path.join(self.stick, "OxideSwarm", "uninstall.sh"), "--install-root", root, "--yes"],
                              env=self.env(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
         self.assertEqual(res.returncode, 0, res.stdout)
+
+    def test_uninstalling_one_folder_leaves_another_installs_autostart(self):
+        self.assertEqual(self.make_kit().returncode, 0)
+        kept, _ = self.install_as("machine-a", "kit-kept", root_name="install kept")
+        other, _ = self.install_as("machine-a", "kit-other", root_name="install other")
+        stub_bin = os.path.join(self.tmp, "stub-bin")
+        os.makedirs(stub_bin)
+        calls = os.path.join(self.tmp, "autostart-calls.log")
+        for tool in ("launchctl", "systemctl"):
+            stub = os.path.join(stub_bin, tool)
+            with open(stub, "w", newline="\n") as f:
+                f.write("#!/bin/sh\necho \"$*\" >> '%s'\n" % calls)
+            os.chmod(stub, 0o755)
+        if sys.platform == "darwin":
+            entry = os.path.join(self.home, "Library", "LaunchAgents", "com.oxideswarm.usb-worker.plist")
+            line = "    <string>%s/bin/oxideswarm</string>\n" % kept
+        else:
+            entry = os.path.join(self.home, ".config", "systemd", "user", "oxideswarm-usb-worker.service")
+            line = "ExecStart=%s/bin/oxideswarm worker\n" % kept
+        os.makedirs(os.path.dirname(entry))
+        with open(entry, "w") as f:
+            f.write(line)
+        env = dict(self.env(), PATH=stub_bin + os.pathsep + self.env()["PATH"])
+        for root, left in ((other, True), (kept + "/", False)):
+            res = subprocess.run(["bash", os.path.join(self.stick, "OxideSwarm", "uninstall.sh"),
+                                  "--install-root", root, "--yes"],
+                                 env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
+            self.assertEqual(res.returncode, 0, res.stdout)
+            self.assertEqual(os.path.exists(entry), left, root)
+            self.assertEqual(os.path.exists(calls), not left, root)
+
+    def test_a_failed_reinstall_after_keep_key_leaves_only_the_key(self):
+        kit = self._make_v1_kit(roles=("worker",), no_autostart=True)
+        root = os.path.join(self.tmp, "kept-key-root")
+        key = os.path.join(root, "home", "node.key")
+        os.makedirs(os.path.dirname(key))
+        with open(key, "w") as f:
+            f.write("kept-key\n")
+        res = subprocess.run(["bash", os.path.join(kit, "install.sh"), "--install-root", root, "--name", "kept"],
+                             env=self.env(), input="wrong-passphrase\n", stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True, timeout=90)
+        self.assertNotEqual(res.returncode, 0, res.stdout)
+        left = [os.path.relpath(os.path.join(d, n), root) for d, _, names in os.walk(root) for n in names]
+        self.assertEqual(left, [os.path.join("home", "node.key")], res.stdout)
+        self.assertEqual(read(key), "kept-key\n")
 
     def test_a_reinstall_keeps_the_worker_id_of_the_machine(self):
         # A reinstall must show up as the same worker, not as a new one beside a disconnected entry.

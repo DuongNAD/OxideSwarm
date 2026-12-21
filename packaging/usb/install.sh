@@ -41,6 +41,7 @@ INSTALL_LOG_TMP=$(mktemp "${TMPDIR:-/tmp}/oxideswarm-usb-install.XXXXXX" 2>/dev/
 TMP=""
 FRESH_INSTALL=0
 PREEXISTING_ROOT=0
+KEPT_KEY=0
 ROLLBACK_ARMED=0
 CREATED_AUTOSTART_MAC=0
 CREATED_AUTOSTART_SYS=0
@@ -106,7 +107,15 @@ rollback_fresh_install() {
       done
     else
       rm -f "$ROOT/kit-install.conf" "$ROOT/start-worker.sh"
-      rm -rf "${ROOT:?}/bin" "${ROOT:?}/home" "${ROOT:?}/run" "${ROOT:?}/workspaces"
+      rm -rf "${ROOT:?}/bin" "${ROOT:?}/run" "${ROOT:?}/workspaces"
+      if [ "$KEPT_KEY" = 1 ]; then
+        # The machine key was there before this run (uninstall --keep-key): only it stays.
+        for _entry in "$ROOT"/home/* "$ROOT"/home/.[!.]*; do
+          [ "$_entry" = "$ROOT/home/node.key" ] || rm -rf "$_entry"
+        done
+      else
+        rm -rf "${ROOT:?}/home"
+      fi
       [ "$_keep_logs" = 1 ] || rm -rf "${ROOT:?}/logs"
     fi
     if [ "$_keep_logs" = 1 ]; then
@@ -467,7 +476,9 @@ STATE="$ROOT/home"
 RUN_DIR="$ROOT/run"
 LOG_DIR="$ROOT/logs"
 if [ -d "$ROOT" ]; then PREEXISTING_ROOT=1; fi
-if [ "$UPDATE" != 1 ] && [ ! -e "$BIN_DIR/oxideswarm" ] && [ ! -e "$STATE/node.key" ] && [ ! -e "$STATE/cluster.secret" ]; then
+# A node.key alone is what "uninstall --keep-key" leaves, so that install is fresh too.
+if [ "$UPDATE" != 1 ] && [ ! -e "$BIN_DIR/oxideswarm" ] && [ ! -e "$STATE/cluster.secret" ]; then
+  if [ -e "$STATE/node.key" ]; then KEPT_KEY=1; fi
   FRESH_INSTALL=1
   ROLLBACK_ARMED=1
 fi
