@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- CLI updater staging & version-check hardening (`crates/cli/src/update/mod.rs`, `BUG-133`): refused symlinked/reparse-point staging/executable paths, bounded HTTP/manifest reads, and tightened version/rollback guards.
 - Master durable store path hardening (`crates/master/src/store.rs`, `BUG-119`): refused symlinked/reparse-point state-dir ancestors, non-regular/FIFO snapshot/journal/lock files, and trailing-separator paths on open and compaction.
 - Master cold-results spill path hardening (`crates/master/src/cold_results.rs`, `BUG-118`): refused symlinked/reparse-point spill root ancestors and non-regular/FIFO spill files on read and write.
 - `oxideswarm submit --help`: the `--cache` help text no longer names a `--stage-file` flag, which does not exist; it now says the cache needs at least one `--input` or a synced `--workspace`.
