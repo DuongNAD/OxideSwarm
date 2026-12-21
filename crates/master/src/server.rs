@@ -617,6 +617,17 @@ impl ServerConfig {
 }
 
 /// Atomically writes the bound port number to `path` using a sibling temporary file.
+/// Message for a dashboard listener that could not bind `addr`: says which port, the OS error,
+/// and the flag that picks another one (FLD-6). On Windows `os error 10013` (WSAEACCES) means the
+/// port is reserved or excluded; `EADDRINUSE` means another program holds it.
+#[cfg(any(feature = "dashboard", test))]
+pub(crate) fn dashboard_bind_hint(addr: SocketAddr, err: &std::io::Error) -> String {
+    format!(
+        "dashboard cannot listen on {addr}: {err}. Port {port} is reserved or in use: start with `--dashboard-port <free port>` (or `--web-ui-addr <ip>:<free port>`)",
+        port = addr.port()
+    )
+}
+
 pub async fn write_port_file(path: &Path, port: u16) -> GridResult<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -1090,11 +1101,15 @@ impl MasterServer {
                     warn!(
                         error = %e,
                         addr = %bind_addr,
+                        hint = %dashboard_bind_hint(bind_addr, &e),
                         "Web UI port binding failed; continuing master RPC without Web UI"
                     );
                     (None, None)
                 }
-                Err(e) => return Err(GridError::Io(e)),
+                Err(e) => {
+                    let hint = dashboard_bind_hint(bind_addr, &e);
+                    return Err(GridError::Io(std::io::Error::new(e.kind(), hint)));
+                }
             }
         } else {
             (None, None)

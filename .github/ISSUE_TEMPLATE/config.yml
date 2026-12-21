@@ -3,3 +3,6 @@ contact_links:
   - name: Report a security vulnerability (Private)
     url: https://github.com/DuongNAD/OxideSwarm/security/advisories/new
     about: Privately report a security vulnerability via GitHub Security Advisories (see docs/SECURITY.md).
+  - name: Troubleshooting & Guides
+    url: https://github.com/DuongNAD/OxideSwarm/blob/master/docs/guides/troubleshooting.md
+    about: Common first-run fixes, firewall/isolation notes, and step-by-step runbooks.

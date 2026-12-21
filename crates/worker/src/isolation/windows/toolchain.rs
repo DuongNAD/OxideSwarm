@@ -338,7 +338,7 @@ pub fn validate_protected_files_outside_toolchains(
         for (label, root) in &forbidden_roots {
             if path_starts_with_ci(pf, root) {
                 return Err(format!(
-                    "refusing to start isolated worker: protected file '{}' lies insideAppContainer-readable {} directory '{}'; move the secret/config file outside toolchain and system directories",
+                    "refusing to start isolated worker: protected file '{}' lies inside AppContainer-readable {} directory '{}'; move the secret/config file outside toolchain and system directories",
                     pf.display(),
                     label,
                     root.display()
@@ -365,6 +365,15 @@ pub fn validate_protected_files_outside_toolchains(
 /// system directory, user home, toolchain directory, or ancestor thereof before its DACL is
 /// replaced with a protected DACL (N4).
 pub fn validate_sandbox_base_safe(sandbox_base: &Path, host: &HostDirs) -> Result<(), String> {
+    let env_up = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    validate_root_ancestors_safe_with_env_home(
+        sandbox_base,
+        "sandbox_base",
+        "--sandbox-base-dir",
+        host,
+        env_up.as_deref(),
+    )?;
+
     let norm = normalize_win_path(sandbox_base);
     if norm.parent().is_none()
         || matches!(
@@ -479,29 +488,66 @@ pub fn validate_sandbox_base_safe(sandbox_base: &Path, host: &HostDirs) -> Resul
             ));
         }
     }
-    // If `sandbox_base` already exists on disk, refuse to rewrite its DACL if it contains any
-    // entry not created by OxideSwarm (`cache`, `.locks`, `other_task`, `.isolation-probe-*`,
-    // `.isolation-outside-*`, `.write_probe_*`, or a UUID task sandbox directory).
-    if sandbox_base.exists() {
-        if let Ok(entries) = std::fs::read_dir(sandbox_base) {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let s = name.to_string_lossy();
-                let is_oxideswarm_entry = s == ".locks"
-                    || s == "cache"
-                    || s == "other_task"
-                    || s.starts_with(".isolation-probe-")
-                    || s.starts_with(".isolation-outside-")
-                    || s.starts_with(".write_probe_")
-                    || uuid::Uuid::try_parse(&s).is_ok();
-                if !is_oxideswarm_entry {
+    // If `sandbox_base` already exists on disk, refuse to rewrite its DACL if it cannot be read,
+    // if any entry is a symlink/junction (reparse point), or if it contains any entry not created
+    // by OxideSwarm (`cache`, `.locks`, `other_task`, `.isolation-probe-*`, `.isolation-outside-*`,
+    // `.write_probe_*`, or a UUID task sandbox directory).
+    let entries = match std::fs::read_dir(sandbox_base) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "refusing to rewrite the DACL of existing folder '{}' because it could not be read: {e}",
+                sandbox_base.display()
+            ));
+        }
+    };
+    for entry_res in entries {
+        let entry = match entry_res {
+            Ok(entry) => entry,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(format!(
+                    "refusing to rewrite the DACL of existing folder '{}' because an entry could not be read: {e}",
+                    sandbox_base.display()
+                ));
+            }
+        };
+        let name = entry.file_name();
+        let s = name.to_string_lossy();
+        let entry_path = entry.path();
+        match std::fs::symlink_metadata(&entry_path) {
+            Ok(meta) => {
+                if rusty_grid_core::fs_safety::is_link_or_reparse(&meta) {
                     return Err(format!(
-                        "refusing to rewrite the DACL of existing folder '{}' containing non-sandbox entry '{}'; point --sandbox-base-dir at a dedicated OxideSwarm subdirectory",
+                        "refusing to rewrite the DACL of existing folder '{}' because entry '{}' is a symlink or reparse point",
                         sandbox_base.display(),
                         s
                     ));
                 }
             }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(format!(
+                    "refusing to rewrite the DACL of existing folder '{}' because metadata for '{}' could not be read: {e}",
+                    sandbox_base.display(),
+                    s
+                ));
+            }
+        }
+        let is_oxideswarm_entry = s == ".locks"
+            || s == "cache"
+            || s == "other_task"
+            || s.starts_with(".isolation-probe-")
+            || s.starts_with(".isolation-outside-")
+            || s.starts_with(".write_probe_")
+            || uuid::Uuid::try_parse(&s).is_ok();
+        if !is_oxideswarm_entry {
+            return Err(format!(
+                "refusing to rewrite the DACL of existing folder '{}' containing non-sandbox entry '{}'; point --sandbox-base-dir at a dedicated OxideSwarm subdirectory",
+                sandbox_base.display(),
+                s
+            ));
         }
     }
     Ok(())
@@ -512,7 +558,9 @@ pub fn validate_sandbox_base_safe(sandbox_base: &Path, host: &HostDirs) -> Resul
 /// if `chain` reaches or traverses `home` cleanly.
 fn check_chain_from_home(
     chain: &Path,
-    ws_display: &Path,
+    root_display: &Path,
+    label: &str,
+    flag_hint: &str,
     home_lex: &Path,
     home_norm: &Path,
 ) -> Result<bool, String> {
@@ -563,8 +611,8 @@ fn check_chain_from_home(
 
         if in_home && is_reparse_point(&cur) {
             return Err(format!(
-                "refusing '{}' as workspace_root because '{}' is a symlink or junction (reparse point); if your user home or AppData\\Local is redirected via a junction, pass --workspace-root pointing directly at the junction's target directory",
-                ws_display.display(),
+                "refusing '{}' as {label} because '{}' is a symlink or junction (reparse point); if your user home or AppData\\Local is redirected via a junction, pass {flag_hint} pointing directly at the junction's target directory",
+                root_display.display(),
                 cur.display()
             ));
         }
@@ -573,7 +621,12 @@ fn check_chain_from_home(
     Ok(matched_home)
 }
 
-fn check_any_reparse_in_chain(chain: &Path, ws_display: &Path) -> Result<(), String> {
+fn check_any_reparse_in_chain(
+    chain: &Path,
+    root_display: &Path,
+    label: &str,
+    flag_hint: &str,
+) -> Result<(), String> {
     let mut cur = PathBuf::new();
     for comp in chain.components() {
         match comp {
@@ -589,8 +642,8 @@ fn check_any_reparse_in_chain(chain: &Path, ws_display: &Path) -> Result<(), Str
                 cur.push(c);
                 if is_reparse_point(&cur) {
                     return Err(format!(
-                        "refusing '{}' as workspace_root because '{}' is a symlink or junction (reparse point); if your user home or AppData\\Local is redirected via a junction, pass --workspace-root pointing directly at the junction's target directory",
-                        ws_display.display(),
+                        "refusing '{}' as {label} because '{}' is a symlink or junction (reparse point); if your user home or AppData\\Local is redirected via a junction, pass {flag_hint} pointing directly at the junction's target directory",
+                        root_display.display(),
                         cur.display()
                     ));
                 }
@@ -600,14 +653,16 @@ fn check_any_reparse_in_chain(chain: &Path, ws_display: &Path) -> Result<(), Str
     Ok(())
 }
 
-/// Refuses `ws_root` when any directory from `home` down to `ws_root` (or any ancestor along
-/// the raw, lexical, or canonical path when `ws_root` is under or resolves into `home`) is a
+/// Refuses `root` when any directory from `home` down to `root` (or any ancestor along
+/// the raw, lexical, or canonical path when `root` is under or resolves into `home`) is a
 /// symlink or junction (`FILE_ATTRIBUTE_REPARSE_POINT`), before `normalize_win_path` /
 /// `path_starts_with_ci` canonicalises past it or `SetNamedSecurityInfoW` rewrites the
 /// target's DACL. Roots outside `home` that do not resolve into `home` have no ancestor check
-/// (only `ws_root` itself is checked).
+/// (only `root` itself is checked).
 fn check_no_reparse_from_home(
-    ws_root: &Path,
+    root: &Path,
+    label: &str,
+    flag_hint: &str,
     raw_abs: &Path,
     lex_abs: &Path,
     home: &Path,
@@ -617,12 +672,36 @@ fn check_no_reparse_from_home(
     }
     let home_lex = lexically_resolve_dots(&abs_win_no_canon(home));
     let home_norm = normalize_win_path(home);
-    let raw_matched = check_chain_from_home(raw_abs, ws_root, &home_lex, &home_norm)?;
-    let lex_matched = check_chain_from_home(lex_abs, ws_root, &home_lex, &home_norm)?;
-    if raw_matched || lex_matched || path_starts_with_ci(ws_root, home) {
-        check_any_reparse_in_chain(raw_abs, ws_root)?;
-        check_any_reparse_in_chain(lex_abs, ws_root)?;
-        check_any_reparse_in_chain(&normalize_win_path(ws_root), ws_root)?;
+    let raw_matched =
+        check_chain_from_home(raw_abs, root, label, flag_hint, &home_lex, &home_norm)?;
+    let lex_matched =
+        check_chain_from_home(lex_abs, root, label, flag_hint, &home_lex, &home_norm)?;
+    if raw_matched || lex_matched || path_starts_with_ci(root, home) {
+        check_any_reparse_in_chain(raw_abs, root, label, flag_hint)?;
+        check_any_reparse_in_chain(lex_abs, root, label, flag_hint)?;
+        check_any_reparse_in_chain(&normalize_win_path(root), root, label, flag_hint)?;
+    }
+    Ok(())
+}
+
+fn validate_root_ancestors_safe_with_env_home(
+    root: &Path,
+    label: &str,
+    flag_hint: &str,
+    host: &HostDirs,
+    env_userprofile: Option<&Path>,
+) -> Result<(), String> {
+    let raw_abs = abs_win_no_canon(root);
+    let lex_abs = lexically_resolve_dots(&raw_abs);
+    if is_reparse_point(root) || is_reparse_point(&raw_abs) || is_reparse_point(&lex_abs) {
+        return Err(format!(
+            "refusing '{}' as {label} because it is a symlink or junction (reparse point); pass {flag_hint} pointing directly at the target directory",
+            root.display()
+        ));
+    }
+    check_no_reparse_from_home(root, label, flag_hint, &raw_abs, &lex_abs, &host.user_home)?;
+    if let Some(env_up) = env_userprofile {
+        check_no_reparse_from_home(root, label, flag_hint, &raw_abs, &lex_abs, env_up)?;
     }
     Ok(())
 }
@@ -945,19 +1024,13 @@ pub(super) fn validate_workspace_root_ancestors_safe_with_env_home(
     host: &HostDirs,
     env_userprofile: Option<&Path>,
 ) -> Result<(), String> {
-    let raw_abs = abs_win_no_canon(ws_root);
-    let lex_abs = lexically_resolve_dots(&raw_abs);
-    if is_reparse_point(ws_root) || is_reparse_point(&raw_abs) || is_reparse_point(&lex_abs) {
-        return Err(format!(
-            "refusing '{}' as workspace_root because it is a symlink or junction (reparse point); pass --workspace-root pointing directly at the target directory",
-            ws_root.display()
-        ));
-    }
-    check_no_reparse_from_home(ws_root, &raw_abs, &lex_abs, &host.user_home)?;
-    if let Some(env_up) = env_userprofile {
-        check_no_reparse_from_home(ws_root, &raw_abs, &lex_abs, env_up)?;
-    }
-    Ok(())
+    validate_root_ancestors_safe_with_env_home(
+        ws_root,
+        "workspace_root",
+        "--workspace-root",
+        host,
+        env_userprofile,
+    )
 }
 
 /// Validates that `ws_root` is a dedicated OxideSwarm workspace root directory and not a
@@ -1361,8 +1434,8 @@ pub fn revoke_toolchain_sid_on_tree(path: &Path, toolchain_sid: PSID) -> io::Res
 /// Returns `Ok(None)` if `manifest_path` does not exist.
 fn read_manifest_shared_locked(manifest_path: &Path) -> io::Result<Option<String>> {
     use std::io::Read;
-    let mut file = match std::fs::File::open(manifest_path) {
-        Ok(f) => f,
+    let mut file = match rusty_grid_core::blob::open_regular_file_nofollow(manifest_path) {
+        Ok((f, _)) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
@@ -2037,6 +2110,103 @@ mod bug52_tests {
         assert!(
             missing_stdout.contains("No manifest file found at"),
             "expected missing-manifest notice:\n{missing_stdout}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod bug79_tests {
+    use super::*;
+    use crate::isolation::HostDirs;
+    use std::process::{Command, Stdio};
+
+    fn create_junction(link: &Path, target: &Path) {
+        let status = Command::new("cmd.exe")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("spawn cmd /C mklink /J");
+        assert!(status.success(), "mklink /J failed: {status:?}");
+    }
+
+    #[test]
+    fn bug79_validate_sandbox_base_refuses_reparse_point_ancestor_and_child_junctions() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let fake_home = tmp.path().join("fake_home");
+        std::fs::create_dir_all(&fake_home).unwrap();
+        let host = HostDirs::from_home(fake_home.clone(), None, None);
+
+        // 1. Direct NTFS junction as `sandbox_base` must be refused.
+        let real_outside = tmp.path().join("real_outside");
+        std::fs::create_dir_all(&real_outside).unwrap();
+        let linked_base = tmp.path().join("linked_sandbox_base");
+        create_junction(&linked_base, &real_outside);
+        let err = validate_sandbox_base_safe(&linked_base, &host)
+            .expect_err("direct junction sandbox_base must be refused");
+        assert!(
+            err.contains("reparse point") || err.contains("junction"),
+            "unexpected error for linked sandbox_base: {err}"
+        );
+
+        // 2. Junction ancestor under `host.user_home` (`fake_home/.oxideswarm` -> `real_outside`)
+        //    must be refused before DACL rewrite.
+        let linked_ox = fake_home.join(".oxideswarm");
+        create_junction(&linked_ox, &real_outside);
+        let nested_under_junction = linked_ox.join("sandboxes");
+        let err = validate_sandbox_base_safe(&nested_under_junction, &host)
+            .expect_err("junction ancestor under user_home must be refused");
+        assert!(
+            err.contains("reparse point") || err.contains("junction"),
+            "unexpected error for junction ancestor: {err}"
+        );
+
+        // 3. Real `sandbox_base` containing an NTFS junction child (`cache` -> `real_outside`)
+        //    must be refused.
+        let clean_base = tmp.path().join("clean_sandbox_base");
+        std::fs::create_dir_all(&clean_base).unwrap();
+        let linked_cache = clean_base.join("cache");
+        create_junction(&linked_cache, &real_outside);
+        let err = validate_sandbox_base_safe(&clean_base, &host)
+            .expect_err("junction child inside sandbox_base must be refused");
+        assert!(
+            err.contains("reparse point") || err.contains("junction"),
+            "unexpected error for junction child: {err}"
+        );
+        std::fs::remove_dir(&linked_cache).unwrap();
+
+        // 4. Real `sandbox_base` with real `cache` and UUID entry passes.
+        std::fs::create_dir_all(clean_base.join("cache")).unwrap();
+        std::fs::create_dir_all(clean_base.join(uuid::Uuid::new_v4().to_string())).unwrap();
+        validate_sandbox_base_safe(&clean_base, &host)
+            .expect("clean sandbox_base with real cache and UUID dir must pass");
+    }
+
+    #[test]
+    fn bug79_read_manifest_shared_locked_refuses_directory_and_junction() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir_target = tmp.path().join("manifest_dir");
+        std::fs::create_dir_all(&dir_target).unwrap();
+
+        let dir_err = read_manifest_shared_locked(&dir_target)
+            .expect_err("directory manifest path must be refused");
+        assert_eq!(
+            dir_err.kind(),
+            io::ErrorKind::InvalidInput,
+            "expected InvalidInput for directory manifest, got: {dir_err:?}"
+        );
+
+        let linked_manifest = tmp.path().join("linked_manifest");
+        create_junction(&linked_manifest, &dir_target);
+        let link_err = read_manifest_shared_locked(&linked_manifest)
+            .expect_err("junction manifest path must be refused");
+        assert_eq!(
+            link_err.kind(),
+            io::ErrorKind::InvalidInput,
+            "expected InvalidInput for junction manifest, got: {link_err:?}"
         );
     }
 }
