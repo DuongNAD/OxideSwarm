@@ -1130,7 +1130,7 @@ pub struct SubmitArgs {
 
     #[arg(
         long,
-        help = "Opt into the master's content-addressed action cache (`CACHE-1`); requires `--input`, `--stage-file`, or a synced workspace source and cannot combine with `--verify`. Assumes task outputs depend only on spec and declared inputs; tasks reading network resources, wall-clock time, randomness, or undeclared paths may receive stale hits"
+        help = "Opt into the master's content-addressed action cache (`CACHE-1`); requires at least one `--input` or a synced `--workspace` and cannot combine with `--verify`. Assumes task outputs depend only on spec and declared inputs; tasks reading network resources, wall-clock time, randomness, or undeclared paths may receive stale hits"
     )]
     pub cache: bool,
 
