@@ -32,10 +32,13 @@ import copy
 import datetime
 import hashlib
 import json
+import math
 import os
 import platform
 import re
+import secrets
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -69,6 +72,64 @@ MASTER_PAREN_RE = re.compile(r"(\(Master:\s*)([^)]+)(\))")
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 FORBIDDEN_INPUT_EXACT = frozenset({".env", "cluster.secret", "invite.oxs"})
+MAX_JSON_READ_BYTES = 64 * 1024 * 1024
+
+
+def _is_link_or_reparse(path: str | os.PathLike[str]) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    if os.name == "nt":
+        attrs = getattr(st, "st_file_attributes", 0)
+        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+        if attrs & reparse_flag:
+            return True
+        if getattr(st, "st_reparse_tag", 0):
+            return True
+    return False
+
+
+def _read_regular_json_checked(
+    path: str | os.PathLike[str],
+    *,
+    max_bytes: int = MAX_JSON_READ_BYTES,
+) -> Any:
+    raw = os.fspath(path)
+    if _is_link_or_reparse(raw):
+        raise ValueError(f"refusing symlink or reparse point: {raw}")
+    st = os.lstat(raw)
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"refusing non-regular file: {raw}")
+    if st.st_size > max_bytes:
+        raise ValueError(f"JSON file exceeds {max_bytes} byte limit: {raw}")
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    fd = os.open(raw, flags)
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise ValueError(f"refusing non-regular file: {raw}")
+        if fst.st_size > max_bytes:
+            raise ValueError(f"JSON file exceeds {max_bytes} byte limit: {raw}")
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            data = f.read(max_bytes + 1)
+    except BaseException:
+        if fd != -1:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise
+    if len(data) > max_bytes:
+        raise ValueError(f"JSON file exceeds {max_bytes} byte limit: {raw}")
+    return json.loads(data.decode("utf-8"))
 
 
 def utc_now_iso() -> str:
@@ -206,7 +267,7 @@ def validate_no_secret_inputs(
             )
         local, _ = _input_spec_parts(spec.strip())
         local_path = _resolve_local_input_path(local, base_dir)
-        if os.path.islink(local_path):
+        if _is_link_or_reparse(local_path):
             target_name = os.path.basename(os.path.realpath(local_path))
             if is_forbidden_filename(target_name):
                 raise ValueError(
@@ -233,7 +294,7 @@ def validate_no_secret_inputs(
                         raise ValueError(
                             f"{context}: directory input {spec!r} contains forbidden directory {rel_d!r}"
                         )
-                    if os.path.islink(full_d) and is_forbidden_filename(
+                    if _is_link_or_reparse(full_d) and is_forbidden_filename(
                         os.path.basename(os.path.realpath(full_d))
                     ):
                         raise ValueError(
@@ -247,7 +308,7 @@ def validate_no_secret_inputs(
                         raise ValueError(
                             f"{context}: directory input {spec!r} contains forbidden file {rel_f!r}"
                         )
-                    if os.path.islink(full_f) and is_forbidden_filename(
+                    if _is_link_or_reparse(full_f) and is_forbidden_filename(
                         os.path.basename(os.path.realpath(full_f))
                     ):
                         raise ValueError(
@@ -1563,19 +1624,143 @@ def compute_per_participant(
     return out
 
 
-def atomic_write_json(path: str | os.PathLike[str], payload: dict[str, Any]) -> None:
-    target = os.path.abspath(path)
-    parent = os.path.dirname(target)
-    os.makedirs(parent, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(prefix=".record-", suffix=".tmp", dir=parent)
+def _resolve_system_temp_prefix(abs_target: str) -> tuple[str, str | None]:
+    """Resolve a known OS/system temp root symlink prefix once (e.g. macOS `/tmp -> /private/tmp`).
+
+    Only canonicalizes the matched system temp root itself; any symlink or NTFS reparse point
+    below that root (or outside a system temp root) remains intact and is refused downstream.
+    """
+    candidates: list[str] = []
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=2)
-            f.write("\n")
+        td = tempfile.gettempdir()
+        if td:
+            candidates.append(td)
+    except Exception:
+        pass
+    if os.name != "nt":
+        candidates.extend(("/tmp", "/var/tmp"))
+
+    best: tuple[int, str, str] | None = None
+    for raw_root in candidates:
+        root_abs = os.path.abspath(raw_root)
+        if os.path.dirname(root_abs) == root_abs:
+            continue
+        root_abs = root_abs.rstrip("\\/")
+        if not root_abs:
+            continue
+        try:
+            rel = os.path.relpath(abs_target, root_abs)
+        except ValueError:
+            continue
+        if (
+            rel in (".", "..")
+            or rel.startswith(".." + os.sep)
+            or (os.altsep is not None and rel.startswith(".." + os.altsep))
+        ):
+            continue
+        try:
+            real_root = os.path.realpath(root_abs)
+            real_st = os.lstat(real_root)
+        except OSError:
+            continue
+        if _is_link_or_reparse(real_root) or not stat.S_ISDIR(real_st.st_mode):
+            continue
+        root_len = len(os.path.normcase(root_abs))
+        if best is None or root_len > best[0]:
+            best = (root_len, real_root, rel)
+
+    if best is None:
+        return abs_target, None
+    _, real_root, rel = best
+    return os.path.join(real_root, rel), real_root
+
+
+def atomic_write_json(path: str | os.PathLike[str], payload: dict[str, Any]) -> None:
+    raw = os.fspath(path)
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("output JSON path must be a non-empty string")
+    if raw.endswith("/") or (os.name == "nt" and raw.endswith("\\")):
+        raise ValueError(f"output JSON path must not end with a path separator: {raw!r}")
+    target, canonical_temp_root = _resolve_system_temp_prefix(os.path.abspath(raw))
+    parent = os.path.dirname(target)
+    basename = os.path.basename(target)
+    if not parent or not basename or basename in (".", ".."):
+        raise ValueError(f"invalid output JSON path: {raw!r}")
+
+    # Refuse symlink / NTFS reparse point on the nearest existing ancestor of parent
+    # (and on every existing ancestor below a canonicalized system temp root).
+    probe = parent
+    while True:
+        try:
+            st = os.lstat(probe)
+        except FileNotFoundError:
+            next_probe = os.path.dirname(probe)
+            if next_probe == probe:
+                break
+            probe = next_probe
+            continue
+        if _is_link_or_reparse(probe):
+            raise ValueError(f"refusing symlink or reparse-point parent directory: {probe}")
+        if not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"output parent is not a directory: {probe}")
+        break
+
+    if canonical_temp_root is not None:
+        norm_stop = os.path.normcase(canonical_temp_root)
+        anc = probe
+        while anc and os.path.normcase(anc) != norm_stop:
+            if _is_link_or_reparse(anc):
+                raise ValueError(f"refusing symlink or reparse-point parent directory: {anc}")
+            anc_st = os.lstat(anc)
+            if not stat.S_ISDIR(anc_st.st_mode):
+                raise ValueError(f"output parent is not a directory: {anc}")
+            next_anc = os.path.dirname(anc)
+            if next_anc == anc:
+                break
+            anc = next_anc
+
+    os.makedirs(parent, exist_ok=True)
+    if _is_link_or_reparse(parent):
+        raise ValueError(f"refusing symlink or reparse-point parent directory: {parent}")
+    parent_st = os.lstat(parent)
+    if not stat.S_ISDIR(parent_st.st_mode):
+        raise ValueError(f"output parent is not a directory: {parent}")
+
+    if _is_link_or_reparse(target):
+        raise ValueError(f"refusing to overwrite symlink or reparse point: {target}")
+    try:
+        target_st = os.lstat(target)
+    except FileNotFoundError:
+        target_st = None
+    if target_st is not None:
+        if stat.S_ISDIR(target_st.st_mode):
+            raise ValueError(f"refusing to overwrite directory: {target}")
+        if not stat.S_ISREG(target_st.st_mode):
+            raise ValueError(f"refusing to overwrite non-regular file: {target}")
+
+    tmp_path = os.path.join(parent, f".{basename}.tmp.{os.getpid()}.{secrets.token_hex(8)}")
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    fd = os.open(tmp_path, flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            fd = -1
+            encoded = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
+            f.write(encoded)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp_path, target)
-    except Exception:
+    except BaseException:
+        if fd != -1:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
             os.unlink(tmp_path)
         except OSError:
@@ -1589,11 +1774,8 @@ def _orphans_sidecar_path(record_path: str | os.PathLike[str]) -> str:
 
 def _load_orphans(record_path: str | os.PathLike[str]) -> dict[str, list[str]]:
     sidecar = _orphans_sidecar_path(record_path)
-    if not os.path.exists(sidecar):
-        return {}
     try:
-        with open(sidecar, encoding="utf-8") as f:
-            raw = json.load(f)
+        raw = _read_regular_json_checked(sidecar)
         if not isinstance(raw, dict):
             return {}
         out: dict[str, list[str]] = {}
@@ -1630,8 +1812,7 @@ def load_resume_units(
     so a plain `--resume` resubmits them automatically. Excludes `failed` when
     `retry_failed=True`.
     """
-    with open(record_path, encoding="utf-8") as f:
-        existing = json.load(f)
+    existing = _read_regular_json_checked(record_path)
     if not isinstance(existing, dict):
         raise ValueError("existing record must be a JSON object")
     if existing.get("campaign_id") != campaign_id:
@@ -1851,11 +2032,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.limit is not None and args.limit < 1:
         print("error: --limit must be >= 1", file=sys.stderr)
         return 2
-    if args.interrupt_grace_secs < 0:
-        print("error: --interrupt-grace-secs must be >= 0", file=sys.stderr)
+    if args.expect_workers is not None and args.expect_workers < 1:
+        print("error: --expect-workers must be >= 1", file=sys.stderr)
         return 2
-    if args.submit_timeout_secs is not None and args.submit_timeout_secs <= 0:
-        print("error: --submit-timeout-secs must be > 0", file=sys.stderr)
+    if not math.isfinite(args.interrupt_grace_secs) or args.interrupt_grace_secs < 0:
+        print("error: --interrupt-grace-secs must be a finite number >= 0", file=sys.stderr)
+        return 2
+    if args.submit_timeout_secs is not None and (
+        not math.isfinite(args.submit_timeout_secs) or args.submit_timeout_secs <= 0
+    ):
+        print("error: --submit-timeout-secs must be a finite number > 0", file=sys.stderr)
         return 2
 
     try:
