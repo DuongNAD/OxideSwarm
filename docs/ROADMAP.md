@@ -11,7 +11,7 @@ design 0088 are what "finished" means) and Q83 (bet A may start before `0.5.0` s
 and Q94 to Q97 (the road to a shared research grid, design 0094; Q96 closes Q14 and Q43) on
 2026-11-19, and Q101 (`0.5.0` carries coding agents and machines on one project, with protocol 11;
 language model serving moves to `0.6.0`) on 2026-11-26.
-Created: 2026-11-07    Updated: 2026-12-14
+Created: 2026-11-07    Updated: 2026-12-22
 
 This document sets the direction of OxideSwarm after the completion backlog. It states what the
 project is for, the order of the work, and what waits. Item IDs refer to [BACKLOG.md](BACKLOG.md)
@@ -129,6 +129,9 @@ stages with an exit check each; its Stage 1 is Phase 19 of [BACKLOG.md](BACKLOG.
   (APP-4), a way to run a task again on other workers and compare its outputs (VERIFY-1), AX-1 and AX-2
   with Anima Engine as their first user (Q88), and a guide (APP-5). The plan is in
   [design 0089](design/0089-anima-engine-first-workload.md).
+- After `0.5.0` (Draft, 2026-12-22): land what is finished, measure the main promise, watch three to
+  five people use the grid, then ship a small `0.5.x`. The plan is in
+  [design 0125](design/0125-plan-after-0-5-0.md). Q121 to Q124 are open and are asked there.
 
 ## Where the project stands
 
@@ -1098,3 +1101,4 @@ Q64 to Q67 in [design 0076](design/0076-protocol-compatibility-and-release-train
 - 2026-12-13: Recorded the Q103 `master` push CI window count (4 consecutive all-green push runs `48108028988`, `48214957430`, `48215002800`, `48215032596`, and 11 runs with zero failing tests since `48093692064` on 2026-12-08 15:27Z after claiming `TEST-118` and `TEST-119`) and aligned "Where the project stands" with the shipped `0.4.9` release.
 - 2026-12-13 (WB18/WB24): Synced day-progress rows in `BACKLOG.md` and `ROADMAP.md`: `AX-3a` (`#691`, MCP `2026-07-28` tasks + `Q55` bounded `wait_ms`, no wire change), `P1.4` (`#687` shared `fs_safety::is_link_or_reparse`; `#692` MCP open), `BUG-57` (`#686`), `BUG-58` (`#689`), `TEST-104` (`#513`, 20/20 Windows loop), and `TEST-119` (`#695`) Implemented; linked `CACHE-1` (`#412` Draft), `BUG-55` (`#694`), `BUG-56` (`#685`), `BUG-60` (`#696`), `BUG-61` (`#697`), `TEST-118` (`#690`), `MA4` 6-target fuzz PR (`#693`), and `Q111` offline signing rework (`#651` Draft); added `TEST-120`–`TEST-125` and `BUG-59`–`BUG-72`.
 - 2026-12-21: Recorded the proposal of an operating-system layer for AI agents in the Phases section ("Proposal of 2026-12-21"), as the owner asked, with the local split-decoder measurement of the same day (`benchmarks/model-bringup/split-local/`). Design only; no item, decision or design record is added while Q116 holds.
+- 2026-12-22: Added the draft plan after `0.5.0` ([design 0125](design/0125-plan-after-0-5-0.md)) to the Summary. It proposes four items and asks Q121 to Q124; nothing enters the backlog before the owner answers.
