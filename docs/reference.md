@@ -30,7 +30,7 @@ writing standard in [docs/README.md](README.md#writing-standard)).
 
 Use the two-step installer scripts (`scripts/install.sh` on macOS/Linux, `scripts/install.ps1` on
 Windows), download the archives by hand from the
-[Releases page](https://github.com/DuongNAD/OxideSwarm/releases) (the latest is `v0.4.11`), or
+[Releases page](https://github.com/DuongNAD/OxideSwarm/releases) (the latest is `v0.5.0`), or
 [build from source](#build-from-source).
 
 `scripts/install.sh` (bash 3.2 compatible) and `scripts/install.ps1` (Windows PowerShell) install
@@ -38,13 +38,13 @@ Windows), download the archives by hand from the
 service setup, no daemon start, and no edits to `~/.oxideswarm` / `%USERPROFILE%\.oxideswarm`):
 
 ```bash
-# macOS / Linux (defaults: --version 0.4.11, --dir "$HOME/.local/bin")
+# macOS / Linux (defaults: --version 0.5.0, --dir "$HOME/.local/bin")
 curl -fsSLO https://raw.githubusercontent.com/DuongNAD/OxideSwarm/master/scripts/install.sh
 bash install.sh [--version <VERSION>] [--dir <DIR>] [--gpu] [--dry-run]
 ```
 
 ```powershell
-# Windows (defaults: --version 0.4.11, --dir "$env:LOCALAPPDATA\OxideSwarm\bin")
+# Windows (defaults: --version 0.5.0, --dir "$env:LOCALAPPDATA\OxideSwarm\bin")
 Invoke-WebRequest -UseBasicParsing -Uri https://raw.githubusercontent.com/DuongNAD/OxideSwarm/master/scripts/install.ps1 -OutFile install.ps1
 powershell -ExecutionPolicy Bypass -File .\install.ps1 [--version <VERSION>] [--dir <DIR>] [--gpu] [--dry-run]
 # PowerShell flag names (-Version, -Dir, -Gpu, -DryRun, -Help) are also accepted.
@@ -73,22 +73,22 @@ installer scripts for that system under `scripts/`. `SHA256SUMS` lists every arc
 ```bash
 # macOS / Linux: verify, unpack, put the binaries on PATH (the file names below are an example)
 shasum -a 256 -c SHA256SUMS --ignore-missing      # Linux: sha256sum -c SHA256SUMS --ignore-missing
-gh attestation verify oxideswarm-0.4.11-aarch64-apple-darwin.tar.gz --repo DuongNAD/OxideSwarm   # build provenance, see below
-tar -xzf oxideswarm-0.4.11-aarch64-apple-darwin.tar.gz
+gh attestation verify oxideswarm-0.5.0-aarch64-apple-darwin.tar.gz --repo DuongNAD/OxideSwarm   # build provenance, see below
+tar -xzf oxideswarm-0.5.0-aarch64-apple-darwin.tar.gz
 # The binaries are not signed or notarized: a browser download is quarantined and Gatekeeper refuses to run it.
-xattr -dr com.apple.quarantine oxideswarm-0.4.11-aarch64-apple-darwin      # macOS only
-sudo install -m 755 oxideswarm-0.4.11-aarch64-apple-darwin/{oxideswarm,rusty-grid,ox-mode} /usr/local/bin/
+xattr -dr com.apple.quarantine oxideswarm-0.5.0-aarch64-apple-darwin      # macOS only
+sudo install -m 755 oxideswarm-0.5.0-aarch64-apple-darwin/{oxideswarm,rusty-grid,ox-mode} /usr/local/bin/
 oxideswarm --help
 ```
 
 ```powershell
 # Windows: compare the hash with the SHA256SUMS line, unblock a browser download, unpack, add to PATH
-(Get-FileHash .\oxideswarm-0.4.11-x86_64-pc-windows-msvc.zip -Algorithm SHA256).Hash
-gh attestation verify .\oxideswarm-0.4.11-x86_64-pc-windows-msvc.zip --repo DuongNAD/OxideSwarm
-Unblock-File -Path .\oxideswarm-0.4.11-x86_64-pc-windows-msvc.zip
-Expand-Archive .\oxideswarm-0.4.11-x86_64-pc-windows-msvc.zip -DestinationPath C:\oxideswarm
+(Get-FileHash .\oxideswarm-0.5.0-x86_64-pc-windows-msvc.zip -Algorithm SHA256).Hash
+gh attestation verify .\oxideswarm-0.5.0-x86_64-pc-windows-msvc.zip --repo DuongNAD/OxideSwarm
+Unblock-File -Path .\oxideswarm-0.5.0-x86_64-pc-windows-msvc.zip
+Expand-Archive .\oxideswarm-0.5.0-x86_64-pc-windows-msvc.zip -DestinationPath C:\oxideswarm
 $user = [Environment]::GetEnvironmentVariable('Path', 'User')
-[Environment]::SetEnvironmentVariable('Path', "$user;C:\oxideswarm\oxideswarm-0.4.11-x86_64-pc-windows-msvc", 'User')   # then open a new terminal
+[Environment]::SetEnvironmentVariable('Path', "$user;C:\oxideswarm\oxideswarm-0.5.0-x86_64-pc-windows-msvc", 'User')   # then open a new terminal
 ```
 
 `gh attestation verify <ARCHIVE> --repo DuongNAD/OxideSwarm` ([GitHub CLI](https://cli.github.com/)) checks the
@@ -417,7 +417,7 @@ Each archive has a `-gpu` variant built with `--features gpu-wgpu`.
 
 ## Status and limits
 
-OxideSwarm `0.4.11` covers the user story above. What it does not do yet:
+OxideSwarm `0.5.0` covers the user story above. What it does not do yet:
 
 | Limit | Effect | Planned work |
 |---|---|---|
@@ -429,7 +429,7 @@ OxideSwarm `0.4.11` covers the user story above. What it does not do yet:
 | Process task checkpoint resumption is cooperative | Process tasks that emit `OXCP1` in-band checkpoints or write to `$OXIDESWARM_CHECKPOINT_DIR` resume after worker loss (`FEAT-5`, [design 0102](design/0102-process-task-checkpoints.md)); tasks that do not emit checkpoints restart from the beginning | By design (transparent OS process snapshot/restore is out of scope) |
 | User GPU workloads run on macOS and Windows under `--isolation fs` via `--isolation-read-dir`; Linux isolation omits GPU devices | The built-in GPU task is a verified matrix-multiply benchmark. Command tasks run native Metal (Apple Silicon) and Vulkan/CUDA/OptiX (Windows NVIDIA) under `--isolation fs`, `--isolation-read-dir` exposes external Python/ML runtimes read-only ([gpu-workloads.md](guides/gpu-workloads.md); cross-machine `--isolation off` baseline in [benchmarks/gpu-run](../benchmarks/gpu-run/README.md)), `--vram-mb` (FEAT-9a) reserves static VRAM on `master`, on macOS (`--features gpu-wgpu`) `vram_mb` defaults to Metal `recommendedMaxWorkingSetSize` with unified-memory live usable VRAM bounded by heartbeat `ram_available_mb` (`opt:unified-vram`, `opt:usable-vram-mb=<MB>`), and on Windows (`--features gpu-wgpu`) `vram_mb` defaults to DXGI `QueryVideoMemoryInfo` local `Budget - CurrentUsage`; Linux Landlock lacks `/dev/nvidia*` and `/dev/dri/*` rules, and Linux NVML/sysfs plus heartbeat-level discrete VRAM polling remain open | `R20` (Linux), `FEAT-9b` (Linux / heartbeat discrete VRAM polling, [design 0067](design/0067-multi-node-llm-serving-and-admission.md)), [design 0074](design/0074-external-runtime-allowlist-and-gpu-workloads.md) |
 | The Android app does not compile | Phones join through Termux only | AND-1 |
-| Compatibility spans one protocol version, newer master first | A `0.4.11` (`protocol 11`) master serves `0.4.x` (`protocol 10`) workers and clients, but an older master refuses newer peers, and a peer two versions behind is refused | PROTO-5 (Partial: `release-skew` runs in CI; `PREVIOUS_PROTOCOL_RELEASE` pin move `v0.3.0 -> v0.4.8` pending) |
+| Compatibility spans one protocol version, newer master first | A `0.5.0` (`protocol 12`) master serves `0.4.9`–`0.4.11` (`protocol 11`) workers and clients and refuses `0.4.0`–`0.4.8` (`protocol 10`) peers; an older master refuses newer peers, and a peer two versions behind is refused | PROTO-5 (Partial: `release-skew` runs in CI; `PREVIOUS_PROTOCOL_RELEASE` pin move `v0.3.0 -> v0.4.8` pending) |
 
 The plan and the order of the work are in [docs/ROADMAP.md](ROADMAP.md). Every item, with its
 evidence and its "done when", is in [docs/BACKLOG.md](BACKLOG.md).

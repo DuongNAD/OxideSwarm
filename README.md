@@ -13,7 +13,7 @@
 
 </div>
 
-Install `v0.4.11` (user-only, `SHA256SUMS` + provenance verified) and run a build or test on another machine:
+Install `v0.5.0` (user-only, `SHA256SUMS` + provenance verified) and run a build or test on another machine:
 
 ```bash
 # macOS / Linux (Windows PowerShell: see #install below)
@@ -54,7 +54,7 @@ local runs ([record](benchmarks/sweep/results/2026-11-18-w1-two-machines-lan.jso
 
 ## Install
 
-Install the pinned release (`v0.4.11`) for your user with the two-step installer (no `sudo`, no
+Install the pinned release (`v0.5.0`) for your user with the two-step installer (no `sudo`, no
 background service, verifies `SHA256SUMS` before unpacking and `gh attestation verify` when `gh`
 is installed and authenticated; warns and continues after `SHA256SUMS` if `gh` is not logged in):
 
@@ -75,27 +75,27 @@ and `--dry-run` (Windows also accepts `-Version`, `-Dir`, `-Gpu`, `-DryRun`). Se
 `OXIDESWARM_DOWNLOAD_BASE` to override the release download base URL for mirrors or tests.
 
 Or download the archive for your system and `SHA256SUMS` by hand from the
-[Releases page](https://github.com/DuongNAD/OxideSwarm/releases) (the latest is `v0.4.11`),
+[Releases page](https://github.com/DuongNAD/OxideSwarm/releases) (the latest is `v0.5.0`),
 check both, unpack, and put the folder on your `PATH`:
 
 ```bash
 # macOS / Linux (on Linux: sha256sum -c SHA256SUMS --ignore-missing)
 shasum -a 256 -c SHA256SUMS --ignore-missing
-gh attestation verify oxideswarm-0.4.11-aarch64-apple-darwin.tar.gz --repo DuongNAD/OxideSwarm
-tar -xzf oxideswarm-0.4.11-aarch64-apple-darwin.tar.gz
+gh attestation verify oxideswarm-0.5.0-aarch64-apple-darwin.tar.gz --repo DuongNAD/OxideSwarm
+tar -xzf oxideswarm-0.5.0-aarch64-apple-darwin.tar.gz
 ```
 
 ```powershell
 # Windows: compare the hash with its line in SHA256SUMS
-(Get-FileHash .\oxideswarm-0.4.11-x86_64-pc-windows-msvc.zip -Algorithm SHA256).Hash
-gh attestation verify .\oxideswarm-0.4.11-x86_64-pc-windows-msvc.zip --repo DuongNAD/OxideSwarm
-Expand-Archive .\oxideswarm-0.4.11-x86_64-pc-windows-msvc.zip -DestinationPath C:\oxideswarm
+(Get-FileHash .\oxideswarm-0.5.0-x86_64-pc-windows-msvc.zip -Algorithm SHA256).Hash
+gh attestation verify .\oxideswarm-0.5.0-x86_64-pc-windows-msvc.zip --repo DuongNAD/OxideSwarm
+Expand-Archive .\oxideswarm-0.5.0-x86_64-pc-windows-msvc.zip -DestinationPath C:\oxideswarm
 ```
 
 The binaries are not code-signed or notarized yet (`ECO-5`). On macOS, a browser download carries a quarantine flag that must be
-removed before the first start: `xattr -dr com.apple.quarantine oxideswarm-0.4.11-aarch64-apple-darwin`
+removed before the first start: `xattr -dr com.apple.quarantine oxideswarm-0.5.0-aarch64-apple-darwin`
 (browser downloads only — verified on macOS Darwin `27.2.0` that binaries fetched via `scripts/install.sh`
-and `curl` carry no `com.apple.quarantine` attribute). On Windows, a browser-downloaded `.zip` carries a Mark-of-the-Web stream that triggers SmartScreen ("More info" -> "Run anyway") and blocks PowerShell scripts until unblocked; after verifying `SHA256SUMS` (and `gh attestation verify`), run `Unblock-File -Path .\oxideswarm-0.4.11-x86_64-pc-windows-msvc.zip` before `Expand-Archive`.
+and `curl` carry no `com.apple.quarantine` attribute). On Windows, a browser-downloaded `.zip` carries a Mark-of-the-Web stream that triggers SmartScreen ("More info" -> "Run anyway") and blocks PowerShell scripts until unblocked; after verifying `SHA256SUMS` (and `gh attestation verify`), run `Unblock-File -Path .\oxideswarm-0.5.0-x86_64-pc-windows-msvc.zip` before `Expand-Archive`.
 Targets, the `-gpu` archives, what the attestation proves and the service installers:
 [docs/reference.md](docs/reference.md#install).
 
