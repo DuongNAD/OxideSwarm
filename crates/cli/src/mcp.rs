@@ -61,6 +61,7 @@ use crate::secret_cmd::SecretOpts;
 mod cancel;
 mod doctor;
 mod lease;
+mod logs;
 mod plan;
 mod shard;
 mod status;
@@ -651,7 +652,8 @@ pub fn available_tools() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "submit",
             description: "Submit a compute workload (command, shell script, GPU compute, or Rust compilation) to the grid cluster with placement constraints, environment variables, staged files, and artifact retrieval.",
-            input_schema: json!({
+            input_schema: {
+                let mut schema = json!({
                 "type": "object",
                 "properties": {
                     "type": {
@@ -755,6 +757,10 @@ pub fn available_tools() -> Vec<ToolDefinition> {
                         "type": "boolean",
                         "description": "Wait synchronously for task completion and return result (default: false)"
                     },
+                    "live_output": {
+                        "type": "boolean",
+                        "description": "Opt in to live stdout/stderr streaming on protocol 12+ workers via the non-critical 'live-output' task extension (default: true when wait is set)"
+                    },
                     "matrix_dim": {
                         "type": "integer",
                         "description": "Square matrix dimension for GPU tasks (default: 64)"
@@ -791,44 +797,53 @@ pub fn available_tools() -> Vec<ToolDefinition> {
                         "type": "array",
                         "items": { "type": "string" },
                         "description": "Declared output file paths or glob patterns to retrieve upon completion"
-                    },
-                    "verify": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "Implies wait. After the task completes, run it again on this many other matching workers with the same operating system and CPU architecture as the first run (see 'verify_any_system') and compare the declared outputs by BLAKE3 (reply field 'verify': status verified|mismatch, workers with their os and arch, differing files; a mismatch is an error result). Needs 'outputs' or 'verify_file'; not with 'worker'. Only for deterministic tasks"
-                    },
-                    "verify_file": {
-                        "type": "string",
-                        "description": "With 'verify': compare only this sandbox file (e.g. checksums.sha256) byte for byte instead of every declared output"
-                    },
-                    "verify_any_system": {
-                        "type": "boolean",
-                        "description": "With 'verify': let the replicas run on matching workers with another operating system or CPU architecture than the first run (default false: the same deterministic program can give different results on two systems)"
-                    },
-                    "repeatable": {
-                        "type": "boolean",
-                        "description": "Mark this task as safe to re-run speculatively on another worker if a running attempt becomes a straggler (attaches opt:repeatable)"
-                    },
-                    "matrix": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Implies wait. Fan out the task over the Cartesian product of placement or env:<VAR> axes (default limit 64 cells, max 256), e.g. [\"os=macos,linux\", \"tag=fast,gpu\"]. Supported keys: os, arch, worker, iso, tool, tag, and env:<VAR> for command/shell tasks. Unplaced cells are reported immediately without hanging."
-                    },
-                    "max_matrix_cells": {
-                        "type": "integer",
-                        "description": "With 'matrix': maximum expanded cells allowed (default: 64, maximum: 256)"
-                    },
-                    "output_dir": {
-                        "type": "string",
-                        "description": "Local directory inside the working directory to download declared output files into when wait is true (symbolic links and paths outside the working directory are refused)"
-                    },
-                    "max_output_bytes": {
-                        "type": "integer",
-                        "description": "Maximum escaped bytes of stdout and stderr combined to return inline (head + tail, default: 16384)"
                     }
                 },
                 "required": []
-            }),
+            });
+                if let Some(props) = schema["properties"].as_object_mut() {
+                    let extra = json!({
+                        "verify": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "description": "Implies wait. After the task completes, run it again on this many other matching workers with the same operating system and CPU architecture as the first run (see 'verify_any_system') and compare the declared outputs by BLAKE3 (reply field 'verify': status verified|mismatch, workers with their os and arch, differing files; a mismatch is an error result). Needs 'outputs' or 'verify_file'; not with 'worker'. Only for deterministic tasks"
+                        },
+                        "verify_file": {
+                            "type": "string",
+                            "description": "With 'verify': compare only this sandbox file (e.g. checksums.sha256) byte for byte instead of every declared output"
+                        },
+                        "verify_any_system": {
+                            "type": "boolean",
+                            "description": "With 'verify': let the replicas run on matching workers with another operating system or CPU architecture than the first run (default false: the same deterministic program can give different results on two systems)"
+                        },
+                        "repeatable": {
+                            "type": "boolean",
+                            "description": "Mark this task as safe to re-run speculatively on another worker if a running attempt becomes a straggler (attaches opt:repeatable)"
+                        },
+                        "matrix": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Implies wait. Fan out the task over the Cartesian product of placement or env:<VAR> axes (default limit 64 cells, max 256), e.g. [\"os=macos,linux\", \"tag=fast,gpu\"]. Supported keys: os, arch, worker, iso, tool, tag, and env:<VAR> for command/shell tasks. Unplaced cells are reported immediately without hanging."
+                        },
+                        "max_matrix_cells": {
+                            "type": "integer",
+                            "description": "With 'matrix': maximum expanded cells allowed (default: 64, maximum: 256)"
+                        },
+                        "output_dir": {
+                            "type": "string",
+                            "description": "Local directory inside the working directory to download declared output files into when wait is true (symbolic links and paths outside the working directory are refused)"
+                        },
+                        "max_output_bytes": {
+                            "type": "integer",
+                            "description": "Maximum escaped bytes of stdout and stderr combined to return inline (head + tail, default: 16384)"
+                        }
+                    });
+                    if let Value::Object(map) = extra {
+                        props.extend(map);
+                    }
+                }
+                schema
+            },
             annotations: ToolAnnotations {
                 title: "Submit a task",
                 read_only_hint: false,
@@ -993,6 +1008,33 @@ pub fn available_tools() -> Vec<ToolDefinition> {
                 idempotent_hint: true,
                 open_world_hint: false,
             },
+        },
+        ToolDefinition {
+            name: "task_logs",
+            description: "Inspect buffered live stdout/stderr output for a running or recently completed task (falling back to GetTaskResult when no live chunks are buffered).",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "task_id": {
+                        "type": "string",
+                        "description": "Task UUID whose output logs to inspect"
+                    },
+                    "after_seq": {
+                        "type": "integer",
+                        "description": "Only return live chunks with master-monotonic broker_seq strictly greater than after_seq"
+                    },
+                    "tail_lines": {
+                        "type": "integer",
+                        "description": "Maximum trailing lines to return (default: 80)"
+                    },
+                    "tail_bytes": {
+                        "type": "integer",
+                        "description": "Maximum trailing bytes to return (default: 4096)"
+                    }
+                },
+                "required": ["task_id"]
+            }),
+            annotations: ToolAnnotations::read_only("Live task logs"),
         },
         ToolDefinition {
             name: "cancel",
@@ -1617,6 +1659,7 @@ pub fn validate_tool_arguments(name: &str, args: &Value) -> Result<(), String> {
             }
             check_opt_u32(obj, "max_retries")?;
             check_opt_bool(obj, "wait")?;
+            check_opt_bool(obj, "live_output")?;
             check_opt_bool(obj, "repeatable")?;
             check_opt_u32(obj, "matrix_dim")?;
             check_opt_u32(obj, "work_group_size")?;
@@ -1955,6 +1998,15 @@ pub fn validate_tool_arguments(name: &str, args: &Value) -> Result<(), String> {
             check_opt_u64(obj, "max_output_bytes")?;
             Ok(())
         }
+        "task_logs" => {
+            let tid = check_opt_str(obj, "task_id")?
+                .ok_or_else(|| "Missing required property 'task_id'".to_string())?;
+            Uuid::parse_str(tid).map_err(|e| format!("Invalid task_id UUID '{tid}': {e}"))?;
+            check_opt_u64(obj, "after_seq")?;
+            check_opt_u64(obj, "tail_lines")?;
+            check_opt_u64(obj, "tail_bytes")?;
+            Ok(())
+        }
         "cancel" => {
             let tid = check_opt_str(obj, "task_id")?
                 .ok_or_else(|| "Missing required property 'task_id'".to_string())?;
@@ -2089,6 +2141,7 @@ pub async fn call_tool_with_context(
         "submit" => Box::pin(submit::tool_submit(state, args, ctx)).await,
         "shard" => Box::pin(shard::tool_shard(state, args, ctx)).await,
         "task_result" => Box::pin(task_result::tool_task_result(state, args, ctx)).await,
+        "task_logs" => Box::pin(logs::tool_task_logs(state, args)).await,
         "cancel" => Box::pin(cancel::tool_cancel(state, args)).await,
         "doctor" => Box::pin(doctor::tool_doctor(state, args)).await,
         "workspaces" => Box::pin(workspaces::tool_workspaces(state)).await,
@@ -3240,6 +3293,7 @@ mod tests {
             ("submit", false, true, false, true),
             ("shard", false, true, false, true),
             ("task_result", false, true, true, false),
+            ("task_logs", true, false, true, false),
             ("cancel", false, true, true, false),
             ("doctor", false, false, true, false),
             ("workspaces", true, false, true, false),
@@ -3292,7 +3346,7 @@ mod tests {
     #[test]
     fn test_mcp3_tool_schemas_and_argument_validation() {
         let tools = available_tools();
-        assert_eq!(tools.len(), 13);
+        assert_eq!(tools.len(), 14);
         for t in &tools {
             assert!(
                 t.input_schema.get("required").is_some_and(|r| r.is_array()),

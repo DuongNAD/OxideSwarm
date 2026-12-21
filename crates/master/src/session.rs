@@ -736,6 +736,7 @@ impl<
                             auth_ctx,
                             v3_peer,
                             member_conn_id,
+                            shutdown_rx,
                             #[cfg(feature = "dashboard")]
                             broadcast_tx,
                             #[cfg(feature = "p2p")]
@@ -1873,6 +1874,71 @@ impl<
                     ));
                 }
                 self.scheduler_notify.notify_one();
+                true
+            }
+            (
+                LaneKind::Unified | LaneKind::Data,
+                WorkerMessage::TaskOutputChunk {
+                    worker_id: claimed,
+                    task_id,
+                    stream,
+                    seq,
+                    bytes,
+                },
+            ) => {
+                // Post-decode / pre-buffer chunk bound (design 0109 D1.6 & Security): a chunk
+                // exceeding `MAX_LIVE_OUTPUT_CHUNK_BYTES` is a protocol violation that closes the
+                // offending worker session immediately.
+                if bytes.len() > rusty_grid_core::protocol::MAX_LIVE_OUTPUT_CHUNK_BYTES {
+                    warn!(
+                        worker_id = %worker_id,
+                        session_id = session_id,
+                        task_id = %task_id,
+                        chunk_bytes = bytes.len(),
+                        max_bytes = rusty_grid_core::protocol::MAX_LIVE_OUTPUT_CHUNK_BYTES,
+                        "TaskOutputChunk exceeded MAX_LIVE_OUTPUT_CHUNK_BYTES; disconnecting worker session"
+                    );
+                    handle_worker_disconnect_with_broadcast(
+                        &self.registry,
+                        &self.queue,
+                        &self.scheduler_notify,
+                        Some(&self.waiters),
+                        &worker_id,
+                        Some(session_id),
+                        "TaskOutputChunk exceeded maximum chunk size",
+                        false,
+                        #[cfg(feature = "dashboard")]
+                        self.broadcast_tx.as_ref(),
+                    )
+                    .await;
+                    return false;
+                }
+                if claimed != worker_id {
+                    warn!(
+                        expected = %worker_id,
+                        got = %claimed,
+                        task_id = %task_id,
+                        "Dropping TaskOutputChunk with mismatched worker_id"
+                    );
+                    return true;
+                }
+                if !self
+                    .queue
+                    .is_task_owned_by_session(&task_id, worker_id, session_id)
+                    .await
+                {
+                    debug!(
+                        worker_id = %worker_id,
+                        session_id = session_id,
+                        task_id = %task_id,
+                        "Dropping TaskOutputChunk for task not owned by this active worker session"
+                    );
+                    return true;
+                }
+                let _ = self
+                    .queue
+                    .output_broker()
+                    .ingest(task_id, stream, seq, bytes);
                 true
             }
             (LaneKind::Unified, WorkerMessage::UnknownVariant { tag, ref raw_bytes }) => {
