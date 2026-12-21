@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Pilot campaign Windows notes (`benchmarks/campaigns/2026-11-pilot/README.md`, `R15` Phase A rehearsal): documented `--command python` for Windows Phase A stand-in runs (`F2`), `--isolation-read-dir "<PYTHON_INSTALL_DIR>"` for per-user `%LOCALAPPDATA%` Python under `--isolation fs` (`F3`), and stopping all local workers plus using default/named `...\sandboxes` paths before `revoke-isolation-acls.ps1` (`F5`).
 - Windows demo script (`examples/demo-cargo-test/run.ps1`, `tests/test_demo_cargo_test_ps1.py`, `DEMO-5`): added the Windows PowerShell 5.1 counterpart to `examples/demo-cargo-test/run.sh` that offloads `cargo test` for a pinned Rust checkout onto a `--workspaces` worker (measuring cold and warm runs with `--os`, `--env`, and `--bin` parity) plus unit tests.
 
 ### Fixed
