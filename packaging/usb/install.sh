@@ -14,8 +14,9 @@
 #
 # --update (what "Update OxideSwarm.command" runs) updates an existing install in place: when online,
 # it tries `oxideswarm update` first (ed25519-signed SHA256SUMS, never a downgrade) and falls back
-# to the stick's verified archive when offline or updating a pre-0.4.9 binary (--offline skips the
-# network check). It keeps its folder, name, GPU choice, isolation, cluster membership and start at
+# to the stick's verified archive when offline, or when the installed binary is 0.4.9 (no release
+# signing key, so it cannot verify an update) or older (--offline skips the network check).
+# It keeps its folder, name, GPU choice, isolation, cluster membership and start at
 # login, asks nothing, does not join again, and restarts the worker.
 #
 # Compatible with bash 3.2 (macOS /bin/bash).
@@ -499,7 +500,7 @@ chmod 600 "$INSTALL_LOG_ACTIVE" 2>/dev/null || true
 
 # UPD-1c (design 0118): on --update, try `oxideswarm update` over the network first unless
 # --offline or OXIDESWARM_USB_ONLINE_UPDATE=off is set (or GPU flavour is explicitly switched).
-# Exit codes: 0=up-to-date (JSON), 10=update available, 20=offline/network, 2=pre-0.4.9 binary,
+# Exit codes: 0=up-to-date (JSON), 10=update available, 20=offline/network, 2=no `update` command,
 # 21=verification failure (FAIL CLOSED with exit 21, never fall back to the stick archive).
 UPDATED_ONLINE=0
 ONLINE_ALREADY_CURRENT=0
@@ -508,6 +509,15 @@ if [ "$OFFLINE" = 1 ]; then ONLINE_OPT_OUT=1; fi
 case "${OXIDESWARM_USB_ONLINE_UPDATE:-}" in
   off|OFF|0|none|NONE) ONLINE_OPT_OUT=1 ;;
 esac
+# 0.4.9 has `update` but was built with an all-zero release signing key, so it can only answer
+# "verification failed" (exit 21). Every other version verifies, and exit 21 stays fatal there.
+if [ "$UPDATE" = 1 ] && [ "$ONLINE_OPT_OUT" = 0 ] && [ "$EXPLICIT_FLAVOUR_SWITCH" = 0 ]; then
+  case "$(OXIDESWARM_HOME="$STATE" RUST_LOG=off "$BIN_DIR/oxideswarm" --version 2>/dev/null || true)" in
+    "oxideswarm 0.4.9"|"rusty-grid 0.4.9")
+      ONLINE_OPT_OUT=1
+      say "  online:  installed OxideSwarm 0.4.9 has no release signing key and cannot verify an online update; using the archive on this stick" ;;
+  esac
+fi
 if [ "$UPDATE" = 1 ] && [ "$ONLINE_OPT_OUT" = 0 ] && [ "$EXPLICIT_FLAVOUR_SWITCH" = 0 ]; then
   _chk_rc=0
   _chk_out=$(OXIDESWARM_HOME="$STATE" RUST_LOG=off "$BIN_DIR/oxideswarm" update --check --json 2>&1) || _chk_rc=$?

@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- USB kit: an update stops only the worker and refuses while another OxideSwarm program runs from the install; an installed `0.4.9` is updated from the stick (it cannot verify online); the Windows uninstaller stops `rusty-grid.exe` too and removes nothing while a program survives; uninstalling one folder keeps another install's autostart; a failed reinstall after `--keep-key` is rolled back.
 - `oxideswarm submit --help`: the `--cache` help text no longer names a `--stage-file` flag, which does not exist; it now says the cache needs at least one `--input` or a synced `--workspace`.
 - `CHANGELOG.md` (0.5.0 entry) and `DEPLOYMENT.md` section 3.5: the `proto:<n>` tag of a worker appears in `oxideswarm workers --json`, not in the plain `oxideswarm workers` table (found by the Windows audit of 2026-12-21).
 
