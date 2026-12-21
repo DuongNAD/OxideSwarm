@@ -2,24 +2,23 @@
 
 ## Goal
 
-A client or MCP coding agent syncs a local Rust checkout into a persistent named workspace on a remote worker (`--workspaces`, [design 0039](../design/0039-agent-workspaces.md)) and runs `cargo test -p rusty_grid_core --lib`, reusing the remote `target/` directory on the second run.
+Sync a local Rust repository from your development machine into a persistent workspace on a second machine (`--workspaces`), run `cargo test` remotely, and reuse its remote `target/` directory on subsequent runs with only changed files uploaded.
 
 ## Prerequisites
 
-- OxideSwarm `v0.4.10` installed on both machines via `scripts/install.sh` (macOS/Linux) or `scripts/install.ps1` (Windows) and on `PATH` ([two-machine-cluster.md](two-machine-cluster.md)), with `oxideswarm doctor` passing.
-- On the worker machine: the Rust toolchain (`cargo` and `rustc` in `PATH`, probed at worker start-up as `tool:cargo` and `tool:rustc` in `crates/core/src/capabilities.rs`) and free disk space under the workspace store (`--workspace-root`, default `~/Library/Caches/oxideswarm/workspaces` on macOS, `$XDG_CACHE_HOME/oxideswarm/workspaces` or `~/.cache/oxideswarm/workspaces` on Linux, and `%LOCALAPPDATA%\oxideswarm\workspaces` on Windows; `20480` MiB per workspace by default).
-- On the client machine: the repository checkout to test (even at a commit the worker machine does not have) and the cluster secret (`~/.oxideswarm/cluster.secret` or `%USERPROFILE%\.oxideswarm\cluster.secret`).
-- For MCP offload: `oxideswarm mcp` configured in Claude Code, Codex, or Cursor ([mcp-client-setup.md](mcp-client-setup.md)).
+- Two machines (any mix of macOS, Windows, and Linux) on a LAN or connected via `--p2p`.
+- Rust (`cargo` and `rustc` in `PATH`) installed on the worker machine.
+- A local Rust repository checkout on the client machine (this guide uses OxideSwarm and `ripgrep 16.0.0`).
 
-## Steps
+## Happy path (8 steps)
 
-### 0. Install OxideSwarm (`v0.4.10`) if not already on `PATH`
+### 1. Install OxideSwarm on both machines (`v0.4.11`)
 
 On macOS or Linux:
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/DuongNAD/OxideSwarm/master/scripts/install.sh
-bash install.sh --version 0.4.10
+bash install.sh
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
@@ -27,41 +26,64 @@ On Windows (PowerShell):
 
 ```powershell
 Invoke-WebRequest -UseBasicParsing -Uri https://raw.githubusercontent.com/DuongNAD/OxideSwarm/master/scripts/install.ps1 -OutFile install.ps1
-powershell -ExecutionPolicy Bypass -File .\install.ps1 -Version 0.4.10
+powershell -ExecutionPolicy Bypass -File .\install.ps1
 $env:PATH = "$env:LOCALAPPDATA\OxideSwarm\bin;$env:PATH"
 ```
 
-### 1. Start the worker with persistent workspaces enabled
+*(Add that directory to your shell profile or Windows User `PATH` if you open new terminals.)*
 
-Workers keep persistent workspaces disabled by default (`crates/worker/src/client.rs`). Pass `--workspaces` (or set `RUSTY_GRID_WORKSPACES=1` or `workspaces = true` under `[worker]` in `rusty-grid.toml`; full flag and variable tables are in [docs/reference.md](../reference.md#oxideswarm-worker-flags)) so the worker opens `WorkspaceStore` (`crates/worker/src/workspace.rs`) and advertises `ProtocolCapabilities::WORKSPACES`.
+### 2. Start the master on your primary machine
 
-On a macOS or Linux worker machine:
+```bash
+oxideswarm master --listen 0.0.0.0:8088
+```
+
+*(On Windows, allow the Windows Defender Firewall inbound prompt for your private network if it appears. For machines on different networks, add `--p2p`.)*
+
+### 3. Pair the second machine (same LAN)
+
+On the master machine, create a one-time pairing code:
+
+```bash
+oxideswarm invite --code
+```
+
+On the second machine, join with that code and confirm the matching 6-digit check on both machines (for another network over `--p2p`, see [add-a-machine.md](add-a-machine.md)):
+
+```bash
+oxideswarm join --code <N>-<word>-<word>
+```
+
+### 4. Start the worker with persistent workspaces enabled
+
+On the worker machine (macOS / Linux):
 
 ```bash
 oxideswarm worker --master <MASTER_IP>:8088 --workspaces --isolation fs
 ```
 
-On a Windows worker machine (PowerShell):
+On a Windows worker machine (PowerShell, non-elevated):
 
 ```powershell
 oxideswarm worker --master <MASTER_IP>:8088 --workspaces --isolation fs
 ```
 
-`--isolation fs` ([design 0033](../design/0033-os-level-task-isolation.md)) confines each workspace task to `<workspace_root>/<WORKSPACE>/tree` and `<workspace_root>/<WORKSPACE>/tmp` while granting read-only access to the host's `RUSTUP_HOME` and `CARGO_HOME` (`$CARGO_HOME/credentials.toml` is denied).
+*(On Windows, the first `--isolation fs` start prepares AppContainer read ACLs on your Rust/MSVC toolchains; wait 30–60 s until the worker logs that it is connected. For trusted personal machines where you want crates.io downloads into the worker's shared host cache, use `--isolation off`; see [More](#more).)*
 
-### 2. Check that the worker advertises workspaces and cargo
+### 5. Verify the cluster and worker capabilities
 
 On the client machine:
 
 ```bash
+oxideswarm doctor --master <MASTER_IP>:8088
 oxideswarm workers --master <MASTER_IP>:8088 --json
 ```
 
-Expected: the remote worker's `tags` include `state:connected`, `feat:workspaces` and `tool:cargo` (the plain `workers` listing shows the worker and its link, but not its tags).
+Confirm `doctor` reports `0 failed` and the remote worker's `tags` include `state:connected`, `feat:workspaces`, and `tool:cargo` (plain `oxideswarm workers` hides capability tags).
 
-### 3. Offload cargo test from the command line
+### 6. Run `cargo test` on the remote worker (first / cold run)
 
-On the client machine (from the root of the repository checkout):
+From the root of your Rust repository on the client machine (workspace names must be lowercase `[a-z0-9._-]`):
 
 ```bash
 oxideswarm submit \
@@ -72,219 +94,60 @@ oxideswarm submit \
   -- cargo test -p rusty_grid_core --lib
 ```
 
-What happens on this first (cold) run:
+*(For an outside crate whose dependencies are not yet cached on an `--isolation fs` worker, add `--env CARGO_HOME=.cargo-home` so Cargo downloads crates into a writable folder inside the workspace while keeping host `~/.cargo` read-only.)*
 
-1. `scan_workspace_source` (`crates/cli/src/blobs.rs`) walks the current directory (`.` by default, or `--sync <DIR>`), applies `.gitignore`, `.ignore`, and `.git/info/exclude` inside the root, skips `.git/` and ignored directories such as `target/`, and hashes regular files with BLAKE3.
-2. `upload_inputs` (`crates/cli/src/blobs.rs`) asks the master which file blobs are missing and uploads only the new blobs (up to 8 blobs and 16 requests in flight).
-3. `Engine::place` (`crates/master/src/scheduler.rs`) routes the task to a connected worker with `WORKSPACES` and `tool:cargo`, preferring the worker that last ran `oxideswarm-dev` (`TaskQueue` in `crates/master/src/queue.rs`), and allows at most one active task per workspace name at a time.
-4. `WorkspaceGuard::sync` (`crates/worker/src/workspace.rs`) writes new or changed files, relative in-tree symbolic links, and empty directories, and removes any previously tracked entries that were deleted locally in `<workspace_root>/oxideswarm-dev/tree`, while leaving untracked build outputs such as `target/` untouched.
-5. `TaskRunner` (`crates/worker/src/runner.rs`) runs `cargo test -p rusty_grid_core --lib` in `<workspace_root>/oxideswarm-dev/tree` with `CARGO_TARGET_DIR=<workspace_root>/oxideswarm-dev/tree/target` and a default timeout of `1800` s (`--timeout-secs`).
+### 7. Re-run after an edit (second / warm run)
 
-Expected output on the first (cold) run:
-
-- Standard error prints the blob upload summary and Cargo's compilation output:
-
-```text
-Workspace 'oxideswarm-dev': <N> files (<SIZE>); sent <M> of <M> blobs (<SIZE>), 0 already on the master
-Stderr:
-   Compiling ...
-   Compiling rusty_grid_core v0.4.10 (...)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in <S>s
-     Running unittests src/lib.rs (target/debug/deps/rusty_grid_core-...)
-```
-
-- Standard output prints the task summary and Cargo's test summary:
-
-```text
-Task <TASK_ID> completed successfully.
-Worker: <WORKER_NAME> (<WORKER_UUID>)
-Exit Code: 0
-Execution Time: <COLD_MS>ms
-Tasks: 1 finished, 0 failed, on 1 machines
-Waited: <WAIT_S> s    Sum of task times: <TASK_S> s
-Stdout:
-running <K> tests
-...
-test result: ok. <K> passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in <S>s
-```
-
-When you edit or delete a tracked source file locally and run the same command again, only changed blobs are uploaded (`sent <CHANGED> of <M> blobs`), deleted tracked files are removed from `<workspace_root>/oxideswarm-dev/tree`, and `<workspace_root>/oxideswarm-dev/tree/target` is preserved for incremental compilation.
-
-To run another command in the same remote workspace without scanning or syncing local files at all, pass `--no-sync` (and optional `--cwd <REL>` or `--env KEY=VALUE`):
+Run the exact same command again. Only changed files upload (`sent 0 of <M> blobs (0 B)` when unchanged), and Cargo reuses the worker's `target/` directory:
 
 ```bash
 oxideswarm submit \
   --master <MASTER_IP>:8088 \
   --workspace oxideswarm-dev \
-  --no-sync \
   --require-tool cargo \
   --wait \
-  -- cargo test -p rusty_grid_core --lib -- --nocapture
+  -- cargo test -p rusty_grid_core --lib
 ```
 
-### 4. Offload cargo test over MCP
+### 8. Or run the cold + warm demo script with a local comparison
 
-When a coding agent is connected to `oxideswarm mcp` ([mcp-client-setup.md](mcp-client-setup.md)), it calls the `submit` tool (`crates/cli/src/mcp/submit.rs`) with `type: "command"`, `command: "cargo"`, `tools: ["cargo"]`, `workspace: { "name": "oxideswarm-dev", "sync_dir": "." }`, and `wait: true`. `scan_mcp_workspace_in_dir` (`crates/cli/src/mcp/submit.rs`) checks that `sync_dir` stays inside the MCP working directory without traversing symbolic links.
-
-On the client machine (from the repository root). An MCP client keeps standard input open while a call runs; when standard input closes, `oxideswarm mcp` cancels the calls that are still running (their task ends with exit code `130`). To try the calls by hand, keep the pipe open with `sleep` and press Ctrl-C once the `id: 2` answer has arrived (a cold build can take several minutes):
+From any Rust repository root, `examples/demo-cargo-test/run.sh` ([README](../../examples/demo-cargo-test/README.md)) wraps steps 5–7 and prints a 5-line timing and sync summary:
 
 ```bash
-{ printf '%s\n%s\n%s\n%s\n' \
-  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"offload","version":"1.0"}}}' \
-  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
-  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"submit","arguments":{"type":"command","command":"cargo","args":["test","-p","rusty_grid_core","--lib"],"tools":["cargo"],"workspace":{"name":"oxideswarm-dev","sync_dir":"."},"wait":true}}}' \
-  '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"workspaces","arguments":{}}}'; sleep 900; } \
-  | oxideswarm mcp --master <MASTER_IP>:8088
+# macOS / Linux
+bash examples/demo-cargo-test/run.sh --master <MASTER_IP>:8088 --compare -- -p rusty_grid_core --lib
 ```
 
-`wait_secs` is left out: with a workspace it defaults to the task timeout (`1800` s) plus 5 s, which covers a cold build. The JSON text inside `result.content[0].text` of response `id: 2` includes (output shortened):
-
-```json
-{
-  "status": "completed",
-  "task_id": "<TASK_ID>",
-  "exit_code": 0,
-  "duration_ms": <DURATION_MS>,
-  "error": null,
-  "stdout": "\nrunning <K> tests\n...",
-  "stderr": "   Compiling ...\n    Finished `test` profile ...\n     Running unittests src/lib.rs ...\n",
-  "truncated": true,
-  "workspace": {
-    "name": "oxideswarm-dev",
-    "worker": "<WORKER_UUID>",
-    "files": <N>,
-    "uploaded_bytes": <BYTES>,
-    "skipped": <SKIPPED>
-  }
-}
-```
-
-`uploaded_bytes` counts only the blobs that the master did not hold yet, so it is `0` when another workspace or an earlier `submit` already sent the same files. `skipped` counts any out-of-tree or chained symbolic links and special files left out of the scan. Output beyond the inline limit (`max_output_bytes`, default 16384) is cut in the middle and marked with `truncated`. On the warm second run with unchanged files, `"uploaded_bytes"` is `0` and neither `"stderr"` nor `"stdout"` contains `Compiling`. Response `id: 3` (`workspaces`) returns the master's affinity table as JSON, with `last_used_utc` in Unix seconds (`[{"name": "oxideswarm-dev", "worker": "<WORKER_UUID>", "last_used_utc": <UNIX_SECONDS>}]`). Because `oxideswarm mcp` executes pipelined tool calls concurrently, response `id: 3` may arrive before `id: 2`; match responses by their JSON-RPC `id`.
+The script needs `bash` (macOS, Linux, or Git Bash on Windows); on Windows PowerShell, run steps 5–7 by hand. It requires [`examples/demo-cargo-test/run.sh`](../../examples/demo-cargo-test/run.sh), which lands with the DEMO-2 pull request.
 
 ## Verify
 
-Run the same workspace test a second time and inspect the workspace affinity map.
+On a successful cold + warm cycle you see:
 
-On the client machine:
+- **Cold run (`stderr`):** `Workspace '<NAME>': <N> files (<SIZE>); sent <M> of <M> blobs (<SIZE>), 0 already on the master` followed by Cargo compilation lines.
+- **Warm run (`stderr`):** `Workspace '<NAME>': <N> files (<SIZE>); sent 0 of <M> blobs (0 B), <M> already on the master` with no recompilation.
+- **Both runs (`stdout`):** `Exit Code: 0`, `Worker: <WORKER_NAME> (<WORKER_UUID>)`, `Execution Time: <MS>ms`, and `test result: ok. <K> passed; 0 failed`.
+- `oxideswarm workspaces --master <MASTER_IP>:8088` lists `<NAME>` pinned to that worker.
 
-```bash
-oxideswarm submit \
-  --master <MASTER_IP>:8088 \
-  --workspace oxideswarm-dev \
-  --require-tool cargo \
-  --wait \
-  -- cargo test -p rusty_grid_core --lib
-oxideswarm workspaces --master <MASTER_IP>:8088
-```
+## Recorded two-machine run
 
-Expected output on the second (warm) run:
+### Recorded `v0.4.10` rehearsal (`2026-12-15`, macOS Apple M5, `--isolation fs`)
 
-- Standard error reports zero uploaded bytes and Cargo skips `Compiling`:
+*(To be updated with the live two-machine signed `v0.4.11` Mac <-> Windows table once `v0.4.11` `SHA256SUMS.sig` is published.)*
 
-```text
-Workspace 'oxideswarm-dev': <N> files (<SIZE>); sent 0 of <M> blobs (0 B), <M> already on the master
-Stderr:
-    Finished `test` profile [unoptimized + debuginfo] target(s) in <S>s
-     Running unittests src/lib.rs (target/debug/deps/rusty_grid_core-...)
-```
+| Project (pinned commit) | Release | Cold remote (`Waited` / `Exec`) | Warm remote (`Waited` / `Exec`) | Local Mac M5 (cold / warm) | Blobs synced (cold -> warm) | Result |
+|---|---|---:|---:|---:|---|---|
+| OxideSwarm `d6f3db83` (`cargo test --locked --offline -p rusty_grid_core --lib`) | `v0.4.10` | `40.46 s` / `32.91 s` | `7.90 s` / `7.86 s` | `31.70 s` / `7.89 s` | `1,186` (`35.2 MiB`) -> `0` (`0 B`) | `365 passed; 0 failed; 1 ignored` |
+| `BurntSushi/ripgrep` `16.0.0` (`669cb4c7`, `cargo test --locked --bin rg`) | `v0.4.10` | `5.47 s` / `4.69 s` | `0.08 s` / `0.06 s` | `8.12 s` / `1.25 s` *(full suite)* | `210` (`3.2 MiB`) -> `0` (`0 B`) | `118 passed; 0 failed` |
 
-- `oxideswarm workspaces` lists the worker affinity entry:
-
-```text
-Workspaces (1):
-- oxideswarm-dev -> worker <WORKER_UUID> (last_used_utc: <TIMESTAMP>)
-```
-
-To measure cold sync versus warm no-change and one-file-touch runs automatically, run the grid benchmark harness (`benchmarks/grid/bench_grid.py`):
-
-On the client machine:
-
-```bash
-python3 benchmarks/grid/bench_grid.py \
-  --only c \
-  --offload-master <MASTER_IP>:8088 \
-  --offload-dir . \
-  --offload-cargo-args "test -p rusty_grid_core --lib"
-```
-
-### Recorded two-machine run
-
-Run on 2026-11-09 between 12:35 and 12:55 UTC, on one home LAN with a direct TCP link (`link:TCP/LAN`, no relay):
+### Recorded `v0.4.10` LAN run (`2026-12-14`, macOS and Windows, `--isolation fs`)
 
 | Field | Value |
 |---|---|
-| Client and master | MacBook Air, Apple M5 (10 cores), 32 GiB, macOS (Darwin 27.2.0), AC power. Release build of `5c9e126`. The synced tree was the local commit `8743ed1` (`5c9e126` plus documentation edits), which the worker machine did not have |
-| Worker (`--workspaces`, `--isolation off`) | Laptop with an Intel Core i7-1355U (10 cores, 12 threads), 16 GB, Windows 11 Home (build 26300). Release build of `5c9e126`, Rust 1.96.0 |
-| Tree | 404 files, 10.1 MiB (405 blobs with the manifest); the two symbolic links were skipped with a warning |
-| Command | `cargo test -p rusty_grid_core --lib`: 249 tests, all passed in every run |
-
-| Run | Interface and workspace | Client wall clock | Worker time | Sent | `Compiling` lines |
-|---|---|---|---|---|---|
-| Cold | CLI, `oxideswarm-dev` | 210.7 s | 207 180 ms | 405 of 405 blobs (10.2 MiB) | 274, `rusty_grid_core` included (Cargo: `Finished` in 3m 17s) |
-| Warm | CLI, `oxideswarm-dev` | 6.9 s | 6 499 ms | 0 of 405 blobs | none (Cargo: `Finished` in 0.78s) |
-| Cold | MCP, `oxideswarm-mcp` | 207.4 s | `duration_ms` 207 123 | `uploaded_bytes: 0`: the master already held every blob from the CLI run | present (stderr truncated inline) |
-| Warm | MCP, `oxideswarm-mcp` | 6.6 s | `duration_ms` 6 428 | `uploaded_bytes: 0` | none |
-
-The `workspaces` tool and `oxideswarm workspaces` then listed both names on the Windows worker, for example `oxideswarm-dev -> worker 79e049ee-b7d4-480a-ab70-dd5745544be9 (last_used_utc: 1794227945)`. The second run of the same command took about 3 % of the first. Three more cold and warm pairs in fresh workspaces, with `--offline`, are the BENCH-1 (c) record in [benchmarks/grid/README.md](../../benchmarks/grid/README.md). On the same day, `oxideswarm join` on the Windows machine (under a temporary profile) saved the secret and the address and passed 8 of the doctor checks, with C5 skipped for lack of a GPU.
-
-Later the same day the released `v0.1.0` archives repeated the CLI run on the same two machines, with the macOS archive as client and master and the Windows archive as worker. The run sent the 407 blobs to the new master in 30.0 s without recompiling, and then took 7.2 s warm, with 249 tests passed.
-
-The run also found that a pipe which closes standard input cancels a running MCP call (task exit code `130`). Step 4 above keeps the pipe open for that reason.
-
-### Recorded v0.4.10 LAN run (`2026-12-14`, macOS and Windows, `--isolation fs`)
-
-Run on `2026-12-14` with official signed `v0.4.10` release binaries over a home LAN (`Link: TCP/LAN`, OXS-AUTH v3 `invite --code` / `join --code` with no shared `cluster.secret`):
-
-| Field | Value |
-|---|---|
-| Release | `v0.4.10` (`rusty-grid 0.4.10`, Protocol `11`, Store Format `5`) |
-| Client | macOS (`aarch64`, Apple M5, 10 cores, 32 GiB RAM), enrolled `client` member |
-| Master | Windows 11 (`x86_64`, 20 threads, 48 GB RAM), `--master <MASTER_IP>:8088` |
-| Worker (`--workspaces --isolation fs`) | macOS (`aarch64`, Apple M5, 10 cores, 32 GiB RAM), tags `os:macos`, `arch:aarch64`, `iso:fs`, `tool:cargo`, `feat:workspaces` |
-| Crate | Minimal 2-file workspace (`Cargo.toml` + `src/lib.rs`, 3 unit tests, 708 B; 3 blobs with manifest) |
-
-On the macOS client machine, inside the crate directory:
-
-```bash
-oxideswarm submit \
-  --workspace adopt4-cargo-0410 \
-  --require-tool cargo \
-  --require-isolation fs \
-  --wait \
-  -- cargo test --offline
-oxideswarm workspaces
-```
-
-Recorded results (cold upload + compile versus warm no-change re-run under macOS Seatbelt `--isolation fs`):
-
-| Run | Client wait | Worker execution | Blobs sent | `Compiling` lines | Result |
-|---|---|---|---|---|---|
-| Cold | `1.054 s` | `931 ms` | `3 of 3 blobs (852 B), 0 already on the master` | `1` (`grid_demo v0.1.0`, `Finished` in `0.51 s`) | `Exit Code: 0` (`3 passed; 0 failed`) |
-| Warm | `0.135 s` | `49 ms` | `0 of 3 blobs (0 B), 3 already on the master` | none (`Finished` in `0.00 s`) | `Exit Code: 0` (`3 passed; 0 failed`) |
-
-Recorded warm output and workspace affinity entry:
-
-```text
-Workspace 'adopt4-cargo-0410': 2 files (708 B); sent 0 of 3 blobs (0 B), 3 already on the master
-Task <TASK_UUID> completed successfully.
-Worker: <WORKER_NAME> (<WORKER_UUID>)
-Exit Code: 0
-Execution Time: 49ms
-Tasks: 1 finished, 0 failed, on 1 machines
-Waited: 0.135 s    Sum of task times: 0.049 s
-Stdout:
-running 3 tests
-test tests::clamps_slot_bounds ... ok
-test tests::normalizes_windows_separators ... ok
-test tests::reports_target_os ... ok
-
-test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-```
-
-```text
-Workspaces (1):
-- adopt4-cargo-0410 -> worker <WORKER_UUID> (last_used_utc: 1797261317)
-```
+| Release | `v0.4.10` (`rusty-grid 0.4.10`, Protocol `11`, Store Format `5`), OXS-AUTH v3 LAN (`invite --code` / `join --code`) |
+| Client / Master / Worker | macOS M5 client -> Windows 11 master -> macOS M5 worker (`--workspaces --isolation fs`) |
+| Crate | Minimal 2-file workspace (`708 B`, 3 unit tests, 3 blobs) |
+| Cold / Warm | Cold `1.054 s` (`931 ms` exec, `3/3` blobs `852 B`) -> Warm `0.135 s` (`49 ms` exec, `0/3` blobs `0 B`), `3 passed; 0 failed` |
 
 ## Container builds
 
@@ -294,9 +157,36 @@ Under `--isolation fs` or `fs+net` a task cannot reach Docker (the Unix socket o
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `Warning: no connected worker supports workspaces yet; the task will wait` | No connected worker was started with `--workspaces`, or the worker is running an older binary | Restart the worker with `--workspaces` (`RUSTY_GRID_WORKSPACES=1`) and check `oxideswarm workers --json` for `feat:workspaces`. |
-| `Warning: no connected worker matches the placement constraints (require:tool=cargo)` | No connected worker found `cargo` in `PATH` during its start-up probe (or `HOME`/`USERPROFILE` was overridden without `CARGO_HOME`/`RUSTUP_HOME`) | Install Rust on the worker host, ensure `~/.cargo/bin` (`%USERPROFILE%\.cargo\bin` on Windows) is in `PATH` (and export `CARGO_HOME` and `RUSTUP_HOME` if running under a temporary `HOME`/`USERPROFILE`), then restart the worker. |
-| `workspace source ... has more than 100000 files` or `more than 2147483648 bytes` | A large build or data directory is not listed in `.gitignore` or `.ignore` | Add generated directories to `.gitignore` or `.ignore`, or raise `--workspace-max-files <N>` and `--workspace-max-mb <MB>` on `submit` or `oxideswarm mcp`. |
-| `invalid workspace name '...'` | The workspace name uses uppercase letters, path separators, leading punctuation, or a reserved Windows device name (`con`, `nul`, `com1`, ...) | Use 1 to 64 lowercase ASCII characters from `[a-z0-9][a-z0-9._-]{0,63}` without a trailing `.` or space (`validate_workspace_name` in `crates/core/src/task.rs`). |
-| A second `submit --workspace <NAME>` waits in `Queued` while the first is still running | The scheduler allows at most one active (`Scheduled` or `Running`) task per workspace name at a time so two Cargo processes do not contend on `target/` | Wait for the running task in `<NAME>` to finish, or use a second workspace name (`<NAME>-2`) if you want an independent build tree. |
-| Cargo fails with `attempt to download ...` when `--offline` or `--isolation fs+net` is used | Crate dependencies are not cached in the worker's `$CARGO_HOME` or vendored in the workspace tree | Run once without `--offline` (under `--isolation fs` or `off`) so Cargo populates `$CARGO_HOME/registry`, or vendor dependencies in the repository before running under `--isolation fs+net`. |
+| `oxideswarm: command not found` right after install | `install.sh` / `install.ps1` writes to `~/.local/bin` or `%LOCALAPPDATA%\OxideSwarm\bin` without editing your shell profile | Run `export PATH="$HOME/.local/bin:$PATH"` (macOS/Linux) or `$env:PATH = "$env:LOCALAPPDATA\OxideSwarm\bin;$env:PATH"` (PowerShell). |
+| `Warning: no connected worker supports workspaces yet; the task will wait` | Worker started without `--workspaces`, or is still running first-start Windows `--isolation fs` ACL prep (`30–60 s`) | Wait for the worker to log connected, or restart it with `--workspaces` (`RUSTY_GRID_WORKSPACES=1`). |
+| `Warning: no connected worker matches the placement constraints (require:tool=cargo)` | Worker did not find `cargo` on `PATH` at startup | Ensure `~/.cargo/bin` (`%USERPROFILE%\.cargo\bin`) is on `PATH` before starting the worker, then restart it. |
+| `Access is denied` / `Operation not permitted` writing `$CARGO_HOME/registry` under `--isolation fs` | Under `--isolation fs`, the worker mounts host `CARGO_HOME` read-only (`$CARGO_HOME/credentials.toml` denied), so Cargo cannot write newly downloaded crates there | Pass `--env CARGO_HOME=.cargo-home` on `submit` so Cargo caches downloads inside the writable workspace, vendor dependencies, or run trusted personal builds with `--isolation off`. |
+| `sandbox-exec: execvp() of '.../.cargo/bin/cargo' failed: Operation not permitted` (macOS) | Worker started with a custom `CARGO_HOME` that does not contain the `cargo` binary | Keep `CARGO_HOME` pointing at the directory holding `cargo` on the worker, and use `--env CARGO_HOME=.cargo-home` on `submit` if you need a writable cache. |
+| `invalid workspace name '...'` | Name uses uppercase letters, path separators, leading punctuation, trailing `.`, or a reserved Windows device name (`con`, `nul`, `com1`) | Use 1–64 lowercase ASCII characters from `[a-z0-9][a-z0-9._-]{0,63}` without a trailing `.`. |
+| `workspace source ... has more than 100000 files` or `more than 2147483648 bytes` | Large untracked directory is not ignored | Add generated folders to `.gitignore` / `.ignore`, or raise `--workspace-max-files` and `--workspace-max-mb`. |
+| A test fails with `PermissionDenied` on symlinks outside the tree under `--isolation fs` | OS isolation confines filesystem access to the workspace tree and temp directory | Re-run a unit-test subset (`--bin <NAME>` / `--lib`) or use `--isolation off` on trusted machines you own. |
+
+## More
+
+### How workspace sync works under the hood
+
+1. `scan_workspace_source` (`crates/cli/src/blobs.rs`) walks `.` (or `--sync <DIR>`), honors `.gitignore`, `.ignore`, and `.git/info/exclude`, skips `.git/` and ignored directories such as `target/`, and hashes regular files with BLAKE3.
+2. `upload_inputs` asks the master which blobs are missing and uploads only new blobs (up to 8 blobs and 16 requests in flight).
+3. `Engine::place` (`crates/master/src/scheduler.rs`) schedules onto a worker with `WORKSPACES` and `tool:cargo`, preferring the worker with affinity for `<NAME>`, and serializes concurrent tasks targeting the same workspace name.
+4. `WorkspaceGuard::sync` (`crates/worker/src/workspace.rs`) updates changed files and removes deleted tracked files inside `<workspace_root>/<NAME>/tree` while preserving untracked build artifacts like `target/` (default quota `20480` MiB per workspace; roots: `~/Library/Caches/oxideswarm/workspaces` on macOS, `~/.cache/oxideswarm/workspaces` on Linux, `%LOCALAPPDATA%\oxideswarm\workspaces` on Windows).
+5. To run a second command in the same remote workspace without re-scanning local files, pass `--no-sync` (plus optional `--cwd <REL>` or `--env KEY=VALUE`).
+
+### Offload `cargo test` over MCP (coding agents)
+
+When a coding agent connects to `oxideswarm mcp` ([mcp-client-setup.md](mcp-client-setup.md)), it calls `submit` with `type: "command"`, `command: "cargo"`, `args: ["test", "-p", "rusty_grid_core", "--lib"]`, `tools: ["cargo"]`, `workspace: { "name": "oxideswarm-dev", "sync_dir": "." }`, and `wait: true` (or `wait_ms` up to `120000`; note that single-task `submit` with `wait: true` uses a `30 s` `Q55` poll slice by default and returns `status: "running"` so the agent can continue polling with `task_result`, or pass `wait_secs` for a longer synchronous wait).
+
+```bash
+{ printf '%s\n%s\n%s\n%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"offload","version":"1.0"}}}' \
+  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"submit","arguments":{"type":"command","command":"cargo","args":["test","-p","rusty_grid_core","--lib"],"tools":["cargo"],"workspace":{"name":"oxideswarm-dev","sync_dir":"."},"wait":true,"wait_secs":600}}}' \
+  '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"workspaces","arguments":{}}}'; sleep 600; } \
+  | oxideswarm mcp --master <MASTER_IP>:8088
+```
+
+*(Closing standard input cancels running MCP calls with exit code `130`, so keep the pipe open until response `id: 2` arrives.)*
