@@ -7,6 +7,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Scheduler placement error guidance (`crates/core/src/error.rs`, `BUG-171`, `V-W5`): added actionable `oxideswarm workers` next-step guidance to `GridError::NoEligibleWorker` so first-time users can immediately inspect connected workers' OS, GPU, tool, and isolation tags.
+- Core `MapReduceResult` binary deserialization & placement tag validation (`crates/core/src/mapreduce.rs`, `crates/core/src/placement.rs`): failed closed on malformed or non-object `output_json` in binary `MapReduceResult` frames (`TryFrom`) and rejected control characters and reserved `require:` prefixes in user tags and placement constraints.
+- Master fair-share submitter map pruning (`crates/master/src/fair_share.rs`): pruned drained default-weight (`<= 1`) submitter entries on `remove`, `set_weight(..., 1)`, and `clear_entries_preserving_weights` while preserving explicitly configured weights (`> 1`), preventing unbounded `FairShareQueues::submitters` growth across ephemeral client sessions.
+- Master Prometheus histogram snapshot & rendering consistency (`crates/master/src/metrics.rs`): derived `HistogramSnapshot::count` directly from snapped `bucket_counts`, emitted `_count` equal to the `+Inf` cumulative bucket in `write_histogram`, and clamped non-finite or negative `sum_secs` to `0.0`.
 - CLI updater staging & version-check hardening (`crates/cli/src/update/mod.rs`, `BUG-133`): refused symlinked/reparse-point staging/executable paths, bounded HTTP/manifest reads, and tightened version/rollback guards.
 - Master durable store path hardening (`crates/master/src/store.rs`, `BUG-119`): refused symlinked/reparse-point state-dir ancestors, non-regular/FIFO snapshot/journal/lock files, and trailing-separator paths on open and compaction.
 - Master cold-results spill path hardening (`crates/master/src/cold_results.rs`, `BUG-118`): refused symlinked/reparse-point spill root ancestors and non-regular/FIFO spill files on read and write.
