@@ -2009,6 +2009,9 @@ fn documented_mcp_tool_lists_match_available_tools() {
             }
         }
         assert!(lists > 0, "{doc}: no MCP tool list found");
-        assert!(!states_count || counts > 0, "{doc}: no MCP tool count found");
+        assert!(
+            !states_count || counts > 0,
+            "{doc}: no MCP tool count found"
+        );
     }
 }
