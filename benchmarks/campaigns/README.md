@@ -17,3 +17,9 @@ This directory holds the campaign sheets, manifests, run records, and submission
 1. Commit a campaign sheet and manifest before running the campaign ([design 0094](../../docs/design/0094-road-to-a-shared-research-grid.md) D1).
 2. Keep records under `<campaign>/results/` free of personal names, host names, user names, worker names, worker UUIDs, IP addresses, secrets, and invite strings.
 3. Verify the driver with `python3 tests/test_campaign_driver.py` (`unittest`, standard library only).
+
+## Resuming campaigns (`--resume` and `--rerun-changed`)
+
+- Every recorded unit carries a SHA-256 `fingerprint` of the resolved inputs that determine its result (`id`, `seed`, `params`, `command`, `args`, `env`, `inputs`, `outputs`, `verify`, `verify_file`, `verify_any_system`, `workload.commit`, `runner_system`, `runner_sha256`); run-shape flags (`--concurrency`, `--limit`, `--shard`, timeouts, master address, secret path) are excluded.
+- `--resume` (including `--dry-run`) recomputes each retained unit's fingerprint and stops with a non-zero exit code before submitting anything if any unit definition changed, naming the affected unit IDs and differing fields. Start a new campaign with a new `campaign_id` and `--record`, or pass `--rerun-changed` to drop changed units from the retained set and re-run them (recording the reason and previous fingerprint on each re-run unit).
+- Pre-fingerprint records are checked partially against `seed`, `params`, and `workload.runner_sha256` with a one-line notice; units lacking both a fingerprint and comparable fields are refused.

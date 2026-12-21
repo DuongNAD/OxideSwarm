@@ -1829,6 +1829,127 @@ def load_resume_units(
     return retained, existing
 
 
+def _canonical_sha256(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")).hexdigest()
+
+
+def _diff_params(old_p: Any, new_p: Any) -> list[str]:
+    if not isinstance(old_p, dict) or not isinstance(new_p, dict):
+        return ["params"]
+    return [f"params.{k}" for k in sorted(set(old_p) | set(new_p)) if old_p.get(k) != new_p.get(k) or (k in old_p) != (k in new_p)] or ["params"]
+
+
+def compute_unit_fingerprint(
+    manifest: dict[str, Any], unit: dict[str, Any], *, extra_inputs: list[str] | None = None,
+    runner_spec: str | None = None, runner_system: str | None = None, runner_sha256: str | None = None,
+) -> tuple[str, dict[str, str]]:
+    """Compute SHA-256 fingerprint and per-field digests for what decides a unit's result."""
+    wl = manifest.get("workload") or {}
+    eff_sys = runner_system or (f"{unit['os']}/{unit['arch']}" if unit.get("os") and unit.get("arch") else None)
+    hashes = wl.get("runner_sha256")
+    if runner_sha256:
+        eff_sha: Any = runner_sha256.strip().lower()
+    elif eff_sys and isinstance(hashes, dict):
+        v = hashes.get(eff_sys)
+        eff_sha = v.strip().lower() if isinstance(v, str) else v
+    elif isinstance(hashes, dict) and hashes:
+        eff_sha = {k: (v.strip().lower() if isinstance(v, str) else v) for k, v in sorted(hashes.items())}
+    else:
+        eff_sha = hashes.strip().lower() if isinstance(hashes, str) and hashes.strip() else None
+
+    norm_dir = os.path.normcase(os.path.abspath(manifest.get("manifest_dir") or ""))
+    norm_inputs: list[str] = []
+    for spec in list(unit.get("inputs") or []) + list(extra_inputs or []):
+        local, sandbox = _input_spec_parts(spec)
+        if runner_spec is not None and spec == runner_spec:
+            norm_inputs.append(f"<runner>:{sandbox}" if sandbox else "<runner>")
+            continue
+        abs_l = os.path.abspath(local)
+        try:
+            rel = os.path.relpath(abs_l, norm_dir) if os.path.normcase(abs_l).startswith(norm_dir + os.sep) else abs_l
+        except ValueError:
+            rel = abs_l
+        rel = rel.replace("\\", "/")
+        norm_inputs.append(f"{rel}:{sandbox}" if sandbox else rel)
+
+    spec_obj: dict[str, Any] = {
+        "id": unit["id"], "seed": unit.get("seed"), "params": unit.get("params") or {},
+        "command": unit.get("command"), "args": list(unit.get("args") or []), "env": dict(unit.get("env") or {}),
+        "inputs": norm_inputs, "outputs": list(unit.get("outputs") or []),
+        "verify": unit.get("verify"), "verify_file": unit.get("verify_file"),
+        "verify_any_system": bool(unit.get("verify_any_system", False)),
+        "workload.commit": wl.get("commit"), "runner_system": eff_sys, "runner_sha256": eff_sha,
+    }
+    return _canonical_sha256(spec_obj), {k: _canonical_sha256(v)[:16] for k, v in spec_obj.items()}
+
+
+def validate_resume_units(
+    retained: dict[str, dict[str, Any]], existing: dict[str, Any], manifest: dict[str, Any],
+    selected_units: list[dict[str, Any]], unit_fingerprints: dict[str, tuple[str, dict[str, str]]],
+    *, runner_system: str | None = None, runner_sha256: str | None = None, rerun_changed: bool = False,
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], list[str]]:
+    """Verify retained `--resume` units against current fingerprints (or partial legacy fields)."""
+    old_w = existing.get("workload") if isinstance(existing.get("workload"), dict) else {}
+    old_rsha = old_w.get("runner_sha256").strip().lower() if isinstance(old_w.get("runner_sha256"), str) and old_w.get("runner_sha256").strip() else None
+    old_rsys = old_w.get("runner_system") if isinstance(old_w.get("runner_system"), str) else None
+    cur_hashes = (manifest.get("workload") or {}).get("runner_sha256")
+    kept, changed_details, rerun_info, partial_ids = dict(retained), [], {}, []
+
+    for unit in selected_units:
+        uid = unit["id"]
+        if uid not in kept:
+            continue
+        rec = kept[uid]
+        new_fp, new_fields = unit_fingerprints[uid]
+        old_fp = rec.get("fingerprint") if isinstance(rec.get("fingerprint"), str) and rec.get("fingerprint") else None
+        diffs: list[str] = []
+        if old_fp is not None:
+            if old_fp != new_fp:
+                old_fields = rec.get("fingerprint_fields")
+                if isinstance(old_fields, dict):
+                    for k in sorted(new_fields):
+                        if old_fields.get(k) != new_fields[k]:
+                            diffs.extend(_diff_params(rec.get("params"), unit.get("params")) if k == "params" else [k])
+                if not diffs:
+                    if rec.get("seed") != unit.get("seed"):
+                        diffs.append("seed")
+                    if (rec.get("params") or {}) != (unit.get("params") or {}):
+                        diffs.extend(_diff_params(rec.get("params"), unit.get("params")))
+                    diffs = diffs or ["fingerprint"]
+        elif "seed" not in rec and not isinstance(rec.get("params"), dict):
+            diffs.append("fingerprint (missing)")
+        else:
+            if rec.get("seed") != unit.get("seed"):
+                diffs.append("seed")
+            if (rec.get("params") or {}) != (unit.get("params") or {}):
+                diffs.extend(_diff_params(rec.get("params"), unit.get("params")))
+            cur_rsha = runner_sha256.strip().lower() if runner_sha256 else None
+            if cur_rsha is None and isinstance(cur_hashes, dict):
+                lookup_sys = runner_system or old_rsys
+                if lookup_sys and isinstance(cur_hashes.get(lookup_sys), str):
+                    cur_rsha = cur_hashes[lookup_sys].strip().lower()
+            if cur_rsha is None and old_rsha is not None and isinstance(cur_hashes, dict):
+                if old_rsha not in {v.strip().lower() for v in cur_hashes.values() if isinstance(v, str)}:
+                    diffs.append("workload.runner_sha256")
+            elif (old_rsha is not None or cur_rsha is not None) and old_rsha != cur_rsha:
+                diffs.append("workload.runner_sha256")
+            if not diffs:
+                partial_ids.append(uid)
+
+        if diffs:
+            changed_details.append(f"{uid} ({', '.join(diffs)})")
+            rerun_info[uid] = {"reason": f"changed fields: {', '.join(diffs)}", "old_fingerprint": old_fp}
+            if rerun_changed:
+                kept.pop(uid, None)
+
+    if changed_details and not rerun_changed:
+        raise ValueError(
+            "--resume refused: retained unit definition(s) changed: " + "; ".join(changed_details)
+            + ". Use a new campaign_id and --record, or pass --rerun-changed to re-run changed units."
+        )
+    return kept, rerun_info, partial_ids
+
+
 def _cluster_env(secret_file: str | None) -> dict[str, str]:
     env = dict(os.environ)
     if secret_file:
@@ -2020,6 +2141,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     ap.add_argument("--resume", action="store_true", help="Skip completed units in --record (always resubmits interrupted/verify_error)")
     ap.add_argument("--retry-failed", action="store_true", help="With --resume, also retry units in state `failed`")
+    ap.add_argument(
+        "--rerun-changed",
+        action="store_true",
+        help="With --resume, drop retained units whose manifest fingerprint changed so they run again",
+    )
     ap.add_argument("--dry-run", action="store_true", help="Validate manifest and print planned commands without running")
     return ap.parse_args(argv)
 
@@ -2069,6 +2195,7 @@ def main(argv: list[str] | None = None) -> int:
             extra_inputs.append(f"{local}:{sandbox}" if sandbox else local)
 
         runner_sha256: str | None = None
+        runner_spec: str | None = None
         if args.runner:
             runner_spec, runner_sha256 = verify_runner_hash(
                 manifest["workload"], args.runner, args.runner_system
@@ -2093,8 +2220,21 @@ def main(argv: list[str] | None = None) -> int:
     workload_ready = manifest["workload"].get("runner_ready", True)
     blocker_msg = manifest["workload"].get("blocker") or "manifest marks workload.runner_ready = false"
 
+    unit_fingerprints = {
+        u["id"]: compute_unit_fingerprint(
+            manifest,
+            u,
+            extra_inputs=extra_inputs,
+            runner_spec=runner_spec,
+            runner_system=normalized_runner_system,
+            runner_sha256=runner_sha256,
+        )
+        for u in selected_units
+    }
+
     record_path = args.record or _default_record_path(args.manifest)
     retained: dict[str, dict[str, Any]] = {}
+    rerun_changed_info: dict[str, dict[str, Any]] = {}
     started_at = utc_now_iso()
     resumed_at: list[str] = []
     if args.resume:
@@ -2105,9 +2245,24 @@ def main(argv: list[str] | None = None) -> int:
             retained, existing = load_resume_units(
                 record_path, manifest["campaign_id"], retry_failed=args.retry_failed
             )
+            retained, rerun_changed_info, partial_ids = validate_resume_units(
+                retained,
+                existing,
+                manifest,
+                selected_units,
+                unit_fingerprints,
+                runner_system=normalized_runner_system,
+                runner_sha256=runner_sha256,
+                rerun_changed=args.rerun_changed,
+            )
         except (OSError, ValueError) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 1
+        if partial_ids:
+            print(
+                f"[resume] partial check: {len(partial_ids)} retained unit(s) have no fingerprint "
+                f"(compared seed, params, workload.runner_sha256 only)"
+            )
         started_at = existing.get("started_at_utc") or started_at
         resumed_at = list(existing.get("resumed_at_utc") or []) + [utc_now_iso()]
 
@@ -2121,6 +2276,11 @@ def main(argv: list[str] | None = None) -> int:
             f"selected={len(selected_units)} resumed_skipped={len(retained)} scheduled={len(pending_units)} "
             f"concurrency={args.concurrency}"
         )
+        if rerun_changed_info:
+            print(
+                "[dry-run] rerun_changed="
+                + ", ".join(f"{uid} ({info['reason']})" for uid, info in rerun_changed_info.items())
+            )
         if pin_os or pin_arch:
             print(f"[dry-run] system_pin={pin_os or '*'}/{pin_arch or '*'}")
         if runner_sha256:
@@ -2266,6 +2426,11 @@ def main(argv: list[str] | None = None) -> int:
                 submit_timeout_override=args.submit_timeout_secs,
                 orphan_recorder=record_orphan,
             )
+            fp, fp_fields = unit_fingerprints[unit["id"]]
+            rec["fingerprint"] = fp
+            rec["fingerprint_fields"] = fp_fields
+            if unit["id"] in rerun_changed_info:
+                rec["rerun_changed"] = rerun_changed_info[unit["id"]]
             with state_lock:
                 units_by_id[unit["id"]] = rec
                 flush_checkpoint(finished_at=None, interrupted=stop_event.is_set())

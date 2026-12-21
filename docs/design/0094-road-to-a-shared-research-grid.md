@@ -393,3 +393,4 @@ The owner decided all four on 2026-11-19 at the recommended answers ("Approve as
   recommended"). Status set to Accepted. Q96 closes Q14 and Q43. The four items of Phase 19 stay
   Planned.
 - 2026-12-05: Synced Work items table with [BACKLOG.md](../BACKLOG.md): `NET-9` is `Implemented` (PRs #472, #478, #481, #523; [design 0113](0113-contributor-controls.md)). `ECO-9`, `NET-10`, and `APP-6` remain `Planned` on `master`.
+- 2026-12-20: Fixed `APP-6` campaign driver `--resume` unit definition drift (`BUG-178`): `benchmarks/campaigns/driver.py` now records a per-unit SHA-256 fingerprint, refuses `--resume` (including `--dry-run`) before submission when retained unit definitions change, adds `--rerun-changed`, and performs partial checks with notice on pre-fingerprint records.
