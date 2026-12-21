@@ -1105,6 +1105,130 @@ class CampaignDriverTests(unittest.TestCase):
         unit_none = dict(unit, require_isolation="none")
         self.assertNotIn("--require-isolation", driver.build_submit_command("oxideswarm", unit_none))
 
+    def _run_fake_campaign(self, tmp: Path, manifest_path: Path, record_path: Path, extra_args: list[str]) -> tuple[int, str, str]:
+        wrapper = tmp / ("oxideswarm.cmd" if os.name == "nt" else "oxideswarm")
+        if not wrapper.exists():
+            wrapper = write_fake_oxideswarm(tmp)
+        state_path = tmp / "fake_state.json"
+        if not state_path.exists():
+            state = {
+                "workers": [
+                    {"name": "w1", "id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa1", "cpu_cores": 4, "ram_mb": 4096, "has_gpu": False, "tags": ["participant:P1", "os:macos", "arch:aarch64"]},
+                    {"name": "w2", "id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa2", "cpu_cores": 4, "ram_mb": 4096, "has_gpu": False, "tags": ["participant:P2", "os:macos", "arch:aarch64"]},
+                ],
+                "doctor": {"workers": [], "checks": []},
+                "behaviors": {},
+            }
+            state_path.write_text(json.dumps(state), encoding="utf-8")
+        log_dir = tmp / "fake_logs"
+        log_dir.mkdir(exist_ok=True)
+        prev = {k: os.environ.get(k) for k in ("FAKE_OXIDESWARM_STATE", "FAKE_OXIDESWARM_LOG_DIR")}
+        os.environ["FAKE_OXIDESWARM_STATE"], os.environ["FAKE_OXIDESWARM_LOG_DIR"] = str(state_path), str(log_dir)
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        try:
+            with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                rc = driver.main(["--manifest", str(manifest_path), "--bin", str(wrapper), "--record", str(record_path)] + extra_args)
+        finally:
+            for k, v in prev.items():
+                os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        return rc, out_buf.getvalue(), err_buf.getvalue()
+
+    def test_resume_fingerprint_checks_and_rerun_changed(self) -> None:
+        base_units = [
+            {"id": "u001", "seed": 100001, "params": {"n0": 30, "duration_ticks": 450000}, "env": {"ANIMA_SIM_SEED": "100001"}},
+            {"id": "u002", "seed": 100002, "params": {"n0": 30, "duration_ticks": 450000}, "env": {"ANIMA_SIM_SEED": "100002"}},
+        ]
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            r1, r2 = tmp / "runner_v1", tmp / "runner_v2"
+            r1.write_bytes(b"runner-v1")
+            r2.write_bytes(b"runner-v2")
+            sha1, sha2 = driver.file_sha256(r1), driver.file_sha256(r2)
+            m1 = make_test_manifest(tmp, units=base_units, runner_sha256={"macos/aarch64": sha1})
+            rec_path = tmp / "record.json"
+            rc, _, err = self._run_fake_campaign(tmp, m1, rec_path, ["--runner", str(r1), "--runner-system", "macos/aarch64", "--concurrency", "1", "--limit", "1"])
+            self.assertEqual(rc, 0, err)
+            old_fp = json.loads(rec_path.read_text(encoding="utf-8"))["units"][0]["fingerprint"]
+            self.assertRegex(old_fp, r"^[0-9a-f]{64}$")
+
+            # 1. Only concurrency / --limit changed -> resumes cleanly.
+            rc, out, err = self._run_fake_campaign(tmp, m1, rec_path, ["--runner", str(r1), "--runner-system", "macos/aarch64", "--concurrency", "4", "--limit", "1", "--resume", "--dry-run"])
+            self.assertEqual(rc, 0, err)
+            self.assertIn("resumed_skipped=1", out)
+            self.assertIn("[dry-run] u002:", out)
+
+            # 2. Changed duration_ticks -> refused, names u001 & field.
+            u_dur = json.loads(json.dumps(base_units))
+            u_dur[0]["params"]["duration_ticks"] = 450001
+            d_dur = tmp / "m_dur"; d_dur.mkdir()
+            m_dur = make_test_manifest(d_dur, units=u_dur, runner_sha256={"macos/aarch64": sha1})
+            rc, _, err = self._run_fake_campaign(tmp, m_dur, rec_path, ["--runner", str(r1), "--runner-system", "macos/aarch64", "--resume", "--limit", "1", "--dry-run"])
+            self.assertNotEqual(rc, 0)
+            for token in ("u001", "params.duration_ticks", "--rerun-changed"):
+                self.assertIn(token, err)
+
+            # 3. Changed seed -> refused.
+            u_seed = json.loads(json.dumps(base_units))
+            u_seed[0]["seed"] = 999999
+            d_seed = tmp / "m_seed"; d_seed.mkdir()
+            m_seed = make_test_manifest(d_seed, units=u_seed, runner_sha256={"macos/aarch64": sha1})
+            rc, _, err = self._run_fake_campaign(tmp, m_seed, rec_path, ["--runner", str(r1), "--runner-system", "macos/aarch64", "--resume", "--dry-run"])
+            self.assertNotEqual(rc, 0)
+            self.assertIn("u001", err); self.assertIn("seed", err)
+
+            # 4. Changed runner hash -> refused.
+            d_sha = tmp / "m_sha"; d_sha.mkdir()
+            m_sha = make_test_manifest(d_sha, units=base_units, runner_sha256={"macos/aarch64": sha2})
+            rc, _, err = self._run_fake_campaign(tmp, m_sha, rec_path, ["--runner", str(r2), "--runner-system", "macos/aarch64", "--resume", "--dry-run"])
+            self.assertNotEqual(rc, 0)
+            self.assertIn("u001", err); self.assertIn("runner_sha256", err)
+
+            # 5. --rerun-changed reschedules changed unit and writes reason + old fingerprint into record.
+            rc, out, err = self._run_fake_campaign(tmp, m_dur, rec_path, ["--runner", str(r1), "--runner-system", "macos/aarch64", "--resume", "--rerun-changed", "--limit", "1", "--dry-run"])
+            self.assertEqual(rc, 0, err)
+            self.assertIn("resumed_skipped=0", out); self.assertIn("[dry-run] u001:", out)
+            rc, _, err = self._run_fake_campaign(tmp, m_dur, rec_path, ["--runner", str(r1), "--runner-system", "macos/aarch64", "--resume", "--rerun-changed", "--limit", "1"])
+            self.assertEqual(rc, 0, err)
+            u1_new = json.loads(rec_path.read_text(encoding="utf-8"))["units"][0]
+            self.assertNotEqual(u1_new["fingerprint"], old_fp)
+            self.assertEqual(u1_new["rerun_changed"]["old_fingerprint"], old_fp)
+            self.assertIn("params.duration_ticks", u1_new["rerun_changed"]["reason"])
+
+    def test_resume_legacy_record_partial_check_and_refusals(self) -> None:
+        units = [
+            {"id": "u001", "seed": 100001, "params": {"n0": 30, "duration_ticks": 450000}},
+            {"id": "u002", "seed": 100002, "params": {"n0": 30, "duration_ticks": 450000}},
+        ]
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            m_same = make_test_manifest(tmp, units=units)
+            legacy_rec = tmp / "legacy.json"
+            legacy_rec.write_text(json.dumps({
+                "campaign_id": "test-pilot", "workload": {"name": "anima-engine-esel1"},
+                "units": [{"id": "u001", "seed": 100001, "params": {"n0": 30, "duration_ticks": 450000}, "status": "verified", "attempts": []}],
+            }), encoding="utf-8")
+
+            # Old record without fingerprint, same params -> resumes with partial-check line.
+            rc, out, err = self._run_fake_campaign(tmp, m_same, legacy_rec, ["--resume", "--limit", "1", "--dry-run"])
+            self.assertEqual(rc, 0, err)
+            self.assertIn("partial check", out.lower()); self.assertIn("resumed_skipped=1", out); self.assertIn("[dry-run] u002:", out)
+
+            # Old record without fingerprint, changed params -> refused.
+            u_changed = json.loads(json.dumps(units))
+            u_changed[0]["params"]["duration_ticks"] = 450001
+            d_ch = tmp / "m_ch"; d_ch.mkdir()
+            m_changed = make_test_manifest(d_ch, units=u_changed)
+            rc, _, err = self._run_fake_campaign(tmp, m_changed, legacy_rec, ["--resume", "--limit", "1", "--dry-run"])
+            self.assertNotEqual(rc, 0)
+            self.assertIn("u001", err); self.assertIn("params.duration_ticks", err)
+
+            # Unit with neither fingerprint nor seed/params -> refused.
+            bare_rec = tmp / "bare.json"
+            bare_rec.write_text(json.dumps({"campaign_id": "test-pilot", "units": [{"id": "u001", "status": "verified"}]}), encoding="utf-8")
+            rc, _, err = self._run_fake_campaign(tmp, m_same, bare_rec, ["--resume", "--limit", "1", "--dry-run"])
+            self.assertNotEqual(rc, 0)
+            self.assertIn("u001", err); self.assertIn("fingerprint", err)
+
 
 if __name__ == "__main__":
     unittest.main()

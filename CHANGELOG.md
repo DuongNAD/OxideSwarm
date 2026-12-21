@@ -5,6 +5,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+- Campaign driver `--resume` unit fingerprinting (`benchmarks/campaigns/driver.py`, `BUG-178`): recorded a canonical SHA-256 per-unit definition fingerprint (excluding run-shape flags such as `--concurrency`, `--limit`, `--shard`, timeouts, master address, and secret path), refused `--resume` (including `--dry-run`) before submission when any retained unit's definition changed (naming unit IDs and differing fields), added `--rerun-changed` to re-run changed units while recording the reason and previous fingerprint, and added partial `seed`/`params`/`workload.runner_sha256` checking with notice for pre-fingerprint records.
+
 ## [0.5.0] - 2026-12-21
 
 A protocol 12 release for coding agents and machines working on one project: live task output (`oxideswarm submit --follow`, `oxideswarm logs`, MCP `task_logs`) and an opt-in content-addressed action cache (`submit --cache`), plus security-hardening and Windows and macOS field fixes (`PROTOCOL_VERSION_CURRENT = 12`, `PROTOCOL_VERSION_MIN_COMPATIBLE = 11`, `STORE_FORMAT_VERSION = 6`). With the one-version window open (`11..=12`), a `0.5.0` master serves `0.4.9`, `0.4.10` and `0.4.11` (`protocol 11`) workers and clients, and refuses `0.4.0` through `0.4.8` (`protocol 10`) peers. A `0.5.0` worker or client is refused by an older master, so upgrade the master first.

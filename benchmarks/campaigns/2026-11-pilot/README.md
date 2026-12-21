@@ -327,6 +327,7 @@ python3 benchmarks/campaigns/driver.py \
 ```
 
 - Pass **`--retry-failed`** alongside `--resume` if you also want to re-run units whose status was `failed`.
+- **`--resume` fingerprint check (`BUG-178`):** `--resume` (including `--dry-run`) verifies each retained unit's SHA-256 definition fingerprint and refuses before submitting if any unit's parameters, command/args/env/inputs/outputs, verification settings, `workload.commit`, or runner hash changed. Start a new `campaign_id` and `--record`, or pass **`--rerun-changed`** to re-run changed units and record the reason and prior fingerprint.
 - **Master orphan note on `0.4.4`:** if an in-flight `submit --wait` child had to be force-killed before it printed its JSON `task_id` (always check the driver warning on `stderr`), run `oxideswarm status` before `--resume` so no killed submission keeps running on the master alongside its resumed replacement.
 
 ---
