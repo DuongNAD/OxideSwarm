@@ -76,7 +76,7 @@ case "$1" in
     exit 0 ;;
 esac
 [ -n "$FAKE_ONESHOT" ] && exit 0   # connect_remote.sh execs the worker in the foreground: return at once
-while true; do sleep 1; done
+while [ -e "$FAKE_ARGS_LOG" ]; do sleep 1; done   # ends when the test removes its folder
 """
 
 # A `ps` placed ahead of the real one on the launcher's PATH (TEST-35). Between the fork and the exec of
@@ -236,7 +236,10 @@ class ShellLauncherTests(unittest.TestCase):
     def _cleanup(self):
         # Best effort, only ever our own leftovers: the decoys we started and anything whose command
         # line lives under this test's private temp directory (e.g. fake workers of a failed run).
-        listing = subprocess.run(["ps", "-axo", "pid=,command="], stdout=subprocess.PIPE, text=True).stdout
+        try:
+            listing = subprocess.run(["ps", "-axo", "pid=,command="], stdout=subprocess.PIPE, text=True).stdout
+        except OSError:
+            listing = ""  # a sandbox may refuse the set-user-ID `ps`
         victims = set(self.cleanup_pids)
         for line in listing.splitlines():
             pid_text, _, command = line.strip().partition(" ")
