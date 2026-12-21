@@ -282,8 +282,8 @@ exchange `PROTOCOL_VERSION_CURRENT` (version `12` on the `0.5.0` train, `11` in 
 (`PROTOCOL_VERSION_MIN_COMPATIBLE == PROTOCOL_VERSION_CURRENT - 1`, the window of `docs/design/0083-one-version-window.md`):
 a protocol `12` master serves `0.4.9`–`0.4.11` (`protocol 11`) workers and clients, which keep working unchanged while you
 upgrade them one at a time (`protocol 11` workers simply ignore the non-critical `"live-output"` task extension so
-`oxideswarm logs` falls back transparently to `GetTaskResult`), and `oxideswarm workers` lists a `protocol 11` worker
-with the tag `proto:11`. On protocol `12+`, opt-in live output streaming (`oxideswarm submit --follow`, `oxideswarm logs`)
+`oxideswarm logs` falls back transparently to `GetTaskResult`), and `oxideswarm workers --json` lists a `protocol 11`
+worker with the tag `proto:11`. On protocol `12+`, opt-in live output streaming (`oxideswarm submit --follow`, `oxideswarm logs`)
 uses a separate bounded in-memory broker (`--max-live-output-mb`, env `OXIDESWARM_MAX_LIVE_OUTPUT_MB`, default `32 MiB`,
 `0` disables live buffering) accounted **additively** on top of `--max-active-mb` (`256 MiB`) and `--max-retained-mb`
 (`256 MiB`). A worker or

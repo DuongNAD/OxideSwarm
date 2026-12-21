@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - `oxideswarm submit --help`: the `--cache` help text no longer names a `--stage-file` flag, which does not exist; it now says the cache needs at least one `--input` or a synced `--workspace`.
+- `CHANGELOG.md` (0.5.0 entry) and `DEPLOYMENT.md` section 3.5: the `proto:<n>` tag of a worker appears in `oxideswarm workers --json`, not in the plain `oxideswarm workers` table (found by the Windows audit of 2026-12-21).
 
 ## [0.5.0] - 2026-12-21
 
@@ -27,7 +28,7 @@ A protocol 12 release for coding agents and machines working on one project: liv
 
 ### Upgrading from 0.4.11
 
-- **Wire and store format change (`protocol 12`, window `11..=12`, `STORE_FORMAT_VERSION = 6`):** see [DEPLOYMENT.md](DEPLOYMENT.md) section 3.5. First upgrade every `0.4.0` to `0.4.8` (`protocol 10`) worker and client to `0.4.9` or later; `oxideswarm workers` shows them with a `proto:10` tag. A `0.5.0` master refuses a `protocol 10` peer with `Incompatible protocol version 10 ... (supported: 11..=12; ...)`.
+- **Wire and store format change (`protocol 12`, window `11..=12`, `STORE_FORMAT_VERSION = 6`):** see [DEPLOYMENT.md](DEPLOYMENT.md) section 3.5. First upgrade every `0.4.0` to `0.4.8` (`protocol 10`) worker and client to `0.4.9` or later; `oxideswarm workers --json` lists them with a `proto:10` tag (the plain table prints no tags). A `0.5.0` master refuses a `protocol 10` peer with `Incompatible protocol version 10 ... (supported: 11..=12; ...)`.
 - **Stop the old master cleanly and keep a copy of `--state-dir`.** A clean stop compacts the journal into a snapshot, which `0.5.0` reads and upgrades. An uncompacted journal of store format `1` to `5` (for example after a crash) is refused by `0.5.0`.
 - **Upgrade and restart the master first,** then roll `0.4.9` to `0.4.11` workers and clients one at a time. A `protocol 11` worker ignores the `"live-output"` task extension, and a `protocol 11` client receives results without the `cached` field.
 - **Update in place** with `oxideswarm update` (verified against the offline release key `pubkey_fp=8e96465eced8`), or run `scripts/install.sh` / `scripts/install.ps1`, which now default to `0.5.0`.
