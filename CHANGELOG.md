@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- CI helper script hardening (`scripts/ci_heartbeat.py`, `scripts/ci_changes.py`, `BUG-140`, `BUG-143`): validated positive finite `--interval`, no-follow/regular-file `--log` path guards, and clean heartbeat thread/child teardown with unit tests in `tests/test_ci_changes.py`; enforced fail-closed `git` timeout/error handling, control-character path rejection, and no-follow/regular-file `GITHUB_OUTPUT` guards in `ci_changes.py`.
 - `oxideswarm submit --help`: the `--cache` help text no longer names a `--stage-file` flag, which does not exist; it now says the cache needs at least one `--input` or a synced `--workspace`.
 - `CHANGELOG.md` (0.5.0 entry) and `DEPLOYMENT.md` section 3.5: the `proto:<n>` tag of a worker appears in `oxideswarm workers --json`, not in the plain `oxideswarm workers` table (found by the Windows audit of 2026-12-21).
 
