@@ -27,9 +27,9 @@ oxideswarm submit --workspace myproject --require-tool cargo --wait -- cargo tes
   syncs the project to a worker and runs it there. The next run sends only the files that changed,
   and the worker reuses its `target/` directory.
 - **Serves coding agents and multi-agent teams.** `oxideswarm mcp` is a Model Context Protocol server
-  with 13 tools (`status`, `workers`, `submit`, `shard`, `task_result`, `cancel`, `doctor`,
-  `workspaces`, `plan_snapshot`, `task_claim`, `task_renew`, `task_release`, and `verify`), backed by
-  a shared `.oxideswarm/plan.toml`, compare-and-swap git lease refs, and a fail-closed verification
+  with 14 tools (`status`, `workers`, `submit`, `shard`, `task_result`, `task_logs`, `cancel`,
+  `doctor`, `workspaces`, `plan_snapshot`, `task_claim`, `task_renew`, `task_release`, and `verify`),
+  backed by a shared `.oxideswarm/plan.toml`, compare-and-swap git lease refs, and a fail-closed verification
   gate ([design 0111](docs/design/0111-team-plan-leases-and-verify-gate.md)).
 - **Moves files in and out.** `submit --input` sends files and directories, and `--output` brings
   back the files its patterns select. A file the other side already holds is not sent again.
@@ -39,8 +39,10 @@ oxideswarm submit --workspace myproject --require-tool cargo --wait -- cargo tes
   `--fail-fast`, and JUnit XML merging ([guide](docs/guides/sharded-runs.md)).
 - **Respects contributor machines.** Contributors can pause/resume workers with uncharged task
   hand-back, set CPU/hours/daily-budget/battery/GPU limits via `oxideswarm worker pause|resume|status|limits`
-  ([guide](docs/guides/contributor-controls.md)), or run the `oxideswarm-tray` desktop tray app
-  ([design 0112](docs/design/0112-tray-app-for-contributors.md)).
+  ([guide](docs/guides/contributor-controls.md)). There is also a desktop tray app,
+  `oxideswarm-tray` ([design 0112](docs/design/0112-tray-app-for-contributors.md)); the release
+  archives do not include it, so for now you build it from source
+  (`cargo build --release --locked -p oxideswarm_tray`).
 - **Works across networks.** On a LAN, workers connect to the master over TCP. With `master --p2p`,
   machines on other networks connect through NAT or a relay (iroh QUIC), with no router ports to
   open. Traffic beyond loopback is authenticated and encrypted.
