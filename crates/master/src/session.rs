@@ -2199,14 +2199,14 @@ mod tests {
         session_task.abort();
     }
 
-    /// Design 0083 D2/D3, design 0098: a worker that registers with protocol 10 on a two-lane
+    /// Design 0083 D2/D3, design 0123: a worker that registers with protocol 11 on a two-lane
     /// (QUIC-shaped) session gets the same peer version on both lanes: the accepted `RegisterAck`
-    /// on the control lane echoes 10, and an `AssignTask` on the data lane goes through
-    /// `for_peer(10)` (removing `Master`-scope extensions while keeping non-critical ones and the
+    /// on the control lane echoes 11, and an `AssignTask` on the data lane goes through
+    /// `for_peer(11)` (removing `Master`-scope extensions while keeping non-critical ones and the
     /// stored task whole).
     #[tokio::test]
-    async fn test_multiplexed_v10_worker_gets_v10_on_both_lanes() {
-        use rusty_grid_core::protocol::deserialize_message_as_v10;
+    async fn test_multiplexed_v11_worker_gets_v11_on_both_lanes() {
+        use rusty_grid_core::protocol::deserialize_message_as_v11;
         use rusty_grid_core::task::Extension;
 
         let registry = WorkerRegistry::new();
@@ -2235,14 +2235,14 @@ mod tests {
             .send_msg(&WorkerMessage::Register {
                 worker_id,
                 capabilities: WorkerCapabilities::new(
-                    "mux-v10-worker",
+                    "mux-v11-worker",
                     2,
                     4096,
                     false,
                     false,
                     None,
                 ),
-                protocol_version: 10,
+                protocol_version: 11,
                 features: ProtocolCapabilities::all_supported(),
             })
             .await
@@ -2252,27 +2252,27 @@ mod tests {
             .await
             .unwrap()
             .expect("RegisterAck");
-        match deserialize_message_as_v10::<MasterMessage>(&ack).unwrap().0 {
+        match deserialize_message_as_v11::<MasterMessage>(&ack).unwrap().0 {
             MasterMessage::RegisterAck {
                 accepted: true,
-                protocol_version: 10,
+                protocol_version: 11,
                 ..
             } => {}
-            other => panic!("expected a RegisterAck stamped 10, got {other:?}"),
+            other => panic!("expected a RegisterAck stamped 11, got {other:?}"),
         }
-        // Only the peer's own version (10) was echoed, not PROTOCOL_VERSION_CURRENT (11).
+        // Only the peer's own version (11) was echoed, not PROTOCOL_VERSION_CURRENT (12).
         let (raw_ack, _) =
             rusty_grid_core::protocol::deserialize_message::<MasterMessage>(&ack).unwrap();
         assert!(matches!(
             raw_ack,
             MasterMessage::RegisterAck {
-                protocol_version: 10,
+                protocol_version: 11,
                 ..
             }
         ));
         let info = registry.get_worker(worker_id).await.unwrap();
         assert!(
-            info.capabilities.tags.contains(&"proto:10".to_string()),
+            info.capabilities.tags.contains(&"proto:11".to_string()),
             "{:?}",
             info.capabilities.tags
         );
@@ -2285,7 +2285,7 @@ mod tests {
         let mut task = Task::new(
             TaskSpec::Command {
                 program: "echo".into(),
-                args: vec!["v10".into()],
+                args: vec!["v11".into()],
                 env: HashMap::new(),
                 working_dir: None,
                 stdin: None,
@@ -2314,7 +2314,7 @@ mod tests {
             .expect("AssignTask must arrive on the data lane")
             .unwrap()
             .expect("a frame");
-        match deserialize_message_as_v10::<MasterMessage>(&frame)
+        match deserialize_message_as_v11::<MasterMessage>(&frame)
             .unwrap()
             .0
         {

@@ -5,6 +5,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Wire change (protocol 12)
+- Bumped `PROTOCOL_VERSION_CURRENT` to `12` and `PROTOCOL_VERSION_MIN_COMPATIBLE` to `11` ([design 0123](docs/design/0123-protocol-12-train.md)), promoting release `v0.4.11`'s wire layout (identical to `v0.4.9` and `v0.4.10`, protocol `11`) to `crates/core/tests/data/wire_layout_previous.txt` and opening the shared protocol `12` train for the `0.5.0` wire pull requests (`#516` `AX-3b`, `#412` `CACHE-1`). Implemented the `design 0076 D1` rule 3 release-tag baseline check in `crates/core/src/wire_layout_tests.rs` and `.github/workflows/ci.yml` so follow-on protocol `12` PRs stacked onto an unreleased protocol `12` base branch compare against the latest `vX.Y.Z` release tag (`v0.4.11`) instead of requiring a new protocol version per PR. `0.4.0`–`0.4.8` (`protocol 10`) peers are now refused outside the `11..=12` window; operators must upgrade `proto:10` peers to `0.4.9`–`0.4.11` (`proto:11`) first, then upgrade and restart the master before rolling `proto:11` workers and clients (`DEPLOYMENT.md` section 3.5).
+
 ### Added
 - Pilot campaign runner hashes (`benchmarks/campaigns/2026-11-pilot/manifest.json`, `APP-6` step 2): `workload.runner_sha256` now holds the SHA-256 of the organiser's `run_esel1_experiment` builds at Anima Engine `963f436e` for `macos/aarch64` and `windows/x86_64` (built on the owner's machines on 2026-12-20), so `driver.py --runner` accepts those two binaries for the dry run; other systems stay unpinned.
 - Comparison guide (`docs/guides/how-it-compares.md`, `LAUNCH-2`): neutral, sourced comparison with distcc, sccache-dist, Bazel/BuildBuddy, cargo-remote/ssh+rsync, Ray/Dask, HTCondor/Nomad and BOINC, with "when to pick the other tool" for each and no speed claims.
