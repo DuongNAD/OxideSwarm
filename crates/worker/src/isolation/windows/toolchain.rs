@@ -15,25 +15,29 @@ use super::spawn::ensure_process_token_default_dacl_grants_current_user;
 use super::PREPARE_LOCK;
 use crate::isolation::{acl_grant_manifest_path, HostDirs};
 use std::collections::HashSet;
-use std::io;
-use std::os::windows::fs::MetadataExt;
+use std::ffi::OsString;
+use std::io::{self, Read, Seek, Write};
+use std::os::windows::ffi::OsStringExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
-use windows_sys::Win32::Foundation::HANDLE;
-use windows_sys::Win32::Security::Authorization::{DENY_ACCESS, GRANT_ACCESS, SET_ACCESS};
+use windows_sys::Win32::Foundation::{LocalFree, HANDLE, HLOCAL};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, DENY_ACCESS, GRANT_ACCESS, SET_ACCESS,
+};
 use windows_sys::Win32::Security::{
-    WinBuiltinAdministratorsSid, WinBuiltinAnyPackageSid, WinCapabilityInternetClientSid,
-    WinCapabilityPrivateNetworkClientServerSid, WinLocalSystemSid, CONTAINER_INHERIT_ACE,
-    NO_INHERITANCE, OBJECT_INHERIT_ACE, PSID,
+    IsValidSid, WinBuiltinAdministratorsSid, WinBuiltinAnyPackageSid,
+    WinCapabilityInternetClientSid, WinCapabilityPrivateNetworkClientServerSid, WinLocalSystemSid,
+    CONTAINER_INHERIT_ACE, NO_INHERITANCE, OBJECT_INHERIT_ACE, PSID,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ALL_ACCESS,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_GENERIC_EXECUTE,
-    FILE_GENERIC_READ, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_TRAVERSE,
-    SYNCHRONIZE,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+    FILE_READ_DATA, FILE_TRAVERSE, SYNCHRONIZE,
 };
 
 fn grant_rx_non_inherited(path: &Path, sid: PSID, manifest_path: Option<&Path>) -> io::Result<()> {
@@ -86,11 +90,16 @@ fn ensure_descendants_grant_rx(root: &Path, sid: PSID, user_sid: PSID) -> io::Re
             continue;
         };
         for entry in rd.flatten() {
-            let p = entry.path();
-            if is_reparse_point(&p) {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.file_type().is_symlink()
+                || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            {
                 continue;
             }
-            let is_dir = entry.file_type().is_ok_and(|ft| ft.is_dir());
+            let p = entry.path();
+            let is_dir = meta.is_dir();
             let c_has_sid = dacl_already_grants_sid(&p, sid, check_mask);
             let c_has_user = dacl_already_grants_sid(&p, user_sid, check_mask);
             if !c_has_sid || !c_has_user {
@@ -119,6 +128,8 @@ fn ensure_descendants_grant_rx(root: &Path, sid: PSID, user_sid: PSID) -> io::Re
 /// whenever the root ACE is missing/revoked or after in-process revocation (BUG-52).
 static VERIFIED_RX_DESCENDANTS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 const MAX_VERIFIED_RX_DESCENDANTS: usize = 1024;
+/// Upper bound on the sibling `<manifest>.verified` cache file read on worker start-up (`BUG-174`).
+const MAX_VERIFIED_CACHE_BYTES: u64 = 256 * 1024;
 
 fn verified_rx_descendants() -> &'static Mutex<HashSet<String>> {
     VERIFIED_RX_DESCENDANTS.get_or_init(|| Mutex::new(HashSet::new()))
@@ -165,15 +176,248 @@ fn invalidate_rx_descendants_verified(path: &Path) {
     });
 }
 
+/// Converts a raw Win32 `PSID` into its canonical SDDL string form (`S-1-...`).
+fn psid_to_string(sid: PSID) -> Option<String> {
+    // SAFETY: checked non-null before `IsValidSid`; `sid` is a live caller-owned SID.
+    if sid.is_null() || unsafe { IsValidSid(sid) } == 0 {
+        return None;
+    }
+    let mut wide_ptr: *mut u16 = std::ptr::null_mut();
+    // SAFETY: `sid` was validated by `IsValidSid` above; `wide_ptr` receives a `LocalAlloc`
+    // NUL-terminated UTF-16 string freed once via `LocalFree` below.
+    let ok = unsafe { ConvertSidToStringSidW(sid, &mut wide_ptr) };
+    if ok == 0 || wide_ptr.is_null() {
+        return None;
+    }
+    let mut len = 0usize;
+    // SAFETY: `ConvertSidToStringSidW` guarantees NUL termination on success.
+    unsafe {
+        while *wide_ptr.add(len) != 0 {
+            len += 1;
+        }
+    }
+    // SAFETY: `wide_ptr` points to `len` initialized `u16` elements before its NUL terminator.
+    let slice = unsafe { std::slice::from_raw_parts(wide_ptr, len) };
+    let out = OsString::from_wide(slice).to_string_lossy().into_owned();
+    // SAFETY: `wide_ptr` was allocated by `ConvertSidToStringSidW` and is freed once here.
+    unsafe {
+        LocalFree(wide_ptr as HLOCAL);
+    }
+    Some(out)
+}
+
+/// Sibling cache path `<manifest_path>.verified` storing `(capability_sid, user_sid, root)` tuples
+/// whose descendants have already been verified by [`ensure_descendants_grant_rx`] (`BUG-174`).
+/// Stored separately from `windows_acl_grants.txt` so `windows/revoke-isolation-acls.ps1` never
+/// sees non-path lines in the grant manifest.
+fn verified_cache_path(manifest_path: &Path) -> PathBuf {
+    let mut raw = manifest_path.as_os_str().to_os_string();
+    raw.push(".verified");
+    PathBuf::from(raw)
+}
+
+fn verified_cache_record_line(sid_str: &str, user_sid_str: &str, root: &Path) -> String {
+    format!(
+        "{}|{}|{}",
+        sid_str.to_ascii_lowercase(),
+        user_sid_str.to_ascii_lowercase(),
+        verified_rx_key(root)
+    )
+}
+
+/// Returns `true` iff no existing component along `path` (including ancestors and `path` itself)
+/// is a symlink or NTFS reparse point (`BUG-174`).
+fn has_no_reparse_ancestors(path: &Path) -> bool {
+    if path.as_os_str().is_empty() || path.file_name().is_none() {
+        return false;
+    }
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir | Component::CurDir => {
+                cur.push(comp.as_os_str());
+                continue;
+            }
+            Component::ParentDir => return false,
+            Component::Normal(c) => cur.push(c),
+        }
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if rusty_grid_core::fs_safety::is_link_or_reparse(&meta) {
+                    return false;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+/// Returns `true` iff no existing component along `cache_path` (including ancestors and `cache_path`
+/// itself) is a symlink or NTFS reparse point, and if `cache_path` exists it is a regular file
+/// within `MAX_VERIFIED_CACHE_BYTES` (`BUG-174`).
+fn is_verified_cache_path_safe(cache_path: &Path) -> bool {
+    if !has_no_reparse_ancestors(cache_path) {
+        return false;
+    }
+    match std::fs::symlink_metadata(cache_path) {
+        Ok(meta) => {
+            !rusty_grid_core::fs_safety::is_link_or_reparse(&meta)
+                && meta.file_type().is_file()
+                && meta.len() <= MAX_VERIFIED_CACHE_BYTES
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+/// Checks whether `(sid, user_sid, root)` is already recorded in `<manifest_path>.verified`.
+/// Fails closed (returns `false`, triggering a full descendant walk) on any missing, reparse-point,
+/// non-regular, oversize, unreadable, or mismatched cache file (`BUG-174`).
+fn is_rx_descendants_verified_on_disk(
+    manifest_path: &Path,
+    root: &Path,
+    sid_str: &str,
+    user_sid_str: &str,
+) -> bool {
+    let cache_path = verified_cache_path(manifest_path);
+    if !is_verified_cache_path_safe(&cache_path) {
+        return false;
+    }
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&cache_path)
+    else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if rusty_grid_core::fs_safety::is_link_or_reparse(&meta)
+        || !meta.file_type().is_file()
+        || meta.len() > MAX_VERIFIED_CACHE_BYTES
+    {
+        return false;
+    }
+    if file.lock_shared().is_err() {
+        return false;
+    }
+    let mut buf = Vec::new();
+    let read_res = (&file)
+        .take(MAX_VERIFIED_CACHE_BYTES + 1)
+        .read_to_end(&mut buf);
+    let _ = file.unlock();
+    let Ok(_) = read_res else {
+        return false;
+    };
+    if buf.len() as u64 > MAX_VERIFIED_CACHE_BYTES {
+        return false;
+    }
+    let Ok(content) = std::str::from_utf8(&buf) else {
+        return false;
+    };
+    let expected = verified_cache_record_line(sid_str, user_sid_str, root);
+    content.lines().any(|line| {
+        line.trim_start_matches('\u{feff}')
+            .trim()
+            .eq_ignore_ascii_case(&expected)
+    })
+}
+
+/// Persists `(sid, user_sid, root)` into `<manifest_path>.verified` under an exclusive file lock
+/// without following symlinks or NTFS reparse points (`BUG-174`). Non-fatal on I/O errors since
+/// on-disk ACL verification has already succeeded.
+fn record_rx_descendants_verified_on_disk(
+    manifest_path: &Path,
+    root: &Path,
+    sid_str: &str,
+    user_sid_str: &str,
+) {
+    let cache_path = verified_cache_path(manifest_path);
+    if let Some(parent) = cache_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if !has_no_reparse_ancestors(parent) {
+            return;
+        }
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+    }
+    if !is_verified_cache_path_safe(&cache_path) {
+        return;
+    }
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&cache_path)
+    else {
+        return;
+    };
+    let Ok(meta) = file.metadata() else {
+        return;
+    };
+    if rusty_grid_core::fs_safety::is_link_or_reparse(&meta) || !meta.file_type().is_file() {
+        return;
+    }
+    if file.lock().is_err() {
+        return;
+    }
+    let entry = verified_cache_record_line(sid_str, user_sid_str, root);
+    let mut existing = String::new();
+    let _ = (&file)
+        .take(MAX_VERIFIED_CACHE_BYTES)
+        .read_to_string(&mut existing);
+    let mut lines: Vec<String> = existing
+        .lines()
+        .map(|l| l.trim_start_matches('\u{feff}').trim().to_ascii_lowercase())
+        .filter(|l| !l.is_empty())
+        .collect();
+    if !lines.iter().any(|l| l == &entry) {
+        if lines.len() >= MAX_VERIFIED_RX_DESCENDANTS {
+            lines.clear();
+        }
+        lines.push(entry);
+        let mut out = lines.join("\n");
+        out.push('\n');
+        if out.len() as u64 <= MAX_VERIFIED_CACHE_BYTES
+            && file.set_len(0).is_ok()
+            && file.seek(io::SeekFrom::Start(0)).is_ok()
+        {
+            let _ = file.write_all(out.as_bytes());
+            let _ = file.flush();
+        }
+    }
+    let _ = file.unlock();
+}
+
+/// Removes `<manifest_path>.verified` when revoking ACLs so the next worker start re-verifies all
+/// descendants (`BUG-174`). Refuses to delete symlinks, reparse points, or directories.
+fn invalidate_rx_descendants_verified_on_disk(manifest_path: &Path) {
+    let cache_path = verified_cache_path(manifest_path);
+    if !is_verified_cache_path_safe(&cache_path) {
+        return;
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(&cache_path) {
+        if !rusty_grid_core::fs_safety::is_link_or_reparse(&meta) && meta.file_type().is_file() {
+            let _ = std::fs::remove_file(&cache_path);
+        }
+    }
+}
+
 /// Sets a single inheritable read+execute ACE (`OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE`)
 /// on `path` itself and lets Win32 `SetNamedSecurityInfoW` propagate `(I)(OI)(CI)(RX)` to
 /// descendants, then verifies via [`ensure_descendants_grant_rx`] that every existing
 /// file and subdirectory under `path` actually received `(RX)` (N6).
 ///
-/// Once a directory root has been verified in this process and its on-disk root DACL still
-/// grants `(OI)(CI)(RX)` to both `sid` and the current user, steady-state per-task calls skip
-/// re-walking the directory tree in $O(1)$ (BUG-52). Any missing/revoked root ACE or in-process
-/// revocation invalidates the entry and triggers a full descendant verification pass.
+/// Once a directory root has been verified (in this process or persisted in
+/// `<manifest_path>.verified` for the same `(capability_sid, user_sid, root)`) and its on-disk
+/// root DACL still grants `(OI)(CI)(RX)` to both `sid` and the current user, steady-state
+/// per-task calls and subsequent worker startups skip re-walking the directory tree in $O(1)$
+/// (`BUG-52`, `BUG-174`). Any missing/revoked on-disk root ACE or manifest revocation invalidates
+/// the entry and forces a full descendant verification pass.
 fn grant_rx_recursive(path: &Path, sid: PSID, manifest_path: Option<&Path>) -> io::Result<()> {
     if !path.exists() || is_reparse_point(path) {
         return Ok(());
@@ -202,9 +446,32 @@ fn grant_rx_recursive(path: &Path, sid: PSID, manifest_path: Option<&Path>) -> i
         }
         merge_entries_on_path_unprotected(path, &entries)?;
     }
-    if path.is_dir() && (needs_root_grant || !is_rx_descendants_verified(path)) {
-        ensure_descendants_grant_rx(path, sid, user_sid.as_psid())?;
-        mark_rx_descendants_verified(path);
+    if path.is_dir() {
+        let verified_in_mem = !needs_root_grant && is_rx_descendants_verified(path);
+        let sid_strings = if manifest_path.is_some() && !verified_in_mem {
+            psid_to_string(sid).zip(user_sid.to_sid_string().ok())
+        } else {
+            None
+        };
+        let verified_on_disk = if !needs_root_grant && !verified_in_mem {
+            match (manifest_path, sid_strings.as_ref()) {
+                (Some(m), Some((sid_s, user_s))) => {
+                    is_rx_descendants_verified_on_disk(m, path, sid_s, user_s)
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+        if needs_root_grant || (!verified_in_mem && !verified_on_disk) {
+            ensure_descendants_grant_rx(path, sid, user_sid.as_psid())?;
+            mark_rx_descendants_verified(path);
+            if let (Some(m), Some((sid_s, user_s))) = (manifest_path, sid_strings.as_ref()) {
+                record_rx_descendants_verified_on_disk(m, path, sid_s, user_s);
+            }
+        } else if verified_on_disk {
+            mark_rx_descendants_verified(path);
+        }
     }
     Ok(())
 }
@@ -1451,6 +1718,7 @@ fn read_manifest_shared_locked(manifest_path: &Path) -> io::Result<Option<String
 /// deny ACEs from every recorded path, and restores any `SDDL|<path>|<orig_sddl>` entries
 /// (such as `sandbox_base`). Returns the list of paths processed.
 pub fn revoke_oxideswarm_toolchain_acls(manifest_path: &Path) -> io::Result<Vec<PathBuf>> {
+    invalidate_rx_descendants_verified_on_disk(manifest_path);
     let Some(content) = read_manifest_shared_locked(manifest_path)? else {
         return Ok(Vec::new());
     };
@@ -1489,11 +1757,197 @@ pub fn revoke_oxideswarm_toolchain_acls(manifest_path: &Path) -> io::Result<Vec<
 }
 
 #[cfg(test)]
+mod bug174_r30_tests {
+    use super::*;
+
+    /// BUG-174 / R30 regression: across simulated worker restarts (process-local
+    /// `VERIFIED_RX_DESCENDANTS` cleared), `grant_rx_recursive` must skip the recursive descendant
+    /// walk in O(1) when both the on-disk root `(OI)(CI)(RX)` ACEs and `<manifest>.verified` are
+    /// intact, yet still re-walk immediately if the root ACE is externally stripped or after
+    /// `revoke_oxideswarm_toolchain_acls` clears `<manifest>.verified`.
+    #[test]
+    fn test_bug174_verified_cache_skips_walk_across_restart_and_rewalks_on_revoke() {
+        let _serial = bug52_tests::BUG52_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("rustup_toolchains");
+        let sub = root.join("stable").join("lib");
+        std::fs::create_dir_all(&sub).expect("mkdir sub");
+        let leaf = sub.join("libstd.rlib");
+        std::fs::write(&leaf, b"rlib").expect("write leaf");
+
+        // Protected owner-only DACL on `sub` ensures initial walk genuinely repairs descendants.
+        let user_sid = OwnedSid::current_user().expect("user_sid");
+        let owner_only = [explicit_access(
+            user_sid.as_psid(),
+            FILE_ALL_ACCESS,
+            SET_ACCESS,
+            OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+        )];
+        super::super::acl::set_protected_dacl_on_path(&sub, &owner_only).expect("protect sub");
+
+        let manifest = tmp.path().join("windows_acl_grants.txt");
+        let cache = verified_cache_path(&manifest);
+        let tc_sid = OwnedSid::oxideswarm_toolchain().expect("toolchain sid");
+        let check_mask = FILE_READ_ATTRIBUTES | FILE_TRAVERSE | FILE_READ_DATA;
+
+        let _lock = PREPARE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        // 1. First worker startup walks once, repairs protected child, and writes `.verified`.
+        let before1 = DESCENDANT_WALK_COUNT.load(Ordering::SeqCst);
+        grant_rx_recursive(&root, tc_sid.as_psid(), Some(&manifest)).expect("first startup");
+        assert_eq!(DESCENDANT_WALK_COUNT.load(Ordering::SeqCst) - before1, 1);
+        assert!(dacl_already_grants_sid(&leaf, tc_sid.as_psid(), check_mask));
+        assert!(
+            cache.is_file(),
+            "expected sibling verified cache at {}",
+            cache.display()
+        );
+
+        // 2. Simulate a brand-new worker process: clear in-memory `VERIFIED_RX_DESCENDANTS`.
+        invalidate_rx_descendants_verified(&root);
+        assert!(!is_rx_descendants_verified(&root));
+
+        let before2 = DESCENDANT_WALK_COUNT.load(Ordering::SeqCst);
+        grant_rx_recursive(&root, tc_sid.as_psid(), Some(&manifest))
+            .expect("second startup (fresh process)");
+        assert_eq!(
+            DESCENDANT_WALK_COUNT.load(Ordering::SeqCst) - before2,
+            0,
+            "BUG-174: fresh worker startup must skip descendant walk when root ACE and .verified cache match"
+        );
+        assert!(
+            is_rx_descendants_verified(&root),
+            "on-disk cache hit must warm in-process verified set"
+        );
+
+        // 3. Simulate external root ACE removal while `.verified` still exists: MUST re-walk!
+        invalidate_rx_descendants_verified(&root);
+        remove_sid_aces_from_path(&root, tc_sid.as_psid()).expect("strip root ACE");
+        let before3 = DESCENDANT_WALK_COUNT.load(Ordering::SeqCst);
+        grant_rx_recursive(&root, tc_sid.as_psid(), Some(&manifest))
+            .expect("startup after external root strip");
+        assert_eq!(
+            DESCENDANT_WALK_COUNT.load(Ordering::SeqCst) - before3,
+            1,
+            "BUG-174: missing on-disk root ACE must force descendant re-walk even when .verified exists"
+        );
+
+        // 4. `revoke_oxideswarm_toolchain_acls` must delete `<manifest>.verified`.
+        revoke_oxideswarm_toolchain_acls(&manifest).expect("revoke manifest");
+        assert!(
+            !cache.exists(),
+            "revoke_oxideswarm_toolchain_acls must remove sibling .verified cache"
+        );
+    }
+
+    /// BUG-174 fail-closed safety: mismatched SIDs, NTFS junction cache paths, directories, and
+    /// oversize `.verified` files must never skip descendant verification and must never be
+    /// followed on write.
+    #[test]
+    fn test_bug174_verified_cache_fails_closed_on_mismatched_sid_junction_and_bad_targets() {
+        use std::ffi::OsStr;
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let _serial = bug52_tests::BUG52_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("cargo_registry");
+        std::fs::create_dir_all(&root).expect("mkdir root");
+        std::fs::write(root.join("crate.rs"), b"fn f() {}").expect("write leaf");
+
+        let tc_sid = OwnedSid::oxideswarm_toolchain().expect("toolchain sid");
+        let manifest = tmp.path().join("m_bad.txt");
+        let cache = verified_cache_path(&manifest);
+
+        let _lock = PREPARE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        // Seed root ACE first, then clear in-memory cache so `.verified` is consulted.
+        grant_rx_recursive(&root, tc_sid.as_psid(), None).expect("seed root ACE");
+        invalidate_rx_descendants_verified(&root);
+
+        // (a) Mismatched capability SID in `.verified` must fail closed and re-walk.
+        std::fs::write(
+            &cache,
+            format!("s-1-15-3-999999|s-1-5-21-0|{}\n", verified_rx_key(&root)),
+        )
+        .expect("write mismatched cache");
+        let b_mis = DESCENDANT_WALK_COUNT.load(Ordering::SeqCst);
+        grant_rx_recursive(&root, tc_sid.as_psid(), Some(&manifest)).expect("mismatched sid walk");
+        assert_eq!(DESCENDANT_WALK_COUNT.load(Ordering::SeqCst) - b_mis, 1);
+
+        // (b) Directory at `.verified` path must fail closed and re-walk without panicking.
+        invalidate_rx_descendants_verified(&root);
+        let dir_manifest = tmp.path().join("m_dir.txt");
+        std::fs::create_dir_all(verified_cache_path(&dir_manifest)).expect("mkdir cache dir");
+        let b_dir = DESCENDANT_WALK_COUNT.load(Ordering::SeqCst);
+        grant_rx_recursive(&root, tc_sid.as_psid(), Some(&dir_manifest))
+            .expect("directory cache walk");
+        assert_eq!(DESCENDANT_WALK_COUNT.load(Ordering::SeqCst) - b_dir, 1);
+
+        // (c) Oversize `.verified` file (> MAX_VERIFIED_CACHE_BYTES) must fail closed.
+        invalidate_rx_descendants_verified(&root);
+        let big_manifest = tmp.path().join("m_big.txt");
+        std::fs::write(
+            verified_cache_path(&big_manifest),
+            vec![b'a'; (MAX_VERIFIED_CACHE_BYTES as usize) + 16],
+        )
+        .expect("write oversize cache");
+        let b_big = DESCENDANT_WALK_COUNT.load(Ordering::SeqCst);
+        grant_rx_recursive(&root, tc_sid.as_psid(), Some(&big_manifest))
+            .expect("oversize cache walk");
+        assert_eq!(DESCENDANT_WALK_COUNT.load(Ordering::SeqCst) - b_big, 1);
+
+        // (d) NTFS junction ancestor for `<manifest>.verified` must never be read or written.
+        invalidate_rx_descendants_verified(&root);
+        let outside = tmp.path().join("outside_target");
+        std::fs::create_dir_all(&outside).expect("mkdir outside");
+        let junc_dir = tmp.path().join("junc_manifest_dir");
+        let sys_root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let mk = Command::new(sys_root.join("System32").join("cmd.exe"))
+            .args([
+                OsStr::new("/C"),
+                OsStr::new("mklink"),
+                OsStr::new("/J"),
+                junc_dir.as_os_str(),
+                outside.as_os_str(),
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .expect("mklink /J");
+        assert!(mk.status.success(), "mklink /J failed: {:?}", mk.status);
+
+        let junc_manifest = junc_dir.join("grants.txt");
+        let b_junc = DESCENDANT_WALK_COUNT.load(Ordering::SeqCst);
+        grant_rx_recursive(&root, tc_sid.as_psid(), Some(&junc_manifest))
+            .expect("junction manifest walk");
+        assert_eq!(DESCENDANT_WALK_COUNT.load(Ordering::SeqCst) - b_junc, 1);
+        assert!(
+            !outside.join("grants.txt.verified").exists(),
+            "BUG-174: must never write .verified through an NTFS junction ancestor"
+        );
+
+        let _ = Command::new(sys_root.join("System32").join("cmd.exe"))
+            .args([OsStr::new("/C"), OsStr::new("rmdir"), junc_dir.as_os_str()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        let _ = revoke_toolchain_sid_on_tree(&root, tc_sid.as_psid());
+    }
+}
+
+#[cfg(test)]
 mod bug52_tests {
     use super::*;
     use crate::isolation::HostDirs;
 
-    static BUG52_TEST_LOCK: Mutex<()> = Mutex::new(());
+    pub(super) static BUG52_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     /// BUG-52 regression: `prepare_worker_toolchains` runs on every task launch (`supervise.rs`).
     /// The first call must walk descendants (`ensure_descendants_grant_rx`) to repair any

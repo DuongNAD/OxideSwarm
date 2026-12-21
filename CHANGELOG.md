@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Windows `--isolation fs` start-up toolchain DACL verification cache (`crates/worker/src/isolation/windows/toolchain.rs`, `BUG-174`, `R30`): persisted verified `(capability_sid, user_sid, root)` entries in a no-follow, bounded, file-locked sibling `<manifest>.verified` cache and avoided redundant per-entry `symlink_metadata` calls during `ensure_descendants_grant_rx`, eliminating the ~36–60 s (DEMO-4: 53.8 s) recursive 293,755-entry `.rustup`/`.cargo` DACL re-walk on every Windows worker restart while still re-walking immediately whenever any root ACE is missing or revoked.
 - `oxideswarm submit --help`: the `--cache` help text no longer names a `--stage-file` flag, which does not exist; it now says the cache needs at least one `--input` or a synced `--workspace`.
 - `CHANGELOG.md` (0.5.0 entry) and `DEPLOYMENT.md` section 3.5: the `proto:<n>` tag of a worker appears in `oxideswarm workers --json`, not in the plain `oxideswarm workers` table (found by the Windows audit of 2026-12-21).
 
