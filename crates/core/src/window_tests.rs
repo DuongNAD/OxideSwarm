@@ -37,12 +37,20 @@ const DIFFERS_FROM_PREVIOUS: &[(&str, &str)] = &[
         "canonical sample carries PROTOCOL_VERSION_MIN_COMPATIBLE (11 in protocol 12 vs 10 in protocol 11); wire layout is unchanged",
     ),
     (
+        "ClientResponse::TaskCompleted",
+        "TaskResult gained `cached: bool` in protocol 12 (CACHE-1, design 0100)",
+    ),
+    (
         "ClientResponse::TaskOutputChunk",
         "added in protocol 12 for live output streaming (AX-3, design 0109)",
     ),
     (
         "ClientResponse::TaskOutputEnd",
         "added in protocol 12 for live output streaming (AX-3, design 0109)",
+    ),
+    (
+        "Extension::00001",
+        "registered `action-cache` master-scope task extension in protocol 12 (CACHE-1, design 0100)",
     ),
     (
         "Extension::00003",

@@ -93,19 +93,22 @@ pub const SNAPSHOT_MAGIC: &[u8; 8] = b"OXSWSNP1";
 /// On-disk layout version written by this module. Version 2 appended `Task::workspace` to the
 /// bincode form of `Task` (protocol version 6), version 3 appended `TaskRequirements::vram_mb`
 /// (protocol version 9), version 4 appended `Task::extensions` and
-/// `TaskRequirements::extensions` (protocol version 10, design 0082), and version 5 added
-/// trailing `JournalRecord::TaskSubmitterRecorded` plus optional
-/// `PersistedTaskEntry::submitter_member_id` (design 0051 `ENROLL-1c` step 2).
-pub const STORE_FORMAT_VERSION: u32 = 5;
+/// `TaskRequirements::extensions` (protocol version 10, design 0082), version 5 added trailing
+/// `JournalRecord::TaskSubmitterRecorded` plus optional `PersistedTaskEntry::submitter_member_id`
+/// (design 0051 `ENROLL-1c` step 2), and version 6 appended `TaskResult::cached` inside
+/// `JournalRecord::TaskCompleted` (protocol version 12, design 0100 `CACHE-1`).
+pub const STORE_FORMAT_VERSION: u32 = 6;
 /// Oldest store format whose uncompacted bincode journal records decode identically under
-/// [`STORE_FORMAT_VERSION`] at [`PROTOCOL_VERSION_CURRENT`]. Format 5 only appended a trailing
-/// `JournalRecord::TaskSubmitterRecorded` variant after format 4's variants (`0..=7`), so
-/// format-4 journals replay verbatim and upgrade their 24-byte header to format 5 on open.
-const MIN_COMPATIBLE_JOURNAL_FORMAT: u32 = 4;
-/// Oldest layout version this module still opens. A version 1..=3 journal can only hold records of
-/// an older `Task` layout and is refused if uncompacted (`parse_journal`); a snapshot is JSON and
-/// carries over unchanged, as does a header-only journal of a clean shutdown, so the clean-shutdown
-/// upgrade of `DEPLOYMENT.md` 3.5 keeps working.
+/// [`STORE_FORMAT_VERSION`] at [`PROTOCOL_VERSION_CURRENT`]. Format 6 appended
+/// `TaskResult::cached` inside `JournalRecord::TaskCompleted`, so uncompacted format 1..=5
+/// journals are refused (operators compact via clean shutdown before upgrading per
+/// `DEPLOYMENT.md` 3.5); format 1..=5 JSON snapshots carry over unchanged with `cached`
+/// defaulting to `false`.
+const MIN_COMPATIBLE_JOURNAL_FORMAT: u32 = 6;
+/// Oldest layout version this module still opens. A version 1..=5 journal can only hold records of
+/// an older `Task`/`TaskResult` layout and is refused if uncompacted (`parse_journal`); a snapshot
+/// is JSON and carries over unchanged, as does a header-only journal of a clean shutdown, so the
+/// clean-shutdown upgrade of `DEPLOYMENT.md` 3.5 keeps working.
 pub const MIN_STORE_FORMAT_VERSION: u32 = 1;
 /// Size of the file header in bytes.
 pub const HEADER_LEN: usize = 24;
@@ -1878,38 +1881,9 @@ mod tests {
             );
         }
 
-        // 2. Uncompacted format-4 journal at protocol 10 replays cleanly, upgrades header to 5,
-        //    and accepts subsequent v5 `TaskSubmitterRecorded` records.
-        let dir = tempfile::tempdir().unwrap();
-        let rec_v4 = submitted("v4-uncompacted", 1);
-        let task_id = match &rec_v4 {
-            JournalRecord::TaskSubmitted { task, .. } => task.id,
-            _ => unreachable!(),
-        };
-        write_all(dir.path(), std::slice::from_ref(&rec_v4));
-        set_header_format(&journal_path(dir.path()), 4);
-        let rec_v5 = JournalRecord::TaskSubmitterRecorded {
-            task_id,
-            member_id: "0123456789abcdef".to_string(),
-        };
-        {
-            let (store, rec) = TaskStore::open(dir.path()).unwrap();
-            assert_eq!(rec.records, vec![rec_v4.clone()]);
-            let bytes = std::fs::read(journal_path(dir.path())).unwrap();
-            let format = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-            assert_eq!(
-                format, STORE_FORMAT_VERSION,
-                "uncompacted format-4 journal header must upgrade to {STORE_FORMAT_VERSION} before v5 appends"
-            );
-            store.append_durable_blocking(&rec_v5).unwrap();
-        }
-        {
-            let (_store, rec) = TaskStore::open(dir.path()).unwrap();
-            assert_eq!(rec.records, vec![rec_v4, rec_v5]);
-        }
-
-        // 3. Uncompacted format 1..=3 journals stay refused even if protocol header claims current.
-        for old_format in [1_u32, 2_u32, 3_u32] {
+        // 2. Uncompacted format 1..=5 journals stay refused even if protocol header claims current
+        //    (format 6 changed `TaskResult` inside `JournalRecord::TaskCompleted`).
+        for old_format in [1_u32, 2_u32, 3_u32, 4_u32, 5_u32] {
             let dir = tempfile::tempdir().unwrap();
             write_all(dir.path(), &[marker(1)]);
             set_header_format(&journal_path(dir.path()), old_format);

@@ -923,9 +923,13 @@ pub enum ClientResponse {
 impl ClientResponse {
     /// Returns the response payload adapted for a peer speaking protocol `version`.
     ///
+    /// In Protocol 12 (design 0123, CACHE-1 design 0100, AX-3 design 0109), `TaskResult` gained
+    /// `cached: bool` and live output streaming added `TaskOutputChunk` / `TaskOutputEnd`.
     /// For `version < PROTOCOL_VERSION_CURRENT` (`< 12`), protocol-12-only live output streaming
-    /// responses degrade to an explicit protocol-12 error. For `version < 11`, `ClusterStatus`
-    /// folds `cancelled_tasks` back into `failed_tasks`.
+    /// responses degrade to an explicit protocol-12 error and `TaskCompleted` folds
+    /// `cached = false` (while `serialize_client_response_for_peer` omits `cached` on the wire).
+    /// For `version < 11` (outside the 11..=12 window), `ClusterStatus` also folds
+    /// `cancelled_tasks` into `failed_tasks`.
     pub fn for_peer(&self, version: u32) -> Self {
         if version >= PROTOCOL_VERSION_CURRENT {
             return self.clone();
@@ -934,6 +938,14 @@ impl ClientResponse {
             Self::TaskOutputChunk { .. } | Self::TaskOutputEnd { .. } => Self::Error {
                 message: "Live task output streaming requires protocol 12 or newer".to_string(),
             },
+            Self::TaskCompleted { task_id, result } => {
+                let mut folded = result.clone();
+                folded.cached = false;
+                Self::TaskCompleted {
+                    task_id: *task_id,
+                    result: folded,
+                }
+            }
             Self::ClusterStatus {
                 total_tasks,
                 pending_tasks,
