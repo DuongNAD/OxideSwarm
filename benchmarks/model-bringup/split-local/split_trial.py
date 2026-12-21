@@ -308,6 +308,9 @@ if __name__ == "__main__":
     if len(sys.argv) in (3, 4) and sys.argv[1] == "--worker":
         worker(*sys.argv[2:])
     elif len(sys.argv) == 1:
+        # The report holds Vietnamese text; a Windows console defaults to cp1252,
+        # and `python -I` ignores PYTHONUTF8/PYTHONIOENCODING.
+        sys.stdout.reconfigure(encoding="utf-8")
         print(json.dumps(run(), ensure_ascii=False, indent=2))
     else:
         sys.exit("Run split_trial.py without arguments.")
