@@ -5,6 +5,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+- Campaign driver junction, atomic JSON & CLI bounds hardening (`benchmarks/campaigns/driver.py`, `BUG-154`): guarded secret-input files against symlinks and Windows NTFS junctions/reparse points, hardened atomic and resume JSON I/O with no-follow/regular-file checks, and enforced finite positive CLI numeric bounds.
+
 ## [0.5.0] - 2026-12-21
 
 A protocol 12 release for coding agents and machines working on one project: live task output (`oxideswarm submit --follow`, `oxideswarm logs`, MCP `task_logs`) and an opt-in content-addressed action cache (`submit --cache`), plus security-hardening and Windows and macOS field fixes (`PROTOCOL_VERSION_CURRENT = 12`, `PROTOCOL_VERSION_MIN_COMPATIBLE = 11`, `STORE_FORMAT_VERSION = 6`). With the one-version window open (`11..=12`), a `0.5.0` master serves `0.4.9`, `0.4.10` and `0.4.11` (`protocol 11`) workers and clients, and refuses `0.4.0` through `0.4.8` (`protocol 10`) peers. A `0.5.0` worker or client is refused by an older master, so upgrade the master first.
