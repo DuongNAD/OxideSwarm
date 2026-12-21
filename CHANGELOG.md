@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Master cold-results spill path hardening (`crates/master/src/cold_results.rs`, `BUG-118`): refused symlinked/reparse-point spill root ancestors and non-regular/FIFO spill files on read and write.
 - `oxideswarm submit --help`: the `--cache` help text no longer names a `--stage-file` flag, which does not exist; it now says the cache needs at least one `--input` or a synced `--workspace`.
 - `CHANGELOG.md` (0.5.0 entry) and `DEPLOYMENT.md` section 3.5: the `proto:<n>` tag of a worker appears in `oxideswarm workers --json`, not in the plain `oxideswarm workers` table (found by the Windows audit of 2026-12-21).
 
