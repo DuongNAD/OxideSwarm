@@ -2978,3 +2978,21 @@ async fn tier5_resume_session_effect_d_cancelled_before_bind_preserves_post_revi
 
     let _ = master.shutdown();
 }
+
+#[test]
+fn dashboard_bind_hint_names_port_and_flag_for_in_use_and_windows_reserved() {
+    let addr: std::net::SocketAddr = "127.0.0.1:8080".parse().unwrap();
+    for e in [
+        std::io::Error::from(std::io::ErrorKind::AddrInUse),
+        std::io::Error::from_raw_os_error(10013),
+    ] {
+        let msg = super::dashboard_bind_hint(addr, &e);
+        assert!(msg.contains("127.0.0.1:8080"), "{msg}");
+        assert!(
+            msg.contains("port 8080 is reserved or in use")
+                || msg.contains("Port 8080 is reserved or in use"),
+            "{msg}"
+        );
+        assert!(msg.contains("--dashboard-port <free port>"), "{msg}");
+    }
+}
