@@ -2,7 +2,7 @@
 
 This page compares OxideSwarm with established distributed build, remote execution, cluster scheduling, and volunteer-computing tools. Facts about other projects come from their own official documentation (each linked with the date read). No speedup or benchmark claim is made without a recorded run.
 
-**Context on OxideSwarm:** OxideSwarm is a young project (`v0.4.11`) built around a single Rust binary for turning a handful of machines you own — such as a macOS laptop and a Windows desktop — into an authenticated compute grid for builds, test suites, batch tasks, and MCP coding agents. Its release binaries are not code-signed or notarized yet, and most of the codebase was written with AI coding agents under human review and automated tests (see [README.md](../../README.md#status-and-limits)).
+**Context on OxideSwarm:** OxideSwarm is a young project (`v0.5.0`, released 2026-12-21) built around a single Rust binary for turning a handful of machines you own — such as a macOS laptop and a Windows desktop — into an authenticated compute grid for builds, test suites, batch tasks, and MCP coding agents. Its release binaries are not code-signed or notarized yet, and most of the codebase was written with AI coding agents under human review and automated tests (see [README.md](../../README.md#status-and-limits)).
 
 ## Quick summary
 
@@ -12,6 +12,8 @@ This page compares OxideSwarm with established distributed build, remote executi
 | **sccache-dist** | Compiler cache + distributed C/C++/Rust compilation | You want transparent `RUSTC_WRAPPER` / `CC` object-level caching and distributed compilation on Linux build servers. |
 | **Bazel + BuildBuddy** | Hermetic build graph + Remote Build Execution (RBE) | Your team already uses Bazel and wants action-level remote execution, shared remote caching, and a hosted/enterprise UI. |
 | **cargo-remote / `ssh` + `rsync`** | Offloading `cargo` commands to one SSH host | You have one Linux/macOS SSH server you already manage and only want to push a single Rust repo there. |
+| **Remote Compilation Helper (RCH)** | Offloading coding agents' build commands to remote workers over SSH | Your agents run on Linux or macOS and you want their ordinary build commands rewritten by a hook, with no tool to call. |
+| **Imbue Offload** | Running a test suite in parallel cloud sandboxes | You want to split a pytest, cargo-nextest or vitest suite over many cloud sandboxes and are willing to pay for the compute. |
 | **Ray / Dask** | Distributed Python compute & data/ML libraries | Your workload is Python functions, actors, DataFrames, or ML training/serving rather than arbitrary shell/Cargo commands. |
 | **HTCondor / HashiCorp Nomad** | Mature institutional HTC / multi-region workload orchestration | You operate a university HPC pool, data-center fleet, or production service/container orchestrator. |
 | **BOINC** | Large-scale public volunteer scientific computing | You are recruiting thousands of untrusted public volunteers to run signed scientific project apps. |
@@ -70,7 +72,36 @@ This page compares OxideSwarm with established distributed build, remote executi
 
 ---
 
-## 5. Ray and Dask (`dask.distributed`)
+## 5. Remote Compilation Helper (RCH)
+
+- **Official docs (read 2026-12-22):** [Dicklesworthstone/remote_compilation_helper](https://github.com/Dicklesworthstone/remote_compilation_helper) (README).
+- **What RCH does better, according to its README:**
+  - It runs as a Claude Code `PreToolUse` hook that recognizes build-like commands and runs them on remote workers, returning output and artifacts as if they ran locally. The agent does not have to choose a tool.
+  - It recognizes commands for Rust, Bun/TypeScript, Go, C/C++, `make`/CMake/Ninja/Meson and Nix.
+  - It fails open: if remote execution is not safe or possible, the command runs locally, unless remote execution was required.
+- **Where OxideSwarm differs:**
+  - OxideSwarm offers MCP tools and CLI commands that an agent or a person has to call; it does not rewrite the agent's commands.
+  - RCH reaches its workers over SSH and moves files with `rsync` (`tar` for results from Windows workers). OxideSwarm uses its own master and worker processes, with pairing codes and NAT traversal (`--p2p`), and needs no SSH server.
+  - The RCH README describes Windows workers, and lists Linux x86-64, Linux ARM64 and macOS ARM64 as its default core release targets. OxideSwarm releases client, master and worker for Windows as well as macOS and Linux.
+- **When to pick RCH:** Many coding agents on a Linux or macOS machine saturate its CPU, you have SSH access to other machines, and you want offloading without changing how the agents work.
+
+---
+
+## 6. Imbue Offload
+
+- **Official docs (read 2026-12-22):** [imbue.com/product/offload](https://imbue.com/product/offload) (product page).
+- **What Offload does better, according to its page:**
+  - It spreads an existing test suite over 200+ isolated cloud sandboxes on Modal, with one TOML file in the repository and no test rewrites, for pytest, cargo-nextest, vitest or a custom runner.
+  - It schedules by longest processing time first and retries failed tests, marking a test that passes on retry as flaky.
+- **Where OxideSwarm differs:**
+  - OxideSwarm runs on machines you own, so there is no per-second cloud bill and the code stays on your machines. It has far fewer slots than a cloud service.
+  - `oxideswarm shard` passes a shard index and count to your own command and merges JUnit XML; it does not read the test list itself or retry single flaky tests.
+  - OxideSwarm also runs builds and other commands, not only test suites.
+- **When to pick Offload:** Your test suite is the wait, it splits well, and sending the code to a cloud provider is acceptable.
+
+---
+
+## 7. Ray and Dask (`dask.distributed`)
 
 - **Official docs (read 2026-12-15):** [docs.ray.io](https://docs.ray.io/) (including [Ray Clusters Quickstart](https://docs.ray.io/en/latest/cluster/getting-started.html)), [distributed.dask.org](https://distributed.dask.org/), and [Dask Deployment Guide](https://docs.dask.org/en/stable/deploying.html).
 - **What Ray and Dask do better:**
@@ -82,7 +113,7 @@ This page compares OxideSwarm with established distributed build, remote executi
 
 ---
 
-## 6. HTCondor and HashiCorp Nomad
+## 8. HTCondor and HashiCorp Nomad
 
 - **Official docs (read 2026-12-15):** [HTCondor Manual](https://htcondor.readthedocs.io/) and [HashiCorp Nomad Documentation](https://developer.hashicorp.com/nomad/docs).
 - **What HTCondor and Nomad do better:**
@@ -95,7 +126,7 @@ This page compares OxideSwarm with established distributed build, remote executi
 
 ---
 
-## 7. BOINC
+## 9. BOINC
 
 - **Official docs (read 2026-12-15):** [boinc.berkeley.edu](https://boinc.berkeley.edu/), [BOINC User Manual](https://boinc.berkeley.edu/wiki/User_manual), and [github.com/BOINC/boinc](https://github.com/BOINC/boinc).
 - **What BOINC does better:**
