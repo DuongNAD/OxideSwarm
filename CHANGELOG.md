@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Demo script (`examples/demo-cargo-test/run.sh`, `DEMO-2`): runs `oxideswarm doctor`, then `cargo test` twice in a remote workspace on a `tool:cargo` worker (cold sync, warm reuse) and prints a 5-line timing and sync summary; bash 3.2 compatible, optional `--compare` local baseline, with a fake-binary test (`tests/test_demo_cargo_test_script.py`).
 - Pilot campaign Windows notes (`benchmarks/campaigns/2026-11-pilot/README.md`, `R15` Phase A rehearsal): documented `--command python` for Windows Phase A stand-in runs (`F2`), `--isolation-read-dir "<PYTHON_INSTALL_DIR>"` for per-user `%LOCALAPPDATA%` Python under `--isolation fs` (`F3`), and stopping all local workers plus using default/named `...\sandboxes` paths before `revoke-isolation-acls.ps1` (`F5`).
 - Windows demo script (`examples/demo-cargo-test/run.ps1`, `tests/test_demo_cargo_test_ps1.py`, `DEMO-5`): added the Windows PowerShell 5.1 counterpart to `examples/demo-cargo-test/run.sh` that offloads `cargo test` for a pinned Rust checkout onto a `--workspaces` worker (measuring cold and warm runs with `--os`, `--env`, and `--bin` parity) plus unit tests.
 
