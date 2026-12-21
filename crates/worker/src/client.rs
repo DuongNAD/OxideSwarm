@@ -44,7 +44,7 @@ use rusty_grid_core::task::TaskId;
 use crate::backoff::{BackoffConfig, ExponentialBackoff};
 use crate::blob_cache::DEFAULT_BLOB_CACHE_MAX_BYTES;
 use crate::blob_client::BlobClient;
-use crate::gpu::{apply_gpu_policy, probe_real_gpu, GpuNotice, GpuRequest, NoticeLevel};
+use crate::gpu::{apply_gpu_policy_with_cuda, probe_real_gpu, GpuNotice, GpuRequest, NoticeLevel};
 use crate::heartbeat::{spawn_mobile_poller, HeartbeatTracker, MobileTelemetryHandle};
 use crate::identity::{default_worker_id_path, load_or_create_worker_id};
 use crate::isolation::IsolationLevel;
@@ -1302,6 +1302,11 @@ impl WorkerClient {
                 .ok()
                 .and_then(|s| s.trim().parse::<u64>().ok())
                 .is_some();
+        let cuda_override = rusty_grid_core::capabilities::explicit_cuda_override(
+            config.no_gpu,
+            config.no_cuda,
+            config.cuda,
+        );
         let gpu_request = GpuRequest {
             no_gpu: config.no_gpu,
             simulate_gpu: config.simulate_gpu,
@@ -1309,8 +1314,15 @@ impl WorkerClient {
             auto_detect: config.auto_detect_gpu || physical_gpu_requested_by_env(),
             gpu_name: config.gpu_name.clone(),
             allow_probe_vram_override: !vram_explicitly_overridden,
+            cuda_override,
         };
-        let gpu_notices = apply_gpu_policy(&mut capabilities, &gpu_request, probe_real_gpu);
+        let gpu_notices =
+            apply_gpu_policy_with_cuda(&mut capabilities, &gpu_request, probe_real_gpu, |found| {
+                rusty_grid_core::capabilities::detect_cuda_support_for_adapter(
+                    true,
+                    Some(&found.device_name),
+                )
+            });
         for notice in &gpu_notices {
             match notice.level {
                 NoticeLevel::Info => info!("{}", notice.message),
@@ -1414,6 +1426,7 @@ impl WorkerClient {
             ram_mb = capabilities.ram_mb,
             has_gpu = capabilities.has_gpu,
             is_simulated_gpu = capabilities.is_simulated_gpu,
+            has_cuda = capabilities.has_cuda,
             "Worker client initialized"
         );
 

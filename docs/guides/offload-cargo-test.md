@@ -286,6 +286,10 @@ Workspaces (1):
 - adopt4-cargo-0410 -> worker <WORKER_UUID> (last_used_utc: 1797261317)
 ```
 
+## Container builds
+
+Under `--isolation fs` or `fs+net` a task cannot reach Docker (the Unix socket or the Windows pipe is refused). If the work builds containers, run it on a separate worker started with `--isolation off --tag test-runner` and submit with `--require-tag test-runner`. That worker is unconfined: read the risk in [Is it safe?](is-it-safe.md#what-a-confined-task-cannot-do-in-plain-words) before you do this.
+
 ## Troubleshooting
 
 | Symptom | Cause | Fix |
