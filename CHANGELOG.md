@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Master durable store path hardening (`crates/master/src/store.rs`, `BUG-119`): refused symlinked/reparse-point state-dir ancestors, non-regular/FIFO snapshot/journal/lock files, and trailing-separator paths on open and compaction.
 - `oxideswarm submit --help`: the `--cache` help text no longer names a `--stage-file` flag, which does not exist; it now says the cache needs at least one `--input` or a synced `--workspace`.
 - `CHANGELOG.md` (0.5.0 entry) and `DEPLOYMENT.md` section 3.5: the `proto:<n>` tag of a worker appears in `oxideswarm workers --json`, not in the plain `oxideswarm workers` table (found by the Windows audit of 2026-12-21).
 
