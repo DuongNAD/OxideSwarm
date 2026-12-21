@@ -746,6 +746,10 @@ proposal lists what sharing needs, in line with the
 6. A visible activity log: the audit log of ECO-3.
 7. Private memory for each user.
 
+**Why a person installs it first.** The proposal names a personal reason before any shared one: use a
+light laptop to reach the GPU of a desktop at home, let an assistant hand work to it, lend idle time and
+control who may use it. Contributing compute to research campaigns stays voluntary and opt-in.
+
 **Proposed order.** Personal agent management, then controlled agent sharing, then language models
 across machines, then links between agent clusters, then the shared research grid of
 [design 0094](design/0094-road-to-a-shared-research-grid.md).
@@ -757,7 +761,13 @@ across machines, then links between agent clusters, then the shared research gri
 - "Distributed LLM" must say what it promises. Design 0038 splits one model over machines for
   capacity only (G2): one request is not faster than on one machine, and expert parallelism across
   machines is a non-goal. Bet D serves one small model per machine behind a gateway. A KV cache shared
-  across machines has no design.
+  across machines has no design. A first measurement agrees with design 0038: one 139,031-parameter
+  decoder split over two local processes on one Mac needed ten exchanges per ten-token answer, so with
+  a requested 10 ms wait per exchange the median answer took 134 ms, against 15 ms when the whole model
+  ran on the second process
+  ([record of 2026-12-21](../benchmarks/model-bringup/split-local/2026-12-21-decoder.md); a toy model,
+  CPU only, simulated waits, no LAN). The proposal therefore prefers the whole model on one machine that
+  has room, and a split only when no machine can hold it.
 - Agent sharing between strangers is Stage 2 or later of design 0094, after verification (NET-3)
   and sandboxes for strangers' code (NET-1, NET-5).
 
@@ -1088,4 +1098,4 @@ Q64 to Q67 in [design 0076](design/0076-protocol-compatibility-and-release-train
 - 2026-12-12: The owner approved the decision list of the review of 2026-12-12 ("Duyệt hết"). Decided Q19, Q36, Q38, Q55, Q109, Q110 (yes), Q111 (the owner signs `SHA256SUMS.sig` offline, not in GitHub Actions) and closed Q22 and Q81 as superseded. New: Q116 (TRAY-1..4, UPD-1, PWR-3, PWR-4, BUG-22, BUG-49 and CI-3 are outside the finish line of design 0088; feature freeze until `0.5.0`), Q117 (Option A of 2026-12-08 for protocol 12 recorded; pull request 668 merges only inside the `0.5.0` window), Q118 (AX-3 splits into AX-3a and AX-3b, CACHE-1 stays, TEAM-6, TEAM-7, NET-10 and ECO-9 are parked), Q119 (MSRV 1.96) and Q120 (E7 met). `0.4.9` is recorded as released on 2026-12-08. The repository housekeeping (merged branches, branch protection, Dependabot, parked pull requests) is deferred by the owner and written down in [guides/repo-housekeeping.md](guides/repo-housekeeping.md).
 - 2026-12-13: Recorded the Q103 `master` push CI window count (4 consecutive all-green push runs `48108028988`, `48214957430`, `48215002800`, `48215032596`, and 11 runs with zero failing tests since `48093692064` on 2026-12-08 15:27Z after claiming `TEST-118` and `TEST-119`) and aligned "Where the project stands" with the shipped `0.4.9` release.
 - 2026-12-13 (WB18/WB24): Synced day-progress rows in `BACKLOG.md` and `ROADMAP.md`: `AX-3a` (`#691`, MCP `2026-07-28` tasks + `Q55` bounded `wait_ms`, no wire change), `P1.4` (`#687` shared `fs_safety::is_link_or_reparse`; `#692` MCP open), `BUG-57` (`#686`), `BUG-58` (`#689`), `TEST-104` (`#513`, 20/20 Windows loop), and `TEST-119` (`#695`) Implemented; linked `CACHE-1` (`#412` Draft), `BUG-55` (`#694`), `BUG-56` (`#685`), `BUG-60` (`#696`), `BUG-61` (`#697`), `TEST-118` (`#690`), `MA4` 6-target fuzz PR (`#693`), and `Q111` offline signing rework (`#651` Draft); added `TEST-120`–`TEST-125` and `BUG-59`–`BUG-72`.
-- 2026-12-21: Recorded the proposal of an operating-system layer for AI agents in the Phases section ("Proposal of 2026-12-21"), as the owner asked. Design only; no item, decision or design record is added while Q116 holds.
+- 2026-12-21: Recorded the proposal of an operating-system layer for AI agents in the Phases section ("Proposal of 2026-12-21"), as the owner asked, with the local split-decoder measurement of the same day (`benchmarks/model-bringup/split-local/`). Design only; no item, decision or design record is added while Q116 holds.
