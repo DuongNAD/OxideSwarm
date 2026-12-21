@@ -5,6 +5,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Windows demo script (`examples/demo-cargo-test/run.ps1`, `tests/test_demo_cargo_test_ps1.py`, `DEMO-5`): added the Windows PowerShell 5.1 counterpart to `examples/demo-cargo-test/run.sh` that offloads `cargo test` for a pinned Rust checkout onto a `--workspaces` worker (measuring cold and warm runs with `--os`, `--env`, and `--bin` parity) plus unit tests.
+
 ### Fixed
 
 - Campaign driver `--resume` unit fingerprinting (`benchmarks/campaigns/driver.py`, `BUG-178`): recorded a canonical SHA-256 per-unit definition fingerprint (excluding run-shape flags such as `--concurrency`, `--limit`, `--shard`, timeouts, master address, and secret path), refused `--resume` (including `--dry-run`) before submission when any retained unit's definition changed (naming unit IDs and differing fields), added `--rerun-changed` to re-run changed units while recording the reason and previous fingerprint, and added partial `seed`/`params`/`workload.runner_sha256` checking with notice for pre-fingerprint records.
