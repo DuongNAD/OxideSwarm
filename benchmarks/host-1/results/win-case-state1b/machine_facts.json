@@ -1,0 +1,39 @@
+{
+    "utc_timestamp":  "2026-12-01T07:38:04Z",
+    "state":  "state1b",
+    "cpu_only":  false,
+    "tuned":  false,
+    "dry_run":  false,
+    "engine_tag":  "b12810",
+    "os_caption":  "Microsoft Windows 11 Pro",
+    "os_version":  "10.0.26300",
+    "os_build":  "26300",
+    "cpu_model":  "Intel(R) Core(TM) i5-14600KF",
+    "physical_cores":  14,
+    "logical_processors":  20,
+    "ram_mib":  48941.4,
+    "gpu_name":  "NVIDIA GeForce RTX 5060 Ti",
+    "gpu_driver_version":  "621.40",
+    "vram_total_mib":  16311,
+    "vram_free_before_load_mib":  15399,
+    "vram_free_before_cuda_mib":  15393,
+    "vram_free_before_vulkan_mib":  15402,
+    "power_plan":  "Power Scheme GUID: 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c  (High performance)",
+    "process_priority":  "Normal",
+    "thread_sweep":  "1,4,8,14",
+    "models":  {
+                   "qwen3_0_6b":  {
+                                      "filename":  "Qwen3-0.6B-Q8_0.gguf",
+                                      "sha256":  "9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031"
+                                  },
+                   "qwen3_8b":  {
+                                    "filename":  "Qwen3-8B-Q4_K_M.gguf",
+                                    "sha256":  "d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785"
+                                }
+               },
+    "planned_commands":  {
+                             "cpu":  "llama-bench.exe -m Qwen3-0.6B-Q8_0.gguf -ngl 0 -t 1,4,8,14 -p 512 -n 128 -r 5 -o json",
+                             "gpu_cuda":  "llama-bench.exe -m Qwen3-8B-Q4_K_M.gguf -ngl 99 -p 512 -n 128 -r 5 -o json",
+                             "gpu_vulkan":  "llama-bench.exe -m Qwen3-8B-Q4_K_M.gguf -ngl 99 -p 512 -n 128 -r 5 -o json"
+                         }
+}
