@@ -2848,6 +2848,38 @@ fn test_portal_resolution_never_invents_a_host() {
 }
 
 #[test]
+fn bug64_portal_canonicalizes_ipv4_mapped_ipv6_hosts_and_clients() {
+    // IPv4-mapped loopback/unspecified cluster & dashboard hosts must not leak to remote visitors.
+    for addr in ["[::ffff:127.0.0.1]:8088", "[::ffff:0.0.0.0]:8088"] {
+        let b = beacon(addr, "http://[::ffff:127.0.0.1]:8080");
+        assert_eq!(
+            portal_master_from_beacon(&b, remote_visitor()),
+            None,
+            "{addr}"
+        );
+        let b_empty = beacon(addr, "");
+        assert_eq!(
+            portal_master_from_beacon(&b_empty, remote_visitor()),
+            None,
+            "empty ui {addr}"
+        );
+    }
+    // Mapped-loopback dashboard URL with a LAN cluster host falls back to the LAN cluster host.
+    let b = beacon("10.1.2.3:8088", "http://[::ffff:127.0.0.1]:8080");
+    assert_eq!(
+        portal_master_from_beacon(&b, remote_visitor()),
+        Some(("http://10.1.2.3:8080".into(), "10.1.2.3:8088".into()))
+    );
+    // A dual-stack local visitor (`::ffff:127.0.0.1`) is recognized as loopback.
+    let mapped_local: std::net::IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+    let local_b = beacon("127.0.0.1:8088", "http://127.0.0.1:8080");
+    assert_eq!(
+        portal_master_from_beacon(&local_b, mapped_local),
+        Some(("http://127.0.0.1:8080".into(), "127.0.0.1:8088".into()))
+    );
+}
+
+#[test]
 fn test_portal_rejects_hostile_beacon_fields() {
     let visitor = remote_visitor();
     // An invalid dashboard URL is replaced by one derived from a valid cluster address...

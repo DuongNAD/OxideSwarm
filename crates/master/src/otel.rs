@@ -152,6 +152,9 @@ impl OtlpConfig {
         {
             return Err("OTLP endpoint URL must include a host".to_string());
         }
+        if parsed.port() == Some(0) {
+            return Err("OTLP endpoint port must be between 1 and 65535".to_string());
+        }
 
         if append_traces_path {
             let current_path = parsed.path().trim_end_matches('/');
@@ -737,12 +740,14 @@ async fn send_otlp_batch(
         .port_or_known_default()
         .ok_or_else(|| "missing OTLP port".to_string())?;
     let connect_host = host.trim_start_matches('[').trim_end_matches(']');
-    let addr = format!("{connect_host}:{port}");
     let host_header = match config.endpoint.port() {
         Some(p) => format!("{host}:{p}"),
         None => host.to_string(),
     };
     let target = config.target_path_and_query();
+    if target.contains(['\r', '\n']) || host_header.contains(['\r', '\n']) {
+        return Err("OTLP endpoint target or host contains invalid control characters".to_string());
+    }
 
     let mut request = Vec::with_capacity(256 + body.len());
     let headers = format!(
@@ -757,7 +762,7 @@ async fn send_otlp_batch(
     request.extend_from_slice(&body);
 
     let fut = async {
-        let tcp = TcpStream::connect(&addr)
+        let tcp = TcpStream::connect((connect_host, port))
             .await
             .map_err(|e| format!("OTLP connect error: {e}"))?;
         if config.endpoint.scheme() == "https" {
@@ -795,20 +800,35 @@ where
         .map_err(|e| format!("OTLP flush error: {e}"))?;
 
     let mut buf = [0u8; 512];
-    let n = stream
-        .read(&mut buf)
-        .await
-        .map_err(|e| format!("OTLP read error: {e}"))?;
-    let status_line = std::str::from_utf8(&buf[..n])
+    let mut total = 0usize;
+    while total < buf.len() {
+        let n = stream
+            .read(&mut buf[total..])
+            .await
+            .map_err(|e| format!("OTLP read error: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+        if buf[..total].contains(&b'\n') {
+            break;
+        }
+    }
+    let status_line = std::str::from_utf8(&buf[..total])
         .unwrap_or("")
         .lines()
         .next()
         .unwrap_or("");
-    let code = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0);
+    let mut parts = status_line.split_whitespace();
+    let is_http = parts.next().is_some_and(|proto| proto.starts_with("HTTP/"));
+    let code = if is_http {
+        parts
+            .next()
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0)
+    } else {
+        0
+    };
     if (200..300).contains(&code) {
         Ok(())
     } else {
@@ -889,5 +909,82 @@ mod tests {
         assert!(!json.contains("SECRET_TOKEN_123"));
         assert!(!json.contains("top-secret-hex"));
         assert!(!json.contains("cluster_secret"));
+    }
+
+    #[tokio::test]
+    async fn bug112_rejects_port_zero_handles_fragmented_http_status_and_connects_ipv6() {
+        assert!(
+            OtlpConfig::parse_base_endpoint("http://127.0.0.1:0", "test").is_err(),
+            "port 0 must be rejected"
+        );
+        assert!(
+            OtlpConfig::parse_traces_endpoint("http://[::1]:0/v1/traces", "test").is_err(),
+            "IPv6 port 0 must be rejected"
+        );
+
+        // Fragmented HTTP status line across two TCP/TLS reads must still succeed.
+        let (mut client, mut server) = tokio::io::duplex(512);
+        let server_task = tokio::spawn(async move {
+            let mut req_buf = [0u8; 256];
+            let _ = server.read(&mut req_buf).await.unwrap();
+            server.write_all(b"HTTP/1.1 ").await.unwrap();
+            server.flush().await.unwrap();
+            tokio::task::yield_now().await;
+            server
+                .write_all(b"200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            server.flush().await.unwrap();
+        });
+        write_and_check_http_status(&mut client, b"POST /v1/traces HTTP/1.1\r\n\r\n")
+            .await
+            .expect("fragmented 200 OK status line must succeed");
+        server_task.await.unwrap();
+
+        // Non-HTTP garbage containing "200" must be rejected.
+        let (mut bad_client, mut bad_server) = tokio::io::duplex(512);
+        let bad_task = tokio::spawn(async move {
+            let mut req_buf = [0u8; 256];
+            let _ = bad_server.read(&mut req_buf).await.unwrap();
+            bad_server.write_all(b"GARBAGE 200 OK\r\n").await.unwrap();
+            bad_server.flush().await.unwrap();
+        });
+        assert!(
+            write_and_check_http_status(&mut bad_client, b"POST /v1/traces HTTP/1.1\r\n\r\n")
+                .await
+                .is_err(),
+            "non-HTTP status line must fail"
+        );
+        bad_task.await.unwrap();
+
+        // IPv6 loopback endpoint must connect cleanly using (host, port) rather than unbracketed "::1:port".
+        if let Ok(listener) = tokio::net::TcpListener::bind("[::1]:0").await {
+            let port = listener.local_addr().unwrap().port();
+            let accept_task = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req_buf = [0u8; 4096];
+                let n = sock.read(&mut req_buf).await.unwrap();
+                let req_text = String::from_utf8_lossy(&req_buf[..n]).into_owned();
+                sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+                sock.flush().await.unwrap();
+                req_text
+            });
+
+            let cfg = OtlpConfig::parse_base_endpoint(&format!("http://[::1]:{port}"), "ipv6-test")
+                .expect("valid IPv6 OTLP URL");
+            let mut span_data = CapturedSpanData::new("submit");
+            span_data.apply_field_str("task_id", &Uuid::new_v4().to_string());
+            let span = span_data.into_otlp_span().unwrap();
+            send_otlp_batch(&cfg, None, vec![span])
+                .await
+                .expect("IPv6 OTLP batch delivery must succeed");
+            let req_text = accept_task.await.unwrap();
+            assert!(
+                req_text.contains(&format!("Host: [::1]:{port}\r\n")),
+                "IPv6 Host header must stay bracketed, got: {req_text:?}"
+            );
+        }
     }
 }

@@ -2917,4 +2917,196 @@ mod tests {
             "expected junction refusal, got: {msg}"
         );
     }
+
+    #[test]
+    fn test132_parse_snapshot_rejects_truncated_oversized_mismatched_and_invalid_json() {
+        let path = Path::new("snapshot.bin");
+        let valid_header = header_bytes(SNAPSHOT_MAGIC, 1).to_vec();
+
+        // 1. Truncated frame header (< SNAPSHOT_FRAME_HEADER_LEN bytes after file header).
+        let mut trunc = valid_header.clone();
+        trunc.extend_from_slice(&[0u8; 4]);
+        let err = match parse_snapshot(path, &trunc) {
+            Err(e) => e,
+            Ok(_) => panic!("expected truncated frame header error"),
+        };
+        assert!(
+            err.to_string().contains("truncated frame header"),
+            "got: {err}"
+        );
+
+        // 2. Declared frame length exceeds SNAPSHOT_MAX_BYTES.
+        let mut too_big = valid_header.clone();
+        too_big.extend_from_slice(&(SNAPSHOT_MAX_BYTES + 1).to_le_bytes());
+        too_big.extend_from_slice(&[0u8; 32]);
+        let err = match parse_snapshot(path, &too_big) {
+            Err(e) => e,
+            Ok(_) => panic!("expected oversized frame error"),
+        };
+        assert!(
+            err.to_string().contains("frame length exceeds the maximum"),
+            "got: {err}"
+        );
+
+        // 3. Declared frame length does not match actual trailing byte count.
+        let mut mismatch = valid_header.clone();
+        mismatch.extend_from_slice(&10u64.to_le_bytes());
+        mismatch.extend_from_slice(&[0u8; 32]);
+        mismatch.extend_from_slice(b"short");
+        let err = match parse_snapshot(path, &mismatch) {
+            Err(e) => e,
+            Ok(_) => panic!("expected length mismatch error"),
+        };
+        assert!(
+            err.to_string()
+                .contains("frame length does not match the file size"),
+            "got: {err}"
+        );
+
+        // 4. Valid BLAKE3 checksum over invalid JSON payload -> decode error.
+        let bad_json = b"{not-valid-json";
+        let mut bad = valid_header;
+        bad.extend_from_slice(&(bad_json.len() as u64).to_le_bytes());
+        bad.extend_from_slice(blake3::hash(bad_json).as_bytes());
+        bad.extend_from_slice(bad_json);
+        let err = match parse_snapshot(path, &bad) {
+            Err(e) => e,
+            Ok(_) => panic!("expected decode error"),
+        };
+        assert!(
+            err.to_string().contains("cannot decode the snapshot"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn test132_parse_journal_rejects_short_bad_magic_and_recreates_all_zero_file() {
+        let path = Path::new("journal.bin");
+
+        // 1. Short file (< HEADER_LEN) with non-matching magic must be refused.
+        let err = match parse_journal(path, b"NOPE", 0) {
+            Err(e) => e,
+            Ok(_) => panic!("expected bad magic error"),
+        };
+        assert!(err.to_string().contains("bad magic"), "got: {err}");
+
+        // 2. All-zero file of length >= HEADER_LEN is classified as reset=true.
+        let zeros = vec![0u8; HEADER_LEN + 16];
+        let loaded = match parse_journal(path, &zeros, 0) {
+            Ok(v) => v,
+            Err(e) => panic!("all-zero journal should reset cleanly, got: {e}"),
+        };
+        assert!(loaded.reset);
+        assert!(loaded.records.is_empty());
+    }
+
+    #[test]
+    fn test132_prepare_dir_rejects_regular_file_and_tightens_loose_unix_dir_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file_path = tmp.path().join("not_a_dir");
+        std::fs::write(&file_path, b"occupied").unwrap();
+        let err = match TaskStore::open(&file_path) {
+            Err(e) => e,
+            Ok(_) => panic!("expected not-a-directory error"),
+        };
+        assert!(
+            err.to_string().contains("not a directory")
+                || err
+                    .to_string()
+                    .contains("cannot create the state directory"),
+            "expected not-a-directory error, got: {err}"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let loose_dir = tmp.path().join("loose_state");
+            std::fs::create_dir(&loose_dir).unwrap();
+            std::fs::set_permissions(&loose_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let (_store, _) = TaskStore::open(&loose_dir).unwrap();
+            let mode = std::fs::symlink_metadata(&loose_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                mode, 0o700,
+                "loose state dir permissions must tighten to 0700"
+            );
+        }
+    }
+
+    #[test]
+    fn test132_closed_store_refuses_append_and_compact_and_rolls_back_pending_count() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut store, _) = TaskStore::open(tmp.path()).unwrap();
+        assert_eq!(store.dir(), tmp.path());
+        assert!(format!("{store:?}").contains("TaskStore"));
+        assert!(store.failure_reason().is_none());
+
+        // Close writer channel & join thread to simulate a closed store handle.
+        store.tx.take();
+        if let Some(handle) = store.thread.take() {
+            handle.join().unwrap();
+        }
+
+        let rec = JournalRecord::TaskSubmitterRecorded {
+            task_id: TaskId::new(),
+            member_id: "aaaa111122223333".into(),
+        };
+        let err_append = store.append_durable(&rec).unwrap_err();
+        assert!(
+            err_append.to_string().contains("closed"),
+            "expected closed-store error on append_durable, got: {err_append}"
+        );
+
+        let err_compact = store.compact(SnapshotImage::default()).unwrap_err();
+        assert!(
+            err_compact.to_string().contains("closed"),
+            "expected closed-store error on compact, got: {err_compact}"
+        );
+        assert_eq!(
+            store.shared.pending_compactions.load(Ordering::Acquire),
+            0,
+            "failed compact send must roll back pending_compactions"
+        );
+    }
+
+    #[test]
+    fn test132_damaged_journal_tail_exceeding_scan_budget_is_refused_as_too_costly() {
+        // Construct a journal whose corrupted tail contains repeated bogus frame headers whose
+        // `len_check(len)` matches and points to ~256 KiB slices that fail BLAKE3, exhausting the
+        // `4 * total + 1 MiB` hash budget in `valid_frame_follows_counted` -> `Scan::TooCostly`.
+        let payload_len: usize = 256 * 1024;
+        let fake_count: usize = 16;
+        let mut bytes = header_bytes(JOURNAL_MAGIC, 0).to_vec();
+        // Leading 1 byte of corruption so the parser enters damaged-tail scanning.
+        bytes.push(0xFF);
+        let len_u32 = payload_len as u32;
+        let chk_u32 = len_check(len_u32);
+        for _ in 0..fake_count {
+            bytes.extend_from_slice(&len_u32.to_le_bytes());
+            bytes.extend_from_slice(&chk_u32.to_le_bytes());
+            bytes.extend_from_slice(&[0x5Au8; 32]); // bogus hash
+        }
+        // Pad enough trailing bytes so every synthetic header has `end <= total`.
+        bytes.resize(bytes.len() + payload_len + 64, 0x11);
+
+        let mut work = ScanWork::default();
+        let scan = valid_frame_follows_counted(&bytes, HEADER_LEN, &mut work);
+        assert!(
+            matches!(scan, Scan::TooCostly),
+            "expected Scan::TooCostly after exhausting scan budget (hashed={})",
+            work.hashed_bytes
+        );
+
+        let err = match parse_journal(Path::new("journal.bin"), &bytes, 0) {
+            Err(e) => e,
+            Ok(_) => panic!("expected TooCostly error from parse_journal"),
+        };
+        assert!(
+            err.to_string().contains("too large to classify"),
+            "expected TooCostly error from parse_journal, got: {err}"
+        );
+    }
 }

@@ -981,3 +981,147 @@ pub enum InboundMessage {
     Worker(WorkerMessage),
     Client(ClientMessage),
 }
+
+#[cfg(test)]
+mod test131_protocol_error_path_tests {
+    use super::*;
+    use crate::arbitrage::MasterLeaseTicket;
+    use crate::blob::{BlobFile, BlobId};
+    use crate::blob_transfer::{BlobReply, BlobRequest};
+    use crate::task::{Bytes, OutputArtifact, TaskId, TaskResult};
+
+    #[test]
+    fn test131_format_incompatible_version_error_and_capabilities_empty() {
+        let master_msg = format_incompatible_version_error("master", 9);
+        assert!(
+            master_msg.contains("master and worker/client"),
+            "got: {master_msg}"
+        );
+        let worker_msg = format_incompatible_version_error("worker", 9);
+        assert!(
+            worker_msg.contains("master and worker") && !worker_msg.contains("worker/client"),
+            "got: {worker_msg}"
+        );
+        assert!(ProtocolCapabilities::empty().is_empty());
+    }
+
+    #[test]
+    fn test131_message_variant_names_and_worker_ids_cover_auxiliary_variants() {
+        let master_id = Uuid::new_v4();
+        let claim = WorkerMessage::ClaimMasterRole {
+            ticket: MasterLeaseTicket {
+                cluster_id: Uuid::new_v4(),
+                master_id,
+                lease_sequence: 1,
+                authority_score: 100,
+                issued_at_epoch_ms: 0,
+                expires_at_epoch_ms: 0,
+                signature: vec![],
+            },
+        };
+        assert_eq!(claim.variant_name(), "ClaimMasterRole");
+        assert_eq!(claim.worker_id(), master_id);
+
+        let unknown_w = WorkerMessage::UnknownVariant {
+            tag: 999,
+            raw_bytes: vec![1, 2],
+        };
+        assert_eq!(unknown_w.variant_name(), "UnknownVariant");
+        assert_eq!(unknown_w.worker_id(), Uuid::nil());
+
+        let blob_req = WorkerMessage::BlobRequest {
+            request_id: 7,
+            request: BlobRequest::Missing { ids: vec![] },
+        };
+        assert_eq!(blob_req.variant_name(), "BlobRequest");
+        assert_eq!(blob_req.worker_id(), Uuid::nil());
+
+        let ack = MasterMessage::RoleHandoverAck {
+            accepted: true,
+            reason: None,
+            task_queue_snapshot: vec![],
+            connected_workers: vec![],
+        };
+        assert_eq!(ack.variant_name(), "RoleHandoverAck");
+        let unknown_m = MasterMessage::UnknownVariant {
+            tag: 999,
+            raw_bytes: vec![],
+        };
+        assert_eq!(unknown_m.variant_name(), "UnknownVariant");
+        let blob_rep = MasterMessage::BlobReply {
+            request_id: 7,
+            reply: BlobReply::Missing { ids: vec![] },
+        };
+        assert_eq!(blob_rep.variant_name(), "BlobReply");
+    }
+
+    #[test]
+    fn test131_result_ack_token_hashes_asset_bytes_artifacts_and_outputs() {
+        let base = TaskResult {
+            task_id: TaskId::new(),
+            worker_id: Uuid::new_v4(),
+            exit_code: 0,
+            stdout: Bytes(bytes::Bytes::from_static(b"ok")),
+            stderr: Bytes(bytes::Bytes::new()),
+            execution_time_ms: 10,
+            is_gpu_executed: false,
+            device_name: None,
+            error: None,
+            asset_bytes: Some(Bytes(bytes::Bytes::from_static(b"mesh-v1"))),
+            artifacts: vec![OutputArtifact {
+                path: "out/a.txt".into(),
+                size: 3,
+                sha256: [1u8; 32],
+                data: Bytes(bytes::Bytes::from_static(b"abc")),
+            }],
+            outputs: vec![BlobFile {
+                path: "bin/app".into(),
+                id: BlobId::of(b"bin-v1"),
+                size: 6,
+                executable: true,
+            }],
+            cached: false,
+        };
+        let d0 = master_features::result_ack_token(&base);
+
+        let mut mod_asset = base.clone();
+        mod_asset.asset_bytes = Some(Bytes(bytes::Bytes::from_static(b"mesh-v2")));
+        assert_ne!(d0, master_features::result_ack_token(&mod_asset));
+
+        let mut mod_art = base.clone();
+        mod_art.artifacts[0].data = Bytes(bytes::Bytes::from_static(b"abd"));
+        assert_ne!(d0, master_features::result_ack_token(&mod_art));
+
+        let mut mod_out = base.clone();
+        mod_out.outputs[0].executable = false;
+        assert_ne!(d0, master_features::result_ack_token(&mod_out));
+    }
+
+    #[test]
+    fn test131_client_response_for_peer_keeps_v11_status_unchanged_and_folds_v10() {
+        let resp = ClientResponse::ClusterStatus {
+            total_tasks: 5,
+            pending_tasks: 1,
+            running_tasks: 1,
+            completed_tasks: 1,
+            failed_tasks: 1,
+            workers: vec![],
+            active_bytes: 0,
+            max_active_bytes: 1024,
+            store_error: None,
+            cancelled_tasks: 2,
+        };
+        assert_eq!(resp.for_peer(11), resp);
+        match resp.for_peer(10) {
+            ClientResponse::ClusterStatus {
+                failed_tasks,
+                cancelled_tasks,
+                ..
+            } => {
+                assert_eq!(failed_tasks, 3);
+                assert_eq!(cancelled_tasks, 0);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+    }
+}
