@@ -21,6 +21,9 @@ use super::submit::prepare_mcp_output_dir_in_dir;
 use super::submit_support::WorkspaceSubmitMeta;
 use super::{McpState, ToolCallContext, ToolCallResult, DEFAULT_MASTER_RPC_TIMEOUT};
 
+/// Least time blob uploads and output downloads get when the caller set no `wait_secs`.
+const BLOB_TRANSFER_TIMEOUT: Duration = Duration::from_secs(300);
+
 enum IoOutcome<T> {
     Done(T),
     TimedOut,
@@ -170,7 +173,13 @@ pub(super) async fn run_mcp_matrix(
         return ToolCallResult::error("Matrix submission cancelled by client");
     }
 
-    let run_deadline = crate::matrix::safe_deadline(Duration::from_secs(wait_secs.max(1)));
+    // An explicit `wait_secs` bounds the whole run, uploads included. Without it, transfers get
+    // their own bound, so a large tree does not fail or eat the default run budget.
+    let explicit_deadline = explicit_wait_secs
+        .map(|secs| crate::matrix::safe_deadline(Duration::from_secs(secs.max(1))));
+    let transfer_timeout = Duration::from_secs(wait_secs.max(1)).max(BLOB_TRANSFER_TIMEOUT);
+    let upload_deadline =
+        explicit_deadline.unwrap_or_else(|| crate::matrix::safe_deadline(transfer_timeout));
     let mut io_cancel_rx = ctx.cancel_rx.clone();
     let mut input_upload: Option<UploadReport> = None;
     if placeable_count > 0 {
@@ -178,7 +187,7 @@ pub(super) async fn run_mcp_matrix(
             Duration::from_secs(rpc_wait_secs.max(1)).min(DEFAULT_MASTER_RPC_TIMEOUT);
         if !prepared_inputs.inputs.is_empty() {
             let connect_deadline =
-                crate::matrix::safe_deadline(blob_connect_timeout).min(run_deadline);
+                crate::matrix::safe_deadline(blob_connect_timeout).min(upload_deadline);
             let conn = match run_cancellable_until(
                 connect_deadline,
                 &mut io_cancel_rx,
@@ -203,7 +212,7 @@ pub(super) async fn run_mcp_matrix(
                 }
             };
             let up_outcome = run_cancellable_until(
-                run_deadline,
+                upload_deadline,
                 &mut io_cancel_rx,
                 crate::blobs::upload_inputs(&conn, &prepared_inputs),
             )
@@ -228,7 +237,7 @@ pub(super) async fn run_mcp_matrix(
 
         if let Some(ref uploads) = ws_uploads {
             let connect_deadline =
-                crate::matrix::safe_deadline(blob_connect_timeout).min(run_deadline);
+                crate::matrix::safe_deadline(blob_connect_timeout).min(upload_deadline);
             let conn = match run_cancellable_until(
                 connect_deadline,
                 &mut io_cancel_rx,
@@ -253,7 +262,7 @@ pub(super) async fn run_mcp_matrix(
                 }
             };
             let ws_up_outcome = run_cancellable_until(
-                run_deadline,
+                upload_deadline,
                 &mut io_cancel_rx,
                 crate::blobs::upload_inputs(&conn, uploads),
             )
@@ -306,7 +315,10 @@ pub(super) async fn run_mcp_matrix(
     });
 
     let cancel_rx = ctx.cancel_rx.clone();
-    let exec_budget = run_deadline.saturating_duration_since(tokio::time::Instant::now());
+    let exec_budget = match explicit_deadline {
+        Some(deadline) => deadline.saturating_duration_since(tokio::time::Instant::now()),
+        None => Duration::from_secs(wait_secs.max(1)),
+    };
     let exec_fut = execute_matrix(
         cells,
         &workers,
@@ -351,8 +363,7 @@ pub(super) async fn run_mcp_matrix(
         if any_outputs {
             let dl_timeout = Duration::from_secs(wait_secs.max(1)).min(DEFAULT_MASTER_RPC_TIMEOUT);
             let dl_connect_deadline = crate::matrix::safe_deadline(dl_timeout);
-            let dl_io_deadline =
-                crate::matrix::safe_deadline(Duration::from_secs(wait_secs.max(1)));
+            let dl_io_deadline = crate::matrix::safe_deadline(transfer_timeout);
             match run_cancellable_until(
                 dl_connect_deadline,
                 &mut io_cancel_rx,
@@ -390,9 +401,9 @@ pub(super) async fn run_mcp_matrix(
                                     Some(format!("Failed to download output files: {e}"));
                             }
                             IoOutcome::TimedOut => {
+                                // Go on: every later cell then reports its own error.
                                 exec.download_error =
                                     Some("Timed out downloading output files".to_string());
-                                break;
                             }
                             IoOutcome::Cancelled => {
                                 cancelled_during_download = true;
