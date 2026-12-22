@@ -166,8 +166,9 @@ const RUSTUP_INSTALL_MARKERS: [&str; 2] = ["components", "multirust-channel-mani
 /// [`RUSTUP_INSTALL_MARKERS`] of every direct child directory. This sees toolchains and components
 /// that rustup adds, updates or removes, and programs that `cargo install` puts into
 /// `CARGO_HOME\bin`. It cannot see other files that are moved in below the direct children, such
-/// as inside an `--isolation-read-dir` or by hand inside a toolchain. Its cost depends on the
-/// number of direct children, not on the size of the tree.
+/// as by hand inside a toolchain; an `--isolation-read-dir`, where that is likely, is therefore
+/// never recorded on disk. Its cost depends on the number of direct children, not on the size of
+/// the tree.
 ///
 /// Returns `None`, which means "walk and record nothing", when an entry cannot be read.
 fn rx_root_fingerprint(root: &Path) -> Option<String> {
@@ -513,6 +514,18 @@ fn invalidate_rx_descendants_verified_on_disk(manifest_path: &Path) {
 /// on-disk root ACE, manifest revocation or changed fingerprint (a toolchain or component that
 /// rustup installed) forces a full descendant verification pass.
 fn grant_rx_recursive(path: &Path, sid: PSID, manifest_path: Option<&Path>) -> io::Result<()> {
+    grant_rx_recursive_with(path, sid, manifest_path, true)
+}
+
+/// [`grant_rx_recursive`], but `<manifest_path>.verified` is neither read nor written when `persist`
+/// is `false`: the first call of each process then walks the tree. The grant itself is recorded in
+/// `manifest_path` either way, so revocation stays complete.
+fn grant_rx_recursive_with(
+    path: &Path,
+    sid: PSID,
+    manifest_path: Option<&Path>,
+    persist: bool,
+) -> io::Result<()> {
     if !path.exists() || is_reparse_point(path) {
         return Ok(());
     }
@@ -531,7 +544,7 @@ fn grant_rx_recursive(path: &Path, sid: PSID, manifest_path: Option<&Path>) -> i
         return Ok(());
     }
     // (manifest, capability SID, user SID) of the on-disk record.
-    let record = manifest_path.filter(|_| is_dir).and_then(|m| {
+    let record = manifest_path.filter(|_| is_dir && persist).and_then(|m| {
         let (sid_s, user_s) = psid_to_string(sid).zip(user_sid.to_sid_string().ok())?;
         Some((m, sid_s, user_s))
     });
@@ -1749,12 +1762,16 @@ pub fn prepare_worker_toolchains(
                 host.user_home.display()
             ));
         }
-        grant_rx_recursive(&norm_dir, toolchain_sid.as_psid(), manifest_opt).map_err(|e| {
-            format!(
-                "failed to prepare --isolation-read-dir {}: {e}",
-                dir.display()
-            )
-        })?;
+        // Any tool may move files in here at any depth, which `rx_root_fingerprint` cannot see, so
+        // every start walks these directories (BUG-174).
+        grant_rx_recursive_with(&norm_dir, toolchain_sid.as_psid(), manifest_opt, false).map_err(
+            |e| {
+                format!(
+                    "failed to prepare --isolation-read-dir {}: {e}",
+                    dir.display()
+                )
+            },
+        )?;
     }
 
     Ok(())
@@ -2014,6 +2031,57 @@ mod bug174_r30_tests {
             verified_as_is(&root),
             "one process walks an incomplete root once"
         );
+    }
+
+    /// BUG-174: the fingerprint cannot see a file moved in below a direct child, so an
+    /// `--isolation-read-dir` is walked at every start and never recorded in `.verified`.
+    #[test]
+    fn test_bug174_isolation_read_dir_is_walked_at_every_start() {
+        let _serial = bug52_tests::BUG52_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).expect("mkdir home");
+        let read_dir = tmp.path().join("py_runtime");
+        let deep = read_dir.join("Lib").join("site-packages");
+        std::fs::create_dir_all(&deep).expect("mkdir read dir");
+        let mut host = HostDirs::from_home(home, None, None);
+        host.extra_read_only_dirs = vec![read_dir.clone()];
+        let manifest = acl_grant_manifest_path(&host);
+        let tc_sid = OwnedSid::oxideswarm_toolchain().expect("toolchain sid");
+        let check_mask = FILE_READ_ATTRIBUTES | FILE_TRAVERSE | FILE_READ_DATA;
+        let granted = |p: &Path| dacl_already_grants_sid(p, tc_sid.as_psid(), check_mask);
+
+        prepare_worker_toolchains(&host, &[], None).expect("first start");
+        let staged = tmp.path().join("staged.py");
+        std::fs::write(&staged, b"x = 1\n").expect("write staged file");
+        let moved = deep.join("mod.py");
+        std::fs::rename(&staged, &moved).expect("move file in");
+        assert!(
+            !granted(&moved),
+            "a moved-in file must start without the ACE"
+        );
+
+        invalidate_rx_descendants_verified(&read_dir);
+        prepare_worker_toolchains(&host, &[], None).expect("second start");
+        assert!(
+            granted(&moved),
+            "the next start must grant a file moved in deeper"
+        );
+
+        let key = verified_rx_key(&read_dir);
+        let grants = std::fs::read_to_string(&manifest).expect("grant manifest");
+        assert!(
+            grants
+                .lines()
+                .any(|l| verified_rx_key(Path::new(l.trim())) == key),
+            "revocation needs the manifest line of the read dir: {grants}"
+        );
+        let cache = std::fs::read_to_string(verified_cache_path(&manifest)).unwrap_or_default();
+        assert!(!cache.contains(&key), "read dir in .verified: {cache}");
+        revoke_oxideswarm_toolchain_acls(&manifest).expect("revoke");
+        assert!(!granted(&moved), "revocation must cover the read dir");
     }
 
     /// BUG-174 fail-closed safety: mismatched SIDs, NTFS junction cache paths, directories, and
