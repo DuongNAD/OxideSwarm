@@ -63,7 +63,10 @@ PLAN = {
     "workload": "W3 of design 0093: `cargo test -p rusty_grid_core --lib --offline` and "
                 "`cargo build --release --locked --bin oxideswarm`",
     "sizes": "cold, warm and after one edit; one uncounted warm-up cycle, then at least 3 measured cycles",
-    "expected": "No speed claim is assumed. The reading of the result is the table of design 0125 D2.",
+    "expected": "Written on 2026-12-23, before any run: after the edit, offload needs less than a tenth of the "
+                "laptop's CPU seconds for both commands. It takes at most 0.7 of the laptop's time for the release "
+                "build but not for the short test command, so the row 'Speed' is not expected.",
+    "reading": "The table of design 0125 D2.",
 }
 
 ROW_SPEED = "Speed, with the record"

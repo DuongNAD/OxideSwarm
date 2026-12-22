@@ -1204,7 +1204,8 @@ def run_remote_build_once_mode(args, binary, tmp, started, load_before):
         "plan": {
             "question": "On two physical machines, what is the time of `shard --build-once` on both against the fastest machine alone?",
             "reading": "Table of design 0125 D2: at most 0.5, between 0.5 and 0.7, above 0.7; the primary shard count is the first one",
-            "expected": "No result is assumed",
+            "expected": "Written on 2026-12-23, before any run: above 0.7 for `rusty_grid_core` alone, because the "
+                        "build is one task and the tests of this crate are short",
         },
         "git": git_info(),
         "binary": {"profile": build_profile(binary), "version": sh([binary, "--version"])},

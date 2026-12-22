@@ -413,6 +413,10 @@ python3 benchmarks/grid/bench_offload.py offload --commit <COMMIT> \
     --master <MASTER_ADDR> --worker bench4-win --secret-file ~/bench4/cluster.secret
 ```
 
+Keep the master's default `--max-host-cpu-pct`. A master holds a task back while the worker's machine is
+above 85% CPU, and that wait is part of the measured time. In a rehearsal on a busy Mac a 30 ms task waited
+14 s for this reason, so an idle worker machine matters. The master logs each hold-back.
+
 The script first checks that the worker is connected with workspaces and `cargo`, records its `cargo` and
 `rustc` versions, and runs `cargo fetch --locked` on it without timing it.
 
@@ -448,7 +452,7 @@ python3 benchmarks/grid/bench_shard_r2_m1.py --bin target/release/oxideswarm --m
     skip_serializing_if_is_kept_off_bincode_types workspace_and_all_crates_inherit_msrv_1_96
 ```
 
-`--skip-tests` is needed today: these tests of `rusty_grid_core` read files through the compile-time
+`--skip-tests` is needed (a known limit of `--build-once`, see [sharded runs](../../docs/guides/sharded-runs.md)): these tests of `rusty_grid_core` read files through the compile-time
 `env!("CARGO_MANIFEST_DIR")`, which is the builder's sandbox and is gone when a shard runs. In a loopback
 rehearsal of `-p rusty_grid_core` they failed without the option. The command above therefore measures that
 crate only. Without `--packages` the whole workspace is tested; other crates use the same macro in places
