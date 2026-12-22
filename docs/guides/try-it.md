@@ -29,17 +29,26 @@ Using the one-line installers (`scripts/install.ps1` via `Invoke-WebRequest` on 
 
 ## Stop and remove everything
 
-Press `Ctrl+C` in any running master or worker terminal, quit the tray app (`oxideswarm-tray`) if open, and remove every file for your OS:
+Press `Ctrl+C` in every running master or worker terminal and quit the tray app (`oxideswarm-tray`) if open. **If you installed from a USB setup kit, run its uninstaller first** (`Uninstall OxideSwarm.cmd` on Windows, `Uninstall OxideSwarm.command` on macOS, `bash uninstall.sh` on Linux): it removes the kit's own install folder and autostart entry. Then follow the steps for your OS.
+
+The steps below delete the cluster secret, keys, settings and workspaces. The temporary folder and these state folders are shared by **every OxideSwarm master and worker of the same user** on this machine, so stop all of them first, and keep the folders if you still use one of them.
+
+If you unpacked a release archive by hand instead of using an installer, delete the folder you unpacked too.
 
 ### Windows
 
-1. If you ran a worker with `--isolation fs`, revoke recorded read-only toolchain ACL grants first: `powershell -ExecutionPolicy Bypass -File scripts\windows\revoke-isolation-acls.ps1` (if you used a USB kit, double-click `Uninstall OxideSwarm.cmd` instead).
-2. Stop/remove any optional service or logon entry you installed: `sc.exe stop OxideSwarmWorker`, `sc.exe delete OxideSwarmWorker`, and remove any `OxideSwarm` entry under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
-3. Delete binaries, cache, and state:
+1. Stop and remove any service or logon entry you installed: `sc.exe stop OxideSwarmWorker`, `sc.exe delete OxideSwarmWorker`, and any `OxideSwarm` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+2. If a worker ever ran with `--isolation fs` or `fs+net`, revoke its read-only ACL grants **before you delete anything**: the list of grants is `%USERPROFILE%\.oxideswarm\windows_acl_grants.txt`. The one-line installer does not install the script. Download it (it is also `scripts\windows\revoke-isolation-acls.ps1` in the release zip) and run it:
    ```powershell
-   Remove-Item -Recurse -Force "$env:LOCALAPPDATA\OxideSwarm", "$env:LOCALAPPDATA\oxideswarm", "$env:LOCALAPPDATA\OxideSwarm-USB", "$env:USERPROFILE\.oxideswarm" -ErrorAction SilentlyContinue
+   Invoke-WebRequest -UseBasicParsing -Uri https://raw.githubusercontent.com/DuongNAD/OxideSwarm/v0.5.0/windows/revoke-isolation-acls.ps1 -OutFile revoke-isolation-acls.ps1
+   powershell -ExecutionPolicy Bypass -File .\revoke-isolation-acls.ps1
    ```
-4. Remove the `OxideSwarm\bin` folder from your User `Path` environment variable if added.
+   Go on only when it ends without a warning. If it refuses or reports a failure, fix that and run it again.
+3. Delete binaries, state, workspaces (`%LOCALAPPDATA%\oxideswarm`, the same folder as `OxideSwarm`) and leftover task folders:
+   ```powershell
+   Remove-Item -Recurse -Force "$env:LOCALAPPDATA\OxideSwarm", "$env:USERPROFILE\.oxideswarm", "$env:TEMP\rusty_grid" -ErrorAction SilentlyContinue
+   ```
+4. Remove the `OxideSwarm\bin` folder from your User `Path` environment variable if you added it.
 
 ### macOS
 
@@ -48,22 +57,24 @@ Press `Ctrl+C` in any running master or worker terminal, quit the tray app (`oxi
    launchctl bootout "gui/$(id -u)/com.oxideswarm.worker" 2>/dev/null || true
    rm -f ~/Library/LaunchAgents/com.oxideswarm.*.plist
    ```
-   (If you installed the system LaunchDaemon, run `sudo bash packaging/macos/uninstall_mac_daemon.sh`; if you used a USB kit, double-click `Uninstall OxideSwarm.command`.)
-2. Delete binaries, cache, and state:
+   (If you installed the system LaunchDaemon, run `sudo bash scripts/macos/uninstall_mac_daemon.sh` from the unpacked release archive, or `packaging/macos/uninstall_mac_daemon.sh` from a repository checkout.)
+2. Delete binaries, state, workspaces and leftover task folders:
    ```bash
-   rm -rf ~/.local/bin/oxideswarm ~/.local/bin/oxideswarm-tray ~/.local/bin/rusty-grid ~/.local/bin/ox-mode ~/.oxideswarm ~/Library/Caches/oxideswarm
+   rm -rf ~/.local/bin/oxideswarm ~/.local/bin/oxideswarm-tray ~/.local/bin/rusty-grid ~/.local/bin/ox-mode \
+     ~/.oxideswarm ~/Library/Caches/oxideswarm "${TMPDIR:-/tmp}/rusty_grid-$(id -u)"
    ```
 
 ### Linux
 
-1. Stop and disable any user service you installed (the shipped USB kit unit is `oxideswarm-usb-worker.service`; or run `bash packaging/usb/uninstall.sh`):
+1. Stop and disable any user service you installed:
    ```bash
-   systemctl --user disable --now oxideswarm-usb-worker.service oxideswarm-worker.service 2>/dev/null || true
-   rm -f ~/.config/systemd/user/oxideswarm-usb-worker.service ~/.config/systemd/user/oxideswarm-worker.service && systemctl --user daemon-reload
+   systemctl --user disable --now oxideswarm-worker.service 2>/dev/null || true
+   rm -f ~/.config/systemd/user/oxideswarm-worker.service && systemctl --user daemon-reload
    ```
-2. Delete binaries, cache, and state:
+2. Delete binaries, state, workspaces and leftover task folders:
    ```bash
-   rm -rf ~/.local/bin/oxideswarm ~/.local/bin/oxideswarm-tray ~/.local/bin/rusty-grid ~/.local/bin/ox-mode ~/.oxideswarm ~/.cache/oxideswarm
+   rm -rf ~/.local/bin/oxideswarm ~/.local/bin/oxideswarm-tray ~/.local/bin/rusty-grid ~/.local/bin/ox-mode \
+     ~/.oxideswarm "${XDG_CACHE_HOME:-$HOME/.cache}/oxideswarm" "${TMPDIR:-/tmp}/rusty_grid-$(id -u)"
    ```
 
 ## Report your results (3 short questions)
