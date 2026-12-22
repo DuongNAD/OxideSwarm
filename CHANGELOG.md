@@ -16,6 +16,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Empty `RUSTY_GRID_CONFIG` (`crates/cli/src/config.rs`, `BUG-96`): an empty value counts as not set instead of failing with "Configuration file not found at: ".
+- `--junit-out` target type (`crates/cli/src/shard/junit.rs`, `BUG-113`): an existing device or FIFO is refused instead of being replaced by the report file.
+- Concurrent `verify` and `--junit-out` runs (`crates/cli/src/{verify_gate,shard/junit}.rs`, `BUG-132`, `BUG-113`): a directory that another run creates at the same moment is inspected and used instead of failing the run with "File exists".
+- Saving task output artifacts (`crates/cli/src/connect.rs`, `BUG-77`): every path and checksum of a batch is now checked before the first write, so a bad later artifact no longer leaves the earlier ones on disk.
 - MCP `shard` blob transfers (`crates/cli/src/mcp/shard.rs`, `BUG-162`): uploads and output downloads can be cancelled and have a deadline, so a master that stops answering no longer hangs the call. An explicit `wait_secs` now counts the uploads too; without it they get at least 300 s of their own.
 - MCP matrix blob transfers (`crates/cli/src/mcp/submit_matrix.rs`, `BUG-147`): the same cancellation and deadlines for matrix uploads and output downloads.
 - MCP `task_result` waits (`crates/cli/src/mcp/task_result.rs`, `BUG-164`): a cancellation during the connect is honoured, and a wait that ends during a poll reports the last known status instead of `Unknown`.

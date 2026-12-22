@@ -830,11 +830,25 @@ pub fn validate_output_paths(paths: &[String]) -> Result<Vec<String>, String> {
 }
 
 /// Writes harvested output artifacts to the specified client-side destination directory,
-/// verifying SHA-256 checksums and preventing directory traversal escapes.
+/// verifying SHA-256 checksums and preventing directory traversal escapes. Every path and every
+/// checksum of the batch is checked before the first write.
 pub fn save_output_artifacts(
     artifacts: &[OutputArtifact],
     output_dir: &Path,
 ) -> Result<Vec<PathBuf>, String> {
+    let mut clean_rels = Vec::with_capacity(artifacts.len());
+    for artifact in artifacts {
+        let clean_rel = validate_relative_sandbox_path(&artifact.path)
+            .map_err(|e| format!("Invalid artifact path '{}': {e}", artifact.path))?;
+        if !artifact.verify_checksum() {
+            return Err(format!(
+                "Artifact checksum verification failed for '{}'",
+                artifact.path
+            ));
+        }
+        clean_rels.push(clean_rel);
+    }
+
     if let Ok(meta) = std::fs::metadata(output_dir) {
         if !meta.is_dir() {
             return Err(format!(
@@ -852,17 +866,8 @@ pub fn save_output_artifacts(
 
     let mut written_paths = Vec::with_capacity(artifacts.len());
 
-    for artifact in artifacts {
-        let clean_rel = validate_relative_sandbox_path(&artifact.path)
-            .map_err(|e| format!("Invalid artifact path '{}': {e}", artifact.path))?;
-        let target_path = crate::blobs::prepare_destination(output_dir, &clean_rel)?;
-
-        if !artifact.verify_checksum() {
-            return Err(format!(
-                "Artifact checksum verification failed for '{}'",
-                artifact.path
-            ));
-        }
+    for (artifact, clean_rel) in artifacts.iter().zip(&clean_rels) {
+        let target_path = crate::blobs::prepare_destination(output_dir, clean_rel)?;
 
         let name = target_path
             .file_name()
@@ -1197,5 +1202,23 @@ mod tests {
             conflict_err.contains("minimal") && conflict_err.contains("relay"),
             "got: {conflict_err}"
         );
+    }
+
+    #[test]
+    fn a_bad_later_artifact_leaves_nothing_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        let good = OutputArtifact::new("good.txt", b"valid".to_vec());
+        let mut tampered = OutputArtifact::new("bad.txt", b"tampered".to_vec());
+        tampered.sha256[0] ^= 0xff;
+        let escaping = OutputArtifact::new("../escape.txt", b"x".to_vec());
+
+        let err = save_output_artifacts(&[good.clone(), tampered], &out).unwrap_err();
+        assert!(err.contains("checksum"), "{err}");
+        assert!(!out.exists());
+
+        let err = save_output_artifacts(&[good, escaping], &out).unwrap_err();
+        assert!(err.contains("Invalid artifact path"), "{err}");
+        assert!(!out.exists());
     }
 }
