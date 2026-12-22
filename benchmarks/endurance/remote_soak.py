@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import copy
+import errno
 import hashlib
 import hmac
 import http.client
@@ -51,6 +52,8 @@ DEFAULT_CONTROL_MAX_PER_SOURCE = 2
 DEFAULT_ORPHAN_TIMEOUT_S = 15.0 * 60.0
 MIN_SECRET_BYTES = 16
 MAX_SECRET_BYTES = 256
+MAX_SECRET_FILE_BYTES = 64 * KIB
+MAX_WORKER_LOG_TAIL_BYTES = 256 * KIB
 
 _WORKER_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
 _NONCE_RE = re.compile(r"^[A-Za-z0-9._-]{8,128}$")
@@ -156,17 +159,238 @@ def parse_cluster_secret_text(text: str, source: str = "<secret>") -> str:
     return line.lower()
 
 
+def _is_link_or_reparse(st: os.stat_result) -> bool:
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    attrs = getattr(st, "st_file_attributes", 0)
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+    if attrs and (attrs & reparse_flag):
+        return True
+    if getattr(st, "st_reparse_tag", 0):
+        return True
+    return False
+
+
+def _resolve_system_temp_prefix(abs_target: str) -> Tuple[str, Optional[str]]:
+    """Resolve a known OS/system temp root symlink prefix once (e.g. macOS `/tmp -> /private/tmp`).
+
+    Only canonicalizes the matched system temp root itself; any symlink or NTFS reparse point
+    below that root (or outside a system temp root) remains intact and is refused downstream.
+    """
+    candidates: List[str] = []
+    try:
+        td = tempfile.gettempdir()
+        if td:
+            candidates.append(td)
+    except Exception:
+        pass
+    if os.name != "nt":
+        candidates.extend(("/tmp", "/var/tmp"))
+
+    best: Optional[Tuple[int, str, str]] = None
+    for raw_root in candidates:
+        root_abs = os.path.abspath(raw_root)
+        if os.path.dirname(root_abs) == root_abs:
+            continue
+        root_abs = root_abs.rstrip("\\/")
+        if not root_abs:
+            continue
+        try:
+            rel = os.path.relpath(abs_target, root_abs)
+        except ValueError:
+            continue
+        if (
+            rel in (".", "..")
+            or rel.startswith(".." + os.sep)
+            or (os.altsep is not None and rel.startswith(".." + os.altsep))
+        ):
+            continue
+        try:
+            real_root = os.path.realpath(root_abs)
+            real_st = os.lstat(real_root)
+        except OSError:
+            continue
+        if _is_link_or_reparse(real_st) or not stat.S_ISDIR(real_st.st_mode):
+            continue
+        root_len = len(os.path.normcase(root_abs))
+        if best is None or root_len > best[0]:
+            best = (root_len, real_root, rel)
+
+    if best is None:
+        return abs_target, None
+    _, real_root, rel = best
+    return os.path.join(real_root, rel), real_root
+
+
+def _validate_regular_file_path(raw_path: str, *, create_parent: bool) -> str:
+    raw = os.fspath(raw_path)
+    if not raw or not str(raw).strip():
+        raise ValueError("path must not be empty")
+    if raw.endswith(os.sep) or (os.altsep is not None and raw.endswith(os.altsep)):
+        raise ValueError("path must name a file, not a directory: %r" % (raw,))
+    base = os.path.basename(raw)
+    if base in ("", ".", ".."):
+        raise ValueError("path must name a file: %r" % (raw,))
+    abs_target, canonical_temp_root = _resolve_system_temp_prefix(os.path.abspath(raw))
+    parent = os.path.dirname(abs_target)
+    if parent:
+        probe = parent
+        missing: List[str] = []
+        while probe:
+            try:
+                st = os.lstat(probe)
+            except FileNotFoundError:
+                next_probe = os.path.dirname(probe)
+                if next_probe == probe:
+                    break
+                missing.append(os.path.basename(probe))
+                probe = next_probe
+                continue
+            if _is_link_or_reparse(st):
+                raise ValueError("refusing symlink or reparse-point ancestor directory: %s" % probe)
+            if not stat.S_ISDIR(st.st_mode):
+                raise ValueError("parent path component is not a directory: %s" % probe)
+            break
+        if canonical_temp_root is not None:
+            norm_stop = os.path.normcase(canonical_temp_root)
+            anc = probe
+            while anc and os.path.normcase(anc) != norm_stop:
+                anc_st = os.lstat(anc)
+                if _is_link_or_reparse(anc_st):
+                    raise ValueError("refusing symlink or reparse-point ancestor directory: %s" % anc)
+                if not stat.S_ISDIR(anc_st.st_mode):
+                    raise ValueError("parent path component is not a directory: %s" % anc)
+                next_anc = os.path.dirname(anc)
+                if next_anc == anc:
+                    break
+                anc = next_anc
+        if create_parent and missing:
+            cur = probe
+            for part in reversed(missing):
+                cur = os.path.join(cur, part)
+                try:
+                    os.mkdir(cur)
+                except FileExistsError:
+                    cur_st = os.lstat(cur)
+                    if _is_link_or_reparse(cur_st) or not stat.S_ISDIR(cur_st.st_mode):
+                        raise ValueError("refusing non-directory or link parent: %s" % cur) from None
+    return abs_target
+
+
+def _write_text_atomic_checked(path: str, content: str, *, mode: int = 0o600) -> None:
+    abs_target = _validate_regular_file_path(path, create_parent=True)
+    if os.path.lexists(abs_target):
+        st = os.lstat(abs_target)
+        if _is_link_or_reparse(st):
+            raise ValueError("refusing symlink or reparse-point target file: %s" % abs_target)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("refusing non-regular target file: %s" % abs_target)
+    parent = os.path.dirname(abs_target)
+    base = os.path.basename(abs_target)
+    data = content.encode("utf-8")
+    open_flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    tmp_path: Optional[str] = None
+    fd: Optional[int] = None
+    for _ in range(16):
+        cand = os.path.join(parent, ".%s.tmp.%d.%s" % (base, os.getpid(), secrets.token_hex(8)))
+        try:
+            fd = os.open(cand, open_flags, mode)
+            tmp_path = cand
+            break
+        except FileExistsError:
+            continue
+    if fd is None or tmp_path is None:
+        raise OSError("could not allocate unique temp file in %s" % parent)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fd = None
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if os.path.lexists(abs_target):
+            post_st = os.lstat(abs_target)
+            if _is_link_or_reparse(post_st) or not stat.S_ISREG(post_st.st_mode):
+                raise ValueError("refusing to replace link or non-regular file: %s" % abs_target)
+        os.replace(tmp_path, abs_target)
+        tmp_path = None
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
 def load_secret_file(path: str) -> Tuple[str, str]:
     """Read a cluster secret from `path` matching `ClusterSecret::load_file`, warning on wide permissions."""
     if not path or not str(path).strip():
         raise ValueError("--secret-file is required")
-    abs_path = os.path.abspath(str(path))
-    if not os.path.isfile(abs_path):
+    caller_abs = os.path.abspath(str(path))
+    abs_path = _validate_regular_file_path(str(path), create_parent=False)
+    try:
+        st = os.lstat(abs_path)
+    except FileNotFoundError:
+        raise ValueError("secret file does not exist or is not a regular file: %s" % abs_path) from None
+    if _is_link_or_reparse(st):
+        raise ValueError("refusing symlink or reparse-point secret file: %s" % abs_path)
+    if not stat.S_ISREG(st.st_mode):
         raise ValueError("secret file does not exist or is not a regular file: %s" % abs_path)
+    if st.st_size > MAX_SECRET_FILE_BYTES:
+        raise ValueError(
+            "secret file exceeds %d byte limit: %s" % (MAX_SECRET_FILE_BYTES, abs_path)
+        )
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    try:
+        fd = os.open(abs_path, flags)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EISDIR):
+            raise ValueError("refusing symlink or directory secret file: %s" % abs_path) from exc
+        raise ValueError("cannot open secret file %s: %s" % (abs_path, exc)) from exc
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise ValueError("secret file is not a regular file: %s" % abs_path)
+        if fst.st_size > MAX_SECRET_FILE_BYTES:
+            raise ValueError(
+                "secret file exceeds %d byte limit: %s" % (MAX_SECRET_FILE_BYTES, abs_path)
+            )
+        chunks: List[bytes] = []
+        remaining = MAX_SECRET_FILE_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(16384, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+    finally:
+        os.close(fd)
+    if len(raw) > MAX_SECRET_FILE_BYTES:
+        raise ValueError(
+            "secret file exceeds %d byte limit: %s" % (MAX_SECRET_FILE_BYTES, abs_path)
+        )
     _warn_if_secret_readable_by_others(abs_path)
-    with open(abs_path, "r", encoding="utf-8") as f:
-        text = f.read()
-    return abs_path, parse_cluster_secret_text(text, abs_path)
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("secret file '%s' is not valid UTF-8" % abs_path) from exc
+    return caller_abs, parse_cluster_secret_text(text, abs_path)
 
 
 def parse_host_port(addr: str, default_port: int = 0) -> Tuple[str, int]:
@@ -793,9 +1017,11 @@ class SoakControlServer:
         self._thread.start()
 
         if self.port_file:
-            os.makedirs(os.path.dirname(os.path.abspath(self.port_file)), exist_ok=True)
-            with open(self.port_file, "w", encoding="utf-8") as f:
-                f.write(self.connect_addr + "\n")
+            try:
+                _write_text_atomic_checked(self.port_file, self.connect_addr + "\n")
+            except Exception:
+                self.stop()
+                raise
 
     def _elapsed_now(self) -> Tuple[bool, float]:
         if self._soak_t0 is None:
@@ -1413,9 +1639,7 @@ def create_remote_soak_cluster(
                                 self.master_port = int(bound_port)
                                 self.master_addr = format_host_port(conn_host, bound_port)
                             if self._master_port_file:
-                                os.makedirs(os.path.dirname(os.path.abspath(self._master_port_file)), exist_ok=True)
-                                with open(self._master_port_file, "w", encoding="utf-8") as mpf:
-                                    mpf.write(self.master_addr + "\n")
+                                _write_text_atomic_checked(self._master_port_file, self.master_addr + "\n")
                             dash_deadline = time.monotonic() + 5.0
                             self.dashboard_addr = ""
                             while time.monotonic() < dash_deadline:
@@ -1961,27 +2185,46 @@ class WorkerAgent:
         if self.workspaces:
             args += ["--workspaces", "--workspace-root", self.workspace_dir]
         kw: Dict[str, Any] = {} if self.base.IS_WINDOWS else {"start_new_session": True}
-        p = subprocess.Popen(
-            args,
-            stdout=log_f,
-            stderr=subprocess.STDOUT,
-            env=self._worker_env(),
-            **kw,
-        )
+        try:
+            p = subprocess.Popen(
+                args,
+                stdout=log_f,
+                stderr=subprocess.STDOUT,
+                env=self._worker_env(),
+                **kw,
+            )
+        except Exception:
+            try:
+                log_f.close()
+            except Exception:
+                pass
+            raise
         self._record_pid_start(p.pid)
         with self._lock:
             self._worker_proc = p
             self._worker_log = log_f
         time.sleep(0.25)
         if p.poll() is not None:
+            with self._lock:
+                if self._worker_proc is p:
+                    self._worker_proc = None
+                if self._worker_log is log_f:
+                    self._worker_log = None
             try:
                 log_f.close()
             except Exception:
                 pass
             tail = ""
-            if os.path.isfile(log_path):
-                with open(log_path, encoding="utf-8", errors="replace") as rf:
-                    tail = "\n".join(rf.read().splitlines()[-10:])
+            try:
+                lst = os.lstat(log_path)
+                if not _is_link_or_reparse(lst) and stat.S_ISREG(lst.st_mode):
+                    with open(log_path, "rb") as rf:
+                        if lst.st_size > MAX_WORKER_LOG_TAIL_BYTES:
+                            rf.seek(lst.st_size - MAX_WORKER_LOG_TAIL_BYTES)
+                        tail_txt = rf.read(MAX_WORKER_LOG_TAIL_BYTES).decode("utf-8", errors="replace")
+                        tail = "\n".join(tail_txt.splitlines()[-10:])
+            except OSError:
+                tail = ""
             raise RuntimeError(
                 "worker %s exited early (code=%s): %s" % (self.name, p.returncode, self._redact(tail))
             )

@@ -293,35 +293,41 @@ impl From<HumanMapReduceResult> for MapReduceResult {
     }
 }
 
-impl From<MapReduceResult> for BinaryMapReduceResult {
-    fn from(r: MapReduceResult) -> Self {
-        Self {
+impl TryFrom<MapReduceResult> for BinaryMapReduceResult {
+    type Error = serde_json::Error;
+
+    fn try_from(r: MapReduceResult) -> Result<Self, Self::Error> {
+        let output_json = serde_json::to_string(&r.output)?;
+        Ok(Self {
             job_id: r.job_id,
             status: r.status,
-            output_json: serde_json::to_string(&r.output).unwrap_or_else(|_| "{}".into()),
+            output_json,
             map_tasks_total: r.map_tasks_total,
             map_tasks_completed: r.map_tasks_completed,
             reduce_tasks_total: r.reduce_tasks_total,
             reduce_tasks_completed: r.reduce_tasks_completed,
             execution_time_ms: r.execution_time_ms,
             error: r.error,
-        }
+        })
     }
 }
 
-impl From<BinaryMapReduceResult> for MapReduceResult {
-    fn from(b: BinaryMapReduceResult) -> Self {
-        Self {
+impl TryFrom<BinaryMapReduceResult> for MapReduceResult {
+    type Error = serde_json::Error;
+
+    fn try_from(b: BinaryMapReduceResult) -> Result<Self, Self::Error> {
+        let output: HashMap<String, serde_json::Value> = serde_json::from_str(&b.output_json)?;
+        Ok(Self {
             job_id: b.job_id,
             status: b.status,
-            output: serde_json::from_str(&b.output_json).unwrap_or_default(),
+            output,
             map_tasks_total: b.map_tasks_total,
             map_tasks_completed: b.map_tasks_completed,
             reduce_tasks_total: b.reduce_tasks_total,
             reduce_tasks_completed: b.reduce_tasks_completed,
             execution_time_ms: b.execution_time_ms,
             error: b.error,
-        }
+        })
     }
 }
 
@@ -330,7 +336,12 @@ impl Serialize for MapReduceResult {
         if serializer.is_human_readable() {
             HumanMapReduceResult::from(self.clone()).serialize(serializer)
         } else {
-            BinaryMapReduceResult::from(self.clone()).serialize(serializer)
+            let binary = BinaryMapReduceResult::try_from(self.clone()).map_err(|e| {
+                serde::ser::Error::custom(format!(
+                    "failed to encode MapReduceResult output_json: {e}"
+                ))
+            })?;
+            binary.serialize(serializer)
         }
     }
 }
@@ -340,7 +351,10 @@ impl<'de> Deserialize<'de> for MapReduceResult {
         if deserializer.is_human_readable() {
             HumanMapReduceResult::deserialize(deserializer).map(Into::into)
         } else {
-            BinaryMapReduceResult::deserialize(deserializer).map(Into::into)
+            let binary = BinaryMapReduceResult::deserialize(deserializer)?;
+            Self::try_from(binary).map_err(|e| {
+                serde::de::Error::custom(format!("invalid MapReduceResult output_json: {e}"))
+            })
         }
     }
 }
@@ -399,5 +413,38 @@ mod tests {
         let bin = bincode::serialize(&res).expect("bincode serialize");
         let bin_deser: MapReduceResult = bincode::deserialize(&bin).expect("bincode deserialize");
         assert_eq!(res, bin_deser);
+    }
+
+    #[test]
+    fn test_mapreduce_result_bincode_rejects_malformed_or_non_object_output_json() {
+        for bad_json in [
+            "{corrupted",
+            "",
+            "[1, 2, 3]",
+            "null",
+            "42",
+            "\"not-a-map\"",
+            "{\"k\": 1} trailing",
+        ] {
+            let malformed = BinaryMapReduceResult {
+                job_id: Uuid::from_u128(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef),
+                status: "Completed".into(),
+                output_json: bad_json.into(),
+                map_tasks_total: 1,
+                map_tasks_completed: 1,
+                reduce_tasks_total: 1,
+                reduce_tasks_completed: 1,
+                execution_time_ms: 5,
+                error: None,
+            };
+            let wire_bytes = bincode::serialize(&malformed).expect("encode malformed frame");
+            let err = bincode::deserialize::<MapReduceResult>(&wire_bytes).expect_err(&format!(
+                "malformed output_json {bad_json:?} must fail closed"
+            ));
+            assert!(
+                err.to_string().contains("output_json"),
+                "expected descriptive output_json error for {bad_json:?}, got: {err}"
+            );
+        }
     }
 }

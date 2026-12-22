@@ -987,7 +987,35 @@ async fn test_mcp_tool_adversarial_validation() {
     assert_eq!(doc_neg_resp["id"], 80);
     assert_eq!(doc_neg_resp["error"]["code"], -32602);
 
-    // - Extreme worker expectation (C2 fails cleanly and sets isError: true)
+    // - Worker expectation above the documented bound is refused before connecting (BUG-142)
+    mcp.send_line(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 82,
+            "method": "tools/call",
+            "params": {
+                "name": "doctor",
+                "arguments": {
+                    "expect_workers": 999999,
+                    "skip_gpu": true,
+                    "skip_spread": true
+                }
+            }
+        })
+        .to_string(),
+    );
+    let doc_bound_resp = mcp.read_json_response();
+    assert_eq!(doc_bound_resp["id"], 82);
+    assert_eq!(doc_bound_resp["result"]["isError"], true);
+    let doc_bound_text = doc_bound_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        doc_bound_text.contains("expect_workers") && doc_bound_text.contains("1024"),
+        "expect_workers 999999 must be refused with its bounds, got: {doc_bound_text}"
+    );
+
+    // - Largest accepted worker expectation (C2 fails cleanly and sets isError: true)
     mcp.send_line(
         &json!({
             "jsonrpc": "2.0",
@@ -996,7 +1024,7 @@ async fn test_mcp_tool_adversarial_validation() {
             "params": {
                 "name": "doctor",
                 "arguments": {
-                    "expect_workers": 999999,
+                    "expect_workers": 1024,
                     "skip_gpu": true,
                     "skip_spread": true
                 }
@@ -1015,7 +1043,7 @@ async fn test_mcp_tool_adversarial_validation() {
     assert_eq!(c2["id"], "C2");
     assert_eq!(
         c2["outcome"], "fail",
-        "expect_workers 999999 on 1 worker cluster must fail C2"
+        "expect_workers 1024 on 1 worker cluster must fail C2"
     );
 
     // Final stdout hygiene check on entire session

@@ -1069,19 +1069,27 @@ pub fn available_tools() -> Vec<ToolDefinition> {
                 "properties": {
                     "expect_workers": {
                         "type": "integer",
-                        "description": "Minimum expected connected workers (default: 1)"
+                        "minimum": 0,
+                        "maximum": 1024,
+                        "description": "Minimum expected connected workers (0..=1024, default: 1)"
                     },
                     "timeout_secs": {
                         "type": "integer",
-                        "description": "Probe timeout in seconds (default: 60)"
+                        "minimum": 1,
+                        "maximum": 3600,
+                        "description": "Probe timeout in seconds (1..=3600, default: 60)"
                     },
                     "gpu_dim": {
                         "type": "integer",
-                        "description": "Matrix dimension for GPU probe (default: 512)"
+                        "minimum": 1,
+                        "maximum": 8192,
+                        "description": "Matrix dimension for GPU probe (1..=8192, default: 512)"
                     },
                     "spread_tasks": {
                         "type": "integer",
-                        "description": "Number of spread check tasks (default: 4 per worker)"
+                        "minimum": 1,
+                        "maximum": 1024,
+                        "description": "Number of spread check tasks (1..=1024, default: 4 per worker)"
                     },
                     "skip_gpu": {
                         "type": "boolean",
@@ -4147,5 +4155,39 @@ mod tests {
             fut_size <= 16 * 1024,
             "call_tool future must stay small enough for 2 MiB Linux test stacks, got {fut_size} bytes"
         );
+    }
+
+    #[test]
+    fn test_mcp_doctor_input_schema_advertises_numeric_bounds() {
+        let schema = available_tools()
+            .into_iter()
+            .find(|t| t.name == "doctor")
+            .expect("doctor tool definition must exist")
+            .input_schema;
+        let props = schema["properties"]
+            .as_object()
+            .expect("doctor schema properties must be an object");
+
+        for (field, min, max) in [
+            ("expect_workers", 0_u64, 1024_u64),
+            ("timeout_secs", 1_u64, 3600_u64),
+            ("gpu_dim", 1_u64, 8192_u64),
+            ("spread_tasks", 1_u64, 1024_u64),
+        ] {
+            let prop = props
+                .get(field)
+                .unwrap_or_else(|| panic!("missing doctor property '{field}'"));
+            assert_eq!(prop["type"], "integer", "field '{field}' must be integer");
+            assert_eq!(
+                prop["minimum"].as_u64(),
+                Some(min),
+                "field '{field}' minimum mismatch"
+            );
+            assert_eq!(
+                prop["maximum"].as_u64(),
+                Some(max),
+                "field '{field}' maximum mismatch"
+            );
+        }
     }
 }
