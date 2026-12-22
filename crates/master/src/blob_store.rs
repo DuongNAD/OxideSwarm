@@ -49,11 +49,13 @@ pub const DEFAULT_OUTPUT_PIN_RETENTION: Duration = Duration::from_secs(600);
 /// Maximum number of evicted blob files deleted per lock hold.
 const EVICTION_BATCH_SIZE: usize = 64;
 
-/// Maximum concurrent in-progress upload slots allowed for a single connection (`owner`).
-pub const MAX_UPLOADS_PER_OWNER: usize = 64;
+/// Maximum concurrent in-progress upload slots allowed for a single connection (`owner`). A worker
+/// uploads up to `TRANSFER_CONCURRENCY` (8) outputs per task, so this leaves room for 32 tasks that
+/// finish at once.
+pub const MAX_UPLOADS_PER_OWNER: usize = 256;
 
 /// Maximum concurrent in-progress upload slots allowed across all connections on the master.
-pub const MAX_TOTAL_UPLOADS: usize = 256;
+pub const MAX_TOTAL_UPLOADS: usize = 512;
 
 /// Where the blob store lives and how large it may grow.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2552,7 +2554,7 @@ mod tests {
     #[tokio::test]
     async fn bug75_upload_slot_caps_and_existing_blob_size_check() {
         let dir = tempfile::tempdir().unwrap();
-        let store = open(dir.path(), 1 << 20);
+        let mut store = open(dir.path(), 1 << 20);
 
         // 1. Existing blob must reject a Write announcing a different total_size.
         let payload = b"0123456789";
@@ -2596,7 +2598,9 @@ mod tests {
             "matching size on existing blob must return Written complete=true, got: {ok_size_reply:?}"
         );
 
-        // 2. Per-connection concurrent upload cap (64): 64 partial uploads succeed, 65th fails.
+        // 2. Per-connection cap: 64 partial uploads succeed, the 65th fails. The test sets its own
+        // cap, because each open upload holds a file and macOS allows 256 by default.
+        Arc::get_mut(&mut store).unwrap().max_uploads_per_owner = 64;
         let mut first_id = None;
         for i in 0..64u32 {
             let blob = format!("partial-blob-{i:04}");

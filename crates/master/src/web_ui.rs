@@ -1620,6 +1620,20 @@ pub async fn api_rendezvous_register(
                 })),
             ));
         }
+        // `api_rendezvous_master` gives anyone a validly signed copy without the ticket. Posted
+        // back, that copy must not erase the ticket of the lease it was made from.
+        if lease.timestamp == existing.timestamp
+            && lease.p2p_ticket.is_none()
+            && existing.p2p_ticket.is_some()
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": "Stale lease",
+                    "message": "Rendezvous lease is a copy of the active lease without its P2P ticket"
+                })),
+            ));
+        }
     }
     *guard = Some(lease);
     Ok(StatusCode::OK)
@@ -2550,6 +2564,39 @@ mod tests {
                 .unwrap()
                 .cluster_addr,
             "10.0.0.30:8088"
+        );
+
+        // 5. The public copy of that lease has no ticket; posting it back keeps the stored one.
+        let public = api_rendezvous_master(
+            State(state.clone()),
+            axum::http::HeaderMap::new(),
+            "/api/rendezvous/master".parse().unwrap(),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert!(public.p2p_ticket.is_none());
+        assert!(public.verify(&sec, crate::rendezvous::LEASE_CLOCK_SKEW_SECS));
+        let (status, _) = api_rendezvous_register(
+            State(state.clone()),
+            axum::http::HeaderMap::new(),
+            "/api/rendezvous/register".parse().unwrap(),
+            None,
+            Json(public),
+        )
+        .await
+        .expect_err("the public copy must not replace the active lease");
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(
+            state
+                .rendezvous_registry
+                .read()
+                .await
+                .as_ref()
+                .unwrap()
+                .p2p_ticket
+                .as_deref(),
+            Some("ticket-renewed")
         );
     }
 }
