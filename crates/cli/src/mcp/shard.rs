@@ -1045,7 +1045,8 @@ pub(super) async fn tool_shard(
     let mut junit_inputs = Vec::with_capacity(executions.len());
 
     if any_outputs && (base_out_dir.is_some() || junit_out_path.is_some()) {
-        let dl_deadline = safe_deadline(BLOB_TRANSFER_TIMEOUT);
+        let run_wait = resolve_run_wait_secs(explicit_wait_secs, executions.len(), timeout_secs);
+        let dl_deadline = safe_deadline(Duration::from_secs(run_wait).max(BLOB_TRANSFER_TIMEOUT));
         match connect_blob_bounded(
             &target_addr,
             state.secret.as_ref(),

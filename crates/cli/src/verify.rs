@@ -372,7 +372,7 @@ async fn replica(
     task: Task,
     timeout: Duration,
 ) -> Result<Vec<BlobFile>, String> {
-    let deadline = tokio::time::Instant::now() + timeout;
+    let deadline = crate::matrix::safe_deadline(timeout);
     match tokio::time::timeout_at(
         deadline,
         transport.send_msg(&ClientMessage::SubmitTask { task, wait: true }),
@@ -937,6 +937,37 @@ mod tests {
         ];
         let dup_err = compare(&dup, None).unwrap_err();
         assert!(dup_err.contains("conflicting digests"), "{dup_err}");
+    }
+
+    #[tokio::test]
+    async fn an_extreme_task_timeout_does_not_overflow_the_replica_deadline() {
+        let template = Task::new(
+            rusty_grid_core::task::TaskSpec::Command {
+                program: "true".into(),
+                args: vec![],
+                env: Default::default(),
+                working_dir: None,
+                stdin: None,
+            },
+            TaskRequirements::generic(1, u64::MAX),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        // The peer hangs up at once, so the replica ends with an error instead of a panic.
+        drop(listener.accept().await.unwrap());
+        let target = Target {
+            id: Uuid::new_v4(),
+            name: "gone-worker".into(),
+            system: System::default(),
+        };
+        let mut transport = MessageTransport::new(GridStream::Tcp(client));
+        let task = replica_task(&template, target.id);
+        let err = replica(&mut transport, task, Duration::from_secs(u64::MAX))
+            .await
+            .unwrap_err();
+        assert!(!err.contains("timed out"), "{err}");
     }
 
     #[tokio::test]
