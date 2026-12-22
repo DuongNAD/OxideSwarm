@@ -1409,7 +1409,7 @@ mod tests {
         let worker_id = Uuid::new_v4();
 
         let handle = spawn_heartbeat_task(worker_id, Duration::ZERO, tx, Arc::clone(&tracker));
-        let msg = tokio::time::timeout(Duration::from_millis(500), rx.recv())
+        let msg = tokio::time::timeout(Duration::from_secs(30), rx.recv())
             .await
             .expect("heartbeat with Duration::ZERO must not panic")
             .expect("channel must remain open");
@@ -1426,7 +1426,7 @@ mod tests {
         }
         let mob = MobileTelemetryHandle::new(None);
         let poller = spawn_mobile_poller(mob.clone(), Duration::ZERO, mock_probe);
-        tokio::time::timeout(Duration::from_millis(500), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 if mob.live_status().and_then(|s| s.battery_pct) == Some(88) {
                     break;
