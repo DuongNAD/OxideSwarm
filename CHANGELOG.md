@@ -16,6 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- M15 Quick start benchmark (`benchmarks/grid/bench_m15_quickstart.py`, `BUG-151`): a failed run reads only the end of a child log instead of the whole file.
 - Shard benchmark (`benchmarks/grid/bench_shard_r2_m1.py`, `BUG-149`): start-up deadlines use a monotonic clock, the parent closes child log handles after the spawn, an early exit reads only the end of the log, and the other reads close their files.
 - Endurance harness (`benchmarks/endurance/endurance.py`, `BUG-158`): the parent closes each child's log handle right after the spawn, also when the spawn fails, and reads at most 64 KiB of a `--master @file` ticket.
 - Android bridge CI test flake (`crates/android_bridge/src/lib.rs`, `TEST-133`): widened five hardcoded 400 ms–5 s connect/status/exit test poll loops (including `test_concurrent_start_calls_start_only_one_worker`) to `30 s` `Instant` deadlines so slower Windows CI runners have room for Tokio startup and host tool probes.
