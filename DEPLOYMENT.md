@@ -278,7 +278,7 @@ This app runs the **compute-grid worker** (not the agent-mesh node) in-process v
 
 ### 3.5 Upgrading a running grid (master and workers)
 `Task`, `TaskResult`, and message frames are encoded positionally with bincode. Workers, clients, and the master
-exchange `PROTOCOL_VERSION_CURRENT` (version `12` on the `0.5.0` train, `11` in releases `0.4.9` to `0.4.11`, `10` in releases `0.4.0` to `0.4.8`, `9` in `0.3.0`). **A master accepts one version back**
+exchange `PROTOCOL_VERSION_CURRENT` (version `12` in releases `0.5.0` and `0.5.1`, `11` in releases `0.4.9` to `0.4.11`, `10` in releases `0.4.0` to `0.4.8`, `9` in `0.3.0`). **A master accepts one version back**
 (`PROTOCOL_VERSION_MIN_COMPATIBLE == PROTOCOL_VERSION_CURRENT - 1`, the window of `docs/design/0083-one-version-window.md`):
 a protocol `12` master serves `0.4.9`–`0.4.11` (`protocol 11`) workers and clients, which keep working unchanged while you
 upgrade them one at a time (`protocol 11` workers simply ignore the non-critical `"live-output"` task extension so

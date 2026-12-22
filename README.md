@@ -15,7 +15,7 @@ For developers, students, and coding-agent users who want to offload builds and 
 
 </div>
 
-Install `v0.5.0` for your user (no `sudo`, checks `SHA256SUMS` and GitHub build provenance):
+Install `v0.5.1` for your user (no `sudo`, checks `SHA256SUMS` and GitHub build provenance):
 
 ```bash
 # macOS / Linux
@@ -65,7 +65,7 @@ local runs ([record](benchmarks/sweep/results/2026-11-18-w1-two-machines-lan.jso
 
 ## Install
 
-The two-step commands above install `v0.5.0` into `~/.local/bin` (macOS/Linux) or `%LOCALAPPDATA%\OxideSwarm\bin` (Windows) with no background service. Both `scripts/install.sh` and `scripts/install.ps1` verify `SHA256SUMS` before unpacking, run `gh attestation verify` when `gh` is logged in (warning and continuing after `SHA256SUMS` otherwise), and accept `--version`, `--dir`, `--gpu`, `--dry-run` (Windows: `-Version`, `-Dir`, `-Gpu`, `-DryRun`), plus `OXIDESWARM_DOWNLOAD_BASE` for mirrors or tests.
+The two-step commands above install `v0.5.1` into `~/.local/bin` (macOS/Linux) or `%LOCALAPPDATA%\OxideSwarm\bin` (Windows) with no background service. Both `scripts/install.sh` and `scripts/install.ps1` verify `SHA256SUMS` before unpacking, run `gh attestation verify` when `gh` is logged in (warning and continuing after `SHA256SUMS` otherwise), and accept `--version`, `--dir`, `--gpu`, `--dry-run` (Windows: `-Version`, `-Dir`, `-Gpu`, `-DryRun`), plus `OXIDESWARM_DOWNLOAD_BASE` for mirrors or tests.
 
 **Unsigned binaries:** Release binaries are not code-signed or notarized yet (`ECO-5`). Binaries fetched via `scripts/install.sh` (macOS/Linux) or `scripts/install.ps1` (Windows) carry no quarantine or Mark-of-the-Web flag; browser downloads need `xattr -dr com.apple.quarantine <DIR>` on macOS or `Unblock-File` before `Expand-Archive` on Windows (otherwise Gatekeeper blocks or SmartScreen prompts "More info" -> "Run anyway").
 

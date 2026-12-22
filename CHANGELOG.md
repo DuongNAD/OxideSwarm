@@ -5,6 +5,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-23
+
+A maintenance release: bug fixes for the CLI, the MCP server, the master, the worker and the Windows sandbox, a safer USB kit update, and shorter guides. It has no wire or store format change (`PROTOCOL_VERSION_CURRENT = 12`, `PROTOCOL_VERSION_MIN_COMPATIBLE = 11`, `STORE_FORMAT_VERSION = 6`) and mixes freely with `0.5.0`.
+
+### What changes for users in 0.5.1
+
+- **Windows workers with `--isolation fs` restart faster:** a restart no longer walks the whole Rust toolchain folder again (about 54 s in one recorded run) unless the toolchain changed.
+- **No more hangs in MCP calls:** `shard`, matrix `submit`, `task_result` and `tasks/result` follow their time limits and can be cancelled while the master does not answer. An explicit `wait_secs` of a `shard` or matrix call now counts its uploads too.
+- **Result artifacts are checked before they are written:** if the path or checksum of one inline artifact is bad, the CLI writes none of them.
+- **Windows tasks keep their own `Path`, `CARGO_HOME`, `RUSTUP_HOME` and `LIB`,** whatever the letter case.
+- **Safer USB kit update:** it stops only the worker, and refuses while another OxideSwarm program runs from the same install.
+- **Stricter checks that can refuse an unusual setup:** see the upgrade notes below.
+
+### Upgrading from 0.5.0
+
+- **No wire or store format change (mixes freely with `0.5.0`):** upgrade masters, workers and clients in any order. From `0.4.11` or earlier, follow [Upgrading from 0.4.11](#upgrading-from-0411) first: upgrade the master first, after a clean stop, and keep a copy of `--state-dir`.
+- **Update in place** with `oxideswarm update` (verified against the offline release key `pubkey_fp=8e96465eced8`), or run `scripts/install.sh` / `scripts/install.ps1`, which now default to `0.5.1`.
+- **`--state-dir` must be a real folder.** A state directory that is itself a symbolic link or a junction is now refused (`BUG-119`), and so is a cold-results folder (`BUG-118`). Give the path of the real folder. Links in parent folders still work.
+- **Worker tags:** a tag that starts with `require:` or holds a control character is refused, and so is a control character in a placement constraint.
+- **Agent Mesh `grid_*` commands:** an argument of the wrong JSON type is refused with an error that names it (`BUG-167`). Before, the default was used without a message.
+- **A rendezvous registry that holds the cluster secret** needs both signatures on a lease (`BUG-166`). Masters since `0.4.9` send both.
+- Building from source requires Rust `1.96` or newer (`Q119`).
+
 ### Added
 
 - README first screen and honest limits (`README.md`, `LAUNCH-1`, `TESTER-3`): shortened the first screen for strangers (what it does, two install commands, quick start) and rewrote "Status and limits" as one checkable list (not code-signed by Apple or Microsoft, offline Ed25519-signed `SHA256SUMS.sig` from `v0.4.10`, not on Homebrew or crates.io, no independent security review, isolation off by default, Android never run on a device, no speed record against other tools, one maintainer, mostly agent-written code), each line naming its source file.

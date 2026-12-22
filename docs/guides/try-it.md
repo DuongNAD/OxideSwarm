@@ -40,7 +40,7 @@ If you unpacked a release archive by hand instead of using an installer, delete 
 1. Stop and remove any service or logon entry you installed: `sc.exe stop OxideSwarmWorker`, `sc.exe delete OxideSwarmWorker`, and any `OxideSwarm` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
 2. If a worker ever ran with `--isolation fs` or `fs+net`, revoke its read-only ACL grants **before you delete anything**: the list of grants is `%USERPROFILE%\.oxideswarm\windows_acl_grants.txt`. The one-line installer does not install the script. Download it (it is also `scripts\windows\revoke-isolation-acls.ps1` in the release zip) and run it:
    ```powershell
-   Invoke-WebRequest -UseBasicParsing -Uri https://raw.githubusercontent.com/DuongNAD/OxideSwarm/v0.5.0/windows/revoke-isolation-acls.ps1 -OutFile revoke-isolation-acls.ps1
+   Invoke-WebRequest -UseBasicParsing -Uri https://raw.githubusercontent.com/DuongNAD/OxideSwarm/v0.5.1/windows/revoke-isolation-acls.ps1 -OutFile revoke-isolation-acls.ps1
    powershell -ExecutionPolicy Bypass -File .\revoke-isolation-acls.ps1
    ```
    Go on only when it ends without a warning. If it refuses or reports a failure, fix that and run it again.

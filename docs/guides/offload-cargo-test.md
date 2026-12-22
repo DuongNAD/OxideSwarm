@@ -12,7 +12,7 @@ Sync a local Rust repository from your development machine into a persistent wor
 
 ## Happy path (8 steps)
 
-### 1. Install OxideSwarm on both machines (`v0.5.0`)
+### 1. Install OxideSwarm on both machines (`v0.5.1`)
 
 On macOS or Linux:
 
