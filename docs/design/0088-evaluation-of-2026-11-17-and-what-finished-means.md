@@ -1,7 +1,7 @@
 # 0088: Evaluation of 2026-11-17 and what finished means
 
 Status: Accepted (plan; builds nothing; the owner decided Q82 and Q83 on 2026-11-17)
-Created: 2026-11-17    Updated: 2026-12-05
+Created: 2026-11-17    Updated: 2026-12-22
 
 ## Summary
 
@@ -230,3 +230,10 @@ The owner decided both in chat on 2026-11-17, at the recommended default.
   E1, E6, E7. Open: E2 to E5, E8 to E10.
 - 2026-12-13: E3 root-cause audit of the 9 red `master` push CI runs of 2026-12-08 completed (16 hosted macOS arm64 runner-not-acquired cancellations during the 15:26/15:42 batch merges; 4 real test failure jobs: 2x `TEST-114` fixed by `#669`, plus newly claimed `TEST-118` and `TEST-119`), `TEST-103` marked Implemented (`#500`, `8/8` CI endurance + `20/20` local loop), and `docs/BACKLOG.md` Index synced (`TEST-111`, `TEST-113`–`TEST-119`, `BUG-54`–`BUG-57`; 355 items: 255 Implemented, 27 Partial, 73 Planned; 18 open In, 82 open Out). Checks that hold remain E1, E6, E7; open remain E2 to E5, E8 to E10.
 - 2026-12-13 (Docs Batch 2): `AX-3a` (`#691`, MCP `tasks/*` lifecycle), `BUG-57` (`#686`), `BUG-58` (`#689`), and `TEST-119` (`#695`) merged on `master`; `TEST-104` (`#513`) marked Implemented; `MA9` fuzz soak completed across all 13/13 targets (`138.14M` ASan execs, 0 crashes) and `WA13` 344-run CI census filed `TEST-123`–`TEST-125`; `docs/BACKLOG.md` Index synced to 376 items (259 Implemented, 27 Partial, 90 Planned; 35 open In, 82 open Out). Checks that hold remain E1, E6, E7; open remain E2 to E5, E8 to E10.
+- 2026-12-22: E8 holds. `v0.5.0` contains AX-1, AX-2, AX-3 (AX-3a and AX-3b) and CACHE-1; the merge commits
+  of their pull requests are ancestors of the tag. The record is the live MCP call of 2026-11-24 in
+  [BACKLOG-ARCHIVE.md](../BACKLOG-ARCHIVE.md) (AX-1): one `submit` with a matrix ran the unit tests of
+  `rusty_grid_core` on macOS, Windows and Linux, and all three cells passed. Its limits: it ran on a build of
+  `0.4.4`, not on the release; the Linux worker was a container on the Mac, so three workers were two
+  machines; all workers ran with `--isolation off`; and no raw output was kept. Checks that hold: E1, E6,
+  E7, E8. Open: E2 to E5, E9, E10. E2 to E5 were not checked again on this date.
