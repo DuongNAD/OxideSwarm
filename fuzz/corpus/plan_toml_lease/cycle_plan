@@ -1,0 +1,9 @@
+schema_version = 1
+[[tasks]]
+id = "A"
+title = "A"
+depends_on = ["B"]
+[[tasks]]
+id = "B"
+title = "B"
+depends_on = ["A"]

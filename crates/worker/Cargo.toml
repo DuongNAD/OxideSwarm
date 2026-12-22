@@ -48,6 +48,8 @@ default = ["p2p"]
 p2p = ["dep:iroh", "rusty_grid_core/p2p"]
 gpu-wgpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck", "dep:objc2-metal", "dep:windows"]
 3d = []
+# Exposes internal checkpoint/control parsers for `fuzz/` targets; off by default.
+fuzzing = []
 
 [dev-dependencies]
 rusty_grid_core = { workspace = true, features = ["test-extensions"] }

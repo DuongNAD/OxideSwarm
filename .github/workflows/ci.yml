@@ -609,6 +609,11 @@ jobs:
             peer_frames_and_extensions,
             pair_exchange,
             dashboard_json,
+            oxcp1_checkpoint,
+            junit_xml,
+            plan_toml_lease,
+            worker_control_ipc,
+            cold_results_spill,
           ]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -77,6 +77,9 @@ use crate::workspace::{WorkspaceLimits, WorkspaceStore};
 
 mod capture;
 mod checkpoint;
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub use checkpoint::fuzzing as checkpoint_fuzzing;
 mod supervise;
 mod workloads;
 pub(crate) use workloads::base_refusal;

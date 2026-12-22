@@ -1197,6 +1197,35 @@ pub(crate) fn restore_checkpoint_dir(
     }
 }
 
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzzing {
+    use super::*;
+
+    /// Size of the fixed `OXCP1` header (`magic + flags + entry_count + blake3`).
+    pub const HEADER_LEN: usize = OXCP1_HEADER_LEN;
+
+    /// Builds an `OXCP1` payload with a valid magic header and BLAKE3 body digest so libFuzzer
+    /// reaches entry parsing, path validation, and filesystem materialization.
+    pub fn build_signed_payload(flags: u16, entry_count: u32, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(OXCP1_HEADER_LEN + body.len());
+        out.extend_from_slice(OXCP1_MAGIC);
+        out.extend_from_slice(&flags.to_le_bytes());
+        out.extend_from_slice(&entry_count.to_le_bytes());
+        out.extend_from_slice(&BlobId::of(body).0);
+        out.extend_from_slice(body);
+        out
+    }
+
+    /// Calls `unpack_checkpoint_payload` against `checkpoint_dir`.
+    pub fn unpack_payload(
+        checkpoint_dir: &Path,
+        payload: &[u8],
+    ) -> Result<Option<[u8; 32]>, String> {
+        unpack_checkpoint_payload(checkpoint_dir, payload).map_err(|e| e.to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
