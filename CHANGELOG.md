@@ -16,6 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Blender auto-rig driver script (`crates/worker/src/autorig/blender_provider.rs`, `BUG-102`): the worker now always stages the compiled-in script instead of running `engines/autorig/blender_rig.py` found relative to its working directory (or two levels above it), where another local user may be able to place a file.
 - Worker heartbeat stream and timers (`crates/worker/src/heartbeat.rs`, `BUG-156`): a vectored write (what the framed writer uses on TCP) is now capped to 64 KiB per call like a plain write, so progress of a multi-megabyte frame is seen; a zero heartbeat or poll interval no longer panics the timer task.
 - Windows junctions in a workspace `tmp/` (`crates/worker/src/workspace.rs::prepare_tmp`, `BUG-70`): a junction or directory symlink that a task left in `tmp/` is now unlinked instead of failing every later task of that workspace with `ERROR_ACCESS_DENIED`; the link target is not touched.
 - Android bridge CI test flake (`crates/android_bridge/src/lib.rs`, `TEST-133`): widened five hardcoded 400 ms–5 s connect/status/exit test poll loops (including `test_concurrent_start_calls_start_only_one_worker`) to `30 s` `Instant` deadlines so slower Windows CI runners have room for Tokio startup and host tool probes.
