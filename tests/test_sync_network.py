@@ -21,15 +21,21 @@ spec.loader.exec_module(sync_network)
 
 class SyncNetworkTests(unittest.TestCase):
     def test_server_timeout_ends_the_server_when_no_ping_arrives(self):
-        real_server = sync_network.HTTPServer
+        real_server = sync_network.PingHttpServer
         loopback = lambda _address, handler: real_server(("127.0.0.1", 0), handler)
-        with tempfile.TemporaryDirectory() as td, mock.patch.object(sync_network, "HTTPServer", loopback):
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(sync_network, "PingHttpServer", loopback):
             server = threading.Thread(
                 target=sync_network.run_server, args=(td,), kwargs={"timeout": 0.2}, daemon=True
             )
             server.start()
             server.join(30)  # only a bound for the failing case, which never returns
             self.assertFalse(server.is_alive())
+
+    def test_the_server_starts_without_a_reverse_dns_lookup(self):
+        with mock.patch.object(socket, "getfqdn", side_effect=AssertionError("DNS lookup")):
+            server = sync_network.PingHttpServer(("127.0.0.1", 0), sync_network.PingHttpHandler)
+        self.addCleanup(server.server_close)
+        self.assertEqual((server.server_name, server.server_port), server.server_address)
 
     def test_a_shared_folder_file_is_read_with_a_bound(self):
         with tempfile.TemporaryDirectory() as td:
