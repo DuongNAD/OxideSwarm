@@ -52,15 +52,27 @@ impl FairShareQueues {
     /// Sets the WRR quantum weight (clamped to `>= 1`) for `submitter`.
     pub(crate) fn set_weight(&mut self, submitter: SubmitterId, weight: u32) {
         let clamped = weight.max(1);
-        let entry = self
-            .submitters
-            .entry(submitter)
-            .or_insert_with(|| SubmitterQueue {
-                weight: clamped,
-                keys: BTreeSet::new(),
-                in_ring: false,
-            });
-        entry.weight = clamped;
+        if clamped == 1 {
+            let should_prune = if let Some(entry) = self.submitters.get_mut(&submitter) {
+                entry.weight = 1;
+                entry.keys.is_empty() && !entry.in_ring
+            } else {
+                false
+            };
+            if should_prune {
+                self.submitters.remove(&submitter);
+            }
+        } else {
+            let entry = self
+                .submitters
+                .entry(submitter)
+                .or_insert_with(|| SubmitterQueue {
+                    weight: clamped,
+                    keys: BTreeSet::new(),
+                    in_ring: false,
+                });
+            entry.weight = clamped;
+        }
         if self.active_ring.front() == Some(&submitter) {
             self.head_remaining = self.head_remaining.min(clamped).max(1);
         }
@@ -145,26 +157,35 @@ impl FairShareQueues {
         if !entry.keys.remove(key) {
             return false;
         }
-        if entry.keys.is_empty() && entry.in_ring {
-            entry.in_ring = false;
-            let was_front = active_ring.front() == Some(&submitter);
-            active_ring.retain(|&s| s != submitter);
-            if was_front {
-                *head_remaining = active_ring
-                    .front()
-                    .and_then(|next| submitters.get(next))
-                    .map_or(0, |s| s.weight.max(1));
+        let mut should_prune = false;
+        if entry.keys.is_empty() {
+            should_prune = entry.weight <= 1;
+            if entry.in_ring {
+                entry.in_ring = false;
+                let was_front = active_ring.front() == Some(&submitter);
+                active_ring.retain(|&s| s != submitter);
+                if was_front {
+                    *head_remaining = active_ring
+                        .front()
+                        .and_then(|next| submitters.get(next))
+                        .map_or(0, |s| s.weight.max(1));
+                }
             }
+        }
+        if should_prune {
+            submitters.remove(&submitter);
         }
         true
     }
 
-    /// Rebuilds the entire fair-share structure cleanly (used on replay/clear).
+    /// Rebuilds the entire fair-share structure cleanly (used on replay/clear), pruning idle
+    /// default-weight entries while preserving explicitly configured weights (`> 1`).
     pub(crate) fn clear_entries_preserving_weights(&mut self) {
-        for s in self.submitters.values_mut() {
+        self.submitters.retain(|_, s| {
             s.keys.clear();
             s.in_ring = false;
-        }
+            s.weight > 1
+        });
         self.active_ring.clear();
         self.head_remaining = 0;
     }
@@ -334,5 +355,63 @@ mod tests {
                 (7, b),
             ]
         );
+    }
+
+    #[test]
+    fn ephemeral_default_weight_submitters_are_pruned_on_remove() {
+        let mut fq = FairShareQueues::default();
+        for seq in 0..500u64 {
+            let sub = SubmitterId::Client(Uuid::new_v4());
+            let k = key(0, seq);
+            fq.insert(sub, k);
+            assert!(fq.remove(sub, &k));
+        }
+        assert_eq!(fq.active_submitter_count(), 0);
+        assert_eq!(
+            fq.submitters.len(),
+            0,
+            "ephemeral default-weight submitters must be pruned instead of leaking forever"
+        );
+    }
+
+    #[test]
+    fn custom_weight_submitter_preserved_when_empty_and_pruned_when_reset_to_one() {
+        let mut fq = FairShareQueues::default();
+        let vip = SubmitterId::Client(Uuid::new_v4());
+        let other = SubmitterId::Client(Uuid::new_v4());
+        fq.set_weight(vip, 4);
+        let k1 = key(0, 1);
+        fq.insert(vip, k1);
+        assert!(fq.remove(vip, &k1));
+        assert_eq!(fq.active_submitter_count(), 0);
+        assert_eq!(
+            fq.weight_of(vip),
+            4,
+            "explicit weight > 1 must be preserved across empty intervals"
+        );
+        assert_eq!(fq.submitters.len(), 1);
+
+        // Resetting back to default weight (1) while empty prunes the entry.
+        fq.set_weight(vip, 1);
+        assert_eq!(fq.submitters.len(), 0);
+        // Setting default weight (1) on an unseen submitter must not insert a dead entry.
+        fq.set_weight(other, 1);
+        fq.set_weight(other, 0);
+        assert_eq!(fq.submitters.len(), 0);
+    }
+
+    #[test]
+    fn clear_entries_preserving_weights_prunes_default_weight_submitters() {
+        let mut fq = FairShareQueues::default();
+        let vip = SubmitterId::Client(Uuid::new_v4());
+        let ephemeral = SubmitterId::Client(Uuid::new_v4());
+        fq.set_weight(vip, 3);
+        fq.insert(vip, key(0, 1));
+        fq.insert(ephemeral, key(0, 2));
+        fq.clear_entries_preserving_weights();
+        assert_eq!(fq.active_submitter_count(), 0);
+        assert_eq!(fq.weight_of(vip), 3);
+        assert_eq!(fq.submitters.len(), 1);
+        assert!(!fq.submitters.contains_key(&ephemeral));
     }
 }

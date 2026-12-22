@@ -123,8 +123,8 @@ On the client machine (Windows PowerShell):
 
 Expected output on `stdout` when the master is running with no workers registered yet (three
 JSON-RPC `2.0` lines: `serverInfo.version` matches the installed release version, `tools/list`
-returns all 13 tools — `status`, `workers`, `submit`, `shard`, `task_result`, `cancel`, `doctor`,
-`workspaces`, `plan_snapshot`, `task_claim`, `task_renew`, `task_release`, and `verify`, with
+returns all 14 tools — `status`, `workers`, `submit`, `shard`, `task_result`, `task_logs`, `cancel`,
+`doctor`, `workspaces`, `plan_snapshot`, `task_claim`, `task_renew`, `task_release`, and `verify`, with
 per-tool `title` and `annotations` fields starting in `0.4.10`/current `master` — and response
 `id: 3` reports `"cluster_status": "no_workers"`, or `"ok"` when at least one worker is connected;
 `stderr` logs `[mcp] OxideSwarm MCP Server v... initialized` and clean exit on EOF):
