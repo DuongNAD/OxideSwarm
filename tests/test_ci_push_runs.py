@@ -96,6 +96,58 @@ class Summary(unittest.TestCase):
         self.assertTrue(line.endswith("fuzz"))
 
 
+class Attempts(unittest.TestCase):
+    """A re-run must not hide an earlier attempt (run 49155186513: attempt 1 failed, 2 passed)."""
+
+    def collect(self, runs, answers):
+        seen = []
+
+        def fake_gh_json(path):
+            seen.append(path)
+            if "/workflows/" in path:
+                return {"workflow_runs": runs}
+            return answers[path]
+
+        with mock.patch.object(cpr, "gh_json", side_effect=fake_gh_json), \
+                mock.patch.object(cpr, "fetch_annotations", return_value=[]), \
+                mock.patch.object(cpr, "fetch_log_excerpt",
+                                  side_effect=lambda repo, job_id: "test a::b ... FAILED" if job_id == 10 else ""):
+            lines, completed = cpr.collect("o/r", "ci.yml", "master", "2026-11-16", "2026-11-17")
+        return lines, completed, seen
+
+    def test_failure_of_an_earlier_attempt_behind_a_green_rerun(self):
+        answers = {
+            "repos/o/r/actions/runs/5/attempts/1": run(5, "failure"),
+            "repos/o/r/actions/runs/5/attempts/1/jobs?per_page=100&page=1":
+                {"jobs": [job(10, "workspace tests (macos-latest)", "failure"), job(11, "fmt", "success")]},
+        }
+        lines, completed, _ = self.collect([dict(run(5, "success"), run_attempt=2)], answers)
+        self.assertEqual([(r["id"], c, d) for r, c, d in lines],
+                         [(5, cpr.FAILING_TEST, "attempt 1 of 2: workspace tests (macos-latest)")])
+        summary = cpr.window_summary(lines, completed, "a", "b")
+        self.assertIn("1 not green", summary)
+        self.assertIn("1 run(s) WITH a failing test", summary)
+
+    def test_both_attempts_listed_and_the_run_counted_once(self):
+        answers = {
+            "repos/o/r/actions/runs/6/attempts/1": run(6, "failure"),
+            "repos/o/r/actions/runs/6/attempts/1/jobs?per_page=100&page=1":
+                {"jobs": [job(10, "tests", "failure")]},
+            "repos/o/r/actions/runs/6/attempts/2/jobs?per_page=100&page=1":
+                {"jobs": [job(12, "fuzz", "failure")]},
+        }
+        lines, completed, _ = self.collect([dict(run(6, "failure"), run_attempt=2)], answers)
+        self.assertEqual([(c, d) for _, c, d in lines],
+                         [(cpr.FAILING_TEST, "attempt 1 of 2: tests"), (cpr.OTHER, "attempt 2 of 2: fuzz")])
+        summary = cpr.window_summary(lines, completed, "a", "b")
+        self.assertIn("1 not green", summary)
+        self.assertIn("1 run(s) WITH a failing test", summary)
+
+    def test_a_green_run_with_one_attempt_costs_no_more_calls(self):
+        lines, completed, seen = self.collect([dict(run(7, "success"), run_attempt=1)], {})
+        self.assertEqual((lines, completed, len(seen)), ([], 1, 1))
+
+
 class Bug137HardeningTests(unittest.TestCase):
     def test_timestamped_github_actions_failed_test_line_detected(self):
         for line in (
