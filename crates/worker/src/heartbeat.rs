@@ -617,10 +617,20 @@ impl MobileTelemetryHandle {
     }
 }
 
-const MIN_TIMER_INTERVAL: Duration = Duration::from_millis(1);
+/// The period used in place of zero: `tokio::time::interval` panics on zero, and a tiny period
+/// would flood the master with heartbeats.
+const ZERO_INTERVAL_FALLBACK: Duration = Duration::from_secs(1);
+
+fn usable_interval(period: Duration) -> Duration {
+    if period.is_zero() {
+        ZERO_INTERVAL_FALLBACK
+    } else {
+        period
+    }
+}
 
 fn non_zero_interval(period: Duration) -> tokio::time::Interval {
-    let mut ticker = tokio::time::interval(period.max(MIN_TIMER_INTERVAL));
+    let mut ticker = tokio::time::interval(usable_interval(period));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ticker
 }
@@ -657,7 +667,7 @@ pub fn spawn_adaptive_heartbeat_task(
 ) -> HeartbeatHandle {
     let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
     let tracker_clone = Arc::clone(&tracker);
-    let base_interval = interval.max(MIN_TIMER_INTERVAL);
+    let base_interval = usable_interval(interval);
 
     let join_handle = tokio::spawn(async move {
         let initial_active = tracker_clone.active_tasks.load(Ordering::Relaxed);
@@ -665,8 +675,7 @@ pub fn spawn_adaptive_heartbeat_task(
             .as_ref()
             .and_then(|mob| mob.live_status())
             .map(|status| status.recommended_keepalive_interval_or(initial_active, base_interval))
-            .unwrap_or(base_interval)
-            .max(MIN_TIMER_INTERVAL);
+            .unwrap_or(base_interval);
         let mut ticker = non_zero_interval(current_interval);
         // Skip the immediate initial tick so first heartbeat is sent after interval has elapsed
         ticker.tick().await;
@@ -682,8 +691,7 @@ pub fn spawn_adaptive_heartbeat_task(
                         .as_ref()
                         .and_then(|mob| mob.live_status())
                         .map(|status| status.recommended_keepalive_interval_or(active, base_interval))
-                        .unwrap_or(base_interval)
-                        .max(MIN_TIMER_INTERVAL);
+                        .unwrap_or(base_interval);
                     if recommended != current_interval {
                         current_interval = recommended;
                         ticker = non_zero_interval(current_interval);
@@ -727,8 +735,7 @@ pub fn spawn_adaptive_heartbeat_task(
                         .as_ref()
                         .and_then(|mob| mob.live_status())
                         .map(|status| status.recommended_keepalive_interval_or(active, base_interval))
-                        .unwrap_or(base_interval)
-                        .max(MIN_TIMER_INTERVAL);
+                        .unwrap_or(base_interval);
                     if recommended < current_interval {
                         current_interval = recommended;
                         ticker = non_zero_interval(current_interval);
@@ -746,8 +753,7 @@ pub fn spawn_adaptive_heartbeat_task(
                         .as_ref()
                         .and_then(|mob| mob.live_status())
                         .map(|status| status.recommended_keepalive_interval_or(active, base_interval))
-                        .unwrap_or(base_interval)
-                        .max(MIN_TIMER_INTERVAL);
+                        .unwrap_or(base_interval);
                     if recommended < current_interval {
                         current_interval = recommended;
                         ticker = non_zero_interval(current_interval);
@@ -1438,6 +1444,13 @@ mod tests {
         .expect("mobile poller with Duration::ZERO must not panic and must publish probe");
         poller.abort();
         let _ = poller.await;
+    }
+
+    #[test]
+    fn bug156_a_zero_interval_becomes_one_second_and_others_stay() {
+        assert_eq!(usable_interval(Duration::ZERO), Duration::from_secs(1));
+        let short = Duration::from_millis(5);
+        assert_eq!(usable_interval(short), short);
     }
 
     #[test]
