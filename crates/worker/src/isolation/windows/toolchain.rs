@@ -3433,6 +3433,101 @@ mod bug52_tests {
             "manifest must end empty after retry succeeds"
         );
     }
+
+    fn run_revoke_script(
+        manifest: &Path,
+        tmp_var: &Path,
+        temp_var: &Path,
+        local: &Path,
+        scope: &Path,
+    ) -> std::process::Output {
+        use std::os::windows::process::CommandExt;
+        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("windows")
+            .join("revoke-isolation-acls.ps1");
+        std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
+            .arg(&script)
+            .arg("-ManifestPath")
+            .arg(manifest)
+            .env("TMP", tmp_var)
+            .env("TEMP", temp_var)
+            .env("LOCALAPPDATA", local)
+            .env("OXIDESWARM_REVOKE_WORKER_SCOPE_ROOT", scope)
+            .stdin(std::process::Stdio::null())
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .output()
+            .expect("run revoke-isolation-acls.ps1")
+    }
+
+    /// BUG-123: a manifest with an entry the script could not apply (here a path that is not
+    /// there, such as an unplugged drive) is the only record of that grant and must survive.
+    #[test]
+    fn test_bug123_ps1_revoke_keeps_manifest_when_an_entry_is_skipped() {
+        let _guard = BUG52_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let temp = tmp.path().join("temp");
+        std::fs::create_dir_all(&temp).expect("mkdir temp");
+        let manifest = tmp.path().join("windows_acl_grants.txt");
+        let entry = format!("{}\n", tmp.path().join("not_mounted").display());
+        std::fs::write(&manifest, &entry).expect("seed manifest");
+
+        let out = run_revoke_script(&manifest, &temp, &temp, tmp.path(), tmp.path());
+        assert!(out.status.success(), "script failed: {:?}", out.status);
+        assert_eq!(
+            std::fs::read_to_string(&manifest).expect("read manifest"),
+            entry,
+            "a skipped entry must stay recorded"
+        );
+    }
+
+    /// BUG-123: a `%TMP%` that is a junction (redirected temp folder) must still be searched for
+    /// held worker locks.
+    #[test]
+    fn test_bug123_ps1_revoke_detects_held_lock_through_redirected_tmp() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let _guard = BUG52_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let real = tmp.path().join("real_tmp");
+        let link = tmp.path().join("tmp_junction");
+        let other = tmp.path().join("temp");
+        std::fs::create_dir_all(&real).expect("mkdir real");
+        std::fs::create_dir_all(&other).expect("mkdir other");
+        let mk = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&real)
+            .output()
+            .expect("mklink /J");
+        assert!(mk.status.success(), "mklink /J failed: {:?}", mk.status);
+        let _held = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(0)
+            .open(real.join("oxideswarm.task.b123junc.lock"))
+            .expect("hold lock");
+        let manifest = tmp.path().join("windows_acl_grants.txt");
+
+        let out = run_revoke_script(&manifest, &link, &other, tmp.path(), tmp.path());
+        let _ = std::fs::remove_dir(&link);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "held lock behind a redirected %TMP% must refuse the run: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
 }
 
 #[cfg(test)]

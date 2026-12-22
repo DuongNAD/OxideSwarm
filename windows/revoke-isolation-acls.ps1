@@ -16,7 +16,7 @@
     non-reparse protected descendants) from every path listed in the manifest,
     restores the original DACL SDDL on `sandbox_base`, deletes leftover `oxideswarm.task.*`
     AppContainer profiles (with retry backoff) and stale worker lock files, and clears
-    the manifest (or deletes it with `-RemoveManifest`) so that turning off isolation or
+    the manifest when every entry was applied (or deletes it with `-RemoveManifest`) so that turning off isolation or
     uninstalling OxideSwarm leaves zero permanent ACL changes behind.
 
     Supports both Windows PowerShell 5.1 (`powershell.exe`, invoked by the `.cmd` launchers) and
@@ -403,10 +403,8 @@ foreach ($rawTempDir in @($env:TMP, $env:TEMP)) {
     if ([string]::IsNullOrWhiteSpace($rawTempDir) -or -not (Test-Path -LiteralPath $rawTempDir)) {
         continue
     }
-    $tempItem = Get-Item -LiteralPath $rawTempDir -Force -ErrorAction SilentlyContinue
-    if ($null -eq $tempItem -or -not $tempItem.PSIsContainer -or (($tempItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
-        continue
-    }
+    # A redirected %TMP% (junction) is normal and the worker writes its lock through it, so the
+    # directory itself is not filtered; reparse-point lock files are skipped below.
     $normTempDir = [IO.Path]::GetFullPath($rawTempDir).TrimEnd('\', '/')
     if (-not $seenTempDirs.Add($normTempDir)) {
         continue
@@ -441,22 +439,28 @@ if (($cimQueryFailed -or $runningWorkers.Count -gt 0 -or $lockHeld) -and -not $F
 }
 
 $failures = 0
+# Set when a recorded grant or restore was not applied: the manifest is then the only record of it
+# and must not be cleared. A forced run beside a live worker may also append to it.
+$keepManifest = $cimQueryFailed -or $runningWorkers.Count -gt 0 -or $lockHeld
 
 foreach ($restore in $sddlRestores) {
     $rPath = $restore.Path
     $rSddl = $restore.Sddl
     if (-not (Test-Path -LiteralPath $rPath)) {
         Write-Host "Skipping missing SDDL restore path: $rPath"
+        $keepManifest = $true
         continue
     }
     $item = Get-Item -LiteralPath $rPath -Force
     if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
         Write-Host "Skipping reparse point SDDL restore: $rPath"
+        $keepManifest = $true
         continue
     }
     $leaf = Split-Path -Leaf $rPath
     if ($leaf -notin @('sandboxes', 'workspaces') -or -not $item.PSIsContainer) {
         Write-Warning "Refusing SDDL restore on non-sandbox/workspace base path: $rPath"
+        $keepManifest = $true
         continue
     }
     try {
@@ -492,11 +496,13 @@ foreach ($restore in $sddlRestores) {
 foreach ($target in $targetPaths) {
     if (-not (Test-Path -LiteralPath $target)) {
         Write-Host "Skipping missing path: $target"
+        $keepManifest = $true
         continue
     }
     $item = Get-Item -LiteralPath $target -Force
     if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
         Write-Host "Skipping reparse point: $target"
+        $keepManifest = $true
         continue
     }
     if ($DryRun) {
@@ -576,6 +582,8 @@ if (-not $DryRun) {
 if ($RemoveManifest -and -not $DryRun -and (Test-Path -LiteralPath $ManifestPath)) {
     Remove-Item -LiteralPath $ManifestPath -Force
     Write-Host "Removed manifest: $ManifestPath"
+} elseif (-not $DryRun -and $null -ne $manifestLines -and $keepManifest) {
+    Write-Host "Keeping manifest (some entries were skipped or a worker may be running): $ManifestPath"
 } elseif (-not $DryRun -and $null -ne $manifestLines) {
     try {
         if ([OxideSwarmIsolationNative]::TruncateManifestExclusiveLocked($ManifestPath)) {
