@@ -1959,3 +1959,59 @@ async fn test_mcp_and_cli_workspace_sync_dir_refusals_and_wait_warning() {
         "stderr missing unused workspace-max-* warning: {warn_stderr}"
     );
 }
+
+/// Backtick names of a list such as "`status`, `workers`, and `verify`" at the start of `text`.
+fn leading_code_names(text: &str) -> Vec<&str> {
+    let mut rest = text.trim_start_matches(|c: char| c.is_whitespace() || "(—:".contains(c));
+    let mut names = Vec::new();
+    while let Some((name, tail)) = rest.strip_prefix('`').and_then(|r| r.split_once('`')) {
+        names.push(name);
+        rest = tail.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
+        rest = rest.strip_prefix("and ").unwrap_or(rest).trim_start();
+    }
+    names
+}
+
+/// DOC-12: the documents that list the MCP tools name every tool of `available_tools`, and every
+/// "N tools" count in them is right.
+#[test]
+fn documented_mcp_tool_lists_match_available_tools() {
+    let tools: Vec<String> = rusty_grid_cli::mcp::available_tools()
+        .iter()
+        .map(|tool| tool.name.to_string())
+        .collect();
+    let mut expected: Vec<&str> = tools.iter().map(String::as_str).collect();
+    expected.sort_unstable();
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    // (document, whether it also states the number of tools)
+    for (doc, states_count) in [
+        ("README.md", true),
+        ("docs/guides/mcp-client-setup.md", true),
+        ("docs/SECURITY.md", false),
+    ] {
+        let text = std::fs::read_to_string(root.join(doc)).expect(doc);
+        let (mut lists, mut counts) = (0, 0);
+        for (at, word) in text.match_indices("tools") {
+            let before = text[..at].trim_end();
+            let before = before.strip_suffix("MCP").unwrap_or(before).trim_end();
+            // A whole word only: the "2.0" of "JSON-RPC 2.0 MCP tools" is not a count.
+            let number = before.rsplit(char::is_whitespace).next();
+            if let Some(Ok(count)) = number.map(str::parse::<usize>) {
+                assert_eq!(count, tools.len(), "{doc}: wrong MCP tool count");
+                counts += 1;
+            }
+            let mut names = leading_code_names(&text[at + word.len()..]);
+            if names.first() == Some(&"status") {
+                names.sort_unstable();
+                assert_eq!(names, expected, "{doc}: MCP tool list differs");
+                lists += 1;
+            }
+        }
+        assert!(lists > 0, "{doc}: no MCP tool list found");
+        assert!(
+            !states_count || counts > 0,
+            "{doc}: no MCP tool count found"
+        );
+    }
+}

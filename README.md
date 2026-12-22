@@ -50,10 +50,10 @@ Run it again: only changed files travel, and the worker reuses its `target/` dir
 ## What it does
 
 - **Offloads builds and tests to your other machines.** `submit --workspace <NAME>` syncs a project to a worker; later runs send only changed files and reuse remote `target/`.
-- **Serves coding agents.** `oxideswarm mcp` is a stdio Model Context Protocol server with 14 tools for Claude Code, Codex, and Cursor (including live task output through `task_logs`), plus shared `.oxideswarm/plan.toml` leases and a fail-closed verify gate ([guide](docs/guides/mcp-client-setup.md)).
+- **Serves coding agents.** `oxideswarm mcp` is a stdio Model Context Protocol server with 14 tools (`status`, `workers`, `submit`, `shard`, `task_result`, `task_logs`, `cancel`, `doctor`, `workspaces`, `plan_snapshot`, `task_claim`, `task_renew`, `task_release`, and `verify`) for Claude Code, Codex, and Cursor, plus shared `.oxideswarm/plan.toml` leases and a fail-closed verify gate ([guide](docs/guides/mcp-client-setup.md)).
 - **Fans out matrices and sharded suites.** `submit --matrix os=macos,windows,linux` runs one task per cell, and `oxideswarm shard --count N` distributes test shards with `--fail-fast` and JUnit XML merging ([guide](docs/guides/sharded-runs.md)).
 - **Deduplicates file transfers.** `submit --input` and `--output` send or fetch only files the other side does not already hold.
-- **Respects contributor machines.** Pause or resume with uncharged task hand-back, set CPU, hours, battery, and GPU limits (`oxideswarm worker limits`, [guide](docs/guides/contributor-controls.md)), or run the `oxideswarm-tray` desktop tray app.
+- **Respects contributor machines.** Pause or resume with uncharged task hand-back, set CPU, hours, battery, and GPU limits (`oxideswarm worker limits`, [guide](docs/guides/contributor-controls.md)), or use the `oxideswarm-tray` desktop tray app ([design 0112](docs/design/0112-tray-app-for-contributors.md)); the release archives do not include it, so for now you build it from source (`cargo build --release --locked -p oxideswarm_tray`).
 - **Works across networks.** Direct TCP on a LAN, or `master --p2p` (iroh QUIC NAT/relay traversal) with no router port forwarding. Traffic beyond loopback is authenticated and encrypted.
 - **Isolates tasks.** With `worker --isolation fs`, a task can write only its own sandbox and cannot
   read the cluster secret, on macOS, Linux and Windows ([Is it safe?](docs/guides/is-it-safe.md)).
