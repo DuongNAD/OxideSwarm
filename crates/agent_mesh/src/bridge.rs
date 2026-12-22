@@ -1273,7 +1273,6 @@ fn parse_task_id_arg(args: &Value) -> Result<TaskId, String> {
         .get("task_id")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
         .ok_or_else(|| "Missing or invalid 'task_id' UUID string".to_string())?;
     let uuid = uuid::Uuid::parse_str(raw).map_err(|e| format!("Invalid task UUID: {e}"))?;
     Ok(TaskId::from_uuid(uuid))
