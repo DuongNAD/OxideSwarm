@@ -525,7 +525,7 @@ impl TaskRunner {
             );
         }
 
-        let effective_path = match env.get("PATH") {
+        let effective_path = match crate::isolation::env_get(env, "PATH") {
             Some(p) => {
                 #[cfg(windows)]
                 {
@@ -537,7 +537,7 @@ impl TaskRunner {
                 }
                 #[cfg(not(windows))]
                 {
-                    p.clone()
+                    p.to_string()
                 }
             }
             None => {
@@ -765,7 +765,7 @@ impl TaskRunner {
 
             // Inject user environment variables (skipping PATH to preserve effective_path)
             for (k, v) in env {
-                if k != "PATH" {
+                if !crate::isolation::env_key_eq(k, "PATH") {
                     #[cfg(windows)]
                     if self.config.isolation != IsolationLevel::Off
                         && (k.eq_ignore_ascii_case("RUSTC") || k.eq_ignore_ascii_case("CARGO"))
@@ -805,7 +805,7 @@ impl TaskRunner {
                     cmd.env_remove(name);
                 }
                 #[cfg(windows)]
-                if !env.contains_key("LIB") {
+                if !crate::isolation::env_contains_key(env, "LIB") {
                     if let Some((_, msvc_lib)) =
                         crate::isolation::windows::resolve_windows_msvc_env()
                     {
