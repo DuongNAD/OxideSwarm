@@ -858,6 +858,20 @@ pub fn write_junit_atomic(path: &Path, xml: &str) -> Result<(), String> {
                     std::path::Component::Prefix(_) | std::path::Component::RootDir => continue,
                     _ => {}
                 }
+                if matches!(std::fs::symlink_metadata(&cur), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+                {
+                    // Another run may create it first: the entry is inspected below either way.
+                    match std::fs::create_dir(&cur) {
+                        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+                            return Err(format!(
+                                "--junit-out '{}': cannot create parent directory '{}': {e}",
+                                path.display(),
+                                cur.display()
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
                 match std::fs::symlink_metadata(&cur) {
                     Ok(meta) => {
                         let is_macos_root_alias = cfg!(target_os = "macos")
@@ -876,15 +890,6 @@ pub fn write_junit_atomic(path: &Path, xml: &str) -> Result<(), String> {
                                 cur.display()
                             ));
                         }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        std::fs::create_dir(&cur).map_err(|e| {
-                            format!(
-                                "--junit-out '{}': cannot create parent directory '{}': {e}",
-                                path.display(),
-                                cur.display()
-                            )
-                        })?;
                     }
                     Err(e) => {
                         return Err(format!(
@@ -1192,6 +1197,32 @@ mod e5_junit_tests {
             let err = write_junit_atomic(&link_dir.join("new.xml"), "<testsuites/>").unwrap_err();
             assert!(err.contains("symbolic link"), "{err}");
             assert!(!outside.join("new.xml").exists());
+        }
+    }
+
+    #[test]
+    fn write_junit_atomic_succeeds_for_runs_that_create_the_parents_at_once() {
+        const THREADS: usize = 16;
+        for _ in 0..100 {
+            let tmp = tempfile::tempdir().unwrap();
+            // Canonical, so that a linked temp root is not what the writer refuses.
+            let parent = tmp.path().canonicalize().unwrap().join("a/b/c/d");
+            let barrier = std::sync::Barrier::new(THREADS);
+            std::thread::scope(|s| {
+                let runs: Vec<_> = (0..THREADS)
+                    .map(|i| {
+                        let path = parent.join(format!("report-{i}.xml"));
+                        let barrier = &barrier;
+                        s.spawn(move || {
+                            barrier.wait();
+                            write_junit_atomic(&path, "<testsuites/>")
+                        })
+                    })
+                    .collect();
+                for run in runs {
+                    run.join().unwrap().unwrap();
+                }
+            });
         }
     }
 }
