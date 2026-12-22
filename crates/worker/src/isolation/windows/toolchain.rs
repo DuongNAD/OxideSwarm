@@ -3105,9 +3105,13 @@ mod bug52_tests {
             "",
             "BUG-123: recorded grants file must end empty after successful revoke"
         );
+        // `SetAccessControl` in the script always sets the `AI` control flag
+        // (`SE_DACL_AUTO_INHERITED`), which a fresh folder on `windows-latest` does not have. The
+        // entries and the protection flag must be the same.
+        let without_ai = |sddl: &str| sddl.replacen("D:AI(", "D:(", 1);
         assert_eq!(
-            super::super::acl::get_path_dacl_sddl(&sandboxes).expect("restored sddl"),
-            orig_sb_sddl,
+            without_ai(&super::super::acl::get_path_dacl_sddl(&sandboxes).expect("restored sddl")),
+            without_ai(&orig_sb_sddl),
             "sandbox_base SDDL must be restored"
         );
         assert!(
