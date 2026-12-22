@@ -646,6 +646,364 @@ The full suite must pass on a clean machine before CI can require it.
   - Linux (`2026-11-25`, `agent-win` on clean `origin/master` `d88083f22079c6878f273e6410493ba5138a68ac` inside Docker `rust:1.96`, `rustc 1.96.1`, kernel `6.6.87.2-microsoft-standard-WSL2 x86_64`, `20` logical cores, `22543524 kB` RAM, isolated `HOME`/`TMPDIR`/`CARGO_TARGET_DIR`): `cargo test --locked -j 4 -p agent_mesh --lib client::tests::test_corrupt_and_multi_chunk_data_delivery -- --exact --nocapture` passed **`200/200`** sequential runs (after `98.280 s` `--no-run` prebuild) alongside `1` `python3` `hashlib.sha256(4096B)` infinite CPU busy loop (`wall` total `119.722 s`, min `0.440 s`, median `0.611 s`, max `0.788 s`; test `[timing]` `total` min `89.504 ms`, median `93.208 ms`, max `109.412 ms`; `p3_multichunk_ack` min `42.672 ms`, median `43.601 ms`, max `47.266 ms`; `0` failed).
   - Windows (`2026-11-25`, `agent-win-2` in PR #455): `200/200` passed under load as detailed in step 3 above.
 
+### TEST-26: Run short versions of TEST-24 and TEST-25 on a schedule in CI
+
+- **Evidence:** `.github/workflows/ci.yml` already runs the jobs `audit` and `p2p-wan-relay` on a
+  weekly schedule and on `workflow_dispatch`.
+- **Problem:** Without a scheduled run, a change can bring back a defect that TEST-24 or TEST-25
+  found, and nothing notices until the next full run.
+- **Do:** Add a job `endurance` on `ubuntu-latest` for `workflow_dispatch` and the weekly
+  schedule, never for pull requests. It runs T1 at 1 GiB, T2 at 20,000 files, T4, T6, T7 and T8 on
+  loopback and a soak of 45 minutes, and uploads the JSON record as an artifact. It is not a
+  required check.
+- **Done when:** The job is green on two runs on `master`, scheduled or started by hand (Q103, 2026-11-27; it was two scheduled runs).
+- **Partial (2026-11-19, branch `win/test-26-ci-endurance`):** Added the `endurance` job on
+  `ubuntu-latest` (`timeout-minutes: 150`, pinned action commit SHAs) to
+  `.github/workflows/ci.yml` for `schedule` (`cron: "17 3 * * 1"`) and `workflow_dispatch` only
+  (never on pull requests, not a required check). It builds `target/release/oxideswarm`, selects
+  the larger of `/mnt` and `$RUNNER_TEMP`, runs `endurance.py transfer` (`T1,T2,T4,T6,T7,T8`,
+  `--t1-sizes-gib 1 --t2-files 20000`) and `endurance.py soak` (`--duration 45m`), and uploads
+  `endurance-records` (`transfer-loopback.json` and `soak-45m-loopback.json`, `if: always()`).
+  Static checks in `tests/test_endurance_harness.py` (`EnduranceCiWorkflowTests`) verify trigger,
+  pins, commands, and upload step. Stays Partial until green on two scheduled runs.
+- **Implemented (2026-11-27):** Green on two runs on `master` under the Q103 rule: `45889278688` and
+  `45946160149`, plus later green runs `45963013877` and `45988260366`. The started run `45975322901`
+  (`a255c3c7`) failed only `4_probe_p99`; that is TEST-103, a check that is still too sensitive, not a
+  regression of the cluster.
+
+### TEST-86: macOS: `shard` tests stall for 60 s when run beside other shard tests
+
+- **Evidence:** CI run `45054272288` (push of pull request 415 to `master`, 2026-11-22 18:17 UTC), job
+  `workspace tests (macos-latest)` (`137305932137`), binary `test_ax2_shard`
+  (`crates/cli/tests/test_ax2_shard.rs`): ten tests passed within about 1 s of the start, and three ran to the
+  60 s client deadline: `test_shard_count_1_and_256_boundaries` (72 of 256 shards of `true` on 16 slots
+  completed), `test_shard_slot_spreading_with_max_retries_failover_and_worker_pin` (none of 8 shards of `printf`
+  on 8 slots completed, every shard `timed out after 60s` with `duration_ms` 0) and
+  `test_shard_partial_failure_and_fail_fast_cancels_siblings` (exit 1 instead of 5). It is the first failing test
+  on `master` since TEST-85, so the Q80 streak counts again from 2026-11-22 18:38 UTC.
+- **Problem:** The runner was not slow (the other ten tests finished at once), so the three runs stalled. Cause
+  not proven; the likely one is the BUG-35 class: the test runs its workers in process (`WorkerClient` on the
+  test runtime) and starts each `oxideswarm shard` with `std::process::Command::output()` outside the macOS spawn
+  lock, so a CLI child can inherit the write end of a task's stdout pipe (or a task, such as the `sleep 600`
+  siblings of the fail-fast test, a CLI's pipe). The task then never reaches end of file until the CLI exits, and
+  the CLI waits for the task until its 60 s deadline. Pull request 409 fixed the same deadlock in
+  `test_cli_cancel_and_result.rs` by spawning the CLI through `rusty_grid_core::process_spawn::output_std`.
+  Not reproduced locally: 15 runs of the binary on `master` `9800abea` under 10 busy loops on an Apple M-series
+  Mac (10 cores) all passed (4 to 25 s per run). The 2026-11-23 pull request removed the wall-clock assertions of
+  `test_ax2_shard.rs` and `test_ax1_matrix.rs` (now printed as `[timing]`) and raised their hang guards to 60 s;
+  it does not fix the stall.
+- **Do:**
+  1. After BUG-35 merges, start every CLI child of `test_ax2_shard.rs` and `test_ax1_matrix.rs` (and of any other
+     `crates/cli/tests` file that runs an in-process worker beside CLI children) through `output_std`.
+  2. Before the change, try to reproduce: run the binary 50 times on macOS under 6 busy loops with
+     `--test-threads 3` (the hosted runner has 3 cores); record the stalls.
+  3. If it still stalls after step 1, find the cause (rule 4) before anything else; do not raise the timeouts.
+- **Done when:** The cause is written here, and `test_ax2_shard` and `test_ax1_matrix` pass 50 runs in a row on
+  macOS under 6 busy loops with `--test-threads 3`.
+- **Partial (2026-11-24, pull request 409, commits `c4e46ab7`, `c165b2c4`):**
+  - **Cause (not known):** Pre-change `test_ax2_shard` did not reproduce the stall locally on Apple Silicon M5
+    (`50/50` passed at `09d91c60` under 6 Python CPU busy loops, `209.8 s` total, `3.86–5.53 s` per run), so the
+    root cause of CI run `45054272288` remains **not known**.
+  - **Fix (`crates/cli/tests/` — prevention, not a proven fix):** Routed all CLI child `.output()` calls in the 6
+    other `crates/cli/tests/` files that combine in-process `WorkerClient` with spawned CLI children through
+    `rusty_grid_core::process_spawn::output_std` (or `output_tokio`): `test_ax2_shard.rs` (22 sites),
+    `test_ax1_matrix.rs` (12), `test_challenger_m4_cli_adversarial.rs` (1), `test_cli_3d_submission.rs` (5),
+    `test_cli_mapreduce_scripts.rs` (11), and `test_submit_run_summary.rs` (3). `test_cli_cancel_and_result.rs`
+    already used `output_std`; `test_feat5_cli_e2e.rs` spawns external worker processes (no in-process
+    `WorkerClient`). Stays `Partial | In` until the `macos-latest` CI streak holds or a reproduction identifies
+    the cause.
+  - **50-run macOS stress loops (Apple Silicon M5, 10 logical cores, non-elevated, 6 Python CPU busy loops, `--test-threads 3`, private `HOME`/`USERPROFILE`/`OXIDESWARM_HOME` per run with real `RUSTUP_HOME`/`CARGO_HOME`):**
+
+    | Stage | Date (UTC) | Commit | Binary & Command | Pass | Wall Range | Total |
+    | --- | --- | --- | --- | --- | --- | --- |
+    | Pre-change | 2026-11-23 | `09d91c60` | `cargo test --locked -p rusty_grid_cli --test test_ax2_shard -- --test-threads 3` | `50/50` | `3.86–5.53 s` | `209.8 s` |
+    | Post-change | 2026-11-24 | `c165b2c4` | `cargo test --locked -p rusty_grid_cli --test test_ax2_shard -- --test-threads 3 --nocapture` (`13` tests/run) | `50/50` | `3.634–4.645 s` (median `4.219 s`) | `210.840 s` |
+    | Post-change | 2026-11-24 | `c165b2c4` | `cargo test --locked -p rusty_grid_cli --test test_ax1_matrix -- --test-threads 3 --nocapture` (`9` tests/run) | `50/50` | `2.331–2.631 s` (median `2.419 s`) | `121.648 s` |
+
+  - **Measured `[timing]` lines & individual slowest tests (`c165b2c4`, same machine, `6` Python CPU busy loops):**
+    - `test_ax2_shard` (`50` runs `--nocapture`): `--fail-fast` `27.579–117.451 ms` (median `45.733 ms`),
+      `0-worker preflight` `9.416–76.911 ms` (median `17.510 ms`), `non-matching preflight` `9.581–79.509 ms`
+      (median `16.622 ms`); loaded `--test-threads 1` pass (`7.691 s` total): slowest
+      `test_shard_build_once_archive_blob_inputs_pipeline` (`2.259 s`), `test_shard_count_1_and_256_boundaries`
+      (`2.162 s`), `test_shard_build_once_rejects_empty_and_omitted_archives_e2e` (`0.819 s`).
+    - `test_ax1_matrix` (`50` runs `--nocapture`): `unplaced CLI matrix` `20.855–48.076 ms` (median `24.977 ms`),
+      `unplaced MCP matrix` `13.080–23.958 ms` (median `15.481 ms`); loaded `--test-threads 1` pass (`3.068 s`
+      total): slowest `test_cli_and_mcp_matrix_huge_timeout_and_delimiter_validation` (`1.568 s`),
+      `test_mcp_task_result_and_doctor_huge_timeout_do_not_panic` (`0.510 s`),
+      `test_cli_matrix_input_dedup_output_dir_isolation_and_workspace_sync` (`0.204 s`).
+  - **2026-11-26 CI check (`master` push runs since `2026-11-24T00:00:00Z`):** `33/33` `workspace tests (macos-latest)` jobs passed (`45297098266` `2026-11-24T00:25:56Z` through `45781445276` `2026-11-26T08:14:09Z`, `b253f601`), with `0` `test_ax2_shard` or `test_ax1_matrix` stalls. Stays `Partial | In` until the `TEST-86` streak holds and the owner closes it.
+
+- **Implemented (2026-11-27, Q103):** `51/51` `workspace tests (macos-latest)` jobs passed on `master` `ci.yml` runs
+  (push and `workflow_dispatch`) created from `2026-11-24T00:00:00Z` to `46000945497` (`2026-11-27T12:42:52Z`,
+  `a255c3c7`), with no stall of `test_ax2_shard` or `test_ax1_matrix`. The cause of the one stall in run
+  `45054272288` stays unknown; a new stall reopens this item.
+
+### TEST-88: Windows worker tests open console windows and leave `PING.EXE` running
+
+- **Evidence:** Incident `INC-20261123-001` (case PC, Windows 11 Pro, commit `8e55dac9`). The S9 loop ran
+  `cargo test -p rusty_grid_worker --features gpu-wgpu` from a script that captures output. Each run of
+  about 138 s opened 5 to 7 empty console or Windows Terminal windows that took the keyboard focus, and
+  left `PING.EXE` running for up to 120 s. `tests/m3_challenger_2_stress.rs` left Windows Terminal error
+  windows (`0x800700e8`) open. The loop was stopped after 19 of 50 runs, all of which had passed.
+- **Problem:** On Windows, task processes under `--isolation off` and host probes had no `CREATE_NO_WINDOW`.
+  A worker without a console therefore opens a window per console task. Test helpers started `cmd /C ping`
+  (one with `CREATE_NEW_CONSOLE`), and killing `cmd.exe` left `PING.EXE` behind. `Start-Process` without
+  `-NoNewWindow` opened a window per grandchild.
+- **Do:** [Design 0108](design/0108-windows-tasks-without-console-windows.md): `CREATE_NO_WINDOW` for
+  tasks, probes and test helpers, `PING.EXE` started directly, and `-NoNewWindow` in the stress test.
+  Keep every assertion, including the positive control of `test_console_and_terminal_injection_is_blocked`.
+- **Done when:** On Windows, 20 runs of `cargo test -p rusty_grid_worker` under 4 busy loops with
+  `RUSTY_GRID_REQUIRE_APPCONTAINER=1`, started from a parent without a console, pass with 0 new console
+  windows and 0 leftover `PING.EXE` or `powershell` processes.
+- **Implemented (2026-11-23, pull request 424, design 0108):** Verified on the case PC (Windows 11 Pro, Intel Core
+  i5-14600KF, 14 physical / 20 logical cores) from a Python parent started with `CREATE_NO_WINDOW`, isolated
+  temporary `HOME`/`TEMP` per run, `cargo +1.96.0 test --locked -p rusty_grid_worker`:
+  - Baseline on `master` `00e836a8` (1 run): 427 passed; 11 new `OpenConsole.exe -Embedding` (6 still alive after
+    the run). Visible windows and leftovers were not caught in that run.
+  - Head `012dc68c`, `RUSTY_GRID_REQUIRE_APPCONTAINER=1`, 4 busy loops: 20/20 runs passed (427 passed, 0 failed,
+    0 ignored in 17 binaries per run; 95.7 to 101.8 s), 0 new `OpenConsole.exe`, 0 visible or `0x800700e8`
+    windows and 0 leftover `PING.EXE`, `powershell` or `Start-Sleep` processes in every run.
+  - `test_console_and_terminal_injection_is_blocked` passed with its positive control: a `PING.EXE` started with
+    `CREATE_NO_WINDOW` has a windowless console, and `AttachConsole(helper)` from an `--isolation off` task
+    succeeds (`ATTACH_HELPER_OK`) while `fs` and `fs+net` are denied.
+  - `m3_challenger_2_stress`: 5/5 runs passed (18 tests each), 0 windows and 0 leftovers.
+
+### TEST-89: macOS: `test_wave3_e2e.py` worker does not reach `state:connected` within 15 s
+
+- **Evidence:** CI run `45180089954` (pull request 421, head `c4987058`, docs only, 2026-11-23 13:30 UTC), job
+  `unit tests (macos-latest)` (`137711364019`), step `python3 -B -m unittest tests/test_wave3_e2e.py -v`: 62 of 63
+  tests passed (588 s in all); `test_t4_05_concurrent_mixed_vram_blender_builtin_and_cancel_stress` failed at
+  `tests/test_wave3_e2e.py:5347` with `TimeoutError: Worker w-8gb-bl-ok did not reach state:connected within
+  15.0s`. The worker log: started 13:30:23.31, the host probes of `cargo` and `rustc` each timed out after 3 s
+  (13:30:26.48 and 13:30:29.58), `Worker client initialized` at 13:30:29.62, and no later line until the test
+  gave up at about 13:30:38. The master log was not printed. The rerun on the same head is the case PC's
+  (S11).
+- **Problem:** `start_worker` (`tests/test_wave3_e2e.py`, about line 1968) polls `workers --json` until the
+  worker carries `state:connected`, with a 15 s wall-clock deadline that starts at spawn. On a loaded runner the
+  start-up probes alone took 6.3 s, so the worker had less than 9 s to register. Either the runner was slow
+  (the deadline is a wall-clock assertion, which the lessons of design 0087 forbid) or registration stalled
+  (then a longer deadline only hides it). The log cannot tell the two apart: it shows no connect attempt and no
+  master side.
+- **Cause:** Likely a slow runner; not proven. The 15 s deadline was a wall-clock assertion, not a hang guard.
+  Local stress loops set/inherited `RUSTUP_HOME`/`CARGO_HOME` (and without `RUSTUP_TOOLCHAIN`, local `rustup`
+  fails fast rather than timing out), so the CI run's `3 s` `cargo`/`rustc` probe timeouts (`6.3 s` total) never
+  happened locally, and local connect times (`0.4–3.2 s`, max `3.19 s`) do not show what the CI runner spent the
+  remaining ~8.7 s doing.
+- **Do:**
+  1. Failing check first: hold the master's accept loop (or start the worker against a port that answers late)
+     and show the 15 s false failure.
+  2. Make the wait a hang guard, not a time limit: a 120 s deadline in `start_worker` (and the other 15 s
+     `_wait_until` guards of the file that wait for a process to start), the elapsed time printed as
+     `[timing]`, and on timeout the master's log printed beside the worker's.
+  3. If a run still needs more than 30 s to connect, find out why (rule 4) before anything else.
+- **Done when:** the cause is written here (slow runner or stalled registration), and `tests/test_wave3_e2e.py`
+  passes 20 runs in a row on macOS under 4 busy loops, with the connect times printed.
+- **Done:** Cause is recorded as "likely a slow runner; not proven" (see above). Step 2 late-connect TCP proxy
+  check (`w-late-proxy`, registration connections held until `+20.0 s` using `ox-wt-t89-mac/target/debug/oxideswarm`):
+  - Before fix (`27a910ec`, `timeout=15.0`): failed at `15.06 s` with
+    `TimeoutError: Worker w-late-proxy did not reach state:connected within 15.0s:` (`registration_handshake`
+    timed out after `5s` at attempt 1 and attempt 2 before the `15.0 s` guard fired).
+  - After fix (`8ccf776f`, `timeout=120.0`): passed at `20.07 s` with
+    `[timing] w-late-proxy connected after 20.07 s` (`RESULT=PASS elapsed=20.07s worker=w-late-proxy`).
+  Changes: `start_worker` timeout `15 s → 120 s` with `[timing]` print and master log dump on timeout;
+  `_wait_until` default `15 s → 120 s` with `[timing]` print; 12 explicit `timeout=15.0` marker/start waits
+  raised to `120 s`; process-exit, CLI-command and result waits left unchanged. `tests/test_wave3_e2e.py`
+  (`63` tests, per-run time ~`2` minutes: `115.4–122.4 s`) passed `20/20` runs (`2,369.8 s` total, max connect
+  `3.19 s`) on Apple M5 (`10` logical cores) under `4` Python CPU busy loops at `4b87e64b`.
+
+### TEST-93: macOS CI (`run 45261621774`): `m2_challenger_1_stress` QUIC heartbeat `avg_latency < 50 ms` wall-clock bound fails under saturation
+
+- **Evidence:** CI run `45261621774` (push of pull request 426 to `master`, commit `720106d8`, 2026-11-23 20:39 UTC),
+  job `workspace tests (macos-latest)` (`137997584352`), step 8 (`cargo test --workspace --locked --no-fail-fast`),
+  binary `m2_challenger_1_stress` (`tests/m2_challenger_1_stress.rs`, via `rusty_grid_master`): 11 of 12 tests passed
+  and `test_quic_stream_multiplexing_5mb_saturation_and_heartbeat_isolation` failed at `2026-11-23T21:35:22Z` with
+  `QUIC 5MB Saturation: Heartbeat avg_latency=73.508552ms, max_latency=517.037542ms` and panicked at
+  `crates/master/../../tests/m2_challenger_1_stress.rs:472:5`: `"Control lane average latency must stay sub-50ms under 5MB saturation (got 73.508552ms)"`. It is the first failing test on `master` after `45054272288` (`TEST-86`), so the Q80 streak resets and counts again from `2026-11-23 21:35 UTC`.
+- **Problem:** `test_quic_stream_multiplexing_5mb_saturation_and_heartbeat_isolation` (`tests/m2_challenger_1_stress.rs:420-477`) asserts the Category 1 wall-clock upper bound `assert!(avg_latency < Duration::from_millis(50))` while streaming 5 MiB across a concurrent QUIC data stream on a shared debug runner. It was skipped in `TEST-83` (pull request `406`) because `TEST-70` (`claims/item/TEST-70__owner__20261119T202928854486Z__962fe400.json`, branch `win2/test-m2-quic-latency`) had claimed that bound, but `TEST-70` never landed in `docs/BACKLOG.md` or any pull request.
+- **Do:**
+  1. Audit `tests/m2_challenger_1_stress.rs` for `line 472` (`< 50 ms`) and any other Category 1 wall-clock upper bounds.
+  2. Replace `avg_latency < Duration::from_millis(50)` with a structural QUIC multiplexing / control-lane anti-HOL proof (matching `TEST-83`'s `zero_copy_quic_test` `test_quic_stream_multiplexing_isolation_and_anti_hol_blocking`, printing `avg_latency` / `max_latency` as `[timing]` lines instead of failing on debug CPU jitter).
+  3. Verify `cargo test --locked -p rusty_grid_master --test m2_challenger_1_stress` passes `20/20` runs under 6 Python CPU busy loops on macOS.
+- **Done when:** `tests/m2_challenger_1_stress.rs` uses structural multiplexing proofs instead of `< 50 ms` and passes `20/20` loaded runs.
+- **Update (2026-11-24):** Audited `tests/m2_challenger_1_stress.rs` (line 472 was the sole Category 1 wall-clock bound across 1,098 lines), replaced `avg_latency < 50 ms` with the structural QUIC `STREAM_DATA` flow-control backpressure + in-order `HeartbeatAck` proof (`60 s` hang guard) and `[timing]` printout, and verified `10/10` sequential Windows passes (`-j 4`, no busy loops during Stage C `S7`, `12 passed; 0 failed` per run). Stays `Partial` pending post-S7 `20/20` loaded runs (`loop after S7`).
+- **Update (2026-11-25):** Verified `20/20` sequential loaded passes on clean `origin/master` `d88083f2` (`Windows 11 x86_64`, `rustc 1.96.0`, `cargo +1.96.0 test --locked -j 4 -p rusty_grid_master --test m2_challenger_1_stress -- --nocapture`) alongside `2` Python CPU busy loops (`x = (x * 1664525 + 1013904223) & 0xFFFFFFFF`): `12 passed; 0 failed` on every run (`min 1.891 s`, `median 3.312 s`, `max 3.922 s`, `total 64.125 s` after `107.687 s` `--no-run` prebuild; `[timing] QUIC 5MB saturation` `heartbeats=30`: `avg_latency` `679.700 µs–1.65159 ms`, `max_latency` `7.5054–16.1910 ms`). Stays `Partial | In` pending `Do` step 3 (`20/20` runs under `6` Python CPU busy loops on macOS).
+- **Update (2026-11-26):** Verified `20/20` sequential loaded passes on clean `origin/master` `b253f601` (`macOS arm64`, `nice -n 10`, `cargo test --locked -j 4 -p rusty_grid_master --test m2_challenger_1_stress -- --nocapture` with isolated per-run `HOME`/`OXIDESWARM_HOME`/`TMPDIR` and `6` Python CPU busy loops): `12 passed; 0 failed` on every run (`min 0.516 s`, `median 0.569 s`, `max 1.184 s`, `total 12.042 s` after `36.39 s` `--no-run` prebuild). `[timing] QUIC 5MB saturation` (`heartbeats=30`) across the `20` runs: `avg_latency` `498.505 µs–750.279 µs`, `max_latency` `2.4885 ms–7.825583 ms`:
+  `1: 498.505 µs / 2.4885 ms`, `2: 691.686 µs / 7.825583 ms`, `3: 643.066 µs / 5.352375 ms`, `4: 740.905 µs / 4.832833 ms`, `5: 674.661 µs / 6.121458 ms`, `6: 576.05 µs / 4.888917 ms`, `7: 670.432 µs / 6.807917 ms`, `8: 587.744 µs / 5.052583 ms`, `9: 657.695 µs / 7.086916 ms`, `10: 552.623 µs / 4.318125 ms`, `11: 669.197 µs / 7.476958 ms`, `12: 644.115 µs / 7.697834 ms`, `13: 589.976 µs / 4.307084 ms`, `14: 570.583 µs / 4.8565 ms`, `15: 617.276 µs / 5.836708 ms`, `16: 567.79 µs / 4.887542 ms`, `17: 750.279 µs / 6.793042 ms`, `18: 670.311 µs / 5.900583 ms`, `19: 682.43 µs / 5.689209 ms`, `20: 609.077 µs / 5.450583 ms`. All `Do` and `Done when` steps are met.
+
+### TEST-90: Linux: scheduled endurance soak fails because `workspaces-w0` is created with mode `0755` instead of `0700`
+
+- **Evidence:** Scheduled CI run `45180525786` (`2026-11-23T13:05:51Z`, `edd82f64`), job `endurance (loopback)`
+  (`137725714467`) on `ubuntu-latest`: step 8 (`Run short transfer suite`) passed, and step 9
+  (`Run 45-minute loopback soak`) exited 1 immediately when `w0` failed to open persistent workspaces:
+  `Configuration error: Workspace store cannot be opened: workspace root '.../soak/cluster/workspaces-w0' cannot be used: Task sandboxes cannot use '.../workspaces-w0' safely: its mode is 755: other users can enter it (it must be 700)`.
+  Because this was a `schedule` run (not a `master` push run), it does not reset the Q80 7-day push streak;
+  `TEST-26` remains `0/2` green scheduled runs.
+- **Problem:** `SoakCluster._start_worker_locked` in `benchmarks/endurance/endurance.py:2950` creates
+  `self.workspace_dirs[idx]` with `os.makedirs(self.workspace_dirs[idx], exist_ok=True)`, which uses default
+  `0o777` masked by the process umask (`0o022` on Ubuntu CI -> `0o755`), while `rusty_grid_worker` rejects any
+  Unix `--workspace-root` whose mode is not `0o700` (and `sandbox_dirs[idx]` at line 2932 has the same pattern).
+- **Do:** Create `workspace_dirs[idx]` (and `sandbox_dirs[idx]`, `state_dir`, `blob_dir`, `workdir`, and isolated
+  process `home`/`tmp`/`oxideswarm` directories) via `_ensure_private_dir` (`mode=0o700` + `os.chmod(..., 0o700)` on
+  Unix) in `benchmarks/endurance/endurance.py`; add `test_soak_cluster_creates_0700_dirs_under_0022_umask` in
+  `tests/test_endurance_harness.py` that fails under `umask 0o022` without the fix. Linux `endurance.py soak`
+  smoke run waits until after Stage C `S7` (`loop after S7` / Linux verification).
+- **Done when:** `tests/test_endurance_harness.py` verifies `0o700` permissions on created soak directories under
+  a `0o022` umask, and a Linux `endurance.py soak` smoke run starts and connects workers cleanly.
+- **Update (2026-11-26):** Verified on Linux in `master` CI `workflow_dispatch` run `45821686282` (`034f5725`,
+  `ubuntu-latest`, job `endurance (loopback)` with `--workspaces`): the 45-minute soak started all 3
+  workers cleanly, passed `3_disk_and_journal` with `sandbox_ok = true`, and reported zero `workspaces-w0`
+  mode errors. All `Do` and `Done when` steps are met.
+
+### TEST-95: CI: `tests/test_wave3_e2e.py` fake nextest/blender `.pid` writes are non-atomic and raise empty-file `ValueError` under `--fail-fast`
+
+- **Evidence:** CI run `45272824360` (pull request 432, head `c42bffba`, docs only for `TEST-93`, 2026-11-23
+  22:51 UTC), job `unit tests (ubuntu-latest)` (`138036810990`), step
+  `python3 -B -m unittest tests/test_wave3_e2e.py -v`: `62` of `63` tests passed (`130.746 s`), and
+  `test_t3_03_build_once_with_fail_fast_cancels_remaining_shards` failed at `tests/test_wave3_e2e.py:4756`
+  (now line `4784` on `ee3590ea`) with `ValueError: invalid literal for int() with base 10: ''` on
+  `pid = int(pf.read_text(encoding="utf-8").strip())`. Claimed via `agent_bridge.py claim`
+  (`claims/item/TEST-95__mac-ag__20261124T080206576890Z__34038612.json`).
+- **Problem:** Helper PID and marker files in `tests/test_wave3_e2e.py` are written non-atomically in place:
+  `install_fake_cargo_nextest` (line `1100`, `(pd / f"shard_{shard_idx}.pid").write_text(...)`),
+  `test_t2_ax2_03_fail_fast_cancels_slow_remaining_shards` (line `3757`, `echo $$ > ...`), and
+  `install_fake_blender` (`PROBE_PID_FILE` line `1353`, `HANG_PID_FILE` line `1421`, `HANG_MARKER_FILE`
+  line `1430`). When `--fail-fast` tears down remaining shards while a sibling child is creating/truncating
+  or writing `shard_<N>.pid`, the test's reader (`line 4784`, and `line 3777` in `test_t2_ax2_03`) can observe
+  a zero-byte `.pid` file and raise `ValueError`.
+- **Do:** (Code fix landed on `mac/test-95-atomic-pid-writes`; 20-run loaded loop completed 2026-11-26.)
+  1. Failing check first: `HarnessAtomicWriteTests` reproduced empty `shard_2.pid` `ValueError: invalid literal for int() with base 10: ''` and failed before the fix (`AssertionError: 'os.replace(' not found`).
+  2. Write all `.pid` and marker files via a temporary file in the same directory followed by atomic
+     rename (`write_text_atomic` with `os.replace` in `install_fake_cargo_nextest` `shard_<N>.pid` and
+     `install_fake_blender` `PROBE_PID_FILE` / `HANG_PID_FILE` / `HANG_MARKER_FILE`; temp file + `mv -f`
+     in `test_t2_ax2_03_fail_fast_cancels_slow_remaining_shards`), so readers only see complete `*.pid`
+     and marker files.
+  3. Verified `20/20` sequential unloaded runs (`65` tests/run, `84.263–144.108 s`, total `1,901.534 s`, `0` failures) during `S7`.
+  4. Verified `20/20` sequential loaded runs on clean `origin/master` `fc95e4c9` (2026-11-26, macOS `arm64`,
+     `python3 -B -m unittest tests/test_wave3_e2e.py -v` under `nice -n 10` with `4` Python CPU busy loops,
+     `OXIDESWARM_PROFILE=debug`, `OXIDESWARM_E2E_TIER=all`, private `HOME`/`OXIDESWARM_HOME`/`TMPDIR` per run):
+     `65/65` tests passed in every run (including both `--fail-fast` tests
+     `test_t2_ax2_03_fail_fast_cancels_slow_remaining_shards` and
+     `test_t3_03_build_once_with_fail_fast_cancels_remaining_shards`), `0` failures, `min 113.933 s`,
+     `median 119.161 s`, `max 126.237 s`, `total 2,398.919 s` (`113.933`, `118.678`, `122.782`, `126.237`,
+     `125.351`, `125.249`, `123.664`, `122.912`, `121.222`, `118.611`, `117.813`, `120.043`, `116.871`,
+     `116.273`, `117.953`, `117.490`, `116.683`, `117.865`, `119.644`, `119.645 s`).
+- **Done when:** All `.pid` and marker writers in `tests/test_wave3_e2e.py` use temp-file + atomic rename
+  and `python3 -B -m unittest tests/test_wave3_e2e.py` passes `20/20` runs under busy loops.
+
+### TEST-99: Windows: 8 `rusty_grid_master` `members`/`registry` unit tests pass `tempfile::tempdir()` directly to `MemberStore::load_from_dir` and fail when `%TEMP%` has foreign ACEs
+
+- **Status (2026-11-25):** Implemented (`win2/test-99-fix-master-members-tempdir`, pull request `462`).
+  - **Fix (test-only across 3 files, 0 product code changes):** Updated all 8 named tests in `crates/master/src/members.rs` (`5` tests), `crates/master/src/registry.rs` (`1` test), and `crates/master/src/server/auth_and_member_tests.rs` (`2` tests) to isolate their `MemberStore` inside a private child subdirectory (`dir.path().join("members")`, created with a protected DACL via `create_private_dir_all` on first write) instead of raw `tempfile::tempdir().path()`; open-directory refusal tests (`reject_group_or_world_accessible_members_file_or_writable_directory`) remain unchanged.
+  - **Verification:** Before the fix on Windows 11 (`0b4fdb12`, plain `%TEMP%` with foreign ACEs), `members` failed `25/30` (`5` failed), `registry::tests::test_release_non_live_worker_id_flushes_outside_registry_lock` failed `0/1`, and `server::auth_and_member_tests` failed `6/8` (`2` failed). After the fix on the same host under plain `%TEMP%`: `members` passed `30/30` (`0.63 s`), `registry` exact passed `1/1` (`0.05 s`), and `server::auth_and_member_tests` passed `8/8` (`5.45 s`); under a local `TEMP`/`TMP` carrying inherited foreign read-only `(RX)` ACEs (without foreign Modify on ancestors), `cargo test --locked -j 2 -p rusty_grid_master --lib -- --test-threads=4` passed `436/436` (`0` failed, `34.92 s`), `cargo fmt --all -- --check` passed, `cargo clippy --locked -j 2 -p rusty_grid_master --all-targets -- -D warnings` passed (`0` warnings), `tests/test_m1_challenger_hygiene.py` passed `5/5`, and CI passed `32/32` on commit `89ae70f6`.
+
+- **Evidence:** Discovered during `E-D2` on Windows 11 x86_64 at clean `origin/master` `d88083f2` (claim
+  `claims/item/TEST-99__win__20261125T031742011362Z__df7e9ebe.json`, report Hub
+  `test_runs/win-2_e-d2_2026-11-25.md`). Both the isolated `E-D2` harness (`45/45` completed runs of
+  `cargo test --locked -p rusty_grid_master --lib`, `428 passed; 8 failed` per run before owner order stopped
+  the loop) and a plain developer environment run (no `HOME`/`USERPROFILE`/`TEMP` override, no busy loops) fail
+  deterministically with `Config("members directory '...' is accessible by other accounts (...)")` in these 8 tests:
+  1. `registry::tests::test_release_non_live_worker_id_flushes_outside_registry_lock` (`crates/master/src/registry.rs:3323`)
+  2. `server::auth_and_member_tests::test_r6_m1_release_worker_wire_error_and_s1_shutdown_flush` (`crates/master/src/server/auth_and_member_tests.rs:1112`)
+  3. `server::auth_and_member_tests::test_round3_item6_v2_reclaims_squatted_worker_id_and_survives_restart_and_item7_prune` (`crates/master/src/server/auth_and_member_tests.rs:651`)
+  4. `server::members::non_member_claim_tests::revoke_prunes_claims_of_earlier_removed_members` (`crates/master/src/members.rs:4891`)
+  5. `server::members::tests::admin_invite_rule_revoked_keys_role_merge_and_id_only_resolution` (`crates/master/src/members.rs:3355`)
+  6. `server::members::tests::claim_worker_id_evicting_drops_oldest_non_live_claims_and_caps_live_claims_at_64` (`crates/master/src/members.rs:3506`)
+  7. `server::members::tests::test_r5_role_upgrade_rollback_concurrent_approval_and_failed_write_consistency` (`crates/master/src/members.rs:4262`)
+  8. `server::members::tests::test_r6_m1_release_worker_write_error_s1_dirty_retry_and_nit2_double_fault` (`crates/master/src/members.rs:4613`)
+- **Problem:** On Windows, `check_members_file_permissions` (`crates/master/src/members.rs:562-597`) checks the
+  DACL of `path.parent()` (`members directory`) via `open_grants` and rejects any existing directory that grants
+  read or write access to another account. These 8 tests pass `tempfile::tempdir().path()` directly as the
+  members directory; on Windows hosts whose `%TEMP%` or `%LOCALAPPDATA%` has foreign read/write ACEs (unlike
+  `windows-latest` CI runners), `tempfile::tempdir()` inherits those ACEs and `MemberStore::load_from_dir`
+  refuses to load it. Other `members` tests pass a non-existent child directory (such as `dir.path().join("members")`)
+  so `write_members_file_atomic` (`crates/master/src/members.rs:608`) creates it via `create_private_dir_all` with
+  a protected DACL.
+- **Do:**
+  1. Update the 8 tests to create their `MemberStore` inside a private subdirectory (e.g. `dir.path().join("members")`
+     or `create_private_dir_all`) rather than the raw `tempfile::tempdir()` root, keeping dedicated negative
+     tests that intentionally test open-directory refusal separate.
+  2. Verify `cargo test --locked -p rusty_grid_master --lib` passes on both Windows hosts with foreign `%TEMP%` ACEs
+     and CI.
+- **Done when:** all 8 tests pass on Windows with foreign `%TEMP%` ACEs (`cargo test --locked -p rusty_grid_master
+  --lib` passes `436/436` locally) and CI stays green.
+
+### TEST-101: Make `rusty_grid_core` `cluster_auth::tests::default_path_lives_under_home` independent of caller `OXIDESWARM_HOME`
+
+- **Status (2026-11-26):** Implemented (`win2/test-101-default-path-oxideswarm-home`).
+- **Evidence:** Discovered during `E-D2` on Windows 11 (`d88083f2`, `test_runs/win-2_e-d2_2026-11-25.md`) and reproduced on `origin/master` `fc95e4c9` (claim `claims/item/TEST-101__win__20261126T080448414890Z__9d72ebc8.json`): running `cargo test --locked -j 2 -p rusty_grid_core --lib cluster_auth::tests::default_path_lives_under_home -- --exact` with `OXIDESWARM_HOME` set failed (`rc=101`) at `crates/core/src/cluster_auth.rs:1217:13`, while running with `OXIDESWARM_HOME` unset passed (`rc=0`).
+- **Problem:** `ClusterSecret::default_path()` returns `<OXIDESWARM_HOME>/cluster.secret` when `OXIDESWARM_HOME` is non-empty, whereas `cluster_auth::tests::default_path_lives_under_home` asserted `.oxideswarm/cluster.secret` against `ClusterSecret::default_path()` directly, causing deterministic failures in isolated test harnesses that export `OXIDESWARM_HOME`.
+- **Do:**
+  1. Factor `ClusterSecret::default_path()` in `crates/core/src/cluster_auth.rs` through a private injectable `default_path_with(env)` helper with zero change to product behaviour and no `std::env::set_var` in tests.
+  2. Update `default_path_lives_under_home` to test the `HOME` / `USERPROFILE` branch via `default_path_with`, and test the `OXIDESWARM_HOME` override branch separately in `default_path_honours_oxideswarm_home_override`.
+- **Done when:** `cluster_auth::tests::default_path_lives_under_home` (and `default_path_honours_oxideswarm_home_override`) pass `20/20` both with and without `OXIDESWARM_HOME` set on Windows, and CI stays green.
+
+### TEST-100: CI `endurance (loopback)`: `endurance.py soak` fails in `run_soak` with `AttributeError: 'SoakCluster' object has no attribute 'leftover_pids'`
+
+- **Evidence:** CI run `45657051728` (`workflow_dispatch` on `master` `60e18cdd`, 2026-11-25), job `endurance (loopback)`: after the 45-minute soak finished, `run_soak` (`benchmarks/endurance/endurance.py:5809` / `:6068` on `fc95e4c9`) failed with `AttributeError: 'SoakCluster' object has no attribute 'leftover_pids'`. Claimed via `agent_bridge.py claim` (`claims/item/TEST-100__mac-ag__20261126T075303895610Z__d9eab88c.json`).
+- **Problem:** Commit `751be5b5` (`2026-11-24`, `TEST-24` step 2) left a second copy of `resolve_master_arg` .. `class RemoteEnduranceCluster` inside `class SoakCluster` (`benchmarks/endurance/endurance.py:3706-3991` on `origin/master` `fc95e4c9`), ending `SoakCluster` early after `stop()` so `def leftover_pids` (`lines 3979-3991`) belonged to the second `RemoteEnduranceCluster` instead of `SoakCluster`, and the duplicate top-level functions/class shadowed the first copy. A line-by-line `difflib` check confirmed `lines 2477-2748` and `lines 3706-3977` were byte-for-byte identical (`0` diff lines).
+- **Do:**
+  1. Failing check first: added `test_endurance_no_duplicate_top_level_defs_and_soak_cluster_contract` to `tests/test_endurance_harness.py`; running `python3 -B -m unittest tests/test_endurance_harness.py -v` before the fix failed (`40` tests, `1` failure: duplicate top-level definitions `resolve_master_arg`, `_parse_host_port`, `_sum_tmp_bytes`, `_summarize_remote_worker`, `RemoteEnduranceCluster`, plus missing `SoakCluster.leftover_pids`).
+  2. Removed the duplicate block (`lines 3705-3978`) so `leftover_pids` sits back inside `SoakCluster` right after `stop()`, keeping every real change of both copies.
+  3. Verified `python3 -B -m unittest tests/test_endurance_harness.py -v` (`40` tests: `39` ok, `1` skipped without `OXIDESWARM_TEST_BIN`) and a 5-minute loopback soak (`endurance.py soak --duration 5m --fault-scale 0.1 --sample-interval 5s`, debug binary under `nice -n 10` with private temp home/work-dir): `exit 0`, `all_passed = True` (`1_accounting PASS` `280/280`, `2_resource_plateau PASS`, `3_disk_and_journal PASS` `277342 -> 24 B`, `4_probe_p99 PASS` `60/60` ok / `ratio 0.9801`, `5_clean_stop PASS` `leftover_pids=[]`, `6_fault_injection PASS` `3/3`). (An initial `--sample-interval 30s` 5-minute run had `1_accounting`/`2`/`3`/`5_clean_stop`/`6` `PASS` and failed `4_probe_p99` only with `insufficient_probes_per_window` because 30 s intervals yield at most 4 probes per window against `min_samples_per_window = 10`.)
+- **Done when:** `benchmarks/endurance/endurance.py` has no duplicate top-level definitions, `SoakCluster.leftover_pids` is restored, `tests/test_endurance_harness.py` and a short loopback soak pass locally, and `workflow_dispatch` `endurance (loopback)` passes on `master` after merge.
+
+### TEST-102: CI `endurance (loopback)`: `4_probe_p99` fails on shared-runner single-sample jitter (`67.4 -> 330.9 ms` across `14`/`16` probes)
+
+- **Evidence:** `master` CI `workflow_dispatch` run `45821686282` (`2026-11-26T16:39:22Z`, `034f5725`), job
+  `endurance (loopback)` on `ubuntu-latest` (claimed via `agent_bridge.py claim`,
+  `claims/item/TEST-102__mac-ag__20261126T181703649531Z__14209a41.json`): `transfer-loopback.json`
+  (`T1,T2,T4,T6,T7,T8` `6/6`) and `soak-45m-loopback.json` checks `1_accounting` (`2,185/2,185`, `0` lost,
+  `0` duplicates, `0` retries), `2_resource_plateau` (master RSS `76.4 -> 92.6 MiB <= 109.9 MiB`, workers
+  bounded), `3_disk_and_journal` (Linux `--workspaces` `0700` clean, journal `1,503,065 -> 24 B` and
+  `790,063 -> 24 B`), `5_clean_stop`, and `6_fault_injection` (`16/16`) ALL PASSED; only `4_probe_p99`
+  failed (`baseline_p99_ms = 67.402`, `late_p99_ms = 330.897`, `ratio = 4.9093 > 1.5`). Inspection of all
+  `45` `probe_summary.samples` showed zero latency degradation: clean baseline (`[270, 1350)`, `n=14`,
+  `4` fault-excluded) had median `32.38 ms` (`13/14` in `30.36–37.86 ms` + one `[12]=71.816 ms`); clean
+  late (`>= 1485 s`, `n=16`, `4` fault-excluded) had median `31.28 ms` (lower than baseline), last 6
+  probes `24.59–28.69 ms` (`mean = 27.11 ms`, faster than early), `14/16 <= 33.45 ms`, and failed solely
+  from one `369.801 ms` sample (`[28]` at `1695.77 s`) plus `[37]=110.443 ms`.
+- **Problem:** `check_soak_probe_p99` and `check_p99_ratio` in `benchmarks/endurance/endurance.py` were
+  unsound on shared runners for three compounding reasons:
+  1. `run_soak` coupled probes to `--sample-interval 60s`, leaving only `14–16` clean probes per window
+     (`min_samples_per_window = 10`), where `p99` (`0.85 * max + 0.15 * second_max`) equals the single worst
+     sample (`> 6%` weight per sample).
+  2. `check_p99_ratio` lacked an absolute floor (unlike `check_memory_plateau`'s `max(10%, 32 MiB)`), so a
+     sub-second host glitch on a `~30–67 ms` loopback baseline triggers `1.5x`.
+  3. Default `fault_pad_s = 15.0` after `end_s` can let worker reconnect / failover drain tails reach clean
+     windows once probe cadence increases.
+- **Do:** (Per [design 0065](design/0065-large-transfer-and-long-run-tests.md#d3-soak-scenario-endurancepy-soak) D3 #4 / #6.4):
+  1. Failing check first: added `test_threshold_arithmetic` `floor_ms` assertions,
+     `test_soak_probe_p99_shared_runner_hardening_test102` (including `45821686282` replay, uniform
+     `~30 ms -> ~200 ms` and `~30 -> ~110 ms` regression failure checks, high-cadence outlier immunity, and
+     `30 s` pad checks), and CI `--probe-interval 6s` check in `tests/test_endurance_harness.py`; before the
+     initial fix `tests/test_endurance_harness.py` failed (`Ran 41 tests: FAILED (failures=1, errors=2,
+     skipped=1)` — `TypeError` on `floor_ms`, `KeyError: 'reason'` at `14/16` samples, missing
+     `--probe-interval 6s`), and tightening `500 ms -> 100 ms` tests before updating
+     `SOAK_PROBE_P99_FLOOR_MS` failed (`Ran 41 tests: FAILED (failures=2, skipped=1)` — `200 ms` slowdown
+     and `330.897 ms` `45821686282` replay accepted under `500 ms`).
+  2. In `benchmarks/endurance/endurance.py` and `.github/workflows/ci.yml`: added decoupled `--probe-interval`
+     (default `min(6s, --sample-interval)`, `--probe-interval 6s` in CI `endurance` job -> `~140–160` clean
+     probes/window in `45m`), raised `SOAK_MIN_PROBE_SAMPLES_PER_WINDOW = 30`, added `floor_ms = 100.0` ms
+     in `check_p99_ratio` / `check_soak_probe_p99` (`max(1.5x baseline, 100 ms)` tied to measured `32 ms`
+     median / `+39–79 ms` runner noise while catching `30 -> 200 ms`), and widened `SOAK_PROBE_FAULT_PAD_S`
+     from `15.0` to `30.0` (with `soak_fault_pad_seconds` scaling to `>= 5 s` when `fault_scale < 0.25`);
+     updated `docs/design/0065-large-transfer-and-long-run-tests.md` (documenting both the `100 ms`
+     noise justification and the `worker_kill`, `link_cut`, and `queue_burst`/`master_restart` post-`end_s`
+     recovery tails) and `benchmarks/endurance/README.md`.
+  3. Verified `tests/test_endurance_harness.py` (`41` tests: `40` ok, `1` skipped without
+     `OXIDESWARM_TEST_BIN`), `tests/test_m1_challenger_hygiene.py` (`5/5 OK`),
+     `f2_t2_backlog_no_duplicate_ids_and_valid_lines` (`1/1`), and a `3m` live loopback soak
+     (`--duration 3m --fault-scale 0.1 --load-scale 0.1 --sample-interval 5s --probe-interval 2s --out ...`,
+     debug binary under `nice -n 10`): `all_passed = True` (`6/6` checks: `1_accounting` `112/112`,
+     `2_resource_plateau` `PASS`, `3_disk_and_journal` `95,042 -> 24 B`, `4_probe_p99` `88/88` ok / `9`
+     fault-excluded / `baseline_count = 35` `78.15 ms` / `late_count = 31` `79.512 ms` / `ratio = 1.0174` /
+     `floor_ms = 100.0` / `limit_ms = 117.225`, `5_clean_stop` `leftover_pids=[]`, `6_fault_injection`
+     `1/1`).
+- **Done when:** `tests/test_endurance_harness.py` (including CI run `45821686282` replay, uniform
+  `30 -> 200 ms` regression failure, single-outlier high-cadence immunity, 30-sample minimum, 100 ms floor,
+  30 s fault pad, and CI YAML check), `tests/test_m1_challenger_hygiene.py`, backlog hygiene tests, and a
+  short loopback soak pass locally, and CI `endurance (loopback)` passes `4_probe_p99` after merge.
+
 ## Phase 3: make the documents true
 
 The standard in `docs/README.md` requires "only what the code does". These items apply it.
@@ -1126,6 +1484,170 @@ The standard in `docs/README.md` requires "only what the code does". These items
   a failed probe). That it caused this failure is not proven: the run of 2026-12-08 printed no output of
   `doctor`. The loop ran on macOS, not on Ubuntu.
 
+### TEST-103: CI `endurance (loopback)`: `4_probe_p99` still fails after TEST-102 on two isolated `~400 ms` probes
+
+- **Evidence:** `master` CI `workflow_dispatch` run `45975322901` (`2026-11-27T09:37:59Z`, `a255c3c7`, which
+  contains the TEST-102 fix), job `endurance (loopback)` on `ubuntu-latest` (4 cores): checks
+  `1_accounting`, `2_resource_plateau`, `3_disk_and_journal`, `5_clean_stop` and `6_fault_injection` passed;
+  `4_probe_p99` failed with `baseline_p99_ms = 131.578` (`n = 138`), `late_p99_ms = 296.324` (`n = 160`),
+  `limit_ms = 197.367`, `ratio = 2.2521 > 1.5`. All `439` probes succeeded. The median per 5-minute bucket
+  stayed between `26.7` and `28.9 ms` for the whole 45 minutes, so latency did not drift. The late p99 comes
+  from two isolated samples, `419.5 ms` at `2377 s` (23 s before the worker kill at `2400 s`, which the
+  30 s pad after a fault does not cover) and `386.1 ms` at `2607 s`; with `160` samples p99 is about the
+  second worst sample. The baseline p99 also rests on single samples (`196.7 ms` at `760 s`, `154.2 ms` at
+  `730 s`). The endurance job passed on `master` runs `45963013877` and `45988260366` with the same code.
+- **Problem:** A ratio of two p99 values from about 150 samples on a shared runner is decided by the two
+  worst samples of each window, so two host stalls fail the job even when the cluster is unchanged.
+  TEST-102 lowered the floor from `500` to `100 ms` on purpose, so a uniform slowdown to about `200 ms`
+  is caught; the fix must keep that.
+- **Do:**
+  1. Failing check first: replay the samples of run `45975322901` in `tests/test_endurance_harness.py`
+     and show that the current check fails them.
+  2. Make the check robust to a few isolated spikes while it still fails the TEST-102 slowdown cases, for
+     example by comparing a lower percentile (p90 or p95) or by trimming the worst `k` samples per window,
+     and by also padding the time just before a fault starts. Record the choice in design 0065 D3 #6.4.
+  3. Keep `--probe-interval 6s` and the `100 ms` floor unless the design record explains a change.
+- **Done when:** The replay of `45975322901` and the TEST-102 replay of `45821686282` pass, the uniform
+  slowdown tests of TEST-102 still fail as they should, `python3 tests/test_endurance_harness.py` passes,
+  and the job is green on two later runs on `master`.
+- **Status (2026-12-13):** **Implemented** (`#500`). Verified by `agent-mac-ag` (`MA5`, `test_runs/mac_test103_loop_2026-12-13.md`): `8/8` CI `endurance (loopback)` runs green since `#500` (including two on `master`: `46850214279`, `47834122793`, plus six `release/*` Q108 runs) and `20/20` consecutive local runs of `tests/test_endurance_harness.py` PASS.
+
+### TEST-104: Windows CI: `test_a_task_cannot_signal_or_inspect_foreign_processes` gets no output from its PowerShell task within the capped `35 s`
+
+- **Evidence:** `master` CI `workflow_dispatch` run `46014247326` (`2026-11-27T14:15:17Z`, `a255c3c7`), job
+  `workspace tests (windows-latest)`: `crates/worker/tests/test_feat3_os_isolation.rs:4675`
+  (`windows::test_a_task_cannot_signal_or_inspect_foreign_processes`) failed with
+  `fs: task did not start: [] (stderr: Task timed out after 35s)`; the other `30` tests of the binary passed.
+  The task printed nothing, not even `TASK_STARTED`, and stderr was empty. This is the first failure of the
+  job in `52` `ci.yml` runs on `master` since `2026-11-24T00:00:00Z`.
+  - **2026-12-01 Windows 11 reproduction & timing study** (`RUSTY_GRID_REQUIRE_APPCONTAINER=1`, non-elevated,
+    14 physical / 20 logical cores, clean trees):
+    - Baseline clean `origin/master` (`abe9f283`, `git status --porcelain` empty): `50/50` passed alone
+      (`wall 2.672–3.844 s`, median `3.172 s`, `0` hangs) and `50/50` passed under `4` Python CPU busy loops
+      (`wall 3.203–3.984 s`, median `3.703 s`, `0` hangs).
+    - Fix commit `2832f943` (branch `win/test-104-windows-isolation-timeout`, `60 -> 35 s` clamp removed in
+      `win_task`/`win_cmd_task`, `[timing]` prints `to_task_started` and `total` ms): `50/50` passed alone
+      (`0` hangs; `to_task_started` p50 / p95 / max: `fs` `189 / 365 / 421 ms`, `fs+net` `148 / 242 / 5696 ms`,
+      `off` `113 / 223 / 1926 ms`; total task ms p50 / max: `fs` `331 / 700 ms`, `fs+net` `290 / 6000 ms`,
+      `off` `249 / 2148 ms`) and `50/50` passed under `4` Python CPU busy loops (`0` hangs; `to_task_started`
+      p50 / p95 / max: `fs` `217 / 267 / 276 ms`, `fs+net` `170 / 212 / 221 ms`, `off` `134 / 174 / 182 ms`;
+      total task ms p50 / max: `fs` `371 / 464 ms`, `fs+net` `336 / 417 ms`, `off` `288 / 371 ms`).
+    - **Cause:** Slow PowerShell cold start, not an AppContainer hang (`0` hangs across `200/200` runs / `600`
+      PowerShell spawns). Even on an idle 14-core Windows 11 desktop, time to `TASK_STARTED` spiked `38×`
+      (`148 -> 5696 ms`, finishing the rest of the task in `304 ms`) under `fs+net` and `17×`
+      (`113 -> 1926 ms`) under `off`. On a loaded 4-vCPU `windows-latest` runner executing all `31` isolation
+      tests in parallel, the silent `60 -> 35 s` clamp in `win_task`/`win_cmd_task` (added in `63828123`)
+      terminated a slow PowerShell start before `TASK_STARTED` was printed.
+- **Problem:** The test asks `win_task` for `60 s`, and `win_task` silently caps a request of exactly `60`
+  to `35 s`. A PowerShell start inside a fresh AppContainer profile with a private desktop on a starved
+  runner can take that long, so the test decides on a wall-clock window (the lesson of TEST-36 to TEST-38).
+  One run cannot tell a slow start from a hang in the AppContainer or desktop set-up.
+- **Do:**
+  1. Reproduce on Windows 11: run the test 50 times alone and 50 times under 4 to 6 CPU busy loops, and
+     record the time to `TASK_STARTED` per run.
+  2. If the start is only slow, remove the special `60 -> 35` cap in `win_task` and `win_cmd_task` for
+     this test (or use `WIN_WAIT_TIMEOUT`), and print the elapsed time instead of asserting a window.
+  3. If a run hangs past `90 s`, it is a BUG in the Windows isolation start-up: capture the process tree and
+     file it.
+- **Done when:** The cause is written here, the test passes `50/50` under busy loops on Windows 11, and the
+  next `20` `workspace tests (windows-latest)` jobs on `master` pass. (Steps 1–2 and `50/50` under busy loops
+  done on `2026-12-01`; stays `Partial | In` pending `20` passing `workspace tests (windows-latest)` jobs on
+  `master` after merge.)
+
+### TEST-112: Rare race in `master_restart_recovery::rv158_probe_result_during_master_shutdown_is_lost_and_task_reruns` (`runs=2` in 1/12 rounds)
+
+- **Evidence:** PR `#386` (`ba2431e8`), CI run `47822294993` attempt 1, job `workspace tests (ubuntu-latest)`
+  (`146639701392`, `2026-12-07T13:04:18Z`, claimed via `agent_bridge.py claim`:
+  `claims/item/TEST-112__win__20261207T132701434699Z__924c737e.json`; unrelated to `#386` and absent from the
+  prior 25 failed CI runs). Exact CI log excerpt:
+  ```text
+  RV158 P3 round=0 delay_ms=0 runs=2 state=Completed retry=0 failover=0 evacuation=0
+  RV158 P3 round=0 ran twice (task bb5d7ce7-f256-4495-9829-ce17ed48e7ca, worker 76a06ea5-6e9d-449c-9d83-a034456d48ab); marker:
+  run
+  run
+  RV158 P3 log: 2026-12-07T13:04:08.969498Z  INFO rusty_grid_master::session: Worker successfully registered with master worker_id=76a06ea5-6e9d-449c-9d83-a034456d48ab session_id=1 remote=127.0.0.1:53634
+  RV158 P3 log: 2026-12-07T13:04:08.969762Z  INFO rusty_grid_worker::client::session: Worker successfully registered with Master worker_id=76a06ea5-6e9d-449c-9d83-a034456d48ab heartbeat_interval_secs=3
+  RV158 P3 log: 2026-12-07T13:04:09.038911Z DEBUG rusty_grid_worker::sandbox: Sandbox destroyed task_id=bb5d7ce7-f256-4495-9829-ce17ed48e7ca
+  RV158 P3 log: 2026-12-07T13:04:09.123407Z  INFO rusty_grid_worker::client::session: Worker successfully registered with Master worker_id=76a06ea5-6e9d-449c-9d83-a034456d48ab heartbeat_interval_secs=3
+  RV158 P3 log: 2026-12-07T13:04:12.265595Z  INFO rusty_grid_master::session: Worker successfully registered with master worker_id=76a06ea5-6e9d-449c-9d83-a034456d48ab session_id=1 remote=127.0.0.1:58216
+  RV158 P3 log: 2026-12-07T13:04:12.265914Z  INFO rusty_grid_worker::client::session: Worker successfully registered with Master worker_id=76a06ea5-6e9d-449c-9d83-a034456d48ab heartbeat_interval_secs=3
+  RV158 P3 log: 2026-12-07T13:04:12.272904Z DEBUG rusty_grid_worker::sandbox: Sandbox destroyed task_id=bb5d7ce7-f256-4495-9829-ce17ed48e7ca
+  RV158 P3: rounds=12 ran_twice=1
+  thread 'rv158_probe_result_during_master_shutdown_is_lost_and_task_reruns' panicked at crates/master/../../tests/master_restart_recovery.rs:1165:5:
+  assertion `left == right` failed: task ran twice in 1/12 rounds (left: 1, right: 0)
+  ```
+- **Problem:** Root-caused (`2026-12-07`, explaining both `TEST-41` and `TEST-112`, including why both occurred
+  exclusively on `round=0` and never in single-test stress loops): after `master1.shutdown()` releases
+  ephemeral port `P`, `rv158` sleeps `200 ms` before calling `spawn_rebound_master(master_addr)`. During that
+  `200 ms` gap on `round=0`, sibling parallel test
+  `test_master_restart_recovers_completed_queued_uncharged_running_and_fails_zero_retry_running` (on another
+  OS thread invisible to `rv158`'s thread-local `LogSink`) binds `127.0.0.1:0` with
+  `with_session_resume_hold(Duration::ZERO)` and receives OS-reused port `P`. At `+84 ms`
+  (`13:04:09.123407Z`, matching `backoff.initial = 80 ms`), `rv158`'s unauthenticated `w1` reconnects to port
+  `P`, receives `RegisterAck { accepted: true, hold_secs: 0 }`, and runs
+  `crates/worker/src/client/session.rs:1470` (`expire_resume_window("reconnected to a Master with
+  session-resume disabled")` -> `outbox.clear()`), wiping its buffered `TaskResult`. The sibling master runs
+  its `3_000 ms` `t_run_retryable` task while `rv158`'s `spawn_rebound_master` retries `EADDRINUSE` for
+  `3.14 s` (`13:04:09.123Z` -> `13:04:12.265Z`); once `master2` finally binds port `P`, `w1` reconnects with
+  an empty outbox and `master2` re-dispatches the task (`runs=2`, `retry=0`, `failover=0`, `evacuation=0`).
+- **Do:**
+  1. Reproduce with a failing-first regression test where a foreign `session_resume_hold = 0` master occupies
+     `master_addr` during the shutdown-to-rebind gap (`test_112_foreign_zero_hold_master_during_restart_gap_must_not_wipe_resume_outbox`).
+  2. Reserve restarting tests' ephemeral ports across shutdown-to-rebind gaps (`RebindPortGuard` + serialized
+     `127.0.0.1:0` allocation across all tests in `tests/master_restart_recovery.rs`, including the child CLI
+     process) and isolate in-process master/worker pairs with unique per-test/per-round `ClusterSecret`s.
+- **Done when:** Both regression tests (`RebindPortGuard` port reservation and `ClusterSecret` outbox
+  preservation against a foreign `hold=0` master) pass alongside `master_restart_recovery` `10/10` x2 locally
+  and in CI.
+
+### TEST-118: `tests/test_launcher_scripts.py::test_switch_role_master_flow_and_tracked_stop` ephemeral port collision
+
+- **Evidence:** `master` push CI run `48093692064` (`c765d07e`, `2026-12-08T15:59:14Z`), job `agent bridge
+  (ubuntu-latest)` (`147580233528`): `AssertionError: '0.0.0.0:50585' unexpectedly found in 'master --listen
+  0.0.0.0:50585 --web-ui-addr 127.0.0.1:50585 ...'` at `tests/test_launcher_scripts.py:365`.
+- **Problem:** Line `353` calls `cport, dport = free_port(), free_port()` sequentially, closing the first probe
+  socket before binding the second, allowing the kernel to hand out the same ephemeral port twice.
+- **Done when:** Distinct ports are allocated while holding both probe sockets open simultaneously (or a helper
+  `free_ports(2)`), with a regression test and `test_launcher_scripts.py` passing x2.
+
+### TEST-119: `test_feat5_graceful_worker_shutdown_flushes_final_checkpoint` single-shot `get_checkpoint` race
+
+- **Evidence:** `master` push CI run `48093692064` (`c765d07e`, `2026-12-08T16:13:06Z`), job `workspace tests
+  (ubuntu-latest)` (`147580233697`): failed in `170 ms` at
+  `crates/worker/tests/test_feat5_process_checkpoints.rs:691:5` (`graceful shutdown must flush final OXCP1
+  checkpoint to Master before Disconnecting`).
+- **Problem:** Immediately after `w1_handle` resolves (`session.close(farewell)` writes `Checkpoint` and
+  `Disconnecting` to the worker's TCP socket), line `691` runs a single-shot `master.get_checkpoint(&task_id).await`
+  without waiting for Master's async session reader loop to commit the incoming `Checkpoint` frame.
+- **Done when:** Confirm whether the race is test-side only or also worker-drain ordering, fix with a bounded
+  poll (and worker fix if reproduced), and verify `test_feat5_process_checkpoints` passes 20 consecutive runs.
+
+### BUG-55: `parse_tar_size` base-256 `checked_shl(8)` silently truncates `>= 2^64` sizes
+
+- **Evidence:** Found during `V11` security audit (`2026-12-07`, `claims/item/BUG-55__win-2__*`): in
+  `crates/cli/src/update/extract.rs`, `val.checked_shl(8)` checks only that shift amount `8 < 64` (always
+  `Some`), silently discarding the top 8 bits on 12-byte GNU base-256 tar sizes `>= 2^64` (and accepting
+  negative/two's-complement high-bit sizes).
+- **Done when:** `parse_tar_size` rejects base-256 values exceeding `u64::MAX` and negative encodings with
+  `UpdateError::Verify`, with failing-first unit tests.
+
+### BUG-56: `scripts/agent_bridge.py send` peer freshness ignores `<peer>_activity.json`
+
+- **Evidence:** Claimed `2026-12-07` (`claims/item/BUG-56__win-2__*`); PR `#685` open. `describe_peer_freshness`
+  read only `nodes/<peer>_state.json` (watcher heartbeat), warning falsely when an agent reported fresh activity
+  in `nodes/<peer>_activity.json`.
+- **Done when:** `describe_peer_freshness` takes the newer `updated_at_utc` across state and activity, emits
+  `[INFO]` when either is fresh, emits `[WARN]` only when neither exists or both are stale, and `#685` merges.
+
+### BUG-57: Windows ACL revoke reads `windows_acl_grants.txt` without shared OS lock (`ERROR_LOCK_VIOLATION`)
+
+- **Evidence:** Found during `N18` Windows verification (`2026-12-08`, `claims/item/BUG-57__win__*`); PR `#686`
+  open (`[C]`). `record_acl_grant` / `record_sddl_restore` hold mandatory Windows `File::lock()` (`BUG-47`), so
+  unlocked reads in `revoke_oxideswarm_toolchain_acls` and `windows/revoke-isolation-acls.ps1` fail with
+  `ERROR_SHARING_VIOLATION` / `ERROR_LOCK_VIOLATION` (`code 32`/`33`).
+- **Done when:** Both Rust and PowerShell revokers open `windows_acl_grants.txt` directly under shared OS locks
+  (`File::lock_shared()` / `LockFileEx`), verified with concurrent lock regression tests, and `#686` merges.
+
 ## Phase 5: larger designs
 
 Each item below needs a design record before code.
@@ -1391,6 +1913,38 @@ Each item below needs a design record before code.
   `crates/core/tests/data/wire_layout.txt` is unchanged. The allowlist can now only shrink; splitting
   `isolation.rs`, `mcp.rs` and `mode_cli.rs` would empty it and is not part of this item.
 
+### CACHE-1: Reuse the result of an identical task
+
+- **Evidence:** Read, on 2026-11-08 at `master` `fec164e`. No code in `crates/` maps a task to an
+  earlier result: every submission is placed and run. Input files already have content digests
+  (`BlobId` is an unkeyed BLAKE3 hash, `crates/core/src/blob.rs:55`), so a task's inputs can be
+  named by hash. The Bazel Remote Execution API keys its `ActionCache` by the digest of an `Action`
+  (command, input root and platform) and stores an `ActionResult`
+  ([remote_execution.proto](https://github.com/bazelbuild/remote-apis/blob/main/build/bazel/remote/execution/v2/remote_execution.proto)).
+- **Problem:** A coding agent that reruns `cargo test` on an unchanged tree waits for a full run.
+  Workspaces (WS-1 of design 0039) make a rebuild after an edit incremental, but an exact repeat
+  still runs from the start.
+- **Do:**
+  1. Write a design record first. It fixes the key: a BLAKE3 hash over a canonical encoding of the
+     command and arguments, the environment, the working directory, the input tree digests, the
+     output patterns, and the placement constraints and worker tags that can change a result
+     (`os:`, `arch:`, `iso:`).
+  2. Make caching opt-in per task (`submit` flag and MCP argument). A task without declared inputs
+     cannot be cached, because the key cannot cover what its command reads. The design record
+     states that a command which reads the network, the clock or files outside its inputs can
+     return a stale result, and that this is why caching is opt-in.
+  3. Store only results with exit code 0 and every declared output present. A hit returns the stored
+     `TaskResult`, marked as cached, and its output blobs, without placing the task. Bound the cache
+     by size with least-recently-used eviction, and pin the output blobs of each entry.
+  4. Follow the wire rule for the cached marker, with a protocol version bump (FEAT-8).
+  5. Record the hit rate on the WS-7 user story before MCP turns caching on by default.
+- **Done when:** A test submits the same cacheable task twice: the worker runs it once, and the
+  second result downloads byte-identical outputs. A change to one input file, one environment
+  variable or the `os` constraint is a miss. A failed run is not stored. An entry survives a master
+  restart.
+- **Status (2026-12-22):** Implemented in pull request 412, released in `v0.5.0`.
+  `crates/cli/tests/action_cache_e2e.rs` covers each line of "Done when". ECO-2 is the same work.
+
 ## Phase 6: release
 
 ### REL-4: Release workflow and install path
@@ -1455,6 +2009,46 @@ then JOIN-2 and USB-1 in parallel.
   not confirm cancels the code. Approval stays.
 - **Done when:** `tests/cli_pair_e2e.rs` passes on Linux, macOS and Windows, and a live LAN run
   between Windows and macOS is recorded.
+
+### TOOL-1: Probe `python`; `--toolset` kits and a pinned private Python in the Windows USB kit
+
+- **Evidence:** Friend trial of 2026-11-26: the Windows laptop set up from kit 0.4.5 had no Python (only the
+  Microsoft Store alias `python.exe` under `WindowsApps`), no Rust and no Git, so only `cmd`, PowerShell, `tar` and
+  `curl` tasks could go there and the kit gave it no workspaces. The worker probes `cargo`, `rustc` and `git` only
+  (`HOST_PROBED_TOOLS`, `crates/core/src/capabilities.rs`). The owner chose the full toolset (Q99).
+- **Do:** [Design 0110](design/0110-tools-on-kit-machines.md) D1 to D3, D5, D6 and the Python part of D4: stub-safe
+  probes and `tool:python`; `packaging/usb/tools.lock`; `make_kit.sh --toolset`; the one install question (default
+  Yes on a toolset kit, `-Tools`/`-NoTools`); Python under `<InstallRoot>\tools`, on the worker's process `PATH`
+  only; the pinned end-to-end checks; `NOTICE.txt`.
+- **Done when:** Test plan T1, T2 and the Python part of T3 of design 0110 pass, and `docs/reference.md` lists
+  `tool:python` and the new kit options.
+
+### TOOL-3: Private Rust GNU toolchain in the Windows USB kit
+
+- **Do:** [Design 0110](design/0110-tools-on-kit-machines.md) D4: the four pinned `x86_64-pc-windows-gnu`
+  components (the CI toolchain version) merged into `<InstallRoot>\tools\rust-<ver>`, `CARGO_HOME` in the install
+  folder, `--workspaces` decided from the private `cargo`, the isolation grant recorded for uninstall, and the
+  `RustCompilation` check of D5.
+- **Done when:** The Rust part of T3 passes, and T5 and T6 are recorded (T6 says whether crates with C build
+  scripts need a further MinGW or LLVM pack).
+
+### TOOL-5: Private MinGW-w64 C toolchain in the Windows USB kit
+
+- **Evidence:** 2026-11-26, worker `msi` with Rust 1.96.0 `x86_64-pc-windows-gnu` sent as a zip input: crates with
+  pure Rust dependencies built, but a crate whose `build.rs` compiles C with `cc` failed with `failed to find tool
+  "gcc.exe": program not found`. `rust-mingw` brings a linker only (its `GCC-WARNING.txt`). OxideSwarm depends on
+  `ring`, which compiles C.
+- **Do:** [Design 0110](design/0110-tools-on-kit-machines.md) D2, D4 to D6: pick the smallest MinGW-w64 GCC
+  distribution that builds `ring` and the T6 crate, pin it in `tools.lock`, install it under
+  `<InstallRoot>\tools\mingw-<ver>`, put its `bin` on the worker's `PATH`, add the `cc-check` crate to the kit
+  checks, and name its GPL source release in `NOTICE.txt`. The same archive is the first C tool pack of TOOL-2.
+- **Done when:** T6 passes on a kit machine and `cargo build --locked -p rusty_grid_cli` passes there.
+
+### TOOL-4: Private MinGit in the Windows USB kit
+
+- **Do:** [Design 0110](design/0110-tools-on-kit-machines.md) D4 and D6: the pinned MinGit zip under
+  `<InstallRoot>\tools\git-<ver>`, `cmd\` on the worker's `PATH`, and the GPL source notice in `NOTICE.txt`.
+- **Done when:** The Git part of T3 passes and `NOTICE.txt` names the exact source release.
 
 ## Phase 7: scale out
 
@@ -1651,6 +2245,14 @@ decisions Q10 and Q11 are open. Items that overlap an existing one say which the
 - **Done when:** `tests/test_launcher_scripts.py` covers the rule with fake processor data, and on
   the i7-1355U laptop the kit picks 4 slots or fewer.
 
+### ECO-2: Action cache
+
+- **Evidence:** See CACHE-1. It is the same work and keeps its own section.
+- **Problem:** Identical tasks run again.
+- **Do:** Carry out CACHE-1 as written. ECO-2 is its name in Phase G so the exit check can reference
+  it. Do not write a second design.
+- **Done when:** The "Done when" of CACHE-1 passes.
+
 ## Phase 10: lasting value
 
 Added on 2026-11-10 from [design 0058](design/0058-lasting-value.md), at the owner's word, for its
@@ -1762,52 +2364,6 @@ none needs a design record of its own.
   `mcp_request_line` with seeds, regression inputs and its `fuzz` CI job; a 5-minute local run
   (1,752,586 executions, no finding) is in `fuzz/README.md`. The `fuzz` job runs the four LV-18
   targets on pull request 335.
-
-### LV-14: Governance files and a licence that GitHub detects
-
-- **Evidence:** Reproduced on 2026-11-10 at `master` `2f22c48`. The repository has no
-  `CODE_OF_CONDUCT.md`, no `GOVERNANCE.md` and no `.github/FUNDING.yml`.
-  `gh api repos/<OWNER>/<REPO> --jq .license.spdx_id` prints `NOASSERTION`: the root holds
-  `LICENSE-MIT`, `LICENSE-APACHE` and a four-line `LICENSE` that points to both. `git shortlog -sn`
-  lists one human author.
-- **Problem:** A newcomer cannot tell who decides, how a change is accepted or how to become a
-  maintainer. Funds ask for a governance file. Tools that read the licence from GitHub see none.
-- **Do:** This item carries out step 2 of ECO-8, except the security reporting policy, which REL-5
-  delivered. ECO-8 keeps the documentation site.
-  1. Add `GOVERNANCE.md`. State the facts as they are: one owner decides, through design records
-     and the decisions table of `docs/ROADMAP.md`; coding agents implement and review; a pull
-     request merges when its required checks are green and it has a review. Say how a person
-     becomes a maintainer and which rights that gives, and that a neutral steward is planned for
-     the public network (decision Q17). Write nothing that is not true today.
-  2. Add `CODE_OF_CONDUCT.md`. Propose the Contributor Covenant 2.1 to the owner, with the private
-     reporting route of `docs/SECURITY.md` as the contact. The owner decides the text.
-  3. Licence detection. Ask the owner before changing any licence file. The proposal: remove the
-     pointer file `LICENSE`, keep `LICENSE-MIT` and `LICENSE-APACHE`, and update what names the
-     pointer file (`.github/workflows/release.yml` copies it into the archives). Check the
-     repository page after the change. If GitHub still shows no licence, restore the file and
-     record the result in the status log.
-  4. Add `.github/FUNDING.yml` only when the owner has a sponsorship account and names it.
-  5. Link `GOVERNANCE.md` and `CODE_OF_CONDUCT.md` from `README.md` and `CONTRIBUTING.md`.
-  6. Add a short section to `README.md` that says how the project is built: coding agents write
-     and review the code, and the owner decides and approves. The owner approves the wording.
-     Funds and journals ask for this statement.
-- **Done when:** The two files and the `README.md` section exist and are linked, the links test of
-  `tests/test_m1_challenger_hygiene.py` passes, and the status log records what the repository
-  page shows as the licence after step 3.
-- **Status (2026-12-02, Partial):** Steps 1–3, 5, and 6 are implemented (`GOVERNANCE.md`,
-  `CODE_OF_CONDUCT.md`, `"How this project is built"` in `README.md`, links in
-  `README.md`/`CONTRIBUTING.md`/`docs/README.md`, and root `LICENSE` pointer removed while keeping
-  `LICENSE-MIT` and `LICENSE-APACHE` and updating `.github/workflows/release.yml`). Post-merge GitHub
-  API verification on 2026-12-02 (`gh api repos/DuongNAD/OxideSwarm --jq .license`) reports
-  `spdx_id: "Apache-2.0"` (no longer `NOASSERTION`, so root `LICENSE` stays removed while `Cargo.toml`,
-  `README.md`, and `CITATION.cff` declare dual `MIT OR Apache-2.0`). Step 4 (`.github/FUNDING.yml`)
-  stays owner-gated until a sponsorship account is named.
-- **Implemented (2026-12-23):** the three checks of "Done when" hold. `GOVERNANCE.md`,
-  `CODE_OF_CONDUCT.md` and the section "How this project is built" exist and are linked; the links test of
-  `tests/test_m1_challenger_hygiene.py` passes; the status log records `Apache-2.0` as the licence the
-  repository page reports, and `gh api` reported the same on this date. Step 4 applies only when the owner
-  names a sponsorship account, and none is named. No separate record of the owner approving the text of the
-  code of conduct or the wording of the section was found. Proof run V4 of design 0058 has not happened.
 
 ## Phase 11: findings of the audit of 2026-11-15
 
@@ -4440,6 +4996,93 @@ Priority: P1 | Effort: M | Status: Implemented | Pull Request: 409 (open)
   owner's decision of "Done when" (the entry itself is gone) and step 2.
 - **Implemented (2026-11-23, decided by Claude on the owner's delegation of that day):** the cause is on record (the AppContainer of the Claude Desktop app's MSIX package, not OxideSwarm), and the entry is gone from `AppData`. Decisions: OxideSwarm changes no ACL it did not create; step 2, the worker's error message stays as it is, because it names the SID and the directory, which is what found the cause. No code change.
 
+### BUG-22: Count cancelled tasks apart from failed tasks in `status --json`
+
+- **Evidence:** Reproduced once (smoke test, finding F6). After 9 failed and 2 cancelled tasks,
+  `status --json` read `failed_tasks: 11`.
+- **Problem:** A cancel is not a failure, and a reader of the counts cannot tell them apart.
+- **Do:** Report cancelled tasks in their own field, and keep `failed_tasks` for failed tasks.
+  Check the dashboard and the MCP `status` tool for the same sum.
+- **Done when:** A test with one failed and one cancelled task shows 1 and 1.
+- **After 0.4.0 (2026-11-17):** a separate count needs a new field in `ClientResponse::ClusterStatus`,
+  which is a wire change. Under the one-version window (design 0083) a protocol 9 client would also need
+  its own encoding of that response, and design 0076 allows one wire change per release, so BUG-22 waits
+  for the next wire change after 0.4.0.
+- **Owner decision (2026-11-19):** no protocol bump for BUG-22 alone; it goes into the next planned wire
+  change.
+- **Partial (2026-11-19, draft, [design 0098](design/0098-protocol-11-train.md)):** implements the base of the shared protocol 11 train (`0.5.0` per Q101, `PROTOCOL_VERSION_CURRENT = 11`, `PROTOCOL_VERSION_MIN_COMPATIBLE = 10`, `v0.4.5` in `wire_layout_previous.txt`): adds `cancelled_tasks: usize` to `ClientResponse::ClusterStatus` (`ClientResponse::for_peer(10)` folds it into `failed_tasks`; `LegacyV10BinaryClientResponse` / `HumanLegacyV10ClientResponse` omit it for v10 peers), separates failed vs. cancelled in `TaskQueue::cluster_buckets`, displays `cancelled_tasks` in `oxideswarm status`, `status --json`, and MCP `status`, and verifies `1` and `1` end to end in `test_status_cancelled_tasks` and `window_v10_peers`. Remains `Planned` in the Index (`Partial` in draft pull request #386) until `0.4.x` ships and follow-on protocol 11 wire pull requests (`NET-10`, `ECO-9`, `TEAM-6`, `AX-3`, `CACHE-1`) merge and release.
+
+### BUG-34: Clean up leftover blob-cache `.part` files of a killed worker without breaking shared sandbox bases
+
+- **Evidence:** Reproduced during the `win/test-25-remote-workers` real-binary two-worker soak E2E test on Windows (`oxideswarm 0.4.4`) when a `worker_kill` fault terminated `win-a` mid-transfer (`tmp_leftovers: {"win-a_cache_tmp": ["51645078-14b0-4d61-a207-01d634f772cf.part"]}`), failing D3 check `3_disk_and_journal` (`sandbox_ok: false`).
+- **Root cause:** `BlobCache::open` (`crates/worker/src/blob_cache.rs`) only removed files in `<sandbox base>/cache/blobs/tmp/` older than `STALE_TMP_AGE` (24 hours) so a worker starting on a shared `--sandbox-base-dir` would not delete another live worker's in-flight write. Hard-killed workers never run `TempPartFile::drop`, so their `.part` files remained in `tmp/` for 24 hours across restarts.
+- **Fix:** Each `BlobCache` instance now holds an exclusive advisory file lock (`File::try_lock`) on `<sandbox base>/cache/blobs/owners/<owner_uuid>.lock` and names its `temp_path()` files `<owner_uuid>.<part_uuid>.part`, unlinking and calling `unlock()` on clean `Drop`. On `BlobCache::open` and worker startup (`sweep_dead_owner_tmp` via `crates/worker/src/sandbox.rs`, without creating missing cache directories), a worker probes `owners/<owner_uuid>.lock`: if `try_lock()` succeeds (`lock_file_is_still_named`), the owner is gone so its `.part` files and orphan `.lock` are removed; if `WouldBlock`, the live writer's files stay untouched. Legacy unowned `.part` files retain the 24-hour `STALE_TMP_AGE` rule, and Windows/Unix security checks cover `owners/` against symlinks, junctions, and foreign grants.
+- **Done when:** A killed writer's `.part` file is removed at the next worker startup / `BlobCache::open`, while a live writer holding its owner lock in another process keeps its `.part` file untouched, on both Windows and Unix.
+
+### BUG-41: `doctor` C8 fails after 60 s on a relayed worker instead of reporting the slow rate
+
+- **Evidence:** 2026-11-26, trial cluster (master 0.4.4, client 0.4.4), worker `msi` forced onto the public n0 relay
+  (RTT about 2.2 s, about 0.12 MB/s measured with a 50 MB input): `FAIL C8 Blob throughput msi no result within 60s
+  (last state Running); the worker may not support file transfer or the link is very slow`, while C7 already
+  warned that the link is relayed. An 8 MiB fetch at that rate needs about 67 s. Details in
+  [design 0110](design/0110-tools-on-kit-machines.md), status log.
+- **Problem:** The per-worker C8 probe uses the doctor's fixed `probe_timeout` (60 s, `crates/cli/src/doctor.rs`,
+  about line 74) whatever the link kind, so a working but slow relayed worker is reported as failed.
+- **Do:** Failing check first; then, for a worker whose `link:` tag says relay, either size the probe to the
+  link (a smaller payload) or report the measured rate as a warning when the task is still running and has made
+  progress; keep FAIL for a worker without blob support or with no progress.
+- **Done when:** A relayed worker that moves data slowly gets a WARN with its rate, and the existing C8 tests pass.
+- **Update (2026-11-26, `mac/bug-41-doctor-c8-relay-warn`):**
+  1. Failing check first: `doctor::tests::test_bug41_relayed_worker_c8_uses_smaller_probe_and_warns_with_rate`
+     failed before the fix (`left: Pass`, `right: Warn`, sending `8 MiB` to a relayed worker).
+  2. Added `THROUGHPUT_PROBE_RELAY_BYTES` (`1 MiB`) and `throughput_probe_bytes_for_worker` /
+     `format_throughput_mbps` (`{:.2}` below `1.0 MB/s`) / `judge_throughput` in `crates/cli/src/doctor.rs` so
+     relayed workers (`worker.relayed()`) fetch a `1 MiB` probe and report `Outcome::Warn` with their measured
+     rate (`!report.failed()`), while timeouts, refusals, and non-zero exits stay `Outcome::Fail` and direct/TCP
+     workers keep the `8 MiB` `Outcome::Pass` probe; updated `docs/design/0001-two-node-readiness.md` and
+     `docs/reference.md`.
+  3. Verified `doctor::tests` (`11/11`), `cli_doctor_e2e` (`7/7`), `f2_t2_backlog_no_duplicate_ids_and_valid_lines`
+     (`1/1`), `tests/test_m1_challenger_hygiene.py` (`5/5`), `fmt`, workspace `clippy` (`0` warnings), and
+     `ox-mode test size`.
+
+### BUG-40: A worker that has only a P2P ticket falls back to TCP `127.0.0.1:8088` when the P2P dial fails
+
+- **Evidence:** Owner's friend trial, 2026-11-26 04:43 UTC: USB kit 0.4.5 on a Windows 11 laptop (`msi`), worker
+  started from the kit with the P2P ticket of `join` (`[worker] p2p_ticket`), no `--master`; trial master 0.4.4 on a
+  Mac that had just woken from sleep (its network was down until about 04:45:50). The worker log shows
+  `P2P connect 'p2p_connect' timed out after 10s master=127.0.0.1:8088`, then
+  `P2P connect failed; falling back to the Master's TCP address ... master=127.0.0.1:8088` and
+  `connection refused (os error 10061)` against its own loopback, twice, before the installer gave up after 30 s.
+  After the Mac was back on the network the same worker registered over the relay and then direct P2P (no change
+  on the laptop).
+- **Problem (Read, `origin/master` `df06768d`):** `resolve_worker_target_from`
+  (`crates/cli/src/cli_app/worker.rs`, about line 28) returns `DEFAULT_MASTER_ADDR` (`127.0.0.1:8088`) as
+  `master_addr` when no `--master`, `RUSTY_GRID_MASTER` or `[worker].master` is set, also when a ticket is set (the
+  unit test near line 779 asserts exactly that). `WorkerClient::has_tcp_fallback`
+  (`crates/worker/src/client/session.rs`, about line 439) is true for any non-empty `master_addr`, so
+  `establish_stream` falls back to TCP on the default loopback address after every failed P2P dial. On a machine
+  that joined a remote cluster by ticket this fallback can never reach the master: it spends an attempt per
+  backoff step, prints a misleading address (users and the kit's failure screen read "master=127.0.0.1:8088" as
+  the cause), and would dial whatever else listens on local port 8088. The fallback was meant for a TCP address
+  the user gave next to the ticket (the Android app passes both).
+- **Do:**
+  1. Failing check first: a unit test that a worker resolved from a ticket alone has no TCP fallback (and a log
+     line of a failed P2P dial names the ticket's node id, not `127.0.0.1:8088`).
+  2. Keep the fallback only for an address that was given (`--master`, `RUSTY_GRID_MASTER`, `[worker].master`):
+     for example resolve `master_addr` to an empty string, or carry a `tcp_fallback: Option<String>`, when the
+     address comes from the default and a ticket is set. Keep the Android path (ticket and address both given)
+     unchanged. No wire change.
+  3. Update the `master=` field of the P2P log lines so they name the P2P target, and `docs/reference.md` if the
+     documented fallback rule changes.
+- **Done when:** a worker started with only a ticket never dials `127.0.0.1:8088`, its P2P failure lines name the
+  ticket target, the Android-style ticket-plus-address fallback still works (existing tests), and the change is in
+  a 0.4.x patch.
+- **Fix (`win/bug-40-ticket-only-no-tcp-fallback`):**
+  - `crates/cli/src/cli_app/worker.rs`: `resolve_worker_target_from` now resolves `p2p_ticket` first and sets `master_addr` to `""` (instead of `DEFAULT_MASTER_ADDR`) when a ticket is configured without an explicit `--master`, `RUSTY_GRID_MASTER_ADDR` / `RUSTY_GRID_MASTER`, or `[worker].master`, while preserving explicit master+ticket fallback (including Android's `start_worker_impl`) and ticketless `DEFAULT_MASTER_ADDR`. `run_worker` also passes `iroh://<node_id>` (via `peer_announce_target`) to `announce_peer_secret` instead of `""` (`"auto"`).
+  - `crates/worker/src/client/session.rs`: `establish_p2p_with_ticket` and `establish_stream` now log `master=iroh://<node_id>` on P2P dial attempts, stale-ticket errors, `no TCP fallback address configured` warnings, and explicit TCP fallback warnings (`tcp_fallback=<addr>`).
+  - `docs/reference.md`: documented the ticket-only no-TCP-fallback rule under `oxideswarm worker`.
+  - Failing-first tests added in `crates/cli/src/cli_app/worker.rs` (`bug40_ticket_only_has_no_tcp_fallback_while_explicit_master_keeps_it`) and `crates/worker/src/client/tests.rs` (`test_bug40_ticket_only_has_no_tcp_fallback_and_logs_node_id`, `test_bug40_ticket_plus_explicit_address_falls_back_to_tcp_and_logs_p2p_target`). Verified on Windows 11 (`origin/master` `b253f601`, `cargo +1.96.0 --locked`).
+
 ## Phase 13: the path to finished
 
 Added on 2026-11-17 from [design 0088](design/0088-evaluation-of-2026-11-17-and-what-finished-means.md),
@@ -4776,6 +5419,219 @@ Every "Evidence" below was read on 2026-11-17 at `master` `16b2a38`, unless it s
     `--isolation off`): `exit_code: 0`, `duration_ms: 15254` (`8.51 s` compile, `6.59 s` test),
     `296 passed; 0 failed`.
 
+### AX-2: Sharded runs, with a build-once mode for Rust
+
+- **Evidence:** [Design 0056](design/0056-frontier-program.md), D2, part A2, and spike R2. The
+  CLI has no `shard` command, and no task gets `OX_SHARD_INDEX` or `OX_SHARD_TOTAL`. Spike R2
+  (how much wall time sharding saves on this repository's suite) has no record.
+- **Problem:** A slow test suite runs on one worker however many machines are idle.
+- **Do:** Run spike R2 first, with today's `submit`. The stop rule of design 0056 applies: if
+  sharding this repository's suite over three workers saves less than 30 % of the wall time,
+  AX-2 ships as a recipe in a guide only, without the build-once mode. Otherwise build part A2:
+  `oxideswarm shard --count <n> -- <command>`, the two environment variables, a guide with the
+  recipe per test runner, and the build-once mode with `cargo nextest archive`.
+- **Done when:** R2 has a dated record. Measure M1 of design 0056 is recorded for this repository
+  on three workers with its script in `benchmarks/grid/`, or the status log states that the stop
+  rule applied and the guide holds the recipe.
+- **Partial (2026-11-22, design 0103, prod/backlog-completion-wave3):** Implemented client-side sharded
+  runs and Rust `--build-once` across `crates/cli/src/shard.rs`, `cli_app/shard.rs`, `cli_app.rs`,
+  `mcp/shard.rs`, and `mcp.rs` (plus `docs/guides/sharded-runs.md` and `docs/reference.md`) with zero
+  wire or store changes on Protocol 10 / Store v4: `oxideswarm shard --count <N>` (`1..=256`, capped
+  at `32` concurrent handshakes) and MCP `shard` tool, `ListWorkers` pre-flight fast-fail,
+  `slots:`-weighted Smooth Weighted Round-Robin worker spreading, 1-based `OX_SHARD_INDEX` /
+  `OX_SHARD_TOTAL` env injection (overriding colliding `--env`), `--fail-fast` sibling cancellation,
+  symlink-safe `<output_dir>/<shard_slug>/` isolation (`ensure_non_symlink_cell_dir`), pure-`std`
+  `--junit-out` XML merging, and `--build-once` (one `cargo nextest archive` builder per distinct
+  `(os, arch)` producing an output `BlobFile` passed into shard `Task::inputs` via `--archive-file`
+  and `--workspace-remap .`, never `Task::workspace`), plus recipes for `cargo nextest`, `pytest`,
+  `jest`, and `go test` in `docs/guides/sharded-runs.md` and `benchmarks/grid/bench_shard_r2_m1.py`
+  (`test_bench_shard.py` `6/6`). Verified by unit tests (`11/11`), `crates/cli/tests/test_ax2_shard.rs`
+  (`8/8`, using a `/bin/sh` stub `cargo` for `--build-once`), `mcp_server_e2e` (`9/9`), and the dated
+  single-host loopback benchmark `benchmarks/grid/results/2026-11-22-r2-m1-macos-arm64-apple-m5.json`
+  (Apple M5, 10 host CPU cores, `725` unit tests across `1..=3` local workers on `127.0.0.1` — NOT
+  3 physical machines: Spike R2 achieved `51.26 %` savings `56.05 s -> 27.32 s`, clearing the `>= 30 %`
+  stop rule; Measure M1 achieved `27.76 s` median / `25.54 s` min vs `54.85 s` 1-worker median,
+  `0.5061x` median with `"target_met": false` against `<= 0.50x` under shared-CPU contention).
+- **Progress (2026-11-24, 3-worker live record at `720106d8`):** Extended `benchmarks/grid/bench_shard_r2_m1.py`
+  with `--master`/`--secret-file`/`--workers`/`--baseline-worker`/`--shard-counts` multi-machine support
+  (`test_bench_shard.py` `7/7`) and recorded `benchmarks/grid/results/2026-11-24-r2-m1-3workers-macos-windows-linux.json`
+  over LAN TCP across three workers (`mac-lab-worker` macOS `aarch64` `10` cores/`9` slots, `win-case-lab`
+  Windows `x86_64` `20` cores/`19` slots `--isolation off`, and `linux-docker-lab` Linux `aarch64` `rust:1.96`
+  Docker container on the Mac with `--init` and non-root UID `1000`, `10` container cores/`9` slots):
+  - **Spike R2 (`submit`, `--count` = `1` vs `3` across all `3` workers, warm shared temp targets):**
+    `1`-worker Mac median `136.036 s` (`135.19–138.64 s`, `1391` tests) vs `3`-worker parallel median
+    `99.055 s` (`97.31–99.95 s`, `1347`–`1391` listed tests across OSes) = **`27.18 %` wall-time savings**,
+    triggering the **design 0056 `< 30 %` stop rule** (`stop_rule_triggered: true`). Even with warm
+    shared `CARGO_TARGET_DIR`, per-task workspace sync and incremental `cargo test --no-run` metadata/check
+    overhead (`~48.5–53.2 s` per worker under shared-Mac CPU contention) dominates sharded execution
+    (`17.7–46.4 s`), capping full-workspace `cargo test --workspace --lib` speedup below `30 %`.
+  - **Measure M1 (`oxideswarm shard`, `3` runs each, `1`w Mac vs `--count 3` and `--count 6`):**
+    `1`w median `137.492 s` (`134.50–138.75 s`); `--count 3` (`machines_median = 3`, SWRR `1 Mac + 1 Win + 1 Linux`)
+    median `89.355 s` (`88.06–89.39 s`, **`0.6499x`**, `target <= 0.50x`: `false`); `--count 6`
+    (`machines_median = 3`, SWRR `3 Win + 2 Linux + 1 Mac`) median `81.503 s` (`81.20–84.39 s`,
+    **`0.5928x`**, `target <= 0.50x`: `false`).
+  Stays `Partial | In` pending: (1) a 3rd physical Linux host (here Linux ran inside Docker on the Mac,
+  sharing the Mac's M5 cores with `mac-lab-worker`) and evaluation of the design 0056 `< 30 %` stop rule
+  (`guide recipe only` vs `--build-once` prebuilt binaries), and (2) live `--build-once` verification with a
+  real `cargo-nextest` binary (absent on all three lab hosts).
+- **Implemented (2026-12-05, PRs #584 and #590, design 0103 D9):** Merged native Cargo `--build-once`
+  workspace compilation and shard distribution (`crates/cli/src/cargo_build_once.rs`, `shard/junit.rs`,
+  `mcp/shard.rs`, `test_ax2_cargo_build_once.rs`, no `cargo-nextest` dependency required) in `#584` and
+  recorded a live Apple M5 `oxideswarm shard --build-once` workspace guide in `#590`
+  (`docs/guides/rust-workspace-build-once.md`).
+
+### AX-3: Live output, `logs`, and MCP tasks
+
+- **Evidence:** [Design 0056](design/0056-frontier-program.md), D2, part A3. A client sees the
+  output of a task only in its final result. `MCP_PROTOCOL_VERSION` in `crates/cli/src/mcp.rs` is
+  `2024-11-05`. The CLI has no `--follow` flag and no `logs` command.
+- **Problem:** An agent waits for a long build to end before it learns that the first test
+  failed, and it cannot cancel early on what it sees.
+- **Do:** A design record first, because this is a wire change: new message variants (in the
+  public enum, both mirror enums and all four `From` impls), a `ProtocolCapabilities` bit and a
+  protocol version bump, so the release-train rule of design 0076 applies. Q55 is open and
+  decides whether a long-running MCP call works without the tasks extension. Then build part A3:
+  output chunks from the worker while a task runs (`crates/worker/src/runner.rs`), a bounded
+  buffer per task on the master (`crates/master/src/session.rs`), `submit --wait --follow`,
+  `oxideswarm logs <task>`, and an MCP server that speaks `2026-07-28` with the tasks extension
+  and keeps answering `2024-11-05` clients.
+- **Done when:** A client sees the first output line while the task runs. An MCP client polls a
+  running task and reads an output tail. The `2024-11-05` test in `mcp_server_e2e` still passes,
+  and the `release skew` job passes against the previous release.
+- **Status (2026-12-22):** Implemented in pull requests 691 (AX-3a) and 516 (AX-3b), released in
+  `v0.5.0`. `tests/ax3_live_output_e2e.rs` covers the first output line and the MCP tail of a running
+  task, `mcp_server_e2e` passes with `2024-11-05`, and `release skew` passed on pull request 516.
+
+### BUG-36: `shard` and `submit --matrix` give the whole run one deadline equal to the task timeout
+
+- **Evidence:** `crates/cli/src/shard.rs` (`execute_shards`, `run_single_task_wait`) and `crates/cli/src/matrix.rs`
+  compute one `safe_deadline(timeout)` when the run starts, from `--timeout-secs` (`DEFAULT_SHARD_TIMEOUT_SECS` is
+  60 for `shard`, 60 for `submit` without a workspace), and use it for every shard or cell: the handshake
+  semaphore, the queue and the run. The worker enforces the same number per task. The MCP `submit` tool already
+  takes a separate `wait_secs` (`crates/cli/src/mcp.rs`).
+- **Problem:** `--timeout-secs` reads as the limit of each task, but the client gives up on the whole run after
+  that time, queue time included. A run with more shards than free slots, or a default 60 s `cargo nextest`
+  shard (design 0103 `--build-once`), reports `timed_out` for shards that would have finished in time.
+- **Do:** Decide in an amendment to designs 0101 and 0103 (with `docs/reference.md`): a wait per shard that
+  starts when the shard's task starts running, or a separate budget for the whole run (`--wait-secs`, as MCP
+  has) with a documented default, and a larger default timeout for `shard`. No wire change. First a test that
+  fails without the change: more shards than slots, each well inside `--timeout-secs`, the run longer than it.
+- **Done when:** A run whose every task finishes inside `--timeout-secs` never reports `timed_out` because of
+  queue time, and that test passes.
+- **Status (2026-12-04):** Implemented in pull request 486 (merged in `v0.4.7`): a separate whole-run `--wait-secs` budget, default `max(1, tasks) * max(1, timeout_secs) + 5` s, and a `shard` default timeout of 300 s instead of 60 s.
+
+### BUG-37: `doctor` C5 GPU probe stays `Queued` when macOS `sysinfo 0.30.13` under-reports available RAM (`ram_mb: 1024` vs `submit` `0`)
+
+- **Evidence:** On 2026-11-24 21:45 UTC, `oxideswarm doctor` of release `0.4.3` reported
+  `FAIL C5 GPU probe ... no result within 60s (last state Queued)` twice in a row against a `0.4.4`
+  Apple M5 `--isolation fs` GPU worker and `0.4.3` master, while
+  `submit --worker <w> --type gpu --gpu --matrix-dim 2048 --wait` gave `VERIFIED_OK` and `0.4.4 doctor`
+  later passed C5. Claimed via `claims/item/BUG-37__mac-ag__20261124T220733857026Z__aaad783f.json`.
+  Inspection of `v0.4.3` (`1c664273`) vs `v0.4.4` (`e7aca4c7`) shows zero code diff in
+  `crates/cli/src/doctor.rs`, `crates/master/src/`, `Cargo.lock` `sysinfo 0.30.13`, or non-test
+  `crates/core/src/{task,placement,capabilities,protocol}.rs`; `TaskView::required_features` is
+  `ProtocolCapabilities::empty()` for C3, C4, C5, and `submit --gpu`, and `Placement` sets only `worker`.
+  Loopback tests with SHA-256-verified `v0.4.3` and `v0.4.4` `aarch64-apple-darwin` release archives on
+  Apple M5 (`32,768 MiB` RAM) passed C5 in `4–14 ms` across `0.4.3-cpu/gpu` and `0.4.4-cpu/gpu`
+  (Scenario A `0.4.3-gpu` master, Scenario B1 `0.4.3-cpu` master, Scenario B2 `0.4.4-cpu --simulate-gpu`
+  worker `41 ms`; `submit --matrix-dim 2048 --wait` `127 ms`, `VERIFIED_OK`), but `/api/workers` in
+  Scenario B1 revealed `"ram_available_mb": 2130` out of `32768` (`vm_stat` `547,571` compressor pages,
+  `memory_pressure` `61%` system-wide free). In `sysinfo 0.30.13` (`src/unix/apple/system.rs`), macOS
+  `available_memory()` computes `(free + inactive + purgeable - compressor_page_count) * page_size`,
+  so compressed RAM drags reported `ram_available_mb` into `~0–2 GiB` (already fixed on `master` in PR `#439`
+  `8570000f` via `sysinfo 0.38.4`). Meanwhile `doctor::probe_task` assigns C3/C4 `TaskRequirements::generic`
+  (`ram_mb: 512`) and C5 `TaskRequirements::gpu` (`ram_mb: 1024`), whereas `SubmitArgs::ram_mb` defaults to
+  `0`. Whenever `sysinfo 0.30.13` reports `512..=1023 MiB` available (or `unstarted_ram_mb` drops headroom
+  `< 1024`), `scheduler.rs::is_seat_ram_short` allows C3/C4 (`512`) and `submit` (`0`, bypassed) while keeping
+  C5 (`1024`) `Queued` (`TaskStatusInfo` hides `ScheduleSkipReason`). (Note: `heavy: true` mobile thermal
+  gates also distinguish C5 from C3/C4, though they apply equally to `submit --type gpu` unless cleared.)
+- **Problem:** A `512x512` diagnostic GPU probe (~3 MiB) demands `ram_mb: 1024`, unlike `submit --type gpu`
+  (`0`), causing C5 to stall in `Queued` whenever a `0.4.3`/`0.4.4` macOS worker's compressed memory pushes
+  `sysinfo 0.30.13`'s `ram_available_mb` below `1024 MiB`.
+- **Do:** Set `ram_mb = 0` on lightweight `oxideswarm doctor` probe tasks (`probe_task`, `throughput_task`,
+  and `spread_check`) to match `submit`'s default, mention available RAM in C3–C5 timeout hints, and add
+  regression tests in `doctor.rs` (`test_bug37_doctor_probes_use_zero_ram_floor_like_submit`,
+  failing-first at `512`) and `scheduler.rs` (`test_bug37_old_doctor_c5_ram_1024_queued_under_low_ram_while_c3_c4_and_submit_run`).
+- **Done when:** Both regression tests, `doctor::tests`, `fmt`, and single-crate `clippy` pass; the PR records
+  the `v0.4.3`/`v0.4.4` verification and `sysinfo 0.30.13` root cause.
+- **Status (2026-11-24):** Implemented (`mac/bug-37-doctor-c5-gpu-queued`).
+
+### BUG-38: Windows USB kit 0.4.4: `Update OxideSwarm.cmd` fails replacing locked `oxideswarm.exe` and `uninstall.ps1` drops `$InstallRoot` in prompt
+
+- **Status (2026-11-24):** Implemented (win/bug-38-usb-kit-windows). Fixed `${InstallRoot}?` interpolation in `packaging/usb/uninstall.ps1:140` and added bounded worker-exit polling plus `Copy-Item` retry on transient sharing/user-mapped-section locks in `packaging/usb/install.ps1` (`OXIDESWARM_USB_STOP_WAIT_MS` / `OXIDESWARM_USB_COPY_WAIT_MS`), with static and live Windows regression tests in `tests/test_launcher_scripts.py`.
+- **Live verification (2026-11-25):** Verified `origin/master` (`d88083f2`) kit scripts over a running `v0.4.4` (`e7aca4c7`) USB-kit worker (`-Slots 1`, CPU, throwaway loopback master) in ConPTY (Drive `test_runs/win_bug38_live_2026-11-25.md`): `3/3` consecutive `Update OxideSwarm.cmd` runs passed (`Updated. Worker ... runs rusty-grid 0.4.4`, `0` lock errors, `doctor` `8/8` non-GPU checks after each), `Uninstall OxideSwarm.cmd` printed the full install path before `? [y/N]`, and post-uninstall left zero processes, folder, ACL grants, or HKCU pointer entries.
+
+- **Evidence:** Live Windows 11 Pro x86_64 check of the released `v0.4.4` USB kit (`packaging/usb/install.ps1:931-955`,
+  `packaging/usb/uninstall.ps1:140`; both byte-identical on `origin/master` `77553214`) against a throwaway loopback
+  `v0.4.4` master (`127.0.0.1:19500`, `OXIDESWARM_USB_POINTER_KEY` isolated; recorded in Hub
+  `test_runs/win_usb_kit_044_2026-11-25.md`).
+  - Fresh `Install OxideSwarm.cmd -Slots 1`, `doctor` (`8 passed, 0 warnings, 0 failed, 1 skipped` on `C5`),
+    `submit --wait --command cmd -- /c ver` (`Exit Code: 0`, `13 ms`), and `Uninstall OxideSwarm.cmd` all pass.
+  - `Update OxideSwarm.cmd` (`install.ps1 -Update`) failed 2/2 times with `rc=1`:
+    1. `ERROR: failed while unpacking oxideswarm-0.4.4-x86_64-pc-windows-msvc.zip: The requested operation cannot be performed on a file with a user-mapped section open.`
+    2. `stopping the worker started earlier (PID 29324)` -> `ERROR: failed while unpacking oxideswarm-0.4.4-x86_64-pc-windows-msvc.zip: The process cannot access the file '%LOCALAPPDATA%\OxideSwarm-USB\bin\oxideswarm.exe' because it is being used by another process.`
+  - `Uninstall OxideSwarm.cmd` (`packaging/usb/uninstall.ps1:140`) printed `"Remove the OxideSwarm install in  [y/N]:"`
+    with the install path omitted.
+- **Problem:**
+  1. `packaging/usb/install.ps1:931-955` calls `Stop-Process -Id ([int]$old) -Force` + a fixed `Start-Sleep -Seconds 2`,
+     deletes `run\worker.pid`, and immediately runs a single-shot `Copy-Item $f (Join-Path $Bin $b) -Force`. On Windows
+     before the exited worker's memory-mapped executable section closes (or transient lock clears), `Copy-Item` throws
+     and aborts `-Update` without restarting the worker (`doctor` fails with `0 connected`).
+  2. `packaging/usb/uninstall.ps1:140` writes `"Remove the OxideSwarm install in $InstallRoot? [y/N]"`. Because `?` is
+     a valid identifier character in PowerShell, `"$InstallRoot?"` resolves to unset `$InstallRoot?` (`$null`), hiding the
+     target folder path from the confirmation prompt.
+- **Do:**
+  1. Wait for stopped worker PIDs to exit (polling `Get-Process` up to ~10 s, matching `uninstall.ps1:174-179`) and
+     retry/stage binary replacement in `packaging/usb/install.ps1` with a short backoff when Windows reports a transient
+     sharing/user-mapped section lock on `oxideswarm.exe` / `rusty-grid.exe` / `ox-mode.exe` (and on failure avoid
+     leaving a silently dead worker or document the retry cleanly).
+  2. Fix `packaging/usb/uninstall.ps1:140` to `${InstallRoot}?`.
+  3. Add unit/regression coverage in `tests/test_launcher_scripts.py` verifying `$InstallRoot` renders before `?` in
+     the uninstall prompt and verifying update wait/retry behavior on Windows.
+- **Done when:** `Update OxideSwarm.cmd` succeeds repeatedly against an active Windows worker, `Uninstall OxideSwarm.cmd`
+  prints the full install folder before `? [y/N]`, and the launcher test suite passes on Windows (`install.ps1` /
+  `uninstall.ps1`).
+
+### BUG-39: Windows: printed `icacls /remove:g` remedy exits `1332` (`ERROR_NONE_MAPPED`) when DACL contains an unresolvable SID
+
+- **Status (2026-11-25):** Implemented (`win/bug-39-icacls-remedy`, pull request `461`).
+  - **Failing-first reproduction:** Added `private_file::windows_tests::icacls_printed_remedy_handles_inherited_and_explicit_unresolvable_sids` in `crates/core/src/private_file.rs`; before the fix, an inherited synthetic unresolvable SID (`S-1-5-21-111111111-222222222-333333333-88888`) caused the printed `icacls ... /remove:g` command to fail with `Successfully processed 0 files; Failed processing 0 files` (exit `1332` `ERROR_NONE_MAPPED`).
+  - **Chosen remedies and rationale:**
+    1. **Private files & directories (`crates/core/src/private_file.rs`, `crates/worker/src/sandbox.rs`, `crates/master/src/members.rs`):** Added `ACE_FLAG_INHERITED` (`0x10`) and `explicit_offending_sids` to omit inherited-only ACEs from `/remove:g` (`icacls /inheritance:r` strips all inherited ACEs automatically), plus Windows `sid_is_resolvable` (`ConvertStringSidToSidW` + `LookupAccountSidW`, returning `false` on `ERROR_NONE_MAPPED`). When any non-inherited offending SID is unresolvable, `build_icacls_private_command` emits `icacls "<path>" /reset && icacls "<path>" /inheritance:r /grant:r "*<user>:..." "*S-1-5-18:..." "*S-1-5-32-544:..."` without `/remove:g`: `/reset` clears explicit unresolvable SIDs without calling `LookupAccountSidW` (exits `0`), `/inheritance:r /grant:r` then locks the protected private DACL using locale-independent SIDs, non-elevated PowerShell `Set-Acl` `SeSecurityPrivilege` failures on protected DACLs are avoided, and users keep an inspectable CLI command.
+    2. **USB installer sandbox base hint (`packaging/usb/install.ps1` `Get-SandboxBaseFix`):** Already omits inherited-only holders; added `Test-SidResolvable` (`SecurityIdentifier.Translate([NTAccount])`) and `resolvable` tracking in `Get-ForeignRights`. When all explicit holders resolve, keeps `icacls "<dir>" /remove:g ...`; when any explicit holder is unresolvable on a non-root directory, emits `icacls "<dir>" /reset` (exits `0` without `LookupAccountSidW`, avoids `Set-Acl` `SeSecurityPrivilege`, and preserves the `SetAccessControl(` prohibition enforced by `StaticRepositoryChecks`), and returns `$null` for a drive root (`C:\`).
+  - **Verification:** `cargo +1.96.0 test --locked -j 4 -p rusty_grid_core --lib` (`313 passed; 0 failed`, including 3 pure cross-platform builder unit tests + live Windows integration test), `cargo +1.96.0 test --locked -j 4 -p rusty_grid_worker --lib sandbox::tests` (`18 passed; 0 failed` under isolated private NTFS `TEMP`), `cargo +1.96.0 test --locked -j 4 -p rusty_grid_master --lib members` (`30 passed; 0 failed` under isolated private NTFS `TEMP`), `tests/test_launcher_scripts.py` `StaticRepositoryChecks` (including `test_windows_powershell_parse_and_non_elevated_acl_helpers` and `test_windows_usb_bug39_sandbox_base_fix_unresolvable_sid`), `tests/test_m1_challenger_hygiene.py` (`5/5 OK`), `cargo fmt --all -- --check`, and `cargo clippy --workspace --all-targets --locked -- -D warnings` (`0` warnings).
+
+- **Evidence:** Discovered during `E-D2` on Windows 11 x86_64 at clean `origin/master` `d88083f2` (claim
+  `claims/item/BUG-39__win__20261125T031711167999Z__aa5175b1.json`, report Hub
+  `test_runs/win-2_e-d2_2026-11-25.md`). Both the isolated `E-D2` harness (`50/50` runs of
+  `cargo test --locked -p rusty_grid_core --lib`, `307 passed; 2 failed`) and a plain developer environment run
+  (`%TEMP%`, no `HOME`/`USERPROFILE`/`TEMP` override, no busy loops) fail deterministically in
+  `private_file::windows_tests::icacls_printed_remedies_remove_both_inherited_and_explicit_foreign_grants` at
+  `crates/core/src/private_file.rs:2135` with:
+  `dir remedy failed: stdout=Successfully processed 0 files; Failed processing 0 files` (`stderr=`).
+  Reproduced directly with `icacls.exe`: when `%TEMP%` or `%LOCALAPPDATA%` carries an inherited unresolvable
+  SID (`S-1-5-21-<domain>-<rid>:(I)(OI)(CI)(RX)` or `(OI)(CI)(M)`), running `icacls <path> /inheritance:r
+  /grant:r ... /remove:g "*S-1-5-21-<domain>-<rid>" ...` exits `1332` (`ERROR_NONE_MAPPED`) and modifies `0`
+  files; running `icacls <path> /remove:g` or `/remove` on an explicit unresolvable SID also exits `1332`,
+  whereas omitting inherited-only unresolvable SIDs (removed by `/inheritance:r`) or running `icacls <path> /reset`
+  before `/inheritance:r /grant:r` exits `0`.
+- **Problem:** `crates/core/src/private_file.rs` (`icacls_private_file_command`, `icacls_private_dir_command`, and
+  `append_icacls_remove_args`, lines `265–299`) appends `/remove:g "*<sid>"` for every offending SID regardless of
+  whether the SID is inherited-only (`INHERITED_ACE` `0x10`) or unresolvable via `LookupAccountSidW`. On a Windows
+  machine whose `%TEMP%`, `%LOCALAPPDATA%`, or profile directory contains a leftover/unresolvable SID from a
+  deleted local/domain account or container, the printed `icacls` remedy fails with `ERROR_NONE_MAPPED` (`1332`)
+  and leaves the file or directory unprotected (`packaging/usb/install.ps1:613` `Get-SandboxBaseFix` has the same
+  `/remove:g "*<sid>"` pattern for explicit holders).
+- **Do:**
+  1. Write a failing-first test in `crates/core/src/private_file.rs` covering an inherited unresolvable/foreign SID
+     and an explicit unresolvable SID (without requiring an unresolvable SID on the host).
+  2. Fix the printed remedy builder (`private_file.rs`: omit inherited-only ACEs from `/remove:g` since
+     `/inheritance:r` already strips them, and handle unresolvable explicit SIDs via `/reset` or safe Win32/SDDL
+     remediation; check `packaging/usb/install.ps1:613` and existing unit tests).
+- **Done when:** the new regression test fails before the fix and passes after, `cargo test --locked -p
+  rusty_grid_core --lib` and `cargo test --locked -p rusty_grid_worker --lib sandbox::tests` pass on Windows hosts
+  with inherited/unresolvable SIDs as well as CI, and `cargo fmt` + `clippy` pass with 0 warnings.
+
 ## Phase 15: coordination between agents
 
 From [design 0087](design/0087-shared-coordination-state.md) (accepted on 2026-11-17, Q84 to Q86). Several
@@ -4981,3 +5837,71 @@ does alone. Order: BENCH-2, BENCH-5, BENCH-3, BENCH-4, BENCH-6, then BENCH-7 bef
 - **Do:** Add `SOAK_PROBE_TIMEOUT_SECS = 60`, `SOAK_PROBE_WAIT_SECS = 240`, `SOAK_PROBE_SUBPROCESS_TIMEOUT_S = 270.0`, `SOAK_OUTPUT_TIMEOUT_SECS = 600`, `SOAK_OUTPUT_WAIT_SECS = 660`, and `SOAK_OUTPUT_SUBPROCESS_TIMEOUT_S = 690.0` in `benchmarks/endurance/endurance.py`, pass explicit `--wait-secs` on both soak `--wait` submits (keeping per-task `--timeout-secs` unchanged), keep Python subprocess `timeout > wait_secs` (including `150.0` on `T8`), and add a failing-first unit test in `tests/test_endurance_harness.py`.
 - **Done when:** The new unit test fails before and passes after the fix, the full `tests/test_endurance_harness.py` suite passes, and `tests/test_m1_challenger_hygiene.py` plus `e2e_opaque_suite f2_t` pass.
 - **Implemented (2026-12-02, branch `win/test-106-soak-probe-wait-secs`):** Added explicit `--wait-secs` and matched subprocess timeouts in `benchmarks/endurance/endurance.py` and verified failing-first `test_soak_probe_and_output_explicit_wait_secs_test106`, full `tests/test_endurance_harness.py`, `tests/test_m1_challenger_hygiene.py`, and `e2e_opaque_suite f2_t`.
+
+## Phase 19: Stage 1 of the research grid, trusted circles and the first campaign
+
+### NET-9: Contributor controls on each machine
+
+- **Evidence:** Read on 2026-11-19 at `master` `f77eabd`. A worker has `--max-concurrency`,
+  `--task-priority normal|below-normal|idle` (default `below-normal`) and `--isolation` (`WorkerArgs`
+  in `crates/cli/src/cli_app.rs`). The host CPU threshold for new tasks is the master's
+  `--max-host-cpu-pct` (default 85, `crates/master/src/scheduler.rs`). A worker on a laptop reports
+  its battery (`spawn_mobile_poller` in `crates/worker/src/heartbeat.rs`), and the master's scheduler
+  lowers its concurrency by battery tier (`calculate_effective_concurrency` in
+  `crates/core/src/capabilities.rs`); the contributor cannot ask for no task on battery. The worker
+  reads no network cost and has no schedule. The only local stop is ending the worker process, whose
+  signal handler ends every task process tree (`terminate_all_task_process_trees` in
+  `crates/worker/src/process_tree.rs`).
+- **Problem:** In a circle the master belongs to the organiser. A contributor's limits must hold on
+  the contributor's machine, whatever the master asks.
+- **Do:** Write a design record. Then add these controls to the worker, set in the contributor's own
+  configuration (flags, `RUSTY_GRID_*`, `[worker]` of the config file) and enforced by the worker:
+  1. a host CPU threshold of the worker's own, above which it takes no new task;
+  2. hours: a weekly schedule in local time, and a cap of task hours per day;
+  3. no new task on battery;
+  4. no new task on a metered network, where the operating system reports it (connection cost on
+     Windows, the network path on macOS, NetworkManager on Linux); where it cannot tell, the worker
+     says so at start;
+  5. a local stop switch (for example `oxideswarm worker pause` and `resume`) that takes no new task
+     and ends running tasks within 5 s, while the worker stays connected; the tasks go back with the
+     refusal of [design 0090](design/0090-sandbox-base-refusal-hand-back.md) and run elsewhere
+     without a retry charged;
+  6. a log line that names the control holding a task back, and the controls in `README.md`.
+
+  Opt-in per campaign, the policy of task classes and limits across several worker processes of one
+  machine stay in NET-4. A rule for an idle screen stays in GREEN-1 of design 0056.
+- **Done when:** Worker tests with an injected clock, battery probe and network-cost probe pass: no
+  task starts outside the schedule, on battery, on a metered network or above the CPU threshold; a
+  task assigned while the worker is paused is handed back; `pause` ends a running task within 5 s,
+  and the task completes on another worker with its retry count unchanged. The record of APP-6 lists
+  the controls each contributor set.
+
+- **Status (2026-12-04, Implemented in `v0.4.7`):** [Design 0113](design/0113-contributor-controls.md) (#472), NET-9a (#478: pause/resume, 5 s uncharged hand-back, same-user local control channel `oxideswarm worker pause|resume|status|limits`, and master `state:paused` hold-back), NET-9b (#481: `--local-max-cpu-pct`, `--hours`, `--max-task-hours-per-day`, `--no-tasks-on-battery`, `--no-tasks-on-metered`, `--no-gpu-tasks`, `--hold-ends-tasks`), and the runbook `docs/guides/contributor-controls.md` (#523) all merged and shipped in `v0.4.7`.
+
+### PWR-1: Cross-platform sleep simulation harness and mid-task E2E tests
+
+- **Evidence:** Observed on 2026-12-06 (`16:38Z -> 16:43Z`, `318 s`) on a Windows 11 laptop (`dell-w1`, `0.4.8 @ 93664f53`) entering Modern Standby (`Kernel-Power 506/507`) mid-task: worker reconnected in `2.6 s` with the same PID, but task `d7dace4c` failed terminally (`Exit Code: 1`, `4 ms`) from `BUG-53`. Agents and CI cannot put hosts to sleep (Rule `O-R5`).
+- **Problem:** No automated test freezes both a worker and its task process tree while black-holing the TCP link (no FIN/RST) to verify exact-once task completion across `30 s` and `5 min` sleeps.
+- **Do:** Follow D2 of [design 0121](design/0121-worker-sleep-resilience.md): build `BlackHoleTcpProxy` + `ProcessTreeFreezer` (Unix `SIGSTOP`/`SIGCONT`, Windows thread/process suspend, RAII thaw on drop) and add mid-task freeze E2E tests in `tests/worker_sleep_resilience_e2e.rs`.
+- **Done when:** E2E tests verify exact-once completion, zero terminal failure, zero duplicate results accepted, and clean same-PID/UUID worker rejoin without restart on Linux, macOS, and Windows CI.
+
+### PWR-2: Worker wake detection (`SystemTime` vs `Instant`)
+
+- **Evidence:** `IoClock` (`crates/worker/src/heartbeat.rs:225`) uses `std::time::Instant`, which does not advance during system sleep on macOS (`CLOCK_UPTIME_RAW`) and Linux (`CLOCK_MONOTONIC`).
+- **Problem:** After waking from sleep on macOS or Linux, a worker trusts a dead socket until `dead_after` (`4 × heartbeat_interval`) or TCP keepalive fires and grants an unadjusted `session_resume` grace window.
+- **Do:** Follow D3 of [design 0121](design/0121-worker-sleep-resilience.md): add `WakeDetector` comparing `SystemTime` against `Instant` on every watchdog/heartbeat tick; on a jump `> 2 × heartbeat_interval`, drop the stale connection, adjust resume grace by the jump, reconnect without backoff, and log the wake jump with the next `Register` (no wire change).
+- **Done when:** Deterministic fake-clock unit tests and session reconnect tests pass across all three OSes.
+
+### PWR-3: OS pre-sleep notice (Windows, macOS, Linux)
+
+- **Evidence:** Desktop workers ignore OS suspend signals (`PowerRegisterSuspendResumeNotification` on Windows, `IORegisterForSystemPower` on macOS, logind `PrepareForSleep` on Linux), forcing the master to wait for heartbeat timeout before requeuing work and skipping `drain_active_tasks_for_shutdown` (`crates/worker/src/client/tasks.rs:1223`).
+- **Problem:** A sleeping laptop disappears silently instead of flushing checkpoints and sending the existing `WorkerMessage::Disconnecting { reason: "system sleep" }`.
+- **Do:** Follow D4 of [design 0121](design/0121-worker-sleep-resilience.md): add `crates/worker/src/power.rs` with unprivileged Windows, macOS, and Linux suspend/resume listeners, `<= 3 s` bounded pre-sleep task drain + `Disconnecting { reason: "system sleep" }` (no wire change), sleep reconnect pause, and immediate reconnect on wake.
+- **Done when:** Synthetic power-event session tests and unprivileged OS listener register/drop smoke tests pass on Windows (`agent-win`), macOS (`agent-mac-ag`), and Linux with zero elevation and zero power-setting mutations.
+
+### PWR-4: Keep awake while working (`Q115` decided 2026-12-07)
+
+- **Evidence:** Contributor laptops on AC power still enter idle sleep mid-task because the worker holds no OS idle-sleep assertion while `active_tasks > 0`.
+- **Problem:** Long builds or sweeps are interrupted by idle sleep even when the laptop is plugged in, while keep-awake must never block lid-close/user sleep or drain battery.
+- **Do:** Follow D5 of [design 0121](design/0121-worker-sleep-resilience.md) per owner decision `Q115` (2026-12-07): keep awake only while a task runs and only on mains power, never on battery, never blocking lid-close or explicit user sleep, with a tray toggle `"Keep awake while working"` (default **on**).
+- **Done when:** OS idle-sleep assertions (`SetThreadExecutionState` without `ES_DISPLAY_REQUIRED`, `IOPMAssertionCreateWithName`, logind `Inhibit("idle")`) acquire only while `active_tasks > 0` on mains power and release on idle/battery/exit, and unit tests + tray toggle pass.
