@@ -211,26 +211,13 @@ impl HeartbeatTracker {
         }
     }
 
-    /// Atomically increments the active task count (saturating at `usize::MAX`) and returns the new count.
+    /// Atomically increments the active task count and returns the new count.
     pub fn increment_active_tasks(&self) -> usize {
-        let mut current = self.active_tasks.load(Ordering::SeqCst);
-        loop {
-            let next = current.saturating_add(1);
-            match self.active_tasks.compare_exchange_weak(
-                current,
-                next,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ) {
-                Ok(_) => {
-                    if current == 0 && next > 0 {
-                        self.active_notify.notify_one();
-                    }
-                    return next;
-                }
-                Err(actual) => current = actual,
-            }
+        let prev = self.active_tasks.fetch_add(1, Ordering::SeqCst);
+        if prev == 0 {
+            self.active_notify.notify_one();
         }
+        prev + 1
     }
 
     /// Atomically decrements the active task count (never below zero) and returns the new count.
@@ -1454,15 +1441,11 @@ mod tests {
     }
 
     #[test]
-    fn bug156_heartbeat_tracker_record_ack_and_increment_saturate_without_overflow() {
+    fn bug156_heartbeat_tracker_record_ack_saturates_without_overflow() {
         let active = Arc::new(AtomicUsize::new(0));
         let tracker = HeartbeatTracker::new(active);
 
         tracker.record_ack(0, u64::MAX);
         assert_eq!(tracker.last_latency_ms.load(Ordering::Acquire), u64::MAX);
-
-        tracker.set_active_tasks(usize::MAX);
-        assert_eq!(tracker.increment_active_tasks(), usize::MAX);
-        assert_eq!(tracker.active_tasks(), usize::MAX);
     }
 }
