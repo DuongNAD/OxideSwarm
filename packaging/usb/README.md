@@ -220,22 +220,16 @@ Double-click `Update OxideSwarm.command` (macOS) or `Update OxideSwarm.cmd` (Win
   secret, worker id) stays;
 - unless `--offline` (`-Offline` on Windows) or `OXIDESWARM_USB_ONLINE_UPDATE=off` is set (or an
   explicit `--gpu`/`--no-gpu` flavour switch is requested), first probes `oxideswarm update --check --json`
-  over the network:
+  over the network. An installed `0.4.9` is not probed: it was built without the release signing key
+  and so cannot verify an online update, and the stick's verified archive is used instead. Otherwise:
   - exit `0` (already up to date): keeps the running worker without downtime;
   - exit `10` (newer release available): stops the worker, runs `oxideswarm update --yes --no-restart`
     (verifying the ed25519 signature over `SHA256SUMS`, archive hash, and no downgrade), starts the
     worker again and waits until the master lists it;
-  - exit `20` (offline/network error) or exit `2` (pre-0.4.9 binary without `update`): falls back to
-    unpacking the stick's verified archive;
+  - exit `20` (offline/network error) or exit `2` (a binary older than
+    `0.4.9`, without `update`): falls back to unpacking the stick's verified archive;
   - exit `21` (signature, checksum, downgrade, redirect, or size-cap verification failure): **fails
-    closed with exit code `21`** and refuses to fall back to the stick archive. **Note for `0.4.9`
-    installs:** `v0.4.9` shipped before the offline Ed25519 release signing key ceremony, so when a
-    newer release (`0.4.10+`) is published, an online update check on `0.4.9` exits `10`, stops the
-    worker, and then fails closed with exit `21` (`release signing public key is not yet configured`).
-    Pass `-Offline` once on Windows (`powershell -ExecutionPolicy Bypass -File install.ps1 -Update -Offline`),
-    `--offline` on macOS/Linux (`bash install.sh --update --offline`), or set
-    `OXIDESWARM_USB_ONLINE_UPDATE=off` to install `0.4.10+` from the stick archive; subsequent
-    updates from `0.4.10+` verify online signatures normally;
+    closed with exit code `21`** and refuses to fall back to the stick archive;
 - when falling back to the stick, stops the worker (and its LaunchAgent or systemd unit), replaces
   the binaries after the same checksum check, starts it again and waits until the master lists it.
   It does not run the doctor.

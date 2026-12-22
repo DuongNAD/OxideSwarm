@@ -211,7 +211,7 @@ Because `v0.4.9` shipped before the offline Ed25519 key ceremony (`RELEASE_SIGNI
   ```powershell
   irm "https://raw.githubusercontent.com/DuongNAD/OxideSwarm/v<X.Y.Z>/scripts/install.ps1" | iex
   ```
-- **USB-kit installs on `0.4.9`:** run one offline update from a `<X.Y.Z>` stick (`install.ps1 -Update -Offline` on Windows, `bash install.sh --update --offline` on macOS/Linux, or set `OXIDESWARM_USB_ONLINE_UPDATE=off`), because online-first update invokes `0.4.9`'s `oxideswarm update`, which fails closed with exit `21` on the unconfigured `[0u8; 32]` key.
+- **USB-kit installs on `0.4.9`:** run the update from a `<X.Y.Z>` stick. The kit's installer recognises an installed `0.4.9` and uses the stick's archive without the online step. A kit made before that change needs `--offline` / `-Offline` (or `OXIDESWARM_USB_ONLINE_UPDATE=off`), because `0.4.9`'s `oxideswarm update` fails closed with exit `21` on the unconfigured `[0u8; 32]` key.
 - Or download the platform archive and `SHA256SUMS` from the GitHub Release, check `shasum -a 256 -c SHA256SUMS` / `Get-FileHash` and `gh attestation verify`, and replace the `0.4.9` binary.
 
 Once upgraded to that first signed release (which embeds `RELEASE_SIGNING_PUBLIC_KEY`), all later releases update automatically via `oxideswarm update`, verifying `SHA256SUMS.sig` before unpacking or swapping binaries.
