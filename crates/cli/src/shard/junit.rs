@@ -848,6 +848,13 @@ pub fn write_junit_atomic(path: &Path, xml: &str) -> Result<(), String> {
                 path.display()
             ));
         }
+        // The rename below would replace a device or FIFO (as root, even `/dev/null`).
+        if !meta.is_file() {
+            return Err(format!(
+                "--junit-out '{}': path exists and is not a regular file",
+                path.display()
+            ));
+        }
     }
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -1224,5 +1231,23 @@ mod e5_junit_tests {
                 }
             });
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_junit_atomic_refuses_a_fifo_and_leaves_it_in_place() {
+        use std::os::unix::fs::FileTypeExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let fifo = tmp.path().canonicalize().unwrap().join("report.xml");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed: {status:?}");
+
+        let err = write_junit_atomic(&fifo, "<testsuites/>").unwrap_err();
+        assert!(err.contains("not a regular file"), "{err}");
+        let meta = std::fs::symlink_metadata(&fifo).unwrap();
+        assert!(meta.file_type().is_fifo());
     }
 }

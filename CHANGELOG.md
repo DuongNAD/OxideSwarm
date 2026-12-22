@@ -16,6 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `--junit-out` target type (`crates/cli/src/shard/junit.rs`, `BUG-113`): an existing device or FIFO is refused instead of being replaced by the report file.
 - Concurrent `verify` and `--junit-out` runs (`crates/cli/src/{verify_gate,shard/junit}.rs`, `BUG-132`, `BUG-113`): a directory that another run creates at the same moment is inspected and used instead of failing the run with "File exists".
 - Saving task output artifacts (`crates/cli/src/connect.rs`, `BUG-77`): every path and checksum of a batch is now checked before the first write, so a bad later artifact no longer leaves the earlier ones on disk.
 - Android bridge CI test flake (`crates/android_bridge/src/lib.rs`, `TEST-133`): widened five hardcoded 400 ms–5 s connect/status/exit test poll loops (including `test_concurrent_start_calls_start_only_one_worker`) to `30 s` `Instant` deadlines so slower Windows CI runners have room for Tokio startup and host tool probes.
