@@ -249,8 +249,9 @@ def _isolated_env(home_dir, tmp_dir, bin_dir, download_base, empty_config, prese
 def _tail_text(path, max_bytes=4096):
     try:
         with open(path, "rb") as f:
-            data = f.read()
-        return data[-max_bytes:].decode("utf-8", errors="replace")
+            f.seek(max(0, os.fstat(f.fileno()).st_size - max_bytes))
+            data = f.read(max_bytes)
+        return data.decode("utf-8", errors="replace")
     except OSError:
         return ""
 
