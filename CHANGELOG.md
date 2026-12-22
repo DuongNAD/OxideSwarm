@@ -16,6 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Sync probe (`scripts/sync_network/sync_network.py`, `BUG-157`): `server --timeout` now ends the server when no ping arrives, the timeout and the round-trip time use a monotonic clock, a shared-folder file is read up to 1 MiB, and the LAN address probe closes its socket on errors.
 - M15 Quick start benchmark (`benchmarks/grid/bench_m15_quickstart.py`, `BUG-151`): a failed run reads only the end of a child log instead of the whole file.
 - Shard benchmark (`benchmarks/grid/bench_shard_r2_m1.py`, `BUG-149`): start-up deadlines use a monotonic clock, the parent closes child log handles after the spawn, an early exit reads only the end of the log, and the other reads close their files.
 - Endurance harness (`benchmarks/endurance/endurance.py`, `BUG-158`): the parent closes each child's log handle right after the spawn, also when the spawn fails, and reads at most 64 KiB of a `--master @file` ticket.
