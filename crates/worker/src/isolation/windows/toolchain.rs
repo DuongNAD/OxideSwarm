@@ -3036,6 +3036,34 @@ mod bug52_tests {
             "manifest must be populated before revoke"
         );
 
+        let verified = verified_cache_path(&manifest);
+        std::fs::write(&verified, "seeded\n").expect("seed verified cache");
+        let dry = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
+            .arg(&script)
+            .arg("-ManifestPath")
+            .arg(&manifest)
+            .arg("-DryRun")
+            .env("TEMP", &isolated_temp)
+            .env("TMP", &isolated_temp)
+            .env("LOCALAPPDATA", &isolated_local)
+            .env("OXIDESWARM_REVOKE_WORKER_SCOPE_ROOT", tmp.path())
+            .stdin(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .expect("dry run revoke-isolation-acls.ps1");
+        assert!(dry.status.success(), "dry run failed: {:?}", dry.status);
+        assert!(
+            verified.is_file(),
+            "a dry run must leave the verified cache"
+        );
+
         let out = Command::new("powershell.exe")
             .args([
                 "-NoProfile",
@@ -3063,6 +3091,10 @@ mod bug52_tests {
             out.status.success(),
             "revoke-isolation-acls.ps1 failed: {:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
             out.status
+        );
+        assert!(
+            !verified.exists(),
+            "BUG-123: the verified cache must not survive a revoke"
         );
         assert!(
             manifest.is_file(),
@@ -3486,6 +3518,51 @@ mod bug52_tests {
             std::fs::read_to_string(&manifest).expect("read manifest"),
             entry,
             "a skipped entry must stay recorded"
+        );
+    }
+
+    /// BUG-123: a folder the script cannot list may still hold an ACE, so the manifest stays.
+    #[test]
+    fn test_bug123_ps1_revoke_keeps_manifest_when_a_folder_cannot_be_listed() {
+        let _guard = BUG52_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let temp = tmp.path().join("temp");
+        let root = tmp.path().join("granted");
+        let locked = root.join("locked");
+        std::fs::create_dir_all(&temp).expect("mkdir temp");
+        std::fs::create_dir_all(&locked).expect("mkdir locked");
+        let manifest = tmp.path().join("windows_acl_grants.txt");
+        let entry = format!("{}\n", root.display());
+        std::fs::write(&manifest, &entry).expect("seed manifest");
+
+        let sid = OwnedSid::current_user()
+            .expect("user sid")
+            .to_sid_string()
+            .expect("sid string");
+        let icacls = |verb: &str, ace: String| {
+            std::process::Command::new("icacls.exe")
+                .arg(&locked)
+                .arg(verb)
+                .arg(ace)
+                .output()
+                .expect("icacls")
+                .status
+        };
+        assert!(icacls("/deny", format!("*{sid}:(RD)")).success());
+        let out = run_revoke_script(&manifest, &temp, &temp, tmp.path(), tmp.path());
+        let restored = icacls("/remove:d", format!("*{sid}"));
+
+        assert!(restored.success(), "could not restore {}", locked.display());
+        assert!(out.status.success(), "script failed: {:?}", out.status);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("could not be examined"),
+            "expected a warning:\n{stdout}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&manifest).expect("read manifest"),
+            entry,
+            "an unexamined folder must keep the manifest"
         );
     }
 

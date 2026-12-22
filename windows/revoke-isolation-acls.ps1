@@ -207,22 +207,29 @@ public static class OxideSwarmIsolationNative {
         }
     }
 
-    private static bool HasExplicitSidAce(string path, IntPtr targetSid) {
+    // Sets `unchecked` when the DACL of `path` could not be read in full.
+    private static bool HasExplicitSidAce(string path, IntPtr targetSid, out bool isUnchecked) {
+        isUnchecked = false;
         IntPtr owner, group, dacl, sacl, sd;
         uint rc = GetNamedSecurityInfoW(path, 1, 4u, out owner, out group, out dacl, out sacl, out sd);
         if (rc != 0) {
             if (sd != IntPtr.Zero) LocalFree(sd);
+            isUnchecked = true;
             return false;
         }
         try {
             if (dacl == IntPtr.Zero) return false;
             ACL_SIZE_INFORMATION aclInfo = new ACL_SIZE_INFORMATION();
             if (!GetAclInformation(dacl, ref aclInfo, (uint)Marshal.SizeOf(typeof(ACL_SIZE_INFORMATION)), 2)) {
+                isUnchecked = true;
                 return false;
             }
             for (uint i = 0; i < aclInfo.AceCount; i++) {
                 IntPtr acePtr;
-                if (!GetAce(dacl, i, out acePtr) || acePtr == IntPtr.Zero) continue;
+                if (!GetAce(dacl, i, out acePtr) || acePtr == IntPtr.Zero) {
+                    isUnchecked = true;
+                    continue;
+                }
                 byte aceType = Marshal.ReadByte(acePtr, 0);
                 byte aceFlags = Marshal.ReadByte(acePtr, 1);
                 if ((aceType == 0 || aceType == 1) && (aceFlags & 0x10) == 0) {
@@ -240,8 +247,10 @@ public static class OxideSwarmIsolationNative {
 
     // Walks non-reparse descendants of rootDir (never traversing junctions or symlinks) and
     // returns every descendant that carries an explicit (non-inherited) allow or deny ACE for
-    // sidString.
-    public static string[] FindNonReparseDescendantsWithExplicitSid(string rootDir, string sidString) {
+    // sidString. `uncheckedCount` is the number of folders and entries that could not be
+    // examined (access denied, path too long, ...): an ACE may remain on or below them.
+    public static string[] FindNonReparseDescendantsWithExplicitSid(string rootDir, string sidString, out int uncheckedCount) {
+        uncheckedCount = 0;
         IntPtr targetSid;
         if (!ConvertStringSidToSidW(sidString, out targetSid) || targetSid == IntPtr.Zero) {
             throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
@@ -256,6 +265,7 @@ public static class OxideSwarmIsolationNative {
                 try {
                     entries = System.IO.Directory.GetFileSystemEntries(dir);
                 } catch {
+                    uncheckedCount++;
                     continue;
                 }
                 foreach (string entry in entries) {
@@ -263,13 +273,18 @@ public static class OxideSwarmIsolationNative {
                     try {
                         attrs = System.IO.File.GetAttributes(entry);
                     } catch {
+                        uncheckedCount++;
                         continue;
                     }
                     if ((attrs & System.IO.FileAttributes.ReparsePoint) != 0) {
                         continue;
                     }
-                    if (HasExplicitSidAce(entry, targetSid)) {
+                    bool isUnchecked;
+                    if (HasExplicitSidAce(entry, targetSid, out isUnchecked)) {
                         matches.Add(entry);
+                    }
+                    if (isUnchecked) {
+                        uncheckedCount++;
                     }
                     if ((attrs & System.IO.FileAttributes.Directory) != 0) {
                         stack.Push(entry);
@@ -439,9 +454,19 @@ if (($cimQueryFailed -or $runningWorkers.Count -gt 0 -or $lockHeld) -and -not $F
 }
 
 $failures = 0
+$uncheckedTotal = 0
 # Set when a recorded grant or restore was not applied: the manifest is then the only record of it
 # and must not be cleared. A forced run beside a live worker may also append to it.
 $keepManifest = $cimQueryFailed -or $runningWorkers.Count -gt 0 -or $lockHeld
+
+# The worker's `<manifest>.verified` cache says which protected descendants already carry the ACE.
+# Drop it before the first revoke, so a run that fails half-way cannot leave it claiming they do.
+if (-not $DryRun) {
+    $verifiedItem = Get-Item -LiteralPath "$ManifestPath.verified" -Force -ErrorAction SilentlyContinue
+    if ($null -ne $verifiedItem -and -not $verifiedItem.PSIsContainer -and (($verifiedItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0)) {
+        Remove-Item -LiteralPath $verifiedItem.FullName -Force
+    }
+}
 
 foreach ($restore in $sddlRestores) {
     $rPath = $restore.Path
@@ -517,10 +542,16 @@ foreach ($target in $targetPaths) {
         }
     }
     if ($item.PSIsContainer) {
-        $explicitDescendants = [OxideSwarmIsolationNative]::FindNonReparseDescendantsWithExplicitSid($target, $toolchainSid)
+        $uncheckedHere = 0
+        $explicitDescendants = [OxideSwarmIsolationNative]::FindNonReparseDescendantsWithExplicitSid($target, $toolchainSid, [ref]$uncheckedHere)
+        $uncheckedTotal += $uncheckedHere
         foreach ($child in $explicitDescendants) {
             $childItem = Get-Item -LiteralPath $child -Force -ErrorAction SilentlyContinue
-            if ($null -eq $childItem -or (($childItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+            if ($null -eq $childItem) {
+                $uncheckedTotal++
+                continue
+            }
+            if (($childItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
                 continue
             }
             if ($DryRun) {
@@ -536,6 +567,11 @@ foreach ($target in $targetPaths) {
             }
         }
     }
+}
+
+if ($uncheckedTotal -gt 0) {
+    Write-Warning "$uncheckedTotal folder(s) or file(s) could not be examined; *$toolchainSid ACEs may remain on them."
+    $keepManifest = $true
 }
 
 $packagesDir = Join-Path $env:LOCALAPPDATA "Packages"
