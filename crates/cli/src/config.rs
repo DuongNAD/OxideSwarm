@@ -566,7 +566,7 @@ pub(crate) fn resolve_config_file_selection(
 ) -> (Option<PathBuf>, Option<&'static str>) {
     if let Some(p) = explicit_path {
         (Some(p.to_path_buf()), None)
-    } else if let Some(env_path) = env_config {
+    } else if let Some(env_path) = env_config.filter(|v| !v.is_empty()) {
         (Some(PathBuf::from(env_path)), None)
     } else {
         let user_config = oxideswarm_dir
@@ -1389,5 +1389,21 @@ hold_ends_tasks = true
             ..Default::default()
         };
         assert!(resolve_worker_limits_from(&bad_hours, None, |_| None).is_err());
+    }
+
+    #[test]
+    fn empty_rusty_grid_config_counts_as_not_set() {
+        let cwd = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let user = home.path().join("rusty-grid.toml");
+        std::fs::write(&user, "").unwrap();
+        let (selected, skipped) = resolve_config_file_selection(
+            None,
+            Some(std::ffi::OsStr::new("")),
+            cwd.path(),
+            Some(home.path()),
+        );
+        assert_eq!(selected.as_deref(), Some(user.as_path()));
+        assert_eq!(skipped, None);
     }
 }
