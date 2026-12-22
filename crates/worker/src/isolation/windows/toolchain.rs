@@ -14,7 +14,7 @@ use super::path::{
 use super::spawn::ensure_process_token_default_dacl_grants_current_user;
 use super::PREPARE_LOCK;
 use crate::isolation::{acl_grant_manifest_path, HostDirs};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::{self, Read, Seek, Write};
 use std::os::windows::ffi::OsStringExt;
@@ -35,9 +35,9 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ALL_ACCESS,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
-    FILE_READ_DATA, FILE_TRAVERSE, SYNCHRONIZE,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_LIST_DIRECTORY,
+    FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_TRAVERSE, SYNCHRONIZE,
 };
 
 fn grant_rx_non_inherited(path: &Path, sid: PSID, manifest_path: Option<&Path>) -> io::Result<()> {
@@ -77,20 +77,36 @@ fn grant_rx_non_inherited(path: &Path, sid: PSID, manifest_path: Option<&Path>) 
 /// merges `(RX)` with `UNPROTECTED_DACL_SECURITY_INFORMATION`.
 #[cfg(test)]
 static DESCENDANT_WALK_COUNT: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+thread_local! {
+    /// Runs once inside the next descendant walk of this thread.
+    static DURING_WALK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
 
-fn ensure_descendants_grant_rx(root: &Path, sid: PSID, user_sid: PSID) -> io::Result<()> {
+/// Grants what is missing below `root`. Returns `false` when an entry could not be read or
+/// granted, so that the caller does not persist the walk as complete.
+fn ensure_descendants_grant_rx(root: &Path, sid: PSID, user_sid: PSID) -> bool {
     #[cfg(test)]
-    DESCENDANT_WALK_COUNT.fetch_add(1, Ordering::SeqCst);
+    {
+        DESCENDANT_WALK_COUNT.fetch_add(1, Ordering::SeqCst);
+        if let Some(hook) = DURING_WALK.with(|h| h.borrow_mut().take()) {
+            hook();
+        }
+    }
+    let mut complete = true;
     let inherit = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
     let check_mask = FILE_READ_ATTRIBUTES | FILE_TRAVERSE | FILE_READ_DATA;
     let rx_mask = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE | SYNCHRONIZE;
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&dir) else {
+            complete = false;
             continue;
         };
-        for entry in rd.flatten() {
-            let Ok(meta) = entry.metadata() else {
+        for entry in rd {
+            let Some((entry, meta)) = entry.and_then(|e| e.metadata().map(|m| (e, m))).ok() else {
+                complete = false;
                 continue;
             };
             if meta.file_type().is_symlink()
@@ -111,28 +127,85 @@ fn ensure_descendants_grant_rx(root: &Path, sid: PSID, user_sid: PSID) -> io::Re
                 if !c_has_user {
                     c_entries.push(explicit_access(user_sid, rx_mask, GRANT_ACCESS, flags));
                 }
-                let _ = merge_entries_on_path_unprotected(&p, &c_entries);
+                complete &= merge_entries_on_path_unprotected(&p, &c_entries).is_ok();
             }
             if is_dir {
                 stack.push(p);
             }
         }
     }
-    Ok(())
+    complete
 }
 
 /// Normalized lowercase directory roots whose existing descendants have already been verified
 /// (and repaired where protected DACLs blocked inheritance) by [`ensure_descendants_grant_rx`]
 /// in this process. Steady-state per-task `prepare_worker_toolchains` calls still check the root
 /// directory's on-disk DACL in $O(1)$ (`has_sid && has_user`) and immediately re-walk descendants
-/// whenever the root ACE is missing/revoked or after in-process revocation (BUG-52).
-static VERIFIED_RX_DESCENDANTS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+/// whenever the root ACE is missing/revoked or after in-process revocation (BUG-52). The value is
+/// the [`rx_root_fingerprint`] taken before that walk: another fingerprint means a new walk.
+static VERIFIED_RX_DESCENDANTS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 const MAX_VERIFIED_RX_DESCENDANTS: usize = 1024;
 /// Upper bound on the sibling `<manifest>.verified` cache file read on worker start-up (`BUG-174`).
 const MAX_VERIFIED_CACHE_BYTES: u64 = 256 * 1024;
 
-fn verified_rx_descendants() -> &'static Mutex<HashSet<String>> {
-    VERIFIED_RX_DESCENDANTS.get_or_init(|| Mutex::new(HashSet::new()))
+fn verified_rx_descendants() -> &'static Mutex<HashMap<String, String>> {
+    VERIFIED_RX_DESCENDANTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Files that rustup rewrites inside a toolchain on every install, update and component change;
+/// `multirust-channel-manifest.toml` is written last.
+const RUSTUP_INSTALL_MARKERS: [&str; 2] = ["components", "multirust-channel-manifest.toml"];
+
+/// Hashes what tells that files were moved into `root` after its descendants were verified
+/// (`BUG-174`). rustup unpacks into `RUSTUP_HOME\tmp` and renames the files into place, and a
+/// rename keeps the DACL of `tmp`, so such files carry no toolchain ACE although the root ACE is
+/// intact.
+///
+/// Reads the name and file id of every direct child of `root` (a new or replaced object has
+/// another id, a write in place keeps both id and DACL) and the size and write time of the
+/// [`RUSTUP_INSTALL_MARKERS`] of every direct child directory. This sees toolchains and components
+/// that rustup adds, updates or removes, and programs that `cargo install` puts into
+/// `CARGO_HOME\bin`. It cannot see other files that are moved in below the direct children, such
+/// as inside an `--isolation-read-dir` or by hand inside a toolchain. Its cost depends on the
+/// number of direct children, not on the size of the tree.
+///
+/// Returns `None`, which means "walk and record nothing", when an entry cannot be read.
+fn rx_root_fingerprint(root: &Path) -> Option<String> {
+    let mut children = Vec::new();
+    for entry in std::fs::read_dir(root).ok()? {
+        let entry = entry.ok()?;
+        let meta = entry.metadata().ok()?;
+        let path = entry.path();
+        let id = std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&path)
+            .and_then(|file| read_windows_file_info(&file))
+            .ok()?;
+        let mut line = format!(
+            "{:?}|{:x}:{:x}:{:x}",
+            entry.file_name(),
+            id.dwVolumeSerialNumber,
+            id.nFileIndexHigh,
+            id.nFileIndexLow
+        );
+        if meta.is_dir() && !rusty_grid_core::fs_safety::is_link_or_reparse(&meta) {
+            let rustlib = path.join("lib").join("rustlib");
+            for marker in RUSTUP_INSTALL_MARKERS {
+                match std::fs::symlink_metadata(rustlib.join(marker)) {
+                    Ok(m) => {
+                        line.push_str(&format!("|{}:{}", m.file_size(), m.last_write_time()));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => line.push_str("|-"),
+                    Err(_) => return None,
+                }
+            }
+        }
+        children.push(line);
+    }
+    children.sort_unstable();
+    let digest = rusty_grid_core::task::sha256_digest(children.join("\n").as_bytes());
+    Some(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 fn verified_rx_key(path: &Path) -> String {
@@ -142,23 +215,29 @@ fn verified_rx_key(path: &Path) -> String {
         .to_ascii_lowercase()
 }
 
-fn is_rx_descendants_verified(path: &Path) -> bool {
+fn is_rx_descendants_verified(path: &Path, fingerprint: &str) -> bool {
     let key = verified_rx_key(path);
     let set = verified_rx_descendants()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    set.contains(&key)
+    set.get(&key).is_some_and(|known| known == fingerprint)
 }
 
-fn mark_rx_descendants_verified(path: &Path) {
+/// Whether `path`, as it is on disk now, counts as verified in this process.
+#[cfg(test)]
+fn verified_as_is(path: &Path) -> bool {
+    rx_root_fingerprint(path).is_some_and(|fp| is_rx_descendants_verified(path, &fp))
+}
+
+fn mark_rx_descendants_verified(path: &Path, fingerprint: &str) {
     let key = verified_rx_key(path);
     let mut set = verified_rx_descendants()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if set.len() >= MAX_VERIFIED_RX_DESCENDANTS {
+    if set.len() >= MAX_VERIFIED_RX_DESCENDANTS && !set.contains_key(&key) {
         set.clear();
     }
-    set.insert(key);
+    set.insert(key, fingerprint.to_string());
 }
 
 fn invalidate_rx_descendants_verified(path: &Path) {
@@ -167,7 +246,7 @@ fn invalidate_rx_descendants_verified(path: &Path) {
     let mut set = verified_rx_descendants()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    set.retain(|existing| {
+    set.retain(|existing, _| {
         if existing == &key || existing.starts_with(&prefix) {
             return false;
         }
@@ -206,9 +285,9 @@ fn psid_to_string(sid: PSID) -> Option<String> {
     Some(out)
 }
 
-/// Sibling cache path `<manifest_path>.verified` storing `(capability_sid, user_sid, root)` tuples
-/// whose descendants have already been verified by [`ensure_descendants_grant_rx`] (`BUG-174`).
-/// Stored separately from `windows_acl_grants.txt` so `windows/revoke-isolation-acls.ps1` never
+/// Sibling cache path `<manifest_path>.verified` storing
+/// `(capability_sid, user_sid, root, fingerprint)` tuples whose descendants have already been
+/// verified by [`ensure_descendants_grant_rx`] (`BUG-174`). Stored separately from `windows_acl_grants.txt` so `windows/revoke-isolation-acls.ps1` never
 /// sees non-path lines in the grant manifest.
 fn verified_cache_path(manifest_path: &Path) -> PathBuf {
     let mut raw = manifest_path.as_os_str().to_os_string();
@@ -216,9 +295,10 @@ fn verified_cache_path(manifest_path: &Path) -> PathBuf {
     PathBuf::from(raw)
 }
 
-fn verified_cache_record_line(sid_str: &str, user_sid_str: &str, root: &Path) -> String {
+/// The `sid|user|root|` part of a cache line; [`rx_root_fingerprint`] follows it.
+fn verified_cache_line_prefix(sid_str: &str, user_sid_str: &str, root: &Path) -> String {
     format!(
-        "{}|{}|{}",
+        "{}|{}|{}|",
         sid_str.to_ascii_lowercase(),
         user_sid_str.to_ascii_lowercase(),
         verified_rx_key(root)
@@ -272,7 +352,8 @@ fn is_verified_cache_path_safe(cache_path: &Path) -> bool {
     }
 }
 
-/// Checks whether `(sid, user_sid, root)` is already recorded in `<manifest_path>.verified`.
+/// Checks whether `(sid, user_sid, root, fingerprint)` is already recorded in
+/// `<manifest_path>.verified`.
 /// Fails closed (returns `false`, triggering a full descendant walk) on any missing, reparse-point,
 /// non-regular, oversize, unreadable, or mismatched cache file (`BUG-174`).
 fn is_rx_descendants_verified_on_disk(
@@ -280,6 +361,7 @@ fn is_rx_descendants_verified_on_disk(
     root: &Path,
     sid_str: &str,
     user_sid_str: &str,
+    fingerprint: &str,
 ) -> bool {
     let cache_path = verified_cache_path(manifest_path);
     if !is_verified_cache_path_safe(&cache_path) {
@@ -318,7 +400,7 @@ fn is_rx_descendants_verified_on_disk(
     let Ok(content) = std::str::from_utf8(&buf) else {
         return false;
     };
-    let expected = verified_cache_record_line(sid_str, user_sid_str, root);
+    let expected = verified_cache_line_prefix(sid_str, user_sid_str, root) + fingerprint;
     content.lines().any(|line| {
         line.trim_start_matches('\u{feff}')
             .trim()
@@ -326,16 +408,21 @@ fn is_rx_descendants_verified_on_disk(
     })
 }
 
-/// Persists `(sid, user_sid, root)` into `<manifest_path>.verified` under an exclusive file lock
-/// without following symlinks or NTFS reparse points (`BUG-174`). Non-fatal on I/O errors since
+/// Persists `(sid, user_sid, root, fingerprint)` into `<manifest_path>.verified`, replacing an
+/// older fingerprint of the same root, or only removes that older one when `fingerprint` is
+/// `None`. Works under an exclusive file lock without following symlinks or NTFS reparse points (`BUG-174`). Non-fatal on I/O errors since
 /// on-disk ACL verification has already succeeded.
 fn record_rx_descendants_verified_on_disk(
     manifest_path: &Path,
     root: &Path,
     sid_str: &str,
     user_sid_str: &str,
+    fingerprint: Option<&str>,
 ) {
     let cache_path = verified_cache_path(manifest_path);
+    if fingerprint.is_none() && !cache_path.exists() {
+        return;
+    }
     if let Some(parent) = cache_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         if !has_no_reparse_ancestors(parent) {
             return;
@@ -365,7 +452,8 @@ fn record_rx_descendants_verified_on_disk(
     if file.lock().is_err() {
         return;
     }
-    let entry = verified_cache_record_line(sid_str, user_sid_str, root);
+    let prefix = verified_cache_line_prefix(sid_str, user_sid_str, root);
+    let entry = fingerprint.map(|fp| format!("{prefix}{fp}"));
     let mut existing = String::new();
     let _ = (&file)
         .take(MAX_VERIFIED_CACHE_BYTES)
@@ -375,11 +463,16 @@ fn record_rx_descendants_verified_on_disk(
         .map(|l| l.trim_start_matches('\u{feff}').trim().to_ascii_lowercase())
         .filter(|l| !l.is_empty())
         .collect();
-    if !lines.iter().any(|l| l == &entry) {
-        if lines.len() >= MAX_VERIFIED_RX_DESCENDANTS {
+    let known = lines.len();
+    // A line without a fingerprint (the first format) goes too.
+    let old_format = prefix.trim_end_matches('|');
+    lines.retain(|l| (!l.starts_with(&prefix) && l != old_format) || Some(l) == entry.as_ref());
+    let is_new = entry.as_ref().is_some_and(|e| !lines.contains(e));
+    if is_new || lines.len() != known {
+        if is_new && lines.len() >= MAX_VERIFIED_RX_DESCENDANTS {
             lines.clear();
         }
-        lines.push(entry);
+        lines.extend(entry.filter(|_| is_new));
         let mut out = lines.join("\n");
         out.push('\n');
         if out.len() as u64 <= MAX_VERIFIED_CACHE_BYTES
@@ -413,11 +506,12 @@ fn invalidate_rx_descendants_verified_on_disk(manifest_path: &Path) {
 /// file and subdirectory under `path` actually received `(RX)` (N6).
 ///
 /// Once a directory root has been verified (in this process or persisted in
-/// `<manifest_path>.verified` for the same `(capability_sid, user_sid, root)`) and its on-disk
-/// root DACL still grants `(OI)(CI)(RX)` to both `sid` and the current user, steady-state
-/// per-task calls and subsequent worker startups skip re-walking the directory tree in $O(1)$
-/// (`BUG-52`, `BUG-174`). Any missing/revoked on-disk root ACE or manifest revocation invalidates
-/// the entry and forces a full descendant verification pass.
+/// `<manifest_path>.verified` for the same `(capability_sid, user_sid, root)`), its
+/// [`rx_root_fingerprint`] is unchanged and its on-disk root DACL still grants `(OI)(CI)(RX)` to
+/// both `sid` and the current user, steady-state per-task calls and subsequent worker startups
+/// only list the root instead of re-walking the tree (`BUG-52`, `BUG-174`). Any missing/revoked
+/// on-disk root ACE, manifest revocation or changed fingerprint (a toolchain or component that
+/// rustup installed) forces a full descendant verification pass.
 fn grant_rx_recursive(path: &Path, sid: PSID, manifest_path: Option<&Path>) -> io::Result<()> {
     if !path.exists() || is_reparse_point(path) {
         return Ok(());
@@ -429,6 +523,26 @@ fn grant_rx_recursive(path: &Path, sid: PSID, manifest_path: Option<&Path>) -> i
     let has_user =
         dacl_already_grants_sid_with_flags(path, user_sid.as_psid(), check_mask, inherit);
     let needs_root_grant = !has_sid || !has_user;
+
+    let is_dir = path.is_dir();
+    let fingerprint = is_dir.then(|| rx_root_fingerprint(path)).flatten();
+    let known = fingerprint.as_deref().filter(|_| !needs_root_grant);
+    if known.is_some_and(|fp| is_rx_descendants_verified(path, fp)) {
+        return Ok(());
+    }
+    // (manifest, capability SID, user SID) of the on-disk record.
+    let record = manifest_path.filter(|_| is_dir).and_then(|m| {
+        let (sid_s, user_s) = psid_to_string(sid).zip(user_sid.to_sid_string().ok())?;
+        Some((m, sid_s, user_s))
+    });
+    if let Some((m, s, u)) = record.as_ref() {
+        if let Some(fp) = known.filter(|fp| is_rx_descendants_verified_on_disk(m, path, s, u, fp)) {
+            mark_rx_descendants_verified(path, fp);
+            return Ok(());
+        }
+        // An interrupted or failed grant below must not find an older record on the next start.
+        record_rx_descendants_verified_on_disk(m, path, s, u, None);
+    }
     if needs_root_grant {
         record_acl_grant(manifest_path, path)?;
         let rx_mask = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE | SYNCHRONIZE;
@@ -446,32 +560,19 @@ fn grant_rx_recursive(path: &Path, sid: PSID, manifest_path: Option<&Path>) -> i
         }
         merge_entries_on_path_unprotected(path, &entries)?;
     }
-    if path.is_dir() {
-        let verified_in_mem = !needs_root_grant && is_rx_descendants_verified(path);
-        let sid_strings = if manifest_path.is_some() && !verified_in_mem {
-            psid_to_string(sid).zip(user_sid.to_sid_string().ok())
-        } else {
-            None
-        };
-        let verified_on_disk = if !needs_root_grant && !verified_in_mem {
-            match (manifest_path, sid_strings.as_ref()) {
-                (Some(m), Some((sid_s, user_s))) => {
-                    is_rx_descendants_verified_on_disk(m, path, sid_s, user_s)
-                }
-                _ => false,
-            }
-        } else {
-            false
-        };
-        if needs_root_grant || (!verified_in_mem && !verified_on_disk) {
-            ensure_descendants_grant_rx(path, sid, user_sid.as_psid())?;
-            mark_rx_descendants_verified(path);
-            if let (Some(m), Some((sid_s, user_s))) = (manifest_path, sid_strings.as_ref()) {
-                record_rx_descendants_verified_on_disk(m, path, sid_s, user_s);
-            }
-        } else if verified_on_disk {
-            mark_rx_descendants_verified(path);
-        }
+    if !is_dir {
+        return Ok(());
+    }
+    let complete = ensure_descendants_grant_rx(path, sid, user_sid.as_psid());
+    // Something was installed during the walk, or the root cannot be read: walk again next time.
+    let Some(fp) = fingerprint.filter(|fp| rx_root_fingerprint(path).as_ref() == Some(fp)) else {
+        return Ok(());
+    };
+    // An entry that cannot be granted must not cost every task a walk (BUG-52), so this process
+    // does not try again, but the next start does.
+    mark_rx_descendants_verified(path, &fp);
+    if let Some((m, s, u)) = record.as_ref().filter(|_| complete) {
+        record_rx_descendants_verified_on_disk(m, path, s, u, Some(&fp));
     }
     Ok(())
 }
@@ -1807,7 +1908,7 @@ mod bug174_r30_tests {
 
         // 2. Simulate a brand-new worker process: clear in-memory `VERIFIED_RX_DESCENDANTS`.
         invalidate_rx_descendants_verified(&root);
-        assert!(!is_rx_descendants_verified(&root));
+        assert!(!verified_as_is(&root));
 
         let before2 = DESCENDANT_WALK_COUNT.load(Ordering::SeqCst);
         grant_rx_recursive(&root, tc_sid.as_psid(), Some(&manifest))
@@ -1818,7 +1919,7 @@ mod bug174_r30_tests {
             "BUG-174: fresh worker startup must skip descendant walk when root ACE and .verified cache match"
         );
         assert!(
-            is_rx_descendants_verified(&root),
+            verified_as_is(&root),
             "on-disk cache hit must warm in-process verified set"
         );
 
@@ -1839,6 +1940,79 @@ mod bug174_r30_tests {
         assert!(
             !cache.exists(),
             "revoke_oxideswarm_toolchain_acls must remove sibling .verified cache"
+        );
+    }
+
+    /// BUG-174: `.verified` is trusted only for a complete walk of an unchanged root. An old-format
+    /// line, an install during the walk and an entry that cannot be granted leave no valid record.
+    #[test]
+    fn test_bug174_no_record_for_old_format_changed_or_incomplete_walks() {
+        let _serial = bug52_tests::BUG52_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _lock = PREPARE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let manifest = tmp.path().join("windows_acl_grants.txt");
+        let cache = verified_cache_path(&manifest);
+        let root = tmp.path().join("toolchains");
+        std::fs::create_dir_all(root.join("stable")).expect("mkdir stable");
+        let tc_sid = OwnedSid::oxideswarm_toolchain().expect("toolchain sid");
+        // One worker start: empty in-process set, returns the number of walks.
+        let start = || {
+            invalidate_rx_descendants_verified(&root);
+            let before = DESCENDANT_WALK_COUNT.load(Ordering::SeqCst);
+            grant_rx_recursive(&root, tc_sid.as_psid(), Some(&manifest)).expect("grant");
+            DESCENDANT_WALK_COUNT.load(Ordering::SeqCst) - before
+        };
+        let records = || std::fs::read_to_string(&cache).unwrap_or_default();
+        assert_eq!(
+            (start(), start()),
+            (1, 0),
+            "control: a valid record skips the walk"
+        );
+
+        // A `sid|user|root` line without a fingerprint, as the first version wrote it.
+        let line = records().trim().to_string();
+        let (old, _) = line.rsplit_once('|').expect("fingerprint field");
+        std::fs::write(&cache, format!("{old}\n")).expect("write old-format line");
+        assert_eq!((start(), start()), (1, 0), "old-format line");
+
+        // A toolchain that appears while the walk of another change runs.
+        std::fs::create_dir(root.join("beta")).expect("mkdir beta");
+        let late = root.join("nightly");
+        DURING_WALK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                std::fs::create_dir(late).expect("mkdir during the walk");
+            }));
+        });
+        assert_eq!(start(), 1);
+        assert!(
+            !records().contains('|'),
+            "changed during the walk: {}",
+            records()
+        );
+        assert!(
+            !verified_as_is(&root),
+            "in-process set after a change during the walk"
+        );
+        assert_eq!((start(), start()), (1, 0), "walk after the late change");
+
+        // The owner of this file may only read it, so its DACL cannot be changed.
+        let locked = root.join("locked.txt");
+        std::fs::write(&locked, b"x").expect("write locked");
+        let icacls = std::process::Command::new("icacls")
+            .arg(&locked)
+            .args(["/inheritance:r", "/grant:r", "*S-1-3-4:(R)"])
+            .output()
+            .expect("run icacls");
+        assert!(icacls.status.success(), "icacls: {icacls:?}");
+        assert_eq!(start(), 1);
+        assert!(!records().contains('|'), "incomplete walk: {}", records());
+        assert_eq!(start(), 1, "the next start tries again");
+        grant_rx_recursive(&root, tc_sid.as_psid(), Some(&manifest)).expect("second task");
+        assert!(
+            verified_as_is(&root),
+            "one process walks an incomplete root once"
         );
     }
 
@@ -1874,7 +2048,11 @@ mod bug174_r30_tests {
         // (a) Mismatched capability SID in `.verified` must fail closed and re-walk.
         std::fs::write(
             &cache,
-            format!("s-1-15-3-999999|s-1-5-21-0|{}\n", verified_rx_key(&root)),
+            format!(
+                "s-1-15-3-999999|s-1-5-21-0|{}|{}\n",
+                verified_rx_key(&root),
+                rx_root_fingerprint(&root).expect("fingerprint")
+            ),
         )
         .expect("write mismatched cache");
         let b_mis = DESCENDANT_WALK_COUNT.load(Ordering::SeqCst);
@@ -1939,6 +2117,115 @@ mod bug174_r30_tests {
             .creation_flags(CREATE_NO_WINDOW)
             .output();
         let _ = revoke_toolchain_sid_on_tree(&root, tc_sid.as_psid());
+    }
+
+    /// BUG-174 regression: rustup unpacks files in `RUSTUP_HOME\tmp` and renames them into the
+    /// toolchain, so they keep the DACL of `tmp` and carry no toolchain ACE. A reinstalled
+    /// toolchain, an added component and a renamed-in `CARGO_HOME\bin` executable must therefore
+    /// be walked again, by the running worker as well as by a restarted one that finds `.verified`.
+    #[test]
+    fn test_bug174_running_worker_walks_files_renamed_in_by_rustup() {
+        check_files_renamed_in_by_rustup(false);
+    }
+
+    #[test]
+    fn test_bug174_restarted_worker_walks_files_renamed_in_by_rustup() {
+        check_files_renamed_in_by_rustup(true);
+    }
+
+    fn check_files_renamed_in_by_rustup(restart: bool) {
+        let _serial = bug52_tests::BUG52_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _lock = PREPARE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tc_sid = OwnedSid::oxideswarm_toolchain().expect("toolchain sid");
+        let check_mask = FILE_READ_ATTRIBUTES | FILE_TRAVERSE | FILE_READ_DATA;
+        let granted = |p: &Path| dacl_already_grants_sid(p, tc_sid.as_psid(), check_mask);
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let manifest = tmp.path().join("windows_acl_grants.txt");
+        let staging = tmp.path().join("tmp");
+        let root = tmp.path().join("toolchains");
+        let tc = root.join("stable");
+        let rustlib = tc.join("lib").join("rustlib");
+        std::fs::create_dir_all(&staging).expect("mkdir staging");
+
+        // Like rustup: directories are created in place, files are renamed in.
+        let rename_in = |to: &Path| {
+            let from = staging.join("unpacked");
+            std::fs::write(&from, b"image").expect("write staged file");
+            std::fs::rename(&from, to).expect("rename staged file");
+        };
+        let install = || {
+            std::fs::create_dir_all(tc.join("bin")).expect("mkdir bin");
+            std::fs::create_dir_all(&rustlib).expect("mkdir rustlib");
+            rename_in(&tc.join("bin").join("rustc.exe"));
+            std::fs::write(rustlib.join("components"), b"rustc\n").expect("components");
+        };
+        // Returns the number of descendant walks of one start-up or task launch.
+        let prepare = |path: &Path| {
+            if restart {
+                invalidate_rx_descendants_verified(path);
+            }
+            let before = DESCENDANT_WALK_COUNT.load(Ordering::SeqCst);
+            grant_rx_recursive(path, tc_sid.as_psid(), Some(&manifest)).expect("grant");
+            DESCENDANT_WALK_COUNT.load(Ordering::SeqCst) - before
+        };
+
+        install();
+        let rustc = tc.join("bin").join("rustc.exe");
+        assert_eq!(prepare(&root), 1, "restart={restart}: first walk");
+        assert!(granted(&rustc));
+        assert_eq!(prepare(&root), 0, "restart={restart}: unchanged root");
+
+        // `rustup toolchain uninstall` + `install` of the same name.
+        std::fs::remove_dir_all(&tc).expect("uninstall");
+        install();
+        assert!(
+            !granted(&rustc),
+            "a renamed-in file must start without the ACE"
+        );
+        assert_eq!(
+            prepare(&root),
+            1,
+            "restart={restart}: reinstalled toolchain"
+        );
+        assert!(granted(&rustc), "restart={restart}: reinstalled rustc.exe");
+        assert_eq!(prepare(&root), 0, "restart={restart}: after reinstall");
+
+        // `rustup component add`: only files deep inside an existing toolchain change.
+        let clippy = tc.join("bin").join("cargo-clippy.exe");
+        rename_in(&clippy);
+        std::fs::write(rustlib.join("components"), b"rustc\nclippy\n").expect("components");
+        assert_eq!(prepare(&root), 1, "restart={restart}: added component");
+        assert!(granted(&clippy), "restart={restart}: cargo-clippy.exe");
+        assert_eq!(prepare(&root), 0, "restart={restart}: after component add");
+        std::fs::write(rustlib.join("components"), b"rustc\n").expect("components");
+        assert_eq!(prepare(&root), 1, "restart={restart}: removed component");
+
+        // A second toolchain, installed after the record was written.
+        let beta = root.join("beta").join("bin");
+        std::fs::create_dir_all(&beta).expect("mkdir beta");
+        rename_in(&beta.join("rustc.exe"));
+        assert_eq!(prepare(&root), 1, "restart={restart}: new toolchain");
+        assert!(granted(&beta.join("rustc.exe")), "restart={restart}: beta");
+
+        // `cargo install` replaces an executable directly inside `CARGO_HOME\bin`.
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).expect("mkdir cargo bin");
+        let tool = bin.join("tool.exe");
+        rename_in(&tool);
+        assert_eq!(prepare(&bin), 1, "restart={restart}: first bin walk");
+        std::fs::write(&tool, b"longer image, same file").expect("write in place");
+        assert_eq!(
+            prepare(&bin),
+            0,
+            "restart={restart}: a write keeps the DACL"
+        );
+        rename_in(&tool);
+        assert!(!granted(&tool));
+        assert_eq!(prepare(&bin), 1, "restart={restart}: replaced tool.exe");
+        assert!(granted(&tool), "restart={restart}: tool.exe");
     }
 }
 
@@ -2059,7 +2346,7 @@ mod bug52_tests {
 
         let _lock = PREPARE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         grant_rx_recursive(&runtime_dir, tc_sid.as_psid(), None).expect("initial grant");
-        assert!(is_rx_descendants_verified(&runtime_dir));
+        assert!(verified_as_is(&runtime_dir));
 
         // Simulate out-of-process root ACE removal (bypasses `revoke_toolchain_sid_on_tree`
         // so `VERIFIED_RX_DESCENDANTS` still contains `runtime_dir`).
@@ -2069,7 +2356,7 @@ mod bug52_tests {
             tc_sid.as_psid(),
             check_mask
         ));
-        assert!(is_rx_descendants_verified(&runtime_dir));
+        assert!(verified_as_is(&runtime_dir));
 
         let before = DESCENDANT_WALK_COUNT.load(Ordering::SeqCst);
         grant_rx_recursive(&runtime_dir, tc_sid.as_psid(), None).expect("re-grant after strip");
@@ -2118,7 +2405,7 @@ mod bug52_tests {
             after1 > before1,
             "initial prepare_worker_toolchains must walk extra_read_only_dirs"
         );
-        assert!(is_rx_descendants_verified(&runtime_dir));
+        assert!(verified_as_is(&runtime_dir));
 
         // Second call (steady-state task spawn) must perform 0 descendant walks.
         let before2 = DESCENDANT_WALK_COUNT.load(Ordering::SeqCst);
@@ -2131,10 +2418,10 @@ mod bug52_tests {
         );
 
         // Parent invalidation must evict child entries, and child invalidation must evict parent.
-        mark_rx_descendants_verified(&nested);
+        mark_rx_descendants_verified(&nested, &rx_root_fingerprint(&nested).expect("nested"));
         invalidate_rx_descendants_verified(&runtime_dir);
-        assert!(!is_rx_descendants_verified(&runtime_dir));
-        assert!(!is_rx_descendants_verified(&nested));
+        assert!(!verified_as_is(&runtime_dir));
+        assert!(!verified_as_is(&nested));
 
         // Cleanup via manifest revocation.
         let manifest = acl_grant_manifest_path(&host);
