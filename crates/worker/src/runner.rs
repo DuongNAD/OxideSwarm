@@ -87,7 +87,7 @@ pub(crate) use workloads::base_refusal;
 pub use capture::read_bounded_stream;
 #[cfg(any(feature = "3d", test))]
 pub(crate) use capture::read_output_file;
-pub(crate) use capture::{append_note, cancellation, check_cancelled_now};
+pub(crate) use capture::{append_note, cancellation, check_cancelled_now, LIVE_QUEUE_CAPACITY};
 #[cfg(test)]
 pub(crate) use checkpoint::PROCESS_CHECKPOINT_DIR_NAME;
 pub(crate) use checkpoint::{
@@ -697,6 +697,22 @@ impl TaskRunner {
         child_pid: Option<Arc<AtomicU32>>,
         cancel_rx: Option<oneshot::Receiver<String>>,
     ) -> TaskResult {
+        self.execute_task_with_streams(task, checkpoint, checkpoint_tx, None, child_pid, cancel_rx)
+            .await
+    }
+
+    /// Primary execution dispatcher with optional checkpoint and live-output streaming channels.
+    pub async fn execute_task_with_streams(
+        &self,
+        task: &Task,
+        checkpoint: Option<&CheckpointData>,
+        checkpoint_tx: Option<mpsc::Sender<WorkerMessage>>,
+        live_output_tx: Option<mpsc::Sender<WorkerMessage>>,
+        child_pid: Option<Arc<AtomicU32>>,
+        cancel_rx: Option<oneshot::Receiver<String>>,
+    ) -> TaskResult {
+        let live_sink =
+            live_output_tx.map(|tx| capture::LiveOutputSink::new(self.worker_id, task.id, tx));
         let start_time = Instant::now();
         let timeout_secs = if task.requirements.timeout_secs == 0 {
             60
@@ -726,6 +742,7 @@ impl TaskRunner {
                     asset_bytes: None,
                     artifacts: Vec::new(),
                     outputs: Vec::new(),
+                    cached: false,
                 };
             }
         }
@@ -758,6 +775,7 @@ impl TaskRunner {
                     ws,
                     checkpoint,
                     checkpoint_tx,
+                    live_sink,
                     timeout_duration,
                     child_pid,
                     cancel_rx,
@@ -801,6 +819,7 @@ impl TaskRunner {
                     stdin.as_deref(),
                     checkpoint,
                     checkpoint_tx,
+                    live_sink,
                     timeout_duration,
                     child_pid,
                     cancel_rx,
@@ -821,6 +840,7 @@ impl TaskRunner {
                     env,
                     checkpoint,
                     checkpoint_tx,
+                    live_sink,
                     timeout_duration,
                     child_pid,
                     cancel_rx,
@@ -841,6 +861,7 @@ impl TaskRunner {
                     source_files,
                     compiler_flags,
                     target_dir.as_ref(),
+                    live_sink,
                     timeout_duration,
                     child_pid,
                     cancel_rx,
@@ -1160,6 +1181,7 @@ impl TaskRunner {
                     asset_bytes: None,
                     artifacts: Vec::new(),
                     outputs: Vec::new(),
+                    cached: false,
                 },
                 Ok(Err(err)) => self.gpu_failure(task_id, &err, timeout, start_time),
                 Err(join_error) => {

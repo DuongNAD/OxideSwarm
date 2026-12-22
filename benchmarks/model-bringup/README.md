@@ -23,6 +23,7 @@ Spike R14 was numbered R11 on 2026-11-11. The record of that day carries the old
 | 8. The concurrency knee of a model server on the GPU machine (R22) | None: commands only | Two records: 2026-11-16 (below) and 2026-12-05 ([2026-12-05-app1-two-machine-p2p-trial.md](2026-12-05-app1-two-machine-p2p-trial.md)) |
 | 9. Mesh-LLM and Skippy code/docs reading (R21 Part 1; Part 2 owner) | None: primary-source reading | [One record, 2026-12-03](2026-12-03-r21-mesh-llm-part1.md) |
 | 10. Phase 6 (`0.6.0`) `APP-1` / two-machine `R22` operator protocol & `design 0067` codebase readiness audit | None: research note & protocol | [Note, 2026-12-04](2026-12-04-phase6-app1-and-0067-readiness.md) |
+| 11. One small decoder across two local processes, CPU only | [split_trial.py](split-local/split_trial.py) | [Record, 2026-12-21](split-local/2026-12-21-decoder.md) |
 
 ## Session 1: a small decision model on one machine
 

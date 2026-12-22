@@ -54,3 +54,11 @@ When touching OS isolation code, also run `cargo test -p rusty_grid_worker --tes
 ## 4. Reporting Security Issues
 
 Do **not** open a public GitHub issue for security vulnerabilities. Follow the private reporting instructions in [`docs/SECURITY.md`](docs/SECURITY.md#9-reporting-a-problem).
+
+## 5. Triaging External Tester Reports (`tester-report`)
+
+Issues filed with the `tester-report` label follow these rules:
+
+- **Owner first response:** The project owner posts the first response within 24 hours.
+- **Agent boundaries:** Coding agents may add labels, reproduce the report on lab machines, and comment **only** with factual reproduction steps or a link to the fix PR — no promises, no timelines, and no dates.
+- **Defects to `BUG` ids:** Any confirmed defect receives a `BUG` id and follows the normal bug-fix bundle workflow under the active feature freeze.

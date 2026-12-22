@@ -12,7 +12,10 @@ use crate::verify_gate::{
 };
 
 use super::plan::confine_mcp_path;
-use super::{McpState, ToolCallContext, ToolCallResult};
+use super::{
+    check_opt_str, check_opt_u64, McpState, ToolCallContext, ToolCallResult, VERIFY_MAX_PROFILES,
+    VERIFY_MAX_PROFILE_NAME, VERIFY_MAX_TIMEOUT_SECS,
+};
 
 pub(super) async fn tool_verify(
     state: &McpState,
@@ -39,37 +42,58 @@ pub(crate) async fn tool_verify_in_dir(
         return ToolCallResult::error("Verify cancelled by client");
     }
 
-    let Some(task_id) = args
-        .get("task")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return ToolCallResult::error("Property 'task' must be a non-empty task id string");
+    let Some(obj) = args.as_object() else {
+        return ToolCallResult::error("Tool 'arguments' must be a JSON object");
     };
 
-    let repo_dir = match args.get("repo_dir").and_then(Value::as_str) {
-        Some(raw) => match confine_mcp_path(cwd, raw, "repo_dir", true) {
+    let task_id = match check_opt_str(obj, "task") {
+        Ok(Some(raw)) if !raw.trim().is_empty() => raw.trim(),
+        Ok(_) => {
+            return ToolCallResult::error("Property 'task' must be a non-empty task id string");
+        }
+        Err(e) => return ToolCallResult::error(e),
+    };
+    if let Err(e) = crate::plan::validate_task_id(task_id) {
+        return ToolCallResult::error(format!("Property 'task' is not a valid task id: {e}"));
+    }
+
+    let repo_dir = match check_opt_str(obj, "repo_dir") {
+        Ok(Some(raw)) => match confine_mcp_path(cwd, raw, "repo_dir", true) {
             Ok(p) => p,
             Err(e) => return ToolCallResult::error(e),
         },
-        None => cwd.to_path_buf(),
+        Ok(None) => cwd.to_path_buf(),
+        Err(e) => return ToolCallResult::error(e),
     };
-    let plan_path = match args.get("plan_path").and_then(Value::as_str) {
-        Some(raw) => match confine_mcp_path(&repo_dir, raw, "plan_path", false) {
+    let plan_path = match check_opt_str(obj, "plan_path") {
+        Ok(Some(raw)) => match confine_mcp_path(&repo_dir, raw, "plan_path", false) {
             Ok(p) => Some(p),
             Err(e) => return ToolCallResult::error(e),
         },
-        None => None,
+        Ok(None) => None,
+        Err(e) => return ToolCallResult::error(e),
     };
 
-    let profiles: Vec<String> = match args.get("profiles") {
+    let profiles: Vec<String> = match obj.get("profiles") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(arr)) => {
+            if arr.len() > VERIFY_MAX_PROFILES {
+                return ToolCallResult::error(format!(
+                    "Property 'profiles' has {} items; at most {VERIFY_MAX_PROFILES} are allowed",
+                    arr.len()
+                ));
+            }
             let mut out = Vec::with_capacity(arr.len());
             for item in arr {
                 match item.as_str() {
-                    Some(s) => out.push(s.to_string()),
+                    Some(s) => {
+                        if s.trim().is_empty() || s.len() > VERIFY_MAX_PROFILE_NAME {
+                            return ToolCallResult::error(format!(
+                                "Property 'profiles' item '{s}' must be 1 to {VERIFY_MAX_PROFILE_NAME} characters"
+                            ));
+                        }
+                        out.push(s.to_string());
+                    }
                     None => {
                         return ToolCallResult::error(
                             "Property 'profiles' must be an array of strings",
@@ -81,13 +105,57 @@ pub(crate) async fn tool_verify_in_dir(
         }
         Some(_) => return ToolCallResult::error("Property 'profiles' must be an array of strings"),
     };
-    let base_override = args.get("base").and_then(Value::as_str);
-    let timeout_secs = args
-        .get("timeout_secs")
-        .and_then(Value::as_u64)
-        .unwrap_or(DEFAULT_VERIFY_TIMEOUT_SECS);
-    if timeout_secs == 0 {
-        return ToolCallResult::error("Property 'timeout_secs' must be at least 1");
+    let base_override = match check_opt_str(obj, "base") {
+        Ok(Some(base)) => {
+            if base.trim().is_empty()
+                || base.starts_with('-')
+                || base.chars().any(|c| c.is_whitespace() || c.is_control())
+            {
+                return ToolCallResult::error(format!(
+                    "Property 'base' ('{base}') must be a non-empty git ref without whitespace that does not start with '-'"
+                ));
+            }
+            Some(base)
+        }
+        Ok(None) => None,
+        Err(e) => return ToolCallResult::error(e),
+    };
+    let timeout_secs = match check_opt_u64(obj, "timeout_secs") {
+        Ok(Some(0)) => {
+            return ToolCallResult::error("Property 'timeout_secs' must be at least 1");
+        }
+        Ok(Some(t)) if t > VERIFY_MAX_TIMEOUT_SECS => {
+            return ToolCallResult::error(format!(
+                "Property 'timeout_secs' must be between 1 and {VERIFY_MAX_TIMEOUT_SECS}"
+            ));
+        }
+        Ok(Some(t)) => t,
+        Ok(None) => DEFAULT_VERIFY_TIMEOUT_SECS,
+        Err(e) => return ToolCallResult::error(e),
+    };
+
+    let remote = match check_opt_str(obj, "remote") {
+        Ok(opt) => opt
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_REMOTE)
+            .to_string(),
+        Err(e) => return ToolCallResult::error(e),
+    };
+    if let Err(e) = crate::plan::lease::validate_remote_name(&remote) {
+        return ToolCallResult::error(format!("Invalid property 'remote': {e}"));
+    }
+    let agent_id = match check_opt_str(obj, "agent") {
+        Ok(opt) => opt
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        Err(e) => return ToolCallResult::error(e),
+    };
+    if let Some(ref holder) = agent_id {
+        if let Err(e) = crate::plan::lease::validate_holder(holder) {
+            return ToolCallResult::error(format!("Invalid property 'agent': {e}"));
+        }
     }
 
     let target_addr = match state.resolve_target_addr().await {
@@ -96,19 +164,6 @@ pub(crate) async fn tool_verify_in_dir(
     };
 
     let workspace_limits = state.workspace_limits;
-    let remote = args
-        .get("remote")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_REMOTE)
-        .to_string();
-    let agent_id = args
-        .get("agent")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
     // Hourly cap and hub_dir come strictly from server env (an agent cannot raise its own cap
     // or redirect mailbox writes via MCP tool arguments).
     let max_verifies_per_hour = match resolve_max_verifies_per_hour(None) {
@@ -326,5 +381,48 @@ mod tests {
             ba_text.to_ascii_lowercase().contains("holder"),
             "expected holder validation error, got: {ba_text}"
         );
+    }
+
+    #[tokio::test]
+    async fn bug146_tool_verify_in_dir_enforces_types_and_bounds_upfront() {
+        let state = McpState::new("127.0.0.1:0".to_string(), None);
+        let mut ctx = ToolCallContext::default();
+        let cwd = tempfile::tempdir().unwrap();
+
+        let non_obj = tool_verify_in_dir(&state, cwd.path(), &json!([]), &mut ctx).await;
+        assert!(non_obj.is_error);
+        let ToolContent::Text { text } = &non_obj.content[0];
+        assert!(
+            text.contains("object"),
+            "expected object error, got: {text}"
+        );
+
+        for (field, args) in [
+            ("repo_dir", json!({"task": "T-1", "repo_dir": 123})),
+            ("plan_path", json!({"task": "T-1", "plan_path": true})),
+            ("base", json!({"task": "T-1", "base": 42})),
+            ("base", json!({"task": "T-1", "base": "--output=/x"})),
+            ("remote", json!({"task": "T-1", "remote": 42})),
+            ("agent", json!({"task": "T-1", "agent": false})),
+            ("timeout_secs", json!({"task": "T-1", "timeout_secs": "10"})),
+            (
+                "timeout_secs",
+                json!({"task": "T-1", "timeout_secs": 86_401}),
+            ),
+            ("task", json!({"task": "-bad"})),
+            ("profiles", json!({"task": "T-1", "profiles": [""]})),
+            (
+                "profiles",
+                json!({"task": "T-1", "profiles": (0..33).map(|i| format!("p{i}")).collect::<Vec<_>>()}),
+            ),
+        ] {
+            let res = tool_verify_in_dir(&state, cwd.path(), &args, &mut ctx).await;
+            assert!(res.is_error, "malformed {field} must error");
+            let ToolContent::Text { text } = &res.content[0];
+            assert!(
+                text.contains(field),
+                "expected upfront '{field}' validation error (not git/plan error), got: {text}"
+            );
+        }
     }
 }

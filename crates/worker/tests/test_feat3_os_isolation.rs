@@ -1906,6 +1906,78 @@ echo DONE
         }
     }
 
+    /// FLD-8: system TLS trust evaluation (`SecTrustEvaluate`, what `truststore`/`pip` and
+    /// `security verify-cert` use) needs the `com.apple.trustd.agent` Mach service. Verifies a
+    /// system root certificate as a task under `fs` and `fs+net` (no network needed), and
+    /// checks that the user's keychain directory stays unreadable.
+    #[tokio::test]
+    async fn test_system_trust_evaluation_works_under_fs_and_keychains_stay_denied() {
+        let dir = tempfile::tempdir().unwrap();
+        let pem = dir.path().join("root.pem");
+        let export = std::process::Command::new("/usr/bin/security")
+            .args([
+                "find-certificate",
+                "-a",
+                "-p",
+                "-c",
+                "DigiCert Global Root G2",
+                "/System/Library/Keychains/SystemRootCertificates.keychain",
+            ])
+            .output()
+            .unwrap();
+        if !export.status.success() || export.stdout.is_empty() {
+            eprintln!("skipped: no system root certificate to verify");
+            return;
+        }
+        std::fs::write(&pem, &export.stdout).unwrap();
+        let control = std::process::Command::new("/usr/bin/security")
+            .args(["verify-cert", "-p", "basic", "-c"])
+            .arg(&pem)
+            .output()
+            .unwrap();
+        if !control.status.success() {
+            eprintln!("skipped: the unconfined control cannot verify the certificate");
+            return;
+        }
+        let real_home = std::env::var("HOME").unwrap_or_default();
+        let script = r#"
+if /usr/bin/security verify-cert -p basic -c "$T_PEM" >/dev/null 2>&1; then echo TRUST_OK; else echo TRUST_FAIL; fi
+if ls "$T_REAL_HOME/Library/Keychains" >/dev/null 2>&1; then echo KEYCHAINS_READABLE; else echo KEYCHAINS_DENIED; fi
+"#;
+        for level in [IsolationLevel::Fs, IsolationLevel::FsNet] {
+            let mut rig = Rig::new(level, false);
+            rig.host.extra_read_only_dirs = vec![dir.path().to_path_buf()];
+            let config = RunnerConfig::new(SandboxConfig::new(rig.base.clone()))
+                .with_isolation(level)
+                .with_host_dirs(rig.host.clone());
+            let runner = TaskRunner::new(
+                uuid::Uuid::new_v4(),
+                WorkerCapabilities::new("feat3", 4, 8192, false, false, None),
+                config,
+            );
+            let task = Task::new(
+                TaskSpec::Command {
+                    program: "/bin/sh".into(),
+                    args: vec!["-c".into(), script.into()],
+                    env: HashMap::from([
+                        ("T_PEM".to_string(), pem.to_string_lossy().into_owned()),
+                        ("T_REAL_HOME".to_string(), real_home.clone()),
+                    ]),
+                    working_dir: None,
+                    stdin: None,
+                },
+                TaskRequirements::generic(1, 60),
+            );
+            let result = runner.execute_task(&task, None, None).await;
+            assert!(
+                has(&result, "TRUST_OK") && has(&result, "KEYCHAINS_DENIED"),
+                "{level}: {:?} {}",
+                lines(&result),
+                result.stderr_str()
+            );
+        }
+    }
+
     #[tokio::test]
     async fn test_self_check_accepts_both_levels_on_macos() {
         let base = tempfile::tempdir().unwrap();

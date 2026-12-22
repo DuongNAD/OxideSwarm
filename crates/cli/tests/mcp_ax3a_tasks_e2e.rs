@@ -298,7 +298,7 @@ fn test_ax3a_initialize_negotiation_annotations_and_argument_validation() {
         })
     );
 
-    // tools/list preserves all 13 #684 tools + annotations (no task_logs / live_output in AX-3a).
+    // tools/list preserves all 13 #684 tools plus AX-3b's `task_logs` (14 tools total) with annotations.
     mcp26.send(&json!({
         "jsonrpc": "2.0",
         "id": 2,
@@ -308,10 +308,17 @@ fn test_ax3a_initialize_negotiation_annotations_and_argument_validation() {
     let tools = tools_resp["result"]["tools"]
         .as_array()
         .expect("tools array");
-    assert_eq!(tools.len(), 13, "AX-3a must keep exactly 13 tools");
+    assert_eq!(
+        tools.len(),
+        14,
+        "AX-3a + AX-3b must expose exactly 14 tools (including task_logs)"
+    );
+    let mut saw_task_logs = false;
     for t in tools {
         let name = t["name"].as_str().expect("tool name");
-        assert_ne!(name, "task_logs", "task_logs belongs to AX-3b, not AX-3a");
+        if name == "task_logs" {
+            saw_task_logs = true;
+        }
         let ann = t.get("annotations").expect("tool annotations preserved");
         assert!(ann["title"].is_string());
         assert!(ann["readOnlyHint"].is_boolean());
@@ -319,6 +326,7 @@ fn test_ax3a_initialize_negotiation_annotations_and_argument_validation() {
         assert!(ann["idempotentHint"].is_boolean());
         assert!(ann["openWorldHint"].is_boolean());
     }
+    assert!(saw_task_logs, "AX-3b must expose task_logs in tools/list");
     let submit_tool = tools.iter().find(|t| t["name"] == "submit").unwrap();
     assert_eq!(
         submit_tool["inputSchema"]["properties"]["wait_ms"]["minimum"],
@@ -331,8 +339,8 @@ fn test_ax3a_initialize_negotiation_annotations_and_argument_validation() {
     assert!(
         submit_tool["inputSchema"]["properties"]
             .get("live_output")
-            .is_none(),
-        "live_output belongs to AX-3b, not AX-3a"
+            .is_some(),
+        "AX-3b must expose submit.live_output"
     );
     let tr_tool = tools.iter().find(|t| t["name"] == "task_result").unwrap();
     assert_eq!(
@@ -726,8 +734,8 @@ async fn test_ax3a_q55_bounded_wait_ms_slice_poll_and_cancel_fallback() {
     assert_eq!(slice_body["timed_out"], true, "{slice_body}");
     assert_eq!(slice_body["status"], "running", "{slice_body}");
     assert!(
-        slice_body.get("tail").is_none(),
-        "AX-3a Q55 slice must not include live tail: {slice_body}"
+        slice_body["tail"].is_string(),
+        "AX-3b running slice must carry a UTF-8 tail string: {slice_body}"
     );
     let tid_1 = slice_body["task_id"].as_str().expect("tid_1").to_string();
 
@@ -755,7 +763,10 @@ async fn test_ax3a_q55_bounded_wait_ms_slice_poll_and_cancel_fallback() {
     .expect("poll json");
     assert_eq!(poll_body["timed_out"], true, "{poll_body}");
     assert_eq!(poll_body["status"], "running", "{poll_body}");
-    assert!(poll_body.get("tail").is_none());
+    assert!(
+        poll_body["tail"].is_string(),
+        "AX-3b running task_result poll must carry a UTF-8 tail string: {poll_body}"
+    );
 
     // 3. Release task 1 and complete via task_result wait_ms.
     std::fs::write(&release_1, b"go").expect("release task 1");

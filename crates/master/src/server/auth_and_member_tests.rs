@@ -1546,3 +1546,403 @@ async fn test_multi_client_fair_share_prevents_head_of_line_starvation() {
 
     let _ = master.shutdown();
 }
+
+#[tokio::test]
+async fn test_ax3_live_output_streaming_spoof_rejection_oversized_disconnect_and_eviction() {
+    use rusty_grid_core::protocol::{OutputStream, MAX_LIVE_OUTPUT_CHUNK_BYTES};
+    use rusty_grid_core::task::{Bytes, TaskRequirements, TaskSpec};
+
+    let mut cfg = ServerConfig::new("127.0.0.1:0".parse().unwrap());
+    cfg.max_terminal_tasks = 1;
+    let master = MasterServer::spawn(cfg).await.unwrap();
+    let addr = master.server_addr();
+
+    // Register two protocol-11 workers with LIVE_OUTPUT.
+    let mut worker_a = MessageTransport::new(TcpStream::connect(addr).await.unwrap());
+    let worker_a_id = Uuid::new_v4();
+    worker_a
+        .send_msg(&WorkerMessage::Register {
+            worker_id: worker_a_id,
+            capabilities: WorkerCapabilities::new("live-a", 1, 4096, false, false, None),
+            protocol_version: PROTOCOL_VERSION_CURRENT,
+            features: ProtocolCapabilities::all_supported(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        worker_a.recv_msg::<MasterMessage>().await.unwrap(),
+        Some(MasterMessage::RegisterAck { accepted: true, .. })
+    ));
+
+    let mut worker_b = MessageTransport::new(TcpStream::connect(addr).await.unwrap());
+    let worker_b_id = Uuid::new_v4();
+    worker_b
+        .send_msg(&WorkerMessage::Register {
+            worker_id: worker_b_id,
+            capabilities: WorkerCapabilities::new("live-b", 1, 4096, false, false, None),
+            protocol_version: PROTOCOL_VERSION_CURRENT,
+            features: ProtocolCapabilities::all_supported(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        worker_b.recv_msg::<MasterMessage>().await.unwrap(),
+        Some(MasterMessage::RegisterAck { accepted: true, .. })
+    ));
+
+    // Submit task 1 with live-output opt-in.
+    let mut submitter = MessageTransport::new(TcpStream::connect(addr).await.unwrap());
+    let task1 = Task::new(
+        TaskSpec::command("echo", vec!["hello".into()]),
+        TaskRequirements::generic(1, 60),
+    )
+    .with_live_output();
+    let task1_id = task1.id;
+    submitter
+        .send_msg(&ClientMessage::SubmitTask {
+            task: task1,
+            wait: false,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        submitter.recv_msg::<ClientResponse>().await.unwrap(),
+        Some(ClientResponse::TaskSubmitted { task_id }) if task_id == task1_id
+    ));
+
+    // Figure out which worker received task 1.
+    let (owner_is_a, assigned_id) = tokio::select! {
+        res = worker_a.recv_msg::<MasterMessage>() => match res.unwrap() {
+            Some(MasterMessage::AssignTask { task }) => (true, task.id),
+            other => panic!("expected AssignTask on worker A, got {other:?}"),
+        },
+        res = worker_b.recv_msg::<MasterMessage>() => match res.unwrap() {
+            Some(MasterMessage::AssignTask { task }) => (false, task.id),
+            other => panic!("expected AssignTask on worker B, got {other:?}"),
+        },
+    };
+    assert_eq!(assigned_id, task1_id);
+    let (owner, owner_id, impostor, impostor_id) = if owner_is_a {
+        (&mut worker_a, worker_a_id, &mut worker_b, worker_b_id)
+    } else {
+        (&mut worker_b, worker_b_id, &mut worker_a, worker_a_id)
+    };
+
+    // Open a dedicated SubscribeTaskOutput stream on task 1.
+    let mut subscriber = MessageTransport::new(TcpStream::connect(addr).await.unwrap());
+    subscriber
+        .send_msg(&ClientMessage::SubscribeTaskOutput {
+            task_id: task1_id,
+            after_seq: None,
+            follow: true,
+        })
+        .await
+        .unwrap();
+    // Yield briefly so the server registers the subscription before chunks arrive.
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    // Impostor sends spoofed chunks (both claiming owner_id and its own worker_id) -> dropped!
+    impostor
+        .send_msg(&WorkerMessage::TaskOutputChunk {
+            worker_id: owner_id,
+            task_id: task1_id,
+            stream: OutputStream::Stdout,
+            seq: 1,
+            bytes: Bytes::from_static(b"spoof-claimed-owner\n"),
+        })
+        .await
+        .unwrap();
+    impostor
+        .send_msg(&WorkerMessage::TaskOutputChunk {
+            worker_id: impostor_id,
+            task_id: task1_id,
+            stream: OutputStream::Stdout,
+            seq: 2,
+            bytes: Bytes::from_static(b"spoof-unowned-task\n"),
+        })
+        .await
+        .unwrap();
+
+    // Legitimate owner sends live chunk before TaskResult.
+    owner
+        .send_msg(&WorkerMessage::TaskOutputChunk {
+            worker_id: owner_id,
+            task_id: task1_id,
+            stream: OutputStream::Stdout,
+            seq: 1,
+            bytes: Bytes::from_static(b"real-live-line\n"),
+        })
+        .await
+        .unwrap();
+
+    let first_frame = tokio::time::timeout(
+        Duration::from_secs(2),
+        subscriber.recv_msg::<ClientResponse>(),
+    )
+    .await
+    .expect("subscriber should receive live chunk before TaskResult")
+    .unwrap();
+    match first_frame {
+        Some(ClientResponse::TaskOutputChunk {
+            task_id,
+            stream,
+            seq,
+            attempt,
+            bytes,
+            ..
+        }) => {
+            assert_eq!(task_id, task1_id);
+            assert_eq!(stream, OutputStream::Stdout);
+            assert_eq!(seq, 1);
+            assert_eq!(attempt, 1);
+            assert_eq!(bytes.as_bytes(), b"real-live-line\n");
+        }
+        other => panic!("expected live TaskOutputChunk, got {other:?}"),
+    }
+
+    // Complete task 1 -> subscriber receives TaskOutputEnd and closes cleanly.
+    owner
+        .send_msg(&WorkerMessage::TaskResult {
+            worker_id: owner_id,
+            task_id: task1_id,
+            exit_code: 0,
+            stdout: Bytes::from_static(b"real-live-line\n"),
+            stderr: Bytes::new(),
+            execution_time_ms: 5,
+            is_gpu_executed: false,
+            device_name: None,
+            error: None,
+            asset_bytes: None,
+            artifacts: vec![],
+            outputs: vec![],
+        })
+        .await
+        .unwrap();
+
+    let end_frame = tokio::time::timeout(
+        Duration::from_secs(2),
+        subscriber.recv_msg::<ClientResponse>(),
+    )
+    .await
+    .expect("subscriber should receive TaskOutputEnd")
+    .unwrap();
+    assert!(matches!(
+        end_frame,
+        Some(ClientResponse::TaskOutputEnd {
+            task_id,
+            terminal_status: Some(TaskStatus::Completed),
+            ..
+        }) if task_id == task1_id
+    ));
+    assert_eq!(master.output_broker().stats().buffered_tasks, 1);
+
+    // Impostor sending oversized TaskOutputChunk (> 16 KiB) must be disconnected.
+    impostor
+        .send_msg(&WorkerMessage::TaskOutputChunk {
+            worker_id: impostor_id,
+            task_id: task1_id,
+            stream: OutputStream::Stdout,
+            seq: 3,
+            bytes: Bytes::from(vec![b'A'; MAX_LIVE_OUTPUT_CHUNK_BYTES + 1]),
+        })
+        .await
+        .unwrap();
+    let disc = tokio::time::timeout(Duration::from_secs(2), impostor.recv_msg::<MasterMessage>())
+        .await
+        .expect("oversized TaskOutputChunk must disconnect offending worker");
+    assert!(
+        matches!(disc, Ok(None) | Err(_)),
+        "expected offending worker session to close, got {disc:?}"
+    );
+
+    // Submit and complete task 2 (without live output): max_terminal_tasks=1 evicts task 1
+    // from TaskQueue, which must also evict task 1's live buffer from TaskOutputBroker.
+    let task2 = Task::new(
+        TaskSpec::command("echo", vec!["two".into()]),
+        TaskRequirements::generic(1, 60),
+    );
+    let task2_id = task2.id;
+    submitter
+        .send_msg(&ClientMessage::SubmitTask {
+            task: task2,
+            wait: false,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        submitter.recv_msg::<ClientResponse>().await.unwrap(),
+        Some(ClientResponse::TaskSubmitted { task_id }) if task_id == task2_id
+    ));
+    match tokio::time::timeout(Duration::from_secs(2), owner.recv_msg::<MasterMessage>())
+        .await
+        .expect("owner worker must receive task 2")
+        .unwrap()
+    {
+        Some(MasterMessage::AssignTask { task }) => assert_eq!(task.id, task2_id),
+        other => panic!("expected AssignTask for task 2, got {other:?}"),
+    }
+    owner
+        .send_msg(&WorkerMessage::TaskResult {
+            worker_id: owner_id,
+            task_id: task2_id,
+            exit_code: 0,
+            stdout: Bytes::from_static(b"two\n"),
+            stderr: Bytes::new(),
+            execution_time_ms: 5,
+            is_gpu_executed: false,
+            device_name: None,
+            error: None,
+            asset_bytes: None,
+            artifacts: vec![],
+            outputs: vec![],
+        })
+        .await
+        .unwrap();
+
+    // Poll briefly for terminal eviction to propagate.
+    for _ in 0..50 {
+        if master.output_broker().stats().buffered_tasks == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        master.output_broker().stats().buffered_tasks,
+        0,
+        "TaskQueue terminal eviction must remove task 1's buffer from TaskOutputBroker"
+    );
+
+    let _ = master.shutdown();
+}
+
+#[tokio::test]
+async fn test_ax3_subscribe_task_output_v3_rbac_and_revocation() {
+    use super::handshakes::check_v3_client_message_role;
+    use super::members::{MemberEntry, MemberRole};
+    use rusty_grid_core::noise_auth::{v3_client_handshake, HandshakePurpose};
+    use rusty_grid_core::task::{TaskRequirements, TaskSpec};
+
+    let master_kp = NodeKeypair::generate().unwrap();
+    let worker_kp = NodeKeypair::generate().unwrap();
+    let client_kp = NodeKeypair::generate().unwrap();
+    let admin_kp = NodeKeypair::generate().unwrap();
+
+    let members = Arc::new(MemberStore::from_entries(vec![
+        MemberEntry::new(
+            "worker-only",
+            *worker_kp.public_key(),
+            vec![MemberRole::Worker],
+        ),
+        MemberEntry::new(
+            "client-only",
+            *client_kp.public_key(),
+            vec![MemberRole::Client],
+        ),
+        MemberEntry::new("admin", *admin_kp.public_key(), vec![MemberRole::Admin]),
+    ]));
+
+    let auth_ctx = MasterAuthContext {
+        auth_mode: AuthMode::Members,
+        master_noise_key: Some(master_kp.clone()),
+        members: Arc::clone(&members),
+        ..Default::default()
+    };
+
+    // 1. Role check: client role allowed, worker-only role refused.
+    let sub_msg = ClientMessage::SubscribeTaskOutput {
+        task_id: TaskId::new(),
+        after_seq: None,
+        follow: true,
+    };
+    assert!(check_v3_client_message_role(&auth_ctx, client_kp.public_key(), &sub_msg).is_ok());
+    assert!(check_v3_client_message_role(&auth_ctx, worker_kp.public_key(), &sub_msg).is_err());
+
+    // 2. Live SubscribeTaskOutput stream terminates immediately when the v3 member is revoked.
+    let mut cfg = ServerConfig::new("127.0.0.1:0".parse().unwrap());
+    cfg.auth_mode = AuthMode::Members;
+    cfg.master_noise_key = Some(master_kp.clone());
+    cfg.members = Arc::clone(&members);
+    cfg.members_explicit = true;
+    let master = MasterServer::spawn(cfg).await.unwrap();
+    let addr = master.server_addr();
+
+    let connect_v3 = |kp: NodeKeypair| {
+        let mpub = *master_kp.public_key();
+        async move {
+            let mut t = MessageTransport::new(TcpStream::connect(addr).await.unwrap());
+            let sk = v3_client_handshake(&mut t, &kp, &mpub, HandshakePurpose::Member)
+                .await
+                .unwrap();
+            t.enable_encryption(&sk, EndpointRole::Client);
+            t
+        }
+    };
+
+    // Submit a queued task so SubscribeTaskOutput stays open waiting for output.
+    let mut submit_conn = connect_v3(client_kp.clone()).await;
+    let task = Task::new(
+        TaskSpec::command("echo", vec!["hi".into()]),
+        TaskRequirements::generic(1, 60),
+    )
+    .with_live_output();
+    let task_id = task.id;
+    submit_conn
+        .send_msg(&ClientMessage::SubmitTask { task, wait: false })
+        .await
+        .unwrap();
+    assert!(matches!(
+        submit_conn.recv_msg::<ClientResponse>().await.unwrap(),
+        Some(ClientResponse::TaskSubmitted { .. })
+    ));
+
+    let mut sub_conn = connect_v3(client_kp.clone()).await;
+    sub_conn
+        .send_msg(&ClientMessage::SubscribeTaskOutput {
+            task_id,
+            after_seq: None,
+            follow: true,
+        })
+        .await
+        .unwrap();
+
+    for _ in 0..50 {
+        if master.output_broker().stats().active_subscribers == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(master.output_broker().stats().active_subscribers, 1);
+
+    // Admin revokes `client-only`: active SubscribeTaskOutput stream must close and drop its slot.
+    let mut admin_conn = connect_v3(admin_kp.clone()).await;
+    admin_conn
+        .send_msg(&ClientMessage::RevokeMember {
+            target: "client-only".to_string(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        admin_conn.recv_msg::<ClientResponse>().await.unwrap(),
+        Some(ClientResponse::MemberRevoked { .. })
+    ));
+
+    let closed = tokio::time::timeout(
+        Duration::from_secs(2),
+        sub_conn.recv_msg::<ClientResponse>(),
+    )
+    .await
+    .expect("revoked v3 SubscribeTaskOutput stream must close immediately");
+    assert!(
+        matches!(closed, Ok(None) | Err(_)),
+        "expected revoked stream EOF/error, got {closed:?}"
+    );
+    for _ in 0..50 {
+        if master.output_broker().stats().active_subscribers == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(master.output_broker().stats().active_subscribers, 0);
+
+    let _ = master.shutdown();
+}

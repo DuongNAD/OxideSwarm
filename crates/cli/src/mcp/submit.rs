@@ -811,6 +811,7 @@ pub(super) async fn format_completed_task_result_with_start(
         "task_id": result.task_id.to_string(),
         "status": status_str,
         "exit_code": result.exit_code,
+        "cached": result.cached,
         "stdout": stdout_str,
         "stderr": stderr_str,
         "truncated": truncated,
@@ -855,6 +856,13 @@ pub(super) async fn tool_submit(
         .unwrap_or("command")
         .to_lowercase();
     let verify = VerifyArgs::parse(args);
+    let cache = args.get("cache").and_then(Value::as_bool).unwrap_or(false);
+    if cache && verify.replicas.is_some() {
+        return ToolCallResult::error(
+            "Property 'cache' cannot be combined with 'verify': verification runs replicas directly on workers"
+                .to_string(),
+        );
+    }
     let explicit_wait_ms = match args.get("wait_ms").and_then(Value::as_u64) {
         Some(ms) => match super::tasks::validate_wait_ms(ms) {
             Ok(valid) => Some(valid),
@@ -866,6 +874,10 @@ pub(super) async fn tool_submit(
     let wait = verify.replicas.is_some()
         || explicit_wait_ms.is_some()
         || args.get("wait").and_then(Value::as_bool).unwrap_or(false);
+    let live_output = args
+        .get("live_output")
+        .and_then(Value::as_bool)
+        .unwrap_or(wait);
     let submit_output_dir = args
         .get("output_dir")
         .and_then(Value::as_str)
@@ -1288,6 +1300,12 @@ pub(super) async fn tool_submit(
     if !output_globs.is_empty() {
         task = task.with_output_globs(output_globs);
     }
+    if cache {
+        task = task.with_action_cache();
+        if let Err(e) = task.validate() {
+            return ToolCallResult::error(format!("Invalid cached submission: {e}"));
+        }
+    }
 
     let submit_started = std::time::Instant::now();
     if let Some(matrix_val) = args.get("matrix").filter(|v| !v.is_null()) {
@@ -1318,6 +1336,9 @@ pub(super) async fn tool_submit(
         .await;
     }
 
+    if live_output {
+        task = task.with_live_output();
+    }
     let task_id = task.id;
     let verify_template = verify.replicas.map(|_| task.clone());
     *ctx.submitted_task_id.lock().await = Some(task_id);
@@ -1575,11 +1596,13 @@ pub(super) async fn tool_submit(
                     }
                     _ => ("Unknown".to_string(), "unknown".to_string()),
                 };
+                let tail = Box::pin(super::logs::fetch_live_tail_for_task(state, task_id)).await;
                 let mut body = json!({
                     "task_id": task_id.to_string(),
                     "status": status_str,
                     "state": state_name,
                     "timed_out": true,
+                    "tail": tail,
                 });
                 if let Some(w) = warning {
                     body["warning"] = Value::String(w);

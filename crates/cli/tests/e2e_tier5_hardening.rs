@@ -1080,7 +1080,7 @@ fn tier5_e2e_wire_register_spoof_rejected_end_to_end() {
             "vram_mb": null,
             "has_cuda": false
         },
-        "protocol_version": 10,
+        "protocol_version": rusty_grid_core::protocol::PROTOCOL_VERSION_CURRENT,
         "features": 0
     });
     let payload = serde_json::to_vec(&reg).unwrap();

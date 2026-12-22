@@ -1,0 +1,174 @@
+{
+  "torch": "2.12.0",
+  "numpy": "2.4.6",
+  "seed": 42,
+  "transport": "local anonymous pipes",
+  "device": "cpu",
+  "threads_per_process": 1,
+  "parameters": 139031,
+  "hidden_width": 64,
+  "layers_per_stage": 2,
+  "prompts": 13,
+  "prompt_tokens": 4,
+  "repeats": 5,
+  "tokens_per_answer_including_eos": 10,
+  "example": "Anima đã hoàn thành 7 trên 12 lượt .",
+  "results": {
+    "local_full_prefix": {
+      "checked_tokens": 650,
+      "bytes_per_answer": 0,
+      "exchanges_per_answer": 0,
+      "injected_wait_ms_per_exchange": 0,
+      "answer_us": {
+        "median": 1810.5,
+        "p95": 1867.38
+      },
+      "first_token_us": {
+        "median": 163.79,
+        "p95": 174.17
+      },
+      "decode_us": {
+        "median": 182.88,
+        "p95": 197.21
+      }
+    },
+    "local_cached": {
+      "checked_tokens": 650,
+      "bytes_per_answer": 0,
+      "exchanges_per_answer": 0,
+      "injected_wait_ms_per_exchange": 0,
+      "answer_us": {
+        "median": 1521.25,
+        "p95": 1604.17
+      },
+      "first_token_us": {
+        "median": 167.29,
+        "p95": 178.04
+      },
+      "decode_us": {
+        "median": 147.62,
+        "p95": 165.33
+      }
+    },
+    "split_full_prefix_fp32": {
+      "checked_tokens": 650,
+      "bytes_per_answer": 21920,
+      "exchanges_per_answer": 10,
+      "injected_wait_ms_per_exchange": 0,
+      "answer_us": {
+        "median": 2076.79,
+        "p95": 2203.33
+      },
+      "first_token_us": {
+        "median": 194.5,
+        "p95": 225.21
+      },
+      "decode_us": {
+        "median": 208.96,
+        "p95": 228.62
+      }
+    },
+    "split_cached_fp32": {
+      "checked_tokens": 650,
+      "bytes_per_answer": 3488,
+      "exchanges_per_answer": 10,
+      "injected_wait_ms_per_exchange": 0,
+      "answer_us": {
+        "median": 1814.54,
+        "p95": 1910.58
+      },
+      "first_token_us": {
+        "median": 199.29,
+        "p95": 214.17
+      },
+      "decode_us": {
+        "median": 177.75,
+        "p95": 195.58
+      }
+    },
+    "split_cached_fp16": {
+      "checked_tokens": 650,
+      "bytes_per_answer": 1824,
+      "exchanges_per_answer": 10,
+      "injected_wait_ms_per_exchange": 0,
+      "answer_us": {
+        "median": 1819.92,
+        "p95": 1967.33
+      },
+      "first_token_us": {
+        "median": 199.79,
+        "p95": 230.04
+      },
+      "decode_us": {
+        "median": 178.0,
+        "p95": 193.29
+      }
+    },
+    "split_cached_fp16_wait_2ms": {
+      "checked_tokens": 650,
+      "bytes_per_answer": 1824,
+      "exchanges_per_answer": 10,
+      "injected_wait_ms_per_exchange": 2,
+      "answer_us": {
+        "median": 32195.08,
+        "p95": 35034.33
+      },
+      "first_token_us": {
+        "median": 3134.83,
+        "p95": 3968.25
+      },
+      "decode_us": {
+        "median": 3081.08,
+        "p95": 3849.54
+      }
+    },
+    "split_cached_fp16_wait_10ms": {
+      "checked_tokens": 650,
+      "bytes_per_answer": 1824,
+      "exchanges_per_answer": 10,
+      "injected_wait_ms_per_exchange": 10,
+      "answer_us": {
+        "median": 134118.92,
+        "p95": 141251.92
+      },
+      "first_token_us": {
+        "median": 13490.96,
+        "p95": 14886.38
+      },
+      "decode_us": {
+        "median": 13532.0,
+        "p95": 14741.92
+      }
+    },
+    "whole_cached": {
+      "checked_tokens": 650,
+      "bytes_per_answer": 56,
+      "exchanges_per_answer": 1,
+      "injected_wait_ms_per_exchange": 0,
+      "answer_us": {
+        "median": 1472.75,
+        "p95": 1518.21
+      }
+    },
+    "whole_cached_wait_2ms": {
+      "checked_tokens": 650,
+      "bytes_per_answer": 56,
+      "exchanges_per_answer": 1,
+      "injected_wait_ms_per_exchange": 2,
+      "answer_us": {
+        "median": 4654.17,
+        "p95": 5011.83
+      }
+    },
+    "whole_cached_wait_10ms": {
+      "checked_tokens": 650,
+      "bytes_per_answer": 56,
+      "exchanges_per_answer": 1,
+      "injected_wait_ms_per_exchange": 10,
+      "answer_us": {
+        "median": 15369.54,
+        "p95": 15825.62
+      }
+    }
+  }
+}

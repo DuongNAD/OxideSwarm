@@ -101,6 +101,8 @@ pub struct MasterFileConfig {
     pub max_retained_mb: Option<u64>,
     /// Megabytes of active (non-terminal) task payloads the master queue holds at once (default 256).
     pub max_active_mb: Option<u64>,
+    /// Megabytes of in-memory live task output the master buffers globally (default 32; 0 disables live buffering; `master --max-live-output-mb`).
+    pub max_live_output_mb: Option<u64>,
     /// Tasks of one `mapreduce` job in flight at once.
     pub mapreduce_parallelism: Option<usize>,
     /// Open connections the grid port accepts at once.
@@ -111,6 +113,8 @@ pub struct MasterFileConfig {
     pub blob_dir: Option<String>,
     /// Megabytes the blob store may hold (`master --blob-store-mb`).
     pub blob_store_mb: Option<u64>,
+    /// Megabytes the master action cache may retain (`master --action-cache-mb`, default 512, 0 disables).
+    pub action_cache_mb: Option<u64>,
     /// Directory of the durable task queue state (`master --state-dir`).
     pub state_dir: Option<String>,
     /// Seconds the master holds a disconnected session-resume worker's tasks (`master --session-resume-hold-secs`).

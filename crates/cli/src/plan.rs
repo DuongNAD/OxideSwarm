@@ -1463,11 +1463,7 @@ fn bound_lease(mut lease: LeaseRecord) -> LeaseRecord {
     lease
 }
 
-/// Reads every lease ref under `prefix` (the local `refs/oxideswarm/lease/` or a remote tracking
-/// namespace) as `(oid, record)` keyed by task id. Ref names that are not valid task ids, bodies
-/// over [`MAX_LEASE_BODY_BYTES`] and entries beyond [`MAX_PLAN_TASKS`] are skipped. `bound` also
-/// truncates the free-text fields for the snapshot; a claim keeps the full `owned_paths` so the
-/// overlap check never sees a cut list. `None` when `git for-each-ref` fails.
+/// Parses the raw `git for-each-ref` stream of [`read_lease_entries`]; the limits are the same.
 pub(crate) fn parse_lease_entries_from_raw(
     raw: &str,
     prefix: &str,
@@ -1507,6 +1503,11 @@ pub(crate) fn parse_lease_entries_from_raw(
     leases
 }
 
+/// Reads every lease ref under `prefix` (the local `refs/oxideswarm/lease/` or a remote tracking
+/// namespace) as `(oid, record)` keyed by task id. Ref names that are not valid task ids, bodies
+/// over [`MAX_LEASE_BODY_BYTES`] and entries beyond [`MAX_PLAN_TASKS`] are skipped. `bound` also
+/// truncates the free-text fields for the snapshot; a claim keeps the full `owned_paths` so the
+/// overlap check never sees a cut list. `None` when `git for-each-ref` fails.
 pub(crate) fn read_lease_entries(
     repo_dir: &Path,
     prefix: &str,

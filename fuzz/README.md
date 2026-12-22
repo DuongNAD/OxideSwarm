@@ -11,8 +11,9 @@ The targets call public functions, with two private-reader exceptions: `rusty_gr
 Cargo feature `fuzzing`, off by default, that compiles `store::fuzzing` (the journal and snapshot
 readers on bytes in memory, and the encoders the store writes with) and `cold_results::fuzzing`
 (the cold-result spill frame reader); and `rusty_grid_worker` has a `fuzzing` feature, off by
-default, that compiles `control::fuzzing` (the local control IPC JSON request parser). Only the
-fuzz crate turns these features on; a normal build does not compile them. `rusty_grid_core` and
+default, that compiles `control::fuzzing` (the local control IPC JSON request parser) and
+`runner::checkpoint_fuzzing` (the `OXCP1` checkpoint reader). Only the fuzz crate turns these
+features on; a normal build does not compile them. `rusty_grid_core` and
 `rusty_grid_cli` have no `fuzzing` feature. The two functions of the MCP reader,
 `parse_request_line` and `parse_tool_call` in `rusty_grid_cli::mcp`, are `#[doc(hidden)] pub`:
 `run_stdio_server` calls them, and they were cut out of it for `mcp_request_line`.
@@ -36,7 +37,7 @@ fuzz crate turns these features on; a normal build does not compile them. `rusty
 | `junit_xml` | raw bytes / UTF-8 XML plus a mode byte selecting shard statuses | `rusty_grid_cli::shard::junit::{decode_entities, parse_xml, merge_shard_junit_inputs}` across multi-shard completed/failed/timed-out/cancelled/error inputs, verifying that every merged XML document remains parseable by `parse_xml` |
 | `plan_toml_lease` | UTF-8 text | `rusty_grid_cli::plan::parse_plan` (`.oxideswarm/plan.toml`) and `rusty_grid_cli::plan::fuzzing::fuzz_lease_inputs` (`git for-each-ref` RS/US record streams, direct `LeaseRecord` TOML bodies, `bound_lease`, `sanitize_inline`, and `validate_task_id`) |
 | `worker_control_ipc` | raw line bytes | `rusty_grid_worker::control::fuzzing::{fuzz_control_parsers, fuzz_control_stream}` (behind `rusty_grid_worker`'s opt-in `fuzzing` feature): `ControlRequest`/`ControlResponse` JSON round-trips, `ControlHandle::handle_request` in memory, `parse_pause_until`, and `process_control_stream` over an in-memory `tokio::io::duplex` stream |
-| `cold_results_spill` | one mode byte, then raw `OXCR` spill bytes (even) or raw bincode payload wrapped with a valid `OXCR` header and BLAKE3 digest (odd) | `rusty_grid_master::cold_results::fuzzing::{decode_raw, decode_with_valid_header}` exercising magic/version/length/BLAKE3 validation and `bincode::deserialize::<TaskResult>` in memory |
+| `cold_results_spill` | one mode byte, then raw `OXCR` spill bytes (even) or raw bincode payload wrapped with a valid `OXCR` header and BLAKE3 digest (odd) | `rusty_grid_master::cold_results::fuzzing::{decode_raw, decode_with_valid_header}` exercising magic/version/length/BLAKE3 validation and `TaskResult::from_bincode_bytes` in memory |
 
 The in-memory stream, the paused-clock runtime, the chunk splitter and the fixed test secret, keys
 and passphrase are in `src/lib.rs`. None of them is a real secret.

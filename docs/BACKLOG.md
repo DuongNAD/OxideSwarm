@@ -263,6 +263,7 @@ Recounted on 2026-12-13 from the rows after E2/E3 bookkeeping sync (marked `TEST
 Recounted on 2026-12-13 from the rows after WB14/WB18/WB24 (`MA16`) sync (backfilled 23 verified merged PR links; marked `TEST-104` #513, `TEST-119` #695, `BUG-57` #686, and `BUG-58` #689 Implemented; `AX-3` Partial with #440 design 0109, `AX-3a` #691 merged, and `AX-3b` #516 draft; linked `CACHE-1` #412 draft, `BUG-55` #694, `BUG-60` #696, `BUG-61` #697, `TEST-118` #690, `LV-18` `MA4` 6 fuzz targets #693, and `UPD-1` `Q111` offline signing #651 draft; added `TEST-120` to `TEST-125` and `BUG-59` to `BUG-72` Planned In): 376 items, 259 Implemented, 27 Partial and 90 Planned; 35 open items are In and 82 are Out.
 Recounted on 2026-12-14 from the rows after WB29/WB31/WB34/MC3 Docs Batch 3 sync onto `0.4.10` (`#716 @ b7ecdc02`, marked `BUG-55` #694, `BUG-56` #685, `BUG-60` #696, `BUG-61` #697, `BUG-66` #703, `BUG-67` #702, `BUG-68` #701, `BUG-71` #698, `BUG-72` #700, `TEST-123` #711, `TEST-124` #714, `TEST-125` #708, `TEST-126` #712, `TEST-127` #710, `TEST-128` #713, `TEST-129` #715 Implemented; updated `UPD-1` for `#651` merged in `0.4.10`; added `TEST-126`–`TEST-132` and `BUG-73`–`BUG-124`): 435 items, 275 Implemented, 27 Partial and 133 Planned; 78 open items are In and 82 are Out.
 Recounted on 2026-12-14 from the rows after WD4/WD5/WD7/MC10/V-D3/V-D4/V-D8/V-M5 Docs Batch 4 sync on `master @ 2d26edc9` (marked `TEST-118` #690, `TEST-121` #705, `BUG-122` #717, `BUG-135` #722, and `BUG-136` #719 Implemented; noted `#725` `RUSTSEC-2026-0675`; updated `LV-18` for merged `#693` `MA4`; linked open `#720`/`#721`/`#723`/`#726`/`#727`; added neutral `BUG-125`–`BUG-171` and `TEST-133` rows): 483 items, 280 Implemented, 27 Partial and 176 Planned; 121 open items are In and 82 are Out.
+Recounted on 2026-12-22 from the rows with `CACHE-1`, `ECO-2` and `AX-3` marked Implemented (pull requests 412, 691 and 516, released in `v0.5.0`, `DOC-12`): 483 items, 283 Implemented, 26 Partial and 174 Planned; 118 open items are In and 82 are Out.
 "Pull requests" lists them by number, "(open)" marks one
 that is not merged yet, and "(design)" marks a design record that builds nothing.
 "Line" places an open item against the stop line of
@@ -467,7 +468,7 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | FEAT-10 | Compile crates with cargo | P3 | M | INT-4 |  | Implemented |  | 165 |
 | FEAT-11 | Remove dead code and split large modules | P3 | L | TEST-6 |  | Implemented |  | 118 (design), 125, 126, 127, 131 |
 | MAINT-1 | Split the six largest source files and cap file size in CI | P2 | L | FEAT-11 |  | Implemented |  | 211, 212, 230, 231, 242, 249, 250, 253, 259 |
-| CACHE-1 | Reuse the result of an identical task | P2 | L | FEAT-1 |  | Planned | In | 412 (open, draft) |
+| CACHE-1 | Reuse the result of an identical task | P2 | L | FEAT-1 |  | Implemented |  | 412 |
 | REAPI-1 | Serve the blob store as a Remote Execution API cache | P3 | L | CACHE-1 | Yes | Planned | Out |  |
 | REL-4 | Release workflow and install path | P2 | M | TEST-6 | D4 | Implemented |  | 155 |
 | REL-5 | Contributor and security files | P3 | S | REL-1 |  | Implemented |  | 75 |
@@ -494,7 +495,7 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | SCALE-5 | Autoscaling providers | P3 | L | SCALE-1, JOIN-1 |  | Planned | Out |  |
 | SCALE-6 | Multi-site federation | P3 | L | SCALE-2, SCALE-3, SCALE-4 |  | Planned | Out |  |
 | ECO-1 | Remote Execution API compatibility | P3 | L | REAPI-1, ECO-2 |  | Planned | Out |  |
-| ECO-2 | Action cache (is CACHE-1) | P2 | L | FEAT-1 |  | Planned | In |  |
+| ECO-2 | Action cache (is CACHE-1) | P2 | L | FEAT-1 |  | Implemented |  | 412 |
 | ECO-3 | Multi-tenancy and quotas | P2 | L | SCALE-1 |  | Planned | Out |  |
 | ECO-4 | Observability: metrics and traces | P2 | M |  |  | Implemented |  | (design 0050), 225 |
 | ECO-5 | Packaging for package managers and containers | P2 | M | REL-4 | Yes | Planned | Out |  |
@@ -547,7 +548,7 @@ APP-4, APP-5 and BENCH-3 to BENCH-7, decided on 2026-11-18). An Implemented item
 | ADOPT-4 | Guides for common jobs, each with a recorded run | P2 | M | ADOPT-1, AX-1, AX-2 |  | Partial | In | 490, 491, 493, 555, 556, 558, 561, 567, 572, 574, 588, 590, (design 0059) |
 | AX-1 | Matrix fan-out in `submit` and in MCP | P1 | M | ADOPT-1 |  | Implemented |  | 413, 422, 435, (design 0056), (design 0101), 0e13d69d, 58c41543, 36a2d647 |
 | AX-2 | Sharded runs, with a build-once mode for Rust | P2 | M | AX-1 |  | Implemented |  | 584, 590, (design 0056), (design 0103) |
-| AX-3 | Live output, `logs`, and MCP tasks; split by Q118 into AX-3a (MCP tasks and the 2026-07-28 negotiation, no wire change, may ship in `0.4.x`) and AX-3b (live output, protocol 12, `0.5.0`) | P2 | L | PROTO-4 | Q55, Q118 | Partial | In | 440 (design 0109), 691 (AX-3a), 516 (open, draft, AX-3b), (design 0056) |
+| AX-3 | Live output, `logs`, and MCP tasks; split by Q118 into AX-3a (MCP tasks and the 2026-07-28 negotiation, no wire change, may ship in `0.4.x`) and AX-3b (live output, protocol 12, `0.5.0`) | P2 | L | PROTO-4 | Q55, Q118 | Implemented |  | 440 (design 0109), 691 (AX-3a), 516 (AX-3b), (design 0056) |
 | TEAM-1 | Shared plan file `.oxideswarm/plan.toml`, `plan check` and a 30-line snapshot | P2 | M | AX-1 |  | Implemented |  | 475, (design 0111) |
 | TEAM-2 | Task claims and path leases as git refs, worktrees, `plan check-diff` | P2 | M | TEAM-1 | Q100 | Implemented |  | 480, (design 0111) |
 | TEAM-3 | Verify gate: sync a worktree, run the task's profiles, return compact failure JSON | P2 | M | TEAM-1, AX-2 |  | Implemented |  | 482, (design 0111) |
@@ -1621,6 +1622,8 @@ Each item below needs a design record before code.
   second result downloads byte-identical outputs. A change to one input file, one environment
   variable or the `os` constraint is a miss. A failed run is not stored. An entry survives a master
   restart.
+- **Status (2026-12-22):** Implemented in pull request 412, released in `v0.5.0`.
+  `crates/cli/tests/action_cache_e2e.rs` covers each line of "Done when". ECO-2 is the same work.
 
 ### REAPI-1: Serve the blob store as a Remote Execution API cache
 
@@ -2438,6 +2441,9 @@ Every "Evidence" below was read on 2026-11-17 at `master` `16b2a38`, unless it s
 - **Done when:** A client sees the first output line while the task runs. An MCP client polls a
   running task and reads an output tail. The `2024-11-05` test in `mcp_server_e2e` still passes,
   and the `release skew` job passes against the previous release.
+- **Status (2026-12-22):** Implemented in pull requests 691 (AX-3a) and 516 (AX-3b), released in
+  `v0.5.0`. `tests/ax3_live_output_e2e.rs` covers the first output line and the MCP tail of a running
+  task, `mcp_server_e2e` passes with `2024-11-05`, and `release skew` passed on pull request 516.
 
 ### TEAM-1 to TEAM-7: One project, several coding agents and machines
 

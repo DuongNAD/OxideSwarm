@@ -35,6 +35,14 @@ const MACH_SERVICES: &[&str] = &[
     // the lookup denied wgpu fails with "Parent device is lost". The service compiles
     // shaders for the calling process and cannot start arbitrary programs.
     "com.apple.MTLCompilerService",
+    // System TLS trust evaluation (FLD-8): `SecTrustEvaluate` asks the per-user trust agent
+    // to build and check the chain, so with the lookup denied a client that verifies
+    // certificates through the macOS trust store (`truststore`, which `pip` 25 and later use
+    // by default, Security.framework, `security verify-cert`) fails with `OSStatus -26276`.
+    // The agent only answers trust queries from the caller's own process and reads the
+    // system and the user's trust settings; it cannot start programs and gives no access to
+    // keychain items (`com.apple.SecurityServer`, which stays denied, is not needed).
+    "com.apple.trustd.agent",
 ];
 
 /// The Seatbelt profile text. All paths arrive as `-D` parameters (`SANDBOX_DIR`,

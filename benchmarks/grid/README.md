@@ -259,6 +259,33 @@ queues, bitset worker indexing, and durable cold-result spilling.
 | macOS `arm64` | `2738cc00` | Apple M5 (`10` cores, `32 GiB`, Darwin `27.2.0`, AC power) | `true` (`3/3`) | `7.819` (`7.677–8.358`) | `0.337` (`0.301–0.342`) | `0.361` (`0.352–0.698`) | `0.010` (`0.010–0.013`) | `8.727` (`8.525–9.031`) | [`results/2026-11-24-m15-macos-arm64.json`](results/2026-11-24-m15-macos-arm64.json) |
 | Linux `amd64` (Docker) | `2738cc00` | `rust:1.96 --platform linux/amd64` on Apple M5 (Rosetta/emulation, `10` vCPUs, `7.75 GiB`, no `gh`) | `false` (`SHA256SUMS` `3/3`) | `0.808` (`0.794–0.816`) | `0.112` (`0.105–0.112`) | `0.416` (`0.406–0.418`) | `0.098` (`0.097–0.099`) | `1.434` (`1.412–1.445`) | [`results/2026-11-24-m15-linux-amd64.json`](results/2026-11-24-m15-linux-amd64.json) |
 
+**(g) Sharded test runs on three workers (`AX-2`, `R2` and `M1`).** Record:
+[`results/2026-11-24-r2-m1-3workers-macos-windows-linux.json`](results/2026-11-24-r2-m1-3workers-macos-windows-linux.json)
+(`date_utc` `2026-11-23T23:38:38Z`). Workers: the Apple M5 Mac (10 cores, 32 GiB), a Windows `x86_64`
+PC (20 logical CPUs, about 48 GiB) and a Linux `arm64` worker in a Docker container **on the same Mac**
+(10 virtual CPUs, about 8 GiB), over a LAN by TCP, all with `--isolation off`. `rusty-grid 0.4.4`,
+release profile, commit `720106d8` with a modified tree. The task was the workspace `--lib` tests in
+a debug build (1391 listed on macOS, 1347 on Windows, 1389 on Linux), with 1 warm-up and 3 measured
+runs per configuration.
+
+| Measure | 1 worker (Mac), s (median, range) | 3 workers, s (median, range) | Result |
+|---|---|---|---|
+| `R2`, `submit` | 136.04 (135.19 to 138.64) | 99.05 (97.31 to 99.95) | saved 27.18 %: under the 30 % threshold, so the stop rule **triggered** |
+| `M1`, `shard`, 3 shards | 137.49 (134.50 to 138.75) | 89.35 (88.06 to 89.39) | 0.6499 of the 1-worker time: the target of at most 0.5 was **missed** |
+| `M1`, `shard`, 6 shards | 137.49 (134.50 to 138.75) | 81.50 (81.20 to 84.39) | 0.5928: missed |
+
+Read it with these limits:
+
+- The stop rule written into the record is "R2 savings < 30% triggers guide-only stop rule".
+- **Three workers were two physical machines.** The Linux container shared the Mac's cores with the
+  Mac worker. The Mac's load average was about 4.5 before and 21.8 after.
+- **The record predates `oxideswarm shard --build-once` with plain Cargo** (`--build-once-mode cargo`,
+  pull request 584). Every shard ran its own Cargo build step: about 50 s per shard in the 3-worker
+  runs, against about 33 to 37 s in the 1-worker runs. With 3 shards, `task_time_sum_ms` rose from
+  137312 to 253353 (medians). It says nothing about the time with `--build-once`.
+- Each operating system lists a different number of tests, so the shards of one run do not add up to
+  exactly the set that one machine runs.
+
 ## Limits
 
 - (a) and (b) run on one machine over loopback: no network cost, no NAT, no relay, no cluster secret (loopback runs
