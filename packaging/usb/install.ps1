@@ -15,8 +15,9 @@
 #
 # -Update (what "Update OxideSwarm.cmd" runs) updates an existing install in place: when online,
 # it tries `oxideswarm update` first (ed25519-signed SHA256SUMS, never a downgrade) and falls back
-# to the stick's verified archive when offline or updating a pre-0.4.9 binary (-Offline skips the
-# network check). It keeps its folder, name, GPU choice, isolation, cluster membership and start at
+# to the stick's verified archive when offline, or when the installed binary is 0.4.9 (no release
+# signing key, so it cannot verify an update) or older (-Offline skips the network check).
+# It keeps its folder, name, GPU choice, isolation, cluster membership and start at
 # logon, asks nothing, does not join again, and restarts the worker.
 #
 #   powershell -ExecutionPolicy Bypass -File install.ps1 [-Name NAME] [-InstallRoot DIR] [-NoAutostart] [-Workspaces | -NoWorkspaces] [-Isolation off|fs]
@@ -1214,26 +1215,26 @@ $script:TrackedWorkerStopped = $false
 
 function Stop-TrackedUsbWorker {
     if ($script:TrackedWorkerStopped) { return }
-    # 3. Stop a worker that an earlier run of this installer started (by its PID, never by name).
-    $stoppedPids = New-Object System.Collections.Generic.List[int]
-    if (Test-Path $pidFile) {
-        $oldRaw = (Get-Content $pidFile -ErrorAction SilentlyContinue | Out-String).Trim()
-        $oldPid = 0
-        if ([int]::TryParse($oldRaw, [ref]$oldPid) -and $oldPid -gt 0) {
-            $p = Get-Process -Id $oldPid -ErrorAction SilentlyContinue
-            if ($p -and $p.Path -and $p.Path -like "$Bin*") {
-                Write-Host "  stopping the worker started earlier (PID $oldPid)"
-                Stop-Process -Id $oldPid -Force -ErrorAction SilentlyContinue
-                $stoppedPids.Add($oldPid)
-            }
-        }
+    # 3. Stop the worker of this install: one an earlier run started, or one started at logon.
+    # Processes are matched by the exact path of this install's binaries, never by name. Only a
+    # `worker` is started again, so anything else running from this folder (a master, a client
+    # command, the MCP server) is refused here, before anything is stopped or replaced.
+    $binExes = @($installedExe, (Join-Path $Bin 'rusty-grid.exe'))
+    $workerPattern = '^\s*(?:"[^"]*"|(?:(?!\.exe\s).)*\.exe|[^"\s]+)\s+worker(?:\s|$)'
+    try {
+        $ours = @(Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object { $binExes -contains $_.ExecutablePath })
+    } catch {
+        Fail "could not list the running processes, so nothing was stopped or replaced: $($_.Exception.Message)"
     }
-    # A worker started at logon by an earlier install has no PID file entry: match it by the exact
-    # path of this install's binary, never by process name.
-    $cimProcs = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.ExecutablePath -eq $installedExe })
-    foreach ($cp in $cimProcs) {
+    $others = @($ours | Where-Object { $_.CommandLine -notmatch $workerPattern })
+    if ($others.Count -gt 0) {
+        $otherPids = ($others | ForEach-Object { $_.ProcessId }) -join ', '
+        Fail "another OxideSwarm program runs from $Bin (PID $otherPids). Stop it (close its window or the app that started it, or end it in Task Manager), then run this again. Nothing was stopped or replaced."
+    }
+    $stoppedPids = New-Object System.Collections.Generic.List[int]
+    foreach ($cp in $ours) {
         $cpid = [int]$cp.ProcessId
-        if ($cpid -gt 0 -and -not $stoppedPids.Contains($cpid)) {
+        if ($cpid -gt 0) {
             Write-Host "  stopping the worker started earlier (PID $cpid)"
             Stop-Process -Id $cpid -Force -ErrorAction SilentlyContinue
             $stoppedPids.Add($cpid)
@@ -1286,9 +1287,19 @@ function Invoke-OxideSwarmCaptured([string]$exePath, [string[]]$argList) {
 $updatedOnline = $false
 $onlineAlreadyCurrent = $false
 $onlineOptOut = $Offline -or ($env:OXIDESWARM_USB_ONLINE_UPDATE -and ($env:OXIDESWARM_USB_ONLINE_UPDATE.Trim() -match '^(?i)(off|0|none)$'))
+$cannotVerifyOnline = $false
 if ($Update -and -not $onlineOptOut -and -not $explicitFlavourSwitch) {
+    # 0.4.9 has `update` but was built with an all-zero release signing key, so it can only answer
+    # "verification failed" (exit 21). Every other version verifies, and exit 21 stays fatal there.
+    $versionRes = Invoke-OxideSwarmCaptured $installedExe @('--version')
+    if ($versionRes.ExitCode -eq 0 -and $versionRes.Output -match '^(oxideswarm|rusty-grid) 0\.4\.9$') {
+        $cannotVerifyOnline = $true
+        Say "  online:  installed OxideSwarm 0.4.9 has no release signing key and cannot verify an online update; using the archive on this stick"
+    }
+}
+if ($Update -and -not $onlineOptOut -and -not $explicitFlavourSwitch -and -not $cannotVerifyOnline) {
     # UPD-1c (design 0118): probe `oxideswarm update --check --json` while the worker still runs.
-    # Exit codes: 0=up-to-date (JSON), 10=update available, 20=offline/network, 2=pre-0.4.9 binary,
+    # Exit codes: 0=up-to-date (JSON), 10=update available, 20=offline/network, 2=no `update` command,
     # 21=verification failure (FAIL CLOSED, never fall back to stick archive).
     $checkRes = Invoke-OxideSwarmCaptured $installedExe @('update', '--check', '--json')
     if ($checkRes.ExitCode -eq 21) {

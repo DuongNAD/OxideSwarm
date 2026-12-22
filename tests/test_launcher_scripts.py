@@ -46,6 +46,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -75,7 +76,7 @@ case "$1" in
     exit 0 ;;
 esac
 [ -n "$FAKE_ONESHOT" ] && exit 0   # connect_remote.sh execs the worker in the foreground: return at once
-while true; do sleep 1; done
+while [ -e "$FAKE_ARGS_LOG" ]; do sleep 1; done   # ends when the test removes its folder
 """
 
 # A `ps` placed ahead of the real one on the launcher's PATH (TEST-35). Between the fork and the exec of
@@ -235,7 +236,10 @@ class ShellLauncherTests(unittest.TestCase):
     def _cleanup(self):
         # Best effort, only ever our own leftovers: the decoys we started and anything whose command
         # line lives under this test's private temp directory (e.g. fake workers of a failed run).
-        listing = subprocess.run(["ps", "-axo", "pid=,command="], stdout=subprocess.PIPE, text=True).stdout
+        try:
+            listing = subprocess.run(["ps", "-axo", "pid=,command="], stdout=subprocess.PIPE, text=True).stdout
+        except OSError:
+            listing = ""  # a sandbox may refuse the set-user-ID `ps`
         victims = set(self.cleanup_pids)
         for line in listing.splitlines():
             pid_text, _, command = line.strip().partition(" ")
@@ -731,7 +735,11 @@ FAKE_KIT_BINARY = """#!/bin/bash
 echo "$*" >> "${FAKE_ARGS_LOG:?}"
 case "$1" in workers|doctor) echo "$1 RUST_LOG=${RUST_LOG:-}" >> "$FAKE_ARGS_LOG.env" ;; esac
 case "$1" in
-  --version) echo "rusty-grid 9.9.9"; exit 0 ;;
+  --version)
+    if [ -f "${OXIDESWARM_HOME:-/nonexistent}/fake_installed_version" ]; then
+      cat "$OXIDESWARM_HOME/fake_installed_version"; exit 0
+    fi
+    echo "rusty-grid 9.9.9"; exit 0 ;;
   join)
     shift
     invite_file=""
@@ -794,7 +802,8 @@ case "$1" in
       echo "fake worker: FAKE-STOP-MARKER the sandbox base is refused"
       exit "${FAKE_WORKER_EXIT_CODE:-1}"
     fi
-    while true; do sleep 1; done ;;
+    # FAKE_ARGS_LOG lives in the test's temp folder: the worker ends when the test removes it.
+    while [ -e "$FAKE_ARGS_LOG" ]; do sleep 1; done ;;
   workers)
     if [ -n "${FAKE_WORKERS_EMPTY:-}" ]; then echo "[]"; exit 0; fi
     pid=$(cat "$OXIDESWARM_HOME/fake_worker_pid" 2>/dev/null || true)
@@ -885,9 +894,21 @@ class UsbKitTests(unittest.TestCase):
             f.write("\n".join(sums) + "\n")
         self.stick = os.path.join(self.tmp, "stick")
         os.makedirs(self.stick)
+        # uninstall.sh asks launchd / systemd to remove the per-user entry, and a private HOME does
+        # not keep those calls away from the session of the person who runs the tests.
+        self.stubs = os.path.join(self.tmp, "no-service-manager")
+        os.makedirs(self.stubs)
+        for tool in ("launchctl", "systemctl"):
+            with open(os.path.join(self.stubs, tool), "w", newline="\n") as f:
+                f.write("#!/bin/sh\nexit 1\n")
+            os.chmod(os.path.join(self.stubs, tool), 0o755)
 
     def _cleanup(self):
-        listing = subprocess.run(["ps", "-axo", "pid=,command="], stdout=subprocess.PIPE, text=True).stdout
+        try:
+            listing = subprocess.run(["ps", "-axo", "pid=,command="], stdout=subprocess.PIPE, text=True).stdout
+        except OSError:
+            # A sandbox may refuse the set-user-ID `ps`; removing the folder ends the fake workers.
+            listing = ""
         for line in listing.splitlines():
             pid_text, _, command = line.strip().partition(" ")
             if self.tmp in command and pid_text.isdigit() and int(pid_text) != os.getpid():
@@ -897,8 +918,19 @@ class UsbKitTests(unittest.TestCase):
                     pass
         shutil.rmtree(self.tmp, ignore_errors=True)
 
+    def test_cleanup_ends_the_fake_worker_when_ps_is_refused(self):
+        self.assertEqual(self.make_kit().returncode, 0)
+        root, res = self.install()
+        self.assertEqual(res.returncode, 0, res.stdout)
+        worker = int(read(os.path.join(root, "run", "worker.pid")).strip())
+        self.addCleanup(lambda: pid_alive(worker) and os.kill(worker, signal.SIGKILL))
+        with unittest.mock.patch.object(subprocess, "run", side_effect=PermissionError(1, "ps refused")):
+            self._cleanup()
+        self.assertFalse(os.path.exists(self.tmp))
+        self.assertTrue(wait_until(lambda: not pid_alive(worker), timeout=10), "the fake worker outlived its test")
+
     def env(self):
-        return {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": self.home, "TMPDIR": self.tmp,
+        return {"PATH": self.stubs + ":/usr/bin:/bin:/usr/sbin:/sbin", "HOME": self.home, "TMPDIR": self.tmp,
                 "FAKE_ARGS_LOG": self.args_log, "OXIDESWARM_USB_ONLINE_SUMS_URL": "off"}
 
     def make_kit(self, token=KIT_TOKEN, extra=()):
@@ -1413,6 +1445,51 @@ class UsbKitTests(unittest.TestCase):
             self.assertFalse(any(c.startswith("update") for c in calls_off), (label, calls_off))
             self.assertIn("checksum OK", r_off.stdout)
 
+    def test_update_of_0_4_9_uses_the_stick_and_no_other_version_skips_verification(self):
+        # 0.4.9 was built without the release signing key, so its `update` always ends with exit 21.
+        self.assertEqual(self.make_kit().returncode, 0)
+        root, res = self.install()
+        self.assertEqual(res.returncode, 0, res.stdout)
+        marker = os.path.join(root, "home", "fake_installed_version")
+        env = dict(self.env(), FAKE_UPDATE_CHECK_EXIT="21", FAKE_UPDATE_CHECK_OUT="no release signing key")
+
+        def run_upd(version):
+            with open(marker, "w") as f:
+                f.write(version + "\n")
+            open(self.args_log, "w").close()
+            res = subprocess.run(
+                ["bash", os.path.join(self.stick, "OxideSwarm", "install.sh"), "--update",
+                 "--install-root", root, "--no-autostart"],
+                env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, timeout=90)
+            return res, [c for c in read(self.args_log).splitlines() if c.startswith("update")]
+
+        for version in ("oxideswarm 0.4.9", "rusty-grid 0.4.9"):
+            res, calls = run_upd(version)
+            self.assertEqual(res.returncode, 0, res.stdout)
+            self.assertEqual(calls, [], version)
+            self.assertIn("cannot verify an online update", res.stdout)
+            self.assertIn("checksum OK", res.stdout)
+        for version in ("oxideswarm 0.4.90", "oxideswarm 0.4.10", "rusty-grid 0.5.0", "oxideswarm 0.4.9-rc1"):
+            res, calls = run_upd(version)
+            self.assertEqual(res.returncode, 21, version + ": " + res.stdout)
+            self.assertTrue(calls, version)
+            self.assertNotIn("checksum OK", res.stdout, version)
+
+    def test_windows_installer_stops_only_workers_and_skips_verification_only_for_0_4_9(self):
+        # Static text: the live checks are in the UPD-1c Windows test.
+        text = read(os.path.join(ROOT, "packaging", "usb", "install.ps1"))
+        stop = text[text.index("function Stop-TrackedUsbWorker {"):text.index("function Invoke-OxideSwarmCaptured")]
+        self.assertIn("(Join-Path $Bin 'rusty-grid.exe')", stop)
+        self.assertIn("\\s+worker(?:\\s|$)", stop)
+        self.assertLess(stop.index("another OxideSwarm program runs from"), stop.index("Stop-Process"))
+        self.assertIn("-match '^(oxideswarm|rusty-grid) 0\\.4\\.9$'", text)
+        uninstall = read(os.path.join(ROOT, "packaging", "usb", "uninstall.ps1"))
+        self.assertIn("(Join-Path $InstallRoot 'bin\\rusty-grid.exe')", uninstall)
+        survivor = uninstall.index("Nothing was removed.")
+        for removal in ("Remove-ItemProperty", "& $RevokeScript", "Remove-Item -Recurse -Force -LiteralPath $InstallRoot"):
+            self.assertLess(survivor, uninstall.index(removal), removal)
+
     def install_as(self, machine, name, root_name="install-root"):
         root = os.path.join(self.tmp, root_name)
         env = dict(self.env(), OXIDESWARM_USB_MACHINE_ID=machine)
@@ -1427,6 +1504,51 @@ class UsbKitTests(unittest.TestCase):
         res = subprocess.run(["bash", os.path.join(self.stick, "OxideSwarm", "uninstall.sh"), "--install-root", root, "--yes"],
                              env=self.env(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
         self.assertEqual(res.returncode, 0, res.stdout)
+
+    def test_uninstalling_one_folder_leaves_another_installs_autostart(self):
+        self.assertEqual(self.make_kit().returncode, 0)
+        kept, _ = self.install_as("machine-a", "kit-kept", root_name="install kept")
+        other, _ = self.install_as("machine-a", "kit-other", root_name="install other")
+        stub_bin = os.path.join(self.tmp, "stub-bin")
+        os.makedirs(stub_bin)
+        calls = os.path.join(self.tmp, "autostart-calls.log")
+        for tool in ("launchctl", "systemctl"):
+            stub = os.path.join(stub_bin, tool)
+            with open(stub, "w", newline="\n") as f:
+                f.write("#!/bin/sh\necho \"$*\" >> '%s'\n" % calls)
+            os.chmod(stub, 0o755)
+        if sys.platform == "darwin":
+            entry = os.path.join(self.home, "Library", "LaunchAgents", "com.oxideswarm.usb-worker.plist")
+            line = "    <string>%s/bin/oxideswarm</string>\n" % kept
+        else:
+            entry = os.path.join(self.home, ".config", "systemd", "user", "oxideswarm-usb-worker.service")
+            line = "ExecStart=%s/bin/oxideswarm worker\n" % kept
+        os.makedirs(os.path.dirname(entry))
+        with open(entry, "w") as f:
+            f.write(line)
+        env = dict(self.env(), PATH=stub_bin + os.pathsep + self.env()["PATH"])
+        for root, left in ((other, True), (kept + "/", False)):
+            res = subprocess.run(["bash", os.path.join(self.stick, "OxideSwarm", "uninstall.sh"),
+                                  "--install-root", root, "--yes"],
+                                 env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
+            self.assertEqual(res.returncode, 0, res.stdout)
+            self.assertEqual(os.path.exists(entry), left, root)
+            self.assertEqual(os.path.exists(calls), not left, root)
+
+    def test_a_failed_reinstall_after_keep_key_leaves_only_the_key(self):
+        kit = self._make_v1_kit(roles=("worker",), no_autostart=True)
+        root = os.path.join(self.tmp, "kept-key-root")
+        key = os.path.join(root, "home", "node.key")
+        os.makedirs(os.path.dirname(key))
+        with open(key, "w") as f:
+            f.write("kept-key\n")
+        res = subprocess.run(["bash", os.path.join(kit, "install.sh"), "--install-root", root, "--name", "kept"],
+                             env=self.env(), input="wrong-passphrase\n", stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True, timeout=90)
+        self.assertNotEqual(res.returncode, 0, res.stdout)
+        left = [os.path.relpath(os.path.join(d, n), root) for d, _, names in os.walk(root) for n in names]
+        self.assertEqual(left, [os.path.join("home", "node.key")], res.stdout)
+        self.assertEqual(read(key), "kept-key\n")
 
     def test_a_reinstall_keeps_the_worker_id_of_the_machine(self):
         # A reinstall must show up as the same worker, not as a new one beside a disconnected entry.
@@ -3167,7 +3289,7 @@ Write-Output 'USB_HELPERS_OK'
         check_idx = uninstall_ps1.index("function Get-WorkspaceDirUsers")
         marker_idx = uninstall_ps1.index("'.oxideswarm-usb-workspaces'")
         prompt_idx = uninstall_ps1.index("if (-not $Yes)")
-        stop_idx = uninstall_ps1.index("Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -eq $Exe }")
+        stop_idx = uninstall_ps1.index("Get-CimInstance Win32_Process | Where-Object { $ownExes -contains $_.ExecutablePath }")
         delete_idx = uninstall_ps1.index("Remove-Item -Recurse -Force -LiteralPath $InstallRoot")
         self.assertLess(check_idx, marker_idx)
         self.assertLess(marker_idx, prompt_idx)
@@ -4707,6 +4829,10 @@ public class Program {
             Thread.Sleep(60000);
             return 0;
         }
+        if (args.Length > 0 && args[0] == "master") {
+            Thread.Sleep(120000);
+            return 0;
+        }
         if (args.Length > 0 && args[0] == "workers") {
             string wname = Environment.GetEnvironmentVariable("FAKE_WORKER_NAME") ?? "upd1c-win-worker";
             Console.WriteLine("[{\"name\":\"" + wname + "\",\"tags\":[\"state:connected\"]}]");
@@ -4881,6 +5007,41 @@ public class Program {
                 self.assertFalse(any(c.startswith("update") for c in calls_off), (label, calls_off))
                 self.assertIn("checksum OK", r_off.stdout, label)
 
+            # 5b. An installed 0.4.9 has no release signing key: no `update` call, the stick is used.
+            #     Any other version still fails closed on exit 21.
+            for version, expected_rc in (("oxideswarm 0.4.9", 0), ("oxideswarm 0.4.10", 21)):
+                with open(ver_marker, "w", encoding="utf-8") as vf:
+                    vf.write(version)
+                open(args_log, "w").close()
+                r_ver = run_ps_upd(env_extra={"FAKE_UPDATE_CHECK_EXIT": "21"})
+                self.assertEqual(r_ver.returncode, expected_rc, f"{version}: {r_ver.stdout}")
+                calls_ver = [c for c in read(args_log).splitlines() if c.startswith("update")]
+                self.assertEqual(bool(calls_ver), expected_rc == 21, (version, calls_ver))
+                self.assertEqual("checksum OK" in r_ver.stdout, expected_rc == 0, r_ver.stdout)
+            os.remove(ver_marker)
+
+            # 5c. A master running from the install's bin folder: refused, nothing stopped.
+            bin_exe = os.path.join(root, "bin", "oxideswarm.exe")
+            master = subprocess.Popen([bin_exe, "master"], env=base_env, stdin=subprocess.DEVNULL,
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                worker_pid = read(pid_file).strip()
+                for label, extra_args, extra_env in (
+                    ("offline", ["-Offline"], {}),
+                    ("online", [], {"FAKE_UPDATE_CHECK_EXIT": "10", "FAKE_UPDATE_APPLY_EXIT": "0"}),
+                ):
+                    open(args_log, "w").close()
+                    r_busy = run_ps_upd(extra_args=extra_args, env_extra=extra_env)
+                    self.assertEqual(r_busy.returncode, 1, f"{label}: {r_busy.stdout}")
+                    self.assertIn(f"(PID {master.pid})", r_busy.stdout, label)
+                    self.assertNotIn("update --yes", read(args_log), label)
+                    self.assertNotIn("stopping the worker", r_busy.stdout, label)
+                    self.assertIsNone(master.poll(), label)
+                    self.assertEqual(read(pid_file).strip(), worker_pid, label)
+            finally:
+                master.kill()
+                master.wait(timeout=30)
+
             # 6. `Update OxideSwarm.cmd` launcher propagates both exit 0 (online up-to-date) and exit 21 (fail closed).
             upd_cmd = os.path.join(kit_dir, "Update OxideSwarm.cmd")
             for label, expected_rc, extra_env in (
@@ -4901,6 +5062,25 @@ public class Program {
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=90,
                 )
                 self.assertEqual(r_cmd.returncode, expected_rc, f"{label}: {r_cmd.stdout}")
+
+            # 7. The uninstaller stops rusty-grid.exe from the same bin folder too.
+            alias_exe = os.path.join(root, "bin", "rusty-grid.exe")
+            shutil.copyfile(os.path.join(root, "bin", "oxideswarm.exe"), alias_exe)
+            alias = subprocess.Popen([alias_exe, "master"], env=base_env, stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                r_un = subprocess.run(
+                    ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                     os.path.join(kit_dir, "uninstall.ps1"), "-InstallRoot", root, "-Yes"],
+                    env=base_env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, timeout=90,
+                )
+                self.assertEqual(r_un.returncode, 0, r_un.stdout)
+                alias.wait(timeout=30)
+                self.assertFalse(os.path.exists(root), r_un.stdout)
+            finally:
+                if alias.poll() is None:
+                    alias.kill()
         finally:
             for pid_candidate in (pids_log, os.path.join(root, "run", "worker.pid")):
                 if os.path.isfile(pid_candidate):

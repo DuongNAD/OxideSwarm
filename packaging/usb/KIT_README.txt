@@ -44,8 +44,8 @@ and remove it when it says so. The worker does not run from the stick.
 To update a computer that already runs OxideSwarm, double-click "Update
 OxideSwarm" instead (Linux: bash install.sh --update). When online, it tries
 "oxideswarm update" first (ed25519-signed SHA256SUMS, never a downgrade); if
-offline or updating a pre-0.4.9 binary, it falls back to the verified archive
-on this stick (pass -Offline / --offline to skip the network check). It keeps
+offline, or when version 0.4.9 (which cannot verify an online update) or older
+is installed, it uses the verified archive on this stick (pass -Offline / --offline to skip the network check). It keeps
 the name, the GPU choice, isolation and cluster membership, asks nothing and
 joins nothing.
 

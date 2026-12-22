@@ -1,7 +1,7 @@
 #!/bin/bash
 # Double-click on macOS: updates the OxideSwarm worker this stick installed, in place. Tries
 # `oxideswarm update` over the network first, and falls back to this stick's verified archive
-# when offline or updating a pre-0.4.9 binary. Keeps its folder, name, GPU choice and cluster
+# when offline, or when the installed binary is 0.4.9 (cannot verify an update) or older. Keeps its folder, name, GPU choice and cluster
 # membership; nothing is asked. Then offers to eject the stick.
 cd "$(dirname "$0")" || exit 1
 bash ./install.sh --update "$@"
