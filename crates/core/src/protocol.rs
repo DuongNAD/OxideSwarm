@@ -1080,6 +1080,7 @@ mod test131_protocol_error_path_tests {
                 size: 6,
                 executable: true,
             }],
+            cached: false,
         };
         let d0 = master_features::result_ack_token(&base);
 
