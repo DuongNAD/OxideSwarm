@@ -1,7 +1,7 @@
 # 0088: Evaluation of 2026-11-17 and what finished means
 
 Status: Accepted (plan; builds nothing; the owner decided Q82 and Q83 on 2026-11-17)
-Created: 2026-11-17    Updated: 2026-12-22
+Created: 2026-11-17    Updated: 2026-12-23
 
 ## Summary
 
@@ -237,3 +237,25 @@ The owner decided both in chat on 2026-11-17, at the recommended default.
   `0.4.4`, not on the release; the Linux worker was a container on the Mac, so three workers were two
   machines; all workers ran with `--isolation off`; and no raw output was kept. Checks that hold: E1, E6,
   E7, E8. Open: E2 to E5, E9, E10. E2 to E5 were not checked again on this date.
+- 2026-12-23: E2, E3 and E4 checked at `b6026fa4` (the head of pull request 787, `master` `ed52b044`). None of
+  the three holds. Checks that hold remain E1, E6, E7, E8.
+  - E2 waits for two changes to the backlog. The Index marks the open items inside the stop line but lists
+    them among all rows, not first. The text of 40 Implemented items is still in `BACKLOG.md`, not in the
+    archive. No open decision of the owner that an open item inside the line needs was found.
+  - E3 waits for recorded loops of runs. Several test items closed in December, among them `TEST-120` to
+    `TEST-124`, `TEST-128` to `TEST-130` and `TEST-133`, record no loop of runs, or only one to three repeats in
+    their pull requests. The other clauses hold. `TEST-24` and `TEST-25` have records (Q120). No run for a
+    push on `master` from 2026-12-15 22:00 to 2026-12-22 22:00 UTC (22 runs, earlier attempts included) shows
+    a failing test; the last one that does is run `49155186513` of 2026-12-13, first attempt (`TEST-128`).
+    One job of run `50601939067` lost its runner and left no log, so what it ran is unknown. What cancels
+    jobs is named here: no hosted macOS runner acquired the cancelled jobs of runs `50821504581`,
+    `50992151990`, `51025846595`, `51048889614` and `51157735043`, and the owner's account cancelled the
+    `ci required` job of run `50573408520`. `scripts/ci_push_runs.py` reads only the latest attempt of a run.
+  - E4 waits for fuzz targets and a verification. The 18 targets of `fuzz/fuzz_targets` are all in CI, but
+    none covers the request line of the worker's standby portal (`crates/worker/src/client/portal.rs`) or the
+    GLB and OBJ loader (`crates/worker/src/autorig/mesh_loader.rs`, feature `3d`). Every crate of the
+    workspace denies `undocumented_unsafe_blocks`, and `ci required` includes clippy. Each of the eight
+    archives of `v0.5.0` has a provenance attestation that names `release.yml` at the tag and its commit;
+    `gh attestation verify` was not run in this check. `members revoke` closes every lane (`cli_revoke_e2e`).
+    SEC-16 has its cause on record.
+  - E5, E9 and E10 were not checked; they need people or a second network.

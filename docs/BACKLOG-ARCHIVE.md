@@ -1108,6 +1108,24 @@ The standard in `docs/README.md` requires "only what the code does". These items
 - **Done when:** `diagnose` without a peer exits non-zero, and two simulated agents on one platform
   do not collide.
 
+### TEST-116: Q108 Run 2 `ubuntu-latest` flake in `e2e_opaque_suite::s1_local_cluster_task_and_dashboard_telemetry_e2e`
+
+- **Evidence:** Release `0.4.9` Q108 Run 2 (`47999804543`, `2026-12-08`, `release/0.4.9-q108 @ ae9d0526`),
+  `workspace tests (ubuntu-latest)` (`147272893177`): `s1_local_cluster_task_and_dashboard_telemetry_e2e`
+  panicked at `crates/cli/tests/e2e_opaque_suite.rs:160` (`doctor --json` exit `1`, empty `stderr`).
+- **Status (2026-12-13):** **Partial (`In`)**. PR `#670` (`5b326e72`) updated `ox_ok`/`oxj` to print both
+  `stderr` and `stdout` and dump `master`/`w1`/`w2` logs on `doctor` failure so any recurrence captures the
+  failing check. `s1` passed in Q108 Runs 1, 3, 4, and 5 and all subsequent `master` push runs; stays `Partial`
+  until either a recurrence reveals a root cause to fix or a 20-run loop / Q103 window closes it.
+- **Implemented (2026-12-23):** the closing rule of the note above is met. `s1` passed 20 of 20 runs
+  (`cargo +1.96.0 test --locked -p rusty_grid_cli --test e2e_opaque_suite -- --exact s1_local_cluster_task_and_dashboard_telemetry_e2e`,
+  macOS arm64, private `HOME`, load average about 18 to 26). The 58 runs for pushes on `master` after
+  pull request 713 merged (2026-12-13 21:29 UTC, to run `51157735043`) each had
+  `workspace tests (ubuntu-latest)` green on its first attempt. Pull request 713 removed a defect that
+  gives this symptom (`GetTaskResult` could answer `Completed` without a result, which `doctor` reports as
+  a failed probe). That it caused this failure is not proven: the run of 2026-12-08 printed no output of
+  `doctor`. The loop ran on macOS, not on Ubuntu.
+
 ## Phase 5: larger designs
 
 Each item below needs a design record before code.
@@ -1744,6 +1762,52 @@ none needs a design record of its own.
   `mcp_request_line` with seeds, regression inputs and its `fuzz` CI job; a 5-minute local run
   (1,752,586 executions, no finding) is in `fuzz/README.md`. The `fuzz` job runs the four LV-18
   targets on pull request 335.
+
+### LV-14: Governance files and a licence that GitHub detects
+
+- **Evidence:** Reproduced on 2026-11-10 at `master` `2f22c48`. The repository has no
+  `CODE_OF_CONDUCT.md`, no `GOVERNANCE.md` and no `.github/FUNDING.yml`.
+  `gh api repos/<OWNER>/<REPO> --jq .license.spdx_id` prints `NOASSERTION`: the root holds
+  `LICENSE-MIT`, `LICENSE-APACHE` and a four-line `LICENSE` that points to both. `git shortlog -sn`
+  lists one human author.
+- **Problem:** A newcomer cannot tell who decides, how a change is accepted or how to become a
+  maintainer. Funds ask for a governance file. Tools that read the licence from GitHub see none.
+- **Do:** This item carries out step 2 of ECO-8, except the security reporting policy, which REL-5
+  delivered. ECO-8 keeps the documentation site.
+  1. Add `GOVERNANCE.md`. State the facts as they are: one owner decides, through design records
+     and the decisions table of `docs/ROADMAP.md`; coding agents implement and review; a pull
+     request merges when its required checks are green and it has a review. Say how a person
+     becomes a maintainer and which rights that gives, and that a neutral steward is planned for
+     the public network (decision Q17). Write nothing that is not true today.
+  2. Add `CODE_OF_CONDUCT.md`. Propose the Contributor Covenant 2.1 to the owner, with the private
+     reporting route of `docs/SECURITY.md` as the contact. The owner decides the text.
+  3. Licence detection. Ask the owner before changing any licence file. The proposal: remove the
+     pointer file `LICENSE`, keep `LICENSE-MIT` and `LICENSE-APACHE`, and update what names the
+     pointer file (`.github/workflows/release.yml` copies it into the archives). Check the
+     repository page after the change. If GitHub still shows no licence, restore the file and
+     record the result in the status log.
+  4. Add `.github/FUNDING.yml` only when the owner has a sponsorship account and names it.
+  5. Link `GOVERNANCE.md` and `CODE_OF_CONDUCT.md` from `README.md` and `CONTRIBUTING.md`.
+  6. Add a short section to `README.md` that says how the project is built: coding agents write
+     and review the code, and the owner decides and approves. The owner approves the wording.
+     Funds and journals ask for this statement.
+- **Done when:** The two files and the `README.md` section exist and are linked, the links test of
+  `tests/test_m1_challenger_hygiene.py` passes, and the status log records what the repository
+  page shows as the licence after step 3.
+- **Status (2026-12-02, Partial):** Steps 1–3, 5, and 6 are implemented (`GOVERNANCE.md`,
+  `CODE_OF_CONDUCT.md`, `"How this project is built"` in `README.md`, links in
+  `README.md`/`CONTRIBUTING.md`/`docs/README.md`, and root `LICENSE` pointer removed while keeping
+  `LICENSE-MIT` and `LICENSE-APACHE` and updating `.github/workflows/release.yml`). Post-merge GitHub
+  API verification on 2026-12-02 (`gh api repos/DuongNAD/OxideSwarm --jq .license`) reports
+  `spdx_id: "Apache-2.0"` (no longer `NOASSERTION`, so root `LICENSE` stays removed while `Cargo.toml`,
+  `README.md`, and `CITATION.cff` declare dual `MIT OR Apache-2.0`). Step 4 (`.github/FUNDING.yml`)
+  stays owner-gated until a sponsorship account is named.
+- **Implemented (2026-12-23):** the three checks of "Done when" hold. `GOVERNANCE.md`,
+  `CODE_OF_CONDUCT.md` and the section "How this project is built" exist and are linked; the links test of
+  `tests/test_m1_challenger_hygiene.py` passes; the status log records `Apache-2.0` as the licence the
+  repository page reports, and `gh api` reported the same on this date. Step 4 applies only when the owner
+  names a sponsorship account, and none is named. No separate record of the owner approving the text of the
+  code of conduct or the wording of the section was found. Proof run V4 of design 0058 has not happened.
 
 ## Phase 11: findings of the audit of 2026-11-15
 

@@ -266,6 +266,7 @@ Recounted on 2026-12-14 from the rows after WD4/WD5/WD7/MC10/V-D3/V-D4/V-D8/V-M5
 Recounted on 2026-12-22 from the rows with `CACHE-1`, `ECO-2` and `AX-3` marked Implemented (pull requests 412, 691 and 516, released in `v0.5.0`, `DOC-12`): 483 items, 283 Implemented, 26 Partial and 174 Planned; 118 open items are In and 82 are Out.
 Recounted on 2026-12-22 from the rows after a check of every open row against GitHub (36 `BUG` rows and `TEST-120` had a merged pull request and a `CHANGELOG.md` entry but still said Planned; `TEST-122`, `TEST-130` and `TEST-133` land with this change; 29 stale "(open)" marks removed): 483 items, 323 Implemented, 26 Partial and 134 Planned; 78 open items are In and 82 are Out.
 Recounted on 2026-12-22 from the rows after a review of 69 open rows whose fixes were on plain branches (27 marked Implemented with this change, 42 dropped and now Out): 483 items, 350 Implemented, 26 Partial and 107 Planned; 9 open items are In and 124 are Out.
+Recounted on 2026-12-23 from the rows with `TEST-116` and `LV-14` marked Implemented (their "Done when" or closing rule checked for exit checks E2 to E4 of design 0088): 483 items, 352 Implemented, 24 Partial and 107 Planned; 7 open items are In and 124 are Out.
 "Pull requests" lists them by number, "(open)" marks one
 that is not merged yet, and "(design)" marks a design record that builds nothing.
 "Line" places an open item against the stop line of
@@ -403,7 +404,7 @@ says "dropped" and why; nobody should pick it up). An Implemented item has no va
 | TEST-113 | `pwr3_did_wake` tests send `DidWake` before worker finishes `perform_handshake` (`HandshakeSelect` swallows `DidWake`) | P2 | S | PWR-3 |  | Implemented |  | 645 |
 | TEST-114 | `update::verify` test mutates process `PATH`, breaking parallel `plan::tests` `git` calls | P1 | S |  |  | Implemented |  | 669 |
 | TEST-115 | `pwr3_will_sleep_and_did_wake_during_backoff_pauses_then_reconnects_immediately` ephemeral port theft on reserved port | P2 | S | PWR-3 |  | Implemented |  | 682 |
-| TEST-116 | Q108 Run 2 `ubuntu-latest` flake: `e2e_opaque_suite::s1_local_cluster_task_and_dashboard_telemetry_e2e` `doctor --json` exit 1 (`oxj` hid stdout and service logs) | P2 | S |  |  | Partial | In | 670, 713 (root cause fixed) |
+| TEST-116 | Q108 Run 2 `ubuntu-latest` flake: `e2e_opaque_suite::s1_local_cluster_task_and_dashboard_telemetry_e2e` `doctor --json` exit 1 (`oxj` hid stdout and service logs) | P2 | S |  |  | Implemented |  | 670, 713 (root cause fixed) |
 | TEST-117 | `tests/update_e2e.rs` Linux `ETXTBSY` (`ExecutableFileBusy`) race on freshly written fake binary exec | P2 | S | UPD-1 |  | Implemented |  | 674 |
 | TEST-118 | `tests/test_launcher_scripts.py`: `test_switch_role_master_flow_and_tracked_stop` sequential `free_port()` calls allow ephemeral port collision (CI run `48093692064`) | P2 | S |  |  | Implemented |  | 690 |
 | TEST-119 | `crates/worker/tests/test_feat5_process_checkpoints.rs`: `test_feat5_graceful_worker_shutdown_flushes_final_checkpoint` single-shot `master.get_checkpoint` race after worker drain (CI run `48093692064`) | P2 | S | FEAT-5 |  | Implemented |  | 695 |
@@ -516,7 +517,7 @@ says "dropped" and why; nobody should pick it up). An Implemented item has no va
 | LV-1 | Fuzz targets for the parsers of untrusted bytes (first targets) | P1 | M |  |  | Implemented |  | 270, (design 0058) |
 | LV-5 | Supply chain: dependency policy, release provenance, outside checklist | P2 | M | REL-4 | Yes | Partial | In | 342, 547, 549, (design 0058) |
 | LV-10 | Citation file and a DOI per release | P2 | S | REL-4 | Yes | Partial | Out | 410, (design 0058) |
-| LV-14 | Governance files and a licence that GitHub detects | P2 | S | REL-5 | Yes | Partial | In | 545, (design 0058) |
+| LV-14 | Governance files and a licence that GitHub detects | P2 | S | REL-5 | Yes | Implemented |  | 545, (design 0058) |
 | PROTO-1 | The release-train rule for wire changes | P1 | S |  |  | Implemented |  | 262, (design 0076) |
 | PROTO-2 | A CI job that runs the newest release against the pull request's build | P1 | M | PROTO-1, REL-6 |  | Implemented |  | 269, (design 0076) |
 | PROTO-3 | An extension slot for optional wire fields | P1 | L | PROTO-1 |  | Implemented |  | (pull request 272), (design 0082) |
@@ -1484,16 +1485,6 @@ The standard in `docs/README.md` requires "only what the code does". These items
   preservation against a foreign `hold=0` master) pass alongside `master_restart_recovery` `10/10` x2 locally
   and in CI.
 
-### TEST-116: Q108 Run 2 `ubuntu-latest` flake in `e2e_opaque_suite::s1_local_cluster_task_and_dashboard_telemetry_e2e`
-
-- **Evidence:** Release `0.4.9` Q108 Run 2 (`47999804543`, `2026-12-08`, `release/0.4.9-q108 @ ae9d0526`),
-  `workspace tests (ubuntu-latest)` (`147272893177`): `s1_local_cluster_task_and_dashboard_telemetry_e2e`
-  panicked at `crates/cli/tests/e2e_opaque_suite.rs:160` (`doctor --json` exit `1`, empty `stderr`).
-- **Status (2026-12-13):** **Partial (`In`)**. PR `#670` (`5b326e72`) updated `ox_ok`/`oxj` to print both
-  `stderr` and `stdout` and dump `master`/`w1`/`w2` logs on `doctor` failure so any recurrence captures the
-  failing check. `s1` passed in Q108 Runs 1, 3, 4, and 5 and all subsequent `master` push runs; stays `Partial`
-  until either a recurrence reveals a root cause to fix or a 20-run loop / Q103 window closes it.
-
 ### TEST-118: `tests/test_launcher_scripts.py::test_switch_role_master_flow_and_tracked_stop` ephemeral port collision
 
 - **Evidence:** `master` push CI run `48093692064` (`c765d07e`, `2026-12-08T15:59:14Z`), job `agent bridge
@@ -1739,6 +1730,14 @@ then JOIN-2 and USB-1 in parallel.
   `docs/reference.md`, `docs/guides/add-a-machine.md`, `docs/SECURITY.md`, `README.md`). Open:
   cancelling the member's submitted tasks (design 0051 D5 step 2, a store format change for the
   owner) and the recorded live `--p2p` invite run from another network.
+- **Status (2026-12-23, Partial):** step 2 of design 0051 D5, open in the note above, shipped in `0.4.9`
+  (pull request 596, store format 5): `members revoke` cancels the tasks that the member submitted. Met: a
+  revoked member loses its connections and its worker's task is requeued (`tests/cli_revoke_e2e.rs`, 4
+  tests, passed on macOS on this date and in the workspace tests of Linux, macOS and Windows of CI run
+  `50729585409` on the `v0.5.0` commit); a v2 secret worker runs beside a member worker
+  (`test_enroll_v3_and_v2_coexistence_and_members_only_mode`). Partly met: `tests/cli_enroll_e2e.rs` passes,
+  but four of its five tests are built for Unix only, so Windows runs one. Open: those four tests on Windows,
+  and the recorded `--p2p` invite run from another network, which needs a second network (owner).
 
 ### USB-1: Set up machines from a USB stick
 
@@ -1753,6 +1752,12 @@ then JOIN-2 and USB-1 in parallel.
   ENROLL-1b against a fake `join`.
 - **Done when:** `tests/cli_usb_kit_e2e.rs` and the installer launcher tests pass, and a stick made
   on one system sets up a machine of another system, recorded with its date.
+- **Status (2026-12-23, Partial):** USB-1a and USB-1b are built. `tests/cli_usb_kit_e2e.rs` passes (2
+  tests on macOS on this date) and the installer launcher tests run in CI. Open: a stick made on one system
+  that sets up a machine of another, recorded with its date
+  ([design 0053](design/0053-usb-setup-kit.md), USB-1c). The record of 2026-11-09 there names a stick tried
+  on macOS and on Windows 11 with the earlier kit format, and does not say where the stick was made. This
+  needs a person at a second machine (owner).
 
 ### TOOL-1: Probe `python`; `--toolset` kits and a pinned private Python in the Windows USB kit
 
@@ -2103,6 +2108,10 @@ none needs a design record of its own.
   - Owner (step 6): fill in the OpenSSF Best Practices questionnaire using
     [openssf-best-practices-checklist.md](guides/openssf-best-practices-checklist.md) and add the badge
     to `README.md`.
+- **Note (2026-12-23):** the checks of "Done when" are met by the record above (`cargo deny` on `master`,
+  the manual run `44284015567`, no `uses:` line that names a tag or a branch, Scorecard runs). `cargo deny`
+  is part of `ci required`, which is the required check on `master`, so the first half of step 6 is done.
+  The item stays Partial for the other half of step 6, the OpenSSF Best Practices questionnaire (owner).
 
 ### LV-10: Citation file and a DOI per release
 
@@ -2131,46 +2140,6 @@ none needs a design record of its own.
   matching `Cargo.toml` `0.4.4` and `MIT` / `Apache-2.0`, stdlib check in
   `tests/test_m1_challenger_hygiene.py`, and `"How to cite"` in `README.md`). Step 4 (enabling
   Zenodo archiving and adding the release DOI) stays with the owner.
-
-### LV-14: Governance files and a licence that GitHub detects
-
-- **Evidence:** Reproduced on 2026-11-10 at `master` `2f22c48`. The repository has no
-  `CODE_OF_CONDUCT.md`, no `GOVERNANCE.md` and no `.github/FUNDING.yml`.
-  `gh api repos/<OWNER>/<REPO> --jq .license.spdx_id` prints `NOASSERTION`: the root holds
-  `LICENSE-MIT`, `LICENSE-APACHE` and a four-line `LICENSE` that points to both. `git shortlog -sn`
-  lists one human author.
-- **Problem:** A newcomer cannot tell who decides, how a change is accepted or how to become a
-  maintainer. Funds ask for a governance file. Tools that read the licence from GitHub see none.
-- **Do:** This item carries out step 2 of ECO-8, except the security reporting policy, which REL-5
-  delivered. ECO-8 keeps the documentation site.
-  1. Add `GOVERNANCE.md`. State the facts as they are: one owner decides, through design records
-     and the decisions table of `docs/ROADMAP.md`; coding agents implement and review; a pull
-     request merges when its required checks are green and it has a review. Say how a person
-     becomes a maintainer and which rights that gives, and that a neutral steward is planned for
-     the public network (decision Q17). Write nothing that is not true today.
-  2. Add `CODE_OF_CONDUCT.md`. Propose the Contributor Covenant 2.1 to the owner, with the private
-     reporting route of `docs/SECURITY.md` as the contact. The owner decides the text.
-  3. Licence detection. Ask the owner before changing any licence file. The proposal: remove the
-     pointer file `LICENSE`, keep `LICENSE-MIT` and `LICENSE-APACHE`, and update what names the
-     pointer file (`.github/workflows/release.yml` copies it into the archives). Check the
-     repository page after the change. If GitHub still shows no licence, restore the file and
-     record the result in the status log.
-  4. Add `.github/FUNDING.yml` only when the owner has a sponsorship account and names it.
-  5. Link `GOVERNANCE.md` and `CODE_OF_CONDUCT.md` from `README.md` and `CONTRIBUTING.md`.
-  6. Add a short section to `README.md` that says how the project is built: coding agents write
-     and review the code, and the owner decides and approves. The owner approves the wording.
-     Funds and journals ask for this statement.
-- **Done when:** The two files and the `README.md` section exist and are linked, the links test of
-  `tests/test_m1_challenger_hygiene.py` passes, and the status log records what the repository
-  page shows as the licence after step 3.
-- **Status (2026-12-02, Partial):** Steps 1–3, 5, and 6 are implemented (`GOVERNANCE.md`,
-  `CODE_OF_CONDUCT.md`, `"How this project is built"` in `README.md`, links in
-  `README.md`/`CONTRIBUTING.md`/`docs/README.md`, and root `LICENSE` pointer removed while keeping
-  `LICENSE-MIT` and `LICENSE-APACHE` and updating `.github/workflows/release.yml`). Post-merge GitHub
-  API verification on 2026-12-02 (`gh api repos/DuongNAD/OxideSwarm --jq .license`) reports
-  `spdx_id: "Apache-2.0"` (no longer `NOASSERTION`, so root `LICENSE` stays removed while `Cargo.toml`,
-  `README.md`, and `CITATION.cff` declare dual `MIT OR Apache-2.0`). Step 4 (`.github/FUNDING.yml`)
-  stays owner-gated until a sponsorship account is named.
 
 ## Phase 11: findings of the audit of 2026-11-15
 
@@ -2364,6 +2333,14 @@ Every "Evidence" below was read on 2026-11-17 at `master` `16b2a38`, unless it s
   release of its last recorded run. The item may add a tool to `HOST_PROBED_TOOLS`.
 - **Done when:** Three guides each have a "Verify" block and a dated run record that names its
   machines and release, and the index of `docs/README.md` lists them.
+- **Status (2026-12-23, Partial):** more than three guides have a "Verify" block and a dated run record
+  that names its machines and release, and `docs/README.md` lists them
+  ([offload-cargo-test.md](guides/offload-cargo-test.md), `v0.4.10`;
+  [cmake-ctest-on-the-grid.md](guides/cmake-ctest-on-the-grid.md),
+  [transcode-videos-with-ffmpeg.md](guides/transcode-videos-with-ffmpeg.md) and
+  [blender-frames-on-the-grid.md](guides/blender-frames-on-the-grid.md), `0.4.7`), so "Done when" is met.
+  Open: design 0059 D7 lets the first round of ADOPT-1 choose among the candidate jobs, and no session has
+  run. The owner decides whether the item closes before that round.
 
 ### AX-2: Sharded runs, with a build-once mode for Rust
 
@@ -4167,3 +4144,4 @@ Add one dated line per finished item, newest last.
 - 2026-12-14: Docs Batch 4 backlog, guides, USB kit, E10 study pack & release-runbook sync (`agent-win-2/docs-batch4-2026-12-15`, WD4/WD5/WD7/MC10/V-D3/V-D4/V-D8/V-M5/V-W4/V-M6 on `master @ 2d26edc9`): marked `TEST-118` (`#690`), `TEST-121` (`#705`), `BUG-122` (`#717`), `BUG-135` (`#722`), and `BUG-136` (`#719`) Implemented (noting `#725` `RUSTSEC-2026-0675` lockfile update); updated `LV-18` for merged `#693` (`MA4` 6 network fuzz targets); linked open `#720` (`BUG-137`), `#721` (`BUG-106`/`117`/`121`), `#723` (`BUG-94`/`110`), `#726` (`BUG-118`), and `#727` (`BUG-168`); added neutral `BUG-125`–`BUG-171` and `TEST-133` rows; added `docs/guides/troubleshooting.md` (`V-D8`), `docs/study/2026-11-adopt-1/measurement-sheet.md` + `facilitator-sheet.md` fixes (`V-D4`), `V-M5` `ADOPT-4` recorded `v0.4.10` guides, `MC10` `v0.4.10` lessons in `docs/guides/cut-a-release.md`, `WD5`/`V-W4`/`V-M6` clean-install & guide fixes, `WD7` USB setup kit notes in `packaging/usb/README.md`, `design 0118` `Q111`/`#651` sync, and bumped remaining `0.4.9` -> `0.4.10` guide/study version lines. Index recount: 483 items, 280 Implemented, 27 Partial and 176 Planned; 121 open items are In and 82 are Out.
 - 2026-12-22: Rows compared with GitHub and `CHANGELOG.md`. Marked Implemented: `TEST-120` and the 36 `BUG` items that merged between 2026-12-14 and 2026-12-22. `TEST-122`, `TEST-130` and `TEST-133` were finished on their branches in the middle of December without a pull request and land with this change. The other 67 open `BUG` items name a plain branch, and none of their fixes is on `master`: the owner stopped that work on 2026-12-20.
 - 2026-12-22: Reviewed 67 `BUG` items and `TEST-131`, `TEST-132`, whose fixes were on plain branches. 27 land with this change, 11 of them only in part; the row names the part. 42 are dropped: most add checks of links and file types on files that only the user can change, and several would refuse a normal setup such as a linked configuration folder.
+- 2026-12-23: `TEST-116` and `LV-14` marked Implemented. Status notes added for `ENROLL-1`, `USB-1`, `LV-5` and `ADOPT-4`; none of these four changes status.
