@@ -592,15 +592,15 @@ pub fn sanitize_http_origin(url: &str) -> Option<String> {
         };
         (format!("[{inner}]"), port)
     } else {
-        match authority.split_once(':') {
-            Some((host, port)) => (host.to_string(), Some(port)),
-            None => (authority.to_string(), None),
+        let (host, port) = match authority.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        };
+        if !is_valid_host(host) {
+            return None;
         }
+        (host.to_string(), port)
     };
-    let bare_host = host.trim_start_matches('[').trim_end_matches(']');
-    if !is_valid_host(bare_host) {
-        return None;
-    }
     match port {
         None => Some(format!("{scheme}://{host}")),
         Some(p) => {
@@ -2137,6 +2137,8 @@ mod tests {
             "http://evil.example\\@10.0.0.5",
             "http://exa mple.com",
             "http://[not-an-ip]:80",
+            "http://localhost]:8080",
+            "http://10.0.0.5]",
             "http://[fe80::1%eth0]",
             "http://-bad.example",
             "http://a..b",

@@ -38,6 +38,8 @@ features on; a normal build does not compile them. `rusty_grid_core` and
 | `plan_toml_lease` | UTF-8 text | `rusty_grid_cli::plan::parse_plan` (`.oxideswarm/plan.toml`) and `rusty_grid_cli::plan::fuzzing::fuzz_lease_inputs` (`git for-each-ref` RS/US record streams, direct `LeaseRecord` TOML bodies, `bound_lease`, `sanitize_inline`, and `validate_task_id`) |
 | `worker_control_ipc` | raw line bytes | `rusty_grid_worker::control::fuzzing::{fuzz_control_parsers, fuzz_control_stream}` (behind `rusty_grid_worker`'s opt-in `fuzzing` feature): `ControlRequest`/`ControlResponse` JSON round-trips, `ControlHandle::handle_request` in memory, `parse_pause_until`, and `process_control_stream` over an in-memory `tokio::io::duplex` stream |
 | `cold_results_spill` | one mode byte, then raw `OXCR` spill bytes (even) or raw bincode payload wrapped with a valid `OXCR` header and BLAKE3 digest (odd) | `rusty_grid_master::cold_results::fuzzing::{decode_raw, decode_with_valid_header}` exercising magic/version/length/BLAKE3 validation and `TaskResult::from_bincode_bytes` in memory |
+| `worker_portal_request` | one mode byte (modulo 2), one flag byte, then the rest | The unauthenticated standby portal of a worker (`:8080`) through `client::portal_fuzzing`. 0: the request head, read in pieces whose size the flags set (bit 7 repeats the input past the 8 KiB limit): at most 9215 bytes are taken, the line is one trimmed line and the same however the stream is cut. 1: two strings, as the beacon and address strings the answers are built from: `master_from_beacon` names no loopback host to a remote visitor, the redirect adds no header of its own, the status body is JSON of the stated length |
+| `mesh_loader` | the bytes of an AutoRig `input_mesh` | `autorig::detect_mesh_format` and `load_mesh_from_bytes` (GLB and OBJ; needs `rusty_grid_worker`'s `3d` feature): a mesh that loads has whole triangles over existing vertices, finite positions, normals and UVs that are absent or one per vertex, and sizes in proportion to the input |
 
 The in-memory stream, the paused-clock runtime, the chunk splitter and the fixed test secret, keys
 and passphrase are in `src/lib.rs`. None of them is a real secret.
@@ -48,7 +50,7 @@ and passphrase are in `src/lib.rs`. None of them is a real secret.
 
 ```bash
 cd fuzz
-cargo fuzz build -s none                                   # builds the seven targets
+cargo fuzz build -s none                                   # builds every target
 cargo fuzz run inbound_frame -s none -- -max_total_time=60 -max_len=4096
 cargo fuzz run aead_record -s none -- -max_total_time=60 -max_len=4096
 ```
@@ -119,7 +121,7 @@ cargo fuzz run tree_manifest -s none /tmp/work/tree_manifest corpus/tree_manifes
 
 ## CI
 
-The `fuzz` job (Linux) builds the seven targets on a pinned nightly (`nightly-2026-11-10`), runs the
+The `fuzz` job (Linux) builds the targets on a pinned nightly (`nightly-2026-11-10`), runs the
 inputs of `regressions/`, then fuzzes each target for 60 seconds on pull requests and pushes, and
 for 10 minutes on the weekly schedule. A finding fails the job and uploads the crash input as the
 artifact `fuzz-artifacts-<target>`: minimise it locally with `cargo fuzz tmin`, and add it to
@@ -229,12 +231,27 @@ none in the 30-minute ASan runs of the five E4 Tier-2 targets. Developing `dashb
 uncovered `BUG-58`: `crates/master/src/web_ui.rs::hex_decode` (used by unauthenticated
 `GET /api/discovery/probe?nonce=...`) sliced `&text[i..i + 2]` without verifying ASCII hex digits
 first, panicking on 32-byte multi-byte UTF-8 nonces and accepting leading `'+'` signs. Both are
-fixed and locked in `fuzz/regressions/dashboard_json/` and unit tests. All 18 targets now run in
-the CI `fuzz` matrix (60 s per PR/push, 10 min weekly).
+fixed and locked in `fuzz/regressions/dashboard_json/` and unit tests. Every target of the table
+above runs in the CI `fuzz` matrix (60 s per PR/push, 10 min weekly).
+
+`mesh_loader` needed a fix before it could assert its properties: a GLB with an index past the last
+vertex, a partial triangle or a non-finite position loaded, and the rigged export then wrote it on.
+The loader now refuses these (`fuzz/regressions/mesh_loader/glb_*`).
+`worker_portal_request` found that `sanitize_http_origin` accepted a host with a stray `]`
+(`http://localhost]:8080`); fixed, `fuzz/regressions/worker_portal_request/origin_stray_bracket`.
 
 ## Open targets
 
-None — every Rust parser of untrusted bytes on `master` (all 7 original LV-1/LV-18 targets, all 6
-E4 Tier-1 network-facing targets, and all 5 E4 Tier-2 local/grid-derived targets) has a CI
-`cargo-fuzz` target above. (The only remaining non-Rust metadata parser is the shell/PowerShell
-`kit.json` reader in `packaging/usb/install.{sh,ps1}`, tested by `tests/test_launcher_scripts.py`.)
+The sections above are not every parser. An audit for `worker_portal_request` and `mesh_loader` (both
+were missing) found these Rust parsers of bytes from another machine or a task that have no target:
+
+- the HTTP responses that `rusty_grid_core::discovery` reads by hand from a discovery probe or a
+  rendezvous registry (status line and body split, before `serde_json`);
+- the HTTP response reader and `parse_sha256sums` of `rusty_grid_cli::usb_kit`;
+- the task output readers of `rusty_grid_cli::verify_gate` (`parse_cargo_json_failures`,
+  `parse_libtest_failures`, `parse_nextest_failures`) and `pr_body::parse_verify_record(s)`;
+- the hand-written JSON and libtest readers inside the helper program of
+  `crates/cli/src/cargo_build_once.rs`.
+
+The list comes from a search by name, not from a proof. Outside Rust, the shell and PowerShell
+`kit.json` reader in `packaging/usb/install.{sh,ps1}` is covered by `tests/test_launcher_scripts.py`.

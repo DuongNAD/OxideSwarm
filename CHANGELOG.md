@@ -7,6 +7,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Fuzz targets `worker_portal_request` (the standby portal's request head and address strings) and `mesh_loader` (the AutoRig GLB and OBJ loader) in `fuzz/` and the CI `fuzz` matrix; `fuzz/README.md` now lists the parsers that still have none.
+
 - README first screen and honest limits (`README.md`, `LAUNCH-1`, `TESTER-3`): shortened the first screen for strangers (what it does, two install commands, quick start) and rewrote "Status and limits" as one checkable list (not code-signed by Apple or Microsoft, offline Ed25519-signed `SHA256SUMS.sig` from `v0.4.10`, not on Homebrew or crates.io, no independent security review, isolation off by default, Android never run on a device, no speed record against other tools, one maintainer, mostly agent-written code), each line naming its source file.
 - Short offload guide (`docs/guides/offload-cargo-test.md`, `DEMO-8`): rewrote the guide as an 8-step happy path (install, master, pair, worker, check, cold run, warm run, demo script) with a verify list, the recorded `v0.4.10` runs, a troubleshooting table and a "More" section for internals and MCP.
 - Demo script (`examples/demo-cargo-test/run.sh`, `DEMO-2`): runs `oxideswarm doctor`, then `cargo test` twice in a remote workspace on a `tool:cargo` worker (cold sync, warm reuse) and prints a 5-line timing and sync summary; bash 3.2 compatible, optional `--compare` local baseline, with a fake-binary test (`tests/test_demo_cargo_test_script.py`).
@@ -15,6 +17,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **E4 Tier-2 fuzz targets in CI (`V-M2`):** Added `oxcp1_checkpoint`, `junit_xml`, `plan_toml_lease`, `worker_control_ipc`, and `cold_results_spill` `cargo-fuzz` targets, seed corpora, regression inputs, and CI matrix coverage (all 18 untrusted Rust parsers now fuzzed in CI).
 
 ### Fixed
+
+- Dashboard origin validation (`crates/core/src/discovery.rs`, `sanitize_http_origin`): a host with a stray `]`, such as `http://localhost]:8080`, is now refused. It was accepted, and the worker portal then did not see it as a loopback host. Found by the `worker_portal_request` fuzz target.
+- AutoRig GLB input (`crates/worker/src/autorig/mesh_loader.rs`): an index past the last vertex, an index count that is not a multiple of three and a non-finite position are now refused, and normals or UVs that are non-finite or not one per vertex are dropped. Before, the rigged `.glb` carried them on, with 32-bit indices cut to 16 bits.
 
 - Agent-mesh `shell_exec` on Windows (`crates/agent_mesh/src/executor.rs`, `BUG-85`): a command that contains double quotes or starts with a quoted executable now reaches `cmd.exe` unchanged (`/D /S /C` with a verbatim argument) instead of with backslash-escaped quotes; after a timeout, a leftover descendant is killed only if its start time still matches, so a reused PID is left alone.
 - Windows isolation crash cleanup (`windows/revoke-isolation-acls.ps1`, `BUG-123`): also revokes explicit `oxideswarm.toolchain` ACEs on protected descendants (without following junctions), looks for held worker locks in `%TMP%` as well as `%TEMP%`, removes stale lock files, retries AppContainer profile deletion and reports failures, and clears the grant manifest only when every entry was applied.
