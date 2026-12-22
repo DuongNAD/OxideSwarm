@@ -329,3 +329,5 @@ The right column is a recommended default, not a decision.
   and the four item ids were claimed on the hub (COORD-1).
 - 2026-12-22: The owner chose to put Lyra first, so steps 3 and 4 wait. The spike of HOOK-1 is written
   on the branch `claude/hook-1-spike`. Its stop rule still needs ten agent sessions.
+- 2026-12-22, evening: Most of step 1 is done. Pull requests 781 to 784 merged 21 reviewed changes, and
+  the open ones went from 30 to 10. The old pull requests still wait for the owner.
