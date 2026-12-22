@@ -16,6 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Shard benchmark (`benchmarks/grid/bench_shard_r2_m1.py`, `BUG-149`): start-up deadlines use a monotonic clock, the parent closes child log handles after the spawn, an early exit reads only the end of the log, and the other reads close their files.
 - Endurance harness (`benchmarks/endurance/endurance.py`, `BUG-158`): the parent closes each child's log handle right after the spawn, also when the spawn fails, and reads at most 64 KiB of a `--master @file` ticket.
 - Android bridge CI test flake (`crates/android_bridge/src/lib.rs`, `TEST-133`): widened five hardcoded 400 ms–5 s connect/status/exit test poll loops (including `test_concurrent_start_calls_start_only_one_worker`) to `30 s` `Instant` deadlines so slower Windows CI runners have room for Tokio startup and host tool probes.
 - 3D capability stress test env-var concurrency race (`crates/core/tests/m1_3d_adversarial_stress.rs`, `TEST-130`): switched `test_adversarial_overrides_no_gpu_dominates_environment_variables` and `test_adversarial_overrides_no_blender_dominates_environment_variables` from `handle_count_lock().blocking_read()` to `handle_count_lock().blocking_write()` and wrapped process-wide `RUSTY_GRID_*` / `OXIDE_SWARM_*` / `BLENDER_PATH` mutations in an RAII `ScopedEnvVar` guard so parallel capability probes and CLI wire tests cannot observe or inherit transient values or suffer leaks on unwind.

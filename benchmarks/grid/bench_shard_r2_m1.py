@@ -424,11 +424,13 @@ def power_state():
     if platform.system() == "Linux":
         base = "/sys/class/power_supply"
         try:
-            return {
-                n: open(os.path.join(base, n, "status")).read().strip()
-                for n in os.listdir(base)
-                if os.path.exists(os.path.join(base, n, "status"))
-            } or "no battery found"
+            statuses = {}
+            for n in os.listdir(base):
+                status = os.path.join(base, n, "status")
+                if os.path.exists(status):
+                    with open(status) as f:
+                        statuses[n] = f.read().strip()
+            return statuses or "no battery found"
         except OSError:
             return "unknown"
     return "unknown"
@@ -480,6 +482,16 @@ def load_avg():
         return None
 
 
+def log_tail(path, chars=1000):
+    """The last `chars` characters of a log, without reading the whole file."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(max(0, os.fstat(f.fileno()).st_size - 4 * chars))
+            return f.read(4 * chars).decode("utf-8", errors="replace")[-chars:]
+    except OSError:
+        return ""
+
+
 def build_profile(binary):
     p = binary.replace("\\", "/").lower()
     return "release" if "/release/" in p else "debug" if "/debug/" in p else "unknown"
@@ -527,15 +539,15 @@ class Cluster:
         return env
 
     def _spawn(self, name, args):
-        log = open(os.path.join(self.workdir, name + ".log"), "wb")
         kw = {} if IS_WINDOWS else {"start_new_session": True}
-        p = subprocess.Popen(
-            [self.binary] + args,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            env=self._env(os.path.join(self.workdir, "home-" + name)),
-            **kw,
-        )
+        with open(os.path.join(self.workdir, name + ".log"), "wb") as log:
+            p = subprocess.Popen(
+                [self.binary] + args,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                env=self._env(os.path.join(self.workdir, "home-" + name)),
+                **kw,
+            )
         self.procs.append((name, p, log))
         return p
 
@@ -558,14 +570,15 @@ class Cluster:
                 self.blob_dir,
             ],
         )
-        deadline = time.time() + 30
-        while time.time() < deadline:
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
             if master.poll() is not None:
                 raise SystemExit(
                     "master exited early; see " + os.path.join(self.workdir, "master.log")
                 )
             if os.path.exists(port_file) and os.path.getsize(port_file) > 0:
-                txt = open(port_file).read().strip()
+                with open(port_file) as pf:
+                    txt = pf.read().strip()
                 if txt:
                     self.addr = txt if ":" in txt else "127.0.0.1:" + txt
                     break
@@ -588,8 +601,8 @@ class Cluster:
                     "--no-gpu",
                 ],
             )
-        deadline = time.time() + 60
-        while time.time() < deadline:
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
             r = self.run(["workers", "--json"])
             if r.returncode == 0:
                 try:
@@ -599,13 +612,8 @@ class Cluster:
                     pass
             for name, p, log in self.procs:
                 if p.poll() is not None:
-                    log.flush()
                     log_path = os.path.join(self.workdir, name + ".log")
-                    tail = ""
-                    try:
-                        tail = open(log_path, errors="replace").read()[-1000:]
-                    except OSError:
-                        pass
+                    tail = log_tail(log_path)
                     raise SystemExit(f"{name} exited early ({p.returncode}); log:\n{tail}")
             time.sleep(0.1)
         raise SystemExit("workers did not register within 60 s")
