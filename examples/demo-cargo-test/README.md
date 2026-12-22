@@ -12,15 +12,36 @@ twice (cold sync and build, then warm reuse of remote `target/`) and print a
 
 ## Run
 
-From the root of any Rust repository (one with `Cargo.toml`):
+The scripts are in the repository, not in the release archives or installers.
+Clone it once, then run the script from the root of the Rust project you want to
+test (the directory with `Cargo.toml`).
+
+macOS, Linux, or Git Bash:
 
 ```bash
-# macOS / Linux (uses saved config or OXIDESWARM_MASTER)
-bash examples/demo-cargo-test/run.sh --compare -- -p rusty_grid_core --lib
+git clone --depth 1 https://github.com/DuongNAD/OxideSwarm.git "$HOME/OxideSwarm"
+cd /path/to/your-rust-project
+# Saved config or OXIDESWARM_MASTER names the master; --env is for a macOS or Linux worker
+bash "$HOME/OxideSwarm/examples/demo-cargo-test/run.sh" --env CARGO_HOME=.cargo-home --compare
 
-# Pin a remote Windows worker with filesystem isolation
-bash examples/demo-cargo-test/run.sh --os windows --isolation fs --compare
+# Pin a Windows worker with filesystem isolation (no CARGO_HOME override)
+bash "$HOME/OxideSwarm/examples/demo-cargo-test/run.sh" --os windows --isolation fs --compare
 ```
+
+Windows PowerShell:
+
+```powershell
+git clone --depth 1 https://github.com/DuongNAD/OxideSwarm.git "$HOME\OxideSwarm"
+cd C:\path\to\your-rust-project
+powershell -ExecutionPolicy Bypass -File "$HOME\OxideSwarm\examples\demo-cargo-test\run.ps1" --compare
+```
+
+`run.ps1` takes the same options as `run.sh`, also spelled `-Master`,
+`-Workspace`, `-Compare`, `-Isolation`, `-Os`, `-Worker`, `-Env` and `-Bin`.
+
+A worker with `--isolation fs` that has not downloaded the project's dependencies
+needs the steps in
+[Dependencies under `--isolation fs`](../../docs/guides/offload-cargo-test.md#dependencies-under---isolation-fs).
 
 ## Options
 

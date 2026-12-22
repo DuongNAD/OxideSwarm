@@ -21,7 +21,7 @@ Options:
   --isolation, -Isolation <LEVEL>  Require worker isolation: off or fs
                                    (auto-passes --env CARGO_HOME=.cargo-home when --os is
                                    macos or linux unless CARGO_HOME is already set via --env;
-                                   Windows v0.4.11 --isolation fs rejects relative CARGO_HOME)
+                                   a Windows worker with --isolation fs rejects a relative CARGO_HOME)
   --os, -Os <OS>                   Require worker OS: macos, windows, or linux
   --worker, -Worker <NAME>         Pin to a specific worker name or UUID
   --env, -Env <KEY=VAL>            Pass an environment variable to the remote task (repeatable)
