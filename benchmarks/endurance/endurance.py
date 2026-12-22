@@ -1731,6 +1731,9 @@ def _quarantine_path(path: str) -> str:
     return cand
 
 
+MAX_MASTER_TICKET_CHARS = 64 * 1024
+
+
 def write_record(path: str, record: Dict[str, Any], forbidden: Iterable[str] = ()) -> Dict[str, Any]:
     """Write record to `path`, or to `<stem>.quarantine.json` naming offending fields on a privacy hit."""
     text = json.dumps(record, indent=2) + "\n"
@@ -2371,15 +2374,15 @@ class EnduranceCluster:
         return _isolated_process_env(home, self.empty_config)
 
     def _spawn(self, name: str, args: List[str]) -> subprocess.Popen:
-        log = open(os.path.join(self.workdir, name + ".log"), "wb")
         kw: Dict[str, Any] = {} if IS_WINDOWS else {"start_new_session": True}
-        p = subprocess.Popen(
-            [self.binary] + args,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            env=self._build_env(os.path.join(self.workdir, "home-" + name)),
-            **kw,
-        )
+        with open(os.path.join(self.workdir, name + ".log"), "wb") as log:
+            p = subprocess.Popen(
+                [self.binary] + args,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                env=self._build_env(os.path.join(self.workdir, "home-" + name)),
+                **kw,
+            )
         self.procs.append((name, p, log))
         self.pids[name] = p.pid
         return p
@@ -2584,7 +2587,10 @@ def resolve_master_arg(raw: Optional[str]) -> Optional[str]:
         if not path or not os.path.isfile(path):
             raise ValueError("master ticket file not found: %s" % path)
         with open(path, encoding="utf-8") as f:
-            content = f.read().strip()
+            content = f.read(MAX_MASTER_TICKET_CHARS + 1)
+        if len(content) > MAX_MASTER_TICKET_CHARS:
+            raise ValueError("master ticket file is too large: %s" % path)
+        content = content.strip()
         if not content:
             raise ValueError("master ticket file is empty: %s" % path)
         return content
@@ -3340,20 +3346,20 @@ class SoakCluster(EnduranceCluster):
         return out
 
     def _spawn_role_proc(self, log_name: str, home_name: str, args: List[str], new_group: bool = False) -> Tuple[subprocess.Popen, Any]:
-        log = open(os.path.join(self.workdir, log_name + ".log"), "wb")
         kw: Dict[str, Any] = {}
         if IS_WINDOWS:
             if new_group:
                 kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
         else:
             kw["start_new_session"] = True
-        p = subprocess.Popen(
-            [self.binary] + args,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            env=self._build_env(os.path.join(self.workdir, "home-" + home_name)),
-            **kw,
-        )
+        with open(os.path.join(self.workdir, log_name + ".log"), "wb") as log:
+            p = subprocess.Popen(
+                [self.binary] + args,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                env=self._build_env(os.path.join(self.workdir, "home-" + home_name)),
+                **kw,
+            )
         self._record_pid_start(p.pid)
         return p, log
 
