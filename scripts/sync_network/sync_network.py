@@ -20,6 +20,7 @@ import argparse
 import platform
 import unicodedata
 from http.server import HTTPServer, BaseHTTPRequestHandler
+from socketserver import TCPServer
 from urllib.request import urlopen, Request
 from urllib.error import URLError, HTTPError
 
@@ -264,6 +265,16 @@ class PingHttpHandler(BaseHTTPRequestHandler):
             self.send_response(404)
             self.end_headers()
 
+class PingHttpServer(HTTPServer):
+    """`HTTPServer` without the reverse DNS lookup of its address, whose result nothing here uses.
+
+    On a machine with slow or broken DNS that lookup holds up the start for half a minute or more.
+    """
+
+    def server_bind(self):
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
 def write_ping_success(sync_dir, client_ip, server_ip, port, rtt_ms, pong_data, client_platform=None, client_node=None):
     """Write authoritative ping_success.txt conforming to verification assertions."""
     filepath = os.path.join(sync_dir, "ping_success.txt")
@@ -366,7 +377,7 @@ EPOCH_MS={int(time.time() * 1000)}
 
     # 3. Bind and serve
     try:
-        server = HTTPServer(("0.0.0.0", port), PingHttpHandler)
+        server = PingHttpServer(("0.0.0.0", port), PingHttpHandler)
     except Exception as err:
         emit_error_log(sync_dir, "SERVER_BIND", f"0.0.0.0:{port}", err)
         raise
