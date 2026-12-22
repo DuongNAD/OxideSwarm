@@ -88,6 +88,7 @@ pub(crate) fn is_routable_or_loopback_cluster_addr(addr: &str) -> bool {
         .trim_start_matches('[')
         .trim_end_matches(']');
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        let ip = ip.to_canonical();
         if ip.is_multicast()
             || ip.is_unspecified()
             || matches!(ip, std::net::IpAddr::V4(v4) if v4.is_broadcast())
@@ -172,11 +173,13 @@ impl KeyedRendezvousStore {
 
         let now = crate::now_utc_secs();
         if let Some(ref secret) = self.config.cluster_secret {
-            if !lease.verify(secret, LEASE_CLOCK_SKEW_SECS) {
+            if !lease.verify(secret, LEASE_CLOCK_SKEW_SECS)
+                || !lease.verify_key_signature(LEASE_CLOCK_SKEW_SECS)
+            {
                 return Err((
                     401,
                     "Invalid signature",
-                    "Rendezvous lease HMAC signature verification failed".to_string(),
+                    "Rendezvous lease requires valid HMAC and Ed25519 key signatures matching the configured cluster secret".to_string(),
                 ));
             }
         } else if !self.config.allow_unsigned
@@ -192,7 +195,9 @@ impl KeyedRendezvousStore {
                         .to_string(),
                 ));
             }
-        } else if now + LEASE_CLOCK_SKEW_SECS < lease.timestamp || is_lease_expired(&lease, now) {
+        } else if now.saturating_add(LEASE_CLOCK_SKEW_SECS) < lease.timestamp
+            || is_lease_expired(&lease, now)
+        {
             return Err((
                 400,
                 "Expired lease",
@@ -208,6 +213,15 @@ impl KeyedRendezvousStore {
 
         let mut guard = self.leases.write().await;
         guard.retain(|_, existing| !is_lease_expired(existing, now));
+        if let Some(existing) = guard.get(&slot_key) {
+            if lease.timestamp < existing.timestamp {
+                return Err((
+                    409,
+                    "Stale lease",
+                    "Rendezvous lease timestamp is older than the active lease".to_string(),
+                ));
+            }
+        }
         if !guard.contains_key(&slot_key) && guard.len() >= self.config.max_leases {
             return Err((
                 503,
@@ -262,8 +276,14 @@ impl KeyedRendezvousStore {
             found.clone()
         };
 
-        if lease.key_signature.is_some() {
-            let Some(ref key_hex) = lease.lease_key else {
+        if self.config.cluster_secret.is_some() || lease.key_signature.is_some() {
+            let expected_key = lease.lease_key.clone().or_else(|| {
+                self.config
+                    .cluster_secret
+                    .as_ref()
+                    .map(derive_rendezvous_key)
+            });
+            let Some(ref key_hex) = expected_key else {
                 return Err(401);
             };
             let Some(hdr) = read_auth_header else {
@@ -670,5 +690,141 @@ mod tests {
         }
         assert_eq!(store.lookup(Some(&key), Some(&auth)).await, Err(404));
         assert!(store.is_empty().await);
+    }
+
+    #[tokio::test]
+    async fn bug166_cluster_secret_mode_blocks_key_signature_stripping_read_auth_bypass() {
+        let sec = secret(0x77);
+        let key = derive_rendezvous_key(&sec);
+        let store = KeyedRendezvousStore::new(KeyedRendezvousConfig {
+            max_leases: 4,
+            max_ttl_secs: 300,
+            allow_unsigned: false,
+            cluster_secret: Some(sec.clone()),
+        });
+
+        let good = signed_lease(&sec, "10.0.0.10:8088", Some("secret-ticket"), 120);
+        store.register(good).await.unwrap();
+
+        // Attacker intercepts a signed lease and strips key_signature while keeping the HMAC
+        // signature intact. Registering it must be refused with 401 so read auth cannot be stripped.
+        let mut stripped = signed_lease(&sec, "10.0.0.10:8088", Some("secret-ticket"), 120);
+        stripped.key_signature = None;
+        let err = store
+            .register(stripped)
+            .await
+            .expect_err("cluster_secret mode must reject leases with stripped key_signature");
+        assert_eq!(err.0, 401);
+
+        // Even if an entry without key_signature existed in cluster_secret mode, lookup must still
+        // require X-OxideSwarm-Lease-Auth instead of returning the lease unauthenticated.
+        {
+            let mut guard = store.leases.write().await;
+            if let Some(entry) = guard.get_mut(&key) {
+                entry.key_signature = None;
+            }
+        }
+        assert_eq!(
+            store.lookup(None, None).await,
+            Err(401),
+            "cluster_secret lookup must require read auth even when stored key_signature is absent"
+        );
+        assert_eq!(
+            store.lookup(Some(&key), None).await,
+            Err(401),
+            "keyed cluster_secret lookup must require read auth"
+        );
+        let now = crate::now_utc_secs();
+        let auth = sign_rendezvous_read_auth(&sec, &key, now);
+        let got = store.lookup(None, Some(&auth)).await.unwrap();
+        assert_eq!(got.p2p_ticket.as_deref(), Some("secret-ticket"));
+    }
+
+    #[tokio::test]
+    async fn bug166_store_rejects_stale_lease_timestamp_rollback_and_allows_renewal() {
+        let sec = secret(0x88);
+        let key = derive_rendezvous_key(&sec);
+        let store = KeyedRendezvousStore::new(KeyedRendezvousConfig::default());
+        let now = crate::now_utc_secs();
+
+        let mut older = RendezvousLease::new(
+            "10.0.0.10:8088",
+            "",
+            "old-master",
+            Some("ticket-old".to_string()),
+            1,
+            300,
+        );
+        older.timestamp = now.saturating_sub(60);
+        older.sign(&sec);
+
+        let mut newer = RendezvousLease::new(
+            "10.0.0.20:8088",
+            "",
+            "new-master",
+            Some("ticket-new".to_string()),
+            2,
+            300,
+        );
+        newer.timestamp = now;
+        newer.sign(&sec);
+
+        store.register(newer).await.unwrap();
+
+        // Replaying the older, still-unexpired signed lease must be refused with 409 Conflict.
+        let err = store
+            .register(older)
+            .await
+            .expect_err("replaying an older lease timestamp must not overwrite a newer lease");
+        assert_eq!(err.0, 409);
+
+        let auth = sign_rendezvous_read_auth(&sec, &key, now);
+        let active = store.lookup(Some(&key), Some(&auth)).await.unwrap();
+        assert_eq!(active.cluster_addr, "10.0.0.20:8088");
+        assert_eq!(active.p2p_ticket.as_deref(), Some("ticket-new"));
+
+        // Same-second renewal (timestamp == existing.timestamp) must still be accepted.
+        let mut same_ts = RendezvousLease::new(
+            "10.0.0.30:8088",
+            "",
+            "renewed-master",
+            Some("ticket-renewed".to_string()),
+            3,
+            300,
+        );
+        same_ts.timestamp = now;
+        same_ts.sign(&sec);
+        store.register(same_ts).await.unwrap();
+
+        let renewed = store.lookup(Some(&key), Some(&auth)).await.unwrap();
+        assert_eq!(renewed.cluster_addr, "10.0.0.30:8088");
+    }
+
+    #[test]
+    fn bug64_rendezvous_rejects_ipv4_mapped_unspecified_multicast_and_broadcast() {
+        for bad in [
+            "[::ffff:0.0.0.0]:8088",
+            "[::ffff:224.0.0.1]:8088",
+            "[::ffff:255.255.255.255]:8088",
+            "0.0.0.0:8088",
+            "224.0.0.1:8088",
+            "255.255.255.255:8088",
+        ] {
+            assert!(
+                !is_routable_or_loopback_cluster_addr(bad),
+                "expected {bad} to be rejected"
+            );
+        }
+        for good in [
+            "[::ffff:127.0.0.1]:8088",
+            "[::ffff:10.0.0.5]:8088",
+            "10.0.0.5:8088",
+            "[fd00::1]:8088",
+        ] {
+            assert!(
+                is_routable_or_loopback_cluster_addr(good),
+                "expected {good} to be accepted"
+            );
+        }
     }
 }

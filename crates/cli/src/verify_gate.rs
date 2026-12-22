@@ -1406,8 +1406,22 @@ fn write_atomic_new_file(tmp: &Path, body: &[u8]) -> std::io::Result<()> {
     f.sync_all()
 }
 
+/// Creates `dir` when nothing is there. Another run may create it between the check and the call,
+/// so "already exists" is not an error here: the caller inspects the entry afterwards.
+fn create_dir_if_missing(dir: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => match std::fs::create_dir(dir) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => Err(e),
+            _ => Ok(()),
+        },
+        _ => Ok(()),
+    }
+}
+
 fn ensure_verify_dir(repo_dir: &Path) -> Result<PathBuf, String> {
     let dot_ox = repo_dir.join(".oxideswarm");
+    create_dir_if_missing(&dot_ox)
+        .map_err(|ce| format!("create dir {}: {ce}", dot_ox.display()))?;
     match std::fs::symlink_metadata(&dot_ox) {
         Ok(m) if is_link_or_reparse(&m) => {
             return Err(format!("refusing symlinked dir {}", dot_ox.display()));
@@ -1419,13 +1433,11 @@ fn ensure_verify_dir(repo_dir: &Path) -> Result<PathBuf, String> {
             ));
         }
         Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir(&dot_ox)
-                .map_err(|ce| format!("create dir {}: {ce}", dot_ox.display()))?;
-        }
         Err(e) => return Err(format!("inspect dir {}: {e}", dot_ox.display())),
     }
     let dir = dot_ox.join("verify");
+    create_dir_if_missing(&dir)
+        .map_err(|ce| format!("create verify dir {}: {ce}", dir.display()))?;
     match std::fs::symlink_metadata(&dir) {
         Ok(m) if is_link_or_reparse(&m) => {
             return Err(format!("refusing symlinked verify dir {}", dir.display()));
@@ -1437,10 +1449,6 @@ fn ensure_verify_dir(repo_dir: &Path) -> Result<PathBuf, String> {
             ));
         }
         Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir(&dir)
-                .map_err(|ce| format!("create verify dir {}: {ce}", dir.display()))?;
-        }
         Err(e) => return Err(format!("inspect verify dir {}: {e}", dir.display())),
     }
     Ok(dir)
@@ -3136,5 +3144,27 @@ boom expected true
             err_rec.contains("directory") || err_rec.contains("not a regular file"),
             "unexpected dir record error: {err_rec}"
         );
+    }
+
+    #[test]
+    fn ensure_verify_dir_succeeds_for_runs_that_create_it_at_once() {
+        const THREADS: usize = 16;
+        for _ in 0..200 {
+            let repo = tempfile::tempdir().unwrap();
+            let barrier = std::sync::Barrier::new(THREADS);
+            std::thread::scope(|s| {
+                let runs: Vec<_> = (0..THREADS)
+                    .map(|_| {
+                        s.spawn(|| {
+                            barrier.wait();
+                            ensure_verify_dir(repo.path())
+                        })
+                    })
+                    .collect();
+                for run in runs {
+                    run.join().unwrap().unwrap();
+                }
+            });
+        }
     }
 }

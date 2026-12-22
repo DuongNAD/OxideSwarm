@@ -4108,5 +4108,37 @@ class Bug141RemoteSoakIoTests(unittest.TestCase):
                         subprocess.run(["cmd.exe", "/C", "rmdir", link_path], capture_output=True)
 
 
+class Bug158LogHandleAndTicketTests(unittest.TestCase):
+    def test_spawn_closes_the_parent_log_handle_even_when_popen_fails(self) -> None:
+        seen = []
+
+        def popen(*_args, **kwargs):
+            seen.append(kwargs["stdout"])
+            if len(seen) % 2 == 0:
+                raise OSError("spawn failed")
+            return mock.MagicMock(pid=1)
+
+        with tempfile.TemporaryDirectory() as td:
+            cluster = endurance.EnduranceCluster(sys.executable, td, workers=1)
+            soak = endurance.SoakCluster(sys.executable, td, workers=1)
+            with mock.patch.object(endurance.subprocess, "Popen", side_effect=popen), \
+                 mock.patch.object(soak, "_record_pid_start"):
+                cluster._spawn("master", [])
+                with self.assertRaises(OSError):
+                    cluster._spawn("broken", [])
+                soak._spawn_role_proc("worker0-1", "worker0", [])
+                with self.assertRaises(OSError):
+                    soak._spawn_role_proc("worker0-2", "worker0", [])
+            self.assertEqual([log.closed for log in seen], [True] * 4)
+
+    def test_master_ticket_file_is_read_with_a_bound(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ticket = os.path.join(td, "ticket.txt")
+            with open(ticket, "w", encoding="utf-8") as f:
+                f.write("x" * (64 * 1024 + 1))
+            with self.assertRaisesRegex(ValueError, "too large"):
+                endurance.resolve_master_arg("@" + ticket)
+
+
 if __name__ == "__main__":
     unittest.main()

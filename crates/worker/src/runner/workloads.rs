@@ -267,9 +267,8 @@ impl TaskRunner {
                             vec![script_path.to_string_lossy().to_string()],
                         )
                     } else {
-                        let base = env
-                            .get("PATH")
-                            .cloned()
+                        let base = crate::isolation::env_get(&env, "PATH")
+                            .map(str::to_owned)
                             .unwrap_or_else(|| std::env::var("PATH").unwrap_or_default());
                         let effective_path = augment_windows_path(&base);
                         let sh_resolved = resolve_windows_executable("sh", &effective_path);
@@ -661,9 +660,8 @@ impl TaskRunner {
 
         #[cfg(windows)]
         let effective_path = {
-            let base = env
-                .get("PATH")
-                .cloned()
+            let base = crate::isolation::env_get(env, "PATH")
+                .map(str::to_owned)
                 .unwrap_or_else(|| std::env::var("PATH").unwrap_or_default());
             augment_windows_path(&base)
         };

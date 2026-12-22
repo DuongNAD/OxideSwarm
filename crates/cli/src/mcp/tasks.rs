@@ -31,6 +31,10 @@ pub const MAX_Q55_WAIT_MS: u64 = 120_000;
 /// Poll interval hint (in milliseconds) advertised on MCP task records.
 pub const DEFAULT_TASK_POLL_INTERVAL_MS: u64 = 500;
 
+/// The least time `tasks/result` gives the master for its first answer, so a small `wait_ms` asks
+/// for the current status over a slow link instead of failing before the reply can arrive.
+const FIRST_ANSWER_FLOOR: Duration = Duration::from_secs(2);
+
 /// Validates that a caller-supplied `wait_ms` value lies within the `Q55` range `1..=120_000`.
 pub(crate) fn validate_wait_ms(ms: u64) -> Result<u64, String> {
     if (1..=MAX_Q55_WAIT_MS).contains(&ms) {
@@ -131,11 +135,15 @@ fn require_params_object(
 }
 
 fn parse_task_id_from_obj(obj: &serde_json::Map<String, Value>) -> Result<TaskId, String> {
-    let raw = obj
-        .get("taskId")
-        .or_else(|| obj.get("task_id"))
-        .and_then(Value::as_str)
-        .ok_or_else(|| "Missing required parameter 'taskId'".to_string())?;
+    let raw = if let Some(val) = obj.get("taskId").filter(|v| !v.is_null()) {
+        val.as_str()
+            .ok_or_else(|| "Property 'taskId' must be a string".to_string())?
+    } else if let Some(val) = obj.get("task_id").filter(|v| !v.is_null()) {
+        val.as_str()
+            .ok_or_else(|| "Property 'task_id' must be a string".to_string())?
+    } else {
+        return Err("Missing required parameter 'taskId'".to_string());
+    };
     let uuid = Uuid::parse_str(raw).map_err(|e| format!("Invalid taskId UUID '{raw}': {e}"))?;
     Ok(TaskId(uuid))
 }
@@ -275,6 +283,17 @@ pub(crate) async fn handle_tasks_result(
         },
     };
 
+    let mut cancel_rx = ctx.cancel_rx.clone();
+    if *cancel_rx.borrow() {
+        ctx.aborted_by_cancel = true;
+        return JsonRpcResponse::error(
+            id,
+            INTERNAL_ERROR,
+            format!("Wait for task {task_id} cancelled"),
+            None,
+        );
+    }
+
     if let Some(ref out_dir_str) = explicit_output_dir {
         let cwd = match std::env::current_dir() {
             Ok(dir) => dir,
@@ -330,7 +349,31 @@ pub(crate) async fn handle_tasks_result(
     let format_args_val = Value::Object(format_args);
 
     let deadline = crate::matrix::safe_deadline(Duration::from_millis(wait_ms));
-    let mut cancel_rx = ctx.cancel_rx.clone();
+    let mut last_status: Option<(TaskStatus, String, Option<Uuid>, Option<String>)> = None;
+
+    let status_response = |id: Option<Value>,
+                           status: TaskStatus,
+                           state_name: String,
+                           assigned_worker: Option<Uuid>,
+                           error: Option<String>| {
+        let timed_out = if status.is_terminal() {
+            status == TaskStatus::TimedOut
+        } else {
+            true
+        };
+        let mut body = json!({
+            "task_id": task_id.to_string(),
+            "status": mcp_task_status_str(status),
+            "state": state_name,
+            "assigned_worker": assigned_worker,
+            "timed_out": timed_out,
+        });
+        if let Some(err_msg) = error {
+            body["error"] = Value::String(err_msg);
+        }
+        let tool_res = ToolCallResult::ok_json(&body);
+        JsonRpcResponse::success(id, attach_related_task_meta(&tool_res, task_id))
+    };
 
     loop {
         if *cancel_rx.borrow() {
@@ -342,10 +385,55 @@ pub(crate) async fn handle_tasks_result(
                 None,
             );
         }
-        match state
-            .request(&ClientMessage::GetTaskResult { task_id })
-            .await
-        {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            if let Some((status, state_name, assigned_worker, error)) = last_status {
+                return status_response(id, status, state_name, assigned_worker, error);
+            }
+        }
+        let answer_by = if last_status.is_none() {
+            deadline.max(now + FIRST_ANSWER_FLOOR)
+        } else {
+            deadline
+        };
+        let rpc_timeout = answer_by
+            .saturating_duration_since(now)
+            .min(super::DEFAULT_MASTER_RPC_TIMEOUT)
+            .max(Duration::from_millis(1));
+        let req = ClientMessage::GetTaskResult { task_id };
+        let rpc_outcome = tokio::select! {
+            biased;
+            _ = wait_for_cancel_true(&mut cancel_rx) => {
+                ctx.aborted_by_cancel = true;
+                return JsonRpcResponse::error(
+                    id,
+                    INTERNAL_ERROR,
+                    format!("Wait for task {task_id} cancelled"),
+                    None,
+                );
+            }
+            res = tokio::time::timeout_at(
+                answer_by,
+                state.request_with_timeout(&req, rpc_timeout),
+            ) => res,
+        };
+        let resp = match rpc_outcome {
+            Ok(res) => res,
+            Err(_) => {
+                if let Some((status, state_name, assigned_worker, error)) = last_status {
+                    return status_response(id, status, state_name, assigned_worker, error);
+                }
+                return JsonRpcResponse::error(
+                    id,
+                    INTERNAL_ERROR,
+                    format!(
+                        "Timed out waiting for Master response for task {task_id} within {wait_ms} ms"
+                    ),
+                    None,
+                );
+            }
+        };
+        match resp {
             Ok(ClientResponse::TaskCompleted { result, .. }) => {
                 let tool_res = format_completed_task_result_with_start(
                     state,
@@ -366,27 +454,9 @@ pub(crate) async fn handle_tasks_result(
             }) => {
                 let now = tokio::time::Instant::now();
                 if status.is_terminal() || now >= deadline {
-                    let timed_out = if status.is_terminal() {
-                        status == TaskStatus::TimedOut
-                    } else {
-                        true
-                    };
-                    let mut body = json!({
-                        "task_id": task_id.to_string(),
-                        "status": mcp_task_status_str(status),
-                        "state": state_name,
-                        "assigned_worker": assigned_worker,
-                        "timed_out": timed_out,
-                    });
-                    if let Some(err_msg) = error {
-                        body["error"] = Value::String(err_msg);
-                    }
-                    let tool_res = ToolCallResult::ok_json(&body);
-                    return JsonRpcResponse::success(
-                        id,
-                        attach_related_task_meta(&tool_res, task_id),
-                    );
+                    return status_response(id, status, state_name, assigned_worker, error);
                 }
+                last_status = Some((status, state_name, assigned_worker, error));
                 let sleep_until = (now + Duration::from_millis(100)).min(deadline);
                 tokio::select! {
                     biased;
@@ -413,7 +483,14 @@ pub(crate) async fn handle_tasks_result(
                     None,
                 );
             }
-            Err(e) => return JsonRpcResponse::error(id, INTERNAL_ERROR, e, None),
+            Err(e) => {
+                if tokio::time::Instant::now() >= deadline {
+                    if let Some((status, state_name, assigned_worker, error)) = last_status {
+                        return status_response(id, status, state_name, assigned_worker, error);
+                    }
+                }
+                return JsonRpcResponse::error(id, INTERNAL_ERROR, e, None);
+            }
         }
     }
 }
@@ -453,30 +530,34 @@ pub(crate) async fn handle_tasks_cancel(
                 state_name,
                 error,
                 ..
-            }) => JsonRpcResponse::success(
-                id,
-                json!({
-                    "taskId": task_id.to_string(),
-                    "status": mcp_task_status_str(status),
-                    "statusMessage": error.unwrap_or_else(|| {
+            }) => {
+                let status_message = error.unwrap_or_else(|| {
+                    if status == TaskStatus::Cancelled {
+                        format!("Task {task_id} cancelled")
+                    } else {
                         format!("Task {task_id} could not be cancelled (state: {state_name})")
+                    }
+                });
+                JsonRpcResponse::success(
+                    id,
+                    json!({
+                        "taskId": task_id.to_string(),
+                        "status": mcp_task_status_str(status),
+                        "statusMessage": status_message,
+                        "state": state_name,
                     }),
-                    "state": state_name,
-                }),
-            ),
+                )
+            }
             Ok(ClientResponse::Error { message }) => {
                 JsonRpcResponse::error(id, INVALID_PARAMS, message, None)
             }
-            _ => JsonRpcResponse::success(
+            Ok(other) => JsonRpcResponse::error(
                 id,
-                json!({
-                    "taskId": task_id.to_string(),
-                    "status": "completed",
-                    "statusMessage": format!(
-                        "Task {task_id} could not be cancelled (already terminal or not found)"
-                    ),
-                }),
+                INTERNAL_ERROR,
+                format!("Unexpected Master response: {other:?}"),
+                None,
             ),
+            Err(e) => JsonRpcResponse::error(id, INTERNAL_ERROR, e, None),
         },
         Ok(ClientResponse::Error { message }) => {
             JsonRpcResponse::error(id, INVALID_PARAMS, message, None)
@@ -777,5 +858,223 @@ mod tests {
         .await;
         assert_eq!(missing_resp.error.unwrap().code, INVALID_PARAMS);
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bug150_handle_tasks_result_bounds_stalled_rpc_by_wait_ms_and_cancel() {
+        let _env_guard = crate::test_env_lock::lock_read_async().await;
+        let task_id = TaskId(Uuid::new_v4());
+
+        // Case 1: Master accepts Hello + GetTaskResult and never replies; wait_ms=200 must bound it.
+        let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr1 = listener1.local_addr().unwrap().to_string();
+        let (hold1_tx, hold1_rx) = tokio::sync::oneshot::channel::<()>();
+        let server1 = tokio::spawn(async move {
+            let (sock, _) = listener1.accept().await.unwrap();
+            let mut transport = MessageTransport::new(sock);
+            accept_hello(&mut transport).await;
+            let req: ClientMessage = transport.recv_msg().await.unwrap().unwrap();
+            assert!(matches!(req, ClientMessage::GetTaskResult { .. }));
+            let _ = hold1_rx.await;
+        });
+
+        let state1 = McpState::new(addr1, None);
+        let mut ctx1 = ToolCallContext::default();
+        let params1 = json!({ "taskId": task_id.to_string(), "wait_ms": 200 });
+        let resp1 = tokio::time::timeout(
+            Duration::from_secs(8),
+            handle_tasks_result(&state1, Some(json!(101)), Some(&params1), &mut ctx1),
+        )
+        .await
+        .expect("stalled GetTaskResult must be bounded, not wait for the 10 s default RPC timeout");
+        let _ = hold1_tx.send(());
+        let _ = server1.await;
+        let err1 = resp1
+            .error
+            .expect("stalled GetTaskResult without prior status must return JSON-RPC error");
+        assert_eq!(err1.code, INTERNAL_ERROR);
+        assert!(!ctx1.aborted_by_cancel);
+
+        // Case 2: Master stalls on GetTaskResult with long wait_ms; client cancellation aborts promptly.
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap().to_string();
+        let (hold2_tx, hold2_rx) = tokio::sync::oneshot::channel::<()>();
+        let server2 = tokio::spawn(async move {
+            let (sock, _) = listener2.accept().await.unwrap();
+            let mut transport = MessageTransport::new(sock);
+            accept_hello(&mut transport).await;
+            let req: ClientMessage = transport.recv_msg().await.unwrap().unwrap();
+            assert!(matches!(req, ClientMessage::GetTaskResult { .. }));
+            let _ = hold2_rx.await;
+        });
+
+        let state2 = McpState::new(addr2, None);
+        let mut ctx2 = ToolCallContext::default();
+        let cancel_tx = ctx2.cancel_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let _ = cancel_tx.send(true);
+        });
+        let params2 = json!({ "taskId": task_id.to_string(), "wait_ms": 30_000 });
+        let resp2 = tokio::time::timeout(
+            Duration::from_secs(2),
+            handle_tasks_result(&state2, Some(json!(102)), Some(&params2), &mut ctx2),
+        )
+        .await
+        .expect("in-flight GetTaskResult must abort promptly on client cancellation");
+        let _ = hold2_tx.send(());
+        let _ = server2.await;
+        let err2 = resp2
+            .error
+            .expect("cancelled tasks/result must return JSON-RPC error");
+        assert_eq!(err2.code, INTERNAL_ERROR);
+        assert!(err2.message.to_ascii_lowercase().contains("cancel"));
+        assert!(ctx2.aborted_by_cancel);
+    }
+
+    #[tokio::test]
+    async fn bug150_handle_tasks_result_small_wait_ms_still_reports_a_slow_masters_status() {
+        let _env_guard = crate::test_env_lock::lock_read_async().await;
+        let task_id = TaskId(Uuid::new_v4());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut transport = MessageTransport::new(sock);
+            accept_hello(&mut transport).await;
+            let _req: ClientMessage = transport.recv_msg().await.unwrap().unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            transport
+                .send_msg(&ClientResponse::TaskStatusInfo {
+                    task_id,
+                    status: TaskStatus::Running,
+                    state_name: "running".to_string(),
+                    assigned_worker: None,
+                    error: None,
+                })
+                .await
+                .unwrap();
+        });
+
+        let state = McpState::new(addr, None);
+        let mut ctx = ToolCallContext::default();
+        let params = json!({ "taskId": task_id.to_string(), "wait_ms": 1 });
+        let resp = handle_tasks_result(&state, Some(json!(103)), Some(&params), &mut ctx).await;
+        server.await.unwrap();
+        assert!(resp.error.is_none(), "{:?}", resp.error.map(|e| e.message));
+    }
+
+    #[tokio::test]
+    async fn bug150_handle_tasks_cancel_fails_closed_on_followup_disconnect_and_unexpected_reply() {
+        let _env_guard = crate::test_env_lock::lock_read_async().await;
+        let tid1 = TaskId(Uuid::new_v4());
+        let tid2 = TaskId(Uuid::new_v4());
+
+        // Case 1: Master rejects CancelTask (success: false), then disconnects on GetTaskStatus
+        // (and on any fresh retry connection). Must return INTERNAL_ERROR, never status="completed".
+        let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr1 = listener1.local_addr().unwrap().to_string();
+        let server1 = tokio::spawn(async move {
+            let (sock, _) = listener1.accept().await.unwrap();
+            let mut transport = MessageTransport::new(sock);
+            accept_hello(&mut transport).await;
+            let req: ClientMessage = transport.recv_msg().await.unwrap().unwrap();
+            assert!(matches!(req, ClientMessage::CancelTask { .. }));
+            transport
+                .send_msg(&ClientResponse::TaskCancelled {
+                    task_id: tid1,
+                    success: false,
+                })
+                .await
+                .unwrap();
+            // Receive GetTaskStatus then close without replying.
+            let _ = transport.recv_msg::<ClientMessage>().await;
+            drop(transport);
+            // Also close if McpState opens a fresh retry socket.
+            if let Ok(Ok((sock2, _))) =
+                tokio::time::timeout(Duration::from_millis(500), listener1.accept()).await
+            {
+                let mut t2 = MessageTransport::new(sock2);
+                accept_hello(&mut t2).await;
+                let _ = t2.recv_msg::<ClientMessage>().await;
+                drop(t2);
+            }
+        });
+
+        let state1 = McpState::new(addr1, None);
+        let resp1 = handle_tasks_cancel(
+            &state1,
+            Some(json!(11)),
+            Some(&json!({ "taskId": tid1.to_string() })),
+        )
+        .await;
+        server1.await.unwrap();
+        assert!(
+            resp1.result.is_none(),
+            "disconnect during follow-up GetTaskStatus must not fabricate status=completed: {resp1:?}"
+        );
+        assert_eq!(resp1.error.unwrap().code, INTERNAL_ERROR);
+
+        // Case 2: Master answers follow-up GetTaskStatus with unexpected response variant.
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap().to_string();
+        let server2 = tokio::spawn(async move {
+            let (sock, _) = listener2.accept().await.unwrap();
+            let mut transport = MessageTransport::new(sock);
+            accept_hello(&mut transport).await;
+            let req: ClientMessage = transport.recv_msg().await.unwrap().unwrap();
+            assert!(matches!(req, ClientMessage::CancelTask { .. }));
+            transport
+                .send_msg(&ClientResponse::TaskCancelled {
+                    task_id: tid2,
+                    success: false,
+                })
+                .await
+                .unwrap();
+            let req2: ClientMessage = transport.recv_msg().await.unwrap().unwrap();
+            assert!(matches!(req2, ClientMessage::GetTaskStatus { .. }));
+            transport
+                .send_msg(&ClientResponse::WorkerList { workers: vec![] })
+                .await
+                .unwrap();
+        });
+
+        let state2 = McpState::new(addr2, None);
+        let resp2 = handle_tasks_cancel(
+            &state2,
+            Some(json!(12)),
+            Some(&json!({ "taskId": tid2.to_string() })),
+        )
+        .await;
+        server2.await.unwrap();
+        assert!(
+            resp2.result.is_none(),
+            "unexpected reply during follow-up GetTaskStatus must not fabricate status=completed: {resp2:?}"
+        );
+        assert_eq!(resp2.error.unwrap().code, INTERNAL_ERROR);
+    }
+
+    #[test]
+    fn bug150_parse_task_id_rejects_wrong_type_even_with_valid_alias() {
+        let valid = Uuid::new_v4().to_string();
+        let err_int = parse_task_id_param(Some(&json!({ "taskId": 123 }))).unwrap_err();
+        assert!(
+            err_int.contains("string"),
+            "expected type error for non-string taskId, got: {err_int}"
+        );
+        let err_alias = parse_task_id_param(Some(&json!({
+            "taskId": 123,
+            "task_id": valid
+        })))
+        .unwrap_err();
+        assert!(
+            err_alias.contains("string"),
+            "non-string taskId must fail closed instead of falling back to task_id: {err_alias}"
+        );
+        let err_snake = parse_task_id_param(Some(&json!({ "task_id": true }))).unwrap_err();
+        assert!(
+            err_snake.contains("string"),
+            "expected type error for non-string task_id, got: {err_snake}"
+        );
     }
 }

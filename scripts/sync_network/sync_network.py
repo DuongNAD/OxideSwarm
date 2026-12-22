@@ -20,11 +20,13 @@ import argparse
 import platform
 import unicodedata
 from http.server import HTTPServer, BaseHTTPRequestHandler
+from socketserver import TCPServer
 from urllib.request import urlopen, Request
 from urllib.error import URLError, HTTPError
 
 DEFAULT_PORT = 8085
 SESSION_TTL = 180.0  # seconds
+MAX_SYNC_READ_CHARS = 1024 * 1024
 
 def find_sync_dir(cli_dir=None):
     """Locate Google Drive OxideSwarm_Sync directory, handling Unicode, Windows paths, and symlinks."""
@@ -104,10 +106,9 @@ def get_local_lan_ip():
     """Detect local outgoing LAN IP via kernel routing query without sending packets."""
     for target in [("8.8.8.8", 80), ("192.168.1.1", 80), ("1.1.1.1", 80)]:
         try:
-            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            s.connect(target)
-            ip = s.getsockname()[0]
-            s.close()
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.connect(target)
+                ip = s.getsockname()[0]
             if ip and not ip.startswith("127."):
                 return ip
         except Exception:
@@ -150,7 +151,9 @@ def safe_read(filepath, retries=3, delay=0.2):
                 time.sleep(delay)
                 continue
             with open(filepath, "r", encoding="utf-8-sig") as f:
-                content = f.read()
+                content = f.read(MAX_SYNC_READ_CHARS + 1)
+            if len(content) > MAX_SYNC_READ_CHARS:
+                return None
             if content.strip():
                 return content
         except Exception:
@@ -262,6 +265,16 @@ class PingHttpHandler(BaseHTTPRequestHandler):
             self.send_response(404)
             self.end_headers()
 
+class PingHttpServer(HTTPServer):
+    """`HTTPServer` without the reverse DNS lookup of its address, whose result nothing here uses.
+
+    On a machine with slow or broken DNS that lookup holds up the start for half a minute or more.
+    """
+
+    def server_bind(self):
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
 def write_ping_success(sync_dir, client_ip, server_ip, port, rtt_ms, pong_data, client_platform=None, client_node=None):
     """Write authoritative ping_success.txt conforming to verification assertions."""
     filepath = os.path.join(sync_dir, "ping_success.txt")
@@ -364,7 +377,7 @@ EPOCH_MS={int(time.time() * 1000)}
 
     # 3. Bind and serve
     try:
-        server = HTTPServer(("0.0.0.0", port), PingHttpHandler)
+        server = PingHttpServer(("0.0.0.0", port), PingHttpHandler)
     except Exception as err:
         emit_error_log(sync_dir, "SERVER_BIND", f"0.0.0.0:{port}", err)
         raise
@@ -377,14 +390,17 @@ EPOCH_MS={int(time.time() * 1000)}
     server.on_ping_callback = on_ping
     print(f"[SERVER] Listening on 0.0.0.0:{port}... (Ctrl+C to stop)")
 
-    t_start = time.time()
+    t_start = time.monotonic()
     try:
         while True:
+            if timeout:
+                # Without a server timeout, handle_request() blocks until a ping arrives.
+                server.timeout = min(1.0, max(0.05, timeout - (time.monotonic() - t_start)))
             server.handle_request()
             if max_pings and ping_count[0] >= max_pings:
                 print(f"[SERVER] Reached max pings ({max_pings}). Shutting down server.")
                 break
-            if timeout and (time.time() - t_start) >= timeout:
+            if timeout and (time.monotonic() - t_start) >= timeout:
                 print(f"[SERVER] Timeout of {timeout}s reached. Shutting down server.")
                 break
     except KeyboardInterrupt:
@@ -477,11 +493,11 @@ EPOCH_MS={int(time.time() * 1000)}
     last_err = None
     for attempt in range(1, max_retries + 1):
         print(f"[CLIENT] [{attempt}/{max_retries}] Pinging {url}...")
-        t0 = time.time()
+        t0 = time.monotonic()
         try:
             req = Request(url, headers={"User-Agent": f"OxideSwarmSync/{NODE_ID}"})
             with urlopen(req, timeout=4.0) as resp:
-                rtt_ms = (time.time() - t0) * 1000.0
+                rtt_ms = (time.monotonic() - t0) * 1000.0
                 if resp.status == 200:
                     payload = json.loads(resp.read().decode("utf-8"))
                     if payload.get("status") == "PONG":

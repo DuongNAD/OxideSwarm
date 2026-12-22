@@ -11,10 +11,13 @@ Run:   python3 benchmarks/grid/test_bench_shard.py
 
 import datetime
 import importlib.util
+import itertools
 import json
 import os
 import socket
+import sys
 import tempfile
+import tracemalloc
 import unittest
 from unittest import mock
 
@@ -131,6 +134,57 @@ class NoHostnameTests(unittest.TestCase):
             bench.assert_no_private_identifiers({"ip": "192.168.99.42"})
         with self.assertRaises(ValueError):
             bench.assert_no_private_identifiers({"tok": "oxs1-abcdefgh12345"})
+
+
+class ClusterProcessTests(unittest.TestCase):
+    def test_spawn_closes_the_parent_log_handle_even_when_popen_fails(self):
+        seen = []
+
+        def popen(*_args, **kwargs):
+            seen.append(kwargs["stdout"])
+            if len(seen) == 2:
+                raise OSError("spawn failed")
+            return mock.MagicMock()
+
+        with tempfile.TemporaryDirectory() as td:
+            cluster = bench.Cluster(sys.executable, td, 1, td)
+            with mock.patch.object(bench.subprocess, "Popen", side_effect=popen):
+                cluster._spawn("master", [])
+                with self.assertRaises(OSError):
+                    cluster._spawn("broken", [])
+            self.assertEqual([log.closed for log in seen], [True, True])
+
+    def test_a_wall_clock_jump_does_not_expire_the_start_up_deadlines(self):
+        with tempfile.TemporaryDirectory() as td:
+            cluster = bench.Cluster(sys.executable, td, 1, td)
+
+            def spawn(name, args):
+                if name == "master":
+                    with open(args[args.index("--port-file") + 1], "w") as f:
+                        f.write("1234")
+                return mock.MagicMock(**{"poll.return_value": None})
+
+            listed = mock.MagicMock(returncode=0, stdout="[{}]")
+            with mock.patch.object(cluster, "_spawn", side_effect=spawn), \
+                 mock.patch.object(cluster, "run", return_value=listed), \
+                 mock.patch.object(bench.time, "time", side_effect=itertools.count(0, 1000)):
+                cluster.start()
+            self.assertEqual(cluster.addr, "127.0.0.1:1234")
+
+    def test_log_tail_does_not_read_the_whole_log(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "master.log")
+            with open(path, "wb") as f:
+                f.write(b"x" * (8 << 20) + b"last line")
+            tracemalloc.start()
+            try:
+                tail = bench.log_tail(path)
+                peak = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+            self.assertTrue(tail.endswith("last line"))
+            self.assertEqual(len(tail), 1000)
+            self.assertLess(peak, 1 << 20)
 
 
 if __name__ == "__main__":

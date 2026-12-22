@@ -11,6 +11,27 @@ use rusty_grid_core::task::TaskId;
 use super::submit::{format_completed_task_result_with_start, prepare_mcp_output_dir_in_dir};
 use super::{McpState, ToolCallContext, ToolCallResult};
 
+/// Waits for `tasks` cancellation; never returns once the sender is gone without cancelling.
+async fn wait_for_cancel(cancel_rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if cancel_rx.wait_for(|cancelled| *cancelled).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// The reply when the wait ends while a poll is still in flight: the status of the last answered
+/// poll, or `Unknown` when the master never answered one.
+fn timed_out_result(task_id: TaskId, last: Option<&Value>) -> ToolCallResult {
+    match last {
+        Some(body) => ToolCallResult::ok_json(body),
+        None => ToolCallResult::ok_json(&json!({
+            "task_id": task_id.to_string(),
+            "status": "Unknown",
+            "state": "unknown",
+            "timed_out": true,
+        })),
+    }
+}
+
 pub(super) async fn tool_task_result(
     state: &McpState,
     args: &Value,
@@ -65,17 +86,26 @@ pub(super) async fn tool_task_result(
     };
 
     if wait && !wait_duration.is_zero() {
-        if let Err(e) = state.resolve_target_addr().await {
-            return ToolCallResult::error(e);
-        }
+        let mut cancel_rx = ctx.cancel_rx.clone();
         let deadline = crate::matrix::safe_deadline(wait_duration);
-        let mut transport = match state.connect_dedicated_until(deadline).await {
+        let connected = tokio::select! {
+            biased;
+            _ = wait_for_cancel(&mut cancel_rx) => {
+                ctx.aborted_by_cancel = true;
+                return ToolCallResult::error(format!("Wait for task {task_id} cancelled"));
+            }
+            res = async {
+                state.resolve_target_addr().await?;
+                state.connect_dedicated_until(deadline).await
+            } => res,
+        };
+        let mut transport = match connected {
             Ok(t) => t,
             Err(e) => return ToolCallResult::error(e),
         };
-        let mut cancel_rx = ctx.cancel_rx.clone();
         let mut cancel_closed = false;
         let mut step = 0u64;
+        let mut last_status: Option<Value> = None;
 
         loop {
             if *cancel_rx.borrow() {
@@ -111,14 +141,7 @@ pub(super) async fn tool_task_result(
                 Ok(Err(e)) => {
                     return ToolCallResult::error(format!("Failed to query task result: {e}"))
                 }
-                Err(_) => {
-                    return ToolCallResult::ok_json(&json!({
-                        "task_id": task_id.to_string(),
-                        "status": "Unknown",
-                        "state": "unknown",
-                        "timed_out": true,
-                    }));
-                }
+                Err(_) => return timed_out_result(task_id, last_status.as_ref()),
             }
 
             let recv_res = {
@@ -148,14 +171,7 @@ pub(super) async fn tool_task_result(
 
             let resp = match recv_res {
                 Ok(r) => r,
-                Err(_) => {
-                    return ToolCallResult::ok_json(&json!({
-                        "task_id": task_id.to_string(),
-                        "status": "Unknown",
-                        "state": "unknown",
-                        "timed_out": true,
-                    }));
-                }
+                Err(_) => return timed_out_result(task_id, last_status.as_ref()),
             };
 
             match resp {
@@ -202,6 +218,14 @@ pub(super) async fn tool_task_result(
                             "tail": tail,
                         }));
                     }
+                    last_status = Some(json!({
+                        "task_id": tid.to_string(),
+                        "status": "running",
+                        "state": state_name,
+                        "assigned_worker": assigned_worker,
+                        "error": error,
+                        "timed_out": true,
+                    }));
                     step = step.saturating_add(1);
                     ctx.send_progress(step, None, format!("Task {task_id} state: {state_name}"));
                     let sleep_until = (now + Duration::from_millis(150)).min(deadline);
@@ -387,5 +411,120 @@ mod tests {
             a.unwrap();
             b.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn bug164_tool_task_result_wait_aborts_promptly_when_cancelled_during_connect() {
+        let _env_guard = crate::test_env_lock::lock_read_async().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // Accept TCP connection and stall silently during protocol Hello handshake.
+        let server = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+
+        let state = McpState::new(addr.to_string(), None);
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let mut ctx = ToolCallContext {
+            cancel_rx,
+            ..ToolCallContext::default()
+        };
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let _ = cancel_tx.send(true);
+        });
+
+        let args = json!({
+            "task_id": TaskId::new().to_string(),
+            "wait": true,
+            "wait_secs": 30,
+        });
+        let res = tokio::time::timeout(
+            Duration::from_secs(3),
+            tool_task_result(&state, &args, &mut ctx),
+        )
+        .await
+        .expect(
+            "cancelled connect_dedicated_until must abort promptly instead of waiting wait_secs",
+        );
+        server.abort();
+
+        assert!(res.is_error && ctx.aborted_by_cancel);
+        let crate::mcp::ToolContent::Text { text } = &res.content[0];
+        assert!(
+            text.to_ascii_lowercase().contains("cancelled"),
+            "expected cancellation error, got: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bug164_tool_task_result_wait_preserves_last_known_status_on_later_poll_timeout() {
+        let _env_guard = crate::test_env_lock::lock_read_async().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let worker_id = Uuid::new_v4();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut transport = MessageTransport::new(stream);
+            let mut polls = 0u32;
+            while let Ok(Some(msg)) = transport.recv_msg::<ClientMessage>().await {
+                match msg {
+                    ClientMessage::Hello => {
+                        let _ = transport
+                            .send_msg(&ClientResponse::Hello {
+                                min_compatible_version: PROTOCOL_VERSION_MIN_COMPATIBLE,
+                            })
+                            .await;
+                    }
+                    ClientMessage::GetTaskResult { task_id } => {
+                        polls += 1;
+                        if polls == 1 {
+                            let _ = transport
+                                .send_msg(&ClientResponse::TaskStatusInfo {
+                                    task_id,
+                                    status: TaskStatus::Running,
+                                    state_name: "running".to_string(),
+                                    assigned_worker: Some(worker_id),
+                                    error: None,
+                                })
+                                .await;
+                        } else {
+                            // Stall silently on the second poll so recv_msg hits deadline.
+                            tokio::time::sleep(Duration::from_secs(10)).await;
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        });
+
+        let state = McpState::new(addr.to_string(), None);
+        let mut ctx = ToolCallContext::default();
+        let args = json!({
+            "task_id": TaskId::new().to_string(),
+            "wait_ms": 350,
+        });
+        let res = tokio::time::timeout(
+            Duration::from_secs(3),
+            tool_task_result(&state, &args, &mut ctx),
+        )
+        .await
+        .expect("poll timeout must return promptly at wait_ms");
+        server.abort();
+
+        assert!(
+            !res.is_error,
+            "timeout response must be structured JSON, got: {res:?}"
+        );
+        let crate::mcp::ToolContent::Text { text } = &res.content[0];
+        let body: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(body["timed_out"], true);
+        assert_eq!(body["status"], "running");
+        assert_eq!(body["state"], "running");
+        assert_eq!(body["assigned_worker"], worker_id.to_string());
     }
 }

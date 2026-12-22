@@ -174,7 +174,7 @@ impl HeartbeatTracker {
         if now_sec >= ack_timestamp {
             let latency_sec = now_sec - ack_timestamp;
             self.last_latency_ms
-                .store(latency_sec * 1000, Ordering::Release);
+                .store(latency_sec.saturating_mul(1000), Ordering::Release);
         }
     }
 
@@ -457,9 +457,29 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for StampedStream<S> {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        let poll = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        const MAX_VECTORED_SLICES: usize = 64;
+        let total_len = bufs
+            .iter()
+            .fold(0usize, |acc, b| acc.saturating_add(b.len()));
+        let mut capped = [io::IoSlice::new(&[]); MAX_VECTORED_SLICES];
+        let mut count = 0usize;
+        let mut remaining = MAX_BULK_WRITE_CHUNK_BYTES;
+        for slice in bufs {
+            if remaining == 0 || count == MAX_VECTORED_SLICES {
+                break;
+            }
+            let bytes: &[u8] = slice;
+            if bytes.is_empty() {
+                continue;
+            }
+            let take = bytes.len().min(remaining);
+            capped[count] = io::IoSlice::new(&bytes[..take]);
+            count += 1;
+            remaining -= take;
+        }
+        let poll = Pin::new(&mut self.inner).poll_write_vectored(cx, &capped[..count]);
         if let Poll::Ready(Ok(n)) = &poll {
-            if *n > 0 && bufs.iter().map(|b| b.len()).sum::<usize>() >= BULK_WRITE_BYTES {
+            if *n > 0 && total_len >= BULK_WRITE_BYTES {
                 self.clock.touch_bulk_tx();
             }
         }
@@ -597,6 +617,24 @@ impl MobileTelemetryHandle {
     }
 }
 
+/// The period used in place of zero: `tokio::time::interval` panics on zero, and a tiny period
+/// would flood the master with heartbeats.
+const ZERO_INTERVAL_FALLBACK: Duration = Duration::from_secs(1);
+
+fn usable_interval(period: Duration) -> Duration {
+    if period.is_zero() {
+        ZERO_INTERVAL_FALLBACK
+    } else {
+        period
+    }
+}
+
+fn non_zero_interval(period: Duration) -> tokio::time::Interval {
+    let mut ticker = tokio::time::interval(usable_interval(period));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticker
+}
+
 /// Re-reads the device's battery / thermal state every `interval` with `probe` (run on a blocking
 /// thread: it reads sysfs and may spawn `pmset` / `dumpsys`) and stores it in `handle`. A probe
 /// that finds nothing (`None`) leaves the previous reading alone. Dropping or aborting the
@@ -607,7 +645,7 @@ pub fn spawn_mobile_poller(
     probe: fn() -> Option<MobileLiveStatus>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(interval);
+        let mut ticker = non_zero_interval(interval);
         // The first tick is immediate, but the snapshot was just taken: wait one full period.
         ticker.tick().await;
         loop {
@@ -629,15 +667,16 @@ pub fn spawn_adaptive_heartbeat_task(
 ) -> HeartbeatHandle {
     let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
     let tracker_clone = Arc::clone(&tracker);
+    let base_interval = usable_interval(interval);
 
     let join_handle = tokio::spawn(async move {
         let initial_active = tracker_clone.active_tasks.load(Ordering::Relaxed);
         let mut current_interval = mobile
             .as_ref()
             .and_then(|mob| mob.live_status())
-            .map(|status| status.recommended_keepalive_interval_or(initial_active, interval))
-            .unwrap_or(interval);
-        let mut ticker = tokio::time::interval(current_interval);
+            .map(|status| status.recommended_keepalive_interval_or(initial_active, base_interval))
+            .unwrap_or(base_interval);
+        let mut ticker = non_zero_interval(current_interval);
         // Skip the immediate initial tick so first heartbeat is sent after interval has elapsed
         ticker.tick().await;
 
@@ -651,11 +690,11 @@ pub fn spawn_adaptive_heartbeat_task(
                     let recommended = mobile
                         .as_ref()
                         .and_then(|mob| mob.live_status())
-                        .map(|status| status.recommended_keepalive_interval_or(active, interval))
-                        .unwrap_or(interval);
+                        .map(|status| status.recommended_keepalive_interval_or(active, base_interval))
+                        .unwrap_or(base_interval);
                     if recommended != current_interval {
                         current_interval = recommended;
-                        ticker = tokio::time::interval(current_interval);
+                        ticker = non_zero_interval(current_interval);
                         ticker.tick().await;
                     }
 
@@ -695,11 +734,11 @@ pub fn spawn_adaptive_heartbeat_task(
                     let recommended = mobile
                         .as_ref()
                         .and_then(|mob| mob.live_status())
-                        .map(|status| status.recommended_keepalive_interval_or(active, interval))
-                        .unwrap_or(interval);
+                        .map(|status| status.recommended_keepalive_interval_or(active, base_interval))
+                        .unwrap_or(base_interval);
                     if recommended < current_interval {
                         current_interval = recommended;
-                        ticker = tokio::time::interval(current_interval);
+                        ticker = non_zero_interval(current_interval);
                         ticker.tick().await;
                     }
                 }
@@ -713,11 +752,11 @@ pub fn spawn_adaptive_heartbeat_task(
                     let recommended = mobile
                         .as_ref()
                         .and_then(|mob| mob.live_status())
-                        .map(|status| status.recommended_keepalive_interval_or(active, interval))
-                        .unwrap_or(interval);
+                        .map(|status| status.recommended_keepalive_interval_or(active, base_interval))
+                        .unwrap_or(base_interval);
                     if recommended < current_interval {
                         current_interval = recommended;
-                        ticker = tokio::time::interval(current_interval);
+                        ticker = non_zero_interval(current_interval);
                         ticker.tick().await;
                     }
                 }
@@ -1291,5 +1330,135 @@ mod tests {
             detector.observe_at(wall9 + Duration::from_secs(30), mono9, Duration::ZERO),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn bug156_stamped_stream_poll_write_vectored_caps_chunk_size_and_stamps_bulk() {
+        use tokio::io::AsyncWriteExt;
+
+        struct RecordingVectoredWriter {
+            writes: Vec<usize>,
+        }
+        impl AsyncWrite for RecordingVectoredWriter {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.writes.push(buf.len());
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_write_vectored(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                bufs: &[io::IoSlice<'_>],
+            ) -> Poll<io::Result<usize>> {
+                let total: usize = bufs.iter().map(|b| b.len()).sum();
+                self.writes.push(total);
+                Poll::Ready(Ok(total))
+            }
+            fn is_write_vectored(&self) -> bool {
+                true
+            }
+        }
+
+        let fake_now = Arc::new(AtomicU64::new(5_000_000));
+        let clock = IoClock::with_fake_clock(Arc::clone(&fake_now));
+        let mut stream = StampedStream::new(
+            RecordingVectoredWriter { writes: Vec::new() },
+            Arc::clone(&clock),
+        );
+
+        // 1. Small vectored write (< BULK_WRITE_BYTES) does not stamp bulk tx.
+        let small_a = [1u8; 100];
+        let small_b = [2u8; 200];
+        let n_small = stream
+            .write_vectored(&[io::IoSlice::new(&small_a), io::IoSlice::new(&small_b)])
+            .await
+            .expect("small vectored write");
+        assert_eq!(n_small, 300);
+        assert_eq!(clock.last_bulk_tx_nanos.load(Ordering::Relaxed), 0);
+
+        // 2. Large vectored write (3 x 40 KiB = 120 KiB > MAX_BULK_WRITE_CHUNK_BYTES)
+        // must be capped to MAX_BULK_WRITE_CHUNK_BYTES (64 KiB) per call and stamp bulk tx.
+        let chunk = vec![0xABu8; 40 * 1024];
+        let n_big = stream
+            .write_vectored(&[
+                io::IoSlice::new(&chunk),
+                io::IoSlice::new(&chunk),
+                io::IoSlice::new(&chunk),
+            ])
+            .await
+            .expect("big vectored write");
+        assert_eq!(
+            n_big, MAX_BULK_WRITE_CHUNK_BYTES,
+            "poll_write_vectored must cap a single write to MAX_BULK_WRITE_CHUNK_BYTES"
+        );
+        assert_eq!(
+            stream.inner.writes.last().copied(),
+            Some(MAX_BULK_WRITE_CHUNK_BYTES)
+        );
+        assert_eq!(clock.last_bulk_tx_nanos.load(Ordering::Relaxed), 5_000_000);
+    }
+
+    #[tokio::test]
+    async fn bug156_zero_interval_heartbeat_and_mobile_poller_do_not_panic() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let tracker = Arc::new(HeartbeatTracker::new(active));
+        let (tx, mut rx) = mpsc::channel(8);
+        let worker_id = Uuid::new_v4();
+
+        let handle = spawn_heartbeat_task(worker_id, Duration::ZERO, tx, Arc::clone(&tracker));
+        let msg = tokio::time::timeout(Duration::from_secs(30), rx.recv())
+            .await
+            .expect("heartbeat with Duration::ZERO must not panic")
+            .expect("channel must remain open");
+        assert!(matches!(msg, WorkerMessage::Heartbeat { worker_id: id, .. } if id == worker_id));
+        handle.stop().await;
+
+        fn mock_probe() -> Option<MobileLiveStatus> {
+            Some(MobileLiveStatus {
+                battery_pct: Some(88),
+                is_charging: Some(true),
+                thermal_throttled: false,
+                ..Default::default()
+            })
+        }
+        let mob = MobileTelemetryHandle::new(None);
+        let poller = spawn_mobile_poller(mob.clone(), Duration::ZERO, mock_probe);
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if mob.live_status().and_then(|s| s.battery_pct) == Some(88) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("mobile poller with Duration::ZERO must not panic and must publish probe");
+        poller.abort();
+        let _ = poller.await;
+    }
+
+    #[test]
+    fn bug156_a_zero_interval_becomes_one_second_and_others_stay() {
+        assert_eq!(usable_interval(Duration::ZERO), Duration::from_secs(1));
+        let short = Duration::from_millis(5);
+        assert_eq!(usable_interval(short), short);
+    }
+
+    #[test]
+    fn bug156_heartbeat_tracker_record_ack_saturates_without_overflow() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let tracker = HeartbeatTracker::new(active);
+
+        tracker.record_ack(0, u64::MAX);
+        assert_eq!(tracker.last_latency_ms.load(Ordering::Acquire), u64::MAX);
     }
 }

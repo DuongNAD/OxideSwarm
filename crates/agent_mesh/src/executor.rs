@@ -500,15 +500,7 @@ impl CommandExecutor {
             let _ = process_group_id;
         }
 
-        if !escaped.is_empty() {
-            let mut sys = System::new();
-            sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
-            for pid in escaped {
-                if let Some(proc) = sys.process(pid) {
-                    let _ = proc.kill();
-                }
-            }
-        }
+        kill_survivors(&escaped);
 
         // Leader last (tokio ignores this if it is already gone), then reap it.
         let _ = child.start_kill();
@@ -517,17 +509,17 @@ impl CommandExecutor {
 
     /// Every transitive child of `root`, from a fresh process snapshot. Only call this while
     /// `root` is a live (unreaped) child of ours, so the PID cannot belong to someone else.
-    fn collect_descendants(root: u32) -> Vec<sysinfo::Pid> {
+    fn collect_descendants(root: u32) -> Vec<Descendant> {
         let mut sys = System::new();
         sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
 
-        let mut found = Vec::new();
+        let mut found: Vec<Descendant> = Vec::new();
         let mut queue = vec![sysinfo::Pid::from(root as usize)];
 
         while let Some(parent) = queue.pop() {
             for (&p, proc) in sys.processes() {
-                if proc.parent() == Some(parent) && !found.contains(&p) {
-                    found.push(p);
+                if proc.parent() == Some(parent) && !found.iter().any(|&(q, _)| q == p) {
+                    found.push((p, proc.start_time()));
                     queue.push(p);
                 }
             }
@@ -539,8 +531,12 @@ impl CommandExecutor {
     fn create_shell_command(cmd_str: &str) -> Command {
         #[cfg(target_os = "windows")]
         {
+            // `cmd.exe` does not parse the MSVCRT escaping that `Command::arg` applies (it turns
+            // every `"` into `\"`), so the line is passed verbatim: `/S` strips only the outer
+            // quotes added here, and `/D` skips the AutoRun registry commands.
             let mut c = Command::new("cmd.exe");
-            c.args(["/C", cmd_str]);
+            c.args(["/D", "/S", "/C"]);
+            c.raw_arg(format!("\"{cmd_str}\""));
             c
         }
 
@@ -558,6 +554,26 @@ impl CommandExecutor {
             let mut c = Command::new(shell_path);
             c.args(["-c", cmd_str]);
             c
+        }
+    }
+}
+
+/// A descendant seen before the kill: its PID and its start time, which together name it.
+type Descendant = (sysinfo::Pid, u64);
+
+/// Kills the descendants that are still running. A PID whose start time changed since the
+/// snapshot was reused by the OS for another process, which is left alone.
+fn kill_survivors(snapshot: &[Descendant]) {
+    if snapshot.is_empty() {
+        return;
+    }
+    let mut sys = System::new();
+    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+    for &(pid, start_time) in snapshot {
+        if let Some(proc) = sys.process(pid) {
+            if proc.start_time() == start_time {
+                let _ = proc.kill();
+            }
         }
     }
 }
@@ -1150,5 +1166,65 @@ mod tests {
         assert_eq!(ok.status, "success");
         assert_eq!(ok.exit_code, 0);
         assert_eq!(ok.stdout, "VERIFIED_MATCH");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn bug85_windows_shell_exec_preserves_quotes_and_quoted_executable() {
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let cases = [
+            (r#"echo "hello world""#.to_string(), r#""hello world""#),
+            (
+                format!(r#""{sys_root}\System32\cmd.exe" /D /C echo quoted_exe_ok"#),
+                "quoted_exe_ok",
+            ),
+            (
+                r"echo C:\trailing\slash\".to_string(),
+                r"C:\trailing\slash\",
+            ),
+        ];
+        for (cmd, expected) in cases {
+            let res = CommandExecutor::execute(
+                "shell_exec",
+                &serde_json::json!({ "cmd": cmd }),
+                Some(30_000),
+            )
+            .await;
+            assert_eq!(res.status, "success", "{cmd}: {res:?}");
+            assert_eq!(res.stdout.trim(), expected, "{cmd}: {res:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn bug85_descendant_sweep_spares_a_reused_pid() {
+        #[cfg(target_os = "windows")]
+        let mut cmd = {
+            let mut c = Command::new("ping.exe");
+            c.args(["-n", "60", "127.0.0.1"]);
+            c
+        };
+        #[cfg(not(target_os = "windows"))]
+        let mut cmd = {
+            let mut c = Command::new("sleep");
+            c.arg("60");
+            c
+        };
+        cmd.stdout(std::process::Stdio::null()).kill_on_drop(true);
+        let mut child = cmd.spawn().expect("spawn long-running child");
+        let pid = sysinfo::Pid::from(child.id().expect("live child") as usize);
+        let mut sys = System::new();
+        sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+        let started = sys.process(pid).expect("child is listed").start_time();
+
+        // Another start time: the PID now names a process that was not in the snapshot.
+        kill_survivors(&[(pid, started + 1)]);
+        let early = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
+        assert!(early.is_err(), "a reused PID must not be killed: {early:?}");
+
+        kill_survivors(&[(pid, started)]);
+        tokio::time::timeout(Duration::from_secs(10), child.wait())
+            .await
+            .expect("the snapshotted process is killed")
+            .expect("reap child");
     }
 }

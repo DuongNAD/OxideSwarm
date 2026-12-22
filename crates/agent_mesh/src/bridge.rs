@@ -192,6 +192,15 @@ impl AgentGridBridge {
         correlation_id: &str,
         timeout: Duration,
     ) -> AgentMeshEnvelope {
+        if !args.is_object() && !args.is_null() {
+            return make_error_response(
+                from,
+                correlation_id,
+                command,
+                1,
+                "Command 'args' must be a JSON object",
+            );
+        }
         match command {
             "grid_compute" | "compute" => {
                 self.handle_compute(command, args, from, correlation_id, timeout)
@@ -245,23 +254,28 @@ impl AgentGridBridge {
     ) -> AgentMeshEnvelope {
         let timeout_secs = timeout.as_secs().max(1);
 
-        let (spec, reqs) = if let Some(test_name) = args.get("test_name").and_then(|v| v.as_str()) {
+        let test_name_opt = match parse_optional_str(args.get("test_name"), "test_name") {
+            Ok(v) => v,
+            Err(msg) => return make_error_response(from, correlation_id, command, 1, &msg),
+        };
+
+        let (spec, reqs) = if let Some(test_name) = test_name_opt {
             let iterations = match parse_optional_u32(args.get("iterations"), "iterations") {
                 Ok(v) => v.unwrap_or(100_000),
                 Err(msg) => return make_error_response(from, correlation_id, command, 1, &msg),
             };
-            let duration_ms = args
-                .get("duration_ms")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let should_fail = args
-                .get("should_fail")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let require_gpu = args
-                .get("require_gpu")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+            let duration_ms = match parse_optional_u64(args.get("duration_ms"), "duration_ms") {
+                Ok(v) => v.unwrap_or(0),
+                Err(msg) => return make_error_response(from, correlation_id, command, 1, &msg),
+            };
+            let should_fail = match parse_optional_bool(args.get("should_fail"), "should_fail") {
+                Ok(v) => v.unwrap_or(false),
+                Err(msg) => return make_error_response(from, correlation_id, command, 1, &msg),
+            };
+            let require_gpu = match parse_optional_bool(args.get("require_gpu"), "require_gpu") {
+                Ok(v) => v.unwrap_or(false),
+                Err(msg) => return make_error_response(from, correlation_id, command, 1, &msg),
+            };
             (
                 TaskSpec::BuiltinTest {
                     test_name: test_name.to_string(),
@@ -281,12 +295,14 @@ impl AgentGridBridge {
                 },
             )
         } else {
-            let kernel_name = args
-                .get("kernel")
-                .or_else(|| args.get("kernel_name"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("gemm")
-                .to_string();
+            let kernel_name = match parse_optional_str(args.get("kernel"), "kernel") {
+                Ok(Some(k)) => k.to_string(),
+                Ok(None) => match parse_optional_str(args.get("kernel_name"), "kernel_name") {
+                    Ok(v) => v.unwrap_or("gemm").to_string(),
+                    Err(msg) => return make_error_response(from, correlation_id, command, 1, &msg),
+                },
+                Err(msg) => return make_error_response(from, correlation_id, command, 1, &msg),
+            };
 
             let (matrix_dim_key, matrix_dim_val) = match args.get("matrix_dim") {
                 Some(v) => ("matrix_dim", Some(v)),
@@ -308,11 +324,14 @@ impl AgentGridBridge {
                 Err(msg) => return make_error_response(from, correlation_id, command, 1, &msg),
             };
 
-            let gpu_required = args
-                .get("gpu_required")
-                .or_else(|| args.get("require_gpu"))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
+            let gpu_required = match parse_optional_bool(args.get("gpu_required"), "gpu_required") {
+                Ok(Some(b)) => b,
+                Ok(None) => match parse_optional_bool(args.get("require_gpu"), "require_gpu") {
+                    Ok(v) => v.unwrap_or(true),
+                    Err(msg) => return make_error_response(from, correlation_id, command, 1, &msg),
+                },
+                Err(msg) => return make_error_response(from, correlation_id, command, 1, &msg),
+            };
 
             (
                 TaskSpec::gpu_compute_with_params(
@@ -369,13 +388,15 @@ impl AgentGridBridge {
         correlation_id: &str,
         timeout: Duration,
     ) -> AgentMeshEnvelope {
-        let crate_name = args
-            .get("crate_name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("agent_crate")
-            .to_string();
+        let crate_name = match parse_optional_str(args.get("crate_name"), "crate_name") {
+            Ok(v) => v.unwrap_or("agent_crate").to_string(),
+            Err(msg) => return make_error_response(from, correlation_id, command, 1, &msg),
+        };
 
-        let source_files = parse_source_files(args.get("source_files"));
+        let source_files = match parse_source_files(args.get("source_files")) {
+            Ok(files) => files,
+            Err(msg) => return make_error_response(from, correlation_id, command, 1, &msg),
+        };
         if source_files.is_empty() {
             return make_error_response(
                 from,
@@ -386,10 +407,14 @@ impl AgentGridBridge {
             );
         }
 
-        let compiler_flags = parse_compiler_flags(
-            args.get("compiler_flags")
-                .or_else(|| args.get("cargo_args")),
-        );
+        let (flags_key, flags_val) = match args.get("compiler_flags") {
+            Some(v) if !v.is_null() => ("compiler_flags", Some(v)),
+            _ => ("cargo_args", args.get("cargo_args")),
+        };
+        let compiler_flags = match parse_compiler_flags(flags_val, flags_key) {
+            Ok(flags) => flags,
+            Err(msg) => return make_error_response(from, correlation_id, command, 1, &msg),
+        };
 
         let timeout_secs = timeout.as_secs().max(1);
         let spec = TaskSpec::RustCompilation {
@@ -443,7 +468,12 @@ impl AgentGridBridge {
 
         let spec_res: Result<TaskSpec, _> = if let Some(spec_val) = args.get("spec") {
             serde_json::from_value(spec_val.clone())
-        } else if let Some(prog) = args.get("program").and_then(|v| v.as_str()) {
+        } else if args.get("program").is_some_and(|v| !v.is_null()) {
+            let prog = match parse_optional_str(args.get("program"), "program") {
+                Ok(Some(s)) => s,
+                Ok(None) => unreachable!(),
+                Err(msg) => return make_error_response(from, correlation_id, command, 1, &msg),
+            };
             let cmd_args: Vec<String> = match args.get("args") {
                 None | Some(Value::Null) => Vec::new(),
                 Some(Value::Array(a)) => {
@@ -475,7 +505,12 @@ impl AgentGridBridge {
                 }
             };
             Ok(TaskSpec::new_command(prog, cmd_args))
-        } else if let Some(script) = args.get("script").and_then(|v| v.as_str()) {
+        } else if args.get("script").is_some_and(|v| !v.is_null()) {
+            let script = match parse_optional_str(args.get("script"), "script") {
+                Ok(Some(s)) => s,
+                Ok(None) => unreachable!(),
+                Err(msg) => return make_error_response(from, correlation_id, command, 1, &msg),
+            };
             Ok(TaskSpec::new_shell_script(script))
         } else {
             Err(serde_json::Error::io(std::io::Error::new(
@@ -632,67 +667,59 @@ impl AgentGridBridge {
         from: &str,
         correlation_id: &str,
     ) -> AgentMeshEnvelope {
-        if let Some(task_id_str) = args.get("task_id").and_then(|v| v.as_str()) {
-            match uuid::Uuid::parse_str(task_id_str) {
-                Ok(uuid) => {
-                    let task_id = TaskId::from_uuid(uuid);
-                    match self.backend.get_task_status(task_id).await {
-                        Ok(st) => {
-                            let task_json = st.task_info.unwrap_or_else(|| {
-                                serde_json::json!({
-                                    "task_id": st.task_id.to_string(),
-                                    "status": format!("{:?}", st.status),
-                                    "state": st.state_name,
-                                    "assigned_worker": st.assigned_worker.map(|u| u.to_string()),
-                                    "error": st.error,
-                                })
-                            });
-                            let payload = serde_json::json!({
-                                "task": task_json,
-                                "checkpoint": st.checkpoint,
-                            });
-                            let stdout = serde_json::to_string_pretty(&payload).unwrap_or_default();
-                            let mut resp = AgentMeshEnvelope::new_command_response(
-                                "grid",
-                                from,
-                                correlation_id,
-                                Some(command.to_string()),
-                                "success",
-                                0,
-                                stdout,
-                                "",
-                                0,
-                            );
-                            if let AgentMeshEnvelope::CommandResponse {
-                                payload: ref mut p, ..
-                            } = resp
-                            {
-                                *p = Some(payload);
-                            }
-                            resp
-                        }
-                        Err(GridError::TaskNotFound(_)) => make_error_response(
-                            from,
-                            correlation_id,
-                            command,
-                            1,
-                            &format!("Task not found: {task_id}"),
-                        ),
-                        Err(e) => make_error_response(
-                            from,
-                            correlation_id,
-                            command,
-                            1,
-                            &format!("Failed to retrieve task status: {e}"),
-                        ),
+        if args.get("task_id").is_some_and(|v| !v.is_null()) {
+            let task_id = match parse_task_id_arg(args) {
+                Ok(id) => id,
+                Err(msg) => return make_error_response(from, correlation_id, command, 1, &msg),
+            };
+            match self.backend.get_task_status(task_id).await {
+                Ok(st) => {
+                    let task_json = st.task_info.unwrap_or_else(|| {
+                        serde_json::json!({
+                            "task_id": st.task_id.to_string(),
+                            "status": format!("{:?}", st.status),
+                            "state": st.state_name,
+                            "assigned_worker": st.assigned_worker.map(|u| u.to_string()),
+                            "error": st.error,
+                        })
+                    });
+                    let payload = serde_json::json!({
+                        "task": task_json,
+                        "checkpoint": st.checkpoint,
+                    });
+                    let stdout = serde_json::to_string_pretty(&payload).unwrap_or_default();
+                    let mut resp = AgentMeshEnvelope::new_command_response(
+                        "grid",
+                        from,
+                        correlation_id,
+                        Some(command.to_string()),
+                        "success",
+                        0,
+                        stdout,
+                        "",
+                        0,
+                    );
+                    if let AgentMeshEnvelope::CommandResponse {
+                        payload: ref mut p, ..
+                    } = resp
+                    {
+                        *p = Some(payload);
                     }
+                    resp
                 }
+                Err(GridError::TaskNotFound(_)) => make_error_response(
+                    from,
+                    correlation_id,
+                    command,
+                    1,
+                    &format!("Task not found: {task_id}"),
+                ),
                 Err(e) => make_error_response(
                     from,
                     correlation_id,
                     command,
                     1,
-                    &format!("Invalid task UUID: {e}"),
+                    &format!("Failed to retrieve task status: {e}"),
                 ),
             }
         } else {
@@ -896,11 +923,10 @@ impl AgentGridBridge {
         correlation_id: &str,
         timeout: Duration,
     ) -> AgentMeshEnvelope {
-        let prompt = args
-            .get("prompt")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let prompt = match parse_optional_str(args.get("prompt"), "prompt") {
+            Ok(v) => v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            Err(msg) => return make_error_response(from, correlation_id, command, 1, &msg),
+        };
 
         let image_bytes = match parse_binary_data(
             args.get("image")
@@ -922,11 +948,10 @@ impl AgentGridBridge {
             );
         }
 
-        let quality = args
-            .get("quality")
-            .and_then(|v| v.as_str())
-            .unwrap_or("standard")
-            .to_lowercase();
+        let quality = match parse_optional_str(args.get("quality"), "quality") {
+            Ok(v) => v.unwrap_or("standard").to_lowercase(),
+            Err(msg) => return make_error_response(from, correlation_id, command, 1, &msg),
+        };
 
         if let Some(v) = args.get("engine") {
             if !v.is_string() {
@@ -975,10 +1000,11 @@ impl AgentGridBridge {
             None
         };
 
-        let export_texture = args
-            .get("export_texture")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
+        let export_texture = match parse_optional_bool(args.get("export_texture"), "export_texture")
+        {
+            Ok(v) => v.unwrap_or(true),
+            Err(msg) => return make_error_response(from, correlation_id, command, 1, &msg),
+        };
 
         let spec = TaskSpec::Generative3D(Generative3DSpec {
             prompt,
@@ -1003,17 +1029,17 @@ impl AgentGridBridge {
         }
 
         let timeout_secs = timeout.as_secs().max(1);
-        let gpu_required = if let Some(req_gpu) = args
-            .get("gpu_required")
-            .or_else(|| args.get("require_gpu"))
-            .and_then(|v| v.as_bool())
-        {
-            req_gpu
-        } else {
-            match spec {
-                TaskSpec::Generative3D(ref s) => s.engine().requires_gpu(),
-                _ => true,
-            }
+        let gpu_required = match parse_optional_bool(args.get("gpu_required"), "gpu_required") {
+            Ok(Some(req_gpu)) => req_gpu,
+            Ok(None) => match parse_optional_bool(args.get("require_gpu"), "require_gpu") {
+                Ok(Some(req_gpu)) => req_gpu,
+                Ok(None) => match spec {
+                    TaskSpec::Generative3D(ref s) => s.engine().requires_gpu(),
+                    _ => true,
+                },
+                Err(msg) => return make_error_response(from, correlation_id, command, 1, &msg),
+            },
+            Err(msg) => return make_error_response(from, correlation_id, command, 1, &msg),
         };
 
         let reqs = TaskRequirements {
@@ -1123,27 +1149,26 @@ impl AgentGridBridge {
             );
         }
 
-        let rig_preset = args
-            .get("rig_preset")
-            .and_then(|v| v.as_str())
-            .unwrap_or("biped")
-            .to_string();
+        let rig_preset = match parse_optional_str(args.get("rig_preset"), "rig_preset") {
+            Ok(v) => v.unwrap_or("biped").to_string(),
+            Err(msg) => return make_error_response(from, correlation_id, command, 1, &msg),
+        };
 
-        let embed_animations: Vec<String> = args
-            .get("embed_animations")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|x| x.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let embed_animations =
+            match parse_string_list(args.get("embed_animations"), "embed_animations") {
+                Ok(v) => v,
+                Err(msg) => return make_error_response(from, correlation_id, command, 1, &msg),
+            };
 
-        let preferred_provider = args
-            .get("preferred_provider")
-            .or_else(|| args.get("provider"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
+        let preferred_provider =
+            match parse_optional_str(args.get("preferred_provider"), "preferred_provider") {
+                Ok(Some(s)) => Some(s.to_string()),
+                Ok(None) => match parse_optional_str(args.get("provider"), "provider") {
+                    Ok(v) => v.map(str::to_string),
+                    Err(msg) => return make_error_response(from, correlation_id, command, 1, &msg),
+                },
+                Err(msg) => return make_error_response(from, correlation_id, command, 1, &msg),
+            };
 
         let spec = TaskSpec::AutoRig(AutoRigSpec {
             input_mesh: Bytes::from(input_mesh_bytes),
@@ -1248,7 +1273,6 @@ fn parse_task_id_arg(args: &Value) -> Result<TaskId, String> {
         .get("task_id")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
         .ok_or_else(|| "Missing or invalid 'task_id' UUID string".to_string())?;
     let uuid = uuid::Uuid::parse_str(raw).map_err(|e| format!("Invalid task UUID: {e}"))?;
     Ok(TaskId::from_uuid(uuid))
@@ -1270,6 +1294,24 @@ fn parse_optional_u32(val: Option<&Value>, field: &str) -> Result<Option<u32>, S
             .and_then(|n| u32::try_from(n).ok())
             .map(Some)
             .ok_or_else(|| format!("'{field}' must be an integer between 0 and {}", u32::MAX)),
+    }
+}
+
+fn parse_optional_u64(val: Option<&Value>, field: &str) -> Result<Option<u64>, String> {
+    match val {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| format!("'{field}' must be a non-negative integer")),
+    }
+}
+
+fn parse_optional_str<'a>(val: Option<&'a Value>, field: &str) -> Result<Option<&'a str>, String> {
+    match val {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(format!("'{field}' must be a string")),
     }
 }
 
@@ -1657,44 +1699,74 @@ fn parse_binary_data(val: Option<&Value>, field: &str) -> Result<Vec<u8>, String
     }
 }
 
-fn parse_source_files(val: Option<&Value>) -> HashMap<String, String> {
+fn parse_source_files(val: Option<&Value>) -> Result<HashMap<String, String>, String> {
     let mut files = HashMap::new();
-    if let Some(obj) = val.and_then(|v| v.as_object()) {
-        for (k, v) in obj {
-            if let Some(s) = v.as_str() {
+    match val {
+        None | Some(Value::Null) => Ok(files),
+        Some(Value::Object(obj)) => {
+            for (k, v) in obj {
+                let s = v.as_str().ok_or_else(|| {
+                    format!("'source_files' entry '{k}' content must be a string")
+                })?;
                 files.insert(k.clone(), s.to_string());
             }
+            Ok(files)
         }
-    } else if let Some(arr) = val.and_then(|v| v.as_array()) {
-        for item in arr {
-            if let Some(pair) = item.as_array() {
-                if pair.len() == 2 {
-                    if let (Some(k), Some(v)) = (pair[0].as_str(), pair[1].as_str()) {
-                        files.insert(k.to_string(), v.to_string());
+        Some(Value::Array(arr)) => {
+            for item in arr {
+                if let Some(pair) = item.as_array() {
+                    if pair.len() != 2 {
+                        return Err(
+                            "'source_files' array pairs must have exactly 2 string elements [path, content]"
+                                .to_string(),
+                        );
                     }
-                }
-            } else if let Some(obj) = item.as_object() {
-                if let (Some(path), Some(content)) = (
-                    obj.get("path").and_then(|v| v.as_str()),
-                    obj.get("content").and_then(|v| v.as_str()),
-                ) {
+                    let (Some(k), Some(v)) = (pair[0].as_str(), pair[1].as_str()) else {
+                        return Err(
+                            "'source_files' array pairs must contain string [path, content] values"
+                                .to_string(),
+                        );
+                    };
+                    files.insert(k.to_string(), v.to_string());
+                } else if let Some(obj) = item.as_object() {
+                    let (Some(path), Some(content)) = (
+                        obj.get("path").and_then(|v| v.as_str()),
+                        obj.get("content").and_then(|v| v.as_str()),
+                    ) else {
+                        return Err(
+                            "'source_files' object entries must have string 'path' and 'content' fields"
+                                .to_string(),
+                        );
+                    };
                     files.insert(path.to_string(), content.to_string());
+                } else {
+                    return Err(
+                        "'source_files' array entries must be [path, content] pairs or {path, content} objects"
+                            .to_string(),
+                    );
                 }
             }
+            Ok(files)
         }
+        Some(_) => Err("'source_files' must be a JSON object or array".to_string()),
     }
-    files
 }
 
-fn parse_compiler_flags(val: Option<&Value>) -> Vec<String> {
-    if let Some(arr) = val.and_then(|v| v.as_array()) {
-        arr.iter()
-            .filter_map(|v| v.as_str().map(String::from))
-            .collect()
-    } else if let Some(s) = val.and_then(|v| v.as_str()) {
-        s.split_whitespace().map(String::from).collect()
-    } else {
-        Vec::new()
+fn parse_compiler_flags(val: Option<&Value>, field: &str) -> Result<Vec<String>, String> {
+    match val {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| format!("'{field}' elements must be strings"))?;
+                out.push(s.to_string());
+            }
+            Ok(out)
+        }
+        Some(Value::String(s)) => Ok(s.split_whitespace().map(String::from).collect()),
+        Some(_) => Err(format!("'{field}' must be a string or an array of strings")),
     }
 }
 
@@ -3033,6 +3105,358 @@ mod tests {
         assert!(
             bridge.catalog_health().await,
             "catalog_health must recover after a cancelled initial probe"
+        );
+    }
+
+    struct CountingStubBackend {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CountingStubBackend {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl crate::grid_backend::GridBackend for CountingStubBackend {
+        fn submit_task(&self, _: Task, _: u32) -> crate::grid_backend::BoxGridFuture<'_, TaskId> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { Err(GridError::Config("stub submit_task".into())) })
+        }
+        fn submit_and_wait(
+            &self,
+            _: Task,
+            _: u32,
+            _: Duration,
+        ) -> crate::grid_backend::BoxGridFuture<'_, TaskResult> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { Err(GridError::Config("stub submit_and_wait".into())) })
+        }
+        fn get_task_status(
+            &self,
+            tid: TaskId,
+        ) -> crate::grid_backend::BoxGridFuture<'_, crate::grid_backend::GridTaskStatus> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move { Err(GridError::TaskNotFound(tid.0)) })
+        }
+        fn get_task_result(
+            &self,
+            tid: TaskId,
+        ) -> crate::grid_backend::BoxGridFuture<'_, GridTaskResult> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move { Err(GridError::TaskNotFound(tid.0)) })
+        }
+        fn wait_task(
+            &self,
+            _: TaskId,
+            _: Duration,
+        ) -> crate::grid_backend::BoxGridFuture<'_, TaskResult> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { Err(GridError::Config("stub wait_task".into())) })
+        }
+        fn cancel_task(&self, _: TaskId) -> crate::grid_backend::BoxGridFuture<'_, bool> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { Ok(false) })
+        }
+        fn cluster_status(
+            &self,
+        ) -> crate::grid_backend::BoxGridFuture<'_, crate::grid_backend::GridClusterStatus>
+        {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async {
+                Ok(crate::grid_backend::GridClusterStatus {
+                    queue_json: serde_json::json!({}),
+                    workers_json: serde_json::json!([]),
+                    active_workers: 0,
+                    total_workers: 0,
+                    queued_tasks: 0,
+                    running_tasks: 0,
+                    completed_tasks: 0,
+                    failed_tasks: 0,
+                    cancelled_tasks: 0,
+                })
+            })
+        }
+        fn list_workers(&self) -> crate::grid_backend::BoxGridFuture<'_, serde_json::Value> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { Ok(serde_json::json!([])) })
+        }
+        fn health_check(&self) -> crate::grid_backend::BoxGridFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn close(&self) -> futures::future::BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    #[tokio::test]
+    async fn bug167_bridge_rejects_non_object_args_and_non_string_status_task_id() {
+        let backend = CountingStubBackend::new();
+        let bridge = AgentGridBridge::with_backend(backend.clone());
+
+        for bad_args in [
+            serde_json::json!(123),
+            serde_json::json!([]),
+            serde_json::json!("bad"),
+            serde_json::json!(true),
+        ] {
+            for cmd in ["grid_status", "grid_compute", "grid_compile", "grid_submit"] {
+                let resp = bridge
+                    .execute_command(cmd, &bad_args, "agent-1", "corr-1")
+                    .await;
+                match resp {
+                    AgentMeshEnvelope::CommandResponse {
+                        status,
+                        exit_code,
+                        stderr,
+                        ..
+                    } => {
+                        assert_eq!(status, "failed", "cmd={cmd} bad_args={bad_args}");
+                        assert_ne!(exit_code, 0);
+                        assert!(
+                            stderr.contains("object"),
+                            "expected object error for cmd={cmd}, got: {stderr}"
+                        );
+                    }
+                    other => panic!("expected CommandResponse, got {other:?}"),
+                }
+            }
+        }
+        assert_eq!(
+            backend.calls(),
+            0,
+            "non-object args must be rejected before calling backend"
+        );
+
+        for bad_tid in [
+            serde_json::json!({"task_id": 123}),
+            serde_json::json!({"task_id": []}),
+            serde_json::json!({"task_id": ""}),
+            serde_json::json!({"task_id": "   "}),
+        ] {
+            let resp = bridge
+                .execute_command("grid_status", &bad_tid, "agent-1", "corr-2")
+                .await;
+            match resp {
+                AgentMeshEnvelope::CommandResponse {
+                    status,
+                    exit_code,
+                    stderr,
+                    ..
+                } => {
+                    assert_eq!(
+                        status, "failed",
+                        "malformed task_id {bad_tid} must not fall through to cluster_status"
+                    );
+                    assert_ne!(exit_code, 0);
+                    assert!(
+                        stderr.contains("task_id") || stderr.contains("UUID"),
+                        "unexpected stderr for {bad_tid}: {stderr}"
+                    );
+                }
+                other => panic!("expected CommandResponse, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            backend.calls(),
+            0,
+            "malformed grid_status task_id must never invoke cluster_status"
+        );
+
+        // Null/omitted task_id still retrieves cluster status cleanly.
+        for ok_args in [
+            serde_json::json!({}),
+            serde_json::json!({"task_id": null}),
+            serde_json::Value::Null,
+        ] {
+            let resp = bridge
+                .execute_command("grid_status", &ok_args, "agent-1", "corr-3")
+                .await;
+            match resp {
+                AgentMeshEnvelope::CommandResponse { status, .. } => {
+                    assert_eq!(status, "success", "ok_args={ok_args}");
+                }
+                other => panic!("expected CommandResponse, got {other:?}"),
+            }
+        }
+        assert_eq!(backend.calls(), 3);
+    }
+
+    #[tokio::test]
+    async fn bug167_compile_rejects_malformed_source_files_compiler_flags_and_crate_name() {
+        let backend = CountingStubBackend::new();
+        let bridge = AgentGridBridge::with_backend(backend.clone());
+
+        let bad_cases = [
+            (
+                "crate_name",
+                serde_json::json!({"crate_name": 123, "source_files": {"src/main.rs": "fn main(){}"}}),
+            ),
+            (
+                "source_files",
+                serde_json::json!({"source_files": {"src/main.rs": "fn main(){}", "src/bad.rs": 123}}),
+            ),
+            (
+                "source_files",
+                serde_json::json!({"source_files": [{"path": "src/main.rs", "content": "fn main(){}"}, {"path": 42, "content": "x"}]}),
+            ),
+            (
+                "source_files",
+                serde_json::json!({"source_files": [["src/main.rs", "fn main(){}"], ["only-one"]]}),
+            ),
+            (
+                "source_files",
+                serde_json::json!({"source_files": "not-a-map-or-array"}),
+            ),
+            (
+                "compiler_flags",
+                serde_json::json!({"source_files": {"src/main.rs": "fn main(){}"}, "compiler_flags": ["--release", 123]}),
+            ),
+            (
+                "compiler_flags",
+                serde_json::json!({"source_files": {"src/main.rs": "fn main(){}"}, "compiler_flags": {"release": true}}),
+            ),
+        ];
+
+        for (field, args) in bad_cases {
+            let resp = bridge
+                .execute_command("grid_compile", &args, "agent-1", "corr-c")
+                .await;
+            match resp {
+                AgentMeshEnvelope::CommandResponse {
+                    status,
+                    exit_code,
+                    stderr,
+                    ..
+                } => {
+                    assert_eq!(status, "failed", "expected failure for {field}: {args}");
+                    assert_ne!(exit_code, 0);
+                    assert!(
+                        stderr.contains(field),
+                        "expected error mentioning '{field}', got: {stderr}"
+                    );
+                }
+                other => panic!("expected CommandResponse, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            backend.calls(),
+            0,
+            "malformed grid_compile args must be rejected before calling backend"
+        );
+    }
+
+    #[tokio::test]
+    async fn bug167_compute_submit_3d_and_auto_rig_reject_wrong_scalar_types_upfront() {
+        let backend = CountingStubBackend::new();
+        let bridge = AgentGridBridge::with_backend(backend.clone());
+
+        let cases = [
+            (
+                "grid_compute",
+                "test_name",
+                serde_json::json!({"test_name": 123}),
+            ),
+            (
+                "grid_compute",
+                "duration_ms",
+                serde_json::json!({"test_name": "ok", "duration_ms": "100"}),
+            ),
+            (
+                "grid_compute",
+                "should_fail",
+                serde_json::json!({"test_name": "ok", "should_fail": "true"}),
+            ),
+            (
+                "grid_compute",
+                "require_gpu",
+                serde_json::json!({"test_name": "ok", "require_gpu": "yes"}),
+            ),
+            ("grid_compute", "kernel", serde_json::json!({"kernel": 42})),
+            (
+                "grid_compute",
+                "gpu_required",
+                serde_json::json!({"gpu_required": "false"}),
+            ),
+            (
+                "grid_submit",
+                "program",
+                serde_json::json!({"program": 123}),
+            ),
+            ("grid_submit", "script", serde_json::json!({"script": 123})),
+            (
+                "grid_3d_generate",
+                "prompt",
+                serde_json::json!({"prompt": 42}),
+            ),
+            (
+                "grid_3d_generate",
+                "quality",
+                serde_json::json!({"prompt": "cat", "quality": 42}),
+            ),
+            (
+                "grid_3d_generate",
+                "export_texture",
+                serde_json::json!({"prompt": "cat", "export_texture": "false"}),
+            ),
+            (
+                "grid_3d_generate",
+                "gpu_required",
+                serde_json::json!({"prompt": "cat", "gpu_required": "false"}),
+            ),
+            (
+                "grid_auto_rig",
+                "rig_preset",
+                serde_json::json!({"input_mesh": "0x676c5446", "rig_preset": 42}),
+            ),
+            (
+                "grid_auto_rig",
+                "embed_animations",
+                serde_json::json!({"input_mesh": "0x676c5446", "embed_animations": ["walk", 123]}),
+            ),
+            (
+                "grid_auto_rig",
+                "embed_animations",
+                serde_json::json!({"input_mesh": "0x676c5446", "embed_animations": "walk"}),
+            ),
+            (
+                "grid_auto_rig",
+                "preferred_provider",
+                serde_json::json!({"input_mesh": "0x676c5446", "preferred_provider": 42}),
+            ),
+        ];
+
+        for (cmd, field, args) in cases {
+            let resp = bridge
+                .execute_command(cmd, &args, "agent-1", "corr-s")
+                .await;
+            match resp {
+                AgentMeshEnvelope::CommandResponse {
+                    status,
+                    exit_code,
+                    stderr,
+                    ..
+                } => {
+                    assert_eq!(status, "failed", "cmd={cmd} field={field} args={args}");
+                    assert_ne!(exit_code, 0);
+                    assert!(
+                        stderr.contains(field),
+                        "expected error mentioning '{field}' for cmd={cmd}, got: {stderr}"
+                    );
+                }
+                other => panic!("expected CommandResponse, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            backend.calls(),
+            0,
+            "malformed scalar args must be rejected before calling backend"
         );
     }
 }
