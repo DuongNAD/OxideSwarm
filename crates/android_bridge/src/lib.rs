@@ -1001,6 +1001,7 @@ mod tests {
     }
 
     static TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    const TEST_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
     fn wait_until_not_stopping() {
         let ws = get_worker_state();
@@ -1159,11 +1160,9 @@ mod tests {
             5,
         ));
         let mut status = status_text();
-        for _ in 0..100 {
-            if status.starts_with("ERROR: ") {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
+        let deadline = std::time::Instant::now() + TEST_WAIT_TIMEOUT;
+        while !status.starts_with("ERROR: ") && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
             status = status_text();
         }
         assert!(status.starts_with("ERROR: "), "{status}");
@@ -1459,11 +1458,10 @@ mod tests {
         }
         assert!(is_running_impl());
 
-        // Wait for the started worker to connect to our listener.
-        for _ in 0..100 {
-            if accepted.load(Ordering::SeqCst) >= 1 {
-                break;
-            }
+        // Wait for the started worker to connect to our listener (TEST-133: use a 30 s Instant
+        // deadline so slow Windows CI runners have room for Tokio + host tool probes).
+        let connect_deadline = std::time::Instant::now() + TEST_WAIT_TIMEOUT;
+        while accepted.load(Ordering::SeqCst) < 1 && std::time::Instant::now() < connect_deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
         // Give any hypothetical second worker thread time to connect as well.
@@ -1658,7 +1656,7 @@ mod tests {
             )
         });
 
-        claimed_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        claimed_rx.recv_timeout(TEST_WAIT_TIMEOUT).unwrap();
 
         // While Start1 is inside the hook (holding the lifecycle lock), issue Stop followed by
         // Start2: because the lifecycle lock serializes all transitions, Stop waits for Start1 to
@@ -1686,10 +1684,8 @@ mod tests {
         let start2_worker_id = h_stop_and_start2.join().unwrap();
 
         // Wait for Start2's worker thread to enter its runtime so status advances past `STARTING`.
-        for _ in 0..100 {
-            if status_text() != "STARTING" {
-                break;
-            }
+        let status_deadline = std::time::Instant::now() + TEST_WAIT_TIMEOUT;
+        while status_text() == "STARTING" && std::time::Instant::now() < status_deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
 
@@ -1758,10 +1754,8 @@ mod tests {
             assert!(started, "start_worker_impl must succeed on iteration {i}");
             // Wait until the worker self-exits (`running` becomes false after runtime and guard
             // drop), then immediately start the next iteration.
-            for _ in 0..200 {
-                if !is_running_impl() {
-                    break;
-                }
+            let exit_deadline = std::time::Instant::now() + TEST_WAIT_TIMEOUT;
+            while is_running_impl() && std::time::Instant::now() < exit_deadline {
                 assert!(
                     live_worker_threads_for_testing() <= 1,
                     "At most one worker thread may be live during iteration {i}"

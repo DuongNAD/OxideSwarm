@@ -1574,6 +1574,10 @@ class RemoteSoakCryptoAndValidationTests(unittest.TestCase):
             expected_count=2,
             sample_interval_s=5.0,
             worker_settings=expected_settings,
+            # A client sees its reply before the server frees the slot. On a slow runner the default
+            # cap of 2 per source then answers 503. The caps have tests of their own.
+            max_concurrent_connections=64,
+            max_concurrent_per_source=64,
         )
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
