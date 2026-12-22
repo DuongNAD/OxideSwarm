@@ -31,6 +31,10 @@ pub const MAX_Q55_WAIT_MS: u64 = 120_000;
 /// Poll interval hint (in milliseconds) advertised on MCP task records.
 pub const DEFAULT_TASK_POLL_INTERVAL_MS: u64 = 500;
 
+/// The least time `tasks/result` gives the master for its first answer, so a small `wait_ms` asks
+/// for the current status over a slow link instead of failing before the reply can arrive.
+const FIRST_ANSWER_FLOOR: Duration = Duration::from_secs(2);
+
 /// Validates that a caller-supplied `wait_ms` value lies within the `Q55` range `1..=120_000`.
 pub(crate) fn validate_wait_ms(ms: u64) -> Result<u64, String> {
     if (1..=MAX_Q55_WAIT_MS).contains(&ms) {
@@ -387,8 +391,13 @@ pub(crate) async fn handle_tasks_result(
                 return status_response(id, status, state_name, assigned_worker, error);
             }
         }
-        let remaining = deadline.saturating_duration_since(now);
-        let rpc_timeout = remaining
+        let answer_by = if last_status.is_none() {
+            deadline.max(now + FIRST_ANSWER_FLOOR)
+        } else {
+            deadline
+        };
+        let rpc_timeout = answer_by
+            .saturating_duration_since(now)
             .min(super::DEFAULT_MASTER_RPC_TIMEOUT)
             .max(Duration::from_millis(1));
         let req = ClientMessage::GetTaskResult { task_id };
@@ -404,7 +413,7 @@ pub(crate) async fn handle_tasks_result(
                 );
             }
             res = tokio::time::timeout_at(
-                deadline,
+                answer_by,
                 state.request_with_timeout(&req, rpc_timeout),
             ) => res,
         };
@@ -584,34 +593,11 @@ pub(crate) async fn handle_tasks_list(
     }
     let ids = state.list_submitted_task_ids().await;
     let mut tasks_out = Vec::with_capacity(ids.len());
-    let list_deadline = crate::matrix::safe_deadline(super::DEFAULT_MASTER_RPC_TIMEOUT);
     for task_id in ids {
-        let remaining = list_deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return JsonRpcResponse::error(
-                id,
-                INTERNAL_ERROR,
-                "Timed out listing tasks from Master",
-                None,
-            );
-        }
-        let resp = match tokio::time::timeout_at(
-            list_deadline,
-            state.request_with_timeout(&ClientMessage::GetTaskStatus { task_id }, remaining),
-        )
-        .await
+        match state
+            .request(&ClientMessage::GetTaskStatus { task_id })
+            .await
         {
-            Ok(r) => r,
-            Err(_) => {
-                return JsonRpcResponse::error(
-                    id,
-                    INTERNAL_ERROR,
-                    "Timed out listing tasks from Master",
-                    None,
-                );
-            }
-        };
-        match resp {
             Ok(ClientResponse::TaskStatusInfo {
                 task_id,
                 status,
@@ -896,11 +882,11 @@ mod tests {
         let mut ctx1 = ToolCallContext::default();
         let params1 = json!({ "taskId": task_id.to_string(), "wait_ms": 200 });
         let resp1 = tokio::time::timeout(
-            Duration::from_millis(1200),
+            Duration::from_secs(8),
             handle_tasks_result(&state1, Some(json!(101)), Some(&params1), &mut ctx1),
         )
         .await
-        .expect("stalled GetTaskResult must be bounded by wait_ms, not 2s default RPC timeout");
+        .expect("stalled GetTaskResult must be bounded, not wait for the 10 s default RPC timeout");
         let _ = hold1_tx.send(());
         let _ = server1.await;
         let err1 = resp1
@@ -944,6 +930,38 @@ mod tests {
         assert_eq!(err2.code, INTERNAL_ERROR);
         assert!(err2.message.to_ascii_lowercase().contains("cancel"));
         assert!(ctx2.aborted_by_cancel);
+    }
+
+    #[tokio::test]
+    async fn bug150_handle_tasks_result_small_wait_ms_still_reports_a_slow_masters_status() {
+        let _env_guard = crate::test_env_lock::lock_read_async().await;
+        let task_id = TaskId(Uuid::new_v4());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut transport = MessageTransport::new(sock);
+            accept_hello(&mut transport).await;
+            let _req: ClientMessage = transport.recv_msg().await.unwrap().unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            transport
+                .send_msg(&ClientResponse::TaskStatusInfo {
+                    task_id,
+                    status: TaskStatus::Running,
+                    state_name: "running".to_string(),
+                    assigned_worker: None,
+                    error: None,
+                })
+                .await
+                .unwrap();
+        });
+
+        let state = McpState::new(addr, None);
+        let mut ctx = ToolCallContext::default();
+        let params = json!({ "taskId": task_id.to_string(), "wait_ms": 1 });
+        let resp = handle_tasks_result(&state, Some(json!(103)), Some(&params), &mut ctx).await;
+        server.await.unwrap();
+        assert!(resp.error.is_none(), "{:?}", resp.error.map(|e| e.message));
     }
 
     #[tokio::test]
