@@ -918,13 +918,40 @@ async fn test_mcp_task_result_and_doctor_huge_timeout_do_not_panic() {
     assert_eq!(tr_body["stdout"], "task-result-huge\n");
     mcp.ping();
 
-    // 2. Call MCP doctor with timeout_secs=u64::MAX (exercises doctor::collect_with deadline).
-    let doc_resp = mcp.call(
+    // 2a. Call MCP doctor with timeout_secs=u64::MAX: rejected cleanly by the 3600 s bound without panicking.
+    let huge_doc_resp = mcp.call(
         "tools/call",
         json!({
             "name": "doctor",
             "arguments": {
                 "timeout_secs": u64::MAX,
+                "skip_gpu": true,
+                "skip_spread": true,
+                "skip_throughput": true,
+            }
+        }),
+    );
+    assert!(
+        huge_doc_resp.get("error").is_none(),
+        "unexpected doctor RPC error for huge timeout: {huge_doc_resp}"
+    );
+    assert_eq!(huge_doc_resp["result"]["isError"], true, "{huge_doc_resp}");
+    let huge_doc_text = huge_doc_resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("huge doctor error text");
+    assert!(
+        huge_doc_text.contains("timeout_secs") && huge_doc_text.contains("3600"),
+        "expected timeout_secs 1..=3600 bounds error, got: {huge_doc_text}"
+    );
+    mcp.ping();
+
+    // 2b. Call MCP doctor at the maximum allowed timeout_secs=3600 (exercises doctor::collect_with deadline).
+    let doc_resp = mcp.call(
+        "tools/call",
+        json!({
+            "name": "doctor",
+            "arguments": {
+                "timeout_secs": 3600,
                 "skip_gpu": true,
                 "skip_spread": true,
                 "skip_throughput": true,
