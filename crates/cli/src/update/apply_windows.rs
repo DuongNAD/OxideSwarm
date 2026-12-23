@@ -650,7 +650,13 @@ impl WindowsRestartBackend for OsRestartBackend {
     fn inspect_tracked_process(&self, pid: u32) -> Option<TrackedProcessInfo> {
         let mut sys = sysinfo::System::new();
         let target = sysinfo::Pid::from_u32(pid);
-        sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[target]), true);
+        // `refresh_processes` leaves the command line empty; without it no restart arguments can
+        // be rebuilt and every tracked process falls back to `ManualHint`.
+        sys.refresh_processes_specifics(
+            sysinfo::ProcessesToUpdate::Some(&[target]),
+            true,
+            sysinfo::ProcessRefreshKind::nothing().with_cmd(sysinfo::UpdateKind::Always),
+        );
         let proc_info = sys.process(target)?;
         if proc_info.status() == sysinfo::ProcessStatus::Zombie {
             return None;
@@ -867,6 +873,13 @@ fn is_oxideswarm_image(image_name: &str) -> bool {
     )
 }
 
+/// Finds the `oxctl.ps1` that belongs to `current_exe`.
+///
+/// The script runs with `-ExecutionPolicy Bypass`, so only folders of this install count: the
+/// folder of the binary and its `scripts\windows` (the release zip layout). A folder above the
+/// install is not ours: for `D:\tools\oxideswarm\oxideswarm.exe`, any signed-in user can create
+/// `D:\windows`. The one exception is a source checkout, `<repo>\target\<profile>`, whose
+/// script is `<repo>\windows\oxctl.ps1`.
 fn find_oxctl_script(current_exe: &Path) -> Option<PathBuf> {
     let parent = current_exe.parent()?;
     let parent = if parent.as_os_str().is_empty() {
@@ -878,20 +891,19 @@ fn find_oxctl_script(current_exe: &Path) -> Option<PathBuf> {
         return None;
     }
     let mut candidates = vec![parent.join("oxctl.ps1")];
-    if let Some(p1) = parent.parent() {
-        if is_real_dir(p1) {
-            let p1_win = p1.join("windows");
-            if is_real_dir(&p1_win) {
-                candidates.push(p1_win.join("oxctl.ps1"));
-            }
-            if let Some(p2) = p1.parent() {
-                if is_real_dir(p2) {
-                    let p2_win = p2.join("windows");
-                    if is_real_dir(&p2_win) {
-                        candidates.push(p2_win.join("oxctl.ps1"));
-                    }
-                }
-            }
+    let scripts = parent.join("scripts");
+    let scripts_win = scripts.join("windows");
+    if is_real_dir(&scripts) && is_real_dir(&scripts_win) {
+        candidates.push(scripts_win.join("oxctl.ps1"));
+    }
+    let target_dir = parent.parent().filter(|dir| {
+        dir.file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("target"))
+    });
+    if let Some((target_dir, repo)) = target_dir.and_then(|dir| Some((dir, dir.parent()?))) {
+        let repo_win = repo.join("windows");
+        if is_real_dir(target_dir) && is_real_dir(repo) && is_real_dir(&repo_win) {
+            candidates.push(repo_win.join("oxctl.ps1"));
         }
     }
     candidates.into_iter().find(|cand| is_real_file(cand))
@@ -1967,7 +1979,7 @@ mod tests {
     }
 
     #[test]
-    fn find_oxctl_script_skips_junction_and_resolves_parent_windows_layouts() {
+    fn find_oxctl_script_skips_junction_and_resolves_checkout_and_zip_layouts() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("repo");
         let bin_dir = root.join("target").join("release");
@@ -1991,12 +2003,18 @@ mod tests {
         fs::write(&gp_oxctl, "# repo root oxctl").unwrap();
         assert_eq!(find_oxctl_script(&exe), Some(gp_oxctl.clone()));
 
-        // `../windows/oxctl.ps1` takes precedence over `../../windows/oxctl.ps1`.
+        // `target/windows/oxctl.ps1` is not part of a checkout and is never picked.
         let parent_win = root.join("target").join("windows");
         fs::create_dir_all(&parent_win).unwrap();
-        let p_oxctl = parent_win.join("oxctl.ps1");
-        fs::write(&p_oxctl, "# parent oxctl").unwrap();
-        assert_eq!(find_oxctl_script(&exe), Some(p_oxctl));
+        fs::write(parent_win.join("oxctl.ps1"), "# not ours").unwrap();
+        assert_eq!(find_oxctl_script(&exe), Some(gp_oxctl));
+
+        // `<exe folder>/scripts/windows/oxctl.ps1` (release zip) comes before the checkout script.
+        let zip_win = bin_dir.join("scripts").join("windows");
+        fs::create_dir_all(&zip_win).unwrap();
+        let zip_oxctl = zip_win.join("oxctl.ps1");
+        fs::write(&zip_oxctl, "# zip oxctl").unwrap();
+        assert_eq!(find_oxctl_script(&exe), Some(zip_oxctl));
 
         let _ = fs::remove_dir(&sibling_junc);
     }
@@ -2299,6 +2317,102 @@ mod tests {
     }
 
     #[test]
+    fn oxctl_script_above_an_ordinary_install_is_neither_run_nor_named() {
+        // `<drive>/tools/oxideswarm/oxideswarm.exe`: other accounts may own the folders above it.
+        let drive = tempfile::tempdir().unwrap();
+        let tools = drive.path().join("tools");
+        let install = tools.join("oxideswarm");
+        fs::create_dir_all(&install).unwrap();
+        let exe = install.join("oxideswarm.exe");
+        fs::write(&exe, b"exe").unwrap();
+        for foreign in [drive.path().join("windows"), tools.join("windows")] {
+            fs::create_dir(&foreign).unwrap();
+            fs::write(foreign.join("oxctl.ps1"), "# foreign oxctl").unwrap();
+        }
+        assert_eq!(find_oxctl_script(&exe), None);
+
+        // The state folder is outside the drive so that no hint can contain its path by chance.
+        let state = tempfile::tempdir().unwrap();
+        let run_dir = state.path().join("run");
+        fs::create_dir(&run_dir).unwrap();
+        fs::write(run_dir.join("worker.pid"), "424242\n").unwrap();
+        let backend = MockRestartBackend {
+            service_state: ScServiceState::NotInstalled,
+            state_dir: Some(state.path().to_path_buf()),
+            processes: HashMap::from([(
+                424242,
+                TrackedProcessInfo {
+                    image_name: "oxideswarm.exe".into(),
+                    args: [
+                        exe.to_string_lossy().as_ref(),
+                        "worker",
+                        "--master",
+                        "192.168.1.2:8088",
+                    ]
+                    .map(String::from)
+                    .to_vec(),
+                },
+            )]),
+            ..Default::default()
+        };
+        match maybe_restart_with_backend(&exe, false, &backend) {
+            RestartAction::ManualHint { command } => {
+                assert!(command.contains("`worker`"), "{command}");
+                assert!(!command.contains("oxctl.ps1"), "{command}");
+                assert!(
+                    !command.contains(&drive.path().display().to_string()),
+                    "{command}"
+                );
+            }
+            other => panic!("expected ManualHint for a foreign oxctl.ps1, got {other:?}"),
+        }
+        assert!(backend.oxctl_calls.borrow().is_empty());
+
+        // The same command line restarts once the script is inside the install.
+        let own_win = install.join("scripts").join("windows");
+        fs::create_dir_all(&own_win).unwrap();
+        fs::write(own_win.join("oxctl.ps1"), "# own oxctl").unwrap();
+        assert_eq!(
+            maybe_restart_with_backend(&exe, false, &backend),
+            RestartAction::ServiceRestarted {
+                service: "oxctl.ps1 (worker)".into()
+            }
+        );
+    }
+
+    #[test]
+    fn inspect_tracked_process_reads_the_command_line_of_a_real_process() {
+        struct KillOnDrop(std::process::Child);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let child = KillOnDrop(
+            Command::new(system32_tool("PING.EXE"))
+                .args(["-n", "60", "127.0.0.1"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("start ping.exe"),
+        );
+        let info = OsRestartBackend
+            .inspect_tracked_process(child.0.id())
+            .expect("the child is running");
+        assert!(
+            info.image_name.eq_ignore_ascii_case("ping.exe"),
+            "{:?}",
+            info.image_name
+        );
+        // `parse_oxctl_restart_args` reads the program at index 0 and the role at index 1.
+        assert_eq!(info.args.len(), 4, "{:?}", info.args);
+        assert_eq!(info.args[1..], ["-n", "60", "127.0.0.1"]);
+    }
+
+    #[test]
     fn bug81_find_oxctl_script_refuses_junction_intermediate_dirs() {
         let dir = tempfile::tempdir().unwrap();
         let decoy_win = dir.path().join("decoy-windows");
@@ -2312,14 +2426,31 @@ mod tests {
         let exe = release_dir.join("oxideswarm.exe");
         fs::write(&exe, b"exe").unwrap();
 
-        // 1. Junction at `../windows` must be refused instead of resolving `../windows/oxctl.ps1`.
-        let p1_win_junc = target_dir.join("windows");
-        create_test_junction(&p1_win_junc, &decoy_win);
-        let found_p1 = find_oxctl_script(&exe);
-        let _ = fs::remove_dir(&p1_win_junc);
+        // 1. Junctions at `scripts` and at `scripts/windows` must be refused.
+        let scripts_dir = release_dir.join("scripts");
+        fs::create_dir(&scripts_dir).unwrap();
+        let scripts_win_junc = scripts_dir.join("windows");
+        create_test_junction(&scripts_win_junc, &decoy_win);
+        let found_scripts_win = find_oxctl_script(&exe);
+        let _ = fs::remove_dir(&scripts_win_junc);
         assert_eq!(
-            found_p1, None,
-            "junctioned ../windows directory must not be traversed for oxctl.ps1"
+            found_scripts_win, None,
+            "junctioned scripts/windows directory must not be traversed for oxctl.ps1"
+        );
+        fs::remove_dir(&scripts_dir).unwrap();
+        let decoy_scripts = dir.path().join("decoy-scripts");
+        fs::create_dir_all(decoy_scripts.join("windows")).unwrap();
+        fs::write(
+            decoy_scripts.join("windows").join("oxctl.ps1"),
+            "# untrusted oxctl",
+        )
+        .unwrap();
+        create_test_junction(&scripts_dir, &decoy_scripts);
+        let found_scripts = find_oxctl_script(&exe);
+        let _ = fs::remove_dir(&scripts_dir);
+        assert_eq!(
+            found_scripts, None,
+            "junctioned scripts directory must not be traversed for oxctl.ps1"
         );
 
         // 2. Junction at `../../windows` must also be refused.
