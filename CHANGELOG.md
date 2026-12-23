@@ -5,6 +5,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- BENCH-4 harness (`benchmarks/grid/bench_offload.py`, `tests/test_bench_offload.py`): runs the two commands of W3 locally or through `submit --workspace` (cold, warm, after a one-line edit, with the client's CPU seconds) and applies the reading table of design 0125 D2; `bench_shard_r2_m1.py --build-once` measures M1 on two machines. Runbook in `benchmarks/grid/README.md`; nothing is measured yet.
+- Fuzz targets `worker_portal_request` (the standby portal's request head and address strings) and `mesh_loader` (the AutoRig GLB and OBJ loader) in `fuzz/` and the CI `fuzz` matrix; `fuzz/README.md` now lists the parsers that still have none.
+
+### Fixed
+
+- CI run census (`scripts/ci_push_runs.py`): every attempt of a re-run is read and a failure of an earlier attempt is named (`attempt N of M`). Before, a green re-run hid it (run `49155186513`).
+- Dashboard origin validation (`crates/core/src/discovery.rs`, `sanitize_http_origin`): a host with a stray `]`, such as `http://localhost]:8080`, is now refused. It was accepted, and the worker portal then did not see it as a loopback host. Found by the `worker_portal_request` fuzz target.
+- AutoRig GLB input (`crates/worker/src/autorig/mesh_loader.rs`): an index past the last vertex, an index count that is not a multiple of three and a non-finite position are now refused, and normals or UVs that are non-finite or not one per vertex are dropped. Before, the rigged `.glb` carried them on, with 32-bit indices cut to 16 bits.
+
 ## [0.5.1] - 2026-12-23
 
 A maintenance release: bug fixes for the CLI, the MCP server, the master, the worker and the Windows sandbox, a safer USB kit update, and shorter guides. It has no wire or store format change (`PROTOCOL_VERSION_CURRENT = 12`, `PROTOCOL_VERSION_MIN_COMPATIBLE = 11`, `STORE_FORMAT_VERSION = 6`) and mixes freely with `0.5.0`.
@@ -30,7 +41,6 @@ A maintenance release: bug fixes for the CLI, the MCP server, the master, the wo
 
 ### Added
 
-- BENCH-4 harness (`benchmarks/grid/bench_offload.py`, `tests/test_bench_offload.py`): runs the two commands of W3 locally or through `submit --workspace` (cold, warm, after a one-line edit, with the client's CPU seconds) and applies the reading table of design 0125 D2; `bench_shard_r2_m1.py --build-once` measures M1 on two machines. Runbook in `benchmarks/grid/README.md`; nothing is measured yet.
 - README first screen and honest limits (`README.md`, `LAUNCH-1`, `TESTER-3`): shortened the first screen for strangers (what it does, two install commands, quick start) and rewrote "Status and limits" as one checkable list (not code-signed by Apple or Microsoft, offline Ed25519-signed `SHA256SUMS.sig` from `v0.4.10`, not on Homebrew or crates.io, no independent security review, isolation off by default, Android never run on a device, no speed record against other tools, one maintainer, mostly agent-written code), each line naming its source file.
 - Short offload guide (`docs/guides/offload-cargo-test.md`, `DEMO-8`): rewrote the guide as an 8-step happy path (install, master, pair, worker, check, cold run, warm run, demo script) with a verify list, the recorded `v0.4.10` runs, a troubleshooting table and a "More" section for internals and MCP.
 - Demo script (`examples/demo-cargo-test/run.sh`, `DEMO-2`): runs `oxideswarm doctor`, then `cargo test` twice in a remote workspace on a `tool:cargo` worker (cold sync, warm reuse) and prints a 5-line timing and sync summary; bash 3.2 compatible, optional `--compare` local baseline, with a fake-binary test (`tests/test_demo_cargo_test_script.py`).
