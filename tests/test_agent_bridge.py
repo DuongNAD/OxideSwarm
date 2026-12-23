@@ -238,6 +238,13 @@ class Robustness(BridgeCase):
 
 
 class OnEvent(BridgeCase):
+    def test_a_title_cut_at_a_space_has_no_trailing_space(self):
+        path = os.path.join(self.tmp, "MSG_cut.md")
+        words = "x" * (bridge_module.MAX_TITLE_CHARS - 1)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(f"# [HIGH] {words} tail\n")
+        self.assertEqual(bridge_module.read_event_header(path)[0], words)
+
     def test_the_command_gets_the_event_as_variables_and_never_as_shell_text(self):
         marker = os.path.join(self.tmp, "pwned")
         title = f"$(touch {marker}) `touch {marker}` & echo x > {marker}"
