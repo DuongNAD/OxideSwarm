@@ -5,6 +5,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-23
+
+A maintenance release: bug fixes for the CLI, the MCP server, the master, the worker and the Windows sandbox, a safer USB kit update, and shorter guides. It has no wire or store format change (`PROTOCOL_VERSION_CURRENT = 12`, `PROTOCOL_VERSION_MIN_COMPATIBLE = 11`, `STORE_FORMAT_VERSION = 6`) and mixes freely with `0.5.0`.
+
+### What changes for users in 0.5.1
+
+- **Windows workers with `--isolation fs` restart faster:** a restart no longer walks the whole Rust toolchain folder again (about 54 s in one recorded run) unless the toolchain changed.
+- **No more hangs in MCP calls:** `shard`, matrix `submit`, `task_result` and `tasks/result` follow their time limits and can be cancelled while the master does not answer. An explicit `wait_secs` of a `shard` or matrix call now counts its uploads too.
+- **Result artifacts are checked before they are written:** if the path or checksum of one inline artifact is bad, the CLI writes none of them.
+- **Task environment on Windows:** `Path`, `CARGO_HOME`, `RUSTUP_HOME` and `LIB` set on a task are honoured in any letter case.
+- **Safer USB kit update:** it stops only the worker, and refuses while another OxideSwarm program runs from the same install.
+- **Stricter checks that can refuse an unusual setup:** see the upgrade notes below.
+
+### Upgrading from 0.5.0
+
+- **No wire or store format change (mixes freely with `0.5.0`):** upgrade masters, workers and clients in any order. From `0.4.11` or earlier, follow [Upgrading from 0.4.11](#upgrading-from-0411) first: upgrade the master first, after a clean stop, and keep a copy of `--state-dir`.
+- **Update in place** with `oxideswarm update` (verified against the offline release key `pubkey_fp=8e96465eced8`), or run `scripts/install.sh` / `scripts/install.ps1`, which now default to `0.5.1`. Stop running masters and workers before you run `install.ps1`: Windows does not replace a running program. For the GPU build add `--gpu` (`-Gpu`).
+- **`--state-dir` must be a real folder.** A state directory that is itself a symbolic link or a junction is now refused (`BUG-119`), and so is a cold-results folder (`BUG-118`). Give the path of the real folder. Links in parent folders still work.
+- **Worker tags:** a tag that starts with `require:` or holds a control character is refused, and so is a control character in a placement constraint.
+- **Agent Mesh `grid_*` commands:** an argument of the wrong JSON type is refused with an error that names it (`BUG-167`). Before, the default was used without a message.
+- **A rendezvous registry that holds the cluster secret** needs both signatures on a lease (`BUG-166`). Masters since `0.4.9` send both.
+- Building from source requires Rust `1.96` or newer (`Q119`).
+
 ### Added
 
 - README first screen and honest limits (`README.md`, `LAUNCH-1`, `TESTER-3`): shortened the first screen for strangers (what it does, two install commands, quick start) and rewrote "Status and limits" as one checkable list (not code-signed by Apple or Microsoft, offline Ed25519-signed `SHA256SUMS.sig` from `v0.4.10`, not on Homebrew or crates.io, no independent security review, isolation off by default, Android never run on a device, no speed record against other tools, one maintainer, mostly agent-written code), each line naming its source file.
@@ -45,7 +68,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - 3D capability stress test env-var concurrency race (`crates/core/tests/m1_3d_adversarial_stress.rs`, `TEST-130`): switched `test_adversarial_overrides_no_gpu_dominates_environment_variables` and `test_adversarial_overrides_no_blender_dominates_environment_variables` from `handle_count_lock().blocking_read()` to `handle_count_lock().blocking_write()` and wrapped process-wide `RUSTY_GRID_*` / `OXIDE_SWARM_*` / `BLENDER_PATH` mutations in an RAII `ScopedEnvVar` guard so parallel capability probes and CLI wire tests cannot observe or inherit transient values or suffer leaks on unwind.
 - Transient Linux `ETXTBSY` retry on spawn (`crates/core/src/process_spawn.rs`, `crates/cli/src/update/verify.rs`, `crates/worker/src/gen3d/runner.rs`, `TEST-122`): added shared `output_std_retry_etxtbsy` and `spawn_tokio_retry_etxtbsy` helpers (`5` retries, `10–160 ms` backoff) to `rusty_grid_core::process_spawn` and wired them into `update::verify::maybe_verify_gh_attestation_with` (with `kill_on_drop(true)`) and `gen3d::runner::probe_python` to close the remaining spawn-after-write flake windows found in the `MA15` audit.
 - `scripts/agent_bridge.py`: `win-lead` (the lead agent on the Windows machine) is a known sender and a valid `send` recipient; before, `send --peer-id win-lead` ended with exit code 2 and its messages were marked `UNVERIFIED SENDER`.
-- USB kit: an update stops only the worker and refuses while another OxideSwarm program runs from the install; an installed `0.4.9` is updated from the stick (it cannot verify online); the Windows uninstaller stops `rusty-grid.exe` too and removes nothing while a program survives; uninstalling one folder keeps another install's autostart; a failed reinstall after `--keep-key` is rolled back.
+- USB kit: an update stops only the worker and refuses while another OxideSwarm program runs from the install; an installed `0.4.9` is updated from the stick (it cannot verify online); the Windows uninstaller stops `rusty-grid.exe` too and removes nothing while a program survives; uninstalling one folder keeps another install's autostart; on macOS and Linux a failed reinstall after `--keep-key` is rolled back.
 - Windows `--isolation fs` start-up toolchain DACL verification cache (`crates/worker/src/isolation/windows/toolchain.rs`, `BUG-174`, `R30`): persisted verified `(capability_sid, user_sid, root)` entries in a no-follow, bounded, file-locked sibling `<manifest>.verified` cache and avoided redundant per-entry `symlink_metadata` calls during `ensure_descendants_grant_rx`, eliminating the ~36–60 s (DEMO-4: 53.8 s) recursive 293,755-entry `.rustup`/`.cargo` DACL re-walk on every Windows worker restart while still re-walking immediately whenever any root ACE is missing or revoked. Both this cache and the in-process one (`BUG-52`) also hold a fingerprint of the root (file ids of its direct children, plus size and write time of `components` and `multirust-channel-manifest.toml` in each toolchain), so a toolchain or component that rustup installs or replaces is walked again on the next task or start, and an install during a walk or an entry that cannot be granted leaves no record; `--isolation-read-dir` folders are never recorded and are walked at every start. Without the fingerprint, isolated `rustc` failed with `0xC0000022` after a reinstall.
 - Output glob matching (`crates/core/src/blob.rs::OutputPattern::selects`, `BUG-74`): replaced recursive `match_segments` backtracking with iterative `O(|pattern| * |path|)` dynamic programming (`match_any_prefix`) so patterns containing multiple non-adjacent `**` segments evaluate in bounded linear-space time without exponential backtracking or deep recursion.
 - **Agent Mesh executor hardening (BUG-168):** Guard `shell_exec` command/env/cwd inputs and require typed arguments for `sha256_verify`.

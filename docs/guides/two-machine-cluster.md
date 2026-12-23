@@ -8,7 +8,7 @@ on either side.
 
 ## Prerequisites
 
-- On both machines: OxideSwarm `v0.4.10` installed from the pinned release via `scripts/install.sh` (macOS/Linux) or `scripts/install.ps1` (Windows) — step 2 below. You do not need a Rust toolchain or a repository checkout unless you choose to build from source.
+- On both machines: OxideSwarm `v0.5.1` installed from the pinned release via `scripts/install.sh` (macOS/Linux) or `scripts/install.ps1` (Windows) — step 2 below. You do not need a Rust toolchain or a repository checkout unless you choose to build from source.
 - On Windows: [Git for Windows](https://git-scm.com/download/win) (optional). When installed, shell tasks run under its `sh`, as they do on macOS; without it they fall back to `cmd.exe`.
 - A network path between the machines (step 1).
 - To copy a join token or secret with `scp`: Remote Login enabled on the Mac (System Settings > General >
@@ -27,7 +27,7 @@ on either side.
 A plain USB-C to USB-C cable between two laptops gives no network link: both ends are USB hosts,
 and IP over a cable needs Thunderbolt or USB4 on both sides.
 
-### 2. Install OxideSwarm (`v0.4.10`)
+### 2. Install OxideSwarm (`v0.5.1`)
 
 Use the pinned per-user install scripts (no `sudo` or Administrator elevation, no background service; verifies `SHA256SUMS` before unpacking and `gh attestation verify` when `gh` is authenticated).
 
@@ -35,7 +35,7 @@ On the Mac (Terminal; `--gpu` installs the `wgpu` build so the Mac takes GPU tas
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/DuongNAD/OxideSwarm/master/scripts/install.sh
-bash install.sh --version 0.4.10 --gpu
+bash install.sh --version 0.5.1 --gpu
 export PATH="$HOME/.local/bin:$PATH"
 oxideswarm --version
 ```
@@ -44,12 +44,12 @@ On Windows (PowerShell; add `-Gpu` too if the Windows GPU should take GPU tasks)
 
 ```powershell
 Invoke-WebRequest -UseBasicParsing -Uri https://raw.githubusercontent.com/DuongNAD/OxideSwarm/master/scripts/install.ps1 -OutFile install.ps1
-powershell -ExecutionPolicy Bypass -File .\install.ps1 -Version 0.4.10
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -Version 0.5.1
 $env:PATH = "$env:LOCALAPPDATA\OxideSwarm\bin;$env:PATH"
 oxideswarm --version
 ```
 
-Expected on both machines: `rusty-grid 0.4.10`.
+Expected on both machines: `rusty-grid 0.5.1`.
 
 > **Building from source instead (optional):** with Rust 1.96 or later in a checkout of the same commit, run `cargo build --release --bin oxideswarm --features gpu-wgpu` on the Mac and `cargo build --release --bin oxideswarm` on Windows, then put `target/release` on `PATH` (or use `./switch_role.sh` and `.\windows\switch_role.cmd`).
 
@@ -150,7 +150,7 @@ oxideswarm doctor --expect-workers 2
 
 Expected: both workers listed (`macos/aarch64` with the Mac's GPU, `windows/x86_64`), every check
 `PASS`, exit code 0. The report looks like this (recorded on one Windows host running two workers,
-so both say `windows/x86_64`; current `v0.4.10` output also includes a `OxideSwarm doctor: master ...` header, `ISO` and `LINK` columns, `[iso:fs]` on `C4` when `--isolation fs` is active, and checks `C7 Links` and `C8 Blob throughput`):
+so both say `windows/x86_64`; output since `v0.4.10` also includes a `OxideSwarm doctor: master ...` header, `ISO` and `LINK` columns, `[iso:fs]` on `C4` when `--isolation fs` is active, and checks `C7 Links` and `C8 Blob throughput`):
 
 ```text
 Workers (2 connected, 2 registered)
@@ -195,7 +195,7 @@ warms up, and that is expected.
 | C1 fails with `Authentication required` or `Authentication failed` (exit code 6) | This machine has no copy of the secret, or a different one | Repeat step 4, restart the worker |
 | C1 fails: connection refused or timed out | Master not listening on the LAN, wrong port, macOS firewall, client isolation | Start the master with `oxideswarm master --listen 0.0.0.0:8088`; use port 8088, never 8080; allow incoming connections on the Mac; try Ethernet |
 | C2 fails: 1 connected, 2 expected | The Windows worker did not register | Check the Windows worker terminal output (or `%USERPROFILE%\.oxideswarm\run` if started with `switch_role.cmd`) |
-| C3 fails: "ran on worker ... instead" | The master is older than the client | Install the same release version (`0.4.10`) everywhere; upgrade and restart the master first |
+| C3 fails: "ran on worker ... instead" | The master is older than the client | Install the same release version (`0.5.1`) everywhere; upgrade and restart the master first |
 | C5 fails: `GPU unavailable` | Binary installed without `--gpu` (`gpu-wgpu`), or a driver problem | Re-run the installer with `--gpu` (`-Gpu` on Windows); the worker log must show `GPU compute enabled on ...` |
 | Worker refuses sandbox folder on another Windows drive (`another account (Authenticated Users) can delete or re-permission`) | Non-system Windows volumes often grant `Authenticated Users` modify rights at the drive root | Use the default `%LOCALAPPDATA%` / `C:` sandbox directory, or pass `--sandbox-base-dir` pointing to a private directory on an NTFS volume whose root is not writable by unprivileged accounts |
 | `mapreduce` or `sh`-based shell task fails on Windows under `--isolation fs` (`Cannot run 'sh' with --isolation fs: program '...' lies outside the task sandbox, worker toolchain directories, and system directories readable by AppContainers`) | Git for Windows is installed outside `C:\Program Files` (for example `E:\Git\bin\sh.exe`), so the Windows AppContainer cannot read it by default | Pass `--isolation-read-dir <GIT_DIR>` (for example `--isolation-read-dir E:\Git`) when starting `oxideswarm worker`, or use `--isolation off` on trusted machines |

@@ -2,11 +2,11 @@
 
 ## Goal
 
-Diagnose and fix common first-run problems on an OxideSwarm `v0.4.10` cluster across macOS, Windows, and Linux, then verify the cluster is healthy with `oxideswarm doctor`.
+Diagnose and fix common first-run problems on an OxideSwarm cluster across macOS, Windows, and Linux, then verify the cluster is healthy with `oxideswarm doctor`.
 
 ## Prerequisites
 
-- OxideSwarm `v0.4.10` installed (`oxideswarm --version` prints `rusty-grid 0.4.10`).
+- OxideSwarm installed (`oxideswarm --version` prints `rusty-grid <VERSION>`). The outputs below were recorded on `v0.4.10`.
 - Access to the terminal output of the master, worker, or client that failed.
 - For port, flag, and environment variable definitions, see [docs/reference.md](../reference.md). For the threat model and private file permissions, see [docs/SECURITY.md](../SECURITY.md).
 
@@ -142,10 +142,10 @@ icacls "%USERPROFILE%\.oxideswarm\cluster.secret" /inheritance:r /grant:r "%USER
 On the macOS machine:
 
 ```bash
-xattr -dr com.apple.quarantine oxideswarm-0.4.11-aarch64-apple-darwin
+xattr -dr com.apple.quarantine oxideswarm-0.5.1-aarch64-apple-darwin
 ```
 
-3. On **Windows**, use `Invoke-WebRequest` + `powershell -ExecutionPolicy Bypass -File .\install.ps1` (avoids Mark-of-the-Web). For a browser-downloaded `.zip`, verify `Get-FileHash` against `SHA256SUMS` first, then run `Unblock-File -Path .\oxideswarm-0.4.11-x86_64-pc-windows-msvc.zip` before extracting with File Explorer (or click **More info -> Run anyway** in SmartScreen after confirming `App: oxideswarm.exe`). For a browser-downloaded `.ps1`, pass `-ExecutionPolicy Bypass` or run `Unblock-File` first.
+3. On **Windows**, use `Invoke-WebRequest` + `powershell -ExecutionPolicy Bypass -File .\install.ps1` (avoids Mark-of-the-Web). For a browser-downloaded `.zip`, verify `Get-FileHash` against `SHA256SUMS` first, then run `Unblock-File -Path .\oxideswarm-0.5.1-x86_64-pc-windows-msvc.zip` before extracting with File Explorer (or click **More info -> Run anyway** in SmartScreen after confirming `App: oxideswarm.exe`). For a browser-downloaded `.ps1`, pass `-ExecutionPolicy Bypass` or run `Unblock-File` first.
 
 ### 6. Windows `--isolation fs` (AppContainer) failures: Administrator shell, MSYS2 `sh.exe`, or ACL cleanup
 
@@ -165,7 +165,7 @@ xattr -dr com.apple.quarantine oxideswarm-0.4.11-aarch64-apple-darwin
 
 1. Start `oxideswarm worker --isolation fs` from a normal (non-elevated) Windows terminal.
 2. Inside isolated Windows tasks, call native executables (`cmd /C`, `powershell`, `python`, `cargo`) rather than MSYS2 `Git\usr\bin` tools.
-3. On first start of `oxideswarm worker --isolation fs` on a Windows developer machine with large Rustup/Visual Studio trees, initial AppContainer toolchain ACL setup can take up to ~1 minute before the worker connects (if `oxideswarm doctor` shows `0 connected` immediately, wait a moment and re-run). If you pass a custom `--sandbox-base-dir`, include `sandbox` in the folder name (for example `E:\oxideswarm-sandbox`) so `revoke-isolation-acls.ps1` restores its SDDL cleanly without warning.
+3. On first start of `oxideswarm worker --isolation fs` on a Windows developer machine with large Rustup/Visual Studio trees, initial AppContainer toolchain ACL setup can take up to ~1 minute before the worker connects (if `oxideswarm doctor` shows `0 connected` immediately, wait a moment and re-run). If you pass a custom `--sandbox-base-dir`, name the last folder `sandboxes` (for example `E:\oxideswarm\sandboxes`): `revoke-isolation-acls.ps1` restores the permissions only of a folder named `sandboxes` or `workspaces`.
 4. Before deleting `OXIDESWARM_HOME` on Windows, revoke the temporary toolchain grants:
 
 On the Windows worker machine:

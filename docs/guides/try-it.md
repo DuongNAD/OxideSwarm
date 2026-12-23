@@ -11,12 +11,12 @@
 
 Anyone with **two or more machines you own** (Windows, macOS, or Linux) who wants to test offloading builds, tests, or scripts from one machine to another on your own network. Release binaries are not code-signed yet and no independent security audit has been published ([is-it-safe.md](is-it-safe.md)).
 
-## Follow the short path (8 steps)
+## Follow a short path
 
 Start from the [GitHub Releases page](https://github.com/DuongNAD/OxideSwarm/releases/latest) and note the time when you begin (for question 1 below):
 
-- **Rust `cargo test` offload (recommended, <= 10 steps):** follow [Offload cargo test to another machine](offload-cargo-test.md).
-- **General two-machine smoke test (no Rust project needed):** follow [Run a macOS machine and a Windows machine as one cluster](two-machine-cluster.md).
+- **Rust `cargo test` offload (recommended, 8 steps):** follow [Offload cargo test to another machine](offload-cargo-test.md).
+- **General two-machine smoke test (no Rust project needed, 6 steps):** follow [Run a macOS machine and a Windows machine as one cluster](two-machine-cluster.md).
 
 ## SmartScreen and Gatekeeper prompts (unsigned binaries)
 
@@ -37,10 +37,14 @@ If you unpacked a release archive by hand instead of using an installer, delete 
 
 ### Windows
 
-1. Stop and remove any service or logon entry you installed: `sc.exe stop OxideSwarmWorker`, `sc.exe delete OxideSwarmWorker`, and any `OxideSwarm` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+1. If you installed the background service, remove it from an **Administrator** PowerShell in the unpacked release zip. This also deletes its files in `C:\Program Files\OxideSwarm` and `C:\ProgramData\OxideSwarm`, among them a copy of the cluster secret:
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\scripts\windows\uninstall_windows_service.ps1 -PurgeData
+   ```
+   The only logon entry that OxideSwarm creates is the value `OxideSwarmUsbWorker` under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. The uninstaller of the USB kit removes it.
 2. If a worker ever ran with `--isolation fs` or `fs+net`, revoke its read-only ACL grants **before you delete anything**: the list of grants is `%USERPROFILE%\.oxideswarm\windows_acl_grants.txt`. The one-line installer does not install the script. Download it (it is also `scripts\windows\revoke-isolation-acls.ps1` in the release zip) and run it:
    ```powershell
-   Invoke-WebRequest -UseBasicParsing -Uri https://raw.githubusercontent.com/DuongNAD/OxideSwarm/v0.5.0/windows/revoke-isolation-acls.ps1 -OutFile revoke-isolation-acls.ps1
+   Invoke-WebRequest -UseBasicParsing -Uri https://raw.githubusercontent.com/DuongNAD/OxideSwarm/v0.5.1/windows/revoke-isolation-acls.ps1 -OutFile revoke-isolation-acls.ps1
    powershell -ExecutionPolicy Bypass -File .\revoke-isolation-acls.ps1
    ```
    Go on only when it ends without a warning. If it refuses or reports a failure, fix that and run it again.
