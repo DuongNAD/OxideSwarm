@@ -511,8 +511,10 @@ fn make_private(path: &Path) {
     let _ = path;
 }
 
-/// Folders in which nothing can be created until the guard is dropped: mode 500 on Unix, a DACL
-/// with read and execute only on Windows (the read-only attribute of a folder has no effect there).
+/// Folders in which nothing can be created until the guard is dropped: mode 500 on Unix, an entry
+/// that denies writing to this user on Windows. The read-only attribute of a folder has no effect
+/// there, and taking the user's own grant away is not enough: an administrator, as on a CI runner,
+/// can still write through a grant of the group.
 struct ReadOnlyDirs(Vec<PathBuf>);
 
 impl ReadOnlyDirs {
@@ -540,14 +542,15 @@ impl ReadOnlyDirs {
 
     #[cfg(windows)]
     fn set(dir: &Path, read_only: bool) -> std::io::Result<()> {
+        let user = rusty_grid_core::private_file::current_user_sid().expect("user sid");
         let mut icacls = Command::new("icacls");
         icacls.arg(dir);
         if read_only {
-            let user = rusty_grid_core::private_file::current_user_sid().expect("user sid");
-            icacls.args(["/inheritance:r", "/grant:r"]);
-            icacls.arg(format!("*{user}:(OI)(CI)RX"));
+            // Add a file, add a folder, delete a child.
+            icacls.arg("/deny");
+            icacls.arg(format!("*{user}:(OI)(CI)(WD,AD,DC)"));
         } else {
-            icacls.arg("/reset");
+            icacls.arg("/remove:d").arg(format!("*{user}"));
         }
         let out = icacls.output()?;
         if out.status.success() {
