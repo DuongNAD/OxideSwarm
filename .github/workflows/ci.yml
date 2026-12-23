@@ -400,6 +400,7 @@ jobs:
       - run: python tests/test_sync_network.py
       - run: python tests/test_scale_harness.py
       - run: python tests/test_bench_sweep.py
+      - run: python tests/test_bench_offload.py
       - run: python tests/test_campaign_driver.py
       - run: python tests/test_endurance_harness.py
       - run: python tests/test_study_timer.py
@@ -616,6 +617,9 @@ jobs:
             plan_toml_lease,
             worker_control_ipc,
             cold_results_spill,
+            worker_portal_request,
+            mesh_loader,
+            task_output,
           ]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

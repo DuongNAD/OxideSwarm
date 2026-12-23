@@ -22,7 +22,9 @@ rusty_grid_cli = { path = "../crates/cli" }
 # `agent_mesh_envelope`: Agent Mesh WebSocket envelopes, origin checks, and bridge command parsers.
 agent_mesh = { path = "../crates/agent_mesh" }
 # Tier-2 targets (`oxcp1_checkpoint`, `worker_control_ipc`): worker checkpoint/control hooks.
-rusty_grid_worker = { path = "../crates/worker", default-features = false, features = ["fuzzing"] }
+# `worker_portal_request`: the portal hooks. `mesh_loader`: the public loader, which needs `3d`
+# (no extra dependency: it only compiles two more modules of the worker).
+rusty_grid_worker = { path = "../crates/worker", default-features = false, features = ["fuzzing", "3d"] }
 tempfile = "3"
 tokio = { version = "1.40", features = ["rt", "time", "io-util", "test-util"] }
 bytes = "1.10"
@@ -159,6 +161,27 @@ bench = false
 [[bin]]
 name = "cold_results_spill"
 path = "fuzz_targets/cold_results_spill.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "worker_portal_request"
+path = "fuzz_targets/worker_portal_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mesh_loader"
+path = "fuzz_targets/mesh_loader.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "task_output"
+path = "fuzz_targets/task_output.rs"
 test = false
 doc = false
 bench = false

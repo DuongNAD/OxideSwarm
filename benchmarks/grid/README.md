@@ -20,7 +20,11 @@ python3 benchmarks/grid/bench_shard_r2_m1.py --bin target/release/oxideswarm    
 python3 benchmarks/grid/test_bench_shard.py                                     # AX-2 helper checks, no binary
 python3 benchmarks/grid/bench_m15_quickstart.py --archive-dir <DIR>             # (f) ADOPT-3 M15 Quick start (local archive mirror)
 python3 benchmarks/grid/test_bench_m15.py                                       # M15 helper checks, no binary
+python3 tests/test_bench_offload.py                                             # BENCH-4 checks with fake tools
 ```
+
+The two measurements on two physical machines (BENCH-4 and M1) have their own
+[runbook](#runbook-bench-4-offload-and-m1-on-two-machines) at the end of this file.
 
 Every run starts its own master and workers on `127.0.0.1` with ephemeral ports, gives each process a
 private `HOME` and `USERPROFILE`, stops them through the process handles it holds (never by name) and
@@ -303,3 +307,165 @@ Read it with these limits:
 - (d) isolates the master's control plane, blob store and journal by running simulated workers in one driver process on the same host over loopback (or user-space stream delays): it skips per-task OS process spawn, sandbox setup, and real multi-host NIC/router queues, and submit-to-assign timestamps include the Windows timer and scheduler quantum (~15.6 ms).
 - (e) runs on **single-host loopback (`127.0.0.1`) only; NOT 3 physical machines**: all 3 workers, the master, and the CLI client share one machine's CPU cores (`10` cores), memory bus, and disk, and the run experienced background host load (`load_average_before: [7.44, 14.24, 12.48]`). These numbers validate `oxideswarm shard` scheduling, overhead, and relative sharding speedup under loopback contention; they do not claim 3 physical machines.
 - (f) runs on one machine over loopback (`127.0.0.1`) downloading the release archive from a local `127.0.0.1` HTTP server (`OXIDESWARM_DOWNLOAD_BASE`), so `install_s` excludes public Internet download latency while still running real `gh attestation verify` network calls where `gh` is present and authenticated (`GH_CONFIG_DIR` preserved for `install.sh` only on Unix while keeping `HOME` and `OXIDESWARM_HOME` isolated); on Windows it places temporary run directories under `%LOCALAPPDATA%` rather than `%TEMP%` because the test host's `%TEMP%` carries extra account SIDs on its ACL; and the Linux record ran under Docker `linux/amd64` emulation on Apple Silicon without `gh` installed.
+
+## Runbook: BENCH-4 offload and M1 on two machines
+
+`bench_offload.py` (BENCH-4, [design 0093](../../docs/design/0093-benchmarks-worth-showing.md) D3) and
+`bench_shard_r2_m1.py --build-once` (M1) produce the two records of
+[design 0125](../../docs/design/0125-plan-after-0-5-0.md) D2. Nothing has been measured with them yet.
+The Mac is "the laptop". The Windows PC does the offloaded work and also runs the master, so that the
+client processes are all that OxideSwarm costs the Mac.
+
+### What each record holds
+
+- **Arms.** `L-mac` and `L-win`: the two commands of W3 run locally. `O`: the same commands run from the
+  Mac with `submit --workspace` on the Windows worker. Each command runs cold (fresh target folder), warm,
+  and after a one-line edit of `crates/core/src/lib.rs` in a temporary copy of the commit. One warm-up
+  cycle is recorded and not counted; three cycles are measured.
+- **CPU seconds** of the client process tree. On macOS and Linux they come from `os.wait4`: the command and
+  every descendant that its parent waited for. Detached or still running processes are missed. On Windows
+  they come from job object accounting: every process created in the job. Processes started by a service or
+  already running (antivirus, `mspdbsrv`) are missed. A master or worker on the same machine is not counted.
+- A cold offload is a fresh remote target folder. Source blobs that the master already holds are not sent
+  again; each step records how many blobs were sent.
+
+### Before the run (a person does these)
+
+1. Choose `<COMMIT>`, a full commit id, and check it out on both machines.
+2. Install the same Rust toolchain on both (`rustup toolchain install 1.96.0`), Python 3 and Git.
+3. Build the binary of that commit on both: `cargo build --release --locked --bin oxideswarm`.
+4. Plug both machines in, set them not to sleep, and close builds, editors with a language server, coding
+   agents, sync and backup tools. Both must stay idle for the whole run.
+5. Keep about 40 GB free on the Windows PC and 15 GB on the Mac.
+6. Do not set `RUSTC_WRAPPER` (no `sccache`) in the Cargo configuration of either machine.
+
+The cluster below is a new one. It has its own state folder, secret and port, and does not read or change
+the real `~/.oxideswarm`. Stop it and delete its folder after the run.
+
+### Order of the arms
+
+1. `L-win`, before any cluster process runs on the Windows PC.
+2. `L-mac`, on the idle Mac.
+3. Start the cluster, then `O` from the Mac.
+4. Add the Mac worker, then M1.
+
+Expect roughly an hour for each BENCH-4 arm, and one to two hours for M1. These are estimates from
+earlier builds of this repository, not measurements of this harness.
+
+### 1. Arm L-win (Windows PowerShell)
+
+```powershell
+cd <REPO_DIR>
+git checkout <COMMIT>
+$env:RUSTUP_TOOLCHAIN = "1.96.0"
+python benchmarks\grid\bench_offload.py local --arm L-win --commit <COMMIT>
+```
+
+The record is written to `benchmarks\grid\results\<date>-bench4-l-win-windows-amd64.json`. Copy it to the
+Mac by hand.
+
+### 2. Arm L-mac (Mac)
+
+```bash
+cd <REPO_DIR>
+export RUSTUP_TOOLCHAIN=1.96.0
+python3 benchmarks/grid/bench_offload.py local --arm L-mac --commit <COMMIT>
+```
+
+### 3. The cluster and arm O
+
+On the Windows PC, in a first PowerShell window. Set `CARGO_HOME` and `RUSTUP_HOME` before `USERPROFILE`
+changes:
+
+```powershell
+$B = "$env:TEMP\bench4"
+New-Item -ItemType Directory -Force "$B\home" | Out-Null
+$env:CARGO_HOME = "$env:USERPROFILE\.cargo"
+$env:RUSTUP_HOME = "$env:USERPROFILE\.rustup"
+$env:RUSTUP_TOOLCHAIN = "1.96.0"
+$env:USERPROFILE = "$B\home"
+$env:HOME = "$B\home"
+$env:OXIDESWARM_HOME = "$B\home"
+.\target\release\oxideswarm.exe secret generate --out "$B\cluster.secret"
+.\target\release\oxideswarm.exe master --listen 0.0.0.0:<PORT> --dashboard-port 0 --secret-file "$B\cluster.secret" --blob-dir "$B\blobs"
+```
+
+In a second window, after the same `$B` and `$env:` lines:
+
+```powershell
+.\target\release\oxideswarm.exe worker --master 127.0.0.1:<PORT> --secret-file "$B\cluster.secret" --name bench4-win --workspaces --workspace-root "$B\ws" --sandbox-base-dir "$B\sandboxes" --isolation off --no-portal --no-gpu
+```
+
+A person must:
+
+- pick `<PORT>` that is free and is not the port of another cluster (not 8088);
+- allow the Windows firewall prompt for the private network;
+- carry `cluster.secret` to the Mac by hand (USB stick), into a private folder such as `~/bench4/`
+  (`chmod 600`). Never send it by chat or mail.
+
+`--isolation off` leaves the tasks unconfined, the same as the local arms, and lets `cargo fetch` fill the
+worker's cache. Use it only for this private cluster of your own two machines.
+
+On the Mac, with `<MASTER_ADDR>` = the LAN address of the Windows PC and `<PORT>`:
+
+```bash
+python3 benchmarks/grid/bench_offload.py offload --commit <COMMIT> \
+    --master <MASTER_ADDR> --worker bench4-win --secret-file ~/bench4/cluster.secret
+```
+
+Keep the master's default `--max-host-cpu-pct`. A master holds a task back while the worker's machine is
+above 85% CPU, and that wait is part of the measured time. In a rehearsal on a busy Mac a 30 ms task waited
+14 s for this reason, so an idle worker machine matters. The master logs each hold-back.
+
+The script first checks that the worker is connected with workspaces and `cargo`, records its `cargo` and
+`rustc` versions, and runs `cargo fetch --locked` on it without timing it.
+
+### 4. Verdict of BENCH-4
+
+```bash
+python3 benchmarks/grid/bench_offload.py summary <L_MAC_JSON> <L_WIN_JSON> <O_JSON>
+```
+
+It prints every median and the row of design 0125 D2. The row is decided by the medians after the edit:
+`O` wall at most 0.7 of `L-mac` wall for both commands; otherwise `O` client CPU at most a tenth of `L-mac`
+CPU for both commands; otherwise the third row. A missing arm, a failed step, a rehearsal record, fewer
+than 3 measured cycles, or arms of different commits give `incomplete`. A failed arm keeps its record:
+publish it, fix the cause, and run that arm again into a new file.
+
+### 5. M1 with `shard --build-once`
+
+Keep the Windows cluster. On the Mac, start a second worker with its own state folder, in another terminal:
+
+```bash
+mkdir -p ~/bench4/home && export CARGO_HOME="$HOME/.cargo" RUSTUP_HOME="$HOME/.rustup" RUSTUP_TOOLCHAIN=1.96.0
+HOME=~/bench4/home OXIDESWARM_HOME=~/bench4/home ./target/release/oxideswarm worker \
+    --master <MASTER_ADDR> --secret-file ~/bench4/cluster.secret --name bench4-mac --workspaces \
+    --workspace-root ~/bench4/ws --sandbox-base-dir ~/bench4/sandboxes --isolation off --no-portal --no-gpu
+```
+
+No other worker may be connected. A Linux container on the Mac does not count as a machine. Then:
+
+```bash
+python3 benchmarks/grid/bench_shard_r2_m1.py --bin target/release/oxideswarm --master <MASTER_ADDR> \
+    --secret-file ~/bench4/cluster.secret --build-once --workers bench4-win bench4-mac \
+    --packages rusty_grid_core --skip-tests window_tests wire_layout_tests \
+    skip_serializing_if_is_kept_off_bincode_types workspace_and_all_crates_inherit_msrv_1_96
+```
+
+`--skip-tests` is needed (a known limit of `--build-once`, see [sharded runs](../../docs/guides/sharded-runs.md)): these tests of `rusty_grid_core` read files through the compile-time
+`env!("CARGO_MANIFEST_DIR")`, which is the builder's sandbox and is gone when a shard runs. In a loopback
+rehearsal of `-p rusty_grid_core` they failed without the option. The command above therefore measures that
+crate only. Without `--packages` the whole workspace is tested; other crates use the same macro in places
+and were not tried, so settle the package and skip lists before the first counted run. The record holds
+both lists.
+
+It fills both Cargo caches, then runs `shard --count 6 --build-once` on each worker alone and on both, with
+one uncounted warm-up and 3 measured runs (`--packages` limits the test suite; `--shard-counts` changes the
+count, and the first count decides). The baseline is the faster machine alone. The record names each
+builder by operating system and architecture and ends with the row of the M1 table of design 0125 D2.
+The arms of BENCH-4 must be finished before the Mac worker starts.
+
+### After the run
+
+Commit the record files under `benchmarks/grid/results/`, whatever they show (Q122). Stop the three
+processes with Ctrl-C and delete `bench4` on both machines.

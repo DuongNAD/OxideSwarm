@@ -4,10 +4,16 @@
 //! Ed25519 signature decoding/verification, archive member path sanitization, and bounded
 //! `.tar.gz` / `.zip` extraction (`crates/cli/src/update/{release,verify,extract}.rs`).
 //!
-//! Input: first byte selects a parser mode (`data[0] % 6`); the remaining bytes are untrusted
+//! Input: first byte selects a parser mode (`data[0] % 8`); the remaining bytes are untrusted
 //! network or archive bytes. Archive extraction uses a single per-process scratch directory under
 //! `std::env::temp_dir()` and removes any extracted file immediately after checking containment;
 //! no real network sockets, `~/.oxideswarm` paths, or subprocesses are touched.
+//!
+//! Modes 6 and 7 (`crates/cli/src/usb_kit.rs`, `update/release.rs`):
+//! - Mode 6 (`parse_sha256sums` of `usb create`): every accepted name has no path part, every
+//!   digest is 64 lowercase hex digits, and the accepted list reads back identically;
+//! - Mode 7 (the two HTTP response readers, of `usb create` and of `update`): no body beyond the
+//!   limit, and the same answer however the bytes are split into reads.
 //!
 //! Checks, besides no panic:
 //! - Mode 0 (`ReleaseMetadata` JSON + `SemVer` + asset URL validation): parses arbitrary JSON
@@ -27,10 +33,13 @@
 //!   be a symbolic link.
 
 use std::path::{Component, Path, PathBuf};
+use std::pin::Pin;
 use std::sync::OnceLock;
+use std::task::{Context, Poll};
 
 use libfuzzer_sys::fuzz_target;
 use rusty_grid_cli::update::extract::{extract_verified_binary, validate_archive_entry_path};
+use rusty_grid_cli::update::release::fuzzing::exchange;
 use rusty_grid_cli::update::release::{
     expected_asset_name, is_loopback_host, ReleaseMetadata, SemVer, UpdateHttpPolicy,
     ALLOWED_GITHUB_HOSTS,
@@ -39,6 +48,9 @@ use rusty_grid_cli::update::verify::{
     decode_ed25519_signature, lookup_expected_sha256, verify_sha256_equal,
     verify_sha256sums_signature,
 };
+use rusty_grid_cli::usb_kit::{fuzzing::read_response, parse_sha256sums};
+use rusty_grid_fuzz::{block_on, FuzzIo};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use url::Url;
 
 /// Fixed non-secret Ed25519 test public key (RFC 8032 test vector 1 public key).
@@ -211,17 +223,102 @@ fn fuzz_archive_extract(rest: &[u8]) {
     clean_dir_files(dest);
 }
 
+fn fuzz_usb_sha256sums(rest: &[u8]) {
+    let Ok(map) = parse_sha256sums(&String::from_utf8_lossy(rest)) else {
+        return;
+    };
+    assert!(!map.is_empty());
+    let mut again = String::new();
+    for (name, digest) in &map {
+        assert!(!name.is_empty() && !name.contains(['/', '\\', '\n']) && !name.contains(".."));
+        assert_eq!(digest.len(), 64);
+        assert!(digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+        again.push_str(&format!("{digest} *{name}\n"));
+    }
+    assert_eq!(parse_sha256sums(&again).expect("accepted list"), map);
+}
+
+/// [`FuzzIo`] handing out at most `step` bytes a read.
+struct Trickle {
+    io: FuzzIo,
+    step: usize,
+}
+
+impl AsyncRead for Trickle {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let step = self.step.min(buf.remaining());
+        let mut small = vec![0u8; step];
+        let mut part = ReadBuf::new(&mut small);
+        let poll = Pin::new(&mut self.io).poll_read(cx, &mut part);
+        buf.put_slice(part.filled());
+        poll
+    }
+}
+
+impl AsyncWrite for Trickle {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(cx, data)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+
+/// The first byte after the mode picks the size of the small reads and the body limit.
+fn fuzz_http_response(rest: &[u8]) {
+    let Some((&sel, response)) = rest.split_first() else {
+        return;
+    };
+    let step = usize::from(sel & 0x0f) + 1;
+    let max = [0usize, 16, 256, 4096][usize::from(sel >> 6)];
+    let url = Url::parse("https://example.invalid/SHA256SUMS").expect("url");
+    let read = |step| Trickle {
+        io: FuzzIo::new(response),
+        step,
+    };
+    let usb = [8192, step].map(|s| block_on(read_response(read(s), &url, max)).ok());
+    let upd = [8192, step].map(|s| block_on(exchange(read(s), &url, max)).ok());
+    assert_eq!(usb[0], usb[1], "usb reader depends on the reads ({step})");
+    assert_eq!(
+        upd[0], upd[1],
+        "update reader depends on the reads ({step})"
+    );
+    for body in usb.iter().chain(&upd).flatten().flatten() {
+        assert!(body.len() <= max, "body {} over {max}", body.len());
+    }
+    if let (Some(Ok(a)), Some(Ok(b))) = (&usb[0], &upd[0]) {
+        assert_eq!(a, b, "the two readers disagree on a body");
+    }
+}
+
 fuzz_target!(|data: &[u8]| {
     let data = &data[..data.len().min(8192)];
     let Some((&mode, rest)) = data.split_first() else {
         return;
     };
-    match mode % 6 {
+    match mode % 8 {
         0 => fuzz_release_metadata(rest),
         1 => fuzz_semver_and_urls(rest),
         2 => fuzz_signature_and_verify(rest),
         3 => fuzz_sha256sums_lookup(rest),
         4 => fuzz_entry_path(rest),
-        _ => fuzz_archive_extract(rest),
+        5 => fuzz_archive_extract(rest),
+        6 => fuzz_usb_sha256sums(rest),
+        _ => fuzz_http_response(rest),
     }
 });

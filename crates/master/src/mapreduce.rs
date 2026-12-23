@@ -717,6 +717,25 @@ fn reduce_task_spec(
     })
 }
 
+/// Fuzzing hooks for `fuzz/fuzz_targets/task_output.rs` (design 0058 LV-1).
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzzing {
+    /// The key-value pairs a mapper task with this standard output contributes.
+    pub fn map_output(stdout: &[u8]) -> Vec<(String, serde_json::Value)> {
+        let result = rusty_grid_core::task::TaskResult::success(
+            Default::default(),
+            rusty_grid_core::task::TaskId::new(),
+            stdout.to_vec(),
+            0,
+            false,
+        );
+        let mut pairs = Vec::new();
+        super::parse_map_output(&result, &mut pairs);
+        pairs
+    }
+}
+
 /// Parses mapper output lines into key-value pairs.
 fn parse_map_output(result: &TaskResult, intermediate_kvs: &mut Vec<(String, serde_json::Value)>) {
     for line in result.stdout_str().lines() {

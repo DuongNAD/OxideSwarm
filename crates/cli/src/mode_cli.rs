@@ -17,6 +17,16 @@ mod dev;
 // LV-4: cfg(unix) libc::killpg / signal calls for local dev cluster teardown.
 #[allow(unsafe_code)]
 mod dev_launch;
+
+/// Fuzzing hooks for `fuzz/fuzz_targets/discovery_rendezvous.rs` (design 0058 LV-1). Not part of
+/// the public CLI API.
+#[doc(hidden)]
+pub mod fuzzing {
+    /// Reads a reply of the local dashboard as `ox-mode dev status` does.
+    pub fn local_status_response(raw: &[u8]) -> Result<(u16, bool, String), String> {
+        super::dev::parse_local_status_response(8080, raw)
+    }
+}
 mod doc;
 mod research;
 mod test;

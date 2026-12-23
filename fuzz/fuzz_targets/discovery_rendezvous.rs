@@ -3,7 +3,7 @@
 //! read-authorization headers, host/origin/rendezvous URL sanitizers, and iroh P2P tickets /
 //! custom relay URLs (`crates/core/src/discovery.rs` and `crates/core/src/transport.rs`).
 //!
-//! Input: the first byte picks the mode (modulo 5).
+//! Input: the first byte picks the mode (modulo 7).
 //! - 0: UDP discovery probe and `MasterBeacon` JSON (`parse_probe`, `beacon_reply`,
 //!   `MasterBeacon::from_bytes`, `verify`, `normalize_beacon_source`, `accept_verified_beacon`).
 //! - 1: `RendezvousLease` JSON (`verify`, `verify_key_signature`, `to_beacon`, plus a signed-lease
@@ -15,17 +15,23 @@
 //!   `parse_candidate_hosts`).
 //! - 4: Iroh P2P endpoint tickets (`parse_p2p_ticket`, `serialize_p2p_ticket`) and custom relay
 //!   URL validation (`validate_relay_url`).
+//! - 5: The HTTP replies to the two discovery probes (`parse_status_probe_response`,
+//!   `parse_signed_probe_response`).
+//! - 6: The HTTP reply to a rendezvous lookup (`parse_rendezvous_response`) and the reply that
+//!   `ox-mode dev status` reads from the local dashboard port.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use libfuzzer_sys::fuzz_target;
+use rusty_grid_cli::mode_cli::fuzzing::local_status_response;
 use rusty_grid_core::cluster_auth::ClusterSecret;
 use rusty_grid_core::discovery::{
     accept_verified_beacon, beacon_reply, build_auth_probe, derive_rendezvous_key, is_valid_host,
     is_valid_lease_key, normalize_beacon_source, parse_candidate_hosts, parse_probe,
-    parse_rendezvous_url, sanitize_host_port, sanitize_http_origin, verify_rendezvous_read_auth,
-    DiscoveryProbe, MasterBeacon, RendezvousLease, DISCOVERY_PROBE_NONCE_LEN,
-    DISCOVERY_SERVICE_NAME,
+    parse_rendezvous_response, parse_rendezvous_url, parse_signed_probe_response,
+    parse_status_probe_response, sanitize_host_port, sanitize_http_origin,
+    verify_rendezvous_read_auth, DiscoveryProbe, MasterBeacon, RendezvousLease,
+    DISCOVERY_PROBE_NONCE_LEN, DISCOVERY_SERVICE_NAME,
 };
 use rusty_grid_core::transport::{parse_p2p_ticket, serialize_p2p_ticket, validate_relay_url};
 use rusty_grid_fuzz::TEST_SECRET;
@@ -257,15 +263,59 @@ fn check_p2p_ticket_and_relay(rest: &[u8]) {
     }
 }
 
+/// A beacon taken from a reply must name an address that can be dialled, and no unsafe origin.
+fn check_beacon(beacon: &MasterBeacon) {
+    assert!(
+        sanitize_host_port(&beacon.cluster_addr).is_some(),
+        "unusable cluster address {}",
+        beacon.cluster_addr
+    );
+}
+
+fn check_probe_replies(rest: &[u8]) {
+    let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), 8080);
+    if let Some(beacon) = parse_status_probe_response("192.0.2.10", 8080, rest) {
+        check_beacon(&beacon);
+        assert!(sanitize_http_origin(&beacon.web_ui_url).is_some());
+    }
+    let nonce = [0x42u8; DISCOVERY_PROBE_NONCE_LEN];
+    if let Some(beacon) =
+        parse_signed_probe_response("192.0.2.10", rest, &test_secret(), &nonce, peer)
+    {
+        assert!(rest.starts_with(b"HTTP/1.1 200") || rest.starts_with(b"HTTP/1.0 200"));
+        check_beacon(&beacon);
+    }
+}
+
+fn check_lookup_replies(rest: &[u8]) {
+    if let Some(beacon) = parse_rendezvous_response(rest, None) {
+        assert!(rest.starts_with(b"HTTP/1.1 200") || rest.starts_with(b"HTTP/1.0 200"));
+        check_beacon(&beacon);
+    }
+    if parse_rendezvous_response(rest, Some(&test_secret())).is_some() {
+        assert!(
+            parse_rendezvous_response(rest, None).is_some(),
+            "a secret only narrows what is accepted"
+        );
+    }
+    if let Ok((_, challenge, body)) = local_status_response(rest) {
+        let text = String::from_utf8_lossy(rest);
+        assert!(text.ends_with(&body));
+        assert!(!challenge || text.contains("Bearer realm=\"OxideSwarm\""));
+    }
+}
+
 fuzz_target!(|data: &[u8]| {
     let Some((&mode, rest)) = data.split_first() else {
         return;
     };
-    match mode % 5 {
+    match mode % 7 {
         0 => check_udp_discovery(rest),
         1 => check_rendezvous_lease(rest),
         2 => check_read_auth(rest),
         3 => check_sanitizers(rest),
-        _ => check_p2p_ticket_and_relay(rest),
+        4 => check_p2p_ticket_and_relay(rest),
+        5 => check_probe_replies(rest),
+        _ => check_lookup_replies(rest),
     }
 });

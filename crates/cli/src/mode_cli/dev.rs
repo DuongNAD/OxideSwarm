@@ -176,7 +176,16 @@ fn http_get_local_status_once(
     stream
         .read_to_end(&mut raw)
         .map_err(|e| format!("read 127.0.0.1:{port}: {e}"))?;
-    let text = String::from_utf8_lossy(&raw).into_owned();
+    parse_local_status_response(port, &raw)
+}
+
+/// Splits the reply of whatever listens on `127.0.0.1:<port>` into its status code, whether it
+/// is the dashboard's Bearer challenge, and its body.
+pub(super) fn parse_local_status_response(
+    port: u16,
+    raw: &[u8],
+) -> Result<(u16, bool, String), String> {
+    let text = String::from_utf8_lossy(raw).into_owned();
     let (head, body) = text
         .split_once("\r\n\r\n")
         .or_else(|| text.split_once("\n\n"))

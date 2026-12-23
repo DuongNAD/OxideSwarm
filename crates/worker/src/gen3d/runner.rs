@@ -149,7 +149,8 @@ pub fn parse_progress_marker(line: &str) -> Option<(f32, String)> {
         if let Some(end_bracket) = trimmed.find(']') {
             let num_str = trimmed[10..end_bracket].trim();
             let clean_str = num_str.trim_end_matches('%').trim();
-            if let Ok(mut val) = clean_str.parse::<f32>() {
+            // `nan` parses as a float and survives `clamp`.
+            if let Some(mut val) = clean_str.parse::<f32>().ok().filter(|v| !v.is_nan()) {
                 if val > 1.0 {
                     val /= 100.0;
                 }
@@ -190,6 +191,12 @@ pub fn parse_engine_marker(line: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_nan_progress_marker_is_not_progress() {
+        assert_eq!(parse_progress_marker("[PROGRESS: nan] mesh"), None);
+        assert_eq!(parse_progress_marker("[PROGRESS: NaN%] mesh"), None);
+    }
 
     #[test]
     fn test_parse_progress_marker_formats() {

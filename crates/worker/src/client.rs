@@ -58,6 +58,9 @@ mod portal;
 mod session;
 mod tasks;
 
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub use portal::fuzzing as portal_fuzzing;
 #[allow(unused_imports)]
 pub(crate) use portal::is_loopback_master_addr;
 use portal::{portal_host_of, url_host};
