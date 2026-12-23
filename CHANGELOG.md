@@ -13,6 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `oxideswarm update` on Windows (`crates/cli/src/update/apply_windows.rs`): the restart step runs or names `oxctl.ps1` only from the install itself (`<exe folder>` and its `scripts\windows`) or from a source checkout (`<repo>\target\<profile>`). Before, it also took `windows\oxctl.ps1` from the two folders above the install, which other users of the PC may be able to create. The command line of a tracked worker or master is now read, so a plain one restarts instead of always ending in the manual hint.
 - CI run census (`scripts/ci_push_runs.py`): every attempt of a re-run is read and a failure of an earlier attempt is named (`attempt N of M`). Before, a green re-run hid it (run `49155186513`).
 - Dashboard origin validation (`crates/core/src/discovery.rs`, `sanitize_http_origin`): a host with a stray `]`, such as `http://localhost]:8080`, is now refused. It was accepted, and the worker portal then did not see it as a loopback host. Found by the `worker_portal_request` fuzz target.
 - AutoRig GLB input (`crates/worker/src/autorig/mesh_loader.rs`): an index past the last vertex, an index count that is not a multiple of three and a non-finite position are now refused, and normals or UVs that are non-finite or not one per vertex are dropped. Before, the rigged `.glb` carried them on, with 32-bit indices cut to 16 bits.
