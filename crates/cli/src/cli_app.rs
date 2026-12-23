@@ -35,6 +35,7 @@ use crate::doctor::{run_doctor, DoctorOptions};
 use crate::mode_cli;
 use crate::secret_cmd::{client_secret, peer_insecure, run_secret, SecretCliArgs, SecretOpts};
 
+pub(crate) mod logs;
 mod mapreduce;
 mod master;
 mod shard;
@@ -48,6 +49,24 @@ pub(crate) use submit::normalize_workspace_cwd;
 pub use submit::{build_task_spec, run_submit, validate_glb_header};
 pub use tasks::{run_cancel, run_result};
 pub use workspaces::run_workspaces;
+
+/// Fuzzing hooks for `fuzz/fuzz_targets/task_output.rs` (design 0058 LV-1). Not part of the
+/// public CLI API.
+#[doc(hidden)]
+pub mod fuzzing {
+    use super::logs::StreamingUtf8Decoder;
+
+    /// Decodes a task's live output as `logs` does, `chunk` bytes at a time.
+    pub fn decode_output(output: &[u8], chunk: usize) -> String {
+        let mut decoder = StreamingUtf8Decoder::new();
+        let mut text: String = output
+            .chunks(chunk.max(1))
+            .map(|c| decoder.push(c))
+            .collect();
+        text.push_str(&decoder.finish());
+        text
+    }
+}
 
 /// Bytes in a MiB, for the `*-mb` options.
 pub(super) const MIB: u64 = 1024 * 1024;
@@ -149,6 +168,9 @@ pub enum Commands {
 
     /// Fetch the result and outputs of a task by ID
     Result(ResultArgs),
+
+    /// Inspect or follow live stdout/stderr output for a task by ID
+    Logs(LogsArgs),
 
     /// List active worker nodes in the grid
     Workers(WorkersArgs),
@@ -371,6 +393,13 @@ pub struct MasterArgs {
     pub max_active_mb: Option<u64>,
 
     #[arg(
+        long = "max-live-output-mb",
+        value_name = "MB",
+        help = "Megabytes of in-memory live task output the master buffers globally across tasks (default 32; 0 disables live buffering; env OXIDESWARM_MAX_LIVE_OUTPUT_MB)"
+    )]
+    pub max_live_output_mb: Option<u64>,
+
+    #[arg(
         long,
         value_name = "DIR",
         help = "Directory of the blob store that keeps task input and output files (default ~/.oxideswarm/blobs, or <STATE_DIR>/blobs when --state-dir is set; env RUSTY_GRID_BLOB_DIR)"
@@ -383,6 +412,13 @@ pub struct MasterArgs {
         help = "Megabytes the blob store may hold before it evicts the least recently used files no queued or running task needs (default 4096; env RUSTY_GRID_BLOB_STORE_MB)"
     )]
     pub blob_store_mb: Option<u64>,
+
+    #[arg(
+        long,
+        value_name = "MB",
+        help = "Megabytes of deterministic task results the action cache may retain; 0 disables caching (default 512; env RUSTY_GRID_ACTION_CACHE_MB)"
+    )]
+    pub action_cache_mb: Option<u64>,
 
     #[arg(
         long,
@@ -838,6 +874,13 @@ pub struct SubmitArgs {
     #[arg(long, help = "Wait synchronously for task completion and emit result")]
     pub wait: bool,
 
+    #[arg(
+        long,
+        conflicts_with_all = ["matrix", "verify"],
+        help = "Stream live task stdout and stderr while running (implies --wait; Ctrl+C cancels the task; cannot be combined with --matrix or --verify)"
+    )]
+    pub follow: bool,
+
     #[arg(long, help = "Format output as JSON")]
     pub json: bool,
 
@@ -982,14 +1025,14 @@ pub struct SubmitArgs {
     #[arg(
         long,
         value_name = "PATH",
-        help = "Command tasks: send this local file as the program's standard input (at most 32 MiB)"
+        help = "Command tasks: send this local file as the program's standard input (at most 32 MiB); to run a multi-line script, see --script-file"
     )]
     pub stdin_file: Option<PathBuf>,
 
     #[arg(
         long,
         value_name = "PATH",
-        help = "Shell tasks: send this local file as the script (at most 32 MiB), instead of --command or words after --"
+        help = "Shell tasks: send this local file as the script (at most 32 MiB), instead of --command or words after --; use it for multi-line scripts so you do not have to quote them in PowerShell or cmd.exe"
     )]
     pub script_file: Option<PathBuf>,
 
@@ -1105,6 +1148,12 @@ pub struct SubmitArgs {
 
     #[arg(
         long,
+        help = "Opt into the master's content-addressed action cache (`CACHE-1`); requires at least one `--input` or a synced `--workspace` and cannot combine with `--verify`. Assumes task outputs depend only on spec and declared inputs; tasks reading network resources, wall-clock time, randomness, or undeclared paths may receive stale hits"
+    )]
+    pub cache: bool,
+
+    #[arg(
+        long,
         help = "Mark this task as safe to re-run speculatively on another worker if a running attempt becomes a straggler"
     )]
     pub repeatable: bool,
@@ -1206,6 +1255,53 @@ pub struct ResultArgs {
         help = "Local directory the output files are written to, at their sandbox paths (default: current directory)"
     )]
     pub output_dir: Option<PathBuf>,
+
+    #[arg(long, help = INSECURE_PEER_HELP)]
+    pub insecure: bool,
+}
+
+#[derive(Parser, Debug, Clone)]
+pub struct LogsArgs {
+    #[arg(
+        value_name = "TASK_ID",
+        help = "Task UUID whose output logs to inspect or stream"
+    )]
+    pub task_id: Uuid,
+
+    #[arg(
+        long,
+        help = "Address of the Master's grid port (default 127.0.0.1:8088); a bare host gets :8088; 'auto' discovers it on the LAN"
+    )]
+    pub master: Option<String>,
+
+    #[arg(long, value_name = "URL", help = RELAY_URL_HELP)]
+    pub relay_url: Option<String>,
+
+    #[arg(
+        short = 'f',
+        long,
+        help = "Follow live output chunks until the task reaches a terminal state (Ctrl+C detaches locally without cancelling the task)"
+    )]
+    pub follow: bool,
+
+    #[arg(
+        long,
+        value_name = "LINES",
+        conflicts_with = "tail_bytes",
+        help = "Show only the last N buffered lines before following (cannot be combined with --tail-bytes)"
+    )]
+    pub tail: Option<usize>,
+
+    #[arg(
+        long = "tail-bytes",
+        value_name = "BYTES",
+        conflicts_with = "tail",
+        help = "Show only the last N buffered bytes before following (cannot be combined with --tail)"
+    )]
+    pub tail_bytes: Option<usize>,
+
+    #[arg(long, help = "Format output as JSON")]
+    pub json: bool,
 
     #[arg(long, help = INSECURE_PEER_HELP)]
     pub insecure: bool,
@@ -1509,6 +1605,7 @@ pub async fn run_cli_with(cli: Cli) -> ExitCode {
         Commands::Status(args) => Box::pin(tasks::run_status(args, config_file, secret_opts)).await,
         Commands::Cancel(args) => Box::pin(run_cancel(args, config_file, secret_opts)).await,
         Commands::Result(args) => Box::pin(run_result(args, config_file, secret_opts)).await,
+        Commands::Logs(args) => Box::pin(logs::run_logs(args, config_file, secret_opts)).await,
         Commands::Workers(args) => {
             Box::pin(tasks::run_workers(args, config_file, secret_opts)).await
         }

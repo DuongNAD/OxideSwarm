@@ -187,10 +187,15 @@ pub fn validate_user_tag(tag: &str) -> Result<(), String> {
     }
     if tag
         .chars()
-        .any(|c| c.is_whitespace() || c == '=' || c == ',')
+        .any(|c| c.is_whitespace() || c.is_control() || c == '=' || c == ',')
     {
         return Err(format!(
-            "worker tag `{tag}` contains whitespace, `=` or `,`"
+            "worker tag `{tag}` contains whitespace, control characters, `=` or `,`"
+        ));
+    }
+    if tag.starts_with(REQUIRE_PREFIX) {
+        return Err(format!(
+            "worker tag `{tag}` starts with `{REQUIRE_PREFIX}`, which is reserved for placement constraints"
         ));
     }
     if let Some(prefix) = RESERVED_TAG_PREFIXES.iter().find(|p| tag.starts_with(**p)) {
@@ -368,6 +373,11 @@ impl Placement {
             };
             if value.is_empty() {
                 return Err(format!("placement constraint `{tag}` has an empty value"));
+            }
+            if value.chars().any(char::is_control) {
+                return Err(format!(
+                    "placement constraint `{tag}` contains control characters"
+                ));
             }
             if key == "iso" {
                 let level = value
@@ -997,5 +1007,36 @@ mod tests {
         p.require_extensions(&[32_770, 32_768]);
         assert_eq!(p.extensions, vec![32_768, 32_770, 40_001]);
         assert_eq!(p.to_string(), "ext=32768, ext=32770, ext=40001");
+    }
+
+    #[test]
+    fn test_user_tag_and_placement_reject_control_chars_and_require_prefix() {
+        for bad_tag in [
+            "gpu\x1b[31m",
+            "tag\0null",
+            "bad\x07bell",
+            "del\x7fchar",
+            "require:gpu",
+        ] {
+            assert!(
+                validate_user_tag(bad_tag).is_err(),
+                "{bad_tag:?} must be refused by validate_user_tag"
+            );
+        }
+
+        for bad_constraint in [
+            "require:os=linux\x1b[31m",
+            "require:arch=x86_64\0",
+            "require:worker=node\x07bad",
+            "require:worker=node\x1b[0m",
+            "require:tag=gpu\x1b[31m",
+            "require:tag=require:gpu",
+        ] {
+            let err = Placement::from_task_tags(&tags(&[bad_constraint])).unwrap_err();
+            assert!(
+                err.contains("control") || err.contains("require:"),
+                "{bad_constraint:?}: unexpected error {err}"
+            );
+        }
     }
 }

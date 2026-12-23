@@ -35,13 +35,23 @@ if [ "$YES" != 1 ]; then
     case "$keep_ans" in y|Y|yes|YES) KEEP_KEY=1 ;; esac
   fi
 fi
+# There is one autostart entry per user. It is left alone when it runs another install's binary
+# (a second folder made with --install-root).
+other_install() {
+  [ -n "$1" ] && [ -e "$1" ] && ! [ "$1" -ef "$ROOT/bin/oxideswarm" ]
+}
 if [ "$OS" = Darwin ]; then
-  launchctl bootout "gui/$(id -u)/com.oxideswarm.usb-worker" 2>/dev/null || true
-  rm -f "$HOME/Library/LaunchAgents/com.oxideswarm.usb-worker.plist"
+  PLIST="$HOME/Library/LaunchAgents/com.oxideswarm.usb-worker.plist"
+  if ! other_install "$(sed -n 's|.*<string>\(.*/bin/oxideswarm\)</string>.*|\1|p' "$PLIST" 2>/dev/null | head -n 1)"; then
+    launchctl bootout "gui/$(id -u)/com.oxideswarm.usb-worker" 2>/dev/null || true
+    rm -f "$PLIST"
+  fi
 else
-  if command -v systemctl >/dev/null 2>&1; then
+  UNIT="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/oxideswarm-usb-worker.service"
+  if command -v systemctl >/dev/null 2>&1 &&
+    ! other_install "$(sed -n 's|^ExecStart=\(.*/bin/oxideswarm\) .*|\1|p' "$UNIT" 2>/dev/null | head -n 1)"; then
     systemctl --user disable --now oxideswarm-usb-worker.service 2>/dev/null || true
-    rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/oxideswarm-usb-worker.service"
+    rm -f "$UNIT"
     systemctl --user daemon-reload 2>/dev/null || true
   fi
   XDG_DESKTOP="${XDG_CONFIG_HOME:-$HOME/.config}/autostart/oxideswarm-usb-worker.desktop"

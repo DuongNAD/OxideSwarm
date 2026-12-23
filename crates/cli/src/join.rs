@@ -1807,6 +1807,14 @@ pub(crate) async fn run_join_invite_with_pair(
                     "Pairing code: {}  (Master key fingerprint: {fp})",
                     pairing_code.as_str()
                 );
+                println!(
+                    "{}",
+                    crate::members_cmd::enroll_confirm_deadline_notice(
+                        chrono::Local::now(),
+                        rusty_grid_master::server::ENROLL_CONFIRM_TIMEOUT_SECS,
+                        true
+                    )
+                );
                 Some((member_id, roles))
             }
             other => {
@@ -1851,6 +1859,7 @@ pub(crate) async fn run_join_invite_with_pair(
                         match msg_res {
                             Ok(Some(ClientResponse::EnrollKeepalive)) => {}
                             Ok(Some(ClientResponse::Enrolled { member_id, roles })) => {
+                                println!("\n{}", crate::members_cmd::enroll_confirm_deadline_notice(chrono::Local::now(), rusty_grid_master::server::ENROLL_CONFIRM_TIMEOUT_SECS, true));
                                 approved = Some((member_id, roles));
                             }
                             Ok(Some(ClientResponse::EnrollRejected { message }))
@@ -1913,6 +1922,14 @@ pub(crate) async fn run_join_invite_with_pair(
                 match transport.recv_msg::<ClientResponse>().await {
                     Ok(Some(ClientResponse::EnrollKeepalive)) => {}
                     Ok(Some(ClientResponse::Enrolled { member_id, roles })) => {
+                        println!(
+                            "{}",
+                            crate::members_cmd::enroll_confirm_deadline_notice(
+                                chrono::Local::now(),
+                                rusty_grid_master::server::ENROLL_CONFIRM_TIMEOUT_SECS,
+                                true
+                            )
+                        );
                         approved = Some((member_id, roles));
                     }
                     Ok(Some(ClientResponse::EnrollRejected { message }))

@@ -23,6 +23,10 @@ fn base_args() -> UpdateArgs {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    all(target_os = "linux", not(target_arch = "x86_64")),
+    ignore = "skipped: no release archive for this platform"
+)]
 async fn update_check_reports_available_exit_10_and_up_to_date_exit_0() {
     let srv = FakeReleaseServer::start(FakeReleaseConfig::for_host(
         "9.9.9",
@@ -81,6 +85,10 @@ async fn update_refuses_downgrade_even_with_explicit_version() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    all(target_os = "linux", not(target_arch = "x86_64")),
+    ignore = "skipped: no release archive for this platform"
+)]
 async fn update_refuses_tampered_signature_missing_signature_and_hash_mismatch() {
     for fault in [
         FaultMode::TamperedSignature,
@@ -109,6 +117,10 @@ async fn update_refuses_tampered_signature_missing_signature_and_hash_mismatch()
 }
 
 #[tokio::test]
+#[cfg_attr(
+    all(target_os = "linux", not(target_arch = "x86_64")),
+    ignore = "skipped: no release archive for this platform"
+)]
 async fn update_refuses_cross_host_redirect_and_oversized_asset() {
     for fault in [
         FaultMode::CrossHostRedirect {
@@ -158,6 +170,10 @@ async fn update_returns_exit_20_on_http_500_network_error() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    all(target_os = "linux", not(target_arch = "x86_64")),
+    ignore = "skipped: no release archive for this platform"
+)]
 async fn update_refuses_untrusted_signer_under_compiled_key_and_zero_override() {
     let srv = FakeReleaseServer::start(FakeReleaseConfig::for_host(
         "9.9.9",
@@ -192,6 +208,10 @@ async fn update_refuses_untrusted_signer_under_compiled_key_and_zero_override() 
 }
 
 #[tokio::test]
+#[cfg_attr(
+    all(target_os = "linux", not(target_arch = "x86_64")),
+    ignore = "skipped: no release archive for this platform"
+)]
 async fn update_refuses_archive_path_traversal_and_symlinks() {
     for fault in [FaultMode::ArchivePathTraversal, FaultMode::ArchiveSymlink] {
         let mut cfg = FakeReleaseConfig::for_host("9.9.9", fake_unix_binary_bytes("9.9.9"));
@@ -292,6 +312,10 @@ fn retry_on_executable_file_busy_retries_etxtbsy_and_propagates_other_errors() {
 
 #[cfg(unix)]
 #[tokio::test]
+#[cfg_attr(
+    all(target_os = "linux", not(target_arch = "x86_64")),
+    ignore = "skipped: no release archive for this platform"
+)]
 async fn update_unix_applies_verified_swap_and_rolls_back_cleanly() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -346,6 +370,10 @@ async fn update_unix_applies_verified_swap_and_rolls_back_cleanly() {
 
 #[cfg(unix)]
 #[tokio::test]
+#[cfg_attr(
+    all(target_os = "linux", not(target_arch = "x86_64")),
+    ignore = "skipped: no release archive for this platform"
+)]
 async fn update_unix_refuses_symlink_exe_and_previous_backup() {
     use std::os::unix::fs::{symlink, PermissionsExt};
 
@@ -389,6 +417,10 @@ async fn update_unix_refuses_symlink_exe_and_previous_backup() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    all(target_os = "linux", not(target_arch = "x86_64")),
+    ignore = "skipped: no release archive for this platform"
+)]
 async fn update_cli_binary_check_and_non_interactive_guards() {
     let srv = FakeReleaseServer::start(FakeReleaseConfig::for_host(
         "9.9.9",

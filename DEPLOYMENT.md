@@ -278,16 +278,20 @@ This app runs the **compute-grid worker** (not the agent-mesh node) in-process v
 
 ### 3.5 Upgrading a running grid (master and workers)
 `Task`, `TaskResult`, and message frames are encoded positionally with bincode. Workers, clients, and the master
-exchange `PROTOCOL_VERSION_CURRENT` (version `11` in releases `0.4.9` to `0.4.11`, `10` in releases `0.4.0` to `0.4.8`, `9` in `0.3.0`). **A master accepts one version back**
+exchange `PROTOCOL_VERSION_CURRENT` (version `12` in releases `0.5.0` and `0.5.1`, `11` in releases `0.4.9` to `0.4.11`, `10` in releases `0.4.0` to `0.4.8`, `9` in `0.3.0`). **A master accepts one version back**
 (`PROTOCOL_VERSION_MIN_COMPATIBLE == PROTOCOL_VERSION_CURRENT - 1`, the window of `docs/design/0083-one-version-window.md`):
-a protocol `11` master serves `0.4.x` (`protocol 10`) workers and clients, which keep working unchanged while you
-upgrade them one at a time (a `ClusterStatus` reply sent to a protocol `10` client folds `cancelled_tasks` into
-`failed_tasks`), and `oxideswarm workers` lists a `protocol 10` worker with the tag `proto:10`. A worker or
+a protocol `12` master serves `0.4.9`–`0.4.11` (`protocol 11`) workers and clients, which keep working unchanged while you
+upgrade them one at a time (`protocol 11` workers simply ignore the non-critical `"live-output"` task extension so
+`oxideswarm logs` falls back transparently to `GetTaskResult`), and `oxideswarm workers --json` lists a `protocol 11`
+worker with the tag `proto:11`. On protocol `12+`, opt-in live output streaming (`oxideswarm submit --follow`, `oxideswarm logs`)
+uses a separate bounded in-memory broker (`--max-live-output-mb`, env `OXIDESWARM_MAX_LIVE_OUTPUT_MB`, default `32 MiB`,
+`0` disables live buffering) accounted **additively** on top of `--max-active-mb` (`256 MiB`) and `--max-retained-mb`
+(`256 MiB`). A worker or
 client takes from the master only an echo of its own version, so a newer worker or client is still refused by an older
-master (`11` refused by `10`): the window protects a newer master from older peers, never the reverse. A pull request
+master (`12` refused by `11`): the window protects a newer master from older peers, never the reverse. A pull request
 that cannot be additive closes the window for its version (`MIN == CURRENT`); the release notes say so. When the master
-moves to protocol `11`, every worker or client still on `9` (`v0.3.0`) is refused: finish upgrading any `proto:9` peers
-to `0.4.x` (`proto:10`) before upgrading the master (`proto:<n>` shows who is behind; the master also logs a warning
+moves to protocol `12`, every worker or client still on `10` (`0.4.0`–`0.4.8`) is refused: finish upgrading any `proto:10` peers
+to `0.4.11` (`proto:11`) before upgrading the master (`proto:<n>` shows who is behind; the master also logs a warning
 once per session). Each side refuses any peer outside its `PROTOCOL_VERSION_MIN_COMPATIBLE..=PROTOCOL_VERSION_CURRENT`.
 Client commands (`submit`, `cancel`, `status`, `doctor`, `mcp`, ...) stamp `protocol_version` on every `ClientMessage`
 and `ClientResponse` (unversioned JSON frames default to `LEGACY_UNVERSIONED_PROTOCOL_VERSION = 2` and are refused), and
@@ -335,7 +339,7 @@ The Agent Mesh hub in this guide uses its own JSON envelopes and is unaffected.
 Starting in the `0.4.9` line ([docs/design/0118-remote-update.md](docs/design/0118-remote-update.md)), each machine can check for and apply verified releases manually with `oxideswarm update`:
 
 - **Check without modifying disk:** `oxideswarm update --check` (exits `0` if up to date, `10` if a newer release is available, `20` on offline/network errors, `21` on verification/downgrade errors).
-- **Apply a verified update:** `oxideswarm update` (or `--yes` non-interactively; `--version <X.Y.Z>` pins a higher version; downgrades are always refused). OxideSwarm verifies the ed25519 signature over `SHA256SUMS.sig` against its compiled-in project verifying key before downloading the archive, verifies the archive SHA-256 (and `gh attestation verify` when `gh` is available on real GitHub), runs a `<staged_exe> --version` smoke check, atomically replaces the binary while keeping `<exe>.previous`, and restarts detected `launchd`/`systemd` services unless `--no-restart` is passed.
+- **Apply a verified update:** `oxideswarm update` (or `--yes` non-interactively; `--version <X.Y.Z>` pins a higher version; downgrades are always refused). OxideSwarm verifies the ed25519 signature over `SHA256SUMS.sig` against its compiled-in project verifying key before downloading the archive, verifies the archive SHA-256 (and `gh attestation verify` when `gh` is available on real GitHub), runs a `<staged_exe> --version` smoke check, atomically replaces the binary while keeping `<exe>.previous`, and restarts detected services (`launchd`, `systemd`, the Windows service) unless `--no-restart` is passed. On Windows it also restarts a master or worker that `oxctl.ps1` started with plain options; a task that runs there at that moment is interrupted and the master runs it again.
 - **Roll back cleanly offline:** `oxideswarm update --rollback` restores `<exe>.previous` without network access.
 - **Rolling cluster order:** still upgrade the **master first**, then workers one by one (`oxideswarm worker pause`, swap, restart). Nothing updates automatically in the background.
 

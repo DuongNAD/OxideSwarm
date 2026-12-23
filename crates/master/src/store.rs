@@ -77,6 +77,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use rusty_grid_core::error::{GridError, GridResult};
+use rusty_grid_core::fs_safety::is_link_or_reparse;
 use rusty_grid_core::protocol::{MAX_FRAME_SIZE, PROTOCOL_VERSION_CURRENT};
 use rusty_grid_core::task::{CheckpointData, Task, TaskId, TaskResult};
 use serde::{Deserialize, Serialize};
@@ -93,19 +94,22 @@ pub const SNAPSHOT_MAGIC: &[u8; 8] = b"OXSWSNP1";
 /// On-disk layout version written by this module. Version 2 appended `Task::workspace` to the
 /// bincode form of `Task` (protocol version 6), version 3 appended `TaskRequirements::vram_mb`
 /// (protocol version 9), version 4 appended `Task::extensions` and
-/// `TaskRequirements::extensions` (protocol version 10, design 0082), and version 5 added
-/// trailing `JournalRecord::TaskSubmitterRecorded` plus optional
-/// `PersistedTaskEntry::submitter_member_id` (design 0051 `ENROLL-1c` step 2).
-pub const STORE_FORMAT_VERSION: u32 = 5;
+/// `TaskRequirements::extensions` (protocol version 10, design 0082), version 5 added trailing
+/// `JournalRecord::TaskSubmitterRecorded` plus optional `PersistedTaskEntry::submitter_member_id`
+/// (design 0051 `ENROLL-1c` step 2), and version 6 appended `TaskResult::cached` inside
+/// `JournalRecord::TaskCompleted` (protocol version 12, design 0100 `CACHE-1`).
+pub const STORE_FORMAT_VERSION: u32 = 6;
 /// Oldest store format whose uncompacted bincode journal records decode identically under
-/// [`STORE_FORMAT_VERSION`] at [`PROTOCOL_VERSION_CURRENT`]. Format 5 only appended a trailing
-/// `JournalRecord::TaskSubmitterRecorded` variant after format 4's variants (`0..=7`), so
-/// format-4 journals replay verbatim and upgrade their 24-byte header to format 5 on open.
-const MIN_COMPATIBLE_JOURNAL_FORMAT: u32 = 4;
-/// Oldest layout version this module still opens. A version 1..=3 journal can only hold records of
-/// an older `Task` layout and is refused if uncompacted (`parse_journal`); a snapshot is JSON and
-/// carries over unchanged, as does a header-only journal of a clean shutdown, so the clean-shutdown
-/// upgrade of `DEPLOYMENT.md` 3.5 keeps working.
+/// [`STORE_FORMAT_VERSION`] at [`PROTOCOL_VERSION_CURRENT`]. Format 6 appended
+/// `TaskResult::cached` inside `JournalRecord::TaskCompleted`, so uncompacted format 1..=5
+/// journals are refused (operators compact via clean shutdown before upgrading per
+/// `DEPLOYMENT.md` 3.5); format 1..=5 JSON snapshots carry over unchanged with `cached`
+/// defaulting to `false`.
+const MIN_COMPATIBLE_JOURNAL_FORMAT: u32 = 6;
+/// Oldest layout version this module still opens. A version 1..=5 journal can only hold records of
+/// an older `Task`/`TaskResult` layout and is refused if uncompacted (`parse_journal`); a snapshot
+/// is JSON and carries over unchanged, as does a header-only journal of a clean shutdown, so the
+/// clean-shutdown upgrade of `DEPLOYMENT.md` 3.5 keeps working.
 pub const MIN_STORE_FORMAT_VERSION: u32 = 1;
 /// Size of the file header in bytes.
 pub const HEADER_LEN: usize = 24;
@@ -382,7 +386,9 @@ impl TaskStore {
         }
 
         // A leftover temp file is an interrupted compaction; the old snapshot is still valid.
-        let _ = std::fs::remove_file(dir.join(SNAPSHOT_TMP_FILE));
+        let tmp_path = dir.join(SNAPSHOT_TMP_FILE);
+        verify_writable_store_file(&tmp_path)?;
+        let _ = std::fs::remove_file(&tmp_path);
 
         let snapshot_path = dir.join(SNAPSHOT_FILE);
         let snapshot = read_snapshot(&snapshot_path)?;
@@ -854,9 +860,15 @@ fn sync_file_data(file: &File, dir: &Path, kind: &'static str) -> std::io::Resul
 /// which has no directory fsync.
 pub(crate) fn sync_dir(dir: &Path, kind: &'static str) -> GridResult<()> {
     #[cfg(unix)]
-    File::open(dir)
-        .and_then(|d| sync_file_all(&d, dir, kind))
-        .map_err(|e| storage_io(dir, "sync", e))?;
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_NONBLOCK)
+            .open(dir)
+            .and_then(|d| sync_file_all(&d, dir, kind))
+            .map_err(|e| storage_io(dir, "sync", e))?;
+    }
     #[cfg(not(unix))]
     let _ = (dir, kind);
     Ok(())
@@ -866,8 +878,68 @@ pub(crate) fn storage_io(path: &Path, what: &str, err: std::io::Error) -> GridEr
     GridError::Storage(format!("cannot {what} {}: {err}", path.display()))
 }
 
+fn verify_plain_store_dir(dir: &Path) -> GridResult<()> {
+    let meta = std::fs::symlink_metadata(dir)
+        .map_err(|e| storage_io(dir, "inspect the state directory", e))?;
+    if is_link_or_reparse(&meta) {
+        return Err(GridError::Storage(format!(
+            "the state directory {} is a symbolic link or reparse point; refusing to use it",
+            dir.display()
+        )));
+    }
+    if !meta.is_dir() {
+        return Err(GridError::Storage(format!(
+            "the state directory {} is not a directory",
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
+fn verify_writable_store_file(path: &Path) -> GridResult<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_link_or_reparse(&meta) {
+                return Err(GridError::Storage(format!(
+                    "{} is a symbolic link or reparse point; refusing to use it",
+                    path.display()
+                )));
+            }
+            if !meta.is_file() {
+                return Err(GridError::Storage(format!(
+                    "{} is not a regular file; refusing to use it",
+                    path.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(storage_io(path, "inspect", e)),
+    }
+}
+
 /// Creates `dir` (mode 0700 on Unix) and verifies it is a real directory owned by this user.
 pub(crate) fn prepare_dir(dir: &Path) -> GridResult<()> {
+    // Refuse pre-existing symlinks, reparse points, or non-directories before recursive creation.
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if is_link_or_reparse(&meta) {
+                return Err(GridError::Storage(format!(
+                    "the state directory {} is a symbolic link or reparse point; refusing to use it",
+                    dir.display()
+                )));
+            }
+            if !meta.is_dir() {
+                return Err(GridError::Storage(format!(
+                    "the state directory {} is not a directory",
+                    dir.display()
+                )));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(storage_io(dir, "inspect the state directory", e)),
+    }
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
@@ -887,9 +959,9 @@ pub(crate) fn prepare_dir(dir: &Path) -> GridResult<()> {
 
     let meta = std::fs::symlink_metadata(dir)
         .map_err(|e| storage_io(dir, "inspect the state directory", e))?;
-    if meta.file_type().is_symlink() {
+    if is_link_or_reparse(&meta) {
         return Err(GridError::Storage(format!(
-            "the state directory {} is a symbolic link; refusing to use it",
+            "the state directory {} is a symbolic link or reparse point; refusing to use it",
             dir.display()
         )));
     }
@@ -922,14 +994,6 @@ pub(crate) fn prepare_dir(dir: &Path) -> GridResult<()> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(GridError::Storage(format!(
-                "the state directory {} is a reparse point; refusing to use it",
-                dir.display()
-            )));
-        }
         // An existing directory keeps its DACL; warn (never refuse) when it is open to others,
         // as Unix tightens a wide mode (design 0046 D1.3, design 0047).
         rusty_grid_core::private_file::warn_if_readable_by_others(dir, "task store directory");
@@ -938,16 +1002,70 @@ pub(crate) fn prepare_dir(dir: &Path) -> GridResult<()> {
 }
 
 /// Opens `path` read-write (not append: Windows append handles cannot `set_len`), creating it with
-/// mode 0600 on Unix. The position is the start of the file.
+/// mode 0600 on Unix. Refuses symlinks, reparse points, and non-regular files (including FIFOs).
 fn open_rw(path: &Path) -> GridResult<File> {
+    verify_writable_store_file(path)?;
     let mut opts = OpenOptions::new();
     opts.read(true).write(true).create(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    opts.open(path).map_err(|e| storage_io(path, "open", e))
+    let file = opts.open(path).map_err(|e| storage_io(path, "open", e))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| storage_io(path, "inspect", e))?;
+    if !meta.is_file() || is_link_or_reparse(&meta) {
+        return Err(GridError::Storage(format!(
+            "{} is not a regular file; refusing to use it",
+            path.display()
+        )));
+    }
+    Ok(file)
+}
+
+fn open_regular_read_nofollow(path: &Path) -> GridResult<Option<(File, u64)>> {
+    let pre_meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(storage_io(path, "inspect", e)),
+    };
+    if is_link_or_reparse(&pre_meta) {
+        return Err(GridError::Storage(format!(
+            "{} is a symbolic link or reparse point; refusing to read",
+            path.display()
+        )));
+    }
+    if !pre_meta.is_file() {
+        return Err(GridError::Storage(format!(
+            "{} is not a regular file; refusing to read",
+            path.display()
+        )));
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = match opts.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(storage_io(path, "open", e)),
+    };
+    let meta = file
+        .metadata()
+        .map_err(|e| storage_io(path, "inspect", e))?;
+    if !meta.is_file() || is_link_or_reparse(&meta) {
+        return Err(GridError::Storage(format!(
+            "{} is not a regular file; refusing to read",
+            path.display()
+        )));
+    }
+    Ok(Some((file, meta.len())))
 }
 
 fn header_bytes(magic: &[u8; 8], generation: u64) -> [u8; HEADER_LEN] {
@@ -1039,6 +1157,7 @@ fn encode_record_frame(record: &JournalRecord) -> GridResult<Vec<u8>> {
 /// Encodes `image` and writes `snapshot.bin.tmp` (header, `[len u64][blake3][json]`), syncs it,
 /// renames it over `snapshot.bin`, and syncs the directory. The JSON is not copied into a frame.
 fn write_snapshot_file(dir: &Path, generation: u64, image: &SnapshotImage) -> GridResult<()> {
+    verify_plain_store_dir(dir)?;
     let payload = serde_json::to_vec(image)?;
     if payload.len() as u64 > SNAPSHOT_MAX_BYTES {
         return Err(GridError::Storage(format!(
@@ -1048,23 +1167,37 @@ fn write_snapshot_file(dir: &Path, generation: u64, image: &SnapshotImage) -> Gr
     }
     let tmp = dir.join(SNAPSHOT_TMP_FILE);
     let dest = dir.join(SNAPSHOT_FILE);
+    verify_writable_store_file(&dest)?;
+    verify_writable_store_file(&tmp)?;
     let _ = std::fs::remove_file(&tmp);
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     let mut file = opts.open(&tmp).map_err(|e| storage_io(&tmp, "create", e))?;
-    file.write_all(&header_bytes(SNAPSHOT_MAGIC, generation))
+    let write_res = file
+        .write_all(&header_bytes(SNAPSHOT_MAGIC, generation))
         .and_then(|()| file.write_all(&(payload.len() as u64).to_le_bytes()))
         .and_then(|()| file.write_all(blake3::hash(&payload).as_bytes()))
         .and_then(|()| file.write_all(&payload))
         .and_then(|()| sync_file_all(&file, dir, "snapshot_file"))
-        .map_err(|e| storage_io(&tmp, "write", e))?;
+        .map_err(|e| storage_io(&tmp, "write", e));
     drop(file);
-    std::fs::rename(&tmp, &dest).map_err(|e| storage_io(&dest, "install", e))?;
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = verify_plain_store_dir(dir).and_then(|()| verify_writable_store_file(&dest)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, &dest).map_err(|e| storage_io(&dest, "install", e)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     sync_dir(dir, "snapshot_dir")
 }
 
@@ -1078,14 +1211,31 @@ struct LoadedSnapshot {
 /// Reads and verifies `snapshot.bin`. It is installed by rename, so it has no torn-tail
 /// tolerance: any damage is an error.
 fn read_snapshot(path: &Path) -> GridResult<Option<LoadedSnapshot>> {
+    let max_file_bytes = (HEADER_LEN as u64)
+        .saturating_add(SNAPSHOT_FRAME_HEADER_LEN as u64)
+        .saturating_add(SNAPSHOT_MAX_BYTES);
+    read_snapshot_bounded(path, max_file_bytes)
+}
+
+fn read_snapshot_bounded(path: &Path, max_file_bytes: u64) -> GridResult<Option<LoadedSnapshot>> {
+    let Some((file, file_len)) = open_regular_read_nofollow(path)? else {
+        return Ok(None);
+    };
+    if file_len > max_file_bytes {
+        return Err(GridError::Storage(format!(
+            "{} is {file_len} bytes, exceeding the maximum snapshot size of {max_file_bytes} bytes",
+            path.display()
+        )));
+    }
     let mut bytes = Vec::new();
-    match File::open(path) {
-        Ok(mut f) => {
-            f.read_to_end(&mut bytes)
-                .map_err(|e| storage_io(path, "read", e))?;
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(storage_io(path, "open", e)),
+    file.take(max_file_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| storage_io(path, "read", e))?;
+    if (bytes.len() as u64) > max_file_bytes {
+        return Err(GridError::Storage(format!(
+            "{} exceeds the maximum snapshot size of {max_file_bytes} bytes",
+            path.display()
+        )));
     }
     parse_snapshot(path, &bytes).map(Some)
 }
@@ -1185,13 +1335,9 @@ fn valid_frame_follows_counted(bytes: &[u8], from: usize, work: &mut ScanWork) -
 
 fn read_journal(path: &Path, snapshot_generation: u64) -> GridResult<LoadedJournal> {
     let mut bytes = Vec::new();
-    match File::open(path) {
-        Ok(mut f) => {
-            f.read_to_end(&mut bytes)
-                .map_err(|e| storage_io(path, "read", e))?;
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(storage_io(path, "open", e)),
+    if let Some((mut f, _)) = open_regular_read_nofollow(path)? {
+        f.read_to_end(&mut bytes)
+            .map_err(|e| storage_io(path, "read", e))?;
     }
     parse_journal(path, &bytes, snapshot_generation)
 }
@@ -1878,38 +2024,9 @@ mod tests {
             );
         }
 
-        // 2. Uncompacted format-4 journal at protocol 10 replays cleanly, upgrades header to 5,
-        //    and accepts subsequent v5 `TaskSubmitterRecorded` records.
-        let dir = tempfile::tempdir().unwrap();
-        let rec_v4 = submitted("v4-uncompacted", 1);
-        let task_id = match &rec_v4 {
-            JournalRecord::TaskSubmitted { task, .. } => task.id,
-            _ => unreachable!(),
-        };
-        write_all(dir.path(), std::slice::from_ref(&rec_v4));
-        set_header_format(&journal_path(dir.path()), 4);
-        let rec_v5 = JournalRecord::TaskSubmitterRecorded {
-            task_id,
-            member_id: "0123456789abcdef".to_string(),
-        };
-        {
-            let (store, rec) = TaskStore::open(dir.path()).unwrap();
-            assert_eq!(rec.records, vec![rec_v4.clone()]);
-            let bytes = std::fs::read(journal_path(dir.path())).unwrap();
-            let format = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-            assert_eq!(
-                format, STORE_FORMAT_VERSION,
-                "uncompacted format-4 journal header must upgrade to {STORE_FORMAT_VERSION} before v5 appends"
-            );
-            store.append_durable_blocking(&rec_v5).unwrap();
-        }
-        {
-            let (_store, rec) = TaskStore::open(dir.path()).unwrap();
-            assert_eq!(rec.records, vec![rec_v4, rec_v5]);
-        }
-
-        // 3. Uncompacted format 1..=3 journals stay refused even if protocol header claims current.
-        for old_format in [1_u32, 2_u32, 3_u32] {
+        // 2. Uncompacted format 1..=5 journals stay refused even if protocol header claims current
+        //    (format 6 changed `TaskResult` inside `JournalRecord::TaskCompleted`).
+        for old_format in [1_u32, 2_u32, 3_u32, 4_u32, 5_u32] {
             let dir = tempfile::tempdir().unwrap();
             write_all(dir.path(), &[marker(1)]);
             set_header_format(&journal_path(dir.path()), old_format);
@@ -2645,5 +2762,351 @@ mod tests {
 
         let (_store, recovered) = TaskStore::open(dir.path()).unwrap();
         assert_eq!(recovered.records, vec![valid_task, valid_sub]);
+    }
+
+    #[test]
+    fn bug119_open_refuses_directory_at_lock_snapshot_tmp_or_journal_path() {
+        for filename in [LOCK_FILE, SNAPSHOT_TMP_FILE, SNAPSHOT_FILE, JOURNAL_FILE] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir(dir.path().join(filename)).unwrap();
+            let msg = expect_storage_err(TaskStore::open(dir.path()));
+            assert!(
+                msg.contains("not a regular file"),
+                "expected non-regular file refusal for {filename}, got: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn bug119_write_snapshot_refuses_non_regular_dest_and_non_dir_store() {
+        // 1. Directory occupying snapshot.bin must be refused before creating snapshot.bin.tmp.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(SNAPSHOT_FILE)).unwrap();
+        let err = write_snapshot_file(dir.path(), 1, &SnapshotImage::default()).unwrap_err();
+        assert!(
+            err.to_string().contains("not a regular file"),
+            "expected non-regular dest refusal, got: {err}"
+        );
+        assert!(
+            !dir.path().join(SNAPSHOT_TMP_FILE).exists(),
+            "write_snapshot_file must not leave snapshot.bin.tmp when snapshot.bin is non-regular"
+        );
+
+        // 2. Non-directory store path must be refused before staging.
+        let parent = tempfile::tempdir().unwrap();
+        let fake_dir = parent.path().join("not-a-dir");
+        std::fs::write(&fake_dir, b"file").unwrap();
+        let err = write_snapshot_file(&fake_dir, 1, &SnapshotImage::default()).unwrap_err();
+        assert!(
+            err.to_string().contains("not a directory"),
+            "expected non-directory store refusal, got: {err}"
+        );
+
+        // 3. Snapshot file larger than the bounded read cap is refused from metadata before reading.
+        let bounded_dir = tempfile::tempdir().unwrap();
+        let snap = bounded_dir.path().join(SNAPSHOT_FILE);
+        std::fs::write(&snap, vec![0u8; 128]).unwrap();
+        let err = read_snapshot_bounded(&snap, 64)
+            .err()
+            .expect("oversized snapshot must be refused");
+        assert!(
+            err.to_string()
+                .contains("exceeding the maximum snapshot size"),
+            "expected bounded snapshot size error, got: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bug119_unix_open_refuses_symlink_and_fifo_store_files() {
+        use std::sync::mpsc;
+
+        // 1. Symlinks at lock, snapshot tmp, snapshot, or journal must be refused without touching targets.
+        for filename in [LOCK_FILE, SNAPSHOT_TMP_FILE, SNAPSHOT_FILE, JOURNAL_FILE] {
+            let dir = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            let victim = outside.path().join("victim.bin");
+            std::fs::write(&victim, b"keep-me").unwrap();
+            std::os::unix::fs::symlink(&victim, dir.path().join(filename)).unwrap();
+
+            let msg = expect_storage_err(TaskStore::open(dir.path()));
+            assert!(
+                msg.contains("symbolic link"),
+                "expected symlink refusal for {filename}, got: {msg}"
+            );
+            assert_eq!(
+                std::fs::read(&victim).unwrap(),
+                b"keep-me",
+                "TaskStore::open must not modify symlink target for {filename}"
+            );
+        }
+
+        // 2. FIFOs at lock, snapshot, or journal must be refused promptly without blocking open().
+        for filename in [LOCK_FILE, SNAPSHOT_FILE, JOURNAL_FILE] {
+            let dir = tempfile::tempdir().unwrap();
+            let fifo = dir.path().join(filename);
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("spawn mkfifo");
+            assert!(status.success(), "mkfifo failed: {status:?}");
+
+            let (tx, rx) = mpsc::channel();
+            let store_dir = dir.path().to_path_buf();
+            std::thread::spawn(move || {
+                let _ = tx.send(TaskStore::open(&store_dir).map(|_| ()));
+            });
+            let res = rx
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap_or_else(|_| panic!("TaskStore::open blocked on FIFO at {filename}"));
+            let err = res.expect_err("TaskStore::open must refuse FIFO");
+            assert!(
+                err.to_string().contains("not a regular file"),
+                "expected non-regular refusal for FIFO {filename}, got: {err}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bug119_unix_write_snapshot_refuses_symlink_dest_and_tmp() {
+        let outside = tempfile::tempdir().unwrap();
+        let victim = outside.path().join("victim.bin");
+        std::fs::write(&victim, b"untouched").unwrap();
+
+        // Symlink at snapshot.bin
+        let dir1 = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(&victim, dir1.path().join(SNAPSHOT_FILE)).unwrap();
+        let err = write_snapshot_file(dir1.path(), 1, &SnapshotImage::default()).unwrap_err();
+        assert!(
+            err.to_string().contains("symbolic link"),
+            "expected symlink dest refusal, got: {err}"
+        );
+        assert!(!dir1.path().join(SNAPSHOT_TMP_FILE).exists());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+
+        // Symlink at snapshot.bin.tmp
+        let dir2 = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(&victim, dir2.path().join(SNAPSHOT_TMP_FILE)).unwrap();
+        let err = write_snapshot_file(dir2.path(), 1, &SnapshotImage::default()).unwrap_err();
+        assert!(
+            err.to_string().contains("symbolic link"),
+            "expected symlink tmp refusal, got: {err}"
+        );
+        assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bug119_windows_prepare_dir_refuses_existing_junction() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state-junction");
+
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&state_dir)
+            .arg(outside.path())
+            .status()
+            .expect("spawn cmd /C mklink /J");
+        assert!(status.success(), "mklink /J failed: {status:?}");
+
+        let msg = expect_storage_err(TaskStore::open(&state_dir));
+        assert!(
+            msg.contains("reparse point") || msg.contains("symbolic link"),
+            "expected junction refusal, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn test132_parse_snapshot_rejects_truncated_oversized_mismatched_and_invalid_json() {
+        let path = Path::new("snapshot.bin");
+        let valid_header = header_bytes(SNAPSHOT_MAGIC, 1).to_vec();
+
+        // 1. Truncated frame header (< SNAPSHOT_FRAME_HEADER_LEN bytes after file header).
+        let mut trunc = valid_header.clone();
+        trunc.extend_from_slice(&[0u8; 4]);
+        let err = match parse_snapshot(path, &trunc) {
+            Err(e) => e,
+            Ok(_) => panic!("expected truncated frame header error"),
+        };
+        assert!(
+            err.to_string().contains("truncated frame header"),
+            "got: {err}"
+        );
+
+        // 2. Declared frame length exceeds SNAPSHOT_MAX_BYTES.
+        let mut too_big = valid_header.clone();
+        too_big.extend_from_slice(&(SNAPSHOT_MAX_BYTES + 1).to_le_bytes());
+        too_big.extend_from_slice(&[0u8; 32]);
+        let err = match parse_snapshot(path, &too_big) {
+            Err(e) => e,
+            Ok(_) => panic!("expected oversized frame error"),
+        };
+        assert!(
+            err.to_string().contains("frame length exceeds the maximum"),
+            "got: {err}"
+        );
+
+        // 3. Declared frame length does not match actual trailing byte count.
+        let mut mismatch = valid_header.clone();
+        mismatch.extend_from_slice(&10u64.to_le_bytes());
+        mismatch.extend_from_slice(&[0u8; 32]);
+        mismatch.extend_from_slice(b"short");
+        let err = match parse_snapshot(path, &mismatch) {
+            Err(e) => e,
+            Ok(_) => panic!("expected length mismatch error"),
+        };
+        assert!(
+            err.to_string()
+                .contains("frame length does not match the file size"),
+            "got: {err}"
+        );
+
+        // 4. Valid BLAKE3 checksum over invalid JSON payload -> decode error.
+        let bad_json = b"{not-valid-json";
+        let mut bad = valid_header;
+        bad.extend_from_slice(&(bad_json.len() as u64).to_le_bytes());
+        bad.extend_from_slice(blake3::hash(bad_json).as_bytes());
+        bad.extend_from_slice(bad_json);
+        let err = match parse_snapshot(path, &bad) {
+            Err(e) => e,
+            Ok(_) => panic!("expected decode error"),
+        };
+        assert!(
+            err.to_string().contains("cannot decode the snapshot"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn test132_parse_journal_rejects_short_bad_magic_and_recreates_all_zero_file() {
+        let path = Path::new("journal.bin");
+
+        // 1. Short file (< HEADER_LEN) with non-matching magic must be refused.
+        let err = match parse_journal(path, b"NOPE", 0) {
+            Err(e) => e,
+            Ok(_) => panic!("expected bad magic error"),
+        };
+        assert!(err.to_string().contains("bad magic"), "got: {err}");
+
+        // 2. All-zero file of length >= HEADER_LEN is classified as reset=true.
+        let zeros = vec![0u8; HEADER_LEN + 16];
+        let loaded = match parse_journal(path, &zeros, 0) {
+            Ok(v) => v,
+            Err(e) => panic!("all-zero journal should reset cleanly, got: {e}"),
+        };
+        assert!(loaded.reset);
+        assert!(loaded.records.is_empty());
+    }
+
+    #[test]
+    fn test132_prepare_dir_rejects_regular_file_and_tightens_loose_unix_dir_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file_path = tmp.path().join("not_a_dir");
+        std::fs::write(&file_path, b"occupied").unwrap();
+        let err = match TaskStore::open(&file_path) {
+            Err(e) => e,
+            Ok(_) => panic!("expected not-a-directory error"),
+        };
+        assert!(
+            err.to_string().contains("not a directory")
+                || err
+                    .to_string()
+                    .contains("cannot create the state directory"),
+            "expected not-a-directory error, got: {err}"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let loose_dir = tmp.path().join("loose_state");
+            std::fs::create_dir(&loose_dir).unwrap();
+            std::fs::set_permissions(&loose_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let (_store, _) = TaskStore::open(&loose_dir).unwrap();
+            let mode = std::fs::symlink_metadata(&loose_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                mode, 0o700,
+                "loose state dir permissions must tighten to 0700"
+            );
+        }
+    }
+
+    #[test]
+    fn test132_closed_store_refuses_append_and_compact_and_rolls_back_pending_count() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut store, _) = TaskStore::open(tmp.path()).unwrap();
+        assert_eq!(store.dir(), tmp.path());
+        assert!(format!("{store:?}").contains("TaskStore"));
+        assert!(store.failure_reason().is_none());
+
+        // Close writer channel & join thread to simulate a closed store handle.
+        store.tx.take();
+        if let Some(handle) = store.thread.take() {
+            handle.join().unwrap();
+        }
+
+        let rec = JournalRecord::TaskSubmitterRecorded {
+            task_id: TaskId::new(),
+            member_id: "aaaa111122223333".into(),
+        };
+        let err_append = store.append_durable(&rec).unwrap_err();
+        assert!(
+            err_append.to_string().contains("closed"),
+            "expected closed-store error on append_durable, got: {err_append}"
+        );
+
+        let err_compact = store.compact(SnapshotImage::default()).unwrap_err();
+        assert!(
+            err_compact.to_string().contains("closed"),
+            "expected closed-store error on compact, got: {err_compact}"
+        );
+        assert_eq!(
+            store.shared.pending_compactions.load(Ordering::Acquire),
+            0,
+            "failed compact send must roll back pending_compactions"
+        );
+    }
+
+    #[test]
+    fn test132_damaged_journal_tail_exceeding_scan_budget_is_refused_as_too_costly() {
+        // Construct a journal whose corrupted tail contains repeated bogus frame headers whose
+        // `len_check(len)` matches and points to ~256 KiB slices that fail BLAKE3, exhausting the
+        // `4 * total + 1 MiB` hash budget in `valid_frame_follows_counted` -> `Scan::TooCostly`.
+        let payload_len: usize = 256 * 1024;
+        let fake_count: usize = 16;
+        let mut bytes = header_bytes(JOURNAL_MAGIC, 0).to_vec();
+        // Leading 1 byte of corruption so the parser enters damaged-tail scanning.
+        bytes.push(0xFF);
+        let len_u32 = payload_len as u32;
+        let chk_u32 = len_check(len_u32);
+        for _ in 0..fake_count {
+            bytes.extend_from_slice(&len_u32.to_le_bytes());
+            bytes.extend_from_slice(&chk_u32.to_le_bytes());
+            bytes.extend_from_slice(&[0x5Au8; 32]); // bogus hash
+        }
+        // Pad enough trailing bytes so every synthetic header has `end <= total`.
+        bytes.resize(bytes.len() + payload_len + 64, 0x11);
+
+        let mut work = ScanWork::default();
+        let scan = valid_frame_follows_counted(&bytes, HEADER_LEN, &mut work);
+        assert!(
+            matches!(scan, Scan::TooCostly),
+            "expected Scan::TooCostly after exhausting scan budget (hashed={})",
+            work.hashed_bytes
+        );
+
+        let err = match parse_journal(Path::new("journal.bin"), &bytes, 0) {
+            Err(e) => e,
+            Ok(_) => panic!("expected TooCostly error from parse_journal"),
+        };
+        assert!(
+            err.to_string().contains("too large to classify"),
+            "expected TooCostly error from parse_journal, got: {err}"
+        );
     }
 }

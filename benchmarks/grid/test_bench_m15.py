@@ -12,6 +12,7 @@ import json
 import os
 import socket
 import tempfile
+import tracemalloc
 import unittest
 from unittest import mock
 
@@ -109,6 +110,23 @@ class BenchM15Tests(unittest.TestCase):
                     iso_home, tmp_dir, bin_dir, "http://127.0.0.1:9999", empty_cfg, preserve_gh_config=True
                 )
                 self.assertEqual(env_exp["GH_CONFIG_DIR"], explicit_gh)
+
+
+class TailTextTests(unittest.TestCase):
+    def test_tail_does_not_read_the_whole_log(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "master.log")
+            with open(path, "wb") as f:
+                f.write(b"x" * (8 << 20) + b"last line")
+            tracemalloc.start()
+            try:
+                tail = bench._tail_text(path)
+                peak = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+            self.assertTrue(tail.endswith("last line"))
+            self.assertEqual(len(tail), 4096)
+            self.assertLess(peak, 1 << 20)
 
 
 if __name__ == "__main__":

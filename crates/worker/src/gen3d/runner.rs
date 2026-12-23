@@ -34,11 +34,12 @@ pub fn to_clean_absolute_path(path: &Path) -> Option<PathBuf> {
 }
 
 /// Probes whether a Python executable candidate is runnable by invoking `<program> --version`
-/// with sensitive environment variables stripped.
+/// with sensitive environment variables stripped, retrying transient Unix `ETXTBSY` failures
+/// (`TEST-122`).
 pub fn probe_python<P: AsRef<std::ffi::OsStr>>(program: P) -> bool {
     let mut cmd = rusty_grid_core::cluster_auth::probe_command(program);
     cmd.arg("--version");
-    rusty_grid_core::process_spawn::output_std(&mut cmd)
+    rusty_grid_core::process_spawn::output_std_retry_etxtbsy(&mut cmd)
         .map(|out| out.status.success())
         .unwrap_or(false)
 }
@@ -148,7 +149,8 @@ pub fn parse_progress_marker(line: &str) -> Option<(f32, String)> {
         if let Some(end_bracket) = trimmed.find(']') {
             let num_str = trimmed[10..end_bracket].trim();
             let clean_str = num_str.trim_end_matches('%').trim();
-            if let Ok(mut val) = clean_str.parse::<f32>() {
+            // `nan` parses as a float and survives `clamp`.
+            if let Some(mut val) = clean_str.parse::<f32>().ok().filter(|v| !v.is_nan()) {
                 if val > 1.0 {
                     val /= 100.0;
                 }
@@ -191,6 +193,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_nan_progress_marker_is_not_progress() {
+        assert_eq!(parse_progress_marker("[PROGRESS: nan] mesh"), None);
+        assert_eq!(parse_progress_marker("[PROGRESS: NaN%] mesh"), None);
+    }
+
+    #[test]
     fn test_parse_progress_marker_formats() {
         assert_eq!(
             parse_progress_marker("[PROGRESS: 0.45] Computing SDF..."),
@@ -230,5 +238,24 @@ mod tests {
             Some("Custom-Mock-Engine-v2".to_string())
         );
         assert_eq!(parse_engine_marker("No engine marker here"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test122_probe_python_handles_fresh_scripts_and_missing_binary() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ok_py = dir.path().join("fake_python_ok");
+        std::fs::write(&ok_py, "#!/bin/sh\necho 'Python 3.12.0'\nexit 0\n").unwrap();
+        std::fs::set_permissions(&ok_py, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(probe_python(&ok_py));
+
+        let bad_py = dir.path().join("fake_python_fail");
+        std::fs::write(&bad_py, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&bad_py, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!probe_python(&bad_py));
+
+        assert!(!probe_python(dir.path().join("does_not_exist")));
     }
 }

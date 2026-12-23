@@ -133,7 +133,9 @@ pub enum GridError {
     WorkerNotFound(Uuid),
 
     /// Scheduler could not find an eligible worker matching task requirements.
-    #[error("No eligible worker available for task {task_id}: {requirements_summary}")]
+    #[error(
+        "No eligible worker available for task {task_id}: {requirements_summary} (run `oxideswarm workers` to inspect online workers and their OS, GPU, tool, and isolation tags)"
+    )]
     NoEligibleWorker {
         /// Task UUID.
         task_id: Uuid,
@@ -544,5 +546,21 @@ mod tests {
             .exit_code(),
             137
         );
+    }
+
+    #[test]
+    fn bug171_no_eligible_worker_display_includes_next_step() {
+        let task_id = Uuid::nil();
+        let err = GridError::NoEligibleWorker {
+            task_id,
+            requirements_summary: "requires os=linux, gpu".into(),
+        };
+        let msg = err.to_string();
+        assert!(msg.starts_with(
+            "No eligible worker available for task 00000000-0000-0000-0000-000000000000: requires os=linux, gpu"
+        ));
+        assert!(msg.contains("oxideswarm workers"), "{msg}");
+        assert_eq!(err.error_code(), "NO_ELIGIBLE_WORKER");
+        assert_eq!(err.exit_code(), 5);
     }
 }

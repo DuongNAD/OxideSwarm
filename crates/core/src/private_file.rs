@@ -431,6 +431,29 @@ pub fn open_acl_warning_for_aces(
     ))
 }
 
+/// Like [`open_acl_warning_for_aces`] for a directory `what` (for example "members directory"):
+/// the `icacls` command it names grants `(OI)(CI)` so the files inside keep working after the
+/// fix. `None` when `offenders` is empty.
+pub fn open_acl_dir_warning_for_aces(
+    path: &Path,
+    what: &str,
+    aces: &[DaclAce],
+    offenders: &[String],
+    user_sid: &str,
+    is_resolvable: impl Fn(&str) -> bool,
+) -> Option<String> {
+    if offenders.is_empty() {
+        return None;
+    }
+    let who: Vec<String> = offenders.iter().map(|s| sid_label(s)).collect();
+    let cmd = icacls_private_dir_command_for_aces(path, aces, offenders, user_sid, is_resolvable);
+    Some(format!(
+        "{what} '{path}' is accessible by other accounts ({who}); to make it private run: {cmd}",
+        path = path.display(),
+        who = who.join(", "),
+    ))
+}
+
 /// The warning for an existing task directory whose DACL grants read access to `offenders`, with a
 /// locale-independent `icacls` command using `*<user_sid>`, `*S-1-5-18`, `*S-1-5-32-544` and
 /// `/remove:g` for each offender. `None` when `offenders` is empty.
@@ -526,9 +549,9 @@ pub use win::{
     create_or_open_private_dir_all, create_or_open_private_dir_all_with_hooks,
     create_private_dir_all, create_private_new, current_user_sid, ensure_volume_keeps_permissions,
     inspect_dir_security_no_follow, is_handle_trusted_owner, is_path_trusted_owner_no_follow,
-    open_acl_or_volume_message, open_acl_or_volume_message_for_aces, read_dacl, sid_is_resolvable,
-    volume_info, warn_if_readable_by_others, write_private_replace, DirSecuritySnapshot,
-    PrivateDirOutcome,
+    open_acl_or_volume_message, open_acl_or_volume_message_for_aces,
+    open_dir_acl_or_volume_message_for_aces, read_dacl, sid_is_resolvable, volume_info,
+    warn_if_readable_by_others, write_private_replace, DirSecuritySnapshot, PrivateDirOutcome,
 };
 
 /// Builds a process- and call-unique sibling temp path for atomic replacement in the same
@@ -556,8 +579,8 @@ pub fn ensure_volume_keeps_permissions(_path: &Path, _what: &str) -> Result<(), 
 mod win {
     use super::{
         claim_warning_for_path, is_trusted_owner_sid, no_permissions_volume_message,
-        open_acl_warning, open_acl_warning_for_aces, open_grants, private_sddl,
-        volume_keeps_permissions, DaclAce, FILE_PERSISTENT_ACLS,
+        open_acl_dir_warning_for_aces, open_acl_warning, open_acl_warning_for_aces, open_grants,
+        private_sddl, volume_keeps_permissions, DaclAce, FILE_PERSISTENT_ACLS,
     };
     use std::ffi::c_void;
     use std::fs::File;
@@ -1567,6 +1590,33 @@ mod win {
         }
     }
 
+    /// Directory variant of [`open_acl_or_volume_message_for_aces`]: the `icacls` command it names
+    /// carries `(OI)(CI)` so files inside the directory stay readable by their owner.
+    pub fn open_dir_acl_or_volume_message_for_aces(
+        path: &Path,
+        what: &str,
+        aces: &[DaclAce],
+        offenders: &[String],
+        user_sid: &str,
+    ) -> Option<String> {
+        if offenders.is_empty() {
+            return None;
+        }
+        match volume_info(path) {
+            Ok((fs_name, flags)) if !volume_keeps_permissions(flags) => {
+                Some(no_permissions_volume_message(path, what, &fs_name))
+            }
+            _ => open_acl_dir_warning_for_aces(
+                path,
+                what,
+                aces,
+                offenders,
+                user_sid,
+                sid_is_resolvable,
+            ),
+        }
+    }
+
     /// Logs a warning (at most once per path per process, never an error) when the DACL of the
     /// existing file `path` grants access to an account other than the current user, `SYSTEM` and
     /// `Administrators`, or when reading the DACL fails. `what` names the file in the message
@@ -1948,6 +1998,37 @@ mod tests {
             !file_warn.contains("/remove:g") && !file_warn.contains("/reset"),
             "inherited-only ACEs on files must omit /remove:g and /reset: {file_warn}"
         );
+    }
+
+    #[test]
+    fn directory_refusal_names_a_directory_safe_icacls_fix() {
+        let dir_path = Path::new(r"C:\Users\me\.oxideswarm");
+        let aces = [ace(ME, 0x001F_01FF), ace(SID_USERS, 0x0012_0089)];
+        let offenders = open_grants(&aces, ME);
+        let msg = open_acl_dir_warning_for_aces(
+            dir_path,
+            "members directory",
+            &aces,
+            &offenders,
+            ME,
+            |_| true,
+        )
+        .unwrap();
+        assert!(msg.starts_with("members directory '"), "{msg}");
+        assert!(msg.contains("to make it private run: icacls "), "{msg}");
+        assert!(
+            msg.contains(":(OI)(CI)F"),
+            "files inside must keep access: {msg}"
+        );
+        assert!(open_acl_dir_warning_for_aces(
+            dir_path,
+            "members directory",
+            &aces,
+            &[],
+            ME,
+            |_| true
+        )
+        .is_none());
     }
 
     #[test]

@@ -1,0 +1,6 @@
+schema_version = 1
+task_id = "T-1"
+agent_id = "agent-mac-ag"
+claimed_at_unix = 1765600000
+expires_at_unix = 1765603600
+owned_paths = ["crates/core/src/blob.rs"]

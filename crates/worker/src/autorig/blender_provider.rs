@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU32;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::oneshot;
 use tracing::{debug, info};
 
@@ -31,7 +32,15 @@ pub fn probe_blender<P: AsRef<std::ffi::OsStr>>(program: P) -> bool {
     rusty_grid_core::capabilities::probe_blender_binary(program).0
 }
 
-/// Resolves the path to `engines/autorig/blender_rig.py`.
+fn is_real_non_link_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|meta| meta.is_dir() && !rusty_grid_core::fs_safety::is_link_or_reparse(&meta))
+}
+
+/// Finds `engines/autorig/blender_rig.py` of a source checkout, relative to the working directory.
+///
+/// This only locates the file: rigging always uses the compiled-in
+/// [`EMBEDDED_BLENDER_RIG_SCRIPT`].
 pub fn resolve_blender_rig_script() -> Option<PathBuf> {
     let candidates = [
         PathBuf::from("engines/autorig/blender_rig.py"),
@@ -46,6 +55,20 @@ pub fn resolve_blender_rig_script() -> Option<PathBuf> {
     }
 
     None
+}
+
+/// Writes `bytes` into a freshly created staging file (`create_new`, `0600` on Unix) so a
+/// pre-existing file or symlink cannot be overwritten.
+async fn write_staged_file_create_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path).await?;
+    file.write_all(bytes).await?;
+    file.flush().await
 }
 
 /// Headless Blender provider executing volumetric heat-diffusion auto-weighting.
@@ -105,6 +128,12 @@ impl BlenderRigProvider {
                 "Failed to create temporary directory for Blender: {e}"
             ))
         })?;
+        if !is_real_non_link_dir(temp_dir.path()) {
+            return Err(WorkerError::AutoRig(
+                "Refusing to stage Blender task inside symlink or reparse-point temp directory"
+                    .to_string(),
+            ));
+        }
 
         let input_path = temp_dir
             .path()
@@ -113,22 +142,15 @@ impl BlenderRigProvider {
         let script_path = temp_dir.path().join("blender_rig.py");
 
         // Write input mesh (BOM/leading-whitespace stripped for text .obj/.gltf)
-        tokio::fs::write(&input_path, staged_input_bytes)
+        write_staged_file_create_new(&input_path, staged_input_bytes)
             .await
             .map_err(|e| {
                 WorkerError::AutoRig(format!("Failed to write input mesh to temp dir: {e}"))
             })?;
 
-        // Write driver script (using local file or embedded script)
-        let script_content = if let Some(local_script) = resolve_blender_rig_script() {
-            tokio::fs::read_to_string(&local_script)
-                .await
-                .unwrap_or_else(|_| EMBEDDED_BLENDER_RIG_SCRIPT.to_string())
-        } else {
-            EMBEDDED_BLENDER_RIG_SCRIPT.to_string()
-        };
-
-        tokio::fs::write(&script_path, script_content)
+        // Always stage the compiled-in driver script rather than loading a relative path from
+        // the worker's working directory (BUG-102).
+        write_staged_file_create_new(&script_path, EMBEDDED_BLENDER_RIG_SCRIPT.as_bytes())
             .await
             .map_err(|e| WorkerError::AutoRig(format!("Failed to write blender_rig.py: {e}")))?;
 
@@ -224,6 +246,37 @@ impl BlenderRigProvider {
                 }
             });
             Err(WorkerError::AutoRig(err_msg))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bug102_write_staged_file_create_new_refuses_existing_target() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("blender_rig.py");
+        std::fs::write(&target, b"original").expect("seed existing file");
+
+        let err = write_staged_file_create_new(&target, b"overwrite")
+            .await
+            .expect_err("create_new must refuse existing file");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&target).expect("read"), b"original");
+
+        #[cfg(unix)]
+        {
+            let outside = dir.path().join("outside.py");
+            std::fs::write(&outside, b"untouched").expect("seed outside");
+            let link = dir.path().join("link_rig.py");
+            std::os::unix::fs::symlink(&outside, &link).expect("create symlink");
+            let err = write_staged_file_create_new(&link, b"overwrite")
+                .await
+                .expect_err("create_new must refuse symlink");
+            assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+            assert_eq!(std::fs::read(&outside).expect("read outside"), b"untouched");
         }
     }
 }

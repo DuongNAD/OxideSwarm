@@ -27,7 +27,7 @@ use crate::workspace::WorkspaceError;
 
 #[cfg(feature = "3d")]
 use super::capture::read_output_file;
-use super::capture::{append_note, cancellation, check_cancelled_now};
+use super::capture::{append_note, cancellation, check_cancelled_now, LiveOutputSink};
 use super::checkpoint::{
     capture_tx_for_isolation, ProcessCheckpointCtx, PROCESS_CHECKPOINT_DIR_NAME,
 };
@@ -78,6 +78,7 @@ impl TaskRunner {
         ws: &WorkspaceRef,
         checkpoint: Option<&CheckpointData>,
         checkpoint_tx: Option<mpsc::Sender<WorkerMessage>>,
+        live_sink: Option<LiveOutputSink>,
         timeout: Duration,
         child_pid: Option<Arc<AtomicU32>>,
         mut cancel_rx: Option<oneshot::Receiver<String>>,
@@ -266,9 +267,8 @@ impl TaskRunner {
                             vec![script_path.to_string_lossy().to_string()],
                         )
                     } else {
-                        let base = env
-                            .get("PATH")
-                            .cloned()
+                        let base = crate::isolation::env_get(&env, "PATH")
+                            .map(str::to_owned)
                             .unwrap_or_else(|| std::env::var("PATH").unwrap_or_default());
                         let effective_path = augment_windows_path(&base);
                         let sh_resolved = resolve_windows_executable("sh", &effective_path);
@@ -360,6 +360,7 @@ impl TaskRunner {
                 start_time,
                 Some(ws_ctx),
                 Some(cp_ctx),
+                live_sink,
             )
             .await;
 
@@ -413,6 +414,7 @@ impl TaskRunner {
         stdin: Option<&[u8]>,
         checkpoint: Option<&CheckpointData>,
         checkpoint_tx: Option<mpsc::Sender<WorkerMessage>>,
+        live_sink: Option<LiveOutputSink>,
         timeout: Duration,
         child_pid: Option<Arc<AtomicU32>>,
         mut cancel_rx: Option<oneshot::Receiver<String>>,
@@ -555,6 +557,7 @@ impl TaskRunner {
                 start_time,
                 None,
                 Some(cp_ctx),
+                live_sink,
             )
             .await;
 
@@ -577,6 +580,7 @@ impl TaskRunner {
         env: &HashMap<String, String>,
         checkpoint: Option<&CheckpointData>,
         checkpoint_tx: Option<mpsc::Sender<WorkerMessage>>,
+        live_sink: Option<LiveOutputSink>,
         timeout: Duration,
         child_pid: Option<Arc<AtomicU32>>,
         mut cancel_rx: Option<oneshot::Receiver<String>>,
@@ -656,9 +660,8 @@ impl TaskRunner {
 
         #[cfg(windows)]
         let effective_path = {
-            let base = env
-                .get("PATH")
-                .cloned()
+            let base = crate::isolation::env_get(env, "PATH")
+                .map(str::to_owned)
                 .unwrap_or_else(|| std::env::var("PATH").unwrap_or_default());
             augment_windows_path(&base)
         };
@@ -756,6 +759,7 @@ impl TaskRunner {
                 start_time,
                 None,
                 Some(cp_ctx),
+                live_sink,
             )
             .await;
 
@@ -777,6 +781,7 @@ impl TaskRunner {
         source_files: &HashMap<String, String>,
         compiler_flags: &[String],
         target_dir: Option<&PathBuf>,
+        live_sink: Option<LiveOutputSink>,
         timeout: Duration,
         child_pid: Option<Arc<AtomicU32>>,
         mut cancel_rx: Option<oneshot::Receiver<String>>,
@@ -989,7 +994,7 @@ impl TaskRunner {
         };
 
         let mut res = self
-            .execute_process_supervised(
+            .execute_process_supervised_with_checkpoint(
                 task.id,
                 sandbox.path(),
                 program,
@@ -1001,6 +1006,9 @@ impl TaskRunner {
                 child_pid,
                 cancel_rx,
                 start_time,
+                None,
+                None,
+                live_sink,
             )
             .await;
 

@@ -31,6 +31,49 @@ use std::io;
 #[cfg(target_os = "macos")]
 use std::process::Stdio;
 use std::process::{Child, Command, ExitStatus, Output};
+use std::time::Duration;
+
+/// Maximum retry attempts after an initial transient Linux `ETXTBSY` ("Text file busy") spawn
+/// failure (`10 ms`, `20 ms`, `40 ms`, `80 ms`, `160 ms` backoff).
+pub const ETXTBSY_MAX_RETRIES: u32 = 5;
+
+/// Returns `true` when `err` is a transient Unix `ETXTBSY` (`os error 26`) spawn failure caused
+/// by a sibling thread forking while a freshly-written executable's writable descriptor was open.
+pub fn is_etxtbsy(err: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        err.kind() == io::ErrorKind::ExecutableFileBusy || err.raw_os_error() == Some(libc::ETXTBSY)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+/// Exponential backoff duration for `ETXTBSY` retry `attempt` (`0..ETXTBSY_MAX_RETRIES`).
+pub fn etxtbsy_backoff(attempt: u32) -> Duration {
+    Duration::from_millis(10u64 << attempt.min(4))
+}
+
+/// Runs `op`, retrying up to [`ETXTBSY_MAX_RETRIES`] times on transient `ETXTBSY` errors using
+/// `sleep_fn` between attempts. Non-`ETXTBSY` errors return immediately without sleeping.
+pub fn retry_etxtbsy_with_sleep<T>(
+    mut op: impl FnMut() -> io::Result<T>,
+    mut sleep_fn: impl FnMut(Duration),
+) -> io::Result<T> {
+    let mut attempt = 0u32;
+    loop {
+        match op() {
+            Ok(val) => return Ok(val),
+            Err(err) if is_etxtbsy(&err) && attempt < ETXTBSY_MAX_RETRIES => {
+                sleep_fn(etxtbsy_backoff(attempt));
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
 
 #[cfg(target_os = "macos")]
 static MACOS_SPAWN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -99,6 +142,12 @@ pub fn output_std(cmd: &mut Command) -> io::Result<Output> {
     }
 }
 
+/// Captures stdout and stderr of `cmd` (`std::process::Command`), retrying transient Unix
+/// `ETXTBSY` spawn failures up to [`ETXTBSY_MAX_RETRIES`] times.
+pub fn output_std_retry_etxtbsy(cmd: &mut Command) -> io::Result<Output> {
+    retry_etxtbsy_with_sleep(|| output_std(cmd), std::thread::sleep)
+}
+
 /// Runs `cmd` (`std::process::Command`) to completion and returns its exit status, holding the
 /// macOS spawn lock strictly around `spawn()` and dropping it before waiting.
 ///
@@ -120,6 +169,24 @@ pub fn status_std(cmd: &mut Command) -> io::Result<ExitStatus> {
 /// Linux and Windows keep today's direct `cmd.spawn()` path without locking.
 pub fn spawn_tokio(cmd: &mut tokio::process::Command) -> io::Result<tokio::process::Child> {
     with_macos_spawn_lock(|| cmd.spawn())
+}
+
+/// Spawns `cmd` (`tokio::process::Command`), retrying transient Unix `ETXTBSY` spawn failures
+/// asynchronously up to [`ETXTBSY_MAX_RETRIES`] times without blocking the executor thread.
+pub async fn spawn_tokio_retry_etxtbsy(
+    cmd: &mut tokio::process::Command,
+) -> io::Result<tokio::process::Child> {
+    let mut attempt = 0u32;
+    loop {
+        match spawn_tokio(cmd) {
+            Ok(child) => return Ok(child),
+            Err(err) if is_etxtbsy(&err) && attempt < ETXTBSY_MAX_RETRIES => {
+                tokio::time::sleep(etxtbsy_backoff(attempt)).await;
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 /// Captures stdout and stderr of `cmd` (`tokio::process::Command`), holding the macOS spawn lock
@@ -176,6 +243,85 @@ mod tests {
             let cat_out = output_std(&mut cat_cmd).expect("cat with default null stdin must exit");
             assert!(cat_out.status.success());
             assert!(cat_out.stdout.is_empty());
+        }
+    }
+
+    #[test]
+    fn test122_etxtbsy_retry_recovers_within_budget_and_propagates_other_errors() {
+        assert_eq!(etxtbsy_backoff(0), Duration::from_millis(10));
+        assert_eq!(etxtbsy_backoff(1), Duration::from_millis(20));
+        assert_eq!(etxtbsy_backoff(2), Duration::from_millis(40));
+        assert_eq!(etxtbsy_backoff(3), Duration::from_millis(80));
+        assert_eq!(etxtbsy_backoff(4), Duration::from_millis(160));
+        assert_eq!(etxtbsy_backoff(99), Duration::from_millis(160));
+
+        // Non-ETXTBSY errors fail immediately with zero retries and zero sleeps.
+        let mut sleeps = Vec::new();
+        let mut calls = 0u32;
+        let err = retry_etxtbsy_with_sleep(
+            || -> io::Result<()> {
+                calls += 1;
+                Err(io::Error::new(io::ErrorKind::NotFound, "missing"))
+            },
+            |d| sleeps.push(d),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert_eq!(calls, 1);
+        assert!(sleeps.is_empty());
+
+        #[cfg(unix)]
+        {
+            assert!(is_etxtbsy(&io::Error::from_raw_os_error(libc::ETXTBSY)));
+            assert!(is_etxtbsy(&io::Error::new(
+                io::ErrorKind::ExecutableFileBusy,
+                "busy"
+            )));
+            assert!(!is_etxtbsy(&io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "eacces"
+            )));
+
+            // Succeeds after 3 transient ETXTBSY errors.
+            let mut sleeps = Vec::new();
+            let mut calls = 0u32;
+            let val = retry_etxtbsy_with_sleep(
+                || {
+                    calls += 1;
+                    if calls <= 3 {
+                        Err(io::Error::from_raw_os_error(libc::ETXTBSY))
+                    } else {
+                        Ok(42u32)
+                    }
+                },
+                |d| sleeps.push(d),
+            )
+            .expect("must recover after transient ETXTBSY");
+            assert_eq!(val, 42);
+            assert_eq!(calls, 4);
+            assert_eq!(
+                sleeps,
+                vec![
+                    Duration::from_millis(10),
+                    Duration::from_millis(20),
+                    Duration::from_millis(40),
+                ]
+            );
+
+            // Exhausting retry budget surfaces the final ETXTBSY cleanly.
+            let mut sleeps = Vec::new();
+            let mut calls = 0u32;
+            let err = retry_etxtbsy_with_sleep(
+                || -> io::Result<()> {
+                    calls += 1;
+                    Err(io::Error::from_raw_os_error(libc::ETXTBSY))
+                },
+                |d| sleeps.push(d),
+            )
+            .unwrap_err();
+            assert!(is_etxtbsy(&err));
+            assert_eq!(calls, ETXTBSY_MAX_RETRIES + 1);
+            assert_eq!(sleeps.len(), ETXTBSY_MAX_RETRIES as usize);
         }
     }
 

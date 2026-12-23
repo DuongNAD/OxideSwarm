@@ -238,6 +238,13 @@ class Robustness(BridgeCase):
 
 
 class OnEvent(BridgeCase):
+    def test_a_title_cut_at_a_space_has_no_trailing_space(self):
+        path = os.path.join(self.tmp, "MSG_cut.md")
+        words = "x" * (bridge_module.MAX_TITLE_CHARS - 1)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(f"# [HIGH] {words} tail\n")
+        self.assertEqual(bridge_module.read_event_header(path)[0], words)
+
     def test_the_command_gets_the_event_as_variables_and_never_as_shell_text(self):
         marker = os.path.join(self.tmp, "pwned")
         title = f"$(touch {marker}) `touch {marker}` & echo x > {marker}"
@@ -1512,6 +1519,7 @@ class RelaySafety(BridgeCase):
             ("MSG_20261214_050000_from_mac-ag_ok.md", "`agent-mac-ag` (`mac-host`)"),
             ("MSG_20261214_050001_from_win_ok.md", "`agent-win` (`win-host`)"),
             ("MSG_20261214_050002_from_win-2_ok.md", "`agent-win-2` (`dell-host`)"),
+            ("MSG_20261222_050000_from_win-lead_ok.md", "`agent-win-lead` (`win-host`)"),
             ("MSG_20261214_050003_from_coordinator_ok.md", "`agent-coordinator` (`coord-host`)"),
             ("MSG_20261214_050004_from_coordinator_bare.md", "`coordinator` (`coord-host`)"),
         ]
@@ -1680,7 +1688,7 @@ class HubV2MailRouting(BridgeCase):
             )
             self.assertEqual(res.returncode, 2, f"expected exit 2 for peer={bad_peer!r}: {res.stdout!r}")
             err = res.stderr.decode("utf-8", "replace")
-            for valid in ("mac-ag", "win", "win-2", "coordinator", "owner"):
+            for valid in ("mac-ag", "win", "win-2", "win-lead", "coordinator", "owner"):
                 self.assertIn(valid, err, f"error for {bad_peer!r} must name valid id {valid}: {err}")
             if bad_peer.lower() in ("mac", "agent-mac"):
                 self.assertIn("retired", err.lower(), f"retired message expected for {bad_peer!r}: {err}")
@@ -1692,6 +1700,7 @@ class HubV2MailRouting(BridgeCase):
             ("mac-ag", "review-request"),
             ("agent-win", "review-done"),
             ("win-2", "info"),
+            ("win-lead", "info"),
             ("coordinator", "blocked"),
             ("owner", "owner-action"),
         ):

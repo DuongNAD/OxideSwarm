@@ -512,10 +512,19 @@ pub fn beacon_reply(
     beacon.to_bytes().ok()
 }
 
+/// Parses a strict ASCII-digits-only non-zero TCP/UDP port (rejecting leading `+` signs).
+fn parse_nonzero_port(raw: &str) -> Option<u16> {
+    raw.bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| raw.parse::<u16>().ok())
+        .flatten()
+        .filter(|p| *p != 0)
+}
+
 /// Splits an advertised `host:port` (`[v6]:port` accepted) into its parts.
 fn split_host_port(addr: &str) -> Option<(&str, u16)> {
     let (host, port) = addr.rsplit_once(':')?;
-    let port: u16 = port.parse().ok().filter(|p| *p != 0)?;
+    let port = parse_nonzero_port(port)?;
     let host = host
         .strip_prefix('[')
         .and_then(|h| h.strip_suffix(']'))
@@ -583,24 +592,19 @@ pub fn sanitize_http_origin(url: &str) -> Option<String> {
         };
         (format!("[{inner}]"), port)
     } else {
-        match authority.split_once(':') {
-            Some((host, port)) => (host.to_string(), Some(port)),
-            None => (authority.to_string(), None),
+        let (host, port) = match authority.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        };
+        if !is_valid_host(host) {
+            return None;
         }
+        (host.to_string(), port)
     };
-    let bare_host = host.trim_start_matches('[').trim_end_matches(']');
-    if !is_valid_host(bare_host) {
-        return None;
-    }
     match port {
         None => Some(format!("{scheme}://{host}")),
         Some(p) => {
-            let n: u16 = p
-                .bytes()
-                .all(|b| b.is_ascii_digit())
-                .then(|| p.parse().ok())
-                .flatten()
-                .filter(|n| *n != 0)?;
+            let n = parse_nonzero_port(p)?;
             Some(format!("{scheme}://{host}:{n}"))
         }
     }
@@ -615,12 +619,13 @@ fn check_advertised_addr(cluster_addr: &str, from: SocketAddr) -> Option<(&str, 
     if !is_valid_host(host) {
         return None;
     }
-    let sender_is_local = from.ip().is_loopback();
+    let sender_is_local = from.ip().to_canonical().is_loopback();
 
     if let Ok(ip) = host.parse::<IpAddr>() {
-        let bogus = ip.is_multicast()
-            || matches!(ip, IpAddr::V4(v4) if v4.is_broadcast())
-            || (!sender_is_local && (ip.is_loopback() || ip.is_unspecified()));
+        let canonical = ip.to_canonical();
+        let bogus = canonical.is_multicast()
+            || matches!(canonical, IpAddr::V4(v4) if v4.is_broadcast())
+            || (!sender_is_local && (canonical.is_loopback() || canonical.is_unspecified()));
         if bogus {
             return None;
         }
@@ -791,7 +796,14 @@ pub async fn probe_http_candidate(
     };
     let _ = tokio::time::timeout(timeout, read_future).await;
 
-    let resp_str = String::from_utf8_lossy(&buf);
+    parse_status_probe_response(host, port, &buf)
+}
+
+/// Reads the reply to the unauthenticated `GET /api/status` probe sent to `host:port`: the bytes
+/// of an HTTP response from a node that has proved nothing. Public for the fuzz target.
+#[doc(hidden)]
+pub fn parse_status_probe_response(host: &str, port: u16, response: &[u8]) -> Option<MasterBeacon> {
+    let resp_str = String::from_utf8_lossy(response);
     let json_start = resp_str.find("\r\n\r\n").map(|i| i + 4)?;
     let json: serde_json::Value = serde_json::from_str(&resp_str[json_start..]).ok()?;
 
@@ -835,16 +847,26 @@ pub async fn probe_http_candidate(
                 })
                 .unwrap_or_default()
                 .to_string();
-            let is_local = target_host.eq_ignore_ascii_case("localhost")
-                || target_host
-                    .parse::<IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified());
-            if !target_host.is_empty() && !is_local {
+            let is_unusable_portal_host = |h: &str| -> bool {
+                h.is_empty()
+                    || h.eq_ignore_ascii_case("localhost")
+                    || h.parse::<IpAddr>().is_ok_and(|ip| {
+                        let canonical = ip.to_canonical();
+                        canonical.is_loopback()
+                            || canonical.is_unspecified()
+                            || canonical.is_multicast()
+                            || matches!(canonical, IpAddr::V4(v4) if v4.is_broadcast())
+                    })
+            };
+            if !is_unusable_portal_host(&target_host) {
                 let cluster_addr = json
                     .get("master_cluster_addr")
                     .and_then(|a| a.as_str())
                     .and_then(sanitize_host_port)
-                    .unwrap_or_else(|| format!("{}:8088", target_host));
+                    .filter(|addr| {
+                        split_host_port(addr).is_some_and(|(h, _)| !is_unusable_portal_host(h))
+                    })
+                    .unwrap_or_else(|| format_connect_addr(&target_host, 8088));
                 return Some(MasterBeacon::new(
                     cluster_addr,
                     origin,
@@ -918,15 +940,27 @@ pub async fn probe_http_candidate_with_secret(
         }
     };
     let _ = tokio::time::timeout(timeout, read_future).await;
+    parse_signed_probe_response(host, &buf, secret, &nonce, resolved_peer)
+}
 
-    let resp_str = String::from_utf8_lossy(&buf);
+/// Reads the reply to `GET /api/discovery/probe?nonce=..`: only a `200` whose `MasterBeacon` body
+/// carries the MAC of `nonce` under `secret` is accepted. Public for the fuzz target.
+#[doc(hidden)]
+pub fn parse_signed_probe_response(
+    host: &str,
+    response: &[u8],
+    secret: &ClusterSecret,
+    nonce: &[u8; DISCOVERY_PROBE_NONCE_LEN],
+    resolved_peer: SocketAddr,
+) -> Option<MasterBeacon> {
+    let resp_str = String::from_utf8_lossy(response);
     if !resp_str.starts_with("HTTP/1.1 200") && !resp_str.starts_with("HTTP/1.0 200") {
         return None;
     }
     let json_start = resp_str.find("\r\n\r\n").map(|i| i + 4)?;
     let beacon: MasterBeacon = serde_json::from_str(&resp_str[json_start..]).ok()?;
 
-    if !beacon.verify(secret, &nonce) {
+    if !beacon.verify(secret, nonce) {
         tracing::debug!(
             host,
             "HTTP probe response failed HMAC-SHA256 nonce verification"
@@ -1040,9 +1074,7 @@ pub fn parse_rendezvous_url(url_str: &str) -> Result<(String, u16, String), Stri
         let port = if tail.is_empty() {
             80
         } else if let Some(p) = tail.strip_prefix(':') {
-            p.parse::<u16>()
-                .ok()
-                .filter(|p| *p != 0)
+            parse_nonzero_port(p)
                 .ok_or_else(|| format!("Invalid rendezvous URL '{trimmed}': invalid port"))?
         } else {
             return Err(format!(
@@ -1051,10 +1083,7 @@ pub fn parse_rendezvous_url(url_str: &str) -> Result<(String, u16, String), Stri
         };
         (inner.to_string(), port)
     } else if let Some((h, p)) = authority.split_once(':') {
-        let port = p
-            .parse::<u16>()
-            .ok()
-            .filter(|p| *p != 0)
+        let port = parse_nonzero_port(p)
             .ok_or_else(|| format!("Invalid rendezvous URL '{trimmed}': invalid port"))?;
         (h.to_string(), port)
     } else {
@@ -1097,9 +1126,10 @@ fn is_usable_rendezvous_cluster_addr(cluster_addr: &str) -> bool {
         return false;
     }
     if let Ok(ip) = host.parse::<IpAddr>() {
-        if ip.is_multicast()
-            || ip.is_unspecified()
-            || matches!(ip, IpAddr::V4(v4) if v4.is_broadcast())
+        let canonical = ip.to_canonical();
+        if canonical.is_multicast()
+            || canonical.is_unspecified()
+            || matches!(canonical, IpAddr::V4(v4) if v4.is_broadcast())
         {
             return false;
         }
@@ -1174,7 +1204,18 @@ pub async fn discover_master_rendezvous(
     };
     let _ = tokio::time::timeout(timeout, read_future).await;
 
-    let resp_str = String::from_utf8_lossy(&buf);
+    parse_rendezvous_response(&buf, secret)
+}
+
+/// Reads a registry's reply to a rendezvous lookup: only a `200` with a lease of this service and
+/// a usable cluster address is accepted and, with a secret, only one signed with it. Public for
+/// the fuzz target.
+#[doc(hidden)]
+pub fn parse_rendezvous_response(
+    response: &[u8],
+    secret: Option<&ClusterSecret>,
+) -> Option<MasterBeacon> {
+    let resp_str = String::from_utf8_lossy(response);
     if !resp_str.starts_with("HTTP/1.1 200") && !resp_str.starts_with("HTTP/1.0 200") {
         return None;
     }
@@ -2126,6 +2167,8 @@ mod tests {
             "http://evil.example\\@10.0.0.5",
             "http://exa mple.com",
             "http://[not-an-ip]:80",
+            "http://localhost]:8080",
+            "http://10.0.0.5]",
             "http://[fe80::1%eth0]",
             "http://-bad.example",
             "http://a..b",
@@ -2395,5 +2438,115 @@ mod tests {
         assert_eq!(clamp_unix_timestamp(0), 0);
         assert_eq!(clamp_unix_timestamp(1_700_000_000), 1_700_000_000);
         assert_eq!(clamp_unix_timestamp(i64::MAX), i64::MAX as u64);
+    }
+
+    #[test]
+    fn bug64_rejects_ipv4_mapped_special_ips_and_signed_ports() {
+        let remote = lan("192.168.1.50");
+        for bad in [
+            "[::ffff:127.0.0.1]:8088",
+            "[::ffff:127.5.5.5]:8088",
+            "[::ffff:0.0.0.0]:8088",
+            "[::ffff:224.0.0.1]:8088",
+            "[::ffff:255.255.255.255]:8088",
+            "192.168.1.50:+8088",
+            "[2001:db8::1]:+8088",
+        ] {
+            assert!(
+                normalize_beacon_source(beacon_advertising(bad), remote).is_none(),
+                "normalize_beacon_source must reject {bad:?} from remote sender"
+            );
+            assert!(
+                accept_verified_beacon(beacon_advertising(bad), remote).is_none(),
+                "accept_verified_beacon must reject {bad:?} from remote sender"
+            );
+        }
+
+        // Multicast and broadcast IPv4-mapped IPv6 are bogus even from loopback.
+        for bad_local in ["[::ffff:224.0.0.1]:8088", "[::ffff:255.255.255.255]:8088"] {
+            assert!(
+                normalize_beacon_source(beacon_advertising(bad_local), lan("127.0.0.1")).is_none(),
+                "normalize_beacon_source must reject {bad_local:?} even from loopback"
+            );
+        }
+
+        // IPv4-mapped loopback sender is canonical loopback.
+        let v4_mapped_loopback =
+            SocketAddr::new("::ffff:127.0.0.1".parse::<IpAddr>().unwrap(), 48489);
+        assert!(
+            normalize_beacon_source(beacon_advertising("127.0.0.1:8088"), v4_mapped_loopback)
+                .is_some(),
+            "canonical loopback sender ::ffff:127.0.0.1 may advertise loopback"
+        );
+
+        // Rendezvous cluster_addr validation must reject IPv4-mapped unspecified/multicast/broadcast and '+' ports.
+        for bad_rdv in [
+            "[::ffff:0.0.0.0]:8088",
+            "[::ffff:224.0.0.1]:8088",
+            "[::ffff:255.255.255.255]:8088",
+            "192.168.1.50:+8088",
+        ] {
+            assert!(
+                !is_usable_rendezvous_cluster_addr(bad_rdv),
+                "is_usable_rendezvous_cluster_addr must reject {bad_rdv:?}"
+            );
+        }
+        assert!(
+            is_usable_rendezvous_cluster_addr("[::ffff:192.0.2.10]:8088"),
+            "routable IPv4-mapped address must still be accepted"
+        );
+
+        // Signed '+' ports must be rejected everywhere.
+        assert_eq!(sanitize_host_port("192.168.1.50:+8088"), None);
+        assert_eq!(sanitize_host_port("[2001:db8::1]:+8088"), None);
+        assert!(parse_rendezvous_url("http://192.168.1.50:+8090").is_err());
+        assert!(parse_rendezvous_url("http://[2001:db8::1]:+8090").is_err());
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "Miri: opens a network socket")]
+    async fn bug64_http_portal_rejects_mapped_special_ips_and_brackets_ipv6_fallback() {
+        for redirect in [
+            "http://[::ffff:127.0.0.1]:8080",
+            "http://[::ffff:0.0.0.0]:8080",
+            "http://224.0.0.1:8080",
+            "http://255.255.255.255:8080",
+            "http://[::ffff:224.0.0.1]:8080",
+        ] {
+            let port = spawn_status_server(serde_json::json!({
+                "role": "WORKER_PORTAL",
+                "redirect_url": redirect,
+                "master_cluster_addr": "10.0.0.5:8088"
+            }))
+            .await;
+            let beacon = probe_http_candidate("127.0.0.1", port, Duration::from_millis(600)).await;
+            assert!(
+                beacon.is_none(),
+                "portal redirect {redirect:?} must be rejected: {beacon:?}"
+            );
+        }
+
+        // IPv6 redirect without master_cluster_addr must bracket the fallback address.
+        let port = spawn_status_server(serde_json::json!({
+            "role": "WORKER_PORTAL",
+            "redirect_url": "http://[2001:db8::1]:8080"
+        }))
+        .await;
+        let beacon = probe_http_candidate("127.0.0.1", port, Duration::from_millis(600))
+            .await
+            .expect("valid IPv6 portal redirect");
+        assert_eq!(beacon.cluster_addr, "[2001:db8::1]:8088");
+
+        // Hostile loopback/mapped master_cluster_addr on a remote portal redirect must fall back safely.
+        let port = spawn_status_server(serde_json::json!({
+            "role": "WORKER_PORTAL",
+            "redirect_url": "http://10.0.0.5:8080",
+            "master_cluster_addr": "[::ffff:127.0.0.1]:8088"
+        }))
+        .await;
+        let beacon = probe_http_candidate("127.0.0.1", port, Duration::from_millis(600))
+            .await
+            .expect("valid portal redirect with unsafe master_cluster_addr fallback");
+        assert_eq!(beacon.cluster_addr, "10.0.0.5:8088");
     }
 }

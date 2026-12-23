@@ -23,6 +23,7 @@ use std::sync::Mutex;
 
 use rusty_grid_core::blob::BlobId;
 use rusty_grid_core::error::{GridError, GridResult};
+use rusty_grid_core::fs_safety::is_link_or_reparse;
 use rusty_grid_core::task::{TaskId, TaskResult};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -123,15 +124,36 @@ impl ColdResultStore {
     }
 
     fn ensure_shard_prepared(&self, shard_idx: usize, shard_dir: &Path) -> GridResult<()> {
+        verify_plain_dir(&self.root, "cold results root")?;
         if self.prepared_shards[shard_idx].load(Ordering::Acquire) {
-            return Ok(());
+            match std::fs::symlink_metadata(shard_dir) {
+                Ok(meta) if !is_link_or_reparse(&meta) && meta.is_dir() => return Ok(()),
+                Ok(meta) => {
+                    self.prepared_shards[shard_idx].store(false, Ordering::Release);
+                    return Err(non_plain_dir_error(
+                        shard_dir,
+                        "cold result shard directory",
+                        &meta,
+                    ));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    self.prepared_shards[shard_idx].store(false, Ordering::Release);
+                }
+                Err(e) => {
+                    self.prepared_shards[shard_idx].store(false, Ordering::Release);
+                    return Err(storage_io(shard_dir, "inspect", e));
+                }
+            }
         }
         let _guard = self.shard_locks[shard_idx]
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if !self.prepared_shards[shard_idx].load(Ordering::Acquire) {
             prepare_dir(shard_dir)?;
+            verify_plain_dir(shard_dir, "cold result shard directory")?;
             self.prepared_shards[shard_idx].store(true, Ordering::Release);
+        } else {
+            verify_plain_dir(shard_dir, "cold result shard directory")?;
         }
         Ok(())
     }
@@ -146,6 +168,7 @@ impl ColdResultStore {
         payload: &[u8],
     ) -> GridResult<()> {
         self.ensure_shard_prepared(shard_idx, shard_dir)?;
+        verify_writable_final_path(final_path)?;
         let seq = self.temp_seq.fetch_add(1, Ordering::Relaxed);
         let tmp_path = shard_dir.join(format!("{}.tmp.{seq}", task_id.0));
         let write_res = (|| -> GridResult<()> {
@@ -154,6 +177,7 @@ impl ColdResultStore {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     self.prepared_shards[shard_idx].store(false, Ordering::Release);
                     self.ensure_shard_prepared(shard_idx, shard_dir)?;
+                    verify_writable_final_path(final_path)?;
                     create_private_file_io(&tmp_path)
                         .map_err(|err| storage_io(&tmp_path, "create", err))?
                 }
@@ -164,6 +188,9 @@ impl ColdResultStore {
                 .and_then(|()| sync_file_all(&file, shard_dir, "cold_result"))
                 .map_err(|e| storage_io(&tmp_path, "write", e))?;
             drop(file);
+            verify_plain_dir(&self.root, "cold results root")?;
+            verify_plain_dir(shard_dir, "cold result shard directory")?;
+            verify_writable_final_path(final_path)?;
             std::fs::rename(&tmp_path, final_path)
                 .map_err(|e| storage_io(final_path, "rename", e))?;
             Ok(())
@@ -350,13 +377,30 @@ impl ColdResultStore {
     /// Reads and checksum-verifies the cold [`TaskResult`] for `task_id`.
     /// Returns `Ok(None)` when no cold file exists for `task_id`.
     pub(crate) fn get(&self, task_id: &TaskId) -> GridResult<Option<TaskResult>> {
+        verify_plain_dir(&self.root, "cold results root")?;
         let path = self.path_for(task_id);
+        let shard_dir = path
+            .parent()
+            .ok_or_else(|| GridError::Storage("cold result path missing shard dir".into()))?;
+        match std::fs::symlink_metadata(shard_dir) {
+            Ok(meta) => {
+                if is_link_or_reparse(&meta) || !meta.is_dir() {
+                    return Err(non_plain_dir_error(
+                        shard_dir,
+                        "cold result shard directory",
+                        &meta,
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(storage_io(shard_dir, "inspect", e)),
+        }
         let meta = match std::fs::symlink_metadata(&path) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(storage_io(&path, "inspect", e)),
         };
-        if meta.file_type().is_symlink() || is_reparse_point(&meta) {
+        if is_link_or_reparse(&meta) {
             return Err(GridError::Storage(format!(
                 "cold result {} is a symbolic link; refusing to read",
                 path.display()
@@ -388,56 +432,32 @@ impl ColdResultStore {
                 MAX_COLD_FILE_BYTES
             )));
         }
-        if bytes.len() < HEADER_LEN || &bytes[..8] != MAGIC {
-            return Err(GridError::Storage(format!(
-                "cold result {} has bad magic header",
-                path.display()
-            )));
-        }
-        let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-        if version != FORMAT_VERSION {
-            return Err(GridError::Storage(format!(
-                "cold result {} has unsupported version {version}",
-                path.display()
-            )));
-        }
-        let payload_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
-        if payload_len > MAX_COLD_PAYLOAD_BYTES || bytes.len() != HEADER_LEN + payload_len {
-            return Err(GridError::Storage(format!(
-                "cold result {} has truncated or mismatched length",
-                path.display()
-            )));
-        }
-        let expected_hash = &bytes[16..48];
-        let payload = &bytes[HEADER_LEN..];
-        let actual_hash = blake3::hash(payload);
-        if actual_hash.as_bytes() != expected_hash {
-            return Err(GridError::Storage(format!(
-                "cold result {} failed BLAKE3 checksum verification",
-                path.display()
-            )));
-        }
-        let decoded: TaskResult = bincode::deserialize(payload).map_err(|e| {
-            GridError::Storage(format!(
-                "cold result {} failed to decode bincode payload: {e}",
-                path.display()
-            ))
-        })?;
+        let decoded = decode_cold_result_bytes(&bytes, &path)?;
         Ok(Some(decoded))
     }
 
     pub(crate) fn contains(&self, task_id: &TaskId) -> bool {
+        if !is_plain_shard_dir(&self.root) {
+            return false;
+        }
         let path = self.path_for(task_id);
+        if !path.parent().is_some_and(is_plain_shard_dir) {
+            return false;
+        }
         match std::fs::symlink_metadata(&path) {
-            Ok(meta) => {
-                meta.is_file() && !meta.file_type().is_symlink() && !is_reparse_point(&meta)
-            }
+            Ok(meta) => meta.is_file() && !is_link_or_reparse(&meta),
             Err(_) => false,
         }
     }
 
     pub(crate) fn remove(&self, task_id: &TaskId) {
+        if !is_plain_shard_dir(&self.root) {
+            return;
+        }
         let path = self.path_for(task_id);
+        if !path.parent().is_some_and(is_plain_shard_dir) {
+            return;
+        }
         let _ = std::fs::remove_file(path);
     }
 
@@ -448,6 +468,9 @@ impl ColdResultStore {
 
     /// Removes any `.bin` files on disk whose `TaskId` is not in `live_ids`.
     pub(crate) fn retain_only(&self, live_ids: &HashSet<TaskId>) {
+        if !is_plain_shard_dir(&self.root) {
+            return;
+        }
         let Ok(shards) = std::fs::read_dir(&self.root) else {
             return;
         };
@@ -484,6 +507,9 @@ impl ColdResultStore {
 }
 
 fn cleanup_leftover_temps(root: &Path) {
+    if !is_plain_shard_dir(root) {
+        return;
+    }
     let Ok(shards) = std::fs::read_dir(root) else {
         return;
     };
@@ -537,7 +563,7 @@ fn existing_matches(path: &Path, header: &[u8; HEADER_LEN], payload: &[u8]) -> b
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return false;
     };
-    if !meta.is_file() || meta.file_type().is_symlink() || is_reparse_point(&meta) {
+    if !meta.is_file() || is_link_or_reparse(&meta) {
         return false;
     }
     let expected_len = HEADER_LEN.saturating_add(payload.len());
@@ -565,11 +591,11 @@ fn open_regular_nofollow(path: &Path) -> std::io::Result<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = opts.open(path)?;
     let meta = file.metadata()?;
-    if !meta.is_file() {
+    if !meta.is_file() || is_link_or_reparse(&meta) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "not a regular file",
@@ -578,9 +604,53 @@ fn open_regular_nofollow(path: &Path) -> std::io::Result<File> {
     Ok(file)
 }
 
+fn non_plain_dir_error(path: &Path, label: &str, meta: &std::fs::Metadata) -> GridError {
+    if is_link_or_reparse(meta) {
+        GridError::Storage(format!(
+            "{label} {} is a symbolic link or reparse point; refusing to use it",
+            path.display()
+        ))
+    } else {
+        GridError::Storage(format!(
+            "{label} {} is not a directory; refusing to use it",
+            path.display()
+        ))
+    }
+}
+
+fn verify_plain_dir(path: &Path, label: &str) -> GridResult<()> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| storage_io(path, "inspect", e))?;
+    if is_link_or_reparse(&meta) || !meta.is_dir() {
+        return Err(non_plain_dir_error(path, label, &meta));
+    }
+    Ok(())
+}
+
+fn verify_writable_final_path(path: &Path) -> GridResult<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_link_or_reparse(&meta) {
+                return Err(GridError::Storage(format!(
+                    "cold result {} is a symbolic link or reparse point; refusing to overwrite",
+                    path.display()
+                )));
+            }
+            if !meta.is_file() {
+                return Err(GridError::Storage(format!(
+                    "cold result {} is not a regular file; refusing to overwrite",
+                    path.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(storage_io(path, "inspect", e)),
+    }
+}
+
 fn is_plain_shard_dir(path: &Path) -> bool {
     match std::fs::symlink_metadata(path) {
-        Ok(meta) => meta.is_dir() && !meta.file_type().is_symlink() && !is_reparse_point(&meta),
+        Ok(meta) => meta.is_dir() && !is_link_or_reparse(&meta),
         Err(_) => false,
     }
 }
@@ -591,21 +661,87 @@ fn create_private_file_io(path: &Path) -> std::io::Result<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     opts.open(path)
 }
 
-#[cfg(windows)]
-fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+fn decode_cold_result_bytes(bytes: &[u8], path: &Path) -> GridResult<TaskResult> {
+    if bytes.len() < HEADER_LEN || &bytes[..8] != MAGIC {
+        return Err(GridError::Storage(format!(
+            "cold result {} has bad magic header",
+            path.display()
+        )));
+    }
+    let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+    if version != FORMAT_VERSION {
+        return Err(GridError::Storage(format!(
+            "cold result {} has unsupported version {version}",
+            path.display()
+        )));
+    }
+    let payload_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+    if payload_len > MAX_COLD_PAYLOAD_BYTES || bytes.len() != HEADER_LEN + payload_len {
+        return Err(GridError::Storage(format!(
+            "cold result {} has truncated or mismatched length",
+            path.display()
+        )));
+    }
+    let expected_hash = &bytes[16..48];
+    let payload = &bytes[HEADER_LEN..];
+    let actual_hash = blake3::hash(payload);
+    if actual_hash.as_bytes() != expected_hash {
+        return Err(GridError::Storage(format!(
+            "cold result {} failed BLAKE3 checksum verification",
+            path.display()
+        )));
+    }
+    TaskResult::from_bincode_bytes(payload).map_err(|e| {
+        GridError::Storage(format!(
+            "cold result {} failed to decode bincode payload: {e}",
+            path.display()
+        ))
+    })
 }
 
-#[cfg(not(windows))]
-fn is_reparse_point(_meta: &std::fs::Metadata) -> bool {
-    false
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzzing {
+    use super::*;
+
+    /// Decodes a raw `OXCR` cold spill buffer in memory without touching disk.
+    pub fn decode_raw(bytes: &[u8]) -> Result<(), String> {
+        decode_cold_result_bytes(bytes, Path::new("<fuzz-cold>"))
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    /// Wraps `payload` in a valid `OXCR` header + BLAKE3 digest and runs `decode_cold_result_bytes`
+    /// so libFuzzer exercises `TaskResult::from_bincode_bytes` directly.
+    pub fn decode_with_valid_header(payload: &[u8]) -> Result<(), String> {
+        if payload.len() > MAX_COLD_PAYLOAD_BYTES {
+            return Err("payload too large".into());
+        }
+        let mut buf = Vec::with_capacity(HEADER_LEN + payload.len());
+        buf.extend_from_slice(MAGIC);
+        buf.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        buf.extend_from_slice(blake3::hash(payload).as_bytes());
+        buf.extend_from_slice(payload);
+        decode_raw(&buf)
+    }
+
+    /// Encodes a `TaskResult` as `(bincode_payload, full_oxcr_file)` for fuzz seed generation.
+    pub fn encode_seed_pair(result: &TaskResult) -> (Vec<u8>, Vec<u8>) {
+        let payload = bincode::serialize(result).expect("TaskResult bincode serialize");
+        let mut framed = Vec::with_capacity(HEADER_LEN + payload.len());
+        framed.extend_from_slice(MAGIC);
+        framed.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        framed.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        framed.extend_from_slice(blake3::hash(&payload).as_bytes());
+        framed.extend_from_slice(&payload);
+        (payload, framed)
+    }
 }
 
 #[cfg(test)]
@@ -936,5 +1072,210 @@ mod tests {
         store.retain_only(&HashSet::new());
         assert!(!store.contains(&good_id));
         assert!(non_uuid_bin.exists());
+    }
+
+    #[test]
+    fn bug118_put_refuses_non_regular_target_before_staging_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ColdResultStore::open(dir.path()).unwrap();
+        let id = TaskId(Uuid::from_bytes([0x11; 16]));
+        let res = TaskResult::success(Uuid::new_v4(), id, b"payload".to_vec(), 5, false);
+
+        // Pre-occupy final_path with a directory so put must refuse before allocating a temp file.
+        std::fs::create_dir_all(store.path_for(&id)).unwrap();
+        let err = store.put(&id, &res).unwrap_err();
+        assert!(
+            err.to_string().contains("not a regular file"),
+            "expected non-regular target refusal, got: {err}"
+        );
+        assert_eq!(
+            store.temp_write_count(),
+            0,
+            "put must refuse non-regular final_path before staging a temp file"
+        );
+    }
+
+    #[test]
+    fn bug118_put_get_contains_refuse_replaced_non_dir_shard_after_prepare() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ColdResultStore::open(dir.path()).unwrap();
+        let id1 = TaskId(Uuid::from_bytes([0x22; 16]));
+        let id2 = TaskId(Uuid::from_bytes({
+            let mut b = [0x22; 16];
+            b[15] = 0x23;
+            b
+        }));
+        let wid = Uuid::new_v4();
+        let r1 = TaskResult::success(wid, id1, b"first".to_vec(), 1, false);
+        let r2 = TaskResult::success(wid, id2, b"second".to_vec(), 2, false);
+
+        // Prepare shard 0x22 so prepared_shards[0x22] becomes true.
+        store.put(&id1, &r1).unwrap();
+        assert_eq!(store.temp_write_count(), 1);
+        let shard_dir = store.path_for(&id1).parent().unwrap().to_path_buf();
+
+        // Replace the prepared shard directory with a regular file.
+        std::fs::remove_dir_all(&shard_dir).unwrap();
+        std::fs::write(&shard_dir, b"not-a-directory").unwrap();
+
+        assert!(!store.contains(&id1));
+        let get_err = store.get(&id1).unwrap_err();
+        assert!(
+            get_err.to_string().contains("not a directory"),
+            "expected non-directory shard error on get, got: {get_err}"
+        );
+        let put_err = store.put(&id2, &r2).unwrap_err();
+        assert!(
+            put_err.to_string().contains("not a directory"),
+            "expected non-directory shard error on put, got: {put_err}"
+        );
+        assert_eq!(
+            store.temp_write_count(),
+            1,
+            "put must refuse blocked shard before allocating a temp file"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bug118_unix_open_regular_nofollow_refuses_fifo_without_blocking() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = ColdResultStore::open(dir.path()).unwrap();
+        let id = TaskId(Uuid::from_bytes([0x33; 16]));
+        let fifo_path = store.path_for(&id);
+        std::fs::create_dir_all(fifo_path.parent().unwrap()).unwrap();
+
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed: {status:?}");
+
+        let (tx, rx) = mpsc::channel();
+        let path_clone = fifo_path.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(open_regular_nofollow(&path_clone).is_err());
+        });
+        let returned_err = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("open_regular_nofollow blocked on FIFO instead of failing closed");
+        assert!(returned_err, "open_regular_nofollow must reject a FIFO");
+
+        assert!(!store.contains(&id));
+        assert!(store.get(&id).is_err());
+        let res = TaskResult::success(Uuid::new_v4(), id, b"no-fifo".to_vec(), 1, false);
+        assert!(store.put(&id, &res).is_err());
+        assert_eq!(store.temp_write_count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bug118_unix_symlink_shard_dir_refused_after_prepare() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let store = ColdResultStore::open(dir.path()).unwrap();
+
+        let id1 = TaskId(Uuid::from_bytes([0x44; 16]));
+        let id2 = TaskId(Uuid::from_bytes({
+            let mut b = [0x44; 16];
+            b[15] = 0x45;
+            b
+        }));
+        let wid = Uuid::new_v4();
+        let r1 = TaskResult::success(wid, id1, b"seed".to_vec(), 1, false);
+        let r2 = TaskResult::success(wid, id2, b"escaped".to_vec(), 2, false);
+
+        // Prepare shard 0x44, then copy valid encoded file to outside dir and swap shard to symlink.
+        store.put(&id1, &r1).unwrap();
+        let shard_dir = store.path_for(&id1).parent().unwrap().to_path_buf();
+        let outside_victim = outside.path().join(format!("{}.bin", id1.0));
+        std::fs::copy(store.path_for(&id1), &outside_victim).unwrap();
+        std::fs::remove_dir_all(&shard_dir).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &shard_dir).unwrap();
+
+        assert!(!store.contains(&id1));
+        assert!(store.get(&id1).is_err());
+        assert!(store.put(&id2, &r2).is_err());
+        assert!(
+            !outside.path().join(format!("{}.bin", id2.0)).exists(),
+            "put must not write through a symlinked shard directory"
+        );
+        store.remove(&id1);
+        assert!(
+            outside_victim.exists(),
+            "remove must not delete outside files through a symlinked shard directory"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bug118_unix_put_refuses_symlink_final_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let store = ColdResultStore::open(dir.path()).unwrap();
+        let id = TaskId(Uuid::from_bytes([0x55; 16]));
+        let final_path = store.path_for(&id);
+        std::fs::create_dir_all(final_path.parent().unwrap()).unwrap();
+
+        let victim = outside.path().join("victim.bin");
+        std::fs::write(&victim, b"keep-me").unwrap();
+        std::os::unix::fs::symlink(&victim, &final_path).unwrap();
+
+        let res = TaskResult::success(Uuid::new_v4(), id, b"overwrite".to_vec(), 1, false);
+        let err = store.put(&id, &res).unwrap_err();
+        assert!(
+            err.to_string().contains("symbolic link"),
+            "expected symlink refusal, got: {err}"
+        );
+        assert_eq!(store.temp_write_count(), 0);
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep-me");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bug118_windows_junction_shard_dir_refused_after_prepare() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let store = ColdResultStore::open(dir.path()).unwrap();
+
+        let id1 = TaskId(Uuid::from_bytes([0x66; 16]));
+        let id2 = TaskId(Uuid::from_bytes({
+            let mut b = [0x66; 16];
+            b[15] = 0x67;
+            b
+        }));
+        let wid = Uuid::new_v4();
+        let r1 = TaskResult::success(wid, id1, b"seed".to_vec(), 1, false);
+        let r2 = TaskResult::success(wid, id2, b"escaped".to_vec(), 2, false);
+
+        store.put(&id1, &r1).unwrap();
+        let shard_dir = store.path_for(&id1).parent().unwrap().to_path_buf();
+        let outside_victim = outside.path().join(format!("{}.bin", id1.0));
+        std::fs::copy(store.path_for(&id1), &outside_victim).unwrap();
+        std::fs::remove_dir_all(&shard_dir).unwrap();
+
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&shard_dir)
+            .arg(outside.path())
+            .status()
+            .expect("spawn cmd /C mklink /J");
+        assert!(status.success(), "mklink /J failed: {status:?}");
+
+        assert!(!store.contains(&id1));
+        assert!(store.get(&id1).is_err());
+        assert!(store.put(&id2, &r2).is_err());
+        assert!(
+            !outside.path().join(format!("{}.bin", id2.0)).exists(),
+            "put must not write through an NTFS junction shard directory"
+        );
+        store.remove(&id1);
+        assert!(
+            outside_victim.exists(),
+            "remove must not delete outside files through an NTFS junction shard directory"
+        );
     }
 }

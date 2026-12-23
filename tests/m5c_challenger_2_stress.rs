@@ -708,6 +708,13 @@ async fn test_adversarial_high_concurrency_discovery_stress() {
     let rendezvous_url = Arc::new(format!("http://127.0.0.1:{dash_port}"));
     let mut race_set = tokio::task::JoinSet::new();
 
+    // One timestamp for all writers: a lease older than the active one is refused (BUG-166), and
+    // parallel writers can cross a second boundary in any order.
+    let race_timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
     // 10 concurrent writer tasks continuously registering monotonic leases
     for w in 0..10 {
         let r_url = Arc::clone(&rendezvous_url);
@@ -718,12 +725,13 @@ async fn test_adversarial_high_concurrency_discovery_stress() {
             for step in 0..5 {
                 let mut lease = RendezvousLease::new(
                     c_addr.clone(),
-                    format!("http://127.0.0.1:8080/w{w}"),
+                    format!("http://127.0.0.1:{}", 8080 + w),
                     format!("host-writer-{w}-{step}"),
                     None,
                     w + step,
                     60,
                 );
+                lease.timestamp = race_timestamp;
                 lease.sign(&sec);
                 let reg_res = register_rendezvous_lease(&r_url, &lease).await;
                 assert!(

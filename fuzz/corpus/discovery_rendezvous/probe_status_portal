@@ -1,0 +1,4 @@
+HTTP/1.1 200 OK
+Content-Type: application/json
+
+{"master_cluster_addr":"192.0.2.7:8088","redirect_url":"http://192.0.2.7:8080","role":"WORKER_PORTAL"}

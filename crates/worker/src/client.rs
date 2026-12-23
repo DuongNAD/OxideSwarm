@@ -44,7 +44,7 @@ use rusty_grid_core::task::TaskId;
 use crate::backoff::{BackoffConfig, ExponentialBackoff};
 use crate::blob_cache::DEFAULT_BLOB_CACHE_MAX_BYTES;
 use crate::blob_client::BlobClient;
-use crate::gpu::{apply_gpu_policy, probe_real_gpu, GpuNotice, GpuRequest, NoticeLevel};
+use crate::gpu::{apply_gpu_policy_with_cuda, probe_real_gpu, GpuNotice, GpuRequest, NoticeLevel};
 use crate::heartbeat::{spawn_mobile_poller, HeartbeatTracker, MobileTelemetryHandle};
 use crate::identity::{default_worker_id_path, load_or_create_worker_id};
 use crate::isolation::IsolationLevel;
@@ -58,6 +58,9 @@ mod portal;
 mod session;
 mod tasks;
 
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub use portal::fuzzing as portal_fuzzing;
 #[allow(unused_imports)]
 pub(crate) use portal::is_loopback_master_addr;
 use portal::{portal_host_of, url_host};
@@ -1042,10 +1045,15 @@ pub struct WorkerClient {
     /// Intersection of `ProtocolCapabilities` advertised by this worker and acknowledged by the
     /// Master in the current connection's `RegisterAck` (`features & all_supported()`).
     negotiated_features: AtomicU64,
+    /// Protocol version echoed by the Master in the current connection's `RegisterAck`.
+    negotiated_protocol_version: AtomicU32,
     /// The blob requester of the current session, if its Master has a blob store.
     blob_client: Arc<std::sync::RwLock<Option<Arc<BlobClient>>>>,
     /// Current session's outbound data channel (`Some` while `run_session` is active).
     session_data_tx: Arc<std::sync::RwLock<Option<mpsc::Sender<WorkerMessage>>>>,
+    /// Current session's dedicated low-priority live-output channel (`Some` while `run_session`
+    /// is active), strictly isolated from `session_data_tx` (design 0109 D2).
+    session_live_tx: Arc<std::sync::RwLock<Option<mpsc::Sender<WorkerMessage>>>>,
     /// `session-resume=<secs>` negotiated in the current session's `RegisterAck` (`0` if disabled).
     current_session_hold_secs: Arc<AtomicU64>,
     /// `session-resume=<secs>` negotiated in the most recent connected session.
@@ -1297,6 +1305,11 @@ impl WorkerClient {
                 .ok()
                 .and_then(|s| s.trim().parse::<u64>().ok())
                 .is_some();
+        let cuda_override = rusty_grid_core::capabilities::explicit_cuda_override(
+            config.no_gpu,
+            config.no_cuda,
+            config.cuda,
+        );
         let gpu_request = GpuRequest {
             no_gpu: config.no_gpu,
             simulate_gpu: config.simulate_gpu,
@@ -1304,8 +1317,15 @@ impl WorkerClient {
             auto_detect: config.auto_detect_gpu || physical_gpu_requested_by_env(),
             gpu_name: config.gpu_name.clone(),
             allow_probe_vram_override: !vram_explicitly_overridden,
+            cuda_override,
         };
-        let gpu_notices = apply_gpu_policy(&mut capabilities, &gpu_request, probe_real_gpu);
+        let gpu_notices =
+            apply_gpu_policy_with_cuda(&mut capabilities, &gpu_request, probe_real_gpu, |found| {
+                rusty_grid_core::capabilities::detect_cuda_support_for_adapter(
+                    true,
+                    Some(&found.device_name),
+                )
+            });
         for notice in &gpu_notices {
             match notice.level {
                 NoticeLevel::Info => info!("{}", notice.message),
@@ -1409,6 +1429,7 @@ impl WorkerClient {
             ram_mb = capabilities.ram_mb,
             has_gpu = capabilities.has_gpu,
             is_simulated_gpu = capabilities.is_simulated_gpu,
+            has_cuda = capabilities.has_cuda,
             "Worker client initialized"
         );
 
@@ -1525,8 +1546,12 @@ impl WorkerClient {
             master_takes_mobile_telemetry: AtomicBool::new(false),
             master_has_blobs: AtomicBool::new(false),
             negotiated_features: AtomicU64::new(initial_features.bits()),
+            negotiated_protocol_version: AtomicU32::new(
+                rusty_grid_core::protocol::PROTOCOL_VERSION_CURRENT,
+            ),
             blob_client: Arc::new(std::sync::RwLock::new(None)),
             session_data_tx: Arc::new(std::sync::RwLock::new(None)),
+            session_live_tx: Arc::new(std::sync::RwLock::new(None)),
             current_session_hold_secs: Arc::new(AtomicU64::new(0)),
             last_negotiated_hold_secs: AtomicU64::new(0),
             last_heartbeat_interval_ms: AtomicU64::new(0),

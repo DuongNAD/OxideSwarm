@@ -40,6 +40,7 @@ use rusty_grid_core::{
     GridError, GridResult, MasterMessage, MessageTransport, WireCodec, WorkerMessage,
 };
 
+use crate::action_cache::ActionCache;
 use crate::blob_store::BlobStore;
 use crate::liveness::{RxClock, StampedStream};
 use crate::member_connections::{MemberConnectionGuard, MemberLane};
@@ -529,6 +530,7 @@ pub(crate) struct WorkerSession<
     scheduler_notify: Arc<tokio::sync::Notify>,
     waiters: WaiterMap,
     blob_store: Option<Arc<BlobStore>>,
+    action_cache: Option<Arc<ActionCache>>,
     shutdown_rx: watch::Receiver<bool>,
     #[cfg(feature = "dashboard")]
     broadcast_tx: Option<DashboardTx>,
@@ -559,6 +561,7 @@ impl<
         auth_ctx: MasterAuthContext,
         handshake_permit: Option<OwnedSemaphorePermit>,
         blob_store: Option<Arc<BlobStore>>,
+        action_cache: Option<Arc<ActionCache>>,
         #[cfg(feature = "dashboard")] broadcast_tx: Option<DashboardTx>,
     ) -> GridResult<()> {
         // 1. Cluster authentication + handshake watchdog (Slowloris defense)
@@ -733,9 +736,11 @@ impl<
                             waiters,
                             mapreduce_parallelism,
                             blob_store,
+                            action_cache,
                             auth_ctx,
                             v3_peer,
                             member_conn_id,
+                            shutdown_rx,
                             #[cfg(feature = "dashboard")]
                             broadcast_tx,
                             #[cfg(feature = "p2p")]
@@ -764,6 +769,7 @@ impl<
                 shutdown_rx,
                 abort_handle,
                 blob_store,
+                action_cache,
                 &auth_ctx,
                 v3_peer.as_ref(),
                 #[cfg(feature = "dashboard")]
@@ -814,6 +820,7 @@ impl<
         shutdown_rx: watch::Receiver<bool>,
         abort_handle: Option<AbortHandle>,
         blob_store: Option<Arc<BlobStore>>,
+        action_cache: Option<Arc<ActionCache>>,
         auth_ctx: &MasterAuthContext,
         v3_peer: Option<&rusty_grid_core::noise_auth::AuthenticatedV3Peer>,
         #[cfg(feature = "dashboard")] broadcast_tx: Option<DashboardTx>,
@@ -1460,6 +1467,7 @@ impl<
             scheduler_notify,
             waiters,
             blob_store,
+            action_cache,
             shutdown_rx,
             #[cfg(feature = "dashboard")]
             broadcast_tx,
@@ -1703,6 +1711,7 @@ impl<
                     worker_id,
                     session_id,
                     self.blob_store.as_ref(),
+                    self.action_cache.as_ref(),
                     #[cfg(feature = "dashboard")]
                     self.broadcast_tx.as_ref(),
                 )
@@ -1875,6 +1884,71 @@ impl<
                 self.scheduler_notify.notify_one();
                 true
             }
+            (
+                LaneKind::Unified | LaneKind::Data,
+                WorkerMessage::TaskOutputChunk {
+                    worker_id: claimed,
+                    task_id,
+                    stream,
+                    seq,
+                    bytes,
+                },
+            ) => {
+                // Post-decode / pre-buffer chunk bound (design 0109 D1.6 & Security): a chunk
+                // exceeding `MAX_LIVE_OUTPUT_CHUNK_BYTES` is a protocol violation that closes the
+                // offending worker session immediately.
+                if bytes.len() > rusty_grid_core::protocol::MAX_LIVE_OUTPUT_CHUNK_BYTES {
+                    warn!(
+                        worker_id = %worker_id,
+                        session_id = session_id,
+                        task_id = %task_id,
+                        chunk_bytes = bytes.len(),
+                        max_bytes = rusty_grid_core::protocol::MAX_LIVE_OUTPUT_CHUNK_BYTES,
+                        "TaskOutputChunk exceeded MAX_LIVE_OUTPUT_CHUNK_BYTES; disconnecting worker session"
+                    );
+                    handle_worker_disconnect_with_broadcast(
+                        &self.registry,
+                        &self.queue,
+                        &self.scheduler_notify,
+                        Some(&self.waiters),
+                        &worker_id,
+                        Some(session_id),
+                        "TaskOutputChunk exceeded maximum chunk size",
+                        false,
+                        #[cfg(feature = "dashboard")]
+                        self.broadcast_tx.as_ref(),
+                    )
+                    .await;
+                    return false;
+                }
+                if claimed != worker_id {
+                    warn!(
+                        expected = %worker_id,
+                        got = %claimed,
+                        task_id = %task_id,
+                        "Dropping TaskOutputChunk with mismatched worker_id"
+                    );
+                    return true;
+                }
+                if !self
+                    .queue
+                    .is_task_owned_by_session(&task_id, worker_id, session_id)
+                    .await
+                {
+                    debug!(
+                        worker_id = %worker_id,
+                        session_id = session_id,
+                        task_id = %task_id,
+                        "Dropping TaskOutputChunk for task not owned by this active worker session"
+                    );
+                    return true;
+                }
+                let _ = self
+                    .queue
+                    .output_broker()
+                    .ingest(task_id, stream, seq, bytes);
+                true
+            }
             (LaneKind::Unified, WorkerMessage::UnknownVariant { tag, ref raw_bytes }) => {
                 warn!(
                     worker_id = %worker_id,
@@ -1988,6 +2062,7 @@ mod tests {
                 MasterAuthContext::default(),
                 None,
                 blob_store,
+                None,
                 #[cfg(feature = "dashboard")]
                 None,
             )
@@ -2199,14 +2274,14 @@ mod tests {
         session_task.abort();
     }
 
-    /// Design 0083 D2/D3, design 0098: a worker that registers with protocol 10 on a two-lane
+    /// Design 0083 D2/D3, design 0123: a worker that registers with protocol 11 on a two-lane
     /// (QUIC-shaped) session gets the same peer version on both lanes: the accepted `RegisterAck`
-    /// on the control lane echoes 10, and an `AssignTask` on the data lane goes through
-    /// `for_peer(10)` (removing `Master`-scope extensions while keeping non-critical ones and the
+    /// on the control lane echoes 11, and an `AssignTask` on the data lane goes through
+    /// `for_peer(11)` (removing `Master`-scope extensions while keeping non-critical ones and the
     /// stored task whole).
     #[tokio::test]
-    async fn test_multiplexed_v10_worker_gets_v10_on_both_lanes() {
-        use rusty_grid_core::protocol::deserialize_message_as_v10;
+    async fn test_multiplexed_v11_worker_gets_v11_on_both_lanes() {
+        use rusty_grid_core::protocol::deserialize_message_as_v11;
         use rusty_grid_core::task::Extension;
 
         let registry = WorkerRegistry::new();
@@ -2235,14 +2310,14 @@ mod tests {
             .send_msg(&WorkerMessage::Register {
                 worker_id,
                 capabilities: WorkerCapabilities::new(
-                    "mux-v10-worker",
+                    "mux-v11-worker",
                     2,
                     4096,
                     false,
                     false,
                     None,
                 ),
-                protocol_version: 10,
+                protocol_version: 11,
                 features: ProtocolCapabilities::all_supported(),
             })
             .await
@@ -2252,27 +2327,27 @@ mod tests {
             .await
             .unwrap()
             .expect("RegisterAck");
-        match deserialize_message_as_v10::<MasterMessage>(&ack).unwrap().0 {
+        match deserialize_message_as_v11::<MasterMessage>(&ack).unwrap().0 {
             MasterMessage::RegisterAck {
                 accepted: true,
-                protocol_version: 10,
+                protocol_version: 11,
                 ..
             } => {}
-            other => panic!("expected a RegisterAck stamped 10, got {other:?}"),
+            other => panic!("expected a RegisterAck stamped 11, got {other:?}"),
         }
-        // Only the peer's own version (10) was echoed, not PROTOCOL_VERSION_CURRENT (11).
+        // Only the peer's own version (11) was echoed, not PROTOCOL_VERSION_CURRENT (12).
         let (raw_ack, _) =
             rusty_grid_core::protocol::deserialize_message::<MasterMessage>(&ack).unwrap();
         assert!(matches!(
             raw_ack,
             MasterMessage::RegisterAck {
-                protocol_version: 10,
+                protocol_version: 11,
                 ..
             }
         ));
         let info = registry.get_worker(worker_id).await.unwrap();
         assert!(
-            info.capabilities.tags.contains(&"proto:10".to_string()),
+            info.capabilities.tags.contains(&"proto:11".to_string()),
             "{:?}",
             info.capabilities.tags
         );
@@ -2285,7 +2360,7 @@ mod tests {
         let mut task = Task::new(
             TaskSpec::Command {
                 program: "echo".into(),
-                args: vec!["v10".into()],
+                args: vec!["v11".into()],
                 env: HashMap::new(),
                 working_dir: None,
                 stdin: None,
@@ -2314,7 +2389,7 @@ mod tests {
             .expect("AssignTask must arrive on the data lane")
             .unwrap()
             .expect("a frame");
-        match deserialize_message_as_v10::<MasterMessage>(&frame)
+        match deserialize_message_as_v11::<MasterMessage>(&frame)
             .unwrap()
             .0
         {
@@ -3360,8 +3435,8 @@ mod tests {
     async fn tier5_wire_register_strips_all_master_reserved_tags() {
         use rusty_grid_core::protocol::ProtocolCapabilities;
 
-        // 1. v10 peer: strips opt:*, speed:*, proto:*, state:*, id:*, link:*, feat:*, while
-        //    preserving ext:32770, slots:4, and user:legit.
+        // 1. Current-protocol (v11) peer: strips opt:*, speed:*, proto:*, state:*, id:*, link:*,
+        //    feat:*, while preserving ext:32770, slots:4, and user:legit.
         let (ctrl_master, ctrl_worker) = tokio::io::duplex(64 * 1024);
         let (data_master, _data_worker) = tokio::io::duplex(64 * 1024);
         let registry = WorkerRegistry::new();
@@ -3488,6 +3563,7 @@ mod tests {
                 MasterAuthContext::default(),
                 None,
                 Some(b_min),
+                None,
                 #[cfg(feature = "dashboard")]
                 None,
             )
@@ -3594,6 +3670,7 @@ mod tests {
                     WireCodec::Json,
                     None,
                     MasterAuthContext::default(),
+                    None,
                     None,
                     None,
                     #[cfg(feature = "dashboard")]

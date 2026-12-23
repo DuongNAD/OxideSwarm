@@ -35,6 +35,24 @@ By default (`--isolation off`), a task runs **unconfined** as the worker's OS us
 | **Linux** | Landlock + `seccomp` (`CLONE_NEWUSER\|CLONE_NEWNET` under `fs+net`) | Allowlists filesystem access to the task sandbox, workspace, and toolchain paths; blocks host secrets and personal files; `fs+net` removes network access. | Requires kernel Landlock and user-namespace support for `fs+net`. |
 | **Windows** | Per-task Win32 AppContainer + NTFS DACLs + private Desktop | Blocks reads/writes outside the task sandbox, workspace, and declared read-only toolchains; blocks user profile, clipboard, and other windows; `fs+net` omits network capability SIDs. Toolchain read ACLs are logged in `windows_acl_grants.txt` for reversible cleanup. | Running `cargo` / `--workspaces` inside AppContainer requires a **non-elevated** worker (an elevated worker drops `tool:cargo`). |
 
+### What a confined task cannot do, in plain words
+
+These limits are the reason a remote helper on an isolated worker cannot "look around" the machine. They are checked against `crates/worker/src/isolation/macos.rs`, `isolation/linux.rs` and `isolation/windows/`.
+
+| | Windows (AppContainer) | macOS (Seatbelt) | Linux (Landlock + seccomp) |
+| :--- | :--- | :--- | :--- |
+| Files it can read | Its own task folder, the workspace, and the read-only toolchain folders the worker granted. Not your user folders, not `%LOCALAPPDATA%` (so no app logs or settings). | Everything the system lets a normal process read, except your home folder, other task folders, the blob cache, `~/.oxideswarm` and Cargo credentials (`macos.rs`: `deny file-read*` on `USER_HOME`, `SANDBOX_BASE`, `CACHE_DIR`). | Only the task folder, the workspace, system and toolchain paths (an allowlist). |
+| Where it can write | Only its own task folder (and the workspace `tree/` and `tmp/`). The default task folder sits under `%TEMP%` on the system drive, so a big download lands on `C:`; pick another drive with `--sandbox-base-dir` if the worker accepts it. | Only its task folder and workspace (`deny file-write*` on `/`, then re-allowed). | Only its task folder and workspace. |
+| Windows management data (`Get-CimInstance`, WMI) | Fails: seen in the field on 2026-12-16..18; an AppContainer has no right to the WMI service. | Not applicable. | Not applicable. |
+| Docker | The `docker_engine` named pipe is not reachable (field report). | Refused: all outbound Unix sockets are denied (`macos.rs`, `deny network-outbound (remote unix-socket)`), which includes `docker.sock`. | Refused: `socket(AF_UNIX)` is killed by seccomp. |
+| Other windows, clipboard | Blocked by a private Desktop per task. | Clipboard and `launchd` jobs denied. | Not applicable (no desktop access). |
+
+The task's working directory is its own task folder. A command that tries to change into a folder outside it (for example a path on another drive, or your user folder) fails because of the limits above, not because of a bug.
+
+### Container builds need a worker with `--isolation off`
+
+Because Docker's socket or pipe is refused under isolation, a task that builds or runs containers needs its own worker started with `--isolation off` and a tag, for example `--tag test-runner`. Send those tasks with `oxideswarm submit --require-tag test-runner ...`. **The risk, plainly:** an `off` worker runs every task it receives as your user, unconfined. It can read `~/.oxideswarm/cluster.secret` and your personal files, and anyone with access to the grid can run commands on it. Use it only on a machine you do not mind sharing with the whole cluster, never together with open join invites, and switch it back to `--isolation fs` when the work is done. Do not add `--require-isolation fs` to such tasks.
+
 **Not blocked on any OS:** RAM and disk usage are **not capped** — a runaway task can exhaust memory or fill the disk. CPU priority is lowered (`nice 10` / `BELOW_NORMAL`), and child process trees are terminated on timeout, cancel, or worker crash (Windows Job Objects; Unix process groups + lifeline pipe).
 
 ## 5. What must never be exposed to untrusted networks

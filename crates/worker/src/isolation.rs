@@ -267,6 +267,44 @@ pub struct EnvPlan {
     pub remove: Vec<&'static str>,
 }
 
+/// Looks up `key` in a task environment map, matching ASCII case-insensitively on Windows
+/// (preferring an exact-case key when present, then deterministic lexicographical tie-breaking)
+/// and exact-case on Unix.
+pub(crate) fn env_get<'a>(env: &'a HashMap<String, String>, key: &str) -> Option<&'a str> {
+    if let Some(val) = env.get(key) {
+        return Some(val.as_str());
+    }
+    #[cfg(windows)]
+    {
+        env.iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case(key))
+            .min_by(|(a, _), (b, _)| a.cmp(b))
+            .map(|(_, v)| v.as_str())
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Returns `true` when `env` defines `key` (ASCII case-insensitively on Windows, exact on Unix).
+pub(crate) fn env_contains_key(env: &HashMap<String, String>, key: &str) -> bool {
+    env_get(env, key).is_some()
+}
+
+/// Compares two environment variable names using platform case semantics (ASCII case-insensitive
+/// on Windows, exact on Unix).
+pub(crate) fn env_key_eq(a: &str, b: &str) -> bool {
+    #[cfg(windows)]
+    {
+        a.eq_ignore_ascii_case(b)
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
 /// Plans the environment of a confined task: the real toolchain locations are pinned first
 /// (`RUSTUP_HOME`, `CARGO_HOME`, unless `task_env` sets them), then the home and temp variables
 /// move into the sandbox and the IPC endpoints of the desktop session are removed.
@@ -285,11 +323,11 @@ pub fn prepare_environment(
         }
         p.to_string_lossy().into_owned()
     };
-    if !task_env.contains_key("RUSTUP_HOME") {
+    if !env_contains_key(task_env, "RUSTUP_HOME") {
         plan.set
             .push(("RUSTUP_HOME".into(), path_text(&host.rustup_home)));
     }
-    if !task_env.contains_key("CARGO_HOME") {
+    if !env_contains_key(task_env, "CARGO_HOME") {
         plan.set
             .push(("CARGO_HOME".into(), path_text(&host.cargo_home)));
     }
@@ -297,10 +335,7 @@ pub fn prepare_environment(
         plan.set.push((name.into(), path_text(sandbox)));
     }
     #[cfg(windows)]
-    if !task_env
-        .keys()
-        .any(|k| k.eq_ignore_ascii_case("PSModulePath"))
-    {
+    if !env_contains_key(task_env, "PSModulePath") {
         let sys_root = std::env::var_os("SystemRoot")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
@@ -1178,6 +1213,29 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn test_prepare_environment_preserves_mixed_case_toolchain_vars_on_windows() {
+        let mut env = HashMap::new();
+        env.insert("cargo_home".to_string(), r"C:\custom\.cargo".to_string());
+        env.insert("Rustup_Home".to_string(), r"C:\custom\.rustup".to_string());
+        let plan = prepare_environment(&host(), &env, Path::new(r"C:\sb\task1"));
+        assert!(
+            plan.set
+                .iter()
+                .all(|(k, _)| !k.eq_ignore_ascii_case("CARGO_HOME")),
+            "BUG-69: mixed-case cargo_home must not be overwritten by prepare_environment: {:?}",
+            plan.set
+        );
+        assert!(
+            plan.set
+                .iter()
+                .all(|(k, _)| !k.eq_ignore_ascii_case("RUSTUP_HOME")),
+            "BUG-69: mixed-case Rustup_Home must not be overwritten by prepare_environment: {:?}",
+            plan.set
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn test_resolve_program_searches_path_like_execvp() {
@@ -1251,6 +1309,9 @@ mod tests {
         // the pasteboard deny comes after the allow (last match wins).
         let deny_all = at("(deny mach-lookup)\n");
         let allow_mtl = at("(global-name \"com.apple.MTLCompilerService\")");
+        let allow_trust = at("(global-name \"com.apple.trustd.agent\")");
+        assert!(deny_all < allow_trust);
+        assert!(!fs.contains("com.apple.SecurityServer"));
         let pasteboard = at("(deny mach-lookup (global-name-prefix \"com.apple.pasteboard\"))");
         assert!(deny_all < allow_mtl && allow_mtl < pasteboard);
         assert!(fs.contains("(deny job-creation)\n"));

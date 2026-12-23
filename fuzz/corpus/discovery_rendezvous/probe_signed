@@ -1,0 +1,4 @@
+HTTP/1.1 200 OK
+Content-Type: application/json
+
+{"service":"oxideswarm-master","version":1,"cluster_addr":"192.0.2.10:8088","web_ui_url":"http://192.0.2.10:8080","hostname":"seed","worker_count":1,"timestamp":1700000000,"mac":"f06945cf0481517412050860743f68418fb78ca7e25fa3f8c284d02e86adf240"}

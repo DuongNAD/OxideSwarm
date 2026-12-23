@@ -1,6 +1,6 @@
 # OxideSwarm USB uninstaller for Windows (kit format v0 / v1, design 0053 / 0055 / 0110).
-# Stops the worker this kit installed, revokes any oxideswarm.toolchain ACL grants recorded in its
-# manifest (<install folder>\home\windows_acl_grants.txt, including private tools\), removes its
+# Stops what runs from this install's bin folder, revokes any
+# oxideswarm.toolchain ACL grants recorded in its manifest (<install folder>\home\windows_acl_grants.txt, including private tools\), removes its
 # HKCU Run entry, its folder (binaries, private tools\, cargo-home\, credentials, logs, task
 # folders and file cache), and %TEMP%\oxideswarm-usb (the task folders of an install with
 # -Isolation fs in %LOCALAPPDATA%, and of installs before 2026-11-18).
@@ -145,6 +145,24 @@ if (-not $Yes) {
         if ($keepAns -match '^(y|yes)$') { $KeepKey = $true }
     }
 }
+# Stop what runs from this install's bin folder, by exact path (never by process name). This comes
+# first: a binary still in use would make the removal fail halfway.
+$ownExes = @($Exe, (Join-Path $InstallRoot 'bin\rusty-grid.exe'))
+Get-CimInstance Win32_Process | Where-Object { $ownExes -contains $_.ExecutablePath } | ForEach-Object {
+    Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+}
+for ($i = 0; $i -lt 20; $i++) {
+    $stillAlive = @(Get-CimInstance Win32_Process | Where-Object { $ownExes -contains $_.ExecutablePath })
+    if ($stillAlive.Count -eq 0) { break }
+    Start-Sleep -Milliseconds 250
+}
+if ($stillAlive.Count -gt 0) {
+    $alivePids = ($stillAlive | ForEach-Object { $_.ProcessId }) -join ', '
+    Write-Host "ERROR: OxideSwarm still runs from $InstallRoot\bin (PID $alivePids); end it in Task Manager, then run the uninstaller again. Nothing was removed." -ForegroundColor Red
+    exit 1
+}
+Start-Sleep -Seconds 1
+
 # The start at logon belongs to this install only if it runs this install's launcher.
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $runValueName = if ($env:OXIDESWARM_USB_RUN_VALUE) { $env:OXIDESWARM_USB_RUN_VALUE } else { 'OxideSwarmUsbWorker' }
@@ -153,19 +171,6 @@ try { $run = (Get-ItemProperty -Path $runKey -Name $runValueName -ErrorAction St
 if ($run -and $run.IndexOf($InstallRoot + '\', [StringComparison]::OrdinalIgnoreCase) -ge 0) {
     Remove-ItemProperty -Path $runKey -Name $runValueName
 }
-# Stop the worker by the exact path of this install's binary (never by process name).
-$pidsToWait = @()
-Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -eq $Exe } | ForEach-Object {
-    $pidsToWait += $_.ProcessId
-    Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
-}
-for ($i = 0; $i -lt 20; $i++) {
-    $stillAlive = @($pidsToWait | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue })
-    if ($stillAlive.Count -eq 0) { break }
-    Start-Sleep -Milliseconds 250
-}
-Start-Sleep -Seconds 1
-
 # Revoke any oxideswarm.toolchain ACL grants recorded in this kit's manifest before deleting $InstallRoot.
 $Manifest = Join-Path $InstallRoot 'home\windows_acl_grants.txt'
 $RevokeScript = $null

@@ -628,12 +628,18 @@ async fn api_metrics(State(state): State<WebUiState>) -> impl IntoResponse {
         .as_ref()
         .and_then(|h| h.blob_store())
         .map(|b| b.stats());
+    let cache_stats = state
+        .master_handle
+        .as_ref()
+        .and_then(|h| h.action_cache())
+        .map(|c| c.stats());
 
     let body = crate::metrics::render_prometheus_metrics(
         &queue_stats,
         &queue_metrics,
         &workers,
         blob_stats.as_ref(),
+        cache_stats.as_ref(),
         &store_metrics,
     );
     (
@@ -1552,17 +1558,13 @@ pub async fn api_rendezvous_register(
         ));
     }
     if !lease.web_ui_url.is_empty()
-        && (!(lease.web_ui_url.starts_with("http://") || lease.web_ui_url.starts_with("https://"))
-            || lease
-                .web_ui_url
-                .chars()
-                .any(|c| c.is_control() || c.is_whitespace()))
+        && rusty_grid_core::discovery::sanitize_http_origin(&lease.web_ui_url).is_none()
     {
         return Err((
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
                 "error": "Invalid web_ui_url",
-                "message": "Lease web_ui_url must be a valid http(s) URL without whitespace or control characters"
+                "message": "Lease web_ui_url must be a valid http(s) origin"
             })),
         ));
     }
@@ -1604,7 +1606,35 @@ pub async fn api_rendezvous_register(
         }
     }
 
+    let now = crate::now_utc_secs();
     let mut guard = state.rendezvous_registry.write().await;
+    if let Some(ref existing) = *guard {
+        if !crate::rendezvous::is_lease_expired(existing, now)
+            && lease.timestamp < existing.timestamp
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": "Stale lease",
+                    "message": "Rendezvous lease timestamp is older than the active lease"
+                })),
+            ));
+        }
+        // `api_rendezvous_master` gives anyone a validly signed copy without the ticket. Posted
+        // back, that copy must not erase the ticket of the lease it was made from.
+        if lease.timestamp == existing.timestamp
+            && lease.p2p_ticket.is_none()
+            && existing.p2p_ticket.is_some()
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": "Stale lease",
+                    "message": "Rendezvous lease is a copy of the active lease without its P2P ticket"
+                })),
+            ));
+        }
+    }
     *guard = Some(lease);
     Ok(StatusCode::OK)
 }
@@ -2409,6 +2439,165 @@ mod tests {
         )
         .await;
         assert!(valid.is_ok(), "valid 32-char hex nonce must succeed");
+    }
+
+    #[tokio::test]
+    async fn bug166_api_rendezvous_register_enforces_origin_and_blocks_stale_replay() {
+        let sec = rusty_grid_core::ClusterSecret::from_bytes(&[0x99; 32]).unwrap();
+        let mut state = test_state();
+        state.cluster_secret = Some(sec.clone());
+        let now = crate::now_utc_secs();
+
+        // 1. Malformed / credentialed / path-bearing web_ui_url must be rejected (400).
+        for bad_url in [
+            "http://user:pass@10.0.0.1:8080",
+            "http://10.0.0.1:8080/path?x=1",
+            "https://evil.example#frag",
+            "http://",
+        ] {
+            let mut lease = rusty_grid_core::discovery::RendezvousLease::new(
+                "10.0.0.1:8088",
+                bad_url,
+                "master",
+                None,
+                1,
+                300,
+            );
+            lease.timestamp = now;
+            lease.sign(&sec);
+            let res = api_rendezvous_register(
+                State(state.clone()),
+                axum::http::HeaderMap::new(),
+                "/api/rendezvous/register".parse().unwrap(),
+                None,
+                Json(lease),
+            )
+            .await;
+            let (status, _) = res.expect_err("non-origin web_ui_url must be rejected");
+            assert_eq!(status, StatusCode::BAD_REQUEST, "bad web_ui_url={bad_url}");
+        }
+
+        // 2. Valid origin lease registers cleanly.
+        let mut newer = rusty_grid_core::discovery::RendezvousLease::new(
+            "10.0.0.20:8088",
+            "http://10.0.0.20:8080",
+            "new-master",
+            Some("ticket-new".to_string()),
+            2,
+            300,
+        );
+        newer.timestamp = now;
+        newer.sign(&sec);
+        assert_eq!(
+            api_rendezvous_register(
+                State(state.clone()),
+                axum::http::HeaderMap::new(),
+                "/api/rendezvous/register".parse().unwrap(),
+                None,
+                Json(newer),
+            )
+            .await
+            .unwrap(),
+            StatusCode::OK
+        );
+
+        // 3. Replaying an older still-unexpired signed lease must return 409 Conflict and
+        // preserve the newer lease in rendezvous_registry.
+        let mut older = rusty_grid_core::discovery::RendezvousLease::new(
+            "10.0.0.10:8088",
+            "http://10.0.0.10:8080",
+            "old-master",
+            Some("ticket-old".to_string()),
+            1,
+            300,
+        );
+        older.timestamp = now.saturating_sub(60);
+        older.sign(&sec);
+        let (status, _) = api_rendezvous_register(
+            State(state.clone()),
+            axum::http::HeaderMap::new(),
+            "/api/rendezvous/register".parse().unwrap(),
+            None,
+            Json(older),
+        )
+        .await
+        .expect_err("stale lease replay must be refused with 409 Conflict");
+        assert_eq!(status, StatusCode::CONFLICT);
+        {
+            let stored = state.rendezvous_registry.read().await;
+            assert_eq!(
+                stored.as_ref().unwrap().cluster_addr,
+                "10.0.0.20:8088",
+                "active newer lease must remain intact after rejected replay"
+            );
+        }
+
+        // 4. Same-second renewal succeeds and updates the lease.
+        let mut renewed = rusty_grid_core::discovery::RendezvousLease::new(
+            "10.0.0.30:8088",
+            "https://10.0.0.30:8443",
+            "renewed-master",
+            Some("ticket-renewed".to_string()),
+            3,
+            300,
+        );
+        renewed.timestamp = now;
+        renewed.sign(&sec);
+        assert_eq!(
+            api_rendezvous_register(
+                State(state.clone()),
+                axum::http::HeaderMap::new(),
+                "/api/rendezvous/register".parse().unwrap(),
+                None,
+                Json(renewed),
+            )
+            .await
+            .unwrap(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            state
+                .rendezvous_registry
+                .read()
+                .await
+                .as_ref()
+                .unwrap()
+                .cluster_addr,
+            "10.0.0.30:8088"
+        );
+
+        // 5. The public copy of that lease has no ticket; posting it back keeps the stored one.
+        let public = api_rendezvous_master(
+            State(state.clone()),
+            axum::http::HeaderMap::new(),
+            "/api/rendezvous/master".parse().unwrap(),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert!(public.p2p_ticket.is_none());
+        assert!(public.verify(&sec, crate::rendezvous::LEASE_CLOCK_SKEW_SECS));
+        let (status, _) = api_rendezvous_register(
+            State(state.clone()),
+            axum::http::HeaderMap::new(),
+            "/api/rendezvous/register".parse().unwrap(),
+            None,
+            Json(public),
+        )
+        .await
+        .expect_err("the public copy must not replace the active lease");
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(
+            state
+                .rendezvous_registry
+                .read()
+                .await
+                .as_ref()
+                .unwrap()
+                .p2p_ticket
+                .as_deref(),
+            Some("ticket-renewed")
+        );
     }
 }
 

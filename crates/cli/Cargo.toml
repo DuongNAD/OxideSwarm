@@ -260,3 +260,7 @@ path = "../../tests/net9b_contributor_limits.rs"
 [[test]]
 name = "update_e2e"
 path = "../../tests/update_e2e.rs"
+
+[[test]]
+name = "ax3_live_output_e2e"
+path = "../../tests/ax3_live_output_e2e.rs"

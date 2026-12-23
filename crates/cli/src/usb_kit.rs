@@ -1024,6 +1024,129 @@ fn format_https_target(url: &Url) -> GridResult<(String, u16, String, ServerName
     Ok((bare_host, port, host_header, server_name))
 }
 
+/// Reads one HTTP/1.1 response from the release host: `Ok(Ok(body))` for a `200` of at most
+/// `max_bytes`, `Ok(Err(location))` for a redirect, which the caller validates.
+async fn read_https_response<S: AsyncReadExt + Unpin>(
+    mut tls: S,
+    current: &Url,
+    max_bytes: usize,
+) -> GridResult<Result<Vec<u8>, String>> {
+    // Read headers up to 64 KiB.
+    let mut head_buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let header_end;
+    loop {
+        if let Some(pos) = head_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = pos;
+            break;
+        }
+        if head_buf.len() >= 64 * 1024 {
+            return Err(GridError::Framing("HTTP response headers too large".into()));
+        }
+        let n = tls.read(&mut chunk).await?;
+        if n == 0 {
+            return Err(GridError::Framing(
+                "connection closed before HTTP headers completed".into(),
+            ));
+        }
+        head_buf.extend_from_slice(&chunk[..n]);
+    }
+
+    let leftover = head_buf.split_off(header_end + 4);
+    let head_str = std::str::from_utf8(&head_buf[..header_end])
+        .map_err(|_| GridError::Framing("HTTP headers are not UTF-8".into()))?;
+    let mut lines = head_str.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    let status_code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| {
+            GridError::Framing(format!("malformed HTTP status line: '{status_line}'"))
+        })?;
+
+    let mut headers: HashMap<String, String> = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers
+                .entry(k.trim().to_ascii_lowercase())
+                .and_modify(|existing| {
+                    existing.push_str(", ");
+                    existing.push_str(v.trim());
+                })
+                .or_insert_with(|| v.trim().to_string());
+        }
+    }
+
+    if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
+        let location = headers.get("location").ok_or_else(|| {
+            GridError::Framing(format!(
+                "HTTP {status_code} redirect without Location header"
+            ))
+        })?;
+        return Ok(Err(location.clone()));
+    }
+    if status_code != 200 {
+        return Err(GridError::ConnectionFailed(format!(
+            "HTTPS GET {current} returned HTTP {status_code}"
+        )));
+    }
+
+    let is_chunked = headers
+        .get("transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+    let content_length = headers
+        .get("content-length")
+        .map(|v| {
+            v.parse::<usize>()
+                .map_err(|_| GridError::Framing(format!("invalid Content-Length '{v}'")))
+        })
+        .transpose()?;
+
+    if let Some(len) = content_length {
+        if len > max_bytes {
+            return Err(GridError::Config(format!(
+                "download size {len} bytes exceeds limit ({max_bytes} bytes)"
+            )));
+        }
+    }
+
+    let body = if is_chunked {
+        read_chunked_body(tls, leftover, max_bytes).await?
+    } else {
+        let mut body = Vec::with_capacity(content_length.unwrap_or(leftover.len()).min(64 * 1024));
+        if leftover.len() > max_bytes {
+            return Err(GridError::Config(format!(
+                "download exceeds limit ({max_bytes} bytes)"
+            )));
+        }
+        body.extend_from_slice(&leftover);
+        loop {
+            let n = tls.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            if body.len() + n > max_bytes {
+                return Err(GridError::Config(format!(
+                    "download exceeds limit ({max_bytes} bytes)"
+                )));
+            }
+            body.extend_from_slice(&chunk[..n]);
+        }
+        if let Some(expected) = content_length {
+            if body.len() != expected {
+                return Err(GridError::Framing(format!(
+                    "truncated download from {current}: got {} bytes, expected {expected}",
+                    body.len()
+                )));
+            }
+        }
+        body
+    };
+
+    Ok(Ok(body))
+}
+
 async fn https_get_bytes(
     url_str: &str,
     max_bytes: usize,
@@ -1060,125 +1183,7 @@ async fn https_get_bytes(
             tls.write_all(req.as_bytes()).await?;
             tls.flush().await?;
 
-            // Read headers up to 64 KiB.
-            let mut head_buf = Vec::with_capacity(4096);
-            let mut chunk = [0u8; 4096];
-            let header_end;
-            loop {
-                if let Some(pos) = head_buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                    header_end = pos;
-                    break;
-                }
-                if head_buf.len() >= 64 * 1024 {
-                    return Err(GridError::Framing("HTTP response headers too large".into()));
-                }
-                let n = tls.read(&mut chunk).await?;
-                if n == 0 {
-                    return Err(GridError::Framing(
-                        "connection closed before HTTP headers completed".into(),
-                    ));
-                }
-                head_buf.extend_from_slice(&chunk[..n]);
-            }
-
-            let leftover = head_buf.split_off(header_end + 4);
-            let head_str = std::str::from_utf8(&head_buf[..header_end])
-                .map_err(|_| GridError::Framing("HTTP headers are not UTF-8".into()))?;
-            let mut lines = head_str.split("\r\n");
-            let status_line = lines.next().unwrap_or("");
-            let status_code: u16 = status_line
-                .split_whitespace()
-                .nth(1)
-                .and_then(|s| s.parse().ok())
-                .ok_or_else(|| {
-                    GridError::Framing(format!("malformed HTTP status line: '{status_line}'"))
-                })?;
-
-            let mut headers: HashMap<String, String> = HashMap::new();
-            for line in lines {
-                if let Some((k, v)) = line.split_once(':') {
-                    headers
-                        .entry(k.trim().to_ascii_lowercase())
-                        .and_modify(|existing| {
-                            existing.push_str(", ");
-                            existing.push_str(v.trim());
-                        })
-                        .or_insert_with(|| v.trim().to_string());
-                }
-            }
-
-            if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
-                let location = headers.get("location").ok_or_else(|| {
-                    GridError::Framing(format!(
-                        "HTTP {status_code} redirect without Location header"
-                    ))
-                })?;
-                return Ok::<Result<Vec<u8>, String>, GridError>(Err(location.clone()));
-            }
-            if status_code != 200 {
-                return Err(GridError::ConnectionFailed(format!(
-                    "HTTPS GET {current} returned HTTP {status_code}"
-                )));
-            }
-
-            let is_chunked = headers
-                .get("transfer-encoding")
-                .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
-            let content_length = headers
-                .get("content-length")
-                .map(|v| {
-                    v.parse::<usize>().map_err(|_| {
-                        GridError::Framing(format!("invalid Content-Length '{v}'"))
-                    })
-                })
-                .transpose()?;
-
-            if let Some(len) = content_length {
-                if len > max_bytes {
-                    return Err(GridError::Config(format!(
-                        "download size {len} bytes exceeds limit ({max_bytes} bytes)"
-                    )));
-                }
-            }
-
-            let body = if is_chunked {
-                read_chunked_body(tls, leftover, max_bytes).await?
-            } else {
-                let mut body = Vec::with_capacity(
-                    content_length
-                        .unwrap_or(leftover.len())
-                        .min(64 * 1024),
-                );
-                if leftover.len() > max_bytes {
-                    return Err(GridError::Config(format!(
-                        "download exceeds limit ({max_bytes} bytes)"
-                    )));
-                }
-                body.extend_from_slice(&leftover);
-                loop {
-                    let n = tls.read(&mut chunk).await?;
-                    if n == 0 {
-                        break;
-                    }
-                    if body.len() + n > max_bytes {
-                        return Err(GridError::Config(format!(
-                            "download exceeds limit ({max_bytes} bytes)"
-                        )));
-                    }
-                    body.extend_from_slice(&chunk[..n]);
-                }
-                if let Some(expected) = content_length {
-                    if body.len() != expected {
-                        return Err(GridError::Framing(format!(
-                            "truncated download from {current}: got {} bytes, expected {expected}",
-                            body.len()
-                        )));
-                    }
-                }
-                body
-            };
-
-            Ok::<Result<Vec<u8>, String>, GridError>(Ok(body))
+            read_https_response(tls, &current, max_bytes).await
         })
         .await
         .map_err(|_| GridError::Timeout {
@@ -1200,6 +1205,23 @@ async fn https_get_bytes(
     Err(GridError::ConnectionFailed(format!(
         "exceeded {MAX_HTTPS_REDIRECTS} HTTPS redirects fetching {url_str}"
     )))
+}
+
+/// Fuzzing hooks for `fuzz/fuzz_targets/update_manifest_and_sums.rs` (design 0058 LV-1).
+/// Not part of the public CLI API.
+#[doc(hidden)]
+pub mod fuzzing {
+    use super::*;
+
+    /// Runs the HTTPS response reader of `usb create` over `stream`, as if the TLS connection
+    /// for `url` had produced these bytes.
+    pub async fn read_response<S: AsyncReadExt + Unpin>(
+        stream: S,
+        url: &Url,
+        max_bytes: usize,
+    ) -> GridResult<Result<Vec<u8>, String>> {
+        read_https_response(stream, url, max_bytes).await
+    }
 }
 
 async fn read_chunked_body<R: AsyncReadExt + Unpin>(

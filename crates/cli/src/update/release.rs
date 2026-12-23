@@ -436,6 +436,32 @@ pub async fn download_to_file_and_hash(
     Ok(out)
 }
 
+/// Fuzzing hooks for `fuzz/fuzz_targets/update_manifest_and_sums.rs` (design 0058 LV-1).
+/// Not part of the public CLI API.
+#[doc(hidden)]
+pub mod fuzzing {
+    use super::*;
+
+    /// Runs one hop of the updater's HTTP reader over `stream`: `Ok(Ok(body))` for a `200`,
+    /// `Ok(Err(location))` for a redirect.
+    pub async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
+        stream: S,
+        url: &Url,
+        max_bytes: usize,
+    ) -> Result<Result<Vec<u8>, String>, UpdateError> {
+        let mut body = Vec::new();
+        let outcome = exchange_http(stream, "", url, max_bytes, false, &mut |chunk| {
+            body.extend_from_slice(chunk);
+            Ok(())
+        })
+        .await?;
+        Ok(match outcome {
+            HopOutcome::Complete => Ok(body),
+            HopOutcome::Redirect(location) => Err(location),
+        })
+    }
+}
+
 enum HopOutcome {
     Complete,
     Redirect(String),

@@ -134,14 +134,31 @@ impl CommandExecutor {
                 }
             }
             "sha256_verify" => {
-                let data = args
-                    .get("data")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default();
-                let expected = args
-                    .get("expected")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default();
+                let fail = |msg: String| CommandExecutionResult {
+                    exit_code: 1,
+                    stdout: String::new(),
+                    stderr: msg,
+                    duration_ms: start.elapsed().as_millis() as u64,
+                    status: "failed".to_string(),
+                };
+                let Some(obj) = args.as_object() else {
+                    return fail("sha256_verify arguments must be a JSON object".to_string());
+                };
+                let Some(data) = obj.get("data").and_then(|v| v.as_str()) else {
+                    return fail("sha256_verify requires string 'data'".to_string());
+                };
+                let Some(expected_raw) = obj.get("expected").and_then(|v| v.as_str()) else {
+                    return fail(
+                        "sha256_verify requires 64-char hex string 'expected'".to_string(),
+                    );
+                };
+                let expected = expected_raw.trim();
+                if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return fail(
+                        "sha256_verify 'expected' must be a 64-character hex SHA-256 digest"
+                            .to_string(),
+                    );
+                }
                 let actual = crate::protocol::compute_sha256(data.as_bytes());
                 let matches = actual.eq_ignore_ascii_case(expected);
                 let duration_ms = start.elapsed().as_millis() as u64;
@@ -202,21 +219,17 @@ impl CommandExecutor {
 
         // Determine executable and argument list
         let mut cmd = if command == "shell_exec" {
-            let cmd_str = if let Some(s) = args.get("cmd").and_then(|v| v.as_str()) {
-                s.to_string()
-            } else if let Some(s) = args.as_str() {
-                s.to_string()
-            } else if let Some(arr) = args.as_array() {
-                arr.iter()
-                    .map(|x| {
-                        x.as_str()
-                            .map(|s| s.to_string())
-                            .unwrap_or_else(|| x.to_string())
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            } else {
-                args.to_string()
+            let cmd_str = match parse_shell_command_str(args) {
+                Ok(s) => s,
+                Err(msg) => {
+                    return CommandExecutionResult {
+                        exit_code: 1,
+                        stdout: String::new(),
+                        stderr: msg,
+                        duration_ms: start.elapsed().as_millis() as u64,
+                        status: "failed".to_string(),
+                    };
+                }
             };
 
             Self::create_shell_command(&cmd_str)
@@ -246,6 +259,16 @@ impl CommandExecutor {
                     status: "failed".to_string(),
                 };
             };
+            if cwd.trim().is_empty() || cwd.contains('\0') {
+                return CommandExecutionResult {
+                    exit_code: 1,
+                    stdout: String::new(),
+                    stderr: "Working directory ('cwd') must be a non-empty path without NUL bytes"
+                        .to_string(),
+                    duration_ms: start.elapsed().as_millis() as u64,
+                    status: "failed".to_string(),
+                };
+            }
             if !Path::new(cwd).is_dir() {
                 let duration_ms = start.elapsed().as_millis() as u64;
                 return CommandExecutionResult {
@@ -268,13 +291,46 @@ impl CommandExecutor {
             cmd.env_remove(name);
         }
 
-        if let Some(env_map) = args.get("env").and_then(|v| v.as_object()) {
+        if let Some(env_val) = args.get("env").filter(|v| !v.is_null()) {
+            let Some(env_map) = env_val.as_object() else {
+                return CommandExecutionResult {
+                    exit_code: 1,
+                    stdout: String::new(),
+                    stderr: "Command 'env' must be a JSON object".to_string(),
+                    duration_ms: start.elapsed().as_millis() as u64,
+                    status: "failed".to_string(),
+                };
+            };
             for (k, v) in env_map {
-                if let Some(s) = v.as_str() {
-                    cmd.env(k, s);
-                } else {
-                    cmd.env(k, v.to_string());
+                if k.is_empty() || k.contains('=') || k.contains('\0') {
+                    return CommandExecutionResult {
+                        exit_code: 1,
+                        stdout: String::new(),
+                        stderr: format!(
+                            "Invalid 'env' variable name '{}': must be non-empty without '=' or NUL bytes",
+                            k
+                        ),
+                        duration_ms: start.elapsed().as_millis() as u64,
+                        status: "failed".to_string(),
+                    };
                 }
+                let val = v
+                    .as_str()
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| v.to_string());
+                if val.contains('\0') {
+                    return CommandExecutionResult {
+                        exit_code: 1,
+                        stdout: String::new(),
+                        stderr: format!(
+                            "Invalid 'env' value for '{}': must not contain NUL bytes",
+                            k
+                        ),
+                        duration_ms: start.elapsed().as_millis() as u64,
+                        status: "failed".to_string(),
+                    };
+                }
+                cmd.env(k, val);
             }
         }
 
@@ -446,16 +502,7 @@ impl CommandExecutor {
             let _ = process_group_id;
         }
 
-        if !escaped.is_empty() {
-            if let Ok(mut sys) = System::new() {
-                sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
-                for pid in escaped {
-                    if let Some(proc) = sys.process(pid) {
-                        let _ = proc.kill();
-                    }
-                }
-            }
-        }
+        kill_survivors(&escaped);
 
         // Leader last (tokio ignores this if it is already gone), then reap it.
         let _ = child.start_kill();
@@ -464,19 +511,19 @@ impl CommandExecutor {
 
     /// Every transitive child of `root`, from a fresh process snapshot. Only call this while
     /// `root` is a live (unreaped) child of ours, so the PID cannot belong to someone else.
-    fn collect_descendants(root: u32) -> Vec<sysinfo::Pid> {
+    fn collect_descendants(root: u32) -> Vec<Descendant> {
         let Ok(mut sys) = System::new() else {
             return Vec::new();
         };
         sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
 
-        let mut found = Vec::new();
+        let mut found: Vec<Descendant> = Vec::new();
         let mut queue = vec![sysinfo::Pid::from(root as usize)];
 
         while let Some(parent) = queue.pop() {
             for (&p, proc) in sys.processes() {
-                if proc.parent() == Some(parent) && !found.contains(&p) {
-                    found.push(p);
+                if proc.parent() == Some(parent) && !found.iter().any(|&(q, _)| q == p) {
+                    found.push((p, proc.start_time()));
                     queue.push(p);
                 }
             }
@@ -488,8 +535,12 @@ impl CommandExecutor {
     fn create_shell_command(cmd_str: &str) -> Command {
         #[cfg(target_os = "windows")]
         {
+            // `cmd.exe` does not parse the MSVCRT escaping that `Command::arg` applies (it turns
+            // every `"` into `\"`), so the line is passed verbatim: `/S` strips only the outer
+            // quotes added here, and `/D` skips the AutoRun registry commands.
             let mut c = Command::new("cmd.exe");
-            c.args(["/C", cmd_str]);
+            c.args(["/D", "/S", "/C"]);
+            c.raw_arg(format!("\"{cmd_str}\""));
             c
         }
 
@@ -509,6 +560,72 @@ impl CommandExecutor {
             c
         }
     }
+}
+
+/// A descendant seen before the kill: its PID and its start time, which together name it.
+type Descendant = (sysinfo::Pid, u64);
+
+/// Kills the descendants that are still running. A PID whose start time changed since the
+/// snapshot was reused by the OS for another process, which is left alone.
+fn kill_survivors(snapshot: &[Descendant]) {
+    if snapshot.is_empty() {
+        return;
+    }
+    let Ok(mut sys) = System::new() else {
+        tracing::warn!("cannot read the process list; descendants of the command may survive");
+        return;
+    };
+    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+    for &(pid, start_time) in snapshot {
+        if let Some(proc) = sys.process(pid) {
+            if proc.start_time() == start_time {
+                let _ = proc.kill();
+            }
+        }
+    }
+}
+
+/// Extracts and validates the shell command string from `shell_exec` `args`.
+fn parse_shell_command_str(args: &Value) -> Result<String, String> {
+    let cmd_str = match args {
+        Value::Object(obj) => {
+            let s = obj
+                .get("cmd")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "shell_exec requires a non-empty string 'cmd'".to_string())?;
+            s.to_string()
+        }
+        Value::String(s) => s.clone(),
+        Value::Array(arr) => {
+            if arr.is_empty() {
+                return Err("shell_exec command array must not be empty".to_string());
+            }
+            let mut parts = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item.as_str().ok_or_else(|| {
+                    "shell_exec command array elements must be strings".to_string()
+                })?;
+                if s.contains('\0') {
+                    return Err("shell_exec command must not contain NUL bytes".to_string());
+                }
+                parts.push(s);
+            }
+            parts.join(" ")
+        }
+        _ => {
+            return Err(
+                "shell_exec command must be a string, string array, or object with string 'cmd'"
+                    .to_string(),
+            );
+        }
+    };
+    if cmd_str.trim().is_empty() {
+        return Err("shell_exec 'cmd' must not be empty".to_string());
+    }
+    if cmd_str.contains('\0') {
+        return Err("shell_exec 'cmd' must not contain NUL bytes".to_string());
+    }
+    Ok(cmd_str)
 }
 
 /// Reads `reader` to EOF but keeps at most `cap` bytes. Returns what was kept and whether more
@@ -914,5 +1031,207 @@ mod tests {
         .await;
         assert_eq!(max_to.status, "success", "{:?}", max_to);
         assert!(max_to.stdout.contains("ok_max_timeout"));
+    }
+
+    #[tokio::test]
+    async fn bug168_shell_exec_rejects_missing_non_string_empty_and_nul_cmd() {
+        let bad_cases = [
+            serde_json::json!({ "cwd": "." }),
+            serde_json::json!({ "cmd": 123 }),
+            serde_json::json!({ "cmd": "   " }),
+            serde_json::json!({ "cmd": "echo hi\0bad" }),
+            serde_json::json!(123),
+            serde_json::json!(null),
+            serde_json::json!(true),
+            serde_json::json!([]),
+            serde_json::json!(["echo", 42]),
+            serde_json::json!(""),
+            serde_json::json!("echo\0hi"),
+        ];
+
+        for bad in bad_cases {
+            let res = CommandExecutor::execute("shell_exec", &bad, Some(2000)).await;
+            assert_eq!(res.status, "failed", "bad args={bad} got {res:?}");
+            assert_eq!(res.exit_code, 1, "bad args={bad} got {res:?}");
+            assert!(
+                res.stdout.is_empty(),
+                "must not spawn shell for {bad}: stdout={:?}",
+                res.stdout
+            );
+            assert!(
+                res.stderr.contains("cmd") || res.stderr.contains("command"),
+                "expected clear command validation error for {bad}, got: {}",
+                res.stderr
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bug168_shell_exec_rejects_malformed_env_and_invalid_env_or_cwd() {
+        let bad_env_cases = [
+            serde_json::json!({ "cmd": "echo should_not_run", "env": "FOO=BAR" }),
+            serde_json::json!({ "cmd": "echo should_not_run", "env": ["FOO=BAR"] }),
+            serde_json::json!({ "cmd": "echo should_not_run", "env": { "": "v" } }),
+            serde_json::json!({ "cmd": "echo should_not_run", "env": { "A=B": "v" } }),
+            serde_json::json!({ "cmd": "echo should_not_run", "env": { "K\0": "v" } }),
+            serde_json::json!({ "cmd": "echo should_not_run", "env": { "K": "v\0bad" } }),
+        ];
+
+        for bad in bad_env_cases {
+            let res = CommandExecutor::execute("shell_exec", &bad, Some(2000)).await;
+            assert_eq!(res.status, "failed", "bad env={bad} got {res:?}");
+            assert_eq!(res.exit_code, 1);
+            assert!(
+                res.stdout.is_empty(),
+                "must not execute command with invalid env {bad}: stdout={:?}",
+                res.stdout
+            );
+            assert!(
+                res.stderr.contains("env"),
+                "expected env validation error for {bad}, got: {}",
+                res.stderr
+            );
+        }
+
+        for bad_cwd in ["", "   ", "dir\0bad"] {
+            let res = CommandExecutor::execute(
+                "shell_exec",
+                &serde_json::json!({ "cmd": "echo should_not_run", "cwd": bad_cwd }),
+                Some(2000),
+            )
+            .await;
+            assert_eq!(res.status, "failed", "bad_cwd={bad_cwd:?}");
+            assert!(res.stdout.is_empty());
+            assert!(
+                res.stderr.contains("cwd") || res.stderr.contains("Working directory"),
+                "unexpected stderr for {bad_cwd:?}: {}",
+                res.stderr
+            );
+        }
+
+        let ok = CommandExecutor::execute(
+            "shell_exec",
+            &serde_json::json!({ "cmd": "echo ok_env", "env": { "OX_BUG168": "yes" } }),
+            Some(3000),
+        )
+        .await;
+        assert_eq!(ok.status, "success", "{ok:?}");
+        assert!(ok.stdout.contains("ok_env"));
+    }
+
+    #[tokio::test]
+    async fn bug168_sha256_verify_requires_string_data_and_valid_64_hex_expected() {
+        let empty_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+        // Non-string `data` must NEVER silently default to "" and return VERIFIED_MATCH.
+        let bad_data = CommandExecutor::execute(
+            "sha256_verify",
+            &serde_json::json!({ "data": 123, "expected": empty_sha256 }),
+            Some(1000),
+        )
+        .await;
+        assert_eq!(bad_data.status, "failed", "{bad_data:?}");
+        assert_eq!(bad_data.exit_code, 1);
+        assert_ne!(bad_data.stdout, "VERIFIED_MATCH");
+        assert!(bad_data.stderr.contains("data"), "{}", bad_data.stderr);
+
+        let missing_data = CommandExecutor::execute(
+            "sha256_verify",
+            &serde_json::json!({ "expected": empty_sha256 }),
+            Some(1000),
+        )
+        .await;
+        assert_eq!(missing_data.status, "failed");
+        assert!(missing_data.stderr.contains("data"));
+
+        for bad_expected in [
+            serde_json::json!({ "data": "hello", "expected": 123 }),
+            serde_json::json!({ "data": "hello", "expected": "not-64-hex" }),
+            serde_json::json!({ "data": "hello" }),
+        ] {
+            let res = CommandExecutor::execute("sha256_verify", &bad_expected, Some(1000)).await;
+            assert_eq!(res.status, "failed", "{bad_expected}");
+            assert!(res.stderr.contains("expected"), "{}", res.stderr);
+        }
+
+        let non_obj = CommandExecutor::execute(
+            "sha256_verify",
+            &serde_json::json!("not-an-object"),
+            Some(1000),
+        )
+        .await;
+        assert_eq!(non_obj.status, "failed");
+        assert!(non_obj.stderr.contains("object"));
+
+        let hello_sha256 = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+        let ok = CommandExecutor::execute(
+            "sha256_verify",
+            &serde_json::json!({ "data": "hello", "expected": hello_sha256.to_ascii_uppercase() }),
+            Some(1000),
+        )
+        .await;
+        assert_eq!(ok.status, "success");
+        assert_eq!(ok.exit_code, 0);
+        assert_eq!(ok.stdout, "VERIFIED_MATCH");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn bug85_windows_shell_exec_preserves_quotes_and_quoted_executable() {
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let cases = [
+            (r#"echo "hello world""#.to_string(), r#""hello world""#),
+            (
+                format!(r#""{sys_root}\System32\cmd.exe" /D /C echo quoted_exe_ok"#),
+                "quoted_exe_ok",
+            ),
+            (
+                r"echo C:\trailing\slash\".to_string(),
+                r"C:\trailing\slash\",
+            ),
+        ];
+        for (cmd, expected) in cases {
+            let res = CommandExecutor::execute(
+                "shell_exec",
+                &serde_json::json!({ "cmd": cmd }),
+                Some(30_000),
+            )
+            .await;
+            assert_eq!(res.status, "success", "{cmd}: {res:?}");
+            assert_eq!(res.stdout.trim(), expected, "{cmd}: {res:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn bug85_descendant_sweep_spares_a_reused_pid() {
+        #[cfg(target_os = "windows")]
+        let mut cmd = {
+            let mut c = Command::new("ping.exe");
+            c.args(["-n", "60", "127.0.0.1"]);
+            c
+        };
+        #[cfg(not(target_os = "windows"))]
+        let mut cmd = {
+            let mut c = Command::new("sleep");
+            c.arg("60");
+            c
+        };
+        cmd.stdout(std::process::Stdio::null()).kill_on_drop(true);
+        let mut child = cmd.spawn().expect("spawn long-running child");
+        let pid = sysinfo::Pid::from(child.id().expect("live child") as usize);
+        let mut sys = System::new().expect("sysinfo::System::new");
+        sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+        let started = sys.process(pid).expect("child is listed").start_time();
+
+        // Another start time: the PID now names a process that was not in the snapshot.
+        kill_survivors(&[(pid, started + 1)]);
+        let early = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
+        assert!(early.is_err(), "a reused PID must not be killed: {early:?}");
+
+        kill_survivors(&[(pid, started)]);
+        tokio::time::timeout(Duration::from_secs(10), child.wait())
+            .await
+            .expect("the snapshotted process is killed")
+            .expect("reap child");
     }
 }

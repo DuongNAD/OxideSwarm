@@ -5,6 +5,9 @@ use std::time::Duration;
 
 use crate::task::TaskRequirements;
 
+mod cuda;
+pub use cuda::{detect_cuda_support, detect_cuda_support_for_adapter, explicit_cuda_override};
+
 /// Battery status tier for mobile load-shedding and concurrency limiting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum BatteryTier {
@@ -668,27 +671,12 @@ impl WorkerCapabilities {
         };
 
         // --- CUDA Detection & Overrides ---
-        let has_cuda = if overrides.no_gpu || overrides.no_cuda {
-            false
-        } else if let Some(c) = overrides.cuda {
-            c
-        } else if let Ok(val) =
-            std::env::var("RUSTY_GRID_CUDA").or_else(|_| std::env::var("OXIDE_SWARM_CUDA"))
-        {
-            val == "1" || val.eq_ignore_ascii_case("true")
-        } else if let Ok(val) =
-            std::env::var("RUSTY_GRID_NO_CUDA").or_else(|_| std::env::var("OXIDE_SWARM_NO_CUDA"))
-        {
-            if val == "1" || val.eq_ignore_ascii_case("true") {
-                false
-            } else {
-                detect_cuda_support(probe_physical_gpu)
-            }
-        } else if probe_physical_gpu {
-            detect_cuda_support(probe_physical_gpu)
-        } else {
-            false
-        };
+        let has_cuda =
+            match explicit_cuda_override(overrides.no_gpu, overrides.no_cuda, overrides.cuda) {
+                Some(explicit) => explicit,
+                None if probe_physical_gpu => detect_cuda_support(true),
+                None => false,
+            };
 
         let mobile = if overrides.no_battery {
             None
@@ -853,9 +841,10 @@ fn detect_system_ram_mb() -> u64 {
 fn detect_physical_gpu() -> (bool, bool, Option<String>) {
     if std::env::var("RUSTY_GRID_ENABLE_PHYSICAL_GPU").as_deref() == Ok("1") {
         // Optional probe for nvidia-smi
-        let mut cmd = std::process::Command::new("nvidia-smi");
-        cmd.arg("--query-gpu=name").arg("--format=csv,noheader");
-        if let Some(output) = run_host_probe(&mut cmd, "nvidia-smi --query-gpu=name") {
+        if let cuda::NvidiaSmiExec::Output(output) = cuda::run_nvidia_smi_probe(
+            &["--query-gpu=name", "--format=csv,noheader"],
+            "nvidia-smi --query-gpu=name",
+        ) {
             if output.status.success() {
                 if let Ok(s) = std::str::from_utf8(&output.stdout) {
                     let name = s.trim();
@@ -2902,10 +2891,10 @@ fn probe_blender_version_from_path(path: Option<&str>) -> Option<String> {
 /// Inspects host GPU dedicated VRAM in Megabytes.
 pub fn detect_gpu_vram_mb() -> Option<u64> {
     // 1. Probe nvidia-smi
-    let mut cmd = std::process::Command::new("nvidia-smi");
-    cmd.arg("--query-gpu=memory.total")
-        .arg("--format=csv,noheader,nounits");
-    if let Some(output) = run_host_probe(&mut cmd, "nvidia-smi --query-gpu=memory.total") {
+    if let cuda::NvidiaSmiExec::Output(output) = cuda::run_nvidia_smi_probe(
+        &["--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+        "nvidia-smi --query-gpu=memory.total",
+    ) {
         if output.status.success() {
             if let Ok(text) = std::str::from_utf8(&output.stdout) {
                 for line in text.lines() {
@@ -2933,69 +2922,6 @@ pub fn detect_gpu_vram_mb() -> Option<u64> {
     }
 
     None
-}
-
-/// Discovers whether NVIDIA CUDA toolkit/runtime is available on host.
-pub fn detect_cuda_support(has_gpu: bool) -> bool {
-    // 1. Check CUDA_PATH or CUDA_HOME environment variables
-    for env_key in &["CUDA_PATH", "CUDA_HOME", "CUDA_ROOT"] {
-        if let Ok(cuda_dir) = std::env::var(env_key) {
-            let p = std::path::Path::new(cuda_dir.trim());
-            if p.is_dir() {
-                #[cfg(windows)]
-                let nvcc = p.join("bin").join("nvcc.exe");
-                #[cfg(not(windows))]
-                let nvcc = p.join("bin").join("nvcc");
-
-                if nvcc.is_file() || p.join("include").join("cuda.h").is_file() || p.is_dir() {
-                    return true;
-                }
-            }
-        }
-    }
-
-    // 2. Probe nvcc compiler on PATH
-    let mut nvcc_cmd = std::process::Command::new("nvcc");
-    nvcc_cmd.arg("--version");
-    if let Some(output) = run_host_probe(&mut nvcc_cmd, "nvcc --version") {
-        if output.status.success() {
-            return true;
-        }
-    }
-
-    // 3. Platform standard paths
-    #[cfg(windows)]
-    {
-        let cuda_base = std::path::Path::new(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA");
-        if cuda_base.is_dir() {
-            if let Ok(entries) = std::fs::read_dir(cuda_base) {
-                for entry in entries.flatten() {
-                    if entry.path().is_dir() {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        if std::path::Path::new("/usr/local/cuda").exists() {
-            return true;
-        }
-    }
-
-    // 4. If has_gpu is true and nvidia-smi ran successfully, NVIDIA driver provides CUDA runtime
-    if has_gpu {
-        let mut smi_cmd = std::process::Command::new("nvidia-smi");
-        if let Some(output) = run_host_probe(&mut smi_cmd, "nvidia-smi") {
-            if output.status.success() {
-                return true;
-            }
-        }
-    }
-
-    false
 }
 
 #[cfg(test)]

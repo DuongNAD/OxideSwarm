@@ -1,7 +1,6 @@
 //! AppContainer child process creation, restricted LUA token handling, and stdio pipes.
 
 use super::acl::{alloc_aligned_win32_buf, checked_win32_struct_len, explicit_access, OwnedSid};
-use super::path::to_wide;
 use super::WINDOWS_SPAWN_LOCK;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -488,15 +487,41 @@ fn build_windows_bat_command_line(
     Ok(wrapped_cmd)
 }
 
-fn build_windows_command_line(std_cmd: &std::process::Command) -> Vec<u16> {
+fn to_wide_checked(s: &OsStr, label: &str) -> io::Result<Vec<u16>> {
+    let mut wide: Vec<u16> = s.encode_wide().collect();
+    if wide.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing to spawn AppContainer process with embedded NUL in {label}"),
+        ));
+    }
+    wide.push(0);
+    Ok(wide)
+}
+
+fn build_windows_command_line(std_cmd: &std::process::Command) -> io::Result<Vec<u16>> {
     let mut cmdline = Vec::new();
     let prog = std_cmd.get_program();
+    if prog.encode_wide().any(|c| c == 0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to spawn AppContainer process with embedded NUL in program path",
+        ));
+    }
     let is_cmd_exe = Path::new(prog)
         .file_stem()
         .and_then(|s| s.to_str())
         .is_some_and(|s| s.eq_ignore_ascii_case("cmd"));
     append_windows_quoted_arg(&mut cmdline, prog, true);
     let args: Vec<&OsStr> = std_cmd.get_args().collect();
+    for arg in &args {
+        if arg.encode_wide().any(|c| c == 0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to spawn AppContainer process with embedded NUL in argument",
+            ));
+        }
+    }
     if is_cmd_exe && args.len() == 2 && args[0].eq_ignore_ascii_case("/C") {
         cmdline.extend_from_slice(&[
             b' ' as u16,
@@ -514,15 +539,37 @@ fn build_windows_command_line(std_cmd: &std::process::Command) -> Vec<u16> {
         }
     }
     cmdline.push(0);
-    cmdline
+    Ok(cmdline)
 }
 
-fn build_windows_env_block(std_cmd: &std::process::Command) -> Vec<u16> {
+fn build_windows_env_block(std_cmd: &std::process::Command) -> io::Result<Vec<u16>> {
     let mut env_map: BTreeMap<String, (OsString, OsString)> = BTreeMap::new();
     for (k, v_opt) in std_cmd.get_envs() {
         let upper = k.to_string_lossy().to_uppercase();
         match v_opt {
             Some(v) => {
+                let mut key_empty = true;
+                for c in k.encode_wide() {
+                    key_empty = false;
+                    if c == 0 || c == b'=' as u16 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "refusing to spawn AppContainer process with invalid character ('=' or NUL) in environment key",
+                        ));
+                    }
+                }
+                if key_empty {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "refusing to spawn AppContainer process with empty environment key",
+                    ));
+                }
+                if v.encode_wide().any(|c| c == 0) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "refusing to spawn AppContainer process with embedded NUL in environment value",
+                    ));
+                }
                 env_map.insert(upper, (k.to_os_string(), v.to_os_string()));
             }
             None => {
@@ -538,6 +585,14 @@ fn build_windows_env_block(std_cmd: &std::process::Command) -> Vec<u16> {
         let upper = req.to_uppercase();
         if let std::collections::btree_map::Entry::Vacant(e) = env_map.entry(upper) {
             if let Some(val) = std::env::var_os(req) {
+                if val.encode_wide().any(|c| c == 0) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "refusing to spawn AppContainer process with embedded NUL in {req}"
+                        ),
+                    ));
+                }
                 e.insert((OsString::from(req), val));
             }
         }
@@ -553,7 +608,7 @@ fn build_windows_env_block(std_cmd: &std::process::Command) -> Vec<u16> {
         block.push(0);
     }
     block.push(0);
-    block
+    Ok(block)
 }
 
 /// Creates an anonymous pipe pair with `bInheritHandle = 0` so neither end is inheritable by
@@ -589,6 +644,15 @@ pub(super) fn spawn_with_security_capabilities(
             "refusing to spawn AppContainer task without a private desktop",
         ));
     }
+    if desktop_name_wide.len() < 2
+        || desktop_name_wide.last() != Some(&0)
+        || desktop_name_wide[..desktop_name_wide.len() - 1].contains(&0)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to spawn AppContainer task with malformed desktop name",
+        ));
+    }
     let prog_path = Path::new(std_cmd.get_program());
     if !prog_path.is_absolute() {
         return Err(io::Error::new(
@@ -604,14 +668,20 @@ pub(super) fn spawn_with_security_capabilities(
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
         let cmd_exe = sys_root.join("System32").join("cmd.exe");
+        let cmd_exe_wide = to_wide_checked(cmd_exe.as_os_str(), "cmd.exe path")?;
         let wrapped_cmd = build_windows_bat_command_line(&cmd_exe, std_cmd)?;
-        (to_wide(cmd_exe.as_os_str()), wrapped_cmd)
+        (cmd_exe_wide, wrapped_cmd)
     } else {
         (
-            to_wide(prog_path.as_os_str()),
-            build_windows_command_line(std_cmd),
+            to_wide_checked(prog_path.as_os_str(), "program path")?,
+            build_windows_command_line(std_cmd)?,
         )
     };
+    let env_block = build_windows_env_block(std_cmd)?;
+    let cwd_wide = std_cmd
+        .get_current_dir()
+        .map(|p| to_wide_checked(p.as_os_str(), "working directory"))
+        .transpose()?;
     let (stdin_read, stdin_write) = create_non_inheritable_pipe_pair()?;
     let (stdout_read, stdout_write) = match create_non_inheritable_pipe_pair() {
         Ok(p) => p,
@@ -637,8 +707,6 @@ pub(super) fn spawn_with_security_capabilities(
             return Err(e);
         }
     };
-    let env_block = build_windows_env_block(std_cmd);
-    let cwd_wide = std_cmd.get_current_dir().map(|p| to_wide(p.as_os_str()));
     let cwd_ptr = cwd_wide.as_ref().map_or(std::ptr::null(), |w| w.as_ptr());
 
     // SAFETY: `PROCESS_INFORMATION` is a plain Win32 C struct for which zero-initialization is valid.
@@ -924,6 +992,7 @@ pub(crate) mod lua_test_hook {
 
 #[cfg(test)]
 mod tests {
+    use super::super::path::to_wide;
     use super::*;
     use std::os::windows::ffi::OsStringExt;
 
@@ -997,7 +1066,7 @@ mod tests {
         let mut normal = std::process::Command::new(r"C:\Program Files\tool.exe");
         normal.args(["--flag", "two words", r#"say "hi""#]);
         assert_eq!(
-            decode_wide_no_nul(&build_windows_command_line(&normal)),
+            decode_wide_no_nul(&build_windows_command_line(&normal).unwrap()),
             r#""C:\Program Files\tool.exe" --flag "two words" "say \"hi\"""#
         );
 
@@ -1005,7 +1074,7 @@ mod tests {
         let mut cmd_c = std::process::Command::new(r"C:\Windows\System32\CMD.EXE");
         cmd_c.args(["/c", r#"echo "hello world""#]);
         assert_eq!(
-            decode_wide_no_nul(&build_windows_command_line(&cmd_c)),
+            decode_wide_no_nul(&build_windows_command_line(&cmd_c).unwrap()),
             r#""C:\Windows\System32\CMD.EXE" /C "echo "hello world"""#
         );
 
@@ -1013,14 +1082,14 @@ mod tests {
         let mut cmd_k = std::process::Command::new(r"C:\Windows\System32\cmd.exe");
         cmd_k.args(["/K", "echo hi"]);
         assert_eq!(
-            decode_wide_no_nul(&build_windows_command_line(&cmd_k)),
+            decode_wide_no_nul(&build_windows_command_line(&cmd_k).unwrap()),
             r#""C:\Windows\System32\cmd.exe" /K "echo hi""#
         );
 
         let mut cmd_three = std::process::Command::new(r"C:\Windows\System32\cmd.exe");
         cmd_three.args(["/C", "echo", "extra"]);
         assert_eq!(
-            decode_wide_no_nul(&build_windows_command_line(&cmd_three)),
+            decode_wide_no_nul(&build_windows_command_line(&cmd_three).unwrap()),
             r#""C:\Windows\System32\cmd.exe" /C echo extra"#
         );
     }
@@ -1036,7 +1105,7 @@ mod tests {
             .env_remove("REMOVEME")
             .env("LOCALAPPDATA", r"C:\sandbox\localappdata");
 
-        let entries = decode_env_block(&build_windows_env_block(&cmd));
+        let entries = decode_env_block(&build_windows_env_block(&cmd).unwrap());
 
         let path_entries: Vec<&str> = entries
             .iter()
@@ -1285,6 +1354,69 @@ mod tests {
                 "metacharacter arg {arg:?} unexpectedly created {}",
                 marker.display()
             );
+        }
+    }
+
+    #[test]
+    fn test_spawn_with_security_capabilities_rejects_nul_and_invalid_env_keys_before_spawn() {
+        let sc = SECURITY_CAPABILITIES {
+            AppContainerSid: std::ptr::null_mut(),
+            Capabilities: std::ptr::null_mut(),
+            CapabilityCount: 0,
+            Reserved: 0,
+        };
+        let desktop = to_wide(OsStr::new(r"ox_winsta\ox_desk"));
+        let expect_invalid = |cmd: &std::process::Command, desk: &[u16], label: &str| {
+            let err = match spawn_with_security_capabilities(cmd, &sc, desk, 0) {
+                Err(e) => e,
+                Ok(_) => panic!("{label}: spawn must be refused"),
+            };
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::InvalidInput,
+                "{label}: expected InvalidInput, got {err:?}"
+            );
+            assert!(
+                err.raw_os_error().is_none(),
+                "{label}: expected pre-spawn validation error (no OS error), got {err:?}"
+            );
+        };
+
+        // 1. Interior NUL in desktop name (before terminating NUL) or missing trailing NUL.
+        let mut bad_desktop = to_wide(OsStr::new(r"ox_winsta"));
+        bad_desktop.extend_from_slice(&to_wide(OsStr::new(r"ox_desk")));
+        let abs_cmd = std::process::Command::new(r"C:\Windows\System32\cmd.exe");
+        expect_invalid(&abs_cmd, &bad_desktop, "interior NUL in desktop");
+
+        let unterminated_desktop: Vec<u16> = "ox_winsta\\ox_desk".encode_utf16().collect();
+        expect_invalid(&abs_cmd, &unterminated_desktop, "unterminated desktop");
+
+        // 2. Embedded NUL in program path, normal arg, cmd /C arg, and current_dir.
+        let bad_prog = std::process::Command::new("C:\\Windows\\System32\\cmd.exe\0extra");
+        expect_invalid(&bad_prog, &desktop, "NUL in program path");
+
+        let mut bad_arg = std::process::Command::new(r"C:\Program Files\tool.exe");
+        bad_arg.arg("ok\0truncated");
+        expect_invalid(&bad_arg, &desktop, "NUL in argument");
+
+        let mut bad_cmd_c = std::process::Command::new(r"C:\Windows\System32\cmd.exe");
+        bad_cmd_c.args(["/C", "echo ok\0extra"]);
+        expect_invalid(&bad_cmd_c, &desktop, "NUL in cmd /C payload");
+
+        let mut bad_cwd = std::process::Command::new(r"C:\Windows\System32\cmd.exe");
+        bad_cwd.current_dir("C:\\sandbox\0extra");
+        expect_invalid(&bad_cwd, &desktop, "NUL in current_dir");
+
+        // 3. Empty env key, '=' in env key, NUL in env key, and NUL in env value.
+        for (k, v) in [
+            ("", "val"),
+            ("BAD=KEY", "val"),
+            ("BAD\0KEY", "val"),
+            ("GOOD_KEY", "val\0EXTRA=1"),
+        ] {
+            let mut bad_env = std::process::Command::new(r"C:\Windows\System32\cmd.exe");
+            bad_env.env_clear().env(k, v);
+            expect_invalid(&bad_env, &desktop, &format!("env ({k:?}, {v:?})"));
         }
     }
 }

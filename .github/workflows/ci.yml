@@ -157,10 +157,15 @@ jobs:
       - if: matrix.os != 'macos-latest' || needs.changes.outputs.macos_tier == 'full'
         run: python -m pip install --disable-pip-version-check websockets
       - name: verify wire_layout.txt version bump against baseline
+        shell: bash
         env:
           WIRE_LAYOUT_BASELINE_REF: refs/remotes/ci/wire-layout-base
         run: |
           git fetch --no-tags --depth=1 origin "+${{ (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000' && github.event.before) || github.base_ref || 'master' }}:refs/remotes/ci/wire-layout-base"
+          latest_tag="$(git ls-remote --tags --refs origin 'refs/tags/v*' | awk '{sub("^refs/tags/", "", $2); print $2}' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sed 's/^v//' | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)"
+          if [ -n "$latest_tag" ]; then
+            git fetch --no-tags --depth=1 origin "+refs/tags/v${latest_tag}:refs/remotes/ci/wire-layout-release"
+          fi
           cargo test -p rusty_grid_core --lib wire_layout_tests::wire_layout_file_bumps_version_when_body_differs_from_origin_master --locked -- --exact
       - run: cargo test --workspace --lib --locked
       - name: macOS Seatbelt isolation tests (CI-3 PR reduced tier)
@@ -387,14 +392,19 @@ jobs:
       - if: runner.os != 'macOS'
         run: python tests/test_launcher_scripts.py
       - run: python tests/test_m1_challenger_hygiene.py
+      - run: python tests/test_demo_cargo_test_script.py
       - run: python tests/test_release_skew.py
       - run: python tests/test_bench_grid.py
       - run: python -B benchmarks/grid/test_bench_shard.py
+      - run: python -B benchmarks/grid/test_bench_m15.py
+      - run: python tests/test_sync_network.py
       - run: python tests/test_scale_harness.py
       - run: python tests/test_bench_sweep.py
+      - run: python tests/test_bench_offload.py
       - run: python tests/test_campaign_driver.py
       - run: python tests/test_endurance_harness.py
       - run: python tests/test_study_timer.py
+      - run: python tests/test_demo_cargo_test_ps1.py
       - name: run agent mesh test suite
         run: python tests/run_mesh_simulation_tests.py
 
@@ -409,9 +419,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      # PROTO-5 (design 0083): pinned release one protocol back (protocol 9 while CURRENT=10, MIN=9).
+      # PROTO-5 (design 0083): pinned release one protocol back (protocol 11 while CURRENT=12, MIN=11).
       # Move this pin at each wire change.
-      PREVIOUS_PROTOCOL_RELEASE: v0.3.0
+      PREVIOUS_PROTOCOL_RELEASE: v0.4.11
     permissions:
       contents: read
     steps:
@@ -602,6 +612,14 @@ jobs:
             peer_frames_and_extensions,
             pair_exchange,
             dashboard_json,
+            oxcp1_checkpoint,
+            junit_xml,
+            plan_toml_lease,
+            worker_control_ipc,
+            cold_results_spill,
+            worker_portal_request,
+            mesh_loader,
+            task_output,
           ]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

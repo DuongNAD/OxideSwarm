@@ -49,6 +49,14 @@ pub const DEFAULT_OUTPUT_PIN_RETENTION: Duration = Duration::from_secs(600);
 /// Maximum number of evicted blob files deleted per lock hold.
 const EVICTION_BATCH_SIZE: usize = 64;
 
+/// Maximum concurrent in-progress upload slots allowed for a single connection (`owner`). A worker
+/// uploads up to `TRANSFER_CONCURRENCY` (8) outputs per task, so this leaves room for 32 tasks that
+/// finish at once.
+pub const MAX_UPLOADS_PER_OWNER: usize = 256;
+
+/// Maximum concurrent in-progress upload slots allowed across all connections on the master.
+pub const MAX_TOTAL_UPLOADS: usize = 512;
+
 /// Where the blob store lives and how large it may grow.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlobStoreConfig {
@@ -143,6 +151,7 @@ struct Inner {
     output_pins: HashMap<TaskId, OutputPinEntry>,
     output_pin_counts: HashMap<BlobId, u32>,
     output_pin_seq: u64,
+    cache_pins: HashMap<[u8; 32], Vec<BlobId>>,
     pin_counts: HashMap<BlobId, u32>,
     uploads: HashMap<(u64, BlobId), UploadSlot>,
 }
@@ -225,6 +234,8 @@ pub struct BlobStore {
     objects: PathBuf,
     tmp: PathBuf,
     max_bytes: u64,
+    max_uploads_per_owner: usize,
+    max_total_uploads: usize,
     output_pin_retention: Duration,
     inner: Mutex<Inner>,
     next_owner: AtomicU64,
@@ -306,6 +317,8 @@ impl BlobStore {
             objects,
             tmp,
             max_bytes: config.max_bytes,
+            max_uploads_per_owner: MAX_UPLOADS_PER_OWNER,
+            max_total_uploads: MAX_TOTAL_UPLOADS,
             output_pin_retention: config.output_pin_retention,
             inner: Mutex::new(inner),
             next_owner: AtomicU64::new(1),
@@ -470,7 +483,7 @@ impl BlobStore {
         }
         let (upload, need_evict) = {
             let mut inner = self.lock();
-            if inner.touch(&id) {
+            if let Some(stored_size) = inner.entries.get(&id).map(|e| e.size) {
                 // Already here (another peer uploaded it, or it was never missing).
                 if let Some(stale) = inner.uploads.remove(&(owner, id)) {
                     inner.upload_bytes = inner.upload_bytes.saturating_sub(stale.total());
@@ -478,9 +491,15 @@ impl BlobStore {
                         let _ = std::fs::remove_file(&u.tmp);
                     }
                 }
+                if total_size != stored_size {
+                    return failed(format!(
+                        "blob {id} is already stored with {stored_size} bytes, not {total_size}"
+                    ));
+                }
+                inner.touch(&id);
                 return BlobReply::Written {
                     id,
-                    received: total_size,
+                    received: stored_size,
                     complete: true,
                 };
             }
@@ -521,6 +540,21 @@ impl BlobStore {
                     (None, true)
                 }
                 None if offset == 0 => {
+                    if inner.uploads.len() >= self.max_total_uploads {
+                        return failed(format!(
+                            "cannot upload blob {id}: too many concurrent uploads in progress \
+                             (limit {})",
+                            self.max_total_uploads
+                        ));
+                    }
+                    let owner_uploads = inner.uploads.keys().filter(|(o, _)| *o == owner).count();
+                    if owner_uploads >= self.max_uploads_per_owner {
+                        return failed(format!(
+                            "cannot upload blob {id}: too many concurrent uploads on this \
+                             connection (limit {})",
+                            self.max_uploads_per_owner
+                        ));
+                    }
                     if inner.upload_bytes.saturating_add(total_size) > self.max_bytes {
                         return failed(format!(
                             "cannot upload blob {id} ({total_size} bytes): uploads in progress \
@@ -1038,6 +1072,63 @@ impl BlobStore {
         if need_evict {
             let store = Arc::clone(self);
             let _ = tokio::task::spawn_blocking(move || store.evict_to_fit(None)).await;
+        }
+    }
+
+    /// Pins every unique blob in `ids` for action cache key `key`, marking each present blob as
+    /// recently used. Returns `false` without partial pinning if any blob is absent.
+    pub fn pin_cache_entry(&self, key: [u8; 32], ids: &[BlobId]) -> bool {
+        let mut inner = self.lock();
+        let mut unique = Vec::with_capacity(ids.len());
+        let mut seen = HashSet::with_capacity(ids.len());
+        for &id in ids {
+            if !seen.insert(id) {
+                continue;
+            }
+            if inner.touch(&id) {
+                unique.push(id);
+            } else {
+                return false;
+            }
+        }
+        for &id in &unique {
+            *inner.pin_counts.entry(id).or_insert(0) += 1;
+        }
+        if let Some(previous) = inner.cache_pins.insert(key, unique) {
+            release_pins(&mut inner, previous);
+        }
+        true
+    }
+
+    /// Synchronously releases action-cache pins for `key`, returning whether total bytes now exceed
+    /// `max_bytes` and need an eviction pass.
+    pub fn unpin_cache_entry_sync(&self, key: &[u8; 32]) -> bool {
+        let mut inner = self.lock();
+        if let Some(ids) = inner.cache_pins.remove(key) {
+            release_pins(&mut inner, ids);
+            inner.total_bytes.saturating_add(inner.upload_bytes) > self.max_bytes
+        } else {
+            false
+        }
+    }
+
+    /// Releases action-cache pins for `key` and runs background eviction when over capacity.
+    pub async fn unpin_cache_entry(self: &Arc<Self>, key: &[u8; 32]) {
+        if self.unpin_cache_entry_sync(key) {
+            let store = Arc::clone(self);
+            let _ = tokio::task::spawn_blocking(move || store.evict_to_fit(None)).await;
+        }
+    }
+
+    /// Triggers unpinned eviction when called after `unpin_cache_entry_sync` returns `true`.
+    pub fn spawn_evict_if_over_limit(self: &Arc<Self>) {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let store = Arc::clone(self);
+            drop(tokio::task::spawn_blocking(move || {
+                store.evict_to_fit(None)
+            }));
+        } else {
+            self.evict_to_fit(None);
         }
     }
 }
@@ -1781,6 +1872,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cache_pins_prevent_eviction_and_unpin_restores_eviction() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(dir.path(), 1500);
+        let a = store.put(&[b'a'; 700]).await.unwrap();
+        let b = store.put(&[b'b'; 700]).await.unwrap();
+        let key = [7u8; 32];
+
+        assert!(store.pin_cache_entry(key, &[a]));
+        // Missing blob rejects atomically without leaving partial pins.
+        let missing = BlobId::of(b"never-uploaded");
+        assert!(!store.pin_cache_entry([8u8; 32], &[b, missing]));
+
+        // Putting `c` (700 bytes) overflows 1500: unpinned `b` is evicted, pinned `a` stays.
+        let c = store.put(&[b'c'; 700]).await.unwrap();
+        assert!(
+            store.contains(&a),
+            "cache-pinned blob must survive eviction"
+        );
+        assert!(!store.contains(&b), "unpinned blob must be evicted first");
+        assert!(store.contains(&c));
+
+        // Releasing the cache pin lets subsequent pressure evict `a`.
+        store.unpin_cache_entry(&key).await;
+        let _d = store.put(&[b'd'; 1000]).await.unwrap();
+        assert!(
+            !store.contains(&a),
+            "unpinned cache blob must become evictable"
+        );
+    }
+
+    #[tokio::test]
     async fn missing_query_cap_dedup_read_chunk_bounds_vanished_file_and_stats() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = BlobStoreConfig::new(dir.path(), 64 * 1024)
@@ -2427,5 +2549,221 @@ mod tests {
             }
         }
         assert!(!store.contains(&id));
+    }
+
+    #[tokio::test]
+    async fn bug75_upload_slot_caps_and_existing_blob_size_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open(dir.path(), 1 << 20);
+
+        // 1. Existing blob must reject a Write announcing a different total_size.
+        let payload = b"0123456789";
+        let existing_id = store.put(payload).await.unwrap();
+        let owner = store.new_owner();
+        let bad_size_reply = store
+            .handle(
+                owner,
+                BlobRequest::Write {
+                    id: existing_id,
+                    total_size: 99,
+                    offset: 0,
+                    data: Bytes::copy_from_slice(b"x"),
+                },
+            )
+            .await;
+        assert!(
+            matches!(bad_size_reply, BlobReply::Failed { ref message } if message.contains("already stored with 10 bytes")),
+            "expected size mismatch refusal on existing blob, got: {bad_size_reply:?}"
+        );
+        let ok_size_reply = store
+            .handle(
+                owner,
+                BlobRequest::Write {
+                    id: existing_id,
+                    total_size: payload.len() as u64,
+                    offset: 0,
+                    data: Bytes::copy_from_slice(b"0"),
+                },
+            )
+            .await;
+        assert!(
+            matches!(
+                ok_size_reply,
+                BlobReply::Written {
+                    id,
+                    received: 10,
+                    complete: true
+                } if id == existing_id
+            ),
+            "matching size on existing blob must return Written complete=true, got: {ok_size_reply:?}"
+        );
+
+        // 2. Per-connection cap: 64 partial uploads succeed, the 65th fails. The test sets its own
+        // cap, because each open upload holds a file and macOS allows 256 by default.
+        Arc::get_mut(&mut store).unwrap().max_uploads_per_owner = 64;
+        let mut first_id = None;
+        for i in 0..64u32 {
+            let blob = format!("partial-blob-{i:04}");
+            let id = BlobId::of(blob.as_bytes());
+            if first_id.is_none() {
+                first_id = Some(id);
+            }
+            let reply = store
+                .handle(
+                    owner,
+                    BlobRequest::Write {
+                        id,
+                        total_size: blob.len() as u64,
+                        offset: 0,
+                        data: Bytes::copy_from_slice(&blob.as_bytes()[..4]),
+                    },
+                )
+                .await;
+            assert!(
+                matches!(
+                    reply,
+                    BlobReply::Written {
+                        complete: false,
+                        ..
+                    }
+                ),
+                "upload #{i} under cap must succeed, got: {reply:?}"
+            );
+        }
+        assert_eq!(store.stats().uploads, 64);
+
+        let over_blob = b"partial-blob-over-cap";
+        let over_id = BlobId::of(over_blob);
+        let over_reply = store
+            .handle(
+                owner,
+                BlobRequest::Write {
+                    id: over_id,
+                    total_size: over_blob.len() as u64,
+                    offset: 0,
+                    data: Bytes::copy_from_slice(&over_blob[..4]),
+                },
+            )
+            .await;
+        assert!(
+            matches!(over_reply, BlobReply::Failed { ref message } if message.contains("too many concurrent uploads")),
+            "65th concurrent upload on same owner must fail, got: {over_reply:?}"
+        );
+
+        // Restarting an already-open upload for this owner at offset 0 still succeeds at the cap.
+        let restart_blob = b"partial-blob-0000";
+        let restart_reply = store
+            .handle(
+                owner,
+                BlobRequest::Write {
+                    id: first_id.unwrap(),
+                    total_size: restart_blob.len() as u64,
+                    offset: 0,
+                    data: Bytes::copy_from_slice(&restart_blob[..4]),
+                },
+            )
+            .await;
+        assert!(
+            matches!(
+                restart_reply,
+                BlobReply::Written {
+                    complete: false,
+                    ..
+                }
+            ),
+            "restarting existing upload at cap must succeed, got: {restart_reply:?}"
+        );
+
+        // A second distinct owner can still open an upload when owner1 is at its per-owner cap.
+        let owner2 = store.new_owner();
+        let other_reply = store
+            .handle(
+                owner2,
+                BlobRequest::Write {
+                    id: over_id,
+                    total_size: over_blob.len() as u64,
+                    offset: 0,
+                    data: Bytes::copy_from_slice(&over_blob[..4]),
+                },
+            )
+            .await;
+        assert!(
+            matches!(
+                other_reply,
+                BlobReply::Written {
+                    complete: false,
+                    ..
+                }
+            ),
+            "second owner must not be blocked by first owner's per-owner cap, got: {other_reply:?}"
+        );
+
+        store.abort_uploads(owner);
+        store.abort_uploads(owner2);
+        assert_eq!(store.stats().uploads, 0);
+
+        // 3. Global upload slot cap across distinct connections.
+        let bounded = Arc::new(BlobStore {
+            objects: dir.path().join("bounded").join("objects"),
+            tmp: dir.path().join("bounded").join("tmp"),
+            max_bytes: 1 << 20,
+            max_uploads_per_owner: 2,
+            max_total_uploads: 3,
+            output_pin_retention: DEFAULT_OUTPUT_PIN_RETENTION,
+            inner: Mutex::new(Inner::default()),
+            next_owner: AtomicU64::new(1),
+            blobs_received: AtomicU64::new(0),
+            bytes_received: AtomicU64::new(0),
+            chunks_served: AtomicU64::new(0),
+            bytes_served: AtomicU64::new(0),
+            evictions: AtomicU64::new(0),
+        });
+        let a = bounded.new_owner();
+        let b = bounded.new_owner();
+        for (o, tag) in [(a, "g1"), (a, "g2"), (b, "g3")] {
+            let data = format!("global-cap-{tag}");
+            let id = BlobId::of(data.as_bytes());
+            let reply = bounded
+                .handle(
+                    o,
+                    BlobRequest::Write {
+                        id,
+                        total_size: data.len() as u64,
+                        offset: 0,
+                        data: Bytes::copy_from_slice(&data.as_bytes()[..4]),
+                    },
+                )
+                .await;
+            assert!(
+                matches!(
+                    reply,
+                    BlobReply::Written {
+                        complete: false,
+                        ..
+                    }
+                ),
+                "upload {tag} under global cap must succeed, got: {reply:?}"
+            );
+        }
+        assert_eq!(bounded.stats().uploads, 3);
+        let g4 = b"global-cap-g4";
+        let g4_reply = bounded
+            .handle(
+                b,
+                BlobRequest::Write {
+                    id: BlobId::of(g4),
+                    total_size: g4.len() as u64,
+                    offset: 0,
+                    data: Bytes::copy_from_slice(&g4[..4]),
+                },
+            )
+            .await;
+        assert!(
+            matches!(g4_reply, BlobReply::Failed { ref message } if message.contains("too many concurrent uploads in progress")),
+            "4th upload exceeding global cap 3 must fail, got: {g4_reply:?}"
+        );
+        bounded.abort_uploads(a);
+        bounded.abort_uploads(b);
+        assert_eq!(bounded.stats().uploads, 0);
     }
 }

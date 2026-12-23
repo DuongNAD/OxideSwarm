@@ -56,13 +56,42 @@ fn get_current_process_handle_count() -> u32 {
     }
 }
 
-/// TEST-47: the two tests that count this process's handles take this lock exclusively, and every
-/// other test of this file that opens handles of its own (host probes in `detect*`, child processes,
-/// sockets) takes it shared, so a count never includes another test's handles. Without it the
-/// sequential count grew by exactly 8 twice on `windows-latest` while other tests ran beside it.
+/// TEST-47 & TEST-130: tests that count this process's handles OR mutate process-wide environment
+/// variables take this lock exclusively (`blocking_write` / `write().await`), and every other test
+/// in this binary that opens handles or reads hardware-override environment variables takes it
+/// shared (`blocking_read` / `read().await`). Without exclusive locking on env mutations, parallel
+/// host probes and spawned CLI workers could observe transient `RUSTY_GRID_CUDA` /
+/// `RUSTY_GRID_BLENDER_PATH` values or leak them on unwind.
 fn handle_count_lock() -> &'static tokio::sync::RwLock<()> {
     static LOCK: std::sync::OnceLock<tokio::sync::RwLock<()>> = std::sync::OnceLock::new();
     LOCK.get_or_init(|| tokio::sync::RwLock::new(()))
+}
+
+#[must_use = "keep ScopedEnvVar alive until the environment mutation scope ends"]
+struct ScopedEnvVar {
+    key: &'static str,
+    prev: Option<std::ffi::OsString>,
+}
+
+impl ScopedEnvVar {
+    fn set(
+        _exclusive: &tokio::sync::RwLockWriteGuard<'static, ()>,
+        key: &'static str,
+        val: &str,
+    ) -> Self {
+        let prev = std::env::var_os(key);
+        std::env::set_var(key, val);
+        Self { key, prev }
+    }
+}
+
+impl Drop for ScopedEnvVar {
+    fn drop(&mut self) {
+        match self.prev.take() {
+            Some(v) => std::env::set_var(self.key, v),
+            None => std::env::remove_var(self.key),
+        }
+    }
 }
 
 // =========================================================================
@@ -162,24 +191,18 @@ fn test_adversarial_overrides_no_gpu_dominates_all_gpu_flags_combined() {
 
 #[test]
 fn test_adversarial_overrides_no_gpu_dominates_environment_variables() {
-    let _handles = handle_count_lock().blocking_read();
-    // Set host environment variables for CUDA and VRAM
-    std::env::set_var("RUSTY_GRID_CUDA", "1");
-    std::env::set_var("OXIDE_SWARM_CUDA", "true");
-    std::env::set_var("RUSTY_GRID_VRAM_MB", "16000");
-    std::env::set_var("OXIDE_SWARM_VRAM_MB", "16000");
+    let exclusive = handle_count_lock().blocking_write();
+    // Set host environment variables for CUDA and VRAM under exclusive lock with RAII restore.
+    let _cuda = ScopedEnvVar::set(&exclusive, "RUSTY_GRID_CUDA", "1");
+    let _ox_cuda = ScopedEnvVar::set(&exclusive, "OXIDE_SWARM_CUDA", "true");
+    let _vram = ScopedEnvVar::set(&exclusive, "RUSTY_GRID_VRAM_MB", "16000");
+    let _ox_vram = ScopedEnvVar::set(&exclusive, "OXIDE_SWARM_VRAM_MB", "16000");
 
     let overrides = HardwareOverrides {
         no_gpu: true,
         ..Default::default()
     };
     let caps = WorkerCapabilities::detect_with_overrides(overrides);
-
-    // Clean up env vars immediately
-    std::env::remove_var("RUSTY_GRID_CUDA");
-    std::env::remove_var("OXIDE_SWARM_CUDA");
-    std::env::remove_var("RUSTY_GRID_VRAM_MB");
-    std::env::remove_var("OXIDE_SWARM_VRAM_MB");
 
     assert!(!caps.has_gpu);
     assert!(
@@ -260,20 +283,24 @@ fn test_adversarial_overrides_no_blender_dominates_all_blender_flags_combined() 
 
 #[test]
 fn test_adversarial_overrides_no_blender_dominates_environment_variables() {
-    let _handles = handle_count_lock().blocking_read();
-    std::env::set_var("RUSTY_GRID_BLENDER_PATH", r"C:\Blender\blender.exe");
-    std::env::set_var("OXIDE_SWARM_BLENDER_PATH", r"C:\Blender\blender.exe");
-    std::env::set_var("BLENDER_PATH", r"C:\Blender\blender.exe");
+    let exclusive = handle_count_lock().blocking_write();
+    let _rg_blender = ScopedEnvVar::set(
+        &exclusive,
+        "RUSTY_GRID_BLENDER_PATH",
+        r"C:\Blender\blender.exe",
+    );
+    let _ox_blender = ScopedEnvVar::set(
+        &exclusive,
+        "OXIDE_SWARM_BLENDER_PATH",
+        r"C:\Blender\blender.exe",
+    );
+    let _blender = ScopedEnvVar::set(&exclusive, "BLENDER_PATH", r"C:\Blender\blender.exe");
 
     let overrides = HardwareOverrides {
         no_blender: true,
         ..Default::default()
     };
     let caps = WorkerCapabilities::detect_with_overrides(overrides);
-
-    std::env::remove_var("RUSTY_GRID_BLENDER_PATH");
-    std::env::remove_var("OXIDE_SWARM_BLENDER_PATH");
-    std::env::remove_var("BLENDER_PATH");
 
     assert!(!caps.has_blender);
     assert!(caps.blender_version.is_none());
@@ -1082,4 +1109,29 @@ async fn test_cli_e2e_conflicting_flags_no_blender_wire_domination() {
         }
         other => panic!("Expected WorkerMessage::Register, got {other:?}"),
     }
+}
+
+#[test]
+fn test130_scoped_env_var_restores_on_unwind_under_exclusive_lock() {
+    const KEY: &str = "OXIDESWARM_TEST130_SCOPED_RESTORE";
+    let exclusive = handle_count_lock().blocking_write();
+    let _baseline = ScopedEnvVar::set(&exclusive, KEY, "initial");
+    assert_eq!(std::env::var(KEY).as_deref(), Ok("initial"));
+
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _inner = ScopedEnvVar::set(&exclusive, KEY, "transient");
+        assert_eq!(std::env::var(KEY).as_deref(), Ok("transient"));
+        panic!("simulated failure");
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(
+        std::env::var(KEY).as_deref(),
+        Ok("initial"),
+        "ScopedEnvVar must restore prior value on unwind"
+    );
+    drop(_baseline);
+    assert!(
+        std::env::var_os(KEY).is_none(),
+        "outer ScopedEnvVar must unset previously absent key on drop"
+    );
 }

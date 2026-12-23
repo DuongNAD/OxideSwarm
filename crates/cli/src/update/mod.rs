@@ -1,11 +1,12 @@
 //! Remote update CLI and core verification engine (`UPD-1`, `design 0118`).
 
 use std::cmp::Ordering;
-use std::io::{self, IsTerminal, Write};
-use std::path::PathBuf;
+use std::io::{self, BufRead, IsTerminal, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Args;
+use rusty_grid_core::fs_safety::is_link_or_reparse;
 use serde::{Deserialize, Serialize};
 
 pub mod apply;
@@ -238,6 +239,16 @@ pub async fn run_update_with_options(
         .map_err(|e| UpdateError::Verify(format!("invalid release metadata JSON: {e}")))?;
 
     let target_ver = SemVer::parse(&meta.tag_name)?;
+    if let Some(ref requested) = requested_ver {
+        if &target_ver != requested {
+            return Err(UpdateError::Verify(format!(
+                "release metadata tag '{}' ({}) does not match requested version '{}'",
+                meta.tag_name,
+                target_ver.normalized(),
+                requested.normalized()
+            )));
+        }
+    }
     let target_norm = target_ver.normalized();
     let current_norm = current_ver.normalized();
     let target_triple = current_target_triple();
@@ -323,21 +334,24 @@ pub async fn run_update_with_options(
     // Fail closed immediately if verifying key is unconfigured or invalid.
     let pubkey = resolve_verifying_key(&policy, opts.pubkey_override)?;
 
-    let sums_asset = meta.find_asset("SHA256SUMS").ok_or_else(|| {
-        UpdateError::Verify(format!(
-            "release v{target_norm} is missing SHA256SUMS asset"
-        ))
-    })?;
-    let sig_asset = meta.find_asset("SHA256SUMS.sig").ok_or_else(|| {
-        UpdateError::Verify(format!(
-            "release v{target_norm} is missing SHA256SUMS.sig asset"
-        ))
-    })?;
-    let pkg_asset = meta.find_asset(&asset_name).ok_or_else(|| {
-        UpdateError::Verify(format!(
-            "release v{target_norm} has no matching asset '{asset_name}'"
-        ))
-    })?;
+    let sums_asset = find_unique_asset(
+        &meta,
+        "SHA256SUMS",
+        &target_norm,
+        &format!("release v{target_norm} is missing SHA256SUMS asset"),
+    )?;
+    let sig_asset = find_unique_asset(
+        &meta,
+        "SHA256SUMS.sig",
+        &target_norm,
+        &format!("release v{target_norm} is missing SHA256SUMS.sig asset"),
+    )?;
+    let pkg_asset = find_unique_asset(
+        &meta,
+        &asset_name,
+        &target_norm,
+        &format!("release v{target_norm} has no matching asset '{asset_name}'"),
+    )?;
 
     // Signature-first: fetch and verify SHA256SUMS + SHA256SUMS.sig before downloading the archive.
     let sums_bytes = fetch_bytes(
@@ -450,39 +464,106 @@ fn resolve_current_exe(explicit: Option<PathBuf>) -> Result<PathBuf, UpdateError
     }
 }
 
+const MAX_CONFIRM_LINE_BYTES: usize = 1024;
+
+fn find_unique_asset<'a>(
+    meta: &'a ReleaseMetadata,
+    name: &str,
+    target_norm: &str,
+    missing_msg: &str,
+) -> Result<&'a release::ReleaseAsset, UpdateError> {
+    let mut matched: Option<&'a release::ReleaseAsset> = None;
+    for asset in meta.assets.iter().filter(|a| a.name == name) {
+        if let Some(prev) = matched {
+            if prev.browser_download_url != asset.browser_download_url {
+                return Err(UpdateError::Verify(format!(
+                    "release v{target_norm} has conflicting duplicate asset entries for '{name}'"
+                )));
+            }
+        } else {
+            matched = Some(asset);
+        }
+    }
+    matched.ok_or_else(|| UpdateError::Verify(missing_msg.to_string()))
+}
+
 struct StagingDir(PathBuf);
 
 impl StagingDir {
-    fn path(&self) -> &std::path::Path {
+    fn path(&self) -> &Path {
         &self.0
     }
 }
 
 impl Drop for StagingDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        if let Ok(meta) = std::fs::symlink_metadata(&self.0) {
+            if !is_link_or_reparse(&meta) && meta.is_dir() {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
     }
 }
 
-fn create_private_staging_dir() -> Result<StagingDir, UpdateError> {
-    use ring::rand::{SecureRandom, SystemRandom};
-
-    let rng = SystemRandom::new();
-    let mut nonce = [0u8; 16];
-    rng.fill(&mut nonce)
-        .map_err(|_| UpdateError::General("failed generating random staging dir name".into()))?;
-    let mut hex = String::with_capacity(32);
-    for b in nonce {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{b:02x}");
+fn strip_trailing_seps(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        out.push(comp.as_os_str());
     }
-    let path = std::env::temp_dir().join(format!("oxideswarm-update-{}-{hex}", std::process::id()));
+    if out.as_os_str().is_empty() {
+        path.to_path_buf()
+    } else {
+        out
+    }
+}
+
+fn validate_real_staging_base(base_dir: &Path) -> Result<PathBuf, UpdateError> {
+    if base_dir.as_os_str().is_empty() {
+        return Err(UpdateError::General(
+            "refusing empty staging base directory path".into(),
+        ));
+    }
+    let normalized = {
+        let stripped = strip_trailing_seps(base_dir);
+        #[cfg(target_os = "macos")]
+        if stripped == Path::new("/tmp") {
+            PathBuf::from("/private/tmp")
+        } else {
+            stripped
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            stripped
+        }
+    };
+    let meta = std::fs::symlink_metadata(&normalized).map_err(|e| {
+        UpdateError::General(format!(
+            "failed inspecting staging base directory '{}': {e}",
+            normalized.display()
+        ))
+    })?;
+    if is_link_or_reparse(&meta) {
+        return Err(UpdateError::General(format!(
+            "refusing symbolic link or reparse point staging base directory '{}'",
+            normalized.display()
+        )));
+    }
+    if !meta.is_dir() {
+        return Err(UpdateError::General(format!(
+            "staging base path '{}' is not a directory",
+            normalized.display()
+        )));
+    }
+    Ok(normalized)
+}
+
+fn create_private_staging_dir_at(path: &Path) -> Result<StagingDir, UpdateError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
         std::fs::DirBuilder::new()
             .mode(0o700)
-            .create(&path)
+            .create(path)
             .map_err(|e| {
                 UpdateError::General(format!(
                     "failed creating private staging directory '{}': {e}",
@@ -492,23 +573,82 @@ fn create_private_staging_dir() -> Result<StagingDir, UpdateError> {
     }
     #[cfg(windows)]
     {
-        rusty_grid_core::private_file::create_private_dir_all(&path).map_err(|e| {
+        use rusty_grid_core::private_file::{create_or_open_private_dir_all, PrivateDirOutcome};
+        let outcome = create_or_open_private_dir_all(path).map_err(|e| {
             UpdateError::General(format!(
                 "failed creating private staging directory '{}': {e}",
                 path.display()
             ))
         })?;
+        if outcome != PrivateDirOutcome::Created {
+            return Err(UpdateError::General(format!(
+                "refusing pre-existing staging directory '{}'",
+                path.display()
+            )));
+        }
     }
     #[cfg(not(any(unix, windows)))]
     {
-        std::fs::DirBuilder::new().create(&path).map_err(|e| {
+        std::fs::DirBuilder::new().create(path).map_err(|e| {
             UpdateError::General(format!(
                 "failed creating private staging directory '{}': {e}",
                 path.display()
             ))
         })?;
     }
-    Ok(StagingDir(path))
+    let meta = std::fs::symlink_metadata(path).map_err(|e| {
+        UpdateError::General(format!(
+            "failed verifying created staging directory '{}': {e}",
+            path.display()
+        ))
+    })?;
+    if is_link_or_reparse(&meta) || !meta.is_dir() {
+        return Err(UpdateError::General(format!(
+            "staging directory '{}' is not a real directory",
+            path.display()
+        )));
+    }
+    Ok(StagingDir(path.to_path_buf()))
+}
+
+fn create_private_staging_dir_in(base_dir: &Path) -> Result<StagingDir, UpdateError> {
+    use ring::rand::{SecureRandom, SystemRandom};
+
+    let base = validate_real_staging_base(base_dir)?;
+    let rng = SystemRandom::new();
+    let mut nonce = [0u8; 16];
+    rng.fill(&mut nonce)
+        .map_err(|_| UpdateError::General("failed generating random staging dir name".into()))?;
+    let mut hex = String::with_capacity(32);
+    for b in nonce {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    let path = base.join(format!("oxideswarm-update-{}-{hex}", std::process::id()));
+    create_private_staging_dir_at(&path)
+}
+
+fn create_private_staging_dir() -> Result<StagingDir, UpdateError> {
+    create_private_staging_dir_in(&std::env::temp_dir())
+}
+
+fn parse_confirmation_from<R: BufRead>(reader: &mut R) -> Result<(), UpdateError> {
+    let mut line = String::new();
+    let n = reader
+        .take((MAX_CONFIRM_LINE_BYTES + 1) as u64)
+        .read_line(&mut line)
+        .map_err(|e| UpdateError::General(format!("failed reading confirmation: {e}")))?;
+    if n > MAX_CONFIRM_LINE_BYTES {
+        return Err(UpdateError::General(
+            "confirmation input exceeds maximum line length".into(),
+        ));
+    }
+    let ans = line.trim().to_ascii_lowercase();
+    if ans == "y" || ans == "yes" {
+        Ok(())
+    } else {
+        Err(UpdateError::General("update cancelled by user".into()))
+    }
 }
 
 fn confirm_interactive(prompt: &str) -> Result<(), UpdateError> {
@@ -520,14 +660,234 @@ fn confirm_interactive(prompt: &str) -> Result<(), UpdateError> {
     }
     print!("{prompt}");
     let _ = io::stdout().flush();
-    let mut line = String::new();
-    io::stdin()
-        .read_line(&mut line)
-        .map_err(|e| UpdateError::General(format!("failed reading confirmation: {e}")))?;
-    let ans = line.trim().to_ascii_lowercase();
-    if ans == "y" || ans == "yes" {
-        Ok(())
-    } else {
-        Err(UpdateError::General("update cancelled by user".into()))
+    let mut stdin = io::stdin().lock();
+    parse_confirmation_from(&mut stdin)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn serve_static_release_json(body: &'static str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut req_buf = [0u8; 4096];
+                let _ = stream.read(&mut req_buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn bug133_pinned_version_rejects_mismatched_release_tag() {
+        let base_url =
+            serve_static_release_json(r#"{"tag_name":"v0.4.11","html_url":"","assets":[]}"#).await;
+
+        // 1. User pins `--version 0.4.10` from `0.4.9`, but server returns `tag_name: "v0.4.11"`.
+        let err_check = run_update_with_options(UpdateOptions {
+            args: UpdateArgs {
+                check: true,
+                version: Some("0.4.10".into()),
+                yes: true,
+                rollback: false,
+                no_restart: true,
+                json: false,
+            },
+            current_version: "0.4.9".into(),
+            current_exe: None,
+            base_url_override: Some(base_url.clone()),
+            pubkey_override: Some([0x42u8; 32]),
+        })
+        .await
+        .expect_err("pinned --version 0.4.10 must refuse release metadata for v0.4.11");
+        assert_eq!(err_check.exit_code(), UPDATE_VERIFY_ERROR_EXIT_CODE);
+
+        // 2. User pins `--version 0.4.12` from `0.4.11`, but server returns `tag_name: "v0.4.11"`.
+        // Must fail with Verify error instead of silently reporting "Already up to date".
+        let err_stale = run_update_with_options(UpdateOptions {
+            args: UpdateArgs {
+                check: false,
+                version: Some("0.4.12".into()),
+                yes: true,
+                rollback: false,
+                no_restart: true,
+                json: false,
+            },
+            current_version: "0.4.11".into(),
+            current_exe: None,
+            base_url_override: Some(base_url),
+            pubkey_override: Some([0x42u8; 32]),
+        })
+        .await
+        .expect_err("pinned --version 0.4.12 must refuse stale release metadata for v0.4.11");
+        assert_eq!(err_stale.exit_code(), UPDATE_VERIFY_ERROR_EXIT_CODE);
+    }
+
+    #[test]
+    fn bug133_find_unique_asset_rejects_conflicting_duplicate_urls() {
+        let conflicting = ReleaseMetadata {
+            tag_name: "v0.4.11".into(),
+            html_url: String::new(),
+            assets: vec![
+                release::ReleaseAsset {
+                    name: "SHA256SUMS".into(),
+                    browser_download_url: "https://github.com/a/SHA256SUMS".into(),
+                },
+                release::ReleaseAsset {
+                    name: "SHA256SUMS".into(),
+                    browser_download_url: "https://github.com/b/SHA256SUMS".into(),
+                },
+            ],
+        };
+        let err = find_unique_asset(&conflicting, "SHA256SUMS", "0.4.11", "missing").unwrap_err();
+        assert_eq!(err.exit_code(), UPDATE_VERIFY_ERROR_EXIT_CODE);
+        assert!(err.to_string().contains("conflicting duplicate"), "{err}");
+
+        let identical = ReleaseMetadata {
+            tag_name: "v0.4.11".into(),
+            html_url: String::new(),
+            assets: vec![
+                release::ReleaseAsset {
+                    name: "SHA256SUMS".into(),
+                    browser_download_url: "https://github.com/a/SHA256SUMS".into(),
+                },
+                release::ReleaseAsset {
+                    name: "SHA256SUMS".into(),
+                    browser_download_url: "https://github.com/a/SHA256SUMS".into(),
+                },
+            ],
+        };
+        let ok = find_unique_asset(&identical, "SHA256SUMS", "0.4.11", "missing").unwrap();
+        assert_eq!(ok.browser_download_url, "https://github.com/a/SHA256SUMS");
+    }
+
+    #[test]
+    fn bug133_staging_dir_refuses_preexisting_nondir_and_link_or_junction_base() {
+        let root = tempfile::tempdir().unwrap();
+        let real_base = root.path().join("real_tmp");
+        std::fs::create_dir(&real_base).unwrap();
+
+        // 1. Happy path creates a fresh directory and cleans it up on drop.
+        let created_path = {
+            let staging = create_private_staging_dir_in(&real_base).unwrap();
+            assert!(staging.path().is_dir());
+            staging.path().to_path_buf()
+        };
+        assert!(!created_path.exists());
+
+        // 2. Trailing separator on a real base directory still works cleanly.
+        let trailing_real = PathBuf::from(format!("{}/", real_base.display()));
+        let staging_trailing = create_private_staging_dir_in(&trailing_real).unwrap();
+        assert!(staging_trailing.path().is_dir());
+        drop(staging_trailing);
+
+        // 3. Pre-existing directory at exact target path must be refused (not reused).
+        let preexisting = real_base.join("preexisting_stage");
+        std::fs::create_dir(&preexisting).unwrap();
+        let err_existing = create_private_staging_dir_at(&preexisting)
+            .err()
+            .expect("pre-existing staging directory must be refused");
+        assert!(
+            !err_existing.to_string().is_empty(),
+            "expected error for pre-existing staging dir"
+        );
+
+        // 4. Non-directory file as staging base must be refused.
+        let regular_file = real_base.join("not_a_dir");
+        std::fs::write(&regular_file, b"file").unwrap();
+        let err_file = create_private_staging_dir_in(&regular_file)
+            .err()
+            .expect("file staging base must be refused");
+        assert!(
+            err_file.to_string().contains("not a directory"),
+            "{err_file}"
+        );
+
+        // 5. Symlink (Unix) / NTFS junction (Windows) staging base (with and without trailing sep)
+        // must be refused.
+        #[cfg(unix)]
+        {
+            let link_base = root.path().join("link_tmp");
+            std::os::unix::fs::symlink(&real_base, &link_base).unwrap();
+            let err_link = create_private_staging_dir_in(&link_base)
+                .err()
+                .expect("symlink staging base must be refused");
+            assert!(err_link.to_string().contains("symbolic link"), "{err_link}");
+            let link_trailing = PathBuf::from(format!("{}/", link_base.display()));
+            let err_trailing = create_private_staging_dir_in(&link_trailing)
+                .err()
+                .expect("trailing-sep symlink staging base must be refused");
+            assert!(
+                err_trailing.to_string().contains("symbolic link"),
+                "{err_trailing}"
+            );
+        }
+
+        #[cfg(windows)]
+        {
+            let junc_base = root.path().join("junc_tmp");
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&junc_base)
+                .arg(&real_base)
+                .status()
+                .expect("spawn mklink /J");
+            assert!(status.success(), "mklink /J must succeed on NTFS temp");
+            let err_junc = create_private_staging_dir_in(&junc_base)
+                .err()
+                .expect("NTFS junction staging base must be refused");
+            assert!(
+                err_junc.to_string().contains("reparse")
+                    || err_junc.to_string().contains("symbolic link"),
+                "{err_junc}"
+            );
+            let junc_trailing = PathBuf::from(format!("{}\\", junc_base.display()));
+            let err_trailing = create_private_staging_dir_in(&junc_trailing)
+                .err()
+                .expect("trailing-sep NTFS junction staging base must be refused");
+            assert!(
+                err_trailing.to_string().contains("reparse")
+                    || err_trailing.to_string().contains("symbolic link"),
+                "{err_trailing}"
+            );
+            let err_target_junc = create_private_staging_dir_at(&junc_base)
+                .err()
+                .expect("pre-existing NTFS junction staging target must be refused");
+            assert!(!err_target_junc.to_string().is_empty());
+        }
+    }
+
+    #[test]
+    fn bug133_parse_confirmation_from_bounds_input_and_validates_answers() {
+        let mut yes_lower = io::Cursor::new(b"y\n".as_slice());
+        assert!(parse_confirmation_from(&mut yes_lower).is_ok());
+        let mut yes_upper = io::Cursor::new(b"  YES \r\n".as_slice());
+        assert!(parse_confirmation_from(&mut yes_upper).is_ok());
+
+        for rejected in [b"n\n".as_slice(), b"\n".as_slice(), b"yep\n".as_slice()] {
+            let mut cur = io::Cursor::new(rejected);
+            assert!(parse_confirmation_from(&mut cur).is_err());
+        }
+
+        let oversized = vec![b'y'; MAX_CONFIRM_LINE_BYTES + 16];
+        let mut cur = io::Cursor::new(oversized.as_slice());
+        let err = parse_confirmation_from(&mut cur).unwrap_err();
+        assert!(
+            err.to_string().contains("maximum line length"),
+            "oversized confirmation input must fail cleanly: {err}"
+        );
     }
 }

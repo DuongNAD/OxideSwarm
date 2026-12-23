@@ -20,6 +20,7 @@ import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CAMPAIGNS_DIR = REPO_ROOT / "benchmarks" / "campaigns"
@@ -1062,6 +1063,387 @@ class CampaignDriverTests(unittest.TestCase):
                         os.environ.pop(k, None)
                     else:
                         os.environ[k] = prev
+
+    def test_require_isolation_off_none_empty_omits_submit_flag(self) -> None:
+        unit = {
+            "id": "u001",
+            "command": "python",
+            "args": ["standin_workload.py"],
+            "inputs": [],
+            "outputs": ["out/smoke/**"],
+            "env": {},
+            "verify": 1,
+            "verify_file": "out/smoke/verify_checksums.txt",
+            "verify_any_system": False,
+            "require_isolation": "fs",
+            "require_tags": [],
+            "os": "windows",
+            "arch": "x86_64",
+            "timeout_secs": 120,
+        }
+        # Default from manifest preserves --require-isolation fs
+        cmd_default = driver.build_submit_command("oxideswarm", unit)
+        self.assertIn("--require-isolation", cmd_default)
+        self.assertEqual(cmd_default[cmd_default.index("--require-isolation") + 1], "fs")
+
+        # Clearing overrides (`off`, `none`, `""`, case/whitespace variants) omit the flag
+        for override in ("off", "OFF", " none ", "", "   "):
+            cmd = driver.build_submit_command(
+                "oxideswarm", unit, require_isolation_override=override
+            )
+            self.assertNotIn("--require-isolation", cmd, f"override={override!r}")
+
+        # `fs` / `fs+net` overrides are preserved and normalized
+        cmd_fsnet = driver.build_submit_command(
+            "oxideswarm", unit, require_isolation_override=" FS+NET "
+        )
+        self.assertIn("--require-isolation", cmd_fsnet)
+        self.assertEqual(cmd_fsnet[cmd_fsnet.index("--require-isolation") + 1], "fs+net")
+
+        # Manifest-level `off`/`none` also omits the flag instead of failing submit CLI
+        unit_off = dict(unit, require_isolation="off")
+        self.assertNotIn("--require-isolation", driver.build_submit_command("oxideswarm", unit_off))
+        unit_none = dict(unit, require_isolation="none")
+        self.assertNotIn("--require-isolation", driver.build_submit_command("oxideswarm", unit_none))
+
+    def _run_fake_campaign(self, tmp: Path, manifest_path: Path, record_path: Path, extra_args: list[str]) -> tuple[int, str, str]:
+        wrapper = tmp / ("oxideswarm.cmd" if os.name == "nt" else "oxideswarm")
+        if not wrapper.exists():
+            wrapper = write_fake_oxideswarm(tmp)
+        state_path = tmp / "fake_state.json"
+        if not state_path.exists():
+            state = {
+                "workers": [
+                    {"name": "w1", "id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa1", "cpu_cores": 4, "ram_mb": 4096, "has_gpu": False, "tags": ["participant:P1", "os:macos", "arch:aarch64"]},
+                    {"name": "w2", "id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa2", "cpu_cores": 4, "ram_mb": 4096, "has_gpu": False, "tags": ["participant:P2", "os:macos", "arch:aarch64"]},
+                ],
+                "doctor": {"workers": [], "checks": []},
+                "behaviors": {},
+            }
+            state_path.write_text(json.dumps(state), encoding="utf-8")
+        log_dir = tmp / "fake_logs"
+        log_dir.mkdir(exist_ok=True)
+        prev = {k: os.environ.get(k) for k in ("FAKE_OXIDESWARM_STATE", "FAKE_OXIDESWARM_LOG_DIR")}
+        os.environ["FAKE_OXIDESWARM_STATE"], os.environ["FAKE_OXIDESWARM_LOG_DIR"] = str(state_path), str(log_dir)
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        try:
+            with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                rc = driver.main(["--manifest", str(manifest_path), "--bin", str(wrapper), "--record", str(record_path)] + extra_args)
+        finally:
+            for k, v in prev.items():
+                os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        return rc, out_buf.getvalue(), err_buf.getvalue()
+
+    def test_resume_fingerprint_checks_and_rerun_changed(self) -> None:
+        base_units = [
+            {"id": "u001", "seed": 100001, "params": {"n0": 30, "duration_ticks": 450000}, "env": {"ANIMA_SIM_SEED": "100001"}},
+            {"id": "u002", "seed": 100002, "params": {"n0": 30, "duration_ticks": 450000}, "env": {"ANIMA_SIM_SEED": "100002"}},
+        ]
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            r1, r2 = tmp / "runner_v1", tmp / "runner_v2"
+            r1.write_bytes(b"runner-v1")
+            r2.write_bytes(b"runner-v2")
+            sha1, sha2 = driver.file_sha256(r1), driver.file_sha256(r2)
+            m1 = make_test_manifest(tmp, units=base_units, runner_sha256={"macos/aarch64": sha1})
+            rec_path = tmp / "record.json"
+            rc, _, err = self._run_fake_campaign(tmp, m1, rec_path, ["--runner", str(r1), "--runner-system", "macos/aarch64", "--concurrency", "1", "--limit", "1"])
+            self.assertEqual(rc, 0, err)
+            old_fp = json.loads(rec_path.read_text(encoding="utf-8"))["units"][0]["fingerprint"]
+            self.assertRegex(old_fp, r"^[0-9a-f]{64}$")
+
+            # 1. Only concurrency / --limit changed -> resumes cleanly.
+            rc, out, err = self._run_fake_campaign(tmp, m1, rec_path, ["--runner", str(r1), "--runner-system", "macos/aarch64", "--concurrency", "4", "--limit", "1", "--resume", "--dry-run"])
+            self.assertEqual(rc, 0, err)
+            self.assertIn("resumed_skipped=1", out)
+            self.assertIn("[dry-run] u002:", out)
+
+            # 2. Changed duration_ticks -> refused, names u001 & field.
+            u_dur = json.loads(json.dumps(base_units))
+            u_dur[0]["params"]["duration_ticks"] = 450001
+            d_dur = tmp / "m_dur"; d_dur.mkdir()
+            m_dur = make_test_manifest(d_dur, units=u_dur, runner_sha256={"macos/aarch64": sha1})
+            rc, _, err = self._run_fake_campaign(tmp, m_dur, rec_path, ["--runner", str(r1), "--runner-system", "macos/aarch64", "--resume", "--limit", "1", "--dry-run"])
+            self.assertNotEqual(rc, 0)
+            for token in ("u001", "params.duration_ticks", "--rerun-changed"):
+                self.assertIn(token, err)
+
+            # 3. Changed seed -> refused.
+            u_seed = json.loads(json.dumps(base_units))
+            u_seed[0]["seed"] = 999999
+            d_seed = tmp / "m_seed"; d_seed.mkdir()
+            m_seed = make_test_manifest(d_seed, units=u_seed, runner_sha256={"macos/aarch64": sha1})
+            rc, _, err = self._run_fake_campaign(tmp, m_seed, rec_path, ["--runner", str(r1), "--runner-system", "macos/aarch64", "--resume", "--dry-run"])
+            self.assertNotEqual(rc, 0)
+            self.assertIn("u001", err); self.assertIn("seed", err)
+
+            # 4. Changed runner hash -> refused.
+            d_sha = tmp / "m_sha"; d_sha.mkdir()
+            m_sha = make_test_manifest(d_sha, units=base_units, runner_sha256={"macos/aarch64": sha2})
+            rc, _, err = self._run_fake_campaign(tmp, m_sha, rec_path, ["--runner", str(r2), "--runner-system", "macos/aarch64", "--resume", "--dry-run"])
+            self.assertNotEqual(rc, 0)
+            self.assertIn("u001", err); self.assertIn("runner_sha256", err)
+
+            # 5. --rerun-changed reschedules changed unit and writes reason + old fingerprint into record.
+            rc, out, err = self._run_fake_campaign(tmp, m_dur, rec_path, ["--runner", str(r1), "--runner-system", "macos/aarch64", "--resume", "--rerun-changed", "--limit", "1", "--dry-run"])
+            self.assertEqual(rc, 0, err)
+            self.assertIn("resumed_skipped=0", out); self.assertIn("[dry-run] u001:", out)
+            rc, _, err = self._run_fake_campaign(tmp, m_dur, rec_path, ["--runner", str(r1), "--runner-system", "macos/aarch64", "--resume", "--rerun-changed", "--limit", "1"])
+            self.assertEqual(rc, 0, err)
+            u1_new = json.loads(rec_path.read_text(encoding="utf-8"))["units"][0]
+            self.assertNotEqual(u1_new["fingerprint"], old_fp)
+            self.assertEqual(u1_new["rerun_changed"]["old_fingerprint"], old_fp)
+            self.assertIn("params.duration_ticks", u1_new["rerun_changed"]["reason"])
+
+    def test_resume_legacy_record_partial_check_and_refusals(self) -> None:
+        units = [
+            {"id": "u001", "seed": 100001, "params": {"n0": 30, "duration_ticks": 450000}},
+            {"id": "u002", "seed": 100002, "params": {"n0": 30, "duration_ticks": 450000}},
+        ]
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            m_same = make_test_manifest(tmp, units=units)
+            legacy_rec = tmp / "legacy.json"
+            legacy_rec.write_text(json.dumps({
+                "campaign_id": "test-pilot", "workload": {"name": "anima-engine-esel1"},
+                "units": [{"id": "u001", "seed": 100001, "params": {"n0": 30, "duration_ticks": 450000}, "status": "verified", "attempts": []}],
+            }), encoding="utf-8")
+
+            # Old record without fingerprint, same params -> resumes with partial-check line.
+            rc, out, err = self._run_fake_campaign(tmp, m_same, legacy_rec, ["--resume", "--limit", "1", "--dry-run"])
+            self.assertEqual(rc, 0, err)
+            self.assertIn("partial check", out.lower()); self.assertIn("resumed_skipped=1", out); self.assertIn("[dry-run] u002:", out)
+
+            # Old record without fingerprint, changed params -> refused.
+            u_changed = json.loads(json.dumps(units))
+            u_changed[0]["params"]["duration_ticks"] = 450001
+            d_ch = tmp / "m_ch"; d_ch.mkdir()
+            m_changed = make_test_manifest(d_ch, units=u_changed)
+            rc, _, err = self._run_fake_campaign(tmp, m_changed, legacy_rec, ["--resume", "--limit", "1", "--dry-run"])
+            self.assertNotEqual(rc, 0)
+            self.assertIn("u001", err); self.assertIn("params.duration_ticks", err)
+
+            # Unit with neither fingerprint nor seed/params -> refused.
+            bare_rec = tmp / "bare.json"
+            bare_rec.write_text(json.dumps({"campaign_id": "test-pilot", "units": [{"id": "u001", "status": "verified"}]}), encoding="utf-8")
+            rc, _, err = self._run_fake_campaign(tmp, m_same, bare_rec, ["--resume", "--limit", "1", "--dry-run"])
+            self.assertNotEqual(rc, 0)
+            self.assertIn("u001", err); self.assertIn("fingerprint", err)
+
+
+class Bug154HardeningTests(unittest.TestCase):
+    def test_main_rejects_non_finite_timeouts_and_invalid_expect_workers(self) -> None:
+        bad_cases = [
+            ["--manifest", str(DRY_RUN_MANIFEST), "--interrupt-grace-secs", "nan"],
+            ["--manifest", str(DRY_RUN_MANIFEST), "--interrupt-grace-secs", "inf"],
+            ["--manifest", str(DRY_RUN_MANIFEST), "--submit-timeout-secs", "nan"],
+            ["--manifest", str(DRY_RUN_MANIFEST), "--submit-timeout-secs", "inf"],
+            ["--manifest", str(DRY_RUN_MANIFEST), "--expect-workers", "0"],
+            ["--manifest", str(DRY_RUN_MANIFEST), "--expect-workers", "-2"],
+        ]
+        with mock.patch.object(
+            driver,
+            "load_manifest",
+            side_effect=AssertionError("load_manifest must not run for invalid CLI bounds"),
+        ):
+            for argv in bad_cases:
+                with redirect_stderr(io.StringIO()):
+                    rc = driver.main(argv)
+                self.assertEqual(rc, 2, f"expected rc=2 for {argv}, got {rc}")
+
+    def test_validate_no_secret_inputs_catches_ntfs_junction_and_symlink_to_secret_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            secret_dir = root / "outside" / ".env"
+            secret_dir.mkdir(parents=True)
+            (secret_dir / "data.txt").write_text("SECRET=1\n", encoding="utf-8")
+
+            top_link = root / "safe_input"
+            bundle_dir = root / "bundle"
+            bundle_dir.mkdir()
+            nested_link = bundle_dir / "safe_sub"
+
+            if os.name == "nt":
+                for link_path in (top_link, nested_link):
+                    res = subprocess.run(
+                        ["cmd", "/c", "mklink", "/J", str(link_path), str(secret_dir)],
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+                try:
+                    with self.assertRaises(ValueError):
+                        driver.validate_no_secret_inputs([str(top_link)], "ctx")
+                    with self.assertRaises(ValueError):
+                        driver.validate_no_secret_inputs([str(bundle_dir)], "ctx")
+                finally:
+                    for link_path in (top_link, nested_link):
+                        subprocess.run(["cmd", "/c", "rmdir", str(link_path)], capture_output=True)
+            else:
+                os.symlink(secret_dir, top_link)
+                os.symlink(secret_dir, nested_link)
+                with self.assertRaises(ValueError):
+                    driver.validate_no_secret_inputs([str(top_link)], "ctx")
+                with self.assertRaises(ValueError):
+                    driver.validate_no_secret_inputs([str(bundle_dir)], "ctx")
+
+    def test_atomic_write_json_rejects_bad_paths_symlinks_junctions_and_fifo(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / "nested" / "sub" / "record.json"
+            driver.atomic_write_json(target, {"v": 1})
+            self.assertEqual(json.loads(target.read_text(encoding="utf-8")), {"v": 1})
+            driver.atomic_write_json(target, {"v": 2})
+            self.assertEqual(json.loads(target.read_text(encoding="utf-8")), {"v": 2})
+            leftovers = [p.name for p in target.parent.iterdir() if ".tmp" in p.name]
+            self.assertEqual(leftovers, [])
+
+            for bad in ("", "   ", os.path.join(td, "d") + os.sep, td + "/"):
+                with self.assertRaises(ValueError):
+                    driver.atomic_write_json(bad, {"ok": 1})
+
+            existing_dir = Path(td) / "existing_dir"
+            existing_dir.mkdir()
+            with self.assertRaises(ValueError):
+                driver.atomic_write_json(existing_dir, {"ok": 1})
+
+            if os.name == "nt":
+                real_dir = Path(td) / "real_dir"
+                real_dir.mkdir()
+                junc = Path(td) / "junc_dir"
+                res = subprocess.run(
+                    ["cmd", "/c", "mklink", "/J", str(junc), str(real_dir)],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+                try:
+                    with self.assertRaises(ValueError):
+                        driver.atomic_write_json(junc, {"ok": 1})
+                    with self.assertRaises(ValueError):
+                        driver.atomic_write_json(junc / "rec.json", {"ok": 1})
+                    with self.assertRaises(ValueError):
+                        driver.atomic_write_json(junc / "sub" / "rec.json", {"ok": 1})
+                finally:
+                    subprocess.run(["cmd", "/c", "rmdir", str(junc)], capture_output=True)
+            else:
+                real_file = Path(td) / "real.json"
+                real_file.write_text('{"orig": true}\n', encoding="utf-8")
+                link_file = Path(td) / "link.json"
+                os.symlink(real_file, link_file)
+                with self.assertRaises(ValueError):
+                    driver.atomic_write_json(link_file, {"new": True})
+
+                real_dir = Path(td) / "real_dir"
+                real_dir.mkdir()
+                link_dir = Path(td) / "link_dir"
+                os.symlink(real_dir, link_dir)
+                with self.assertRaises(ValueError):
+                    driver.atomic_write_json(link_dir / "rec.json", {"ok": 1})
+                with self.assertRaises(ValueError):
+                    driver.atomic_write_json(link_dir / "sub" / "rec.json", {"ok": 1})
+
+                if hasattr(os, "mkfifo"):
+                    fifo = Path(td) / "rec.fifo"
+                    os.mkfifo(fifo)
+                    with self.assertRaises(ValueError):
+                        driver.atomic_write_json(fifo, {"ok": 1})
+
+    def test_atomic_write_json_allows_symlinked_system_temp_root_but_refuses_nested_links(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            real_tmp = root / "real_tmp"
+            outside = root / "outside"
+            outside_sub = outside / "existing_sub"
+            real_tmp.mkdir()
+            outside_sub.mkdir(parents=True)
+
+            alias_tmp = root / "alias_tmp"
+            nested_link = real_tmp / "evil_link"
+            untrusted_link = root / "untrusted_link"
+            links_to_clean: list[Path] = []
+
+            def _make_dir_link(link_path: Path, target_path: Path) -> None:
+                if os.name == "nt":
+                    res = subprocess.run(
+                        ["cmd", "/c", "mklink", "/J", str(link_path), str(target_path)],
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+                else:
+                    os.symlink(target_path, link_path)
+                links_to_clean.append(link_path)
+
+            try:
+                _make_dir_link(alias_tmp, real_tmp)
+                _make_dir_link(nested_link, outside)
+                _make_dir_link(untrusted_link, outside)
+
+                with mock.patch.object(driver.tempfile, "gettempdir", return_value=str(alias_tmp)):
+                    driver.atomic_write_json(alias_tmp / "record.json", {"direct": True})
+                    self.assertEqual(
+                        json.loads((real_tmp / "record.json").read_text(encoding="utf-8")),
+                        {"direct": True},
+                    )
+
+                    driver.atomic_write_json(alias_tmp / "nested" / "record.json", {"nested": True})
+                    self.assertEqual(
+                        json.loads((real_tmp / "nested" / "record.json").read_text(encoding="utf-8")),
+                        {"nested": True},
+                    )
+
+                    for bad in (
+                        alias_tmp / "evil_link" / "record.json",
+                        alias_tmp / "evil_link" / "missing_sub" / "record.json",
+                        alias_tmp / "evil_link" / "existing_sub" / "record.json",
+                        untrusted_link / "record.json",
+                    ):
+                        with self.assertRaises(ValueError):
+                            driver.atomic_write_json(bad, {"ok": 1})
+                    self.assertFalse((outside / "record.json").exists())
+                    self.assertFalse((outside / "missing_sub").exists())
+                    self.assertFalse((outside_sub / "record.json").exists())
+
+                    if os.name != "nt":
+                        sentinel = outside / "sentinel.json"
+                        sentinel.write_text('{"keep": true}\n', encoding="utf-8")
+                        os.symlink(sentinel, real_tmp / "sym.json")
+                        with self.assertRaises(ValueError):
+                            driver.atomic_write_json(alias_tmp / "sym.json", {"ok": 1})
+            finally:
+                if os.name == "nt":
+                    for link_path in reversed(links_to_clean):
+                        subprocess.run(["cmd", "/c", "rmdir", str(link_path)], capture_output=True)
+
+    def test_load_resume_and_orphans_refuse_links_and_non_regular_files(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            rec = Path(td) / "record.json"
+            rec.write_text(json.dumps({"campaign_id": "c1", "units": []}), encoding="utf-8")
+
+            if os.name == "nt":
+                fake_lstat = os.stat_result((stat.S_IFLNK | 0o777, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+                with mock.patch.object(driver.os, "lstat", return_value=fake_lstat):
+                    with self.assertRaises(ValueError):
+                        driver.load_resume_units(rec, "c1")
+                    self.assertEqual(driver._load_orphans(rec), {})
+            else:
+                link_rec = Path(td) / "link_rec.json"
+                os.symlink(rec, link_rec)
+                with self.assertRaises(ValueError):
+                    driver.load_resume_units(link_rec, "c1")
+
+                sidecar = Path(driver._orphans_sidecar_path(rec))
+                os.symlink(rec, sidecar)
+                self.assertEqual(driver._load_orphans(rec), {})
+                sidecar.unlink()
+
+                if hasattr(os, "mkfifo"):
+                    fifo = Path(td) / "rec.fifo"
+                    os.mkfifo(fifo)
+                    with self.assertRaises(ValueError):
+                        driver.load_resume_units(fifo, "c1")
+                    os.mkfifo(sidecar)
+                    self.assertEqual(driver._load_orphans(rec), {})
 
 
 if __name__ == "__main__":

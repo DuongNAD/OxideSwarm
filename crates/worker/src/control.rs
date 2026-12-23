@@ -2213,6 +2213,65 @@ pub async fn send_control_request(
     }
 }
 
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzzing {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+
+    /// Parses and dispatches an untrusted JSON `ControlRequest` against an isolated in-memory
+    /// `ControlHandle` (no disk persistence, no socket), and exercises `ControlResponse` JSON
+    /// parsing and `parse_pause_until` against a fixed reference UTC timestamp.
+    pub fn fuzz_control_parsers(raw: &[u8]) {
+        if let Ok(text) = std::str::from_utf8(raw) {
+            let trimmed = text.trim();
+            if let Ok(req) = serde_json::from_str::<ControlRequest>(trimmed) {
+                let handle = ControlHandle::new(
+                    Uuid::nil(),
+                    "fuzz-worker",
+                    Arc::new(AtomicUsize::new(0)),
+                    WorkerLimitsConfig::default(),
+                    None,
+                    None,
+                );
+                let resp = handle.handle_request(req);
+                if let Ok(encoded) = serde_json::to_string(&resp) {
+                    let _ = serde_json::from_str::<ControlResponse>(&encoded);
+                }
+            }
+            let _ = serde_json::from_str::<ControlResponse>(trimmed);
+            let fixed_now =
+                DateTime::<Utc>::from_timestamp(1_765_600_000, 0).unwrap_or_else(Utc::now);
+            let _ = parse_pause_until(trimmed, fixed_now);
+        }
+    }
+
+    /// Exercises `process_control_stream` over an in-memory `tokio::io::duplex` stream without
+    /// waiting on network timeouts (the writer half is closed immediately after sending `raw`).
+    pub async fn fuzz_control_stream(raw: &[u8]) {
+        let cap = (MAX_CONTROL_LINE_BYTES + 512).max(raw.len().saturating_add(64));
+        let (mut client, server) = tokio::io::duplex(cap.min(MAX_CONTROL_LINE_BYTES * 2));
+        let handle = ControlHandle::new(
+            Uuid::nil(),
+            "fuzz-worker",
+            Arc::new(AtomicUsize::new(0)),
+            WorkerLimitsConfig::default(),
+            None,
+            None,
+        );
+        let bounded = &raw[..raw.len().min(MAX_CONTROL_LINE_BYTES + 128)];
+        let write_fut = async move {
+            let _ = client.write_all(bounded).await;
+            let _ = client.shutdown().await;
+            let mut reply = Vec::new();
+            let _ = tokio::io::AsyncReadExt::take(client, (MAX_CONTROL_LINE_BYTES + 1024) as u64)
+                .read_to_end(&mut reply)
+                .await;
+        };
+        let _ = tokio::join!(process_control_stream(server, handle), write_fut);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

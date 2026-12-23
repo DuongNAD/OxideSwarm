@@ -32,10 +32,13 @@ import copy
 import datetime
 import hashlib
 import json
+import math
 import os
 import platform
 import re
+import secrets
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -69,6 +72,64 @@ MASTER_PAREN_RE = re.compile(r"(\(Master:\s*)([^)]+)(\))")
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 FORBIDDEN_INPUT_EXACT = frozenset({".env", "cluster.secret", "invite.oxs"})
+MAX_JSON_READ_BYTES = 64 * 1024 * 1024
+
+
+def _is_link_or_reparse(path: str | os.PathLike[str]) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    if os.name == "nt":
+        attrs = getattr(st, "st_file_attributes", 0)
+        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+        if attrs & reparse_flag:
+            return True
+        if getattr(st, "st_reparse_tag", 0):
+            return True
+    return False
+
+
+def _read_regular_json_checked(
+    path: str | os.PathLike[str],
+    *,
+    max_bytes: int = MAX_JSON_READ_BYTES,
+) -> Any:
+    raw = os.fspath(path)
+    if _is_link_or_reparse(raw):
+        raise ValueError(f"refusing symlink or reparse point: {raw}")
+    st = os.lstat(raw)
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"refusing non-regular file: {raw}")
+    if st.st_size > max_bytes:
+        raise ValueError(f"JSON file exceeds {max_bytes} byte limit: {raw}")
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    fd = os.open(raw, flags)
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise ValueError(f"refusing non-regular file: {raw}")
+        if fst.st_size > max_bytes:
+            raise ValueError(f"JSON file exceeds {max_bytes} byte limit: {raw}")
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            data = f.read(max_bytes + 1)
+    except BaseException:
+        if fd != -1:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise
+    if len(data) > max_bytes:
+        raise ValueError(f"JSON file exceeds {max_bytes} byte limit: {raw}")
+    return json.loads(data.decode("utf-8"))
 
 
 def utc_now_iso() -> str:
@@ -206,7 +267,7 @@ def validate_no_secret_inputs(
             )
         local, _ = _input_spec_parts(spec.strip())
         local_path = _resolve_local_input_path(local, base_dir)
-        if os.path.islink(local_path):
+        if _is_link_or_reparse(local_path):
             target_name = os.path.basename(os.path.realpath(local_path))
             if is_forbidden_filename(target_name):
                 raise ValueError(
@@ -233,7 +294,7 @@ def validate_no_secret_inputs(
                         raise ValueError(
                             f"{context}: directory input {spec!r} contains forbidden directory {rel_d!r}"
                         )
-                    if os.path.islink(full_d) and is_forbidden_filename(
+                    if _is_link_or_reparse(full_d) and is_forbidden_filename(
                         os.path.basename(os.path.realpath(full_d))
                     ):
                         raise ValueError(
@@ -247,7 +308,7 @@ def validate_no_secret_inputs(
                         raise ValueError(
                             f"{context}: directory input {spec!r} contains forbidden file {rel_f!r}"
                         )
-                    if os.path.islink(full_f) and is_forbidden_filename(
+                    if _is_link_or_reparse(full_f) and is_forbidden_filename(
                         os.path.basename(os.path.realpath(full_f))
                     ):
                         raise ValueError(
@@ -997,6 +1058,24 @@ def extract_task_id(doc: dict[str, Any] | None, stdout: str, stderr: str) -> str
     return None
 
 
+def normalize_require_isolation(value: str | None) -> str | None:
+    """Normalize `--require-isolation` values for `oxideswarm submit`.
+
+    `oxideswarm submit --require-isolation` only accepts `fs` or `fs+net`
+    (every worker is at least `off`), so `""`, `"off"`, and `"none"` (any case)
+    clear the flag instead of forwarding an invalid value.
+    """
+    if value is None:
+        return None
+    stripped = str(value).strip()
+    lower = stripped.lower()
+    if lower in ("", "off", "none"):
+        return None
+    if lower in ("fs", "fs+net"):
+        return lower
+    return stripped
+
+
 def build_submit_command(
     binary: str,
     unit: dict[str, Any],
@@ -1026,7 +1105,8 @@ def build_submit_command(
     if unit.get("verify_any_system"):
         cmd.append("--verify-any-system")
 
-    iso = require_isolation_override if require_isolation_override is not None else unit.get("require_isolation")
+    raw_iso = require_isolation_override if require_isolation_override is not None else unit.get("require_isolation")
+    iso = normalize_require_isolation(raw_iso)
     if iso:
         cmd.extend(["--require-isolation", iso])
     for tag in unit.get("require_tags") or []:
@@ -1544,19 +1624,143 @@ def compute_per_participant(
     return out
 
 
-def atomic_write_json(path: str | os.PathLike[str], payload: dict[str, Any]) -> None:
-    target = os.path.abspath(path)
-    parent = os.path.dirname(target)
-    os.makedirs(parent, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(prefix=".record-", suffix=".tmp", dir=parent)
+def _resolve_system_temp_prefix(abs_target: str) -> tuple[str, str | None]:
+    """Resolve a known OS/system temp root symlink prefix once (e.g. macOS `/tmp -> /private/tmp`).
+
+    Only canonicalizes the matched system temp root itself; any symlink or NTFS reparse point
+    below that root (or outside a system temp root) remains intact and is refused downstream.
+    """
+    candidates: list[str] = []
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=2)
-            f.write("\n")
+        td = tempfile.gettempdir()
+        if td:
+            candidates.append(td)
+    except Exception:
+        pass
+    if os.name != "nt":
+        candidates.extend(("/tmp", "/var/tmp"))
+
+    best: tuple[int, str, str] | None = None
+    for raw_root in candidates:
+        root_abs = os.path.abspath(raw_root)
+        if os.path.dirname(root_abs) == root_abs:
+            continue
+        root_abs = root_abs.rstrip("\\/")
+        if not root_abs:
+            continue
+        try:
+            rel = os.path.relpath(abs_target, root_abs)
+        except ValueError:
+            continue
+        if (
+            rel in (".", "..")
+            or rel.startswith(".." + os.sep)
+            or (os.altsep is not None and rel.startswith(".." + os.altsep))
+        ):
+            continue
+        try:
+            real_root = os.path.realpath(root_abs)
+            real_st = os.lstat(real_root)
+        except OSError:
+            continue
+        if _is_link_or_reparse(real_root) or not stat.S_ISDIR(real_st.st_mode):
+            continue
+        root_len = len(os.path.normcase(root_abs))
+        if best is None or root_len > best[0]:
+            best = (root_len, real_root, rel)
+
+    if best is None:
+        return abs_target, None
+    _, real_root, rel = best
+    return os.path.join(real_root, rel), real_root
+
+
+def atomic_write_json(path: str | os.PathLike[str], payload: dict[str, Any]) -> None:
+    raw = os.fspath(path)
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("output JSON path must be a non-empty string")
+    if raw.endswith("/") or (os.name == "nt" and raw.endswith("\\")):
+        raise ValueError(f"output JSON path must not end with a path separator: {raw!r}")
+    target, canonical_temp_root = _resolve_system_temp_prefix(os.path.abspath(raw))
+    parent = os.path.dirname(target)
+    basename = os.path.basename(target)
+    if not parent or not basename or basename in (".", ".."):
+        raise ValueError(f"invalid output JSON path: {raw!r}")
+
+    # Refuse symlink / NTFS reparse point on the nearest existing ancestor of parent
+    # (and on every existing ancestor below a canonicalized system temp root).
+    probe = parent
+    while True:
+        try:
+            st = os.lstat(probe)
+        except FileNotFoundError:
+            next_probe = os.path.dirname(probe)
+            if next_probe == probe:
+                break
+            probe = next_probe
+            continue
+        if _is_link_or_reparse(probe):
+            raise ValueError(f"refusing symlink or reparse-point parent directory: {probe}")
+        if not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"output parent is not a directory: {probe}")
+        break
+
+    if canonical_temp_root is not None:
+        norm_stop = os.path.normcase(canonical_temp_root)
+        anc = probe
+        while anc and os.path.normcase(anc) != norm_stop:
+            if _is_link_or_reparse(anc):
+                raise ValueError(f"refusing symlink or reparse-point parent directory: {anc}")
+            anc_st = os.lstat(anc)
+            if not stat.S_ISDIR(anc_st.st_mode):
+                raise ValueError(f"output parent is not a directory: {anc}")
+            next_anc = os.path.dirname(anc)
+            if next_anc == anc:
+                break
+            anc = next_anc
+
+    os.makedirs(parent, exist_ok=True)
+    if _is_link_or_reparse(parent):
+        raise ValueError(f"refusing symlink or reparse-point parent directory: {parent}")
+    parent_st = os.lstat(parent)
+    if not stat.S_ISDIR(parent_st.st_mode):
+        raise ValueError(f"output parent is not a directory: {parent}")
+
+    if _is_link_or_reparse(target):
+        raise ValueError(f"refusing to overwrite symlink or reparse point: {target}")
+    try:
+        target_st = os.lstat(target)
+    except FileNotFoundError:
+        target_st = None
+    if target_st is not None:
+        if stat.S_ISDIR(target_st.st_mode):
+            raise ValueError(f"refusing to overwrite directory: {target}")
+        if not stat.S_ISREG(target_st.st_mode):
+            raise ValueError(f"refusing to overwrite non-regular file: {target}")
+
+    tmp_path = os.path.join(parent, f".{basename}.tmp.{os.getpid()}.{secrets.token_hex(8)}")
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    fd = os.open(tmp_path, flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            fd = -1
+            encoded = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
+            f.write(encoded)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp_path, target)
-    except Exception:
+    except BaseException:
+        if fd != -1:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
             os.unlink(tmp_path)
         except OSError:
@@ -1570,11 +1774,8 @@ def _orphans_sidecar_path(record_path: str | os.PathLike[str]) -> str:
 
 def _load_orphans(record_path: str | os.PathLike[str]) -> dict[str, list[str]]:
     sidecar = _orphans_sidecar_path(record_path)
-    if not os.path.exists(sidecar):
-        return {}
     try:
-        with open(sidecar, encoding="utf-8") as f:
-            raw = json.load(f)
+        raw = _read_regular_json_checked(sidecar)
         if not isinstance(raw, dict):
             return {}
         out: dict[str, list[str]] = {}
@@ -1611,8 +1812,7 @@ def load_resume_units(
     so a plain `--resume` resubmits them automatically. Excludes `failed` when
     `retry_failed=True`.
     """
-    with open(record_path, encoding="utf-8") as f:
-        existing = json.load(f)
+    existing = _read_regular_json_checked(record_path)
     if not isinstance(existing, dict):
         raise ValueError("existing record must be a JSON object")
     if existing.get("campaign_id") != campaign_id:
@@ -1627,6 +1827,127 @@ def load_resume_units(
         if isinstance(rec, dict) and isinstance(rec.get("id"), str) and rec.get("status") in keep:
             retained[rec["id"]] = rec
     return retained, existing
+
+
+def _canonical_sha256(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")).hexdigest()
+
+
+def _diff_params(old_p: Any, new_p: Any) -> list[str]:
+    if not isinstance(old_p, dict) or not isinstance(new_p, dict):
+        return ["params"]
+    return [f"params.{k}" for k in sorted(set(old_p) | set(new_p)) if old_p.get(k) != new_p.get(k) or (k in old_p) != (k in new_p)] or ["params"]
+
+
+def compute_unit_fingerprint(
+    manifest: dict[str, Any], unit: dict[str, Any], *, extra_inputs: list[str] | None = None,
+    runner_spec: str | None = None, runner_system: str | None = None, runner_sha256: str | None = None,
+) -> tuple[str, dict[str, str]]:
+    """Compute SHA-256 fingerprint and per-field digests for what decides a unit's result."""
+    wl = manifest.get("workload") or {}
+    eff_sys = runner_system or (f"{unit['os']}/{unit['arch']}" if unit.get("os") and unit.get("arch") else None)
+    hashes = wl.get("runner_sha256")
+    if runner_sha256:
+        eff_sha: Any = runner_sha256.strip().lower()
+    elif eff_sys and isinstance(hashes, dict):
+        v = hashes.get(eff_sys)
+        eff_sha = v.strip().lower() if isinstance(v, str) else v
+    elif isinstance(hashes, dict) and hashes:
+        eff_sha = {k: (v.strip().lower() if isinstance(v, str) else v) for k, v in sorted(hashes.items())}
+    else:
+        eff_sha = hashes.strip().lower() if isinstance(hashes, str) and hashes.strip() else None
+
+    norm_dir = os.path.normcase(os.path.abspath(manifest.get("manifest_dir") or ""))
+    norm_inputs: list[str] = []
+    for spec in list(unit.get("inputs") or []) + list(extra_inputs or []):
+        local, sandbox = _input_spec_parts(spec)
+        if runner_spec is not None and spec == runner_spec:
+            norm_inputs.append(f"<runner>:{sandbox}" if sandbox else "<runner>")
+            continue
+        abs_l = os.path.abspath(local)
+        try:
+            rel = os.path.relpath(abs_l, norm_dir) if os.path.normcase(abs_l).startswith(norm_dir + os.sep) else abs_l
+        except ValueError:
+            rel = abs_l
+        rel = rel.replace("\\", "/")
+        norm_inputs.append(f"{rel}:{sandbox}" if sandbox else rel)
+
+    spec_obj: dict[str, Any] = {
+        "id": unit["id"], "seed": unit.get("seed"), "params": unit.get("params") or {},
+        "command": unit.get("command"), "args": list(unit.get("args") or []), "env": dict(unit.get("env") or {}),
+        "inputs": norm_inputs, "outputs": list(unit.get("outputs") or []),
+        "verify": unit.get("verify"), "verify_file": unit.get("verify_file"),
+        "verify_any_system": bool(unit.get("verify_any_system", False)),
+        "workload.commit": wl.get("commit"), "runner_system": eff_sys, "runner_sha256": eff_sha,
+    }
+    return _canonical_sha256(spec_obj), {k: _canonical_sha256(v)[:16] for k, v in spec_obj.items()}
+
+
+def validate_resume_units(
+    retained: dict[str, dict[str, Any]], existing: dict[str, Any], manifest: dict[str, Any],
+    selected_units: list[dict[str, Any]], unit_fingerprints: dict[str, tuple[str, dict[str, str]]],
+    *, runner_system: str | None = None, runner_sha256: str | None = None, rerun_changed: bool = False,
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], list[str]]:
+    """Verify retained `--resume` units against current fingerprints (or partial legacy fields)."""
+    old_w = existing.get("workload") if isinstance(existing.get("workload"), dict) else {}
+    old_rsha = old_w.get("runner_sha256").strip().lower() if isinstance(old_w.get("runner_sha256"), str) and old_w.get("runner_sha256").strip() else None
+    old_rsys = old_w.get("runner_system") if isinstance(old_w.get("runner_system"), str) else None
+    cur_hashes = (manifest.get("workload") or {}).get("runner_sha256")
+    kept, changed_details, rerun_info, partial_ids = dict(retained), [], {}, []
+
+    for unit in selected_units:
+        uid = unit["id"]
+        if uid not in kept:
+            continue
+        rec = kept[uid]
+        new_fp, new_fields = unit_fingerprints[uid]
+        old_fp = rec.get("fingerprint") if isinstance(rec.get("fingerprint"), str) and rec.get("fingerprint") else None
+        diffs: list[str] = []
+        if old_fp is not None:
+            if old_fp != new_fp:
+                old_fields = rec.get("fingerprint_fields")
+                if isinstance(old_fields, dict):
+                    for k in sorted(new_fields):
+                        if old_fields.get(k) != new_fields[k]:
+                            diffs.extend(_diff_params(rec.get("params"), unit.get("params")) if k == "params" else [k])
+                if not diffs:
+                    if rec.get("seed") != unit.get("seed"):
+                        diffs.append("seed")
+                    if (rec.get("params") or {}) != (unit.get("params") or {}):
+                        diffs.extend(_diff_params(rec.get("params"), unit.get("params")))
+                    diffs = diffs or ["fingerprint"]
+        elif "seed" not in rec and not isinstance(rec.get("params"), dict):
+            diffs.append("fingerprint (missing)")
+        else:
+            if rec.get("seed") != unit.get("seed"):
+                diffs.append("seed")
+            if (rec.get("params") or {}) != (unit.get("params") or {}):
+                diffs.extend(_diff_params(rec.get("params"), unit.get("params")))
+            cur_rsha = runner_sha256.strip().lower() if runner_sha256 else None
+            if cur_rsha is None and isinstance(cur_hashes, dict):
+                lookup_sys = runner_system or old_rsys
+                if lookup_sys and isinstance(cur_hashes.get(lookup_sys), str):
+                    cur_rsha = cur_hashes[lookup_sys].strip().lower()
+            if cur_rsha is None and old_rsha is not None and isinstance(cur_hashes, dict):
+                if old_rsha not in {v.strip().lower() for v in cur_hashes.values() if isinstance(v, str)}:
+                    diffs.append("workload.runner_sha256")
+            elif (old_rsha is not None or cur_rsha is not None) and old_rsha != cur_rsha:
+                diffs.append("workload.runner_sha256")
+            if not diffs:
+                partial_ids.append(uid)
+
+        if diffs:
+            changed_details.append(f"{uid} ({', '.join(diffs)})")
+            rerun_info[uid] = {"reason": f"changed fields: {', '.join(diffs)}", "old_fingerprint": old_fp}
+            if rerun_changed:
+                kept.pop(uid, None)
+
+    if changed_details and not rerun_changed:
+        raise ValueError(
+            "--resume refused: retained unit definition(s) changed: " + "; ".join(changed_details)
+            + ". Use a new campaign_id and --record, or pass --rerun-changed to re-run changed units."
+        )
+    return kept, rerun_info, partial_ids
 
 
 def _cluster_env(secret_file: str | None) -> dict[str, str]:
@@ -1798,7 +2119,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--limit", type=int, help="Run at most N pending units in this invocation")
     ap.add_argument("--expect-workers", type=int, help="Pass --expect-workers N to `doctor --json`")
     ap.add_argument("--skip-doctor", action="store_true", help="Skip `oxideswarm doctor --json` before running")
-    ap.add_argument("--require-isolation", help="Override `defaults.require_isolation` for every unit")
+    ap.add_argument(
+        "--require-isolation",
+        help="Override `defaults.require_isolation` for every unit (`fs`, `fs+net`, or `off`/`none`/empty to clear)",
+    )
     ap.add_argument(
         "--interrupt-grace-secs",
         type=float,
@@ -1817,6 +2141,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     ap.add_argument("--resume", action="store_true", help="Skip completed units in --record (always resubmits interrupted/verify_error)")
     ap.add_argument("--retry-failed", action="store_true", help="With --resume, also retry units in state `failed`")
+    ap.add_argument(
+        "--rerun-changed",
+        action="store_true",
+        help="With --resume, drop retained units whose manifest fingerprint changed so they run again",
+    )
     ap.add_argument("--dry-run", action="store_true", help="Validate manifest and print planned commands without running")
     return ap.parse_args(argv)
 
@@ -1829,11 +2158,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.limit is not None and args.limit < 1:
         print("error: --limit must be >= 1", file=sys.stderr)
         return 2
-    if args.interrupt_grace_secs < 0:
-        print("error: --interrupt-grace-secs must be >= 0", file=sys.stderr)
+    if args.expect_workers is not None and args.expect_workers < 1:
+        print("error: --expect-workers must be >= 1", file=sys.stderr)
         return 2
-    if args.submit_timeout_secs is not None and args.submit_timeout_secs <= 0:
-        print("error: --submit-timeout-secs must be > 0", file=sys.stderr)
+    if not math.isfinite(args.interrupt_grace_secs) or args.interrupt_grace_secs < 0:
+        print("error: --interrupt-grace-secs must be a finite number >= 0", file=sys.stderr)
+        return 2
+    if args.submit_timeout_secs is not None and (
+        not math.isfinite(args.submit_timeout_secs) or args.submit_timeout_secs <= 0
+    ):
+        print("error: --submit-timeout-secs must be a finite number > 0", file=sys.stderr)
         return 2
 
     try:
@@ -1861,6 +2195,7 @@ def main(argv: list[str] | None = None) -> int:
             extra_inputs.append(f"{local}:{sandbox}" if sandbox else local)
 
         runner_sha256: str | None = None
+        runner_spec: str | None = None
         if args.runner:
             runner_spec, runner_sha256 = verify_runner_hash(
                 manifest["workload"], args.runner, args.runner_system
@@ -1885,8 +2220,21 @@ def main(argv: list[str] | None = None) -> int:
     workload_ready = manifest["workload"].get("runner_ready", True)
     blocker_msg = manifest["workload"].get("blocker") or "manifest marks workload.runner_ready = false"
 
+    unit_fingerprints = {
+        u["id"]: compute_unit_fingerprint(
+            manifest,
+            u,
+            extra_inputs=extra_inputs,
+            runner_spec=runner_spec,
+            runner_system=normalized_runner_system,
+            runner_sha256=runner_sha256,
+        )
+        for u in selected_units
+    }
+
     record_path = args.record or _default_record_path(args.manifest)
     retained: dict[str, dict[str, Any]] = {}
+    rerun_changed_info: dict[str, dict[str, Any]] = {}
     started_at = utc_now_iso()
     resumed_at: list[str] = []
     if args.resume:
@@ -1897,9 +2245,24 @@ def main(argv: list[str] | None = None) -> int:
             retained, existing = load_resume_units(
                 record_path, manifest["campaign_id"], retry_failed=args.retry_failed
             )
+            retained, rerun_changed_info, partial_ids = validate_resume_units(
+                retained,
+                existing,
+                manifest,
+                selected_units,
+                unit_fingerprints,
+                runner_system=normalized_runner_system,
+                runner_sha256=runner_sha256,
+                rerun_changed=args.rerun_changed,
+            )
         except (OSError, ValueError) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 1
+        if partial_ids:
+            print(
+                f"[resume] partial check: {len(partial_ids)} retained unit(s) have no fingerprint "
+                f"(compared seed, params, workload.runner_sha256 only)"
+            )
         started_at = existing.get("started_at_utc") or started_at
         resumed_at = list(existing.get("resumed_at_utc") or []) + [utc_now_iso()]
 
@@ -1913,6 +2276,11 @@ def main(argv: list[str] | None = None) -> int:
             f"selected={len(selected_units)} resumed_skipped={len(retained)} scheduled={len(pending_units)} "
             f"concurrency={args.concurrency}"
         )
+        if rerun_changed_info:
+            print(
+                "[dry-run] rerun_changed="
+                + ", ".join(f"{uid} ({info['reason']})" for uid, info in rerun_changed_info.items())
+            )
         if pin_os or pin_arch:
             print(f"[dry-run] system_pin={pin_os or '*'}/{pin_arch or '*'}")
         if runner_sha256:
@@ -2058,6 +2426,11 @@ def main(argv: list[str] | None = None) -> int:
                 submit_timeout_override=args.submit_timeout_secs,
                 orphan_recorder=record_orphan,
             )
+            fp, fp_fields = unit_fingerprints[unit["id"]]
+            rec["fingerprint"] = fp
+            rec["fingerprint_fields"] = fp_fields
+            if unit["id"] in rerun_changed_info:
+                rec["rerun_changed"] = rerun_changed_info[unit["id"]]
             with state_lock:
                 units_by_id[unit["id"]] = rec
                 flush_checkpoint(finished_at=None, interrupted=stop_event.is_set())

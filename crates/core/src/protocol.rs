@@ -28,12 +28,21 @@ pub use codec::{
     MessageReader, MessageTransport, MessageWriter, AEAD_RECORD_OVERHEAD,
 };
 #[cfg(any(test, feature = "test-extensions"))]
-pub use codec::{deserialize_message_as_v10, serialize_v10_client_message};
+pub use codec::{deserialize_message_as_v11, serialize_v11_client_message};
 
 /// Maximum allowable frame size in bytes (64 MB).
 pub const MAX_FRAME_SIZE: usize = 64 * 1024 * 1024;
+/// Maximum payload bytes carried in one `TaskOutputChunk` frame (`16 KiB`, AX-3, design 0109 D1).
+pub const MAX_LIVE_OUTPUT_CHUNK_BYTES: usize = 16 * 1024;
 /// Length prefix field width in bytes (4-byte unsigned big-endian integer).
 pub const LENGTH_FIELD_BYTES: usize = 4;
+
+/// Output stream discriminator for incremental live task output chunks (AX-3, design 0109 D1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OutputStream {
+    Stdout,
+    Stderr,
+}
 
 /// Wire protocol format discriminator identifiers.
 pub const WIRE_FORMAT_JSON: u8 = 0x01;
@@ -46,10 +55,10 @@ pub const WIRE_FORMAT_AUTH: u8 = 0x03;
 pub const WIRE_FORMAT_ENCRYPTED: u8 = 0x04;
 
 /// Current wire protocol version.
-pub const PROTOCOL_VERSION_CURRENT: u32 = 11;
+pub const PROTOCOL_VERSION_CURRENT: u32 = 12;
 /// Minimum wire protocol version compatible with this build. One version back while the window
 /// of design 0083 is open (`CURRENT - 1`); equal to `CURRENT` when a wire change closes it.
-pub const PROTOCOL_VERSION_MIN_COMPATIBLE: u32 = 10;
+pub const PROTOCOL_VERSION_MIN_COMPATIBLE: u32 = 11;
 /// Protocol version assumed when a JSON peer omits `protocol_version`.
 pub const LEGACY_UNVERSIONED_PROTOCOL_VERSION: u32 = 2;
 
@@ -131,6 +140,8 @@ impl ProtocolCapabilities {
     /// `oxideswarm-tree/2` directory manifests carrying symbolic links or empty directories
     /// (design 0039 W11).
     pub const TREE_V2: Self = Self(1 << 13);
+    /// Live task stdout/stderr chunk streaming (`WorkerMessage::TaskOutputChunk`, AX-3, design 0109).
+    pub const LIVE_OUTPUT: Self = Self(1 << 14);
 
     pub const fn all_supported() -> Self {
         Self(
@@ -145,7 +156,8 @@ impl ProtocolCapabilities {
                 | Self::BLOB_TRANSFER.0
                 | Self::THREE_D.0
                 | Self::SESSION_RESUME.0
-                | Self::TREE_V2.0,
+                | Self::TREE_V2.0
+                | Self::LIVE_OUTPUT.0,
         )
     }
 
@@ -364,6 +376,15 @@ pub enum WorkerMessage {
         worker_id: Uuid,
         running: Vec<TaskId>,
     },
+    /// Incremental live stdout/stderr chunk emitted by a worker during task execution
+    /// (AX-3, design 0109, protocol 12). Appended last so existing positional indices do not move.
+    TaskOutputChunk {
+        worker_id: Uuid,
+        task_id: TaskId,
+        stream: OutputStream,
+        seq: u64,
+        bytes: TaskBytes,
+    },
 }
 
 impl WorkerMessage {
@@ -391,6 +412,7 @@ impl WorkerMessage {
             Self::UnknownVariant { .. } => "UnknownVariant",
             Self::BlobRequest { .. } => "BlobRequest",
             Self::ResumeSession { .. } => "ResumeSession",
+            Self::TaskOutputChunk { .. } => "TaskOutputChunk",
         }
     }
 
@@ -408,6 +430,7 @@ impl WorkerMessage {
             Self::UnknownVariant { .. } => Uuid::nil(),
             Self::BlobRequest { .. } => Uuid::nil(),
             Self::ResumeSession { worker_id, .. } => *worker_id,
+            Self::TaskOutputChunk { worker_id, .. } => *worker_id,
         }
     }
 }
@@ -739,6 +762,13 @@ pub enum ClientMessage {
     /// Releases a non-live `worker_id` claim so an enrolled member can register with that ID
     /// (design 0051 D5/D6; requires `admin` role).
     ReleaseWorkerId { worker_id: Uuid },
+    /// Requests buffered and optional live output chunks for a running or recently finished task
+    /// (AX-3, design 0109, protocol 12). Appended last so existing positional indices do not move.
+    SubscribeTaskOutput {
+        task_id: TaskId,
+        after_seq: Option<u64>,
+        follow: bool,
+    },
 }
 
 /// Responses sent from the Master node to the CLI client.
@@ -869,20 +899,53 @@ pub enum ClientResponse {
     WorkerIdReleased {
         worker_id: Uuid,
     },
+    /// One buffered or live output chunk in reply to `ClientMessage::SubscribeTaskOutput`
+    /// (AX-3, design 0109, protocol 12). Appended last so existing positional indices do not move.
+    TaskOutputChunk {
+        task_id: TaskId,
+        stream: OutputStream,
+        /// Master-monotonic broker sequence across task retries/failover (`1, 2, ...`).
+        seq: u64,
+        /// Attempt-scoped retry epoch starting at `1`.
+        attempt: u32,
+        dropped_bytes: u64,
+        bytes: TaskBytes,
+    },
+    /// Marks the end of a `SubscribeTaskOutput` stream (replay finished or task reached terminal
+    /// state; AX-3, design 0109, protocol 12).
+    TaskOutputEnd {
+        task_id: TaskId,
+        dropped_bytes: u64,
+        terminal_status: Option<TaskStatus>,
+    },
 }
 
 impl ClientResponse {
     /// Returns the response payload adapted for a peer speaking protocol `version`.
     ///
-    /// Protocol 10 had no `cancelled_tasks` field on `ClusterStatus` and reported cancelled tasks
-    /// inside `failed_tasks` (`QueueStats::cluster_buckets` before protocol 11). For `version < 11`,
-    /// `cancelled_tasks` is folded back into `failed_tasks` with saturating addition so v10
-    /// peers observe the same combined count.
+    /// In Protocol 12 (design 0123, CACHE-1 design 0100, AX-3 design 0109), `TaskResult` gained
+    /// `cached: bool` and live output streaming added `TaskOutputChunk` / `TaskOutputEnd`.
+    /// For `version < PROTOCOL_VERSION_CURRENT` (`< 12`), protocol-12-only live output streaming
+    /// responses degrade to an explicit protocol-12 error and `TaskCompleted` folds
+    /// `cached = false` (while `serialize_client_response_for_peer` omits `cached` on the wire).
+    /// For `version < 11` (outside the 11..=12 window), `ClusterStatus` also folds
+    /// `cancelled_tasks` into `failed_tasks`.
     pub fn for_peer(&self, version: u32) -> Self {
-        if version >= 11 {
+        if version >= PROTOCOL_VERSION_CURRENT {
             return self.clone();
         }
         match self {
+            Self::TaskOutputChunk { .. } | Self::TaskOutputEnd { .. } => Self::Error {
+                message: "Live task output streaming requires protocol 12 or newer".to_string(),
+            },
+            Self::TaskCompleted { task_id, result } => {
+                let mut folded = result.clone();
+                folded.cached = false;
+                Self::TaskCompleted {
+                    task_id: *task_id,
+                    result: folded,
+                }
+            }
             Self::ClusterStatus {
                 total_tasks,
                 pending_tasks,
@@ -894,7 +957,7 @@ impl ClientResponse {
                 max_active_bytes,
                 store_error,
                 cancelled_tasks,
-            } => Self::ClusterStatus {
+            } if version < PROTOCOL_VERSION_MIN_COMPATIBLE => Self::ClusterStatus {
                 total_tasks: *total_tasks,
                 pending_tasks: *pending_tasks,
                 running_tasks: *running_tasks,
@@ -917,4 +980,148 @@ impl ClientResponse {
 pub enum InboundMessage {
     Worker(WorkerMessage),
     Client(ClientMessage),
+}
+
+#[cfg(test)]
+mod test131_protocol_error_path_tests {
+    use super::*;
+    use crate::arbitrage::MasterLeaseTicket;
+    use crate::blob::{BlobFile, BlobId};
+    use crate::blob_transfer::{BlobReply, BlobRequest};
+    use crate::task::{Bytes, OutputArtifact, TaskId, TaskResult};
+
+    #[test]
+    fn test131_format_incompatible_version_error_and_capabilities_empty() {
+        let master_msg = format_incompatible_version_error("master", 9);
+        assert!(
+            master_msg.contains("master and worker/client"),
+            "got: {master_msg}"
+        );
+        let worker_msg = format_incompatible_version_error("worker", 9);
+        assert!(
+            worker_msg.contains("master and worker") && !worker_msg.contains("worker/client"),
+            "got: {worker_msg}"
+        );
+        assert!(ProtocolCapabilities::empty().is_empty());
+    }
+
+    #[test]
+    fn test131_message_variant_names_and_worker_ids_cover_auxiliary_variants() {
+        let master_id = Uuid::new_v4();
+        let claim = WorkerMessage::ClaimMasterRole {
+            ticket: MasterLeaseTicket {
+                cluster_id: Uuid::new_v4(),
+                master_id,
+                lease_sequence: 1,
+                authority_score: 100,
+                issued_at_epoch_ms: 0,
+                expires_at_epoch_ms: 0,
+                signature: vec![],
+            },
+        };
+        assert_eq!(claim.variant_name(), "ClaimMasterRole");
+        assert_eq!(claim.worker_id(), master_id);
+
+        let unknown_w = WorkerMessage::UnknownVariant {
+            tag: 999,
+            raw_bytes: vec![1, 2],
+        };
+        assert_eq!(unknown_w.variant_name(), "UnknownVariant");
+        assert_eq!(unknown_w.worker_id(), Uuid::nil());
+
+        let blob_req = WorkerMessage::BlobRequest {
+            request_id: 7,
+            request: BlobRequest::Missing { ids: vec![] },
+        };
+        assert_eq!(blob_req.variant_name(), "BlobRequest");
+        assert_eq!(blob_req.worker_id(), Uuid::nil());
+
+        let ack = MasterMessage::RoleHandoverAck {
+            accepted: true,
+            reason: None,
+            task_queue_snapshot: vec![],
+            connected_workers: vec![],
+        };
+        assert_eq!(ack.variant_name(), "RoleHandoverAck");
+        let unknown_m = MasterMessage::UnknownVariant {
+            tag: 999,
+            raw_bytes: vec![],
+        };
+        assert_eq!(unknown_m.variant_name(), "UnknownVariant");
+        let blob_rep = MasterMessage::BlobReply {
+            request_id: 7,
+            reply: BlobReply::Missing { ids: vec![] },
+        };
+        assert_eq!(blob_rep.variant_name(), "BlobReply");
+    }
+
+    #[test]
+    fn test131_result_ack_token_hashes_asset_bytes_artifacts_and_outputs() {
+        let base = TaskResult {
+            task_id: TaskId::new(),
+            worker_id: Uuid::new_v4(),
+            exit_code: 0,
+            stdout: Bytes(bytes::Bytes::from_static(b"ok")),
+            stderr: Bytes(bytes::Bytes::new()),
+            execution_time_ms: 10,
+            is_gpu_executed: false,
+            device_name: None,
+            error: None,
+            asset_bytes: Some(Bytes(bytes::Bytes::from_static(b"mesh-v1"))),
+            artifacts: vec![OutputArtifact {
+                path: "out/a.txt".into(),
+                size: 3,
+                sha256: [1u8; 32],
+                data: Bytes(bytes::Bytes::from_static(b"abc")),
+            }],
+            outputs: vec![BlobFile {
+                path: "bin/app".into(),
+                id: BlobId::of(b"bin-v1"),
+                size: 6,
+                executable: true,
+            }],
+            cached: false,
+        };
+        let d0 = master_features::result_ack_token(&base);
+
+        let mut mod_asset = base.clone();
+        mod_asset.asset_bytes = Some(Bytes(bytes::Bytes::from_static(b"mesh-v2")));
+        assert_ne!(d0, master_features::result_ack_token(&mod_asset));
+
+        let mut mod_art = base.clone();
+        mod_art.artifacts[0].data = Bytes(bytes::Bytes::from_static(b"abd"));
+        assert_ne!(d0, master_features::result_ack_token(&mod_art));
+
+        let mut mod_out = base.clone();
+        mod_out.outputs[0].executable = false;
+        assert_ne!(d0, master_features::result_ack_token(&mod_out));
+    }
+
+    #[test]
+    fn test131_client_response_for_peer_keeps_v11_status_unchanged_and_folds_v10() {
+        let resp = ClientResponse::ClusterStatus {
+            total_tasks: 5,
+            pending_tasks: 1,
+            running_tasks: 1,
+            completed_tasks: 1,
+            failed_tasks: 1,
+            workers: vec![],
+            active_bytes: 0,
+            max_active_bytes: 1024,
+            store_error: None,
+            cancelled_tasks: 2,
+        };
+        assert_eq!(resp.for_peer(11), resp);
+        match resp.for_peer(10) {
+            ClientResponse::ClusterStatus {
+                failed_tasks,
+                cancelled_tasks,
+                ..
+            } => {
+                assert_eq!(failed_tasks, 3);
+                assert_eq!(cancelled_tasks, 0);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+    }
 }

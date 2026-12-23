@@ -73,9 +73,10 @@ pub(super) fn url_host(host: &str) -> String {
 fn is_local_only_host(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost")
         || host.eq_ignore_ascii_case("auto")
-        || host
-            .parse::<IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
+        || host.parse::<IpAddr>().is_ok_and(|ip| {
+            let ip = ip.to_canonical();
+            ip.is_loopback() || ip.is_unspecified()
+        })
 }
 
 /// True when `addr` targets a loopback master (`127.x.x.x`, `[::1]`, or `localhost`).
@@ -144,8 +145,9 @@ pub(super) fn portal_master_from_beacon(
     // (it listens on loopback only, or is off). Guessing `http://<cluster host>:8080` would send
     // the visitor to a dead address: report the Master (empty dashboard) and let the portal keep
     // its standby page.
+    let client_is_loopback = client_ip.to_canonical().is_loopback();
     if beacon.web_ui_url.trim().is_empty() {
-        if is_local_only_host(&cluster_host) && !client_ip.is_loopback() {
+        if is_local_only_host(&cluster_host) && !client_is_loopback {
             return None;
         }
         return Some((String::new(), cluster));
@@ -153,13 +155,12 @@ pub(super) fn portal_master_from_beacon(
     let advertised = sanitize_http_origin(&beacon.web_ui_url);
     let ui = match advertised {
         Some(ui)
-            if client_ip.is_loopback()
-                || !origin_host(&ui).is_some_and(|h| is_local_only_host(&h)) =>
+            if client_is_loopback || !origin_host(&ui).is_some_and(|h| is_local_only_host(&h)) =>
         {
             ui
         }
         _ => {
-            if is_local_only_host(&cluster_host) && !client_ip.is_loopback() {
+            if is_local_only_host(&cluster_host) && !client_is_loopback {
                 return None;
             }
             format!(
@@ -206,7 +207,7 @@ async fn resolve_portal_master(
                 let host = portal_host_of(&cluster)?;
                 // The operator configured this address, but a loopback one is only meaningful to
                 // a visitor on this machine.
-                if is_local_only_host(&host) && !client_ip.is_loopback() {
+                if is_local_only_host(&host) && !client_ip.to_canonical().is_loopback() {
                     return None;
                 }
                 Some((
@@ -532,5 +533,63 @@ pub(super) async fn run_portal(
                 }
             }
         }
+    }
+}
+
+/// The portal's parsers of peer bytes, for the `worker_portal_request` fuzz target (`fuzz/`).
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzzing {
+    use super::*;
+
+    /// The most the request reader may consume: its limit and one more read of its chunk buffer.
+    pub const REQUEST_READ_BOUND: usize = PORTAL_MAX_REQUEST_BYTES + 1024 - 1;
+    pub const MAX_REQUEST_BYTES: usize = PORTAL_MAX_REQUEST_BYTES;
+
+    pub async fn read_request_line<S: AsyncRead + Unpin>(stream: &mut S) -> Option<String> {
+        read_portal_request_line_with(stream, PORTAL_REQUEST_TIMEOUT).await
+    }
+
+    pub fn status_request(request_line: &str) -> bool {
+        is_status_request(request_line)
+    }
+
+    pub fn host_of(addr: &str) -> Option<String> {
+        portal_host_of(addr)
+    }
+
+    pub fn host_in_url(host: &str) -> String {
+        url_host(host)
+    }
+
+    pub fn host_of_origin(origin: &str) -> Option<String> {
+        origin_host(origin)
+    }
+
+    pub fn local_only_host(host: &str) -> bool {
+        is_local_only_host(host)
+    }
+
+    pub fn loopback_master(addr: &str) -> bool {
+        is_loopback_master_addr(addr)
+    }
+
+    pub fn master_from_beacon(
+        beacon: &rusty_grid_core::discovery::MasterBeacon,
+        client_ip: IpAddr,
+    ) -> Option<(String, String)> {
+        portal_master_from_beacon(beacon, client_ip)
+    }
+
+    pub fn local_dashboard_url(remote_desc: &str) -> Option<String> {
+        derive_local_dashboard_url(None, remote_desc)
+    }
+
+    pub fn status_response(master: Option<&(String, String)>) -> String {
+        portal_status_response(master)
+    }
+
+    pub fn redirect_response(web_ui_url: &str, cluster_addr: &str) -> String {
+        portal_redirect_response(web_ui_url, cluster_addr)
     }
 }

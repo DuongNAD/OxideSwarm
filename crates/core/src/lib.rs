@@ -46,12 +46,14 @@ pub use mode::{ModeExecutionResult, WorkflowMode};
 pub use placement::Placement;
 pub use protocol::{
     default_codec, deserialize_message, serialize_message, MasterMessage, MessageReader,
-    MessageTransport, MessageWriter, ProtocolError, WireCodec, WorkerMessage, LENGTH_FIELD_BYTES,
-    MAX_FRAME_SIZE, WIRE_FORMAT_AUTH, WIRE_FORMAT_BINCODE, WIRE_FORMAT_JSON,
+    MessageTransport, MessageWriter, OutputStream, ProtocolError, WireCodec, WorkerMessage,
+    LENGTH_FIELD_BYTES, MAX_FRAME_SIZE, MAX_LIVE_OUTPUT_CHUNK_BYTES, WIRE_FORMAT_AUTH,
+    WIRE_FORMAT_BINCODE, WIRE_FORMAT_JSON,
 };
 pub use task::{
-    Task, TaskId, TaskRequirements, TaskResult, TaskSpec, TaskStatus, WorkspaceAffinity,
-    WorkspaceRef, WorkspaceSource,
+    compute_action_cache_key, ActionCacheKey, Task, TaskId, TaskRequirements, TaskResult, TaskSpec,
+    TaskStatus, WorkspaceAffinity, WorkspaceRef, WorkspaceSource, ACTION_CACHE_EXTENSION_ID,
+    ACTION_CACHE_EXT_PAYLOAD_READ_WRITE, ACTION_CACHE_KEY_DOMAIN,
 };
 
 #[cfg(test)]

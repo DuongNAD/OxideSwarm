@@ -1,0 +1,3 @@
+a::b
+ctest a::b ... ok
+test c - should panic ... FAILED

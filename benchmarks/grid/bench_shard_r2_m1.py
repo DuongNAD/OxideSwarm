@@ -9,6 +9,9 @@ Supports both:
     vs multi-worker (`--workers ...` and `oxideswarm shard --count ...`) against an
     existing multi-OS lab cluster (e.g. macOS + Windows + Linux Docker).
 
+With `--build-once`, remote mode measures M1 with `oxideswarm shard --build-once` on the two
+`--workers` (each alone, then both) and applies the M1 table of design 0125 D2.
+
 Standard library only. Uses isolated private HOME/USERPROFILE directories, fake AC pmset on
 macOS when needed, strict PID-handle cleanup, and removes its temporary workspace on exit.
 """
@@ -16,6 +19,7 @@ macOS when needed, strict PID-handle cleanup, and removes its temporary workspac
 import argparse
 import concurrent.futures
 import datetime
+import importlib.util
 import json
 import os
 import platform
@@ -27,6 +31,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from fractions import Fraction
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
@@ -85,6 +90,62 @@ def compute_m1_metrics(wall_1w_s, wall_3w_s):
         "target_max_ratio": 0.50,
         "target_met": ratio <= 0.50,
     }
+
+
+M1_ROW_LEADS = "The guide leads with it"
+M1_ROW_STATES = "The guide states the number. No more work on sharding"
+M1_ROW_NOT = "The guide says when not to shard. The stop rule of design 0056 is recorded as met"
+M1_MIN_RUNS = 3
+
+
+def m1_verdict(alone_walls, together_walls, together_machines, failures, runs):
+    """Row of the M1 table of design 0125 D2, or `incomplete`.
+
+    `alone_walls` maps a worker label to the wall times measured on that machine alone; the baseline is
+    the fastest machine (design 0093 D1 rule 2). The borders 0.5 and 0.7 belong to the better row.
+    """
+    reasons = []
+    if failures:
+        reasons.append("%d shard run(s) failed" % failures)
+    if runs < M1_MIN_RUNS:
+        reasons.append("fewer than %d measured runs" % M1_MIN_RUNS)
+    if len(alone_walls) < 2 or any(len(v) < runs for v in alone_walls.values()):
+        reasons.append("a machine alone is missing runs")
+    if len(together_walls) < runs or not together_walls:
+        reasons.append("the run on both machines is missing runs")
+    if any(m < 2 for m in together_machines):
+        reasons.append("a run on both machines used only one machine")
+    result = {"row": "incomplete", "reasons": reasons}
+    if alone_walls and together_walls and all(alone_walls.values()):
+        base = min(statistics.median(v) for v in alone_walls.values())
+        together = statistics.median(together_walls)
+        result.update(one_machine_s=base, two_machines_s=together, ratio=round(together / base, 4))
+        if not reasons:
+            exact = lambda factor: Fraction(str(together)) <= Fraction(factor) * Fraction(str(base))
+            result["row"] = M1_ROW_LEADS if exact("0.5") else M1_ROW_STATES if exact("0.7") else M1_ROW_NOT
+    return result
+
+
+def build_once_shard_args(count, src_dir, packages, timeout_secs, worker_pin=None, skip_tests=()):
+    """Arguments of `oxideswarm shard --build-once` (native cargo backend, offline workers)."""
+    args = [
+        "shard", "--count", str(count), "--build-once", "--build-once-mode", "cargo",
+        "--build-source", src_dir, "--timeout-secs", str(timeout_secs), "--json",
+    ]
+    if worker_pin:
+        args.extend(["--worker", worker_pin])
+    args.append("--")
+    if packages:
+        for pkg in packages:
+            args.extend(["-p", pkg])
+    else:
+        args.append("--workspace")
+    args.extend(["--lib", "--locked", "--offline"])
+    if skip_tests:
+        args.append("--")
+        for name in skip_tests:
+            args.extend(["--skip", name])
+    return args
 
 
 def parse_shard_json(stdout_text):
@@ -424,11 +485,13 @@ def power_state():
     if platform.system() == "Linux":
         base = "/sys/class/power_supply"
         try:
-            return {
-                n: open(os.path.join(base, n, "status")).read().strip()
-                for n in os.listdir(base)
-                if os.path.exists(os.path.join(base, n, "status"))
-            } or "no battery found"
+            statuses = {}
+            for n in os.listdir(base):
+                status = os.path.join(base, n, "status")
+                if os.path.exists(status):
+                    with open(status) as f:
+                        statuses[n] = f.read().strip()
+            return statuses or "no battery found"
         except OSError:
             return "unknown"
     return "unknown"
@@ -480,6 +543,16 @@ def load_avg():
         return None
 
 
+def log_tail(path, chars=1000):
+    """The last `chars` characters of a log, without reading the whole file."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(max(0, os.fstat(f.fileno()).st_size - 4 * chars))
+            return f.read(4 * chars).decode("utf-8", errors="replace")[-chars:]
+    except OSError:
+        return ""
+
+
 def build_profile(binary):
     p = binary.replace("\\", "/").lower()
     return "release" if "/release/" in p else "debug" if "/debug/" in p else "unknown"
@@ -527,15 +600,15 @@ class Cluster:
         return env
 
     def _spawn(self, name, args):
-        log = open(os.path.join(self.workdir, name + ".log"), "wb")
         kw = {} if IS_WINDOWS else {"start_new_session": True}
-        p = subprocess.Popen(
-            [self.binary] + args,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            env=self._env(os.path.join(self.workdir, "home-" + name)),
-            **kw,
-        )
+        with open(os.path.join(self.workdir, name + ".log"), "wb") as log:
+            p = subprocess.Popen(
+                [self.binary] + args,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                env=self._env(os.path.join(self.workdir, "home-" + name)),
+                **kw,
+            )
         self.procs.append((name, p, log))
         return p
 
@@ -558,14 +631,15 @@ class Cluster:
                 self.blob_dir,
             ],
         )
-        deadline = time.time() + 30
-        while time.time() < deadline:
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
             if master.poll() is not None:
                 raise SystemExit(
                     "master exited early; see " + os.path.join(self.workdir, "master.log")
                 )
             if os.path.exists(port_file) and os.path.getsize(port_file) > 0:
-                txt = open(port_file).read().strip()
+                with open(port_file) as pf:
+                    txt = pf.read().strip()
                 if txt:
                     self.addr = txt if ":" in txt else "127.0.0.1:" + txt
                     break
@@ -588,8 +662,8 @@ class Cluster:
                     "--no-gpu",
                 ],
             )
-        deadline = time.time() + 60
-        while time.time() < deadline:
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
             r = self.run(["workers", "--json"])
             if r.returncode == 0:
                 try:
@@ -599,13 +673,8 @@ class Cluster:
                     pass
             for name, p, log in self.procs:
                 if p.poll() is not None:
-                    log.flush()
                     log_path = os.path.join(self.workdir, name + ".log")
-                    tail = ""
-                    try:
-                        tail = open(log_path, errors="replace").read()[-1000:]
-                    except OSError:
-                        pass
+                    tail = log_tail(log_path)
                     raise SystemExit(f"{name} exited early ({p.returncode}); log:\n{tail}")
             time.sleep(0.1)
         raise SystemExit("workers did not register within 60 s")
@@ -1049,6 +1118,134 @@ def run_remote_mode(args, binary, tmp, started, load_before):
             print(f"M1 ratio (shard --count {sc_key} / 1w): {ev['ratio_3w_to_1w']}x (target <= 0.50 met: {ev['target_met']}, machines_median={m1_by_count[sc_key]['machines_median']})")
 
 
+def run_build_once_shard(cluster, count, src_dir, packages, timeout_secs, worker_pin=None, skip_tests=()):
+    """One `shard --build-once` run. Returns a row that is recorded whether it succeeds or not."""
+    args = build_once_shard_args(count, src_dir, packages, timeout_secs, worker_pin, skip_tests)
+    t0 = time.perf_counter()
+    res = cluster.run(args, timeout=2 * timeout_secs + 600)
+    wall = round(time.perf_counter() - t0, 4)
+    try:
+        parsed = parse_shard_json(res.stdout)
+        payload = json.loads(res.stdout)
+        ok = (res.returncode == 0 and parsed["failed_shards"] == 0
+              and parsed["completed_shards"] == count)
+        builders = [
+            {"os": b.get("os"), "arch": b.get("arch"), "duration_ms": b.get("duration_ms")}
+            for b in payload.get("build_once") or []
+        ]
+    except (ValueError, AttributeError):
+        parsed, ok, builders = {}, False, []
+    if not ok:
+        sys.stderr.write((res.stderr or "")[-2000:] + "\n" + (res.stdout or "")[-2000:] + "\n")
+    return {
+        "wall_s": wall,
+        "ok": ok,
+        "exit_code": res.returncode,
+        "machines": parsed.get("machines", 0),
+        "task_time_sum_ms": parsed.get("task_time_sum_ms", 0),
+        "builders": builders,
+    }
+
+
+def run_remote_build_once_mode(args, binary, tmp, started, load_before):
+    workers = args.workers or []
+    if len(set(workers)) != 2:
+        raise SystemExit("--build-once needs --workers <NAME1> <NAME2>, one per physical machine")
+    packages = args.packages or []
+    counts = args.shard_counts or [6]
+    runs = args.runs
+    bench = _bench_grid()
+
+    src_dir = os.path.join(tmp, "repo_src")
+    export_clean_repo(REPO, src_dir)
+    cluster = RemoteCluster(binary, tmp, args.master, secret_file=args.secret_file, insecure=args.insecure)
+    connected = {w["name"]: w for w in cluster.connected_workers()}
+    missing = [w for w in workers if w not in connected]
+    if missing:
+        raise SystemExit(f"Required workers not connected on the master: {len(missing)}")
+    if len(connected) != 2:
+        raise SystemExit("The master must have only the two measured workers connected, or shards go elsewhere")
+
+    # Untimed: fill each worker's cargo cache, because the builders run offline.
+    for i, name in enumerate(workers, start=1):
+        res = cluster.run([
+            "submit", "--wait", "--worker", name, "--timeout-secs", "3600",
+            "--workspace", "m1-fetch-%d" % i, "--", "cargo", "fetch", "--locked",
+        ], cwd=src_dir, timeout=3700)
+        if res.returncode != 0:
+            raise SystemExit("cargo fetch on a worker failed:\n" + (res.stderr or "")[-2000:])
+
+    labels = {name: "worker-%d" % (i + 1) for i, name in enumerate(workers)}
+    configs = [(labels[w], counts[0], w) for w in workers] + [("both-%d" % c, c, None) for c in counts]
+    raw = {key: [] for key, _count, _pin in configs}
+    for run in range(args.runs + 1):
+        for key, count, pin in configs:
+            print(f"[build-once {'warm-up' if run == 0 else f'run {run}/{runs}'}] {key}, --count {count}", flush=True)
+            row = run_build_once_shard(cluster, count, src_dir, packages, args.timeout_secs, pin, args.skip_tests)
+            if run > 0:
+                raw[key].append(row)
+            print(f"  wall {row['wall_s']} s, ok={row['ok']}, machines={row['machines']}", flush=True)
+
+    failures = sum(1 for rows in raw.values() for row in rows if not row["ok"])
+    alone = {labels[w]: [r["wall_s"] for r in raw[labels[w]] if r["ok"]] for w in workers}
+    primary = raw["both-%d" % counts[0]]
+    evaluation = m1_verdict(
+        alone,
+        [r["wall_s"] for r in primary if r["ok"]],
+        [r["machines"] for r in primary if r["ok"]],
+        failures,
+        runs,
+    )
+    hw = hardware()
+    os_facts = os_info()
+    record = {
+        "benchmark": "ax2-m1-build-once",
+        "date_utc": started.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "plan": {
+            "question": "On two physical machines, what is the time of `shard --build-once` on both against the fastest machine alone?",
+            "reading": "Table of design 0125 D2: at most 0.5, between 0.5 and 0.7, above 0.7; the primary shard count is the first one",
+            "expected": "Written on 2026-12-23, before any run: above 0.7 for `rusty_grid_core` alone, because the "
+                        "build is one task and the tests of this crate are short",
+        },
+        "git": git_info(),
+        "binary": {"profile": build_profile(binary), "version": sh([binary, "--version"])},
+        "coordinator_hardware": hw,
+        "coordinator_os": os_facts,
+        "workers": {labels[w]: {k: v for k, v in connected[w].items() if k != "name"} for w in workers},
+        "power": power_state()[:1] if platform.system() == "Darwin" else power_state(),
+        "load_average_before": load_before,
+        "load_average_after": load_avg(),
+        "parameters": {
+            "packages": packages or ["workspace"],
+            "shard_counts": counts,
+            "runs_per_config": args.runs,
+            "warmup_runs": 1,
+            "timeout_secs": args.timeout_secs,
+            "skipped_tests": args.skip_tests,
+        },
+        "raw": raw,
+        "evaluation": evaluation,
+    }
+    assert_no_private_identifiers(record)
+    if args.no_write:
+        print(json.dumps(record, indent=2))
+    else:
+        out = args.out
+        if not out:
+            out = result_path(os.path.join(HERE, "results"), started, os_facts, hw).replace("-r2-m1-", "-m1-build-once-")
+        bench.write_result_atomic(out, json.dumps(record, indent=2) + "\n")
+        print(f"Wrote record to {out}")
+    print(f"M1: {json.dumps(evaluation)}")
+    return 0 if failures == 0 else 1
+
+
+def _bench_grid():
+    spec = importlib.util.spec_from_file_location("bench_grid", os.path.join(HERE, "bench_grid.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     default_bin = os.path.join(REPO, "target", "release", "oxideswarm" + (".exe" if IS_WINDOWS else ""))
@@ -1067,10 +1264,18 @@ def main():
     ap.add_argument("--shard-counts", nargs="+", type=int, help="Shard counts to test in --master mode (default: 3 6)")
     ap.add_argument("--build-mode", choices=["debug", "release"], help="Cargo test profile (default: release in loopback, debug in remote)")
     ap.add_argument("--remote-python", default="python3", help="Python executable on remote workers")
+    ap.add_argument("--build-once", action="store_true",
+                    help="with --master: measure M1 with `shard --build-once` on the two --workers (design 0125 D2)")
+    ap.add_argument("--skip-tests", nargs="+", default=[],
+                    help="libtest --skip filters of --build-once runs, the same for every run (recorded)")
+    ap.add_argument("--timeout-secs", type=int, default=3600,
+                    help="per-task timeout of --build-once runs (default 3600)")
     ap.add_argument("--no-write", action="store_true", help="print JSON record instead of saving")
     ap.add_argument("--out", help="override output JSON path")
     ap.add_argument("--label", default="", help="optional free-text note")
     args = ap.parse_args()
+    if args.build_once and not args.master:
+        ap.error("--build-once needs --master (two physical machines)")
 
     binary = os.path.abspath(args.bin)
     if not os.path.isfile(binary):
@@ -1081,6 +1286,8 @@ def main():
     tmp = tempfile.mkdtemp(prefix="oxshard-bench-")
 
     try:
+        if args.build_once:
+            sys.exit(run_remote_build_once_mode(args, binary, tmp, started, load_before))
         if args.master:
             run_remote_mode(args, binary, tmp, started, load_before)
             return

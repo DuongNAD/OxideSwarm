@@ -751,4 +751,121 @@ mod tests {
             "{err}"
         );
     }
+
+    #[tokio::test]
+    async fn test131_missing_blobs_rejects_unexpected_reply_variant() {
+        let id = BlobId::of(b"unexpected-reply");
+        let ch = ScriptedChannel::new(vec![BlobReply::Written {
+            id,
+            received: 0,
+            complete: true,
+        }]);
+        let err = missing_blobs(&ch, &[id]).await.unwrap_err();
+        assert!(
+            matches!(&err, BlobError::Transport(msg) if msg.contains("expected Missing")),
+            "expected Transport(expected Missing), got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test131_upload_blob_propagates_non_eof_reader_io_error() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        struct FailingReader;
+        impl AsyncRead for FailingReader {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "simulated source read failure",
+                )))
+            }
+        }
+
+        let id = BlobId::of(b"broken-pipe");
+        let ch = ScriptedChannel::new(vec![]);
+        let err = upload_blob(&ch, id, 16, FailingReader).await.unwrap_err();
+        assert!(
+            matches!(&err, BlobError::Io(e) if e.kind() == std::io::ErrorKind::BrokenPipe),
+            "expected BlobError::Io(BrokenPipe), got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test131_download_blob_propagates_writer_write_and_flush_errors() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        struct FailingWriter {
+            fail_on_write: bool,
+        }
+        impl AsyncWrite for FailingWriter {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                if self.fail_on_write {
+                    Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "simulated write failure",
+                    )))
+                } else {
+                    Poll::Ready(Ok(buf.len()))
+                }
+            }
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "simulated flush failure",
+                )))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let data = b"hello-writer-errors";
+        let id = BlobId::of(data);
+        let mk_ch = || {
+            ScriptedChannel::new(vec![BlobReply::Chunk {
+                id,
+                offset: 0,
+                total_size: data.len() as u64,
+                data: Bytes::copy_from_slice(data),
+            }])
+        };
+
+        let mut w_write = FailingWriter {
+            fail_on_write: true,
+        };
+        let err_write = download_blob(&mk_ch(), id, Some(data.len() as u64), &mut w_write)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err_write, BlobError::Io(e) if e.kind() == std::io::ErrorKind::WriteZero),
+            "expected WriteZero, got: {err_write}"
+        );
+
+        let mut w_flush = FailingWriter {
+            fail_on_write: false,
+        };
+        let err_flush = download_blob(&mk_ch(), id, Some(data.len() as u64), &mut w_flush)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err_flush, BlobError::Io(e) if e.kind() == std::io::ErrorKind::PermissionDenied),
+            "expected PermissionDenied on flush, got: {err_flush}"
+        );
+    }
 }
