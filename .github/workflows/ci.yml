@@ -400,6 +400,7 @@ jobs:
       - run: python tests/test_sync_network.py
       - run: python tests/test_scale_harness.py
       - run: python tests/test_bench_sweep.py
+      - run: python tests/test_bench_offload.py
       - run: python tests/test_campaign_driver.py
       - run: python tests/test_endurance_harness.py
       - run: python tests/test_study_timer.py
