@@ -141,8 +141,7 @@ Open inside the stop line of [design 0088](design/0088-evaluation-of-2026-11-17-
 on 2026-12-23. The table below holds the status of every item; the text of each of these is further down.
 
 - **LINK-1:** a recorded live run through a self-hosted relay. Owner (a public server and a DNS name).
-- **ENROLL-1:** four of the five tests of `cli_enroll_e2e` on Windows (an agent and the Windows PC); a
-  recorded `--p2p` join from another network (owner).
+- **ENROLL-1:** a recorded `--p2p` join from another network (owner).
 - **USB-1:** a recorded run of a stick made on one system that sets up a machine of another. Owner or a
   second person.
 - **LV-5:** the OpenSSF Best Practices questionnaire. Owner.
@@ -1195,9 +1194,9 @@ then JOIN-2 and USB-1 in parallel.
   revoked member loses its connections and its worker's task is requeued (`tests/cli_revoke_e2e.rs`, 4
   tests, passed on macOS on this date and in the workspace tests of Linux, macOS and Windows of CI run
   `50729585409` on the `v0.5.0` commit); a v2 secret worker runs beside a member worker
-  (`test_enroll_v3_and_v2_coexistence_and_members_only_mode`). Partly met: `tests/cli_enroll_e2e.rs` passes,
-  but four of its five tests are built for Unix only, so Windows runs one. Open: those four tests on Windows,
-  and the recorded `--p2p` invite run from another network, which needs a second network (owner).
+  (`test_enroll_v3_and_v2_coexistence_and_members_only_mode`); all five tests of `tests/cli_enroll_e2e.rs`
+  are built for Windows too (11 runs on the Windows PC on this date, 0 failures), where before four were Unix
+  only. Open: the recorded `--p2p` invite run from another network, which needs a second network (owner).
 
 ### USB-1: Set up machines from a USB stick
 

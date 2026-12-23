@@ -126,7 +126,7 @@ Platform behavior:
 - **Windows (`apply_windows.rs`, `UPD-1b`, owned by `agent-win`):**
   - Windows locks a running `.exe` against overwrite/delete, but allows renaming it on the same volume (`MoveFileExW` / `fs::rename`): renames running `oxideswarm.exe` -> `oxideswarm.exe.previous` (removing any stale non-symlink `.previous` first), then moves staged `oxideswarm.exe` into `current_exe`.
   - If the move fails after renaming the old binary, immediately renames `oxideswarm.exe.previous` back to `oxideswarm.exe`.
-  - Unless `--no-restart`, detects the `OxideSwarmWorker` Windows service (restarts via service control / `sc` when permitted) or `windows/oxctl.ps1` PID files under `%OXIDESWARM_HOME%\run`, otherwise returns `RestartAction::ManualHint`.
+  - Unless `--no-restart`, detects the `OxideSwarmWorker` Windows service (restarts via service control / `sc` when permitted) or `windows/oxctl.ps1` PID files under `%OXIDESWARM_HOME%\run`, otherwise returns `RestartAction::ManualHint`. The script runs only from `<exe folder>`, `<exe folder>\scripts\windows` (the release zip) or a source checkout (`<repo>\target\<profile>`), because it runs with `-ExecutionPolicy Bypass` and other accounts may own the folders above an install (since 2026-12-23).
 - **USB setup kit (`UPD-1c`, owned by `agent-win-2`):**
   - `packaging/usb/Update OxideSwarm.cmd` and `packaging/usb/Update OxideSwarm.command` invoke `<installed oxideswarm> update --yes` first.
   - Exit `0`: updated over the network (done).

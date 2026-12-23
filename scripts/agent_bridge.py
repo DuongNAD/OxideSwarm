@@ -2689,7 +2689,7 @@ def read_event_header(path):
     sender_short, raw_sender, verified = inspect_message_sender(head, os.path.basename(path))
     msg_kind = inspect_message_kind(head, os.path.basename(path))
     # The peer wrote these strings, and they reach terminals, hooks and desktop notifications.
-    title = "".join(c if c.isprintable() else " " for c in title).strip()[:MAX_TITLE_CHARS]
+    title = "".join(c if c.isprintable() else " " for c in title).strip()[:MAX_TITLE_CHARS].strip()
     return title or os.path.basename(path), re.sub(r"\W", "", priority).lower(), sender_short, raw_sender, verified, msg_kind
 
 

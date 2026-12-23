@@ -3,14 +3,12 @@
 //! enrolment (`ENROLL-1b`, design record `docs/design/0051-machine-identity-and-invites.md`).
 
 use std::fs;
-#[cfg(unix)]
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use rusty_grid_cli::members_cmd::InviteToken;
-#[cfg(unix)]
 use rusty_grid_core::noise_auth::{MemberRole, NodeKeypair, RedactedBytes32};
 use tempfile::TempDir;
 
@@ -81,7 +79,6 @@ fn run_cmd(mut cmd: Command) -> Output {
     cmd.output().expect("run rusty-grid")
 }
 
-#[cfg(unix)]
 fn run_with_stdin(mut cmd: Command, input: &str) -> Output {
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -93,23 +90,25 @@ fn run_with_stdin(mut cmd: Command, input: &str) -> Output {
     child.wait_with_output().expect("wait rusty-grid")
 }
 
-/// Drives an interactive `oxideswarm join` session using a real Unix pseudo-terminal on `stdin`
-/// so the invite token is entered at the hidden prompt first, and the `[y/N]` confirmation is
-/// entered on the terminal *only after* `join` has printed the pairing code and master fingerprint.
+/// The program and arguments of a task that prints `word`. Windows has no `echo` program, only the
+/// `cmd` builtin.
+fn echo_task(word: &str) -> Vec<&str> {
+    if cfg!(windows) {
+        vec!["cmd", "/C", "echo", word]
+    } else {
+        vec!["echo", word]
+    }
+}
+
+/// The keyboard side of the terminal that a `join` child has on `stdin`: a pseudo-terminal.
 #[cfg(unix)]
-struct InteractiveJoin {
+struct Terminal {
     pty_master: fs::File,
-    child: Child,
-    stdout_buf: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
-    stderr_buf: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
-    stdout_thread: Option<std::thread::JoinHandle<()>>,
-    stderr_thread: Option<std::thread::JoinHandle<()>>,
 }
 
 #[cfg(unix)]
-impl InteractiveJoin {
-    fn spawn(mut cmd: Command, invite: &str) -> Self {
-        use std::io::Read;
+impl Terminal {
+    fn spawn(mut cmd: Command) -> (Self, Child) {
         use std::os::fd::FromRawFd;
 
         let (mut master_fd, mut slave_fd) = (0, 0);
@@ -127,7 +126,7 @@ impl InteractiveJoin {
         assert_eq!(rc, 0, "openpty failed");
         // SAFETY: `rc == 0` above guarantees `openpty` opened two distinct descriptors, and
         // nothing else wraps or closes `master_fd` or `slave_fd`.
-        let (mut pty_master, pty_slave) = unsafe {
+        let (pty_master, pty_slave) = unsafe {
             (
                 fs::File::from_raw_fd(master_fd),
                 fs::File::from_raw_fd(slave_fd),
@@ -137,7 +136,203 @@ impl InteractiveJoin {
         cmd.stdin(Stdio::from(pty_slave))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = cmd.spawn().expect("spawn interactive join");
+        let child = cmd.spawn().expect("spawn interactive join");
+        (Self { pty_master }, child)
+    }
+
+    /// Types `keys` in one write.
+    fn type_keys(&mut self, keys: &str) {
+        self.pty_master
+            .write_all(keys.as_bytes())
+            .expect("write to pty");
+        self.pty_master.flush().expect("flush pty");
+    }
+
+    fn kill(&mut self, child: &mut Child) {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+/// The keyboard side of the terminal that a `join` child has on `stdin`: a hidden console.
+///
+/// Only a process attached to a console can type into it, and attaching this test process would
+/// take its own console away from the tests that run beside it. So `join` runs under a second copy
+/// of this test binary ([`windows_console_host`]) that owns the console, passes `stdout` and
+/// `stderr` through and exits with the exit code of `join`.
+#[cfg(windows)]
+struct Terminal {
+    /// One JSON string per line, each typed at once. Closing it kills `join`.
+    keys: Option<std::process::ChildStdin>,
+}
+
+#[cfg(windows)]
+const CONSOLE_HOST_COMMAND: &str = "OX_TEST_CONSOLE_HOST_COMMAND";
+
+#[cfg(windows)]
+impl Terminal {
+    fn spawn(cmd: Command) -> (Self, Child) {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let argv: Vec<&str> = std::iter::once(cmd.get_program())
+            .chain(cmd.get_args())
+            .map(|arg| arg.to_str().expect("UTF-8 argument"))
+            .collect();
+        let mut host = Command::new(std::env::current_exe().expect("path of this test binary"));
+        host.args(["--exact", "windows_console_host", "--nocapture"])
+            .env(CONSOLE_HOST_COMMAND, serde_json::to_string(&argv).unwrap());
+        for (name, value) in cmd.get_envs() {
+            match value {
+                Some(value) => host.env(name, value),
+                None => host.env_remove(name),
+            };
+        }
+        if let Some(dir) = cmd.get_current_dir() {
+            host.current_dir(dir);
+        }
+        let mut child = host
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn the console host of an interactive join");
+        let keys = child.stdin.take();
+        (Self { keys }, child)
+    }
+
+    /// Types `keys` in one write.
+    fn type_keys(&mut self, keys: &str) {
+        let pipe = self.keys.as_mut().expect("the console host is running");
+        let line = format!("{}\n", serde_json::to_string(keys).unwrap());
+        pipe.write_all(line.as_bytes())
+            .expect("write to console host");
+        pipe.flush().expect("flush console host");
+    }
+
+    fn kill(&mut self, child: &mut Child) {
+        // Killing the host alone would leave `join` running, so let the host end it first.
+        self.keys = None;
+        if !wait_for(Duration::from_secs(10), || {
+            !matches!(child.try_wait(), Ok(None))
+        }) {
+            let _ = child.kill();
+        }
+        let _ = child.wait();
+    }
+}
+
+/// Not a test of its own: the helper process behind [`Terminal`] on Windows. Without
+/// `OX_TEST_CONSOLE_HOST_COMMAND` it does nothing.
+#[cfg(windows)]
+#[test]
+fn windows_console_host() {
+    use std::io::BufRead;
+
+    let Ok(argv) = std::env::var(CONSOLE_HOST_COMMAND) else {
+        return;
+    };
+    let argv: Vec<String> = serde_json::from_str(&argv).expect("command of the console host");
+    let console = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("CONIN$")
+        .expect("open the console of this process");
+    let mut join = Command::new(&argv[0])
+        .args(&argv[1..])
+        .env_remove(CONSOLE_HOST_COMMAND)
+        .stdin(Stdio::from(console.try_clone().expect("clone CONIN$")))
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn interactive join");
+
+    let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+            let keys: String = serde_json::from_str(&line).expect("one JSON string per line");
+            type_into_console(&console, &keys);
+        }
+        let _ = closed_tx.send(());
+    });
+    let status = loop {
+        if let Some(status) = join.try_wait().expect("try_wait join") {
+            break status;
+        }
+        if closed_rx.recv_timeout(Duration::from_millis(25)).is_ok() {
+            let _ = join.kill();
+            break join.wait().expect("wait for the killed join");
+        }
+    };
+    std::process::exit(status.code().unwrap_or(1));
+}
+
+/// Puts one key press per UTF-16 unit of `keys` into the input buffer of `console` in one call;
+/// `\n` becomes Enter.
+#[cfg(windows)]
+fn type_into_console(console: &fs::File, keys: &str) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Console::{
+        WriteConsoleInputW, INPUT_RECORD, INPUT_RECORD_0, KEY_EVENT, KEY_EVENT_RECORD,
+        KEY_EVENT_RECORD_0,
+    };
+    const VK_RETURN: u16 = 0x0D;
+
+    let records: Vec<INPUT_RECORD> = keys
+        .encode_utf16()
+        .map(|unit| {
+            let enter = unit == u16::from(b'\n');
+            INPUT_RECORD {
+                EventType: KEY_EVENT as u16,
+                Event: INPUT_RECORD_0 {
+                    KeyEvent: KEY_EVENT_RECORD {
+                        bKeyDown: 1,
+                        wRepeatCount: 1,
+                        wVirtualKeyCode: if enter { VK_RETURN } else { 0 },
+                        wVirtualScanCode: 0,
+                        uChar: KEY_EVENT_RECORD_0 {
+                            UnicodeChar: if enter { u16::from(b'\r') } else { unit },
+                        },
+                        dwControlKeyState: 0,
+                    },
+                },
+            }
+        })
+        .collect();
+    let mut written = 0;
+    // SAFETY: the handle belongs to `console`, which is borrowed, so open, for the whole call;
+    // `records` holds `records.len()` initialised records and `written` is a writable `u32`.
+    let ok = unsafe {
+        WriteConsoleInputW(
+            console.as_raw_handle(),
+            records.as_ptr(),
+            records.len() as u32,
+            &mut written,
+        )
+    };
+    assert!(ok != 0, "{}", std::io::Error::last_os_error());
+    assert_eq!(written as usize, records.len(), "all keys typed");
+}
+
+/// Drives an interactive `oxideswarm join` session with a real terminal on `stdin` (a
+/// pseudo-terminal on Unix, a hidden console on Windows) so the invite token is entered at the
+/// hidden prompt first, and the `[y/N]` confirmation is entered on the terminal *only after*
+/// `join` has printed the pairing code and master fingerprint.
+struct InteractiveJoin {
+    terminal: Terminal,
+    child: Child,
+    stdout_buf: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    stderr_buf: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    stdout_thread: Option<std::thread::JoinHandle<()>>,
+    stderr_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl InteractiveJoin {
+    fn spawn(cmd: Command, invite: &str) -> Self {
+        use std::io::Read;
+
+        let (terminal, mut child) = Terminal::spawn(cmd);
         let mut child_stdout = child.stdout.take().expect("child stdout");
         let mut child_stderr = child.stderr.take().expect("child stderr");
 
@@ -165,8 +360,8 @@ impl InteractiveJoin {
             }
         });
 
-        let sess = Self {
-            pty_master: pty_master.try_clone().expect("clone pty_master"),
+        let mut sess = Self {
+            terminal,
             child,
             stdout_buf,
             stderr_buf,
@@ -181,10 +376,7 @@ impl InteractiveJoin {
             "join did not prompt for the token; stderr:\n{}",
             sess.stderr()
         );
-        pty_master
-            .write_all(format!("{invite}\n").as_bytes())
-            .expect("write invite to pty");
-        pty_master.flush().expect("flush pty");
+        sess.terminal.type_keys(&format!("{invite}\n"));
         sess
     }
 
@@ -229,10 +421,7 @@ impl InteractiveJoin {
             self.stdout(),
             self.stderr()
         );
-        self.pty_master
-            .write_all(format!("{answer}\n").as_bytes())
-            .expect("write confirmation to pty");
-        self.pty_master.flush().expect("flush pty");
+        self.terminal.type_keys(&format!("{answer}\n"));
     }
 
     fn wait_output(mut self, timeout: Duration) -> Output {
@@ -263,16 +452,13 @@ impl InteractiveJoin {
     }
 
     fn kill_and_wait(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.terminal.kill(&mut self.child);
     }
 }
 
-#[cfg(unix)]
 impl Drop for InteractiveJoin {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.kill_and_wait();
     }
 }
 
@@ -313,6 +499,78 @@ fn wait_for(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {
     condition()
 }
 
+/// Mode 600 on Unix. On Windows a file in the private temp folder of the user already has a private
+/// DACL, and the secret loader only warns, so nothing is changed there.
+fn make_private(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    #[cfg(windows)]
+    let _ = path;
+}
+
+/// Folders in which nothing can be created until the guard is dropped: mode 500 on Unix, an entry
+/// that denies writing to this user on Windows. The read-only attribute of a folder has no effect
+/// there, and taking the user's own grant away is not enough: an administrator, as on a CI runner,
+/// can still write through a grant of the group.
+struct ReadOnlyDirs(Vec<PathBuf>);
+
+impl ReadOnlyDirs {
+    /// `dirs` goes from the inside out, so that the inner folder can still be reached.
+    fn new(dirs: &[&Path]) -> Self {
+        let mut guard = Self(Vec::new());
+        for dir in dirs {
+            guard.0.insert(0, dir.to_path_buf());
+            Self::set(dir, true).expect("make the folder read-only");
+        }
+        #[cfg(windows)]
+        for dir in dirs {
+            let probe = fs::write(dir.join("probe"), b"x");
+            assert!(probe.is_err(), "{} is still writable", dir.display());
+        }
+        guard
+    }
+
+    #[cfg(unix)]
+    fn set(dir: &Path, read_only: bool) -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if read_only { 0o500 } else { 0o700 };
+        fs::set_permissions(dir, fs::Permissions::from_mode(mode))
+    }
+
+    #[cfg(windows)]
+    fn set(dir: &Path, read_only: bool) -> std::io::Result<()> {
+        let user = rusty_grid_core::private_file::current_user_sid().expect("user sid");
+        let mut icacls = Command::new("icacls");
+        icacls.arg(dir);
+        if read_only {
+            // Add a file, add a folder, delete a child.
+            icacls.arg("/deny");
+            icacls.arg(format!("*{user}:(OI)(CI)(WD,AD,DC)"));
+        } else {
+            icacls.arg("/remove:d").arg(format!("*{user}"));
+        }
+        let out = icacls.output()?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(
+                text(&out.stdout) + &text(&out.stderr),
+            ))
+        }
+    }
+}
+
+impl Drop for ReadOnlyDirs {
+    fn drop(&mut self) {
+        for dir in &self.0 {
+            let _ = Self::set(dir, false);
+        }
+    }
+}
+
 #[cfg(unix)]
 fn assert_private(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
@@ -332,7 +590,6 @@ fn assert_private(path: &Path) {
     );
 }
 
-#[cfg(unix)]
 #[test]
 fn test_cli_enroll_invite_join_approve_roles_contention_and_host_admin() {
     let master_home = TempDir::new().unwrap();
@@ -357,15 +614,7 @@ fn test_cli_enroll_invite_join_approve_roles_contention_and_host_admin() {
     let v2_secret_dir = v2_worker_home.path().join(".oxideswarm");
     fs::create_dir_all(&v2_secret_dir).unwrap();
     fs::copy(&secret_file, v2_secret_dir.join("cluster.secret")).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(
-            v2_secret_dir.join("cluster.secret"),
-            fs::Permissions::from_mode(0o600),
-        )
-        .unwrap();
-    }
+    make_private(&v2_secret_dir.join("cluster.secret"));
 
     let port_file = master_home.path().join("master.port");
     let mut master_cmd = cli(master_home.path());
@@ -900,7 +1149,7 @@ fn test_cli_enroll_invite_join_approve_roles_contention_and_host_admin() {
     );
 
     // Submit a task from the master host and verify `worker-one` executes it.
-    let task_out = run_cmd(with(
+    let mut task_cmd = with(
         master_home.path(),
         &[
             "submit",
@@ -911,10 +1160,10 @@ fn test_cli_enroll_invite_join_approve_roles_contention_and_host_admin() {
             "--wait",
             "--json",
             "--",
-            "echo",
-            "hello-from-enrolled-worker-one",
         ],
-    ));
+    );
+    task_cmd.args(echo_task("hello-from-enrolled-worker-one"));
+    let task_out = run_cmd(task_cmd);
     assert!(
         task_out.status.success(),
         "submit failed:\n{}\n{}",
@@ -1237,7 +1486,6 @@ fn test_cli_enroll_invite_join_approve_roles_contention_and_host_admin() {
     assert!(text(&host_members_out.stdout).contains("\"worker-one\""));
 }
 
-#[cfg(unix)]
 #[test]
 fn test_cli_enroll_over_p2p_ticket_minimal_preset() {
     let master_home = TempDir::new().unwrap();
@@ -1514,11 +1762,7 @@ fn test_secret_only_setups_repro_a_and_b_and_secret_file_invite_persistence() {
     let secret_bytes = fs::read(home_b.path().join(".oxideswarm").join("cluster.secret")).unwrap();
     let secret_file_a = home_a.path().join("shared.secret");
     fs::write(&secret_file_a, &secret_bytes).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&secret_file_a, fs::Permissions::from_mode(0o600)).unwrap();
-    }
+    make_private(&secret_file_a);
 
     // Start Master A with `--secret-file` (and no `--state-dir` or `~/.oxideswarm/cluster.secret`).
     let secret_file_str = secret_file_a.to_str().unwrap();
@@ -1624,7 +1868,6 @@ fn test_secret_only_setups_repro_a_and_b_and_secret_file_invite_persistence() {
     assert_private(&master_a_noise);
     assert_private(&master_a_members);
 
-    #[cfg(unix)]
     let member_home = {
         let member_home = TempDir::new().unwrap();
         let mut join_cmd = with(member_home.path(), &["join", "--no-doctor"]);
@@ -1671,26 +1914,20 @@ fn test_secret_only_setups_repro_a_and_b_and_secret_file_invite_persistence() {
         "Item 2 regression: master_key changed across master restart with --secret-file"
     );
 
-    #[cfg(unix)]
-    {
-        let status_after_restart = run_cmd(with(
-            member_home.path(),
-            &["status", "--master", &addr_a2, "--json"],
-        ));
-        assert!(
-            status_after_restart.status.success(),
-            "Item 2 regression: enrolled member failed to connect after master restart with --secret-file:\n{}\n{}",
-            text(&status_after_restart.stdout),
-            text(&status_after_restart.stderr)
-        );
-    }
+    let status_after_restart = run_cmd(with(
+        member_home.path(),
+        &["status", "--master", &addr_a2, "--json"],
+    ));
+    assert!(
+        status_after_restart.status.success(),
+        "Item 2 regression: enrolled member failed to connect after master restart with --secret-file:\n{}\n{}",
+        text(&status_after_restart.stdout),
+        text(&status_after_restart.stderr)
+    );
 }
 
-#[cfg(unix)]
 #[test]
 fn test_round3_two_unnamed_workers_slow_no_approval_confirm_and_paste_no_autoconfirm() {
-    use std::io::Write;
-
     let master_home = TempDir::new().unwrap();
     assert!(run_cmd(with(master_home.path(), &["secret", "generate"]))
         .status
@@ -1722,11 +1959,7 @@ fn test_round3_two_unnamed_workers_slow_no_approval_confirm_and_paste_no_autocon
         paste_sess.child.try_wait().unwrap().is_none(),
         "Item 4 regression: pasting `<invite>\\ny\\n` auto-confirmed [y/N] without waiting for user input!"
     );
-    paste_sess
-        .pty_master
-        .write_all(b"n\n")
-        .expect("decline after paste");
-    let _ = paste_sess.pty_master.flush();
+    paste_sess.terminal.type_keys("n\n");
     let paste_out = paste_sess.wait_output(Duration::from_secs(10));
     assert!(!paste_out.status.success(), "declined join must fail");
     assert!(!paste_home.path().join(".oxideswarm").exists());
@@ -1903,11 +2136,8 @@ fn test_round3_two_unnamed_workers_slow_no_approval_confirm_and_paste_no_autocon
     );
 }
 
-#[cfg(unix)]
 #[test]
 fn test_n1_readonly_home_secret_only_master_and_n2_d6_named_worker_v2_to_v3_and_p2p_reclaim() {
-    use std::os::unix::fs::PermissionsExt;
-
     let work_dir = TempDir::new().unwrap();
     let secret_path = work_dir.path().join("cluster.secret");
     fs::write(
@@ -1915,7 +2145,7 @@ fn test_n1_readonly_home_secret_only_master_and_n2_d6_named_worker_v2_to_v3_and_
         b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
     )
     .unwrap();
-    fs::set_permissions(&secret_path, fs::Permissions::from_mode(0o600)).unwrap();
+    make_private(&secret_path);
     let secret_str = secret_path.to_str().unwrap();
 
     // -------------------------------------------------------------------------
@@ -1927,8 +2157,7 @@ fn test_n1_readonly_home_secret_only_master_and_n2_d6_named_worker_v2_to_v3_and_
     let ro_home = TempDir::new().unwrap();
     let ro_oxs = ro_home.path().join(".oxideswarm");
     fs::create_dir_all(&ro_oxs).unwrap();
-    fs::set_permissions(&ro_oxs, fs::Permissions::from_mode(0o500)).unwrap();
-    fs::set_permissions(ro_home.path(), fs::Permissions::from_mode(0o500)).unwrap();
+    let ro_guard = ReadOnlyDirs::new(&[&ro_oxs, ro_home.path()]);
 
     let port_file_ro = work_dir.path().join("ro-master.port");
     let log_file_ro = work_dir.path().join("ro-master.log");
@@ -1998,7 +2227,7 @@ fn test_n1_readonly_home_secret_only_master_and_n2_d6_named_worker_v2_to_v3_and_
         ro_master.log(),
         ro_worker.log()
     );
-    let submit_out = run_cmd(with(
+    let mut submit_cmd = with(
         v2_worker_home.path(),
         &[
             "--secret-file",
@@ -2008,10 +2237,10 @@ fn test_n1_readonly_home_secret_only_master_and_n2_d6_named_worker_v2_to_v3_and_
             &ro_addr,
             "--wait",
             "--",
-            "echo",
-            "ro-ok",
         ],
-    ));
+    );
+    submit_cmd.args(echo_task("ro-ok"));
+    let submit_out = run_cmd(submit_cmd);
     assert!(
         submit_out.status.success() && text(&submit_out.stdout).contains("ro-ok"),
         "task on secret-only master failed:\n{}\n{}",
@@ -2024,8 +2253,7 @@ fn test_n1_readonly_home_secret_only_master_and_n2_d6_named_worker_v2_to_v3_and_
     drop(ro_worker);
     drop(ro_master);
     // Restore permissions so TempDir cleanup succeeds.
-    let _ = fs::set_permissions(ro_home.path(), fs::Permissions::from_mode(0o700));
-    let _ = fs::set_permissions(&ro_oxs, fs::Permissions::from_mode(0o700));
+    drop(ro_guard);
 
     // -------------------------------------------------------------------------
     // 2. N2 (D6 end-to-end) + P2P v2 reclaim:
@@ -2085,14 +2313,18 @@ fn test_n1_readonly_home_secret_only_master_and_n2_d6_named_worker_v2_to_v3_and_
     let machine_home = TempDir::new().unwrap();
     let machine_oxs = machine_home.path().join(".oxideswarm");
     fs::create_dir_all(&machine_oxs).unwrap();
-    fs::set_permissions(&machine_oxs, fs::Permissions::from_mode(0o700)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&machine_oxs, fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let master_secret_path = master_home
         .path()
         .join(".oxideswarm")
         .join("cluster.secret");
     let machine_secret_file = work_dir.path().join("machine-v2.secret");
     fs::copy(&master_secret_path, &machine_secret_file).unwrap();
-    fs::set_permissions(&machine_secret_file, fs::Permissions::from_mode(0o600)).unwrap();
+    make_private(&machine_secret_file);
     let machine_secret_str = machine_secret_file.to_str().unwrap();
 
     // Register `gpu1` and `gpu2` as v2 workers using `--secret-file`.

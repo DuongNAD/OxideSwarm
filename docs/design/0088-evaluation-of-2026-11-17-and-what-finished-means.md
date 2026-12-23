@@ -238,24 +238,26 @@ The owner decided both in chat on 2026-11-17, at the recommended default.
   machines; all workers ran with `--isolation off`; and no raw output was kept. Checks that hold: E1, E6,
   E7, E8. Open: E2 to E5, E9, E10. E2 to E5 were not checked again on this date.
 - 2026-12-23: E2, E3 and E4 checked at `b6026fa4` (the head of pull request 787, `master` `ed52b044`). E2
-  holds after the changes of the same day, and E4 after the fuzz targets added after that check. E3 does not
-  hold yet. Checks that hold: E1, E2, E4, E6, E7, E8.
+  holds after the changes of the same day, E4 after the fuzz targets added after that check, and E3 after the
+  Windows loops of the same evening (on `master` `f6f27ffa`). Checks that hold: E1 to E4 and E6 to E8.
   - E2 holds. The Index of [BACKLOG.md](../BACKLOG.md) lists the eight open items inside the stop line
     first. The text of every Implemented item that had one in that file is in
     [BACKLOG-ARCHIVE.md](../BACKLOG-ARCHIVE.md): 40 texts moved, word for word. No open decision of the
     owner that an open item inside the line needs was found.
-  - E3 waits for the Windows loops of `TEST-121`, `TEST-123`, `TEST-124` and `TEST-133`. Recorded on 2026-12-23, 0
-    failures: on macOS, 20 plain and 20 loaded runs each of the tests of `TEST-120`, `TEST-122` to `TEST-124`,
-    `TEST-128` to `TEST-130` and `TEST-133`; in a Linux aarch64 container, the same for the unit tests of
-    `TEST-120` and `TEST-122`. The update test of `TEST-120` has no release target there; on Linux x86_64, none of
-    the 5 failed `workspace tests (ubuntu-latest)` jobs among the latest 199 completed `ci.yml` runs (from
-    2026-12-14) shows `ETXTBSY`. The other clauses hold. `TEST-24` and `TEST-25` have records (Q120). No run for a
-    push on `master` from 2026-12-15 22:00 to 2026-12-22 22:00 UTC (22 runs, earlier attempts included) shows a
-    failing test; the last one that does is run `49155186513` of 2026-12-13, first attempt (`TEST-128`). One job
-    of run `50601939067` lost its runner and left no log, so what it ran is unknown. What cancels jobs is named
-    here: no hosted macOS runner acquired the cancelled jobs of runs `50821504581`, `50992151990`, `51025846595`,
-    `51048889614` and `51157735043`, and the owner's account cancelled the `ci required` job of run `50573408520`.
-    `scripts/ci_push_runs.py` now reads every attempt of a run.
+  - E3 holds. Recorded on 2026-12-23, 0 failures: on Windows, 20 plain and 20 loaded runs each of the tests of
+    `TEST-121`, `TEST-123`, `TEST-124` and `TEST-133` (10 busy processes on 20 logical CPUs, which did not
+    change the run times, so a moderate load); on macOS, 20 plain and 20 loaded runs each of the tests of
+    `TEST-120`, `TEST-122` to `TEST-124`, `TEST-128` to `TEST-130` and `TEST-133`; in a Linux aarch64
+    container, the same for the unit tests of `TEST-120` and `TEST-122`. The update test of `TEST-120` has no
+    release target there; on Linux x86_64, none of the 5 failed `workspace tests (ubuntu-latest)` jobs among
+    the latest 199 completed `ci.yml` runs (from 2026-12-14) shows `ETXTBSY`. The other clauses hold.
+    `TEST-24` and `TEST-25` have records (Q120). No run for a push on `master` from 2026-12-17 to 2026-12-23
+    (24 completed runs, earlier attempts included) shows a failing test; the last one that does is run
+    `49155186513` of 2026-12-13, first attempt (`TEST-128`). One job of run `50601939067` lost its runner and
+    left no log, so what it ran is unknown. What cancels jobs is named here: no hosted macOS runner acquired
+    the cancelled jobs of runs `50821504581`, `50992151990`, `51025846595`, `51048889614`, `51157735043`,
+    `51202880237` and `51218659834`, and the owner's account cancelled the `ci required` job of run
+    `50573408520`. `scripts/ci_push_runs.py` now reads every attempt of a run.
   - E4 holds. The 21 targets of `fuzz/fuzz_targets` are all in CI, and the table "Coverage of untrusted input" of
     [fuzz/README.md](../../fuzz/README.md) names a target for each parser of untrusted bytes, or says why a reader
     has none (`serde` only, one `split` of a status line or tag, the machine's own files). The table comes from a

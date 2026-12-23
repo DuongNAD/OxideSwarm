@@ -113,9 +113,9 @@ stages with an exit check each; its Stage 1 is Phase 19 of [BACKLOG.md](BACKLOG.
   table is in [Releases](#releases).
 - What finished means (Accepted, 2026-11-17): an evaluation on ten criteria, a stop line, and one
   exit check per criterion. The project is finished when the ten checks hold (Q82). Scale out, the
-  ecosystem, the open network, language models, the Android app and 3D are outside the line. Eight
-  of the ten checks wait for a step of the owner, and the first round of ADOPT-1 is the longest
-  wait. The plan is in
+  ecosystem, the open network, language models, the Android app and 3D are outside the line. On
+  2026-12-23 seven of the ten checks hold. E5 (a second network), E9 (a second person cuts a release)
+  and E10 (the study of first use) wait for the owner. The plan is in
   [design 0088](design/0088-evaluation-of-2026-11-17-and-what-finished-means.md). The items of bet
   A may start before release `0.5.0` ships (Q83).
 - Shared coordination state for agents (Implemented, 2026-11-17): id claims on the hub so that two agents
