@@ -718,6 +718,59 @@ fn mcp_request_line(dir: &Path) {
 }
 
 fn discovery_rendezvous(dir: &Path) {
+    // Modes 5 and 6: the HTTP replies to the probes and lookups.
+    let ok = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n";
+    let http = |body: serde_json::Value| format!("{ok}{body}").into_bytes();
+    put(
+        dir,
+        "probe_status_master",
+        &with_mode(
+            5,
+            &http(json!({"master":{"role":"MASTER","host":"seed"},"workers":[{}]})),
+        ),
+    );
+    put(
+        dir,
+        "probe_status_portal",
+        &with_mode(
+            5,
+            &http(
+                json!({"role":"WORKER_PORTAL","redirect_url":"http://192.0.2.7:8080",
+                         "master_cluster_addr":"192.0.2.7:8088"}),
+            ),
+        ),
+    );
+    let mut signed = MasterBeacon::new("192.0.2.10:8088", "http://192.0.2.10:8080", "seed", 1);
+    signed.timestamp = 1_700_000_000;
+    signed.sign(
+        &ClusterSecret::from_bytes(&TEST_SECRET).expect("test secret"),
+        &[0x42u8; DISCOVERY_PROBE_NONCE_LEN],
+    );
+    let mut reply = ok.as_bytes().to_vec();
+    reply.extend_from_slice(&signed.to_bytes().expect("beacon"));
+    put(dir, "probe_signed", &with_mode(5, &reply));
+    let lease = RendezvousLease::new(
+        "192.0.2.10:8088",
+        "http://192.0.2.10:8080",
+        "seed",
+        None,
+        1,
+        60,
+    );
+    put(
+        dir,
+        "lookup_lease",
+        &with_mode(6, &http(serde_json::to_value(lease).expect("lease"))),
+    );
+    put(
+        dir,
+        "dev_status_challenge",
+        &with_mode(
+            6,
+            b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"OxideSwarm\"\r\n\r\nno",
+        ),
+    );
+
     let secret = ClusterSecret::from_bytes(&TEST_SECRET).expect("test secret");
     let nonce = [0x42u8; DISCOVERY_PROBE_NONCE_LEN];
 
@@ -1070,6 +1123,36 @@ fn build_stored_zip_seed(entry_name: &str, payload: &[u8]) -> Vec<u8> {
 }
 
 fn update_manifest_and_sums(dir: &Path) {
+    // Mode 6: `SHA256SUMS` of `usb create`. Mode 7: HTTP responses; the byte after the mode picks
+    // the read size and the body limit.
+    let sums = format!(
+        "{}  one.tar.gz\n{} *two.zip\n",
+        "0".repeat(64),
+        "A".repeat(64)
+    );
+    put(dir, "m6_sums", &with_mode(6, sums.as_bytes()));
+    for (name, sel, response) in [
+        (
+            "m7_length",
+            0xc3u8,
+            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
+        ),
+        (
+            "m7_chunked",
+            0xc0,
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;x=1\r\nhello\r\n0\r\n\r\n",
+        ),
+        (
+            "m7_redirect",
+            0x80,
+            "HTTP/1.1 302 Found\r\nLocation: /next\r\n\r\n",
+        ),
+    ] {
+        let mut body = vec![sel];
+        body.extend_from_slice(response.as_bytes());
+        put(dir, name, &with_mode(7, &body));
+    }
+
     let put_mode = |name: &str, mode: u8, payload: &[u8]| {
         let mut out = Vec::with_capacity(1 + payload.len());
         out.push(mode);
@@ -1441,13 +1524,95 @@ fn cold_results_spill(dir: &Path) {
     put(dir, "valid_bincode_failure", &with_mode(1, &fail_bin));
 }
 
+fn task_output(dir: &Path) {
+    let compiler = json!({"reason":"compiler-message","message":{"level":"error",
+        "message":"mismatched types","code":{"code":"E0308"},
+        "spans":[{"is_primary":true,"file_name":"src/lib.rs","line_start":3}]}});
+    put(
+        dir,
+        "m0_compiler",
+        &with_mode(0, format!("{compiler}\n").as_bytes()),
+    );
+    put(
+        dir,
+        "m0_libtest",
+        &with_mode(
+            0,
+            b"test a::b ... FAILED\n\n---- a::b stdout ----\nthread 'a::b' panicked at src/lib.rs:4:5:\nboom\n\nfailures:\n    a::b\n",
+        ),
+    );
+    put(
+        dir,
+        "m0_nextest",
+        &with_mode(
+            0,
+            b"FAIL [ 0.01s] crate a::b\n--- STDERR: crate a::b ---\nthread 'a::b' panicked at 'x', src/lib.rs:4:5\n",
+        ),
+    );
+    let record = json!({"task":"T1","commit":"0123456789abcdef","ok":false,"cells":[{
+        "profile":"test","os":"linux","worker":"w1","toolchain":"1.96","exit":101,"secs":1.5,
+        "task_id":"abc"}]});
+    put(
+        dir,
+        "m1_record",
+        &with_mode(1, record.to_string().as_bytes()),
+    );
+    put(
+        dir,
+        "m1_array",
+        &with_mode(1, json!([record, record]).to_string().as_bytes()),
+    );
+    let manifest = json!({"binaries":[
+        {"rel_path":"out/bins/000-a","target_name":"a","package_name":"a","manifest_dir":".",
+         "tests":["t1","t2","t2"]},
+        {"rel_path":"out/bins/001-b","target_name":"b","package_name":"b",
+         "manifest_dir":"crates/b","tests":["t3"]}]});
+    put(
+        dir,
+        "m2_manifest",
+        &with_mode(2, manifest.to_string().as_bytes()),
+    );
+    put(
+        dir,
+        "m3_artifact",
+        &with_mode(
+            3,
+            br#"{"reason":"compiler-artifact","profile":{"test":true},"executable":"/t/a","n":12,"s":"\u00e9\ud83e\udd80\n"}"#,
+        ),
+    );
+    put(
+        dir,
+        "m3_libtest",
+        &with_mode(
+            3,
+            b"a::b\nc\x1etest a::b ... ok\ntest c - should panic ... FAILED\n",
+        ),
+    );
+    put(
+        dir,
+        "m4_markers",
+        &with_mode(
+            4,
+            b"[PROGRESS: 45%] mesh\n[ENGINE: TripoSR-CPU]\n[DEVICE] cpu\n{\"key\":\"a\",\"value\":1}\nword\t2\nword 3\n",
+        ),
+    );
+    // A `.glb` of one JSON chunk: magic, version 2, total length, chunk length, chunk type.
+    let json = br#"{"asset":{"version":"2.0"}} "#;
+    let mut glb = b"glTF".to_vec();
+    for word in [2, 20 + json.len() as u32, json.len() as u32, 0x4E4F_534A] {
+        glb.extend_from_slice(&word.to_le_bytes());
+    }
+    glb.extend_from_slice(json);
+    put(dir, "m4_glb", &with_mode(4, &glb));
+}
+
 /// Writes the seeds of one target into the directory it is given.
 type SeedWriter = fn(&Path);
 
 fn main() {
     let wanted: Vec<String> = std::env::args().skip(1).collect();
     let root = Path::new("corpus");
-    let targets: [(&str, SeedWriter); 14] = [
+    let targets: [(&str, SeedWriter); 15] = [
         ("inbound_frame", inbound_frame),
         ("server_handshake", server_handshake),
         ("tree_manifest", tree_manifest),
@@ -1462,6 +1627,7 @@ fn main() {
         ("pair_exchange", pair_exchange),
         ("dashboard_json", dashboard_json),
         ("cold_results_spill", cold_results_spill),
+        ("task_output", task_output),
     ];
     for name in &wanted {
         assert!(

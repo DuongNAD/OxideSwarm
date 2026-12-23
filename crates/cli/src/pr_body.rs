@@ -157,6 +157,10 @@ pub fn escape_md_cell(raw: &str) -> String {
             prev_space = true;
         } else {
             if mapped == '|' {
+                // `\|` in the input must not become `\\|`, a literal backslash and a delimiter.
+                if (cleaned.len() - cleaned.trim_end_matches('\\').len()) % 2 == 1 {
+                    cleaned.push('\\');
+                }
                 cleaned.push_str("\\|");
             } else {
                 cleaned.push(mapped);
@@ -1296,6 +1300,12 @@ mod tests {
         .expect("empty records still render unverified body");
         assert!(unverified.contains("**Status:** `UNVERIFIED` (0 cell(s))"));
         assert!(unverified.contains("_(no verify cells recorded)_"));
+    }
+
+    #[test]
+    fn escape_md_cell_keeps_a_pipe_escaped_after_backslashes() {
+        assert_eq!(escape_md_cell("a \\| b"), "a \\\\\\| b");
+        assert_eq!(escape_md_cell("a \\\\| b"), "a \\\\\\| b");
     }
 
     #[test]

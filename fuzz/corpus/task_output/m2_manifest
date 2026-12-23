@@ -1,0 +1,1 @@
+{"binaries":[{"manifest_dir":".","package_name":"a","rel_path":"out/bins/000-a","target_name":"a","tests":["t1","t2","t2"]},{"manifest_dir":"crates/b","package_name":"b","rel_path":"out/bins/001-b","target_name":"b","tests":["t3"]}]}

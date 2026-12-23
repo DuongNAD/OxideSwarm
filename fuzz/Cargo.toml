@@ -179,4 +179,11 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "task_output"
+path = "fuzz_targets/task_output.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]

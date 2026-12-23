@@ -1,0 +1,1 @@
+[{"cells":[{"exit":101,"os":"linux","profile":"test","secs":1.5,"task_id":"abc","toolchain":"1.96","worker":"w1"}],"commit":"0123456789abcdef","ok":false,"task":"T1"},{"cells":[{"exit":101,"os":"linux","profile":"test","secs":1.5,"task_id":"abc","toolchain":"1.96","worker":"w1"}],"commit":"0123456789abcdef","ok":false,"task":"T1"}]

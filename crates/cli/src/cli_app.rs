@@ -50,6 +50,24 @@ pub use submit::{build_task_spec, run_submit, validate_glb_header};
 pub use tasks::{run_cancel, run_result};
 pub use workspaces::run_workspaces;
 
+/// Fuzzing hooks for `fuzz/fuzz_targets/task_output.rs` (design 0058 LV-1). Not part of the
+/// public CLI API.
+#[doc(hidden)]
+pub mod fuzzing {
+    use super::logs::StreamingUtf8Decoder;
+
+    /// Decodes a task's live output as `logs` does, `chunk` bytes at a time.
+    pub fn decode_output(output: &[u8], chunk: usize) -> String {
+        let mut decoder = StreamingUtf8Decoder::new();
+        let mut text: String = output
+            .chunks(chunk.max(1))
+            .map(|c| decoder.push(c))
+            .collect();
+        text.push_str(&decoder.finish());
+        text
+    }
+}
+
 /// Bytes in a MiB, for the `*-mb` options.
 pub(super) const MIB: u64 = 1024 * 1024;
 

@@ -8,13 +8,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 
 - BENCH-4 harness (`benchmarks/grid/bench_offload.py`, `tests/test_bench_offload.py`): runs the two commands of W3 locally or through `submit --workspace` (cold, warm, after a one-line edit, with the client's CPU seconds) and applies the reading table of design 0125 D2; `bench_shard_r2_m1.py --build-once` measures M1 on two machines. Runbook in `benchmarks/grid/README.md`; nothing is measured yet.
-- Fuzz targets `worker_portal_request` (the standby portal's request head and address strings) and `mesh_loader` (the AutoRig GLB and OBJ loader) in `fuzz/` and the CI `fuzz` matrix; `fuzz/README.md` now lists the parsers that still have none.
+- Fuzz targets `worker_portal_request` (the standby portal's request head and address strings) and `mesh_loader` (the AutoRig GLB and OBJ loader) in `fuzz/` and the CI `fuzz` matrix; `fuzz/README.md` tables which target reads each kind of untrusted input (E4 of design 0088).
+- Fuzz target `task_output` (what another machine's task printed or wrote) and new modes in `discovery_rendezvous` (HTTP probe and lookup replies) and `update_manifest_and_sums` (`usb create`'s `SHA256SUMS` and both HTTP response readers).
 
 ### Fixed
 
 - CI run census (`scripts/ci_push_runs.py`): every attempt of a re-run is read and a failure of an earlier attempt is named (`attempt N of M`). Before, a green re-run hid it (run `49155186513`).
 - Dashboard origin validation (`crates/core/src/discovery.rs`, `sanitize_http_origin`): a host with a stray `]`, such as `http://localhost]:8080`, is now refused. It was accepted, and the worker portal then did not see it as a loopback host. Found by the `worker_portal_request` fuzz target.
 - AutoRig GLB input (`crates/worker/src/autorig/mesh_loader.rs`): an index past the last vertex, an index count that is not a multiple of three and a non-finite position are now refused, and normals or UVs that are non-finite or not one per vertex are dropped. Before, the rigged `.glb` carried them on, with 32-bit indices cut to 16 bits.
+- `oxideswarm pr-body` and `done`: a backslash before a pipe in a verify record (a worker or test name) no longer ends the Markdown table cell and shifts the columns. Found by the `task_output` fuzz target.
+- Generative 3D progress (`crates/worker/src/gen3d/runner.rs`): a `[PROGRESS: nan]` line of a task is no longer reported as progress.
+- `shard --build-once` helper: JSON nested deeper than 128 is refused. Before, a deeply nested line overflowed the stack and killed the helper.
 
 ## [0.5.1] - 2026-12-23
 

@@ -796,7 +796,14 @@ pub async fn probe_http_candidate(
     };
     let _ = tokio::time::timeout(timeout, read_future).await;
 
-    let resp_str = String::from_utf8_lossy(&buf);
+    parse_status_probe_response(host, port, &buf)
+}
+
+/// Reads the reply to the unauthenticated `GET /api/status` probe sent to `host:port`: the bytes
+/// of an HTTP response from a node that has proved nothing. Public for the fuzz target.
+#[doc(hidden)]
+pub fn parse_status_probe_response(host: &str, port: u16, response: &[u8]) -> Option<MasterBeacon> {
+    let resp_str = String::from_utf8_lossy(response);
     let json_start = resp_str.find("\r\n\r\n").map(|i| i + 4)?;
     let json: serde_json::Value = serde_json::from_str(&resp_str[json_start..]).ok()?;
 
@@ -933,15 +940,27 @@ pub async fn probe_http_candidate_with_secret(
         }
     };
     let _ = tokio::time::timeout(timeout, read_future).await;
+    parse_signed_probe_response(host, &buf, secret, &nonce, resolved_peer)
+}
 
-    let resp_str = String::from_utf8_lossy(&buf);
+/// Reads the reply to `GET /api/discovery/probe?nonce=..`: only a `200` whose `MasterBeacon` body
+/// carries the MAC of `nonce` under `secret` is accepted. Public for the fuzz target.
+#[doc(hidden)]
+pub fn parse_signed_probe_response(
+    host: &str,
+    response: &[u8],
+    secret: &ClusterSecret,
+    nonce: &[u8; DISCOVERY_PROBE_NONCE_LEN],
+    resolved_peer: SocketAddr,
+) -> Option<MasterBeacon> {
+    let resp_str = String::from_utf8_lossy(response);
     if !resp_str.starts_with("HTTP/1.1 200") && !resp_str.starts_with("HTTP/1.0 200") {
         return None;
     }
     let json_start = resp_str.find("\r\n\r\n").map(|i| i + 4)?;
     let beacon: MasterBeacon = serde_json::from_str(&resp_str[json_start..]).ok()?;
 
-    if !beacon.verify(secret, &nonce) {
+    if !beacon.verify(secret, nonce) {
         tracing::debug!(
             host,
             "HTTP probe response failed HMAC-SHA256 nonce verification"
@@ -1185,7 +1204,18 @@ pub async fn discover_master_rendezvous(
     };
     let _ = tokio::time::timeout(timeout, read_future).await;
 
-    let resp_str = String::from_utf8_lossy(&buf);
+    parse_rendezvous_response(&buf, secret)
+}
+
+/// Reads a registry's reply to a rendezvous lookup: only a `200` with a lease of this service and
+/// a usable cluster address is accepted and, with a secret, only one signed with it. Public for
+/// the fuzz target.
+#[doc(hidden)]
+pub fn parse_rendezvous_response(
+    response: &[u8],
+    secret: Option<&ClusterSecret>,
+) -> Option<MasterBeacon> {
+    let resp_str = String::from_utf8_lossy(response);
     if !resp_str.starts_with("HTTP/1.1 200") && !resp_str.starts_with("HTTP/1.0 200") {
         return None;
     }
