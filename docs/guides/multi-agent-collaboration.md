@@ -194,7 +194,7 @@ python3 scripts/agent_bridge.py status --agent-id coordinator --gh --verify --wr
 
 ### 9. Never cancel a run for a push on `master`
 
-No agent or session cancels a CI run for a push on `master`, by hand, with `gh run cancel` or through the API, even when a newer push makes it look superfluous. Leave it. Only runs for pull requests are cancelled, by the workflow itself (`concurrency` in `.github/workflows/ci.yml`). A cancelled run tests nothing for its commit and counts against the exit check of Q80. To see what a window of runs holds, run `python3 scripts/ci_push_runs.py --days 7`: it prints every run for a push on `master` that is not green with its class (failing test, job never acquired, cancelled by an account, other). A macOS job that was never acquired is rerun by the coordinator (`gh run rerun <RUN_ID> --failed`), not cancelled. Design record: 0088 (CI-1).
+No agent or session cancels a CI run for a push on `master`, by hand, with `gh run cancel` or through the API, even when a newer push makes it look superfluous. Leave it. Only runs for pull requests are cancelled, by the workflow itself (`concurrency` in `.github/workflows/ci.yml`). A cancelled run tests nothing for its commit and counts against the exit check of Q80. To see what a window of runs holds, run `python3 scripts/ci_push_runs.py --days 7`: it prints every run for a push on `master` that is not green with its class (failing test, job never acquired, cancelled by an account, other). It reads every attempt of a re-run, so a green re-run does not hide an earlier failure. A macOS job that was never acquired is rerun by the coordinator (`gh run rerun <RUN_ID> --failed`), not cancelled. Design record: 0088 (CI-1).
 
 ## Verify
 

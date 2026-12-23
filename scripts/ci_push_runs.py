@@ -12,6 +12,9 @@ One line per completed run that is not green, with its class:
   cancelled        a job with the annotation "The run was canceled by" (an account cancelled it)
   other            anything else (a failed download, a runner that died, a timeout, ...)
 
+A run that was re-run has several attempts, and every one is read: a green re-run does not hide what
+an earlier attempt did. Each attempt that is not green gets its own line, `attempt N of M`.
+
 The last line says whether the window holds no run with a failing test (the exit check of Q80).
 Only the standard library and the `gh` CLI (read-only calls) are used. The classification
 (`classify_run`) is a pure function over recorded JSON; `fetch_*` is the thin `gh` layer.
@@ -97,8 +100,10 @@ def classify_run(run, jobs, annotations_by_job=None, logs_by_job=None):
 
 
 def window_summary(lines, total_runs, first, last):
-    """The summary line; `lines` is a list of (run, class, detail)."""
-    failing = [r for r, c, _ in lines if c == FAILING_TEST]
+    """The summary line; `lines` is a list of (run, class, detail), one per attempt that is not
+    green. Runs are counted once however many of their attempts are listed."""
+    failing = {r.get("id") for r, c, _ in lines if c == FAILING_TEST}
+    not_green = {r.get("id") for r, _, _ in lines}
     counts = {}
     for _, c, _ in lines:
         counts[c] = counts.get(c, 0) + 1
@@ -106,7 +111,7 @@ def window_summary(lines, total_runs, first, last):
     verdict = ("NO run with a failing test" if not failing
                else "%d run(s) WITH a failing test" % len(failing))
     return "window %s .. %s: %d completed run(s), %d not green (%s); %s" % (
-        first, last, total_runs, len(lines), parts, verdict)
+        first, last, total_runs, len(not_green), parts, verdict)
 
 
 def format_line(run, cls, detail):
@@ -164,10 +169,18 @@ def fetch_runs(repo, workflow, branch, since, until):
     return [r for r in runs if since <= r["created_at"] < until]
 
 
-def fetch_jobs(repo, run_id):
+def fetch_attempt(repo, run_id, attempt):
+    return gh_json("repos/%s/actions/runs/%s/attempts/%d" % (repo, run_id, attempt))
+
+
+def fetch_jobs(repo, run_id, attempt=None):
+    """The jobs of one attempt, or of the latest one."""
+    path = "repos/%s/actions/runs/%s" % (repo, run_id)
+    if attempt is not None:
+        path += "/attempts/%d" % attempt
     jobs = []
     for page in range(1, 10):
-        batch = gh_json("repos/%s/actions/runs/%s/jobs?per_page=100&page=%d" % (repo, run_id, page)).get("jobs") or []
+        batch = gh_json("%s/jobs?per_page=100&page=%d" % (path, page)).get("jobs") or []
         jobs.extend(batch)
         if len(batch) < 100:
             break
@@ -194,6 +207,14 @@ def fetch_log_excerpt(repo, job_id):
     return "\n".join(keep)
 
 
+def classify_attempt(repo, run, jobs):
+    """Fetch what the jobs that are not green need, and classify them."""
+    notgreen = [j for j in jobs if j.get("conclusion") not in GREEN]
+    annotations = {j["id"]: fetch_annotations(repo, j["id"]) for j in notgreen}
+    logs = {j["id"]: fetch_log_excerpt(repo, j["id"]) for j in notgreen if j.get("conclusion") == "failure"}
+    return classify_run(run, jobs, annotations, logs)
+
+
 def collect(repo, workflow, branch, since, until):
     runs = fetch_runs(repo, workflow, branch, since, until)
     lines, completed = [], 0
@@ -201,15 +222,21 @@ def collect(repo, workflow, branch, since, until):
         if run.get("status") != "completed":
             continue
         completed += 1
-        if run.get("conclusion") in GREEN:
-            continue
-        jobs = fetch_jobs(repo, run["id"])
-        notgreen = [j for j in jobs if j.get("conclusion") not in GREEN]
-        annotations = {j["id"]: fetch_annotations(repo, j["id"]) for j in notgreen}
-        logs = {j["id"]: fetch_log_excerpt(repo, j["id"]) for j in notgreen if j.get("conclusion") == "failure"}
-        res = classify_run(run, jobs, annotations, logs)
-        if res:
-            lines.append((run, res[0], res[1]))
+        attempts = run.get("run_attempt") or 1
+        for number in range(1, attempts + 1):
+            if number < attempts:
+                attempt = fetch_attempt(repo, run["id"], number)
+            else:
+                attempt = run
+            if attempt.get("conclusion") in GREEN:
+                continue
+            jobs = fetch_jobs(repo, run["id"], number if attempts > 1 else None)
+            res = classify_attempt(repo, attempt, jobs)
+            if res:
+                cls, detail = res
+                if attempts > 1:
+                    detail = "attempt %d of %d: %s" % (number, attempts, detail)
+                lines.append((run, cls, detail))
     return lines, completed
 
 

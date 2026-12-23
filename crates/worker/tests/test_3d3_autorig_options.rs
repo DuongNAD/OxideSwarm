@@ -1650,3 +1650,65 @@ async fn autorig_duplicate_animation_clips_behavior() {
     let dup_stderr = String::from_utf8_lossy(&dup_out.stderr);
     assert!(dup_stderr.contains("Duplicate"), "stderr: {dup_stderr}");
 }
+
+#[test]
+fn glb_geometry_the_export_would_corrupt_is_refused_or_dropped() {
+    let glb = |positions: &[f32], indices: Option<&[u16]>, normals: &[f32]| {
+        let mut bin: Vec<u8> = positions.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let norm_at = bin.len();
+        bin.extend(normals.iter().flat_map(|v| v.to_le_bytes()));
+        let idx_at = bin.len();
+        bin.extend(
+            indices
+                .unwrap_or_default()
+                .iter()
+                .flat_map(|v| v.to_le_bytes()),
+        );
+        let mut prim = serde_json::json!({ "attributes": { "POSITION": 0, "NORMAL": 1 } });
+        if indices.is_some() {
+            prim["indices"] = serde_json::json!(2);
+        }
+        build_raw_glb_for_test(
+            &serde_json::json!({
+                "asset": { "version": "2.0" },
+                "meshes": [{ "primitives": [prim] }],
+                "accessors": [
+                    { "bufferView": 0, "count": positions.len() / 3 },
+                    { "bufferView": 1, "count": normals.len() / 3 },
+                    { "bufferView": 2, "count": indices.map_or(0, <[u16]>::len), "componentType": 5123 }
+                ],
+                "bufferViews": [
+                    { "buffer": 0, "byteOffset": 0 },
+                    { "buffer": 0, "byteOffset": norm_at },
+                    { "buffer": 0, "byteOffset": idx_at }
+                ]
+            }),
+            &bin,
+        )
+    };
+    let tri = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let up = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0];
+
+    let ok = load_mesh_from_bytes(&glb(&tri, Some(&[0, 1, 2]), &up)).unwrap();
+    assert_eq!((ok.indices.len(), ok.normals.len()), (3, 3));
+
+    let err = load_mesh_from_bytes(&glb(&tri, Some(&[0, 1, 3]), &up)).expect_err("index 3 of 3");
+    assert!(err.contains("out of range"), "{err}");
+
+    let err = load_mesh_from_bytes(&glb(&tri, Some(&[0, 1]), &up)).expect_err("two indices");
+    assert!(err.contains("triangles"), "{err}");
+
+    let mut bad = tri;
+    bad[4] = f32::NAN;
+    let err = load_mesh_from_bytes(&glb(&bad, Some(&[0, 1, 2]), &up)).expect_err("NaN position");
+    assert!(err.contains("Non-finite"), "{err}");
+
+    // Normals are optional: unusable ones are dropped, the mesh stays.
+    let mut bad_up = up;
+    bad_up[0] = f32::INFINITY;
+    for normals in [&bad_up[..], &up[..6]] {
+        let mesh = load_mesh_from_bytes(&glb(&tri, None, normals)).unwrap();
+        assert_eq!(mesh.indices, [0, 1, 2]);
+        assert!(mesh.normals.is_empty());
+    }
+}

@@ -311,6 +311,33 @@ fn load_glb_mesh_cancellable(
         (0..positions.len() as u32).collect()
     };
 
+    // A GLB is untrusted input, and what is returned here goes into the rigged export as it is:
+    // hold it to what the OBJ loader guarantees.
+    if positions.iter().flatten().any(|v| !v.is_finite()) {
+        return Err("Non-finite vertex coordinate in GLB POSITION accessor".to_string());
+    }
+    if indices.len() % 3 != 0 {
+        return Err(format!(
+            "GLB index count {} is not a whole number of triangles",
+            indices.len()
+        ));
+    }
+    if let Some(idx) = indices.iter().find(|&&i| i as usize >= positions.len()) {
+        return Err(format!(
+            "GLB index {idx} out of range (total {} vertices)",
+            positions.len()
+        ));
+    }
+    // Optional attributes that cannot be used are dropped, as unreadable ones are above.
+    let mut normals = normals;
+    if normals.len() != positions.len() || normals.iter().flatten().any(|v| !v.is_finite()) {
+        normals.clear();
+    }
+    let mut uvs = uvs;
+    if uvs.len() != positions.len() || uvs.iter().flatten().any(|v| !v.is_finite()) {
+        uvs.clear();
+    }
+
     Ok(RawMesh {
         positions,
         normals,
