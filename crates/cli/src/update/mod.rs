@@ -10,6 +10,7 @@ use rusty_grid_core::fs_safety::is_link_or_reparse;
 use serde::{Deserialize, Serialize};
 
 pub mod apply;
+mod companions;
 pub mod extract;
 pub mod release;
 pub mod test_server;
@@ -400,7 +401,17 @@ pub async fn run_update_with_options(
     smoke_check_binary(&staged_exe, &target_norm).await?;
 
     let current_exe = resolve_current_exe(opts.current_exe)?;
-    let swap = apply_binary_swap(&current_exe, &staged_exe, opts.args.no_restart)?;
+    // The other programs go first: the last step restarts a service, which may run one of them.
+    let companions = companions::replace(
+        &current_exe,
+        &archive_path,
+        &asset_name,
+        &extract_dir,
+        &target_norm,
+    )
+    .await;
+    let swap = apply_binary_swap(&current_exe, &staged_exe, opts.args.no_restart)
+        .inspect_err(|_| companions.undo())?;
 
     Ok((
         UpdateReport {
@@ -414,9 +425,10 @@ pub async fn run_update_with_options(
             restart_action: Some(swap.restart),
             attestation,
             message: format!(
-                "Updated oxideswarm {current_norm} -> {target_norm} at '{}' (backup: '{}').",
+                "Updated oxideswarm {current_norm} -> {target_norm} at '{}' (backup: '{}').{}",
                 swap.installed_path.display(),
-                swap.previous_path.display()
+                swap.previous_path.display(),
+                companions.summary("updated")
             ),
         },
         0,
@@ -433,6 +445,12 @@ fn run_rollback(opts: &UpdateOptions) -> Result<(UpdateReport, u8), UpdateError>
             current_exe.display()
         ))?;
     }
+    // Without a backup of the program itself nothing is rolled back.
+    let companions = if prev_path.is_file() {
+        companions::restore(&current_exe)
+    } else {
+        companions::Companions::default()
+    };
     let swap = rollback_binary_swap(&current_exe, opts.args.no_restart)?;
     Ok((
         UpdateReport {
@@ -446,9 +464,10 @@ fn run_rollback(opts: &UpdateOptions) -> Result<(UpdateReport, u8), UpdateError>
             restart_action: Some(swap.restart),
             attestation: None,
             message: format!(
-                "Rolled back '{}' from '{}'.",
+                "Rolled back '{}' from '{}'.{}",
                 swap.installed_path.display(),
-                swap.previous_path.display()
+                swap.previous_path.display(),
+                companions.summary("rolled back")
             ),
         },
         0,

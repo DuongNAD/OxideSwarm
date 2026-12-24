@@ -368,6 +368,125 @@ async fn update_unix_applies_verified_swap_and_rolls_back_cleanly() {
     assert!(String::from_utf8_lossy(&out_rb.stdout).contains("0.4.8"));
 }
 
+/// An install holds `oxideswarm`, `rusty-grid` and `ox-mode`; an update must not leave one behind.
+#[cfg(unix)]
+#[tokio::test]
+#[cfg_attr(
+    all(target_os = "linux", not(target_arch = "x86_64")),
+    ignore = "skipped: no release archive for this platform"
+)]
+async fn update_unix_also_replaces_the_programs_beside_it() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = |name: &str| dir.path().join(name);
+    let install = |name: &str| {
+        std::fs::write(path(name), fake_unix_binary_bytes("0.4.8")).unwrap();
+        std::fs::set_permissions(path(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let is_version = |name: &str, version: &str| {
+        std::fs::read(path(name)).unwrap() == fake_unix_binary_bytes(version)
+    };
+    let mut cfg = FakeReleaseConfig::for_host("9.9.9", fake_unix_binary_bytes("9.9.9"));
+    cfg.extra_programs = ["rusty-grid", "ox-mode"]
+        .map(|name| (name.to_string(), fake_unix_binary_bytes("9.9.9")))
+        .to_vec();
+    let srv = FakeReleaseServer::start(cfg).await;
+    let run = |exe: std::path::PathBuf, rollback: bool| {
+        let mut args = base_args();
+        args.rollback = rollback;
+        run_update_with_options(UpdateOptions {
+            args,
+            current_version: "0.4.8".into(),
+            current_exe: Some(exe),
+            base_url_override: Some(srv.base_url()),
+            pubkey_override: Some(srv.pubkey()),
+        })
+    };
+
+    // `ox-mode` is not installed here, so the update does not add it.
+    install("oxideswarm");
+    install("rusty-grid");
+    let (report, _) = run(path("oxideswarm"), false).await.expect("update");
+    assert!(is_version("oxideswarm", "9.9.9"));
+    assert!(is_version("rusty-grid", "9.9.9"));
+    assert!(is_version("rusty-grid.previous", "0.4.8"));
+    assert!(!path("ox-mode").exists());
+    assert!(
+        report.message.contains("Also updated: rusty-grid."),
+        "{}",
+        report.message
+    );
+
+    let (report, _) = run(path("oxideswarm"), true).await.expect("rollback");
+    assert!(is_version("oxideswarm", "0.4.8"));
+    assert!(is_version("rusty-grid", "0.4.8"));
+    assert!(
+        report.message.contains("Also rolled back: rusty-grid."),
+        "{}",
+        report.message
+    );
+
+    // The alias updates `oxideswarm` as well. A linked `ox-mode` is left alone.
+    symlink(path("oxideswarm"), path("ox-mode")).unwrap();
+    run(path("rusty-grid"), false).await.expect("alias update");
+    assert!(is_version("rusty-grid", "9.9.9"));
+    assert!(is_version("oxideswarm", "9.9.9"));
+    assert!(path("ox-mode").is_symlink());
+
+    // The main program cannot be replaced (its backup is a link): the others go back too.
+    install("oxideswarm");
+    install("rusty-grid");
+    std::fs::remove_file(path("oxideswarm.previous")).unwrap();
+    symlink(path("nowhere"), path("oxideswarm.previous")).unwrap();
+    run(path("oxideswarm"), false).await.expect_err("refused");
+    assert!(is_version("oxideswarm", "0.4.8"));
+    assert!(is_version("rusty-grid", "0.4.8"));
+}
+
+/// A program that cannot be replaced is named, and the update itself still succeeds.
+#[cfg(unix)]
+#[tokio::test]
+#[cfg_attr(
+    all(target_os = "linux", not(target_arch = "x86_64")),
+    ignore = "skipped: no release archive for this platform"
+)]
+async fn update_unix_names_a_program_it_could_not_replace() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    for name in ["oxideswarm", "rusty-grid"] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, fake_unix_binary_bytes("0.4.8")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    // This archive has no `rusty-grid`.
+    let srv = FakeReleaseServer::start(FakeReleaseConfig::for_host(
+        "9.9.9",
+        fake_unix_binary_bytes("9.9.9"),
+    ))
+    .await;
+    let (report, code) = run_update_with_options(UpdateOptions {
+        args: base_args(),
+        current_version: "0.4.8".into(),
+        current_exe: Some(dir.path().join("oxideswarm")),
+        base_url_override: Some(srv.base_url()),
+        pubkey_override: Some(srv.pubkey()),
+    })
+    .await
+    .expect("the update itself succeeds");
+    assert_eq!(code, 0);
+    assert!(
+        report.message.contains("Not updated: rusty-grid ("),
+        "{}",
+        report.message
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join("rusty-grid")).unwrap(),
+        fake_unix_binary_bytes("0.4.8")
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 #[cfg_attr(
@@ -591,6 +710,10 @@ async fn update_windows_applies_verified_swap_while_running_and_rolls_back_clean
     let v999 = build_test_windows_exe("9.9.9");
     let v9910 = build_test_windows_exe("9.9.10");
     std::fs::write(&exe_path, &v048).expect("write initial 0.4.8 PE binary");
+    // `rusty-grid.exe` is the same program and runs as well, as a service may do.
+    let alias_path = dir.path().join("rusty-grid.exe");
+    std::fs::write(&alias_path, &v048).expect("write initial rusty-grid.exe");
+    let mut proc_alias = spawn_holding_lock(&alias_path);
 
     // 1. Lock the running 0.4.8 executable image and verify direct overwrite is blocked by Windows.
     let mut proc_048 = spawn_holding_lock(&exe_path);
@@ -602,6 +725,7 @@ async fn update_windows_applies_verified_swap_while_running_and_rolls_back_clean
     let mut cfg1 = FakeReleaseConfig::for_host("9.9.9", v999.clone());
     cfg1.fault = FaultMode::SameHostRedirect;
     cfg1.hex_signature = true;
+    cfg1.extra_programs = vec![("rusty-grid.exe".to_string(), v999.clone())];
     let srv1 = FakeReleaseServer::start(cfg1).await;
 
     let (report1, code1) = run_update_with_options(UpdateOptions {
@@ -619,6 +743,17 @@ async fn update_windows_applies_verified_swap_while_running_and_rolls_back_clean
     let prev_path = dir.path().join("oxideswarm.exe.previous");
     assert!(prev_path.exists(), ".previous backup must exist");
     assert_eq!(std::fs::read(&prev_path).unwrap(), v048);
+    assert_eq!(std::fs::read(&alias_path).unwrap(), v999);
+    assert_eq!(
+        std::fs::read(dir.path().join("rusty-grid.exe.previous")).unwrap(),
+        v048
+    );
+    assert!(
+        report1.message.contains("Also updated: rusty-grid.exe."),
+        "{}",
+        report1.message
+    );
+    assert!(proc_alias.is_running());
     assert!(
         proc_048.is_running(),
         "original 0.4.8 process should still be alive while running from .previous"
@@ -684,6 +819,7 @@ async fn update_windows_applies_verified_swap_while_running_and_rolls_back_clean
     assert!(String::from_utf8_lossy(&out_rb.stdout).contains("9.9.9"));
 
     // Cleanly release all held processes so tempdir cleanup succeeds.
+    proc_alias.release();
     proc_048.release();
     proc_999.release();
     proc_9910.release();

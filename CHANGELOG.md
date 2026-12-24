@@ -17,6 +17,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `oxideswarm update` also replaces `rusty-grid` and `ox-mode` when they stand beside the updated program, with their own backup and `--rollback`. Before, `rusty-grid` kept the old version without a notice. The update from `0.5.1` or older still has this gap, because the old program runs it: run `rusty-grid update` as well, or run the installer again.
 - A workspace task no longer inherits `CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR` or `CARGO_BUILD_BUILD_DIR` from a worker without `--isolation`. The build output landed outside the workspace without a message. A value given with the task (`--env`) still applies.
 - `scripts/install.sh` and `scripts/install.ps1` no longer fail with HTTP 404 between the version bump on `master` and the release: without `--version` they say that the default version is not published yet and install the latest published release. A version given with `--version` is never replaced.
 - `scripts/agent_bridge.py`: an event title cut at 120 characters no longer ends with a space, which made `tests/test_agent_bridge.py` fail for some lengths of the temp path.
