@@ -415,9 +415,13 @@ $env:OXIDESWARM_HOME = "$B\home"
 .\target\release\oxideswarm.exe master --listen 0.0.0.0:<PORT> --dashboard-port 0 --secret-file "$B\cluster.secret" --blob-dir "$B\blobs"
 ```
 
-In a second window, after the same `$B` and `$env:` lines:
+In a second window, after the same `$B` and `$env:` lines. Unset the build variables of your account first:
+the local arms do not use them, and a worker up to `0.5.1` passes `CARGO_TARGET_DIR` on to the tasks, which
+then build outside the workspace:
 
 ```powershell
+"CARGO_TARGET_DIR","CARGO_BUILD_TARGET_DIR","CARGO_BUILD_BUILD_DIR","RUSTC_WRAPPER","RUSTFLAGS","CARGO_BUILD_JOBS" |
+    ForEach-Object { Remove-Item "Env:$_" -ErrorAction SilentlyContinue }
 .\target\release\oxideswarm.exe worker --master 127.0.0.1:<PORT> --secret-file "$B\cluster.secret" --name bench4-win --workspaces --workspace-root "$B\ws" --sandbox-base-dir "$B\sandboxes" --isolation off --no-portal --no-gpu
 ```
 
