@@ -336,4 +336,6 @@ The right column is a recommended default, not a decision.
 - 2026-12-24: BENCH-4 is recorded: the second row of D2 applies. After the edit, offload took 1.06 (test)
   and 1.90 (build) times as long as the Mac alone, for under 0.1 CPU seconds of the Mac. The arm `O` ran
   twice, by a rule fixed before the first run, and both runs are published. The README leads with that row.
-  M1 has not run.
+- 2026-12-24 (UTC), later: M1 is recorded: the last row of its table applies. `shard --build-once` on two
+  machines took 2.31 times as long as the Mac alone for `rusty_grid_core`. The sharding guide says when not
+  to shard, and the stop rule of design 0056 D2 is recorded as met. Step 2 is done.

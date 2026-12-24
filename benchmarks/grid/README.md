@@ -313,7 +313,7 @@ Read it with these limits:
 `bench_offload.py` (BENCH-4, [design 0093](../../docs/design/0093-benchmarks-worth-showing.md) D3) and
 `bench_shard_r2_m1.py --build-once` (M1) produce the two records of
 [design 0125](../../docs/design/0125-plan-after-0-5-0.md) D2. The three arms of BENCH-4
-are [measured](#recorded-so-far-bench-4), and M1 has not run.
+are [measured](#recorded-so-far-bench-4), and so is [M1](#recorded-so-far-m1).
 The Mac is "the laptop". The Windows PC does the offloaded work and also runs the master, so that the
 client processes are all that OxideSwarm costs the Mac.
 
@@ -378,6 +378,32 @@ Read it with these conditions:
 - An idle master of an older version stayed up on the PC during `L-win`, so step 1 of the order below was
   not met to the letter.
 - `load_average` of `L-win` is empty because Windows does not provide it.
+
+### Recorded so far: M1
+
+2026-12-24 (UTC), `oxideswarm` 0.5.1 (release build), harness and tested source of `f6f27ffa`, the same two
+machines as BENCH-4. `shard --count 6 --build-once` on the unit tests of `rusty_grid_core`, a debug build,
+without the tests that the runbook skips. One warm-up, then 3 runs that alternated between the three
+configurations. All 12 runs succeeded. Record: [`M1`](results/2026-12-24-m1-build-once-macos-windows.json).
+
+| Configuration | Wall, s (median, range) | Of that, the longest build task, s |
+|---|---|---|
+| Mac alone | 38.69 (37.21 to 44.35) | 26.7 to 32.2 |
+| Windows PC alone | 88.90 (85.90 to 94.60) | 73.0 to 81.1 |
+| Both | 89.50 (84.53 to 89.94) | 75.2 to 79.8 (Windows) |
+
+**Verdict: the last row of the M1 table of D2.** Two machines took 2.31 times as long as the faster machine
+alone. The [guide](../../docs/guides/sharded-runs.md) says when not to shard.
+
+- **The slower build set the time.** Each operating system compiles its own test programs, and the shards
+  start only when every build is done. The Windows build alone took about twice as long as the whole run on
+  the Mac.
+- **The suite is short.** The plan, written before the run, expected a ratio above 0.7 for this reason. It
+  is one small crate. It says nothing about a long suite, or about two machines with the same system, which
+  share one build.
+- **The machines were not idle.** Other programs used 3.1 of the 10 cores of the Mac on average, 8.0 at
+  most. The rule for a repeat was fixed before the first result: a ratio within 0.05 of 0.5 or 0.7, or a
+  configuration that spreads by more than 25 %. Neither applied.
 
 ### Before the run (a person does these)
 

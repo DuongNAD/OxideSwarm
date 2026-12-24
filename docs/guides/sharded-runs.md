@@ -4,6 +4,20 @@
 
 Split a test suite across `N` OxideSwarm workers with `oxideswarm shard`, injecting `OX_SHARD_INDEX` and `OX_SHARD_TOTAL` and optionally compiling Rust suites once per `(os, arch)` via `--build-once`.
 
+## When not to shard
+
+Sharding helps when running the tests takes much longer than building them. Run the suite on your fastest
+machine instead when:
+
+- **The suite is short.** Every run has a build before the first shard starts.
+- **The workers have different operating systems.** `--build-once` builds once per system and waits for the
+  slowest build. Use `submit --matrix` if the aim is to test on each system, not to save time.
+- **One machine is much faster than the others.**
+
+A recorded case has all three: the unit tests of one small Rust crate took 38.7 s on a Mac alone and 89.5 s
+on the Mac and a slower Windows PC together, 2.3 times as long
+([record](../../benchmarks/grid/README.md#recorded-so-far-m1)). Time your own suite on one machine first.
+
 ## Prerequisites
 
 - A running master and one or more connected workers ([two-machine-cluster.md](two-machine-cluster.md)); set `--max-concurrency <SLOTS>` on each worker so `slots:<n>` reflects how many parallel shards that machine should take.

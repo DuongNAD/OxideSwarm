@@ -1,0 +1,236 @@
+{
+  "benchmark": "ax2-m1-build-once",
+  "date_utc": "2026-12-24T17:05:44Z",
+  "plan": {
+    "question": "On two physical machines, what is the time of `shard --build-once` on both against the fastest machine alone?",
+    "reading": "Table of design 0125 D2: at most 0.5, between 0.5 and 0.7, above 0.7; the primary shard count is the first one",
+    "expected": "Written on 2026-12-23, before any run: above 0.7 for `rusty_grid_core` alone, because the build is one task and the tests of this crate are short"
+  },
+  "git": {
+    "commit": "f6f27ffa212e829e5650def56f532edd9cefd6cb",
+    "dirty_tree": false
+  },
+  "binary": {
+    "profile": "release",
+    "version": "rusty-grid 0.5.1"
+  },
+  "coordinator_hardware": {
+    "cpu_model": "Apple M5",
+    "cores": 10,
+    "ram_bytes": 34359738368
+  },
+  "coordinator_os": {
+    "system": "Darwin",
+    "release": "27.3.0",
+    "version": "Darwin Kernel Version 27.3.0: Sat Nov 14 16:59:36 PST 2026; root:xnu-13432.61.2~6/RELEASE_ARM64_T8142",
+    "machine": "arm64"
+  },
+  "workers": {
+    "worker-1": {
+      "os": "windows",
+      "arch": "x86_64",
+      "cpu_cores": 20,
+      "ram_mb": 48941,
+      "slots": 19,
+      "iso": "off",
+      "has_workspaces": true,
+      "link": "Link: TCP/LAN"
+    },
+    "worker-2": {
+      "os": "macos",
+      "arch": "aarch64",
+      "cpu_cores": 10,
+      "ram_mb": 32768,
+      "slots": 9,
+      "iso": "off",
+      "has_workspaces": true,
+      "link": "Link: TCP/LAN"
+    }
+  },
+  "power": [
+    "Now drawing from 'AC Power'"
+  ],
+  "load_average_before": [
+    3.89,
+    4.07,
+    3.35
+  ],
+  "load_average_after": [
+    7.84,
+    10.87,
+    10.33
+  ],
+  "parameters": {
+    "packages": [
+      "rusty_grid_core"
+    ],
+    "shard_counts": [
+      6
+    ],
+    "runs_per_config": 3,
+    "warmup_runs": 1,
+    "timeout_secs": 3600,
+    "skipped_tests": [
+      "window_tests",
+      "wire_layout_tests",
+      "skip_serializing_if_is_kept_off_bincode_types",
+      "workspace_and_all_crates_inherit_msrv_1_96"
+    ]
+  },
+  "raw": {
+    "worker-1": [
+      {
+        "wall_s": 85.8956,
+        "ok": true,
+        "exit_code": 0,
+        "machines": 1,
+        "task_time_sum_ms": 44118,
+        "builders": [
+          {
+            "os": "windows",
+            "arch": "x86_64",
+            "duration_ms": 73044
+          }
+        ]
+      },
+      {
+        "wall_s": 88.8975,
+        "ok": true,
+        "exit_code": 0,
+        "machines": 1,
+        "task_time_sum_ms": 46806,
+        "builders": [
+          {
+            "os": "windows",
+            "arch": "x86_64",
+            "duration_ms": 76629
+          }
+        ]
+      },
+      {
+        "wall_s": 94.5987,
+        "ok": true,
+        "exit_code": 0,
+        "machines": 1,
+        "task_time_sum_ms": 45920,
+        "builders": [
+          {
+            "os": "windows",
+            "arch": "x86_64",
+            "duration_ms": 81129
+          }
+        ]
+      }
+    ],
+    "worker-2": [
+      {
+        "wall_s": 44.3489,
+        "ok": true,
+        "exit_code": 0,
+        "machines": 1,
+        "task_time_sum_ms": 44277,
+        "builders": [
+          {
+            "os": "macos",
+            "arch": "aarch64",
+            "duration_ms": 32200
+          }
+        ]
+      },
+      {
+        "wall_s": 38.6939,
+        "ok": true,
+        "exit_code": 0,
+        "machines": 1,
+        "task_time_sum_ms": 33136,
+        "builders": [
+          {
+            "os": "macos",
+            "arch": "aarch64",
+            "duration_ms": 28331
+          }
+        ]
+      },
+      {
+        "wall_s": 37.2065,
+        "ok": true,
+        "exit_code": 0,
+        "machines": 1,
+        "task_time_sum_ms": 29837,
+        "builders": [
+          {
+            "os": "macos",
+            "arch": "aarch64",
+            "duration_ms": 26669
+          }
+        ]
+      }
+    ],
+    "both-6": [
+      {
+        "wall_s": 89.9396,
+        "ok": true,
+        "exit_code": 0,
+        "machines": 2,
+        "task_time_sum_ms": 38039,
+        "builders": [
+          {
+            "os": "macos",
+            "arch": "aarch64",
+            "duration_ms": 39359
+          },
+          {
+            "os": "windows",
+            "arch": "x86_64",
+            "duration_ms": 79596
+          }
+        ]
+      },
+      {
+        "wall_s": 89.4983,
+        "ok": true,
+        "exit_code": 0,
+        "machines": 2,
+        "task_time_sum_ms": 33948,
+        "builders": [
+          {
+            "os": "macos",
+            "arch": "aarch64",
+            "duration_ms": 29934
+          },
+          {
+            "os": "windows",
+            "arch": "x86_64",
+            "duration_ms": 79843
+          }
+        ]
+      },
+      {
+        "wall_s": 84.5321,
+        "ok": true,
+        "exit_code": 0,
+        "machines": 2,
+        "task_time_sum_ms": 35972,
+        "builders": [
+          {
+            "os": "macos",
+            "arch": "aarch64",
+            "duration_ms": 25943
+          },
+          {
+            "os": "windows",
+            "arch": "x86_64",
+            "duration_ms": 75161
+          }
+        ]
+      }
+    ]
+  },
+  "evaluation": {
+    "row": "The guide says when not to shard. The stop rule of design 0056 is recorded as met",
+    "reasons": [],
+    "one_machine_s": 38.6939,
+    "two_machines_s": 89.4983,
+    "ratio": 2.313
+  }
+}
