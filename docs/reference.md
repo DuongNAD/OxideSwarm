@@ -105,6 +105,8 @@ Then continue with the [Quick start](../README.md#quick-start) or [Set up a clus
 
 ### Build from source
 
+Requires **Rust 1.96 or newer** (workspace MSRV in `Cargo.toml`, `Q119`).
+
 ```bash
 cargo build --release --bin oxideswarm --bin rusty-grid     # the two names are the same program
 # Add --features gpu-wgpu on a machine whose GPU should do work (Apple Silicon Mac, Windows GPU PC);

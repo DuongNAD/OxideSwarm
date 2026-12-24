@@ -648,7 +648,7 @@ impl WindowsRestartBackend for OsRestartBackend {
     }
 
     fn inspect_tracked_process(&self, pid: u32) -> Option<TrackedProcessInfo> {
-        let mut sys = sysinfo::System::new();
+        let mut sys = sysinfo::System::new().ok()?;
         let target = sysinfo::Pid::from_u32(pid);
         // `refresh_processes` leaves the command line empty; without it no restart arguments can
         // be rebuilt and every tracked process falls back to `ManualHint`.

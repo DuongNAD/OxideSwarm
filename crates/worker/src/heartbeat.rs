@@ -277,19 +277,25 @@ fn ensure_telemetry_sampler_started() {
         // placeholder made a freshly started worker report 8 GB free whatever the machine has,
         // and the master's RAM gate trusts that figure. (CPU needs two samples, so it starts at 0.)
         // Only memory is read here, which is cheap; the CPU sampler is set up on its own thread.
-        let mut mem = sysinfo::System::new();
-        mem.refresh_memory();
-        if let Ok(mut cache) = TELEMETRY_CACHE.lock() {
-            *cache = (0.0, mem.available_memory() / (1024 * 1024));
+        if let Ok(mut mem) = sysinfo::System::new() {
+            mem.refresh_memory();
+            if let Ok(mut cache) = TELEMETRY_CACHE.lock() {
+                *cache = (0.0, mem.available_memory() / (1024 * 1024));
+            }
         }
         std::thread::spawn(move || {
-            let mut sys = sysinfo::System::new_with_specifics(
+            let Ok(mut sys) = sysinfo::System::new_with_specifics(
                 sysinfo::RefreshKind::nothing()
-                    .with_cpu(sysinfo::CpuRefreshKind::nothing().with_cpu_usage())
+                    .with_cpu(sysinfo::CpuRefreshKind::nothing().with_usage())
                     .with_memory(sysinfo::MemoryRefreshKind::nothing().with_ram()),
-            );
+            ) else {
+                tracing::warn!(
+                    "Failed to initialize sysinfo sampler; heartbeat telemetry will stay at cached values"
+                );
+                return;
+            };
             loop {
-                sys.refresh_cpu_specifics(sysinfo::CpuRefreshKind::nothing().with_cpu_usage());
+                sys.refresh_cpu_specifics(sysinfo::CpuRefreshKind::nothing().with_usage());
                 sys.refresh_memory();
                 let cpu_usage_pct = sys.global_cpu_usage();
                 let ram_available_mb = sys.available_memory() / (1024 * 1024);
@@ -889,7 +895,7 @@ mod tests {
         // (0 is legitimate: sysinfo reports no "available" figure on some macOS versions, and the
         // master treats 0 as unknown. What must not appear is a made-up number.)
         let (_, ram_mb) = get_system_telemetry();
-        let mut sys = sysinfo::System::new();
+        let mut sys = sysinfo::System::new().expect("sysinfo::System::new");
         sys.refresh_memory();
         let total_mb = sys.total_memory() / (1024 * 1024);
         let available_mb = sys.available_memory() / (1024 * 1024);

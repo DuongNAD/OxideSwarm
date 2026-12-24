@@ -247,7 +247,7 @@ pub fn assert_all_dead(sys: &mut sysinfo::System, pids: &[u32], timeout: Duratio
 
 /// Asynchronously polls until all given PIDs are absent (or zombie-reaped) from the OS process table.
 pub async fn assert_all_dead_async(pids: &[u32], timeout: Duration) {
-    let mut sys = sysinfo::System::new();
+    let mut sys = sysinfo::System::new().expect("sysinfo::System::new");
     let start = Instant::now();
     while start.elapsed() < timeout {
         sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);

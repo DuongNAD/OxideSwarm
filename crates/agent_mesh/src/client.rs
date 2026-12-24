@@ -365,7 +365,7 @@ impl AgentMeshClient {
         node_id: impl Into<String>,
         platform: impl Into<String>,
     ) -> Self {
-        let hostname = sysinfo::System::host_name().unwrap_or_else(|| "unknown-host".to_string());
+        let hostname = sysinfo::System::host_name().unwrap_or_else(|_| "unknown-host".to_string());
         Self {
             hub_url: hub_url.into(),
             node_id: node_id.into(),
@@ -1493,9 +1493,10 @@ impl AgentMeshClient {
         }
         let mut sys = sysinfo::System::new_with_specifics(
             sysinfo::RefreshKind::nothing()
-                .with_cpu(sysinfo::CpuRefreshKind::nothing().with_cpu_usage())
+                .with_cpu(sysinfo::CpuRefreshKind::nothing().with_usage())
                 .with_memory(sysinfo::MemoryRefreshKind::nothing().with_ram()),
-        );
+        )
+        .ok();
         loop {
             if let Err(e) = self.connect().await {
                 let delay = match e.downcast_ref::<RegistrationRejected>() {
@@ -1528,16 +1529,20 @@ impl AgentMeshClient {
             let mut interval = tokio::time::interval(Duration::from_secs(10));
             while self.is_connected() {
                 interval.tick().await;
-                sys.refresh_cpu_specifics(sysinfo::CpuRefreshKind::nothing().with_cpu_usage());
-                sys.refresh_memory_specifics(sysinfo::MemoryRefreshKind::nothing().with_ram());
-                let cpu_usage_pct = Some(sys.global_cpu_usage());
-                let avail_bytes = sys.available_memory();
-                let mem_bytes = if avail_bytes > 0 {
-                    avail_bytes
+                let (cpu_usage_pct, memory_free_mb) = if let Some(sys) = sys.as_mut() {
+                    sys.refresh_cpu_specifics(sysinfo::CpuRefreshKind::nothing().with_usage());
+                    sys.refresh_memory_specifics(sysinfo::MemoryRefreshKind::nothing().with_ram());
+                    let cpu_usage_pct = Some(sys.global_cpu_usage());
+                    let avail_bytes = sys.available_memory();
+                    let mem_bytes = if avail_bytes > 0 {
+                        avail_bytes
+                    } else {
+                        sys.free_memory()
+                    };
+                    (cpu_usage_pct, Some(mem_bytes / (1024 * 1024)))
                 } else {
-                    sys.free_memory()
+                    (None, None)
                 };
-                let memory_free_mb = Some(mem_bytes / (1024 * 1024));
                 let active_commands = Some(self.active_commands.load(Ordering::SeqCst));
 
                 let hb = AgentMeshEnvelope::Heartbeat {

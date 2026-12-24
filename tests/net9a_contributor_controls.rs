@@ -278,7 +278,7 @@ async fn t2_pause_hands_back_running_tasks_uncharged_holds_back_and_resumes() {
     }
 
     // Verify original worker-a child processes were terminated cleanly.
-    let mut sys = sysinfo::System::new();
+    let mut sys = sysinfo::System::new().expect("sysinfo::System::new");
     sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
     for pf in &pid_files {
         let pid: usize = std::fs::read_to_string(pf)

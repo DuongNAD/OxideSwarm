@@ -375,7 +375,7 @@ time.sleep(60.0)
         pids_cancel
     );
 
-    let mut sys = sysinfo::System::new();
+    let mut sys = sysinfo::System::new().expect("sysinfo::System::new");
     sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
     for &pid in &pids_cancel {
         assert!(
@@ -438,7 +438,7 @@ time.sleep(60.0)
         pids_abort
     );
 
-    let mut sys = sysinfo::System::new();
+    let mut sys = sysinfo::System::new().expect("sysinfo::System::new");
     sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
     for &pid in &pids_abort {
         assert!(
@@ -514,7 +514,7 @@ time.sleep(60.0)
     let pids = poll_pids_async(&pids_file, 2, Duration::from_secs(20)).await;
     assert_eq!(pids.len(), 2, "Expected 2 processes, found {:?}", pids);
 
-    let mut sys = sysinfo::System::new();
+    let mut sys = sysinfo::System::new().expect("sysinfo::System::new");
     sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
     for &pid in &pids {
         assert!(
@@ -2278,7 +2278,7 @@ async fn run_worker_sigkill_containment_test(task_count: usize) {
         );
     }
 
-    let mut sys = sysinfo::System::new();
+    let mut sys = sysinfo::System::new().expect("sysinfo::System::new");
     common::assert_all_alive(&mut sys, &pids);
 
     #[cfg(unix)]

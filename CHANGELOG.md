@@ -11,6 +11,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Fuzz targets `worker_portal_request` (the standby portal's request head and address strings) and `mesh_loader` (the AutoRig GLB and OBJ loader) in `fuzz/` and the CI `fuzz` matrix; `fuzz/README.md` tables which target reads each kind of untrusted input (E4 of design 0088).
 - Fuzz target `task_output` (what another machine's task printed or wrote) and new modes in `discovery_rendezvous` (HTTP probe and lookup replies) and `update_manifest_and_sums` (`usb create`'s `SHA256SUMS` and both HTTP response readers).
 
+### Changed
+
+- Dependencies (`Q119`, `DM3`): upgraded `sysinfo` `0.38.4 -> 0.40.5` (locked) on the workspace MSRV `1.96`, in the main and `fuzz/` workspaces; supersedes dependabot pull request 511.
+
 ### Fixed
 
 - `scripts/agent_bridge.py`: an event title cut at 120 characters no longer ends with a space, which made `tests/test_agent_bridge.py` fail for some lengths of the temp path.

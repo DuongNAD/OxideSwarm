@@ -161,7 +161,7 @@ else:
     assert_eq!(pids.len(), 1);
     let child_pid = pids[0];
 
-    let mut sys = sysinfo::System::new();
+    let mut sys = sysinfo::System::new().expect("sysinfo::System::new");
     // The Windows NT kernel must have auto-reaped the child process because
     // the owning worker crashed and closed its handles!
     assert_all_dead(&mut sys, &[child_pid], Duration::from_secs(4));
@@ -239,7 +239,7 @@ time.sleep(30.0)
     // Wait until both root script and its grandchild are running
     let pids = poll_pids_async(&pids_file, 2, Duration::from_secs(20)).await;
     assert_eq!(pids.len(), 2);
-    let mut sys = sysinfo::System::new();
+    let mut sys = sysinfo::System::new().expect("sysinfo::System::new");
     assert_all_alive(&mut sys, &pids);
     println!(
         "Verified TaskRunner spawned 3D engine and grandchild PID: {:?}",
@@ -395,7 +395,7 @@ time.sleep(30.0)
     // Wait until both processes are running
     let pids = poll_pids_async(&pids_file, 2, Duration::from_secs(20)).await;
     assert_eq!(pids.len(), 2);
-    let mut sys = sysinfo::System::new();
+    let mut sys = sysinfo::System::new().expect("sysinfo::System::new");
     assert_all_alive(&mut sys, &pids);
 
     // Abruptly abort the Tokio task containing the runner future!

@@ -24,23 +24,30 @@ pub fn run_hardware_profile() -> ModeExecutionResult {
     let start = Instant::now();
     let mut res = ModeExecutionResult::new(WorkflowMode::Research, "profile");
 
-    let mut sys = System::new_with_specifics(
+    let sys = System::new_with_specifics(
         RefreshKind::nothing()
-            .with_cpu(CpuRefreshKind::nothing().with_cpu_usage())
+            .with_cpu(CpuRefreshKind::nothing().with_usage())
             .with_memory(MemoryRefreshKind::nothing().with_ram()),
-    );
-    std::thread::sleep(Duration::from_millis(150));
-    sys.refresh_cpu_specifics(CpuRefreshKind::nothing().with_cpu_usage());
-    sys.refresh_memory();
+    )
+    .ok()
+    .map(|mut s| {
+        std::thread::sleep(Duration::from_millis(150));
+        s.refresh_cpu_specifics(CpuRefreshKind::nothing().with_usage());
+        s.refresh_memory();
+        s
+    });
 
-    let total_ram_mb = sys.total_memory() / (1024 * 1024);
-    let avail_bytes = if sys.available_memory() > 0 {
-        sys.available_memory()
-    } else if sys.free_memory() > 0 {
-        sys.free_memory()
-    } else {
-        sys.total_memory().saturating_sub(sys.used_memory())
-    };
+    let total_mem_bytes = sys.as_ref().map_or(0, System::total_memory);
+    let total_ram_mb = total_mem_bytes / (1024 * 1024);
+    let avail_bytes = sys.as_ref().map_or(0, |s| {
+        if s.available_memory() > 0 {
+            s.available_memory()
+        } else if s.free_memory() > 0 {
+            s.free_memory()
+        } else {
+            s.total_memory().saturating_sub(s.used_memory())
+        }
+    });
     let avail_ram_mb = (avail_bytes / (1024 * 1024)).max(1);
     let used_ram_mb = total_ram_mb.saturating_sub(avail_ram_mb);
     let ram_usage_pct = if total_ram_mb > 0 {
@@ -49,17 +56,17 @@ pub fn run_hardware_profile() -> ModeExecutionResult {
         0.0
     };
 
-    let cpu_count = sys.cpus().len();
+    let cpu_count = sys.as_ref().map_or(0, |s| s.cpus().len());
     let cpu_brand = sys
-        .cpus()
-        .first()
+        .as_ref()
+        .and_then(|s| s.cpus().first())
         .map(|c| c.brand().trim().to_string())
         .unwrap_or_else(|| "Unknown CPU".to_string());
-    let cpu_usage_pct = sys.global_cpu_usage();
+    let cpu_usage_pct = sys.as_ref().map_or(0.0, System::global_cpu_usage);
 
-    let os_name = System::name().unwrap_or_else(|| "Unknown OS".to_string());
+    let os_name = System::name().unwrap_or_else(|_| "Unknown OS".to_string());
     let os_version = System::os_version().unwrap_or_default();
-    let host_name = System::host_name().unwrap_or_else(|| "localhost".to_string());
+    let host_name = System::host_name().unwrap_or_else(|_| "localhost".to_string());
 
     res.duration_ms = start.elapsed().as_millis() as u64;
     res.success = true;

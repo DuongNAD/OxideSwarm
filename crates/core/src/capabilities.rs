@@ -756,7 +756,7 @@ impl WorkerCapabilities {
 /// then `worker-<pid>`.
 fn detect_worker_name() -> String {
     pick_worker_name(
-        sysinfo::System::host_name(),
+        sysinfo::System::host_name().ok(),
         std::env::var("HOSTNAME").ok(),
         std::env::var("COMPUTERNAME").ok(),
         std::process::id(),
@@ -792,10 +792,11 @@ fn bytes_to_mb(bytes: u64) -> Option<u64> {
 /// older probes stay as fallbacks, and the final 8 GB guess is logged because it is only a guess.
 fn detect_system_ram_mb() -> u64 {
     // 1. sysinfo (cross-platform total physical memory, reported in bytes)
-    let mut sys = sysinfo::System::new();
-    sys.refresh_memory();
-    if let Some(mb) = bytes_to_mb(sys.total_memory()) {
-        return mb;
+    if let Ok(mut sys) = sysinfo::System::new() {
+        sys.refresh_memory();
+        if let Some(mb) = bytes_to_mb(sys.total_memory()) {
+            return mb;
+        }
     }
 
     // 2. Linux /proc/meminfo inspection
@@ -2973,7 +2974,7 @@ mod tests {
     fn test_detect_worker_name_uses_real_hostname_not_pid() {
         let name = detect_worker_name();
         assert!(!name.is_empty());
-        if let Some(host) = sysinfo::System::host_name() {
+        if let Ok(host) = sysinfo::System::host_name() {
             let host = host.trim();
             if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
                 assert_eq!(name, host, "worker name must come from the OS hostname");
@@ -2995,7 +2996,7 @@ mod tests {
     fn test_detect_system_ram_matches_sysinfo_total_memory() {
         // This is the code path Windows relies on (no /proc, no sysctl): the figure must be the
         // OS-reported total, not the old hard-coded 8192 MB fallback.
-        let mut sys = sysinfo::System::new();
+        let mut sys = sysinfo::System::new().expect("sysinfo::System::new");
         sys.refresh_memory();
         let expected = sys.total_memory() / (1024 * 1024);
         if expected > 0 {
@@ -3973,7 +3974,7 @@ Now drawing from 'AC Power'
             )
         });
         assert!(pid > 1, "unexpected pid {pid}");
-        let mut sys = sysinfo::System::new();
+        let mut sys = sysinfo::System::new().expect("sysinfo::System::new");
         let wait_budget = if cfg!(windows) {
             std::time::Duration::from_secs(5)
         } else {

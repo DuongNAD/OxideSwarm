@@ -751,7 +751,7 @@ time.sleep(30.0)
     });
 
     let pids_b = poll_pids_async(&pids_cancel, 2, Duration::from_secs(10)).await;
-    let mut sys = sysinfo::System::new();
+    let mut sys = sysinfo::System::new().expect("sysinfo::System::new");
     assert_all_alive(&mut sys, &pids_b);
 
     let t_cancel = Instant::now();

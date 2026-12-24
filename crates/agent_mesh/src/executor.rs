@@ -108,18 +108,20 @@ impl CommandExecutor {
                 }
             }
             "system_info" => {
-                let mut sys = System::new_all();
-                sys.refresh_all();
+                let sys = System::new_all().ok().map(|mut s| {
+                    s.refresh_all();
+                    s
+                });
 
                 let info = serde_json::json!({
-                    "os_name": System::name().unwrap_or_else(|| std::env::consts::OS.to_string()),
+                    "os_name": System::name().unwrap_or_else(|_| std::env::consts::OS.to_string()),
                     "os_version": System::os_version().unwrap_or_default(),
                     "kernel_version": System::kernel_version().unwrap_or_default(),
                     "host_name": System::host_name().unwrap_or_default(),
                     "arch": std::env::consts::ARCH,
-                    "cpus": sys.cpus().len(),
-                    "total_memory_mb": sys.total_memory() / (1024 * 1024),
-                    "free_memory_mb": sys.free_memory() / (1024 * 1024),
+                    "cpus": sys.as_ref().map_or(0, |s| s.cpus().len()),
+                    "total_memory_mb": sys.as_ref().map_or(0, |s| s.total_memory() / (1024 * 1024)),
+                    "free_memory_mb": sys.as_ref().map_or(0, |s| s.free_memory() / (1024 * 1024)),
                 });
 
                 let duration_ms = start.elapsed().as_millis() as u64;
@@ -510,7 +512,9 @@ impl CommandExecutor {
     /// Every transitive child of `root`, from a fresh process snapshot. Only call this while
     /// `root` is a live (unreaped) child of ours, so the PID cannot belong to someone else.
     fn collect_descendants(root: u32) -> Vec<Descendant> {
-        let mut sys = System::new();
+        let Ok(mut sys) = System::new() else {
+            return Vec::new();
+        };
         sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
 
         let mut found: Vec<Descendant> = Vec::new();
@@ -567,7 +571,10 @@ fn kill_survivors(snapshot: &[Descendant]) {
     if snapshot.is_empty() {
         return;
     }
-    let mut sys = System::new();
+    let Ok(mut sys) = System::new() else {
+        tracing::warn!("cannot read the process list; descendants of the command may survive");
+        return;
+    };
     sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
     for &(pid, start_time) in snapshot {
         if let Some(proc) = sys.process(pid) {
@@ -752,7 +759,7 @@ mod tests {
 
     #[cfg(unix)]
     fn process_is_alive(pid: u32) -> bool {
-        let mut sys = System::new();
+        let mut sys = System::new().expect("sysinfo::System::new");
         sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
         sys.process(sysinfo::Pid::from(pid as usize))
             .is_some_and(|p| p.status() != sysinfo::ProcessStatus::Zombie)
@@ -1212,7 +1219,7 @@ mod tests {
         cmd.stdout(std::process::Stdio::null()).kill_on_drop(true);
         let mut child = cmd.spawn().expect("spawn long-running child");
         let pid = sysinfo::Pid::from(child.id().expect("live child") as usize);
-        let mut sys = System::new();
+        let mut sys = System::new().expect("sysinfo::System::new");
         sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
         let started = sys.process(pid).expect("child is listed").start_time();
 
