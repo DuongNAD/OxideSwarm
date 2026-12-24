@@ -19,7 +19,8 @@ Install oxideswarm.exe, rusty-grid.exe, and ox-mode.exe for the current user
 after verifying SHA256SUMS (and GitHub build provenance attestation when `gh` is installed and authenticated).
 
 Options:
-  --version, -Version <VERSION>  Release version to install (default: 0.5.1)
+  --version, -Version <VERSION>  Release version to install (default: 0.5.1; the latest published
+                                 release while that one is not published yet)
   --dir, -Dir <DIR>              Destination directory (default: %LOCALAPPDATA%\OxideSwarm\bin)
   --gpu, -Gpu                    Install the -gpu build (with wgpu support)
   --dry-run, -DryRun             Print resolved target and URLs without downloading or writing files
@@ -37,6 +38,7 @@ function Fail-Install([string]$Message, [int]$Code = 1) {
 }
 
 $Version = $DefaultVersion
+$VersionGiven = $false
 $TargetDir = ''
 $DryRun = $false
 $Gpu = $false
@@ -47,9 +49,11 @@ while ($i -lt $args.Count) {
     if ($arg -eq '--version' -or $arg -eq '-Version') {
         if ($i + 1 -ge $args.Count) { Fail-Install "$arg requires a value" 2 }
         $Version = [string]$args[$i + 1]
+        $VersionGiven = $true
         $i += 2
     } elseif ($arg -match '^--version=(.*)$') {
         $Version = $Matches[1]
+        $VersionGiven = $true
         if ([string]::IsNullOrWhiteSpace($Version)) { Fail-Install '--version requires a value' 2 }
         $i += 1
     } elseif ($arg -eq '--dir' -or $arg -eq '-Dir') {
@@ -123,6 +127,27 @@ $ArchiveName = "$ArchiveStem.zip"
 $ArchiveUrl = "$DownloadBase/v$Version/$ArchiveName"
 $SumsUrl = "$DownloadBase/v$Version/SHA256SUMS"
 
+# Returns the version that <releases>/latest redirects to, or '' (also for a mirror without that page).
+function Get-LatestPublishedVersion([string]$Base) {
+    if (-not $Base.EndsWith('/download')) { return '' }
+    $latestUrl = $Base.Substring(0, $Base.Length - '/download'.Length) + '/latest'
+    $response = $null
+    try {
+        $request = [Net.WebRequest]::Create($latestUrl)
+        $request.AllowAutoRedirect = $false
+        $request.UserAgent = 'oxideswarm-install'
+        $request.Timeout = 30000
+        $response = $request.GetResponse()
+        $location = [string]$response.Headers['Location']
+    } catch {
+        return ''
+    } finally {
+        if ($response) { $response.Close() }
+    }
+    if ($location -match '/tag/v([0-9]+\.[0-9]+\.[0-9]+)$') { return $Matches[1] }
+    return ''
+}
+
 function Test-GhAuthenticated($Cmd) {
     if (-not $Cmd) { return $false }
     if (-not [string]::IsNullOrWhiteSpace($env:GH_TOKEN) -or -not [string]::IsNullOrWhiteSpace($env:GITHUB_TOKEN)) {
@@ -162,7 +187,6 @@ if ($DryRun) {
 $TempRoot = Join-Path ([IO.Path]::GetTempPath()) ('oxideswarm-install-' + [guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($TempRoot)
 try {
-    $ArchivePath = Join-Path $TempRoot $ArchiveName
     $SumsPath = Join-Path $TempRoot 'SHA256SUMS'
     $UnpackDir = Join-Path $TempRoot 'unpack'
 
@@ -171,18 +195,37 @@ try {
         [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     } catch {}
 
+    Write-Output "Downloading $SumsUrl..."
+    try {
+        Invoke-WebRequest -UseBasicParsing -Uri $SumsUrl -OutFile $SumsPath
+    } catch {
+        # The scripts on master name a release before its archives are published. Without --version,
+        # install the latest published release instead.
+        $sumsError = $_.Exception.Message
+        $published = if ($VersionGiven) { '' } else { Get-LatestPublishedVersion $DownloadBase }
+        if (-not $published -or $published -eq $Version) {
+            Fail-Install ("failed to download checksums ${SumsUrl}: " + $sumsError) 1
+        }
+        Write-Output "Note: OxideSwarm $Version is not published yet; installing the latest published release, $published."
+        $Version = $published
+        $ArchiveStem = if ($Gpu) { "oxideswarm-$Version-$Target-gpu" } else { "oxideswarm-$Version-$Target" }
+        $ArchiveName = "$ArchiveStem.zip"
+        $ArchiveUrl = "$DownloadBase/v$Version/$ArchiveName"
+        $SumsUrl = "$DownloadBase/v$Version/SHA256SUMS"
+        Write-Output "Downloading $SumsUrl..."
+        try {
+            Invoke-WebRequest -UseBasicParsing -Uri $SumsUrl -OutFile $SumsPath
+        } catch {
+            Fail-Install ("failed to download checksums ${SumsUrl}: " + $_.Exception.Message) 1
+        }
+    }
+
+    $ArchivePath = Join-Path $TempRoot $ArchiveName
     Write-Output "Downloading $ArchiveUrl..."
     try {
         Invoke-WebRequest -UseBasicParsing -Uri $ArchiveUrl -OutFile $ArchivePath
     } catch {
         Fail-Install ("failed to download archive ${ArchiveUrl}: " + $_.Exception.Message) 1
-    }
-
-    Write-Output "Downloading $SumsUrl..."
-    try {
-        Invoke-WebRequest -UseBasicParsing -Uri $SumsUrl -OutFile $SumsPath
-    } catch {
-        Fail-Install ("failed to download checksums ${SumsUrl}: " + $_.Exception.Message) 1
     }
 
     $ExpectedSha = $null

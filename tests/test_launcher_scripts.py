@@ -5838,7 +5838,9 @@ class AgentNodeCleartextTokenWarningTests(unittest.TestCase):
 
 
 class _FakeReleaseServer:
-    """In-process HTTP server on 127.0.0.1 serving /v<version>/<file> from memory."""
+    """In-process HTTP server on 127.0.0.1 serving /v<version>/<file> from memory.
+
+    A route whose value is a str answers with a redirect to that address."""
 
     def __init__(self, routes):
         self.routes = dict(routes)
@@ -5851,6 +5853,12 @@ class _FakeReleaseServer:
                 payload = outer.routes.get(self.path)
                 if payload is None:
                     self.send_response(404)
+                    self.end_headers()
+                    return
+                if isinstance(payload, str):
+                    self.send_response(302)
+                    self.send_header("Location", payload)
+                    self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
                 self.send_response(200)
@@ -6216,6 +6224,49 @@ class InstallShTests(unittest.TestCase):
             self.assertIn("MARKER_V2", text)
             self.assertNotIn("MARKER_V1", text)
 
+    def _fallback_path(self):
+        _target, shim = self._detect_target_or_shim()
+        return os.pathsep.join([p for p in (shim, self._no_gh_path()) if p])
+
+    def _published_routes(self, version, marker, latest):
+        target, _shim = self._detect_target_or_shim()
+        routes = {"/releases/download" + k: v for k, v in self._build_release_routes(version, target, marker).items()}
+        routes["/releases/latest"] = "https://example.invalid/releases/tag/" + latest
+        return routes
+
+    def test_default_version_not_published_yet_installs_the_latest_published_release(self):
+        dest = os.path.join(self.tmp, "dest_fallback")
+        with _FakeReleaseServer(self._published_routes("0.4.4", "PUBLISHED", "v0.4.4")) as srv:
+            res = self._run(["--dir", dest], {"PATH": self._fallback_path(), "OXIDESWARM_DOWNLOAD_BASE": srv.base_url + "/releases/download"})
+        self.assertEqual(res.returncode, 0, res.stdout)
+        self.assertIn("is not published yet; installing the latest published release, 0.4.4.", res.stdout)
+        self.assertIn("Checksum verified", res.stdout)
+        self.assertIn("Installed OxideSwarm 0.4.4", res.stdout)
+        self.assertIn("PUBLISHED", read(os.path.join(dest, "oxideswarm")))
+
+    def test_a_version_the_user_named_is_never_replaced(self):
+        dest = os.path.join(self.tmp, "dest_named")
+        for args in (["--version", "9.9.9"], ["--version=9.9.9"]):
+            with _FakeReleaseServer(self._published_routes("0.4.4", "PUBLISHED", "v0.4.4")) as srv:
+                res = self._run(args + ["--dir", dest], {"PATH": self._fallback_path(), "OXIDESWARM_DOWNLOAD_BASE": srv.base_url + "/releases/download"})
+                reqs = list(srv.requests)
+            self.assertNotEqual(res.returncode, 0, res.stdout)
+            self.assertIn("/v9.9.9/SHA256SUMS", res.stdout)
+            self.assertNotIn("/releases/latest", reqs)
+            self.assertFalse(os.path.exists(dest))
+
+    def test_no_fallback_without_a_usable_latest_release(self):
+        dest = os.path.join(self.tmp, "dest_no_latest")
+        good = self._published_routes("0.4.4", "PUBLISHED", "v0.4.4")
+        no_page = {k: v for k, v in good.items() if k != "/releases/latest"}
+        bad_tag = dict(good, **{"/releases/latest": "https://example.invalid/releases/tag/v0.4.4/../../x"})
+        for routes, base in ((no_page, "/releases/download"), (bad_tag, "/releases/download"), (good, "/mirror")):
+            with _FakeReleaseServer(routes) as srv:
+                res = self._run(["--dir", dest], {"PATH": self._fallback_path(), "OXIDESWARM_DOWNLOAD_BASE": srv.base_url + base})
+            self.assertNotEqual(res.returncode, 0, res.stdout)
+            self.assertIn("failed to download", res.stdout)
+            self.assertFalse(os.path.exists(dest))
+
 
 @unittest.skipUnless(IS_WINDOWS and shutil.which("powershell"), "install.ps1 runs under Windows PowerShell")
 class InstallPs1Tests(unittest.TestCase):
@@ -6453,6 +6504,44 @@ class InstallPs1Tests(unittest.TestCase):
             text = read(os.path.join(dest, b))
             self.assertIn("MARKER_V2", text)
             self.assertNotIn("MARKER_V1", text)
+
+    def _published_routes(self, version, marker, latest):
+        routes = {"/releases/download" + k: v for k, v in self._build_release_routes(version, marker).items()}
+        routes["/releases/latest"] = "https://example.invalid/releases/tag/" + latest
+        return routes
+
+    def test_default_version_not_published_yet_installs_the_latest_published_release(self):
+        dest = os.path.join(self.tmp, "dest_fallback")
+        with _FakeReleaseServer(self._published_routes("0.4.4", "PUBLISHED", "v0.4.4")) as srv:
+            res = self._run(["--dir", dest], {"PATH": self._no_gh_path(), "OXIDESWARM_DOWNLOAD_BASE": srv.base_url + "/releases/download"})
+        self.assertEqual(res.returncode, 0, res.stdout)
+        self.assertIn("is not published yet; installing the latest published release, 0.4.4.", res.stdout)
+        self.assertIn("Checksum verified", res.stdout)
+        self.assertIn("Installed OxideSwarm 0.4.4", res.stdout)
+        self.assertIn("PUBLISHED", read(os.path.join(dest, "oxideswarm.exe")))
+
+    def test_a_version_the_user_named_is_never_replaced(self):
+        dest = os.path.join(self.tmp, "dest_named")
+        for args in (["--version", "9.9.9"], ["--version=9.9.9"]):
+            with _FakeReleaseServer(self._published_routes("0.4.4", "PUBLISHED", "v0.4.4")) as srv:
+                res = self._run(args + ["--dir", dest], {"PATH": self._no_gh_path(), "OXIDESWARM_DOWNLOAD_BASE": srv.base_url + "/releases/download"})
+                reqs = list(srv.requests)
+            self.assertNotEqual(res.returncode, 0, res.stdout)
+            self.assertIn("/v9.9.9/SHA256SUMS", res.stdout)
+            self.assertNotIn("/releases/latest", reqs)
+            self.assertFalse(os.path.exists(dest))
+
+    def test_no_fallback_without_a_usable_latest_release(self):
+        dest = os.path.join(self.tmp, "dest_no_latest")
+        good = self._published_routes("0.4.4", "PUBLISHED", "v0.4.4")
+        no_page = {k: v for k, v in good.items() if k != "/releases/latest"}
+        bad_tag = dict(good, **{"/releases/latest": "https://example.invalid/releases/tag/v0.4.4/../../x"})
+        for routes, base in ((no_page, "/releases/download"), (bad_tag, "/releases/download"), (good, "/mirror")):
+            with _FakeReleaseServer(routes) as srv:
+                res = self._run(["--dir", dest], {"PATH": self._no_gh_path(), "OXIDESWARM_DOWNLOAD_BASE": srv.base_url + base})
+            self.assertNotEqual(res.returncode, 0, res.stdout)
+            self.assertIn("failed to download", res.stdout)
+            self.assertFalse(os.path.exists(dest))
 
 
 class Bug50WindowsPs1UnicodeEncodingTest(unittest.TestCase):

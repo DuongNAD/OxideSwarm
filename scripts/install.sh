@@ -11,6 +11,7 @@ SIGNER_WORKFLOW="DuongNAD/OxideSwarm/.github/workflows/release.yml"
 DEFAULT_DOWNLOAD_BASE="https://github.com/DuongNAD/OxideSwarm/releases/download"
 
 VERSION="${DEFAULT_VERSION}"
+VERSION_GIVEN=0
 TARGET_DIR=""
 DRY_RUN=0
 GPU=0
@@ -24,7 +25,8 @@ Install oxideswarm, rusty-grid, and ox-mode for the current user after verifying
 SHA256SUMS (and GitHub build provenance attestation when `gh` is installed and authenticated).
 
 Options:
-  --version <VERSION>  Release version to install (default: 0.5.1)
+  --version <VERSION>  Release version to install (default: 0.5.1; the latest published
+                       release while that one is not published yet)
   --dir <DIR>          Destination directory (default: $HOME/.local/bin)
   --gpu                Install the -gpu build (with wgpu support)
   --dry-run            Print resolved target and URLs without downloading or writing files
@@ -51,10 +53,12 @@ while [ "$#" -gt 0 ]; do
         exit 2
       fi
       VERSION="$2"
+      VERSION_GIVEN=1
       shift 2
       ;;
     --version=*)
       VERSION="${1#--version=}"
+      VERSION_GIVEN=1
       shift
       ;;
     --dir)
@@ -137,14 +141,17 @@ if [ -z "${DOWNLOAD_BASE}" ]; then
   exit 2
 fi
 
-if [ "${GPU}" = "1" ]; then
-  ARCHIVE_STEM="oxideswarm-${VERSION}-${TARGET}-gpu"
-else
-  ARCHIVE_STEM="oxideswarm-${VERSION}-${TARGET}"
-fi
-ARCHIVE="${ARCHIVE_STEM}.tar.gz"
-ARCHIVE_URL="${DOWNLOAD_BASE}/v${VERSION}/${ARCHIVE}"
-SUMS_URL="${DOWNLOAD_BASE}/v${VERSION}/SHA256SUMS"
+set_release_urls() {
+  if [ "${GPU}" = "1" ]; then
+    ARCHIVE_STEM="oxideswarm-${VERSION}-${TARGET}-gpu"
+  else
+    ARCHIVE_STEM="oxideswarm-${VERSION}-${TARGET}"
+  fi
+  ARCHIVE="${ARCHIVE_STEM}.tar.gz"
+  ARCHIVE_URL="${DOWNLOAD_BASE}/v${VERSION}/${ARCHIVE}"
+  SUMS_URL="${DOWNLOAD_BASE}/v${VERSION}/SHA256SUMS"
+}
+set_release_urls
 
 gh_is_authenticated() {
   if [ -n "${GH_TOKEN:-}" ] || [ -n "${GITHUB_TOKEN:-}" ]; then
@@ -184,6 +191,20 @@ download_file() {
   fi
 }
 
+# Prints the version that <releases>/latest redirects to. Nothing for a mirror without that page.
+latest_published_version() {
+  case "${DOWNLOAD_BASE}" in
+    */download) _latest_url="${DOWNLOAD_BASE%/download}/latest" ;;
+    *) return 0 ;;
+  esac
+  if command -v curl >/dev/null 2>&1; then
+    _location=$(curl -sS -o /dev/null -w '%{redirect_url}' "${_latest_url}" 2>/dev/null || true)
+  else
+    _location=$(wget -S --spider --max-redirect=0 "${_latest_url}" 2>&1 | awk 'tolower($1) == "location:" {print $2; exit}' || true)
+  fi
+  printf '%s\n' "${_location}" | sed -n 's|^.*/tag/v\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$|\1|p'
+}
+
 sha256_file() {
   _file="$1"
   if command -v sha256sum >/dev/null 2>&1; then
@@ -199,14 +220,31 @@ sha256_file() {
 }
 
 TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/oxideswarm-install.XXXXXX")
-ARCHIVE_PATH="${TMP_DIR}/${ARCHIVE}"
 SUMS_PATH="${TMP_DIR}/SHA256SUMS"
 UNPACK_DIR="${TMP_DIR}/unpack"
 
+printf 'Downloading %s...\n' "${SUMS_URL}"
+if ! download_file "${SUMS_URL}" "${SUMS_PATH}" 2>"${TMP_DIR}/download.err"; then
+  # The scripts on master name a release before its archives are published. Without --version,
+  # install the latest published release instead.
+  PUBLISHED=""
+  if [ "${VERSION_GIVEN}" = "0" ]; then
+    PUBLISHED=$(latest_published_version)
+  fi
+  if [ -z "${PUBLISHED}" ] || [ "${PUBLISHED}" = "${VERSION}" ]; then
+    cat "${TMP_DIR}/download.err" >&2
+    printf 'error: failed to download %s\n' "${SUMS_URL}" >&2
+    exit 1
+  fi
+  printf 'Note: OxideSwarm %s is not published yet; installing the latest published release, %s.\n' "${VERSION}" "${PUBLISHED}"
+  VERSION="${PUBLISHED}"
+  set_release_urls
+  printf 'Downloading %s...\n' "${SUMS_URL}"
+  download_file "${SUMS_URL}" "${SUMS_PATH}"
+fi
+ARCHIVE_PATH="${TMP_DIR}/${ARCHIVE}"
 printf 'Downloading %s...\n' "${ARCHIVE_URL}"
 download_file "${ARCHIVE_URL}" "${ARCHIVE_PATH}"
-printf 'Downloading %s...\n' "${SUMS_URL}"
-download_file "${SUMS_URL}" "${SUMS_PATH}"
 
 EXPECTED_SHA=$(awk -v fname="${ARCHIVE}" '
   {
