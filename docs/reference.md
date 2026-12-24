@@ -56,7 +56,9 @@ and authenticated (if `gh` is absent or not logged in, they print a notice or wa
 after `SHA256SUMS` verification; if `gh` is authenticated and attestation fails, they fail closed),
 and atomically replace existing binaries in `--dir`. `--dry-run` prints the resolved target, URLs,
 and destination without downloading or writing files; unsupported OS/architecture pairs fail with
-both names printed. `OXIDESWARM_DOWNLOAD_BASE` overrides the download base URL (default
+both names printed. When no `--version` is given and the default version is not published yet (`master`
+names a release before its archives exist), the scripts say so and install the latest published release
+instead; a version you name is never replaced. `OXIDESWARM_DOWNLOAD_BASE` overrides the download base URL (default
 `https://github.com/DuongNAD/OxideSwarm/releases/download`). On macOS (Darwin `27.2.0`), binaries
 fetched by `scripts/install.sh` via `curl` carry `com.apple.provenance` only and no
 `com.apple.quarantine` flag, so `xattr -dr com.apple.quarantine` applies to browser downloads only.

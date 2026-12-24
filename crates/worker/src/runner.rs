@@ -135,6 +135,14 @@ pub const DEFAULT_WORKSPACE_LOCK_WAIT: Duration = Duration::from_secs(5);
 /// its own `env`.)
 pub use rusty_grid_core::cluster_auth::SECRET_ENV_VARS;
 
+/// Variables of the worker's own environment that would send the build output of a workspace task
+/// out of the workspace. (A task can still be handed one explicitly through its own `env`.)
+pub const CARGO_OUTPUT_DIR_ENV_VARS: [&str; 3] = [
+    "CARGO_TARGET_DIR",
+    "CARGO_BUILD_TARGET_DIR",
+    "CARGO_BUILD_BUILD_DIR",
+];
+
 /// Configuration options for the TaskRunner.
 #[derive(Debug, Clone)]
 pub struct RunnerConfig {

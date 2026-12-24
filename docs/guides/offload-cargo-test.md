@@ -99,7 +99,7 @@ For a **Windows worker**, leave out the `--env` line (the worker refuses it) and
 
 ### 7. Re-run after an edit (second / warm run)
 
-Run the exact same command again. Only changed files upload (`sent 0 of <M> blobs (0 B)` when unchanged), and Cargo reuses the worker's `target/` directory.
+Run the exact same command again. Only changed files upload (`sent 0 of <M> blobs (0 B)` when unchanged), and Cargo reuses the workspace's own `target/` directory on the worker. A `CARGO_TARGET_DIR` that the worker was started with does not reach workspace tasks (releases after `0.5.1`; up to `0.5.1` it did when the worker ran without `--isolation`, and the build output landed there). To choose another folder, pass `--env CARGO_TARGET_DIR=<DIR>` with the task.
 
 ### 8. Or run the cold + warm demo script with a local comparison
 

@@ -269,7 +269,9 @@ Rules:
 - No `sudo`, no service, no start of a master or a worker, and no question about the secret.
 - `--version <VERSION>` pins the release, `--dir <DIR>` sets the target, `--gpu` selects the `-gpu`
   build, and `--dry-run` writes nothing (`install.ps1` also accepts `-Version`, `-Dir`, `-Gpu`,
-  `-DryRun`, and `-Help`).
+  `-DryRun`, and `-Help`). Without `--version`, a default version that is not published yet is replaced by
+  the latest published release, with a note (added 2026-12-24: between the version bump on `master` and
+  the release, the two commands of `README.md` failed with HTTP 404).
 - `README.md` shows two commands: download the script, then run it. It does not show a pipe into a
   shell.
 - `OXIDESWARM_DOWNLOAD_BASE` sets the base address of the downloads, for tests and mirrors. It is

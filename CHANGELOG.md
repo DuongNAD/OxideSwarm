@@ -7,7 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- BENCH-4 harness (`benchmarks/grid/bench_offload.py`, `tests/test_bench_offload.py`): runs the two commands of W3 locally or through `submit --workspace` (cold, warm, after a one-line edit, with the client's CPU seconds) and applies the reading table of design 0125 D2; `bench_shard_r2_m1.py --build-once` measures M1 on two machines. Runbook in `benchmarks/grid/README.md`; nothing is measured yet.
+- BENCH-4 harness (`benchmarks/grid/bench_offload.py`, `tests/test_bench_offload.py`): runs the two commands of W3 locally or through `submit --workspace` (cold, warm, after a one-line edit, with the client's CPU seconds) and applies the reading table of design 0125 D2; `bench_shard_r2_m1.py --build-once` measures M1 on two machines. Runbook in `benchmarks/grid/README.md`. Of the three arms only the Windows machine alone is measured (2026-12-24), so there is no verdict yet.
 - Fuzz targets `worker_portal_request` (the standby portal's request head and address strings) and `mesh_loader` (the AutoRig GLB and OBJ loader) in `fuzz/` and the CI `fuzz` matrix; `fuzz/README.md` tables which target reads each kind of untrusted input (E4 of design 0088).
 - Fuzz target `task_output` (what another machine's task printed or wrote) and new modes in `discovery_rendezvous` (HTTP probe and lookup replies) and `update_manifest_and_sums` (`usb create`'s `SHA256SUMS` and both HTTP response readers).
 
@@ -17,6 +17,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- A workspace task no longer inherits `CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR` or `CARGO_BUILD_BUILD_DIR` from a worker without `--isolation`. The build output landed outside the workspace without a message. A value given with the task (`--env`) still applies.
+- `scripts/install.sh` and `scripts/install.ps1` no longer fail with HTTP 404 between the version bump on `master` and the release: without `--version` they say that the default version is not published yet and install the latest published release. A version given with `--version` is never replaced.
 - `scripts/agent_bridge.py`: an event title cut at 120 characters no longer ends with a space, which made `tests/test_agent_bridge.py` fail for some lengths of the temp path.
 - `oxideswarm update` on Windows (`crates/cli/src/update/apply_windows.rs`): the restart step runs or names `oxctl.ps1` only from the install itself (`<exe folder>` and its `scripts\windows`) or from a source checkout (`<repo>\target\<profile>`). Before, it also took `windows\oxctl.ps1` from the two folders above the install, which other users of the PC may be able to create. The command line of a tracked worker or master is now read, so a plain one restarts instead of always ending in the manual hint.
 - CI run census (`scripts/ci_push_runs.py`): every attempt of a re-run is read and a failure of an earlier attempt is named (`attempt N of M`). Before, a green re-run hid it (run `49155186513`).
