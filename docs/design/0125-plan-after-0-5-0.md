@@ -1,7 +1,7 @@
 # 0125: Plan after 0.5.0
 
 Status: Draft (plan; builds nothing; Q121 to Q124 are open)
-Created: 2026-12-22    Updated: 2026-12-22
+Created: 2026-12-22    Updated: 2026-12-24
 
 ## Summary
 
@@ -333,3 +333,7 @@ The right column is a recommended default, not a decision.
   the open ones went from 30 to 10. The old pull requests still wait for the owner.
 - 2026-12-22, night: Pull requests 384, 488 and 511 are closed (owner). E8 of design 0088 is recorded as met,
   with the limits of its record. Of step 1, only the uncommitted work of the main checkout is left.
+- 2026-12-24: BENCH-4 is recorded: the second row of D2 applies. After the edit, offload took 1.06 (test)
+  and 1.90 (build) times as long as the Mac alone, for under 0.1 CPU seconds of the Mac. The arm `O` ran
+  twice, by a rule fixed before the first run, and both runs are published. The README leads with that row.
+  M1 has not run.

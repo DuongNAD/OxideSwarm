@@ -313,8 +313,7 @@ Read it with these limits:
 `bench_offload.py` (BENCH-4, [design 0093](../../docs/design/0093-benchmarks-worth-showing.md) D3) and
 `bench_shard_r2_m1.py --build-once` (M1) produce the two records of
 [design 0125](../../docs/design/0125-plan-after-0-5-0.md) D2. The three arms of BENCH-4
-are [measured](#recorded-so-far-bench-4). Arm `O` is to be repeated before a verdict on speed, and M1 has
-not run.
+are [measured](#recorded-so-far-bench-4), and M1 has not run.
 The Mac is "the laptop". The Windows PC does the offloaded work and also runs the master, so that the
 client processes are all that OxideSwarm costs the Mac.
 
@@ -334,44 +333,48 @@ client processes are all that OxideSwarm costs the Mac.
 ### Recorded so far: BENCH-4
 
 2026-12-24, commit `b10720d3` (0.5.1), Rust 1.96.0, harness of `f6f27ffa`. All 18 measured steps of each
-arm succeeded. Median of 3 (minimum to maximum) of the wall time in seconds:
+run succeeded. `O` ran twice. Median of 3 (minimum to maximum) of the wall time in seconds:
 
-| Command | Phase | `L-mac`: Mac alone | `L-win`: PC alone | `O`: Mac offloads to the PC |
-|---|---|---|---|---|
-| `cargo test -p rusty_grid_core --lib --offline` | cold | 34.56 (32.43 to 47.55) | 69.98 (68.18 to 75.02) | 79.72 (76.73 to 88.16) |
-| | warm | 7.85 (7.74 to 8.29) | 6.27 (6.24 to 6.36) | 6.62 (6.40 to 6.90) |
-| | after the edit | 10.30 (10.17 to 10.59) | 11.06 (11.00 to 11.34) | 11.55 (11.48 to 12.14) |
-| `cargo build --release --locked --bin oxideswarm` | cold | 191.15 (189.91 to 201.38) | 410.75 (397.75 to 412.87) | 417.49 (403.52 to 420.20) |
-| | warm | 0.42 (0.32 to 0.44) | 0.52 (0.48 to 0.69) | 0.69 (0.69 to 1.13) |
-| | after the edit | 141.43 (133.90 to 152.66) | 299.52 (299.37 to 300.40) | 306.50 (305.46 to 313.49) |
+| Command | Phase | `L-mac`: Mac alone | `L-win`: PC alone | `O`, run 1 | `O`, run 2 (quieter PC) |
+|---|---|---|---|---|---|
+| `cargo test -p rusty_grid_core --lib --offline` | cold | 34.56 (32.43 to 47.55) | 69.98 (68.18 to 75.02) | 79.72 (76.73 to 88.16) | 65.27 (63.60 to 66.06) |
+| | warm | 7.85 (7.74 to 8.29) | 6.27 (6.24 to 6.36) | 6.62 (6.40 to 6.90) | 6.33 (6.30 to 6.45) |
+| | after the edit | 10.30 (10.17 to 10.59) | 11.06 (11.00 to 11.34) | 11.55 (11.48 to 12.14) | 10.87 (10.63 to 10.95) |
+| `cargo build --release --locked --bin oxideswarm` | cold | 191.15 (189.91 to 201.38) | 410.75 (397.75 to 412.87) | 417.49 (403.52 to 420.20) | 385.14 (358.98 to 393.89) |
+| | warm | 0.42 (0.32 to 0.44) | 0.52 (0.48 to 0.69) | 0.69 (0.69 to 1.13) | 0.82 (0.65 to 0.86) |
+| | after the edit | 141.43 (133.90 to 152.66) | 299.52 (299.37 to 300.40) | 306.50 (305.46 to 313.49) | 269.37 (266.68 to 284.82) |
 
 CPU seconds of the client process tree after the edit (median): 21.51 for the test and 347.35 for the
-build in `L-mac`, 0.07 and 0.08 in `O`.
+build in `L-mac`; 0.07 and 0.08 in run 1 of `O`, 0.08 and 0.08 in run 2.
 
 Records: [`L-mac`](results/2026-12-24-bench4-l-mac-macos-arm64.json) (Apple M5, 10 cores, 32 GB),
 [`L-win`](results/2026-12-24-bench4-l-win-windows-amd64.json) (Intel Core i5-14600KF, 20 threads, 48 GB),
-[`O`](results/2026-12-24-bench4-o-macos-arm64.json) (the same two machines on one LAN).
+[`O` run 1](results/2026-12-24-bench4-o-macos-arm64.json) and
+[run 2](results/2026-12-24-bench4-o-repeat-macos-arm64.json) (the same two machines on one LAN).
 
-What it shows:
+**Verdict: the second row of D2.** Offload did not save time on these machines. It kept the laptop free.
 
-- **Offload was not faster here.** After the edit it took 1.12 times (test) and 2.17 times (build) as long
-  as the Mac alone. The first row of D2 asks for at most 0.7. The PC alone needs 2.12 times as long as
-  the Mac for this build, so the machine sets the time, not the grid.
+- **Offload was not faster here.** After the edit it took 1.06 times (test) and 1.90 times (build) as long
+  as the Mac alone in run 2, and 1.12 and 2.17 times in run 1. The first row of D2 asks for at most 0.7.
+  The PC alone needs 2.12 times as long as the Mac for this build.
 - **The laptop stays free.** The Mac spent less than a tenth of a CPU second per command. D2 asks for at
   most a tenth of the local CPU seconds.
-- **The grid added little.** The client's wall time was 0.2 to 0.4 s longer than the run on the worker.
+- **The grid added little.** The client's wall time was 0.2 to 0.4 s longer than the run on the worker in
+  run 1, and 0.2 to 1.2 s in run 2.
 
 Read it with these conditions:
 
 - One pair of machines and one repository. A slower laptop or a faster worker changes the ratio.
-- **The run of `O` is to be repeated before a verdict on speed.** The rule was fixed before the run: if `O`
-  misses the first row and the other load on the PC was above that of `L-win`, it is measured again on a
-  quieter PC. That load was 3.24 threads on average in `O` and 3.0 in `L-win`. The master held no task back.
+- **Why `O` ran twice.** The rule was fixed before the first run: if `O` misses the first row and the other
+  load on the PC was above that of `L-win` (3.0 threads on average), it is measured again on a quieter PC.
+  That load was 3.2 in run 1 and 1.5 in run 2. The master held no task back in either run.
+- In run 2 the PC was quieter than in `L-win`, and `O` was faster than `L-win` in the cold and edited
+  steps. This does not mean that offload beats running on the PC itself.
 - In `O`, "cold" is a fresh target folder on the worker. The source was already there from the warm-up
   cycle, so no time for the first upload is included. After the edit, 125 KiB were sent.
 - The machines were quiet, not idle. Other programs used 1.5 of the 10 cores of the Mac on average in
-  `L-mac` and 2.0 in `O`; `L-win` had 2.2 to 5.3 of the 20 threads in use. The highest samples on the PC
-  were the antivirus during the cold builds.
+  `L-mac`, 2.0 in run 1 and 0.4 in run 2; `L-win` had 2.2 to 5.3 of the 20 threads in use. The highest
+  samples on the PC were the antivirus during the cold builds.
 - An idle master of an older version stayed up on the PC during `L-win`, so step 1 of the order below was
   not met to the letter.
 - `load_average` of `L-win` is empty because Windows does not provide it.

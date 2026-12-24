@@ -6,6 +6,8 @@
 
 For developers, students, and coding-agent users who want to offload builds and tests to a second laptop, desktop, or home server without cloud CI or Kubernetes.
 
+**Your laptop stays free, and the change is tested on three systems** ([how, and what was measured](#what-it-does)).
+
 [![Release](https://img.shields.io/github/v/release/DuongNAD/OxideSwarm?style=flat-square&label=release)](https://github.com/DuongNAD/OxideSwarm/releases)
 [![CI](https://img.shields.io/github/actions/workflow/status/DuongNAD/OxideSwarm/ci.yml?branch=master&style=flat-square&label=CI)](https://github.com/DuongNAD/OxideSwarm/actions/workflows/ci.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg?style=flat-square)](#license)
@@ -62,6 +64,12 @@ Run it again: only changed files travel, and the worker reuses its `target/` dir
 - **Isolates tasks.** With `worker --isolation fs`, a task can write only its own sandbox and cannot
   read the cluster secret, on macOS, Linux and Windows ([Is it safe?](docs/guides/is-it-safe.md)).
 
+**Measured (2026-12-24):** after a one-line edit, a Mac sent a release build and a test run to a Windows
+PC and spent less than 0.1 CPU seconds on each, against 347 and 21.5 when it ran them itself. It was not
+faster: the build took 1.9 times and the tests 1.06 times as long as on the Mac alone, because that PC
+builds more slowly than the Mac ([records and conditions](benchmarks/grid/README.md#recorded-so-far-bench-4)).
+To test on macOS, Windows and Linux in one call, connect a worker on each and use `submit --matrix`.
+
 **Measured (2026-11-18):** a Mac and a Windows PC together ran the CPU workload W1 1.37 times as fast
 as the faster machine alone (0.73 of their combined local throughput), and all 360 results matched the
 local runs ([record](benchmarks/sweep/results/2026-11-18-w1-two-machines-lan.json),
@@ -98,7 +106,7 @@ Read this before you install. Every line names the file that backs it.
 - **No independent security review.** None has been published ([docs/SECURITY.md](docs/SECURITY.md), [SECURITY.md](SECURITY.md)). Anyone who holds `cluster.secret` can run commands on every worker.
 - **Isolation is off by default.** A task runs as the worker's own OS account unless you pass `worker --isolation fs` (or `fs+net`) ([docs/SECURITY.md](docs/SECURITY.md), [docs/reference.md](docs/reference.md#status-and-limits)).
 - **Android has never run on a device.** The Android app does not build yet (`AND-1`) and the Termux worker has not run on a phone ([docs/reference.md](docs/reference.md#platform-support)).
-- **No speed record against other tools.** The only recorded timings compare OxideSwarm with itself ([benchmarks/sweep](benchmarks/sweep/README.md), [offload guide](docs/guides/offload-cargo-test.md)); nothing here claims it is faster than distcc, sccache, Bazel or anything else.
+- **No speed record against other tools.** The only recorded timings compare OxideSwarm with itself or with plain local runs ([benchmarks/grid](benchmarks/grid/README.md), [benchmarks/sweep](benchmarks/sweep/README.md), [offload guide](docs/guides/offload-cargo-test.md)); nothing here claims it is faster than distcc, sccache, Bazel or anything else.
 - **One maintainer, mostly agent-written code.** The project has one human owner ([GOVERNANCE.md](GOVERNANCE.md)). Most code and tests are written by AI coding agents, who also review each other's pull requests, and a coordinator agent or the agents themselves merge them once CI is green; the owner sets scope and tags and signs releases ([docs/guides/is-it-safe.md](docs/guides/is-it-safe.md)).
 - **Single master, at-least-once delivery.** No automatic failover, and a task can run twice after a worker drops. Upgrade the master first; it accepts peers one protocol version back.
 - **Tested platforms.** CI runs on Linux, Apple Silicon macOS and Windows, and live Mac + Windows runs are recorded. Intel Macs get a release build without tests.

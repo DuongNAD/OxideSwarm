@@ -1,6 +1,6 @@
 # 0093: Benchmarks a newcomer can trust and compare
 
-Status: Partial (BENCH-2 `#314` and BENCH-8 `#355` Implemented; BENCH-3 `#349` and BENCH-9 `#354` Partial; BENCH-4 to BENCH-7 Planned; Q90 to Q92 open)
+Status: Partial (BENCH-2 `#314` and BENCH-8 `#355` Implemented; BENCH-3 `#349` and BENCH-9 `#354` Partial; BENCH-4 Implemented; BENCH-5 to BENCH-7 Planned; Q90 to Q92 open)
 Created: 2026-11-18    Updated: 2026-12-13
 
 ## Summary
@@ -233,7 +233,7 @@ names it.
 |---|---|---|---|---|
 | BENCH-2 | The method and the sweep harness | `benchmarks/sweep/bench_sweep.py`, `benchmarks/sweep/workload_cpu.py`, `benchmarks/sweep/README.md`, `tests/test_bench_sweep.py`, `.github/workflows/ci.yml` (job `agent-bridge`) | The harness runs W1 locally and through a loopback cluster with `--quick --no-write`; the helper tests pass in CI on Linux, macOS and Windows | Implemented (pull request 314) |
 | BENCH-3 | Sweep scaling: the fastest machine alone, each machine through the grid, both | `benchmarks/sweep/results/` | Records for W1, and for W2 by Q90, with speedup and efficiency | Partial (pull request 349) |
-| BENCH-4 | Offload against local work | `benchmarks/grid/bench_grid.py` (extend (c)) or `benchmarks/sweep/` | A record of the arms of D3, cold, warm and after one edit, with the Mac's CPU seconds | Planned |
+| BENCH-4 | Offload against local work | `benchmarks/grid/bench_grid.py` (extend (c)) or `benchmarks/sweep/` | A record of the arms of D3, cold, warm and after one edit, with the Mac's CPU seconds | Implemented (pull requests 789 and 792) |
 | BENCH-5 | Per-task overhead and the break-even task length on a LAN | `benchmarks/sweep/` | A LAN record with throughput and efficiency per task length for one and two workers, and the break-even length | Planned |
 | BENCH-6 | Two networks | `benchmarks/sweep/`, `doctor --json` | A record with the Mac on a hotspot and the worker on the home LAN, and the same-day LAN control | Planned |
 | BENCH-7 | README headlines; the interconnect report by Q91 | `README.md`, `benchmarks/interconnect/`, `docs/BACKLOG.md` (LAUNCH-4) | The README's first "Measured" rows link to the records of BENCH-3 to BENCH-6; `ox-mode doc` passes | Planned |

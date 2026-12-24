@@ -5736,6 +5736,14 @@ does alone. Order: BENCH-2, BENCH-5, BENCH-3, BENCH-4, BENCH-6, then BENCH-7 bef
   `tests/test_bench_sweep.py` (16 helper tests) runs in the CI job `agent-bridge`. The quick run passed on
   Windows loopback (8 of 8 checksums).
 
+### BENCH-4: Offload against local work
+
+- **Evidence:** Design 0093 D3. BENCH-1 (c) never timed the same command on the Mac itself.
+- **Do:** Run `cargo test -p rusty_grid_core --lib --offline` and `cargo build --release --locked --bin
+  oxideswarm` locally on each machine and offloaded from the Mac, cold, warm and after a one-line edit, and
+  record the CPU seconds the Mac spends in each arm. The ssh arm runs only if Q92 is yes.
+- **Done when:** A record holds every arm of D3.
+
 ### BENCH-8: Find why the two-machine W1 sweep reached 73 % efficiency, not 85 %
 
 - **Evidence:** BENCH-3's record `benchmarks/sweep/results/2026-11-18-w1-two-machines-lan.json`: efficiency
