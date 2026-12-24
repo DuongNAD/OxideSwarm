@@ -312,7 +312,8 @@ Read it with these limits:
 
 `bench_offload.py` (BENCH-4, [design 0093](../../docs/design/0093-benchmarks-worth-showing.md) D3) and
 `bench_shard_r2_m1.py --build-once` (M1) produce the two records of
-[design 0125](../../docs/design/0125-plan-after-0-5-0.md) D2. Nothing has been measured with them yet.
+[design 0125](../../docs/design/0125-plan-after-0-5-0.md) D2. Only arm `L-win` has been
+[measured](#recorded-so-far-arm-l-win); there is no verdict yet.
 The Mac is "the laptop". The Windows PC does the offloaded work and also runs the master, so that the
 client processes are all that OxideSwarm costs the Mac.
 
@@ -328,6 +329,30 @@ client processes are all that OxideSwarm costs the Mac.
   already running (antivirus, `mspdbsrv`) are missed. A master or worker on the same machine is not counted.
 - A cold offload is a fresh remote target folder. Source blobs that the master already holds are not sent
   again; each step records how many blobs were sent.
+
+### Recorded so far: arm L-win
+
+[`results/2026-12-24-bench4-l-win-windows-amd64.json`](results/2026-12-24-bench4-l-win-windows-amd64.json):
+commit `b10720d3` (0.5.1), Windows, Intel Core i5-14600KF (20 threads, 48 GB), Rust 1.96.0, harness of
+`f6f27ffa`. All 18 measured steps succeeded. Median of 3 (minimum to maximum):
+
+| Command | Phase | Wall time (s) | CPU time (s) |
+|---|---|---|---|
+| `cargo test -p rusty_grid_core --lib --offline` | cold | 69.98 (68.18 to 75.02) | 320.5 |
+| | warm | 6.27 (6.24 to 6.36) | 12.1 |
+| | after the edit | 11.06 (11.00 to 11.34) | 17.6 |
+| `cargo build --release --locked --bin oxideswarm` | cold | 410.75 (397.75 to 412.87) | 1264.5 |
+| | warm | 0.52 (0.48 to 0.69) | 0.5 |
+| | after the edit | 299.52 (299.37 to 300.40) | 684.8 |
+
+Read it with these conditions:
+
+- This arm says nothing about offload. `L-mac` and `O` are not measured, so `summary` answers `incomplete`.
+  The next arms must use the same commit.
+- The machine was quiet, not idle: other programs used 2.2 to 5.3 of the 20 threads, 3.0 on average, sampled
+  once a minute. The highest samples were the antivirus during the cold builds.
+- An idle master of an older version stayed up, so step 1 of the order below was not met to the letter.
+- `load_average` is empty because Windows does not provide it.
 
 ### Before the run (a person does these)
 
