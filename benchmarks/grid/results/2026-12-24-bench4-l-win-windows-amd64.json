@@ -1,0 +1,413 @@
+{
+  "benchmark": "bench-4-offload",
+  "arm": "L-win",
+  "rehearsal": false,
+  "plan": {
+    "question": "For the two commands of W3, how do the wall clock and the CPU seconds of the laptop differ between running on the laptop and offloading to the Windows machine, after a one-line edit?",
+    "workload": "W3 of design 0093: `cargo test -p rusty_grid_core --lib --offline` and `cargo build --release --locked --bin oxideswarm`",
+    "sizes": "cold, warm and after one edit; one uncounted warm-up cycle, then at least 3 measured cycles",
+    "expected": "Written on 2026-12-23, before any run: after the edit, offload needs less than a tenth of the laptop's CPU seconds for both commands. It takes at most 0.7 of the laptop's time for the release build but not for the short test command, so the row 'Speed' is not expected.",
+    "reading": "The table of design 0125 D2."
+  },
+  "date_utc": "2026-12-24T02:51:30Z",
+  "harness": {
+    "commit": "f6f27ffa212e829e5650def56f532edd9cefd6cb",
+    "dirty_tree": false
+  },
+  "parameters": {
+    "runs": 3,
+    "warmups": 1,
+    "jobs": null,
+    "edit_file": "crates/core/src/lib.rs",
+    "commands": {
+      "test": [
+        "test",
+        "-p",
+        "rusty_grid_core",
+        "--lib",
+        "--offline"
+      ],
+      "build": [
+        "build",
+        "--release",
+        "--locked",
+        "--bin",
+        "oxideswarm"
+      ]
+    }
+  },
+  "machine": {
+    "hardware": {
+      "cpu_model": "Intel(R) Core(TM) i5-14600KF",
+      "cores": 20,
+      "ram_bytes": 51318800384
+    },
+    "os": {
+      "system": "Windows",
+      "release": "10",
+      "version": "10.0.26300",
+      "machine": "AMD64"
+    },
+    "power": "no battery found"
+  },
+  "cpu_measurement": {
+    "method": "Windows job object accounting (TotalUserTime + TotalKernelTime): the root process, started suspended and put into a new job, and every process created inside the job, including exited ones. Missed: processes that break away from the job or are started by a service (for example an already running mspdbsrv or antivirus), and CPU a process still running at the end uses after the root exits.",
+    "scope": "Only the client process tree is counted. A master or worker on the same machine is not part of it."
+  },
+  "load_average_before": null,
+  "warmup": [
+    {
+      "command": "test",
+      "cycle": 1,
+      "steps": [
+        {
+          "phase": "cold",
+          "status": "ok",
+          "wall_s": 76.4017,
+          "cpu_s": 327.2656,
+          "exit_code": 0,
+          "compiled_lines": 274
+        },
+        {
+          "phase": "warm",
+          "status": "ok",
+          "wall_s": 6.325,
+          "cpu_s": 12.7969,
+          "exit_code": 0,
+          "compiled_lines": 0
+        },
+        {
+          "phase": "edit",
+          "status": "ok",
+          "wall_s": 11.5225,
+          "cpu_s": 18.125,
+          "exit_code": 0,
+          "compiled_lines": 1
+        }
+      ]
+    },
+    {
+      "command": "build",
+      "cycle": 1,
+      "steps": [
+        {
+          "phase": "cold",
+          "status": "ok",
+          "wall_s": 434.328,
+          "cpu_s": 1297.6094,
+          "exit_code": 0,
+          "compiled_lines": 343
+        },
+        {
+          "phase": "warm",
+          "status": "ok",
+          "wall_s": 0.4618,
+          "cpu_s": 0.4688,
+          "exit_code": 0,
+          "compiled_lines": 0
+        },
+        {
+          "phase": "edit",
+          "status": "ok",
+          "wall_s": 320.1817,
+          "cpu_s": 723.9531,
+          "exit_code": 0,
+          "compiled_lines": 4
+        }
+      ]
+    }
+  ],
+  "runs": [
+    {
+      "command": "test",
+      "cycle": 2,
+      "steps": [
+        {
+          "phase": "cold",
+          "status": "ok",
+          "wall_s": 75.017,
+          "cpu_s": 337.5781,
+          "exit_code": 0,
+          "compiled_lines": 274
+        },
+        {
+          "phase": "warm",
+          "status": "ok",
+          "wall_s": 6.3584,
+          "cpu_s": 13.1875,
+          "exit_code": 0,
+          "compiled_lines": 0
+        },
+        {
+          "phase": "edit",
+          "status": "ok",
+          "wall_s": 11.3362,
+          "cpu_s": 18.7188,
+          "exit_code": 0,
+          "compiled_lines": 1
+        }
+      ]
+    },
+    {
+      "command": "build",
+      "cycle": 2,
+      "steps": [
+        {
+          "phase": "cold",
+          "status": "ok",
+          "wall_s": 412.8741,
+          "cpu_s": 1275.0938,
+          "exit_code": 0,
+          "compiled_lines": 343
+        },
+        {
+          "phase": "warm",
+          "status": "ok",
+          "wall_s": 0.4847,
+          "cpu_s": 0.4844,
+          "exit_code": 0,
+          "compiled_lines": 0
+        },
+        {
+          "phase": "edit",
+          "status": "ok",
+          "wall_s": 299.5237,
+          "cpu_s": 680.4844,
+          "exit_code": 0,
+          "compiled_lines": 4
+        }
+      ]
+    },
+    {
+      "command": "test",
+      "cycle": 3,
+      "steps": [
+        {
+          "phase": "cold",
+          "status": "ok",
+          "wall_s": 68.1847,
+          "cpu_s": 317.8125,
+          "exit_code": 0,
+          "compiled_lines": 274
+        },
+        {
+          "phase": "warm",
+          "status": "ok",
+          "wall_s": 6.2372,
+          "cpu_s": 11.8281,
+          "exit_code": 0,
+          "compiled_lines": 0
+        },
+        {
+          "phase": "edit",
+          "status": "ok",
+          "wall_s": 11.0034,
+          "cpu_s": 17.5938,
+          "exit_code": 0,
+          "compiled_lines": 1
+        }
+      ]
+    },
+    {
+      "command": "build",
+      "cycle": 3,
+      "steps": [
+        {
+          "phase": "cold",
+          "status": "ok",
+          "wall_s": 397.7453,
+          "cpu_s": 1243.7812,
+          "exit_code": 0,
+          "compiled_lines": 343
+        },
+        {
+          "phase": "warm",
+          "status": "ok",
+          "wall_s": 0.6911,
+          "cpu_s": 0.5625,
+          "exit_code": 0,
+          "compiled_lines": 0
+        },
+        {
+          "phase": "edit",
+          "status": "ok",
+          "wall_s": 300.4003,
+          "cpu_s": 684.75,
+          "exit_code": 0,
+          "compiled_lines": 4
+        }
+      ]
+    },
+    {
+      "command": "test",
+      "cycle": 4,
+      "steps": [
+        {
+          "phase": "cold",
+          "status": "ok",
+          "wall_s": 69.9753,
+          "cpu_s": 320.4531,
+          "exit_code": 0,
+          "compiled_lines": 274
+        },
+        {
+          "phase": "warm",
+          "status": "ok",
+          "wall_s": 6.2664,
+          "cpu_s": 12.1406,
+          "exit_code": 0,
+          "compiled_lines": 0
+        },
+        {
+          "phase": "edit",
+          "status": "ok",
+          "wall_s": 11.0605,
+          "cpu_s": 17.375,
+          "exit_code": 0,
+          "compiled_lines": 1
+        }
+      ]
+    },
+    {
+      "command": "build",
+      "cycle": 4,
+      "steps": [
+        {
+          "phase": "cold",
+          "status": "ok",
+          "wall_s": 410.7464,
+          "cpu_s": 1264.5156,
+          "exit_code": 0,
+          "compiled_lines": 343
+        },
+        {
+          "phase": "warm",
+          "status": "ok",
+          "wall_s": 0.5183,
+          "cpu_s": 0.4844,
+          "exit_code": 0,
+          "compiled_lines": 0
+        },
+        {
+          "phase": "edit",
+          "status": "ok",
+          "wall_s": 299.3659,
+          "cpu_s": 685.25,
+          "exit_code": 0,
+          "compiled_lines": 4
+        }
+      ]
+    }
+  ],
+  "status": "ok",
+  "source": {
+    "commit": "b10720d30795dc5f3f7ac8527a266a48aa14b4ba"
+  },
+  "toolchain": {
+    "cargo": "cargo 1.96.0 (30a34c682 2026-05-25)",
+    "rustc": "rustc 1.96.0 (ac68faa20 2026-05-25)"
+  },
+  "load_average_after": null,
+  "summary": {
+    "test": {
+      "cold": {
+        "ok": 3,
+        "not_ok": 0,
+        "wall_s": {
+          "median": 69.9753,
+          "min": 68.1847,
+          "max": 75.017,
+          "runs": 3
+        },
+        "cpu_s": {
+          "median": 320.4531,
+          "min": 317.8125,
+          "max": 337.5781,
+          "runs": 3
+        }
+      },
+      "warm": {
+        "ok": 3,
+        "not_ok": 0,
+        "wall_s": {
+          "median": 6.2664,
+          "min": 6.2372,
+          "max": 6.3584,
+          "runs": 3
+        },
+        "cpu_s": {
+          "median": 12.1406,
+          "min": 11.8281,
+          "max": 13.1875,
+          "runs": 3
+        }
+      },
+      "edit": {
+        "ok": 3,
+        "not_ok": 0,
+        "wall_s": {
+          "median": 11.0605,
+          "min": 11.0034,
+          "max": 11.3362,
+          "runs": 3
+        },
+        "cpu_s": {
+          "median": 17.5938,
+          "min": 17.375,
+          "max": 18.7188,
+          "runs": 3
+        }
+      }
+    },
+    "build": {
+      "cold": {
+        "ok": 3,
+        "not_ok": 0,
+        "wall_s": {
+          "median": 410.7464,
+          "min": 397.7453,
+          "max": 412.8741,
+          "runs": 3
+        },
+        "cpu_s": {
+          "median": 1264.5156,
+          "min": 1243.7812,
+          "max": 1275.0938,
+          "runs": 3
+        }
+      },
+      "warm": {
+        "ok": 3,
+        "not_ok": 0,
+        "wall_s": {
+          "median": 0.5183,
+          "min": 0.4847,
+          "max": 0.6911,
+          "runs": 3
+        },
+        "cpu_s": {
+          "median": 0.4844,
+          "min": 0.4844,
+          "max": 0.5625,
+          "runs": 3
+        }
+      },
+      "edit": {
+        "ok": 3,
+        "not_ok": 0,
+        "wall_s": {
+          "median": 299.5237,
+          "min": 299.3659,
+          "max": 300.4003,
+          "runs": 3
+        },
+        "cpu_s": {
+          "median": 684.75,
+          "min": 680.4844,
+          "max": 685.25,
+          "runs": 3
+        }
+      }
+    }
+  }
+}

@@ -7,7 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- BENCH-4 harness (`benchmarks/grid/bench_offload.py`, `tests/test_bench_offload.py`): runs the two commands of W3 locally or through `submit --workspace` (cold, warm, after a one-line edit, with the client's CPU seconds) and applies the reading table of design 0125 D2; `bench_shard_r2_m1.py --build-once` measures M1 on two machines. Runbook in `benchmarks/grid/README.md`; nothing is measured yet.
+- BENCH-4 harness (`benchmarks/grid/bench_offload.py`, `tests/test_bench_offload.py`): runs the two commands of W3 locally or through `submit --workspace` (cold, warm, after a one-line edit, with the client's CPU seconds) and applies the reading table of design 0125 D2; `bench_shard_r2_m1.py --build-once` measures M1 on two machines. Runbook in `benchmarks/grid/README.md`. Of the three arms only the Windows machine alone is measured (2026-12-24), so there is no verdict yet.
 - Fuzz targets `worker_portal_request` (the standby portal's request head and address strings) and `mesh_loader` (the AutoRig GLB and OBJ loader) in `fuzz/` and the CI `fuzz` matrix; `fuzz/README.md` tables which target reads each kind of untrusted input (E4 of design 0088).
 - Fuzz target `task_output` (what another machine's task printed or wrote) and new modes in `discovery_rendezvous` (HTTP probe and lookup replies) and `update_manifest_and_sums` (`usb create`'s `SHA256SUMS` and both HTTP response readers).
 
