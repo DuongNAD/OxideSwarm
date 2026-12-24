@@ -58,6 +58,8 @@ pub struct FakeReleaseConfig {
     pub fault: FaultMode,
     /// Encode `SHA256SUMS.sig` as hex text instead of raw 64 bytes (tests format flexibility).
     pub hex_signature: bool,
+    /// More programs in the archive, as `(file name, bytes)`.
+    pub extra_programs: Vec<(String, Vec<u8>)>,
 }
 
 impl FakeReleaseConfig {
@@ -70,6 +72,7 @@ impl FakeReleaseConfig {
             binary_bytes,
             fault: FaultMode::Ok,
             hex_signature: false,
+            extra_programs: Vec::new(),
         }
     }
 }
@@ -120,10 +123,20 @@ impl FakeReleaseServer {
                 }
             }
             _ => {
+                let mut programs = vec![(exe_name, cfg.binary_bytes.as_slice())];
+                programs.extend(
+                    cfg.extra_programs
+                        .iter()
+                        .map(|(name, bytes)| (name.as_str(), bytes.as_slice())),
+                );
                 if is_windows {
-                    pack_zip_entries(&[(exe_name, &cfg.binary_bytes)])
+                    pack_zip_entries(&programs)
                 } else {
-                    pack_tar_gz_entries(&[(exe_name, &cfg.binary_bytes, b'0', 0o755)])
+                    let entries: Vec<_> = programs
+                        .iter()
+                        .map(|(name, bytes)| (*name, *bytes, b'0', 0o755))
+                        .collect();
+                    pack_tar_gz_entries(&entries)
                 }
             }
         };
