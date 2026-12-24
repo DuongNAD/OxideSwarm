@@ -205,4 +205,4 @@ When a coding agent connects to `oxideswarm mcp` ([mcp-client-setup.md](mcp-clie
   | oxideswarm mcp --master <MASTER_IP>:8088
 ```
 
-*(Closing standard input cancels running MCP calls with exit code `130`, so keep the pipe open until response `id: 2` arrives.)*
+*(This checks the call by hand; a coding agent makes it through its MCP client. Closing standard input cancels running MCP calls with exit code `130`, so `sleep 600` keeps the pipe open for ten minutes. Press Ctrl+C once response `id: 2` has arrived.)*

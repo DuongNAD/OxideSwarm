@@ -10,7 +10,8 @@ queries cluster status.
 
 - An OxideSwarm binary (`oxideswarm`) installed from the latest release (`scripts/install.sh` on macOS/Linux writes `~/.local/bin/oxideswarm`; `scripts/install.ps1` on Windows writes `%LOCALAPPDATA%\OxideSwarm\bin\oxideswarm.exe`), or built from source (`cargo build --release --bin oxideswarm`).
 - A running OxideSwarm master (`oxideswarm master` on loopback `127.0.0.1:8088`, or a remote master
-  at `<MASTER_IP>:8088`).
+  at `<MASTER_IP>:8088`), and at least one worker. To run a project's tests, start the worker with
+  `oxideswarm worker --workspaces` on a machine with that project's tools.
 - When connecting to a non-loopback or auto-discovered master: the cluster secret file copied to
   `~/.oxideswarm/cluster.secret` (`%USERPROFILE%\.oxideswarm\cluster.secret` on Windows) with mode
   `600` ([SECURITY.md](../SECURITY.md)). `run_mcp` (`crates/cli/src/mcp.rs`) refuses a remote or
@@ -23,7 +24,7 @@ queries cluster status.
 On the client machine (macOS or Linux):
 
 ```bash
-command -v oxideswarm                 # if installed via scripts/install.sh
+command -v oxideswarm || ls ~/.local/bin/oxideswarm   # if installed via scripts/install.sh
 # or from a source checkout:
 ls -l "$(pwd)/target/release/oxideswarm"
 ```
@@ -145,7 +146,7 @@ per-tool `title` and `annotations` fields starting in `0.4.10`/current `master` 
 `stderr` logs `[mcp] OxideSwarm MCP Server v... initialized` and clean exit on EOF):
 
 ```text
-{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"tools":{}},"protocolVersion":"2024-11-05","serverInfo":{"name":"oxideswarm","version":"0.4.10"}}}
+{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"tools":{}},"protocolVersion":"2024-11-05","serverInfo":{"name":"oxideswarm","version":"0.5.1"}}}
 {"jsonrpc":"2.0","id":2,"result":{"tools":[{"description":"Query cluster status, worker counts, or execution state of a specific task ID.","inputSchema":...,"name":"status"},...]}}
 {"jsonrpc":"2.0","id":3,"result":{"content":[{"text":"{\n  \"active_bytes\": 0,\n  \"cancelled_tasks\": 0,\n  \"cluster_status\": \"no_workers\",\n  \"completed_tasks\": 0,\n  \"connected_workers\": 0,\n  \"failed_tasks\": 0,\n  \"master\": \"127.0.0.1:8088\",\n  \"max_active_bytes\": 268435456,\n  \"pending_tasks\": 0,\n  \"running_tasks\": 0,\n  \"total_tasks\": 0,\n  \"total_workers\": 0\n}","type":"text"}],"isError":false}}
 ```
@@ -159,6 +160,28 @@ timeout):
 ```
 
 (On macOS/Linux, an immediate refusal reports `"Failed to connect to Master at 127.0.0.1:8088: Connection failed: ..."`.)
+
+### Run a project's tests from the agent
+
+With a worker that runs `--workspaces`, the agent calls `submit` with these arguments (here for a
+Rust project):
+
+```json
+{
+  "type": "command",
+  "command": "cargo",
+  "args": ["test"],
+  "tools": ["cargo"],
+  "workspace": { "name": "myproject", "sync_dir": "." },
+  "wait": true
+}
+```
+
+`sync_dir` is a relative path inside the folder in which the client started `oxideswarm mcp`, usually
+the root of the open project. A call that is not finished after 30 s returns `"status": "running"`
+with the task id, and the agent asks for the result with `task_result`. A macOS or Linux worker with
+`--isolation fs` needs one more argument for a crate with dependencies:
+[offload-cargo-test.md](offload-cargo-test.md#offload-cargo-test-over-mcp-coding-agents).
 
 ### Matrix fan-out via MCP `submit`
 
@@ -216,6 +239,7 @@ printf '%s\n%s\n' \
 
 | Symptom | Cause | Fix |
 |---|---|---|
+| `submit` or `task_result` keeps returning `"status": "running"` with `"state": "Queued"` although a worker is connected | The worker's machine is above 85 % host CPU, so the master sends it no new task; its log has a warning with `saturated` | Wait, or start the master with another `--max-host-cpu-pct` ([reference](../reference.md)) |
 | `oxideswarm mcp` exits immediately with code `6` (`Authentication required: refusing to connect to the master at <addr> without a cluster secret` or `Authentication required: refusing to connect to a master found by LAN auto-discovery without a cluster secret`) | `--master` points to a non-loopback address or `auto`, and no cluster secret was found | Copy `~/.oxideswarm/cluster.secret` from the master (`chmod 600 ~/.oxideswarm/cluster.secret`), or pass `--secret-file <PATH>` ([SECURITY.md](../SECURITY.md)). |
 | Calling `status` or `submit` on loopback returns `Failed to connect to Master at 127.0.0.1:8088: Authentication required: master requires the cluster secret; copy ~/.oxideswarm/cluster.secret from the master or set OXIDESWARM_SECRET` | The loopback master (`127.0.0.1:8088`) was started with a cluster secret, while `oxideswarm mcp` connected without one | Pass `--secret-file ~/.oxideswarm/cluster.secret` (or set `secret_file` under `[status]` in `~/.oxideswarm/rusty-grid.toml`) so `oxideswarm mcp` authenticates with the same secret. |
 | `oxideswarm mcp` prints `Skipping config file ./rusty-grid.toml in the working directory` on `stderr` | A config file exists in the repository folder where the coding agent launched `oxideswarm mcp` | Move the `[status]` settings to `~/.oxideswarm/rusty-grid.toml`, or pass `--config <PATH>` explicitly. |

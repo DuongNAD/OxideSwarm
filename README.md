@@ -39,6 +39,8 @@ oxideswarm worker --workspaces            # connects to 127.0.0.1:8088
 oxideswarm submit --wait -- hostname      # runs on the worker and prints its output
 ```
 
+If the shell does not find `oxideswarm`, add its folder to `PATH` first; the installer prints the line (macOS and Linux: `export PATH="$HOME/.local/bin:$PATH"`). If a task waits although a worker is connected, the machine is probably busy: the master sends no new task to a worker above 85 % host CPU (`oxideswarm master --max-host-cpu-pct`).
+
 If port 8088 or 8080 is taken, choose others: `oxideswarm master --listen 127.0.0.1:18088 --web-ui-addr 127.0.0.1:18080`, and `--master 127.0.0.1:18088` for the other two commands. This worker runs tasks as your user without isolation; add `--isolation fs` to confine them ([Is it safe?](docs/guides/is-it-safe.md)).
 
 From the root of a Rust project, run its tests on a worker:
@@ -85,7 +87,7 @@ After joining, run `oxideswarm worker --workspaces` and verify the cluster with 
 
 ## For coding agents
 
-Add `oxideswarm mcp` as a stdio MCP server in Claude Code, Codex, or Cursor: [docs/guides/mcp-client-setup.md](docs/guides/mcp-client-setup.md).
+Add `oxideswarm mcp` as a stdio MCP server in Claude Code, Codex, or Cursor: [docs/guides/mcp-client-setup.md](docs/guides/mcp-client-setup.md). The agent then runs a project's tests on a worker with one `submit` call ([example](docs/guides/mcp-client-setup.md#run-a-projects-tests-from-the-agent)).
 
 ## Status and limits
 
