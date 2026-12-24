@@ -161,28 +161,30 @@ echo "KEPT=$(cat target/artifact.txt)"
 async fn test_workspace_task_does_not_inherit_the_workers_cargo_output_dirs() {
     use rusty_grid_core::task::WorkspaceRef;
 
-    // Put the variables in this process's environment, as if the worker was started with them, and
-    // restore what was there afterwards.
-    struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            for (name, old) in &self.0 {
-                match old {
-                    Some(value) => std::env::set_var(name, value),
-                    None => std::env::remove_var(name),
-                }
-            }
-        }
-    }
+    // The variables must be in the environment of the worker's process. Setting them here would
+    // change every test that builds at the same time, so the test runs itself in a child process.
+    const CHILD: &str = "RUSTY_GRID_TEST_CARGO_OUTPUT_DIRS_CHILD";
     let tmp = tempfile::tempdir().expect("tempdir");
-    let _restore = Restore(
-        CARGO_OUTPUT_DIR_ENV_VARS
-            .iter()
-            .map(|name| (*name, std::env::var_os(name)))
-            .collect(),
-    );
-    for name in CARGO_OUTPUT_DIR_ENV_VARS {
-        std::env::set_var(name, tmp.path().join("outside"));
+    if std::env::var_os(CHILD).is_none() {
+        let module = module_path!().split_once("::").expect("crate prefix").1;
+        let name =
+            format!("{module}::test_workspace_task_does_not_inherit_the_workers_cargo_output_dirs");
+        let mut child = tokio::process::Command::new(std::env::current_exe().expect("test binary"));
+        child.args(["--exact", &name]).env(CHILD, "1");
+        for var in CARGO_OUTPUT_DIR_ENV_VARS {
+            child.env(var, tmp.path().join("outside"));
+        }
+        let out = child.output().await.expect("run the child test");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "child test failed: {stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+    for var in CARGO_OUTPUT_DIR_ENV_VARS {
+        assert!(std::env::var_os(var).is_some(), "{var} is set in the child");
     }
 
     let cfg = RunnerConfig::new(SandboxConfig::new(tmp.path().join("sandboxes")))
