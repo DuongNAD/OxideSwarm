@@ -402,8 +402,12 @@ alone. The [guide](../../docs/guides/sharded-runs.md) says when not to shard.
   is one small crate. It says nothing about a long suite, or about two machines with the same system, which
   share one build.
 - **The machines were not idle.** Other programs used 3.1 of the 10 cores of the Mac on average, 8.0 at
-  most. The rule for a repeat was fixed before the first result: a ratio within 0.05 of 0.5 or 0.7, or a
+  most, and 5.4 of the 20 threads of the PC, 6.9 at most. The rule for a repeat was fixed before the first
+  result: a ratio within 0.05 of 0.5 or 0.7, or a
   configuration that spreads by more than 25 %. Neither applied.
+- **The master held a task back three times,** because a machine was above 85 % CPU. By the times of the
+  runs, all three fell at the start of the first two runs with both machines. The third such run had none
+  and took 84.53 s, 2.18 times the median of the Mac alone, so the row stays the same.
 
 ### Before the run (a person does these)
 
