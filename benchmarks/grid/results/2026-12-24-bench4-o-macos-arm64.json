@@ -1,0 +1,675 @@
+{
+  "benchmark": "bench-4-offload",
+  "arm": "O",
+  "rehearsal": false,
+  "plan": {
+    "question": "For the two commands of W3, how do the wall clock and the CPU seconds of the laptop differ between running on the laptop and offloading to the Windows machine, after a one-line edit?",
+    "workload": "W3 of design 0093: `cargo test -p rusty_grid_core --lib --offline` and `cargo build --release --locked --bin oxideswarm`",
+    "sizes": "cold, warm and after one edit; one uncounted warm-up cycle, then at least 3 measured cycles",
+    "expected": "Written on 2026-12-23, before any run: after the edit, offload needs less than a tenth of the laptop's CPU seconds for both commands. It takes at most 0.7 of the laptop's time for the release build but not for the short test command, so the row 'Speed' is not expected.",
+    "reading": "The table of design 0125 D2."
+  },
+  "date_utc": "2026-12-24T06:15:58Z",
+  "harness": {
+    "commit": "f6f27ffa212e829e5650def56f532edd9cefd6cb",
+    "dirty_tree": false
+  },
+  "parameters": {
+    "runs": 3,
+    "warmups": 1,
+    "jobs": null,
+    "edit_file": "crates/core/src/lib.rs",
+    "commands": {
+      "test": [
+        "test",
+        "-p",
+        "rusty_grid_core",
+        "--lib",
+        "--offline"
+      ],
+      "build": [
+        "build",
+        "--release",
+        "--locked",
+        "--bin",
+        "oxideswarm"
+      ]
+    }
+  },
+  "machine": {
+    "hardware": {
+      "cpu_model": "Apple M5",
+      "cores": 10,
+      "ram_bytes": 34359738368
+    },
+    "os": {
+      "system": "Darwin",
+      "release": "27.3.0",
+      "version": "Darwin Kernel Version 27.3.0: Sat Nov 14 16:59:36 PST 2026; root:xnu-13432.61.2~6/RELEASE_ARM64_T8142",
+      "machine": "arm64"
+    },
+    "power": "Now drawing from 'AC Power'"
+  },
+  "cpu_measurement": {
+    "method": "os.wait4 of the command's root process: user + system time of that process and of every descendant that its parent waited for (a grandchild rustc is counted when cargo waits for it). Missed: processes that are detached, orphaned or still running when the root exits (for example a build server or a daemon), and work done for the command by processes outside its tree (indexing, antivirus, the kernel on behalf of others).",
+    "scope": "Only the client process tree is counted. A master or worker on the same machine is not part of it."
+  },
+  "load_average_before": [
+    3.55,
+    4.03,
+    5.58
+  ],
+  "warmup": [
+    {
+      "command": "test",
+      "cycle": 1,
+      "steps": [
+        {
+          "phase": "cold",
+          "status": "ok",
+          "wall_s": 69.5711,
+          "cpu_s": 0.0862,
+          "exit_code": 0,
+          "compiled_lines": 274,
+          "worker_execution_time_ms": 69350,
+          "workspace_sync": {
+            "workspace": "bench4-test-56718a-0",
+            "files": 1285,
+            "tree_size": "36.3 MiB",
+            "blobs_sent": 0,
+            "blobs_total": 1264,
+            "bytes_sent_reported": "0 B",
+            "blobs_already_on_master": 1264
+          }
+        },
+        {
+          "phase": "warm",
+          "status": "ok",
+          "wall_s": 6.2632,
+          "cpu_s": 0.0871,
+          "exit_code": 0,
+          "compiled_lines": 0,
+          "worker_execution_time_ms": 6008,
+          "workspace_sync": {
+            "workspace": "bench4-test-56718a-0",
+            "files": 1285,
+            "tree_size": "36.3 MiB",
+            "blobs_sent": 0,
+            "blobs_total": 1264,
+            "bytes_sent_reported": "0 B",
+            "blobs_already_on_master": 1264
+          }
+        },
+        {
+          "phase": "edit",
+          "status": "ok",
+          "wall_s": 10.8288,
+          "cpu_s": 0.0854,
+          "exit_code": 0,
+          "compiled_lines": 1,
+          "worker_execution_time_ms": 10498,
+          "workspace_sync": {
+            "workspace": "bench4-test-56718a-0",
+            "files": 1285,
+            "tree_size": "36.3 MiB",
+            "blobs_sent": 2,
+            "blobs_total": 1264,
+            "bytes_sent_reported": "125.0 KiB",
+            "blobs_already_on_master": 1262
+          }
+        }
+      ]
+    },
+    {
+      "command": "build",
+      "cycle": 1,
+      "steps": [
+        {
+          "phase": "cold",
+          "status": "ok",
+          "wall_s": 381.6326,
+          "cpu_s": 0.0878,
+          "exit_code": 0,
+          "compiled_lines": 343,
+          "worker_execution_time_ms": 381404,
+          "workspace_sync": {
+            "workspace": "bench4-build-56718a-0",
+            "files": 1285,
+            "tree_size": "36.3 MiB",
+            "blobs_sent": 0,
+            "blobs_total": 1264,
+            "bytes_sent_reported": "0 B",
+            "blobs_already_on_master": 1264
+          }
+        },
+        {
+          "phase": "warm",
+          "status": "ok",
+          "wall_s": 0.8205,
+          "cpu_s": 0.0836,
+          "exit_code": 0,
+          "compiled_lines": 0,
+          "worker_execution_time_ms": 521,
+          "workspace_sync": {
+            "workspace": "bench4-build-56718a-0",
+            "files": 1285,
+            "tree_size": "36.3 MiB",
+            "blobs_sent": 0,
+            "blobs_total": 1264,
+            "bytes_sent_reported": "0 B",
+            "blobs_already_on_master": 1264
+          }
+        },
+        {
+          "phase": "edit",
+          "status": "ok",
+          "wall_s": 304.4438,
+          "cpu_s": 0.0745,
+          "exit_code": 0,
+          "compiled_lines": 4,
+          "worker_execution_time_ms": 304219,
+          "workspace_sync": {
+            "workspace": "bench4-build-56718a-0",
+            "files": 1285,
+            "tree_size": "36.3 MiB",
+            "blobs_sent": 2,
+            "blobs_total": 1264,
+            "bytes_sent_reported": "125.0 KiB",
+            "blobs_already_on_master": 1262
+          }
+        }
+      ]
+    }
+  ],
+  "runs": [
+    {
+      "command": "test",
+      "cycle": 2,
+      "steps": [
+        {
+          "phase": "cold",
+          "status": "ok",
+          "wall_s": 76.7347,
+          "cpu_s": 0.0759,
+          "exit_code": 0,
+          "compiled_lines": 274,
+          "worker_execution_time_ms": 76479,
+          "workspace_sync": {
+            "workspace": "bench4-test-56718a-1",
+            "files": 1285,
+            "tree_size": "36.3 MiB",
+            "blobs_sent": 0,
+            "blobs_total": 1264,
+            "bytes_sent_reported": "0 B",
+            "blobs_already_on_master": 1264
+          }
+        },
+        {
+          "phase": "warm",
+          "status": "ok",
+          "wall_s": 6.6218,
+          "cpu_s": 0.06,
+          "exit_code": 0,
+          "compiled_lines": 0,
+          "worker_execution_time_ms": 6382,
+          "workspace_sync": {
+            "workspace": "bench4-test-56718a-1",
+            "files": 1285,
+            "tree_size": "36.3 MiB",
+            "blobs_sent": 0,
+            "blobs_total": 1264,
+            "bytes_sent_reported": "0 B",
+            "blobs_already_on_master": 1264
+          }
+        },
+        {
+          "phase": "edit",
+          "status": "ok",
+          "wall_s": 11.4846,
+          "cpu_s": 0.0912,
+          "exit_code": 0,
+          "compiled_lines": 1,
+          "worker_execution_time_ms": 11171,
+          "workspace_sync": {
+            "workspace": "bench4-test-56718a-1",
+            "files": 1285,
+            "tree_size": "36.3 MiB",
+            "blobs_sent": 2,
+            "blobs_total": 1264,
+            "bytes_sent_reported": "125.0 KiB",
+            "blobs_already_on_master": 1262
+          }
+        }
+      ]
+    },
+    {
+      "command": "build",
+      "cycle": 2,
+      "steps": [
+        {
+          "phase": "cold",
+          "status": "ok",
+          "wall_s": 420.1979,
+          "cpu_s": 0.0777,
+          "exit_code": 0,
+          "compiled_lines": 343,
+          "worker_execution_time_ms": 419939,
+          "workspace_sync": {
+            "workspace": "bench4-build-56718a-1",
+            "files": 1285,
+            "tree_size": "36.3 MiB",
+            "blobs_sent": 0,
+            "blobs_total": 1264,
+            "bytes_sent_reported": "0 B",
+            "blobs_already_on_master": 1264
+          }
+        },
+        {
+          "phase": "warm",
+          "status": "ok",
+          "wall_s": 0.6874,
+          "cpu_s": 0.0578,
+          "exit_code": 0,
+          "compiled_lines": 0,
+          "worker_execution_time_ms": 505,
+          "workspace_sync": {
+            "workspace": "bench4-build-56718a-1",
+            "files": 1285,
+            "tree_size": "36.3 MiB",
+            "blobs_sent": 0,
+            "blobs_total": 1264,
+            "bytes_sent_reported": "0 B",
+            "blobs_already_on_master": 1264
+          }
+        },
+        {
+          "phase": "edit",
+          "status": "ok",
+          "wall_s": 313.4862,
+          "cpu_s": 0.0514,
+          "exit_code": 0,
+          "compiled_lines": 4,
+          "worker_execution_time_ms": 313237,
+          "workspace_sync": {
+            "workspace": "bench4-build-56718a-1",
+            "files": 1285,
+            "tree_size": "36.3 MiB",
+            "blobs_sent": 2,
+            "blobs_total": 1264,
+            "bytes_sent_reported": "125.0 KiB",
+            "blobs_already_on_master": 1262
+          }
+        }
+      ]
+    },
+    {
+      "command": "test",
+      "cycle": 3,
+      "steps": [
+        {
+          "phase": "cold",
+          "status": "ok",
+          "wall_s": 79.7216,
+          "cpu_s": 0.0875,
+          "exit_code": 0,
+          "compiled_lines": 274,
+          "worker_execution_time_ms": 79459,
+          "workspace_sync": {
+            "workspace": "bench4-test-56718a-2",
+            "files": 1285,
+            "tree_size": "36.3 MiB",
+            "blobs_sent": 0,
+            "blobs_total": 1264,
+            "bytes_sent_reported": "0 B",
+            "blobs_already_on_master": 1264
+          }
+        },
+        {
+          "phase": "warm",
+          "status": "ok",
+          "wall_s": 6.8962,
+          "cpu_s": 0.0848,
+          "exit_code": 0,
+          "compiled_lines": 0,
+          "worker_execution_time_ms": 6634,
+          "workspace_sync": {
+            "workspace": "bench4-test-56718a-2",
+            "files": 1285,
+            "tree_size": "36.3 MiB",
+            "blobs_sent": 0,
+            "blobs_total": 1264,
+            "bytes_sent_reported": "0 B",
+            "blobs_already_on_master": 1264
+          }
+        },
+        {
+          "phase": "edit",
+          "status": "ok",
+          "wall_s": 12.1393,
+          "cpu_s": 0.0719,
+          "exit_code": 0,
+          "compiled_lines": 1,
+          "worker_execution_time_ms": 11909,
+          "workspace_sync": {
+            "workspace": "bench4-test-56718a-2",
+            "files": 1285,
+            "tree_size": "36.3 MiB",
+            "blobs_sent": 2,
+            "blobs_total": 1264,
+            "bytes_sent_reported": "125.0 KiB",
+            "blobs_already_on_master": 1262
+          }
+        }
+      ]
+    },
+    {
+      "command": "build",
+      "cycle": 3,
+      "steps": [
+        {
+          "phase": "cold",
+          "status": "ok",
+          "wall_s": 417.4894,
+          "cpu_s": 0.0858,
+          "exit_code": 0,
+          "compiled_lines": 343,
+          "worker_execution_time_ms": 417257,
+          "workspace_sync": {
+            "workspace": "bench4-build-56718a-2",
+            "files": 1285,
+            "tree_size": "36.3 MiB",
+            "blobs_sent": 0,
+            "blobs_total": 1264,
+            "bytes_sent_reported": "0 B",
+            "blobs_already_on_master": 1264
+          }
+        },
+        {
+          "phase": "warm",
+          "status": "ok",
+          "wall_s": 1.1254,
+          "cpu_s": 0.0897,
+          "exit_code": 0,
+          "compiled_lines": 0,
+          "worker_execution_time_ms": 733,
+          "workspace_sync": {
+            "workspace": "bench4-build-56718a-2",
+            "files": 1285,
+            "tree_size": "36.3 MiB",
+            "blobs_sent": 0,
+            "blobs_total": 1264,
+            "bytes_sent_reported": "0 B",
+            "blobs_already_on_master": 1264
+          }
+        },
+        {
+          "phase": "edit",
+          "status": "ok",
+          "wall_s": 306.5009,
+          "cpu_s": 0.0819,
+          "exit_code": 0,
+          "compiled_lines": 4,
+          "worker_execution_time_ms": 306186,
+          "workspace_sync": {
+            "workspace": "bench4-build-56718a-2",
+            "files": 1285,
+            "tree_size": "36.3 MiB",
+            "blobs_sent": 2,
+            "blobs_total": 1264,
+            "bytes_sent_reported": "125.0 KiB",
+            "blobs_already_on_master": 1262
+          }
+        }
+      ]
+    },
+    {
+      "command": "test",
+      "cycle": 4,
+      "steps": [
+        {
+          "phase": "cold",
+          "status": "ok",
+          "wall_s": 88.1552,
+          "cpu_s": 0.0904,
+          "exit_code": 0,
+          "compiled_lines": 274,
+          "worker_execution_time_ms": 87824,
+          "workspace_sync": {
+            "workspace": "bench4-test-56718a-3",
+            "files": 1285,
+            "tree_size": "36.3 MiB",
+            "blobs_sent": 0,
+            "blobs_total": 1264,
+            "bytes_sent_reported": "0 B",
+            "blobs_already_on_master": 1264
+          }
+        },
+        {
+          "phase": "warm",
+          "status": "ok",
+          "wall_s": 6.3984,
+          "cpu_s": 0.09,
+          "exit_code": 0,
+          "compiled_lines": 0,
+          "worker_execution_time_ms": 6102,
+          "workspace_sync": {
+            "workspace": "bench4-test-56718a-3",
+            "files": 1285,
+            "tree_size": "36.3 MiB",
+            "blobs_sent": 0,
+            "blobs_total": 1264,
+            "bytes_sent_reported": "0 B",
+            "blobs_already_on_master": 1264
+          }
+        },
+        {
+          "phase": "edit",
+          "status": "ok",
+          "wall_s": 11.547,
+          "cpu_s": 0.0584,
+          "exit_code": 0,
+          "compiled_lines": 1,
+          "worker_execution_time_ms": 11324,
+          "workspace_sync": {
+            "workspace": "bench4-test-56718a-3",
+            "files": 1285,
+            "tree_size": "36.3 MiB",
+            "blobs_sent": 2,
+            "blobs_total": 1264,
+            "bytes_sent_reported": "125.0 KiB",
+            "blobs_already_on_master": 1262
+          }
+        }
+      ]
+    },
+    {
+      "command": "build",
+      "cycle": 4,
+      "steps": [
+        {
+          "phase": "cold",
+          "status": "ok",
+          "wall_s": 403.5231,
+          "cpu_s": 0.0896,
+          "exit_code": 0,
+          "compiled_lines": 343,
+          "worker_execution_time_ms": 403191,
+          "workspace_sync": {
+            "workspace": "bench4-build-56718a-3",
+            "files": 1285,
+            "tree_size": "36.3 MiB",
+            "blobs_sent": 0,
+            "blobs_total": 1264,
+            "bytes_sent_reported": "0 B",
+            "blobs_already_on_master": 1264
+          }
+        },
+        {
+          "phase": "warm",
+          "status": "ok",
+          "wall_s": 0.694,
+          "cpu_s": 0.0875,
+          "exit_code": 0,
+          "compiled_lines": 0,
+          "worker_execution_time_ms": 465,
+          "workspace_sync": {
+            "workspace": "bench4-build-56718a-3",
+            "files": 1285,
+            "tree_size": "36.3 MiB",
+            "blobs_sent": 0,
+            "blobs_total": 1264,
+            "bytes_sent_reported": "0 B",
+            "blobs_already_on_master": 1264
+          }
+        },
+        {
+          "phase": "edit",
+          "status": "ok",
+          "wall_s": 305.4581,
+          "cpu_s": 0.0775,
+          "exit_code": 0,
+          "compiled_lines": 4,
+          "worker_execution_time_ms": 305216,
+          "workspace_sync": {
+            "workspace": "bench4-build-56718a-3",
+            "files": 1285,
+            "tree_size": "36.3 MiB",
+            "blobs_sent": 2,
+            "blobs_total": 1264,
+            "bytes_sent_reported": "125.0 KiB",
+            "blobs_already_on_master": 1262
+          }
+        }
+      ]
+    }
+  ],
+  "status": "ok",
+  "source": {
+    "commit": "b10720d30795dc5f3f7ac8527a266a48aa14b4ba"
+  },
+  "binary": {
+    "version": "rusty-grid 0.5.1",
+    "build_profile": "release"
+  },
+  "worker": {
+    "os": "windows",
+    "arch": "x86_64",
+    "cpu_cores": 20,
+    "ram_mb": 48941,
+    "slots": "19",
+    "isolation": "off",
+    "link": "TCP/LAN",
+    "protocol": "12"
+  },
+  "toolchain": {
+    "cargo": "cargo 1.96.0 (30a34c682 2026-05-25)",
+    "rustc": "rustc 1.96.0 (ac68faa20 2026-05-25)"
+  },
+  "load_average_after": [
+    2.73,
+    3.18,
+    3.76
+  ],
+  "summary": {
+    "test": {
+      "cold": {
+        "ok": 3,
+        "not_ok": 0,
+        "wall_s": {
+          "median": 79.7216,
+          "min": 76.7347,
+          "max": 88.1552,
+          "runs": 3
+        },
+        "cpu_s": {
+          "median": 0.0875,
+          "min": 0.0759,
+          "max": 0.0904,
+          "runs": 3
+        }
+      },
+      "warm": {
+        "ok": 3,
+        "not_ok": 0,
+        "wall_s": {
+          "median": 6.6218,
+          "min": 6.3984,
+          "max": 6.8962,
+          "runs": 3
+        },
+        "cpu_s": {
+          "median": 0.0848,
+          "min": 0.06,
+          "max": 0.09,
+          "runs": 3
+        }
+      },
+      "edit": {
+        "ok": 3,
+        "not_ok": 0,
+        "wall_s": {
+          "median": 11.547,
+          "min": 11.4846,
+          "max": 12.1393,
+          "runs": 3
+        },
+        "cpu_s": {
+          "median": 0.0719,
+          "min": 0.0584,
+          "max": 0.0912,
+          "runs": 3
+        }
+      }
+    },
+    "build": {
+      "cold": {
+        "ok": 3,
+        "not_ok": 0,
+        "wall_s": {
+          "median": 417.4894,
+          "min": 403.5231,
+          "max": 420.1979,
+          "runs": 3
+        },
+        "cpu_s": {
+          "median": 0.0858,
+          "min": 0.0777,
+          "max": 0.0896,
+          "runs": 3
+        }
+      },
+      "warm": {
+        "ok": 3,
+        "not_ok": 0,
+        "wall_s": {
+          "median": 0.694,
+          "min": 0.6874,
+          "max": 1.1254,
+          "runs": 3
+        },
+        "cpu_s": {
+          "median": 0.0875,
+          "min": 0.0578,
+          "max": 0.0897,
+          "runs": 3
+        }
+      },
+      "edit": {
+        "ok": 3,
+        "not_ok": 0,
+        "wall_s": {
+          "median": 306.5009,
+          "min": 305.4581,
+          "max": 313.4862,
+          "runs": 3
+        },
+        "cpu_s": {
+          "median": 0.0775,
+          "min": 0.0514,
+          "max": 0.0819,
+          "runs": 3
+        }
+      }
+    }
+  }
+}
