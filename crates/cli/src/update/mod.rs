@@ -206,7 +206,7 @@ pub async fn run_update_with_options(
     opts: UpdateOptions,
 ) -> Result<(UpdateReport, u8), UpdateError> {
     if opts.args.rollback {
-        return run_rollback(&opts);
+        return run_rollback(&opts).await;
     }
 
     let current_ver = SemVer::parse(&opts.current_version)?;
@@ -281,6 +281,11 @@ pub async fn run_update_with_options(
             )));
         }
         Ordering::Equal => {
+            let stale = companions::stale_note(
+                &resolve_current_exe(opts.current_exe.clone())?,
+                &current_norm,
+            )
+            .await;
             return Ok((
                 UpdateReport {
                     action: if opts.args.check {
@@ -297,7 +302,7 @@ pub async fn run_update_with_options(
                     previous_path: None,
                     restart_action: None,
                     attestation: None,
-                    message: format!("Already up to date ({current_norm})."),
+                    message: format!("Already up to date ({current_norm}).{stale}"),
                 },
                 0,
             ));
@@ -435,7 +440,7 @@ pub async fn run_update_with_options(
     ))
 }
 
-fn run_rollback(opts: &UpdateOptions) -> Result<(UpdateReport, u8), UpdateError> {
+async fn run_rollback(opts: &UpdateOptions) -> Result<(UpdateReport, u8), UpdateError> {
     let current_exe = resolve_current_exe(opts.current_exe.clone())?;
     let prev_path = apply::previous_exe_path(&current_exe);
     if !opts.args.yes {
@@ -445,12 +450,7 @@ fn run_rollback(opts: &UpdateOptions) -> Result<(UpdateReport, u8), UpdateError>
             current_exe.display()
         ))?;
     }
-    // Without a backup of the program itself nothing is rolled back.
-    let companions = if prev_path.is_file() {
-        companions::restore(&current_exe)
-    } else {
-        companions::Companions::default()
-    };
+    let companions = companions::restore(&current_exe).await;
     let swap = rollback_binary_swap(&current_exe, opts.args.no_restart)?;
     Ok((
         UpdateReport {

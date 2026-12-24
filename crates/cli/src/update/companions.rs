@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use super::apply::{apply_binary_swap, previous_exe_path, rollback_binary_swap};
 use super::extract::{extract_verified_binary, smoke_check_binary};
+use super::UpdateError;
 
 const ARCHIVE_PROGRAMS: [&str; 3] = ["oxideswarm", "rusty-grid", "ox-mode"];
 
@@ -67,6 +68,15 @@ fn beside(current_exe: &Path) -> Vec<(String, PathBuf)> {
         .collect()
 }
 
+/// The version that one of our programs prints, or `None` if the file is something else, such as a
+/// wrapper script of the user, or does not run.
+async fn version_of(exe: &Path) -> Option<String> {
+    let line = smoke_check_binary(exe, "").await.ok()?;
+    let (program, version) = line.split_once(' ')?;
+    (ARCHIVE_PROGRAMS.contains(&program) && !version.contains(char::is_whitespace))
+        .then(|| version.to_string())
+}
+
 /// Replaces the programs beside `current_exe` with those of the verified archive. A program that
 /// cannot be replaced keeps its old version and is reported; it does not stop the update.
 pub(super) async fn replace(
@@ -78,11 +88,16 @@ pub(super) async fn replace(
 ) -> Companions {
     let mut done = Companions::default();
     for (name, path) in beside(current_exe) {
+        if version_of(&path).await.is_none() {
+            let line = format!("{name} (it does not report an OxideSwarm version)");
+            done.kept.push(line);
+            continue;
+        }
         // The main program is staged as `oxideswarm` in `extract_dir`, so each gets its own folder.
         let dir = extract_dir.join(format!("{name}.d"));
         let result = async {
             std::fs::create_dir(&dir)
-                .map_err(|e| super::UpdateError::General(format!("staging failed: {e}")))?;
+                .map_err(|e| UpdateError::General(format!("staging failed: {e}")))?;
             let staged = extract_verified_binary(archive_path, archive_name, &dir, &name)?;
             smoke_check_binary(&staged, version).await?;
             apply_binary_swap(&path, &staged, true)
@@ -96,11 +111,25 @@ pub(super) async fn replace(
     done
 }
 
-/// Restores the programs beside `current_exe` that have a `<exe>.previous`.
-pub(super) fn restore(current_exe: &Path) -> Companions {
+/// Restores the programs beside `current_exe` whose `<exe>.previous` has the same version as the
+/// one of `current_exe`. An older backup, left by an update that did not replace that program, is
+/// not used: it would take the program back further than the rest.
+pub(super) async fn restore(current_exe: &Path) -> Companions {
     let mut done = Companions::default();
+    let is_file = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file());
+    let main_previous = previous_exe_path(current_exe);
+    if !is_file(&main_previous) {
+        return done; // The rollback of the main program is refused next.
+    }
+    let target = version_of(&main_previous).await;
     for (name, path) in beside(current_exe) {
-        if std::fs::symlink_metadata(previous_exe_path(&path)).is_err() {
+        let previous = previous_exe_path(&path);
+        if version_of(&path).await == target {
+            continue; // Already the version to go back to.
+        }
+        if !is_file(&previous) || target.is_none() || version_of(&previous).await != target {
+            done.kept
+                .push(format!("{name} (no backup of the same version)"));
             continue;
         }
         match rollback_binary_swap(&path, true) {
@@ -109,4 +138,23 @@ pub(super) fn restore(current_exe: &Path) -> Companions {
         }
     }
     done
+}
+
+/// A sentence that names the programs beside an up-to-date `current_exe` with another version.
+/// An update that ran in `0.5.1` or older leaves them behind.
+pub(super) async fn stale_note(current_exe: &Path, version: &str) -> String {
+    let mut stale = Vec::new();
+    for (name, path) in beside(current_exe) {
+        match version_of(&path).await {
+            Some(found) if found != version => stale.push(format!("{name} {found}")),
+            _ => {}
+        }
+    }
+    if stale.is_empty() {
+        return String::new();
+    }
+    format!(
+        " Another version stands beside it: {}. Run the installer again to replace it.",
+        stale.join(", ")
+    )
 }

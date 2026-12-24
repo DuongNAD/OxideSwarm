@@ -131,7 +131,9 @@ Platform behavior:
   - An install holds `oxideswarm`, `rusty-grid` (the same program) and `ox-mode`. Up to `0.5.1` an update replaced only the program that ran it, so `rusty-grid` kept the old version without a notice, also where a service runs `rusty-grid`.
   - Each of the three that is a regular file beside the updated program is taken from the same verified archive, passes the same `--version` check and gets its own `<exe>.previous`. A missing one is not added and a link is left alone.
   - They are replaced before the main program, because the last step restarts the service. If the main program cannot be replaced, they are restored. One that cannot be replaced is named in the report and does not stop the update.
-  - `--rollback` restores them from their backups as well.
+  - A file with one of the names that does not print an OxideSwarm version, such as a wrapper script of the user, is not touched.
+  - `--rollback` restores one from its backup only if that backup has the same version as the backup of the main program. Otherwise it is named and keeps its version.
+  - The old program runs the update, so the first update from `0.5.1` or older still leaves them behind. When the main program is up to date, `update` and `update --check` name those with another version.
 - **USB setup kit (`UPD-1c`, owned by `agent-win-2`):**
   - `packaging/usb/Update OxideSwarm.cmd` and `packaging/usb/Update OxideSwarm.command` invoke `<installed oxideswarm> update --yes` first.
   - Exit `0`: updated over the network (done).

@@ -427,12 +427,49 @@ async fn update_unix_also_replaces_the_programs_beside_it() {
         report.message
     );
 
+    // `rusty-grid` was not replaced by the last update, so its backup is older than the main one.
+    install("oxideswarm");
+    install("rusty-grid");
+    std::fs::write(path("rusty-grid.previous"), fake_unix_binary_bytes("0.4.7")).unwrap();
+    std::fs::write(path("oxideswarm.previous"), fake_unix_binary_bytes("0.4.6")).unwrap();
+    let (report, _) = run(path("oxideswarm"), true).await.expect("rollback");
+    assert!(is_version("oxideswarm", "0.4.6"));
+    assert!(is_version("rusty-grid", "0.4.8"));
+    assert!(
+        report
+            .message
+            .contains("Not rolled back: rusty-grid (no backup of the same version)."),
+        "{}",
+        report.message
+    );
+    install("oxideswarm");
+
     // The alias updates `oxideswarm` as well. A linked `ox-mode` is left alone.
     symlink(path("oxideswarm"), path("ox-mode")).unwrap();
     run(path("rusty-grid"), false).await.expect("alias update");
     assert!(is_version("rusty-grid", "9.9.9"));
     assert!(is_version("oxideswarm", "9.9.9"));
     assert!(path("ox-mode").is_symlink());
+
+    // The program is current, but `rusty-grid` was left behind by an older updater.
+    install("rusty-grid");
+    let mut args = base_args();
+    args.rollback = false;
+    let (report, _) = run_update_with_options(UpdateOptions {
+        args,
+        current_version: "9.9.9".into(),
+        current_exe: Some(path("oxideswarm")),
+        base_url_override: Some(srv.base_url()),
+        pubkey_override: Some(srv.pubkey()),
+    })
+    .await
+    .expect("up to date");
+    assert_eq!(report.action, "up_to_date");
+    assert!(
+        report.message.contains("beside it: rusty-grid 0.4.8."),
+        "{}",
+        report.message
+    );
 
     // The main program cannot be replaced (its backup is a link): the others go back too.
     install("oxideswarm");
@@ -442,6 +479,47 @@ async fn update_unix_also_replaces_the_programs_beside_it() {
     run(path("oxideswarm"), false).await.expect_err("refused");
     assert!(is_version("oxideswarm", "0.4.8"));
     assert!(is_version("rusty-grid", "0.4.8"));
+}
+
+/// A user's own file with one of the names is not touched.
+#[cfg(unix)]
+#[tokio::test]
+#[cfg_attr(
+    all(target_os = "linux", not(target_arch = "x86_64")),
+    ignore = "skipped: no release archive for this platform"
+)]
+async fn update_unix_leaves_a_foreign_program_with_the_same_name() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let wrapper = b"#!/bin/sh\necho my own wrapper\n".to_vec();
+    for (name, bytes) in [
+        ("oxideswarm", fake_unix_binary_bytes("0.4.8")),
+        ("ox-mode", wrapper.clone()),
+    ] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut cfg = FakeReleaseConfig::for_host("9.9.9", fake_unix_binary_bytes("9.9.9"));
+    cfg.extra_programs = vec![("ox-mode".into(), fake_unix_binary_bytes("9.9.9"))];
+    let srv = FakeReleaseServer::start(cfg).await;
+    let (report, _) = run_update_with_options(UpdateOptions {
+        args: base_args(),
+        current_version: "0.4.8".into(),
+        current_exe: Some(dir.path().join("oxideswarm")),
+        base_url_override: Some(srv.base_url()),
+        pubkey_override: Some(srv.pubkey()),
+    })
+    .await
+    .expect("update");
+    assert!(
+        report.message.contains("Not updated: ox-mode ("),
+        "{}",
+        report.message
+    );
+    assert_eq!(std::fs::read(dir.path().join("ox-mode")).unwrap(), wrapper);
+    assert!(!dir.path().join("ox-mode.previous").exists());
 }
 
 /// A program that cannot be replaced is named, and the update itself still succeeds.
