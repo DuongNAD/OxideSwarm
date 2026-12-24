@@ -39,6 +39,8 @@ oxideswarm worker --workspaces            # connects to 127.0.0.1:8088
 oxideswarm submit --wait -- hostname      # runs on the worker and prints its output
 ```
 
+If port 8088 or 8080 is taken, choose others: `oxideswarm master --listen 127.0.0.1:18088 --web-ui-addr 127.0.0.1:18080`, and `--master 127.0.0.1:18088` for the other two commands. This worker runs tasks as your user without isolation; add `--isolation fs` to confine them ([Is it safe?](docs/guides/is-it-safe.md)).
+
 From the root of a Rust project, run its tests on a worker:
 
 ```bash

@@ -158,6 +158,73 @@ echo "KEPT=$(cat target/artifact.txt)"
 }
 
 #[tokio::test]
+async fn test_workspace_task_does_not_inherit_the_workers_cargo_output_dirs() {
+    use rusty_grid_core::task::WorkspaceRef;
+
+    // Put the variables in this process's environment, as if the worker was started with them, and
+    // restore what was there afterwards.
+    struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            for (name, old) in &self.0 {
+                match old {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let _restore = Restore(
+        CARGO_OUTPUT_DIR_ENV_VARS
+            .iter()
+            .map(|name| (*name, std::env::var_os(name)))
+            .collect(),
+    );
+    for name in CARGO_OUTPUT_DIR_ENV_VARS {
+        std::env::set_var(name, tmp.path().join("outside"));
+    }
+
+    let cfg = RunnerConfig::new(SandboxConfig::new(tmp.path().join("sandboxes")))
+        .with_workspaces(true)
+        .with_workspace_root(Some(tmp.path().join("workspaces")));
+    let runner = TaskRunner::new(Uuid::new_v4(), WorkerCapabilities::default(), cfg);
+    let probe = "echo \"[${CARGO_TARGET_DIR-unset}][${CARGO_BUILD_TARGET_DIR-unset}][${CARGO_BUILD_BUILD_DIR-unset}]\"";
+    let task = |env: HashMap<String, String>| {
+        Task::new(
+            TaskSpec::Command {
+                program: "sh".into(),
+                args: vec!["-c".into(), probe.into()],
+                env,
+                working_dir: None,
+                stdin: None,
+            },
+            TaskRequirements::generic(1, 30),
+        )
+    };
+
+    let (tree, size) = store_manifest_in_cache(
+        &runner.blob_cache().expect("blob cache"),
+        &[("a.txt", b"a", false)],
+    );
+    let in_workspace =
+        |env| task(env).with_workspace(WorkspaceRef::new("out_dirs").with_tree(tree, size));
+    let res = runner
+        .execute_task(&in_workspace(HashMap::new()), None, None)
+        .await;
+    assert_eq!(res.stdout_str().trim(), "[unset][unset][unset]", "{res:?}");
+
+    // A value the task is explicitly given still arrives.
+    let given = HashMap::from([("CARGO_TARGET_DIR".to_string(), "mine".to_string())]);
+    let res = runner.execute_task(&in_workspace(given), None, None).await;
+    assert_eq!(res.stdout_str().trim(), "[mine][unset][unset]", "{res:?}");
+
+    // A task without a workspace has no tree to keep the output in and still inherits them.
+    let res = runner.execute_task(&task(HashMap::new()), None, None).await;
+    assert!(!res.stdout_str().contains("unset"), "{res:?}");
+}
+
+#[tokio::test]
 async fn test_workspace_task_error_cases_and_over_limit_warning() {
     use crate::workspace::WorkspaceLimits;
     use rusty_grid_core::task::WorkspaceRef;

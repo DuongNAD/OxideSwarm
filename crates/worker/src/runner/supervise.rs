@@ -24,8 +24,8 @@ use super::checkpoint::{
     MIN_CHECKPOINT_POLL_INTERVAL,
 };
 use super::{
-    TaskRunner, EXIT_CODE_CANCELLED, EXIT_CODE_GENERAL_ERROR, EXIT_CODE_INTERRUPTED,
-    EXIT_CODE_TIMEOUT, POST_KILL_DRAIN, REAP_TIMEOUT, SECRET_ENV_VARS,
+    TaskRunner, CARGO_OUTPUT_DIR_ENV_VARS, EXIT_CODE_CANCELLED, EXIT_CODE_GENERAL_ERROR,
+    EXIT_CODE_INTERRUPTED, EXIT_CODE_TIMEOUT, POST_KILL_DRAIN, REAP_TIMEOUT, SECRET_ENV_VARS,
 };
 
 #[cfg(windows)]
@@ -759,6 +759,14 @@ impl TaskRunner {
             // environment is applied, so a task that is handed one explicitly still gets it.
             for name in SECRET_ENV_VARS {
                 cmd.env_remove(name);
+            }
+
+            // A workspace keeps its build output in its own tree, where the next task finds it and
+            // the size limit counts it, whatever the worker was started with.
+            if workspace_ctx.is_some() {
+                for name in CARGO_OUTPUT_DIR_ENV_VARS {
+                    cmd.env_remove(name);
+                }
             }
 
             cmd.env("PATH", &effective_path);

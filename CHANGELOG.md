@@ -17,6 +17,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- A workspace task no longer inherits `CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR` or `CARGO_BUILD_BUILD_DIR` from a worker without `--isolation`. The build output landed outside the workspace without a message. A value given with the task (`--env`) still applies.
 - `scripts/install.sh` and `scripts/install.ps1` no longer fail with HTTP 404 between the version bump on `master` and the release: without `--version` they say that the default version is not published yet and install the latest published release. A version given with `--version` is never replaced.
 - `scripts/agent_bridge.py`: an event title cut at 120 characters no longer ends with a space, which made `tests/test_agent_bridge.py` fail for some lengths of the temp path.
 - `oxideswarm update` on Windows (`crates/cli/src/update/apply_windows.rs`): the restart step runs or names `oxctl.ps1` only from the install itself (`<exe folder>` and its `scripts\windows`) or from a source checkout (`<repo>\target\<profile>`). Before, it also took `windows\oxctl.ps1` from the two folders above the install, which other users of the PC may be able to create. The command line of a tracked worker or master is now read, so a plain one restarts instead of always ending in the manual hint.

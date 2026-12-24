@@ -8,7 +8,7 @@ queries cluster status.
 
 ## Prerequisites
 
-- An OxideSwarm binary (`oxideswarm`) installed from the `v0.4.10` release (`scripts/install.sh` on macOS/Linux writes `~/.local/bin/oxideswarm`; `scripts/install.ps1` on Windows writes `%LOCALAPPDATA%\OxideSwarm\bin\oxideswarm.exe`), or built from source (`cargo build --release --bin oxideswarm`).
+- An OxideSwarm binary (`oxideswarm`) installed from the latest release (`scripts/install.sh` on macOS/Linux writes `~/.local/bin/oxideswarm`; `scripts/install.ps1` on Windows writes `%LOCALAPPDATA%\OxideSwarm\bin\oxideswarm.exe`), or built from source (`cargo build --release --bin oxideswarm`).
 - A running OxideSwarm master (`oxideswarm master` on loopback `127.0.0.1:8088`, or a remote master
   at `<MASTER_IP>:8088`).
 - When connecting to a non-loopback or auto-discovered master: the cluster secret file copied to
@@ -52,7 +52,22 @@ claude mcp add --transport stdio oxideswarm -- <OXIDESWARM_BIN> mcp --master 127
 ```
 
 To scope the registration to the user profile across all repositories, pass `--scope user` before
-`oxideswarm`.
+`oxideswarm`. To share it with everyone who opens the project, put the same server into `.mcp.json` at
+the root of the project instead; Claude Code asks each user before it uses such a server:
+
+```json
+{
+  "mcpServers": {
+    "oxideswarm": {
+      "command": "<OXIDESWARM_BIN>",
+      "args": ["mcp", "--master", "127.0.0.1:8088"]
+    }
+  }
+}
+```
+
+A `submit --workspace` of that project also sends such files (`.mcp.json`, `.cursor/mcp.json`) to the
+worker, unless `.gitignore` or `.ignore` lists them. Keep tokens out of them.
 
 ### 3. Configure Codex
 
