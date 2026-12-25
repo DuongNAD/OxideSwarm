@@ -4,6 +4,8 @@
 
 Compile a multi-crate Cargo workspace once per `(os, arch)` with `oxideswarm shard --build-once` (`AX-2`), distribute only the compiled test executables and a pure-`std` shard runner via content-addressed blobs, fan out the enumerated test cases across every matching worker (including workers without `cargo` installed) under `--isolation fs`, and merge every shard's results into a single JUnit XML report.
 
+A second machine does not always save time: read [When not to shard](sharded-runs.md#when-not-to-shard) first.
+
 When to use this guide versus the companion guides:
 
 - Use **this guide (`oxideswarm shard --build-once`)** when you want to compile a Cargo workspace once per target `(os, arch)` and run its tests in parallel across multiple workers without recompiling on every shard or installing `cargo` on test-runner nodes.

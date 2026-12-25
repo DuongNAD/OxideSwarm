@@ -280,6 +280,7 @@ Recounted on 2026-12-22 from the rows with `CACHE-1`, `ECO-2` and `AX-3` marked 
 Recounted on 2026-12-22 from the rows after a check of every open row against GitHub (36 `BUG` rows and `TEST-120` had a merged pull request and a `CHANGELOG.md` entry but still said Planned; `TEST-122`, `TEST-130` and `TEST-133` land with this change; 29 stale "(open)" marks removed): 483 items, 323 Implemented, 26 Partial and 134 Planned; 78 open items are In and 82 are Out.
 Recounted on 2026-12-22 from the rows after a review of 69 open rows whose fixes were on plain branches (27 marked Implemented with this change, 42 dropped and now Out): 483 items, 350 Implemented, 26 Partial and 107 Planned; 9 open items are In and 124 are Out.
 Recounted on 2026-12-23 from the rows with `TEST-116` marked Implemented and the text of every Implemented item moved to the archive: 483 items, 351 Implemented, 25 Partial and 107 Planned; 8 open items are In and 124 are Out.
+Recounted on 2026-12-24 from the rows with `BENCH-4` marked Implemented (its records of 2026-12-24 hold every arm of design 0093 D3) and its text moved to the archive: 483 items, 352 Implemented, 25 Partial and 106 Planned; 8 open items are In and 123 are Out.
 "Pull requests" lists them by number, "(open)" marks one
 that is not merged yet, and "(design)" marks a design record that builds nothing.
 "Line" places an open item against the stop line of
@@ -726,7 +727,7 @@ says "dropped" and why; nobody should pick it up). An Implemented item has no va
 | APP-5 | Guide: Anima Engine sweeps on OxideSwarm, with a recorded run | P2 | S | APP-4, VERIFY-1 |  | Planned | Out | (design 0089) |
 | BENCH-2 | The method and the sweep harness for benchmark records | P1 | M |  |  | Implemented |  | 314, (design 0093) |
 | BENCH-3 | Sweep scaling: the fastest machine alone, each machine through the grid, both | P1 | M | BENCH-2 | Q90 | Partial | Out | 349, (design 0093) |
-| BENCH-4 | Offload against local work, with the laptop's own CPU time | P2 | S | BENCH-2 | Q92 | Planned | Out | (design 0093) |
+| BENCH-4 | Offload against local work, with the laptop's own CPU time | P2 | S | BENCH-2 | Q92 | Implemented |  | 789, 792, (design 0093) |
 | BENCH-5 | Per-task overhead and the break-even task length on a LAN | P2 | S | BENCH-2 |  | Planned | Out | (design 0093) |
 | BENCH-6 | Two networks: link kind, latency, transfer rate and a sweep | P1 | S | BENCH-3, BENCH-5 | Yes | Planned | Out | (design 0093) |
 | BENCH-7 | Benchmark headlines at the top of the README; the interconnect report by Q91 | P1 | S | BENCH-3, BENCH-4, BENCH-5, BENCH-6 | Q91 | Planned | Out | (design 0093) |
@@ -1907,14 +1908,6 @@ does alone. Order: BENCH-2, BENCH-5, BENCH-3, BENCH-4, BENCH-6, then BENCH-7 bef
   alone, efficiency 0.73 against the sum (3.04 tasks/s); 360 of 360 checksums equal to the local ones, no
   failed task. The plan expected at least 0.85: BENCH-8 finds why. Not done: each worker alone through the
   grid (the plan's step 5 controls), K = 200, and W2 (Q90).
-
-### BENCH-4: Offload against local work
-
-- **Evidence:** Design 0093 D3. BENCH-1 (c) never timed the same command on the Mac itself.
-- **Do:** Run `cargo test -p rusty_grid_core --lib --offline` and `cargo build --release --locked --bin
-  oxideswarm` locally on each machine and offloaded from the Mac, cold, warm and after a one-line edit, and
-  record the CPU seconds the Mac spends in each arm. The ssh arm runs only if Q92 is yes.
-- **Done when:** A record holds every arm of D3.
 
 ### BENCH-5: Per-task overhead and the break-even task length
 

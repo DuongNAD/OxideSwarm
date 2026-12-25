@@ -1,7 +1,7 @@
 # 0056: Frontier program (bets after the core)
 
 Status: Draft (research and plan; builds nothing; Q19 decided and Q22 closed as superseded on 2026-12-12; decisions Q20, Q21, Q23 to Q26, and Q30 remain open)
-Created: 2026-11-10    Updated: 2026-12-13
+Created: 2026-11-10    Updated: 2026-12-24
 
 ## Summary
 
@@ -741,3 +741,7 @@ second one, the classroom. Accepting Q25 accepts the second story.
   They may start as soon as the first round of ADOPT-1 is recorded, whether or not `0.5.0` has
   shipped. The file names in the backlog are those after the split of `cli_app.rs` (MAINT-1). The
   other items of this record are not in the backlog.
+- 2026-12-24: The stop rule of D2 (Bet A, sharding) is recorded as met, by the reading that
+  [design 0125](0125-plan-after-0-5-0.md) D2 fixed before the run: `shard --build-once` on two physical
+  machines took 2.31 times as long as the faster one alone. The build-once mode had shipped before this
+  measurement and stays. The guide says when not to shard, and no more work on sharding is planned.
