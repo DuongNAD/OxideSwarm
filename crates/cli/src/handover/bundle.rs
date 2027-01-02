@@ -829,16 +829,18 @@ pub struct SeenWorkerRecord {
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum HandoverSeenFile {
+    /// Exact schema written by HAND-3 (`rusty_grid_core::handover::HandoverSeenWorkers`):
+    /// `{"version": 1, "seen_workers": {"<worker-uuid>": <last_seen_unix_secs>}}`.
+    SeenWorkersMap {
+        seen_workers: std::collections::BTreeMap<String, u64>,
+    },
     WorkerMap {
-        #[serde(default)]
         workers: std::collections::BTreeMap<String, u64>,
     },
     SeenList {
-        #[serde(default)]
         seen: Vec<SeenWorkerEntry>,
     },
     WorkerIdList {
-        #[serde(default)]
         worker_ids: Vec<String>,
     },
     RawList(Vec<SeenWorkerEntry>),
@@ -868,7 +870,10 @@ pub(crate) fn read_handover_seen_workers(state_dir: &Path) -> Vec<SeenWorkerReco
         return Vec::new();
     };
     match parsed {
-        HandoverSeenFile::WorkerMap { workers } => workers
+        HandoverSeenFile::SeenWorkersMap { seen_workers }
+        | HandoverSeenFile::WorkerMap {
+            workers: seen_workers,
+        } => seen_workers
             .into_iter()
             .map(|(worker_id, ts)| SeenWorkerRecord {
                 worker_id,

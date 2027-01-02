@@ -903,10 +903,10 @@ async fn handover_happy_path_live_master_stop_settings_and_round_trip() {
         "old local-host must be renamed on taker"
     );
 
-    // Verify D7 `status` on moved machine reads `handover_seen.json`.
+    // Verify D7 `status` on moved machine reads `handover_seen.json` (HAND-3 exact schema).
     let seen_json = serde_json::json!({
         "version": 1,
-        "workers": { "worker-abc-123": 1798900111u64 }
+        "seen_workers": { "00000000-0000-0000-0000-000000000123": 1798900111u64 }
     });
     write_private_durable(
         &fx.giver_state.join(HANDOVER_SEEN_FILE),
@@ -917,7 +917,11 @@ async fn handover_happy_path_live_master_stop_settings_and_round_trip() {
     assert_eq!(giver_status.role, "moved");
     assert_eq!(giver_status.epoch, 1);
     assert_eq!(giver_status.seen_workers.len(), 1);
-    assert_eq!(giver_status.seen_workers[0].worker_id, "worker-abc-123");
+    assert_eq!(
+        giver_status.seen_workers[0].worker_id,
+        "00000000-0000-0000-0000-000000000123"
+    );
+    assert_eq!(giver_status.seen_workers[0].last_seen, Some(1798900111));
 
     let taker_status = inspect_handover_status(&fx.taker_state).unwrap();
     assert_eq!(taker_status.role, "active");
