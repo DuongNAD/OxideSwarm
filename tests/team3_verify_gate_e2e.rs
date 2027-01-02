@@ -61,6 +61,10 @@ impl VerifyCluster {
     }
 
     fn spawn_workspace_worker(&mut self, name: &str) -> uuid::Uuid {
+        self.spawn_workspace_worker_with_cores(name, 2)
+    }
+
+    fn spawn_workspace_worker_with_cores(&mut self, name: &str, cores: usize) -> uuid::Uuid {
         let dir = tempfile::tempdir().expect("sandbox dir");
         let ws_root = dir.path().join("workspaces");
         std::fs::create_dir_all(&ws_root).unwrap();
@@ -72,7 +76,7 @@ impl VerifyCluster {
         let config = WorkerConfig::new(self.addr.clone())
             .with_no_battery(true)
             .with_name(name)
-            .with_cores(2)
+            .with_cores(cores)
             .with_ram_mb(2048)
             .with_sandbox_base_dir(dir.path())
             .with_workspaces(true)
@@ -664,4 +668,173 @@ async fn t3_cancelled_run_stops_instead_of_reporting() {
     .await
     .unwrap_err();
     assert!(err.contains("cancelled"), "{err}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn t3_verify_two_profiles_single_slot_uses_wait_budget_not_single_task_timeout() {
+    let mut cluster = VerifyCluster::new().await;
+    cluster.spawn_workspace_worker_with_cores("ws-single-slot", 1);
+    cluster.wait_for_workers(1).await;
+
+    let repo_dir = tempfile::tempdir().expect("repo dir");
+    let dir = repo_dir.path();
+    assert!(git_cmd()
+        .arg("-C")
+        .arg(dir)
+        .args(["init", "-b", "master"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    git_cmd()
+        .arg("-C")
+        .arg(dir)
+        .args(["config", "user.email", "test@example.com"])
+        .output()
+        .unwrap();
+    git_cmd()
+        .arg("-C")
+        .arg(dir)
+        .args(["config", "user.name", "Test"])
+        .output()
+        .unwrap();
+
+    std::fs::create_dir_all(dir.join(".oxideswarm")).unwrap();
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(
+        dir.join(".oxideswarm/plan.toml"),
+        r#"[project]
+base = "master"
+
+[profile.first]
+command = ["sh", "-c", "sleep 3; echo first-ok"]
+
+[profile.second]
+command = ["sh", "-c", "sleep 3; echo second-ok"]
+
+[[task]]
+id = "T-WAIT"
+title = "Queued two-profile verify"
+status = "open"
+owned_paths = ["src/**"]
+verify = ["first", "second"]
+"#,
+    )
+    .unwrap();
+    std::fs::write(dir.join("README.md"), "# wait budget test\n").unwrap();
+    commit_all(dir, "initial");
+
+    // Per-task timeout is 5s, so each 3s profile succeeds individually, but queued back-to-back
+    // on one slot they take ~6s total and exceed a single-task whole-run deadline.
+    let (report, compact_json) = run_verify_gate(
+        dir,
+        None,
+        "T-WAIT",
+        &[],
+        None,
+        &cluster.addr,
+        None,
+        Duration::from_secs(5),
+        WorkspaceLimits::default(),
+    )
+    .await
+    .expect("verify gate executes");
+
+    assert!(
+        report.ok,
+        "both profiles should pass within whole-run wait budget: {compact_json}"
+    );
+    assert_eq!(report.cells.len(), 2, "{compact_json}");
+    assert!(
+        report.cells.iter().all(|c| c.exit == 0),
+        "all cells must exit 0: {compact_json}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn t3_verify_explicit_wait_secs_bounds_run_and_persists_record() {
+    use rusty_grid_cli::verify_gate::{run_verify_gate_with_options, VerifyGateOptions};
+
+    let mut cluster = VerifyCluster::new().await;
+    cluster.spawn_workspace_worker_with_cores("ws-wait-bound", 1);
+    cluster.wait_for_workers(1).await;
+
+    let repo_dir = tempfile::tempdir().expect("repo dir");
+    let dir = repo_dir.path();
+    assert!(git_cmd()
+        .arg("-C")
+        .arg(dir)
+        .args(["init", "-b", "master"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    git_cmd()
+        .arg("-C")
+        .arg(dir)
+        .args(["config", "user.email", "test@example.com"])
+        .output()
+        .unwrap();
+    git_cmd()
+        .arg("-C")
+        .arg(dir)
+        .args(["config", "user.name", "Test"])
+        .output()
+        .unwrap();
+
+    std::fs::create_dir_all(dir.join(".oxideswarm")).unwrap();
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(
+        dir.join(".oxideswarm/plan.toml"),
+        r#"[project]
+base = "master"
+
+[profile.slow]
+command = ["sh", "-c", "sleep 6; echo slow-ok"]
+
+[[task]]
+id = "T-WAIT-CAP"
+title = "Explicit wait_secs cap"
+status = "open"
+owned_paths = ["src/**"]
+verify = ["slow"]
+"#,
+    )
+    .unwrap();
+    std::fs::write(dir.join("README.md"), "# explicit wait cap test\n").unwrap();
+    commit_all(dir, "initial");
+
+    // Explicit wait_secs (2s) is shorter than per-task timeout (10s) and command sleep (6s).
+    let (report, compact_json) = run_verify_gate_with_options(
+        dir,
+        None,
+        "T-WAIT-CAP",
+        &[],
+        None,
+        &cluster.addr,
+        None,
+        Duration::from_secs(10),
+        WorkspaceLimits::default(),
+        VerifyGateOptions {
+            wait_secs: Some(2),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("verify gate executes and returns fail-closed report");
+
+    assert!(
+        !report.ok,
+        "explicit wait_secs should fail closed: {compact_json}"
+    );
+    assert_eq!(report.cells.len(), 1, "{compact_json}");
+    assert_ne!(report.cells[0].exit, 0, "{compact_json}");
+    assert!(
+        dir.join(VERIFY_RECORD_REL_DIR)
+            .join("T-WAIT-CAP.json")
+            .is_file(),
+        "verify record must be persisted on wait_secs timeout"
+    );
 }

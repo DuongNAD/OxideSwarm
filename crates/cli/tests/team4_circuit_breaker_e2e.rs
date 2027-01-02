@@ -247,6 +247,7 @@ async fn t4_circuit_breaker_trips_at_three_notifies_person_unblocks_and_resets()
         max_verifies_per_hour: 20,
         hub_dir: Some(fix.hub_dir.clone()),
         breaker_threshold: CIRCUIT_BREAKER_THRESHOLD,
+        wait_secs: None,
     };
 
     // Failure A: establishes fingerprint 1 (`verify_failures = 1`).
@@ -419,6 +420,7 @@ async fn t4_circuit_breaker_trips_at_three_notifies_person_unblocks_and_resets()
         max_verifies_per_hour: 2,
         hub_dir: None,
         breaker_threshold: CIRCUIT_BREAKER_THRESHOLD,
+        wait_secs: None,
     };
     assert!(run_verify_gate_with_options(
         &fix.clone,

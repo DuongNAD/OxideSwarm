@@ -36,8 +36,8 @@ use crate::connect::{
     connect_master, normalize_master_addr, with_client_relay_url, DEFAULT_MASTER_ADDR,
 };
 use crate::matrix::{
-    check_placeability, execute_matrix, expand_cells, listed_as_connected, safe_deadline,
-    MatrixAxis, MatrixAxisKind, MatrixCell, MatrixSpec,
+    check_placeability, execute_matrix, expand_cells, listed_as_connected, resolve_run_wait_secs,
+    safe_deadline, MatrixAxis, MatrixAxisKind, MatrixCell, MatrixSpec,
 };
 use crate::plan::lease::{
     lookup_task_lease, notify_person_blocked, record_verify_outcome, validate_holder,
@@ -142,9 +142,16 @@ pub struct VerifyGateArgs {
         long,
         value_name = "SECS",
         default_value_t = DEFAULT_VERIFY_TIMEOUT_SECS,
-        help = "Maximum seconds to wait for each profile's verify execution"
+        help = "Per-task execution timeout in seconds for each verify cell"
     )]
     pub timeout_secs: u64,
+
+    #[arg(
+        long,
+        value_name = "SECS",
+        help = "Whole-run client wait budget in seconds, uploads included (default: placeable_cells * timeout_secs + 5)"
+    )]
+    pub wait_secs: Option<u64>,
 
     #[arg(
         long,
@@ -1619,6 +1626,7 @@ pub struct VerifyGateOptions {
     pub max_verifies_per_hour: usize,
     pub hub_dir: Option<PathBuf>,
     pub breaker_threshold: u32,
+    pub wait_secs: Option<u64>,
 }
 
 impl Default for VerifyGateOptions {
@@ -1629,6 +1637,7 @@ impl Default for VerifyGateOptions {
             max_verifies_per_hour: DEFAULT_MAX_VERIFIES_PER_HOUR,
             hub_dir: None,
             breaker_threshold: CIRCUIT_BREAKER_THRESHOLD,
+            wait_secs: None,
         }
     }
 }
@@ -1910,6 +1919,9 @@ pub async fn run_verify_gate_with_options_cancellable(
     if options.max_verifies_per_hour == 0 {
         return Err("max_verifies_per_hour must be at least 1".to_string());
     }
+    if options.wait_secs == Some(0) {
+        return Err("wait_secs must be at least 1".to_string());
+    }
 
     let (plan, plan_source, base_commit) = load_gate_plan(
         repo_dir,
@@ -2084,7 +2096,7 @@ pub async fn run_verify_gate_with_options_cancellable(
     }
 
     let mut batches: Vec<ProfileBatch> = Vec::new();
-    let mut any_placeable = false;
+    let mut placeable_cells: usize = 0;
 
     for prof_name in &selected_profiles {
         let profile = plan
@@ -2093,8 +2105,6 @@ pub async fn run_verify_gate_with_options_cancellable(
             .ok_or_else(|| format!("profile '{prof_name}' missing from plan"))?;
         let base_placement = placement_from_require(&profile.require)?;
         let raw_cells = expand_profile_matrix_cells(profile, &base_placement)?;
-        // TODO(BUG-36): `--timeout-secs` is both this per-task timeout and the whole-run deadline
-        // below; split them with `resolve_run_wait_secs` once PR 486 lands.
         let reqs = TaskRequirements::generic(1, timeout.as_secs().max(1)).with_max_retries(0);
         let sharded = shard_matrix_cells(raw_cells, profile.shards, &workers, &reqs, true);
 
@@ -2138,9 +2148,8 @@ pub async fn run_verify_gate_with_options_cancellable(
 
         for (prefer_worker, group) in grouped {
             let placeability = check_placeability(&group.cells, &workers, &reqs, true);
-            if placeability.iter().any(Option::is_none) {
-                any_placeable = true;
-            }
+            placeable_cells =
+                placeable_cells.saturating_add(placeability.iter().filter(|r| r.is_none()).count());
             let mut template = base_template.clone();
             if let Some(pref_id) = prefer_worker {
                 template
@@ -2158,12 +2167,25 @@ pub async fn run_verify_gate_with_options_cancellable(
         }
     }
 
-    if any_placeable {
+    let per_task_timeout_secs = timeout.as_secs().max(1);
+    let run_wait_secs =
+        resolve_run_wait_secs(options.wait_secs, placeable_cells, per_task_timeout_secs);
+    // An explicit `wait_secs` bounds the whole run, uploads included. Without it, transfers get
+    // their own bound, so a large tree does not fail or eat the default run budget.
+    let explicit_deadline = options
+        .wait_secs
+        .map(|secs| safe_deadline(Duration::from_secs(secs.max(1))));
+
+    if placeable_cells > 0 {
+        let transfer_timeout =
+            Duration::from_secs(run_wait_secs.max(1)).max(Duration::from_secs(300));
+        let upload_deadline = explicit_deadline.unwrap_or_else(|| safe_deadline(transfer_timeout));
         let connect_timeout = timeout
             .min(Duration::from_secs(30))
             .max(Duration::from_secs(1));
-        let conn = tokio::time::timeout(
-            connect_timeout,
+        let connect_deadline = safe_deadline(connect_timeout).min(upload_deadline);
+        let conn = tokio::time::timeout_at(
+            connect_deadline,
             BlobConnection::connect(master_addr, secret.as_ref()),
         )
         .await
@@ -2171,16 +2193,25 @@ pub async fn run_verify_gate_with_options_cancellable(
             format!("Timed out connecting to Master at {master_addr} for workspace upload")
         })?
         .map_err(|e| format!("Failed to connect for workspace upload: {e}"))?;
-        let up_res = upload_inputs(&conn, &scan.prepared).await;
+        let up_res =
+            tokio::time::timeout_at(upload_deadline, upload_inputs(&conn, &scan.prepared)).await;
         conn.close().await;
-        up_res.map_err(|e| format!("Failed uploading workspace blobs: {e}"))?;
+        match up_res {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => return Err(format!("Failed uploading workspace blobs: {e}")),
+            Err(_) => {
+                return Err(format!(
+                    "Timed out uploading workspace blobs to Master at {master_addr}"
+                ));
+            }
+        }
     }
 
     let addr_arc = Arc::new(master_addr.to_string());
     let secret_arc = Arc::new(secret);
     let workers_arc = Arc::new(workers);
-    // TODO(BUG-36): whole-run deadline equals the per-task timeout (see the note on `reqs`).
-    let deadline = safe_deadline(timeout);
+    let deadline =
+        explicit_deadline.unwrap_or_else(|| safe_deadline(Duration::from_secs(run_wait_secs)));
 
     let mut join_set = tokio::task::JoinSet::new();
     for (idx, batch) in batches.into_iter().enumerate() {
@@ -2412,6 +2443,10 @@ pub async fn run_verify_command(
         eprintln!("--timeout-secs must be at least 1");
         return ExitCode::FAILURE;
     }
+    if args.wait_secs == Some(0) {
+        eprintln!("--wait-secs must be at least 1");
+        return ExitCode::FAILURE;
+    }
     let relay_url = match resolve_relay_url(
         args.relay_url.clone(),
         config_file.as_ref().and_then(|c| c.submit_relay_url()),
@@ -2505,6 +2540,7 @@ async fn run_verify_command_inner(
         max_verifies_per_hour,
         hub_dir: args.hub_dir.clone(),
         breaker_threshold: CIRCUIT_BREAKER_THRESHOLD,
+        wait_secs: args.wait_secs,
     };
 
     match run_verify_gate_with_options(
