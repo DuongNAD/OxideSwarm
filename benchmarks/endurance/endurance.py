@@ -1590,7 +1590,7 @@ def _sensitive_tokens_categorized(extra_secrets: Iterable[str] = ()) -> Tuple[Li
     """Return `(separator_tolerant_tokens, strict_tokens)` for masking and privacy scans.
 
     Hostnames, paths, and caller-supplied secrets match even when bordered by `-` or `_`
-    (e.g. `worker-DESKTOP-3EPV830`, `DESKTOP-3EPV830_0`). Very short usernames (<= 4 chars)
+    (e.g. `worker-DESKTOP-AB12CD3`, `DESKTOP-AB12CD3_0`). Very short usernames (<= 4 chars)
     keep `-`/`_` boundaries so common words like `run` or `dev` do not hit JSON field names.
     """
     tolerant: List[str] = []

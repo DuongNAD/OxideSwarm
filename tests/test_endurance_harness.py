@@ -4428,8 +4428,8 @@ class Test139ProbeDetailAndKeptLogsTests(unittest.TestCase):
         raw_samples = [
             "peer=[fe80::1234:5678%en0]:55123 link=[fe80::1234:5678%12]:55123",
             "bare=fe80::1234:5678 alt=2001:db8::1 ula=fd00::1",
-            "worker=worker-DESKTOP-3EPV830 slot=DESKTOP-3EPV830_0",
-            "mdns=Duongs-MacBook-Pro.local:8088 other=DESKTOP-IT8UKCD.local",
+            "worker=worker-DESKTOP-AB12CD3 slot=DESKTOP-AB12CD3_0",
+            "mdns=Alexs-MacBook-Pro.local:8088 other=DESKTOP-EF45GH6.local",
             "win=E:/ox-tmp/foo.txt home=C:/Users/Admin/work/file.bin",
             "http://127.0.0.1:8080/api/status?token=superSecretQueryTok99&foo=1&token=secondTok88",
             "X-API-Key: mySecretApiKey12345 Authorization: Bearer myBearerTok98765",
@@ -4438,20 +4438,20 @@ class Test139ProbeDetailAndKeptLogsTests(unittest.TestCase):
         # 1. Raw unmasked samples MUST trigger assert_record_private before masking.
         for sample in raw_samples:
             with self.assertRaises(ValueError, msg="raw sample should fail privacy scan: %s" % sample):
-                endurance.assert_record_private(sample, forbidden=["DESKTOP-3EPV830"])
+                endurance.assert_record_private(sample, forbidden=["DESKTOP-AB12CD3"])
 
         # 2. Masked samples MUST scrub every secret/address/path/host while keeping loopback, timestamps, and http:// URLs intact.
         combined = "\n".join(raw_samples) + "\n2027-01-02T13:49:08Z ok [::1]:8088 ::1 http://127.0.0.1:8080/ok"
-        masked = endurance.redact_text(combined, extra_secrets=["DESKTOP-3EPV830"])
+        masked = endurance.redact_text(combined, extra_secrets=["DESKTOP-AB12CD3"])
         for leaked in (
             "fe80::1234:5678",
             "%en0",
             "%12",
             "2001:db8::1",
             "fd00::1",
-            "DESKTOP-3EPV830",
-            "Duongs-MacBook-Pro.local",
-            "DESKTOP-IT8UKCD.local",
+            "DESKTOP-AB12CD3",
+            "Alexs-MacBook-Pro.local",
+            "DESKTOP-EF45GH6.local",
             "E:/ox-tmp/foo.txt",
             "C:/Users/Admin",
             "superSecretQueryTok99",
@@ -4470,7 +4470,7 @@ class Test139ProbeDetailAndKeptLogsTests(unittest.TestCase):
         self.assertIn("Bearer <redacted>", masked)
         self.assertIn("<host>:<port>", masked)
         self.assertIn("<host>", masked)
-        endurance.assert_record_private(masked, forbidden=["DESKTOP-3EPV830"])
+        endurance.assert_record_private(masked, forbidden=["DESKTOP-AB12CD3"])
 
     def test_quarantined_master_log_excluded_from_kept_and_returns_exit_code_2(self) -> None:
         with tempfile.TemporaryDirectory() as td:
