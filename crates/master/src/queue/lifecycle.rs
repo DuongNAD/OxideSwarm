@@ -14,8 +14,9 @@ use crate::store::{DurableAck, JournalRecord};
 
 use super::{
     classify_worker_rejection, owned_by, owned_by_speculative, retained_bytes, CancelOutcome,
-    DelayedRetryKey, QueueOrderKey, ResultDisposition, ResultOutcome, RetryAttempt, TaskEntry,
-    TaskQueue, TaskQueueInner, TaskState, MAX_WORKER_REJECTIONS_PER_TASK,
+    DelayedRetryKey, DisconnectCause, QueueOrderKey, ResultDisposition, ResultOutcome,
+    RetryAttempt, TaskEntry, TaskQueue, TaskQueueInner, TaskState, CLOSED_CONNECTION_HOLD,
+    MAX_WORKER_REJECTIONS_PER_TASK,
 };
 
 /// What one worker's failover sweep did, for the caller that holds the queue lock to journal.
@@ -1471,6 +1472,26 @@ impl TaskQueue {
         reason: &str,
         immediate_reschedule: bool,
     ) -> Vec<TaskId> {
+        self.handle_session_disconnected_with_cause(
+            worker_id,
+            session_id,
+            reason,
+            immediate_reschedule,
+            DisconnectCause::Silent,
+        )
+        .await
+    }
+
+    /// Reaps the tasks of one disconnected worker session with an explicit [`DisconnectCause`]
+    /// (`SCHED-6`, design 0126 D1).
+    pub async fn handle_session_disconnected_with_cause(
+        &self,
+        worker_id: &Uuid,
+        session_id: Option<u64>,
+        reason: &str,
+        immediate_reschedule: bool,
+        cause: DisconnectCause,
+    ) -> Vec<TaskId> {
         let (affected, had_terminal, acks) = {
             let mut guard = self.inner.write().await;
             let inner = &mut *guard;
@@ -1484,6 +1505,7 @@ impl TaskQueue {
                 reason,
                 immediate_reschedule,
                 false,
+                cause,
             );
             let acks = Self::append_sweep_records(inner, &sweep.records);
             inner.maybe_trigger_compaction();
@@ -1533,7 +1555,15 @@ impl TaskQueue {
             let mut had_terminal = false;
             let mut dropped_checkpoints = 0usize;
             for worker_id in worker_ids {
-                let sweep = Self::sweep_worker_tasks(inner, worker_id, None, reason, true, true);
+                let sweep = Self::sweep_worker_tasks(
+                    inner,
+                    worker_id,
+                    None,
+                    reason,
+                    true,
+                    true,
+                    DisconnectCause::Silent,
+                );
                 records.extend(sweep.records);
                 had_terminal |= sweep.had_terminal;
                 dropped_checkpoints += sweep.dropped_checkpoints;
@@ -1600,6 +1630,53 @@ impl TaskQueue {
             .collect()
     }
 
+    /// Computes the effective adoption-hold window for a disconnected worker's task
+    /// (`SCHED-6`, design 0126 D1).
+    fn effective_resume_hold(
+        hold_duration: Duration,
+        cause: DisconnectCause,
+        zero_retries: bool,
+    ) -> Duration {
+        if matches!(cause, DisconnectCause::Closed) && !zero_retries {
+            hold_duration.min(CLOSED_CONNECTION_HOLD)
+        } else {
+            hold_duration
+        }
+    }
+
+    /// Places one disconnected worker's task into its `adoptable_by` hold window.
+    fn hold_entry_for_resume(
+        entry: &mut TaskEntry,
+        worker_id: Uuid,
+        now_instant: Instant,
+        hold_duration: Duration,
+        cause: DisconnectCause,
+        zero_retries: bool,
+        reason: &str,
+    ) {
+        let effective_hold = Self::effective_resume_hold(hold_duration, cause, zero_retries);
+        let hold_until = now_instant + effective_hold;
+        tracing::info!(
+            task_id = %entry.task.id,
+            worker_id = %worker_id,
+            cause = ?cause,
+            hold_secs = effective_hold.as_secs(),
+            "Holding task for disconnected worker to resume"
+        );
+        entry.state = TaskState::Queued;
+        entry.assigned_worker_id = None;
+        entry.assigned_session = None;
+        entry.assigned_session_live = None;
+        entry.scheduled_instant = None;
+        entry.started_instant = None;
+        entry.retry_after_instant = None;
+        entry.adoptable_by = Some((worker_id, hold_until));
+        entry.readoptable_by = None;
+        entry.fail_if_not_adopted = zero_retries;
+        entry.pending_failover_charge = true;
+        entry.pending_failover_reason = Some(reason.to_string());
+    }
+
     /// The tasks of one worker that a disconnect (or, with `revoked`, a revocation) takes back,
     /// swept under the queue lock the caller holds. The caller appends `records` and compacts.
     fn sweep_worker_tasks(
@@ -1609,6 +1686,7 @@ impl TaskQueue {
         reason: &str,
         immediate_reschedule: bool,
         revoked: bool,
+        cause: DisconnectCause,
     ) -> WorkerSweep {
         let mut assigned: HashSet<TaskId> = inner
             .worker_assignments
@@ -1708,20 +1786,16 @@ impl TaskQueue {
             affected.push(task_id);
 
             if hold_for_resume {
-                let hold_until = now_instant + hold_duration;
                 let zero_retries = policy.zero_retries_for(entry);
-                entry.state = TaskState::Queued;
-                entry.assigned_worker_id = None;
-                entry.assigned_session = None;
-                entry.assigned_session_live = None;
-                entry.scheduled_instant = None;
-                entry.started_instant = None;
-                entry.retry_after_instant = None;
-                entry.adoptable_by = Some((*worker_id, hold_until));
-                entry.readoptable_by = None;
-                entry.fail_if_not_adopted = zero_retries;
-                entry.pending_failover_charge = true;
-                entry.pending_failover_reason = Some(reason.to_string());
+                Self::hold_entry_for_resume(
+                    entry,
+                    *worker_id,
+                    now_instant,
+                    hold_duration,
+                    cause,
+                    zero_retries,
+                    reason,
+                );
                 ready_to_insert.push(QueueOrderKey {
                     priority_rev: Reverse(entry.priority),
                     sequence: entry.sequence,

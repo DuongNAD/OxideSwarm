@@ -2,20 +2,21 @@
 
 - **Status:** **Planned** (study kit ready; no round-one session has run yet, and nothing in this folder is a result).
 - **Basis:** [Design 0059](../../design/0059-first-users.md) (sections D4 and D8) and [design 0094](../../design/0094-road-to-a-shared-research-grid.md) (Q95 participant pool relation).
-- **Backlog item:** [`ADOPT-1`](../../BACKLOG.md#adopt-1-a-study-of-first-use-in-two-rounds) (`Planned`, exit check `E10` of [design 0088](../../design/0088-evaluation-of-2026-11-17-and-what-finished-means.md) and gate for [`LAUNCH-1`](../../BACKLOG.md); `ADOPT-3` install scripts and `AX-1`/`AX-2` are implemented in `v0.4.10`, so round one evaluates the `v0.4.10` onboarding path).
+- **Backlog item:** [`ADOPT-1`](../../BACKLOG.md#adopt-1-a-study-of-first-use-in-two-rounds) (`Planned`, exit check `E10` of [design 0088](../../design/0088-evaluation-of-2026-11-17-and-what-finished-means.md) and gate for [`LAUNCH-1`](../../BACKLOG.md); round one evaluates the `v0.5.1` onboarding path using the current installers and binary).
 
 ## Files in this kit
 
 | File | Audience | Purpose |
 |---|---|---|
-| [participant-guide.md](participant-guide.md) | Participant | Plain one-page sheet in English and Vietnamese explaining the steps, isolation, data recorded, and how to stop |
-| [facilitator-sheet.md](facilitator-sheet.md) | Facilitator (owner) | Pre-study screening, dedicated study cluster set-up, ordered observation steps, help grading, and D4/D8 tables |
+| [participant-guide.md](participant-guide.md) | Participant | Plain one-page goal sheet in English and Vietnamese (no solution commands) explaining the task goals, safety and isolation, data recorded, and how to stop |
+| [facilitator-sheet.md](facilitator-sheet.md) | Facilitator (owner) | Pre-study screening, dedicated per-round study cluster set-up, solution and reference commands, observation steps, help grading, and D4/D8 tables |
 | [consent.md](consent.md) | Participant and facilitator | Adaptable English and Vietnamese consent text with placeholder markers before first use (see also the draft [contributor-consent.md](../../guides/contributor-consent.md) for friends running a persistent worker) |
 | [measurement-sheet.md](measurement-sheet.md) | Facilitator (owner) | Fillable offline template for pre-study screening counts, per-session `M15`–`M17` measurements (`P1`–`P5`), friction log, and post-session cleanup checks |
 | [`scripts/study_timer.py`](../../../scripts/study_timer.py) | Facilitator (owner) | Standard-library timer and JSON session recorder (enforces `P1`–`P5` labels, `--consent`, and PII checks) and table summarizer |
 | [`tests/test_study_timer.py`](../../../tests/test_study_timer.py) | Contributors / CI | Unit tests for label validation, consent checks, PII filtering, `M15`–`M17` derivation, and summary output |
+| [`tests/test_adopt1_kit_parity.py`](../../../tests/test_adopt1_kit_parity.py) | Contributors / CI | Automated check preventing version, install-method, and participant/facilitator sheet drift across the kit, `scripts/study_timer.py`, and installers |
 
-For USB-kit study sessions, prepare the `v0.4.10` handout folder on the dedicated study master beforehand with `oxideswarm usb create` ([packaging/usb/README.md](../../../packaging/usb/README.md)) so participants receive the pinned `v0.4.10` installer and an encrypted `invite.oxs` file without ever touching a personal cluster secret.
+For USB-kit study sessions, prepare the `v0.5.1` handout folder on the dedicated study master beforehand with `oxideswarm usb create` ([packaging/usb/README.md](../../../packaging/usb/README.md)) so participants receive the pinned `v0.5.1` installer and an encrypted `invite.oxs` file without ever touching a personal cluster secret. Always record the exact release version printed by the installed binary (`oxideswarm --version`) in each session record, and never retroactively rewrite release versions inside past study records or historic documents.
 
 ## How results become the round-one record
 
@@ -44,6 +45,7 @@ python3 scripts/study_timer.py summarize <STUDY_DIR>/p*.json --format markdown
 
 ```bash
 python3 tests/test_study_timer.py
+python3 tests/test_adopt1_kit_parity.py
 python3 tests/test_m1_challenger_hygiene.py
 ```
 

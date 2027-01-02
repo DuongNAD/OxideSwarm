@@ -306,6 +306,620 @@ impl Drop for ActiveTaskGuard {
     }
 }
 
+/// Helper guard tracking active task execution time against daily contributor budgets.
+struct ActiveBudgetGuard {
+    run_id: u64,
+    exec_started: std::time::Instant,
+    evaluator: Arc<std::sync::Mutex<crate::limits::LimitsEvaluator>>,
+    clock: Arc<dyn crate::limits::LocalClock>,
+    notify: Arc<tokio::sync::Notify>,
+    probe_notify: Arc<tokio::sync::Notify>,
+    finished: bool,
+}
+
+impl ActiveBudgetGuard {
+    fn new(
+        run_id: u64,
+        exec_started: std::time::Instant,
+        evaluator: Arc<std::sync::Mutex<crate::limits::LimitsEvaluator>>,
+        clock: Arc<dyn crate::limits::LocalClock>,
+        notify: Arc<tokio::sync::Notify>,
+        probe_notify: Arc<tokio::sync::Notify>,
+        last_task_start: &std::sync::Mutex<Option<std::time::Instant>>,
+    ) -> Self {
+        let started_local = clock.local_now();
+        if let Ok(mut slot) = last_task_start.lock() {
+            *slot = Some(exec_started);
+        }
+        if let Ok(mut eval) = evaluator.lock() {
+            eval.begin_active_task(run_id, started_local, exec_started);
+        }
+        probe_notify.notify_one();
+        Self {
+            run_id,
+            exec_started,
+            evaluator,
+            clock,
+            notify,
+            probe_notify,
+            finished: false,
+        }
+    }
+
+    fn finish(mut self, elapsed: Duration) {
+        self.finished = true;
+        let ended_local = self.clock.local_now();
+        if let Ok(mut eval) = self.evaluator.lock() {
+            eval.finish_active_task(self.run_id, ended_local, elapsed);
+        }
+        self.notify.notify_one();
+        self.probe_notify.notify_one();
+    }
+}
+
+impl Drop for ActiveBudgetGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            let ended_local = self.clock.local_now();
+            if let Ok(mut eval) = self.evaluator.lock() {
+                eval.finish_active_task(self.run_id, ended_local, self.exec_started.elapsed());
+            }
+            self.notify.notify_one();
+            self.probe_notify.notify_one();
+        }
+    }
+}
+
+fn current_tx(
+    session_data_tx: &std::sync::RwLock<Option<mpsc::Sender<WorkerMessage>>>,
+    fallback_tx: &mpsc::Sender<WorkerMessage>,
+) -> Option<mpsc::Sender<WorkerMessage>> {
+    if let Some(tx) = session_data_tx
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        if !tx.is_closed() {
+            return Some(tx);
+        }
+    }
+    (!fallback_tx.is_closed()).then(|| fallback_tx.clone())
+}
+
+async fn forward_checkpoint_msg(
+    task_id: TaskId,
+    session_data_tx: &std::sync::RwLock<Option<mpsc::Sender<WorkerMessage>>>,
+    outbound_tx: &mpsc::Sender<WorkerMessage>,
+    resume_window_active: &AtomicBool,
+    pending_resume_outbox: &std::sync::Mutex<PendingResumeOutbox>,
+    cp_msg: WorkerMessage,
+    is_final: bool,
+) {
+    let mut sent = false;
+    if let Some(tx) = current_tx(session_data_tx, outbound_tx) {
+        match tx.try_send(cp_msg.clone()) {
+            Ok(()) => sent = true,
+            Err(mpsc::error::TrySendError::Full(msg))
+                if is_final && !resume_window_active.load(Ordering::Acquire) =>
+            {
+                if tokio::time::timeout(Duration::from_millis(200), tx.send(msg))
+                    .await
+                    .is_ok_and(|r| r.is_ok())
+                {
+                    sent = true;
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    if !sent && resume_window_active.load(Ordering::Acquire) {
+        let mut outbox = pending_resume_outbox
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !outbox.cancelled.contains(&task_id) {
+            outbox.checkpoints.insert(task_id, cp_msg);
+        }
+    }
+}
+
+async fn drain_live_output_queue(
+    live_out_rx: &mut mpsc::Receiver<WorkerMessage>,
+    session_live_tx: &std::sync::RwLock<Option<mpsc::Sender<WorkerMessage>>>,
+) {
+    // Drain only immediately-queued chunks within <= 50 ms so excess live output
+    // never delays `WorkerMessage::TaskResult` (design 0109 D2).
+    let drain_deadline = tokio::time::Instant::now() + Duration::from_millis(50);
+    while let Ok(live_msg) = live_out_rx.try_recv() {
+        let tx_opt = session_live_tx
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(tx) = tx_opt else {
+            break;
+        };
+        match tx.try_send(live_msg) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(msg)) => {
+                if tokio::time::timeout_at(drain_deadline, tx.send(msg))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => break,
+        }
+    }
+}
+
+struct AssignedTaskRun {
+    worker_id: uuid::Uuid,
+    task: Task,
+    checkpoint: Option<CheckpointData>,
+    outbound_tx: mpsc::Sender<WorkerMessage>,
+    requires_gpu: bool,
+    negotiated: ProtocolCapabilities,
+    has_workspace_tree: bool,
+    attempt: u64,
+    child_pid_clone: Option<Arc<AtomicU32>>,
+    suppress: Arc<AtomicBool>,
+    tracker: Arc<HeartbeatTracker>,
+    keep_awake: Arc<crate::power::KeepAwakeController>,
+    table: ActiveTaskTable,
+    semaphore: Arc<tokio::sync::Semaphore>,
+    runner: Arc<TaskRunner>,
+    blob_client_slot: Arc<std::sync::RwLock<Option<Arc<crate::blob_client::BlobClient>>>>,
+    session_data_tx: Arc<std::sync::RwLock<Option<mpsc::Sender<WorkerMessage>>>>,
+    session_live_tx: Arc<std::sync::RwLock<Option<mpsc::Sender<WorkerMessage>>>>,
+    negotiated_version: u32,
+    current_session_hold_secs: Arc<std::sync::atomic::AtomicU64>,
+    resume_window_active: Arc<AtomicBool>,
+    pending_resume_outbox: Arc<std::sync::Mutex<PendingResumeOutbox>>,
+    grace_enabled: bool,
+    limits_evaluator: Arc<std::sync::Mutex<crate::limits::LimitsEvaluator>>,
+    limits_clock: Arc<dyn crate::limits::LocalClock>,
+    limits_reeval_notify: Arc<tokio::sync::Notify>,
+    probe_refresh_notify: Arc<tokio::sync::Notify>,
+    last_task_start: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+    control: Arc<crate::control::ControlHandle>,
+}
+
+impl AssignedTaskRun {
+    async fn run(mut self, mut cancel_rx: oneshot::Receiver<String>) {
+        let task_id = self.task.id;
+        let worker_id = self.worker_id;
+        let Some(permit) = self.acquire_permit_or_cancel(&mut cancel_rx).await else {
+            return;
+        };
+
+        let mut _guard = ActiveTaskGuard {
+            task_id,
+            attempt: self.attempt,
+            heartbeat_tracker: Arc::clone(&self.tracker),
+            keep_awake: Arc::clone(&self.keep_awake),
+            active_task_table: Arc::clone(&self.table),
+            runner: Some(Arc::clone(&self.runner)),
+            _permit: permit,
+        };
+
+        self.tracker.increment_active_tasks();
+        let ka = Arc::clone(&self.keep_awake);
+        let active_counter = Arc::clone(&self.tracker.active_tasks);
+        // Probe power source & acquire keep-awake asynchronously on the blocking pool so task
+        // startup and `TaskProgress::Running` never wait on an OS power probe (`pmset`/WMI).
+        // `sync_active_tasks` re-reads the live atomic counter under lock, so a fast finish or
+        // cancel before the probe completes can never leak keep-awake while idle.
+        drop(tokio::task::spawn_blocking(move || {
+            ka.sync_active_tasks(&active_counter, true);
+        }));
+        self.control.record_task_started();
+
+        let progress = WorkerMessage::TaskProgress {
+            worker_id,
+            task_id,
+            status: TaskStatus::Running,
+        };
+        if let Some(tx) = current_tx(&self.session_data_tx, &self.outbound_tx) {
+            if tx.send(progress).await.is_err()
+                && !self.resume_window_active.load(Ordering::Acquire)
+            {
+                return;
+            }
+        } else if !self.resume_window_active.load(Ordering::Acquire) {
+            return;
+        }
+
+        // Every blob the inputs (and workspace tree, if any) need is in the cache (and pinned)
+        // before the run starts.
+        let mut cancel_slot = Some(cancel_rx);
+        let _inputs = match self.fetch_inputs(&mut cancel_slot).await {
+            Ok(pin) => pin,
+            Err(()) => return,
+        };
+
+        let (mut result, mut cancelled_reason) = self.execute_task(&mut cancel_slot).await;
+
+        // Output files reach the Master's blob store before the result that names them.
+        let used_blobs = _inputs.is_some() || !result.outputs.is_empty();
+        let output_pin = self
+            .runner
+            .blob_cache_if_open()
+            .and_then(|cache| cache.take_task_outputs(self.task.id))
+            .map(Arc::new);
+        // Ownership of this attempt's output pin now lives in `output_pin`; prevent `_guard`
+        // from releasing a subsequent retry attempt's `task_outputs` entry on drop.
+        _guard.runner = None;
+        let resume_enabled = self.grace_enabled
+            && (self.current_session_hold_secs.load(Ordering::Acquire) > 0
+                || self.resume_window_active.load(Ordering::Acquire));
+        // `Some` exactly when `resume_enabled`: only the resume outbox uses the token.
+        let mut buffered_token =
+            resume_ack_token(resume_enabled, &result, master_features::result_ack_token);
+
+        if self
+            .buffer_and_upload_outputs(
+                &mut result,
+                &mut cancelled_reason,
+                &mut buffered_token,
+                &output_pin,
+                used_blobs,
+                resume_enabled,
+                &mut cancel_slot,
+            )
+            .await
+        {
+            drop(output_pin);
+            drop(_inputs);
+            drop(cancel_slot);
+            return;
+        }
+
+        if let Some(token) = buffered_token {
+            if cancelled_reason.is_some() || self.suppress.load(Ordering::Acquire) {
+                self.pending_resume_outbox
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .ack_result(self.task.id, Some(token));
+            }
+        }
+
+        drop(output_pin);
+        drop(_inputs);
+        if used_blobs {
+            if let Some(cache) = self.runner.blob_cache_if_open() {
+                let _ = tokio::task::spawn_blocking(move || cache.evict_to_fit()).await;
+            }
+        }
+
+        self.finalize_and_send_result(result, cancelled_reason)
+            .await;
+        drop(cancel_slot);
+    }
+
+    async fn acquire_permit_or_cancel(
+        &self,
+        cancel_rx: &mut oneshot::Receiver<String>,
+    ) -> Option<OwnedSemaphorePermit> {
+        let task_id = self.task.id;
+        let worker_id = self.worker_id;
+        tokio::select! {
+            res = self.semaphore.clone().acquire_owned() => {
+                // Worker shutting down
+                res.ok()
+            }
+            cancel_msg = cancel_rx => {
+                let reason = cancel_msg.unwrap_or_else(|_| "Cancelled while queued".into());
+                let res = TaskResult::failure(
+                    worker_id,
+                    task_id,
+                    EXIT_CODE_CANCELLED,
+                    "",
+                    "",
+                    0,
+                    Some(format!("Cancelled: {reason}")),
+                );
+                remove_active(&self.table, task_id, self.attempt).await;
+                if !self.suppress.load(Ordering::Acquire) {
+                    if let Some(tx) = current_tx(&self.session_data_tx, &self.outbound_tx) {
+                        let _ = tx.send(WorkerMessage::from(res)).await;
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    async fn fetch_inputs(
+        &self,
+        cancel_slot: &mut Option<oneshot::Receiver<String>>,
+    ) -> Result<Option<crate::blob_cache::CachePin>, ()> {
+        if self.task.inputs.is_empty() && !self.has_workspace_tree {
+            return Ok(None);
+        }
+        let task_id = self.task.id;
+        let worker_id = self.worker_id;
+        let current_blob_client = self
+            .blob_client_slot
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let fetch = async {
+            // Checked again: the task may have waited for a slot since it was assigned.
+            // A base that broke meanwhile is a refusal, not a failed input fetch.
+            if let Err(e) = recheck_base_once_more(&self.runner.config().sandbox_config).await {
+                return Err(Err(crate::runner::base_refusal(worker_id, task_id, &e)));
+            }
+            let cache = self.runner.ensure_blob_cache().await.map_err(Ok)?;
+            fetch_task_inputs(&self.task, current_blob_client.as_deref(), &cache)
+                .await
+                .map_err(Ok)
+        };
+        let failure = tokio::select! {
+            fetched = fetch => match fetched {
+                Ok(pin) => Ok(pin),
+                Err(Err(refusal)) => Err(refusal),
+                Err(Ok(e)) => Err(TaskResult::failure(
+                    worker_id,
+                    task_id,
+                    EXIT_CODE_GENERAL_ERROR,
+                    "",
+                    format!("Fetching input files failed: {e}"),
+                    0,
+                    Some(format!("Input files: {e}")),
+                )),
+            },
+            reason = cancellation(cancel_slot) => Err(TaskResult::failure(
+                worker_id,
+                task_id,
+                EXIT_CODE_CANCELLED,
+                "",
+                "",
+                0,
+                Some(format!("Cancelled: {reason}")),
+            )),
+        };
+        match failure {
+            Ok(pin) => Ok(Some(pin)),
+            Err(result) => {
+                if !self.suppress.load(Ordering::Acquire) {
+                    if let Some(tx) = current_tx(&self.session_data_tx, &self.outbound_tx) {
+                        let _ = tx.send(WorkerMessage::from(result)).await;
+                    }
+                }
+                Err(())
+            }
+        }
+    }
+
+    async fn execute_task(
+        &mut self,
+        cancel_slot: &mut Option<oneshot::Receiver<String>>,
+    ) -> (TaskResult, Option<String>) {
+        let task_id = self.task.id;
+        let effective_checkpoint = self
+            .checkpoint
+            .take()
+            .or_else(|| self.task.latest_checkpoint.clone());
+        let (cp_tx, mut cp_rx) = mpsc::channel::<WorkerMessage>(16);
+        let checkpoint_tx = self
+            .negotiated
+            .contains(ProtocolCapabilities::CHECKPOINT_DELTA)
+            .then_some(cp_tx);
+        let live_output_enabled = self.task.has_live_output()
+            && self.negotiated.contains(ProtocolCapabilities::LIVE_OUTPUT)
+            && self.negotiated_version >= rusty_grid_core::protocol::PROTOCOL_VERSION_CURRENT;
+        let (live_out_tx, mut live_out_rx) =
+            mpsc::channel::<WorkerMessage>(crate::runner::LIVE_QUEUE_CAPACITY);
+        let live_output_tx = live_output_enabled.then_some(live_out_tx);
+        let forward_live_chunk = |live_msg: WorkerMessage| {
+            let tx_opt = self
+                .session_live_tx
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(tx) = tx_opt {
+                let _ = tx.try_send(live_msg);
+            }
+        };
+        let (exec_cancel_tx, exec_cancel_rx) = oneshot::channel::<String>();
+        let mut exec_cancel_tx = Some(exec_cancel_tx);
+        let mut cancelled_reason: Option<String> = None;
+        let exec_started = std::time::Instant::now();
+        let budget_guard = ActiveBudgetGuard::new(
+            self.attempt,
+            exec_started,
+            Arc::clone(&self.limits_evaluator),
+            Arc::clone(&self.limits_clock),
+            Arc::clone(&self.limits_reeval_notify),
+            Arc::clone(&self.probe_refresh_notify),
+            &self.last_task_start,
+        );
+        let result = {
+            let exec_fut = self.runner.execute_task_with_streams(
+                &self.task,
+                effective_checkpoint.as_ref(),
+                checkpoint_tx,
+                live_output_tx,
+                self.child_pid_clone.take(),
+                Some(exec_cancel_rx),
+            );
+            tokio::pin!(exec_fut);
+            loop {
+                tokio::select! {
+                    res = &mut exec_fut => break res,
+                    Some(cp_msg) = cp_rx.recv() => {
+                        forward_checkpoint_msg(
+                            task_id,
+                            &self.session_data_tx,
+                            &self.outbound_tx,
+                            &self.resume_window_active,
+                            &self.pending_resume_outbox,
+                            cp_msg,
+                            false,
+                        )
+                        .await;
+                    }
+                    Some(live_msg) = live_out_rx.recv(), if live_output_enabled => {
+                        forward_live_chunk(live_msg);
+                    }
+                    reason = cancellation(cancel_slot) => {
+                        if let Some(tx) = exec_cancel_tx.take() {
+                            let _ = tx.send(reason.clone());
+                        }
+                        // Remember the cancellation even when `tx.send` succeeded: if the
+                        // child process already exited and `execute_process_supervised` is
+                        // draining pipes or collecting outputs, `exec_cancel_rx` is not
+                        // polled again and `exec_fut` returns the process's exit code.
+                        cancelled_reason = Some(reason);
+                    }
+                }
+            }
+        };
+        let budget_elapsed =
+            Duration::from_millis(result.execution_time_ms).max(exec_started.elapsed());
+        budget_guard.finish(budget_elapsed);
+        if live_output_enabled {
+            drain_live_output_queue(&mut live_out_rx, &self.session_live_tx).await;
+        }
+        while let Ok(cp_msg) = cp_rx.try_recv() {
+            forward_checkpoint_msg(
+                task_id,
+                &self.session_data_tx,
+                &self.outbound_tx,
+                &self.resume_window_active,
+                &self.pending_resume_outbox,
+                cp_msg,
+                true,
+            )
+            .await;
+        }
+        (result, cancelled_reason)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn buffer_and_upload_outputs(
+        &self,
+        result: &mut TaskResult,
+        cancelled_reason: &mut Option<String>,
+        buffered_token: &mut Option<u64>,
+        output_pin: &Option<Arc<crate::blob_cache::CachePin>>,
+        used_blobs: bool,
+        resume_enabled: bool,
+        cancel_slot: &mut Option<oneshot::Receiver<String>>,
+    ) -> bool {
+        if cancelled_reason.is_some() || self.suppress.load(Ordering::Acquire) {
+            return false;
+        }
+        let (live_tx, evicted_used_blobs) = {
+            let mut outbox = self
+                .pending_resume_outbox
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let tx = current_tx(&self.session_data_tx, &self.outbound_tx);
+            let evicted = match *buffered_token {
+                Some(ack_token) => outbox.push_result(BufferedTaskResult::new(
+                    self.task.clone(),
+                    result.clone(),
+                    ack_token,
+                    output_pin.clone(),
+                    used_blobs,
+                )),
+                None => false,
+            };
+            (tx, evicted)
+        };
+        if evicted_used_blobs {
+            if let Some(cache) = self.runner.blob_cache_if_open() {
+                let _ = tokio::task::spawn_blocking(move || cache.evict_to_fit()).await;
+            }
+        }
+        if live_tx.is_none() && resume_enabled {
+            return true;
+        }
+
+        let current_blob_client = self
+            .blob_client_slot
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let had_outputs = !result.outputs.is_empty();
+        if had_outputs {
+            match self.runner.ensure_blob_cache().await {
+                Ok(cache) => {
+                    tokio::select! {
+                        () = upload_task_outputs(&self.task, result, current_blob_client.as_deref(), &cache) => {}
+                        reason = cancellation(cancel_slot) => {
+                            *cancelled_reason = Some(reason);
+                        }
+                    }
+                }
+                Err(e) => {
+                    result.outputs.clear();
+                    result.error = Some(e);
+                }
+            }
+            // A session that ended while the upload ran made it fail only because the
+            // connection went away: the buffered result still holds the outputs, and the
+            // resume uploads them. Overwriting it with this failure would hand the client
+            // a failed task for a task that ran fine (TEST-23).
+            let session_ended = current_blob_client
+                .as_ref()
+                .is_some_and(|client| client.is_closed());
+            if cancelled_reason.is_none() && !session_ended {
+                if let Some(prev_token) = *buffered_token {
+                    *buffered_token = Some(
+                        self.pending_resume_outbox
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .update_result(self.task.id, prev_token, result.clone()),
+                    );
+                }
+            }
+        }
+
+        let blob_client_closed = had_outputs
+            && current_blob_client
+                .as_ref()
+                .is_some_and(|client| client.is_closed());
+        cancelled_reason.is_none()
+            && !self.suppress.load(Ordering::Acquire)
+            && resume_enabled
+            && (blob_client_closed
+                || current_tx(&self.session_data_tx, &self.outbound_tx).is_none())
+    }
+
+    async fn finalize_and_send_result(
+        &self,
+        mut result: TaskResult,
+        cancelled_reason: Option<String>,
+    ) {
+        let completed_cleanly =
+            cancelled_reason.is_none() && !self.suppress.load(Ordering::Acquire);
+        if let Some(reason) = cancelled_reason {
+            if result.exit_code != EXIT_CODE_CANCELLED {
+                result.exit_code = EXIT_CODE_CANCELLED;
+                result.error = Some(format!("Cancelled: {reason}"));
+            }
+            result.outputs.clear();
+            result.artifacts.clear();
+            result.asset_bytes = None;
+        }
+
+        if !self.suppress.load(Ordering::Acquire) {
+            if let Some(tx) = current_tx(&self.session_data_tx, &self.outbound_tx) {
+                let rej_snap = self.control.pause_rejection_snapshot();
+                if tx.send(WorkerMessage::from(result)).await.is_ok() && completed_cleanly {
+                    self.control
+                        .clear_session_pause_rejection_on_completed_result(
+                            rej_snap,
+                            self.requires_gpu,
+                        );
+                }
+            }
+        }
+    }
+}
+
 impl WorkerClient {
     /// Task IDs that are currently executing or have completed results waiting in the
     /// session-resume outbox.
@@ -366,13 +980,11 @@ impl WorkerClient {
             .await;
     }
 
-    /// Dispatches an assigned task asynchronously with checkpoint delta resumption.
-    pub async fn handle_assign_task_with_checkpoint(
+    async fn check_task_admission_and_pause(
         &self,
-        task: Task,
-        checkpoint: Option<CheckpointData>,
-        outbound_tx: mpsc::Sender<WorkerMessage>,
-    ) {
+        task: &Task,
+        outbound_tx: &mpsc::Sender<WorkerMessage>,
+    ) -> Option<bool> {
         let task_id = task.id;
         let worker_id = self.worker_id;
 
@@ -404,7 +1016,7 @@ impl WorkerClient {
                 Some("Cancelled before it was assigned".to_string()),
             );
             let _ = outbound_tx.send(WorkerMessage::from(result)).await;
-            return;
+            return None;
         }
 
         // Local pause / held / --no-gpu-tasks admission check (`design 0113` D2).
@@ -425,7 +1037,7 @@ impl WorkerClient {
                 );
                 let _ = outbound_tx.send(WorkerMessage::from(result)).await;
                 self.control.mark_session_pause_rejection();
-                return;
+                return None;
             }
             crate::control::AssignmentDecision::RejectNoGpuTasks => {
                 let msg = crate::control::NO_GPU_TASKS_REJECTION_MESSAGE.to_string();
@@ -441,7 +1053,7 @@ impl WorkerClient {
                 );
                 let _ = outbound_tx.send(WorkerMessage::from(result)).await;
                 self.control.mark_session_gpu_pause_rejection();
-                return;
+                return None;
             }
         }
 
@@ -460,7 +1072,7 @@ impl WorkerClient {
                 Some(reason.clone()),
             );
             let _ = outbound_tx.send(WorkerMessage::from(result)).await;
-            return;
+            return None;
         }
 
         // Verify task requirements against worker capabilities
@@ -476,8 +1088,19 @@ impl WorkerClient {
                 Some("Worker capabilities insufficient for task requirements".to_string()),
             );
             let _ = outbound_tx.send(WorkerMessage::from(result)).await;
-            return;
+            return None;
         }
+
+        Some(requires_gpu)
+    }
+
+    async fn check_task_capabilities_and_battery(
+        &self,
+        task: &Task,
+        outbound_tx: &mpsc::Sender<WorkerMessage>,
+    ) -> Option<(ProtocolCapabilities, bool)> {
+        let task_id = task.id;
+        let worker_id = self.worker_id;
 
         let negotiated = self.negotiated_features();
         if task.workspace.is_some()
@@ -497,7 +1120,7 @@ impl WorkerClient {
                 Some("WORKSPACES capability not enabled or negotiated".to_string()),
             );
             let _ = outbound_tx.send(WorkerMessage::from(result)).await;
-            return;
+            return None;
         }
 
         let has_workspace_tree = task
@@ -524,7 +1147,7 @@ impl WorkerClient {
                 ),
             );
             let _ = outbound_tx.send(WorkerMessage::from(result)).await;
-            return;
+            return None;
         }
 
         if (!task.inputs.is_empty() || !task.output_globs.is_empty() || has_workspace_tree)
@@ -547,7 +1170,7 @@ impl WorkerClient {
                 ),
             );
             let _ = outbound_tx.send(WorkerMessage::from(result)).await;
-            return;
+            return None;
         }
 
         // Mobile constraints: reject task if battery < 15% and discharging. The reading is the
@@ -570,10 +1193,36 @@ impl WorkerClient {
                         Some("Battery critically low (<15% discharging)".to_string()),
                     );
                     let _ = outbound_tx.send(WorkerMessage::from(result)).await;
-                    return;
+                    return None;
                 }
             }
         }
+
+        Some((negotiated, has_workspace_tree))
+    }
+
+    /// Dispatches an assigned task asynchronously with checkpoint delta resumption.
+    pub async fn handle_assign_task_with_checkpoint(
+        &self,
+        task: Task,
+        checkpoint: Option<CheckpointData>,
+        outbound_tx: mpsc::Sender<WorkerMessage>,
+    ) {
+        let task_id = task.id;
+        let worker_id = self.worker_id;
+
+        let Some(requires_gpu) = self
+            .check_task_admission_and_pause(&task, &outbound_tx)
+            .await
+        else {
+            return;
+        };
+        let Some((negotiated, has_workspace_tree)) = self
+            .check_task_capabilities_and_battery(&task, &outbound_tx)
+            .await
+        else {
+            return;
+        };
 
         // The same task id can arrive while an earlier run of it is still alive (a duplicate
         // delivery). Replacing the table entry would drop the old run's cancel handle and make it
@@ -604,507 +1253,43 @@ impl WorkerClient {
         let child_pid = Arc::new(AtomicU32::new(0));
         let suppress_result = Arc::new(AtomicBool::new(false));
 
-        let tracker = Arc::clone(&self.heartbeat_tracker);
-        let keep_awake = Arc::clone(&self.keep_awake);
-        let table = Arc::clone(&self.active_task_table);
-        let semaphore = Arc::clone(&self.concurrency_semaphore);
-        let runner = Arc::clone(&self.runner);
-        let child_pid_clone = Arc::clone(&child_pid);
-        let suppress = Arc::clone(&suppress_result);
-        let blob_client_slot = Arc::clone(&self.blob_client);
-        let session_data_tx = Arc::clone(&self.session_data_tx);
-        let session_live_tx = Arc::clone(&self.session_live_tx);
-        let negotiated_version = self.negotiated_protocol_version.load(Ordering::Acquire);
-        let current_session_hold_secs = Arc::clone(&self.current_session_hold_secs);
-        let resume_window_active = Arc::clone(&self.resume_window_active);
-        let pending_resume_outbox = Arc::clone(&self.pending_resume_outbox);
-        let grace_enabled = self.config.session_resume_grace_cap != Some(Duration::ZERO);
-        let limits_evaluator = Arc::clone(&self.limits_evaluator);
-        let limits_clock = Arc::clone(&self.local_clock);
-        let limits_reeval_notify = Arc::clone(&self.limits_reeval_notify);
-        let probe_refresh_notify = Arc::clone(&self.probe_refresh_notify);
-        let last_task_start = Arc::clone(&self.last_task_start);
-        let control = Arc::clone(&self.control);
+        let run = AssignedTaskRun {
+            worker_id,
+            task,
+            checkpoint,
+            outbound_tx,
+            requires_gpu,
+            negotiated,
+            has_workspace_tree,
+            attempt,
+            child_pid_clone: Some(Arc::clone(&child_pid)),
+            suppress: Arc::clone(&suppress_result),
+            tracker: Arc::clone(&self.heartbeat_tracker),
+            keep_awake: Arc::clone(&self.keep_awake),
+            table: Arc::clone(&self.active_task_table),
+            semaphore: Arc::clone(&self.concurrency_semaphore),
+            runner: Arc::clone(&self.runner),
+            blob_client_slot: Arc::clone(&self.blob_client),
+            session_data_tx: Arc::clone(&self.session_data_tx),
+            session_live_tx: Arc::clone(&self.session_live_tx),
+            negotiated_version: self.negotiated_protocol_version.load(Ordering::Acquire),
+            current_session_hold_secs: Arc::clone(&self.current_session_hold_secs),
+            resume_window_active: Arc::clone(&self.resume_window_active),
+            pending_resume_outbox: Arc::clone(&self.pending_resume_outbox),
+            grace_enabled: self.config.session_resume_grace_cap != Some(Duration::ZERO),
+            limits_evaluator: Arc::clone(&self.limits_evaluator),
+            limits_clock: Arc::clone(&self.local_clock),
+            limits_reeval_notify: Arc::clone(&self.limits_reeval_notify),
+            probe_refresh_notify: Arc::clone(&self.probe_refresh_notify),
+            last_task_start: Arc::clone(&self.last_task_start),
+            control: Arc::clone(&self.control),
+        };
 
         // The table lock is held from before the spawn until the handle is inserted, so the run's
         // own cleanup (which needs the lock) can never overtake the insertion and leave a stale
         // entry behind.
         let mut lock = self.active_task_table.write().await;
-        let runner_handle = tokio::spawn(async move {
-            let current_tx =
-                |session_data_tx: &std::sync::RwLock<Option<mpsc::Sender<WorkerMessage>>>,
-                 fallback_tx: &mpsc::Sender<WorkerMessage>|
-                 -> Option<mpsc::Sender<WorkerMessage>> {
-                    if let Some(tx) = session_data_tx
-                        .read()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone()
-                    {
-                        if !tx.is_closed() {
-                            return Some(tx);
-                        }
-                    }
-                    (!fallback_tx.is_closed()).then(|| fallback_tx.clone())
-                };
-
-            let mut cancel_rx = cancel_rx;
-            let permit = tokio::select! {
-                res = semaphore.acquire_owned() => match res {
-                    Ok(p) => p,
-                    Err(_) => return, // Worker shutting down
-                },
-                cancel_msg = &mut cancel_rx => {
-                    let reason = cancel_msg.unwrap_or_else(|_| "Cancelled while queued".into());
-                    let res = TaskResult::failure(
-                        worker_id,
-                        task_id,
-                        EXIT_CODE_CANCELLED,
-                        "",
-                        "",
-                        0,
-                        Some(format!("Cancelled: {reason}")),
-                    );
-                    remove_active(&table, task_id, attempt).await;
-                    if !suppress.load(Ordering::Acquire) {
-                        if let Some(tx) = current_tx(&session_data_tx, &outbound_tx) {
-                            let _ = tx.send(WorkerMessage::from(res)).await;
-                        }
-                    }
-                    return;
-                }
-            };
-
-            let mut _guard = ActiveTaskGuard {
-                task_id,
-                attempt,
-                heartbeat_tracker: Arc::clone(&tracker),
-                keep_awake: Arc::clone(&keep_awake),
-                active_task_table: Arc::clone(&table),
-                runner: Some(Arc::clone(&runner)),
-                _permit: permit,
-            };
-
-            tracker.increment_active_tasks();
-            let ka = Arc::clone(&keep_awake);
-            let active_counter = Arc::clone(&tracker.active_tasks);
-            // Probe power source & acquire keep-awake asynchronously on the blocking pool so task
-            // startup and `TaskProgress::Running` never wait on an OS power probe (`pmset`/WMI).
-            // `sync_active_tasks` re-reads the live atomic counter under lock, so a fast finish or
-            // cancel before the probe completes can never leak keep-awake while idle.
-            drop(tokio::task::spawn_blocking(move || {
-                ka.sync_active_tasks(&active_counter, true);
-            }));
-            control.record_task_started();
-
-            let progress = WorkerMessage::TaskProgress {
-                worker_id,
-                task_id,
-                status: TaskStatus::Running,
-            };
-            if let Some(tx) = current_tx(&session_data_tx, &outbound_tx) {
-                if tx.send(progress).await.is_err() && !resume_window_active.load(Ordering::Acquire)
-                {
-                    return;
-                }
-            } else if !resume_window_active.load(Ordering::Acquire) {
-                return;
-            }
-
-            // Every blob the inputs (and workspace tree, if any) need is in the cache (and pinned)
-            // before the run starts.
-            let mut cancel_slot = Some(cancel_rx);
-            let _inputs = if task.inputs.is_empty() && !has_workspace_tree {
-                None
-            } else {
-                let current_blob_client = blob_client_slot
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-                let fetch = async {
-                    // Checked again: the task may have waited for a slot since it was assigned.
-                    // A base that broke meanwhile is a refusal, not a failed input fetch.
-                    if let Err(e) = recheck_base_once_more(&runner.config().sandbox_config).await {
-                        return Err(Err(crate::runner::base_refusal(worker_id, task_id, &e)));
-                    }
-                    let cache = runner.ensure_blob_cache().await.map_err(Ok)?;
-                    fetch_task_inputs(&task, current_blob_client.as_deref(), &cache)
-                        .await
-                        .map_err(Ok)
-                };
-                let failure = tokio::select! {
-                    fetched = fetch => match fetched {
-                        Ok(pin) => Ok(pin),
-                        Err(Err(refusal)) => Err(refusal),
-                        Err(Ok(e)) => Err(TaskResult::failure(
-                            worker_id,
-                            task_id,
-                            EXIT_CODE_GENERAL_ERROR,
-                            "",
-                            format!("Fetching input files failed: {e}"),
-                            0,
-                            Some(format!("Input files: {e}")),
-                        )),
-                    },
-                    reason = cancellation(&mut cancel_slot) => Err(TaskResult::failure(
-                        worker_id,
-                        task_id,
-                        EXIT_CODE_CANCELLED,
-                        "",
-                        "",
-                        0,
-                        Some(format!("Cancelled: {reason}")),
-                    )),
-                };
-                match failure {
-                    Ok(pin) => Some(pin),
-                    Err(result) => {
-                        if !suppress.load(Ordering::Acquire) {
-                            if let Some(tx) = current_tx(&session_data_tx, &outbound_tx) {
-                                let _ = tx.send(WorkerMessage::from(result)).await;
-                            }
-                        }
-                        return;
-                    }
-                }
-            };
-
-            let effective_checkpoint = checkpoint.or_else(|| task.latest_checkpoint.clone());
-            let (cp_tx, mut cp_rx) = mpsc::channel::<WorkerMessage>(16);
-            let checkpoint_tx = negotiated
-                .contains(ProtocolCapabilities::CHECKPOINT_DELTA)
-                .then_some(cp_tx);
-            let live_output_enabled = task.has_live_output()
-                && negotiated.contains(ProtocolCapabilities::LIVE_OUTPUT)
-                && negotiated_version >= rusty_grid_core::protocol::PROTOCOL_VERSION_CURRENT;
-            let (live_out_tx, mut live_out_rx) =
-                mpsc::channel::<WorkerMessage>(crate::runner::LIVE_QUEUE_CAPACITY);
-            let live_output_tx = live_output_enabled.then_some(live_out_tx);
-            let forward_live_chunk = |live_msg: WorkerMessage| {
-                let tx_opt = session_live_tx
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-                if let Some(tx) = tx_opt {
-                    let _ = tx.try_send(live_msg);
-                }
-            };
-            let forward_checkpoint = |cp_msg: WorkerMessage, is_final: bool| {
-                let session_data_tx = &session_data_tx;
-                let outbound_tx = &outbound_tx;
-                let resume_window_active = &resume_window_active;
-                let pending_resume_outbox = &pending_resume_outbox;
-                async move {
-                    let mut sent = false;
-                    if let Some(tx) = current_tx(session_data_tx, outbound_tx) {
-                        match tx.try_send(cp_msg.clone()) {
-                            Ok(()) => sent = true,
-                            Err(mpsc::error::TrySendError::Full(msg))
-                                if is_final && !resume_window_active.load(Ordering::Acquire) =>
-                            {
-                                if tokio::time::timeout(Duration::from_millis(200), tx.send(msg))
-                                    .await
-                                    .is_ok_and(|r| r.is_ok())
-                                {
-                                    sent = true;
-                                }
-                            }
-                            Err(_) => {}
-                        }
-                    }
-                    if !sent && resume_window_active.load(Ordering::Acquire) {
-                        let mut outbox = pending_resume_outbox
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        if !outbox.cancelled.contains(&task_id) {
-                            outbox.checkpoints.insert(task_id, cp_msg);
-                        }
-                    }
-                }
-            };
-            let (exec_cancel_tx, exec_cancel_rx) = oneshot::channel::<String>();
-            let mut exec_cancel_tx = Some(exec_cancel_tx);
-            let mut cancelled_reason: Option<String> = None;
-            let exec_started = std::time::Instant::now();
-            struct ActiveBudgetGuard {
-                run_id: u64,
-                exec_started: std::time::Instant,
-                evaluator: Arc<std::sync::Mutex<crate::limits::LimitsEvaluator>>,
-                clock: Arc<dyn crate::limits::LocalClock>,
-                notify: Arc<tokio::sync::Notify>,
-                probe_notify: Arc<tokio::sync::Notify>,
-                finished: bool,
-            }
-            impl ActiveBudgetGuard {
-                fn new(
-                    run_id: u64,
-                    exec_started: std::time::Instant,
-                    evaluator: Arc<std::sync::Mutex<crate::limits::LimitsEvaluator>>,
-                    clock: Arc<dyn crate::limits::LocalClock>,
-                    notify: Arc<tokio::sync::Notify>,
-                    probe_notify: Arc<tokio::sync::Notify>,
-                    last_task_start: &std::sync::Mutex<Option<std::time::Instant>>,
-                ) -> Self {
-                    let started_local = clock.local_now();
-                    if let Ok(mut slot) = last_task_start.lock() {
-                        *slot = Some(exec_started);
-                    }
-                    if let Ok(mut eval) = evaluator.lock() {
-                        eval.begin_active_task(run_id, started_local, exec_started);
-                    }
-                    probe_notify.notify_one();
-                    Self {
-                        run_id,
-                        exec_started,
-                        evaluator,
-                        clock,
-                        notify,
-                        probe_notify,
-                        finished: false,
-                    }
-                }
-
-                fn finish(mut self, elapsed: Duration) {
-                    self.finished = true;
-                    let ended_local = self.clock.local_now();
-                    if let Ok(mut eval) = self.evaluator.lock() {
-                        eval.finish_active_task(self.run_id, ended_local, elapsed);
-                    }
-                    self.notify.notify_one();
-                    self.probe_notify.notify_one();
-                }
-            }
-            impl Drop for ActiveBudgetGuard {
-                fn drop(&mut self) {
-                    if !self.finished {
-                        let ended_local = self.clock.local_now();
-                        if let Ok(mut eval) = self.evaluator.lock() {
-                            eval.finish_active_task(
-                                self.run_id,
-                                ended_local,
-                                self.exec_started.elapsed(),
-                            );
-                        }
-                        self.notify.notify_one();
-                        self.probe_notify.notify_one();
-                    }
-                }
-            }
-            let budget_guard = ActiveBudgetGuard::new(
-                attempt,
-                exec_started,
-                Arc::clone(&limits_evaluator),
-                Arc::clone(&limits_clock),
-                Arc::clone(&limits_reeval_notify),
-                Arc::clone(&probe_refresh_notify),
-                &last_task_start,
-            );
-            let mut result = {
-                let exec_fut = runner.execute_task_with_streams(
-                    &task,
-                    effective_checkpoint.as_ref(),
-                    checkpoint_tx,
-                    live_output_tx,
-                    Some(child_pid_clone),
-                    Some(exec_cancel_rx),
-                );
-                tokio::pin!(exec_fut);
-                loop {
-                    tokio::select! {
-                        res = &mut exec_fut => break res,
-                        Some(cp_msg) = cp_rx.recv() => {
-                            forward_checkpoint(cp_msg, false).await;
-                        }
-                        Some(live_msg) = live_out_rx.recv(), if live_output_enabled => {
-                            forward_live_chunk(live_msg);
-                        }
-                        reason = cancellation(&mut cancel_slot) => {
-                            if let Some(tx) = exec_cancel_tx.take() {
-                                let _ = tx.send(reason.clone());
-                            }
-                            // Remember the cancellation even when `tx.send` succeeded: if the
-                            // child process already exited and `execute_process_supervised` is
-                            // draining pipes or collecting outputs, `exec_cancel_rx` is not
-                            // polled again and `exec_fut` returns the process's exit code.
-                            cancelled_reason = Some(reason);
-                        }
-                    }
-                }
-            };
-            let budget_elapsed =
-                Duration::from_millis(result.execution_time_ms).max(exec_started.elapsed());
-            budget_guard.finish(budget_elapsed);
-            if live_output_enabled {
-                // Drain only immediately-queued chunks within <= 50 ms so excess live output
-                // never delays `WorkerMessage::TaskResult` (design 0109 D2).
-                let drain_deadline = tokio::time::Instant::now() + Duration::from_millis(50);
-                while let Ok(live_msg) = live_out_rx.try_recv() {
-                    let tx_opt = session_live_tx
-                        .read()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone();
-                    let Some(tx) = tx_opt else {
-                        break;
-                    };
-                    match tx.try_send(live_msg) {
-                        Ok(()) => {}
-                        Err(mpsc::error::TrySendError::Full(msg)) => {
-                            if tokio::time::timeout_at(drain_deadline, tx.send(msg))
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                        Err(mpsc::error::TrySendError::Closed(_)) => break,
-                    }
-                }
-            }
-            while let Ok(cp_msg) = cp_rx.try_recv() {
-                forward_checkpoint(cp_msg, true).await;
-            }
-
-            // Output files reach the Master's blob store before the result that names them.
-            let used_blobs = _inputs.is_some() || !result.outputs.is_empty();
-            let output_pin = runner
-                .blob_cache_if_open()
-                .and_then(|cache| cache.take_task_outputs(task.id))
-                .map(Arc::new);
-            // Ownership of this attempt's output pin now lives in `output_pin`; prevent `_guard`
-            // from releasing a subsequent retry attempt's `task_outputs` entry on drop.
-            _guard.runner = None;
-            let resume_enabled = grace_enabled
-                && (current_session_hold_secs.load(Ordering::Acquire) > 0
-                    || resume_window_active.load(Ordering::Acquire));
-            // `Some` exactly when `resume_enabled`: only the resume outbox uses the token.
-            let mut buffered_token =
-                resume_ack_token(resume_enabled, &result, master_features::result_ack_token);
-
-            if cancelled_reason.is_none() && !suppress.load(Ordering::Acquire) {
-                let (live_tx, evicted_used_blobs) = {
-                    let mut outbox = pending_resume_outbox
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    let tx = current_tx(&session_data_tx, &outbound_tx);
-                    let evicted = match buffered_token {
-                        Some(ack_token) => outbox.push_result(BufferedTaskResult::new(
-                            task.clone(),
-                            result.clone(),
-                            ack_token,
-                            output_pin.clone(),
-                            used_blobs,
-                        )),
-                        None => false,
-                    };
-                    (tx, evicted)
-                };
-                if evicted_used_blobs {
-                    if let Some(cache) = runner.blob_cache_if_open() {
-                        let _ = tokio::task::spawn_blocking(move || cache.evict_to_fit()).await;
-                    }
-                }
-                if live_tx.is_none() && resume_enabled {
-                    drop(output_pin);
-                    drop(_inputs);
-                    drop(cancel_slot);
-                    return;
-                }
-
-                let current_blob_client = blob_client_slot
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-                let had_outputs = !result.outputs.is_empty();
-                if had_outputs {
-                    match runner.ensure_blob_cache().await {
-                        Ok(cache) => {
-                            tokio::select! {
-                                () = upload_task_outputs(&task, &mut result, current_blob_client.as_deref(), &cache) => {}
-                                reason = cancellation(&mut cancel_slot) => {
-                                    cancelled_reason = Some(reason);
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            result.outputs.clear();
-                            result.error = Some(e);
-                        }
-                    }
-                    // A session that ended while the upload ran made it fail only because the
-                    // connection went away: the buffered result still holds the outputs, and the
-                    // resume uploads them. Overwriting it with this failure would hand the client
-                    // a failed task for a task that ran fine (TEST-23).
-                    let session_ended = current_blob_client
-                        .as_ref()
-                        .is_some_and(|client| client.is_closed());
-                    if cancelled_reason.is_none() && !session_ended {
-                        if let Some(prev_token) = buffered_token {
-                            buffered_token = Some(
-                                pending_resume_outbox
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .update_result(task.id, prev_token, result.clone()),
-                            );
-                        }
-                    }
-                }
-
-                let blob_client_closed = had_outputs
-                    && current_blob_client
-                        .as_ref()
-                        .is_some_and(|client| client.is_closed());
-                if cancelled_reason.is_none()
-                    && !suppress.load(Ordering::Acquire)
-                    && resume_enabled
-                    && (blob_client_closed || current_tx(&session_data_tx, &outbound_tx).is_none())
-                {
-                    drop(output_pin);
-                    drop(_inputs);
-                    drop(cancel_slot);
-                    return;
-                }
-            }
-
-            if let Some(token) = buffered_token {
-                if cancelled_reason.is_some() || suppress.load(Ordering::Acquire) {
-                    pending_resume_outbox
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .ack_result(task.id, Some(token));
-                }
-            }
-
-            drop(output_pin);
-            drop(_inputs);
-            if used_blobs {
-                if let Some(cache) = runner.blob_cache_if_open() {
-                    let _ = tokio::task::spawn_blocking(move || cache.evict_to_fit()).await;
-                }
-            }
-
-            let completed_cleanly = cancelled_reason.is_none() && !suppress.load(Ordering::Acquire);
-            if let Some(reason) = cancelled_reason {
-                if result.exit_code != EXIT_CODE_CANCELLED {
-                    result.exit_code = EXIT_CODE_CANCELLED;
-                    result.error = Some(format!("Cancelled: {reason}"));
-                }
-                result.outputs.clear();
-                result.artifacts.clear();
-                result.asset_bytes = None;
-            }
-
-            if !suppress.load(Ordering::Acquire) {
-                if let Some(tx) = current_tx(&session_data_tx, &outbound_tx) {
-                    let rej_snap = control.pause_rejection_snapshot();
-                    if tx.send(WorkerMessage::from(result)).await.is_ok() && completed_cleanly {
-                        control.clear_session_pause_rejection_on_completed_result(
-                            rej_snap,
-                            requires_gpu,
-                        );
-                    }
-                }
-            }
-            drop(cancel_slot);
-        });
+        let runner_handle = tokio::spawn(run.run(cancel_rx));
 
         lock.insert(
             task_id,

@@ -33,7 +33,7 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            runtime.block_on(Box::pin(rusty_grid_cli::run_cli()))
+            runtime.block_on(Box::pin(rusty_grid_cli::run_cli_for("rusty-grid")))
         });
     match runner {
         Ok(handle) => handle.join().unwrap_or(ExitCode::FAILURE),

@@ -65,8 +65,9 @@ pub(crate) use tasks_and_blobs::DashboardTx;
 pub(crate) use tasks_and_blobs::{
     admit_blob_task, apply_mobile_telemetry, cancel_task_and_notify, failover_superseded_session,
     feature_announcement, handle_oversized_master_message, handle_session_task_message,
-    handle_workers_revoked_with_broadcast, prune_closed_waiters, resolve_terminal_waiters,
-    serve_worker_blob_request, try_serve_action_cache_hit, BlobService,
+    handle_worker_disconnect_with_cause, handle_workers_revoked_with_broadcast,
+    prune_closed_waiters, resolve_terminal_waiters, serve_worker_blob_request,
+    try_serve_action_cache_hit, BlobService,
 };
 pub use tasks_and_blobs::{
     handle_task_progress, handle_task_result, handle_worker_disconnect,
