@@ -83,7 +83,6 @@ pub const MAX_HANDOVER_SEEN_WORKERS: usize = 4096;
 
 /// Maximum byte size accepted when reading `handover_seen.json`.
 pub const MAX_HANDOVER_SEEN_BYTES: u64 = 512 * 1024;
-
 #[cfg(not(windows))]
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -352,13 +351,11 @@ impl HandoverState {
     /// failed directory sync is returned as an error because `role: moved` is the handover commit
     /// point).
     ///
-    /// On Windows, delegates to [`crate::private_file::write_private_replace`], which writes a
-    /// protected-DACL temp file, calls `sync_all()` (`FlushFileBuffers`) on the file, closes it,
-    /// and replaces `path` via `std::fs::rename` (`MoveFileExW(MOVEFILE_REPLACE_EXISTING)`).
-    /// Windows has no user-space directory `fsync`: NTFS records the rename in its metadata
-    /// journal, though the rename entry itself is not explicitly forced to non-volatile media
-    /// before `write_private_replace` returns (the same OS boundary documented by
-    /// `rusty_grid_master::store::sync_dir`).
+    /// On Windows, delegates to [`crate::private_file::write_private_replace_durable`], which
+    /// writes a protected-DACL temp file, calls `sync_all()` (`FlushFileBuffers`), closes it,
+    /// replaces `path` via `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` so
+    /// the rename is flushed to disk before returning, and then reopens `path` (refusing reparse
+    /// points) and calls `sync_all()` again, returning every error.
     pub fn save_file(&self, path: &Path) -> Result<(), HandoverError> {
         self.validate()?;
         let mut data = serde_json::to_vec_pretty(self)?;
@@ -554,7 +551,7 @@ fn write_private_atomic_bytes(path: &Path, data: &[u8]) -> Result<(), HandoverEr
 
     #[cfg(windows)]
     {
-        crate::private_file::write_private_replace(path, data).map_err(|source| {
+        crate::private_file::write_private_replace_durable(path, data).map_err(|source| {
             HandoverError::Io {
                 path: path.to_path_buf(),
                 op: "write",

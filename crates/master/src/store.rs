@@ -76,8 +76,13 @@ use std::task::{Context, Poll};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use rusty_grid_core::blob::{BlobId, InputSource, TreeManifest, MAX_MANIFEST_BYTES};
 use rusty_grid_core::error::{GridError, GridResult};
 use rusty_grid_core::fs_safety::is_link_or_reparse;
+use rusty_grid_core::handover::{
+    blocking_snapshot_header, is_blocking_snapshot_header, moved_snapshot_filename, HandoverRole,
+    HandoverState,
+};
 use rusty_grid_core::protocol::{MAX_FRAME_SIZE, PROTOCOL_VERSION_CURRENT};
 use rusty_grid_core::task::{CheckpointData, Task, TaskId, TaskResult};
 use serde::{Deserialize, Serialize};
@@ -328,6 +333,7 @@ enum Cmd {
 #[derive(Default)]
 struct Shared {
     sync_calls: AtomicU64,
+    generation: AtomicU64,
     journal_bytes: AtomicU64,
     journal_records: AtomicU64,
     pending_compactions: AtomicU64,
@@ -346,6 +352,8 @@ pub struct TaskStore {
     cold_results: Arc<crate::cold_results::ColdResultStore>,
     tx: Option<mpsc::Sender<Cmd>>,
     thread: Option<JoinHandle<()>>,
+    /// Held for the lifetime of `TaskStore` and explicitly unlocked in `Drop` after `thread.join()`.
+    lock: Option<File>,
     shared: Arc<Shared>,
 }
 
@@ -393,6 +401,33 @@ impl TaskStore {
     ) -> GridResult<(TaskStore, Recovered)> {
         let dir = state_dir.as_ref().to_path_buf();
         prepare_dir(&dir)?;
+
+        // Enforce `handover.json` role before taking ownership of an active master store
+        // (design 0127 D5). `role: moved` also repairs any crash window between commit steps
+        // (2) and (3) by ensuring `snapshot.bin` carries the `0xFFFF_FFFF` blocking header.
+        let handover = HandoverState::load(&dir).map_err(|e| {
+            GridError::Config(format!("invalid handover state in {}: {e}", dir.display()))
+        })?;
+        match handover.role {
+            HandoverRole::Active => {}
+            HandoverRole::Incoming => {
+                return Err(GridError::Config(format!(
+                    "state directory {} holds an unfinished handover (epoch {}); run `oxideswarm handover take --finish` if the old master committed, or `oxideswarm handover cancel` to discard it",
+                    dir.display(),
+                    handover.epoch
+                )));
+            }
+            HandoverRole::Moved => {
+                let _ = ensure_blocking_snapshot_header(&dir);
+                return Err(GridError::Config(format!(
+                    "state directory {} was moved to {} (epoch {}); refusing to start an active master",
+                    dir.display(),
+                    handover.moved_to.join(", "),
+                    handover.epoch
+                )));
+            }
+        }
+
         let cold_results = Arc::new(crate::cold_results::ColdResultStore::open(&dir)?);
 
         let lock_path = dir.join(LOCK_FILE);
@@ -460,6 +495,9 @@ impl TaskStore {
         };
 
         let shared = Arc::new(Shared::default());
+        shared
+            .generation
+            .store(snapshot_generation, Ordering::Relaxed);
         shared.journal_bytes.store(journal_len, Ordering::Relaxed);
         shared
             .journal_records
@@ -467,7 +505,6 @@ impl TaskStore {
         let writer = Writer {
             dir: dir.clone(),
             journal,
-            _lock: lock,
             generation: snapshot_generation,
             bytes: journal_len,
             records: loaded.records.len() as u64,
@@ -487,6 +524,7 @@ impl TaskStore {
             cold_results,
             tx: Some(tx),
             thread: Some(thread),
+            lock: Some(lock),
             shared,
         };
         let recovered = Recovered {
@@ -603,6 +641,74 @@ impl TaskStore {
         self.shared.journal_bytes.load(Ordering::Relaxed)
     }
 
+    /// Current snapshot/journal generation number.
+    pub fn generation(&self) -> u64 {
+        self.shared.generation.load(Ordering::Acquire)
+    }
+
+    /// Commits a planned master handover on the old machine while keeping `store.lock` held
+    /// across all three durability barriers of design 0127 D5:
+    ///
+    /// 1. Saves the compacted `snapshot.bin` beside it as `snapshot.moved-<epoch>.bin` (synced).
+    /// 2. Atomically writes and durably syncs `handover.json` with `role: moved` (the commit
+    ///    point; on Windows uses `MOVEFILE_WRITE_THROUGH` + reopen + `sync_all`).
+    /// 3. Replaces `snapshot.bin` with the 24-byte `0xFFFF_FFFF` blocking header (synced) so
+    ///    older releases refuse to start this directory as an active master.
+    ///
+    /// If step (1) or step (2) fails, `handover.json` is not committed and the old master may be
+    /// started again on this state directory.
+    pub fn commit_handover_moved(
+        mut self,
+        epoch: u64,
+        moved_state: &HandoverState,
+    ) -> GridResult<()> {
+        if moved_state.role != HandoverRole::Moved || moved_state.epoch != epoch {
+            return Err(GridError::Config(
+                "commit_handover_moved requires a validated Moved HandoverState matching epoch"
+                    .into(),
+            ));
+        }
+        moved_state
+            .validate()
+            .map_err(|e| GridError::Config(e.to_string()))?;
+
+        // Drain and stop the writer thread first while keeping `self.lock` held exclusively.
+        self.tx.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        if let Some(reason) = self.shared.failed.lock().unwrap().clone() {
+            return Err(GridError::Storage(reason));
+        }
+
+        let dir = self.dir.clone();
+        verify_plain_store_dir(&dir)?;
+
+        // Barrier 1: persist backup copy `snapshot.moved-<epoch>.bin` before mutating state.
+        let snap_path = dir.join(SNAPSHOT_FILE);
+        let backup_path = dir.join(moved_snapshot_filename(epoch));
+        if let Some((mut file, _)) = open_regular_read_nofollow(&snap_path)? {
+            let mut snap_bytes = Vec::new();
+            file.read_to_end(&mut snap_bytes)
+                .map_err(|e| storage_io(&snap_path, "read", e))?;
+            write_durable_file_in_dir(&dir, &backup_path, &snap_bytes, "handover_backup")?;
+        }
+
+        // Barrier 2 (THE COMMIT POINT): durably write `handover.json` (`role: moved`).
+        moved_state.save(&dir).map_err(|e| {
+            GridError::Storage(format!(
+                "failed to commit handover.json in {}: {e}",
+                dir.display()
+            ))
+        })?;
+
+        // Barrier 3: replace `snapshot.bin` with the `0xFFFF_FFFF` blocking header.
+        let blocking = blocking_snapshot_header(self.generation().saturating_add(1));
+        write_durable_file_in_dir(&dir, &snap_path, &blocking, "handover_blocking_header")?;
+
+        Ok(())
+    }
+
     /// Lock-free histogram of durable `sync_data` / `compact` fsync durations.
     pub fn fsync_histogram(&self) -> &crate::metrics::Histogram {
         &self.shared.fsync_duration
@@ -642,11 +748,17 @@ impl TaskStore {
 
 impl Drop for TaskStore {
     fn drop(&mut self) {
-        // Closing the channel makes the writer drain, sync, and release the lock when it exits.
+        // Closing the channel makes the writer drain and sync before we release `store.lock`.
         // The join blocks the caller for that drain (normally milliseconds).
         self.tx.take();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
+        }
+        // Unlock `store.lock` explicitly on the kernel open file description so a concurrent
+        // `fork()` in another thread of the same process (before `execve` closes `O_CLOEXEC`
+        // descriptors) cannot keep `flock` held past `Drop`.
+        if let Some(lock) = self.lock.take() {
+            let _ = lock.unlock();
         }
     }
 }
@@ -655,22 +767,11 @@ struct Writer {
     dir: PathBuf,
     /// Positioned at the end of the journal; only this thread writes.
     journal: File,
-    /// Held only so the lock lives as long as the writer.
-    _lock: File,
     generation: u64,
     bytes: u64,
     records: u64,
     options: StoreOptions,
     shared: Arc<Shared>,
-}
-
-impl Drop for Writer {
-    fn drop(&mut self) {
-        // Unlock `store.lock` explicitly on the kernel open file description so a concurrent
-        // `fork()` in another thread of the same process (before `execve` closes `O_CLOEXEC`
-        // descriptors) or an unwinding writer thread cannot keep `flock` held past `join()`.
-        let _ = self._lock.unlock();
-    }
 }
 
 impl Writer {
@@ -795,6 +896,7 @@ impl Writer {
         self.shared.fsync_duration.observe(started.elapsed());
         res?;
         self.generation = next;
+        self.shared.generation.store(next, Ordering::Release);
         self.bytes = HEADER_LEN as u64;
         self.records = 0;
         self.publish_counters();
@@ -1509,6 +1611,411 @@ fn parse_journal(path: &Path, bytes: &[u8], snapshot_generation: u64) -> GridRes
         out.valid_len = off as u64;
     }
     Ok(out)
+}
+
+/// Writes `bytes` to `dest` inside `dir` atomically and durably (mode `0600` + `sync_all` +
+/// rename + `sync_dir` on Unix; `write_private_replace_durable` with `MOVEFILE_WRITE_THROUGH` +
+/// reopen + `sync_all` on Windows).
+fn write_durable_file_in_dir(
+    dir: &Path,
+    dest: &Path,
+    bytes: &[u8],
+    kind: &'static str,
+) -> GridResult<()> {
+    verify_plain_store_dir(dir)?;
+    verify_writable_store_file(dest)?;
+    #[cfg(windows)]
+    {
+        let _ = kind;
+        rusty_grid_core::private_file::write_private_replace_durable(dest, bytes)
+            .map_err(|e| storage_io(dest, "durably write", e))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let name = dest
+            .file_name()
+            .map(|n| n.to_string_lossy())
+            .unwrap_or_else(|| "handover.bin".into());
+        let tmp = dir.join(format!(".{name}.tmp.{}", std::process::id()));
+        verify_writable_store_file(&tmp)?;
+        let _ = std::fs::remove_file(&tmp);
+        let mut opts = OpenOptions::new();
+        opts.write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW);
+        let mut file = opts.open(&tmp).map_err(|e| storage_io(&tmp, "create", e))?;
+        let res = file
+            .write_all(bytes)
+            .and_then(|()| sync_file_all(&file, dir, kind))
+            .map_err(|e| storage_io(&tmp, "write", e));
+        drop(file);
+        if let Err(e) = res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Err(e) = verify_plain_store_dir(dir).and_then(|()| verify_writable_store_file(dest))
+        {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Err(e) = std::fs::rename(&tmp, dest).map_err(|e| storage_io(dest, "install", e)) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        sync_dir(dir, kind)
+    }
+}
+
+/// Ensures `<state_dir>/snapshot.bin` carries the `0xFFFF_FFFF` blocking handover header when
+/// `handover.json` has `role: moved`, repairing any crash between commit steps (2) and (3)
+/// (design 0127 D5).
+pub fn ensure_blocking_snapshot_header(state_dir: &Path) -> GridResult<()> {
+    verify_plain_store_dir(state_dir)?;
+    let snap_path = state_dir.join(SNAPSHOT_FILE);
+    if let Some((file, _)) = open_regular_read_nofollow(&snap_path)? {
+        let mut head = Vec::with_capacity(HEADER_LEN);
+        file.take(HEADER_LEN as u64)
+            .read_to_end(&mut head)
+            .map_err(|e| storage_io(&snap_path, "read header of", e))?;
+        if is_blocking_snapshot_header(&head) {
+            return Ok(());
+        }
+    }
+    let blocking = blocking_snapshot_header(u64::MAX);
+    write_durable_file_in_dir(state_dir, &snap_path, &blocking, "handover_blocking_header")
+}
+
+/// Purely folds a [`Recovered`] snapshot and journal into one compacted [`SnapshotImage`] without
+/// altering in-flight `Scheduled` / `Running` task states or `assigned_worker_id` (unlike
+/// `TaskQueue::attach_store_and_replay`, which opens an adoption hold and fails unadopted
+/// `max_retries = 0` tasks). Used by `handover give` step 4 so the new master opens the adoption
+/// window once on startup (design 0127 D3/G2).
+pub fn fold_recovered_to_snapshot(recovered: Recovered) -> SnapshotImage {
+    let mut persisted: std::collections::HashMap<TaskId, PersistedTaskEntry> =
+        std::collections::HashMap::new();
+    let mut terminal_order: Vec<TaskId> = Vec::new();
+    let mut max_seq: u64 = 1;
+
+    if let Some(snapshot) = recovered.snapshot {
+        max_seq = snapshot.next_sequence.max(1);
+        for entry in snapshot.tasks {
+            max_seq = max_seq.max(entry.sequence.saturating_add(1));
+            persisted.insert(entry.task.id, entry);
+        }
+        terminal_order = snapshot.terminal_order;
+    }
+
+    for record in recovered.records {
+        apply_journal_record_for_snapshot(
+            &mut persisted,
+            &mut terminal_order,
+            &mut max_seq,
+            record,
+        );
+    }
+
+    let mut tasks: Vec<PersistedTaskEntry> = persisted.into_values().collect();
+    tasks.sort_unstable_by_key(|e| e.sequence);
+    terminal_order.retain(|id| tasks.iter().any(|t| t.task.id == *id));
+    SnapshotImage {
+        next_sequence: max_seq.max(1),
+        tasks,
+        terminal_order,
+    }
+}
+
+fn apply_journal_record_for_snapshot(
+    persisted: &mut std::collections::HashMap<TaskId, PersistedTaskEntry>,
+    terminal_order: &mut Vec<TaskId>,
+    max_seq: &mut u64,
+    record: JournalRecord,
+) {
+    match record {
+        JournalRecord::TaskSubmitted {
+            task,
+            priority,
+            sequence,
+            submitted_at_utc,
+        } => {
+            *max_seq = (*max_seq).max(sequence.saturating_add(1));
+            let task_id = task.id;
+            persisted.insert(
+                task_id,
+                PersistedTaskEntry {
+                    task: *task,
+                    priority,
+                    sequence,
+                    state: TaskState::Queued,
+                    assigned_worker_id: None,
+                    submitted_at_utc,
+                    retry_count: 0,
+                    failover_count: 0,
+                    evacuation_count: 0,
+                    rejection_count: 0,
+                    avoid_workers: Vec::new(),
+                    adoptable_by_worker: None,
+                    fail_if_not_adopted: false,
+                    retry_history: Vec::new(),
+                    result: None,
+                    cold_result: None,
+                    error_message: None,
+                    submitter_member_id: None,
+                },
+            );
+        }
+        JournalRecord::TaskDispatched {
+            task_id, worker_id, ..
+        } => {
+            if let Some(entry) = persisted.get_mut(&task_id) {
+                if !entry.state.is_terminal() {
+                    entry.state = TaskState::Scheduled;
+                    entry.assigned_worker_id = Some(worker_id);
+                    entry.adoptable_by_worker = None;
+                    entry.fail_if_not_adopted = false;
+                }
+            }
+        }
+        JournalRecord::TaskRunning {
+            task_id, worker_id, ..
+        }
+        | JournalRecord::TaskAdopted {
+            task_id, worker_id, ..
+        } => {
+            if let Some(entry) = persisted.get_mut(&task_id) {
+                if !entry.state.is_terminal() {
+                    entry.state = TaskState::Running;
+                    entry.assigned_worker_id = Some(worker_id);
+                    entry.adoptable_by_worker = None;
+                    entry.fail_if_not_adopted = false;
+                }
+            }
+        }
+        JournalRecord::CheckpointRecorded {
+            task_id,
+            checkpoint,
+        } => {
+            if let Some(entry) = persisted.get_mut(&task_id) {
+                if !entry.state.is_terminal()
+                    && entry
+                        .task
+                        .latest_checkpoint
+                        .as_ref()
+                        .is_none_or(|c| checkpoint.sequence > c.sequence)
+                {
+                    entry.task.update_checkpoint(checkpoint);
+                }
+            }
+        }
+        JournalRecord::TaskRequeued {
+            task_id,
+            state,
+            retry_count,
+            failover_count,
+            evacuation_count,
+            rejection_count,
+            avoid_workers,
+            retry_attempt,
+            ..
+        } => {
+            if let Some(entry) = persisted.get_mut(&task_id) {
+                if !entry.state.is_terminal() {
+                    entry.state = if state == TaskState::Retrying {
+                        TaskState::Retrying
+                    } else {
+                        TaskState::Queued
+                    };
+                    entry.assigned_worker_id = None;
+                    entry.adoptable_by_worker = None;
+                    entry.fail_if_not_adopted = false;
+                    entry.retry_count = retry_count;
+                    entry.failover_count = failover_count;
+                    entry.evacuation_count = evacuation_count;
+                    entry.rejection_count = rejection_count;
+                    entry.avoid_workers = avoid_workers;
+                    if let Some(attempt) = retry_attempt {
+                        entry.retry_history.push(attempt);
+                    }
+                }
+            }
+        }
+        JournalRecord::TaskTerminal {
+            task_id,
+            state,
+            assigned_worker_id,
+            retry_count,
+            failover_count,
+            evacuation_count,
+            rejection_count,
+            retry_attempt,
+            result,
+            error_message,
+            ..
+        } => {
+            if let Some(entry) = persisted.get_mut(&task_id) {
+                entry.state = state;
+                entry.assigned_worker_id = assigned_worker_id;
+                entry.adoptable_by_worker = None;
+                entry.fail_if_not_adopted = false;
+                entry.retry_count = retry_count;
+                entry.failover_count = failover_count;
+                entry.evacuation_count = evacuation_count;
+                entry.rejection_count = rejection_count;
+                if let Some(attempt) = retry_attempt {
+                    entry.retry_history.push(attempt);
+                }
+                entry.result = result;
+                entry.cold_result = None;
+                entry.error_message = error_message;
+                if !terminal_order.contains(&task_id) {
+                    terminal_order.push(task_id);
+                }
+            }
+        }
+        JournalRecord::TaskEvicted { task_id } => {
+            persisted.remove(&task_id);
+            terminal_order.retain(|id| *id != task_id);
+        }
+        JournalRecord::TaskSubmitterRecorded { task_id, member_id } => {
+            if let Some(entry) = persisted.get_mut(&task_id) {
+                entry.submitter_member_id = Some(member_id);
+            }
+        }
+    }
+}
+
+/// Reads the current snapshot + journal of `state_dir` without acquiring `store.lock` (best-effort
+/// read-only peek used by `handover give` before stopping the running master in step 3).
+pub fn peek_state_dir_snapshot(state_dir: &Path) -> GridResult<SnapshotImage> {
+    verify_plain_store_dir(state_dir)?;
+    let snapshot = read_snapshot(&state_dir.join(SNAPSHOT_FILE))?;
+    let snap_gen = snapshot.as_ref().map_or(0, |s| s.generation);
+    let journal = read_journal(&state_dir.join(JOURNAL_FILE), snap_gen)?;
+    Ok(fold_recovered_to_snapshot(Recovered {
+        snapshot: snapshot.map(|s| s.image),
+        records: journal.records,
+        truncated_tail: journal.truncated_tail,
+        stale_journal_discarded: journal.stale,
+    }))
+}
+
+/// Installs a received [`SnapshotImage`] and a matching header-only `journal.bin` into a staged
+/// handover state directory (`<state_dir>.incoming-<epoch>`), durably synced (design 0127 D3).
+pub fn write_handover_snapshot_and_empty_journal(
+    dir: &Path,
+    image: &SnapshotImage,
+) -> GridResult<()> {
+    prepare_dir(dir)?;
+    write_snapshot_file(dir, 1, image)?;
+    let mut journal = open_rw(&dir.join(JOURNAL_FILE))?;
+    reset_journal(&mut journal, dir, 1, "handover_journal_reset")?;
+    sync_dir(dir, "handover_staged_dir")
+}
+
+/// Minimal deserialization view of `action_cache.json` to discover referenced output blob IDs.
+#[derive(Deserialize)]
+struct ActionCacheBlobView {
+    #[serde(default)]
+    entries: Vec<ActionCacheEntryBlobView>,
+}
+
+#[derive(Deserialize)]
+struct ActionCacheEntryBlobView {
+    result: TaskResult,
+}
+
+/// Collects every unique [`BlobId`] and cold-result [`TaskId`] referenced by `image` (task inputs,
+/// `TreeManifest` leaf blobs, hot results, cold-result summaries) and `<state_dir>/action_cache.json`
+/// (design 0127 D1).
+pub fn collect_referenced_blobs_and_cold_results(
+    state_dir: &Path,
+    blob_dir: Option<&Path>,
+    image: &SnapshotImage,
+) -> (Vec<BlobId>, Vec<TaskId>) {
+    let mut blob_set = std::collections::HashSet::new();
+    let mut blobs = Vec::new();
+    let mut cold_ids = Vec::new();
+    let mut push_blob = |id: BlobId| {
+        if blob_set.insert(id) {
+            blobs.push(id);
+        }
+    };
+
+    for entry in &image.tasks {
+        for input in &entry.task.inputs {
+            match &input.source {
+                InputSource::File { id, .. } => push_blob(*id),
+                InputSource::Tree { manifest, .. } => {
+                    push_blob(*manifest);
+                    if let Some(bdir) = blob_dir {
+                        collect_tree_manifest_leaf_blobs(bdir, *manifest, &mut push_blob);
+                    }
+                }
+            }
+        }
+        if let Some(res) = &entry.result {
+            for out in &res.outputs {
+                push_blob(out.id);
+            }
+        }
+        if let Some(cold) = &entry.cold_result {
+            cold_ids.push(entry.task.id);
+            for id in &cold.output_blob_ids {
+                push_blob(*id);
+            }
+        }
+    }
+
+    let cache_path = state_dir.join(crate::action_cache::ACTION_CACHE_FILE);
+    if let Ok(Some((file, _))) = open_regular_read_nofollow(&cache_path) {
+        let mut raw = Vec::new();
+        if file.take(64 * 1024 * 1024).read_to_end(&mut raw).is_ok() {
+            if let Ok(view) = serde_json::from_slice::<ActionCacheBlobView>(&raw) {
+                for entry in view.entries {
+                    for out in entry.result.outputs {
+                        push_blob(out.id);
+                    }
+                }
+            }
+        }
+    }
+
+    (blobs, cold_ids)
+}
+
+/// Returns the on-disk path `<blob_dir>/objects/<xx>/<64-hex>` for a content-addressed blob.
+pub fn blob_object_path(blob_dir: &Path, id: &BlobId) -> PathBuf {
+    let hex = id.to_hex();
+    blob_dir.join("objects").join(&hex[..2]).join(&hex)
+}
+
+fn collect_tree_manifest_leaf_blobs(
+    blob_dir: &Path,
+    manifest_id: BlobId,
+    push_blob: &mut impl FnMut(BlobId),
+) {
+    let path = blob_object_path(blob_dir, &manifest_id);
+    let Ok(Some((file, len))) = open_regular_read_nofollow(&path) else {
+        return;
+    };
+    if len > MAX_MANIFEST_BYTES {
+        return;
+    }
+    let mut raw = Vec::new();
+    if file
+        .take(MAX_MANIFEST_BYTES.saturating_add(1))
+        .read_to_end(&mut raw)
+        .is_err()
+    {
+        return;
+    }
+    if let Ok(manifest) = TreeManifest::decode(&raw) {
+        for file_entry in manifest.files() {
+            push_blob(file_entry.id);
+        }
+    }
 }
 
 #[cfg(feature = "fuzzing")]
