@@ -6834,3 +6834,39 @@ async fn pwr4_keep_awake_holds_while_working_on_mains_and_releases_on_idle_batte
     let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
     let _ = master.shutdown();
 }
+
+#[test]
+fn sched6_reconnect_dial_delay_caps_at_one_second_while_resume_window_open() {
+    // Design 0126 D2: while `resume_deadline` is set, the pre-jitter dial pause is capped at
+    // `RESUME_DIAL_PAUSE_MAX` (1 s) with +/-20% jitter (so <= 1.2 s); once the window closes, the
+    // ordinary exponential backoff series up to 10 s applies; `delay_hint` stays a floor in both.
+    let mut backoff = ExponentialBackoff::new(BackoffConfig::default());
+    let max_jittered_cap = Duration::from_millis(1_200);
+    for attempt in 1..=20 {
+        let delay = reconnect_dial_delay(&mut backoff, true, None);
+        assert!(
+            delay <= max_jittered_cap,
+            "open resume window attempt {attempt}: delay {delay:?} exceeded {max_jittered_cap:?}"
+        );
+    }
+
+    // `delay_hint` (e.g., AUTH_FAILURE_MIN_BACKOFF) remains a minimum even while resuming.
+    let hinted = reconnect_dial_delay(&mut backoff, true, Some(AUTH_FAILURE_MIN_BACKOFF));
+    assert_eq!(hinted, AUTH_FAILURE_MIN_BACKOFF);
+
+    // Without an open resume window, the ordinary exponential series applies (default max 10 s,
+    // +/-20% jitter => attempt 5+ is in [8 s, 12 s]).
+    let mut idle_backoff = ExponentialBackoff::new(BackoffConfig::default());
+    for _ in 0..4 {
+        let _ = reconnect_dial_delay(&mut idle_backoff, false, None);
+    }
+    let fifth = reconnect_dial_delay(&mut idle_backoff, false, None);
+    assert!(
+        fifth >= Duration::from_secs(6),
+        "closed resume window attempt 5 must keep ordinary exponential backoff, got {fifth:?}"
+    );
+    assert!(
+        fifth <= Duration::from_secs(12),
+        "closed resume window attempt 5 must stay within 10s + 20% jitter, got {fifth:?}"
+    );
+}

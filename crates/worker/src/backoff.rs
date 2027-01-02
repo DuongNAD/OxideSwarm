@@ -105,6 +105,17 @@ impl ExponentialBackoff {
         Duration::from_millis(bounded_ms as u64)
     }
 
+    /// Increments the attempt counter and returns the next sleep duration, capping the pre-jitter
+    /// base delay at `max_cap` (when smaller than `config.max`) while preserving jitter (`SCHED-6`,
+    /// design 0126 D2).
+    pub fn next_delay_with_max(&mut self, max_cap: Duration) -> Duration {
+        let saved = self.config.max;
+        self.config.max = saved.min(max_cap);
+        let delay = self.next_delay();
+        self.config.max = saved;
+        delay
+    }
+
     /// Resets the attempt counter back to 0 (called upon successful handshake).
     pub fn reset(&mut self) {
         self.attempt = 0;

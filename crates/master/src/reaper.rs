@@ -16,7 +16,7 @@ use tokio::sync::watch;
 use tokio::time::{interval, MissedTickBehavior};
 use tracing::{debug, info, warn};
 
-use crate::queue::TaskQueue;
+use crate::queue::{DisconnectCause, TaskQueue};
 use crate::registry::{WorkerInfo, WorkerRegistry, WorkerStatus};
 use crate::scheduler::{
     compute_mobile_flags, effective_worker_limits, placement_admits, statically_fits_with_vram,
@@ -359,11 +359,12 @@ pub fn spawn_reaper_with_broadcast(
 
                             // Only the reaped session's tasks: if the worker has already
                             // re-registered, its new session keeps what it was given.
-                            let tasks = queue.handle_session_disconnected(
+                            let tasks = queue.handle_session_disconnected_with_cause(
                                 worker_id,
                                 Some(*session_id),
                                 "Heartbeat timeout (reaper detected)",
                                 false,
+                                DisconnectCause::Silent,
                             ).await;
                             total_failed_over += tasks.len();
 
@@ -454,11 +455,12 @@ fn spawn_reaper_internal(
                         let mut total_failed_over = 0;
                         for (worker_id, session_id) in &reaped {
                             // Only the reaped session's tasks (see the dashboard variant above).
-                            let tasks = queue.handle_session_disconnected(
+                            let tasks = queue.handle_session_disconnected_with_cause(
                                 worker_id,
                                 Some(*session_id),
                                 "Heartbeat timeout (reaper detected)",
                                 false,
+                                DisconnectCause::Silent,
                             ).await;
                             total_failed_over += tasks.len();
 

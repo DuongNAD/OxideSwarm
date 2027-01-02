@@ -2649,11 +2649,24 @@ fn f7_t1_mcp_initialize_list_and_call_tools() {
 fn f7_t1_rusty_grid_binary_alias_parity() {
     let h = home();
     let p = h.path();
+    let ox_ver = txt(&ox(p, &["--version"]).stdout);
     let mut rv = cmd_for(BIN_RG, p);
     rv.arg("--version");
-    assert_eq!(
-        txt(&ox(p, &["--version"]).stdout),
-        txt(&run_to(rv, HANG_TO).stdout)
+    let rg_ver = txt(&run_to(rv, HANG_TO).stdout);
+    let expected_ver = env!("CARGO_PKG_VERSION");
+    assert_eq!(ox_ver.trim(), format!("oxideswarm {expected_ver}"));
+    assert_eq!(rg_ver.trim(), format!("rusty-grid {expected_ver}"));
+    let ox_help = txt(&ox(p, &["--help"]).stdout);
+    let mut rh = cmd_for(BIN_RG, p);
+    rh.arg("--help");
+    let rg_help = txt(&run_to(rh, HANG_TO).stdout);
+    assert!(
+        ox_help.contains("Usage: oxideswarm "),
+        "oxideswarm --help usage line mismatch:\n{ox_help}"
+    );
+    assert!(
+        rg_help.contains("Usage: rusty-grid "),
+        "rusty-grid --help usage line mismatch:\n{rg_help}"
     );
     let m = start_m(p, BIN_RG, false, true, &[], &[]);
     let _w = start_w(p, BIN_RG, &m.g(), "rg-w", &[]);

@@ -357,6 +357,16 @@ pub fn apply_gpu_policy(
     apply_gpu_policy_with_cuda(caps, request, probe, |_| prior_cuda)
 }
 
+/// Detailed outcome of [`apply_gpu_policy_with_cuda_detailed`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpuPolicyOutcome {
+    pub notices: Vec<GpuNotice>,
+    /// Real probed adapter name (before any `--gpu-name` override), when a physical GPU started.
+    pub real_adapter_name: Option<String>,
+    /// Initial OS memory snapshot from the GPU probe, when available.
+    pub initial_memory: Option<GpuMemorySnapshot>,
+}
+
 /// Same as [`apply_gpu_policy`], plus a `cuda_probe` callback invoked only when a real physical
 /// GPU adapter is found and `request.cuda_override` is `None`.
 pub fn apply_gpu_policy_with_cuda(
@@ -365,37 +375,56 @@ pub fn apply_gpu_policy_with_cuda(
     probe: impl FnOnce() -> GpuProbeOutcome,
     cuda_probe: impl FnOnce(&GpuProbe) -> bool,
 ) -> Vec<GpuNotice> {
+    apply_gpu_policy_with_cuda_detailed(caps, request, probe, cuda_probe).notices
+}
+
+/// Same as [`apply_gpu_policy_with_cuda`], additionally returning the real hardware adapter name
+/// (unmodified by `--gpu-name`) and the initial [`GpuMemorySnapshot`] when a physical GPU was
+/// found.
+pub fn apply_gpu_policy_with_cuda_detailed(
+    caps: &mut WorkerCapabilities,
+    request: &GpuRequest,
+    probe: impl FnOnce() -> GpuProbeOutcome,
+    cuda_probe: impl FnOnce(&GpuProbe) -> bool,
+) -> GpuPolicyOutcome {
+    let empty_outcome = |notices: Vec<GpuNotice>| GpuPolicyOutcome {
+        notices,
+        real_adapter_name: None,
+        initial_memory: None,
+    };
     if request.no_gpu {
         clear_gpu(caps);
-        return Vec::new();
+        return empty_outcome(Vec::new());
     }
     if request.simulate_gpu {
-        return vec![GpuNotice::info(
+        return empty_outcome(vec![GpuNotice::info(
             "advertising a SIMULATED GPU (--simulate-gpu): GPU tasks run on a CPU simulator and \
              are labelled as such; this is a test mode, not your GPU",
-        )];
+        )]);
     }
     if request.gpu == Some(false) {
         clear_gpu(caps);
-        return Vec::new();
+        return empty_outcome(Vec::new());
     }
     let explicit = request.gpu == Some(true);
     if !explicit && !request.auto_detect {
         clear_gpu(caps);
-        return Vec::new();
+        return empty_outcome(Vec::new());
     }
 
     let outcome = probe();
     let refused = |detail: String, caps: &mut WorkerCapabilities| {
         clear_gpu(caps);
-        vec![if explicit {
+        empty_outcome(vec![if explicit {
             GpuNotice::warn(format!("--gpu ignored, no GPU is advertised: {detail}"))
         } else {
             GpuNotice::info(format!("no GPU is advertised: {detail}"))
-        }]
+        }])
     };
     match outcome {
         GpuProbeOutcome::Found(found) => {
+            let real_adapter_name = found.device_name.clone();
+            let initial_memory = found.memory;
             caps.has_gpu = true;
             caps.is_simulated_gpu = false;
             caps.has_cuda = match request.cuda_override {
@@ -433,10 +462,14 @@ pub fn apply_gpu_policy_with_cuda(
             } else {
                 String::new()
             };
-            vec![GpuNotice::info(format!(
-                "GPU compute enabled on {} ({}, {}{mem_detail})",
-                found.device_name, found.backend, found.device_type
-            ))]
+            GpuPolicyOutcome {
+                notices: vec![GpuNotice::info(format!(
+                    "GPU compute enabled on {} ({}, {}{mem_detail})",
+                    found.device_name, found.backend, found.device_type
+                ))],
+                real_adapter_name: Some(real_adapter_name),
+                initial_memory,
+            }
         }
         GpuProbeOutcome::NotCompiled => refused(
             format!(

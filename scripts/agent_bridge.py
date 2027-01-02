@@ -521,6 +521,8 @@ def git_output(repo_dir, *args):
         stdin=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=GIT_TIMEOUT_SECS,
     ).strip()
 

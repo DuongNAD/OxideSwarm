@@ -2090,3 +2090,80 @@ fn test_clamp_exit_code_byte_never_wraps_nonzero_to_zero() {
     assert_eq!(clamp_exit_code_byte(i32::MIN), 1);
     assert_eq!(clamp_exit_code_byte(i32::MAX), 255);
 }
+
+#[test]
+fn bug180_resolved_program_name_handles_aliases_extensions_and_backups() {
+    use std::ffi::OsStr;
+
+    assert_eq!(
+        resolved_program_name(Some(OsStr::new("oxideswarm")), "rusty-grid"),
+        "oxideswarm"
+    );
+    assert_eq!(
+        resolved_program_name(Some(OsStr::new("/usr/local/bin/oxideswarm")), "rusty-grid"),
+        "oxideswarm"
+    );
+    assert_eq!(
+        resolved_program_name(Some(OsStr::new("OXIDESWARM.EXE")), "rusty-grid"),
+        "oxideswarm"
+    );
+    assert_eq!(
+        resolved_program_name(Some(OsStr::new("oxideswarm.previous")), "rusty-grid"),
+        "oxideswarm"
+    );
+    assert_eq!(
+        resolved_program_name(Some(OsStr::new("oxideswarm.exe.previous")), "rusty-grid"),
+        "oxideswarm"
+    );
+
+    assert_eq!(
+        resolved_program_name(Some(OsStr::new("rusty-grid")), "oxideswarm"),
+        "rusty-grid"
+    );
+    assert_eq!(
+        resolved_program_name(Some(OsStr::new("/opt/bin/rusty-grid.exe")), "oxideswarm"),
+        "rusty-grid"
+    );
+    assert_eq!(
+        resolved_program_name(Some(OsStr::new("rusty-grid.previous")), "oxideswarm"),
+        "rusty-grid"
+    );
+    assert_eq!(
+        resolved_program_name(Some(OsStr::new("rusty-grid.exe.previous")), "oxideswarm"),
+        "rusty-grid"
+    );
+
+    assert_eq!(
+        resolved_program_name(Some(OsStr::new("staged-tmp-123")), "oxideswarm"),
+        "oxideswarm"
+    );
+    assert_eq!(
+        resolved_program_name(Some(OsStr::new("staged-tmp-123")), "rusty-grid"),
+        "rusty-grid"
+    );
+    assert_eq!(resolved_program_name(None, "oxideswarm"), "oxideswarm");
+    assert_eq!(resolved_program_name(None, "rusty-grid"), "rusty-grid");
+}
+
+#[test]
+fn bug180_command_for_renders_invoked_name_in_version_and_help() {
+    let expected_ver = env!("CARGO_PKG_VERSION");
+
+    for prog in ["oxideswarm", "rusty-grid"] {
+        let mut cmd = command_for(prog);
+        assert_eq!(cmd.render_version(), format!("{prog} {expected_ver}\n"));
+        let help = cmd.render_help().to_string();
+        assert!(
+            help.contains(&format!("Usage: {prog} ")),
+            "expected 'Usage: {prog} ' in help:\n{help}"
+        );
+        let sub_err = command_for(prog)
+            .try_get_matches_from([prog, "submit", "--help"])
+            .expect_err("subcommand --help returns DisplayHelp error");
+        let sub_help = sub_err.to_string();
+        assert!(
+            sub_help.contains(&format!("Usage: {prog} submit ")),
+            "expected 'Usage: {prog} submit ' in subcommand help:\n{sub_help}"
+        );
+    }
+}

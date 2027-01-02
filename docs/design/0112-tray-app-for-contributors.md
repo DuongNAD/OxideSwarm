@@ -1,7 +1,7 @@
 # 0112: A tray app for contributors: the worker in the background, its state in view, and a pause at hand
 
-Status: Partial (`Q102` decided A on 2026-11-27; `TRAY-1` Windows + macOS, `TRAY-2`/`TRAY-3` first-run join PR `#594`, and `TRAY-4` Windows + macOS full-screen guards shipped in `v0.4.9`; Linux tray and GPU on/off toggle remain pending, Out under `Q116`)
-Created: 2026-11-26    Updated: 2026-12-13
+Status: Partial (`Q102` decided A on 2026-11-27; `TRAY-1` Windows + macOS, `TRAY-2` first-run join PR `#594`, and `TRAY-4` Windows + macOS full-screen guards shipped in `v0.4.9`; `TRAY-3` first part ships `oxideswarm-tray` in Windows/macOS release archives, `scripts/install.{ps1,sh}`, and `oxideswarm update` companions without start at logon; USB kit integration, start at logon, Linux tray, and GPU on/off toggle remain pending, Out under `Q116`)
+Created: 2026-11-26    Updated: 2027-01-02
 
 ## Summary
 
@@ -104,11 +104,22 @@ face.
 
 ### D3 Install, kit and start at logon (TRAY-3)
 
-1. The USB kit and the installers install `oxideswarm-tray` next to `oxideswarm` and register the tray, not
-   the bare worker, at logon (`HKCU\...\Run` on Windows, a launchd agent on macOS, an XDG autostart entry on
-   Linux). `make_kit.sh` keeps `--no-autostart` for kits that must leave nothing behind, and adds
-   `--no-tray` for headless machines (the worker starts at logon as today).
-2. Uninstall quits the tray, removes the logon entry, then removes the install folder as today.
+1. **First part (archives, installers, and `oxideswarm update`):** `.github/workflows/release.yml`
+   builds `-p oxideswarm_tray` and packages `oxideswarm-tray` into the Windows `.zip` and macOS
+   `.tar.gz` release archives (both CPU and `-gpu` flavours); Linux release archives stay without
+   it. `scripts/install.ps1` and `scripts/install.sh` copy `oxideswarm-tray` beside `oxideswarm`
+   when the archive includes it (and do not fail on older or Linux archives that lack it), print
+   one line on how to start it manually, and register **no** start-at-logon entry, registry value,
+   or launch agent. Both installers warn clearly when `gh` is missing or not authenticated so they
+   claim a checked release origin only when `gh attestation verify` actually ran and passed.
+   `crates/cli/src/update/companions.rs` updates and rolls back `oxideswarm-tray` beside
+   `oxideswarm` like `rusty-grid`, telling the user to close the running tray first when a lock or
+   swap error blocks replacement (and to close and restart a running tray after a swap).
+2. **Later part (USB kit and start at logon):** The USB kit and service/desktop installers register
+   the tray, not the bare worker, at logon (`HKCU\...\Run` on Windows, a launchd agent on macOS,
+   an XDG autostart entry on Linux). `make_kit.sh` keeps `--no-autostart` for kits that must leave
+   nothing behind, and adds `--no-tray` for headless machines (the worker starts at logon as today).
+3. Uninstall quits the tray, removes the logon entry, then removes the install folder as today.
 
 ### D4 Pause while gaming, and the GPU (TRAY-4)
 
@@ -191,7 +202,7 @@ These numbers are the basis of the decision above.
 |---|---|---|---|---|
 | TRAY-1 | Tray app: start and watch the worker, state, Pause/Resume, Limits, logs, Quit | `crates/tray` (new), `crates/worker` (control channel, with NET-9) | T1, T2 pass | Partial (Windows #494, macOS #535; Linux pending) |
 | TRAY-2 | First run join from token, invite or USB kit; verified updates | `crates/tray`, `crates/cli/src/join.rs` | T2 (join part) passes | Planned |
-| TRAY-3 | Tray in the USB kit and installers, start at logon by default, `--no-tray` | `packaging/usb/*`, installers under `scripts/`, `windows/`, `packaging/` | T3 passes | Planned |
+| TRAY-3 | Tray in release archives, installers, update companions, and USB kit/autostart (`--no-tray`) | `.github/workflows/release.yml`, `scripts/install.{ps1,sh}`, `crates/cli/src/update/companions.rs`, `packaging/usb/*`, `windows/`, `packaging/` | Release/installer/update tests + T3 pass | Partial (part 1: Windows/macOS archives, installers without autostart, and `update` companions; USB kit & start-at-logon pending) |
 | TRAY-4 | Pause while a full-screen program runs; GPU on/off | `crates/tray`, `crates/worker` | T1 (detector) and T4 pass | Partial (Windows #494 + macOS #535 full-screen guard; GPU toggle & Linux pending) |
 | Q102 | Owner decision: native tray menu (A) or Tauri (B) | this record | The owner answers or accepts A | Done (A, 2026-11-27) |
 
@@ -208,3 +219,4 @@ These numbers are the basis of the decision above.
   the Q102 spike measurements.
 - 2026-11-27: Q102 decided by the owner: the native tray menu (D5 option A, `tray-icon` and `muda`).
 - 2026-12-05: Synced Status header, Context (`NET-9` implemented in PRs #472, #478, #481, #523), and Work items with `master` and [BACKLOG.md](../BACKLOG.md): `TRAY-1` is `Partial` (Windows tray app in PR #494 `7e39bb6d` and macOS menu-bar tray app + `launchd` agent management in PR #535 `8d43c9ab`, titled `TRAY-2`; Linux tray pending), `TRAY-4` is `Partial` (Windows `SHQueryUserNotificationState` in PR #494 and macOS `CGWindowListCopyWindowInfo` in PR #535; GPU on/off `no_gpu_tasks` toggle and Linux detector pending), while `TRAY-2` (first-run join + verified updates) and `TRAY-3` (USB kit/installer integration + `--no-tray`) remain `Planned` on `master`.
+- 2027-01-02: `TRAY-3` first part (`JU11`): added `oxideswarm-tray` to Windows and macOS targets in `.github/workflows/release.yml` (Linux stays without it), updated `scripts/install.ps1` and `scripts/install.sh` to copy `oxideswarm-tray` when present (staying compatible with older/Linux archives lacking it), print one line on how to start it manually (still no start at logon, registry entry, or launch agent), and only claim a checked release origin when `gh attestation verify` actually ran and succeeded; added `oxideswarm-tray` to `crates/cli/src/update/companions.rs` for companion updates, rollbacks, stale checks, and clear prompts to close a running tray when swap/rollback fails or after replacement.
