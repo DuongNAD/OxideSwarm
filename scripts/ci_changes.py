@@ -21,6 +21,7 @@ ANDROID_PATH_PREFIXES = (
 )
 ANDROID_EXACT_PATHS = (
     ".github/workflows/ci.yml",
+    ".github/workflows/android.yml",
     "scripts/ci_changes.py",
 )
 
