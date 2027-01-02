@@ -7,6 +7,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Planned master handover (`HAND-1`–`HAND-4`, `BUG-184`, design 0127): added `oxideswarm handover give|take|status|cancel|retire`, `<state_dir>/handover.json` signpost and epoch tracking, automatic worker/client/CLI following with pinned master identity, `tests/handover_e2e.rs`, and [docs/guides/move-the-master.md](docs/guides/move-the-master.md).
+- Owner-device policy and mobile control library (`CT1`, `CT2`, design 0130): added `oxideswarm members owner` (local-only `owner.request` / `owner.result` IPC, `store.lock` check on `--offline`, up to 2 owner keys protected against remote admin changes) and extracted shared `crates/control` plus the `oxidecontrol` JNI bridge (`crates/control_bridge`) with 32 golden envelope fixtures.
+- Android worker app CI build (`AND-1`, `AN1`, `AN6`, design 0128): repaired the Android Gradle project, wrapper, API 24/25 icons, backup exclusions, and test runner, and added reusable `.github/workflows/android.yml` building arm64 + x86_64 `liboxideworker.so`, debug APK, lint, and JVM unit tests.
 - Worker (`FEAT-9b`, `JU5`, design 0129): poll whole-card free GPU memory on discrete NVIDIA GPUs every 15 s while idle (via full-path `nvidia-smi`) and re-register cleanly when usable VRAM shifts by more than 1 GiB for 30 s, without a wire protocol change.
 - Packaging and updates (`TRAY-3` part 1, `JU11`, [design 0112](docs/design/0112-tray-app-for-contributors.md)): release archives on Windows and macOS now include `oxideswarm-tray`, `scripts/install.sh` and `scripts/install.ps1` install it when present with honest `gh` provenance notices, and `oxideswarm update` updates and rolls it back as a companion binary with clear guidance when the tray app is still running.
 - BENCH-4 harness (`benchmarks/grid/bench_offload.py`, `tests/test_bench_offload.py`): runs the two commands of W3 locally or through `submit --workspace` (cold, warm, after a one-line edit, with the client's CPU seconds) and applies the reading table of design 0125 D2; `bench_shard_r2_m1.py --build-once` measures M1 on two machines. Runbook in `benchmarks/grid/README.md`.
@@ -17,6 +20,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Master-worker link scheduling (`NET-11`, design 0132): prioritize tasks, cancellations, checkpoints, and task results ahead of queued file/blob chunks on both TCP and QUIC links in both directions without changing wire format.
+- Function-length guard (`JU6`, `MAINT-3`): `scripts/check_function_length.py` now recognizes `windows`-only allowlist entries so the check runs cleanly on both Windows and Linux without letting Windows-only functions grow.
+- Endurance harness (`TEST-139`): record per-probe `task_id`, `worker`, and `tries`, and preserve redacted/masked master logs when a check fails.
 - Dependencies (`Q119`, `DM3`): upgraded `sysinfo` `0.38.4 -> 0.40.5` (locked) on the workspace MSRV `1.96`, in the main and `fuzz/` workspaces; supersedes dependabot pull request 511.
 - Faster failover after a killed or crashed worker (`SCHED-6`, [design 0126](docs/design/0126-shorter-hold-after-a-closed-connection.md)): closed TCP connections use a 12 s adoption hold instead of 30 s, and workers cap their reconnect dial pause at 1 s while keeping running tasks (`JU1`).
 - Updated the ADOPT-1 round-one study kit templates and `scripts/study_timer.py` examples to `0.5.1`, separated the bilingual participant goal sheet from the facilitator solution commands, and added `tests/test_adopt1_kit_parity.py` (`JU9`).
@@ -25,6 +31,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Master handover persistence and step-5 firewall diagnostics (`BUG-184`): `oxideswarm handover take` and `give` now persist `[master].state_dir` and the concrete `[master].listen` address into `rusty-grid.toml` (`give` learns the running master's real bound address from `handover.settings.json` in `flag/env > live master > config > default` order, serves temporary moving/moved replies on it, and refuses foreign config `state_dir` before commit unless `--replace`), and step-5 reachability failures name the port and Windows Defender Firewall on both sides.
+- Master blob store output-pin eviction (`BUG-182`, [design 0006](docs/design/0006-content-addressed-data-plane.md)): capped finished-task output pins to at most half of `--blob-store-mb` (releasing the oldest pins early while keeping the newest task's outputs) so finished outputs cannot evict newly uploaded inputs or results.
+- Master action cache cap (`BUG-183`): clamped startup action-cache capacity to at most one quarter of `--blob-store-mb` with one warning line naming both flags (leaving the `4096`/`512 MiB` defaults unchanged) so cached results and finished outputs cannot starve new uploads on small stores.
+- Revoked member errors and `logs --follow` exit code (`BUG-181`, design 0130): improved revoked-member refusal wording and ensured `oxideswarm logs --follow` exits non-zero on failure.
 - CLI `--version` and `--help` usage lines now print the invoked program name (`oxideswarm` or `rusty-grid`) instead of always printing `rusty-grid` (`BUG-180`, `JU14`).
 - `scripts/agent_bridge.py`: `git_output()` now decodes UTF-8 (`encoding="utf-8", errors="replace"`) so `agent_bridge.py claim item` works on Windows non-UTF-8 code pages (`BUG-179`, `JU13`).
 - `scripts/ci_heartbeat.py`: drains child stdout non-blockingly for at most `--post-exit-drain` seconds (default 10 s) after command exit and prints one warning when a leftover descendant keeps the pipe open, preventing 45-minute Windows CI hangs (`TEST-138`, `JU13`).
