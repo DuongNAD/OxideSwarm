@@ -92,11 +92,13 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: cargo run --locked -p rusty_grid_cli --bin ox-mode -- test size
       - name: Rust function length check (at most 200 lines, design 0125 MAINT-3)
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-latest' || matrix.os == 'windows-latest'
+        shell: bash
         run: |
           git fetch --no-tags --depth=1 origin "+${{ (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000' && github.event.before) || github.base_ref || 'master' }}:refs/remotes/ci/fn-len-base"
-          python3 tests/test_function_length.py
-          python3 scripts/check_function_length.py --base-ref refs/remotes/ci/fn-len-base
+          PY="${{ matrix.os == 'windows-latest' && 'python' || 'python3' }}"
+          "$PY" tests/test_function_length.py
+          "$PY" scripts/check_function_length.py --base-ref refs/remotes/ci/fn-len-base
       - name: master compiles without default features (dashboard, p2p)
         if: matrix.os == 'ubuntu-latest'
         run: cargo check -p rusty_grid_master --no-default-features --locked
