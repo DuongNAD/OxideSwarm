@@ -355,9 +355,9 @@ Put the master's `cluster.secret` into `%USERPROFILE%\.oxideswarm\`, then in the
 * **Termux worker (works with the secret today)**: [`packaging/android/termux`](../packaging/android/README.md): run
   `install_termux_daemon.sh`, put the master's cluster address (`<MASTER_IP>:8088`) and the copied secret in place,
   then `start_worker.sh --daemon`.
-* **Android app (JNI)**: build `liboxideworker.so` first with `packaging/android/build_android_jni.sh --release`
-  and then the APK ([guide](../packaging/android/README.md)). Supports native cluster secret configuration via
-  `nativeSetClusterSecret` (note: the Gradle APK project in `packaging/android/app/` does not compile yet; see `AND-1` in [docs/BACKLOG.md](BACKLOG.md)).
+* **Android app (JNI)**: build `liboxideworker.so` first with `packaging/android/build_android_jni.sh --release --locked --target aarch64-linux-android`
+  (and `--target x86_64-linux-android` for emulators) and then the APK ([guide](../packaging/android/README.md)). Supports native cluster secret configuration via
+  `nativeSetClusterSecret`. The debug APK compiles, lints, and runs JVM unit tests in CI (`android app`, `AND-1`), while unified settings, live status, sleep evacuation, and emulator/phone tests remain open (`AND-2` to `AND-5` in [docs/BACKLOG.md](BACKLOG.md)).
 * **Dashboard from the phone**: start the master with `--dashboard-lan`, open `http://<MASTER_IP>:8080` and log in with
   the token from `oxideswarm secret show --dashboard-token`. The page's **"Scan Master"** button probes the current
   host, hosts saved in the browser and hosts the master lists in `/api/status`; it does not scan your subnet.
@@ -419,7 +419,7 @@ Start with `oxideswarm doctor --expect-workers <N>` on any machine that holds th
 | macOS, Intel | `x86_64-apple-darwin` | Release build only; not tested | |
 | Windows 11, x86_64 | `x86_64-pc-windows-msvc` | CI on every pull request; live runs on Windows 11 on 2026-11-09 (worker, USB kit, released archive) | `--isolation fs` uses an AppContainer; `cargo` and `--workspaces` run inside it on a worker that is not elevated (FEAT-3d). The `.ps1`, `.cmd` and `.vbs` launchers are checked as text only |
 | Linux, x86_64 | `x86_64-unknown-linux-gnu` (glibc 2.35 or newer) | CI on every pull request; benchmark in an arm64 VM | `--isolation fs` uses Landlock and seccomp. Under `fs+net` it adds a private network namespace where the host allows unprivileged user namespaces; seccomp blocks sockets either way |
-| Android, ARM64 | none (cross-compile with the NDK) | Host-side unit tests; Termux scripts tested with fake binaries | Not run on a device. The Android app does not build yet (AND-1) |
+| Android, ARM64 | none (cross-compile with the NDK; debug APK artifact in CI) | Host-side unit tests; Termux scripts tested with fake binaries; Android debug APK build, lint, and JVM unit tests in CI (`AND-1`) | Not run on an emulator or device yet (`AND-2` to `AND-5`) |
 
 Each archive has a `-gpu` variant built with `--features gpu-wgpu`.
 
@@ -436,7 +436,7 @@ OxideSwarm `0.5.1` covers the user story above. What it does not do yet:
 | Workspace trees skip symbolic links that leave the tree or traverse another link, and creating links on Windows needs Developer Mode | Out-of-tree or chained links are skipped with a notice; a Windows worker without Developer Mode skips symbolic links during sync and prints a warning to the task's `stderr` | By design ([design 0039](design/0039-agent-workspaces.md) W11) |
 | Process task checkpoint resumption is cooperative | Process tasks that emit `OXCP1` in-band checkpoints or write to `$OXIDESWARM_CHECKPOINT_DIR` resume after worker loss (`FEAT-5`, [design 0102](design/0102-process-task-checkpoints.md)); tasks that do not emit checkpoints restart from the beginning | By design (transparent OS process snapshot/restore is out of scope) |
 | User GPU workloads run on macOS and Windows under `--isolation fs` via `--isolation-read-dir`; Linux isolation omits GPU devices | The built-in GPU task is a verified matrix-multiply benchmark. Command tasks run native Metal (Apple Silicon) and Vulkan/CUDA/OptiX (Windows NVIDIA) under `--isolation fs`, `--isolation-read-dir` exposes external Python/ML runtimes read-only ([gpu-workloads.md](guides/gpu-workloads.md); cross-machine `--isolation off` baseline in [benchmarks/gpu-run](../benchmarks/gpu-run/README.md)), `--vram-mb` (FEAT-9a) reserves static VRAM on `master`, on macOS (`--features gpu-wgpu`) `vram_mb` defaults to Metal `recommendedMaxWorkingSetSize` with unified-memory live usable VRAM bounded by heartbeat `ram_available_mb` (`opt:unified-vram`, `opt:usable-vram-mb=<MB>`), and on Windows (`--features gpu-wgpu`) `vram_mb` defaults to DXGI `QueryVideoMemoryInfo` local `Budget - CurrentUsage`; Linux Landlock lacks `/dev/nvidia*` and `/dev/dri/*` rules, and Linux NVML/sysfs plus heartbeat-level discrete VRAM polling remain open | `R20` (Linux), `FEAT-9b` (Linux / heartbeat discrete VRAM polling, [design 0067](design/0067-multi-node-llm-serving-and-admission.md)), [design 0074](design/0074-external-runtime-allowlist-and-gpu-workloads.md) |
-| The Android app does not compile | Phones join through Termux only | AND-1 |
+| The Android app is not verified on a device yet | Debug APK builds, lints, and runs JVM unit tests in CI (`AND-1`), while settings/status wiring, sleep evacuation, and emulator/phone verification remain open; phones join through Termux today | AND-2 to AND-5 |
 | Compatibility spans one protocol version, newer master first | A `0.5.0` or `0.5.1` (`protocol 12`) master serves `0.4.9`–`0.4.11` (`protocol 11`) workers and clients and refuses `0.4.0`–`0.4.8` (`protocol 10`) peers; an older master refuses newer peers, and a peer two versions behind is refused | PROTO-5 (Partial: `release-skew` runs in CI; `PREVIOUS_PROTOCOL_RELEASE` pin move `v0.3.0 -> v0.4.8` pending) |
 
 The plan and the order of the work are in [docs/ROADMAP.md](ROADMAP.md). Every item, with its

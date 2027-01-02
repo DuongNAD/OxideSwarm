@@ -1,0 +1,159 @@
+name: Android App
+
+on:
+  workflow_call:
+  push:
+    branches: ['android-ci/**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+# Reusable Android app build workflow (AND-1 / AN6, design 0128; CT3-a, design 0130a).
+# Called by `.github/workflows/ci.yml` when Android/worker/control/core/CI paths change, and
+# triggered directly on `push` to `android-ci/**` branches so Android branches can be verified in
+# CI without opening a pull request. Every `uses:` action is pinned to a full 40-hex commit SHA.
+
+jobs:
+  android-app:
+    name: android app
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@3cfd829add0beb9cf7406e52147d74ad3db19d01 # 1.96.0
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: android-app
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+          cache-on-failure: true
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Build Android JNI libraries (worker + control, arm64-v8a and x86_64, release)
+        run: |
+          export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME}"
+          bash packaging/android/build_android_jni.sh --release --locked --target aarch64-linux-android
+          bash packaging/android/build_android_jni.sh --release --locked --target x86_64-linux-android
+          bash packaging/android/build_android_jni.sh --crate control --release --locked --target aarch64-linux-android
+          bash packaging/android/build_android_jni.sh --crate control --release --locked --target x86_64-linux-android
+          ls -lh \
+            packaging/android/app/app/src/main/jniLibs/arm64-v8a/liboxideworker.so \
+            packaging/android/app/app/src/main/jniLibs/x86_64/liboxideworker.so \
+            packaging/android/app/control/src/main/jniLibs/arm64-v8a/liboxidecontrol.so \
+            packaging/android/app/control/src/main/jniLibs/x86_64/liboxidecontrol.so
+      - name: Build, lint, and unit-test Android apps (:app and :control)
+        working-directory: packaging/android/app
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon --stacktrace assembleDebug lintDebug testDebugUnitTest
+      - name: Print Android lint reports on failure
+        if: failure()
+        run: |
+          found=0
+          for report in $(find packaging/android/app/app/build packaging/android/app/control/build -type f \( -name 'lint-results-debug.txt' -o -name 'lint-results-debug.xml' \) 2>/dev/null | sort); do
+            echo "=== $report ==="
+            cat "$report"
+            found=1
+          done
+          if [ "$found" -eq 0 ]; then
+            echo "No lint-results-debug text/xml report found under :app or :control build dirs"
+          fi
+      - name: Upload Android lint reports on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: oxideswarm-android-lint-report
+          path: |
+            packaging/android/app/app/build/reports/lint-results-debug.*
+            packaging/android/app/control/build/reports/lint-results-debug.*
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Verify both APKs (isolated JNI libraries and merged manifest permissions)
+        run: |
+          WORKER_APK="packaging/android/app/app/build/outputs/apk/debug/app-debug.apk"
+          CONTROL_APK="packaging/android/app/control/build/outputs/apk/debug/control-debug.apk"
+          test -f "$WORKER_APK"
+          test -f "$CONTROL_APK"
+
+          echo "=== Worker APK ($WORKER_APK) ==="
+          ls -lh "$WORKER_APK"
+          wc -c "$WORKER_APK"
+          unzip -l "$WORKER_APK" > "$RUNNER_TEMP/worker-apk-contents.txt"
+          cat "$RUNNER_TEMP/worker-apk-contents.txt"
+          grep -q "lib/arm64-v8a/liboxideworker.so" "$RUNNER_TEMP/worker-apk-contents.txt"
+          grep -q "lib/x86_64/liboxideworker.so" "$RUNNER_TEMP/worker-apk-contents.txt"
+          if grep -q "liboxidecontrol.so" "$RUNNER_TEMP/worker-apk-contents.txt"; then
+            echo "ERROR: Worker APK must NOT contain liboxidecontrol.so" >&2
+            exit 1
+          fi
+          WORKER_MANIFEST="$(find packaging/android/app/app/build/intermediates/merged_manifests/debug -name AndroidManifest.xml | head -n 1)"
+          test -n "$WORKER_MANIFEST"
+          echo "=== Worker merged manifest permissions ($WORKER_MANIFEST) ==="
+          python3 -c 'import sys, xml.etree.ElementTree as ET; root = ET.parse(sys.argv[1]).getroot(); ns = "{http://schemas.android.com/apk/res/android}"; perms = sorted({el.attrib.get(ns + "name", "") for el in root if el.tag in ("uses-permission", "uses-permission-sdk-23")}); print("\n".join(perms))' "$WORKER_MANIFEST"
+
+          echo "=== Control APK ($CONTROL_APK) ==="
+          ls -lh "$CONTROL_APK"
+          wc -c "$CONTROL_APK"
+          unzip -l "$CONTROL_APK" > "$RUNNER_TEMP/control-apk-contents.txt"
+          cat "$RUNNER_TEMP/control-apk-contents.txt"
+          grep -q "lib/arm64-v8a/liboxidecontrol.so" "$RUNNER_TEMP/control-apk-contents.txt"
+          grep -q "lib/x86_64/liboxidecontrol.so" "$RUNNER_TEMP/control-apk-contents.txt"
+          if grep -q "liboxideworker.so" "$RUNNER_TEMP/control-apk-contents.txt"; then
+            echo "ERROR: Control APK must NOT contain liboxideworker.so" >&2
+            exit 1
+          fi
+          CONTROL_MANIFEST="$(find packaging/android/app/control/build/intermediates/merged_manifests/debug -name AndroidManifest.xml | head -n 1)"
+          test -n "$CONTROL_MANIFEST"
+          echo "=== Control merged manifest permissions ($CONTROL_MANIFEST) ==="
+          python3 - "$CONTROL_MANIFEST" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          root = ET.parse(sys.argv[1]).getroot()
+          ns = "{http://schemas.android.com/apk/res/android}"
+          perms = sorted({
+              el.attrib.get(ns + "name", "")
+              for el in root
+              if el.tag in ("uses-permission", "uses-permission-sdk-23")
+          })
+          for p in perms:
+              print(p)
+
+          expected = sorted([
+              "android.permission.ACCESS_NETWORK_STATE",
+              "android.permission.INTERNET",
+              "android.permission.USE_BIOMETRIC",
+              "com.oxideswarm.control.debug.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION",
+          ])
+          if perms != expected:
+              print(
+                  f"ERROR: Control APK permissions mismatch!\n  actual:   {perms}\n  expected: {expected}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          PY
+      - name: Upload worker debug APK artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: oxideswarm-android-debug-apk
+          path: packaging/android/app/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload control debug APK artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: oxideswarm-control-debug-apk
+          path: packaging/android/app/control/build/outputs/apk/debug/control-debug.apk
+          if-no-files-found: error
+          retention-days: 14

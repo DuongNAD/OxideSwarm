@@ -2,9 +2,9 @@
 # ==============================================================================
 # build_android_jni.sh — Automated JNI Cross-Compilation Script for OxideSwarm
 #
-# Compiles: liboxideworker.so (crates/android_bridge)
+# Compiles: liboxideworker.so (crates/android_bridge) or liboxidecontrol.so (crates/control_bridge)
 # Target:   aarch64-linux-android (ARM64-v8a)
-# Output:   packaging/android/app/app/src/main/jniLibs/arm64-v8a/liboxideworker.so
+# Output:   packaging/android/app/{app,control}/src/main/jniLibs/<abi>/liboxide{worker,control}.so
 # ==============================================================================
 
 set -euo pipefail
@@ -40,8 +40,9 @@ get_clang_triple_for_target() {
     esac
 }
 
+CRATE_KIND="worker"
 TARGET="aarch64-linux-android"
-API_LEVEL=24
+API_LEVEL=""
 BUILD_PROFILE="debug"
 CHECK_ONLY=false
 DRY_RUN=false
@@ -52,11 +53,13 @@ usage() {
 ${BOLD}Usage:${NC} $(basename "$0") [OPTIONS]
 
 ${BOLD}Options:${NC}
+  --crate <KIND>        Which JNI crate to build: worker (default, API 24) or control (API 30)
   --check               Verify host cross-compilation prerequisites (Cargo, target, NDK) and exit
   --dry-run             Print toolchain paths and cargo build command without compiling
   --release             Build in release mode (heavily optimized cdylib)
+  --locked              Pass --locked to cargo build
   --target <TRIPLE>     Cross-compilation target (default: aarch64-linux-android)
-  --api-level <N>       Android API level (default: 24)
+  --api-level <N>       Android API level (default: 24 for worker, 30 for control)
   --features <LIST>     Cargo feature flags to pass
   -h, --help            Show this help message
 
@@ -70,6 +73,14 @@ EOF
 # Parse command line arguments
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --crate)
+            if [[ $# -lt 2 ]]; then
+                log_err "--crate requires a value: worker or control"
+                exit 2
+            fi
+            CRATE_KIND="$2"
+            shift 2
+            ;;
         --check)
             CHECK_ONLY=true
             shift
@@ -80,6 +91,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --release)
             BUILD_PROFILE="release"
+            shift
+            ;;
+        --locked)
+            CARGO_FLAGS="${CARGO_FLAGS} --locked"
             shift
             ;;
         --target)
@@ -103,6 +118,29 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+case "${CRATE_KIND}" in
+    worker)
+        CARGO_PACKAGE="rusty_grid_android_bridge"
+        LIB_FILENAME="liboxideworker.so"
+        JNI_DEST_MODULE="app"
+        DEFAULT_API_LEVEL=24
+        ;;
+    control)
+        CARGO_PACKAGE="rusty_grid_control_bridge"
+        LIB_FILENAME="liboxidecontrol.so"
+        JNI_DEST_MODULE="control"
+        DEFAULT_API_LEVEL=30
+        ;;
+    *)
+        log_err "Unknown --crate value: '${CRATE_KIND}' (expected 'worker' or 'control')"
+        exit 2
+        ;;
+esac
+
+if [[ -z "${API_LEVEL}" ]]; then
+    API_LEVEL="${DEFAULT_API_LEVEL}"
+fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKSPACE_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
@@ -145,6 +183,8 @@ fi
 NDK_DIR=""
 if [[ -n "${ANDROID_NDK_HOME:-}" && -d "${ANDROID_NDK_HOME}" ]]; then
     NDK_DIR="${ANDROID_NDK_HOME}"
+elif [[ -n "${ANDROID_NDK_LATEST_HOME:-}" && -d "${ANDROID_NDK_LATEST_HOME}" ]]; then
+    NDK_DIR="${ANDROID_NDK_LATEST_HOME}"
 elif [[ -n "${ANDROID_NDK_ROOT:-}" && -d "${ANDROID_NDK_ROOT}" ]]; then
     NDK_DIR="${ANDROID_NDK_ROOT}"
 elif [[ -n "${ANDROID_HOME:-}" && -d "${ANDROID_HOME}/ndk" ]]; then
@@ -244,12 +284,14 @@ if [[ "$BUILD_PROFILE" == "release" ]]; then
     PROFILE_FLAG="--release"
 fi
 
-BUILD_CMD="cargo build --target ${TARGET} -p rusty_grid_android_bridge ${PROFILE_FLAG} ${CARGO_FLAGS}"
+BUILD_CMD="cargo build --target ${TARGET} -p ${CARGO_PACKAGE} ${PROFILE_FLAG} ${CARGO_FLAGS}"
+DEST_DIR="${SCRIPT_DIR}/app/${JNI_DEST_MODULE}/src/main/jniLibs/${ABI_NAME}"
 
 if [[ "$DRY_RUN" == true ]]; then
     log_ok "[DRY-RUN] JNI Execution plan confirmed."
+    echo "Crate: ${CRATE_KIND} (${CARGO_PACKAGE}, API level ${API_LEVEL})"
     echo "Command: ${BUILD_CMD}"
-    echo "Destination: ${SCRIPT_DIR}/app/app/src/main/jniLibs/${ABI_NAME}/liboxideworker.so"
+    echo "Destination: ${DEST_DIR}/${LIB_FILENAME}"
     exit 0
 fi
 
@@ -260,32 +302,32 @@ if [[ -z "$NDK_DIR" ]]; then
     exit 1
 fi
 
-log_info "Executing JNI Build: ${BUILD_CMD}"
+log_info "Executing JNI Build (${CRATE_KIND}, API ${API_LEVEL}): ${BUILD_CMD}"
 eval "${BUILD_CMD}"
 
 # Locate compiled .so
-OUTPUT_SO="${WORKSPACE_ROOT}/target/${TARGET}/${BUILD_PROFILE}/liboxideworker.so"
+TARGET_ROOT="${CARGO_TARGET_DIR:-${WORKSPACE_ROOT}/target}"
+OUTPUT_SO="${TARGET_ROOT}/${TARGET}/${BUILD_PROFILE}/${LIB_FILENAME}"
 if [[ -f "$OUTPUT_SO" ]]; then
     # Strip debug symbols if strip binary is available and release build
     if [[ -n "$STRIP_BIN" && -x "$STRIP_BIN" && "$BUILD_PROFILE" == "release" ]]; then
-        log_info "Stripping symbols from liboxideworker.so..."
+        log_info "Stripping symbols from ${LIB_FILENAME}..."
         "${STRIP_BIN}" --strip-unneeded "${OUTPUT_SO}" || true
     fi
 
     SO_SIZE=$(ls -lh "$OUTPUT_SO" | awk '{print $5}')
-    log_ok "Compiled liboxideworker.so (${SO_SIZE})"
+    SO_BYTES=$(wc -c < "$OUTPUT_SO" | tr -d ' ')
+    log_ok "Compiled ${LIB_FILENAME} (${SO_SIZE}, ${SO_BYTES} bytes) for ${ABI_NAME}"
 
     # Copy to Android Studio project jniLibs
-    DEST_DIR="${SCRIPT_DIR}/app/app/src/main/jniLibs/${ABI_NAME}"
     mkdir -p "${DEST_DIR}"
-    cp -f "${OUTPUT_SO}" "${DEST_DIR}/liboxideworker.so"
-    log_ok "Deployed library to: ${DEST_DIR}/liboxideworker.so"
+    cp -f "${OUTPUT_SO}" "${DEST_DIR}/${LIB_FILENAME}"
+    log_ok "Deployed library to: ${DEST_DIR}/${LIB_FILENAME}"
 
     echo "=================================================================="
     echo "Android Native JNI Shared Library successfully deployed!"
-    echo "Location: ${DEST_DIR}/liboxideworker.so (${SO_SIZE})"
-    echo "Engine:   In-Process POSIX pthreads / Multi-threaded Tokio"
-    echo "PPK:      100% Immune (0 child processes)"
+    echo "Crate:    ${CRATE_KIND} (${CARGO_PACKAGE}, API ${API_LEVEL})"
+    echo "Location: ${DEST_DIR}/${LIB_FILENAME} (${SO_SIZE})"
     echo "=================================================================="
 else
     log_err "Expected shared library not found at ${OUTPUT_SO}"
