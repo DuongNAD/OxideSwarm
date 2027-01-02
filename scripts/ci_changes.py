@@ -16,6 +16,8 @@ GIT_TIMEOUT_SECS = 30
 ANDROID_PATH_PREFIXES = (
     "packaging/android/",
     "crates/android_bridge/",
+    "crates/control/",
+    "crates/control_bridge/",
     "crates/worker/",
     "crates/core/",
 )

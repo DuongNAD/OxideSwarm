@@ -22,3 +22,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "OxideSwarmWorker"
 include(":app")
+include(":control")

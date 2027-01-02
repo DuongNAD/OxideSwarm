@@ -78,8 +78,11 @@ class ClassifierTests(unittest.TestCase):
         mod = load_ci_changes()
         for yes in (
             "packaging/android/app/build.gradle.kts",
+            "packaging/android/app/control/build.gradle.kts",
             "packaging/android/build_android_jni.sh",
             "crates/android_bridge/src/lib.rs",
+            "crates/control/src/lib.rs",
+            "crates/control_bridge/src/lib.rs",
             "crates/worker/src/lib.rs",
             "crates/core/src/protocol.rs",
             ".github/workflows/ci.yml",
@@ -461,9 +464,16 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("aarch64-linux-android,x86_64-linux-android", android)
         self.assertIn("build_android_jni.sh --release --locked --target aarch64-linux-android", android)
         self.assertIn("build_android_jni.sh --release --locked --target x86_64-linux-android", android)
+        self.assertIn("build_android_jni.sh --crate control --release --locked --target aarch64-linux-android", android)
+        self.assertIn("build_android_jni.sh --crate control --release --locked --target x86_64-linux-android", android)
         self.assertIn("./gradlew --no-daemon --stacktrace assembleDebug lintDebug testDebugUnitTest", android)
         self.assertIn("lib/arm64-v8a/liboxideworker.so", android)
         self.assertIn("lib/x86_64/liboxideworker.so", android)
+        self.assertIn("lib/arm64-v8a/liboxidecontrol.so", android)
+        self.assertIn("lib/x86_64/liboxidecontrol.so", android)
+        self.assertIn("Worker APK must NOT contain liboxidecontrol.so", android)
+        self.assertIn("Control APK must NOT contain liboxideworker.so", android)
+        self.assertIn("android.permission.USE_BIOMETRIC", android)
         self.assertIn("retention-days: 14", android)
 
         mod = load_ci_changes()
