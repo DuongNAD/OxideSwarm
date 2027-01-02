@@ -14,7 +14,7 @@ use crate::verify_gate::{
 use super::plan::confine_mcp_path;
 use super::{
     check_opt_str, check_opt_u64, McpState, ToolCallContext, ToolCallResult, VERIFY_MAX_PROFILES,
-    VERIFY_MAX_PROFILE_NAME, VERIFY_MAX_TIMEOUT_SECS,
+    VERIFY_MAX_PROFILE_NAME, VERIFY_MAX_TIMEOUT_SECS, VERIFY_MAX_WAIT_SECS,
 };
 
 pub(super) async fn tool_verify(
@@ -134,6 +134,19 @@ pub(crate) async fn tool_verify_in_dir(
         Err(e) => return ToolCallResult::error(e),
     };
 
+    let wait_secs = match check_opt_u64(obj, "wait_secs") {
+        Ok(Some(0)) => {
+            return ToolCallResult::error("Property 'wait_secs' must be at least 1");
+        }
+        Ok(Some(w)) if w > VERIFY_MAX_WAIT_SECS => {
+            return ToolCallResult::error(format!(
+                "Property 'wait_secs' must be between 1 and {VERIFY_MAX_WAIT_SECS}"
+            ));
+        }
+        Ok(w) => w,
+        Err(e) => return ToolCallResult::error(e),
+    };
+
     let remote = match check_opt_str(obj, "remote") {
         Ok(opt) => opt
             .map(str::trim)
@@ -176,6 +189,7 @@ pub(crate) async fn tool_verify_in_dir(
         max_verifies_per_hour,
         hub_dir: resolve_hub_dir(None),
         breaker_threshold: CIRCUIT_BREAKER_THRESHOLD,
+        wait_secs,
     };
 
     let result = Box::pin(run_verify_gate_with_options_cancellable(
@@ -409,6 +423,9 @@ mod tests {
                 "timeout_secs",
                 json!({"task": "T-1", "timeout_secs": 86_401}),
             ),
+            ("wait_secs", json!({"task": "T-1", "wait_secs": "10"})),
+            ("wait_secs", json!({"task": "T-1", "wait_secs": 0})),
+            ("wait_secs", json!({"task": "T-1", "wait_secs": 86_401})),
             ("task", json!({"task": "-bad"})),
             ("profiles", json!({"task": "T-1", "profiles": [""]})),
             (
@@ -424,5 +441,22 @@ mod tests {
                 "expected upfront '{field}' validation error (not git/plan error), got: {text}"
             );
         }
+    }
+
+    #[test]
+    fn verify_tool_wait_secs_schema_and_validation() {
+        let ok = |v: serde_json::Value| validate_tool_arguments("verify", &v);
+        assert!(ok(json!({"task": "T-1", "wait_secs": 0})).is_err());
+        assert!(ok(json!({"task": "T-1", "wait_secs": 1})).is_ok());
+        assert!(ok(json!({"task": "T-1", "wait_secs": 86_400})).is_ok());
+        assert!(ok(json!({"task": "T-1", "wait_secs": 86_401})).is_err());
+        assert!(ok(json!({"task": "T-1", "wait_secs": "5"})).is_err());
+        let schema = crate::mcp::available_tools()
+            .into_iter()
+            .find(|d| d.name == "verify")
+            .unwrap()
+            .input_schema;
+        assert_eq!(schema["properties"]["wait_secs"]["minimum"], 1);
+        assert_eq!(schema["properties"]["wait_secs"]["maximum"], 86_400);
     }
 }

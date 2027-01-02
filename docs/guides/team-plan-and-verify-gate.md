@@ -104,7 +104,7 @@ oxideswarm plan check-diff origin/main..HEAD
 
 ### 4. Run the verification gate across the grid
 
-`oxideswarm verify` syncs the worktree into a remote worker workspace, executes every profile named in `task.verify` (respecting `require`, `matrix`, and `shards`), records `.oxideswarm/verify/<TASK_ID>.json` (including the verified `base` commit), and emits a compact JSON report capped at 4 KiB (`--json`) so an MCP or CLI coding agent does not overflow its context window. After three consecutive identical failures on the same task, the circuit breaker marks the lease blocked until a human runs `oxideswarm plan unblock <TASK_ID> --by <PERSON>`.
+`oxideswarm verify` syncs the worktree into a remote worker workspace, executes every profile named in `task.verify` (respecting `require`, `matrix`, and `shards`), records `.oxideswarm/verify/<TASK_ID>.json` (including the verified `base` commit), and emits a compact JSON report capped at 4 KiB (`--json`) so an MCP or CLI coding agent does not overflow its context window. `--timeout-secs` sets the per-task execution timeout for each cell (default `1800`), while `--wait-secs` (MCP `wait_secs`) bounds the whole run including uploads and defaults to `placeable_cells * timeout_secs + 5` so queued profiles behind limited worker slots do not time out at a single task's timeout. After three consecutive identical failures on the same task, the circuit breaker marks the lease blocked until a human runs `oxideswarm plan unblock <TASK_ID> --by <PERSON>`.
 
 On Agent A's machine (inside `wt-WAVE-1`, macOS or Linux):
 
