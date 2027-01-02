@@ -424,17 +424,38 @@ class WorkflowContractTests(unittest.TestCase):
             if line.startswith("    if:"):
                 self.assertNotIn("matrix.", line)
 
-        # Every `uses:` action must be pinned to a 40-hex SHA.
+        # Every external `uses:` action must be pinned to a 40-hex SHA; local reusable workflows
+        # (`./.github/workflows/*.yml`) are pinned by the repository commit itself.
         for line in ci.splitlines():
             if "uses:" in line and not line.lstrip().startswith("#"):
+                if "uses: ./.github/workflows/" in line:
+                    continue
                 self.assertRegex(line, r"@[0-9a-f]{40}\b", f"unpinned action in ci.yml: {line}")
 
     def test_ci_yml_android_app_job_and_wrapper(self):
         ci = read_text(CI_YML_PATH)
-        android = job_block(ci, "android-app")
+        android_caller = job_block(ci, "android-app")
+        self.assertIn("name: android app", android_caller)
+        self.assertIn("needs: changes", android_caller)
+        self.assertIn("needs.changes.outputs.run_android == 'true'", android_caller)
+        self.assertIn("uses: ./.github/workflows/android.yml", android_caller)
+
+        android_yml_path = os.path.join(ROOT, ".github", "workflows", "android.yml")
+        self.assertTrue(os.path.isfile(android_yml_path), "missing .github/workflows/android.yml")
+        android_yml = read_text(android_yml_path)
+        self.assertIn("workflow_call:", android_yml)
+        self.assertIn("branches: ['android-ci/**']", android_yml)
+        self.assertIn("permissions:\n  contents: read", android_yml)
+        self.assertIn("cancel-in-progress: true", android_yml)
+        self.assertNotIn("secrets.", android_yml)
+        for line in android_yml.splitlines():
+            if "uses:" in line and not line.lstrip().startswith("#"):
+                self.assertRegex(
+                    line, r"@[0-9a-f]{40}\b", f"unpinned action in android.yml: {line}"
+                )
+
+        android = job_block(android_yml, "android-app")
         self.assertIn("name: android app", android)
-        self.assertIn("needs: changes", android)
-        self.assertIn("needs.changes.outputs.run_android == 'true'", android)
         self.assertIn("runs-on: ubuntu-latest", android)
         self.assertIn("aarch64-linux-android,x86_64-linux-android", android)
         self.assertIn("build_android_jni.sh --release --locked --target aarch64-linux-android", android)
@@ -443,6 +464,9 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("lib/arm64-v8a/liboxideworker.so", android)
         self.assertIn("lib/x86_64/liboxideworker.so", android)
         self.assertIn("retention-days: 14", android)
+
+        mod = load_ci_changes()
+        self.assertTrue(mod.is_android_path(".github/workflows/android.yml"))
 
         app_root = os.path.join(ROOT, "packaging", "android", "app")
         # Broken top-level symlink packaging/android/app/src must stay removed (AND-1).
