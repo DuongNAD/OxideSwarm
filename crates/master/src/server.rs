@@ -78,7 +78,8 @@ pub use tasks_and_blobs::{handle_task_progress_with_broadcast, handle_task_resul
 use tasks_and_blobs::{spawn_blob_store_sweeper, terminal_result};
 
 use crate::action_cache::{
-    ActionCache, ActionCacheConfig, ACTION_CACHE_FILE, DEFAULT_ACTION_CACHE_MAX_BYTES,
+    clamp_action_cache_max_bytes, ActionCache, ActionCacheConfig, ACTION_CACHE_FILE,
+    DEFAULT_ACTION_CACHE_MAX_BYTES,
 };
 use crate::auth::DevBypass;
 use crate::blob_store::{BlobStore, BlobStoreConfig};
@@ -704,6 +705,31 @@ pub struct MasterServer {
     auth_ctx: MasterAuthContext,
 }
 
+async fn open_master_action_cache(
+    requested_max_bytes: u64,
+    state_dir: Option<&std::path::Path>,
+    blob_store: Option<Arc<BlobStore>>,
+) -> GridResult<Option<Arc<ActionCache>>> {
+    let (effective_max_bytes, warning) = clamp_action_cache_max_bytes(
+        requested_max_bytes,
+        blob_store.as_ref().map(|s| s.max_bytes()),
+    );
+    if let Some(msg) = warning {
+        warn!("{msg}");
+    }
+    if effective_max_bytes == 0 {
+        return Ok(None);
+    }
+    let cache_cfg = ActionCacheConfig {
+        max_bytes: effective_max_bytes,
+        persist_path: state_dir.map(|dir| dir.join(ACTION_CACHE_FILE)),
+    };
+    let opened = tokio::task::spawn_blocking(move || ActionCache::open(cache_cfg, blob_store))
+        .await
+        .map_err(|e| GridError::Config(format!("Action cache start-up failed: {e}")))?;
+    Ok(Some(opened))
+}
+
 impl MasterServer {
     /// Binds TCP listener with provided registry, allocating default task queue and notify triggers.
     pub async fn bind(config: ServerConfig, registry: WorkerRegistry) -> GridResult<Self> {
@@ -824,23 +850,12 @@ impl MasterServer {
             None => None,
         };
 
-        let action_cache = if config.action_cache_max_bytes > 0 {
-            let cache_cfg = ActionCacheConfig {
-                max_bytes: config.action_cache_max_bytes,
-                persist_path: config
-                    .state_dir
-                    .as_ref()
-                    .map(|dir| dir.join(ACTION_CACHE_FILE)),
-            };
-            let cache_blobs = blob_store.clone();
-            let opened =
-                tokio::task::spawn_blocking(move || ActionCache::open(cache_cfg, cache_blobs))
-                    .await
-                    .map_err(|e| GridError::Config(format!("Action cache start-up failed: {e}")))?;
-            Some(opened)
-        } else {
-            None
-        };
+        let action_cache = open_master_action_cache(
+            config.action_cache_max_bytes,
+            config.state_dir.as_deref(),
+            blob_store.clone(),
+        )
+        .await?;
 
         queue
             .set_session_resume_hold(config.session_resume_hold)
