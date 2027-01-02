@@ -106,6 +106,13 @@ pub const STORE_FORMAT_VERSION: u32 = 6;
 /// `DEPLOYMENT.md` 3.5); format 1..=5 JSON snapshots carry over unchanged with `cached`
 /// defaulting to `false`.
 const MIN_COMPATIBLE_JOURNAL_FORMAT: u32 = 6;
+/// Oldest protocol version whose uncompacted bincode journal records decode identically under
+/// [`STORE_FORMAT_VERSION`] (format 6). Protocol 13 (design 0131) adds only new wire enum
+/// variants and does not change `Task`, `TaskResult`, or `JournalRecord`, so an uncompacted
+/// format-6 journal written by protocol 12 (v0.5.1) opens cleanly and upgrades its 24-byte header
+/// to [`PROTOCOL_VERSION_CURRENT`]; protocol 11 and below (as well as future protocol versions
+/// above [`PROTOCOL_VERSION_CURRENT`]) remain refused.
+const MIN_COMPATIBLE_JOURNAL_PROTOCOL: u32 = 12;
 /// Oldest layout version this module still opens. A version 1..=5 journal can only hold records of
 /// an older `Task`/`TaskResult` layout and is refused if uncompacted (`parse_journal`); a snapshot
 /// is JSON and carries over unchanged, as does a header-only journal of a clean shutdown, so the
@@ -440,11 +447,11 @@ impl TaskStore {
                     .and_then(|()| sync_file_all(&journal, &dir, "journal_tail"))
                     .map_err(|e| storage_io(&journal_path, "truncate", e))?;
             }
-            if loaded.format != STORE_FORMAT_VERSION {
-                // Additive format upgrade (e.g. 4 -> 5 at protocol 10): existing frames decode
-                // identically, so stamp the current format version in the 24-byte header before
-                // any new-variant frame is appended. Only the format u32 changes; magic, protocol
-                // and generation are identical.
+            if loaded.format != STORE_FORMAT_VERSION || loaded.protocol != PROTOCOL_VERSION_CURRENT
+            {
+                // Additive format or protocol upgrade (e.g. protocol 12 -> 13 at format 6):
+                // existing frames decode identically, so stamp the current format and protocol
+                // version in the 24-byte header and sync before any new frame is appended.
                 journal
                     .seek(SeekFrom::Start(0))
                     .and_then(|_| {
@@ -1298,6 +1305,8 @@ struct LoadedJournal {
     records: Vec<JournalRecord>,
     /// Store format version read from the journal header (`STORE_FORMAT_VERSION` when recreated).
     format: u32,
+    /// Protocol version read from the journal header (`PROTOCOL_VERSION_CURRENT` when recreated).
+    protocol: u32,
     /// Length of the valid prefix (header plus whole frames).
     valid_len: u64,
     truncated_tail: bool,
@@ -1373,6 +1382,7 @@ fn parse_journal(path: &Path, bytes: &[u8], snapshot_generation: u64) -> GridRes
     let mut out = LoadedJournal {
         records: Vec::new(),
         format: STORE_FORMAT_VERSION,
+        protocol: PROTOCOL_VERSION_CURRENT,
         valid_len: HEADER_LEN as u64,
         truncated_tail: false,
         reset: false,
@@ -1399,6 +1409,7 @@ fn parse_journal(path: &Path, bytes: &[u8], snapshot_generation: u64) -> GridRes
     }
     let header = parse_header(path, JOURNAL_MAGIC, bytes)?;
     out.format = header.format;
+    out.protocol = header.protocol;
     if header.generation < snapshot_generation {
         warn!(
             "task store: {} (generation {}) predates the snapshot (generation {}); a compaction \
@@ -1424,7 +1435,9 @@ fn parse_journal(path: &Path, bytes: &[u8], snapshot_generation: u64) -> GridRes
             || header.format < MIN_COMPATIBLE_JOURNAL_FORMAT;
         return Ok(out);
     }
-    if header.protocol != PROTOCOL_VERSION_CURRENT || header.format < MIN_COMPATIBLE_JOURNAL_FORMAT
+    if header.protocol < MIN_COMPATIBLE_JOURNAL_PROTOCOL
+        || header.protocol > PROTOCOL_VERSION_CURRENT
+        || header.format < MIN_COMPATIBLE_JOURNAL_FORMAT
     {
         return Err(GridError::Storage(format!(
             "{} holds uncompacted records written by store format {} / protocol version {}, but \
@@ -2057,6 +2070,62 @@ mod tests {
             set_header_format(&journal_path(dir.path()), old_format);
             let msg = expect_storage_err(TaskStore::open(dir.path()));
             assert!(msg.contains("uncompacted records"), "{msg}");
+        }
+    }
+
+    /// Protocol 13 (design 0131) adds only new wire enum variants and keeps `Task`, `TaskResult`,
+    /// and `JournalRecord` unchanged at store format 6. An uncompacted format-6 journal written by
+    /// protocol 12 (v0.5.1) must open cleanly, keep every record, and upgrade its header to
+    /// `PROTOCOL_VERSION_CURRENT` (13), while protocol 11 and protocol 14 stay refused.
+    #[test]
+    fn uncompacted_protocol_12_format_6_journal_upgrades_while_11_and_14_stay_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let records = [marker(10), marker(20), marker(30)];
+        write_all(dir.path(), &records);
+        let jpath = journal_path(dir.path());
+        set_header_format(&jpath, STORE_FORMAT_VERSION);
+        set_header_version(&jpath, MIN_COMPATIBLE_JOURNAL_PROTOCOL);
+
+        {
+            let (store, rec) = TaskStore::open(dir.path()).unwrap();
+            assert_eq!(rec.records, records);
+            assert!(!rec.truncated_tail);
+            assert!(!rec.stale_journal_discarded);
+            store.append_durable_blocking(&marker(40)).unwrap();
+        }
+
+        // On-disk header was stamped and synced to PROTOCOL_VERSION_CURRENT.
+        let bytes = std::fs::read(&jpath).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+            STORE_FORMAT_VERSION
+        );
+        assert_eq!(
+            u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
+            PROTOCOL_VERSION_CURRENT
+        );
+        let (_store, rec2) = TaskStore::open(dir.path()).unwrap();
+        assert_eq!(
+            rec2.records,
+            [marker(10), marker(20), marker(30), marker(40)]
+        );
+
+        // Protocol 11 (below MIN_COMPATIBLE_JOURNAL_PROTOCOL) and protocol 14 (future) stay refused.
+        for bad_proto in [
+            MIN_COMPATIBLE_JOURNAL_PROTOCOL - 1,
+            PROTOCOL_VERSION_CURRENT + 1,
+        ] {
+            let bad_dir = tempfile::tempdir().unwrap();
+            write_all(bad_dir.path(), &[marker(1)]);
+            let p = journal_path(bad_dir.path());
+            set_header_format(&p, STORE_FORMAT_VERSION);
+            set_header_version(&p, bad_proto);
+            let msg = expect_storage_err(TaskStore::open(bad_dir.path()));
+            assert!(msg.contains("uncompacted records"), "{bad_proto}: {msg}");
+            assert!(
+                msg.contains(&format!("protocol version {bad_proto}")),
+                "{bad_proto}: {msg}"
+            );
         }
     }
 
