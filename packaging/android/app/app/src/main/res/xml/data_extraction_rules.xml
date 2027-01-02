@@ -1,21 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- The cluster secret (BootCompletedReceiver.SECRET_PREFS_NAME) stays on the device. The app keeps
-     its preferences in device-protected storage, hence device_sharedpref as well. AGP 8.2 Lint's
-     FullBackupContentDetector rejects the OS-supported device_sharedpref domain, so suppress that
-     check on the device_sharedpref lines only. -->
-<data-extraction-rules xmlns:tools="http://schemas.android.com/tools">
+<!-- The cluster secret (BootCompletedReceiver.SECRET_PREFS_NAME) stays on the device. Because the
+     app stores preferences in device-protected storage on Android 7+, excluding
+     domain="device_sharedpref" is required for cloud-backup and device-transfer. AGP 8.2 Lint does
+     not recognize device_sharedpref, so silence only FullBackupContent/DataExtractionRules here
+     instead of removing or renaming those exclusions. -->
+<data-extraction-rules
+    xmlns:tools="http://schemas.android.com/tools"
+    tools:ignore="FullBackupContent,DataExtractionRules">
     <cloud-backup>
         <exclude domain="sharedpref" path="worker_secure_tokens.xml" />
-        <exclude
-            domain="device_sharedpref"
-            path="worker_secure_tokens.xml"
-            tools:ignore="FullBackupContent,DataExtractionRules" />
+        <exclude domain="device_sharedpref" path="worker_secure_tokens.xml" />
     </cloud-backup>
     <device-transfer>
         <exclude domain="sharedpref" path="worker_secure_tokens.xml" />
-        <exclude
-            domain="device_sharedpref"
-            path="worker_secure_tokens.xml"
-            tools:ignore="FullBackupContent,DataExtractionRules" />
+        <exclude domain="device_sharedpref" path="worker_secure_tokens.xml" />
     </device-transfer>
 </data-extraction-rules>

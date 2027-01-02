@@ -56,10 +56,23 @@ jobs:
       - name: Print Android lint report on failure
         if: failure()
         run: |
-          REPORT="packaging/android/app/app/build/intermediates/lint_intermediate_text_report/debug/lint-results-debug.txt"
-          if [ -f "$REPORT" ]; then
-            cat "$REPORT"
+          found=0
+          for report in $(find packaging/android/app/app/build -type f \( -name 'lint-results-debug.txt' -o -name 'lint-results-debug.xml' \) 2>/dev/null | sort); do
+            echo "=== $report ==="
+            cat "$report"
+            found=1
+          done
+          if [ "$found" -eq 0 ]; then
+            echo "No lint-results-debug text/xml report found under packaging/android/app/app/build"
           fi
+      - name: Upload Android lint report on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: oxideswarm-android-lint-report
+          path: packaging/android/app/app/build/reports/lint-results-debug.*
+          if-no-files-found: ignore
+          retention-days: 14
       - name: Verify APK contains arm64-v8a and x86_64 JNI libraries and print permissions
         run: |
           APK="packaging/android/app/app/build/outputs/apk/debug/app-debug.apk"
