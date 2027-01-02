@@ -19,6 +19,47 @@ pub const DEFAULT_ACTION_CACHE_MAX_BYTES: u64 = 512 * 1024 * 1024;
 /// Relative filename under `--state-dir` for durable action cache metadata.
 pub const ACTION_CACHE_FILE: &str = "action_cache.json";
 
+/// Bounds the action cache to at most one quarter of the blob store's `max_bytes` (`BUG-183`).
+///
+/// Terminal task output pins may hold up to half of the blob store (`BUG-182`). Capping the
+/// action cache at one quarter leaves at least a quarter of `max_bytes` unpinned for newly
+/// uploaded inputs and outputs. Returns `(effective_bytes, warning_line)` where `warning_line` is
+/// a single line naming both `--action-cache-mb` and `--blob-store-mb` only when clamped.
+pub fn clamp_action_cache_max_bytes(
+    requested_bytes: u64,
+    blob_store_max_bytes: Option<u64>,
+) -> (u64, Option<String>) {
+    let Some(store_max) = blob_store_max_bytes else {
+        return (requested_bytes, None);
+    };
+    let cap = store_max / 4;
+    if requested_bytes > cap {
+        let warning = format!(
+            "Action cache limit --action-cache-mb ({}) exceeds one quarter of --blob-store-mb ({}); clamping action cache to {} so cached results cannot fill the blob store",
+            format_byte_limit(requested_bytes),
+            format_byte_limit(store_max),
+            format_byte_limit(cap),
+        );
+        (cap, Some(warning))
+    } else {
+        (requested_bytes, None)
+    }
+}
+
+fn format_byte_limit(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * 1024;
+    if bytes == 0 {
+        "0 MiB".to_string()
+    } else if bytes.is_multiple_of(MIB) {
+        format!("{} MiB", bytes / MIB)
+    } else if bytes.is_multiple_of(KIB) {
+        format!("{} KiB", bytes / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 const ACTION_CACHE_PERSIST_VERSION: u32 = 1;
 
 /// Configuration for [`ActionCache`].
@@ -911,5 +952,61 @@ mod tests {
             assert!(file_protected, "action_cache.json DACL must not inherit");
             assert!(open_grants(&file_aces, &user).is_empty(), "{file_aces:?}");
         }
+    }
+
+    #[test]
+    fn bug183_clamp_keeps_default_and_within_quarter_unchanged() {
+        const MIB: u64 = 1024 * 1024;
+        // Default 4096 MiB blob store and 512 MiB action cache stays unchanged with no warning.
+        assert_eq!(
+            clamp_action_cache_max_bytes(
+                DEFAULT_ACTION_CACHE_MAX_BYTES,
+                Some(crate::blob_store::DEFAULT_BLOB_STORE_MAX_BYTES),
+            ),
+            (DEFAULT_ACTION_CACHE_MAX_BYTES, None)
+        );
+        // Exact quarter boundary stays unchanged with no warning.
+        assert_eq!(
+            clamp_action_cache_max_bytes(1024 * MIB, Some(4096 * MIB)),
+            (1024 * MIB, None)
+        );
+        // Disabled cache (0) never warns even on a 0-byte store.
+        assert_eq!(clamp_action_cache_max_bytes(0, Some(1024 * MIB)), (0, None));
+        assert_eq!(clamp_action_cache_max_bytes(0, Some(0)), (0, None));
+        // Without a blob store there is nothing to clamp against.
+        assert_eq!(
+            clamp_action_cache_max_bytes(DEFAULT_ACTION_CACHE_MAX_BYTES, None),
+            (DEFAULT_ACTION_CACHE_MAX_BYTES, None)
+        );
+    }
+
+    #[test]
+    fn bug183_clamp_caps_at_quarter_and_emits_single_line_warning_naming_both_flags() {
+        const KIB: u64 = 1024;
+        const MIB: u64 = 1024 * 1024;
+
+        let (eff, warn) = clamp_action_cache_max_bytes(512 * MIB, Some(1024 * MIB));
+        assert_eq!(eff, 256 * MIB);
+        let msg = warn.expect("expected clamp warning for 512 MiB on 1024 MiB store");
+        assert!(!msg.contains('\n'), "warning must be a single line: {msg}");
+        assert!(msg.contains("--action-cache-mb"), "{msg}");
+        assert!(msg.contains("--blob-store-mb"), "{msg}");
+        assert!(msg.contains("512 MiB"), "{msg}");
+        assert!(msg.contains("1024 MiB"), "{msg}");
+        assert!(msg.contains("256 MiB"), "{msg}");
+
+        let (eff_small, warn_small) = clamp_action_cache_max_bytes(512 * MIB, Some(MIB));
+        assert_eq!(eff_small, 256 * KIB);
+        let msg_small = warn_small.expect("expected clamp warning for 1 MiB store");
+        assert!(!msg_small.contains('\n'), "{msg_small}");
+        assert!(msg_small.contains("--action-cache-mb"), "{msg_small}");
+        assert!(msg_small.contains("--blob-store-mb"), "{msg_small}");
+        assert!(msg_small.contains("256 KiB"), "{msg_small}");
+
+        let (eff_zero, warn_zero) = clamp_action_cache_max_bytes(512 * MIB, Some(0));
+        assert_eq!(eff_zero, 0);
+        let msg_zero = warn_zero.expect("expected clamp warning for 0-byte store");
+        assert!(msg_zero.contains("--action-cache-mb"), "{msg_zero}");
+        assert!(msg_zero.contains("--blob-store-mb"), "{msg_zero}");
     }
 }
