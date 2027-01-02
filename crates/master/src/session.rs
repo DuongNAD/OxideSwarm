@@ -1608,6 +1608,117 @@ impl<
         Ok(())
     }
 
+    /// Applies an inbound `WorkerMessage::Heartbeat` for this session.
+    async fn handle_heartbeat(
+        &self,
+        claimed: Uuid,
+        timestamp: u64,
+        active_tasks: usize,
+        cpu_usage_pct: f32,
+        ram_available_mb: u64,
+    ) {
+        let worker_id = self.worker_id;
+        let session_id = self.session_id;
+        if claimed == worker_id {
+            let heartbeat = self
+                .registry
+                .record_heartbeat_session(
+                    &worker_id,
+                    active_tasks,
+                    timestamp,
+                    cpu_usage_pct,
+                    ram_available_mb,
+                    Some(session_id),
+                )
+                .await;
+            if let Ok(HeartbeatOutcome::Revived) = heartbeat {
+                self.scheduler_notify.notify_one();
+                #[cfg(feature = "dashboard")]
+                if let Some(ref b_tx) = self.broadcast_tx {
+                    if let Some(info) = self.registry.get_worker(worker_id).await {
+                        let _ = b_tx.send(
+                            crate::dashboard::dto::DashboardStreamMessage::WorkerRegistered(info),
+                        );
+                    }
+                }
+            }
+            let _ = self
+                .lanes
+                .ctrl_reply_tx()
+                .send(MasterMessage::HeartbeatAck { timestamp })
+                .await;
+            #[cfg(feature = "dashboard")]
+            if let Some(ref b_tx) = self.broadcast_tx {
+                let _ = b_tx.send(
+                    crate::dashboard::dto::DashboardStreamMessage::WorkerHeartbeat {
+                        worker_id: claimed,
+                        cpu_usage_pct,
+                        ram_available_mb,
+                        active_tasks,
+                        timestamp,
+                    },
+                );
+            }
+        } else {
+            warn!(expected = %worker_id, got = %claimed, "Heartbeat worker_id mismatch");
+        }
+    }
+
+    /// Applies an inbound `WorkerMessage::GpuMemory` update (design 0131 D5, protocol 13).
+    async fn handle_gpu_memory_update(&self, claimed: Uuid, free_mb: u64) {
+        let worker_id = self.worker_id;
+        let session_id = self.session_id;
+        if claimed != worker_id {
+            warn!(
+                expected = %worker_id,
+                got = %claimed,
+                "Ignoring GpuMemory update with mismatched worker_id"
+            );
+            return;
+        }
+        if !self
+            .negotiated_features
+            .contains(ProtocolCapabilities::GPU_MEMORY)
+        {
+            warn!(
+                worker_id = %worker_id,
+                session_id = session_id,
+                "Ignoring GpuMemory from a session that did not negotiate GPU_MEMORY"
+            );
+            return;
+        }
+        match self
+            .registry
+            .update_worker_gpu_memory(&worker_id, Some(session_id), free_mb)
+            .await
+        {
+            Ok(Some(info)) => {
+                info!(
+                    worker_id = %worker_id,
+                    session_id = session_id,
+                    free_mb = free_mb,
+                    "Updated worker free GPU memory"
+                );
+                self.scheduler_notify.notify_one();
+                #[cfg(feature = "dashboard")]
+                if let Some(ref b_tx) = self.broadcast_tx {
+                    let _ = b_tx.send(
+                        crate::dashboard::dto::DashboardStreamMessage::WorkerRegistered(info),
+                    );
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                warn!(
+                    worker_id = %worker_id,
+                    session_id = session_id,
+                    error = %e,
+                    "Failed to apply worker GpuMemory update"
+                );
+            }
+        }
+    }
+
     /// Processes one inbound [`WorkerMessage`] from `lane`. Returns `false` if the session loop
     /// should exit (`Disconnecting`).
     async fn handle_inbound_message(&mut self, lane: LaneKind, msg: WorkerMessage) -> bool {
@@ -1625,51 +1736,8 @@ impl<
                     ram_available_mb,
                 },
             ) => {
-                if id == worker_id {
-                    let heartbeat = self
-                        .registry
-                        .record_heartbeat_session(
-                            &worker_id,
-                            active_tasks,
-                            timestamp,
-                            cpu_usage_pct,
-                            ram_available_mb,
-                            Some(session_id),
-                        )
-                        .await;
-                    if let Ok(HeartbeatOutcome::Revived) = heartbeat {
-                        self.scheduler_notify.notify_one();
-                        #[cfg(feature = "dashboard")]
-                        if let Some(ref b_tx) = self.broadcast_tx {
-                            if let Some(info) = self.registry.get_worker(worker_id).await {
-                                let _ = b_tx.send(
-                                    crate::dashboard::dto::DashboardStreamMessage::WorkerRegistered(
-                                        info,
-                                    ),
-                                );
-                            }
-                        }
-                    }
-                    let _ = self
-                        .lanes
-                        .ctrl_reply_tx()
-                        .send(MasterMessage::HeartbeatAck { timestamp })
-                        .await;
-                    #[cfg(feature = "dashboard")]
-                    if let Some(ref b_tx) = self.broadcast_tx {
-                        let _ = b_tx.send(
-                            crate::dashboard::dto::DashboardStreamMessage::WorkerHeartbeat {
-                                worker_id: id,
-                                cpu_usage_pct,
-                                ram_available_mb,
-                                active_tasks,
-                                timestamp,
-                            },
-                        );
-                    }
-                } else {
-                    warn!(expected = %worker_id, got = %id, "Heartbeat worker_id mismatch");
-                }
+                self.handle_heartbeat(id, timestamp, active_tasks, cpu_usage_pct, ram_available_mb)
+                    .await;
                 true
             }
             (
@@ -1724,6 +1792,16 @@ impl<
                     },
                 )
                 .await;
+                true
+            }
+            (
+                LaneKind::Unified | LaneKind::Control,
+                WorkerMessage::GpuMemory {
+                    worker_id: claimed,
+                    free_mb,
+                },
+            ) => {
+                self.handle_gpu_memory_update(claimed, free_mb).await;
                 true
             }
             (LaneKind::Unified | LaneKind::Control, WorkerMessage::ClaimMasterRole { ticket }) => {
@@ -4485,5 +4563,216 @@ mod tests {
         );
 
         let _ = stop_tx.send(true);
+    }
+
+    #[tokio::test]
+    async fn test_p13e_gpu_memory_message_control_lane_validation_and_update() {
+        let registry = WorkerRegistry::new();
+        let queue = TaskQueue::new();
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let waiters: WaiterMap = Arc::new(RwLock::new(HashMap::new()));
+        let (stop_tx, stop_rx) = watch::channel(false);
+
+        // 1. Negotiated GPU_MEMORY on multiplexed QUIC transport: data lane is ignored, wrong
+        //    worker_id is ignored, valid control lane updates vram_mb on the SAME session_id.
+        let (ctrl_server, ctrl_client) = tokio::io::duplex(65_536);
+        let (data_server, data_client) = tokio::io::duplex(65_536);
+        let sess_task = spawn_test_multiplexed_session(
+            ctrl_server,
+            data_server,
+            registry.clone(),
+            queue.clone(),
+            Arc::clone(&notify),
+            Arc::clone(&waiters),
+            stop_rx.clone(),
+            None,
+        );
+
+        let mut mux_ctrl = MessageTransport::with_codec(ctrl_client, WireCodec::Bincode);
+        let mut mux_data = MessageTransport::with_codec(data_client, WireCodec::Bincode);
+        let wid = Uuid::new_v4();
+        let caps = WorkerCapabilities::new(
+            "rtx-worker",
+            4,
+            16_384,
+            true,
+            false,
+            Some("NVIDIA GeForce RTX 5060 Ti".into()),
+        )
+        .with_vram_mb(Some(6_400));
+        mux_ctrl
+            .send_msg(&WorkerMessage::Register {
+                worker_id: wid,
+                capabilities: caps,
+                protocol_version: PROTOCOL_VERSION_CURRENT,
+                features: ProtocolCapabilities::all_supported(),
+            })
+            .await
+            .unwrap();
+        let ack = mux_ctrl.recv_msg::<MasterMessage>().await.unwrap().unwrap();
+        match ack {
+            MasterMessage::RegisterAck {
+                accepted: true,
+                features,
+                ..
+            } => assert!(features.contains(ProtocolCapabilities::GPU_MEMORY)),
+            other => panic!("expected accepted RegisterAck with GPU_MEMORY, got {other:?}"),
+        }
+        let sid = registry.get_worker(wid).await.unwrap().session_id;
+
+        // Data-lane GpuMemory must be ignored.
+        mux_data
+            .send_msg(&WorkerMessage::GpuMemory {
+                worker_id: wid,
+                free_mb: 1_111,
+            })
+            .await
+            .unwrap();
+        // Control-lane GpuMemory with wrong worker_id must be ignored.
+        mux_ctrl
+            .send_msg(&WorkerMessage::GpuMemory {
+                worker_id: Uuid::new_v4(),
+                free_mb: 2_222,
+            })
+            .await
+            .unwrap();
+        // Heartbeat barrier on control lane confirms earlier control frames were processed.
+        mux_ctrl
+            .send_msg(&WorkerMessage::Heartbeat {
+                worker_id: wid,
+                timestamp: 1,
+                active_tasks: 0,
+                cpu_usage_pct: 1.0,
+                ram_available_mb: 4_096,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            mux_ctrl.recv_msg::<MasterMessage>().await.unwrap(),
+            Some(MasterMessage::HeartbeatAck { timestamp: 1 })
+        ));
+        assert_eq!(
+            registry.get_worker(wid).await.unwrap().usable_vram_mb(),
+            Some(6_400)
+        );
+
+        // Valid control-lane GpuMemory updates vram_mb on the exact same session_id and notifies scheduler.
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        mux_ctrl
+            .send_msg(&WorkerMessage::GpuMemory {
+                worker_id: wid,
+                free_mb: 14_800,
+            })
+            .await
+            .unwrap();
+        mux_ctrl
+            .send_msg(&WorkerMessage::Heartbeat {
+                worker_id: wid,
+                timestamp: 2,
+                active_tasks: 0,
+                cpu_usage_pct: 1.0,
+                ram_available_mb: 4_096,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            mux_ctrl.recv_msg::<MasterMessage>().await.unwrap(),
+            Some(MasterMessage::HeartbeatAck { timestamp: 2 })
+        ));
+        tokio::time::timeout(Duration::from_secs(2), notified)
+            .await
+            .expect("GpuMemory update must notify scheduler");
+        let after = registry.get_worker(wid).await.unwrap();
+        assert_eq!(after.session_id, sid);
+        assert_eq!(after.capabilities.vram_mb, Some(14_800));
+        assert_eq!(after.usable_vram_mb(), Some(14_800));
+
+        // 2. A session that did NOT negotiate GPU_MEMORY (e.g. protocol-12 worker) cannot apply GpuMemory.
+        let (s2_server, s2_client) = tokio::io::duplex(65_536);
+        let pre_auth2 = PreAuthSession::new_single(
+            s2_server,
+            "127.0.0.1:41002".parse().unwrap(),
+            WireCodec::Bincode,
+            4,
+            #[cfg(feature = "p2p")]
+            None,
+            #[cfg(feature = "p2p")]
+            None,
+        );
+        let sess_task2 = tokio::spawn(WorkerSession::run_connection(
+            pre_auth2,
+            registry.clone(),
+            queue.clone(),
+            Arc::clone(&notify),
+            Arc::clone(&waiters),
+            5,
+            Duration::from_secs(5),
+            stop_rx.clone(),
+            None,
+            WireCodec::Bincode,
+            None,
+            MasterAuthContext::default(),
+            None,
+            None,
+            None,
+            #[cfg(feature = "dashboard")]
+            None,
+        ));
+        let mut t2 = MessageTransport::with_codec(s2_client, WireCodec::Bincode);
+        let wid2 = Uuid::new_v4();
+        let mut v12_features = ProtocolCapabilities::all_supported();
+        v12_features.remove(ProtocolCapabilities::GPU_MEMORY);
+        t2.send_msg(&WorkerMessage::Register {
+            worker_id: wid2,
+            capabilities: WorkerCapabilities::new(
+                "rtx-v12",
+                4,
+                16_384,
+                true,
+                false,
+                Some("RTX".into()),
+            )
+            .with_vram_mb(Some(8_000)),
+            protocol_version: 12,
+            features: v12_features,
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            t2.recv_msg::<MasterMessage>().await.unwrap(),
+            Some(MasterMessage::RegisterAck { accepted: true, .. })
+        ));
+        t2.send_msg(&WorkerMessage::GpuMemory {
+            worker_id: wid2,
+            free_mb: 1_000,
+        })
+        .await
+        .unwrap();
+        t2.send_msg(&WorkerMessage::Heartbeat {
+            worker_id: wid2,
+            timestamp: 3,
+            active_tasks: 0,
+            cpu_usage_pct: 1.0,
+            ram_available_mb: 4_096,
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            t2.recv_msg::<MasterMessage>().await.unwrap(),
+            Some(MasterMessage::HeartbeatAck { timestamp: 3 })
+        ));
+        assert_eq!(
+            registry.get_worker(wid2).await.unwrap().usable_vram_mb(),
+            Some(8_000),
+            "session without negotiated GPU_MEMORY must not apply GpuMemory"
+        );
+
+        let _ = stop_tx.send(true);
+        drop(mux_ctrl);
+        drop(mux_data);
+        drop(t2);
+        let _ = tokio::time::timeout(Duration::from_secs(5), sess_task).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), sess_task2).await;
     }
 }

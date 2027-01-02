@@ -106,6 +106,10 @@ enum HumanWorkerMessage {
         seq: u64,
         bytes: TaskBytes,
     },
+    GpuMemory {
+        worker_id: Uuid,
+        free_mb: u64,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -191,6 +195,10 @@ enum BinaryWorkerMessage {
         stream: OutputStream,
         seq: u64,
         bytes: TaskBytes,
+    },
+    GpuMemory {
+        worker_id: Uuid,
+        free_mb: u64,
     },
 }
 
@@ -452,6 +460,9 @@ impl From<WorkerMessage> for HumanWorkerMessage {
                 seq,
                 bytes,
             },
+            WorkerMessage::GpuMemory { worker_id, free_mb } => {
+                HumanWorkerMessage::GpuMemory { worker_id, free_mb }
+            }
         }
     }
 }
@@ -579,6 +590,9 @@ impl From<HumanWorkerMessage> for WorkerMessage {
                 seq,
                 bytes,
             },
+            HumanWorkerMessage::GpuMemory { worker_id, free_mb } => {
+                WorkerMessage::GpuMemory { worker_id, free_mb }
+            }
         }
     }
 }
@@ -706,6 +720,9 @@ impl From<WorkerMessage> for BinaryWorkerMessage {
                 seq,
                 bytes,
             },
+            WorkerMessage::GpuMemory { worker_id, free_mb } => {
+                BinaryWorkerMessage::GpuMemory { worker_id, free_mb }
+            }
         }
     }
 }
@@ -833,6 +850,9 @@ impl From<BinaryWorkerMessage> for WorkerMessage {
                 seq,
                 bytes,
             },
+            BinaryWorkerMessage::GpuMemory { worker_id, free_mb } => {
+                WorkerMessage::GpuMemory { worker_id, free_mb }
+            }
         }
     }
 }

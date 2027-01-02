@@ -1,4 +1,5 @@
-//! Live whole-card free GPU memory tracking for discrete NVIDIA GPUs (`FEAT-9b`, design 0129).
+//! Live whole-card free GPU memory tracking for discrete NVIDIA GPUs (`FEAT-9b`, design 0129,
+//! updated in protocol 13 by design 0131 D5).
 //!
 //! While the worker runs on an eligible discrete NVIDIA GPU (without `--vram-mb` override and
 //! without unified memory), it polls `nvidia-smi` off the async runtime threads every 15 s and
@@ -6,12 +7,13 @@
 //!
 //! `min(budget_cap_mb, card_free_mb + engine_held_mb)`
 //!
-//! At startup the initial reading is advertised immediately. During an active session, updates
-//! are announced only while the worker is idle (`active_task_table` empty) and the effective
-//! figure has differed from the last advertised value by strictly more than 1 GiB in the same
-//! direction for at least 30 s, rate-limited to at most once per minute. No wire change is
-//! required: the worker ends its session cleanly with `Disconnecting` and immediately
-//! re-registers with the same `worker_id` and updated `capabilities.vram_mb`.
+//! At startup the initial reading is advertised immediately in `Register`. During an active
+//! session, updates are announced only while the worker is idle (`active_task_table` empty) and
+//! the effective figure has differed from the last advertised value by strictly more than 1 GiB
+//! in the same direction for at least 30 s, rate-limited to at most once per minute. In protocol
+//! 13 (design 0131 D5), the worker reports the updated figure in place via
+//! `WorkerMessage::GpuMemory { worker_id, free_mb }` on its control lane while staying connected
+//! (the design 0129 D3 disconnect/re-register workaround is removed).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,12 +29,12 @@ pub const GPU_MEMORY_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Minimum VRAM change (strictly greater than 1 GiB) before drift tracking begins (design 0129 D3).
 pub const GPU_MEMORY_CHANGE_THRESHOLD_MB: u64 = 1024;
 
-/// How long a >1 GiB change must persist in the same direction while idle before re-registering
-/// (design 0129 D3).
+/// How long a >1 GiB change must persist in the same direction while idle before reporting
+/// (design 0129 D3 / design 0131 D5).
 pub const GPU_MEMORY_SUSTAIN_DURATION: Duration = Duration::from_secs(30);
 
-/// Minimum interval between consecutive VRAM-driven re-registrations (design 0129 D3).
-pub const GPU_MEMORY_MIN_REREGISTER_INTERVAL: Duration = Duration::from_secs(60);
+/// Minimum interval between consecutive VRAM updates (design 0129 D3 / design 0131 D5).
+pub const GPU_MEMORY_MIN_REPORT_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Consecutive probe failures before live polling is disabled and the start value is kept
 /// (design 0129 D1).
@@ -253,27 +255,28 @@ struct DriftState {
 pub enum GpuMemoryDecision {
     /// Advertised VRAM stays unchanged.
     NoChange,
-    /// Re-register immediately with the updated effective VRAM figure.
-    Reregister { old_mb: u64, new_mb: u64 },
+    /// Send `WorkerMessage::GpuMemory` with the updated effective VRAM figure on the live session.
+    Report { old_mb: u64, new_mb: u64 },
     /// Probe failed `max_consecutive_failures` times in a row; stop polling and keep `kept_mb`.
     DisabledAfterFailures { failures: u32, kept_mb: Option<u64> },
 }
 
-/// Stateful hysteresis and rate-limit controller for live GPU free-memory updates (design 0129 D1-D4).
+/// Stateful hysteresis and rate-limit controller for live GPU free-memory updates (design 0129
+/// D1-D4, design 0131 D5).
 #[derive(Debug, Clone)]
 pub struct GpuMemoryTracker {
     budget_cap_mb: Option<u64>,
     reported_vram_mb: Option<u64>,
     threshold_mb: u64,
     sustain_duration: Duration,
-    min_reregister_interval: Duration,
+    min_report_interval: Duration,
     max_consecutive_failures: u32,
     consecutive_failures: u32,
     disabled: bool,
     ambiguous_seen: bool,
     ambiguous_logged: bool,
     drift: Option<DriftState>,
-    last_reregister: Option<tokio::time::Instant>,
+    last_report: Option<tokio::time::Instant>,
 }
 
 impl GpuMemoryTracker {
@@ -282,7 +285,7 @@ impl GpuMemoryTracker {
             budget_cap_mb,
             GPU_MEMORY_CHANGE_THRESHOLD_MB,
             GPU_MEMORY_SUSTAIN_DURATION,
-            GPU_MEMORY_MIN_REREGISTER_INTERVAL,
+            GPU_MEMORY_MIN_REPORT_INTERVAL,
             GPU_MEMORY_MAX_CONSECUTIVE_FAILURES,
         )
     }
@@ -291,7 +294,7 @@ impl GpuMemoryTracker {
         budget_cap_mb: Option<u64>,
         threshold_mb: u64,
         sustain_duration: Duration,
-        min_reregister_interval: Duration,
+        min_report_interval: Duration,
         max_consecutive_failures: u32,
     ) -> Self {
         Self {
@@ -299,14 +302,14 @@ impl GpuMemoryTracker {
             reported_vram_mb: budget_cap_mb,
             threshold_mb,
             sustain_duration,
-            min_reregister_interval,
+            min_report_interval,
             max_consecutive_failures: max_consecutive_failures.max(1),
             consecutive_failures: 0,
             disabled: false,
             ambiguous_seen: false,
             ambiguous_logged: false,
             drift: None,
-            last_reregister: None,
+            last_report: None,
         }
     }
 
@@ -427,15 +430,15 @@ impl GpuMemoryTracker {
                 if now.saturating_duration_since(since) < self.sustain_duration {
                     return GpuMemoryDecision::NoChange;
                 }
-                if self.last_reregister.is_some_and(|last| {
-                    now.saturating_duration_since(last) < self.min_reregister_interval
+                if self.last_report.is_some_and(|last| {
+                    now.saturating_duration_since(last) < self.min_report_interval
                 }) {
                     return GpuMemoryDecision::NoChange;
                 }
                 self.reported_vram_mb = Some(effective);
                 self.drift = None;
-                self.last_reregister = Some(now);
-                GpuMemoryDecision::Reregister {
+                self.last_report = Some(now);
+                GpuMemoryDecision::Report {
                     old_mb: reported,
                     new_mb: effective,
                 }
@@ -467,7 +470,7 @@ impl GpuMemoryMonitor {
         budget_cap_mb: Option<u64>,
         poll_interval: Duration,
         sustain_duration: Duration,
-        min_reregister_interval: Duration,
+        min_report_interval: Duration,
     ) -> Self {
         Self {
             probe,
@@ -475,7 +478,7 @@ impl GpuMemoryMonitor {
                 budget_cap_mb,
                 GPU_MEMORY_CHANGE_THRESHOLD_MB,
                 sustain_duration,
-                min_reregister_interval,
+                min_report_interval,
                 GPU_MEMORY_MAX_CONSECUTIVE_FAILURES,
             ),
             poll_interval: poll_interval.max(Duration::from_millis(1)),
@@ -666,7 +669,7 @@ mod tests {
         tokio::time::advance(Duration::from_secs(1)).await;
         assert_eq!(
             tracker.observe_idle(tokio::time::Instant::now(), drop_sample),
-            GpuMemoryDecision::Reregister {
+            GpuMemoryDecision::Report {
                 old_mb: 15_083,
                 new_mb: 15_083 - 1025,
             }
@@ -703,7 +706,7 @@ mod tests {
         tokio::time::advance(Duration::from_secs(1)).await;
         assert_eq!(
             tracker.observe_idle(tokio::time::Instant::now(), low),
-            GpuMemoryDecision::Reregister {
+            GpuMemoryDecision::Report {
                 old_mb: 15_083,
                 new_mb: 6_200,
             }
@@ -718,7 +721,7 @@ mod tests {
             Some(15_083)
         );
 
-        // First sustained drop -> re-register at t=30s.
+        // First sustained drop -> report at t=30s.
         let low = reading(6_000, 200);
         assert_eq!(
             tracker.observe_idle(tokio::time::Instant::now(), low),
@@ -727,7 +730,7 @@ mod tests {
         tokio::time::advance(Duration::from_secs(30)).await;
         assert_eq!(
             tracker.observe_idle(tokio::time::Instant::now(), low),
-            GpuMemoryDecision::Reregister {
+            GpuMemoryDecision::Report {
                 old_mb: 15_083,
                 new_mb: 6_200,
             }
@@ -740,15 +743,15 @@ mod tests {
             tracker.observe_idle(tokio::time::Instant::now(), high),
             GpuMemoryDecision::NoChange
         );
-        tokio::time::advance(Duration::from_secs(30)).await; // 45s since last reregister
+        tokio::time::advance(Duration::from_secs(30)).await; // 45s since last report
         assert_eq!(
             tracker.observe_idle(tokio::time::Instant::now(), high),
             GpuMemoryDecision::NoChange
         );
-        tokio::time::advance(Duration::from_secs(15)).await; // 60s since last reregister
+        tokio::time::advance(Duration::from_secs(15)).await; // 60s since last report
         assert_eq!(
             tracker.observe_idle(tokio::time::Instant::now(), high),
-            GpuMemoryDecision::Reregister {
+            GpuMemoryDecision::Report {
                 old_mb: 6_200,
                 new_mb: 15_083,
             }
@@ -911,9 +914,10 @@ mod tests {
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         let worker_handle = tokio::spawn(async move { worker.run(stop_rx).await });
 
-        // Wait for initial registration with the low free figure (6000 + 200 = 6200 MiB).
+        // Wait for initial registration with the low free figure (6000 + 200 = 6200 MiB) and
+        // record `initial_session_id` to prove P13-E updates VRAM without reconnecting.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        loop {
+        let initial_session_id = loop {
             if let Ok(workers) = master.list_workers().await {
                 if let Some(w) = workers
                     .iter()
@@ -921,7 +925,7 @@ mod tests {
                 {
                     assert_eq!(w.capabilities.vram_mb, Some(6_200));
                     assert_eq!(w.usable_vram_mb(), Some(6_200));
-                    break;
+                    break w.session_id;
                 }
             }
             assert!(
@@ -929,7 +933,7 @@ mod tests {
                 "worker did not register with initial free VRAM"
             );
             tokio::time::sleep(Duration::from_millis(15)).await;
-        }
+        };
 
         // Submit a task asking for 12000 MiB VRAM (> 6200 MiB currently free).
         let mut req = TaskRequirements::generic(1, 30);
@@ -996,7 +1000,7 @@ mod tests {
             .expect("final task info");
         assert_eq!(
             big_info.failover_count, 0,
-            "re-registration must not cause failover"
+            "in-place GpuMemory update must not cause failover"
         );
         assert_eq!(big_info.retry_count, 0);
         assert_eq!(big_info.evacuation_count, 0);
@@ -1006,8 +1010,40 @@ mod tests {
             .iter()
             .find(|w| w.worker_id == worker_id)
             .expect("worker still registered under same id");
+        assert_eq!(
+            updated.session_id, initial_session_id,
+            "P13-E GpuMemory update must keep the exact same session_id without reconnecting"
+        );
         assert_eq!(updated.capabilities.vram_mb, Some(15_000));
         assert_eq!(updated.usable_vram_mb(), Some(15_000));
+
+        // External program re-allocates 8 GiB while worker is idle -> VRAM drops back on the same session.
+        fake_probe.set_free_mb(5_500);
+        let drop_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let workers = master
+                .list_workers()
+                .await
+                .expect("list workers after drop");
+            let w = workers
+                .iter()
+                .find(|w| w.worker_id == worker_id)
+                .expect("worker still registered");
+            assert_eq!(
+                w.session_id, initial_session_id,
+                "downward GpuMemory update must also keep the same session_id"
+            );
+            if w.capabilities.vram_mb == Some(5_700) {
+                assert_eq!(w.usable_vram_mb(), Some(5_700));
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < drop_deadline,
+                "master did not reflect downward GpuMemory update (got {:?})",
+                w.capabilities.vram_mb
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
 
         let _ = stop_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(5), worker_handle).await;

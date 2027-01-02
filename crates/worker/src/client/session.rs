@@ -2338,16 +2338,18 @@ impl WorkerClient {
         &mut self,
         worker_id: uuid::Uuid,
         res: Result<crate::gpu_memory::GpuFreeMemoryProbeOutcome, tokio::task::JoinError>,
-        close_state: &mut SessionCloseState,
-    ) -> Option<GridResult<()>> {
+        session: &Session,
+    ) {
         let is_idle = self.active_task_table.read().await.is_empty();
-        let monitor = self.gpu_memory_monitor.as_mut()?;
+        let Some(monitor) = self.gpu_memory_monitor.as_mut() else {
+            return;
+        };
         if !is_idle {
             monitor.on_busy();
-            return None;
+            return;
         }
         let Ok(outcome) = res else {
-            return None;
+            return;
         };
         match monitor.observe_idle(tokio::time::Instant::now(), outcome) {
             crate::gpu_memory::GpuMemoryDecision::NoChange => {
@@ -2357,7 +2359,6 @@ impl WorkerClient {
                         "Multiple NVIDIA GPUs detected and adapter name did not uniquely match one; keeping initial VRAM figure"
                     );
                 }
-                None
             }
             crate::gpu_memory::GpuMemoryDecision::DisabledAfterFailures { failures, kept_mb } => {
                 warn!(
@@ -2366,22 +2367,34 @@ impl WorkerClient {
                     kept_vram_mb = kept_mb,
                     "Live GPU free-memory probe failed repeatedly; stopping live VRAM polling and keeping start value"
                 );
-                None
             }
-            crate::gpu_memory::GpuMemoryDecision::Reregister { old_mb, new_mb } => {
+            crate::gpu_memory::GpuMemoryDecision::Report { old_mb, new_mb } => {
                 self.capabilities.vram_mb = Some(new_mb);
-                info!(
-                    worker_id = %worker_id,
-                    old_vram_mb = old_mb,
-                    new_vram_mb = new_mb,
-                    "Idle GPU free memory changed by more than 1 GiB for 30 s; re-registering immediately"
-                );
-                close_state.farewell = Some(WorkerMessage::Disconnecting {
-                    worker_id,
-                    reason: "GPU free memory changed; re-registering".to_string(),
-                });
-                self.wake_reconnect_pending.store(true, Ordering::Release);
-                Some(Err(GridError::ConnectionClosed))
+                if self
+                    .negotiated_features()
+                    .contains(ProtocolCapabilities::GPU_MEMORY)
+                {
+                    let msg = WorkerMessage::GpuMemory {
+                        worker_id,
+                        free_mb: new_mb,
+                    };
+                    if let Err(err) = session.control_tx.try_send(msg) {
+                        warn!(
+                            worker_id = %worker_id,
+                            old_vram_mb = old_mb,
+                            new_vram_mb = new_mb,
+                            error = %err,
+                            "Could not enqueue GpuMemory update on control channel"
+                        );
+                    } else {
+                        info!(
+                            worker_id = %worker_id,
+                            old_vram_mb = old_mb,
+                            new_vram_mb = new_mb,
+                            "Idle GPU free memory changed by more than 1 GiB for 30 s; sent GpuMemory update"
+                        );
+                    }
+                }
             }
         }
     }
@@ -2540,16 +2553,15 @@ impl WorkerClient {
                     }
                 }
 
-                // Live whole-card free GPU memory polling for discrete NVIDIA cards (design 0129).
+                // Live whole-card free GPU memory polling for discrete NVIDIA cards (design 0129,
+                // reported in place via WorkerMessage::GpuMemory per design 0131 D5).
                 _ = gpu_mem_tick.tick(), if self.gpu_memory_monitor.as_ref().is_some_and(|m| !m.is_disabled()) && gpu_mem_inflight.is_none() => {
                     self.poll_gpu_memory_if_idle(&mut gpu_mem_inflight).await;
                 }
 
                 res = async { gpu_mem_inflight.as_mut().expect("guarded by is_some").await }, if gpu_mem_inflight.is_some() => {
                     gpu_mem_inflight = None;
-                    if let Some(done) = self.finish_gpu_memory_poll(worker_id, res, &mut close_state).await {
-                        break done;
-                    }
+                    self.finish_gpu_memory_poll(worker_id, res, &session).await;
                 }
 
                 // OS pre-sleep / wake power notifications (`design 0121` D4, `PWR-3`).

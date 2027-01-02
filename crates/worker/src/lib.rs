@@ -64,7 +64,7 @@ pub use gpu_memory::{
     GpuFreeMemoryProbe, GpuFreeMemoryProbeOutcome, GpuFreeMemorySample, GpuMemoryDecision,
     GpuMemoryMonitor, GpuMemoryTracker, NvidiaSmiGpuReading, SystemNvidiaSmiProbe,
     GPU_MEMORY_CHANGE_THRESHOLD_MB, GPU_MEMORY_MAX_CONSECUTIVE_FAILURES,
-    GPU_MEMORY_MIN_REREGISTER_INTERVAL, GPU_MEMORY_POLL_INTERVAL, GPU_MEMORY_PROBE_TIMEOUT,
+    GPU_MEMORY_MIN_REPORT_INTERVAL, GPU_MEMORY_POLL_INTERVAL, GPU_MEMORY_PROBE_TIMEOUT,
     GPU_MEMORY_SUSTAIN_DURATION,
 };
 pub use heartbeat::{HeartbeatHandle, HeartbeatTracker, MobileTelemetryHandle};

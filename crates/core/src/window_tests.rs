@@ -27,14 +27,19 @@ const PREVIOUS: u32 = 12;
 /// Entries of the current layout that differ from the previous release's, with the reason. A
 /// new entry that changes without being listed fails the test, and so does a listed one that no
 /// longer differs (design 0083 D7.3).
-const DIFFERS_FROM_PREVIOUS: &[(&str, &str)] = &[(
-    "ClientResponse::Hello",
-    "canonical sample carries PROTOCOL_VERSION_MIN_COMPATIBLE (12 in protocol 13 vs 11 in protocol 12); wire layout is unchanged",
-)];
+const DIFFERS_FROM_PREVIOUS: &[(&str, &str)] = &[
+    (
+        "ClientResponse::Hello",
+        "canonical sample carries PROTOCOL_VERSION_MIN_COMPATIBLE (12 in protocol 13 vs 11 in protocol 12); wire layout is unchanged",
+    ),
+    (
+        "WorkerMessage::GpuMemory",
+        "new protocol-13 variant appended at end of WorkerMessage (design 0131 D5, gated by ProtocolCapabilities::GPU_MEMORY); never sent by or to v12 peers",
+    ),
+];
 
 /// Message variants introduced in protocol 13 that did not exist in the frozen v12 layout.
-/// Protocol 13 base (P13-A, design 0131 D1) introduces no new messages yet.
-const ADDED_IN_CURRENT: &[&str] = &[];
+const ADDED_IN_CURRENT: &[&str] = &["WorkerMessage::GpuMemory"];
 
 fn previous_text() -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(PREVIOUS_WIRE_LAYOUT_FILE);

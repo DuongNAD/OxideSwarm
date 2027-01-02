@@ -67,6 +67,8 @@ pub const PROTOCOL_VERSION_CANCELLED_TASKS_SINCE: u32 = 11;
 /// [`PROTOCOL_VERSION_CURRENT`] so protocol-12 (`v0.5.1`) peers keep live output and `cached`
 /// under protocol 13+ masters (design 0131 D1).
 pub const PROTOCOL_VERSION_LIVE_OUTPUT_SINCE: u32 = 12;
+/// Protocol version that introduced `WorkerMessage::GpuMemory` (design 0131 D5).
+pub const PROTOCOL_VERSION_GPU_MEMORY_SINCE: u32 = 13;
 /// Protocol version assumed when a JSON peer omits `protocol_version`.
 pub const LEGACY_UNVERSIONED_PROTOCOL_VERSION: u32 = 2;
 
@@ -150,6 +152,9 @@ impl ProtocolCapabilities {
     pub const TREE_V2: Self = Self(1 << 13);
     /// Live task stdout/stderr chunk streaming (`WorkerMessage::TaskOutputChunk`, AX-3, design 0109).
     pub const LIVE_OUTPUT: Self = Self(1 << 14);
+    /// Live idle GPU free-memory updates (`WorkerMessage::GpuMemory`, design 0131 D5, protocol 13).
+    /// Bit `1 << 15` is reserved for `REMOTE_PAUSE` (design 0131 D4).
+    pub const GPU_MEMORY: Self = Self(1 << 16);
 
     pub const fn all_supported() -> Self {
         Self(
@@ -165,7 +170,8 @@ impl ProtocolCapabilities {
                 | Self::THREE_D.0
                 | Self::SESSION_RESUME.0
                 | Self::TREE_V2.0
-                | Self::LIVE_OUTPUT.0,
+                | Self::LIVE_OUTPUT.0
+                | Self::GPU_MEMORY.0,
         )
     }
 
@@ -393,6 +399,11 @@ pub enum WorkerMessage {
         seq: u64,
         bytes: TaskBytes,
     },
+    /// Updated effective free GPU memory in MiB reported by an idle worker on its active session
+    /// without re-registering (design 0131 D5, protocol 13, gated by
+    /// [`ProtocolCapabilities::GPU_MEMORY`]). Appended last so existing positional indices do not
+    /// move.
+    GpuMemory { worker_id: Uuid, free_mb: u64 },
 }
 
 impl WorkerMessage {
@@ -421,6 +432,7 @@ impl WorkerMessage {
             Self::BlobRequest { .. } => "BlobRequest",
             Self::ResumeSession { .. } => "ResumeSession",
             Self::TaskOutputChunk { .. } => "TaskOutputChunk",
+            Self::GpuMemory { .. } => "GpuMemory",
         }
     }
 
@@ -439,6 +451,7 @@ impl WorkerMessage {
             Self::BlobRequest { .. } => Uuid::nil(),
             Self::ResumeSession { worker_id, .. } => *worker_id,
             Self::TaskOutputChunk { worker_id, .. } => *worker_id,
+            Self::GpuMemory { worker_id, .. } => *worker_id,
         }
     }
 }

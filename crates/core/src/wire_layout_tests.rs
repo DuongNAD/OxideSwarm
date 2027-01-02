@@ -508,6 +508,13 @@ pub(crate) fn worker_messages() -> Vec<(&'static str, WorkerMessage)> {
                 bytes: Bytes::from_static(b"line 1\n\xff"),
             },
         ),
+        (
+            "GpuMemory",
+            WorkerMessage::GpuMemory {
+                worker_id: worker_id(),
+                free_mb: 12_288,
+            },
+        ),
     ];
     check_instances("WorkerMessage", &all, |msg| match msg {
         WorkerMessage::Register { .. } => "Register",
@@ -522,6 +529,7 @@ pub(crate) fn worker_messages() -> Vec<(&'static str, WorkerMessage)> {
         WorkerMessage::BlobRequest { .. } => "BlobRequest",
         WorkerMessage::ResumeSession { .. } => "ResumeSession",
         WorkerMessage::TaskOutputChunk { .. } => "TaskOutputChunk",
+        WorkerMessage::GpuMemory { .. } => "GpuMemory",
     });
     all
 }

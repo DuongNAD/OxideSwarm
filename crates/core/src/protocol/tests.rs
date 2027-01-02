@@ -1535,7 +1535,8 @@ fn test_protocol_constants_capabilities_and_variant_name() {
         | (1 << 11)
         | (1 << 12)
         | (1 << 13)
-        | (1 << 14);
+        | (1 << 14)
+        | (1 << 16);
     assert_eq!(ProtocolCapabilities::all_supported().bits(), expected_all);
 
     let a = ProtocolCapabilities::AEAD_ENCRYPTION;
@@ -2080,4 +2081,27 @@ fn ma3_protocol_codec_v12_and_trailing_byte_error_paths() {
         deserialize_message::<crate::blob_transfer::BlobReply>(&[WIRE_FORMAT_BINCODE, 0x01]),
         Err(ProtocolError::Bincode(_))
     ));
+}
+
+#[test]
+fn test_gpu_memory_message_roundtrip_and_capability_bit() {
+    assert_eq!(ProtocolCapabilities::GPU_MEMORY.bits(), 1 << 16);
+    assert!(ProtocolCapabilities::all_supported().contains(ProtocolCapabilities::GPU_MEMORY));
+    assert_eq!(PROTOCOL_VERSION_GPU_MEMORY_SINCE, 13);
+
+    let wid = Uuid::new_v4();
+    let msg = WorkerMessage::GpuMemory {
+        worker_id: wid,
+        free_mb: 14_336,
+    };
+    assert_eq!(msg.variant_name(), "GpuMemory");
+    assert_eq!(msg.worker_id(), wid);
+
+    for codec in [WireCodec::Bincode, WireCodec::Json] {
+        let frame = serialize_message(&msg, codec).expect("serialize GpuMemory");
+        let (decoded, got_codec) =
+            deserialize_message::<WorkerMessage>(&frame).expect("deserialize GpuMemory");
+        assert_eq!(got_codec, codec);
+        assert_eq!(decoded, msg);
+    }
 }

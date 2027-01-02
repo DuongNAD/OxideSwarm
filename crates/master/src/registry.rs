@@ -1134,6 +1134,40 @@ impl WorkerRegistry {
         Ok(changed)
     }
 
+    /// Updates a live worker's advertised free GPU memory in place (`WorkerMessage::GpuMemory`,
+    /// design 0131 D5, protocol 13) without re-registering.
+    ///
+    /// Reports from a superseded or disconnected session are ignored. When the figure changes,
+    /// `registration_epoch` is bumped so scheduler placement and unfulfillable-task sweeps
+    /// re-evaluate queued GPU tasks immediately.
+    pub async fn update_worker_gpu_memory(
+        &self,
+        worker_id: &Uuid,
+        expected_session: Option<u64>,
+        free_mb: u64,
+    ) -> GridResult<Option<WorkerInfo>> {
+        let mut inner = self.inner.write().await;
+        let entry = inner
+            .workers
+            .get_mut(worker_id)
+            .ok_or(GridError::WorkerNotFound(*worker_id))?;
+        if let Some(expected) = expected_session {
+            if entry.session_id != expected {
+                return Ok(None);
+            }
+        }
+        if entry.status == WorkerStatus::Disconnected {
+            return Ok(None);
+        }
+        if entry.capabilities.vram_mb == Some(free_mb) {
+            return Ok(None);
+        }
+        entry.capabilities.vram_mb = Some(free_mb);
+        let info = entry.to_info();
+        inner.registration_epoch = inner.registration_epoch.wrapping_add(1);
+        Ok(Some(info))
+    }
+
     /// Atomically reserves a dispatch slot on `session_id`'s connection and returns its channel
     /// along with the per-session liveness flag.
     ///
@@ -4521,5 +4555,59 @@ mod tests {
         assert_eq!(reaped.len(), 3);
         assert_eq!(registry.counts().await, (3, 0, 0));
         assert!(registry.reap_stale_workers(Duration::ZERO).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn update_worker_gpu_memory_updates_vram_bumps_epoch_and_ignores_stale_session() {
+        let registry = WorkerRegistry::new();
+        let wid = Uuid::new_v4();
+        let (tx, _rx) = mpsc::channel(4);
+        let caps = WorkerCapabilities::new(
+            "rtx-worker",
+            4,
+            16_384,
+            true,
+            false,
+            Some("NVIDIA GeForce RTX 5060 Ti".into()),
+        )
+        .with_vram_mb(Some(6_000));
+        let sid = registry
+            .register(wid, caps, "127.0.0.1:18001".parse().unwrap(), tx, None)
+            .await
+            .unwrap();
+
+        let (_, _, epoch_before) = registry.scheduler_snapshot().await;
+
+        // Stale session id is ignored and does not bump registration_epoch.
+        assert!(registry
+            .update_worker_gpu_memory(&wid, Some(sid + 99), 15_000)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            registry.get_worker(wid).await.unwrap().usable_vram_mb(),
+            Some(6_000)
+        );
+        assert_eq!(registry.scheduler_snapshot().await.2, epoch_before);
+
+        // Matching session updates vram_mb and bumps registration_epoch.
+        let updated = registry
+            .update_worker_gpu_memory(&wid, Some(sid), 15_000)
+            .await
+            .unwrap()
+            .expect("updated worker info");
+        assert_eq!(updated.capabilities.vram_mb, Some(15_000));
+        assert_eq!(updated.usable_vram_mb(), Some(15_000));
+        assert_eq!(updated.session_id, sid);
+        let (_, _, epoch_after) = registry.scheduler_snapshot().await;
+        assert_eq!(epoch_after, epoch_before.wrapping_add(1));
+
+        // Identical value is a no-op (does not churn registration_epoch).
+        assert!(registry
+            .update_worker_gpu_memory(&wid, Some(sid), 15_000)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(registry.scheduler_snapshot().await.2, epoch_after);
     }
 }
