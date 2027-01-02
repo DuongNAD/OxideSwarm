@@ -53,6 +53,13 @@ jobs:
         run: |
           chmod +x gradlew
           ./gradlew --no-daemon --stacktrace assembleDebug lintDebug testDebugUnitTest
+      - name: Print Android lint report on failure
+        if: failure()
+        run: |
+          REPORT="packaging/android/app/app/build/intermediates/lint_intermediate_text_report/debug/lint-results-debug.txt"
+          if [ -f "$REPORT" ]; then
+            cat "$REPORT"
+          fi
       - name: Verify APK contains arm64-v8a and x86_64 JNI libraries and print permissions
         run: |
           APK="packaging/android/app/app/build/outputs/apk/debug/app-debug.apk"
