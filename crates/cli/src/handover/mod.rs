@@ -29,7 +29,8 @@ use crate::wordlist::PairCode;
 
 pub(crate) use self::bundle::write_private_durable;
 use self::bundle::{
-    read_handover_seen_workers, resolve_master_paths, SeenWorkerRecord, HANDOVER_SEEN_FILE,
+    paths_refer_to_same_dir, read_handover_seen_workers, resolve_master_paths,
+    GiverConfigPersistOutcome, SeenWorkerRecord, HANDOVER_SEEN_FILE,
 };
 use self::give::{format_give_host_hint, run_give_with_hooks, GiveOptions};
 pub(crate) use self::protocol::{HandoverMasterSettings, HANDOVER_SETTINGS_FILE};
@@ -251,6 +252,52 @@ fn prompt_yes_no_stdin(prompt: &str) -> GridResult<bool> {
     Ok(parse_yes_no_confirmation(&line))
 }
 
+fn resolve_handover_config_path(config_file: Option<&ConfigFile>) -> Option<PathBuf> {
+    config_file
+        .as_ref()
+        .and_then(|c| c.source_path.0.clone())
+        .or_else(|| crate::config::default_oxideswarm_dir().map(|d| d.join("rusty-grid.toml")))
+}
+
+fn is_default_config_path(path: &Path) -> bool {
+    crate::config::default_oxideswarm_dir()
+        .map(|d| d.join("rusty-grid.toml"))
+        .is_some_and(|def| paths_refer_to_same_dir(path, &def).unwrap_or_else(|_| path == def))
+}
+
+fn format_next_master_start_cmd(
+    configured_in: Option<&Path>,
+    abs_state_dir: &Path,
+    listen: &str,
+    explicit_secret_file: Option<&Path>,
+    explicit_p2p_key_file: Option<&Path>,
+) -> String {
+    let mut parts = vec!["oxideswarm".to_string()];
+    if let Some(cfg) = configured_in {
+        if !is_default_config_path(cfg) {
+            parts.push(format!("--config {}", cfg.display()));
+        }
+        if let Some(sec) = explicit_secret_file {
+            parts.push(format!("--secret-file {}", sec.display()));
+        }
+        parts.push("master".to_string());
+        if let Some(p2p) = explicit_p2p_key_file {
+            parts.push(format!("--p2p-key-file {}", p2p.display()));
+        }
+    } else {
+        if let Some(sec) = explicit_secret_file {
+            parts.push(format!("--secret-file {}", sec.display()));
+        }
+        parts.push("master".to_string());
+        parts.push(format!("--state-dir {}", abs_state_dir.display()));
+        parts.push(format!("--listen {listen}"));
+        if let Some(p2p) = explicit_p2p_key_file {
+            parts.push(format!("--p2p-key-file {}", p2p.display()));
+        }
+    }
+    parts.join(" ")
+}
+
 async fn run_give_cli(
     args: HandoverGiveArgs,
     config_file: Option<&ConfigFile>,
@@ -258,6 +305,16 @@ async fn run_give_cli(
 ) -> GridResult<()> {
     let state_dir = require_state_dir(args.state_dir, config_file)?;
     let master_cfg = config_file.and_then(|c| c.master.as_ref());
+    let explicit_listen = args
+        .listen
+        .clone()
+        .or_else(|| {
+            ["RUSTY_GRID_MASTER_LISTEN", "RUSTY_GRID_LISTEN"]
+                .iter()
+                .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
+        })
+        .and_then(|s| s.parse::<SocketAddr>().ok())
+        .filter(|sa| sa.port() != 0);
     let listen_str = resolve_string(
         args.listen,
         &["RUSTY_GRID_MASTER_LISTEN", "RUSTY_GRID_LISTEN"],
@@ -266,14 +323,17 @@ async fn run_give_cli(
     );
     let old_master_listen = listen_str.parse::<SocketAddr>().ok();
     let advertise_host = args.host.clone();
+    let config_path = resolve_handover_config_path(config_file);
+    let explicit_p2p_key = args.p2p_key_file.clone();
 
-    let state_dir_for_hint = state_dir.clone();
     let opts = GiveOptions {
         state_dir,
         blob_dir: args.blob_dir,
         p2p_key_file: args.p2p_key_file,
         node_key_path: None,
         secret_file_path: None,
+        config_path,
+        persist_listen: explicit_listen,
         old_master_listen,
         stop_timeout: Duration::from_secs(args.stop_timeout_secs.max(1)),
         control_accept_timeout: Duration::from_secs(600),
@@ -317,15 +377,44 @@ async fn run_give_cli(
             pause_ms,
             outcome.moved_to.join(", ")
         );
+        let configured_in = match &outcome.config_persist {
+            GiverConfigPersistOutcome::Written { path } => {
+                println!("Saved old master state directory in {}.", path.display());
+                Some(path.as_path())
+            }
+            GiverConfigPersistOutcome::AlreadyConfigured { path } => Some(path.as_path()),
+            GiverConfigPersistOutcome::KeptOtherStateDir { path, existing } => {
+                println!(
+                    "Note: {} already sets [master].state_dir = {}; left unchanged.",
+                    path.display(),
+                    existing
+                );
+                None
+            }
+            GiverConfigPersistOutcome::WriteFailed { path, error } => {
+                eprintln!(
+                    "Warning: could not save [master].state_dir to {}: {error}",
+                    path.display()
+                );
+                None
+            }
+            GiverConfigPersistOutcome::NoConfigPath => None,
+        };
+        let next_cmd = format_next_master_start_cmd(
+            configured_in,
+            &outcome.abs_state_dir,
+            &listen_str,
+            secret_opts.file.as_deref(),
+            explicit_p2p_key.as_deref(),
+        );
         if outcome.master_was_running {
             println!(
                 "The running master on this machine is transitioning into the handover signpost."
             );
+            println!("For the next start (signpost), run: {next_cmd}");
         } else {
             println!(
-                "Old master was not running; start the signpost on this machine with: oxideswarm master --state-dir {} --listen {}",
-                state_dir_for_hint.display(),
-                listen_str
+                "Old master was not running; start the signpost on this machine with: {next_cmd}"
             );
         }
         println!(
@@ -340,10 +429,7 @@ async fn run_take_cli_and_maybe_start(
     config_file: Option<ConfigFile>,
     secret_opts: SecretOpts,
 ) -> ExitCode {
-    let config_path = config_file
-        .as_ref()
-        .and_then(|c| c.source_path.0.clone())
-        .or_else(|| crate::config::default_oxideswarm_dir().map(|d| d.join("rusty-grid.toml")));
+    let config_path = resolve_handover_config_path(config_file.as_ref());
     let no_start = args.no_start;
     let p2p_key_file = args.p2p_key_file.clone();
     let explicit_listen = args.listen.clone();
@@ -382,23 +468,32 @@ async fn run_take_cli_and_maybe_start(
         .filter(|sa| sa.port() != 0)
         .unwrap_or(outcome.proved_listen_addr);
 
+    if let Some(ref cfg_path) = outcome.config_written {
+        println!("Saved [master] settings to {}.", cfg_path.display());
+    }
+    let next_cmd = format_next_master_start_cmd(
+        outcome.config_written.as_deref(),
+        &outcome.state_dir,
+        &start_listen.to_string(),
+        secret_opts.file.as_deref(),
+        p2p_key_file.as_deref(),
+    );
+
     if no_start {
         println!(
-            "Handover complete (epoch {}) at {}. Start the new master with `oxideswarm master --state-dir {} --listen {}`.",
+            "Handover complete (epoch {}) at {}. Start the new master with: {next_cmd}",
             outcome.epoch,
             outcome.state_dir.display(),
-            outcome.state_dir.display(),
-            start_listen
         );
         return ExitCode::SUCCESS;
     }
 
     println!(
-        "Handover complete (epoch {}) at {}. Starting the new master on {}...",
+        "Handover complete (epoch {}) at {}. For the next start, run: {next_cmd}",
         outcome.epoch,
         outcome.state_dir.display(),
-        start_listen
     );
+    println!("Starting the new master on {start_listen}...");
 
     let reloaded_config = reload_or_merge_taker_config(
         config_path.as_deref(),
@@ -531,6 +626,14 @@ async fn run_take_cli(
                 "do not pass a code together with --finish".into(),
             ));
         }
+        let listen_override = args
+            .listen
+            .as_deref()
+            .map(|s| {
+                s.parse::<SocketAddr>()
+                    .map_err(|e| GridError::Config(format!("invalid --listen address '{s}': {e}")))
+            })
+            .transpose()?;
         return run_take_finish(
             &state_dir,
             args.replace,
@@ -538,6 +641,7 @@ async fn run_take_cli(
             secret_opts.file.as_deref(),
             None,
             config_path.as_deref(),
+            listen_override,
             prompt_yes_no_stdin,
         )
         .await;

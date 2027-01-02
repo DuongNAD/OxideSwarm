@@ -961,28 +961,20 @@ pub(crate) fn member_store_from_bytes(
     Arc::new(store)
 }
 
-/// Writes non-path `[master]` settings transferred by handover into `config_path` (e.g.
+/// Writes `[master]` settings transferred by handover plus this machine's own absolute
+/// `state_dir` and actual `listen` address into `config_path` (e.g.
 /// `~/.oxideswarm/rusty-grid.toml`) using `toml_edit`, preserving comments and other sections
-/// without ever writing path fields from the old machine (design 0127 D1).
+/// without ever copying path fields from the old machine (design 0127 D1, BUG-184).
 pub(crate) fn apply_master_settings_to_config(
     config_path: &Path,
-    settings: &HandoverMasterSettings,
+    settings: Option<&HandoverMasterSettings>,
+    state_dir: &Path,
+    listen_addr: SocketAddr,
+    replace: bool,
 ) -> GridResult<()> {
-    let existing = match read_optional_regular(config_path, MAX_METADATA_FILE_BYTES)? {
-        Some(bytes) => String::from_utf8(bytes).map_err(|e| {
-            GridError::Config(format!(
-                "config file '{}' is not valid UTF-8: {e}",
-                config_path.display()
-            ))
-        })?,
-        None => String::new(),
-    };
-    let mut doc: toml_edit::DocumentMut = existing.parse().map_err(|e| {
-        GridError::Config(format!(
-            "config file '{}' is not valid TOML: {e}",
-            config_path.display()
-        ))
-    })?;
+    check_taker_config_state_dir(Some(config_path), state_dir, replace)?;
+    let abs_state_dir = resolve_absolute_path_utf8(state_dir)?;
+    let mut doc = read_config_toml_doc(config_path)?;
     if !doc.contains_key("master") {
         doc["master"] = toml_edit::Item::Table(toml_edit::Table::new());
     }
@@ -993,102 +985,401 @@ pub(crate) fn apply_master_settings_to_config(
         ))
     })?;
 
-    if let Some(port) = settings.listen_port {
-        table["listen"] = toml_edit::value(format!("0.0.0.0:{port}"));
+    if let Some(settings) = settings {
+        set_opt_i64(
+            table,
+            "heartbeat_timeout_secs",
+            settings.heartbeat_timeout_secs,
+        );
+        set_opt_i64(table, "reaper_interval_secs", settings.reaper_interval_secs);
+        set_opt_i64(
+            table,
+            "heartbeat_interval_secs",
+            settings.heartbeat_interval_secs,
+        );
+        set_opt_i64(
+            table,
+            "max_queue_size",
+            settings.max_queue_size.map(|v| v as u64),
+        );
+        set_opt_i64(
+            table,
+            "default_retry_max",
+            settings.default_retry_max.map(u64::from),
+        );
+        set_opt_str(
+            table,
+            "scheduler_policy",
+            settings.scheduler_policy.as_deref(),
+        );
+        if let Some(v) = settings.max_host_cpu_pct {
+            table["max_host_cpu_pct"] = toml_edit::value(f64::from(v));
+        }
+        set_opt_bool(table, "preserve_gpu", settings.preserve_gpu);
+        set_opt_bool(
+            table,
+            "fail_unfulfillable_tasks",
+            settings.fail_unfulfillable_tasks,
+        );
+        if let Some(v) = settings.speed_hold_factor {
+            table["speed_hold_factor"] = toml_edit::value(v);
+        }
+        set_opt_bool(table, "p2p", settings.p2p);
+        set_opt_str(table, "relay_url", settings.relay_url.as_deref());
+        set_opt_str(table, "wire_codec", settings.wire_codec.as_deref());
+        set_opt_i64(
+            table,
+            "dashboard_port",
+            settings.dashboard_port.map(u64::from),
+        );
+        set_opt_i64(
+            table,
+            "discovery_port",
+            settings.discovery_port.map(u64::from),
+        );
+        set_opt_i64(
+            table,
+            "max_retained_tasks",
+            settings.max_retained_tasks.map(|v| v as u64),
+        );
+        set_opt_i64(table, "max_retained_mb", settings.max_retained_mb);
+        set_opt_i64(table, "max_active_mb", settings.max_active_mb);
+        set_opt_i64(table, "max_live_output_mb", settings.max_live_output_mb);
+        set_opt_i64(
+            table,
+            "mapreduce_parallelism",
+            settings.mapreduce_parallelism.map(|v| v as u64),
+        );
+        set_opt_i64(
+            table,
+            "max_connections",
+            settings.max_connections.map(|v| v as u64),
+        );
+        set_opt_i64(
+            table,
+            "max_pending_handshakes",
+            settings.max_pending_handshakes.map(|v| v as u64),
+        );
+        set_opt_i64(table, "blob_store_mb", settings.blob_store_mb);
+        set_opt_i64(table, "action_cache_mb", settings.action_cache_mb);
+        set_opt_i64(
+            table,
+            "session_resume_hold_secs",
+            settings.session_resume_hold_secs,
+        );
+        set_opt_bool(table, "insecure", settings.insecure);
+        set_opt_str(table, "auth", settings.auth.as_deref());
+        set_opt_i64(
+            table,
+            "max_batch_size",
+            settings.max_batch_size.map(|v| v as u64),
+        );
     }
-    set_opt_i64(
-        table,
-        "heartbeat_timeout_secs",
-        settings.heartbeat_timeout_secs,
-    );
-    set_opt_i64(table, "reaper_interval_secs", settings.reaper_interval_secs);
-    set_opt_i64(
-        table,
-        "heartbeat_interval_secs",
-        settings.heartbeat_interval_secs,
-    );
-    set_opt_i64(
-        table,
-        "max_queue_size",
-        settings.max_queue_size.map(|v| v as u64),
-    );
-    set_opt_i64(
-        table,
-        "default_retry_max",
-        settings.default_retry_max.map(u64::from),
-    );
-    set_opt_str(
-        table,
-        "scheduler_policy",
-        settings.scheduler_policy.as_deref(),
-    );
-    if let Some(v) = settings.max_host_cpu_pct {
-        table["max_host_cpu_pct"] = toml_edit::value(f64::from(v));
-    }
-    set_opt_bool(table, "preserve_gpu", settings.preserve_gpu);
-    set_opt_bool(
-        table,
-        "fail_unfulfillable_tasks",
-        settings.fail_unfulfillable_tasks,
-    );
-    if let Some(v) = settings.speed_hold_factor {
-        table["speed_hold_factor"] = toml_edit::value(v);
-    }
-    set_opt_bool(table, "p2p", settings.p2p);
-    set_opt_str(table, "relay_url", settings.relay_url.as_deref());
-    set_opt_str(table, "wire_codec", settings.wire_codec.as_deref());
-    set_opt_i64(
-        table,
-        "dashboard_port",
-        settings.dashboard_port.map(u64::from),
-    );
-    set_opt_i64(
-        table,
-        "discovery_port",
-        settings.discovery_port.map(u64::from),
-    );
-    set_opt_i64(
-        table,
-        "max_retained_tasks",
-        settings.max_retained_tasks.map(|v| v as u64),
-    );
-    set_opt_i64(table, "max_retained_mb", settings.max_retained_mb);
-    set_opt_i64(table, "max_active_mb", settings.max_active_mb);
-    set_opt_i64(table, "max_live_output_mb", settings.max_live_output_mb);
-    set_opt_i64(
-        table,
-        "mapreduce_parallelism",
-        settings.mapreduce_parallelism.map(|v| v as u64),
-    );
-    set_opt_i64(
-        table,
-        "max_connections",
-        settings.max_connections.map(|v| v as u64),
-    );
-    set_opt_i64(
-        table,
-        "max_pending_handshakes",
-        settings.max_pending_handshakes.map(|v| v as u64),
-    );
-    set_opt_i64(table, "blob_store_mb", settings.blob_store_mb);
-    set_opt_i64(table, "action_cache_mb", settings.action_cache_mb);
-    set_opt_i64(
-        table,
-        "session_resume_hold_secs",
-        settings.session_resume_hold_secs,
-    );
-    set_opt_bool(table, "insecure", settings.insecure);
-    set_opt_str(table, "auth", settings.auth.as_deref());
-    set_opt_i64(
-        table,
-        "max_batch_size",
-        settings.max_batch_size.map(|v| v as u64),
-    );
 
-    if table.is_empty() {
-        return Ok(());
-    }
+    // Always record the new machine's own absolute `state_dir` and the concrete `listen` address
+    // it proved and serves on, so a plain `oxideswarm master` after a reboot opens this queue
+    // rather than starting an empty in-memory master (BUG-184).
+    table["state_dir"] = toml_edit::value(abs_state_dir);
+    table["listen"] = toml_edit::value(listen_addr.to_string());
+
     write_private_durable(config_path, doc.to_string().as_bytes()).map_err(GridError::Io)
+}
+
+/// Result of recording the old master's `state_dir` in its config file after `handover give`
+/// commits (BUG-184).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GiverConfigPersistOutcome {
+    /// Wrote `[master].state_dir` (and optional `listen`/`auth`) into `path`.
+    Written { path: PathBuf },
+    /// `path` already had `[master].state_dir` pointing to this same directory.
+    AlreadyConfigured { path: PathBuf },
+    /// `path` already has `[master].state_dir` pointing to another directory; left untouched.
+    KeptOtherStateDir { path: PathBuf, existing: String },
+    /// Writing `path` failed after commit; caller prints a warning and explicit start flags.
+    WriteFailed { path: PathBuf, error: String },
+    /// No config path was available (for example `HOME` unset).
+    NoConfigPath,
+}
+
+/// Records the old machine's absolute `state_dir` (and explicit `listen` / `auth` if absent) in
+/// `[master]` when `[master].state_dir` is not already in `config_path`, so a plain
+/// `oxideswarm master` after a reboot runs as the handover signpost instead of a second empty
+/// master (BUG-184).
+pub(crate) fn record_giver_state_dir_in_config(
+    config_path: Option<&Path>,
+    state_dir: &Path,
+    explicit_listen: Option<SocketAddr>,
+    effective_auth: Option<&str>,
+) -> GridResult<GiverConfigPersistOutcome> {
+    let Some(cfg_path) = config_path else {
+        return Ok(GiverConfigPersistOutcome::NoConfigPath);
+    };
+    let abs_state_dir = resolve_absolute_path_utf8(state_dir)?;
+    let mut doc = read_config_toml_doc(cfg_path)?;
+
+    if let Some(existing) = existing_master_state_dir(&doc) {
+        if paths_refer_to_same_dir(Path::new(existing), state_dir)? {
+            return Ok(GiverConfigPersistOutcome::AlreadyConfigured {
+                path: cfg_path.to_path_buf(),
+            });
+        }
+        return Ok(GiverConfigPersistOutcome::KeptOtherStateDir {
+            path: cfg_path.to_path_buf(),
+            existing: existing.to_string(),
+        });
+    }
+
+    if !doc.contains_key("master") {
+        doc["master"] = toml_edit::Item::Table(toml_edit::Table::new());
+    }
+    let table = doc["master"].as_table_mut().ok_or_else(|| {
+        GridError::Config(format!(
+            "config file '{}' has a non-table `master` entry",
+            cfg_path.display()
+        ))
+    })?;
+    table["state_dir"] = toml_edit::value(abs_state_dir);
+
+    let has_listen = table
+        .get("listen")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if !has_listen {
+        if let Some(sa) = explicit_listen.filter(|sa| sa.port() != 0) {
+            table["listen"] = toml_edit::value(sa.to_string());
+        }
+    }
+    let has_auth = table
+        .get("auth")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if !has_auth {
+        if let Some(auth) = effective_auth.map(str::trim).filter(|s| !s.is_empty()) {
+            table["auth"] = toml_edit::value(auth);
+        }
+    }
+
+    write_private_durable(cfg_path, doc.to_string().as_bytes()).map_err(GridError::Io)?;
+    Ok(GiverConfigPersistOutcome::Written {
+        path: cfg_path.to_path_buf(),
+    })
+}
+
+/// Refuses before commit when `config_path` already configures `[master].state_dir` for another
+/// directory and `--replace` was not given (BUG-184). Also validates that `target_state_dir` can
+/// be written as UTF-8 and that any existing config file is valid TOML.
+pub(crate) fn check_taker_config_state_dir(
+    config_path: Option<&Path>,
+    target_state_dir: &Path,
+    replace: bool,
+) -> GridResult<()> {
+    let _ = resolve_absolute_path_utf8(target_state_dir)?;
+    let Some(cfg_path) = config_path else {
+        return Ok(());
+    };
+    let doc = read_config_toml_doc(cfg_path)?;
+    if let Some(existing) = existing_master_state_dir(&doc) {
+        if !paths_refer_to_same_dir(Path::new(existing), target_state_dir)? && !replace {
+            return Err(GridError::Config(format!(
+                "config file '{}' already sets [master].state_dir = '{}' (pointing to another directory than '{}'); pass --replace to replace it",
+                cfg_path.display(),
+                existing,
+                target_state_dir.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Resolves `path` to a clean absolute path (without the Windows `\\?\` verbatim prefix) by
+/// canonicalizing its deepest existing ancestor and re-appending any non-existent trailing path
+/// segments.
+pub(crate) fn resolve_absolute_path(path: &Path) -> GridResult<PathBuf> {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().map_err(GridError::Io)?.join(path)
+    };
+    let normalized = lexical_normalize(&joined);
+    let mut existing = normalized.as_path();
+    let mut missing_tail = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        missing_tail.push(name.to_os_string());
+        match existing.parent() {
+            Some(p) if !p.as_os_str().is_empty() => existing = p,
+            _ => break,
+        }
+    }
+    if existing.exists() {
+        let mut base = fs::canonicalize(existing)
+            .map(strip_windows_verbatim_prefix)
+            .unwrap_or_else(|_| existing.to_path_buf());
+        for seg in missing_tail.into_iter().rev() {
+            base.push(seg);
+        }
+        Ok(base)
+    } else {
+        Ok(normalized)
+    }
+}
+
+pub(crate) fn resolve_absolute_path_utf8(path: &Path) -> GridResult<String> {
+    let abs = resolve_absolute_path(path)?;
+    abs.to_str().map(str::to_string).ok_or_else(|| {
+        GridError::Config(format!(
+            "state directory path '{}' is not valid UTF-8 and cannot be written to TOML config",
+            abs.display()
+        ))
+    })
+}
+
+pub(crate) fn paths_refer_to_same_dir(a: &Path, b: &Path) -> GridResult<bool> {
+    let abs_a = resolve_absolute_path(a)?;
+    let abs_b = resolve_absolute_path(b)?;
+    if abs_a == abs_b {
+        return Ok(true);
+    }
+    #[cfg(windows)]
+    {
+        if abs_a
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&abs_b.to_string_lossy())
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = path.to_str() {
+            if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+                return PathBuf::from(format!(r"\\{unc}"));
+            }
+            if let Some(rest) = s.strip_prefix(r"\\?\") {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    path
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !matches!(
+                    out.components().next_back(),
+                    Some(Component::RootDir | Component::Prefix(_))
+                ) {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn read_config_toml_doc(config_path: &Path) -> GridResult<toml_edit::DocumentMut> {
+    let existing = match read_optional_regular(config_path, MAX_METADATA_FILE_BYTES)? {
+        Some(bytes) => String::from_utf8(bytes).map_err(|e| {
+            GridError::Config(format!(
+                "config file '{}' is not valid UTF-8: {e}",
+                config_path.display()
+            ))
+        })?,
+        None => String::new(),
+    };
+    let doc: toml_edit::DocumentMut = existing.parse().map_err(|e| {
+        GridError::Config(format!(
+            "config file '{}' is not valid TOML: {e}",
+            config_path.display()
+        ))
+    })?;
+    if doc.contains_key("master") && !doc["master"].is_table() {
+        return Err(GridError::Config(format!(
+            "config file '{}' has a non-table `master` entry",
+            config_path.display()
+        )));
+    }
+    Ok(doc)
+}
+
+/// Returns `true` when a step-5 probe error indicates the new machine's port did not answer
+/// (timeout, connection refused, reset, or unreachable — commonly a firewall block) rather than
+/// an authentication mismatch.
+pub(crate) fn is_step5_unreachable_error(err: Option<&GridError>) -> bool {
+    matches!(
+        err,
+        None | Some(
+            GridError::Timeout { .. }
+                | GridError::Io(_)
+                | GridError::ConnectionFailed(_)
+                | GridError::ConnectionClosed
+        )
+    )
+}
+
+/// Formats the operator-facing step-5 reachability refusal shared by both machines (BUG-184).
+/// Names Windows Defender Firewall when `taker_is_windows` is `true`.
+pub(crate) fn format_step5_unreachable_message(
+    verify_addrs: &[String],
+    taker_is_windows: bool,
+) -> String {
+    let mut ports = Vec::new();
+    for addr in verify_addrs {
+        let port = addr
+            .parse::<SocketAddr>()
+            .ok()
+            .map(|sa| sa.port().to_string())
+            .or_else(|| {
+                addr.rsplit_once(':')
+                    .map(|(_, p)| p.trim())
+                    .filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+                    .map(str::to_string)
+            });
+        if let Some(p) = port {
+            if !ports.contains(&p) {
+                ports.push(p);
+            }
+        }
+    }
+    let port_desc = if ports.is_empty() {
+        verify_addrs.join(", ")
+    } else {
+        ports.join("/")
+    };
+    let firewall = if taker_is_windows {
+        "Windows Defender Firewall"
+    } else {
+        "its firewall"
+    };
+    format!(
+        "The new machine does not answer on port {port_desc}, so nothing was moved. \
+         Allow oxideswarm for private networks in {firewall}, then run both commands again."
+    )
+}
+
+fn existing_master_state_dir(doc: &toml_edit::DocumentMut) -> Option<&str> {
+    doc.get("master")
+        .and_then(|m| m.as_table())
+        .and_then(|t| t.get("state_dir"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
 
 fn set_opt_i64(table: &mut toml_edit::Table, key: &str, val: Option<u64>) {

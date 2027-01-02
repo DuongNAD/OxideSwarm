@@ -96,6 +96,10 @@ pub struct TakerHello {
     /// Whether the taker explicitly passed `--replace` to rename aside conflicting cluster files.
     #[serde(default)]
     pub replace: bool,
+    /// Target machine operating system (`std::env::consts::OS`), used to name Windows Defender
+    /// Firewall in step-5 reachability guidance when the new machine's port is blocked (BUG-184).
+    #[serde(default)]
+    pub os: Option<String>,
 }
 
 /// Giver's single reply over the SPAKE2-AEAD channel after step 2 checks and user `[y/N]` (D2).

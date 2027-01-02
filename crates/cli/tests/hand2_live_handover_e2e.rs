@@ -610,9 +610,9 @@ async fn hand2_live_binary_closed_taker_port_resumes_old_master_and_finishes_20s
     let closed_addr: SocketAddr = unused_listener.local_addr().expect("unused local addr");
     drop(unused_listener);
 
-    let mut give = spawn_give_and_read_code(&cluster);
+    let give = spawn_give_and_read_code(&cluster);
 
-    let mut take_child = base_cmd(&cluster.taker_home)
+    let take_out = base_cmd(&cluster.taker_home)
         .env("RUSTY_GRID_DASHBOARD_PORT", "0")
         .env("RUSTY_GRID_DISCOVERY_PORT", "0")
         .args([
@@ -630,23 +630,40 @@ async fn hand2_live_binary_closed_taker_port_resumes_old_master_and_finishes_20s
             "--secret-file",
             &cluster.taker_secret.display().to_string(),
         ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn oxideswarm handover take with closed advertise-addr");
+        .output()
+        .expect("run oxideswarm handover take with closed advertise-addr");
 
-    let give_status = give.child.wait().expect("wait for give");
+    let give_out = give.child.wait_with_output().expect("wait for give");
     let _ = give.reader_thread.join();
-    let take_status = take_child.wait().expect("wait for take");
 
     assert!(
-        !give_status.success(),
+        !give_out.status.success(),
         "give must fail step 5 when taker's advertised port is closed"
     );
     assert!(
-        !take_status.success(),
+        !take_out.status.success(),
         "take must fail when giver aborts at step 5"
     );
+    let give_stderr = String::from_utf8_lossy(&give_out.stderr);
+    let take_stderr = String::from_utf8_lossy(&take_out.stderr);
+    let expected_fw = if cfg!(windows) {
+        "Windows Defender Firewall"
+    } else {
+        "its firewall"
+    };
+    let closed_port_phrase = format!("does not answer on port {}", closed_addr.port());
+    for (side, text) in [("give", &give_stderr), ("take", &take_stderr)] {
+        assert!(
+            !text.contains("Configuration error"),
+            "[{side}] stderr must not call a blocked port a Configuration error:\n{text}"
+        );
+        assert!(
+            text.contains(&closed_port_phrase)
+                && text.contains("so nothing was moved")
+                && text.contains(expected_fw),
+            "[{side}] stderr must explain blocked port and firewall:\n{text}"
+        );
+    }
     assert!(
         !cluster.taker_state.exists(),
         "failed pre-commit handover must not leave an active taker state dir"
@@ -843,13 +860,336 @@ async fn hand2_live_binary_transfers_cli_flag_auth_members_and_p2p_without_confi
         "new members-only master must reject v2 shared-secret peers"
     );
 
-    // Verify transferred TOML config records auth/p2p settings and zero file paths from old host.
+    // Verify transferred TOML config records auth/p2p settings, taker's own absolute `state_dir`
+    // and proved `listen`, and zero file paths from the old host (design 0127 D1, BUG-184).
     let cfg_text = fs::read_to_string(taker_home.join(".oxideswarm").join("rusty-grid.toml"))
         .expect("read taker rusty-grid.toml");
     assert!(cfg_text.contains("auth = \"members\""), "cfg={cfg_text}");
     assert!(cfg_text.contains("p2p = true"), "cfg={cfg_text}");
-    assert!(!cfg_text.contains("state_dir"), "cfg={cfg_text}");
+    assert!(
+        cfg_text.contains(&format!("listen = \"{new_addr}\"")),
+        "expected taker listen in cfg={cfg_text}"
+    );
+    assert!(cfg_text.contains("state_dir = "), "cfg={cfg_text}");
+    assert!(
+        !cfg_text.contains("giver-state"),
+        "old machine state_dir must never transfer: cfg={cfg_text}"
+    );
     assert!(!cfg_text.contains("p2p_ticket_file"), "cfg={cfg_text}");
+}
+
+/// Real-binary BUG-184 verification: after a handover where BOTH old master, `give`, and `take`
+/// were started with flags only (no `rusty-grid.toml`), stop both processes (simulating reboot)
+/// and start a **plain `oxideswarm master`** (zero flags) in each private home:
+/// - On the new machine, plain `oxideswarm master` binds its persisted `listen`, opens its
+///   persisted `state_dir`, and serves the old completed and queued tasks (never an empty queue).
+/// - On the old machine, plain `oxideswarm master` opens the moved `state_dir` and runs as the
+///   handover signpost answering `[oxs-moved v1 epoch=1 to=...]`, never a second empty master.
+#[tokio::test]
+async fn bug184_plain_master_after_flags_only_handover_loads_tasks_and_runs_signpost() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let giver_home = root.path().join("giver-home");
+    let taker_home = root.path().join("taker-home");
+    let worker_home = root.path().join("worker-home");
+    let giver_state = root.path().join("giver-state");
+    let taker_state = root.path().join("taker-state");
+    let worker_sb = root.path().join("worker-sb");
+    for d in [
+        &giver_home,
+        &taker_home,
+        &worker_home,
+        &giver_state,
+        &worker_sb,
+    ] {
+        fs::create_dir_all(d).expect("mkdir");
+    }
+
+    // Store cluster secret at the default `~/.oxideswarm/cluster.secret` inside `giver_home` so
+    // neither `master` nor `give`/`take` needs `--secret-file` (100% plain restart afterward).
+    let secret = ClusterSecret::generate().expect("secret");
+    let giver_secret = giver_home.join(".oxideswarm").join("cluster.secret");
+    let worker_secret = worker_home.join(".oxideswarm").join("cluster.secret");
+    fs::create_dir_all(giver_secret.parent().unwrap()).expect("mkdir giver .oxideswarm");
+    fs::create_dir_all(worker_secret.parent().unwrap()).expect("mkdir worker .oxideswarm");
+    secret
+        .save_file(&giver_secret, true)
+        .expect("save giver default secret");
+    secret
+        .save_file(&worker_secret, true)
+        .expect("save worker default secret");
+
+    // 1. Start old master with FLAGS ONLY (no rusty-grid.toml).
+    let old_port_file = root.path().join("bug184_old.port");
+    let old_master_child = base_cmd(&giver_home)
+        .args([
+            "master",
+            "--state-dir",
+            &giver_state.display().to_string(),
+            "--listen",
+            "127.0.0.1:0",
+            "--port-file",
+            &old_port_file.display().to_string(),
+            "--dashboard-port",
+            "0",
+            "--discovery-port",
+            "0",
+            "--reaper-interval",
+            "1",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn old flags-only master");
+    let mut old_master = ChildGuard::new("bug184-old-master", old_master_child);
+    let old_port = wait_for_port_file(&old_port_file, Duration::from_secs(20));
+    let old_addr = format!("127.0.0.1:{old_port}");
+
+    // Start a worker briefly to complete one task, then stop the worker and submit a second task
+    // that stays queued across the handover and reboot.
+    let worker_child = base_cmd(&worker_home)
+        .args([
+            "worker",
+            "--master",
+            &old_addr,
+            "--name",
+            "bug184-worker",
+            "--cores",
+            "2",
+            "--ram-mb",
+            "2048",
+            "--no-gpu",
+            "--no-blender",
+            "--sandbox-base-dir",
+            &worker_sb.display().to_string(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn worker");
+    let mut worker = ChildGuard::new("bug184-worker", worker_child);
+    wait_for_worker_connected(
+        &giver_home,
+        &old_addr,
+        &giver_secret,
+        Duration::from_secs(20),
+    );
+
+    let fast_script = root.path().join("bug184_done.cmd");
+    #[cfg(unix)]
+    fs::write(&fast_script, "echo BUG184_PERSISTED_RESULT\n").expect("write fast script");
+    #[cfg(windows)]
+    fs::write(
+        &fast_script,
+        "@echo off\r\necho BUG184_PERSISTED_RESULT\r\n",
+    )
+    .expect("write fast script");
+
+    let completed_task_id = submit_script_task(&giver_home, &old_addr, &giver_secret, &fast_script);
+    let pre_res = wait_for_task_result_json(
+        &giver_home,
+        &old_addr,
+        &giver_secret,
+        &completed_task_id,
+        Duration::from_secs(30),
+    );
+    assert!(
+        pre_res.to_string().contains("BUG184_PERSISTED_RESULT"),
+        "expected completed task before move: {pre_res}"
+    );
+    worker.kill_and_wait();
+
+    // Submit a second task that stays queued (no workers connected).
+    let queued_out = base_cmd(&giver_home)
+        .args([
+            "submit",
+            "--master",
+            &old_addr,
+            "--type",
+            "shell",
+            "--script-file",
+            &fast_script.display().to_string(),
+            "--json",
+        ])
+        .output()
+        .expect("submit queued task");
+    assert!(
+        queued_out.status.success(),
+        "submit queued task failed: {}",
+        String::from_utf8_lossy(&queued_out.stderr)
+    );
+
+    // Neither home has a config file before handover.
+    let giver_cfg = giver_home.join(".oxideswarm").join("rusty-grid.toml");
+    let taker_cfg = taker_home.join(".oxideswarm").join("rusty-grid.toml");
+    assert!(!giver_cfg.exists());
+    assert!(!taker_cfg.exists());
+
+    // 2. Run `handover give` and `handover take` with FLAGS ONLY (no config file on either side).
+    let mut give_child = base_cmd(&giver_home)
+        .args([
+            "handover",
+            "give",
+            "--state-dir",
+            &giver_state.display().to_string(),
+            "--listen",
+            &old_addr,
+            "--host",
+            "127.0.0.1",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn give");
+    if let Some(mut stdin) = give_child.stdin.take() {
+        stdin.write_all(b"y\n").expect("write y");
+        stdin.flush().expect("flush");
+    }
+    let give_stdout = give_child.stdout.take().expect("give stdout");
+    let give_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    let give_lines_bg = Arc::clone(&give_lines);
+    let give_reader = thread::spawn(move || {
+        let reader = BufReader::new(give_stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            give_lines_bg.lock().unwrap().push(line);
+        }
+    });
+    let (code, host_hint) = wait_for_give_code_and_host(&give_lines, Duration::from_secs(15));
+
+    let new_port_file = root.path().join("bug184_new.port");
+    let mut take_child = base_cmd(&taker_home)
+        .env("RUSTY_GRID_PORT_FILE", &new_port_file)
+        .args([
+            "handover",
+            "take",
+            &code,
+            "--state-dir",
+            &taker_state.display().to_string(),
+            "--host",
+            &host_hint,
+            "--listen",
+            "127.0.0.1:0",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn take");
+    let take_stdout = take_child.stdout.take().expect("take stdout");
+    let take_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    let take_lines_bg = Arc::clone(&take_lines);
+    let _take_reader = thread::spawn(move || {
+        let reader = BufReader::new(take_stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            take_lines_bg.lock().unwrap().push(line);
+        }
+    });
+    let mut take_master = ChildGuard::new("bug184-take-master", take_child);
+
+    let give_status = give_child.wait().expect("wait give");
+    let _ = give_reader.join();
+    let give_out = give_lines.lock().unwrap().join("\n");
+    assert!(give_status.success(), "give failed:\n{give_out}");
+    assert!(
+        give_out.contains("For the next start (signpost), run: oxideswarm master"),
+        "give must print the next-start command:\n{give_out}"
+    );
+
+    let new_port = wait_for_port_file(&new_port_file, Duration::from_secs(20));
+    let new_addr = format!("127.0.0.1:{new_port}");
+    {
+        let take_out = take_lines.lock().unwrap().join("\n");
+        assert!(
+            take_out.contains("For the next start, run: oxideswarm master"),
+            "take must print the next-start command:\n{take_out}"
+        );
+    }
+
+    // 3. Stop BOTH masters (simulating reboot of both machines).
+    take_master.kill_and_wait();
+    old_master.kill_and_wait();
+
+    // Verify both machines persisted their own `state_dir` and `listen` in `rusty-grid.toml`.
+    assert!(taker_cfg.is_file(), "taker rusty-grid.toml must be written");
+    assert!(giver_cfg.is_file(), "giver rusty-grid.toml must be written");
+
+    // 4. Start a PLAIN `oxideswarm master` (ZERO flags!) on the NEW machine and verify old tasks.
+    let plain_new_child = base_cmd(&taker_home)
+        .args(["master"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn plain oxideswarm master on new machine");
+    let mut plain_new = ChildGuard::new("bug184-plain-new-master", plain_new_child);
+
+    let taker_secret = taker_home.join(".oxideswarm").join("cluster.secret");
+    let after_res = wait_for_task_result_json(
+        &taker_home,
+        &new_addr,
+        &taker_secret,
+        &completed_task_id,
+        Duration::from_secs(20),
+    );
+    assert!(
+        after_res.to_string().contains("BUG184_PERSISTED_RESULT"),
+        "plain `oxideswarm master` on new machine must serve old completed task, got: {after_res}"
+    );
+
+    let status_out = base_cmd(&taker_home)
+        .args(["status", "--master", &new_addr, "--json"])
+        .output()
+        .expect("run oxideswarm status against plain restarted new master");
+    assert!(
+        status_out.status.success(),
+        "status failed: {}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let status_json: serde_json::Value =
+        serde_json::from_slice(&status_out.stdout).expect("parse status json");
+    let pending_count = status_json
+        .get("pending_tasks")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let total_count = status_json
+        .get("total_tasks")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    assert!(
+        pending_count >= 1 && total_count >= 2,
+        "plain `oxideswarm master` on new machine must keep both old tasks (not an empty queue): {status_json}"
+    );
+    assert!(plain_new.is_alive());
+
+    // 5. Start a PLAIN `oxideswarm master` (ZERO flags!) on the OLD machine and verify it is a
+    //    handover signpost on `old_addr`, NOT a second empty master (G3).
+    let mut plain_old_child = base_cmd(&giver_home)
+        .args(["master"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn plain oxideswarm master on old machine");
+    let plain_old_stdout = plain_old_child.stdout.take().expect("plain old stdout");
+    let plain_old_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    let plain_old_bg = Arc::clone(&plain_old_lines);
+    let _plain_old_reader = thread::spawn(move || {
+        let reader = BufReader::new(plain_old_stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            plain_old_bg.lock().unwrap().push(line);
+        }
+    });
+    let mut plain_old = ChildGuard::new("bug184-plain-old-signpost", plain_old_child);
+
+    let moved_to =
+        wait_for_old_port_moved_notice(&old_addr, &secret, 1, Duration::from_secs(20)).await;
+    assert!(
+        moved_to.contains(&new_addr),
+        "plain `oxideswarm master` on old machine must serve signpost pointing to {new_addr}, got {moved_to:?}"
+    );
+    assert!(plain_old.is_alive());
+    let signpost_banner = plain_old_lines.lock().unwrap().join("\n");
+    assert!(
+        signpost_banner.contains("Running handover signpost"),
+        "expected signpost banner from plain `oxideswarm master` on old machine, got:\n{signpost_banner}"
+    );
 }
 
 fn wait_for_stdout_ticket(lines: &Arc<Mutex<Vec<String>>>, timeout: Duration) -> String {

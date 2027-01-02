@@ -27,10 +27,12 @@ use crate::wordlist::PairCode;
 
 use super::bundle::{
     build_handover_bundle, check_taker_not_revoked_on_giver, format_human_bytes,
-    member_store_from_bytes, probe_cluster_endpoint, raw_bytes_blake3_hex, read_optional_regular,
-    resolve_giver_secret_bytes, resolve_master_paths, secret_bytes_blake3_hex,
-    summarize_for_prompt, write_private_durable, HandoverSummary, ResolvedMasterPaths,
-    TempAuthListener, TempListenerMode,
+    format_step5_unreachable_message, is_step5_unreachable_error, member_store_from_bytes,
+    probe_cluster_endpoint, raw_bytes_blake3_hex, read_optional_regular,
+    record_giver_state_dir_in_config, resolve_absolute_path, resolve_giver_secret_bytes,
+    resolve_master_paths, secret_bytes_blake3_hex, summarize_for_prompt, write_private_durable,
+    GiverConfigPersistOutcome, HandoverSummary, ResolvedMasterPaths, TempAuthListener,
+    TempListenerMode,
 };
 use super::channel::{
     accept_encrypted_data_channel, handle_handover_udp_packet, handover_bind_ip, handover_udp_port,
@@ -53,6 +55,12 @@ pub struct GiveOptions {
     pub node_key_path: Option<PathBuf>,
     /// Optional explicit `cluster.secret` file path override.
     pub secret_file_path: Option<PathBuf>,
+    /// Optional TOML config file path where the old master's `state_dir` is recorded when absent
+    /// so a plain `oxideswarm master` after a reboot runs as the signpost (BUG-184).
+    pub config_path: Option<PathBuf>,
+    /// Explicit non-zero grid listen address passed via CLI/env on `give`, persisted into the old
+    /// machine's config when `[master].state_dir` and `[master].listen` are absent (BUG-184).
+    pub persist_listen: Option<SocketAddr>,
     /// Old master's TCP grid address to bind temporary `"moving"` / `"moved"` answers on during
     /// steps 4–7 (when known).
     pub old_master_listen: Option<SocketAddr>,
@@ -88,6 +96,10 @@ pub struct GiveOutcome {
     /// `true` when `give` stopped a live running `oxideswarm master` process (which transitions
     /// automatically into the handover signpost on commit or resumes on rollback).
     pub master_was_running: bool,
+    /// Absolute path of the old master's state directory.
+    pub abs_state_dir: PathBuf,
+    /// Whether the old master's `state_dir` was persisted into its config file after commit.
+    pub config_persist: GiverConfigPersistOutcome,
 }
 
 /// Formats the exact D2 confirmation prompt shown on the giving machine.
@@ -250,6 +262,9 @@ where
             moved_to: Vec::new(),
             master_pause: None,
             master_was_running: false,
+            abs_state_dir: resolve_absolute_path(&paths.state_dir)
+                .unwrap_or_else(|_| paths.state_dir.clone()),
+            config_persist: GiverConfigPersistOutcome::NoConfigPath,
         });
     }
 
@@ -288,6 +303,10 @@ where
         .node_public_key_hex
         .as_deref()
         .and_then(|h| PublicKey::from_hex(h).ok());
+    let taker_is_windows = hello
+        .os
+        .as_deref()
+        .is_some_and(|os| os.eq_ignore_ascii_case("windows"));
 
     run_give_data_and_commit(
         data_tx,
@@ -296,6 +315,7 @@ where
         &precopy_blobs,
         next_epoch,
         taker_node_pubkey,
+        taker_is_windows,
         config_file,
         secret_opts,
         on_rollback_restart,
@@ -311,6 +331,7 @@ async fn run_give_data_and_commit<OnRollback>(
     precopy_blobs: &[rusty_grid_core::blob::BlobId],
     next_epoch: u64,
     taker_node_pubkey: Option<PublicKey>,
+    taker_is_windows: bool,
     config_file: Option<&ConfigFile>,
     secret_opts: &SecretOpts,
     mut on_rollback_restart: OnRollback,
@@ -360,6 +381,7 @@ where
         paths,
         next_epoch,
         master_was_running,
+        taker_is_windows,
         config_file,
         secret_opts,
         &auth_creds,
@@ -367,13 +389,17 @@ where
     )
     .await;
 
-    let verified_addrs = match step45_res {
-        Ok(addrs) => addrs,
+    let (verified_addrs, effective_auth) = match step45_res {
+        Ok(pair) => pair,
         Err(e) => {
+            let abort_reason = match &e {
+                GridError::ConnectionFailed(msg) => msg.clone(),
+                other => other.to_string(),
+            };
             let _ = send_data_msg(
                 &mut data_tx,
                 &DataMessage::Abort {
-                    reason: e.to_string(),
+                    reason: abort_reason,
                 },
                 Duration::from_secs(2),
             )
@@ -479,6 +505,27 @@ where
         l.stop().await;
     }
 
+    let abs_state_dir =
+        resolve_absolute_path(&paths.state_dir).unwrap_or_else(|_| paths.state_dir.clone());
+    let config_persist = match record_giver_state_dir_in_config(
+        opts.config_path.as_deref(),
+        &paths.state_dir,
+        opts.persist_listen,
+        effective_auth.as_deref(),
+    ) {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "could not record old master state_dir in config after handover commit"
+            );
+            GiverConfigPersistOutcome::WriteFailed {
+                path: opts.config_path.clone().unwrap_or_default(),
+                error: e.to_string(),
+            }
+        }
+    };
+
     Ok(GiveOutcome {
         committed: true,
         declined: false,
@@ -486,6 +533,8 @@ where
         moved_to: verified_addrs,
         master_pause: Some(pause),
         master_was_running,
+        abs_state_dir,
+        config_persist,
     })
 }
 
@@ -802,11 +851,12 @@ async fn run_steps_4_and_5(
     paths: &ResolvedMasterPaths,
     next_epoch: u64,
     master_was_running: bool,
+    taker_is_windows: bool,
     config_file: Option<&ConfigFile>,
     secret_opts: &SecretOpts,
     auth_creds: &GiverAuthCreds,
     fault: Option<FaultInjection>,
-) -> GridResult<Vec<String>> {
+) -> GridResult<(Vec<String>, Option<String>)> {
     // Compact without losing `Running`/`Scheduled` state or `max_retries=0` tasks.
     let snapshot = fold_recovered_to_snapshot(recovered);
     store.compact(snapshot.clone())?.await?;
@@ -830,6 +880,7 @@ async fn run_steps_4_and_5(
     .await?;
 
     let effective_settings = consume_live_handover_settings(&paths.state_dir, master_was_running)?;
+    let effective_auth = effective_settings.as_ref().and_then(|s| s.auth.clone());
 
     // Generate a fresh ephemeral keypair for the step-5 identity probe so handover never depends
     // on the old machine's `local-host` key still being enrolled (CT0 finding) and step 5 admits
@@ -899,9 +950,19 @@ async fn run_steps_4_and_5(
         }
     }
     if verified.is_empty() {
+        tracing::warn!(
+            ?verify_addrs,
+            error = ?last_err,
+            "handover step-5 verification could not reach taker grid port"
+        );
+        if is_step5_unreachable_error(last_err.as_ref()) {
+            return Err(GridError::ConnectionFailed(
+                format_step5_unreachable_message(&verify_addrs, taker_is_windows),
+            ));
+        }
         return Err(last_err.unwrap_or(GridError::ConnectionClosed));
     }
-    Ok(verified)
+    Ok((verified, effective_auth))
 }
 
 /// Prints the local machine's best non-loopback address hint if available.

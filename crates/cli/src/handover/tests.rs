@@ -34,7 +34,9 @@ use crate::secret_cmd::SecretOpts;
 use crate::wordlist::PairCode;
 
 use super::bundle::{
-    cold_result_path, prepare_members_for_taker, write_private_durable, HANDOVER_SEEN_FILE,
+    cold_result_path, format_step5_unreachable_message, prepare_members_for_taker,
+    record_giver_state_dir_in_config, resolve_absolute_path_utf8, write_private_durable,
+    GiverConfigPersistOutcome, HANDOVER_SEEN_FILE,
 };
 use super::channel::{
     accept_encrypted_data_channel, connect_encrypted_data_channel, create_private_dir,
@@ -50,6 +52,7 @@ struct ClusterFixture {
     giver_node_key: PathBuf,
     giver_secret_file: PathBuf,
     giver_p2p_key: PathBuf,
+    giver_config: PathBuf,
     taker_state: PathBuf,
     taker_node_key: PathBuf,
     taker_secret_file: PathBuf,
@@ -359,6 +362,7 @@ fn make_fixture() -> ClusterFixture {
         giver_node_key,
         giver_secret_file,
         giver_p2p_key,
+        giver_config: giver_home.join("rusty-grid.toml"),
         taker_state,
         taker_node_key,
         taker_secret_file: taker_home.join("cluster.secret"),
@@ -495,6 +499,8 @@ async fn run_pair_for_test(
         p2p_key_file: Some(fx.giver_p2p_key.clone()),
         node_key_path: Some(fx.giver_node_key.clone()),
         secret_file_path: Some(fx.giver_secret_file.clone()),
+        config_path: Some(fx.giver_config.clone()),
+        persist_listen: old_master_listen,
         old_master_listen,
         stop_timeout: Duration::from_secs(5),
         control_accept_timeout: Duration::from_millis(800),
@@ -784,6 +790,7 @@ async fn handover_fault_table_steps_1_to_7() {
                     Some(&fx.taker_secret_file),
                     Some(&fx.taker_node_key),
                     Some(&fx.taker_config),
+                    None,
                     |_| Ok(true),
                 )
                 .await
@@ -878,7 +885,8 @@ async fn handover_happy_path_live_master_stop_settings_and_round_trip() {
         fx.cluster_secret_hex
     );
 
-    // Verify D1: non-path `[master]` settings transferred, path fields excluded.
+    // Verify D1 + BUG-184: non-path `[master]` settings transferred, old machine's paths excluded,
+    // and taker's own absolute `state_dir` + proved `listen` persisted for the next plain start.
     let toml_text = fs::read_to_string(&fx.taker_config).unwrap();
     assert!(
         toml_text.contains("session_resume_hold_secs = 45"),
@@ -895,6 +903,38 @@ async fn handover_happy_path_live_master_stop_settings_and_round_trip() {
     assert!(
         !toml_text.contains("blob_dir"),
         "blob_dir must not transfer: {toml_text}"
+    );
+    let taker_doc: toml_edit::DocumentMut = toml_text.parse().unwrap();
+    assert_eq!(
+        taker_doc["master"]["state_dir"].as_str(),
+        Some(
+            resolve_absolute_path_utf8(&fx.taker_state)
+                .unwrap()
+                .as_str()
+        ),
+        "taker config must persist its own absolute state_dir: {toml_text}"
+    );
+    assert_eq!(
+        taker_doc["master"]["listen"].as_str(),
+        Some(take_ok.proved_listen_addr.to_string().as_str()),
+        "taker config must persist the concrete listen it actually uses: {toml_text}"
+    );
+    // Giver also recorded its own absolute `state_dir` and `listen` because its config had none.
+    let giver_toml_text = fs::read_to_string(&fx.giver_config).unwrap();
+    let giver_doc: toml_edit::DocumentMut = giver_toml_text.parse().unwrap();
+    assert_eq!(
+        giver_doc["master"]["state_dir"].as_str(),
+        Some(
+            resolve_absolute_path_utf8(&fx.giver_state)
+                .unwrap()
+                .as_str()
+        ),
+        "giver config must persist old machine's state_dir when absent: {giver_toml_text}"
+    );
+    assert_eq!(
+        giver_doc["master"]["listen"].as_str(),
+        Some(old_addr.to_string().as_str()),
+        "giver config must persist old master listen when absent: {giver_toml_text}"
     );
 
     // Verify D1: old `local-host` was renamed so no duplicate `local-host` exists.
@@ -950,6 +990,8 @@ async fn handover_happy_path_live_master_stop_settings_and_round_trip() {
             p2p_key_file: Some(fx.taker_p2p_key.clone()),
             node_key_path: Some(fx.taker_node_key.clone()),
             secret_file_path: Some(fx.taker_secret_file.clone()),
+            config_path: None,
+            persist_listen: None,
             old_master_listen: None,
             stop_timeout: Duration::from_secs(5),
             control_accept_timeout: Duration::from_secs(5),
@@ -1122,6 +1164,8 @@ async fn handover_non_goals_replace_renames_old_dir_and_never_deletes() {
             p2p_key_file: Some(fx.giver_p2p_key.clone()),
             node_key_path: Some(fx.giver_node_key.clone()),
             secret_file_path: Some(fx.giver_secret_file.clone()),
+            config_path: None,
+            persist_listen: None,
             old_master_listen: None,
             stop_timeout: Duration::from_secs(5),
             control_accept_timeout: Duration::from_secs(5),
@@ -1296,6 +1340,8 @@ async fn handover_d2_wrong_code_burns_on_first_guess() {
             p2p_key_file: Some(fx.giver_p2p_key.clone()),
             node_key_path: Some(fx.giver_node_key.clone()),
             secret_file_path: Some(fx.giver_secret_file.clone()),
+            config_path: None,
+            persist_listen: None,
             old_master_listen: None,
             stop_timeout: Duration::from_secs(5),
             control_accept_timeout: Duration::from_secs(5),
@@ -1435,6 +1481,8 @@ async fn handover_refuses_foreign_taker_secret_when_giver_has_no_secret_and_rena
                 p2p_key_file: Some(fx.giver_p2p_key.clone()),
                 node_key_path: Some(fx.giver_node_key.clone()),
                 secret_file_path: Some(fx.giver_secret_file.clone()),
+                config_path: None,
+                persist_listen: None,
                 old_master_listen: None,
                 stop_timeout: Duration::from_secs(5),
                 control_accept_timeout: Duration::from_secs(5),
@@ -1565,6 +1613,8 @@ async fn handover_never_overwrites_other_cluster_keys_without_replace_and_allows
                 p2p_key_file: Some(fx.giver_p2p_key.clone()),
                 node_key_path: Some(fx.giver_node_key.clone()),
                 secret_file_path: Some(fx.giver_secret_file.clone()),
+                config_path: None,
+                persist_listen: None,
                 old_master_listen: None,
                 stop_timeout: Duration::from_secs(5),
                 control_accept_timeout: Duration::from_secs(5),
@@ -1678,6 +1728,7 @@ async fn handover_take_finish_probes_old_port_first_and_keeps_corrupt_staged_met
         Some(&fx.taker_secret_file),
         Some(&fx.taker_node_key),
         Some(&fx.taker_config),
+        None,
         |_| Ok(true),
     )
     .await
@@ -1720,6 +1771,7 @@ async fn handover_take_finish_probes_old_port_first_and_keeps_corrupt_staged_met
             Some(&fx.taker_secret_file),
             Some(&fx.taker_node_key),
             Some(&fx.taker_config),
+            None,
             |_| panic!("confirm must not be called when old master is still running"),
         )
         .await
@@ -1755,6 +1807,7 @@ async fn handover_take_finish_probes_old_port_first_and_keeps_corrupt_staged_met
         Some(&fx.taker_secret_file),
         Some(&fx.taker_node_key),
         Some(&fx.taker_config),
+        None,
         |_| panic!("confirm must not be called when old master answers moving"),
     )
     .await
@@ -1779,6 +1832,7 @@ async fn handover_take_finish_probes_old_port_first_and_keeps_corrupt_staged_met
         Some(&fx.taker_secret_file),
         Some(&fx.taker_node_key),
         Some(&fx.taker_config),
+        None,
         |_| panic!("confirm must NOT be asked when old port proves moved at epoch 1"),
     )
     .await
@@ -1821,4 +1875,334 @@ async fn handover_data_channel_survives_stray_port_scan_before_real_taker() {
         .expect("giver accepts real taker after ignoring stray scans");
     drop(client_tx);
     drop(server_tx);
+}
+
+/// BUG-184: if the taker's config already sets `[master].state_dir` to another directory, `take`
+/// MUST refuse before the commit unless `--replace` is passed; with `--replace` it updates
+/// `state_dir` and `listen` while keeping unrelated sections intact.
+#[tokio::test]
+async fn bug184_take_refuses_different_config_state_dir_before_commit_and_replaces_with_flag() {
+    // 1. Different `[master].state_dir` in taker config without `--replace` -> refused before
+    //    commit; giver stays active and untouched; taker config stays unchanged.
+    {
+        let fx = make_fixture();
+        let other_dir = fx._root.path().join("other-cluster-state");
+        create_private_dir(&other_dir).unwrap();
+        let initial_cfg = format!(
+            "# keep comment\n[worker]\nmaster = \"127.0.0.1:18001\"\n\n[master]\nstate_dir = {}\n",
+            serde_json::to_string(&other_dir.display().to_string()).unwrap()
+        );
+        fs::write(&fx.taker_config, &initial_cfg).unwrap();
+
+        let (rg, rt) = run_pair_for_test(&fx, None, None, Duration::ZERO).await;
+        let t_err = rt.unwrap_err().to_string();
+        assert!(
+            t_err.contains("state_dir") && t_err.contains("--replace"),
+            "expected pre-commit config state_dir refusal naming --replace, got: {t_err}"
+        );
+        assert!(
+            !rg.as_ref().is_ok_and(|o| o.committed),
+            "giver must not commit when taker refuses conflicting config state_dir"
+        );
+        assert!(!fx.taker_state.exists());
+        assert_eq!(fs::read_to_string(&fx.taker_config).unwrap(), initial_cfg);
+        assert_full_cluster_intact(&fx.giver_state, &fx, "bug184-refused-precommit");
+    }
+
+    // 2. Existing `[master].state_dir` pointing to the SAME directory succeeds without `--replace`.
+    {
+        let fx = make_fixture();
+        let same_dir_cfg = format!(
+            "[master]\nstate_dir = {}\n",
+            serde_json::to_string(&fx.taker_state.display().to_string()).unwrap()
+        );
+        fs::write(&fx.taker_config, &same_dir_cfg).unwrap();
+
+        let (rg, rt) = run_pair_for_test(&fx, None, None, Duration::ZERO).await;
+        assert!(rg.unwrap().committed);
+        let take_ok = rt.unwrap();
+        let doc: toml_edit::DocumentMut = fs::read_to_string(&fx.taker_config)
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            doc["master"]["state_dir"].as_str(),
+            Some(
+                resolve_absolute_path_utf8(&fx.taker_state)
+                    .unwrap()
+                    .as_str()
+            )
+        );
+        assert_eq!(
+            doc["master"]["listen"].as_str(),
+            Some(take_ok.proved_listen_addr.to_string().as_str())
+        );
+    }
+
+    // 3. Different `[master].state_dir` WITH `--replace` succeeds, updates `state_dir` and
+    //    `listen`, and preserves unrelated `[worker]` section and comments.
+    {
+        let fx = make_fixture();
+        let other_dir = fx._root.path().join("other-cluster-state");
+        create_private_dir(&other_dir).unwrap();
+        let initial_cfg = format!(
+            "# keep comment\n[worker]\nmaster = \"127.0.0.1:18001\"\n\n[master]\nstate_dir = {}\n",
+            serde_json::to_string(&other_dir.display().to_string()).unwrap()
+        );
+        fs::write(&fx.taker_config, &initial_cfg).unwrap();
+
+        let code = PairCode::generate().unwrap();
+        let (a_tx, a_rx) = tokio::sync::oneshot::channel::<SocketAddr>();
+        let a_tx = Mutex::new(Some(a_tx));
+        let secret_opts = SecretOpts {
+            value: None,
+            file: Some(fx.giver_secret_file.clone()),
+        };
+        let g = run_give_with_hooks(
+            GiveOptions {
+                state_dir: fx.giver_state.clone(),
+                blob_dir: Some(fx.giver_state.join("blobs")),
+                p2p_key_file: Some(fx.giver_p2p_key.clone()),
+                node_key_path: Some(fx.giver_node_key.clone()),
+                secret_file_path: Some(fx.giver_secret_file.clone()),
+                config_path: Some(fx.giver_config.clone()),
+                persist_listen: None,
+                old_master_listen: None,
+                stop_timeout: Duration::from_secs(5),
+                control_accept_timeout: Duration::from_secs(5),
+                data_step_timeout: Duration::from_secs(5),
+                code_override: Some(code),
+                bind_ip_override: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                udp_port_override: Some(0),
+                post_commit_grace: Duration::ZERO,
+                fault: None,
+            },
+            None,
+            &secret_opts,
+            move |_, addr| {
+                if let Some(tx) = a_tx.lock().unwrap().take() {
+                    let _ = tx.send(addr);
+                }
+            },
+            |_| Ok(true),
+            || {},
+        );
+        let t = async {
+            let addr = a_rx.await.unwrap();
+            run_take_with_hooks(
+                &code,
+                TakeOptions {
+                    state_dir: fx.taker_state.clone(),
+                    p2p_key_path: Some(fx.taker_p2p_key.clone()),
+                    secret_file_path: Some(fx.taker_secret_file.clone()),
+                    node_key_path: Some(fx.taker_node_key.clone()),
+                    config_path: Some(fx.taker_config.clone()),
+                    host: Some(addr.to_string()),
+                    listen_addr: "127.0.0.1:0".parse().unwrap(),
+                    advertise_addr: None,
+                    replace: true,
+                    bind_ip_override: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                    udp_port_override: Some(0),
+                    free_disk_override: None,
+                    commit_poll_timeout: Duration::from_millis(200),
+                    commit_poll_interval: Duration::from_millis(50),
+                    fault: None,
+                },
+                |_| {},
+            )
+            .await
+        };
+        let (rg, rt) = tokio::join!(g, t);
+        assert!(rg.unwrap().committed);
+        let take_ok = rt.unwrap();
+        let updated_text = fs::read_to_string(&fx.taker_config).unwrap();
+        assert!(
+            updated_text.contains("# keep comment"),
+            "cfg={updated_text}"
+        );
+        let doc: toml_edit::DocumentMut = updated_text.parse().unwrap();
+        assert_eq!(doc["worker"]["master"].as_str(), Some("127.0.0.1:18001"));
+        assert_eq!(
+            doc["master"]["state_dir"].as_str(),
+            Some(
+                resolve_absolute_path_utf8(&fx.taker_state)
+                    .unwrap()
+                    .as_str()
+            )
+        );
+        assert_eq!(
+            doc["master"]["listen"].as_str(),
+            Some(take_ok.proved_listen_addr.to_string().as_str())
+        );
+    }
+}
+
+/// BUG-184: `give` writes the old machine's `state_dir` when it is absent from its config file,
+/// keeps it untouched when it already points to the same dir, and refuses to overwrite a
+/// different cluster's `state_dir`. Also proves offline flags-only `take` (with no transferred
+/// `master_settings`) still writes `state_dir` and `listen`.
+#[test]
+fn bug184_giver_config_persist_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("rusty-grid.toml");
+    let state_a = dir.path().join("state-a");
+    let state_b = dir.path().join("state-b");
+    create_private_dir(&state_a).unwrap();
+    create_private_dir(&state_b).unwrap();
+    let abs_a = resolve_absolute_path_utf8(&state_a).unwrap();
+    let listen: SocketAddr = "127.0.0.1:18444".parse().unwrap();
+
+    // 1. Missing config file -> creates it with `state_dir`, `listen`, and `auth`.
+    let out1 =
+        record_giver_state_dir_in_config(Some(&cfg), &state_a, Some(listen), Some("members"))
+            .unwrap();
+    assert_eq!(
+        out1,
+        GiverConfigPersistOutcome::Written { path: cfg.clone() }
+    );
+    let doc1: toml_edit::DocumentMut = fs::read_to_string(&cfg).unwrap().parse().unwrap();
+    assert_eq!(doc1["master"]["state_dir"].as_str(), Some(abs_a.as_str()));
+    assert_eq!(doc1["master"]["listen"].as_str(), Some("127.0.0.1:18444"));
+    assert_eq!(doc1["master"]["auth"].as_str(), Some("members"));
+
+    // 2. Calling again with same state_dir -> AlreadyConfigured, file untouched.
+    let before = fs::read_to_string(&cfg).unwrap();
+    let out2 = record_giver_state_dir_in_config(Some(&cfg), &state_a, None, None).unwrap();
+    assert_eq!(
+        out2,
+        GiverConfigPersistOutcome::AlreadyConfigured { path: cfg.clone() }
+    );
+    assert_eq!(fs::read_to_string(&cfg).unwrap(), before);
+
+    // 3. Calling for a different state_dir -> KeptOtherStateDir, file untouched.
+    let out3 = record_giver_state_dir_in_config(Some(&cfg), &state_b, None, None).unwrap();
+    assert_eq!(
+        out3,
+        GiverConfigPersistOutcome::KeptOtherStateDir {
+            path: cfg.clone(),
+            existing: abs_a,
+        }
+    );
+    assert_eq!(fs::read_to_string(&cfg).unwrap(), before);
+}
+
+/// BUG-184: step-5 firewall / unreachable-port message names the port, states nothing was moved,
+/// instructs allowing `oxideswarm` for private networks in the firewall (naming Windows Defender
+/// Firewall on a Windows taker), and is surfaced cleanly on BOTH machines without
+/// `"Configuration error"`.
+#[tokio::test]
+async fn bug184_step5_unreachable_message_names_port_and_firewall_on_both_sides() {
+    let unix_msg = format_step5_unreachable_message(&["192.0.2.20:18288".into()], false);
+    assert_eq!(
+        unix_msg,
+        "The new machine does not answer on port 18288, so nothing was moved. \
+         Allow oxideswarm for private networks in its firewall, then run both commands again."
+    );
+    let win_msg = format_step5_unreachable_message(&["192.0.2.20:18288".into()], true);
+    assert_eq!(
+        win_msg,
+        "The new machine does not answer on port 18288, so nothing was moved. \
+         Allow oxideswarm for private networks in Windows Defender Firewall, then run both commands again."
+    );
+
+    // End-to-end check across giver + taker when taker advertises an unreachable closed port.
+    let fx = make_fixture();
+    let unused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_addr = unused.local_addr().unwrap();
+    drop(unused);
+    let port_str = closed_addr.port().to_string();
+
+    let code = PairCode::generate().unwrap();
+    let (a_tx, a_rx) = tokio::sync::oneshot::channel::<SocketAddr>();
+    let a_tx = Mutex::new(Some(a_tx));
+    let secret_opts = SecretOpts {
+        value: None,
+        file: Some(fx.giver_secret_file.clone()),
+    };
+    let g = run_give_with_hooks(
+        GiveOptions {
+            state_dir: fx.giver_state.clone(),
+            blob_dir: Some(fx.giver_state.join("blobs")),
+            p2p_key_file: Some(fx.giver_p2p_key.clone()),
+            node_key_path: Some(fx.giver_node_key.clone()),
+            secret_file_path: Some(fx.giver_secret_file.clone()),
+            config_path: Some(fx.giver_config.clone()),
+            persist_listen: None,
+            old_master_listen: None,
+            stop_timeout: Duration::from_secs(5),
+            control_accept_timeout: Duration::from_secs(5),
+            data_step_timeout: Duration::from_secs(5),
+            code_override: Some(code),
+            bind_ip_override: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            udp_port_override: Some(0),
+            post_commit_grace: Duration::ZERO,
+            fault: None,
+        },
+        None,
+        &secret_opts,
+        move |_, addr| {
+            if let Some(tx) = a_tx.lock().unwrap().take() {
+                let _ = tx.send(addr);
+            }
+        },
+        |_| Ok(true),
+        || {},
+    );
+    let t = async {
+        let addr = a_rx.await.unwrap();
+        run_take_with_hooks(
+            &code,
+            TakeOptions {
+                state_dir: fx.taker_state.clone(),
+                p2p_key_path: Some(fx.taker_p2p_key.clone()),
+                secret_file_path: Some(fx.taker_secret_file.clone()),
+                node_key_path: Some(fx.taker_node_key.clone()),
+                config_path: Some(fx.taker_config.clone()),
+                host: Some(addr.to_string()),
+                listen_addr: "127.0.0.1:0".parse().unwrap(),
+                advertise_addr: Some(closed_addr.to_string()),
+                replace: false,
+                bind_ip_override: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                udp_port_override: Some(0),
+                free_disk_override: None,
+                commit_poll_timeout: Duration::from_millis(200),
+                commit_poll_interval: Duration::from_millis(50),
+                fault: None,
+            },
+            |_| {},
+        )
+        .await
+    };
+    let (rg, rt) = tokio::join!(g, t);
+    let g_err = rg.unwrap_err().to_string();
+    let t_err = rt.unwrap_err().to_string();
+    let expected_firewall = if cfg!(windows) {
+        "Windows Defender Firewall"
+    } else {
+        "its firewall"
+    };
+    for (side, msg) in [("giver", &g_err), ("taker", &t_err)] {
+        assert!(
+            !msg.contains("Configuration error"),
+            "[{side}] step-5 unreachable error must not be a Configuration error: {msg}"
+        );
+        assert!(
+            msg.contains(&format!("does not answer on port {port_str}")),
+            "[{side}] missing port guidance: {msg}"
+        );
+        assert!(
+            msg.contains("so nothing was moved"),
+            "[{side}] missing rollback reassurance: {msg}"
+        );
+        assert!(
+            msg.contains(expected_firewall),
+            "[{side}] missing expected firewall wording ({expected_firewall}): {msg}"
+        );
+        assert!(
+            msg.contains("private networks"),
+            "[{side}] missing private networks wording: {msg}"
+        );
+    }
+    assert!(!fx.taker_state.exists());
+    assert_full_cluster_intact(&fx.giver_state, &fx, "bug184-step5-unreachable");
 }
