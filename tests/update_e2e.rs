@@ -481,6 +481,138 @@ async fn update_unix_also_replaces_the_programs_beside_it() {
     assert!(is_version("rusty-grid", "0.4.8"));
 }
 
+/// BUG-180 (JU14): an installed `0.5.1` (`rusty-grid 0.5.1` output) updates cleanly to a release
+/// whose `oxideswarm` prints `oxideswarm <ver>` and `rusty-grid` prints `rusty-grid <ver>`, and
+/// rollback works in both directions.
+#[cfg(unix)]
+#[tokio::test]
+#[cfg_attr(
+    all(target_os = "linux", not(target_arch = "x86_64")),
+    ignore = "skipped: no release archive for this platform"
+)]
+async fn bug180_update_from_051_accepts_oxideswarm_version_text_and_rolls_back() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fake_named = |program: &str, version: &str| -> Vec<u8> {
+        format!("#!/bin/sh\necho \"{program} {version}\"\n").into_bytes()
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = |name: &str| dir.path().join(name);
+    for name in ["oxideswarm", "rusty-grid"] {
+        // Both binaries in 0.5.1 printed `rusty-grid 0.5.1`.
+        std::fs::write(path(name), fake_named("rusty-grid", "0.5.1")).unwrap();
+        std::fs::set_permissions(path(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let mut cfg = FakeReleaseConfig::for_host("9.9.9", fake_named("oxideswarm", "9.9.9"));
+    cfg.extra_programs = vec![("rusty-grid".to_string(), fake_named("rusty-grid", "9.9.9"))];
+    let srv = FakeReleaseServer::start(cfg).await;
+
+    // 1. Update installed 0.5.1 (`rusty-grid 0.5.1`) to 9.9.9 (`oxideswarm 9.9.9` + `rusty-grid 9.9.9`).
+    let (report, _) = run_update_with_options(UpdateOptions {
+        args: base_args(),
+        current_version: "0.5.1".into(),
+        current_exe: Some(path("oxideswarm")),
+        base_url_override: Some(srv.base_url()),
+        pubkey_override: Some(srv.pubkey()),
+    })
+    .await
+    .expect("0.5.1 -> oxideswarm 9.9.9 update must succeed");
+    assert_eq!(report.action, "updated");
+    assert!(
+        report.message.contains("Also updated: rusty-grid."),
+        "{}",
+        report.message
+    );
+    let ox_out = run_unix_version(&path("oxideswarm"), "run updated oxideswarm");
+    assert_eq!(
+        String::from_utf8_lossy(&ox_out.stdout).trim(),
+        "oxideswarm 9.9.9"
+    );
+    let rg_out = run_unix_version(&path("rusty-grid"), "run updated rusty-grid");
+    assert_eq!(
+        String::from_utf8_lossy(&rg_out.stdout).trim(),
+        "rusty-grid 9.9.9"
+    );
+
+    // 2. Roll back from 9.9.9 (`oxideswarm 9.9.9`) to 0.5.1 (`rusty-grid 0.5.1`).
+    let mut rb_args = base_args();
+    rb_args.rollback = true;
+    let (rb_report, _) = run_update_with_options(UpdateOptions {
+        args: rb_args,
+        current_version: "9.9.9".into(),
+        current_exe: Some(path("oxideswarm")),
+        base_url_override: Some(srv.base_url()),
+        pubkey_override: Some(srv.pubkey()),
+    })
+    .await
+    .expect("rollback from oxideswarm 9.9.9 to rusty-grid 0.5.1 must succeed");
+    assert_eq!(rb_report.action, "rolled_back");
+    assert!(
+        rb_report.message.contains("Also rolled back: rusty-grid."),
+        "{}",
+        rb_report.message
+    );
+    let ox_rb = run_unix_version(&path("oxideswarm"), "run rolled-back oxideswarm");
+    assert_eq!(
+        String::from_utf8_lossy(&ox_rb.stdout).trim(),
+        "rusty-grid 0.5.1"
+    );
+    let rg_rb = run_unix_version(&path("rusty-grid"), "run rolled-back rusty-grid");
+    assert_eq!(
+        String::from_utf8_lossy(&rg_rb.stdout).trim(),
+        "rusty-grid 0.5.1"
+    );
+
+    // 3. Re-update to 9.9.9, then update to 9.9.10 so `.previous` prints `oxideswarm 9.9.9`, and roll back.
+    run_update_with_options(UpdateOptions {
+        args: base_args(),
+        current_version: "0.5.1".into(),
+        current_exe: Some(path("oxideswarm")),
+        base_url_override: Some(srv.base_url()),
+        pubkey_override: Some(srv.pubkey()),
+    })
+    .await
+    .expect("re-update to 9.9.9");
+
+    let mut cfg2 = FakeReleaseConfig::for_host("9.9.10", fake_named("oxideswarm", "9.9.10"));
+    cfg2.extra_programs = vec![("rusty-grid".to_string(), fake_named("rusty-grid", "9.9.10"))];
+    let srv2 = FakeReleaseServer::start(cfg2).await;
+    run_update_with_options(UpdateOptions {
+        args: base_args(),
+        current_version: "9.9.9".into(),
+        current_exe: Some(path("oxideswarm")),
+        base_url_override: Some(srv2.base_url()),
+        pubkey_override: Some(srv2.pubkey()),
+    })
+    .await
+    .expect("9.9.9 -> 9.9.10 update");
+
+    let mut rb_args2 = base_args();
+    rb_args2.rollback = true;
+    let (rb_report2, _) = run_update_with_options(UpdateOptions {
+        args: rb_args2,
+        current_version: "9.9.10".into(),
+        current_exe: Some(path("oxideswarm")),
+        base_url_override: Some(srv2.base_url()),
+        pubkey_override: Some(srv2.pubkey()),
+    })
+    .await
+    .expect("rollback to oxideswarm 9.9.9 backup must succeed");
+    assert_eq!(rb_report2.action, "rolled_back");
+    assert!(
+        rb_report2.message.contains("Also rolled back: rusty-grid."),
+        "{}",
+        rb_report2.message
+    );
+    let ox_rb2 = run_unix_version(&path("oxideswarm"), "run rolled-back oxideswarm 9.9.9");
+    assert_eq!(
+        String::from_utf8_lossy(&ox_rb2.stdout).trim(),
+        "oxideswarm 9.9.9"
+    );
+}
+
 /// A user's own file with one of the names is not touched.
 #[cfg(unix)]
 #[tokio::test]
