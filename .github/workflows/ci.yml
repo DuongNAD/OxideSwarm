@@ -44,6 +44,7 @@ jobs:
       os_unix: ${{ steps.detect.outputs.os_unix }}
       os_workspace: ${{ steps.detect.outputs.os_workspace }}
       macos_tier: ${{ steps.detect.outputs.macos_tier }}
+      run_android: ${{ steps.detect.outputs.run_android }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -721,6 +722,14 @@ jobs:
         env:
           MIRIFLAGS: -Zmiri-disable-isolation
         run: cargo miri test -p rusty_grid_core --lib --locked
+
+  # AND-1 / AN6 (design 0128): reusable Android app build workflow. Runs only when
+  # Android/worker/core/CI paths change; not required for branch protection.
+  android-app:
+    name: android app
+    needs: changes
+    if: github.event_name != 'schedule' && needs.changes.outputs.run_android == 'true'
+    uses: ./.github/workflows/android.yml
 
   # Single aggregate status check for branch protection (CI-2, design 0116): succeeds only when every
   # active CI job succeeds, regardless of whether docs-only PRs trimmed the macOS/Windows matrix legs.

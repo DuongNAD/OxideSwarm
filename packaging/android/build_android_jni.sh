@@ -82,6 +82,10 @@ while [[ $# -gt 0 ]]; do
             BUILD_PROFILE="release"
             shift
             ;;
+        --locked)
+            CARGO_FLAGS="${CARGO_FLAGS} --locked"
+            shift
+            ;;
         --target)
             TARGET="$2"
             shift 2
@@ -145,6 +149,8 @@ fi
 NDK_DIR=""
 if [[ -n "${ANDROID_NDK_HOME:-}" && -d "${ANDROID_NDK_HOME}" ]]; then
     NDK_DIR="${ANDROID_NDK_HOME}"
+elif [[ -n "${ANDROID_NDK_LATEST_HOME:-}" && -d "${ANDROID_NDK_LATEST_HOME}" ]]; then
+    NDK_DIR="${ANDROID_NDK_LATEST_HOME}"
 elif [[ -n "${ANDROID_NDK_ROOT:-}" && -d "${ANDROID_NDK_ROOT}" ]]; then
     NDK_DIR="${ANDROID_NDK_ROOT}"
 elif [[ -n "${ANDROID_HOME:-}" && -d "${ANDROID_HOME}/ndk" ]]; then
@@ -273,7 +279,8 @@ if [[ -f "$OUTPUT_SO" ]]; then
     fi
 
     SO_SIZE=$(ls -lh "$OUTPUT_SO" | awk '{print $5}')
-    log_ok "Compiled liboxideworker.so (${SO_SIZE})"
+    SO_BYTES=$(wc -c < "$OUTPUT_SO" | tr -d ' ')
+    log_ok "Compiled liboxideworker.so (${SO_SIZE}, ${SO_BYTES} bytes) for ${ABI_NAME}"
 
     # Copy to Android Studio project jniLibs
     DEST_DIR="${SCRIPT_DIR}/app/app/src/main/jniLibs/${ABI_NAME}"
