@@ -1180,6 +1180,11 @@ async fn confirm_and_approve_pairing(
                 _ => false,
             }
         }
+        ctrl_c = tokio::signal::ctrl_c() => {
+            let _ = ctrl_c;
+            eprintln!("\nCancelled; declining enrollment.");
+            false
+        }
         _ = tokio::time::sleep_until(total_deadline) => {
             eprintln!("\nApproval prompt timed out.");
             false
@@ -1228,6 +1233,7 @@ async fn confirm_and_approve_pairing(
         })
         .await
     {
+        revoke_invite_best_effort(connect_addr, cluster_secret, &invite.invite_id).await;
         eprintln!("Failed to send ApproveEnrollment request: {e}");
         return ExitCode::FAILURE;
     }

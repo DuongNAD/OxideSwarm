@@ -165,6 +165,11 @@ impl StreamingChild {
         }
     }
 
+    #[cfg(unix)]
+    fn pid(&self) -> Option<u32> {
+        self.child.as_ref().map(Child::id)
+    }
+
     fn stdout_snapshot(&self) -> String {
         self.stdout.lock().expect("stdout lock").clone()
     }
@@ -643,4 +648,138 @@ fn join_refuses_positional_secret_with_or_without_code_without_echo() {
         &["join", "--pair-host", "127.0.0.1:9000"],
     ));
     assert!(!missing_code.status.success());
+}
+
+#[cfg(unix)]
+#[test]
+fn sigint_during_approval_prompt_cancels_rejects_and_revokes_invite() {
+    let master_home = TempDir::new().unwrap();
+    let joiner_home = TempDir::new().unwrap();
+    let (_master, master_addr) = start_loopback_master(master_home.path());
+
+    let mut inv_cmd = with(
+        master_home.path(),
+        &["invite", "--code", "--master", &master_addr],
+    );
+    inv_cmd
+        .env("RUSTY_GRID_PAIR_BIND_HOST", "127.0.0.1")
+        .env("RUSTY_GRID_PAIR_UDP_PORT", "0");
+    let mut inviter = StreamingChild::spawn(inv_cmd);
+
+    let mut code = None;
+    let mut pair_host = None;
+    assert!(
+        wait_for(Duration::from_secs(15), || {
+            let out = inviter.stdout_snapshot();
+            code = extract_after(&out, "Pairing code: ");
+            pair_host = extract_after(&out, "--pair-host ");
+            code.is_some() && pair_host.is_some()
+        }),
+        "invite --code did not start\nstdout:\n{}\nstderr:\n{}",
+        inviter.stdout_snapshot(),
+        inviter.stderr_snapshot()
+    );
+    let code = code.unwrap();
+    let pair_host = pair_host.unwrap();
+
+    let mut join_cmd = with(
+        joiner_home.path(),
+        &["join", "--code", &code, "--pair-host", &pair_host],
+    );
+    join_cmd
+        .env("RUSTY_GRID_PAIR_BIND_HOST", "127.0.0.1")
+        .env("RUSTY_GRID_WORKER_NAME", "sigint-cancelled-worker");
+    let mut joiner = StreamingChild::spawn(join_cmd);
+
+    assert!(
+        wait_for(Duration::from_secs(20), || {
+            inviter.stdout_snapshot().contains("Approve? [y/N]")
+                && joiner
+                    .stdout_snapshot()
+                    .contains("Confirm that the cluster admin's master shows")
+        }),
+        "pairing prompts did not appear\ninviter stdout:\n{}\ninviter stderr:\n{}\njoiner stdout:\n{}\njoiner stderr:\n{}",
+        inviter.stdout_snapshot(),
+        inviter.stderr_snapshot(),
+        joiner.stdout_snapshot(),
+        joiner.stderr_snapshot()
+    );
+
+    // Let inviter park inside the approval prompt `tokio::select!`.
+    std::thread::sleep(Duration::from_millis(100));
+
+    let inviter_pid = inviter.pid().expect("inviter pid");
+    // SAFETY: `libc::kill` only delivers SIGINT to the child process we spawned and have not yet reaped.
+    let rc = unsafe { libc::kill(inviter_pid as i32, libc::SIGINT) };
+    assert_eq!(rc, 0, "failed to send SIGINT to inviter pid {inviter_pid}");
+
+    let inv_status = inviter.wait_exit(Duration::from_secs(10));
+    assert!(
+        !inv_status.success(),
+        "inviter must exit with failure on SIGINT during approval prompt: {inv_status:?}\nstdout:\n{}\nstderr:\n{}",
+        inviter.stdout_snapshot(),
+        inviter.stderr_snapshot()
+    );
+
+    let join_status = joiner.wait_exit(Duration::from_secs(10));
+    assert!(
+        !join_status.success(),
+        "joiner must fail when inviter cancels via SIGINT: {join_status:?}\nstdout:\n{}\nstderr:\n{}",
+        joiner.stdout_snapshot(),
+        joiner.stderr_snapshot()
+    );
+    assert!(
+        !joiner_home
+            .path()
+            .join(".oxideswarm")
+            .join("node.key")
+            .exists(),
+        "joiner must not save node.key when inviter cancels via SIGINT"
+    );
+
+    let list_out = run_cmd(with(
+        master_home.path(),
+        &["invite", "--list", "--json", "--master", &master_addr],
+    ));
+    assert!(list_out.status.success(), "{}", text(&list_out.stderr));
+    let invites: serde_json::Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    let first = invites
+        .as_array()
+        .and_then(|a| a.first())
+        .expect("one created invite in list");
+    assert_eq!(
+        first["revoked"].as_bool(),
+        Some(true),
+        "invite must be revoked on master after SIGINT at approval prompt: {invites}"
+    );
+
+    let pending_out = run_cmd(with(
+        master_home.path(),
+        &["members", "pending", "--json", "--master", &master_addr],
+    ));
+    assert!(
+        pending_out.status.success(),
+        "{}",
+        text(&pending_out.stderr)
+    );
+    assert!(
+        !text(&pending_out.stdout).contains("sigint-cancelled-worker"),
+        "pending enrollment must be rejected after SIGINT:\n{}",
+        text(&pending_out.stdout)
+    );
+
+    let members_out = run_cmd(with(
+        master_home.path(),
+        &["members", "list", "--json", "--master", &master_addr],
+    ));
+    assert!(
+        members_out.status.success(),
+        "{}",
+        text(&members_out.stderr)
+    );
+    assert!(
+        !text(&members_out.stdout).contains("sigint-cancelled-worker"),
+        "cancelled worker must not appear in members list:\n{}",
+        text(&members_out.stdout)
+    );
 }
