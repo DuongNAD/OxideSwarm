@@ -34,7 +34,7 @@ ALLOWLIST_HEADER = """\
 # Rust functions allowed to exceed 200 lines (design 0125, MAINT-3).
 # allowlist-version: 2
 #
-# Format: <path>::[Type::]<fn_name> <max_lines> [windows|unix|linux|macos], one per line
+# Format: <path>::[Type::]<fn_name> <max_lines> [windows|unix|linux|macos[,...]], one per line
 # (`#` starts a comment). Omit the platform tag for cross-platform functions.
 # Duplicate keys inside the same file (if any) are suffixed with `#2`, `#3`, ... in source order.
 # Enforced by `python3 scripts/check_function_length.py` using `clippy.toml`
@@ -42,9 +42,9 @@ ALLOWLIST_HEADER = """\
 # --message-format=json -- -W clippy::too_many_lines`:
 #   - a function not listed here fails when Clippy reports more than 200 lines;
 #   - a listed function fails when it exceeds its allowlisted maximum;
-#   - a platform-scoped entry (such as `windows`) is enforced on matching platforms and skipped
-#     (without spurious warnings) on non-matching platforms, and fails if compiled on a
-#     non-matching platform;
+#   - a platform-scoped entry (such as `windows` or `windows,macos`) is enforced on matching
+#     platforms, skipped (without spurious warnings) on non-matching platforms, and fails if
+#     compiled on a non-matching platform;
 #   - the list may only shrink: never add an entry, widen a platform scope, or raise a number;
 #   - a listed function that shrank only gets a warning: lower its maximum, or delete the
 #     entry once the function is at or below 200 lines.
@@ -69,15 +69,56 @@ def detect_platform(override: Optional[str] = None) -> str:
     return "linux"
 
 
+ALL_PLATFORMS = frozenset(("windows", "linux", "macos"))
+
+
+def parse_platform_scope(raw: str) -> str:
+    """Validates a platform tag or comma-separated list (e.g. `windows`, `windows,macos`)."""
+    tokens = [tok.strip().lower() for tok in raw.split(",")]
+    if not tokens or any(not tok for tok in tokens):
+        raise ValueError(
+            f"malformed platform scope `{raw}` "
+            f"(expected comma-separated subset of {', '.join(VALID_PLATFORM_SCOPES)})"
+        )
+    seen = set()
+    expanded = set()
+    for tok in tokens:
+        if tok not in VALID_PLATFORM_SCOPES:
+            raise ValueError(
+                f"unknown platform scope `{tok}` in `{raw}` "
+                f"(expected one of {', '.join(VALID_PLATFORM_SCOPES)})"
+            )
+        if tok in seen:
+            raise ValueError(f"duplicate platform token `{tok}` in `{raw}`")
+        seen.add(tok)
+        if tok == "unix":
+            expanded.update(("linux", "macos"))
+        else:
+            expanded.add(tok)
+    if expanded == ALL_PLATFORMS:
+        raise ValueError(
+            f"platform scope `{raw}` covers all platforms; omit the platform tag instead"
+        )
+    return ",".join(tokens)
+
+
+def scope_platforms(scope: Optional[str]) -> frozenset[str]:
+    """Expands an optional platform scope string into the concrete OS set it covers."""
+    if scope is None:
+        return ALL_PLATFORMS
+    out = set()
+    for tok in scope.split(","):
+        t = tok.strip().lower()
+        if t == "unix":
+            out.update(("linux", "macos"))
+        else:
+            out.add(t)
+    return frozenset(out)
+
+
 def platform_matches(scope: Optional[str], current_platform: str) -> bool:
     """Returns True when an allowlist platform scope applies to `current_platform`."""
-    if scope is None:
-        return True
-    if scope == "windows":
-        return current_platform == "windows"
-    if scope == "unix":
-        return current_platform in ("linux", "macos")
-    return scope == current_platform
+    return current_platform in scope_platforms(scope)
 
 _LINE_COUNT_RE = re.compile(r"\((\d+)/(\d+)\)")
 _FN_NAME_RE = re.compile(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)")
@@ -256,12 +297,10 @@ def parse_allowlist_entries(
         key, max_lines = parts[0], int(parts[1])
         platform: Optional[str] = None
         if len(parts) == 3:
-            platform = parts[2].lower()
-            if platform not in VALID_PLATFORM_SCOPES:
-                raise ValueError(
-                    f"{allowlist_label}:{lineno}: unknown platform scope `{parts[2]}` "
-                    f"(expected one of {', '.join(VALID_PLATFORM_SCOPES)})"
-                )
+            try:
+                platform = parse_platform_scope(parts[2])
+            except ValueError as exc:
+                raise ValueError(f"{allowlist_label}:{lineno}: {exc}") from exc
         if max_lines <= MAX_FUNCTION_LINES:
             raise ValueError(
                 f"{allowlist_label}:{lineno}: `{key}` has maximum {max_lines}, which is not "
@@ -355,11 +394,15 @@ def evaluate(
                 f"allowlist version downgraded from {base_version} to {allowlist_version}; "
                 f"the allowlist may only move forward"
             )
-        windows_seed_migration = base_version == 1 and allowlist_version >= 2
+        non_linux_seed_migration = base_version == 1 and allowlist_version >= 2
         for key, entry in sorted(entries.items()):
             base_entry = base_entries.get(key)
             if base_entry is None:
-                if windows_seed_migration and entry.platform == "windows":
+                if (
+                    non_linux_seed_migration
+                    and entry.platform is not None
+                    and not platform_matches(entry.platform, "linux")
+                ):
                     continue
                 failures.append(
                     f"{key}: added to allowlist (max {entry.max_lines}); "
@@ -371,7 +414,7 @@ def evaluate(
                         f"{key}: allowlist maximum raised from {base_entry.max_lines} to "
                         f"{entry.max_lines}; the allowlist may only shrink"
                     )
-                if entry.platform != base_entry.platform:
+                if scope_platforms(entry.platform) != scope_platforms(base_entry.platform):
                     failures.append(
                         f"{key}: platform scope changed from `{base_entry.platform or 'all'}` "
                         f"to `{entry.platform or 'all'}`; platform scope cannot be altered"

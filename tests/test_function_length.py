@@ -240,20 +240,124 @@ class FunctionLengthCheckTests(unittest.TestCase):
         self.assertEqual(len(w_shr), 1)
         self.assertIn("262 to 250", w_shr[0])
 
+    def test_multi_platform_list_enforced_on_windows_and_macos_silent_on_linux(self) -> None:
+        allow_text = (
+            "# allowlist-version: 2\n"
+            "crates/a/src/lib.rs::shared 240\n"
+            "crates/tray/src/platform.rs::build_menu 262 windows,macos\n"
+            "crates/worker/src/isolation/windows/spawn.rs::spawn_with_security_capabilities 274 windows\n"
+        )
+        entries, ver = MOD.parse_allowlist_entries(allow_text)
+        self.assertEqual(ver, 2)
+        self.assertEqual(
+            entries["crates/tray/src/platform.rs::build_menu"].platform, "windows,macos"
+        )
+
+        # On Linux: neither `windows,macos` nor `windows` applies -> 0 errors, 0 warnings.
+        f_lin, w_lin = MOD.evaluate([("crates/a/src/lib.rs::shared", 240)], entries, platform="linux")
+        self.assertEqual((f_lin, w_lin), ([], []))
+
+        # On Linux: compiling a `windows,macos` function MUST fail.
+        f_bad_lin, _ = MOD.evaluate(
+            [
+                ("crates/a/src/lib.rs::shared", 240),
+                ("crates/tray/src/platform.rs::build_menu", 262),
+            ],
+            entries,
+            platform="linux",
+        )
+        self.assertEqual(len(f_bad_lin), 1)
+        self.assertIn("marked `windows,macos`-only", f_bad_lin[0])
+
+        # On macOS: `build_menu` IS enforced (at cap -> clean; > cap -> fail; < cap -> warn),
+        # while `windows`-only `spawn_with_security_capabilities` stays silent.
+        f_mac_ok, w_mac_ok = MOD.evaluate(
+            [
+                ("crates/a/src/lib.rs::shared", 240),
+                ("crates/tray/src/platform.rs::build_menu", 262),
+            ],
+            entries,
+            platform="macos",
+        )
+        self.assertEqual((f_mac_ok, w_mac_ok), ([], []))
+
+        f_mac_grow, _ = MOD.evaluate(
+            [
+                ("crates/a/src/lib.rs::shared", 240),
+                ("crates/tray/src/platform.rs::build_menu", 263),
+            ],
+            entries,
+            platform="macos",
+        )
+        self.assertEqual(len(f_mac_grow), 1)
+        self.assertIn("build_menu", f_mac_grow[0])
+        self.assertIn("above its allowlisted maximum 262", f_mac_grow[0])
+
+        f_mac_shr, w_mac_shr = MOD.evaluate(
+            [
+                ("crates/a/src/lib.rs::shared", 240),
+                ("crates/tray/src/platform.rs::build_menu", 250),
+            ],
+            entries,
+            platform="macos",
+        )
+        self.assertEqual(f_mac_shr, [])
+        self.assertEqual(len(w_mac_shr), 1)
+        self.assertIn("262 to 250", w_mac_shr[0])
+
+        # On Windows: BOTH `windows,macos` and `windows` entries are enforced.
+        f_win_ok, w_win_ok = MOD.evaluate(
+            [
+                ("crates/a/src/lib.rs::shared", 240),
+                ("crates/tray/src/platform.rs::build_menu", 262),
+                (
+                    "crates/worker/src/isolation/windows/spawn.rs::spawn_with_security_capabilities",
+                    274,
+                ),
+            ],
+            entries,
+            platform="windows",
+        )
+        self.assertEqual((f_win_ok, w_win_ok), ([], []))
+
+        f_win_grow, _ = MOD.evaluate(
+            [
+                ("crates/a/src/lib.rs::shared", 240),
+                ("crates/tray/src/platform.rs::build_menu", 263),
+                (
+                    "crates/worker/src/isolation/windows/spawn.rs::spawn_with_security_capabilities",
+                    274,
+                ),
+            ],
+            entries,
+            platform="windows",
+        )
+        self.assertEqual(len(f_win_grow), 1)
+        self.assertIn("build_menu", f_win_grow[0])
+
     def test_platform_tag_validation_and_baseline_monotonicity(self) -> None:
-        with self.assertRaises(ValueError):
-            MOD.parse_allowlist_entries("crates/a/src/lib.rs::alpha 250 solaris\n")
-        with self.assertRaises(ValueError):
-            MOD.parse_allowlist_entries("crates/a/src/lib.rs::alpha 250 windows extra\n")
+        for bad in (
+            "crates/a/src/lib.rs::alpha 250 solaris\n",
+            "crates/a/src/lib.rs::alpha 250 windows extra\n",
+            "crates/a/src/lib.rs::alpha 250 windows,\n",
+            "crates/a/src/lib.rs::alpha 250 windows,windows\n",
+            "crates/a/src/lib.rs::alpha 250 windows,unix\n",
+            "crates/a/src/lib.rs::alpha 250 windows,linux,macos\n",
+        ):
+            with self.assertRaises(ValueError, msg=f"should reject: {bad!r}"):
+                MOD.parse_allowlist_entries(bad)
 
         v1_base, v1_ver = MOD.parse_allowlist_entries("crates/a/src/lib.rs::shared 240\n")
         self.assertEqual(v1_ver, 1)
 
-        # v1 -> v2 migration permits initial seeding of `windows` entries only.
+        # v1 -> v2 migration permits initial seeding of any non-Linux entry (`windows`, `macos`,
+        # `windows,macos`), because v1 was generated on Linux and never saw those functions.
         v2_seeded, v2_ver = MOD.parse_allowlist_entries(
             "# allowlist-version: 2\n"
             "crates/a/src/lib.rs::shared 240\n"
-            "crates/tray/src/platform.rs::build_menu 262 windows\n"
+            "crates/tray/src/platform.rs::build_menu 262 windows,macos\n"
+            "crates/worker/src/win_only.rs::f 274 windows\n"
+            "crates/worker/src/mac_only.rs::g 220 macos\n"
         )
         self.assertEqual(v2_ver, 2)
         f_mig, _ = MOD.evaluate(
@@ -266,12 +370,16 @@ class FunctionLengthCheckTests(unittest.TestCase):
         )
         self.assertEqual(f_mig, [])
 
-        # v1 -> v2 STILL rejects adding a cross-platform entry or raising an existing cap.
+        # v1 -> v2 STILL rejects adding any entry that applies on Linux (`linux`, `unix`,
+        # `windows,linux`, or unscoped) or raising an existing cap.
         v2_sneak, _ = MOD.parse_allowlist_entries(
             "# allowlist-version: 2\n"
             "crates/a/src/lib.rs::shared 241\n"
             "crates/a/src/lib.rs::new_shared 210\n"
-            "crates/tray/src/platform.rs::build_menu 262 windows\n"
+            "crates/a/src/lib.rs::new_linux 210 linux\n"
+            "crates/a/src/lib.rs::new_unix 210 unix\n"
+            "crates/a/src/lib.rs::new_win_lin 210 windows,linux\n"
+            "crates/tray/src/platform.rs::build_menu 262 windows,macos\n"
         )
         f_sneak, _ = MOD.evaluate(
             [("crates/a/src/lib.rs::shared", 240)],
@@ -281,13 +389,15 @@ class FunctionLengthCheckTests(unittest.TestCase):
             allowlist_version=2,
             base_version=1,
         )
-        self.assertEqual(len(f_sneak), 2)
+        self.assertEqual(len(f_sneak), 5)
 
-        # Once on v2, adding another `windows` entry, re-tagging, or downgrading to v1 MUST fail.
+        # Once on v2, adding another entry, re-tagging, or downgrading to v1 MUST fail.
         v2_more_win, _ = MOD.parse_allowlist_entries(
             "# allowlist-version: 2\n"
             "crates/a/src/lib.rs::shared 240\n"
-            "crates/tray/src/platform.rs::build_menu 262 windows\n"
+            "crates/tray/src/platform.rs::build_menu 262 windows,macos\n"
+            "crates/worker/src/win_only.rs::f 274 windows\n"
+            "crates/worker/src/mac_only.rs::g 220 macos\n"
             "crates/worker/src/new_win.rs::extra 220 windows\n"
         )
         f_more, _ = MOD.evaluate(
@@ -304,7 +414,9 @@ class FunctionLengthCheckTests(unittest.TestCase):
         v2_retagged, _ = MOD.parse_allowlist_entries(
             "# allowlist-version: 2\n"
             "crates/a/src/lib.rs::shared 240 windows\n"
-            "crates/tray/src/platform.rs::build_menu 262 windows\n"
+            "crates/tray/src/platform.rs::build_menu 262 windows,macos\n"
+            "crates/worker/src/win_only.rs::f 274 windows\n"
+            "crates/worker/src/mac_only.rs::g 220 macos\n"
         )
         f_retag, _ = MOD.evaluate(
             [],
@@ -327,63 +439,41 @@ class FunctionLengthCheckTests(unittest.TestCase):
         )
         self.assertTrue(any("downgraded" in msg for msg in f_down))
 
-    def test_repo_allowlist_parses_and_handles_both_linux_and_windows_cli(self) -> None:
+    def test_repo_allowlist_parses_and_handles_linux_macos_and_windows_cli(self) -> None:
         repo_root = SCRIPT_PATH.parent.parent
         allow_path = repo_root / MOD.DEFAULT_ALLOWLIST
         entries, ver = MOD.parse_allowlist_entries(
             allow_path.read_text(encoding="utf-8"), MOD.DEFAULT_ALLOWLIST
         )
         self.assertEqual(ver, 2)
-        for key, cap in (
-            ("crates/tray/src/platform.rs::build_menu", 262),
+        for key, cap, plat in (
+            ("crates/tray/src/platform.rs::build_menu", 262, "windows,macos"),
             (
                 "crates/worker/src/isolation/windows/mod.rs::WindowsAppContainerGuard::create_blocking",
                 378,
+                "windows",
             ),
             (
                 "crates/worker/src/isolation/windows/spawn.rs::spawn_with_security_capabilities",
                 274,
+                "windows",
             ),
         ):
             self.assertIn(key, entries)
             self.assertEqual(entries[key].max_lines, cap)
-            self.assertEqual(entries[key].platform, "windows")
+            self.assertEqual(entries[key].platform, plat)
 
-        # Synthetic Linux & Windows Clippy runs via main() --platform linux / windows.
+        # Synthetic Linux, macOS, and Windows runs against the real allowlist.
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
-            linux_lines = [
-                make_diag(
-                    k.split("::", 1)[0],
-                    1,
-                    f"fn {k.rsplit('::', 1)[-1].split('#', 1)[0]}() {{",
-                    e.max_lines,
-                )
-                for k, e in entries.items()
-                if e.platform != "windows"
-            ]
-            win_lines = [
-                make_diag(
-                    k.split("::", 1)[0],
-                    1,
-                    f"fn {k.rsplit('::', 1)[-1].split('#', 1)[0]}() {{",
-                    e.max_lines,
-                )
-                for k, e in entries.items()
-            ]
-            # Evaluate directly with parsed keys matching allowlist entries.
-            f_l, w_l = MOD.evaluate(
-                [(k, e.max_lines) for k, e in entries.items() if e.platform != "windows"],
-                entries,
-                platform="linux",
-            )
-            self.assertEqual((f_l, w_l), ([], []))
-            f_w, w_w = MOD.evaluate(
-                [(k, e.max_lines) for k, e in entries.items()],
-                entries,
-                platform="windows",
-            )
-            self.assertEqual((f_w, w_w), ([], []))
+            for plat in ("linux", "macos", "windows"):
+                measured = [
+                    (k, e.max_lines)
+                    for k, e in entries.items()
+                    if MOD.platform_matches(e.platform, plat)
+                ]
+                f_p, w_p = MOD.evaluate(measured, entries, platform=plat)
+                self.assertEqual((f_p, w_p), ([], []), msg=f"platform={plat}")
             # Smoke-check `--platform` flag wiring via main().
             clippy_file = self._write(
                 tmp_path / "empty.jsonl",
@@ -391,7 +481,7 @@ class FunctionLengthCheckTests(unittest.TestCase):
             )
             allow_file = self._write(
                 tmp_path / "allow.txt",
-                "# allowlist-version: 2\ncrates/a/src/lib.rs::alpha 250\ncrates/w/src/w.rs::win_fn 260 windows\n",
+                "# allowlist-version: 2\ncrates/a/src/lib.rs::alpha 250\ncrates/w/src/w.rs::wm 260 windows,macos\n",
             )
             self.assertEqual(
                 MOD.main(
@@ -409,9 +499,6 @@ class FunctionLengthCheckTests(unittest.TestCase):
                 ),
                 0,
             )
-            # Keep unused helpers referenced for flake-free assertions.
-            self.assertGreater(len(linux_lines), 0)
-            self.assertGreater(len(win_lines), len(linux_lines))
 
 
 if __name__ == "__main__":
