@@ -1981,3 +1981,103 @@ async fn test_max_frame_size_exact_boundaries_and_overflow() {
         })
     ));
 }
+
+#[test]
+fn ma3_protocol_codec_v11_and_trailing_byte_error_paths() {
+    // 1. Empty slice -> ProtocolError::Json on deserialize_message and UnexpectedEof on v11 ClientResponse.
+    assert!(matches!(
+        deserialize_message::<MasterMessage>(&[]),
+        Err(ProtocolError::Json(_))
+    ));
+    assert!(matches!(
+        deserialize_message::<ClientResponse>(&[]),
+        Err(ProtocolError::Json(_))
+    ));
+    assert!(matches!(
+        deserialize_message::<crate::blob_transfer::BlobReply>(&[]),
+        Err(ProtocolError::Json(_))
+    ));
+    assert!(matches!(
+        deserialize_message_as_v11::<ClientResponse>(&[]),
+        Err(ProtocolError::UnexpectedEof)
+    ));
+
+    // 2. Invalid wire format tags -> InvalidFormatTag.
+    for tag in [0x00u8, 0x03, 0x7f, 0xff] {
+        assert!(matches!(
+            deserialize_message::<MasterMessage>(&[tag, 0x00]),
+            Err(ProtocolError::InvalidFormatTag(t)) if t == tag
+        ));
+        assert!(matches!(
+            deserialize_message::<ClientResponse>(&[tag, 0x00]),
+            Err(ProtocolError::InvalidFormatTag(t)) if t == tag
+        ));
+        assert!(matches!(
+            deserialize_message::<crate::blob_transfer::BlobReply>(&[tag, 0x00]),
+            Err(ProtocolError::InvalidFormatTag(t)) if t == tag
+        ));
+        assert!(matches!(
+            deserialize_message_as_v11::<ClientResponse>(&[tag, 0x00]),
+            Err(ProtocolError::InvalidFormatTag(t)) if t == tag
+        ));
+    }
+
+    // 3. Bincode trailing bytes rejected by bincode_exact_deserialize on MasterMessage & ClientResponse.
+    let mut hb_frame = serialize_message(
+        &MasterMessage::HeartbeatAck { timestamp: 7 },
+        WireCodec::Bincode,
+    )
+    .unwrap()
+    .to_vec();
+    hb_frame.push(0x99);
+    assert!(matches!(
+        deserialize_message::<MasterMessage>(&hb_frame),
+        Err(ProtocolError::Bincode(_))
+    ));
+
+    let mut err_frame = serialize_message(
+        &ClientResponse::Error {
+            message: "oops".into(),
+        },
+        WireCodec::Bincode,
+    )
+    .unwrap()
+    .to_vec();
+    err_frame.push(0x42);
+    assert!(matches!(
+        deserialize_message::<ClientResponse>(&err_frame),
+        Err(ProtocolError::Bincode(_))
+    ));
+
+    // 4. v11 MasterMessage::RegisterAck with accepted=true & current protocol_version -> IncompatibleVersion.
+    let reg_current = serialize_message(
+        &MasterMessage::RegisterAck {
+            accepted: true,
+            protocol_version: PROTOCOL_VERSION_CURRENT,
+            worker_id: Uuid::new_v4(),
+            heartbeat_interval_secs: 5,
+            features: ProtocolCapabilities::default(),
+            message: None,
+        },
+        WireCodec::Bincode,
+    )
+    .unwrap();
+    assert!(matches!(
+        deserialize_message_as_v11::<MasterMessage>(&reg_current),
+        Err(ProtocolError::IncompatibleVersion {
+            peer_version,
+            current_version: 11,
+            min_compatible_version: 11,
+        }) if peer_version == PROTOCOL_VERSION_CURRENT
+    ));
+
+    // 5. Malformed JSON and truncated bincode BlobReply frames fail cleanly.
+    assert!(matches!(
+        deserialize_message::<crate::blob_transfer::BlobReply>(&[WIRE_FORMAT_JSON, b'{']),
+        Err(ProtocolError::Json(_))
+    ));
+    assert!(matches!(
+        deserialize_message::<crate::blob_transfer::BlobReply>(&[WIRE_FORMAT_BINCODE, 0x01]),
+        Err(ProtocolError::Bincode(_))
+    ));
+}
