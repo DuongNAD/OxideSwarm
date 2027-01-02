@@ -27,7 +27,7 @@ use rusty_grid_core::{GridError, GridResult, WireCodec};
 #[path = "members.rs"]
 pub mod members;
 pub use members::{
-    AuthMode, MemberEntry, MemberRole, MemberStore, MembersFile, MEMBERS_FILE_NAME,
+    AdminCaller, AuthMode, MemberEntry, MemberRole, MemberStore, MembersFile, MEMBERS_FILE_NAME,
     MEMBERS_FILE_VERSION,
 };
 
@@ -115,6 +115,16 @@ pub const DEFAULT_SESSION_RESUME_HOLD: Duration =
 
 /// Default maximum tasks assigned per scheduling pass (`master --max-batch-size`, default: 1024).
 pub const DEFAULT_MASTER_MAX_BATCH_SIZE: usize = 1024;
+
+fn attach_reaper_runtime(
+    reaper_config: ReaperConfig,
+    sched_config: &SchedulerConfig,
+    members: &Arc<MemberStore>,
+) -> ReaperConfig {
+    reaper_config
+        .with_scheduler_config(sched_config.clone())
+        .with_members(Arc::clone(members))
+}
 
 /// Configuration options for initializing and running a `MasterServer`.
 #[derive(Debug, Clone)]
@@ -1163,7 +1173,7 @@ impl MasterServer {
             server.broadcast_tx = Some(b_tx.clone());
         }
 
-        let reaper_config = reaper_config.with_scheduler_config(sched_config.clone());
+        let reaper_config = attach_reaper_runtime(reaper_config, &sched_config, &members);
 
         // Build scheduler before starting accept loop so its SpeedBook is attached to `registry`
         // before any worker connection is handled.

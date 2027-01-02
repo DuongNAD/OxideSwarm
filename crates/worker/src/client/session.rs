@@ -2311,6 +2311,24 @@ impl WorkerClient {
         if let Some(reason) = self.control.active_pause_or_hold_reason() {
             self.announce_pause_or_hold(session, &reason, &mut last_pause_announce);
         }
+        // Design 0131 D4 (P13-D): if this worker reconnected while still holding a remote pause
+        // order in memory, report it so the Master can lift it with `SetPause { pause: false }`
+        // if the pause was cleared while we were offline (or a resume frame was lost in transit).
+        if self
+            .negotiated_features()
+            .contains(ProtocolCapabilities::REMOTE_PAUSE)
+        {
+            if let Some(order_id) = self.control.active_remote_pause_order_id() {
+                let _ = session
+                    .control_tx
+                    .send(WorkerMessage::PauseState {
+                        worker_id: self.worker_id,
+                        order_id,
+                        paused: true,
+                    })
+                    .await;
+            }
+        }
         let handback_in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let handback_notify = Arc::new(tokio::sync::Notify::new());
         let mut handback_guards: Vec<AbortOnDrop> = Vec::new();

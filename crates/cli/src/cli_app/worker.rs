@@ -1109,18 +1109,21 @@ async fn run_remote_worker_pause(
             return ExitCode::FAILURE;
         }
     };
-    crate::connect::with_client_relay_url(
-        relay_url,
-        run_remote_worker_pause_inner(
-            worker_id,
-            pause,
-            until_epoch_ms,
-            reason,
-            master_flag,
-            insecure,
-            json,
-            config_file,
-            secret_opts,
+    crate::connect::with_client_prefer_local_v3(
+        true,
+        crate::connect::with_client_relay_url(
+            relay_url,
+            run_remote_worker_pause_inner(
+                worker_id,
+                pause,
+                until_epoch_ms,
+                reason,
+                master_flag,
+                insecure,
+                json,
+                config_file,
+                secret_opts,
+            ),
         ),
     )
     .await
@@ -1155,7 +1158,12 @@ async fn run_remote_worker_pause_inner(
         Ok(s) => s,
         Err(code) => return code,
     };
-    let had_secret = secret.is_some();
+    let had_secret = secret.is_some()
+        || crate::connect::active_client_v3_auth()
+            .ok()
+            .flatten()
+            .is_some()
+        || crate::connect::active_client_local_v3_fallback().is_some();
     let mut transport = match connect_master(&master_addr, secret.as_ref()).await {
         Ok(t) => t,
         Err(e) => {

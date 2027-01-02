@@ -731,7 +731,12 @@ pub struct WorkerArgs {
 pub enum WorkerControlSubcommand {
     /// Pause this worker locally (or a remote worker via --worker <UUID>)
     Pause(WorkerPauseArgs),
-    /// Resume a paused worker locally (or a remote worker via --worker <UUID>)
+    /// Resume a paused worker locally (or a remote worker via --worker <UUID>).
+    ///
+    /// A local `worker resume` always overrides a remote pause from the Master while the worker
+    /// process is running; this local override is kept in memory only, so a local `worker resume`
+    /// run without a connection to the Master followed by a restart of the worker is not
+    /// remembered.
     Resume(WorkerResumeArgs),
     /// Query local worker pause state and active contributor limits
     Status(WorkerControlTargetArgs),

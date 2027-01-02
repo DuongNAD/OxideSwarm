@@ -11,10 +11,13 @@
 //!   worker restart and master restart via `worker_pauses.json`, and timed expiry on both sides.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use tokio::net::TcpStream;
-use tokio::sync::watch;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{watch, Notify};
 use uuid::Uuid;
 
 use rusty_grid_core::capabilities::WorkerCapabilities;
@@ -48,7 +51,13 @@ fn enroll_member(
 ) {
     let require_approval = roles.contains(&MemberRole::Admin);
     let inv = members
-        .create_invite(roles, 1, 3600, require_approval)
+        .create_invite(
+            roles,
+            1,
+            3600,
+            require_approval,
+            rusty_grid_master::server::members::AdminCaller::LocalHost,
+        )
         .unwrap();
     let hash = [seed; 32];
     let proof = compute_enroll_proof(&inv.invite_secret.0, &hash);
@@ -67,7 +76,13 @@ fn enroll_member(
         .unwrap();
     if let rusty_grid_master::server::members::EnrollOutcome::Pending { pending_id, .. } = outcome {
         let code = rusty_grid_core::noise_auth::derive_pairing_code(&hash);
-        let _ = members.approve_pending(&pending_id, code.as_str()).unwrap();
+        let _ = members
+            .approve_pending(
+                &pending_id,
+                code.as_str(),
+                rusty_grid_master::server::members::AdminCaller::LocalHost,
+            )
+            .unwrap();
     }
 }
 
@@ -240,7 +255,7 @@ async fn p13d_caller_authorization_matrix_v12_worker_refusal_and_timeout() {
         vec![MemberRole::Admin],
         1,
     );
-    members.set_owner_key(*owner_kp.public_key()).unwrap();
+    members.set_owner(&owner_kp.member_id()).unwrap();
     enroll_member(
         &members,
         &other_admin_kp,
@@ -467,7 +482,7 @@ async fn p13d_real_worker_local_remote_precedence_handback_restarts_and_expiry()
     members
         .ensure_local_host_admin(*owner_kp.public_key(), "owner-phone", true)
         .unwrap();
-    members.set_owner_key(*owner_kp.public_key()).unwrap();
+    members.set_owner(&owner_kp.member_id()).unwrap();
     enroll_member(
         &members,
         &worker_kp,
@@ -694,8 +709,13 @@ async fn p13d_real_worker_local_remote_precedence_handback_restarts_and_expiry()
     )
     .await;
 
-    // Local limits (`held`) stay independent of remote pause/resume.
+    // Local limits (`held`) stay independent of remote pause/resume, and remote resume must NOT
+    // falsely claim "Worker resumed" or clear master-side holdback while limits hold the worker.
     control.set_held(true, Some("on battery".into()), false);
+    master
+        .registry()
+        .refresh_pause_holdback(&worker_id, None)
+        .await;
     let _ = send_v3_client_msg(
         addr,
         &owner_kp,
@@ -708,7 +728,7 @@ async fn p13d_real_worker_local_remote_precedence_handback_restarts_and_expiry()
         },
     )
     .await;
-    let _ = send_v3_client_msg(
+    let resume_while_held = send_v3_client_msg(
         addr,
         &owner_kp,
         &master_pub,
@@ -720,12 +740,92 @@ async fn p13d_real_worker_local_remote_precedence_handback_restarts_and_expiry()
         },
     )
     .await;
+    assert!(
+        matches!(
+            resume_while_held,
+            ClientResponse::WorkerPauseResult {
+                paused: true,
+                confirmed: true,
+                ..
+            }
+        ),
+        "remote resume while locally limit-held must report paused: true, got {resume_while_held:?}"
+    );
     assert!(!control.is_remotely_paused());
     assert!(
         control.is_paused_or_held(),
         "remote resume must not lift local limits hold"
     );
+    assert!(
+        master
+            .registry()
+            .get_worker(worker_id)
+            .await
+            .is_some_and(|w| w.paused),
+        "master-side local limit holdback must not be wiped by remote resume"
+    );
     control.set_held(false, None, false);
+    master
+        .registry()
+        .clear_remote_pause_and_holdback(&worker_id)
+        .await;
+
+    // Timed remote pause expiry while locally paused must NOT wipe master-side local holdback.
+    control
+        .pause(None, Some("local hold during timed remote".into()))
+        .unwrap();
+    master
+        .registry()
+        .refresh_pause_holdback(&worker_id, None)
+        .await;
+    let timed_with_local = send_v3_client_msg(
+        addr,
+        &owner_kp,
+        &master_pub,
+        &ClientMessage::SetWorkerPause {
+            worker_id,
+            pause: true,
+            until_epoch_ms: Some(now_ms() + 250),
+            reason: Some("short remote under local".into()),
+        },
+    )
+    .await;
+    assert!(matches!(
+        timed_with_local,
+        ClientResponse::WorkerPauseResult {
+            confirmed: true,
+            paused: true,
+            ..
+        }
+    ));
+    wait_for_condition(
+        || async {
+            !control.is_remotely_paused() && !master.worker_pauses().has_active_order(worker_id)
+        },
+        "timed remote pause expires while local pause stays active",
+    )
+    .await;
+    assert!(control.is_locally_paused());
+    assert!(
+        master
+            .registry()
+            .get_worker(worker_id)
+            .await
+            .is_some_and(|w| w.paused),
+        "timed remote expiry must NOT wipe master-side local pause holdback"
+    );
+    control.resume();
+    wait_for_condition(
+        || async {
+            master
+                .registry()
+                .get_worker(worker_id)
+                .await
+                .is_some_and(|w| !w.paused)
+        },
+        "local resume clears local pause holdback",
+    )
+    .await;
 
     // 4. Persisted remote pause survives WORKER restart AND MASTER restart!
     let persisted_order_id = match send_v3_client_msg(
@@ -876,4 +976,604 @@ async fn p13d_real_worker_local_remote_precedence_handback_restarts_and_expiry()
     let _ = w3_shutdown_tx.send(true);
     let _ = worker3_task.await;
     let _ = master2.shutdown();
+}
+
+const PROXY_FORWARD: u8 = 0;
+const PROXY_CUT_AND_BLOCK: u8 = 1;
+const PROXY_BLACKHOLE_M2W: u8 = 2;
+
+struct FaultProxy {
+    listen_addr: std::net::SocketAddr,
+    mode: Arc<AtomicU8>,
+    mode_notify: Arc<Notify>,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+impl FaultProxy {
+    async fn spawn(upstream: std::net::SocketAddr) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listen_addr = listener.local_addr().unwrap();
+        let mode = Arc::new(AtomicU8::new(PROXY_FORWARD));
+        let mode_notify = Arc::new(Notify::new());
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+        let mode_c = Arc::clone(&mode);
+        let notify_c = Arc::clone(&mode_notify);
+        tokio::spawn(async move {
+            loop {
+                while mode_c.load(Ordering::Acquire) == PROXY_CUT_AND_BLOCK {
+                    tokio::select! {
+                        _ = notify_c.notified() => {}
+                        _ = shutdown_rx.changed() => {
+                            if *shutdown_rx.borrow() {
+                                return;
+                            }
+                        }
+                    }
+                }
+                let accepted = tokio::select! {
+                    res = listener.accept() => res,
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            return;
+                        }
+                        continue;
+                    }
+                };
+                let Ok((client, _)) = accepted else {
+                    break;
+                };
+                if mode_c.load(Ordering::Acquire) == PROXY_CUT_AND_BLOCK {
+                    drop(client);
+                    continue;
+                }
+                let Ok(server) = TcpStream::connect(upstream).await else {
+                    drop(client);
+                    continue;
+                };
+                let (mut c_r, mut c_w) = client.into_split();
+                let (mut s_r, mut s_w) = server.into_split();
+                let m1 = Arc::clone(&mode_c);
+                let n1 = Arc::clone(&notify_c);
+                let mut sh1 = shutdown_rx.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    loop {
+                        if m1.load(Ordering::Acquire) == PROXY_CUT_AND_BLOCK {
+                            break;
+                        }
+                        tokio::select! {
+                            res = c_r.read(&mut buf) => match res {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    if s_w.write_all(&buf[..n]).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            },
+                            _ = n1.notified() => {
+                                if m1.load(Ordering::Acquire) == PROXY_CUT_AND_BLOCK {
+                                    break;
+                                }
+                            }
+                            _ = sh1.changed() => {
+                                if *sh1.borrow() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+                let m2 = Arc::clone(&mode_c);
+                let n2 = Arc::clone(&notify_c);
+                let mut sh2 = shutdown_rx.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    loop {
+                        let cur = m2.load(Ordering::Acquire);
+                        if cur == PROXY_CUT_AND_BLOCK {
+                            break;
+                        }
+                        tokio::select! {
+                            res = s_r.read(&mut buf) => match res {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    if m2.load(Ordering::Acquire) == PROXY_BLACKHOLE_M2W {
+                                        // Drop master -> worker bytes silently to simulate a lost
+                                        // `SetPause` frame before connection drop.
+                                        continue;
+                                    }
+                                    if c_w.write_all(&buf[..n]).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            },
+                            _ = n2.notified() => {
+                                if m2.load(Ordering::Acquire) == PROXY_CUT_AND_BLOCK {
+                                    break;
+                                }
+                            }
+                            _ = sh2.changed() => {
+                                if *sh2.borrow() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        Self {
+            listen_addr,
+            mode,
+            mode_notify,
+            shutdown_tx,
+        }
+    }
+
+    fn set_mode(&self, next: u8) {
+        self.mode.store(next, Ordering::Release);
+        self.mode_notify.notify_waiters();
+    }
+}
+
+impl Drop for FaultProxy {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+        self.mode_notify.notify_waiters();
+    }
+}
+
+#[tokio::test]
+async fn p13d_real_worker_offline_resume_lost_resume_and_stale_pause_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let master_kp = NodeKeypair::generate().unwrap();
+    let master_pub = *master_kp.public_key();
+    let owner_kp = NodeKeypair::generate().unwrap();
+    let worker_kp = NodeKeypair::generate().unwrap();
+    let raw_worker_kp = NodeKeypair::generate().unwrap();
+
+    let members = MemberStore::load_from_dir(Some(dir.path())).unwrap();
+    members
+        .ensure_local_host_admin(*owner_kp.public_key(), "owner-phone", true)
+        .unwrap();
+    members.set_owner(&owner_kp.member_id()).unwrap();
+    enroll_member(
+        &members,
+        &worker_kp,
+        "proxy-worker",
+        vec![MemberRole::Worker],
+        11,
+    );
+    enroll_member(
+        &members,
+        &raw_worker_kp,
+        "raw-stale-worker",
+        vec![MemberRole::Worker],
+        12,
+    );
+
+    let master = spawn_p13_master(
+        dir.path(),
+        master_kp,
+        members,
+        AuthMode::Members,
+        None,
+        Duration::from_millis(350),
+    )
+    .await;
+    let master_addr = master.server_addr();
+
+    // Point 2: a stale `PauseState { order_id: old, paused: false }` must NOT clear the registry
+    // when a newer pause order is open for that worker.
+    let raw_wid = Uuid::new_v4();
+    let mut raw_worker = connect_raw_v3_worker(
+        master_addr,
+        &raw_worker_kp,
+        &master_pub,
+        raw_wid,
+        "raw-stale-worker",
+        PROTOCOL_VERSION_CURRENT,
+        ProtocolCapabilities::all_supported(),
+    )
+    .await;
+    let raw_pause_1 = tokio::spawn({
+        let owner = owner_kp.clone();
+        async move {
+            send_v3_client_msg(
+                master_addr,
+                &owner,
+                &master_pub,
+                &ClientMessage::SetWorkerPause {
+                    worker_id: raw_wid,
+                    pause: true,
+                    until_epoch_ms: None,
+                    reason: Some("order 1".into()),
+                },
+            )
+            .await
+        }
+    });
+    let order_1 = match raw_worker
+        .recv_msg::<MasterMessage>()
+        .await
+        .unwrap()
+        .unwrap()
+    {
+        MasterMessage::SetPause {
+            order_id,
+            pause: true,
+            ..
+        } => {
+            raw_worker
+                .send_msg(&WorkerMessage::PauseState {
+                    worker_id: raw_wid,
+                    order_id,
+                    paused: true,
+                })
+                .await
+                .unwrap();
+            order_id
+        }
+        other => panic!("expected first SetPause, got {other:?}"),
+    };
+    let _ = raw_pause_1.await.unwrap();
+
+    let raw_pause_2 = tokio::spawn({
+        let owner = owner_kp.clone();
+        async move {
+            send_v3_client_msg(
+                master_addr,
+                &owner,
+                &master_pub,
+                &ClientMessage::SetWorkerPause {
+                    worker_id: raw_wid,
+                    pause: true,
+                    until_epoch_ms: None,
+                    reason: Some("order 2".into()),
+                },
+            )
+            .await
+        }
+    });
+    let order_2 = match raw_worker
+        .recv_msg::<MasterMessage>()
+        .await
+        .unwrap()
+        .unwrap()
+    {
+        MasterMessage::SetPause {
+            order_id,
+            pause: true,
+            ..
+        } => {
+            raw_worker
+                .send_msg(&WorkerMessage::PauseState {
+                    worker_id: raw_wid,
+                    order_id,
+                    paused: true,
+                })
+                .await
+                .unwrap();
+            order_id
+        }
+        other => panic!("expected second SetPause, got {other:?}"),
+    };
+    let _ = raw_pause_2.await.unwrap();
+    assert!(order_2 > order_1);
+
+    // Send a stale `PauseState { order_1, paused: false }`: registry & store must stay paused.
+    raw_worker
+        .send_msg(&WorkerMessage::PauseState {
+            worker_id: raw_wid,
+            order_id: order_1,
+            paused: false,
+        })
+        .await
+        .unwrap();
+    // Follow with a Heartbeat so we know the master has processed the preceding PauseState frame.
+    raw_worker
+        .send_msg(&WorkerMessage::Heartbeat {
+            worker_id: raw_wid,
+            timestamp: 0,
+            active_tasks: 0,
+            cpu_usage_pct: 0.0,
+            ram_available_mb: 1024,
+        })
+        .await
+        .unwrap();
+    let _ = raw_worker.recv_msg::<MasterMessage>().await.unwrap();
+    assert_eq!(
+        master
+            .worker_pauses()
+            .active_order_for_worker(raw_wid)
+            .map(|o| o.order_id),
+        Some(order_2),
+        "stale PauseState(false) must not remove newer open order"
+    );
+    assert!(
+        master
+            .registry()
+            .get_worker(raw_wid)
+            .await
+            .is_some_and(|w| w.paused),
+        "stale PauseState(false) must not clear registry remote_paused while order 2 is open"
+    );
+
+    // Now send matching `PauseState { order_2, paused: false }`: order and registry must clear.
+    raw_worker
+        .send_msg(&WorkerMessage::PauseState {
+            worker_id: raw_wid,
+            order_id: order_2,
+            paused: false,
+        })
+        .await
+        .unwrap();
+    wait_for_condition(
+        || async {
+            !master.worker_pauses().has_active_order(raw_wid)
+                && master
+                    .registry()
+                    .get_worker(raw_wid)
+                    .await
+                    .is_some_and(|w| !w.paused)
+        },
+        "matching PauseState(false) clears order 2 and registry",
+    )
+    .await;
+    drop(raw_worker);
+
+    // Point 1 (real worker behind controllable proxy):
+    let proxy = FaultProxy::spawn(master_addr).await;
+    let worker_id = Uuid::new_v4();
+    let mut cfg = WorkerConfig::new(proxy.listen_addr.to_string())
+        .with_v3_auth(worker_kp.clone(), master_pub);
+    cfg.worker_id = Some(worker_id);
+    cfg.name = Some("proxy-worker".into());
+    cfg.default_heartbeat_interval = Duration::from_secs(1);
+
+    let (w_shutdown_tx, w_shutdown_rx) = watch::channel(false);
+    let mut worker = WorkerClient::new(cfg);
+    let control = worker.control_handle();
+    let worker_task = tokio::spawn(async move {
+        let _ = worker.run(w_shutdown_rx).await;
+    });
+    wait_for_condition(
+        || async {
+            master
+                .registry()
+                .get_worker(worker_id)
+                .await
+                .is_some_and(|w| w.status == rusty_grid_master::registry::WorkerStatus::Connected)
+        },
+        "proxy worker registers with master",
+    )
+    .await;
+
+    // 1a. Pause, cut the connection, resume while offline, reconnect -> worker takes a task.
+    let paused = send_v3_client_msg(
+        master_addr,
+        &owner_kp,
+        &master_pub,
+        &ClientMessage::SetWorkerPause {
+            worker_id,
+            pause: true,
+            until_epoch_ms: None,
+            reason: Some("offline resume check".into()),
+        },
+    )
+    .await;
+    assert!(matches!(
+        paused,
+        ClientResponse::WorkerPauseResult {
+            confirmed: true,
+            paused: true,
+            ..
+        }
+    ));
+    assert!(control.is_remotely_paused());
+
+    // Cut the link so the worker drops off while retaining `remote_paused` in memory.
+    proxy.set_mode(PROXY_CUT_AND_BLOCK);
+    wait_for_condition(
+        || async {
+            master
+                .registry()
+                .get_worker(worker_id)
+                .await
+                .is_some_and(|w| {
+                    w.status == rusty_grid_master::registry::WorkerStatus::Disconnected
+                })
+        },
+        "master observes proxy worker disconnected",
+    )
+    .await;
+
+    let offline_resume = send_v3_client_msg(
+        master_addr,
+        &owner_kp,
+        &master_pub,
+        &ClientMessage::SetWorkerPause {
+            worker_id,
+            pause: false,
+            until_epoch_ms: None,
+            reason: None,
+        },
+    )
+    .await;
+    assert!(matches!(
+        offline_resume,
+        ClientResponse::WorkerPauseResult {
+            paused: false,
+            confirmed: false,
+            ..
+        }
+    ));
+    assert!(
+        control.is_remotely_paused(),
+        "worker still holds remote_paused in memory while offline"
+    );
+
+    // Reconnect: worker reports its in-memory remote pause, master answers `SetPause(false)`.
+    proxy.set_mode(PROXY_FORWARD);
+    wait_for_condition(
+        || async {
+            !control.is_remotely_paused()
+                && master
+                    .registry()
+                    .get_worker(worker_id)
+                    .await
+                    .is_some_and(|w| {
+                        w.status == rusty_grid_master::registry::WorkerStatus::Connected
+                            && !w.paused
+                    })
+        },
+        "reconnected worker reconciles and clears offline-lifted remote pause",
+    )
+    .await;
+
+    let task_a = Task::new(
+        TaskSpec::BuiltinTest {
+            test_name: "sleep_spin".into(),
+            iterations: 5,
+            duration_ms: 10,
+            should_fail: false,
+            require_gpu: false,
+        },
+        TaskRequirements::default(),
+    );
+    let task_a_id = task_a.id;
+    master.queue().submit(task_a).await.unwrap();
+    master.scheduler_notify().notify_one();
+    wait_for_condition(
+        || async {
+            master
+                .queue()
+                .get_task(&task_a_id)
+                .await
+                .is_some_and(|t| t.state == rusty_grid_master::TaskState::Completed)
+        },
+        "task completes after offline resume + reconnect",
+    )
+    .await;
+
+    // 1b. Pause, blackhole master->worker so resume times out ("not confirmed"), then reconnect ->
+    //     worker reconciles and takes a task.
+    let paused_b = send_v3_client_msg(
+        master_addr,
+        &owner_kp,
+        &master_pub,
+        &ClientMessage::SetWorkerPause {
+            worker_id,
+            pause: true,
+            until_epoch_ms: None,
+            reason: Some("lost resume check".into()),
+        },
+    )
+    .await;
+    assert!(matches!(
+        paused_b,
+        ClientResponse::WorkerPauseResult {
+            confirmed: true,
+            paused: true,
+            ..
+        }
+    ));
+    assert!(control.is_remotely_paused());
+
+    proxy.set_mode(PROXY_BLACKHOLE_M2W);
+    let lost_resume = send_v3_client_msg(
+        master_addr,
+        &owner_kp,
+        &master_pub,
+        &ClientMessage::SetWorkerPause {
+            worker_id,
+            pause: false,
+            until_epoch_ms: None,
+            reason: None,
+        },
+    )
+    .await;
+    match lost_resume {
+        ClientResponse::WorkerPauseResult {
+            confirmed: false,
+            paused: false,
+            message,
+            ..
+        } => {
+            assert!(
+                message.to_ascii_lowercase().contains("not confirmed"),
+                "expected 'not confirmed', got: {message}"
+            );
+        }
+        other => panic!("expected unconfirmed WorkerPauseResult for lost resume, got {other:?}"),
+    }
+    assert!(
+        control.is_remotely_paused(),
+        "worker never received the lost resume frame"
+    );
+
+    // Cut the broken link and restore forwarding so the worker reconnects fresh.
+    proxy.set_mode(PROXY_CUT_AND_BLOCK);
+    wait_for_condition(
+        || async {
+            master
+                .registry()
+                .get_worker(worker_id)
+                .await
+                .is_some_and(|w| {
+                    w.status == rusty_grid_master::registry::WorkerStatus::Disconnected
+                })
+        },
+        "master disconnects blackholed worker before reconnect",
+    )
+    .await;
+    proxy.set_mode(PROXY_FORWARD);
+
+    wait_for_condition(
+        || async {
+            !control.is_remotely_paused()
+                && master
+                    .registry()
+                    .get_worker(worker_id)
+                    .await
+                    .is_some_and(|w| {
+                        w.status == rusty_grid_master::registry::WorkerStatus::Connected
+                            && !w.paused
+                    })
+        },
+        "reconnected worker reconciles and clears lost-resume remote pause",
+    )
+    .await;
+
+    let task_b = Task::new(
+        TaskSpec::BuiltinTest {
+            test_name: "sleep_spin".into(),
+            iterations: 5,
+            duration_ms: 10,
+            should_fail: false,
+            require_gpu: false,
+        },
+        TaskRequirements::default(),
+    );
+    let task_b_id = task_b.id;
+    master.queue().submit(task_b).await.unwrap();
+    master.scheduler_notify().notify_one();
+    wait_for_condition(
+        || async {
+            master
+                .queue()
+                .get_task(&task_b_id)
+                .await
+                .is_some_and(|t| t.state == rusty_grid_master::TaskState::Completed)
+        },
+        "task completes after lost resume + reconnect",
+    )
+    .await;
+
+    let _ = w_shutdown_tx.send(true);
+    let _ = worker_task.await;
+    drop(proxy);
+    let _ = master.shutdown();
 }

@@ -532,6 +532,7 @@ pub(crate) struct WorkerSession<
     blob_store: Option<Arc<BlobStore>>,
     action_cache: Option<Arc<ActionCache>>,
     worker_pauses: crate::worker_pauses::WorkerPauseStore,
+    lifted_stale_orders: Vec<u64>,
     shutdown_rx: watch::Receiver<bool>,
     #[cfg(feature = "dashboard")]
     broadcast_tx: Option<DashboardTx>,
@@ -977,6 +978,13 @@ impl<
             }
         };
         let session_id = registration.session_id;
+        Self::apply_persisted_remote_pause_to_registry(
+            &registry,
+            &auth_ctx.worker_pauses,
+            worker_id,
+            negotiated_features,
+        )
+        .await;
 
         // A `Register` whose handshake authenticated before its member was revoked (or its
         // enrollment rolled back) can reach the claim after that commit (design 0051 D5, known
@@ -1123,21 +1131,7 @@ impl<
             }
         }
 
-        if is_multiplexed {
-            info!(
-                worker_id = %worker_id,
-                session_id = session_id,
-                remote = %remote_addr,
-                "Worker successfully registered with master (QUIC 2-lane multiplexed)"
-            );
-        } else {
-            info!(
-                worker_id = %worker_id,
-                session_id = session_id,
-                remote = %remote_addr,
-                "Worker successfully registered with master"
-            );
-        }
+        Self::log_worker_registered(worker_id, session_id, remote_addr, is_multiplexed);
 
         // 5. Split transport(s) and spawn outbound writer task(s)
         let lanes = match pre_auth {
@@ -1465,12 +1459,51 @@ impl<
             blob_store,
             action_cache,
             worker_pauses: auth_ctx.worker_pauses.clone(),
+            lifted_stale_orders: Vec::new(),
             shutdown_rx,
             #[cfg(feature = "dashboard")]
             broadcast_tx,
             #[cfg(feature = "p2p")]
             p2p_guard,
         }))
+    }
+
+    fn log_worker_registered(
+        worker_id: Uuid,
+        session_id: u64,
+        remote_addr: std::net::SocketAddr,
+        is_multiplexed: bool,
+    ) {
+        if is_multiplexed {
+            info!(
+                worker_id = %worker_id,
+                session_id = session_id,
+                remote = %remote_addr,
+                "Worker successfully registered with master (QUIC 2-lane multiplexed)"
+            );
+        } else {
+            info!(
+                worker_id = %worker_id,
+                session_id = session_id,
+                remote = %remote_addr,
+                "Worker successfully registered with master"
+            );
+        }
+    }
+
+    async fn apply_persisted_remote_pause_to_registry(
+        registry: &WorkerRegistry,
+        worker_pauses: &crate::worker_pauses::WorkerPauseStore,
+        worker_id: Uuid,
+        negotiated_features: ProtocolCapabilities,
+    ) {
+        if negotiated_features.contains(ProtocolCapabilities::REMOTE_PAUSE) {
+            if let Some(order) = worker_pauses.active_order_for_worker(worker_id) {
+                registry
+                    .set_remote_paused(&worker_id, true, order.until_epoch_ms)
+                    .await;
+            }
+        }
     }
 
     fn schedule_post_register_nudge(sched_notify: Arc<tokio::sync::Notify>) {
@@ -1518,7 +1551,7 @@ impl<
         }
     }
 
-    async fn handle_pause_state(&self, claimed: Uuid, order_id: u64, paused: bool) -> bool {
+    async fn handle_pause_state(&mut self, claimed: Uuid, order_id: u64, paused: bool) -> bool {
         if claimed != self.worker_id {
             warn!(
                 expected = %self.worker_id,
@@ -1540,19 +1573,78 @@ impl<
                     "Failed to persist cleared remote pause order"
                 );
             }
-            self.registry
-                .clear_remote_pause_and_holdback(&self.worker_id)
-                .await;
-            self.scheduler_notify.notify_one();
-        } else if let Some(order) = self.worker_pauses.active_order_for_worker(self.worker_id) {
-            if order.order_id == order_id {
+            // Only clear the registry's remote-pause flag when no newer open order remains.
+            if self
+                .worker_pauses
+                .active_order_for_worker(self.worker_id)
+                .is_none()
+            {
+                self.registry
+                    .clear_remote_pause_and_holdback(&self.worker_id)
+                    .await;
+                self.scheduler_notify.notify_one();
+            }
+            self.worker_pauses
+                .resolve_confirm_waiter(self.worker_id, order_id, false);
+            return true;
+        }
+        match self.worker_pauses.active_order_for_worker(self.worker_id) {
+            Some(order) if order.order_id == order_id => {
                 self.registry
                     .set_remote_paused(&self.worker_id, true, order.until_epoch_ms)
                     .await;
+                self.worker_pauses
+                    .resolve_confirm_waiter(self.worker_id, order_id, true);
+            }
+            Some(order) => {
+                // Worker reported a different (older) order while a newer order is open;
+                // replay the current open order so the worker converges.
+                self.registry
+                    .set_remote_paused(&self.worker_id, true, order.until_epoch_ms)
+                    .await;
+                let _ = self
+                    .outbound_tx
+                    .send(MasterMessage::SetPause {
+                        order_id: order.order_id,
+                        pause: true,
+                        until_epoch_ms: order.until_epoch_ms,
+                        reason: order.reason,
+                    })
+                    .await;
+                self.worker_pauses
+                    .resolve_confirm_waiter(self.worker_id, order_id, true);
+            }
+            None => {
+                // No open remote pause order exists for this worker. Clear only `remote_paused`
+                // (never wiping `paused_until`, which may represent a local pause or local limit
+                // hold). If a confirm waiter was waiting on this `order_id`, the worker is
+                // answering our live resume (`SetPause { pause: false }`) to tell us it remains
+                // locally paused/held; do not resend `SetPause`. Otherwise, send `SetPause {
+                // pause: false }` once for this `order_id` to lift a stale in-memory remote pause
+                // carried across a disconnect or lost resume frame.
+                self.registry
+                    .set_remote_paused(&self.worker_id, false, None)
+                    .await;
+                let answered_live_request =
+                    self.worker_pauses
+                        .resolve_confirm_waiter(self.worker_id, order_id, true);
+                if !answered_live_request && !self.lifted_stale_orders.contains(&order_id) {
+                    if self.lifted_stale_orders.len() >= 64 {
+                        self.lifted_stale_orders.remove(0);
+                    }
+                    self.lifted_stale_orders.push(order_id);
+                    let _ = self
+                        .outbound_tx
+                        .send(MasterMessage::SetPause {
+                            order_id,
+                            pause: false,
+                            until_epoch_ms: None,
+                            reason: None,
+                        })
+                        .await;
+                }
             }
         }
-        self.worker_pauses
-            .resolve_confirm_waiter(self.worker_id, order_id, paused);
         true
     }
 

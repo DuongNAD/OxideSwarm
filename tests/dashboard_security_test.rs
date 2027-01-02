@@ -1243,7 +1243,13 @@ async fn test_member_xss_payload_roundtrip_and_dashboard_html_safety() {
     let xss_name = "<img src=x onerror=alert(1)>";
     let inv = master
         .members()
-        .create_invite(vec![MemberRole::Worker], 1, 3600, false)
+        .create_invite(
+            vec![MemberRole::Worker],
+            1,
+            3600,
+            false,
+            rusty_grid_master::server::AdminCaller::LocalHost,
+        )
         .unwrap();
     let h = [0x33u8; 32];
     let proof = compute_enroll_proof(&inv.invite_secret.0, &h);

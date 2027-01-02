@@ -40,6 +40,21 @@ pub const MASTER_KEY_ENV: &str = "RUSTY_GRID_MASTER_KEY";
 tokio::task_local! {
     static CLIENT_RELAY_URL: Option<String>;
     static CLIENT_V3_AUTH: Option<(NodeKeypair, PublicKey)>;
+    static CLIENT_PREFER_LOCAL_V3: bool;
+}
+
+/// Scopes whether loopback client connections should authenticate with this machine's own
+/// `node.key` (from `active_client_local_v3_fallback`) before falling back to a default
+/// `cluster.secret` (design 0130 D2, used by `members`, `invite`, and `usb create`).
+pub async fn with_client_prefer_local_v3<F>(prefer: bool, fut: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    CLIENT_PREFER_LOCAL_V3.scope(prefer, fut).await
+}
+
+fn client_prefers_local_v3() -> bool {
+    CLIENT_PREFER_LOCAL_V3.try_with(|v| *v).unwrap_or(false)
 }
 
 /// Records the global `--master-key <HEX>` CLI flag value for the current CLI invocation.
@@ -448,6 +463,72 @@ pub async fn open_raw_master_stream(
     }
 }
 
+async fn authenticate_prefer_local_v3(
+    mut transport: MessageTransport<GridStream>,
+    addr: &str,
+    codec: rusty_grid_core::WireCodec,
+    node_key: &NodeKeypair,
+    master_pub: &PublicKey,
+    fallback_secret: Option<&ClusterSecret>,
+) -> GridResult<MessageTransport<GridStream>> {
+    let hs_res = tokio::time::timeout(
+        AUTH_TIMEOUT,
+        v3_client_handshake(
+            &mut transport,
+            node_key,
+            master_pub,
+            HandshakePurpose::Member,
+        ),
+    )
+    .await
+    .map_err(|_| GridError::Timeout {
+        operation: "cluster_authentication".into(),
+        duration_secs: AUTH_TIMEOUT.as_secs(),
+    })?;
+    match hs_res {
+        Ok(session_key) => {
+            transport.enable_encryption(&session_key, EndpointRole::Client);
+            Ok(transport)
+        }
+        Err(v3_err) => {
+            let reconnect = || async {
+                let s = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
+                    .await
+                    .map_err(|_| {
+                        GridError::ConnectionFailed(format!(
+                            "Failed to connect to Master at {addr}: timed out after {}s",
+                            CONNECT_TIMEOUT.as_secs()
+                        ))
+                    })?
+                    .map_err(|e| {
+                        GridError::ConnectionFailed(format!(
+                            "Failed to connect to Master at {addr}: {e}"
+                        ))
+                    })?;
+                let _ = configure_tcp_stream(&s);
+                Ok::<_, GridError>(MessageTransport::with_codec(GridStream::Tcp(s), codec))
+            };
+            if let Some(secret) = fallback_secret {
+                if let Ok(mut transport2) = reconnect().await {
+                    if let Ok(Ok(v2_key)) = tokio::time::timeout(
+                        AUTH_TIMEOUT,
+                        client_handshake(&mut transport2, secret),
+                    )
+                    .await
+                    {
+                        transport2.enable_encryption(&v2_key, EndpointRole::Client);
+                        return Ok(transport2);
+                    }
+                }
+            } else if matches!(&v3_err, GridError::AuthFailed(detail) if detail.contains("no cluster secret configured"))
+            {
+                return reconnect().await;
+            }
+            Err(v3_err)
+        }
+    }
+}
+
 /// Like [`connect_master`], but with an explicit optional `relay_url` (`https://...`) for P2P
 /// client connections. Validates `relay_url` and checks for conflicts with P2P minimal mode before
 /// any network activity.
@@ -496,6 +577,14 @@ pub async fn connect_master_with_relay(
             Err(other) => return Err(other),
         };
         transport.enable_encryption(&session_key, EndpointRole::Client);
+    } else if let Some((node_key, master_pub)) =
+        (client_prefers_local_v3() && !via_p2p && !master_requires_secret(&addr, false))
+            .then(active_client_local_v3_fallback)
+            .flatten()
+    {
+        transport =
+            authenticate_prefer_local_v3(transport, &addr, codec, &node_key, &master_pub, secret)
+                .await?;
     } else if let Some(secret) = secret {
         let hs_res = tokio::time::timeout(AUTH_TIMEOUT, client_handshake(&mut transport, secret))
             .await

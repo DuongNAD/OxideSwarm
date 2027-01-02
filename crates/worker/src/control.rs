@@ -1185,15 +1185,15 @@ impl ControlHandle {
                 self.build_snapshot(&inner),
             )
         };
-        if let Some(order_id) = cleared_order_id {
-            let _ = self
-                .event_tx
-                .send(ControlEvent::RemotePauseCleared { order_id });
-        }
-        if !still_held
-            && (was_any_paused || self.session_pause_rejection_gen.load(Ordering::Acquire) != 0)
-        {
-            let _ = self.event_tx.send(ControlEvent::ResumeReconnect);
+        if !still_held {
+            if let Some(order_id) = cleared_order_id {
+                let _ = self
+                    .event_tx
+                    .send(ControlEvent::RemotePauseCleared { order_id });
+            }
+            if was_any_paused || self.session_pause_rejection_gen.load(Ordering::Acquire) != 0 {
+                let _ = self.event_tx.send(ControlEvent::ResumeReconnect);
+            }
         }
         snapshot
     }
@@ -1259,24 +1259,43 @@ impl ControlHandle {
             }
             result
         } else {
-            let (was_remote_paused, still_paused_locally, still_held) = {
+            let (ignored_stale, was_remote_paused, still_paused_locally, still_held) = {
                 let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(cur) = inner.remote_order_id {
+                    if order_id < cur {
+                        return inner.remote_paused || inner.paused;
+                    }
+                }
                 let was_remote = inner.remote_paused;
                 inner.remote_paused = false;
                 inner.remote_order_id = None;
                 inner.remote_pause_reason = None;
                 inner.remote_paused_until = None;
                 inner.remote_paused_until_epoch_ms = None;
-                (was_remote, inner.paused, inner.held)
+                (false, was_remote, inner.paused, inner.held)
             };
-            if !still_paused_locally
+            if !ignored_stale
+                && !still_paused_locally
                 && !still_held
                 && (was_remote_paused
                     || self.session_pause_rejection_gen.load(Ordering::Acquire) != 0)
             {
                 let _ = self.event_tx.send(ControlEvent::ResumeReconnect);
             }
-            still_paused_locally
+            still_paused_locally || still_held
+        }
+    }
+
+    /// Returns the active remote pause `order_id` currently held in memory (after checking
+    /// expiry), so a reconnecting worker can reconcile with the Master if the pause was lifted
+    /// while offline.
+    pub fn active_remote_pause_order_id(&self) -> Option<u64> {
+        let _ = self.check_pause_expiry();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.remote_paused {
+            inner.remote_order_id
+        } else {
+            None
         }
     }
 
@@ -1404,10 +1423,12 @@ impl ControlHandle {
                 self.build_snapshot(&inner),
             )
         };
-        if let Some(order_id) = expired_remote_order {
-            let _ = self
-                .event_tx
-                .send(ControlEvent::RemotePauseCleared { order_id });
+        if should_reconnect {
+            if let Some(order_id) = expired_remote_order {
+                let _ = self
+                    .event_tx
+                    .send(ControlEvent::RemotePauseCleared { order_id });
+            }
         }
         if changed && should_reconnect {
             let _ = self.event_tx.send(ControlEvent::ResumeReconnect);

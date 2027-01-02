@@ -6,7 +6,10 @@
 //! on `until_epoch_ms`. Also tracks in-flight worker confirmation waiters (`PauseState`).
 
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
+use std::fs;
+#[cfg(not(windows))]
+use std::fs::OpenOptions;
+#[cfg(not(windows))]
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -225,13 +228,17 @@ impl WorkerPauseStore {
         };
         if pruned_any {
             let guard = store.inner.lock().unwrap_or_else(|e| e.into_inner());
-            persist_inner(&guard)?;
+            persist_snapshot(
+                guard.save_path.as_deref(),
+                guard.next_order_id,
+                &guard.orders,
+            )?;
         }
         Ok(store)
     }
 
-    /// Allocates a new monotonic `order_id`, stores the open pause order for `worker_id`, and
-    /// persists `worker_pauses.json` atomically.
+    /// Allocates a new monotonic `order_id`, writes `worker_pauses.json` atomically, and only
+    /// updates in-memory state once persistence succeeds.
     pub fn record_pause(
         &self,
         worker_id: Uuid,
@@ -241,7 +248,7 @@ impl WorkerPauseStore {
         let now_ms = now_epoch_ms();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let order_id = guard.next_order_id.max(1);
-        guard.next_order_id = order_id.saturating_add(1);
+        let next_order_id = order_id.saturating_add(1);
         let order = RemotePauseOrder {
             worker_id,
             order_id,
@@ -249,25 +256,33 @@ impl WorkerPauseStore {
             reason: sanitize_pause_reason(reason),
             created_at_epoch_ms: now_ms,
         };
-        guard.orders.insert(worker_id, order.clone());
-        persist_inner(&guard)?;
+        let mut staged_orders = guard.orders.clone();
+        staged_orders.insert(worker_id, order.clone());
+        persist_snapshot(guard.save_path.as_deref(), next_order_id, &staged_orders)?;
+        guard.next_order_id = next_order_id;
+        guard.orders = staged_orders;
         Ok(order)
     }
 
-    /// Allocates a monotonic `order_id` for a remote resume directive, removes any open pause
-    /// order for `worker_id`, and persists `worker_pauses.json`. Returns `(order_id, had_open)`.
+    /// Allocates a monotonic `order_id` for a remote resume directive, writes `worker_pauses.json`
+    /// without any open pause order for `worker_id`, and only updates in-memory state once
+    /// persistence succeeds. Returns `(order_id, had_open)`.
     pub fn record_resume(&self, worker_id: Uuid) -> GridResult<(u64, bool)> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let order_id = guard.next_order_id.max(1);
-        guard.next_order_id = order_id.saturating_add(1);
-        let had_open = guard.orders.remove(&worker_id).is_some();
-        persist_inner(&guard)?;
+        let next_order_id = order_id.saturating_add(1);
+        let mut staged_orders = guard.orders.clone();
+        let had_open = staged_orders.remove(&worker_id).is_some();
+        persist_snapshot(guard.save_path.as_deref(), next_order_id, &staged_orders)?;
+        guard.next_order_id = next_order_id;
+        guard.orders = staged_orders;
         Ok((order_id, had_open))
     }
 
     /// Clears the persisted pause order for `worker_id` if its `order_id` matches (called when a
     /// worker reports `WorkerMessage::PauseState { order_id, paused: false }`, e.g. after local
-    /// `worker resume` or expiry). Returns `true` if a persisted order was removed.
+    /// `worker resume` or expiry), writing disk before mutating memory. Returns `true` if a
+    /// persisted order was removed.
     pub fn clear_if_order_matches(&self, worker_id: Uuid, order_id: u64) -> GridResult<bool> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let matches = guard
@@ -277,8 +292,14 @@ impl WorkerPauseStore {
         if !matches {
             return Ok(false);
         }
-        guard.orders.remove(&worker_id);
-        persist_inner(&guard)?;
+        let mut staged_orders = guard.orders.clone();
+        staged_orders.remove(&worker_id);
+        persist_snapshot(
+            guard.save_path.as_deref(),
+            guard.next_order_id,
+            &staged_orders,
+        )?;
+        guard.orders = staged_orders;
         Ok(true)
     }
 
@@ -293,7 +314,11 @@ impl WorkerPauseStore {
             .is_some_and(|o| o.is_expired_at(now_ms));
         if expired {
             guard.orders.remove(&worker_id);
-            if let Err(e) = persist_inner(&guard) {
+            if let Err(e) = persist_snapshot(
+                guard.save_path.as_deref(),
+                guard.next_order_id,
+                &guard.orders,
+            ) {
                 tracing::warn!(error = %e, worker_id = %worker_id, "Failed to persist pruned remote pause order");
             }
             return None;
@@ -321,7 +346,11 @@ impl WorkerPauseStore {
         for wid in &expired_ids {
             guard.orders.remove(wid);
         }
-        if let Err(e) = persist_inner(&guard) {
+        if let Err(e) = persist_snapshot(
+            guard.save_path.as_deref(),
+            guard.next_order_id,
+            &guard.orders,
+        ) {
             tracing::warn!(error = %e, "Failed to persist expired remote pause pruning");
         }
         expired_ids
@@ -364,12 +393,15 @@ impl WorkerPauseStore {
     }
 }
 
-fn persist_inner(inner: &PauseStoreInner) -> GridResult<()> {
-    let Some(ref path) = inner.save_path else {
+fn persist_snapshot(
+    save_path: Option<&Path>,
+    next_order_id: u64,
+    orders_map: &HashMap<Uuid, RemotePauseOrder>,
+) -> GridResult<()> {
+    let Some(path) = save_path else {
         return Ok(());
     };
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent).map_err(GridError::Io)?;
     if let Ok(existing_meta) = fs::symlink_metadata(path) {
         if is_link_or_reparse(&existing_meta) {
             return Err(GridError::Config(format!(
@@ -379,59 +411,62 @@ fn persist_inner(inner: &PauseStoreInner) -> GridResult<()> {
         }
     }
 
-    let mut orders: Vec<RemotePauseOrder> = inner.orders.values().cloned().collect();
+    let mut orders: Vec<RemotePauseOrder> = orders_map.values().cloned().collect();
     orders.sort_by_key(|o| o.order_id);
     let payload = WorkerPausesFile {
         version: WORKER_PAUSES_VERSION,
-        next_order_id: inner.next_order_id,
+        next_order_id,
         orders,
     };
-    let json = serde_json::to_vec_pretty(&payload)
+    let mut json = serde_json::to_vec_pretty(&payload)
         .map_err(|e| GridError::Config(format!("failed to serialize worker pauses: {e}")))?;
-
-    let tmp_name = format!(
-        ".{WORKER_PAUSES_FILE}.tmp.{}.{}",
-        std::process::id(),
-        Uuid::new_v4().simple()
-    );
-    let tmp_path = parent.join(tmp_name);
-
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let write_res = (|| -> std::io::Result<()> {
-        let mut f = opts.open(&tmp_path)?;
-        f.write_all(&json)?;
-        f.write_all(b"\n")?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(GridError::Io(e));
-    }
+    json.push(b'\n');
 
     #[cfg(windows)]
     {
-        if let Err(e) = rusty_grid_core::noise_auth::tighten_private_file_permissions(&tmp_path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(e);
-        }
+        rusty_grid_core::private_file::create_private_dir_all(parent).map_err(GridError::Io)?;
+        rusty_grid_core::private_file::write_private_replace(path, &json).map_err(GridError::Io)?;
+        Ok(())
     }
 
-    if let Err(e) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(GridError::Io(e));
+    #[cfg(not(windows))]
+    {
+        fs::create_dir_all(parent).map_err(GridError::Io)?;
+        let tmp_name = format!(
+            ".{WORKER_PAUSES_FILE}.tmp.{}.{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        );
+        let tmp_path = parent.join(tmp_name);
+
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let write_res = (|| -> std::io::Result<()> {
+            let mut f = opts.open(&tmp_path)?;
+            f.write_all(&json)?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(GridError::Io(e));
+        }
+
+        if let Err(e) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(GridError::Io(e));
+        }
+        #[cfg(unix)]
+        if let Ok(dir_file) = fs::File::open(parent) {
+            let _ = dir_file.sync_all();
+        }
+        Ok(())
     }
-    #[cfg(unix)]
-    if let Ok(dir_file) = fs::File::open(parent) {
-        let _ = dir_file.sync_all();
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -465,6 +500,17 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o600);
         }
+        #[cfg(windows)]
+        {
+            use rusty_grid_core::private_file::{current_user_sid, open_grants, read_dacl};
+            let path = dir.path().join(WORKER_PAUSES_FILE);
+            let sid = current_user_sid().unwrap();
+            let (aces, _) = read_dacl(&path).unwrap();
+            assert!(
+                open_grants(&aces, &sid).is_empty(),
+                "worker_pauses.json must not grant access to other users on Windows"
+            );
+        }
 
         // Reload prunes expired wid_b while retaining wid_a and monotonic next_order_id.
         let reloaded = WorkerPauseStore::load_from_dir(Some(dir.path())).unwrap();
@@ -486,5 +532,43 @@ mod tests {
         assert!(!reloaded2.has_active_order(wid_a));
         let next = reloaded2.record_pause(wid_a, None, None).unwrap();
         assert!(next.order_id >= 3);
+    }
+
+    #[test]
+    fn worker_pause_store_write_failure_leaves_memory_and_order_id_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = WorkerPauseStore::load_from_dir(Some(dir.path())).unwrap();
+        let wid_a = Uuid::new_v4();
+        let wid_b = Uuid::new_v4();
+
+        let order_a = store.record_pause(wid_a, None, Some("ok".into())).unwrap();
+        assert_eq!(order_a.order_id, 1);
+
+        // Replace `worker_pauses.json` with a directory so atomic `rename` fails on every OS.
+        let target = dir.path().join(WORKER_PAUSES_FILE);
+        fs::remove_file(&target).unwrap();
+        fs::create_dir(&target).unwrap();
+
+        // Failing `record_pause` must NOT store `wid_b` or burn `order_id`.
+        assert!(store.record_pause(wid_b, None, None).is_err());
+        assert!(!store.has_active_order(wid_b));
+        assert_eq!(store.active_order_for_worker(wid_a), Some(order_a.clone()));
+
+        // Failing `record_resume` must NOT remove `wid_a` or burn `order_id`.
+        assert!(store.record_resume(wid_a).is_err());
+        assert_eq!(store.active_order_for_worker(wid_a), Some(order_a.clone()));
+
+        // Failing `clear_if_order_matches` must NOT remove `wid_a`.
+        assert!(store
+            .clear_if_order_matches(wid_a, order_a.order_id)
+            .is_err());
+        assert_eq!(store.active_order_for_worker(wid_a), Some(order_a.clone()));
+
+        // Once the path is writable again, the next allocated `order_id` is still `2`.
+        fs::remove_dir(&target).unwrap();
+        let order_b = store.record_pause(wid_b, None, None).unwrap();
+        assert_eq!(order_b.order_id, 2);
+        assert!(store.has_active_order(wid_a));
+        assert!(store.has_active_order(wid_b));
     }
 }

@@ -16,6 +16,7 @@ pub mod metrics;
 #[cfg(feature = "otel")]
 pub mod otel;
 pub mod output_broker;
+pub mod owner_request;
 pub mod queue;
 pub mod reaper;
 pub mod registry;
