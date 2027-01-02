@@ -1826,19 +1826,9 @@ pub(crate) fn resolve_no_battery() -> bool {
 
 /// Parses a `RUSTY_GRID_P2P_MINIMAL` environment value (`1`, `true`, `yes`, or `on`,
 /// case-insensitive). Config files and alias names cannot disable DERP relay / address lookup.
-pub(crate) fn resolve_p2p_minimal_from(raw: Option<&str>) -> bool {
-    matches!(
-        raw.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
-        Some("1" | "true" | "yes" | "on")
-    )
-}
-
-/// Reads `RUSTY_GRID_P2P_MINIMAL` (`1`, `true`, `yes`, or `on`, case-insensitive) from the process
-/// environment (and nowhere else: config files and alias names cannot disable DERP relay / address
-/// lookup).
-pub(crate) fn resolve_p2p_minimal() -> bool {
-    resolve_p2p_minimal_from(std::env::var("RUSTY_GRID_P2P_MINIMAL").ok().as_deref())
-}
+pub(crate) use oxidecontrol::connect::resolve_p2p_minimal;
+#[cfg(test)]
+pub(crate) use oxidecontrol::connect::resolve_p2p_minimal_from;
 
 /// Resolves when the worker is asked to stop: Ctrl-C, and the signals a service manager, `kill`
 /// or the platform's stop mechanism send (SIGTERM; on Windows the console-close, break and

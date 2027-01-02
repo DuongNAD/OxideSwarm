@@ -1,28 +1,25 @@
 //! CLI-side master handover support: signpost startup in `oxideswarm master` (D5), authenticated
 //! client follow tracking & rate limiting (D6), and config/flag/env persistence helpers.
 
-use std::collections::{HashMap, VecDeque};
-use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 use tracing::{info, warn};
 
 use rusty_grid_core::cluster_auth::ClusterSecret;
-use rusty_grid_core::handover::{
-    ensure_blocking_snapshot_header, HandoverRole, HandoverState, MAX_MOVES_PER_MINUTE,
-};
-use rusty_grid_core::noise_auth::PublicKey;
+use rusty_grid_core::handover::{ensure_blocking_snapshot_header, HandoverRole, HandoverState};
 use rusty_grid_master::server::{AuthMode, ServerConfig};
 use rusty_grid_master::{SignpostConfig, SignpostServer};
 use rusty_grid_worker::{MasterHandoverCallback, MasterHandoverEvent};
 
+pub use oxidecontrol::handover::{
+    reset_client_follow_state_for_testing, set_default_client_handover_callback,
+    with_client_handover_callback, ClientHandoverCallback, ClientHandoverEvent,
+};
+
 use crate::config::{ConfigFile, SecretSection, CLIENT_MASTER_ENV_VARS};
 use crate::connect::normalize_master_addr;
-
-const MOVE_RATE_WINDOW: Duration = Duration::from_secs(60);
 
 /// Provenance of the master TCP address used by a CLI command or worker (design 0127 D6).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,33 +34,10 @@ pub enum MasterAddrSource {
     Default,
 }
 
-/// Event reported once after a CLI client follows an authenticated master handover and completes
-/// its `Hello` probe on the new master (design 0127 D6).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClientHandoverEvent {
-    pub old_master_addr: String,
-    pub new_master_addr: String,
-    pub epoch: u64,
-    pub all_addrs: Vec<String>,
-}
-
-/// Optional callback invoked when a CLI client follows a master handover.
-#[derive(Clone)]
-pub struct ClientHandoverCallback(pub Arc<dyn Fn(&ClientHandoverEvent) + Send + Sync>);
-
-impl fmt::Debug for ClientHandoverCallback {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("ClientHandoverCallback(..)")
-    }
-}
-
 static DEFAULT_CLIENT_MASTER_SOURCE: Mutex<Option<MasterAddrSource>> = Mutex::new(None);
-static DEFAULT_CLIENT_HANDOVER_CALLBACK: Mutex<Option<ClientHandoverCallback>> = Mutex::new(None);
-static CLIENT_FOLLOW_GUARD: Mutex<Option<ClientFollowGuard>> = Mutex::new(None);
 
 tokio::task_local! {
     static CLIENT_MASTER_SOURCE: MasterAddrSource;
-    static CLIENT_HANDOVER_CALLBACK: Option<ClientHandoverCallback>;
 }
 
 /// Sets the process-wide default master-address source for client commands.
@@ -91,110 +65,6 @@ pub fn active_client_master_addr_source() -> MasterAddrSource {
         .ok()
         .and_then(|g| g.clone())
         .unwrap_or(MasterAddrSource::Default)
-}
-
-/// Sets a process-wide callback invoked after a client follows a master handover.
-pub fn set_default_client_handover_callback(cb: Option<ClientHandoverCallback>) {
-    if let Ok(mut guard) = DEFAULT_CLIENT_HANDOVER_CALLBACK.lock() {
-        *guard = cb;
-    }
-}
-
-/// Scopes a [`ClientHandoverCallback`] across an async client call.
-pub async fn with_client_handover_callback<F>(
-    cb: Option<ClientHandoverCallback>,
-    fut: F,
-) -> F::Output
-where
-    F: std::future::Future,
-{
-    CLIENT_HANDOVER_CALLBACK.scope(cb, fut).await
-}
-
-pub(crate) fn notify_client_handover(event: &ClientHandoverEvent) {
-    let cb = CLIENT_HANDOVER_CALLBACK
-        .try_with(Clone::clone)
-        .ok()
-        .flatten()
-        .or_else(|| {
-            DEFAULT_CLIENT_HANDOVER_CALLBACK
-                .lock()
-                .ok()
-                .and_then(|g| g.clone())
-        });
-    if let Some(callback) = cb {
-        (callback.0)(event);
-    }
-}
-
-/// Computes a non-secret cluster identity key for client-side epoch & rate-limit tracking.
-pub(crate) fn auth_identity_key(
-    v3_master_pub: Option<&PublicKey>,
-    secret: Option<&ClusterSecret>,
-) -> Option<String> {
-    if let Some(pk) = v3_master_pub {
-        return Some(format!("v3:{}", pk.to_hex()));
-    }
-    secret.map(|s| format!("v2:{}", s.derive_hex("oxs-client-handover-key-id-v1")))
-}
-
-#[derive(Default)]
-struct ClientFollowGuard {
-    highest_epoch: HashMap<String, u64>,
-    recent_moves: HashMap<String, VecDeque<Instant>>,
-}
-
-impl ClientFollowGuard {
-    fn check_and_reserve_move(&mut self, key_id: &str, epoch: u64, now: Instant) -> bool {
-        let highest = self.highest_epoch.get(key_id).copied().unwrap_or(0);
-        if epoch <= highest {
-            return false;
-        }
-        let history = self.recent_moves.entry(key_id.to_string()).or_default();
-        while history
-            .front()
-            .is_some_and(|t| now.saturating_duration_since(*t) >= MOVE_RATE_WINDOW)
-        {
-            history.pop_front();
-        }
-        if history.len() >= MAX_MOVES_PER_MINUTE {
-            return false;
-        }
-        history.push_back(now);
-        true
-    }
-
-    fn record_epoch(&mut self, key_id: &str, epoch: u64) {
-        let entry = self.highest_epoch.entry(key_id.to_string()).or_insert(0);
-        if epoch > *entry {
-            *entry = epoch;
-        }
-    }
-}
-
-/// Checks epoch monotonicity and the 3-moves/min rate limit before following a client redirect.
-pub(crate) fn client_check_and_reserve_move(key_id: &str, epoch: u64) -> bool {
-    let mut lock = CLIENT_FOLLOW_GUARD
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let guard = lock.get_or_insert_with(ClientFollowGuard::default);
-    guard.check_and_reserve_move(key_id, epoch, Instant::now())
-}
-
-/// Commits the followed epoch after the new master proves the cluster identity and answers `Hello`.
-pub(crate) fn client_record_epoch(key_id: &str, epoch: u64) {
-    let mut lock = CLIENT_FOLLOW_GUARD
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let guard = lock.get_or_insert_with(ClientFollowGuard::default);
-    guard.record_epoch(key_id, epoch);
-}
-
-/// Resets process-wide client follow state (used by integration tests).
-pub fn reset_client_follow_state_for_testing() {
-    if let Ok(mut lock) = CLIENT_FOLLOW_GUARD.lock() {
-        *lock = None;
-    }
 }
 
 /// Determines the provenance of `oxideswarm worker`'s master address.
@@ -519,25 +389,5 @@ mod tests {
             !update_config_file_master_addr(&cfg_path, "192.0.2.1:8088", "192.0.2.10:8088")
                 .expect("idempotent")
         );
-    }
-
-    #[test]
-    fn client_follow_guard_enforces_epoch_and_three_moves_per_minute() {
-        let mut guard = ClientFollowGuard::default();
-        let now = Instant::now();
-        assert!(guard.check_and_reserve_move("v3:abc", 1, now));
-        guard.record_epoch("v3:abc", 1);
-        // Same or lower epoch refused.
-        assert!(!guard.check_and_reserve_move("v3:abc", 1, now));
-        assert!(!guard.check_and_reserve_move("v3:abc", 0, now));
-        // 2nd and 3rd moves within 60s allowed.
-        assert!(guard.check_and_reserve_move("v3:abc", 2, now));
-        guard.record_epoch("v3:abc", 2);
-        assert!(guard.check_and_reserve_move("v3:abc", 3, now));
-        guard.record_epoch("v3:abc", 3);
-        // 4th move within 60s refused.
-        assert!(!guard.check_and_reserve_move("v3:abc", 4, now));
-        // Separate cluster key has its own budget.
-        assert!(guard.check_and_reserve_move("v3:def", 1, now));
     }
 }
