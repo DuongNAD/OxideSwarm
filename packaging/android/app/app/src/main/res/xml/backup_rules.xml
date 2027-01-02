@@ -2,11 +2,14 @@
 <full-backup-content
     xmlns:tools="http://schemas.android.com/tools"
     tools:ignore="FullBackupContent">
-    <!-- The cluster secret and P2P ticket (WorkerSettings.SECRET_PREFS_NAME) must never reach
-         Auto Backup. On Android 7+ the app stores preferences in device-protected storage, so
-         excluding domain="device_sharedpref" is required by Android Auto Backup. AGP 8.2 Lint's
-         FullBackupContent check does not recognize device_sharedpref, so silence only that check
-         here instead of removing or renaming the exclusion. -->
+    <!-- The cluster secret, P2P ticket (WorkerSettings.SECRET_PREFS_NAME), and per-device
+         worker_id must never reach Auto Backup (migrating worker_id to a new phone causes two
+         devices to share one identity). On Android 7+ the app stores them in device-protected
+         storage, so excluding domain="device_sharedpref" and domain="device_file" is required by
+         Android Auto Backup. AGP 8.2 Lint's FullBackupContent check does not recognize the
+         device_* domains, so silence only that check here instead of removing those exclusions. -->
     <exclude domain="sharedpref" path="worker_secure_tokens.xml" />
     <exclude domain="device_sharedpref" path="worker_secure_tokens.xml" />
+    <exclude domain="file" path="worker_id" />
+    <exclude domain="device_file" path="worker_id" />
 </full-backup-content>

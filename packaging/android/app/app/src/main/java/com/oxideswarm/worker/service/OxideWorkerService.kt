@@ -23,18 +23,17 @@ import com.oxideswarm.worker.settings.SavedWorkerSettings
 import com.oxideswarm.worker.settings.WorkerSettings
 import com.oxideswarm.worker.util.SystemInfoHelper
 import java.io.File
-import java.util.concurrent.atomic.AtomicBoolean
 
 class OxideWorkerService : Service(), WorkerEngineListener {
 
     private val binder = LocalBinder()
+    private val lifecycle = WorkerServiceLifecycle()
     private lateinit var notificationManager: WorkerNotificationManager
     private var cpuWakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var multicastLock: WifiManager.MulticastLock? = null
 
     private var activeEngine: WorkerEngine? = null
-    private val isRunning = AtomicBoolean(false)
 
     // Current state caching
     private var currentSettings: SavedWorkerSettings? = null
@@ -49,9 +48,11 @@ class OxideWorkerService : Service(), WorkerEngineListener {
     private val statusHandler = Handler(Looper.getMainLooper())
     private val statusPollRunnable = object : Runnable {
         override fun run() {
-            if (!isRunning.get()) return
+            if (!lifecycle.engineActive) return
             pollBridgeStatus()
-            statusHandler.postDelayed(this, STATUS_POLL_INTERVAL_MS)
+            if (lifecycle.engineActive) {
+                statusHandler.postDelayed(this, STATUS_POLL_INTERVAL_MS)
+            }
         }
     }
 
@@ -91,6 +92,7 @@ class OxideWorkerService : Service(), WorkerEngineListener {
 
         // Start Foreground immediately with initial notification to guarantee oom_score_adj <= 200
         startInForeground("Worker Initializing...", "Holding CPU wake-lock and high-performance Wi-Fi")
+        lifecycle.onServiceCreated()
     }
 
     private fun getActiveNetworkType(): String {
@@ -179,8 +181,7 @@ class OxideWorkerService : Service(), WorkerEngineListener {
         when (action) {
             ACTION_STOP -> {
                 Log.i(TAG, "Received ACTION_STOP - terminating worker")
-                stopWorkerService()
-                stopSelf()
+                stopWorkerService(stopStartId = startId)
                 return START_NOT_STICKY
             }
             ACTION_START -> {
@@ -192,75 +193,128 @@ class OxideWorkerService : Service(), WorkerEngineListener {
                     defaultRamMb = SystemInfoHelper.getTotalRamMb(this)
                 )
                 val config = settings.toWorkerConfig()
+                val targetLabel = settings.redactedTarget()
+                currentSettings = settings
                 if (config == null) {
-                    val msg = "Not configured: set a master address or P2P ticket first"
-                    Log.w(TAG, "$msg; refusing to start worker")
-                    currentSettings = settings
                     currentConfig = null
-                    currentState = WorkerState.ERROR
-                    currentMessage = msg
-                    notifyStateChanged(currentState, currentMessage)
-                    releaseWakeLocks()
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
+                }
+
+                // Always re-enter foreground and re-acquire locks at the top of ACTION_START so a
+                // bound service restarted after notification Stop satisfies startForegroundService.
+                val startEffect = lifecycle.onActionStart(
+                    startId = startId,
+                    hasConfig = config != null,
+                    targetLabel = targetLabel,
+                )
+                applyLifecycleEffect(startEffect)
+                if (config == null) {
+                    Log.w(TAG, "${startEffect.reportedMessage}; refusing to start worker")
                     return START_NOT_STICKY
                 }
-                currentSettings = settings
-                startWorkerEngine(config, settings.redactedTarget())
+                if (startEffect.startEngine) {
+                    startWorkerEngine(config, targetLabel)
+                }
             }
         }
 
         // START_STICKY tells OS to resurrect the service if it ever terminates under RAM pressure;
         // on resurrection `intent` is null and WorkerSettings reloads the exact saved configuration.
-        return START_STICKY
+        return if (lifecycle.engineActive) START_STICKY else START_NOT_STICKY
+    }
+
+    private fun applyLifecycleEffect(effect: ServiceLifecycleEffect) {
+        if (effect.ensureForeground) {
+            val title = effect.notificationTitle ?: "Worker Initializing..."
+            val detail = effect.notificationDetail ?: "Holding CPU wake-lock and high-performance Wi-Fi"
+            startInForeground(title, detail)
+            lastNotificationText = "$title\n$detail"
+        }
+        if (effect.ensureWakeLocks) {
+            acquireWakeLocks()
+        }
+        if (effect.stopEngine) {
+            statusHandler.removeCallbacks(statusPollRunnable)
+            activeEngine?.stop()
+            activeEngine = null
+        }
+        if (effect.releaseWakeLocks) {
+            statusHandler.removeCallbacks(statusPollRunnable)
+            activeEngine = null
+            releaseWakeLocks()
+        }
+        if (effect.leaveForeground) {
+            lastNotificationText = ""
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        }
+        if (!effect.ensureForeground && effect.notificationTitle != null && effect.notificationDetail != null) {
+            val notifKey = "${effect.notificationTitle}\n${effect.notificationDetail}"
+            if (notifKey != lastNotificationText) {
+                lastNotificationText = notifKey
+                notificationManager.updateNotification(effect.notificationTitle, effect.notificationDetail)
+            }
+        }
+        if (effect.reportedState != null && effect.reportedMessage != null) {
+            currentState = effect.reportedState
+            currentMessage = effect.reportedMessage
+            notifyStateChanged(currentState, currentMessage)
+        }
+        effect.stopSelfStartId?.let { id ->
+            stopSelf(id)
+        }
     }
 
     private fun acquireWakeLocks() {
         try {
-            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-            cpuWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "OxideSwarm::CpuWakeLock").apply {
-                setReferenceCounted(false)
-                acquire(24 * 60 * 60 * 1000L) // Safety timeout 24h
+            if (cpuWakeLock?.isHeld != true) {
+                val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                cpuWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "OxideSwarm::CpuWakeLock").apply {
+                    setReferenceCounted(false)
+                    acquire(24 * 60 * 60 * 1000L) // Safety timeout 24h
+                }
+                Log.i(TAG, "Acquired PARTIAL_WAKE_LOCK (OxideSwarm::CpuWakeLock)")
             }
-            Log.i(TAG, "Acquired PARTIAL_WAKE_LOCK (OxideSwarm::CpuWakeLock)")
         } catch (e: Exception) {
             Log.e(TAG, "Failed to acquire CPU wake lock", e)
         }
 
         try {
-            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-            var lock: WifiManager.WifiLock? = null
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
-                try {
-                    lock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "OxideSwarm::WifiLock").apply {
+            if (wifiLock?.isHeld != true) {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                var lock: WifiManager.WifiLock? = null
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                    try {
+                        lock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "OxideSwarm::WifiLock").apply {
+                            setReferenceCounted(false)
+                            acquire()
+                        }
+                        Log.i(TAG, "Acquired WifiLock (WIFI_MODE_FULL_LOW_LATENCY)")
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Failed to acquire WIFI_MODE_FULL_LOW_LATENCY, falling back to WIFI_MODE_FULL_HIGH_PERF", e)
+                    }
+                }
+                if (lock == null) {
+                    @Suppress("DEPRECATION")
+                    lock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "OxideSwarm::WifiLock").apply {
                         setReferenceCounted(false)
                         acquire()
                     }
-                    Log.i(TAG, "Acquired WifiLock (WIFI_MODE_FULL_LOW_LATENCY)")
-                } catch (e: Exception) {
-                    Log.w(TAG, "Failed to acquire WIFI_MODE_FULL_LOW_LATENCY, falling back to WIFI_MODE_FULL_HIGH_PERF", e)
+                    Log.i(TAG, "Acquired WifiLock (WIFI_MODE_FULL_HIGH_PERF)")
                 }
+                wifiLock = lock
             }
-            if (lock == null) {
-                @Suppress("DEPRECATION")
-                lock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "OxideSwarm::WifiLock").apply {
-                    setReferenceCounted(false)
-                    acquire()
-                }
-                Log.i(TAG, "Acquired WifiLock (WIFI_MODE_FULL_HIGH_PERF)")
-            }
-            wifiLock = lock
         } catch (e: Exception) {
             Log.e(TAG, "Failed to acquire Wi-Fi lock", e)
         }
 
         try {
-            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-            multicastLock = wm.createMulticastLock("OxideSwarm::ServiceMulticastLock").apply {
-                setReferenceCounted(false)
-                acquire()
+            if (multicastLock?.isHeld != true) {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                multicastLock = wm.createMulticastLock("OxideSwarm::ServiceMulticastLock").apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+                Log.i(TAG, "Acquired MulticastLock for background UDP discovery")
             }
-            Log.i(TAG, "Acquired MulticastLock for background UDP discovery")
         } catch (e: Exception) {
             Log.w(TAG, "Failed to acquire MulticastLock", e)
         }
@@ -322,13 +376,7 @@ class OxideWorkerService : Service(), WorkerEngineListener {
     }
 
     private fun startWorkerEngine(config: WorkerConfig, targetLabel: String) {
-        if (isRunning.get()) {
-            Log.i(TAG, "Worker engine is already active")
-            return
-        }
-
         currentConfig = config
-        isRunning.set(true)
 
         val storageCtx = WorkerSettings.deviceProtectedContext(this)
         // Choose optimal engine: In-Process JNI if available (immune to PPK), or ManagedProcessRunner
@@ -350,47 +398,39 @@ class OxideWorkerService : Service(), WorkerEngineListener {
         val statusText = "Starting | $targetLabel"
         val details = "Node: ${config.workerName} | Cores: ${config.cores} | Engine: ${engine.getEngineName()}"
         notificationManager.updateNotification(statusText, details)
+        lastNotificationText = "$statusText\n$details"
 
         val started = engine.start(config, this)
+        val failureReason = if (!started && engine === OxideWorkerBridge) {
+            WorkerStatusMapper.parseStatusJson(OxideWorkerBridge.getWorkerStatus(), targetLabel).detail
+        } else {
+            currentMessage.takeIf { !started }
+        }
+        val resultEffect = lifecycle.onEngineStartResult(started = started, failureReason = failureReason)
+        applyLifecycleEffect(resultEffect)
         if (started && engine === OxideWorkerBridge) {
             statusHandler.removeCallbacks(statusPollRunnable)
             statusHandler.postDelayed(statusPollRunnable, STATUS_POLL_INTERVAL_MS)
-        } else if (!started) {
-            isRunning.set(false)
         }
     }
 
     private fun pollBridgeStatus() {
         if (activeEngine !== OxideWorkerBridge) return
         val targetLabel = currentSettings?.redactedTarget() ?: "master"
-        val view = WorkerStatusMapper.parseStatusJson(OxideWorkerBridge.getWorkerStatus(), targetLabel)
-        currentState = view.workerState
-        currentMessage = view.detail
+        val statusJson = OxideWorkerBridge.getWorkerStatus()
+        val nativeRunning = OxideWorkerBridge.isRunning()
+        val view = WorkerStatusMapper.parseStatusJson(statusJson, targetLabel)
         activeTasks = view.activeTasks
         totalExecutedTasks = view.totalTasks
 
-        val notifKey = "${view.notificationTitle}\n${view.notificationDetail}"
-        if (notifKey != lastNotificationText) {
-            lastNotificationText = notifKey
-            notificationManager.updateNotification(view.notificationTitle, view.notificationDetail)
-        }
-        notifyStateChanged(currentState, currentMessage)
+        val pollEffect = lifecycle.onBridgePoll(nativeRunning = nativeRunning, statusView = view)
+        applyLifecycleEffect(pollEffect)
     }
 
-    fun stopWorkerService() {
+    fun stopWorkerService(stopStartId: Int? = lifecycle.latestStartId) {
         statusHandler.removeCallbacks(statusPollRunnable)
-        if (!isRunning.get()) return
-        isRunning.set(false)
-
-        activeEngine?.stop()
-        activeEngine = null
-        lastNotificationText = ""
-
-        releaseWakeLocks()
-        currentState = WorkerState.STOPPED
-        currentMessage = "Worker stopped"
-        notifyStateChanged(currentState, currentMessage)
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        val stopEffect = lifecycle.onStopRequested(stopStartId = stopStartId)
+        applyLifecycleEffect(stopEffect)
     }
 
     // Engine Listener Callbacks
@@ -398,23 +438,25 @@ class OxideWorkerService : Service(), WorkerEngineListener {
         currentState = state
         currentMessage = message
 
-        val target = currentSettings?.redactedTarget() ?: "master"
-        val statusText = when (state) {
-            WorkerState.RUNNING -> "Connected | $target"
-            WorkerState.STARTING -> "Starting | $target"
-            WorkerState.STOPPED -> "Stopped"
-            WorkerState.ERROR -> "Error | $target"
-        }
+        if (lifecycle.inForeground) {
+            val target = currentSettings?.redactedTarget() ?: "master"
+            val statusText = when (state) {
+                WorkerState.RUNNING -> "Connected | $target"
+                WorkerState.STARTING -> "Starting | $target"
+                WorkerState.STOPPED -> "Stopped"
+                WorkerState.ERROR -> "Error | $target"
+            }
 
-        val details = if (state == WorkerState.ERROR) {
-            message
-        } else {
-            "Active Tasks: $activeTasks | Started: $totalExecutedTasks | PID: ${SystemInfoHelper.getCurrentPid()}"
-        }
-        val notifKey = "$statusText\n$details"
-        if (notifKey != lastNotificationText) {
-            lastNotificationText = notifKey
-            notificationManager.updateNotification(statusText, details)
+            val details = if (state == WorkerState.ERROR) {
+                message
+            } else {
+                "Active Tasks: $activeTasks | Started: $totalExecutedTasks | PID: ${SystemInfoHelper.getCurrentPid()}"
+            }
+            val notifKey = "$statusText\n$details"
+            if (notifKey != lastNotificationText) {
+                lastNotificationText = notifKey
+                notificationManager.updateNotification(statusText, details)
+            }
         }
 
         notifyStateChanged(state, message)
@@ -432,10 +474,16 @@ class OxideWorkerService : Service(), WorkerEngineListener {
         this.activeTasks = activeTasks
         this.totalExecutedTasks = totalExecuted
 
-        val master = currentConfig?.masterAddress ?: ""
-        val statusText = "Active | Tasks: $activeTasks | Master: $master"
-        val details = "Total Executed: $totalExecuted | Cores: ${currentConfig?.cores ?: 0}"
-        notificationManager.updateNotification(statusText, details)
+        if (lifecycle.inForeground) {
+            val master = currentSettings?.redactedTarget() ?: currentConfig?.masterAddress ?: ""
+            val statusText = "Active | Tasks: $activeTasks | Master: $master"
+            val details = "Total Executed: $totalExecuted | Cores: ${currentConfig?.cores ?: 0}"
+            val notifKey = "$statusText\n$details"
+            if (notifKey != lastNotificationText) {
+                lastNotificationText = notifKey
+                notificationManager.updateNotification(statusText, details)
+            }
+        }
 
         synchronized(uiListeners) {
             for (listener in uiListeners) {
@@ -468,12 +516,12 @@ class OxideWorkerService : Service(), WorkerEngineListener {
         }
     }
 
-    fun isWorkerRunning(): Boolean = isRunning.get()
+    fun isWorkerRunning(): Boolean = lifecycle.engineActive
     fun getCurrentConfig(): WorkerConfig? = currentConfig
 
     override fun onDestroy() {
         Log.i(TAG, "OxideWorkerService onDestroy")
-        stopWorkerService()
+        stopWorkerService(stopStartId = null)
 
         batteryReceiver?.let {
             try {

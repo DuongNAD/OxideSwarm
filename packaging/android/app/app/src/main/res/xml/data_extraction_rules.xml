@@ -1,18 +1,23 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- The cluster secret and P2P ticket (WorkerSettings.SECRET_PREFS_NAME) stay on the device.
-     Because the app stores preferences in device-protected storage on Android 7+, excluding
-     domain="device_sharedpref" is required for cloud-backup and device-transfer. AGP 8.2 Lint does
-     not recognize device_sharedpref, so silence only FullBackupContent/DataExtractionRules here
-     instead of removing or renaming those exclusions. -->
+<!-- The cluster secret, P2P ticket (WorkerSettings.SECRET_PREFS_NAME), and per-device worker_id
+     stay on the device (migrating worker_id to a new phone causes two devices to share one
+     identity). Because the app uses device-protected storage on Android 7+, excluding
+     domain="device_sharedpref" and domain="device_file" is required for cloud-backup and
+     device-transfer. AGP 8.2 Lint does not recognize device_* domains, so silence only
+     FullBackupContent/DataExtractionRules here instead of removing those exclusions. -->
 <data-extraction-rules
     xmlns:tools="http://schemas.android.com/tools"
     tools:ignore="FullBackupContent,DataExtractionRules">
     <cloud-backup>
         <exclude domain="sharedpref" path="worker_secure_tokens.xml" />
         <exclude domain="device_sharedpref" path="worker_secure_tokens.xml" />
+        <exclude domain="file" path="worker_id" />
+        <exclude domain="device_file" path="worker_id" />
     </cloud-backup>
     <device-transfer>
         <exclude domain="sharedpref" path="worker_secure_tokens.xml" />
         <exclude domain="device_sharedpref" path="worker_secure_tokens.xml" />
+        <exclude domain="file" path="worker_id" />
+        <exclude domain="device_file" path="worker_id" />
     </device-transfer>
 </data-extraction-rules>

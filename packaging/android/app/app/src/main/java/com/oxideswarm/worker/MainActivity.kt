@@ -84,7 +84,11 @@ class MainActivity : AppCompatActivity(), OxideWorkerService.WorkerServiceListen
             workerService?.unregisterUiListener(this@MainActivity)
             workerService = null
             isBound = false
-            updateUiState(WorkerState.STOPPED, "Service disconnected")
+            if (OxideWorkerBridge.isAvailable()) {
+                runOnUiThread { pollLiveBridgeStatus() }
+            } else {
+                updateUiState(WorkerState.STOPPED, "Service disconnected")
+            }
         }
     }
 
@@ -288,7 +292,11 @@ class MainActivity : AppCompatActivity(), OxideWorkerService.WorkerServiceListen
             isBound = false
         }
         OxideWorkerService.stopService(this)
-        updateUiState(WorkerState.STOPPED, "Worker stopped by user")
+        if (OxideWorkerBridge.isAvailable()) {
+            pollLiveBridgeStatus()
+        } else {
+            updateUiState(WorkerState.STOPPED, "Worker stopped by user")
+        }
     }
 
     private fun scanForMaster(showToast: Boolean = false) {
@@ -393,6 +401,13 @@ class MainActivity : AppCompatActivity(), OxideWorkerService.WorkerServiceListen
     }
 
     override fun onStatusChanged(state: WorkerState, message: String, activeTasks: Int, totalTasks: Int) {
+        // When the in-process JNI library is available, applyStatusView (backed by
+        // nativeGetWorkerStatus) is the sole writer of the status title, detail, and Start/Stop
+        // buttons so the screen never flickers between ERROR and LOST.
+        if (OxideWorkerBridge.isAvailable()) {
+            runOnUiThread { pollLiveBridgeStatus() }
+            return
+        }
         val details = if (state == WorkerState.RUNNING) {
             "Connected | Tasks Active: $activeTasks | Total Executed: $totalTasks"
         } else {

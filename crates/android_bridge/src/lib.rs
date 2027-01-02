@@ -573,18 +573,27 @@ pub fn is_running_impl() -> bool {
     state.running.load(Ordering::SeqCst)
 }
 
+/// Classifies a sanitized `last_error` string as a master refusal (`REFUSED`) vs transient
+/// transport loss (`LOST`).
+///
+/// Matches exact [`rusty_grid_core::error::GridError`] display prefixes and master refusal
+/// sentences rather than loose substrings (`"auth"`, `"secret"`, `"protocol"`), so a master
+/// restarting mid-handshake (`"Protocol framing error: ..."`, `"Connection closed unexpectedly"`)
+/// or announcing an in-progress handover (`"[oxs-moving v1]"`) is reported as `LOST`, not
+/// `REFUSED`.
 fn is_refusal_error(msg: &str) -> bool {
-    let lower = msg.to_ascii_lowercase();
-    lower.contains("auth")
-        || lower.contains("secret")
-        || lower.contains("rejected")
-        || lower.contains("refused by master")
-        || lower.contains("registration rejected")
-        || lower.contains("protocol")
-        || lower.contains("incompatible")
-        || lower.contains("revoked")
-        || lower.contains("not have the worker role")
-        || lower.contains("invalid p2p ticket")
+    let trimmed = msg.trim();
+    if trimmed.contains("[oxs-moving v1]") {
+        return false;
+    }
+    trimmed.starts_with("Authentication failed:")
+        || trimmed.starts_with("Authentication required:")
+        || trimmed.starts_with("Worker registration rejected:")
+        || trimmed.starts_with("Incompatible protocol version ")
+        || trimmed.starts_with("Registration rejected by master")
+        || trimmed.starts_with("Invalid P2P ticket")
+        || trimmed.contains("member has been revoked")
+        || trimmed.contains("does not have the worker role")
 }
 
 /// Sanitizes a raw battery temperature received across JNI (`AND-4`, design 0128 AN2 (f)).
@@ -2297,5 +2306,36 @@ mod tests {
         );
 
         reset_test_state();
+    }
+
+    #[test]
+    fn an2_d_is_refusal_error_matches_exact_refusals_not_handshake_drops() {
+        // Real master refusals -> REFUSED
+        assert!(is_refusal_error(
+            "Authentication failed: wrong cluster secret"
+        ));
+        assert!(is_refusal_error(
+            "Authentication required: master requires a cluster secret"
+        ));
+        assert!(is_refusal_error(
+            "Worker registration rejected: member has been revoked"
+        ));
+        assert!(is_refusal_error(
+            "Incompatible protocol version 9 from Master (supported: 12..=12)"
+        ));
+        assert!(is_refusal_error("Invalid P2P ticket: missing node id"));
+
+        // Transient transport/handshake drops or master handover -> LOST (NOT REFUSED)
+        assert!(!is_refusal_error("Protocol framing error: unexpected EOF"));
+        assert!(!is_refusal_error(
+            "Registration handshake failed: Connection closed unexpectedly"
+        ));
+        assert!(!is_refusal_error(
+            "Worker registration rejected: The master is moving, trying again. [oxs-moving v1]"
+        ));
+        assert!(!is_refusal_error(
+            "I/O error: Connection refused (os error 111)"
+        ));
+        assert!(!is_refusal_error("Connection failed: handshake timed out"));
     }
 }
