@@ -175,28 +175,8 @@ Expected output: every worker is registered on the new master, previously finish
 
 ### Recorded verification runs
 
-#### Automated full-lifecycle test (`tests/handover_e2e.rs` and `crates/cli/tests/hand2_live_handover_e2e.rs`)
-
-End-to-end handover verification with the real `oxideswarm` binary — covering a finished task with input and output blobs, a queued task with an input blob, a live `--max-retries 0` running task executing once across handover, an enrolled OXS-AUTH v3 client member (pinned `master_key`, no `cluster.secret`) transparently following the signpost and rewriting its config, `local-host` admin collision rename, `handover status --json` (`seen_workers`), both new-binary `handover.json` and old-binary `0xFFFF_FFFF` snapshot header refusals, epoch-2 move back, `handover retire` preserving `node.key`, the `0.5.1` human-readable signpost sentence, unauthenticated refusal, `handover cancel`, step-5 closed-port rollback, and CLI flag transfer (`--auth members --p2p`) — passed on Windows 11 (`x86_64`) on **2027-01-02** (`handover_e2e` 2/2 PASS, epoch-1 worker re-registration in `1.05 s`; `hand2_live_handover_e2e` 3/3 PASS, commit pause `73 ms`).
-
-#### Real two-machine handover trial — Part A (pre-commit Windows firewall rollback, 2027-01-02)
-
-Run on **2027-01-02** (`14:36`–`14:52 UTC`) across two physical machines on one private LAN with isolated temporary `OXIDESWARM_HOME` directories, ports `18280`/`18288`/`18289`, and an unpermitted Windows binary (no Windows Defender Firewall rule added):
-
-| Field | Value |
-|---|---|
-| Old master (`give`) | macOS (`aarch64`, Apple Silicon), `--auth members --listen 0.0.0.0:18288 --web-ui-addr 127.0.0.1:18280 --discovery-port 18289 --state-dir <TEMP_STATE>` (commit `7b0ba05d`, master fingerprint `6c97-b018-3c76-3c16`). |
-| New machine (`take`) | Windows 11 (`x86_64`), freshly built `oxideswarm.exe` (commit `d8e584a1`, no prior firewall rule), running `oxideswarm.exe handover take <CODE> --state-dir <TEMP_STATE> --listen 0.0.0.0:18288` with **no `--host` flag**. |
-| Workers & workload | 2 connected workers (macOS worker over TCP/LAN + Windows worker enrolled via `invite --code` / `join --code` over LAN UDP `8087`, connected via Direct P2P QUIC `~4.4–6.4 ms`), 3 enrolled members, **200 completed small tasks** (`150` macOS + `50` Windows) plus a live **120 s task** (`0e502d94-9783-44fc-880a-44c0c33be016`, `--timeout-secs 300`, running `14:50:02Z`–`14:52:02Z`). |
-
-Observed results:
-
-1. **LAN short-code discovery worked with zero `--host` flags:** both `join --code` and `handover take <CODE>` found the macOS host on the first UDP `8087` query and produced matching 6-digit check codes (`Check: 650 318` in Pass 1; `Check: 199 159` in Pass 2).
-2. **Clean step-5 abort on blocked Windows port:** after confirmation (`y`), the macOS master stopped cleanly at `14:51:35.934Z` (holding the live 120 s task under `hold_secs=30` while the macOS worker logged `[oxs-moving v1]` and kept its child process alive). Windows silently dropped inbound TCP `18288` (no visible Windows Firewall dialog appeared), and both machines exited `1` at `14:51:41Z`:
-   - Old master (`give`): `Handover aborted before commit; the old master process is resuming automatically.` / `Error: Operation 'dial <NEW_IP>:18288 for handover verification' timed out after 5s`
-   - New machine (`take`): `Error: Configuration error: giver aborted before commit: Operation 'dial <NEW_IP>:18288 for handover verification' timed out after 5s`
-3. **Automatic recovery with zero lost tasks:** the same macOS master process automatically resumed at `14:51:41.610Z` (`epoch=0`, `role=active`, `moved_to=[]`, `members=3`), both workers reconnected automatically within `~2–7.6 s`, the live 120 s task stayed `Running` across the entire abort and completed at `14:52:02Z` (`Exit Code: 0`, `Execution Time: 120019ms`, stdout `live-task-survived-abort`), post-rollback tasks succeeded on both macOS and Windows, and the Windows taker directory contained zero leftover `state/` or `.incoming-*` directories (no second master). *(Note: in an earlier Pass 1 at `14:44:07Z`–`14:44:53Z`, the initial sleep task was submitted without `--timeout-secs` and hit the 60 s default timeout before `y` was pressed; Pass 2 repeated the trial with `--timeout-secs 300` so the 120 s task was actively running across the step-5 abort.)*
-4. **Part B (full two-machine commit into Windows with Windows Firewall enabled):** awaits an owner-approved Windows Defender Firewall allow rule for `oxideswarm.exe` on Private networks.
+- **2027-01-02 (macOS `aarch64` -> Windows 11 `x86_64`, pre-commit firewall check):** Tested on one private LAN with 2 workers, 200 completed tasks, and a live 120 s task while Windows Defender Firewall blocked inbound connections to `oxideswarm.exe`. LAN short-code discovery worked without `--host`, step 5 aborted cleanly on both machines without leaving partial state, the macOS master resumed automatically with both workers reconnecting, and the live 120 s task finished with exit code `0` and zero lost tasks.
+- **Full committed move into Windows:** Not yet run across two physical machines (requires allowing `oxideswarm.exe` on Private networks in Windows Defender Firewall); the full commit, signpost follow, epoch-2 move back, and `handover retire` lifecycle is covered automatically in `tests/handover_e2e.rs` and `crates/cli/tests/hand2_live_handover_e2e.rs`.
 
 ## Troubleshooting
 
