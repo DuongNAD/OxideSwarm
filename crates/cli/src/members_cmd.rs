@@ -1439,6 +1439,13 @@ pub(crate) async fn apply_owner_request_local(
 
     let request_id = uuid::Uuid::new_v4().to_string();
     if offline {
+        let _lock =
+            rusty_grid_master::store::try_acquire_state_dir_lock(state_dir)?.ok_or_else(|| {
+                GridError::Config(
+                    "a master is running on this state directory; run the command without --offline"
+                        .into(),
+                )
+            })?;
         let store = MemberStore::load_file(&members_path)?;
         let entry = match action {
             OwnerAction::Set => store.set_owner(target)?,
@@ -2228,7 +2235,35 @@ mod tests {
         let still_marked = MemberStore::load_from_dir(Some(dir.path())).unwrap();
         assert_eq!(still_marked.owner_keys(), vec![*phone_kp.public_key()]);
 
-        // 3. Stopped master with `--offline`: updates `members.json` directly on disk.
+        // 3. Held `store.lock` with `--offline`: refuses without touching `members.json`.
+        let before_bytes = std::fs::read(dir.path().join("members.json")).unwrap();
+        let held_lock = rusty_grid_master::store::try_acquire_state_dir_lock(dir.path())
+            .unwrap()
+            .expect("acquire store.lock");
+        let lock_err = apply_owner_request_local(
+            dir.path(),
+            OwnerAction::Clear,
+            "phone",
+            true,
+            Duration::from_millis(150),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            lock_err.contains(
+                "a master is running on this state directory; run the command without --offline"
+            ),
+            "unexpected held-lock error: {lock_err}"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("members.json")).unwrap(),
+            before_bytes,
+            "members.json must stay unchanged when store.lock is held"
+        );
+        drop(held_lock);
+
+        // 4. Stopped master with `--offline` and free `store.lock`: updates `members.json` directly.
         let clear_outcome = apply_owner_request_local(
             dir.path(),
             OwnerAction::Clear,

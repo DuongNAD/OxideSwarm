@@ -1013,7 +1013,9 @@ fn ct1_local_master_cli_with_cluster_secret_and_auth_both_manages_owners_and_adm
     rusty_grid_core::private_file::write_private_replace(&members_path, members_json.as_bytes())
         .unwrap();
 
-    // 2. Start the real master binary with default cluster.secret + `--auth both`.
+    // 2. Start the real master binary with default cluster.secret + `--auth both` and `--state-dir`
+    //    pointing at the private `~/.oxideswarm` directory so `TaskStore` holds `store.lock`.
+    let state_dir = master_home.path().join(".oxideswarm");
     let port_file = master_home.path().join("master.port");
     let mut cmd = cli(master_home.path());
     cmd.args([
@@ -1024,8 +1026,10 @@ fn ct1_local_master_cli_with_cluster_secret_and_auth_both_manages_owners_and_adm
         "both",
         "--max-host-cpu-pct",
         "100",
-        "--port-file",
+        "--state-dir",
     ])
+    .arg(&state_dir)
+    .arg("--port-file")
     .arg(&port_file);
     let mut master = Service::spawn(cmd, master_home.path().join("master.log"));
 
@@ -1156,7 +1160,31 @@ fn ct1_local_master_cli_with_cluster_secret_and_auth_both_manages_owners_and_adm
         "expected owner-device refusal for v2 revoke, got:\n{v2_revoke_err}"
     );
 
-    // 6. Stop the master: `members owner --clear` without `--offline` must fail without editing
+    // 6. While the master is still running (holding `store.lock`), `members owner --offline`
+    //    must refuse without touching `members.json`.
+    let before_members = fs::read(&members_path).unwrap();
+    let offline_while_running = run_cmd(with(
+        master_home.path(),
+        &["members", "owner", "--clear", "--offline", "owner-phone"],
+    ));
+    assert!(
+        !offline_while_running.status.success(),
+        "--offline while master holds store.lock must be refused"
+    );
+    assert!(
+        text(&offline_while_running.stderr).contains(
+            "a master is running on this state directory; run the command without --offline"
+        ),
+        "unexpected stderr:\n{}",
+        text(&offline_while_running.stderr)
+    );
+    assert_eq!(
+        fs::read(&members_path).unwrap(),
+        before_members,
+        "members.json must stay unchanged when --offline is refused by store.lock"
+    );
+
+    // 7. Stop the master: `members owner --clear` without `--offline` must fail without editing
     //    `members.json`; repeating with `--offline` must clear the mark on disk.
     master.stop();
     let no_offline = run_cmd(with(
