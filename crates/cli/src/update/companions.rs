@@ -30,7 +30,7 @@ fn format_swap_failure(name: &str, err: &UpdateError, rollback: bool) -> String 
             );
         }
         return format!(
-            "{name} (close the running tray app first, then run `oxideswarm update` again: {err})"
+            "{name} (close the running tray app first, then run the installer again to replace it: {err})"
         );
     }
     format!("{name} ({err})")
@@ -217,7 +217,9 @@ mod tests {
 
         let upd = format_swap_failure(&tray_name, &gen_err, false);
         assert!(
-            upd.contains("close the running tray app first") && upd.contains("`oxideswarm update`"),
+            upd.contains("close the running tray app first")
+                && upd.contains("run the installer again to replace it")
+                && !upd.contains("`oxideswarm update`"),
             "{upd}"
         );
 

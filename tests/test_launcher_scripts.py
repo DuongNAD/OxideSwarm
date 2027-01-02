@@ -6453,6 +6453,58 @@ class InstallPs1Tests(unittest.TestCase):
         self.assertIn("oxideswarm-tray.exe", res.stdout)
         self.assertFalse(os.path.exists(os.path.join(self.home, ".oxideswarm")))
 
+        # Re-running the installer replaces a stale tray binary cleanly.
+        routes_v2 = self._build_release_routes("0.5.2", "WIN_TRAY_V2", include_tray=True)
+        with _FakeReleaseServer(routes_v2) as srv2:
+            res2 = self._run(
+                ["--version", "0.5.2", "--dir", dest],
+                {
+                    "PATH": gh_dir + os.pathsep + os.environ.get("PATH", ""),
+                    "OXIDESWARM_DOWNLOAD_BASE": srv2.base_url,
+                    "FAKE_GH_LOG": gh_log,
+                    "FAKE_GH_EXIT": "0",
+                },
+            )
+        self.assertEqual(res2.returncode, 0, res2.stdout)
+        self.assertIn("WIN_TRAY_V2", read(tray))
+
+    def test_call_operator_invocation_with_gh_attestation_succeeds(self):
+        """Invoking install.ps1 via `& '<path>'` (as in an open PS 5.1 shell) must read $global:LASTEXITCODE."""
+        gh_dir, gh_log = self._make_fake_gh(0)
+        routes = self._build_release_routes("0.5.2", "WIN_CALL_OP", include_tray=True)
+        dest = os.path.join(self.tmp, "dest_call_op")
+        env = {
+            k: v for k, v in os.environ.items()
+            if k.upper() not in ("PSMODULEPATH", "GH_TOKEN", "GITHUB_TOKEN")
+        }
+        env.update({
+            "HOME": self.home,
+            "USERPROFILE": self.home,
+            "LOCALAPPDATA": self.localappdata,
+            "TEMP": self.tmp,
+            "TMP": self.tmp,
+            "PATH": gh_dir + os.pathsep + os.environ.get("PATH", ""),
+            "FAKE_GH_LOG": gh_log,
+            "FAKE_GH_EXIT": "0",
+        })
+        script_q = self.script.replace("'", "''")
+        dest_q = dest.replace("'", "''")
+        with _FakeReleaseServer(routes) as srv:
+            env["OXIDESWARM_DOWNLOAD_BASE"] = srv.base_url
+            res = subprocess.run(
+                [
+                    "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                    "-Command",
+                    f"& '{script_q}' --version 0.5.2 --dir '{dest_q}'",
+                ],
+                env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, timeout=60,
+            )
+        self.assertEqual(res.returncode, 0, res.stdout)
+        self.assertIn("Provenance attestation verified (release origin checked with gh).", res.stdout)
+        self.assertIn("WIN_CALL_OP", read(os.path.join(dest, "oxideswarm.exe")))
+        self.assertIn("WIN_CALL_OP", read(os.path.join(dest, "oxideswarm-tray.exe")))
+
     def test_without_gh_installs_after_sha256_and_prints_notice(self):
         routes = self._build_release_routes("0.4.4", "WIN_NOGH")
         dest = os.path.join(self.tmp, "dest_nogh")

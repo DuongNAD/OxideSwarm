@@ -157,8 +157,9 @@ function Test-GhAuthenticated($Cmd) {
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
+        $global:LASTEXITCODE = 1
         & $Cmd.Source auth token 2>$null | Out-Null
-        $code = $LASTEXITCODE
+        $code = $global:LASTEXITCODE
     } finally {
         $ErrorActionPreference = $prevEap
     }
@@ -258,9 +259,9 @@ try {
             Write-Output 'Verifying release provenance attestation with gh...'
             $prevEap = $ErrorActionPreference
             $ErrorActionPreference = 'Continue'
-            $LASTEXITCODE = 1
+            $global:LASTEXITCODE = 1
             & $GhCmd.Source attestation verify $ArchivePath --repo $Repo --signer-workflow $SignerWorkflow --source-ref ("refs/tags/v" + $Version)
-            $ghExit = $LASTEXITCODE
+            $ghExit = $global:LASTEXITCODE
             $ErrorActionPreference = $prevEap
             if ($ghExit -ne 0) {
                 Fail-Install "provenance attestation verification failed for $ArchiveName" 1

@@ -1069,17 +1069,39 @@ async fn update_windows_replaces_rolls_back_and_explains_locked_tray_companion()
     assert_eq!(std::fs::read(&exe_path).unwrap(), cli_048);
     assert_eq!(std::fs::read(&tray_path).unwrap(), tray_999);
     assert!(
-        rb_locked_report
-            .message
-            .contains("Not rolled back: oxideswarm-tray.exe (close the running tray app first"),
+        rb_locked_report.message.contains(
+            "Not rolled back: oxideswarm-tray.exe (close the running tray app first, then run `oxideswarm update --rollback` again:"
+        ),
         "{}",
         rb_locked_report.message
     );
     drop(tray_lock);
 
-    // 3. Re-install 0.4.8 tray and hold the same non-delete lock during `update`: main binary
-    // still updates cleanly, and the message tells the user to close the running tray app first.
-    std::fs::write(&tray_path, &tray_048).expect("reset tray to 0.4.8");
+    // 2b. Verify the rollback advice actually works once the lock is released: `.previous` files
+    // stayed intact, so running `oxideswarm update --rollback` again restores the tray companion.
+    let (rb_retry_report, rb_retry_code) = run_update_with_options(UpdateOptions {
+        args: rb_args.clone(),
+        current_version: "0.4.8".into(),
+        current_exe: Some(exe_path.clone()),
+        base_url_override: None,
+        pubkey_override: None,
+    })
+    .await
+    .expect("re-running rollback after releasing tray lock should restore tray");
+    assert_eq!(rb_retry_code, 0);
+    assert_eq!(std::fs::read(&exe_path).unwrap(), cli_048);
+    assert_eq!(std::fs::read(&tray_path).unwrap(), tray_048);
+    assert!(
+        rb_retry_report
+            .message
+            .contains("Also rolled back: oxideswarm-tray.exe."),
+        "{}",
+        rb_retry_report.message
+    );
+
+    // 3. Hold the same non-delete lock during `update`: main binary still updates to 9.9.9,
+    // and the message tells the user to close the tray and run the installer again (not
+    // `oxideswarm update`, which would report "Already up to date" and leave the stale tray).
     let tray_lock_upd = std::fs::OpenOptions::new()
         .read(true)
         .share_mode(1)
@@ -1098,16 +1120,39 @@ async fn update_windows_replaces_rolls_back_and_explains_locked_tray_companion()
     assert_eq!(std::fs::read(&exe_path).unwrap(), cli_999);
     assert_eq!(std::fs::read(&tray_path).unwrap(), tray_048);
     assert!(
-        upd_locked_report
-            .message
-            .contains("Not updated: oxideswarm-tray.exe (close the running tray app first"),
+        upd_locked_report.message.contains(
+            "Not updated: oxideswarm-tray.exe (close the running tray app first, then run the installer again to replace it:"
+        ) && !upd_locked_report.message.contains("`oxideswarm update`"),
         "{}",
         upd_locked_report.message
     );
     drop(tray_lock_upd);
 
-    // 4. After releasing the lock, rollback restores both `oxideswarm.exe` and `oxideswarm-tray.exe`
-    // (after re-updating cleanly so `.previous` matches `0.4.8`).
+    // 3b. Once the lock is released, `oxideswarm update` at 9.9.9 reports already up to date and
+    // repeats the same working installer advice for the stale tray beside it.
+    let (up_to_date_report, up_to_date_code) = run_update_with_options(UpdateOptions {
+        args: base_args(),
+        current_version: "9.9.9".into(),
+        current_exe: Some(exe_path.clone()),
+        base_url_override: Some(srv.base_url()),
+        pubkey_override: Some(srv.pubkey()),
+    })
+    .await
+    .expect("follow-up update reports up to date with stale tray note");
+    assert_eq!(up_to_date_code, 0);
+    assert_eq!(std::fs::read(&tray_path).unwrap(), tray_048);
+    assert!(
+        up_to_date_report
+            .message
+            .contains("Already up to date (9.9.9).")
+            && up_to_date_report.message.contains(
+                "Another version stands beside it: oxideswarm-tray.exe 0.4.8. Run the installer again to replace it."
+            ),
+        "{}",
+        up_to_date_report.message
+    );
+
+    // 4. After releasing the lock, a fresh update + rollback replaces and restores both binaries.
     std::fs::write(&exe_path, &cli_048).expect("reset oxideswarm to 0.4.8");
     let (_, code_re) = run_update_with_options(UpdateOptions {
         args: base_args(),
