@@ -27,7 +27,7 @@ use rusty_grid_core::{GridError, GridResult, WireCodec};
 #[path = "members.rs"]
 pub mod members;
 pub use members::{
-    AuthMode, MemberEntry, MemberRole, MemberStore, MembersFile, MEMBERS_FILE_NAME,
+    AdminCaller, AuthMode, MemberEntry, MemberRole, MemberStore, MembersFile, MEMBERS_FILE_NAME,
     MEMBERS_FILE_VERSION,
 };
 
@@ -114,6 +114,20 @@ pub const DEFAULT_SESSION_RESUME_HOLD: Duration =
 
 /// Default maximum tasks assigned per scheduling pass (`master --max-batch-size`, default: 1024).
 pub const DEFAULT_MASTER_MAX_BATCH_SIZE: usize = 1024;
+
+fn attach_reaper_runtime(
+    reaper_config: ReaperConfig,
+    sched_config: &SchedulerConfig,
+    members: &Arc<MemberStore>,
+    state_dir: Option<PathBuf>,
+    shutdown_tx: watch::Sender<bool>,
+) -> ReaperConfig {
+    reaper_config
+        .with_scheduler_config(sched_config.clone())
+        .with_members(Arc::clone(members))
+        .with_state_dir(state_dir)
+        .with_shutdown_tx(Some(shutdown_tx))
+}
 
 /// Configuration options for initializing and running a `MasterServer`.
 #[derive(Debug, Clone)]
@@ -241,6 +255,9 @@ pub struct ServerConfig {
     pub members: Arc<MemberStore>,
     /// True when `with_members` was called explicitly so `bind_full` does not overwrite it from `state_dir`.
     members_explicit: bool,
+    /// Minimum handover epoch announced in `RegisterAck` (`master-epoch=<n>`, design 0127 D5).
+    /// When `state_dir` holds a `handover.json` with a higher epoch, that epoch takes precedence.
+    pub handover_epoch: u64,
 }
 
 impl Default for ServerConfig {
@@ -300,6 +317,7 @@ impl Default for ServerConfig {
             local_node_key_path: None,
             members: Arc::new(MemberStore::new()),
             members_explicit: false,
+            handover_epoch: 0,
         }
     }
 }
@@ -337,6 +355,12 @@ impl ServerConfig {
     /// Configures the ephemeral port file output path.
     pub fn with_port_file(mut self, path: impl Into<PathBuf>) -> Self {
         self.port_file = Some(path.into());
+        self
+    }
+
+    /// Sets the handover epoch announced to workers in `RegisterAck` (`master-epoch=<n>`).
+    pub fn with_handover_epoch(mut self, epoch: u64) -> Self {
+        self.handover_epoch = epoch;
         self
     }
 
@@ -737,14 +761,11 @@ impl MasterServer {
 
         // A state directory on a volume that keeps no file permissions (exFAT, FAT32) would hold the
         // keys and the member list readable by every account, and a restart would refuse
-        // `members.json`: refuse it before anything is read or written there (BUG-24, design 0085).
-        if let Some(ref state_dir) = config.state_dir {
-            rusty_grid_core::private_file::ensure_volume_keeps_permissions(
-                state_dir,
-                "state directory",
-            )
-            .map_err(GridError::Config)?;
-        }
+        // `members.json` (BUG-24, design 0085); also enforce `handover.json` role (design 0127 D5).
+        let master_epoch = crate::signpost::validate_master_state_dir(
+            config.state_dir.as_deref(),
+            config.handover_epoch,
+        )?;
 
         if !config.members_explicit && config.auth_mode.allows_members() {
             if let Some(ref state_dir) = config.state_dir {
@@ -1001,6 +1022,7 @@ impl MasterServer {
             member_connections: crate::member_connections::MemberConnections::default(),
             p2p_ticket: p2p_ticket.clone(),
             enroll_confirm_timeout: Duration::from_secs(ENROLL_CONFIRM_TIMEOUT_SECS),
+            master_epoch,
         };
 
         Ok(Self {
@@ -1162,7 +1184,13 @@ impl MasterServer {
             server.broadcast_tx = Some(b_tx.clone());
         }
 
-        let reaper_config = reaper_config.with_scheduler_config(sched_config.clone());
+        let reaper_config = attach_reaper_runtime(
+            reaper_config,
+            &sched_config,
+            &members,
+            config.state_dir.clone(),
+            shutdown_tx.clone(),
+        );
 
         // Build scheduler before starting accept loop so its SpeedBook is attached to `registry`
         // before any worker connection is handled.
@@ -1178,10 +1206,12 @@ impl MasterServer {
 
         // 1. Spawn TCP server accept loop
         let srv_shutdown_rx = shutdown_rx.clone();
+        let (shutdown_done_tx, shutdown_done_rx) = watch::channel(false);
         tokio::spawn(async move {
             if let Err(e) = server.run(srv_shutdown_rx).await {
                 error!(error = %e, "Master server accept loop terminated with error");
             }
+            let _ = shutdown_done_tx.send(true);
         });
 
         // 2. Spawn Background Scheduler loop
@@ -1340,6 +1370,7 @@ impl MasterServer {
             scheduler_notify,
             waiters,
             shutdown_tx,
+            shutdown_done_rx,
             #[cfg(feature = "dashboard")]
             broadcast_tx: broadcast_tx.clone(),
             #[cfg(feature = "p2p")]
@@ -1442,49 +1473,14 @@ impl MasterServer {
         }
 
         // 6. Spawn Rendezvous Registry Periodic Registration (if configured)
-        let rendezvous_target = config.rendezvous_url.clone().or_else(|| {
-            std::env::var("OXIDESWARM_RENDEZVOUS")
-                .or_else(|_| std::env::var("RUSTY_GRID_RENDEZVOUS"))
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        });
-        if let Some(rendezvous_url) = rendezvous_target {
-            let web_ui_url = dashboard_addr
-                .map(|addr| {
-                    let host = if addr.ip().is_unspecified() {
-                        rusty_grid_core::discovery::get_local_ip_or_loopback()
-                    } else {
-                        addr.ip()
-                    };
-                    format!("http://{}:{}", host, addr.port())
-                })
-                .unwrap_or_default();
-            let hostname =
-                sysinfo::System::host_name().unwrap_or_else(|_| "OxideMaster".to_string());
-            let reg = handle.registry().clone();
-            let sec = config.cluster_secret.clone();
-            let rx = shutdown_rx.clone();
-            let ticket = p2p_ticket.clone();
-            let c_addr = if server_addr.ip().is_unspecified() {
-                let local_ip = rusty_grid_core::discovery::get_local_ip_or_loopback();
-                format!("{}:{}", local_ip, server_addr.port())
-            } else {
-                server_addr.to_string()
-            };
-            tokio::spawn(async move {
-                spawn_master_rendezvous_registration(
-                    rendezvous_url,
-                    c_addr,
-                    web_ui_url,
-                    hostname,
-                    ticket,
-                    reg,
-                    sec,
-                    rx,
-                )
-                .await;
-            });
-        }
+        maybe_spawn_rendezvous(
+            &config,
+            server_addr,
+            dashboard_addr,
+            p2p_ticket,
+            handle.registry().clone(),
+            shutdown_rx,
+        );
 
         Ok(handle)
     }
@@ -1704,7 +1700,7 @@ async fn resolve_p2p_secret_key(key_path_opt: Option<&Path>) -> GridResult<iroh:
 /// descriptors, out of buffers) cannot spin the accept loop. Starts short, doubles up to a ceiling
 /// and starts over after a successful accept.
 #[derive(Debug)]
-struct AcceptBackoff {
+pub(crate) struct AcceptBackoff {
     next: Duration,
 }
 
@@ -1712,20 +1708,20 @@ impl AcceptBackoff {
     const INITIAL: Duration = Duration::from_millis(50);
     const MAX: Duration = Duration::from_secs(1);
 
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             next: Self::INITIAL,
         }
     }
 
     /// The pause to take after another failure; the following one is twice as long.
-    fn failure(&mut self) -> Duration {
+    pub(crate) fn failure(&mut self) -> Duration {
         let pause = self.next;
         self.next = (self.next * 2).min(Self::MAX);
         pause
     }
 
-    fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.next = Self::INITIAL;
     }
 }
@@ -1803,7 +1799,7 @@ impl MasterServer {
         }
 
         #[cfg(feature = "p2p")]
-        if let Some(endpoint) = self.p2p_endpoint {
+        let p2p_task = if let Some(endpoint) = self.p2p_endpoint {
             let p2p_shutdown_rx = shutdown_rx.clone();
             let p2p_reg = self.registry.clone();
             let p2p_queue = self.queue.clone();
@@ -1820,7 +1816,7 @@ impl MasterServer {
             let p2p_action_cache = self.action_cache.clone();
             let p2p_auth_ctx = auth_ctx.clone();
 
-            tokio::spawn(async move {
+            Some(tokio::spawn(async move {
                 let mut p2p_shutdown = p2p_shutdown_rx;
                 let mut reject_log = RejectLog::default();
                 loop {
@@ -2013,8 +2009,10 @@ impl MasterServer {
                         }
                     }
                 }
-            });
-        }
+            }))
+        } else {
+            None
+        };
 
         let mut accept_backoff = AcceptBackoff::new();
         let mut reject_log = RejectLog::default();
@@ -2119,40 +2117,111 @@ impl MasterServer {
             }
         }
 
-        // Clean up port file on shutdown
-        if let Some(ref port_path) = self.config.port_file {
-            remove_port_file(port_path).await;
-            info!(path = %port_path.display(), "Port file removed on shutdown");
-        }
-
-        // Clean up dashboard port file on shutdown
-        if let Some(ref dp_path) = self.config.dashboard_port_file {
-            remove_port_file(dp_path).await;
-            info!(path = %dp_path.display(), "Dashboard port file removed on shutdown");
-        }
-
-        // Clean up P2P ticket file on shutdown only if running in ephemeral mode
-        if self.config.ephemeral_key {
-            if let Some(ref ticket_path) = self.config.p2p_ticket_file {
-                let _ = tokio::fs::remove_file(ticket_path).await;
-            }
-        }
-
-        self.queue.close_and_compact_store().await;
-        if auth_ctx.auth_mode.allows_members() && auth_ctx.members.is_dirty() {
-            let members_for_shutdown = Arc::clone(&auth_ctx.members);
-            if let Err(e) =
-                run_member_store_blocking_inner(move || members_for_shutdown.flush_dirty()).await
-            {
-                warn!(
-                    error = %e,
-                    "Failed to flush dirty members.json during master server shutdown"
-                );
-            }
-        }
+        // Release the TCP listener before tearing down P2P/store so a handover signpost or
+        // replacement listener can bind the grid port cleanly.
+        drop(self.listener);
+        finish_server_shutdown(
+            &self.config,
+            &self.queue,
+            &auth_ctx,
+            #[cfg(feature = "p2p")]
+            p2p_task,
+        )
+        .await;
 
         Ok(())
     }
+}
+
+async fn finish_server_shutdown(
+    config: &ServerConfig,
+    queue: &TaskQueue,
+    auth_ctx: &MasterAuthContext,
+    #[cfg(feature = "p2p")] p2p_task: Option<tokio::task::JoinHandle<()>>,
+) {
+    // Wait for the P2P accept loop to finish `endpoint.close().await` so QUIC peers receive a
+    // clean close instead of waiting out the idle timeout (design 0127 D4).
+    #[cfg(feature = "p2p")]
+    if let Some(task) = p2p_task {
+        let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
+    }
+
+    if let Some(ref port_path) = config.port_file {
+        remove_port_file(port_path).await;
+        info!(path = %port_path.display(), "Port file removed on shutdown");
+    }
+    if let Some(ref dp_path) = config.dashboard_port_file {
+        remove_port_file(dp_path).await;
+        info!(path = %dp_path.display(), "Dashboard port file removed on shutdown");
+    }
+    if config.ephemeral_key {
+        if let Some(ref ticket_path) = config.p2p_ticket_file {
+            let _ = tokio::fs::remove_file(ticket_path).await;
+        }
+    }
+
+    queue.close_and_compact_store().await;
+    if auth_ctx.auth_mode.allows_members() && auth_ctx.members.is_dirty() {
+        let members_for_shutdown = Arc::clone(&auth_ctx.members);
+        if let Err(e) =
+            run_member_store_blocking_inner(move || members_for_shutdown.flush_dirty()).await
+        {
+            warn!(
+                error = %e,
+                "Failed to flush dirty members.json during master server shutdown"
+            );
+        }
+    }
+}
+
+fn maybe_spawn_rendezvous(
+    config: &ServerConfig,
+    server_addr: SocketAddr,
+    dashboard_addr: Option<SocketAddr>,
+    p2p_ticket: Option<String>,
+    reg: WorkerRegistry,
+    rx: watch::Receiver<bool>,
+) {
+    let rendezvous_target = config.rendezvous_url.clone().or_else(|| {
+        std::env::var("OXIDESWARM_RENDEZVOUS")
+            .or_else(|_| std::env::var("RUSTY_GRID_RENDEZVOUS"))
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+    });
+    let Some(rendezvous_url) = rendezvous_target else {
+        return;
+    };
+    let web_ui_url = dashboard_addr
+        .map(|addr| {
+            let host = if addr.ip().is_unspecified() {
+                rusty_grid_core::discovery::get_local_ip_or_loopback()
+            } else {
+                addr.ip()
+            };
+            format!("http://{}:{}", host, addr.port())
+        })
+        .unwrap_or_default();
+    let hostname = sysinfo::System::host_name().unwrap_or_else(|_| "OxideMaster".to_string());
+    let sec = config.cluster_secret.clone();
+    let c_addr = if server_addr.ip().is_unspecified() {
+        let local_ip = rusty_grid_core::discovery::get_local_ip_or_loopback();
+        format!("{}:{}", local_ip, server_addr.port())
+    } else {
+        server_addr.to_string()
+    };
+    tokio::spawn(async move {
+        spawn_master_rendezvous_registration(
+            rendezvous_url,
+            c_addr,
+            web_ui_url,
+            hostname,
+            p2p_ticket,
+            reg,
+            sec,
+            rx,
+        )
+        .await;
+    });
 }
 
 /// Thread-safe client and programmatic handle to a running Master node.
@@ -2167,6 +2236,7 @@ pub struct MasterHandle {
     scheduler_notify: Arc<tokio::sync::Notify>,
     waiters: WaiterMap,
     shutdown_tx: watch::Sender<bool>,
+    shutdown_done_rx: watch::Receiver<bool>,
     #[cfg(feature = "dashboard")]
     pub broadcast_tx:
         Option<tokio::sync::broadcast::Sender<crate::dashboard::dto::DashboardStreamMessage>>,
@@ -2521,6 +2591,38 @@ impl MasterHandle {
         self.shutdown_tx
             .send(true)
             .map_err(|_| GridError::ConnectionClosed)
+    }
+
+    /// Resolves once a clean master shutdown has been requested (either via [`Self::shutdown`] or
+    /// via `<state_dir>/handover.request` on the reaper tick, design 0127 D4).
+    pub async fn wait_for_shutdown_request(&self) {
+        let mut rx = self.shutdown_tx.subscribe();
+        while !*rx.borrow_and_update() {
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+
+    /// Requests a clean shutdown and awaits completion of `MasterServer::run` (closing QUIC P2P
+    /// connections, compacting and unlocking `TaskStore`, and flushing `members.json`) up to
+    /// `timeout`. Returns `true` if server teardown finished within `timeout`.
+    pub async fn shutdown_and_wait(&self, timeout: Duration) -> bool {
+        let _ = self.shutdown_tx.send(true);
+        let mut done_rx = self.shutdown_done_rx.clone();
+        let waited = tokio::time::timeout(timeout, async move {
+            while !*done_rx.borrow_and_update() {
+                if done_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await
+        .is_ok();
+        if !waited {
+            let _ = self.shutdown();
+        }
+        waited
     }
 
     /// Executes an in-memory Map/Reduce job across cluster workers.

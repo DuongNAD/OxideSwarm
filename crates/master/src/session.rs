@@ -128,6 +128,28 @@ impl LaneKind {
     }
 }
 
+fn build_register_ack(
+    worker_id: Uuid,
+    heartbeat_interval_secs: u64,
+    features: ProtocolCapabilities,
+    blob_store: Option<&Arc<crate::blob_store::BlobStore>>,
+    session_resume_hold_secs: u64,
+    master_epoch: u64,
+) -> MasterMessage {
+    MasterMessage::RegisterAck {
+        accepted: true,
+        worker_id,
+        heartbeat_interval_secs,
+        protocol_version: PROTOCOL_VERSION_CURRENT,
+        features,
+        message: Some(feature_announcement(
+            blob_store,
+            session_resume_hold_secs,
+            master_epoch,
+        )),
+    }
+}
+
 /// Maximum number of outbound data-lane messages buffered in `router_task` once `data_out_tx`
 /// is full (`BUG-19`).
 pub(crate) const MAX_PENDING_DATA_MESSAGES: usize = 256;
@@ -1116,17 +1138,14 @@ impl<
         };
 
         // 4. Send RegisterAck
-        let ack = MasterMessage::RegisterAck {
-            accepted: true,
+        let ack = build_register_ack(
             worker_id,
             heartbeat_interval_secs,
-            protocol_version: PROTOCOL_VERSION_CURRENT,
-            features: negotiated_features,
-            message: Some(feature_announcement(
-                blob_store.as_ref(),
-                queue.session_resume_hold_secs(),
-            )),
-        };
+            negotiated_features,
+            blob_store.as_ref(),
+            queue.session_resume_hold_secs(),
+            auth_ctx.master_epoch,
+        );
         if let Err(e) = pre_auth.send_register_ack(&ack).await {
             handle_worker_disconnect_with_broadcast(
                 &registry,
