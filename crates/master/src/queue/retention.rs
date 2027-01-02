@@ -24,6 +24,7 @@ fn entry_status_detail(entry: &TaskEntry) -> TaskStatusDetail {
         info: entry.to_info(),
         result_exit_code,
         result_error,
+        adoptable_by: entry.adoptable_by,
     }
 }
 

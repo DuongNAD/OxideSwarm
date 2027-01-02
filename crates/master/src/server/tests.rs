@@ -3001,3 +3001,148 @@ fn dashboard_bind_hint_names_port_and_flag_for_in_use_and_windows_reserved() {
         assert!(msg.contains("--dashboard-port <free port>"), "{msg}");
     }
 }
+
+/// SCHED-6 D4: `GetTaskStatus` and pending `GetTaskResult` explain an active adoption hold using
+/// the existing `state_name` field (`waiting up to N s for worker <NAME> to come back`) and
+/// revert to plain `Queued` / `Running` once the hold clears.
+#[tokio::test]
+async fn sched6_d4_status_explains_active_adoption_hold_for_worker() {
+    use rusty_grid_core::task::{TaskRequirements, TaskSpec};
+
+    let cfg = ServerConfig::new("127.0.0.1:0".parse().unwrap())
+        .with_web_ui(false)
+        .with_discovery(false)
+        .with_session_resume_hold(Duration::from_secs(30));
+    let master = MasterServer::spawn_with_config(
+        cfg,
+        SchedulerConfig::default().without_host_cpu_backpressure(),
+        ReaperConfig::default(),
+    )
+    .await
+    .unwrap();
+    let addr = master.server_addr;
+
+    // Register a worker over real loopback TCP with SESSION_RESUME.
+    let worker_stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut worker_tx = MessageTransport::new(worker_stream);
+    let worker_id = Uuid::new_v4();
+    worker_tx
+        .send_msg(&WorkerMessage::Register {
+            worker_id,
+            capabilities: WorkerCapabilities::new("alpha-node", 2, 1024, false, false, None),
+            protocol_version: PROTOCOL_VERSION_CURRENT,
+            features: ProtocolCapabilities::all_supported(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        worker_tx.recv_msg::<MasterMessage>().await.unwrap(),
+        Some(MasterMessage::RegisterAck { accepted: true, .. })
+    ));
+
+    let tid = master
+        .queue
+        .submit(Task::new(
+            TaskSpec::new_command("echo", vec!["held".into()]),
+            TaskRequirements::generic(1, 64),
+        ))
+        .await
+        .unwrap();
+    let session_id = master
+        .registry
+        .get_worker(worker_id)
+        .await
+        .unwrap()
+        .session_id;
+    master
+        .queue
+        .schedule_tasks_batch_in_sessions(&[(tid, worker_id, session_id)])
+        .await;
+    master.queue.mark_running(&tid, worker_id).await.unwrap();
+
+    // Close the worker TCP connection cleanly -> Closed cause -> CLOSED_CONNECTION_HOLD.
+    drop(worker_tx);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if master
+            .queue
+            .get_status_detail(&tid)
+            .await
+            .and_then(|d| d.adoptable_by)
+            .is_some()
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "task did not enter adoption hold after TCP EOF"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let client_stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut client = MessageTransport::new(client_stream);
+    client
+        .send_msg(&ClientMessage::GetTaskStatus { task_id: tid })
+        .await
+        .unwrap();
+    match client.recv_msg::<ClientResponse>().await.unwrap() {
+        Some(ClientResponse::TaskStatusInfo {
+            status, state_name, ..
+        }) => {
+            assert_eq!(status, TaskStatus::Queued);
+            assert!(
+                state_name.contains("waiting up to ")
+                    && state_name.contains(" s for worker alpha-node to come back"),
+                "expected D4 hold message in state_name, got {state_name:?}"
+            );
+            // Parse N and confirm it respects CLOSED_CONNECTION_HOLD.
+            let n: u64 = state_name
+                .split("waiting up to ")
+                .nth(1)
+                .and_then(|s| s.split(' ').next())
+                .and_then(|s| s.parse().ok())
+                .expect("numeric seconds in D4 message");
+            let cap = crate::queue::CLOSED_CONNECTION_HOLD.as_secs();
+            assert!((1..=cap).contains(&n), "expected 1..={cap} s, got {n}");
+        }
+        other => panic!("expected TaskStatusInfo, got {other:?}"),
+    }
+
+    // Pending GetTaskResult reports the same explanation while held.
+    client
+        .send_msg(&ClientMessage::GetTaskResult { task_id: tid })
+        .await
+        .unwrap();
+    match client.recv_msg::<ClientResponse>().await.unwrap() {
+        Some(ClientResponse::TaskStatusInfo { state_name, .. }) => {
+            assert!(
+                state_name.contains("for worker alpha-node to come back"),
+                "expected D4 hold message on GetTaskResult, got {state_name:?}"
+            );
+        }
+        other => panic!("expected TaskStatusInfo on pending GetTaskResult, got {other:?}"),
+    }
+
+    // Once adopted back by the worker, status returns to plain "Running".
+    let outcome = master
+        .queue
+        .adopt_session_tasks(worker_id, session_id + 1, &[tid])
+        .await;
+    assert_eq!(outcome.newly_adopted, vec![tid]);
+    client
+        .send_msg(&ClientMessage::GetTaskStatus { task_id: tid })
+        .await
+        .unwrap();
+    match client.recv_msg::<ClientResponse>().await.unwrap() {
+        Some(ClientResponse::TaskStatusInfo {
+            status, state_name, ..
+        }) => {
+            assert_eq!(status, TaskStatus::Running);
+            assert_eq!(state_name, "Running");
+        }
+        other => panic!("expected Running TaskStatusInfo, got {other:?}"),
+    }
+
+    let _ = master.shutdown();
+}

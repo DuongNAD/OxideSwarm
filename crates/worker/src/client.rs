@@ -141,6 +141,32 @@ pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// hammer the Master (which itself delays every failed authentication).
 pub const AUTH_FAILURE_MIN_BACKOFF: Duration = Duration::from_secs(30);
 
+/// Maximum pre-jitter pause before redialing while the worker still holds running or buffered
+/// tasks inside its session-resume window (`SCHED-6`, design 0126 D2; also used during master
+/// handover, design 0127). With a 12 s closed-connection hold on the master, a 1 s cap ensures a
+/// worker cut off for 9 s redials by ~10.2 s while keeping the ordinary 10 s backoff cap when no
+/// tasks are waiting to resume.
+pub const RESUME_DIAL_PAUSE_MAX: Duration = Duration::from_secs(1);
+
+/// Computes the reconnect dial delay for the next attempt, applying [`RESUME_DIAL_PAUSE_MAX`]
+/// while `resume_window_open` is true and preserving any `delay_hint` floor (such as
+/// [`AUTH_FAILURE_MIN_BACKOFF`]).
+pub(crate) fn reconnect_dial_delay(
+    backoff: &mut ExponentialBackoff,
+    resume_window_open: bool,
+    delay_hint: Option<Duration>,
+) -> Duration {
+    let mut delay = if resume_window_open {
+        backoff.next_delay_with_max(RESUME_DIAL_PAUSE_MAX)
+    } else {
+        backoff.next_delay()
+    };
+    if let Some(min_delay) = delay_hint {
+        delay = delay.max(min_delay);
+    }
+    delay
+}
+
 type EvacuationHook = Box<dyn Fn() -> Option<String> + Send + Sync>;
 
 static EVACUATION_REASON_HOOK: std::sync::RwLock<Option<EvacuationHook>> =
@@ -2381,10 +2407,7 @@ impl WorkerClient {
 
                     *self.master_beacon.write().await = None;
 
-                    let mut delay = backoff.next_delay();
-                    if let Some(min_delay) = delay_hint {
-                        delay = delay.max(min_delay);
-                    }
+                    let delay = self.next_reconnect_delay(&mut backoff, delay_hint);
                     let sleep_fut = tokio::time::sleep(delay);
                     tokio::pin!(sleep_fut);
                     let mut should_break = false;
@@ -2504,6 +2527,14 @@ impl WorkerClient {
             }
         }
         run_result
+    }
+
+    fn next_reconnect_delay(
+        &self,
+        backoff: &mut ExponentialBackoff,
+        delay_hint: Option<Duration>,
+    ) -> Duration {
+        reconnect_dial_delay(backoff, self.resume_deadline.is_some(), delay_hint)
     }
 }
 
