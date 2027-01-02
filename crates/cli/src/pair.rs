@@ -842,6 +842,438 @@ async fn find_pending_enrollment(
     }
 }
 
+struct BoundPairListeners {
+    udp_sock: UdpSocket,
+    actual_udp_addr: SocketAddr,
+    tcp_listener: TcpListener,
+    tcp_addr: SocketAddr,
+    udp_override_active: bool,
+}
+
+async fn bind_pair_listeners() -> Result<BoundPairListeners, ExitCode> {
+    let bind_ip = match pair_bind_ip() {
+        Ok(ip) => ip,
+        Err(e) => {
+            eprintln!("{e}");
+            return Err(ExitCode::FAILURE);
+        }
+    };
+    let udp_port = match pair_udp_port() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return Err(ExitCode::FAILURE);
+        }
+    };
+    let udp_override_active = std::env::var(ENV_PAIR_UDP_PORT)
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+
+    // Bind both pairing sockets before creating an invite on the master so port conflicts (e.g.
+    // another active `invite --code` holding UDP 8087) never leave an orphaned invite behind.
+    let udp_bind_addr = SocketAddr::new(bind_ip, udp_port);
+    let udp_sock = match UdpSocket::bind(udp_bind_addr).await {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!(
+                "Cannot bind pairing UDP listener on {udp_bind_addr}: {e}. Only one `invite --code` can listen on UDP port {PAIR_UDP_PORT} at a time."
+            );
+            return Err(ExitCode::FAILURE);
+        }
+    };
+    let actual_udp_addr = match udp_sock.local_addr() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("Cannot inspect pairing UDP listener address: {e}");
+            return Err(ExitCode::FAILURE);
+        }
+    };
+
+    let tcp_bind_addr = SocketAddr::new(bind_ip, 0);
+    let tcp_listener = match TcpListener::bind(tcp_bind_addr).await {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("Cannot bind pairing TCP listener on {tcp_bind_addr}: {e}");
+            return Err(ExitCode::FAILURE);
+        }
+    };
+    let tcp_addr = match tcp_listener.local_addr() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("Cannot inspect pairing TCP listener address: {e}");
+            return Err(ExitCode::FAILURE);
+        }
+    };
+
+    Ok(BoundPairListeners {
+        udp_sock,
+        actual_udp_addr,
+        tcp_listener,
+        tcp_addr,
+        udp_override_active,
+    })
+}
+
+struct CreatedPairInvite {
+    invite_id: String,
+    invite_secret: rusty_grid_core::noise_auth::RedactedBytes32,
+    expires_at: u64,
+    master_key: PublicKey,
+    p2p_ticket: Option<String>,
+}
+
+async fn create_pairing_invite_on_master(
+    connect_addr: &str,
+    cluster_secret: Option<&ClusterSecret>,
+    had_credential: bool,
+    roles: &[rusty_grid_core::noise_auth::MemberRole],
+    expires_in_secs: u64,
+) -> Result<CreatedPairInvite, ExitCode> {
+    let mut transport = match connect_master(connect_addr, cluster_secret).await {
+        Ok(t) => t,
+        Err(e) => {
+            return Err(report_master_failure(
+                connect_addr,
+                had_credential,
+                "Failed to create pairing invite",
+                &e,
+            ));
+        }
+    };
+    if let Err(e) = transport
+        .send_msg(&ClientMessage::CreateInvite {
+            roles: roles.to_vec(),
+            max_uses: 1,
+            expires_in_secs,
+            require_approval: true,
+        })
+        .await
+    {
+        eprintln!("Failed to send CreateInvite request: {e}");
+        return Err(ExitCode::FAILURE);
+    }
+
+    let created = match transport.recv_msg::<ClientResponse>().await {
+        Ok(Some(ClientResponse::InviteCreated {
+            invite_id,
+            invite_secret,
+            expires_at,
+            master_key,
+            p2p_ticket,
+            ..
+        })) => CreatedPairInvite {
+            invite_id,
+            invite_secret,
+            expires_at,
+            master_key,
+            p2p_ticket,
+        },
+        Ok(Some(ClientResponse::Error { message })) => {
+            eprintln!("Error: {message}");
+            return Err(ExitCode::FAILURE);
+        }
+        Ok(other) => {
+            eprintln!("Unexpected response from Master: {other:?}");
+            return Err(ExitCode::FAILURE);
+        }
+        Err(e) => {
+            eprintln!("Failed to read response from Master: {e}");
+            return Err(ExitCode::FAILURE);
+        }
+    };
+    drop(transport);
+    Ok(created)
+}
+
+struct InviterWaitCtx<'a> {
+    connect_addr: &'a str,
+    cluster_secret: Option<&'a ClusterSecret>,
+    invite: &'a CreatedPairInvite,
+    code: &'a PairCode,
+    tcp_port: u16,
+    expires_in_secs: u64,
+    total_deadline: Instant,
+    local_master: &'a Option<String>,
+    local_ticket: &'a Option<String>,
+    cli_master_flag: &'a Option<String>,
+    cfg_ref: Option<&'a ConfigFile>,
+    roles: &'a [rusty_grid_core::noise_auth::MemberRole],
+}
+
+async fn await_inviter_pairing_notice(
+    ctx: &InviterWaitCtx<'_>,
+    udp_sock: UdpSocket,
+    tcp_listener: TcpListener,
+) -> Result<PairPendingNotice, ExitCode> {
+    let mut udp_buf = [0u8; MAX_PAIR_MESSAGE_BYTES];
+
+    let pending_notice = loop {
+        let now = Instant::now();
+        if now >= ctx.total_deadline {
+            revoke_invite_best_effort(ctx.connect_addr, ctx.cluster_secret, &ctx.invite.invite_id)
+                .await;
+            eprintln!(
+                "Pairing code expired after {}s; invite revoked.",
+                ctx.expires_in_secs
+            );
+            return Err(ExitCode::FAILURE);
+        }
+
+        tokio::select! {
+            ctrl_c = tokio::signal::ctrl_c() => {
+                let _ = ctrl_c;
+                revoke_invite_best_effort(ctx.connect_addr, ctx.cluster_secret, &ctx.invite.invite_id).await;
+                eprintln!("Cancelled; invite revoked.");
+                return Err(ExitCode::FAILURE);
+            }
+            _ = tokio::time::sleep_until(ctx.total_deadline) => {
+                revoke_invite_best_effort(ctx.connect_addr, ctx.cluster_secret, &ctx.invite.invite_id).await;
+                eprintln!("Pairing code expired after {}s; invite revoked.", ctx.expires_in_secs);
+                return Err(ExitCode::FAILURE);
+            }
+            recv_res = udp_sock.recv_from(&mut udp_buf) => {
+                if let Ok((n, peer)) = recv_res {
+                    handle_udp_discovery_packet(
+                        &udp_sock,
+                        &udp_buf[..n],
+                        peer,
+                        ctx.code.nameplate,
+                        ctx.tcp_port,
+                    ).await;
+                }
+            }
+            accept_res = tcp_listener.accept() => {
+                let Ok((mut stream, _peer_addr)) = accept_res else {
+                    continue;
+                };
+                let now_after_accept = Instant::now();
+                if now_after_accept >= ctx.total_deadline {
+                    revoke_invite_best_effort(ctx.connect_addr, ctx.cluster_secret, &ctx.invite.invite_id).await;
+                    eprintln!("Pairing code expired; invite revoked.");
+                    return Err(ExitCode::FAILURE);
+                }
+                let remaining_total = ctx.total_deadline - now_after_accept;
+                let notice_timeout = PENDING_NOTICE_TIMEOUT.min(remaining_total);
+
+                let lm = ctx.local_master.clone();
+                let lt = ctx.local_ticket.clone();
+                let pt = ctx.invite.p2p_ticket.clone();
+                let cm = ctx.cli_master_flag.clone();
+                let iid = ctx.invite.invite_id.clone();
+                let isec = ctx.invite.invite_secret;
+                let mk = ctx.invite.master_key;
+                let expires_at = ctx.invite.expires_at;
+                let rls = ctx.roles.to_vec();
+                let ca = ctx.connect_addr.to_string();
+                let cfg_ref = ctx.cfg_ref;
+
+                let outcome = run_inviter_session_on_stream(
+                    &mut stream,
+                    ctx.code,
+                    PAIR_STEP_TIMEOUT,
+                    notice_timeout,
+                    move |local_ip| async move {
+                        let (master, ticket) = resolve_pair_invite_targets(
+                            cm.as_deref(),
+                            lm,
+                            lt,
+                            pt,
+                            cfg_ref,
+                            &ca,
+                            local_ip,
+                        )?;
+                        let token = InviteToken {
+                            master,
+                            ticket,
+                            master_key: mk,
+                            invite_id: iid,
+                            invite_secret: isec,
+                            expires_at,
+                            roles: rls,
+                            require_approval: true,
+                        };
+                        Ok(token.encode())
+                    },
+                )
+                .await;
+
+                match outcome {
+                    InviterExchangeOutcome::StallOrMalformed(_reason) => {
+                        // Single slot held for <= 5 s before `msg_i` was ever sent; keep waiting.
+                        continue;
+                    }
+                    InviterExchangeOutcome::Burned => {
+                        revoke_invite_best_effort(
+                            ctx.connect_addr,
+                            ctx.cluster_secret,
+                            &ctx.invite.invite_id,
+                        )
+                        .await;
+                        eprintln!("{PAIR_BURN_MESSAGE}");
+                        return Err(ExitCode::FAILURE);
+                    }
+                    InviterExchangeOutcome::Paired(notice) => break notice,
+                }
+            }
+        }
+    };
+
+    drop(udp_sock);
+    drop(tcp_listener);
+    Ok(pending_notice)
+}
+
+async fn confirm_and_approve_pairing(
+    connect_addr: &str,
+    cluster_secret: Option<&ClusterSecret>,
+    had_credential: bool,
+    invite: &CreatedPairInvite,
+    pending_notice: &PairPendingNotice,
+    total_deadline: Instant,
+) -> ExitCode {
+    let master_fp = invite.master_key.fingerprint();
+    if pending_notice.master_fingerprint != master_fp {
+        revoke_invite_best_effort(connect_addr, cluster_secret, &invite.invite_id).await;
+        eprintln!("Joiner reported mismatched master fingerprint; invite revoked.");
+        return ExitCode::FAILURE;
+    }
+
+    let pending_info = match find_pending_enrollment(
+        connect_addr,
+        cluster_secret,
+        &pending_notice.pending_id,
+        &invite.invite_id,
+        &master_fp,
+    )
+    .await
+    {
+        Ok(info) => info,
+        Err(e) => {
+            revoke_invite_best_effort(connect_addr, cluster_secret, &invite.invite_id).await;
+            eprintln!("Failed to verify pending enrollment on master: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let safe_name = sanitize_terminal_text(&pending_info.name);
+    let safe_os = sanitize_terminal_text(&pending_info.os);
+    let safe_arch = sanitize_terminal_text(&pending_info.arch);
+    let safe_addr = sanitize_terminal_text(&pending_info.remote_addr);
+    let pairing_check = format_pairing_check(&pending_notice.pairing_code);
+
+    print!(
+        "{safe_name} ({safe_os}/{safe_arch}, {safe_addr}) wants to join. Pairing check {pairing_check}. Approve? [y/N] "
+    );
+    let _ = std::io::stdout().flush();
+
+    let (line_tx, line_rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let res = std::io::stdin().read_line(&mut line).map(|n| (n, line));
+        let _ = line_tx.send(res);
+    });
+
+    let approved_by_user = tokio::select! {
+        res = line_rx => {
+            match res {
+                Ok(Ok((n, line))) if n > 0 => parse_yes_no_confirmation(&line),
+                _ => false,
+            }
+        }
+        ctrl_c = tokio::signal::ctrl_c() => {
+            let _ = ctrl_c;
+            eprintln!("\nCancelled; declining enrollment.");
+            false
+        }
+        _ = tokio::time::sleep_until(total_deadline) => {
+            eprintln!("\nApproval prompt timed out.");
+            false
+        }
+    };
+
+    if !approved_by_user {
+        if let Ok(mut t) = connect_master(connect_addr, cluster_secret).await {
+            let _ = t
+                .send_msg(&ClientMessage::RejectEnrollment {
+                    pending_id: pending_info.pending_id.clone(),
+                })
+                .await;
+            let _ = t.recv_msg::<ClientResponse>().await;
+        }
+        revoke_invite_best_effort(connect_addr, cluster_secret, &invite.invite_id).await;
+        eprintln!("Enrollment declined; invite revoked.");
+        return ExitCode::FAILURE;
+    }
+
+    let clean_digits: String = pending_notice
+        .pairing_code
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_digit())
+        .collect();
+    let pairing_payload = format!("{clean_digits}@{master_fp}");
+
+    let mut approve_transport = match connect_master(connect_addr, cluster_secret).await {
+        Ok(t) => t,
+        Err(e) => {
+            revoke_invite_best_effort(connect_addr, cluster_secret, &invite.invite_id).await;
+            return report_master_failure(
+                connect_addr,
+                had_credential,
+                "Failed to connect to approve enrollment",
+                &e,
+            );
+        }
+    };
+
+    if let Err(e) = approve_transport
+        .send_msg(&ClientMessage::ApproveEnrollment {
+            pending_id: pending_info.pending_id.clone(),
+            pairing_code: RedactedString(pairing_payload),
+        })
+        .await
+    {
+        revoke_invite_best_effort(connect_addr, cluster_secret, &invite.invite_id).await;
+        eprintln!("Failed to send ApproveEnrollment request: {e}");
+        return ExitCode::FAILURE;
+    }
+
+    match approve_transport.recv_msg::<ClientResponse>().await {
+        Ok(Some(ClientResponse::EnrollmentApproved {
+            member_id,
+            name,
+            roles,
+            ..
+        })) => {
+            println!(
+                "Approved {} ({}, roles: {}).",
+                sanitize_terminal_text(&name),
+                sanitize_terminal_text(&member_id),
+                format_roles(&roles)
+            );
+            ExitCode::SUCCESS
+        }
+        Ok(Some(ClientResponse::Error { message })) => {
+            revoke_invite_best_effort(connect_addr, cluster_secret, &invite.invite_id).await;
+            eprintln!(
+                "Enrollment approval failed: {}",
+                sanitize_terminal_text(&message)
+            );
+            ExitCode::FAILURE
+        }
+        Ok(other) => {
+            revoke_invite_best_effort(connect_addr, cluster_secret, &invite.invite_id).await;
+            eprintln!("Unexpected response from Master: {other:?}");
+            ExitCode::FAILURE
+        }
+        Err(e) => {
+            revoke_invite_best_effort(connect_addr, cluster_secret, &invite.invite_id).await;
+            eprintln!("Failed to read approval response from Master: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// Runs `oxideswarm invite --code` (`JOIN-2`).
 pub async fn run_invite_code(
     args: InviteArgs,
@@ -896,58 +1328,9 @@ pub async fn run_invite_code(
             }
         };
 
-    let bind_ip = match pair_bind_ip() {
-        Ok(ip) => ip,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let udp_port = match pair_udp_port() {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let udp_override_active = std::env::var(ENV_PAIR_UDP_PORT)
-        .ok()
-        .is_some_and(|v| !v.trim().is_empty());
-
-    // Bind both pairing sockets before creating an invite on the master so port conflicts (e.g.
-    // another active `invite --code` holding UDP 8087) never leave an orphaned invite behind.
-    let udp_bind_addr = SocketAddr::new(bind_ip, udp_port);
-    let udp_sock = match UdpSocket::bind(udp_bind_addr).await {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!(
-                "Cannot bind pairing UDP listener on {udp_bind_addr}: {e}. Only one `invite --code` can listen on UDP port {PAIR_UDP_PORT} at a time."
-            );
-            return ExitCode::FAILURE;
-        }
-    };
-    let actual_udp_addr = match udp_sock.local_addr() {
-        Ok(a) => a,
-        Err(e) => {
-            eprintln!("Cannot inspect pairing UDP listener address: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let tcp_bind_addr = SocketAddr::new(bind_ip, 0);
-    let tcp_listener = match TcpListener::bind(tcp_bind_addr).await {
+    let listeners = match bind_pair_listeners().await {
         Ok(l) => l,
-        Err(e) => {
-            eprintln!("Cannot bind pairing TCP listener on {tcp_bind_addr}: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let tcp_addr = match tcp_listener.local_addr() {
-        Ok(a) => a,
-        Err(e) => {
-            eprintln!("Cannot inspect pairing TCP listener address: {e}");
-            return ExitCode::FAILURE;
-        }
+        Err(code) => return code,
     };
 
     let code = match PairCode::generate() {
@@ -958,76 +1341,37 @@ pub async fn run_invite_code(
         }
     };
 
-    let mut transport = match connect_master(&connect_addr, cluster_secret.as_ref()).await {
-        Ok(t) => t,
-        Err(e) => {
-            return report_master_failure(
-                &connect_addr,
-                had_credential,
-                "Failed to create pairing invite",
-                &e,
-            )
-        }
-    };
-    if let Err(e) = transport
-        .send_msg(&ClientMessage::CreateInvite {
-            roles: roles.clone(),
-            max_uses: 1,
-            expires_in_secs,
-            require_approval: true,
-        })
-        .await
+    let invite = match create_pairing_invite_on_master(
+        &connect_addr,
+        cluster_secret.as_ref(),
+        had_credential,
+        &roles,
+        expires_in_secs,
+    )
+    .await
     {
-        eprintln!("Failed to send CreateInvite request: {e}");
-        return ExitCode::FAILURE;
-    }
-
-    let (invite_id, invite_secret, expires_at, master_key, p2p_ticket): (
-        String,
-        rusty_grid_core::noise_auth::RedactedBytes32,
-        u64,
-        PublicKey,
-        Option<String>,
-    ) = match transport.recv_msg::<ClientResponse>().await {
-        Ok(Some(ClientResponse::InviteCreated {
-            invite_id,
-            invite_secret,
-            expires_at,
-            master_key,
-            p2p_ticket,
-            ..
-        })) => (invite_id, invite_secret, expires_at, master_key, p2p_ticket),
-        Ok(Some(ClientResponse::Error { message })) => {
-            eprintln!("Error: {message}");
-            return ExitCode::FAILURE;
-        }
-        Ok(other) => {
-            eprintln!("Unexpected response from Master: {other:?}");
-            return ExitCode::FAILURE;
-        }
-        Err(e) => {
-            eprintln!("Failed to read response from Master: {e}");
-            return ExitCode::FAILURE;
-        }
+        Ok(inv) => inv,
+        Err(code) => return code,
     };
-    drop(transport);
 
-    let hint_host = if !tcp_addr.ip().is_unspecified() {
-        normalize_ip(tcp_addr.ip())
+    let hint_host = if !listeners.tcp_addr.ip().is_unspecified() {
+        normalize_ip(listeners.tcp_addr.ip())
     } else {
         rusty_grid_core::discovery::get_local_ip_or_loopback()
     };
-    let pair_host_hint = SocketAddr::new(hint_host, tcp_addr.port());
+    let pair_host_hint = SocketAddr::new(hint_host, listeners.tcp_addr.port());
 
     println!(
-        "Invite {invite_id} ready (roles: {}, expires in {expires_in_secs}s).",
+        "Invite {} ready (roles: {}, expires in {expires_in_secs}s).",
+        invite.invite_id,
         format_roles(&roles)
     );
     println!("Pairing code: {code}");
     println!("On the new machine run: oxideswarm join --code {code}");
-    if udp_override_active {
+    if listeners.udp_override_active {
         println!(
-            "Fallback if broadcasts are blocked: oxideswarm join --code {code} --pair-host {pair_host_hint}  (udp {actual_udp_addr})"
+            "Fallback if broadcasts are blocked: oxideswarm join --code {code} --pair-host {pair_host_hint}  (udp {})",
+            listeners.actual_udp_addr
         );
     } else {
         println!(
@@ -1038,252 +1382,38 @@ pub async fn run_invite_code(
 
     let total_deadline = Instant::now() + Duration::from_secs(expires_in_secs);
     let cli_master_flag = args.master.clone();
-    let cfg_ref = config_file.as_ref();
-    let mut udp_buf = [0u8; MAX_PAIR_MESSAGE_BYTES];
-
-    let pending_notice = loop {
-        let now = Instant::now();
-        if now >= total_deadline {
-            revoke_invite_best_effort(&connect_addr, cluster_secret.as_ref(), &invite_id).await;
-            eprintln!("Pairing code expired after {expires_in_secs}s; invite revoked.");
-            return ExitCode::FAILURE;
-        }
-
-        tokio::select! {
-            ctrl_c = tokio::signal::ctrl_c() => {
-                let _ = ctrl_c;
-                revoke_invite_best_effort(&connect_addr, cluster_secret.as_ref(), &invite_id).await;
-                eprintln!("Cancelled; invite revoked.");
-                return ExitCode::FAILURE;
-            }
-            _ = tokio::time::sleep_until(total_deadline) => {
-                revoke_invite_best_effort(&connect_addr, cluster_secret.as_ref(), &invite_id).await;
-                eprintln!("Pairing code expired after {expires_in_secs}s; invite revoked.");
-                return ExitCode::FAILURE;
-            }
-            recv_res = udp_sock.recv_from(&mut udp_buf) => {
-                if let Ok((n, peer)) = recv_res {
-                    handle_udp_discovery_packet(
-                        &udp_sock,
-                        &udp_buf[..n],
-                        peer,
-                        code.nameplate,
-                        tcp_addr.port(),
-                    ).await;
-                }
-            }
-            accept_res = tcp_listener.accept() => {
-                let Ok((mut stream, _peer_addr)) = accept_res else {
-                    continue;
-                };
-                let now_after_accept = Instant::now();
-                if now_after_accept >= total_deadline {
-                    revoke_invite_best_effort(&connect_addr, cluster_secret.as_ref(), &invite_id).await;
-                    eprintln!("Pairing code expired; invite revoked.");
-                    return ExitCode::FAILURE;
-                }
-                let remaining_total = total_deadline - now_after_accept;
-                let notice_timeout = PENDING_NOTICE_TIMEOUT.min(remaining_total);
-
-                let lm = local_master.clone();
-                let lt = local_ticket.clone();
-                let pt = p2p_ticket.clone();
-                let cm = cli_master_flag.clone();
-                let iid = invite_id.clone();
-                let isec = invite_secret;
-                let mk = master_key;
-                let rls = roles.clone();
-                let ca = connect_addr.clone();
-
-                let outcome = run_inviter_session_on_stream(
-                    &mut stream,
-                    &code,
-                    PAIR_STEP_TIMEOUT,
-                    notice_timeout,
-                    move |local_ip| async move {
-                        let (master, ticket) = resolve_pair_invite_targets(
-                            cm.as_deref(),
-                            lm,
-                            lt,
-                            pt,
-                            cfg_ref,
-                            &ca,
-                            local_ip,
-                        )?;
-                        let token = InviteToken {
-                            master,
-                            ticket,
-                            master_key: mk,
-                            invite_id: iid,
-                            invite_secret: isec,
-                            expires_at,
-                            roles: rls,
-                            require_approval: true,
-                        };
-                        Ok(token.encode())
-                    },
-                )
-                .await;
-
-                match outcome {
-                    InviterExchangeOutcome::StallOrMalformed(_reason) => {
-                        // Single slot held for <= 5 s before `msg_i` was ever sent; keep waiting.
-                        continue;
-                    }
-                    InviterExchangeOutcome::Burned => {
-                        revoke_invite_best_effort(
-                            &connect_addr,
-                            cluster_secret.as_ref(),
-                            &invite_id,
-                        )
-                        .await;
-                        eprintln!("{PAIR_BURN_MESSAGE}");
-                        return ExitCode::FAILURE;
-                    }
-                    InviterExchangeOutcome::Paired(notice) => break notice,
-                }
-            }
-        }
+    let wait_ctx = InviterWaitCtx {
+        connect_addr: &connect_addr,
+        cluster_secret: cluster_secret.as_ref(),
+        invite: &invite,
+        code: &code,
+        tcp_port: listeners.tcp_addr.port(),
+        expires_in_secs,
+        total_deadline,
+        local_master: &local_master,
+        local_ticket: &local_ticket,
+        cli_master_flag: &cli_master_flag,
+        cfg_ref: config_file.as_ref(),
+        roles: &roles,
     };
 
-    drop(udp_sock);
-    drop(tcp_listener);
+    let pending_notice =
+        match await_inviter_pairing_notice(&wait_ctx, listeners.udp_sock, listeners.tcp_listener)
+            .await
+        {
+            Ok(notice) => notice,
+            Err(code) => return code,
+        };
 
-    let master_fp = master_key.fingerprint();
-    if pending_notice.master_fingerprint != master_fp {
-        revoke_invite_best_effort(&connect_addr, cluster_secret.as_ref(), &invite_id).await;
-        eprintln!("Joiner reported mismatched master fingerprint; invite revoked.");
-        return ExitCode::FAILURE;
-    }
-
-    let pending_info = match find_pending_enrollment(
+    confirm_and_approve_pairing(
         &connect_addr,
         cluster_secret.as_ref(),
-        &pending_notice.pending_id,
-        &invite_id,
-        &master_fp,
+        had_credential,
+        &invite,
+        &pending_notice,
+        total_deadline,
     )
     .await
-    {
-        Ok(info) => info,
-        Err(e) => {
-            revoke_invite_best_effort(&connect_addr, cluster_secret.as_ref(), &invite_id).await;
-            eprintln!("Failed to verify pending enrollment on master: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let safe_name = sanitize_terminal_text(&pending_info.name);
-    let safe_os = sanitize_terminal_text(&pending_info.os);
-    let safe_arch = sanitize_terminal_text(&pending_info.arch);
-    let safe_addr = sanitize_terminal_text(&pending_info.remote_addr);
-    let pairing_check = format_pairing_check(&pending_notice.pairing_code);
-
-    print!(
-        "{safe_name} ({safe_os}/{safe_arch}, {safe_addr}) wants to join. Pairing check {pairing_check}. Approve? [y/N] "
-    );
-    let _ = std::io::stdout().flush();
-
-    let (line_tx, line_rx) = tokio::sync::oneshot::channel();
-    std::thread::spawn(move || {
-        let mut line = String::new();
-        let res = std::io::stdin().read_line(&mut line).map(|n| (n, line));
-        let _ = line_tx.send(res);
-    });
-
-    let approved_by_user = tokio::select! {
-        res = line_rx => {
-            match res {
-                Ok(Ok((n, line))) if n > 0 => parse_yes_no_confirmation(&line),
-                _ => false,
-            }
-        }
-        _ = tokio::time::sleep_until(total_deadline) => {
-            eprintln!("\nApproval prompt timed out.");
-            false
-        }
-    };
-
-    if !approved_by_user {
-        if let Ok(mut t) = connect_master(&connect_addr, cluster_secret.as_ref()).await {
-            let _ = t
-                .send_msg(&ClientMessage::RejectEnrollment {
-                    pending_id: pending_info.pending_id.clone(),
-                })
-                .await;
-            let _ = t.recv_msg::<ClientResponse>().await;
-        }
-        revoke_invite_best_effort(&connect_addr, cluster_secret.as_ref(), &invite_id).await;
-        eprintln!("Enrollment declined; invite revoked.");
-        return ExitCode::FAILURE;
-    }
-
-    let clean_digits: String = pending_notice
-        .pairing_code
-        .trim()
-        .chars()
-        .filter(|c| c.is_ascii_digit())
-        .collect();
-    let pairing_payload = format!("{clean_digits}@{master_fp}");
-
-    let mut approve_transport = match connect_master(&connect_addr, cluster_secret.as_ref()).await {
-        Ok(t) => t,
-        Err(e) => {
-            revoke_invite_best_effort(&connect_addr, cluster_secret.as_ref(), &invite_id).await;
-            return report_master_failure(
-                &connect_addr,
-                had_credential,
-                "Failed to connect to approve enrollment",
-                &e,
-            );
-        }
-    };
-
-    if let Err(e) = approve_transport
-        .send_msg(&ClientMessage::ApproveEnrollment {
-            pending_id: pending_info.pending_id.clone(),
-            pairing_code: RedactedString(pairing_payload),
-        })
-        .await
-    {
-        eprintln!("Failed to send ApproveEnrollment request: {e}");
-        return ExitCode::FAILURE;
-    }
-
-    match approve_transport.recv_msg::<ClientResponse>().await {
-        Ok(Some(ClientResponse::EnrollmentApproved {
-            member_id,
-            name,
-            roles,
-            ..
-        })) => {
-            println!(
-                "Approved {} ({}, roles: {}).",
-                sanitize_terminal_text(&name),
-                sanitize_terminal_text(&member_id),
-                format_roles(&roles)
-            );
-            ExitCode::SUCCESS
-        }
-        Ok(Some(ClientResponse::Error { message })) => {
-            revoke_invite_best_effort(&connect_addr, cluster_secret.as_ref(), &invite_id).await;
-            eprintln!(
-                "Enrollment approval failed: {}",
-                sanitize_terminal_text(&message)
-            );
-            ExitCode::FAILURE
-        }
-        Ok(other) => {
-            revoke_invite_best_effort(&connect_addr, cluster_secret.as_ref(), &invite_id).await;
-            eprintln!("Unexpected response from Master: {other:?}");
-            ExitCode::FAILURE
-        }
-        Err(e) => {
-            revoke_invite_best_effort(&connect_addr, cluster_secret.as_ref(), &invite_id).await;
-            eprintln!("Failed to read approval response from Master: {e}");
-            ExitCode::FAILURE
-        }
-    }
 }
 
 /// Runs `oxideswarm join --code <CODE> [--pair-host HOST:PORT]` (`JOIN-2`).

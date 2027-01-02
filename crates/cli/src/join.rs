@@ -1521,28 +1521,29 @@ async fn run_join_invite(
     run_join_invite_with_pair(args, secret_opts, config, text, stdin_is_terminal, None).await
 }
 
-pub(crate) async fn run_join_invite_with_pair(
-    args: JoinArgs,
-    _secret_opts: &SecretOpts,
-    config: Option<&ConfigFile>,
+struct PreparedJoinInvite {
+    token: crate::members_cmd::InviteToken,
+    node_key_path: PathBuf,
+    config_path: PathBuf,
+    master: Option<String>,
+    existing: Option<String>,
+    plan: ConfigPlan,
+    node_key: rusty_grid_core::noise_auth::NodeKeypair,
+    node_key_is_new: bool,
+    codec: rusty_grid_core::protocol::WireCodec,
+}
+
+fn prepare_join_invite_context(
+    args: &JoinArgs,
     text: String,
-    confirm_via_stdin: bool,
-    mut pair_pending_tx: Option<tokio::sync::oneshot::Sender<crate::pair::PairPendingNotice>>,
-) -> ExitCode {
-    use rusty_grid_core::noise_auth::{
-        compute_enroll_proof, default_node_key_path, derive_pairing_code,
-        v3_client_handshake_with_hash, HandshakePurpose, MemberRole, NodeKeypair, ENV_MASTER_KEY,
-    };
-    use rusty_grid_core::protocol::{
-        ClientMessage, ClientResponse, EndpointRole, MessageTransport,
-    };
-    use std::io::Write;
+) -> Result<PreparedJoinInvite, ExitCode> {
+    use rusty_grid_core::noise_auth::{default_node_key_path, NodeKeypair, ENV_MASTER_KEY};
 
     let token = match crate::members_cmd::InviteToken::decode(&text) {
         Ok(t) => t,
         Err(e) => {
             eprintln!("{e}");
-            return ExitCode::FAILURE;
+            return Err(ExitCode::FAILURE);
         }
     };
     drop(text);
@@ -1551,7 +1552,7 @@ pub(crate) async fn run_join_invite_with_pair(
         eprintln!(
             "the invite has expired; ask the cluster admin for a new `oxideswarm invite` (nothing was written)"
         );
-        return ExitCode::FAILURE;
+        return Err(ExitCode::FAILURE);
     }
 
     let master_key_hex = token.master_key.to_hex();
@@ -1560,7 +1561,7 @@ pub(crate) async fn run_join_invite_with_pair(
             eprintln!(
                 "the --master-key flag sets a different master public key and outranks the config file; remove it, then join again; nothing was changed."
             );
-            return ExitCode::FAILURE;
+            return Err(ExitCode::FAILURE);
         }
     }
     if let Ok(env_mk) = std::env::var(ENV_MASTER_KEY) {
@@ -1568,13 +1569,13 @@ pub(crate) async fn run_join_invite_with_pair(
             eprintln!(
                 "the {ENV_MASTER_KEY} environment variable sets a different master public key and outranks the config file; unset it, then join again; nothing was changed."
             );
-            return ExitCode::FAILURE;
+            return Err(ExitCode::FAILURE);
         }
     }
 
     let Some(node_key_path) = default_node_key_path() else {
         eprintln!("cannot determine the home directory for ~/.oxideswarm/node.key");
-        return ExitCode::FAILURE;
+        return Err(ExitCode::FAILURE);
     };
     let config_path = default_oxideswarm_dir()
         .map(|d| d.join(CONFIG_FILE_NAME))
@@ -1586,7 +1587,7 @@ pub(crate) async fn run_join_invite_with_pair(
         Ok(text) => text,
         Err(e) => {
             eprintln!("{e}");
-            return ExitCode::FAILURE;
+            return Err(ExitCode::FAILURE);
         }
     };
     let plan = match plan_target_with_master_key(
@@ -1599,7 +1600,7 @@ pub(crate) async fn run_join_invite_with_pair(
         Ok(p) => p,
         Err(e) => {
             eprintln!("{e}");
-            return ExitCode::FAILURE;
+            return Err(ExitCode::FAILURE);
         }
     };
     if !plan.conflicts.is_empty() && !args.replace_master {
@@ -1608,7 +1609,7 @@ pub(crate) async fn run_join_invite_with_pair(
             config_path.display(),
             plan.conflicts.join(", ")
         );
-        return ExitCode::FAILURE;
+        return Err(ExitCode::FAILURE);
     }
 
     // Load an existing node.key if present, or generate one in memory (never written to disk
@@ -1618,7 +1619,7 @@ pub(crate) async fn run_join_invite_with_pair(
             Ok(kp) => (kp, false),
             Err(e) => {
                 eprintln!("{e}");
-                return ExitCode::FAILURE;
+                return Err(ExitCode::FAILURE);
             }
         }
     } else {
@@ -1626,7 +1627,7 @@ pub(crate) async fn run_join_invite_with_pair(
             Ok(kp) => (kp, true),
             Err(e) => {
                 eprintln!("{e}");
-                return ExitCode::FAILURE;
+                return Err(ExitCode::FAILURE);
             }
         }
     };
@@ -1635,69 +1636,90 @@ pub(crate) async fn run_join_invite_with_pair(
         Ok(c) => c,
         Err(e) => {
             eprintln!("{e}");
-            return ExitCode::FAILURE;
+            return Err(ExitCode::FAILURE);
         }
     };
 
-    // Open the controlling terminal for `[y/N]` confirmation BEFORE connecting to the master so a
-    // headless invocation without `/dev/tty` or `CONIN$` fails without touching the master.
-    let mut confirm_term = match open_confirmation_terminal(confirm_via_stdin) {
-        Ok(t) => Some(t),
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
+    Ok(PreparedJoinInvite {
+        token,
+        node_key_path,
+        config_path,
+        master,
+        existing,
+        plan,
+        node_key,
+        node_key_is_new,
+        codec,
+    })
+}
+
+async fn confirm_no_approval_fingerprint(
+    term: ConfirmationTerminal,
+    fp: &str,
+) -> Result<(), ExitCode> {
+    use std::io::Write;
+
+    flush_confirmation_terminal(&term);
+    println!("Master key fingerprint: {fp}");
+    println!(
+        "WARNING: Joining a cluster gives that cluster's master and clients code execution on this machine (use `oxideswarm worker --isolation fs` where supported)."
+    );
+    print!(
+        "Confirm that this master key fingerprint ({fp}) matches the cluster you intend to join [y/N]: "
+    );
+    let _ = std::io::stdout().flush();
+
+    let confirm_rx = spawn_confirmation_prompt(term);
+    match confirm_rx.await {
+        Ok(Ok(true)) => Ok(()),
+        Ok(Ok(false)) | Err(_) => {
+            eprintln!("Confirmation declined; nothing was written.");
+            Err(ExitCode::FAILURE)
         }
-    };
-
-    let fp = token.master_key.fingerprint();
-
-    // `--no-approval` invite: prompt `[y/N]` on the pinned master key fingerprint BEFORE opening
-    // any connection to the master. The fingerprint comes from the `master_key` in the invite and
-    // the Noise IK handshake proves that exact static key, so prompting first needs nothing from
-    // the session, keeps the 5 s handshake watchdog intact without pre-auth waiter slots, and
-    // omits the pairing code nobody compares.
-    if !token.require_approval {
-        let term = confirm_term
-            .take()
-            .expect("confirm_term available for --no-approval invite");
-        flush_confirmation_terminal(&term);
-        println!("Master key fingerprint: {fp}");
-        println!(
-            "WARNING: Joining a cluster gives that cluster's master and clients code execution on this machine (use `oxideswarm worker --isolation fs` where supported)."
-        );
-        print!(
-            "Confirm that this master key fingerprint ({fp}) matches the cluster you intend to join [y/N]: "
-        );
-        let _ = std::io::stdout().flush();
-
-        let confirm_rx = spawn_confirmation_prompt(term);
-        match confirm_rx.await {
-            Ok(Ok(true)) => {}
-            Ok(Ok(false)) | Err(_) => {
-                eprintln!("Confirmation declined; nothing was written.");
-                return ExitCode::FAILURE;
-            }
-            Ok(Err(e)) => {
-                eprintln!("{e}; nothing was written.");
-                return ExitCode::FAILURE;
-            }
+        Ok(Err(e)) => {
+            eprintln!("{e}; nothing was written.");
+            Err(ExitCode::FAILURE)
         }
     }
+}
 
-    let stream = match open_enroll_stream(master.as_deref(), token.ticket.as_deref()).await {
+async fn connect_and_submit_enroll(
+    prepared: &PreparedJoinInvite,
+    config: Option<&ConfigFile>,
+) -> Result<
+    (
+        rusty_grid_core::protocol::MessageTransport<rusty_grid_core::transport::GridStream>,
+        [u8; 32],
+        rusty_grid_core::protocol::ClientResponse,
+    ),
+    ExitCode,
+> {
+    use rusty_grid_core::noise_auth::{
+        compute_enroll_proof, v3_client_handshake_with_hash, HandshakePurpose,
+    };
+    use rusty_grid_core::protocol::{
+        ClientMessage, ClientResponse, EndpointRole, MessageTransport,
+    };
+
+    let stream = match open_enroll_stream(
+        prepared.master.as_deref(),
+        prepared.token.ticket.as_deref(),
+    )
+    .await
+    {
         Ok(s) => s,
         Err(e) => {
             eprintln!("{e}");
-            return ExitCode::FAILURE;
+            return Err(ExitCode::FAILURE);
         }
     };
-    let mut transport = MessageTransport::with_codec(stream, codec);
+    let mut transport = MessageTransport::with_codec(stream, prepared.codec);
     let hs_res = tokio::time::timeout(
         crate::connect::AUTH_TIMEOUT,
         v3_client_handshake_with_hash(
             &mut transport,
-            &node_key,
-            &token.master_key,
+            &prepared.node_key,
+            &prepared.token.master_key,
             HandshakePurpose::Enroll,
         ),
     )
@@ -1706,19 +1728,19 @@ pub(crate) async fn run_join_invite_with_pair(
         Ok(Ok(pair)) => pair,
         Ok(Err(e)) => {
             eprintln!("Enrollment handshake failed: {e}");
-            return ExitCode::from(AUTH_EXIT_CODE);
+            return Err(ExitCode::from(AUTH_EXIT_CODE));
         }
         Err(_) => {
             eprintln!(
                 "Enrollment handshake timed out after {}s",
                 crate::connect::AUTH_TIMEOUT.as_secs()
             );
-            return ExitCode::FAILURE;
+            return Err(ExitCode::FAILURE);
         }
     };
     transport.enable_encryption(&session_key, EndpointRole::Client);
 
-    let proof = compute_enroll_proof(token.invite_secret.as_bytes(), &handshake_hash);
+    let proof = compute_enroll_proof(prepared.token.invite_secret.as_bytes(), &handshake_hash);
     let machine_name = config
         .and_then(|c| c.worker.as_ref())
         .and_then(|w| w.name.as_deref())
@@ -1728,7 +1750,7 @@ pub(crate) async fn run_join_invite_with_pair(
 
     if let Err(e) = transport
         .send_msg(&ClientMessage::Enroll {
-            invite_id: token.invite_id.clone(),
+            invite_id: prepared.token.invite_id.clone(),
             proof,
             name: machine_name,
             os: std::env::consts::OS.to_string(),
@@ -1737,7 +1759,7 @@ pub(crate) async fn run_join_invite_with_pair(
         .await
     {
         eprintln!("Failed to send enrollment request: {e}");
-        return ExitCode::FAILURE;
+        return Err(ExitCode::FAILURE);
     }
 
     let first_reply = match tokio::time::timeout(
@@ -1749,272 +1771,297 @@ pub(crate) async fn run_join_invite_with_pair(
         Ok(Ok(Some(reply))) => reply,
         Ok(Ok(None)) => {
             eprintln!("Master closed connection during enrollment");
-            return ExitCode::from(AUTH_EXIT_CODE);
+            return Err(ExitCode::from(AUTH_EXIT_CODE));
         }
         Ok(Err(e)) => {
             eprintln!("Failed to read enrollment reply: {e}");
-            return ExitCode::FAILURE;
+            return Err(ExitCode::FAILURE);
         }
         Err(_) => {
             eprintln!("Timed out waiting for enrollment reply from Master");
-            return ExitCode::FAILURE;
+            return Err(ExitCode::FAILURE);
         }
     };
 
-    let (member_id, roles) = if !token.require_approval {
-        match first_reply {
-            ClientResponse::EnrollRejected { message } | ClientResponse::Error { message } => {
-                print_enrollment_rejected(&message);
-                return ExitCode::from(AUTH_EXIT_CODE);
-            }
-            ClientResponse::Enrolled { member_id, roles } => (member_id, roles),
-            other => {
-                eprintln!("Unexpected enrollment reply from Master: {other:?}");
-                return ExitCode::FAILURE;
-            }
-        }
-    } else {
-        let pairing_code = derive_pairing_code(&handshake_hash);
-        let confirm_term = confirm_term
-            .take()
-            .expect("confirm_term available for approval invite");
+    Ok((transport, handshake_hash, first_reply))
+}
 
-        let mut approved: Option<(String, Vec<MemberRole>)> = match first_reply {
-            ClientResponse::EnrollRejected { message } | ClientResponse::Error { message } => {
-                print_enrollment_rejected(&message);
-                return ExitCode::from(AUTH_EXIT_CODE);
-            }
-            ClientResponse::EnrollPending { pending_id } => {
-                if let Some(tx) = pair_pending_tx.take() {
-                    let _ = tx.send(crate::pair::PairPendingNotice {
-                        pending_id: pending_id.clone(),
-                        pairing_code: pairing_code.as_str().to_string(),
-                        master_fingerprint: fp.clone(),
-                    });
-                }
-                println!(
-                    "Pairing code: {}  (Master key fingerprint: {fp})",
-                    pairing_code.as_str()
-                );
-                println!(
-                    "Pending enrollment ID: {pending_id} (waiting for admin approval: `oxideswarm members approve {pending_id} --code {} --fingerprint {fp}`)",
-                    pairing_code.as_str()
-                );
-                None
-            }
-            ClientResponse::Enrolled { member_id, roles } => {
-                println!(
-                    "Pairing code: {}  (Master key fingerprint: {fp})",
-                    pairing_code.as_str()
-                );
-                println!(
-                    "{}",
-                    crate::members_cmd::enroll_confirm_deadline_notice(
-                        chrono::Local::now(),
-                        rusty_grid_master::server::ENROLL_CONFIRM_TIMEOUT_SECS,
-                        true
-                    )
-                );
-                Some((member_id, roles))
-            }
-            other => {
-                eprintln!("Unexpected enrollment reply from Master: {other:?}");
-                return ExitCode::FAILURE;
-            }
-        };
+fn handle_approval_enroll_message(
+    msg_res: std::result::Result<
+        Option<rusty_grid_core::protocol::ClientResponse>,
+        rusty_grid_core::protocol::ProtocolError,
+    >,
+    leading_newline: bool,
+) -> Result<Option<(String, Vec<rusty_grid_core::noise_auth::MemberRole>)>, ExitCode> {
+    use rusty_grid_core::protocol::ClientResponse;
 
-        flush_confirmation_terminal(&confirm_term);
-        println!(
-            "WARNING: Joining a cluster gives that cluster's master and clients code execution on this machine (use `oxideswarm worker --isolation fs` where supported)."
-        );
-        print!(
-            "Confirm that the cluster admin's master shows this pairing code and fingerprint [y/N]: "
-        );
-        let _ = std::io::stdout().flush();
-
-        let mut confirm_rx = spawn_confirmation_prompt(confirm_term);
-        let mut confirmed: Option<bool> = None;
-
-        while approved.is_none() || confirmed.is_none() {
-            if approved.is_none() && confirmed.is_none() {
-                tokio::select! {
-                    conf_res = &mut confirm_rx => {
-                        match conf_res {
-                            Ok(Ok(true)) => {
-                                confirmed = Some(true);
-                            }
-                            Ok(Ok(false)) | Err(_) => {
-                                drop(transport);
-                                eprintln!("Confirmation declined; nothing was written.");
-                                return ExitCode::FAILURE;
-                            }
-                            Ok(Err(e)) => {
-                                drop(transport);
-                                eprintln!("{e}; nothing was written.");
-                                return ExitCode::FAILURE;
-                            }
-                        }
-                    }
-                    msg_res = transport.recv_msg::<ClientResponse>() => {
-                        match msg_res {
-                            Ok(Some(ClientResponse::EnrollKeepalive)) => {}
-                            Ok(Some(ClientResponse::Enrolled { member_id, roles })) => {
-                                println!("\n{}", crate::members_cmd::enroll_confirm_deadline_notice(chrono::Local::now(), rusty_grid_master::server::ENROLL_CONFIRM_TIMEOUT_SECS, true));
-                                approved = Some((member_id, roles));
-                            }
-                            Ok(Some(ClientResponse::EnrollRejected { message }))
-                            | Ok(Some(ClientResponse::Error { message })) => {
-                                print_enrollment_rejected(&message);
-                                return ExitCode::from(AUTH_EXIT_CODE);
-                            }
-                            Ok(Some(other)) => {
-                                eprintln!("Unexpected enrollment message from Master: {other:?}");
-                                return ExitCode::FAILURE;
-                            }
-                            Ok(None) => {
-                                eprintln!("Connection closed by Master before enrollment was approved");
-                                return ExitCode::FAILURE;
-                            }
-                            Err(e) => {
-                                eprintln!("Connection error while awaiting approval: {e}");
-                                return ExitCode::FAILURE;
-                            }
-                        }
-                    }
-                }
-            } else if confirmed.is_none() {
-                match (&mut confirm_rx).await {
-                    Ok(Ok(true)) => {
-                        confirmed = Some(true);
-                    }
-                    Ok(Ok(false)) | Err(_) => {
-                        let _ = transport
-                            .send_msg(&ClientMessage::RejectEnrollment {
-                                pending_id: String::new(),
-                            })
-                            .await;
-                        let _ = tokio::time::timeout(
-                            Duration::from_secs(2),
-                            transport.recv_msg::<ClientResponse>(),
-                        )
-                        .await;
-                        drop(transport);
-                        eprintln!("Confirmation declined; nothing was written.");
-                        return ExitCode::FAILURE;
-                    }
-                    Ok(Err(e)) => {
-                        let _ = transport
-                            .send_msg(&ClientMessage::RejectEnrollment {
-                                pending_id: String::new(),
-                            })
-                            .await;
-                        let _ = tokio::time::timeout(
-                            Duration::from_secs(2),
-                            transport.recv_msg::<ClientResponse>(),
-                        )
-                        .await;
-                        drop(transport);
-                        eprintln!("{e}; nothing was written.");
-                        return ExitCode::FAILURE;
-                    }
-                }
+    match msg_res {
+        Ok(Some(ClientResponse::EnrollKeepalive)) => Ok(None),
+        Ok(Some(ClientResponse::Enrolled { member_id, roles })) => {
+            let notice = crate::members_cmd::enroll_confirm_deadline_notice(
+                chrono::Local::now(),
+                rusty_grid_master::server::ENROLL_CONFIRM_TIMEOUT_SECS,
+                true,
+            );
+            if leading_newline {
+                println!("\n{notice}");
             } else {
-                match transport.recv_msg::<ClientResponse>().await {
-                    Ok(Some(ClientResponse::EnrollKeepalive)) => {}
-                    Ok(Some(ClientResponse::Enrolled { member_id, roles })) => {
-                        println!(
-                            "{}",
-                            crate::members_cmd::enroll_confirm_deadline_notice(
-                                chrono::Local::now(),
-                                rusty_grid_master::server::ENROLL_CONFIRM_TIMEOUT_SECS,
-                                true
-                            )
-                        );
-                        approved = Some((member_id, roles));
+                println!("{notice}");
+            }
+            Ok(Some((member_id, roles)))
+        }
+        Ok(Some(ClientResponse::EnrollRejected { message }))
+        | Ok(Some(ClientResponse::Error { message })) => {
+            print_enrollment_rejected(&message);
+            Err(ExitCode::from(AUTH_EXIT_CODE))
+        }
+        Ok(Some(other)) => {
+            eprintln!("Unexpected enrollment message from Master: {other:?}");
+            Err(ExitCode::FAILURE)
+        }
+        Ok(None) => {
+            eprintln!("Connection closed by Master before enrollment was approved");
+            Err(ExitCode::FAILURE)
+        }
+        Err(e) => {
+            eprintln!("Connection error while awaiting approval: {e}");
+            Err(ExitCode::FAILURE)
+        }
+    }
+}
+
+async fn send_reject_enrollment_and_drop(
+    mut transport: rusty_grid_core::protocol::MessageTransport<
+        rusty_grid_core::transport::GridStream,
+    >,
+    err_msg: String,
+) -> ExitCode {
+    use rusty_grid_core::protocol::{ClientMessage, ClientResponse};
+
+    let _ = transport
+        .send_msg(&ClientMessage::RejectEnrollment {
+            pending_id: String::new(),
+        })
+        .await;
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        transport.recv_msg::<ClientResponse>(),
+    )
+    .await;
+    drop(transport);
+    eprintln!("{err_msg}");
+    ExitCode::FAILURE
+}
+
+async fn send_enrollment_commit_hello(
+    transport: &mut rusty_grid_core::protocol::MessageTransport<
+        rusty_grid_core::transport::GridStream,
+    >,
+) -> Result<(), ExitCode> {
+    use rusty_grid_core::protocol::{ClientMessage, ClientResponse};
+
+    // Send post-approval confirmation (`ClientMessage::Hello`) so the master commits the
+    // approved enrollment instead of rolling it back on disconnect.
+    if let Err(e) = transport.send_msg(&ClientMessage::Hello).await {
+        eprintln!("Failed to send enrollment confirmation to Master: {e}");
+        return Err(ExitCode::FAILURE);
+    }
+    match tokio::time::timeout(
+        crate::connect::AUTH_TIMEOUT,
+        transport.recv_msg::<ClientResponse>(),
+    )
+    .await
+    {
+        Ok(Ok(Some(ClientResponse::Hello { .. }))) => Ok(()),
+        Ok(Ok(Some(ClientResponse::EnrollRejected { message })))
+        | Ok(Ok(Some(ClientResponse::Error { message }))) => {
+            print_enrollment_rejected(&message);
+            Err(ExitCode::from(AUTH_EXIT_CODE))
+        }
+        Ok(Ok(other)) => {
+            eprintln!("Unexpected enrollment confirmation reply from Master: {other:?}");
+            Err(ExitCode::FAILURE)
+        }
+        Ok(Err(e)) => {
+            eprintln!("Failed to read enrollment confirmation reply: {e}");
+            Err(ExitCode::FAILURE)
+        }
+        Err(_) => {
+            eprintln!("Timed out waiting for enrollment confirmation reply from Master");
+            Err(ExitCode::FAILURE)
+        }
+    }
+}
+
+async fn complete_approval_enrollment(
+    mut transport: rusty_grid_core::protocol::MessageTransport<
+        rusty_grid_core::transport::GridStream,
+    >,
+    first_reply: rusty_grid_core::protocol::ClientResponse,
+    handshake_hash: &[u8; 32],
+    confirm_term: ConfirmationTerminal,
+    fp: &str,
+    mut pair_pending_tx: Option<tokio::sync::oneshot::Sender<crate::pair::PairPendingNotice>>,
+) -> Result<(String, Vec<rusty_grid_core::noise_auth::MemberRole>), ExitCode> {
+    use rusty_grid_core::noise_auth::{derive_pairing_code, MemberRole};
+    use rusty_grid_core::protocol::ClientResponse;
+    use std::io::Write;
+
+    let pairing_code = derive_pairing_code(handshake_hash);
+    let mut approved: Option<(String, Vec<MemberRole>)> = match first_reply {
+        ClientResponse::EnrollRejected { message } | ClientResponse::Error { message } => {
+            print_enrollment_rejected(&message);
+            return Err(ExitCode::from(AUTH_EXIT_CODE));
+        }
+        ClientResponse::EnrollPending { pending_id } => {
+            if let Some(tx) = pair_pending_tx.take() {
+                let _ = tx.send(crate::pair::PairPendingNotice {
+                    pending_id: pending_id.clone(),
+                    pairing_code: pairing_code.as_str().to_string(),
+                    master_fingerprint: fp.to_string(),
+                });
+            }
+            println!(
+                "Pairing code: {}  (Master key fingerprint: {fp})",
+                pairing_code.as_str()
+            );
+            println!(
+                "Pending enrollment ID: {pending_id} (waiting for admin approval: `oxideswarm members approve {pending_id} --code {} --fingerprint {fp}`)",
+                pairing_code.as_str()
+            );
+            None
+        }
+        ClientResponse::Enrolled { member_id, roles } => {
+            println!(
+                "Pairing code: {}  (Master key fingerprint: {fp})",
+                pairing_code.as_str()
+            );
+            println!(
+                "{}",
+                crate::members_cmd::enroll_confirm_deadline_notice(
+                    chrono::Local::now(),
+                    rusty_grid_master::server::ENROLL_CONFIRM_TIMEOUT_SECS,
+                    true
+                )
+            );
+            Some((member_id, roles))
+        }
+        other => {
+            eprintln!("Unexpected enrollment reply from Master: {other:?}");
+            return Err(ExitCode::FAILURE);
+        }
+    };
+
+    flush_confirmation_terminal(&confirm_term);
+    println!(
+        "WARNING: Joining a cluster gives that cluster's master and clients code execution on this machine (use `oxideswarm worker --isolation fs` where supported)."
+    );
+    print!(
+        "Confirm that the cluster admin's master shows this pairing code and fingerprint [y/N]: "
+    );
+    let _ = std::io::stdout().flush();
+
+    let mut confirm_rx = spawn_confirmation_prompt(confirm_term);
+    let mut confirmed: Option<bool> = None;
+
+    while approved.is_none() || confirmed.is_none() {
+        if approved.is_none() && confirmed.is_none() {
+            tokio::select! {
+                conf_res = &mut confirm_rx => {
+                    match conf_res {
+                        Ok(Ok(true)) => {
+                            confirmed = Some(true);
+                        }
+                        Ok(Ok(false)) | Err(_) => {
+                            drop(transport);
+                            eprintln!("Confirmation declined; nothing was written.");
+                            return Err(ExitCode::FAILURE);
+                        }
+                        Ok(Err(e)) => {
+                            drop(transport);
+                            eprintln!("{e}; nothing was written.");
+                            return Err(ExitCode::FAILURE);
+                        }
                     }
-                    Ok(Some(ClientResponse::EnrollRejected { message }))
-                    | Ok(Some(ClientResponse::Error { message })) => {
-                        print_enrollment_rejected(&message);
-                        return ExitCode::from(AUTH_EXIT_CODE);
-                    }
-                    Ok(Some(other)) => {
-                        eprintln!("Unexpected enrollment message from Master: {other:?}");
-                        return ExitCode::FAILURE;
-                    }
-                    Ok(None) => {
-                        eprintln!("Connection closed by Master before enrollment was approved");
-                        return ExitCode::FAILURE;
-                    }
-                    Err(e) => {
-                        eprintln!("Connection error while awaiting approval: {e}");
-                        return ExitCode::FAILURE;
+                }
+                msg_res = transport.recv_msg::<ClientResponse>() => {
+                    if let Some(pair) = handle_approval_enroll_message(msg_res, true)? {
+                        approved = Some(pair);
                     }
                 }
             }
-        }
-
-        // Send post-approval confirmation (`ClientMessage::Hello`) so the master commits the
-        // approved enrollment instead of rolling it back on disconnect.
-        if let Err(e) = transport.send_msg(&ClientMessage::Hello).await {
-            eprintln!("Failed to send enrollment confirmation to Master: {e}");
-            return ExitCode::FAILURE;
-        }
-        match tokio::time::timeout(
-            crate::connect::AUTH_TIMEOUT,
-            transport.recv_msg::<ClientResponse>(),
-        )
-        .await
+        } else if confirmed.is_none() {
+            match (&mut confirm_rx).await {
+                Ok(Ok(true)) => {
+                    confirmed = Some(true);
+                }
+                Ok(Ok(false)) | Err(_) => {
+                    return Err(send_reject_enrollment_and_drop(
+                        transport,
+                        "Confirmation declined; nothing was written.".to_string(),
+                    )
+                    .await);
+                }
+                Ok(Err(e)) => {
+                    return Err(send_reject_enrollment_and_drop(
+                        transport,
+                        format!("{e}; nothing was written."),
+                    )
+                    .await);
+                }
+            }
+        } else if let Some(pair) =
+            handle_approval_enroll_message(transport.recv_msg::<ClientResponse>().await, false)?
         {
-            Ok(Ok(Some(ClientResponse::Hello { .. }))) => {}
-            Ok(Ok(Some(ClientResponse::EnrollRejected { message })))
-            | Ok(Ok(Some(ClientResponse::Error { message }))) => {
-                print_enrollment_rejected(&message);
-                return ExitCode::from(AUTH_EXIT_CODE);
-            }
-            Ok(Ok(other)) => {
-                eprintln!("Unexpected enrollment confirmation reply from Master: {other:?}");
-                return ExitCode::FAILURE;
-            }
-            Ok(Err(e)) => {
-                eprintln!("Failed to read enrollment confirmation reply: {e}");
-                return ExitCode::FAILURE;
-            }
-            Err(_) => {
-                eprintln!("Timed out waiting for enrollment confirmation reply from Master");
-                return ExitCode::FAILURE;
-            }
+            approved = Some(pair);
         }
+    }
 
-        approved.expect("approved is Some after loop")
-    };
-
+    send_enrollment_commit_hello(&mut transport).await?;
     drop(transport);
+    Ok(approved.expect("approved is Some after loop"))
+}
 
-    if node_key_is_new {
-        if let Err(e) = node_key.save_file(&node_key_path, false) {
+async fn finalize_enrolled_join(
+    args: &JoinArgs,
+    prepared: PreparedJoinInvite,
+    member_id: String,
+    roles: Vec<rusty_grid_core::noise_auth::MemberRole>,
+) -> ExitCode {
+    use rusty_grid_core::noise_auth::MemberRole;
+
+    if prepared.node_key_is_new {
+        if let Err(e) = prepared.node_key.save_file(&prepared.node_key_path, false) {
             eprintln!(
                 "Failed to save node key to {}: {e}",
-                node_key_path.display()
+                prepared.node_key_path.display()
             );
             return ExitCode::FAILURE;
         }
-        println!("Node key saved to {}", node_key_path.display());
+        println!("Node key saved to {}", prepared.node_key_path.display());
     } else {
-        println!("Using existing node key at {}", node_key_path.display());
+        println!(
+            "Using existing node key at {}",
+            prepared.node_key_path.display()
+        );
     }
 
-    if plan.changes.is_empty() {
+    if prepared.plan.changes.is_empty() {
         println!(
             "{} already names this master and key",
-            config_path.display()
+            prepared.config_path.display()
         );
     } else {
-        match apply_plan(&config_path, existing.as_deref(), &plan) {
+        match apply_plan(
+            &prepared.config_path,
+            prepared.existing.as_deref(),
+            &prepared.plan,
+        ) {
             Ok(backup) => {
                 eprintln!(
                     "Changed in {}: {}",
-                    config_path.display(),
-                    plan.changes.join(", ")
+                    prepared.config_path.display(),
+                    prepared.plan.changes.join(", ")
                 );
                 if let Some(backup) = backup {
                     eprintln!("Previous file kept as {} (owner-only)", backup.display());
@@ -2032,10 +2079,10 @@ pub(crate) async fn run_join_invite_with_pair(
         member_id,
         crate::members_cmd::format_roles(&roles)
     );
-    if let Some(ref m) = master {
+    if let Some(ref m) = prepared.master {
         println!("Master: {m}");
     }
-    if token.ticket.is_some() {
+    if prepared.token.ticket.is_some() {
         println!("The master's P2P ticket was saved as the worker's `p2p_ticket`.");
     }
     println!("Start a worker here with: oxideswarm worker");
@@ -2043,7 +2090,11 @@ pub(crate) async fn run_join_invite_with_pair(
     if args.no_doctor {
         return ExitCode::SUCCESS;
     }
-    let Some(check_target) = master.as_deref().or(token.ticket.as_deref()) else {
+    let Some(check_target) = prepared
+        .master
+        .as_deref()
+        .or(prepared.token.ticket.as_deref())
+    else {
         return ExitCode::SUCCESS;
     };
 
@@ -2056,7 +2107,7 @@ pub(crate) async fn run_join_invite_with_pair(
             ..DoctorOptions::default()
         };
         let report = crate::connect::with_client_v3_auth(
-            Some((node_key, token.master_key)),
+            Some((prepared.node_key, prepared.token.master_key)),
             run_doctor(check_target, None, &options),
         )
         .await;
@@ -2071,12 +2122,95 @@ pub(crate) async fn run_join_invite_with_pair(
     } else {
         run_worker_member_readonly_check(
             check_target,
-            node_key,
-            token.master_key,
+            prepared.node_key,
+            prepared.token.master_key,
             args.expect_workers,
         )
         .await
     }
+}
+
+pub(crate) async fn run_join_invite_with_pair(
+    args: JoinArgs,
+    _secret_opts: &SecretOpts,
+    config: Option<&ConfigFile>,
+    text: String,
+    confirm_via_stdin: bool,
+    pair_pending_tx: Option<tokio::sync::oneshot::Sender<crate::pair::PairPendingNotice>>,
+) -> ExitCode {
+    use rusty_grid_core::protocol::ClientResponse;
+
+    let prepared = match prepare_join_invite_context(&args, text) {
+        Ok(ctx) => ctx,
+        Err(code) => return code,
+    };
+
+    // Open the controlling terminal for `[y/N]` confirmation BEFORE connecting to the master so a
+    // headless invocation without `/dev/tty` or `CONIN$` fails without touching the master.
+    let mut confirm_term = match open_confirmation_terminal(confirm_via_stdin) {
+        Ok(t) => Some(t),
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let fp = prepared.token.master_key.fingerprint();
+
+    // `--no-approval` invite: prompt `[y/N]` on the pinned master key fingerprint BEFORE opening
+    // any connection to the master. The fingerprint comes from the `master_key` in the invite and
+    // the Noise IK handshake proves that exact static key, so prompting first needs nothing from
+    // the session, keeps the 5 s handshake watchdog intact without pre-auth waiter slots, and
+    // omits the pairing code nobody compares.
+    if !prepared.token.require_approval {
+        let term = confirm_term
+            .take()
+            .expect("confirm_term available for --no-approval invite");
+        if let Err(code) = confirm_no_approval_fingerprint(term, &fp).await {
+            return code;
+        }
+    }
+
+    let (transport, handshake_hash, first_reply) =
+        match connect_and_submit_enroll(&prepared, config).await {
+            Ok(res) => res,
+            Err(code) => return code,
+        };
+
+    let (member_id, roles) = if !prepared.token.require_approval {
+        let res = match first_reply {
+            ClientResponse::EnrollRejected { message } | ClientResponse::Error { message } => {
+                print_enrollment_rejected(&message);
+                return ExitCode::from(AUTH_EXIT_CODE);
+            }
+            ClientResponse::Enrolled { member_id, roles } => (member_id, roles),
+            other => {
+                eprintln!("Unexpected enrollment reply from Master: {other:?}");
+                return ExitCode::FAILURE;
+            }
+        };
+        drop(transport);
+        res
+    } else {
+        let term = confirm_term
+            .take()
+            .expect("confirm_term available for approval invite");
+        match complete_approval_enrollment(
+            transport,
+            first_reply,
+            &handshake_hash,
+            term,
+            &fp,
+            pair_pending_tx,
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(code) => return code,
+        }
+    };
+
+    finalize_enrolled_join(&args, prepared, member_id, roles).await
 }
 
 #[cfg(test)]

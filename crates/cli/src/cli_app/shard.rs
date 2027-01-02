@@ -790,58 +790,100 @@ pub(super) async fn run_shard_with_secret(
     .await
 }
 
-async fn run_shard_with_secret_inner(
-    args: ShardArgs,
-    config_file: Option<ConfigFile>,
-    secret_opts: SecretOpts,
-) -> ExitCode {
+struct PreparedCliShard {
+    env: std::collections::HashMap<String, String>,
+    placement: Placement,
+    spec: TaskSpec,
+    build_once_mode: BuildOnceBackend,
+    user_output_globs: Vec<String>,
+    junit_patterns: Vec<OutputPattern>,
+    effective_output_globs: Vec<String>,
+    master_addr: String,
+    secret: Option<rusty_grid_core::cluster_auth::ClusterSecret>,
+    requirements: TaskRequirements,
+}
+
+struct CliShardAssignments {
+    workers: Vec<rusty_grid_core::WorkerCapabilities>,
+    platform_tools: crate::shard::PlatformToolMap,
+    assignments: Vec<crate::shard::ShardAssignment>,
+}
+
+struct CliShardUploads {
+    extra_inputs: PreparedInputs,
+    total_upload: Option<UploadReport>,
+    build_source_scan: Option<crate::shard::BuildSourceScan>,
+    workspace_ref: Option<WorkspaceRef>,
+}
+
+struct CliBuildOnceState {
+    template_inputs: Vec<TaskInput>,
+    build_once_map: Option<std::collections::BTreeMap<(String, String), BuildOnceOutcome>>,
+    build_once_list: Vec<BuildOnceOutcome>,
+    nextest_config_staged: Option<StagedFile>,
+    run_deadline: Option<tokio::time::Instant>,
+}
+
+fn validate_and_prepare_shard_args(
+    args: &ShardArgs,
+    config_file: Option<&ConfigFile>,
+    secret_opts: &SecretOpts,
+) -> Result<PreparedCliShard, ExitCode> {
     if let Err(e) = validate_shard_count(args.count) {
-        return emit_cli_error(args.json, &e);
+        return Err(emit_cli_error(args.json, &e));
     }
 
     if let Some(ref ws_name) = args.workspace {
         if let Err(e) = rusty_grid_core::task::validate_workspace_name(ws_name) {
-            return emit_cli_error(args.json, &format!("--workspace: {e}"));
+            return Err(emit_cli_error(args.json, &format!("--workspace: {e}")));
         }
         if args.build_once {
-            return emit_cli_error(
+            return Err(emit_cli_error(
                 args.json,
                 "--workspace cannot be combined with --build-once (workloads.rs forbids combining Task::workspace with Task::inputs)",
-            );
+            ));
         }
         if !args.inputs.is_empty() {
-            return emit_cli_error(
+            return Err(emit_cli_error(
                 args.json,
                 "--workspace cannot be combined with --input (workloads.rs forbids combining Task::workspace with Task::inputs)",
-            );
+            ));
         }
         if args.no_sync && args.sync.is_some() {
-            return emit_cli_error(args.json, "--no-sync cannot be combined with --sync");
+            return Err(emit_cli_error(
+                args.json,
+                "--no-sync cannot be combined with --sync",
+            ));
         }
     } else if args.sync.is_some() || args.no_sync || args.cwd.is_some() {
-        return emit_cli_error(
+        return Err(emit_cli_error(
             args.json,
             "--sync, --no-sync, and --cwd require --workspace",
-        );
+        ));
     }
 
     let env = match parse_env_pairs(&args.env) {
         Ok(e) => e,
-        Err(e) => return emit_cli_error(args.json, &e),
+        Err(e) => return Err(emit_cli_error(args.json, &e)),
     };
-    let placement = match build_shard_placement(&args) {
+    let placement = match build_shard_placement(args) {
         Ok(p) => p,
-        Err(e) => return emit_cli_error(args.json, &e),
+        Err(e) => return Err(emit_cli_error(args.json, &e)),
     };
-    let spec = match build_shard_spec(&args, env.clone()) {
+    let spec = match build_shard_spec(args, env.clone()) {
         Ok(s) => s,
-        Err(e) => return emit_cli_error(args.json, &e),
+        Err(e) => return Err(emit_cli_error(args.json, &e)),
     };
 
     let build_once_mode = match args.build_once_mode.as_deref() {
         Some(raw) => match BuildOnceBackend::parse(raw) {
             Ok(mode) => mode,
-            Err(e) => return emit_cli_error(args.json, &format!("--build-once-mode: {e}")),
+            Err(e) => {
+                return Err(emit_cli_error(
+                    args.json,
+                    &format!("--build-once-mode: {e}"),
+                ))
+            }
         },
         None => BuildOnceBackend::Auto,
     };
@@ -852,24 +894,24 @@ async fn run_shard_with_secret_inner(
             .as_deref()
             .unwrap_or_else(|| Path::new("."));
         if let Err(e) = validate_build_source(source_dir) {
-            return emit_cli_error(args.json, &e);
+            return Err(emit_cli_error(args.json, &e));
         }
     }
 
     if let Some(ref junit_out) = args.junit_out {
         if let Err(e) = validate_junit_out_path(junit_out) {
-            return emit_cli_error(args.json, &e);
+            return Err(emit_cli_error(args.json, &e));
         }
     }
     if let Some(ref out_dir) = args.output_dir {
         if let Err(e) = validate_output_dir_path(out_dir) {
-            return emit_cli_error(args.json, &e);
+            return Err(emit_cli_error(args.json, &e));
         }
     }
 
     let user_output_globs = if !args.outputs.is_empty() {
         if let Err(e) = validate_output_patterns(&args.outputs) {
-            return emit_cli_error(args.json, &format!("--output: {e}"));
+            return Err(emit_cli_error(args.json, &format!("--output: {e}")));
         }
         args.outputs.clone()
     } else {
@@ -880,7 +922,7 @@ async fn run_shard_with_secret_inner(
         if let Some(ref pat) = args.junit_glob {
             match OutputPattern::parse(pat) {
                 Ok(parsed) => vec![parsed],
-                Err(e) => return emit_cli_error(args.json, &format!("--junit-glob: {e}")),
+                Err(e) => return Err(emit_cli_error(args.json, &format!("--junit-glob: {e}"))),
             }
         } else if args.build_once {
             vec![
@@ -910,16 +952,13 @@ async fn run_shard_with_secret_inner(
         submit_cfg.as_ref().and_then(|s| s.target_master()),
         DEFAULT_MASTER_ADDR,
     );
-    let secret = match client_secret(
-        &secret_opts,
-        config_file.as_ref(),
+    let secret = client_secret(
+        secret_opts,
+        config_file,
         SecretSection::Submit,
         &master_addr,
         peer_insecure(args.insecure, submit_cfg.as_ref().and_then(|s| s.insecure)),
-    ) {
-        Ok(secret) => secret,
-        Err(code) => return code,
-    };
+    )?;
 
     let vram_mb = args.vram_mb.filter(|&v| v > 0);
     let is_gpu = args.gpu || vram_mb.is_some();
@@ -945,16 +984,38 @@ async fn run_shard_with_secret_inner(
         extensions: Vec::new(),
     };
 
-    let started = std::time::Instant::now();
-    let mut transport = match connect_master(&master_addr, secret.as_ref()).await {
+    Ok(PreparedCliShard {
+        env,
+        placement,
+        spec,
+        build_once_mode,
+        user_output_globs,
+        junit_patterns,
+        effective_output_globs,
+        master_addr,
+        secret,
+        requirements,
+    })
+}
+
+async fn list_and_assign_cli_shards(
+    args: &ShardArgs,
+    cfg: &PreparedCliShard,
+) -> Result<CliShardAssignments, ExitCode> {
+    let master_addr = cfg.master_addr.as_str();
+    let secret = &cfg.secret;
+    let placement = &cfg.placement;
+    let requirements = &cfg.requirements;
+    let build_once_mode = cfg.build_once_mode;
+    let mut transport = match connect_master(master_addr, secret.as_ref()).await {
         Ok(t) => t,
         Err(e) => {
-            return report_master_failure(
-                &master_addr,
+            return Err(report_master_failure(
+                master_addr,
                 secret.is_some(),
                 "Failed to connect to Master",
                 &e,
-            );
+            ));
         }
     };
 
@@ -963,7 +1024,7 @@ async fn run_shard_with_secret_inner(
         rpc_timeout,
         exchange(
             &mut transport,
-            &master_addr,
+            master_addr,
             secret.is_some(),
             &ClientMessage::ListWorkers,
             "Failed to list workers",
@@ -974,32 +1035,32 @@ async fn run_shard_with_secret_inner(
         Ok(Ok(ClientResponse::WorkerList { workers })) => workers,
         Ok(Ok(other)) => {
             transport.close().await;
-            return emit_cli_error(
+            return Err(emit_cli_error(
                 args.json,
                 &format!("Unexpected response to ListWorkers: {other:?}"),
-            );
+            ));
         }
         Ok(Err(code)) => {
             transport.close().await;
-            return code;
+            return Err(code);
         }
         Err(_) => {
             transport.close().await;
-            return emit_cli_error(
+            return Err(emit_cli_error(
                 args.json,
                 &format!(
                     "Timed out after {}s listing workers from Master",
                     rpc_timeout.as_secs()
                 ),
-            );
+            ));
         }
     };
     transport.close().await;
 
     let eligible = match filter_eligible_workers_for_build_once(
         &workers,
-        &placement,
-        &requirements,
+        placement,
+        requirements,
         args.workspace.is_some(),
         if args.build_once {
             Some(build_once_mode)
@@ -1008,41 +1069,53 @@ async fn run_shard_with_secret_inner(
         },
     ) {
         Ok(e) => e,
-        Err(e) => return emit_cli_error(args.json, &e),
+        Err(e) => return Err(emit_cli_error(args.json, &e)),
     };
 
     if args.workspace.is_some() && eligible.len() > 1 {
-        return emit_cli_error(
+        return Err(emit_cli_error(
             args.json,
             &format!(
                 "--workspace '{}' cannot shard across {} eligible workers because workspaces hold an exclusive single-worker lock; pass --worker <NAME|ID> to target 1 worker, or use --input / --build-once",
                 args.workspace.as_deref().unwrap_or(""),
                 eligible.len()
             ),
-        );
+        ));
     }
 
     let (eligible_for_swrr, platform_tools) = if args.build_once {
         match normalize_build_once_workers_with_mode(eligible, build_once_mode) {
             Ok(pair) => pair,
-            Err(e) => return emit_cli_error(args.json, &e),
+            Err(e) => return Err(emit_cli_error(args.json, &e)),
         }
     } else {
         (eligible, Default::default())
     };
 
-    let assignments = match spread_shards_swrr(args.count, &eligible_for_swrr, &placement) {
+    let assignments = match spread_shards_swrr(args.count, &eligible_for_swrr, placement) {
         Ok(a) => a,
-        Err(e) => return emit_cli_error(args.json, &e),
+        Err(e) => return Err(emit_cli_error(args.json, &e)),
     };
 
+    Ok(CliShardAssignments {
+        workers,
+        platform_tools,
+        assignments,
+    })
+}
+
+async fn upload_cli_shard_inputs(
+    args: &ShardArgs,
+    master_addr: &str,
+    secret: &Option<rusty_grid_core::cluster_auth::ClusterSecret>,
+) -> Result<CliShardUploads, ExitCode> {
     // Scan and upload inputs only after ListWorkers preflight confirms eligible workers exist.
     let extra_inputs: PreparedInputs = if args.inputs.is_empty() {
         PreparedInputs::default()
     } else {
         match scan_inputs(&args.inputs) {
             Ok(p) => p,
-            Err(e) => return emit_cli_error(args.json, &e),
+            Err(e) => return Err(emit_cli_error(args.json, &e)),
         }
     };
     for skipped in &extra_inputs.skipped {
@@ -1068,7 +1141,7 @@ async fn run_shard_with_secret_inner(
             .unwrap_or_else(|| Path::new("."));
         let scan = match scan_build_source(source_dir, workspace_limits) {
             Ok(s) => s,
-            Err(e) => return emit_cli_error(args.json, &e),
+            Err(e) => return Err(emit_cli_error(args.json, &e)),
         };
         for skipped in &scan.skipped {
             eprintln!("Warning: --build-source skips {skipped}");
@@ -1076,16 +1149,16 @@ async fn run_shard_with_secret_inner(
         // Check collisions with extra --input paths.
         for file in scan.manifest.files() {
             if extra_inputs.inputs.iter().any(|i| i.path == file.path) {
-                return emit_cli_error(
+                return Err(emit_cli_error(
                     args.json,
                     &format!(
                         "--input '{}' collides with scanned source file '{}' (staging.rs:106)",
                         file.path, file.path
                     ),
-                );
+                ));
             }
         }
-        match BlobConnection::connect(&master_addr, secret.as_ref()).await {
+        match BlobConnection::connect(master_addr, secret.as_ref()).await {
             Ok(conn) => {
                 let res = upload_build_source(&conn, &scan).await;
                 conn.close().await;
@@ -1103,25 +1176,25 @@ async fn run_shard_with_secret_inner(
                         total_upload = Some(report);
                     }
                     Err(e) => {
-                        return emit_cli_error(
+                        return Err(emit_cli_error(
                             args.json,
                             &format!("Uploading build source failed: {e}"),
-                        );
+                        ));
                     }
                 }
             }
             Err(e) => {
-                return emit_cli_error(
+                return Err(emit_cli_error(
                     args.json,
                     &format!("Connecting to Master for build-source upload failed: {e}"),
-                );
+                ));
             }
         }
         build_source_scan = Some(scan);
     }
 
     if !extra_inputs.inputs.is_empty() {
-        match BlobConnection::connect(&master_addr, secret.as_ref()).await {
+        match BlobConnection::connect(master_addr, secret.as_ref()).await {
             Ok(conn) => {
                 let res = upload_inputs(&conn, &extra_inputs).await;
                 conn.close().await;
@@ -1146,18 +1219,18 @@ async fn run_shard_with_secret_inner(
                         });
                     }
                     Err(e) => {
-                        return emit_cli_error(
+                        return Err(emit_cli_error(
                             args.json,
                             &format!("Uploading --input files failed: {e}"),
-                        );
+                        ));
                     }
                 }
             }
             Err(e) => {
-                return emit_cli_error(
+                return Err(emit_cli_error(
                     args.json,
                     &format!("Connecting to Master for input upload failed: {e}"),
-                );
+                ));
             }
         }
     }
@@ -1170,9 +1243,9 @@ async fn run_shard_with_secret_inner(
                 let sync_dir = args.sync.as_deref().unwrap_or_else(|| Path::new("."));
                 let scan = match scan_workspace_source(sync_dir, workspace_limits) {
                     Ok(s) => s,
-                    Err(e) => return emit_cli_error(args.json, &e),
+                    Err(e) => return Err(emit_cli_error(args.json, &e)),
                 };
-                match BlobConnection::connect(&master_addr, secret.as_ref()).await {
+                match BlobConnection::connect(master_addr, secret.as_ref()).await {
                     Ok(conn) => {
                         let res = upload_inputs(&conn, &scan.prepared).await;
                         conn.close().await;
@@ -1181,18 +1254,18 @@ async fn run_shard_with_secret_inner(
                                 total_upload = Some(report);
                             }
                             Err(e) => {
-                                return emit_cli_error(
+                                return Err(emit_cli_error(
                                     args.json,
                                     &format!("Uploading workspace files failed: {e}"),
-                                );
+                                ));
                             }
                         }
                     }
                     Err(e) => {
-                        return emit_cli_error(
+                        return Err(emit_cli_error(
                             args.json,
                             &format!("Connecting to Master for workspace upload failed: {e}"),
-                        );
+                        ));
                     }
                 }
                 Some(
@@ -1204,25 +1277,49 @@ async fn run_shard_with_secret_inner(
         None => None,
     };
 
-    let (ctrl_c_tx, ctrl_c_rx) = watch::channel(false);
-    tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            let _ = ctrl_c_tx.send(true);
-        }
-    });
+    Ok(CliShardUploads {
+        extra_inputs,
+        total_upload,
+        build_source_scan,
+        workspace_ref,
+    })
+}
 
-    let addr_arc = Arc::new(master_addr.clone());
-    let secret_arc = Arc::new(secret.clone());
-    let connect = Arc::new(move || {
-        let addr = Arc::clone(&addr_arc);
-        let sec = Arc::clone(&secret_arc);
-        async move {
-            connect_master(&addr, sec.as_ref().as_ref())
-                .await
-                .map_err(|e| format!("could not connect to the master: {e}"))
-        }
-    });
+struct CliBuildOnceCtx<'a> {
+    args: &'a ShardArgs,
+    cfg: &'a PreparedCliShard,
+    assigned: &'a CliShardAssignments,
+    uploads: &'a CliShardUploads,
+    ctrl_c_rx: &'a watch::Receiver<bool>,
+}
 
+async fn run_cli_shard_build_once<C, Fut>(
+    ctx: CliBuildOnceCtx<'_>,
+    connect: Arc<C>,
+) -> Result<CliBuildOnceState, ExitCode>
+where
+    C: Fn() -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<
+            Output = Result<
+                rusty_grid_core::protocol::MessageTransport<rusty_grid_core::transport::GridStream>,
+                String,
+            >,
+        > + Send
+        + 'static,
+{
+    let args = ctx.args;
+    let master_addr = &ctx.cfg.master_addr;
+    let secret = &ctx.cfg.secret;
+    let placement = &ctx.cfg.placement;
+    let requirements = &ctx.cfg.requirements;
+    let env = &ctx.cfg.env;
+    let build_once_mode = ctx.cfg.build_once_mode;
+    let assignments = &ctx.assigned.assignments;
+    let platform_tools = &ctx.assigned.platform_tools;
+    let workers = &ctx.assigned.workers;
+    let extra_inputs = &ctx.uploads.extra_inputs;
+    let build_source_scan = &ctx.uploads.build_source_scan;
+    let ctrl_c_rx = ctx.ctrl_c_rx;
     let mut template_inputs = extra_inputs.inputs.clone();
     let mut build_once_map = None;
     let mut build_once_list: Vec<BuildOnceOutcome> = Vec::new();
@@ -1232,8 +1329,8 @@ async fn run_shard_with_secret_inner(
     if let Some(ref scan) = build_source_scan {
         let manifest_input = TaskInput::tree(SANDBOX_ROOT, scan.manifest_id, scan.manifest_len);
         let (groups, config_rel_opt) = match plan_build_once_groups_with_mode(
-            &assignments,
-            &platform_tools,
+            assignments,
+            platform_tools,
             args.worker.as_deref(),
             &scan.manifest,
             &extra_inputs.inputs,
@@ -1241,13 +1338,13 @@ async fn run_shard_with_secret_inner(
             build_once_mode,
         ) {
             Ok(res) => res,
-            Err(e) => return emit_cli_error(args.json, &e),
+            Err(e) => return Err(emit_cli_error(args.json, &e)),
         };
         if let Some(ref cfg_rel) = config_rel_opt {
             if let Err(e) =
                 check_build_once_path_collision(cfg_rel, &scan.manifest, &extra_inputs.inputs)
             {
-                return emit_cli_error(args.json, &e);
+                return Err(emit_cli_error(args.json, &e));
             }
             let cfg_toml =
                 format!("[profile.default.junit]\npath = \"{BUILD_ONCE_NEXTEST_JUNIT_REL}\"\n");
@@ -1264,7 +1361,7 @@ async fn run_shard_with_secret_inner(
         let build_once_budget =
             shared_deadline.saturating_duration_since(tokio::time::Instant::now());
 
-        let dl_addr = Arc::new(master_addr.clone());
+        let dl_addr = Arc::new(master_addr.to_string());
         let dl_secret = Arc::new(secret.clone());
         let download_blob_bytes = Arc::new(move |blob_id: BlobId, expected_size: u64| {
             let addr = Arc::clone(&dl_addr);
@@ -1292,12 +1389,12 @@ async fn run_shard_with_secret_inner(
             &groups,
             &manifest_input,
             &extra_inputs.inputs,
-            &placement,
-            &requirements,
-            &env,
+            placement,
+            requirements,
+            env,
             &args.args,
             args.repeatable,
-            &workers,
+            workers,
             build_once_budget,
             Some(ctrl_c_rx.clone()),
             Arc::clone(&connect),
@@ -1306,7 +1403,7 @@ async fn run_shard_with_secret_inner(
         .await
         {
             Ok(map) => map,
-            Err(e) => return emit_cli_error(args.json, &e),
+            Err(e) => return Err(emit_cli_error(args.json, &e)),
         };
 
         build_once_list = outcomes.values().cloned().collect();
@@ -1314,51 +1411,34 @@ async fn run_shard_with_secret_inner(
         template_inputs.insert(0, manifest_input);
     }
 
-    let mut template = Task::new(spec, requirements.clone())
-        .with_placement(&placement)
-        .with_inputs(template_inputs)
-        .with_output_globs(effective_output_globs);
-    if args.repeatable {
-        template.tags.push(OPT_REPEATABLE_TAG.to_string());
-    }
-    if let Some(ws) = workspace_ref {
-        template = template.with_workspace(ws);
-    }
+    Ok(CliBuildOnceState {
+        template_inputs,
+        build_once_map,
+        build_once_list,
+        nextest_config_staged,
+        run_deadline,
+    })
+}
 
-    let shard_wait_budget = match run_deadline {
-        Some(dl) => dl.saturating_duration_since(tokio::time::Instant::now()),
-        None => Duration::from_secs(resolve_run_wait_secs(
-            args.wait_secs,
-            assignments.len(),
-            requirements.timeout_secs,
-        )),
-    };
-    let mut executions = execute_shards(
-        assignments,
-        &workers,
-        &template,
-        build_once_map.as_ref(),
-        nextest_config_staged.as_ref(),
-        &args.args,
-        shard_wait_budget,
-        args.fail_fast,
-        Some(ctrl_c_rx),
-        None,
-        connect,
-    )
-    .await;
-
-    let download_to_disk = args.output_dir.is_some() || !user_output_globs.is_empty();
+async fn download_cli_shard_outputs_and_junit(
+    args: &ShardArgs,
+    cfg: &PreparedCliShard,
+    executions: &mut [crate::shard::ShardExecution],
+    download_to_disk: bool,
+) -> (bool, Vec<junit::ShardJunitInput>) {
+    let master_addr = cfg.master_addr.as_str();
+    let secret = &cfg.secret;
+    let junit_patterns = &cfg.junit_patterns;
     let any_outputs = executions
         .iter()
         .any(|e| e.result.as_ref().is_some_and(|r| !r.outputs.is_empty()));
 
     let mut junit_inputs = Vec::with_capacity(executions.len());
     if any_outputs && (download_to_disk || args.junit_out.is_some()) {
-        match BlobConnection::connect(&master_addr, secret.as_ref()).await {
+        match BlobConnection::connect(master_addr, secret.as_ref()).await {
             Ok(conn) => {
                 let mut junit_downloaded_bytes = 0u64;
-                for exec in &mut executions {
+                for exec in executions.iter_mut() {
                     let Some(ref result) = exec.result else {
                         continue;
                     };
@@ -1386,7 +1466,7 @@ async fn run_shard_with_secret_inner(
                         let mut blobs = Vec::new();
                         let mut junit_dl_error: Option<String> = None;
                         for output in &result.outputs {
-                            if blob_matches_junit(&output.path, &junit_patterns) {
+                            if blob_matches_junit(&output.path, junit_patterns) {
                                 if let Err(budget_err) = junit::check_junit_blob_budget(
                                     output.size,
                                     &mut junit_downloaded_bytes,
@@ -1436,7 +1516,7 @@ async fn run_shard_with_secret_inner(
                 conn.close().await;
             }
             Err(e) => {
-                for exec in &mut executions {
+                for exec in executions.iter_mut() {
                     if exec.result.as_ref().is_some_and(|r| !r.outputs.is_empty()) {
                         exec.download_error =
                             Some(format!("failed to connect for output download: {e}"));
@@ -1457,8 +1537,19 @@ async fn run_shard_with_secret_inner(
         }
     }
 
+    (any_outputs, junit_inputs)
+}
+
+fn save_cli_shard_artifacts_and_merge_junit(
+    args: &ShardArgs,
+    junit_patterns: &[OutputPattern],
+    executions: &mut [crate::shard::ShardExecution],
+    any_outputs: bool,
+    mut junit_inputs: Vec<junit::ShardJunitInput>,
+    download_to_disk: bool,
+) -> (Option<crate::shard::JunitSummary>, Option<String>) {
     if args.junit_out.is_some() {
-        for exec in &executions {
+        for exec in executions.iter() {
             if let Some(ref r) = exec.result {
                 if !any_outputs {
                     junit_inputs.push(junit::ShardJunitInput {
@@ -1484,7 +1575,7 @@ async fn run_shard_with_secret_inner(
     }
 
     if download_to_disk {
-        for exec in &mut executions {
+        for exec in executions.iter_mut() {
             let Some(ref result) = exec.result else {
                 continue;
             };
@@ -1538,15 +1629,119 @@ async fn run_shard_with_secret_inner(
         (None, None)
     };
 
+    (junit_summary, junit_error)
+}
+
+async fn run_shard_with_secret_inner(
+    args: ShardArgs,
+    config_file: Option<ConfigFile>,
+    secret_opts: SecretOpts,
+) -> ExitCode {
+    let cfg = match validate_and_prepare_shard_args(&args, config_file.as_ref(), &secret_opts) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+
+    let started = std::time::Instant::now();
+    let assigned = match list_and_assign_cli_shards(&args, &cfg).await {
+        Ok(a) => a,
+        Err(code) => return code,
+    };
+    let uploads = match upload_cli_shard_inputs(&args, &cfg.master_addr, &cfg.secret).await {
+        Ok(u) => u,
+        Err(code) => return code,
+    };
+
+    let (ctrl_c_tx, ctrl_c_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            let _ = ctrl_c_tx.send(true);
+        }
+    });
+
+    let addr_arc = Arc::new(cfg.master_addr.clone());
+    let secret_arc = Arc::new(cfg.secret.clone());
+    let connect = Arc::new(move || {
+        let addr = Arc::clone(&addr_arc);
+        let sec = Arc::clone(&secret_arc);
+        async move {
+            connect_master(&addr, sec.as_ref().as_ref())
+                .await
+                .map_err(|e| format!("could not connect to the master: {e}"))
+        }
+    });
+
+    let build_once_state = match run_cli_shard_build_once(
+        CliBuildOnceCtx {
+            args: &args,
+            cfg: &cfg,
+            assigned: &assigned,
+            uploads: &uploads,
+            ctrl_c_rx: &ctrl_c_rx,
+        },
+        Arc::clone(&connect),
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(code) => return code,
+    };
+
+    let mut template = Task::new(cfg.spec.clone(), cfg.requirements.clone())
+        .with_placement(&cfg.placement)
+        .with_inputs(build_once_state.template_inputs)
+        .with_output_globs(cfg.effective_output_globs.clone());
+    if args.repeatable {
+        template.tags.push(OPT_REPEATABLE_TAG.to_string());
+    }
+    if let Some(ws) = uploads.workspace_ref {
+        template = template.with_workspace(ws);
+    }
+
+    let shard_wait_budget = match build_once_state.run_deadline {
+        Some(dl) => dl.saturating_duration_since(tokio::time::Instant::now()),
+        None => Duration::from_secs(resolve_run_wait_secs(
+            args.wait_secs,
+            assigned.assignments.len(),
+            cfg.requirements.timeout_secs,
+        )),
+    };
+    let mut executions = execute_shards(
+        assigned.assignments,
+        &assigned.workers,
+        &template,
+        build_once_state.build_once_map.as_ref(),
+        build_once_state.nextest_config_staged.as_ref(),
+        &args.args,
+        shard_wait_budget,
+        args.fail_fast,
+        Some(ctrl_c_rx),
+        None,
+        connect,
+    )
+    .await;
+
+    let download_to_disk = args.output_dir.is_some() || !cfg.user_output_globs.is_empty();
+    let (any_outputs, junit_inputs) =
+        download_cli_shard_outputs_and_junit(&args, &cfg, &mut executions, download_to_disk).await;
+    let (junit_summary, junit_error) = save_cli_shard_artifacts_and_merge_junit(
+        &args,
+        &cfg.junit_patterns,
+        &mut executions,
+        any_outputs,
+        junit_inputs,
+        download_to_disk,
+    );
+
     let waited_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
     let report = ShardReport::from_executions(
         executions,
         waited_ms,
         DEFAULT_SHARD_OUTPUT_BYTES,
-        build_once_list,
+        build_once_state.build_once_list,
         junit_summary,
         junit_error,
-        total_upload,
+        uploads.total_upload,
     );
 
     if args.json {
