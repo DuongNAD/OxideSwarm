@@ -2324,6 +2324,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(miri, ignore = "Miri: ring detects CPU features in C and assembly")]
     async fn bug181_revoked_v3_member_reports_membership_not_cluster_secret() {
         let master_kp = NodeKeypair::generate().unwrap();
         let revoked_kp = NodeKeypair::generate().unwrap();

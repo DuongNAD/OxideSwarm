@@ -923,6 +923,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "Miri: fsync on a directory is not supported")]
     fn handover_state_round_trips_all_roles_and_atomic_save() {
         let dir = tempfile::tempdir().expect("tempdir");
 
@@ -1227,6 +1228,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "Miri: fsync on a directory is not supported")]
     fn seen_workers_round_trips_and_evicts_oldest_above_cap() {
         let dir = tempfile::tempdir().expect("tempdir");
         assert!(HandoverSeenWorkers::load(dir.path())
@@ -1255,6 +1257,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "Miri: fsync on a directory is not supported")]
     fn ensure_blocking_snapshot_header_recovers_missing_or_unblocked_snapshot() {
         let dir = tempfile::tempdir().expect("tempdir");
         let snap = dir.path().join("snapshot.bin");
