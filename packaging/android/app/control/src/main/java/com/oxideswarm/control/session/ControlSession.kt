@@ -729,7 +729,7 @@ class ControlSession(
     // Internal helpers
     // =========================================================================
 
-    private fun <T> consumeConfirmationOrErr(confirmation: OwnerConfirmation): ControlResult.Err<T>? {
+    private fun consumeConfirmationOrErr(confirmation: OwnerConfirmation): ControlResult.Err? {
         if (_state.value !is SessionState.Open) {
             return ControlResult.Err(ControlErrorKind.NOT_UNLOCKED, "session is locked")
         }
