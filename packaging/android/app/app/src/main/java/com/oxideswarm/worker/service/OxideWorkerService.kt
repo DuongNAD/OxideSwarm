@@ -383,60 +383,62 @@ class OxideWorkerService : Service(), WorkerEngineListener {
         }
     }
 
-    private fun acquireWakeLocks() = synchronized(wakeLockMonitor) {
-        try {
-            if (cpuWakeLock?.isHeld != true) {
-                val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-                cpuWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "OxideSwarm::CpuWakeLock").apply {
-                    setReferenceCounted(false)
-                    acquire(WorkerServiceLifecycle.CPU_WAKE_LOCK_TIMEOUT_MS)
+    private fun acquireWakeLocks() {
+        synchronized(wakeLockMonitor) {
+            try {
+                if (cpuWakeLock?.isHeld != true) {
+                    val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                    cpuWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "OxideSwarm::CpuWakeLock").apply {
+                        setReferenceCounted(false)
+                        acquire(WorkerServiceLifecycle.CPU_WAKE_LOCK_TIMEOUT_MS)
+                    }
+                    Log.i(TAG, "Acquired PARTIAL_WAKE_LOCK (OxideSwarm::CpuWakeLock)")
                 }
-                Log.i(TAG, "Acquired PARTIAL_WAKE_LOCK (OxideSwarm::CpuWakeLock)")
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to acquire CPU wake lock", e)
             }
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to acquire CPU wake lock", e)
-        }
 
-        try {
-            if (wifiLock?.isHeld != true) {
-                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-                var lock: WifiManager.WifiLock? = null
-                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
-                    try {
-                        lock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "OxideSwarm::WifiLock").apply {
+            try {
+                if (wifiLock?.isHeld != true) {
+                    val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                    var lock: WifiManager.WifiLock? = null
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                        try {
+                            lock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "OxideSwarm::WifiLock").apply {
+                                setReferenceCounted(false)
+                                acquire()
+                            }
+                            Log.i(TAG, "Acquired WifiLock (WIFI_MODE_FULL_LOW_LATENCY)")
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Failed to acquire WIFI_MODE_FULL_LOW_LATENCY, falling back to WIFI_MODE_FULL_HIGH_PERF", e)
+                        }
+                    }
+                    if (lock == null) {
+                        @Suppress("DEPRECATION")
+                        lock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "OxideSwarm::WifiLock").apply {
                             setReferenceCounted(false)
                             acquire()
                         }
-                        Log.i(TAG, "Acquired WifiLock (WIFI_MODE_FULL_LOW_LATENCY)")
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Failed to acquire WIFI_MODE_FULL_LOW_LATENCY, falling back to WIFI_MODE_FULL_HIGH_PERF", e)
+                        Log.i(TAG, "Acquired WifiLock (WIFI_MODE_FULL_HIGH_PERF)")
                     }
+                    wifiLock = lock
                 }
-                if (lock == null) {
-                    @Suppress("DEPRECATION")
-                    lock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "OxideSwarm::WifiLock").apply {
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to acquire Wi-Fi lock", e)
+            }
+
+            try {
+                if (multicastLock?.isHeld != true) {
+                    val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                    multicastLock = wm.createMulticastLock("OxideSwarm::ServiceMulticastLock").apply {
                         setReferenceCounted(false)
                         acquire()
                     }
-                    Log.i(TAG, "Acquired WifiLock (WIFI_MODE_FULL_HIGH_PERF)")
+                    Log.i(TAG, "Acquired MulticastLock for background UDP discovery")
                 }
-                wifiLock = lock
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to acquire MulticastLock", e)
             }
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to acquire Wi-Fi lock", e)
-        }
-
-        try {
-            if (multicastLock?.isHeld != true) {
-                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-                multicastLock = wm.createMulticastLock("OxideSwarm::ServiceMulticastLock").apply {
-                    setReferenceCounted(false)
-                    acquire()
-                }
-                Log.i(TAG, "Acquired MulticastLock for background UDP discovery")
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to acquire MulticastLock", e)
         }
     }
 
@@ -448,56 +450,60 @@ class OxideWorkerService : Service(), WorkerEngineListener {
         )
     }
 
-    private fun renewCpuWakeLock() = synchronized(wakeLockMonitor) {
-        try {
-            val lock = cpuWakeLock ?: run {
-                val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-                pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "OxideSwarm::CpuWakeLock").also {
-                    it.setReferenceCounted(false)
-                    cpuWakeLock = it
+    private fun renewCpuWakeLock() {
+        synchronized(wakeLockMonitor) {
+            try {
+                val lock = cpuWakeLock ?: run {
+                    val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                    pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "OxideSwarm::CpuWakeLock").also {
+                        it.setReferenceCounted(false)
+                        cpuWakeLock = it
+                    }
                 }
+                // Non-reference-counted WakeLock: re-calling acquire(timeout) resets the 24 h timeout
+                // cleanly without stacking extra reference counts.
+                lock.acquire(WorkerServiceLifecycle.CPU_WAKE_LOCK_TIMEOUT_MS)
+                Log.i(TAG, "Renewed PARTIAL_WAKE_LOCK (OxideSwarm::CpuWakeLock) for 24h")
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to renew CPU wake lock", e)
             }
-            // Non-reference-counted WakeLock: re-calling acquire(timeout) resets the 24 h timeout
-            // cleanly without stacking extra reference counts.
-            lock.acquire(WorkerServiceLifecycle.CPU_WAKE_LOCK_TIMEOUT_MS)
-            Log.i(TAG, "Renewed PARTIAL_WAKE_LOCK (OxideSwarm::CpuWakeLock) for 24h")
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to renew CPU wake lock", e)
         }
     }
 
-    private fun releaseWakeLocks() = synchronized(wakeLockMonitor) {
-        try {
-            cpuWakeLock?.let {
-                if (it.isHeld) {
-                    it.release()
-                    Log.i(TAG, "Released CPU wake lock")
+    private fun releaseWakeLocks() {
+        synchronized(wakeLockMonitor) {
+            try {
+                cpuWakeLock?.let {
+                    if (it.isHeld) {
+                        it.release()
+                        Log.i(TAG, "Released CPU wake lock")
+                    }
                 }
+            } catch (e: Exception) {
+                Log.e(TAG, "Error releasing CPU wake lock", e)
             }
-        } catch (e: Exception) {
-            Log.e(TAG, "Error releasing CPU wake lock", e)
-        }
 
-        try {
-            wifiLock?.let {
-                if (it.isHeld) {
-                    it.release()
-                    Log.i(TAG, "Released Wi-Fi lock")
+            try {
+                wifiLock?.let {
+                    if (it.isHeld) {
+                        it.release()
+                        Log.i(TAG, "Released Wi-Fi lock")
+                    }
                 }
+            } catch (e: Exception) {
+                Log.e(TAG, "Error releasing Wi-Fi lock", e)
             }
-        } catch (e: Exception) {
-            Log.e(TAG, "Error releasing Wi-Fi lock", e)
-        }
 
-        try {
-            multicastLock?.let {
-                if (it.isHeld) {
-                    it.release()
-                    Log.i(TAG, "Released MulticastLock")
+            try {
+                multicastLock?.let {
+                    if (it.isHeld) {
+                        it.release()
+                        Log.i(TAG, "Released MulticastLock")
+                    }
                 }
+            } catch (e: Exception) {
+                Log.e(TAG, "Error releasing MulticastLock", e)
             }
-        } catch (e: Exception) {
-            Log.e(TAG, "Error releasing MulticastLock", e)
         }
     }
 
