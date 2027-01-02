@@ -1309,4 +1309,281 @@ mod tests {
             "expected EOF awaiting CRLF error, got: {err:?}"
         );
     }
+
+    async fn run_mock_http(
+        raw_response: &'static [u8],
+        max_bytes: usize,
+        missing_404_is_verify: bool,
+    ) -> Result<(Option<String>, Vec<u8>), UpdateError> {
+        let (client, mut server) = tokio::io::duplex(64 * 1024);
+        let writer = tokio::spawn(async move {
+            let mut req_sink = [0u8; 1024];
+            let _ = server.read(&mut req_sink).await;
+            let _ = server.write_all(raw_response).await;
+            let _ = server.shutdown().await;
+        });
+        let url = Url::parse("http://127.0.0.1:18080/test").unwrap();
+        let mut body = Vec::new();
+        let res = exchange_http(
+            client,
+            "GET /test HTTP/1.1\r\nHost: 127.0.0.1:18080\r\nConnection: close\r\n\r\n",
+            &url,
+            max_bytes,
+            missing_404_is_verify,
+            &mut |chunk| {
+                body.extend_from_slice(chunk);
+                Ok(())
+            },
+        )
+        .await;
+        let _ = writer.await;
+        res.map(|outcome| {
+            let redir = match outcome {
+                HopOutcome::Complete => None,
+                HopOutcome::Redirect(loc) => Some(loc),
+            };
+            (redir, body)
+        })
+    }
+
+    #[test]
+    fn semver_parse_rejects_malformed_versions() {
+        for bad in [
+            "",
+            "1.2",
+            "1.2.3.4",
+            "a.0.0",
+            "1.b.0",
+            "1.2.-1",
+            "1.2.3-",
+            "1.2.3-alpha..1",
+            "1.2.3-alpha_1",
+            "99999999999999999999999999999.0.0",
+        ] {
+            let err = SemVer::parse(bad).unwrap_err();
+            assert_eq!(
+                err.exit_code(),
+                crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE,
+                "expected Verify error for '{bad}'"
+            );
+        }
+    }
+
+    #[test]
+    fn is_loopback_host_only_matches_exact_loopback_literals() {
+        for ok in ["127.0.0.1", "::1", "[::1]", "localhost", "LOCALHOST"] {
+            assert!(is_loopback_host(ok), "expected loopback for '{ok}'");
+        }
+        for bad in [
+            "127.0.0.2",
+            "0.0.0.0",
+            "localhost.evil.example",
+            "127.0.0.1.evil.example",
+            "[::2]",
+            "api.github.com",
+        ] {
+            assert!(!is_loopback_host(bad), "expected non-loopback for '{bad}'");
+        }
+    }
+
+    #[test]
+    fn loopback_and_custom_https_policies_pin_origin_and_ports() {
+        let lp = UpdateHttpPolicy::from_override(Some("http://127.0.0.1:18080/")).unwrap();
+        assert!(lp.is_custom_base());
+        assert!(lp.is_loopback_base());
+        assert_eq!(
+            lp.release_endpoint(None),
+            "http://127.0.0.1:18080/releases/latest"
+        );
+        assert_eq!(
+            lp.release_endpoint(Some(&SemVer::parse("v0.4.9").unwrap())),
+            "http://127.0.0.1:18080/releases/tags/v0.4.9"
+        );
+        assert!(lp
+            .validate_url(
+                &Url::parse("http://127.0.0.1:18080/assets/a").unwrap(),
+                false
+            )
+            .is_ok());
+        // Different port, different loopback spelling, scheme change, or external host must fail.
+        for bad in [
+            "http://127.0.0.1:18081/assets/a",
+            "http://localhost:18080/assets/a",
+            "https://127.0.0.1:18080/assets/a",
+            "https://github.com/DuongNAD/OxideSwarm",
+        ] {
+            assert_eq!(
+                lp.validate_url(&Url::parse(bad).unwrap(), false)
+                    .unwrap_err()
+                    .exit_code(),
+                crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE,
+                "loopback must refuse '{bad}'"
+            );
+        }
+
+        let mirror =
+            UpdateHttpPolicy::from_override(Some("https://mirror.internal.example:8443/ox"))
+                .unwrap();
+        assert!(mirror.is_custom_base());
+        assert!(!mirror.is_loopback_base());
+        assert!(mirror
+            .validate_url(
+                &Url::parse("https://mirror.internal.example:8443/ox/a").unwrap(),
+                true
+            )
+            .is_ok());
+        assert!(mirror
+            .validate_url(
+                &Url::parse("https://mirror.internal.example:9443/ox/a").unwrap(),
+                true
+            )
+            .is_err());
+        assert!(mirror
+            .validate_url(
+                &Url::parse("http://mirror.internal.example:8443/ox/a").unwrap(),
+                true
+            )
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn exchange_http_handles_redirects_status_codes_and_size_caps() {
+        // Redirect with Location returns HopOutcome::Redirect.
+        let (outcome, _) = run_mock_http(
+            b"HTTP/1.1 302 Found\r\nLocation: /next/asset.zip\r\nContent-Length: 0\r\n\r\n",
+            1024,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.as_deref(), Some("/next/asset.zip"));
+
+        // Redirect without Location fails with Verify exit 21.
+        let err = run_mock_http(
+            b"HTTP/1.1 301 Moved\r\nContent-Length: 0\r\n\r\n",
+            1024,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err.exit_code(),
+            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+        );
+
+        // 404 maps to Verify when missing_404_is_verify=true, Network when false.
+        let err_404_verify = run_mock_http(b"HTTP/1.1 404 Not Found\r\n\r\n", 1024, true)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err_404_verify.exit_code(),
+            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+        );
+        let err_404_net = run_mock_http(b"HTTP/1.1 404 Not Found\r\n\r\n", 1024, false)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err_404_net.exit_code(),
+            crate::update::UPDATE_NETWORK_ERROR_EXIT_CODE
+        );
+
+        // Content-Length above max_bytes or malformed fails with Verify.
+        let err_cl_big = run_mock_http(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5000\r\n\r\nhi",
+            100,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err_cl_big.exit_code(),
+            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+        );
+        let err_cl_bad = run_mock_http(
+            b"HTTP/1.1 200 OK\r\nContent-Length: notanumber\r\n\r\nhi",
+            100,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err_cl_bad.exit_code(),
+            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+        );
+
+        // Body exceeding max_bytes without Content-Length fails with Verify.
+        let err_body_big = run_mock_http(b"HTTP/1.1 200 OK\r\n\r\n0123456789abcdef", 8, false)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err_body_big.exit_code(),
+            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+        );
+
+        // Truncated Content-Length body fails with Network.
+        let err_trunc = run_mock_http(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n1234",
+            100,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err_trunc.exit_code(),
+            crate::update::UPDATE_NETWORK_ERROR_EXIT_CODE
+        );
+    }
+
+    #[tokio::test]
+    async fn exchange_http_chunked_encoding_reassembly_and_rejection() {
+        // Multi-chunk body with chunk extension reassembles cleanly.
+        let (outcome, body) = run_mock_http(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\n\r\n",
+            64,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, None);
+        assert_eq!(body, b"hello world");
+
+        // Chunk exceeding max_bytes fails with Verify exit 21.
+        let err_big = run_mock_http(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\na\r\n0123456789\r\n0\r\n\r\n",
+            8,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err_big.exit_code(),
+            crate::update::UPDATE_VERIFY_ERROR_EXIT_CODE
+        );
+
+        // Malformed hex chunk size fails with Network.
+        let err_hex = run_mock_http(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n",
+            64,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err_hex.exit_code(),
+            crate::update::UPDATE_NETWORK_ERROR_EXIT_CODE
+        );
+
+        // Missing CRLF trailer after chunk payload fails with Network.
+        let err_crlf = run_mock_http(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabcXX0\r\n\r\n",
+            64,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err_crlf.exit_code(),
+            crate::update::UPDATE_NETWORK_ERROR_EXIT_CODE
+        );
+    }
 }
