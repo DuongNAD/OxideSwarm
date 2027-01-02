@@ -53,18 +53,24 @@ class DeviceIdleDispatcherTest {
     fun failedDeliveryDoesNotLatchStateSoRetrySucceeds() {
         var failNext = true
         val attempts = mutableListOf<Boolean>()
-        val dispatcher = DeviceIdleDispatcher { isIdle ->
-            attempts.add(isIdle)
-            if (failNext) {
-                failNext = false
-                false
-            } else {
-                true
-            }
-        }
+        var sleepConfirmedCount = 0
+        val dispatcher = DeviceIdleDispatcher(
+            deliverIdleModeChanged = { isIdle ->
+                attempts.add(isIdle)
+                if (failNext) {
+                    failNext = false
+                    false
+                } else {
+                    true
+                }
+            },
+            onSleepConfirmed = { sleepConfirmedCount += 1 },
+        )
 
         assertFalse(dispatcher.dispatch(isWorkerActive = true, isIdle = true))
+        assertEquals(0, sleepConfirmedCount)
         assertTrue(dispatcher.dispatch(isWorkerActive = true, isIdle = true))
+        assertEquals(1, sleepConfirmedCount)
         assertFalse(dispatcher.dispatch(isWorkerActive = true, isIdle = true))
         assertTrue(dispatcher.dispatch(isWorkerActive = true, isIdle = false))
         assertEquals(listOf(true, true, false), attempts)

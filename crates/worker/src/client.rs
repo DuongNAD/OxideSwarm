@@ -1956,12 +1956,19 @@ impl WorkerClient {
         self
     }
 
-    /// Overrides the safety fallback wait while `host_sleeping` is active (used by tests to verify
+    /// Overrides the safety fallback wait while `host_sleeping` is active (used by Android Doze
+    /// sleep mode where the CPU remains awake longer than desktop suspend, and by tests to verify
     /// fallback reconnect when an OS wake event is omitted).
     #[doc(hidden)]
     pub fn with_sleep_wait_safety_timeout(mut self, timeout: Duration) -> Self {
         self.sleep_wait_safety_timeout = timeout;
         self
+    }
+
+    /// Returns the configured safety fallback wait while `host_sleeping` is active.
+    #[doc(hidden)]
+    pub fn sleep_wait_safety_timeout(&self) -> Duration {
+        self.sleep_wait_safety_timeout
     }
 
     /// Pauses reconnect attempts while `self.host_sleeping` is true until `DidWake`,

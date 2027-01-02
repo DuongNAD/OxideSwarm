@@ -77,6 +77,7 @@ class MainActivity : AppCompatActivity(), OxideWorkerService.WorkerServiceListen
             workerService = binder?.getService()
             isBound = true
             workerService?.registerUiListener(this@MainActivity)
+            workerService?.syncDeviceIdleState()
             updateOomDisplay()
         }
 
@@ -459,6 +460,7 @@ class MainActivity : AppCompatActivity(), OxideWorkerService.WorkerServiceListen
     override fun onResume() {
         super.onResume()
         refreshBatteryOptimizationStatus()
+        workerService?.syncDeviceIdleState()
         updateOomDisplay()
         pollLiveBridgeStatus()
         uiStatusHandler.removeCallbacks(uiStatusPoller)

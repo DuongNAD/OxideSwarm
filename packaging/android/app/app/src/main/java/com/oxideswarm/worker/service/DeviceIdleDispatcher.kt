@@ -8,7 +8,9 @@ package com.oxideswarm.worker.service
  * without Android framework stubs.
  */
 class DeviceIdleDispatcher(
-    private val deliverIdleModeChanged: (Boolean) -> Boolean
+    private val deliverIdleModeChanged: (Boolean) -> Boolean,
+    private val onSleepConfirmed: () -> Unit = {},
+    private val onWakeStarting: () -> Unit = {},
 ) {
     private val lock = Any()
     private var lastDeliveredIdle: Boolean? = null
@@ -22,11 +24,12 @@ class DeviceIdleDispatcher(
     /**
      * Routes a device-idle state transition to the native worker bridge when the worker is active.
      *
-     * - Entering idle (`isIdle = true`) is forwarded to trigger pre-sleep task evacuation
-     *   (`SystemPowerEvent::WillSleep` -> `Disconnecting { reason: "system sleep" }`).
-     * - Exiting idle (`isIdle = false`) is forwarded after sleep so the worker reconnects with the
-     *   same `worker_id` (`SystemPowerEvent::DidWake`); duplicate `isIdle = false` broadcasts while
-     *   already awake are suppressed so an active session is not interrupted needlessly.
+     * - Entering idle (`isIdle = true`) delivers `SystemPowerEvent::WillSleep` first and calls
+     *   [onSleepConfirmed] ONLY after the native worker confirms sleep so wake locks are released
+     *   after evacuation completes.
+     * - Exiting idle (`isIdle = false`) calls [onWakeStarting] BEFORE `SystemPowerEvent::DidWake`
+     *   goes out so CPU/Wi-Fi/Multicast wake locks are held before reconnection begins; duplicate
+     *   `isIdle = false` broadcasts while already awake are suppressed.
      */
     fun dispatch(isWorkerActive: Boolean, isIdle: Boolean): Boolean {
         if (!isWorkerActive) {
@@ -48,8 +51,15 @@ class DeviceIdleDispatcher(
         if (!shouldDeliver) {
             return false
         }
+        if (!isIdle) {
+            onWakeStarting()
+        }
         val delivered = deliverIdleModeChanged(isIdle)
-        if (!delivered) {
+        if (delivered) {
+            if (isIdle) {
+                onSleepConfirmed()
+            }
+        } else {
             synchronized(lock) {
                 if (lastDeliveredIdle == isIdle) {
                     lastDeliveredIdle = previousState

@@ -32,6 +32,23 @@ use rusty_grid_worker::{
     SYSTEM_SLEEP_DISCONNECT_REASON,
 };
 
+/// Safety fallback wait while Android Doze sleep is active (`AND-3`, design 0128 AN3).
+///
+/// Desktop suspend stops the host CPU, so its 60 s fallback is only a guard against an omitted
+/// resume callback. On Android the app holds battery exemption and runs on a live CPU, so a 60 s
+/// fallback would reconnect in the middle of Doze; use 24 h instead and pair it with
+/// `PowerManager.isDeviceIdleMode` resync on `onStartCommand` and `MainActivity.onResume`.
+pub const ANDROID_SLEEP_WAIT_SAFETY_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+
+fn build_android_worker_client(
+    config: WorkerConfig,
+    power_events_rx: mpsc::Receiver<SystemPowerEvent>,
+) -> WorkerClient {
+    WorkerClient::new(config)
+        .with_power_events(power_events_rx)
+        .with_sleep_wait_safety_timeout(ANDROID_SLEEP_WAIT_SAFETY_TIMEOUT)
+}
+
 // ==============================================================================
 // Mobile Telemetry Model
 // ==============================================================================
@@ -411,7 +428,7 @@ pub fn start_worker_impl(
                                     biased;
                                     _ = init_shutdown_rx.changed() => None,
                                     res = tokio::task::spawn_blocking(move || {
-                                        WorkerClient::new(config).with_power_events(power_events_rx)
+                                        build_android_worker_client(config, power_events_rx)
                                     }) => res.ok(),
                                 };
                                 let Some(mut client) = client_opt else {
@@ -972,6 +989,10 @@ fn send_will_sleep_to_running_worker(state: &WorkerState, reason: String) -> Opt
             Some(true)
         }
         Err(mpsc::error::TrySendError::Full(_)) => {
+            state.host_sleeping.store(false, Ordering::SeqCst);
+            state
+                .sleep_disconnect_observed
+                .store(false, Ordering::SeqCst);
             warn!("Android power event channel full while delivering WillSleep");
             Some(false)
         }
@@ -2900,5 +2921,56 @@ mod tests {
         let _ = master.shutdown();
         reset_test_state();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an3_android_worker_client_uses_24h_sleep_wait_safety_timeout() {
+        let (_tx, rx) = mpsc::channel::<SystemPowerEvent>(4);
+        let config = WorkerConfig::new("127.0.0.1:59991")
+            .with_no_battery(true)
+            .with_no_gpu(true)
+            .with_no_blender(true)
+            .with_no_cuda(true)
+            .with_os_power_monitor(false)
+            .with_os_keep_awake(false);
+        let client = build_android_worker_client(config, rx);
+        assert_eq!(
+            client.sleep_wait_safety_timeout(),
+            ANDROID_SLEEP_WAIT_SAFETY_TIMEOUT
+        );
+        assert_eq!(
+            client.sleep_wait_safety_timeout(),
+            Duration::from_secs(24 * 60 * 60)
+        );
+    }
+
+    #[test]
+    fn an3_will_sleep_channel_full_resets_host_sleeping_flags() {
+        let _guard = lock_unpoisoned(&TEST_MUTEX);
+        reset_test_state();
+        let state = get_worker_state();
+
+        let (tx, _rx) = mpsc::channel::<SystemPowerEvent>(1);
+        tx.try_send(SystemPowerEvent::DidWake)
+            .expect("fill 1-slot power event channel");
+        *lock_unpoisoned(&state.power_events_tx) = Some(tx);
+        state.running.store(true, Ordering::SeqCst);
+
+        assert!(
+            !on_device_idle_mode_changed_impl(true),
+            "full power event channel must report delivery failure"
+        );
+        assert!(
+            !state.host_sleeping.load(Ordering::SeqCst),
+            "host_sleeping must reset on TrySendError::Full so status never sticks on SLEEPING"
+        );
+        assert!(
+            !state.sleep_disconnect_observed.load(Ordering::SeqCst),
+            "sleep_disconnect_observed must reset on TrySendError::Full"
+        );
+        let v: serde_json::Value = serde_json::from_str(&get_worker_status_impl()).unwrap();
+        assert_ne!(v["connection_state"].as_str(), Some("sleeping"), "{v}");
+
+        reset_test_state();
     }
 }

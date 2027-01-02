@@ -152,7 +152,8 @@ class WorkerServiceLifecycleTest {
             lc.onWakeLockRenewalTick().renewCpuWakeLock,
         )
 
-        // During reversible device-idle sleep, nativeRunning stays true and notification shows Sleeping.
+        // During reversible device-idle sleep, nativeRunning stays true, notification shows Sleeping,
+        // and once sleep is confirmed wake-lock renewal pauses until wake starts.
         val sleepingView = WorkerStatusMapper.parseStatusJson(
             """{"status":"SLEEPING","connection_state":"sleeping","connected":false,"reason":"system sleep","active_tasks":0,"tasks_started":2,"worker_id":"w-1"}""",
             "192.0.2.10:8088",
@@ -161,6 +162,9 @@ class WorkerServiceLifecycleTest {
         assertTrue(lc.engineActive)
         assertFalse(sleepPoll.releaseWakeLocks)
         assertEquals("Sleeping | 192.0.2.10:8088", sleepPoll.notificationTitle)
+        lc.onDeviceIdleSleepConfirmed()
+        assertFalse(lc.onWakeLockRenewalTick().renewCpuWakeLock)
+        lc.onDeviceIdleWakeStarting()
         assertTrue(lc.onWakeLockRenewalTick().renewCpuWakeLock)
 
         // Explicit stop disables wake-lock renewal immediately.
@@ -182,5 +186,112 @@ class WorkerServiceLifecycleTest {
         lc.onActionStart(startId = 22, hasConfig = true, targetLabel = "192.0.2.10:8088")
         lc.onEngineStartResult(started = false, failureReason = "Refused")
         assertFalse(lc.onWakeLockRenewalTick().renewCpuWakeLock)
+    }
+
+    @Test
+    fun sleepReleasesLocksAfterConfirmWakeReacquiresBeforeDidWakeAndStopsRenewalDuringSleep() {
+        val lc = WorkerServiceLifecycle()
+        lc.onServiceCreated()
+        lc.onActionStart(startId = 30, hasConfig = true, targetLabel = "192.0.2.10:8088")
+        lc.onEngineStartResult(started = true)
+
+        val trace = mutableListOf<String>()
+        val dispatcher = com.oxideswarm.worker.service.DeviceIdleDispatcher(
+            deliverIdleModeChanged = { isIdle ->
+                trace.add(if (isIdle) "native:WillSleep" else "native:DidWake")
+                true
+            },
+            onSleepConfirmed = {
+                val eff = lc.onDeviceIdleSleepConfirmed()
+                if (eff.releaseWakeLocks) {
+                    trace.add("locks:release")
+                }
+            },
+            onWakeStarting = {
+                val eff = lc.onDeviceIdleWakeStarting()
+                if (eff.ensureWakeLocks) {
+                    trace.add("locks:acquire")
+                }
+            },
+        )
+
+        // 1. Sleep: native WillSleep completes FIRST, then wake locks are released.
+        assertTrue(dispatcher.dispatch(isWorkerActive = lc.engineActive, isIdle = true))
+        assertEquals(listOf("native:WillSleep", "locks:release"), trace)
+        assertTrue("worker stays active during reversible sleep", lc.engineActive)
+        assertTrue(lc.sleeping)
+        assertTrue(lc.inForeground)
+        assertFalse("wake locks must be released during sleep", lc.wakeLocksHeld)
+
+        // 2. Renewal tick during sleep is a clean no-op.
+        assertFalse(
+            "CPU wake-lock renewal must not fire while sleeping",
+            lc.onWakeLockRenewalTick().renewCpuWakeLock,
+        )
+
+        // 3. ACTION_START while still sleeping keeps foreground without re-acquiring wake locks.
+        val startWhileSleeping = lc.onActionStart(startId = 31, hasConfig = true, targetLabel = "192.0.2.10:8088")
+        assertTrue(startWhileSleeping.ensureForeground)
+        assertFalse(startWhileSleeping.ensureWakeLocks)
+        assertFalse(startWhileSleeping.startEngine)
+        assertTrue(lc.sleeping)
+        assertFalse(lc.wakeLocksHeld)
+
+        // 4. Wake: wake locks are re-acquired STRICTLY BEFORE DidWake goes out to native.
+        trace.clear()
+        assertTrue(dispatcher.dispatch(isWorkerActive = lc.engineActive, isIdle = false))
+        assertEquals(listOf("locks:acquire", "native:DidWake"), trace)
+        assertTrue(lc.engineActive)
+        assertFalse(lc.sleeping)
+        assertTrue(lc.wakeLocksHeld)
+        assertTrue(lc.onWakeLockRenewalTick().renewCpuWakeLock)
+    }
+
+    @Test
+    fun stopAndSelfExitDuringSleepCleanUpCompletelyAndAllowFreshStart() {
+        val lc = WorkerServiceLifecycle()
+        lc.onServiceCreated()
+        lc.onActionStart(startId = 40, hasConfig = true, targetLabel = "192.0.2.10:8088")
+        lc.onEngineStartResult(started = true)
+
+        val sleepEff = lc.onDeviceIdleSleepConfirmed()
+        assertTrue(sleepEff.releaseWakeLocks)
+        assertFalse(sleepEff.clearEngine)
+        assertTrue(lc.sleeping)
+        assertFalse(lc.wakeLocksHeld)
+
+        // Explicit stop during sleep clears sleeping, stops engine, leaves foreground, and stops self.
+        val stopEff = lc.onStopRequested(stopStartId = 40)
+        assertTrue(stopEff.stopEngine)
+        assertTrue(stopEff.clearEngine)
+        assertTrue(stopEff.releaseWakeLocks)
+        assertTrue(stopEff.leaveForeground)
+        assertEquals(40, stopEff.stopSelfStartId!!)
+        assertFalse(lc.engineActive)
+        assertFalse(lc.sleeping)
+        assertFalse(lc.inForeground)
+        assertFalse(lc.wakeLocksHeld)
+
+        // Restart -> enter sleep again -> native thread self-exits during sleep.
+        val restart = lc.onActionStart(startId = 41, hasConfig = true, targetLabel = "192.0.2.10:8088")
+        assertTrue(restart.startEngine)
+        assertTrue(restart.ensureWakeLocks)
+        lc.onEngineStartResult(started = true)
+        lc.onDeviceIdleSleepConfirmed()
+        assertTrue(lc.sleeping)
+
+        val exitView = WorkerStatusMapper.parseStatusJson(
+            """{"status":"STOPPED","connection_state":"stopped","connected":false}""",
+            "192.0.2.10:8088",
+        )
+        val selfExit = lc.onBridgePoll(nativeRunning = false, statusView = exitView)
+        assertTrue(selfExit.clearEngine)
+        assertTrue(selfExit.releaseWakeLocks)
+        assertTrue(selfExit.leaveForeground)
+        assertEquals(41, selfExit.stopSelfStartId!!)
+        assertFalse(lc.engineActive)
+        assertFalse(lc.sleeping)
+        assertFalse(lc.inForeground)
+        assertFalse(lc.wakeLocksHeld)
     }
 }

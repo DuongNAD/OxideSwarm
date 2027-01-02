@@ -31,6 +31,7 @@ class OxideWorkerService : Service(), WorkerEngineListener {
     private val binder = LocalBinder()
     private val lifecycle = WorkerServiceLifecycle()
     private lateinit var notificationManager: WorkerNotificationManager
+    private val wakeLockMonitor = Any()
     private var cpuWakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var multicastLock: WifiManager.MulticastLock? = null
@@ -75,9 +76,29 @@ class OxideWorkerService : Service(), WorkerEngineListener {
     private var deviceIdleReceiver: BroadcastReceiver? = null
     private var thermalListener: PowerManager.OnThermalStatusChangedListener? = null
     private val powerEventExecutor = Executors.newSingleThreadExecutor()
-    private val deviceIdleDispatcher = DeviceIdleDispatcher { isIdle ->
-        OxideWorkerBridge.onDeviceIdleModeChanged(isIdle)
-    }
+    private val deviceIdleDispatcher = DeviceIdleDispatcher(
+        deliverIdleModeChanged = { isIdle ->
+            OxideWorkerBridge.onDeviceIdleModeChanged(isIdle)
+        },
+        onSleepConfirmed = {
+            // Release CPU, Wi-Fi, and Multicast wake locks and stop the renewal timer only AFTER
+            // the native worker confirms sleep so the battery does not drain all night in Doze.
+            val sleepEffect = lifecycle.onDeviceIdleSleepConfirmed()
+            if (sleepEffect.releaseWakeLocks) {
+                statusHandler.removeCallbacks(wakeLockRenewRunnable)
+                releaseWakeLocks()
+            }
+        },
+        onWakeStarting = {
+            // Re-acquire CPU, Wi-Fi, and Multicast wake locks and restart the 12 h renewal timer
+            // BEFORE DidWake goes out to the native worker.
+            val wakeEffect = lifecycle.onDeviceIdleWakeStarting()
+            if (wakeEffect.ensureWakeLocks) {
+                acquireWakeLocks()
+                scheduleCpuWakeLockRenewal()
+            }
+        },
+    )
     private var currentBatteryPct: Int = -1
     private var currentBatteryTemp: Float = Float.NaN
     private var currentIsCharging: Boolean = false
@@ -272,12 +293,42 @@ class OxideWorkerService : Service(), WorkerEngineListener {
                 if (startEffect.startEngine) {
                     startWorkerEngine(config, targetLabel)
                 }
+                // Resync device-idle state in case Android dropped a broadcast while asleep.
+                syncDeviceIdleState()
             }
         }
 
         // START_STICKY tells OS to resurrect the service if it ever terminates under RAM pressure;
         // on resurrection `intent` is null and WorkerSettings reloads the exact saved configuration.
         return if (lifecycle.engineActive) START_STICKY else START_NOT_STICKY
+    }
+
+    /**
+     * Queries `PowerManager.isDeviceIdleMode` and routes it through [deviceIdleDispatcher] so a
+     * missed Doze broadcast cannot leave the worker asleep after waking (design 0128 AN3).
+     */
+    fun syncDeviceIdleState() {
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+        val isIdle = pm.isDeviceIdleMode
+        if (!(lifecycle.engineActive && activeEngine === OxideWorkerBridge)) return
+        try {
+            powerEventExecutor.execute {
+                try {
+                    val delivered = deviceIdleDispatcher.dispatch(
+                        isWorkerActive = lifecycle.engineActive && activeEngine === OxideWorkerBridge,
+                        isIdle = isIdle
+                    )
+                    if (delivered) {
+                        Log.i(TAG, "Synced Android device idle state (isIdle=$isIdle) to native worker")
+                        statusHandler.post { pollBridgeStatus() }
+                    }
+                } catch (e: Throwable) {
+                    Log.w(TAG, "Failed syncing device idle state (isIdle=$isIdle)", e)
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            // Service is tearing down; ignore.
+        }
     }
 
     private fun applyLifecycleEffect(effect: ServiceLifecycleEffect) {
@@ -301,11 +352,14 @@ class OxideWorkerService : Service(), WorkerEngineListener {
             activeEngine?.stop()
             activeEngine = null
         }
-        if (effect.releaseWakeLocks) {
+        if (effect.clearEngine) {
             statusHandler.removeCallbacks(statusPollRunnable)
             statusHandler.removeCallbacks(wakeLockRenewRunnable)
             deviceIdleDispatcher.reset()
             activeEngine = null
+        }
+        if (effect.releaseWakeLocks) {
+            statusHandler.removeCallbacks(wakeLockRenewRunnable)
             releaseWakeLocks()
         }
         if (effect.leaveForeground) {
@@ -329,7 +383,7 @@ class OxideWorkerService : Service(), WorkerEngineListener {
         }
     }
 
-    private fun acquireWakeLocks() {
+    private fun acquireWakeLocks() = synchronized(wakeLockMonitor) {
         try {
             if (cpuWakeLock?.isHeld != true) {
                 val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
@@ -394,7 +448,7 @@ class OxideWorkerService : Service(), WorkerEngineListener {
         )
     }
 
-    private fun renewCpuWakeLock() {
+    private fun renewCpuWakeLock() = synchronized(wakeLockMonitor) {
         try {
             val lock = cpuWakeLock ?: run {
                 val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
@@ -412,7 +466,7 @@ class OxideWorkerService : Service(), WorkerEngineListener {
         }
     }
 
-    private fun releaseWakeLocks() {
+    private fun releaseWakeLocks() = synchronized(wakeLockMonitor) {
         try {
             cpuWakeLock?.let {
                 if (it.isHeld) {
