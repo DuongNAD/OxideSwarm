@@ -106,6 +106,11 @@ jobs:
           features=()
           if [ "${{ matrix.gpu }}" = "true" ]; then features=(--features gpu-wgpu); fi
           cargo build --release --locked --target "${{ matrix.target }}" -p rusty_grid_cli --bins "${features[@]}"
+          case "${{ matrix.target }}" in
+            *windows*|*apple-darwin)
+              cargo build --release --locked --target "${{ matrix.target }}" -p oxideswarm_tray --bin oxideswarm-tray
+              ;;
+          esac
 
       - name: Package
         id: pkg
@@ -115,13 +120,16 @@ jobs:
           bindir="target/${{ matrix.target }}/release"
           stage="dist/${name}"
           mkdir -p "${stage}" "dist/out"
+          bins=(oxideswarm rusty-grid ox-mode)
           case "${{ matrix.target }}" in
             *windows*)
               ext=zip; exe=.exe
+              bins+=(oxideswarm-tray)
               installers=(packaging/windows windows)
               ;;
             *apple-darwin)
               ext=tar.gz; exe=
+              bins+=(oxideswarm-tray)
               installers=(packaging/macos switch_role.sh connect_remote.sh)
               ;;
             *)
@@ -129,7 +137,7 @@ jobs:
               installers=(switch_role.sh connect_remote.sh)
               ;;
           esac
-          for b in oxideswarm rusty-grid ox-mode; do cp "${bindir}/${b}${exe}" "${stage}/"; done
+          for b in "${bins[@]}"; do cp "${bindir}/${b}${exe}" "${stage}/"; done
           cp README.md LICENSE-MIT LICENSE-APACHE "${stage}/"
           mkdir -p "${stage}/scripts"
           for i in "${installers[@]}"; do cp -R "$i" "${stage}/scripts/"; done

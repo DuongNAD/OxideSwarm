@@ -1,5 +1,5 @@
 #!/bin/bash
-# Install OxideSwarm binaries (oxideswarm, rusty-grid, ox-mode) from a pinned release.
+# Install OxideSwarm binaries (oxideswarm, rusty-grid, ox-mode, and oxideswarm-tray when present) from a pinned release.
 # Design 0059 D6 (ADOPT-3): user-local install only; no sudo, no service, no daemon start,
 # no secret handling, and no edits to ~/.oxideswarm.
 # Compatible with bash 3.2 (macOS /bin/bash) and Linux bash.
@@ -21,8 +21,9 @@ usage() {
   cat <<'EOF'
 Usage: install.sh [--version <VERSION>] [--dir <DIR>] [--gpu] [--dry-run] [-h|--help]
 
-Install oxideswarm, rusty-grid, and ox-mode for the current user after verifying
-SHA256SUMS (and GitHub build provenance attestation when `gh` is installed and authenticated).
+Install oxideswarm, rusty-grid, and ox-mode (plus oxideswarm-tray when included in the archive)
+for the current user after verifying SHA256SUMS (and GitHub build provenance attestation when
+`gh` is installed and authenticated).
 
 Options:
   --version <VERSION>  Release version to install (default: 0.5.1; the latest published
@@ -162,11 +163,11 @@ gh_is_authenticated() {
 
 if [ "${DRY_RUN}" = "1" ]; then
   if ! command -v gh >/dev/null 2>&1; then
-    ATTEST_PLAN="skip (gh CLI not found; SHA256SUMS only)"
+    ATTEST_PLAN="skip (gh CLI not found; release origin not checked, SHA256SUMS only)"
   elif gh_is_authenticated; then
     ATTEST_PLAN="verify with gh attestation verify"
   else
-    ATTEST_PLAN="skip (gh CLI is not authenticated; SHA256SUMS only)"
+    ATTEST_PLAN="skip (gh CLI is not authenticated; release origin not checked, SHA256SUMS only)"
   fi
   printf 'Dry run: no files will be downloaded or written.\n'
   printf '  version:     %s\n' "${VERSION}"
@@ -297,12 +298,12 @@ if command -v gh >/dev/null 2>&1; then
       printf 'error: provenance attestation verification failed for %s\n' "${ARCHIVE}" >&2
       exit 1
     fi
-    printf 'Provenance attestation verified.\n'
+    printf 'Provenance attestation verified (release origin checked with gh).\n'
   else
-    printf "Warning: gh CLI is installed but not authenticated; skipping provenance attestation check (SHA-256 verified). Run 'gh auth login' to enable provenance verification.\n"
+    printf "Warning: gh CLI is installed but not authenticated; skipping provenance attestation check (release origin not checked; matched SHA256SUMS only). Run 'gh auth login' to verify release origin.\n"
   fi
 else
-  printf 'Note: gh CLI not found; skipping provenance attestation check (SHA-256 verified).\n'
+  printf "Warning: gh CLI not found; skipping provenance attestation check (release origin not checked; matched SHA256SUMS only). Install GitHub CLI and run 'gh auth login' to verify release origin.\n"
 fi
 
 mkdir -p "${UNPACK_DIR}"
@@ -324,6 +325,12 @@ for bin in oxideswarm rusty-grid ox-mode; do
   fi
 done
 
+TRAY_INSTALLED=0
+if [ -L "${SRC_DIR}/oxideswarm-tray" ] || { [ -e "${SRC_DIR}/oxideswarm-tray" ] && [ ! -f "${SRC_DIR}/oxideswarm-tray" ]; }; then
+  printf 'error: optional binary "oxideswarm-tray" is unsafe in archive %s\n' "${ARCHIVE}" >&2
+  exit 1
+fi
+
 if [ -L "${TARGET_DIR}" ] || { [ -e "${TARGET_DIR}" ] && [ ! -d "${TARGET_DIR}" ]; }; then
   printf 'error: destination %s exists and is not a regular directory\n' "${TARGET_DIR}" >&2
   exit 1
@@ -336,6 +343,13 @@ for bin in oxideswarm rusty-grid ox-mode; do
   chmod 0755 "${_tmp_bin}"
   mv -f "${_tmp_bin}" "${TARGET_DIR}/${bin}"
 done
+if [ -f "${SRC_DIR}/oxideswarm-tray" ]; then
+  _tmp_bin="${TARGET_DIR}/.ox-install-tray.tmp.$$"
+  cp "${SRC_DIR}/oxideswarm-tray" "${_tmp_bin}"
+  chmod 0755 "${_tmp_bin}"
+  mv -f "${_tmp_bin}" "${TARGET_DIR}/oxideswarm-tray"
+  TRAY_INSTALLED=1
+fi
 
 printf '\nInstalled OxideSwarm %s (%s) into %s\n' "${VERSION}" "${TARGET}" "${TARGET_DIR}"
 case ":${PATH:-}:" in
@@ -345,6 +359,9 @@ case ":${PATH:-}:" in
     printf '  export PATH="%s:$PATH"\n' "${TARGET_DIR}"
     ;;
 esac
+if [ "${TRAY_INSTALLED}" = "1" ]; then
+  printf 'Tray app installed; start it manually when you want it: oxideswarm-tray\n'
+fi
 printf '\nQuick start (three terminals, loopback):\n'
 printf '  oxideswarm master\n'
 printf '  oxideswarm worker --workspaces\n'

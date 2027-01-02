@@ -2026,6 +2026,7 @@ impl WorkerClient {
             && current_evacuation_reason().is_none()
             && !self.host_sleeping
             && !self.resume_reconnect_pending.load(Ordering::Acquire)
+            && farewell.is_none()
             && grace > Duration::ZERO
         {
             self.resume_deadline = Some(tokio::time::Instant::now() + grace);
@@ -2295,6 +2296,96 @@ impl WorkerClient {
         (control_rx, ctrl_state)
     }
 
+    fn init_gpu_memory_poll_state(
+        &self,
+    ) -> (
+        tokio::time::Interval,
+        Option<JoinHandle<crate::gpu_memory::GpuFreeMemoryProbeOutcome>>,
+    ) {
+        let interval = self
+            .gpu_memory_monitor
+            .as_ref()
+            .map_or(crate::gpu_memory::GPU_MEMORY_POLL_INTERVAL, |m| {
+                m.poll_interval()
+            });
+        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        (tick, None)
+    }
+
+    async fn poll_gpu_memory_if_idle(
+        &mut self,
+        inflight: &mut Option<JoinHandle<crate::gpu_memory::GpuFreeMemoryProbeOutcome>>,
+    ) {
+        let is_idle = self.active_task_table.read().await.is_empty();
+        let Some(monitor) = self.gpu_memory_monitor.as_mut() else {
+            return;
+        };
+        if monitor.is_disabled() {
+            return;
+        }
+        if !is_idle {
+            monitor.on_busy();
+            return;
+        }
+        let probe = monitor.probe_arc();
+        *inflight = Some(tokio::task::spawn_blocking(move || {
+            probe.probe_free_memory()
+        }));
+    }
+
+    async fn finish_gpu_memory_poll(
+        &mut self,
+        worker_id: uuid::Uuid,
+        res: Result<crate::gpu_memory::GpuFreeMemoryProbeOutcome, tokio::task::JoinError>,
+        close_state: &mut SessionCloseState,
+    ) -> Option<GridResult<()>> {
+        let is_idle = self.active_task_table.read().await.is_empty();
+        let monitor = self.gpu_memory_monitor.as_mut()?;
+        if !is_idle {
+            monitor.on_busy();
+            return None;
+        }
+        let Ok(outcome) = res else {
+            return None;
+        };
+        match monitor.observe_idle(tokio::time::Instant::now(), outcome) {
+            crate::gpu_memory::GpuMemoryDecision::NoChange => {
+                if monitor.take_ambiguous_warning_needed() {
+                    warn!(
+                        worker_id = %worker_id,
+                        "Multiple NVIDIA GPUs detected and adapter name did not uniquely match one; keeping initial VRAM figure"
+                    );
+                }
+                None
+            }
+            crate::gpu_memory::GpuMemoryDecision::DisabledAfterFailures { failures, kept_mb } => {
+                warn!(
+                    worker_id = %worker_id,
+                    consecutive_failures = failures,
+                    kept_vram_mb = kept_mb,
+                    "Live GPU free-memory probe failed repeatedly; stopping live VRAM polling and keeping start value"
+                );
+                None
+            }
+            crate::gpu_memory::GpuMemoryDecision::Reregister { old_mb, new_mb } => {
+                self.capabilities.vram_mb = Some(new_mb);
+                info!(
+                    worker_id = %worker_id,
+                    old_vram_mb = old_mb,
+                    new_vram_mb = new_mb,
+                    "Idle GPU free memory changed by more than 1 GiB for 30 s; re-registering immediately"
+                );
+                close_state.farewell = Some(WorkerMessage::Disconnecting {
+                    worker_id,
+                    reason: "GPU free memory changed; re-registering".to_string(),
+                });
+                self.wake_reconnect_pending.store(true, Ordering::Release);
+                Some(Err(GridError::ConnectionClosed))
+            }
+        }
+    }
+
     /// The event loop of one registered connection: reacts to the Master's frames, watches for a
     /// silently dead peer, reports live mobile telemetry, and obeys the local shutdown signal.
     /// Returns `Ok(())` only for the local shutdown; every other way out is an error the
@@ -2356,6 +2447,7 @@ impl WorkerClient {
                 .max(Duration::from_millis(50)),
         );
         limit_eval_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let (mut gpu_mem_tick, mut gpu_mem_inflight) = self.init_gpu_memory_poll_state();
 
         let mut close_state = SessionCloseState {
             farewell: None,
@@ -2445,6 +2537,18 @@ impl WorkerClient {
                         &mut ctrl_state,
                     ).await {
                         break res;
+                    }
+                }
+
+                // Live whole-card free GPU memory polling for discrete NVIDIA cards (design 0129).
+                _ = gpu_mem_tick.tick(), if self.gpu_memory_monitor.as_ref().is_some_and(|m| !m.is_disabled()) && gpu_mem_inflight.is_none() => {
+                    self.poll_gpu_memory_if_idle(&mut gpu_mem_inflight).await;
+                }
+
+                res = async { gpu_mem_inflight.as_mut().expect("guarded by is_some").await }, if gpu_mem_inflight.is_some() => {
+                    gpu_mem_inflight = None;
+                    if let Some(done) = self.finish_gpu_memory_poll(worker_id, res, &mut close_state).await {
+                        break done;
                     }
                 }
 

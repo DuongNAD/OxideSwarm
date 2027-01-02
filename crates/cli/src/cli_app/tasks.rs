@@ -787,6 +787,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_result_wait_stops_promptly_on_timed_out_terminal_status() {
+        let _env_guard = crate::test_env_lock::lock_read_async().await;
         let secret = ClusterSecret::generate().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let secret_file = dir.path().join("cluster.secret");

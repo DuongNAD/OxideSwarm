@@ -79,7 +79,7 @@ pub(crate) const RELAY_URL_HELP: &str = "Custom iroh relay URL (https://...) to 
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "rusty-grid",
+    name = "oxideswarm",
     about = "Distributed computing framework for general, compilation, and GPU workloads",
     version
 )]
@@ -1484,8 +1484,58 @@ fn init_default_fmt_subscriber(env_filter: tracing_subscriber::EnvFilter, info_t
     };
 }
 
+/// Resolves the canonical CLI display name (`"oxideswarm"` or `"rusty-grid"`) from `argv[0]`
+/// so `--version` and `--help` usage lines match the program that was started (`BUG-180`).
+///
+/// Strips `.previous` and `.exe` suffixes case-insensitively so Windows executables and
+/// `oxideswarm update` rollback backups (`oxideswarm.previous`, `oxideswarm.exe.previous`)
+/// still report a canonical name recognized by `update::companions::version_of`. Unrecognized
+/// executable names fall back to `default_name`.
+pub fn resolved_program_name(
+    argv0: Option<&std::ffi::OsStr>,
+    default_name: &'static str,
+) -> &'static str {
+    let Some(file_name) = argv0
+        .and_then(|raw| std::path::Path::new(raw).file_name())
+        .and_then(|name| name.to_str())
+    else {
+        return default_name;
+    };
+    let mut stem = file_name.to_ascii_lowercase();
+    for suffix in [".previous", ".exe"] {
+        if let Some(stripped) = stem.strip_suffix(suffix) {
+            stem = stripped.to_string();
+        }
+    }
+    match stem.as_str() {
+        "oxideswarm" => "oxideswarm",
+        "rusty-grid" => "rusty-grid",
+        _ => default_name,
+    }
+}
+
+/// Builds the top-level [`clap::Command`] configured with `program_name` for both `--version`
+/// output and `--help` usage lines (`BUG-180`).
+pub fn command_for(program_name: &'static str) -> clap::Command {
+    <Cli as clap::CommandFactory>::command()
+        .name(program_name)
+        .bin_name(program_name)
+}
+
 pub async fn run_cli() -> ExitCode {
-    run_cli_with(Cli::parse()).await
+    run_cli_for("oxideswarm").await
+}
+
+/// Parses process arguments using the invoked binary name (falling back to `default_name`) and
+/// executes the requested subcommand.
+pub async fn run_cli_for(default_name: &'static str) -> ExitCode {
+    let program = resolved_program_name(std::env::args_os().next().as_deref(), default_name);
+    let matches = command_for(program).get_matches();
+    let cli = match <Cli as clap::FromArgMatches>::from_arg_matches(&matches) {
+        Ok(cli) => cli,
+        Err(err) => err.exit(),
+    };
+    run_cli_with(cli).await
 }
 
 pub async fn run_cli_with(cli: Cli) -> ExitCode {

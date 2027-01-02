@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -754,6 +755,67 @@ class CiHeartbeatTests(unittest.TestCase):
                         ["--log", fifo, "--", sys.executable, "-c", "print('x')"]
                     )
                     self.assertEqual(rc, 2, f"expected exit 2 for fifo log, got {rc}, err={err!r}")
+
+    def _run_leftover_child_case(self, exit_code: int):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = os.path.join(tmp, "leftover.log")
+            pid_file = os.path.join(tmp, "child.pid")
+            # Parent prints output, spawns a sleeper grandchild inheriting stdout/stderr, and exits.
+            parent_script = (
+                "import os, subprocess, sys; "
+                "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+                f"open({pid_file!r}, 'w', encoding='utf-8').write(str(p.pid)); "
+                "print('parent-line-1', flush=True); "
+                "print('parent-err-2', file=sys.stderr, flush=True); "
+                f"sys.exit({exit_code})"
+            )
+            t0 = time.monotonic()
+            try:
+                rc, out, _ = self._run_main(
+                    [
+                        "--log",
+                        log_path,
+                        "--interval",
+                        "5",
+                        "--post-exit-drain",
+                        "0.3",
+                        "--",
+                        sys.executable,
+                        "-c",
+                        parent_script,
+                    ]
+                )
+                elapsed = time.monotonic() - t0
+                with open(log_path, encoding="utf-8") as fh:
+                    logged = fh.read()
+            finally:
+                if os.path.isfile(pid_file):
+                    try:
+                        with open(pid_file, encoding="utf-8") as pid_fh:
+                            child_pid = int(pid_fh.read().strip())
+                        if os.name == "nt":
+                            subprocess.run(
+                                ["taskkill", "/PID", str(child_pid), "/F"],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                            )
+                        else:
+                            os.kill(child_pid, 9)
+                    except Exception:
+                        pass
+
+            self.assertEqual(rc, exit_code)
+            self.assertLess(elapsed, 5.0, f"should return promptly after drain window, took {elapsed:.2f}s")
+            for text in (out, logged):
+                self.assertIn("parent-line-1", text)
+                self.assertIn("parent-err-2", text)
+                self.assertIn("leftover process still holds the output", text)
+
+    def test_test138_leftover_child_warns_and_returns_zero(self):
+        self._run_leftover_child_case(0)
+
+    def test_test138_failing_command_with_leftover_child_warns_and_preserves_failure(self):
+        self._run_leftover_child_case(5)
 
 
 if __name__ == "__main__":
