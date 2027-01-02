@@ -1350,7 +1350,13 @@ pub fn available_tools() -> Vec<ToolDefinition> {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 86400,
-                        "description": "Execution timeout per verify batch in seconds (default 1800); also the whole-run deadline"
+                        "description": "Per-task execution timeout in seconds for each verify cell (default 1800)"
+                    },
+                    "wait_secs": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 86400,
+                        "description": "Optional whole-run client wait budget in seconds, uploads included (default: placeable_cells * timeout_secs + 5)"
                     }
                 },
                 "required": ["task"]
@@ -1521,6 +1527,7 @@ fn check_opt_str_array(
 pub(crate) const VERIFY_MAX_PROFILES: usize = 32;
 pub(crate) const VERIFY_MAX_PROFILE_NAME: usize = 64;
 pub(crate) const VERIFY_MAX_TIMEOUT_SECS: u64 = 86_400;
+pub(crate) const VERIFY_MAX_WAIT_SECS: u64 = 86_400;
 
 /// Validates tool name and arguments against the MCP tool input schemas before execution.
 pub fn validate_tool_arguments(name: &str, args: &Value) -> Result<(), String> {
@@ -2130,6 +2137,13 @@ pub fn validate_tool_arguments(name: &str, args: &Value) -> Result<(), String> {
                 if t == 0 || t > VERIFY_MAX_TIMEOUT_SECS {
                     return Err(format!(
                         "Property 'timeout_secs' must be between 1 and {VERIFY_MAX_TIMEOUT_SECS}"
+                    ));
+                }
+            }
+            if let Some(w) = check_opt_u64(obj, "wait_secs")? {
+                if w == 0 || w > VERIFY_MAX_WAIT_SECS {
+                    return Err(format!(
+                        "Property 'wait_secs' must be between 1 and {VERIFY_MAX_WAIT_SECS}"
                     ));
                 }
             }
