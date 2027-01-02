@@ -163,7 +163,11 @@ budget**:
 1. **Worker probe (`usable_vram_mb`):**
    - **Windows (WDDM):** call `IDXGIAdapter3::QueryVideoMemoryInfo` for
      `DXGI_MEMORY_SEGMENT_GROUP_LOCAL` and report `saturating_sub(Budget, CurrentUsage)` (Finding
-     9). Physical adapter size ignores WDDM desktop and driver reservations.
+     9). Physical adapter size ignores WDDM desktop and driver reservations. On discrete NVIDIA GPUs
+     without `--vram-mb`, the worker now also polls `nvidia-smi` for whole-card free memory every
+     `15 s` and re-registers cleanly while idle when `min(budget, free + engine_held)` shifts by
+     more than `1 GiB` for `30 s` (`FEAT-9b`, `crates/worker/src/gpu_memory.rs`; heartbeat-level
+     discrete VRAM reporting, AMD, and Linux NVML/sysfs remain open).
    - **macOS (Apple Silicon unified memory):** read `MTLDevice.recommendedMaxWorkingSetSize`
      bounded by host free/reclaimable memory pressure (`SCHED-5` in
      [design 0064](0064-research-of-2026-11-13-and-route.md)), never total system RAM.
