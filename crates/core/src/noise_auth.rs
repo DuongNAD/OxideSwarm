@@ -2179,4 +2179,119 @@ mod tests {
             "load_or_generate_file must refuse dangling symlink, got: {err_gen}"
         );
     }
+
+    #[cfg(unix)]
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri: filesystem permissions and ring")]
+    fn key_file_load_warns_only_on_group_or_world_bits_and_save_preserves_existing_parent_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct WarnCounter(Arc<AtomicUsize>);
+        impl tracing::Subscriber for WarnCounter {
+            fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {
+            }
+            fn event(&self, event: &tracing::Event<'_>) {
+                if *event.metadata().level() == tracing::Level::WARN {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            fn enter(&self, _span: &tracing::span::Id) {}
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let kp = NodeKeypair::generate().unwrap();
+
+        // 1. New parent directory created by save_file is locked down to 0700.
+        let new_parent = dir.path().join("fresh-dir");
+        let new_key = new_parent.join("node.key");
+        kp.save_file(&new_key, false).unwrap();
+        let new_parent_mode = std::fs::metadata(&new_parent).unwrap().permissions().mode() & 0o777;
+        assert_eq!(new_parent_mode, 0o700, "new parent dir must be 0700");
+
+        // 2. Pre-existing parent directory keeps its existing mode instead of being chmod'd.
+        let existing_parent = dir.path().join("existing-dir");
+        std::fs::create_dir(&existing_parent).unwrap();
+        std::fs::set_permissions(&existing_parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let existing_key = existing_parent.join("node.key");
+        kp.save_file(&existing_key, false).unwrap();
+        let existing_mode = std::fs::metadata(&existing_parent)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            existing_mode, 0o755,
+            "pre-existing parent dir mode must not be clobbered"
+        );
+
+        // 3. load_file emits zero warnings for 0600 and warns on group (0640) or world (0604) bits.
+        let count_warns = |mode: u32| -> usize {
+            std::fs::set_permissions(&new_key, std::fs::Permissions::from_mode(mode)).unwrap();
+            let warns = Arc::new(AtomicUsize::new(0));
+            let sub = WarnCounter(Arc::clone(&warns));
+            let loaded =
+                tracing::subscriber::with_default(sub, || NodeKeypair::load_file(&new_key))
+                    .expect("load key file");
+            assert_eq!(loaded, kp);
+            warns.load(Ordering::SeqCst)
+        };
+        assert_eq!(count_warns(0o600), 0, "0600 key file must not warn");
+        assert_eq!(count_warns(0o640), 1, "group-readable key file must warn");
+        assert_eq!(count_warns(0o604), 1, "world-readable key file must warn");
+    }
+
+    #[test]
+    fn ma3_noise_auth_hello_and_purpose_parser_error_paths() {
+        // 1. parse_v3_hello_body rejects empty, wrong version, truncated length, unknown purpose,
+        //    and trailing bytes after Member/Enroll purpose.
+        assert_eq!(parse_v3_hello_body(&[]), None);
+        assert_eq!(parse_v3_hello_body(&[AUTH_VERSION_V3]), None);
+        assert_eq!(parse_v3_hello_body(&[AUTH_VERSION_V3, 0, 0, 0, 11]), None);
+        assert_eq!(parse_v3_hello_body(&[0x01, 0, 0, 0, 11, 0x01]), None);
+        assert_eq!(parse_v3_hello_body(&[0x04, 0, 0, 0, 11, 0x01]), None);
+        assert_eq!(
+            parse_v3_hello_body(&[AUTH_VERSION_V3, 0, 0, 0, 11, 0x00]),
+            None
+        );
+        assert_eq!(
+            parse_v3_hello_body(&[AUTH_VERSION_V3, 0, 0, 0, 11, 0x03]),
+            None
+        );
+        assert_eq!(
+            parse_v3_hello_body(&[AUTH_VERSION_V3, 0, 0, 0, 11, 0xff]),
+            None
+        );
+        assert_eq!(
+            parse_v3_hello_body(&[AUTH_VERSION_V3, 0, 0, 0, 11, 0x01, 0x99]),
+            None
+        );
+
+        // 2. Valid Member and Enroll encodings parse cleanly.
+        assert_eq!(
+            parse_v3_hello_body(&[AUTH_VERSION_V3, 0, 0, 0, 11, 0x01]),
+            Some((11, HandshakePurpose::Member))
+        );
+        let enroll_body = [AUTH_VERSION_V3, 0, 0, 0, 11, 0x02];
+        assert!(matches!(
+            parse_v3_hello_body(&enroll_body),
+            Some((11, HandshakePurpose::Enroll))
+        ));
+
+        // 3. PublicKey::from_hex rejects wrong length, non-hex, and non-ASCII inputs.
+        assert!(PublicKey::from_hex("").is_err());
+        assert!(PublicKey::from_hex(&"ab".repeat(31)).is_err());
+        assert!(PublicKey::from_hex(&"ab".repeat(33)).is_err());
+        assert!(PublicKey::from_hex(&format!("{}zz", "ab".repeat(31))).is_err());
+        assert!(PublicKey::from_hex(&"é".repeat(32)).is_err());
+    }
 }
