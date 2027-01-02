@@ -892,6 +892,8 @@ pub enum MembersAction {
     Rename(MembersRenameArgs),
     /// Release a stopped worker's ID claim so an enrolled member can register with that worker_id
     ReleaseWorker(MembersReleaseWorkerArgs),
+    /// View, mark, or clear owner devices locally at the machine of the master (design 0130 D2)
+    Owner(MembersOwnerArgs),
 }
 
 #[derive(Parser, Debug, Clone)]
@@ -1017,6 +1019,25 @@ pub struct MembersReleaseWorkerArgs {
     pub insecure: bool,
 }
 
+#[derive(Parser, Debug, Clone)]
+pub struct MembersOwnerArgs {
+    /// Enrolled admin member name, ID, or unique hex prefix (omit to list current owner devices)
+    pub target: Option<String>,
+
+    #[arg(long, help = "Clear the owner-device mark from the named member")]
+    pub clear: bool,
+
+    #[arg(
+        long,
+        value_name = "DIR",
+        help = "Master state directory holding members.json (default: RUSTY_GRID_STATE_DIR, [master].state_dir, or ~/.oxideswarm)"
+    )]
+    pub state_dir: Option<PathBuf>,
+
+    #[arg(long, help = "Format output as JSON")]
+    pub json: bool,
+}
+
 impl MembersAction {
     fn common_opts(&self) -> (Option<String>, Option<String>, bool, bool) {
         match self {
@@ -1029,6 +1050,7 @@ impl MembersAction {
             }
             Self::Rename(a) => (a.master.clone(), a.relay_url.clone(), a.json, a.insecure),
             Self::ReleaseWorker(a) => (a.master.clone(), a.relay_url.clone(), a.json, a.insecure),
+            Self::Owner(a) => (None, None, a.json, false),
         }
     }
 }
@@ -1039,6 +1061,9 @@ pub async fn run_members(
     config_file: Option<ConfigFile>,
     secret_opts: SecretOpts,
 ) -> ExitCode {
+    if let MembersAction::Owner(owner_args) = args.action {
+        return run_members_owner(owner_args, config_file.as_ref()).await;
+    }
     let (_, cli_relay, _, _) = args.action.common_opts();
     let p2p_minimal = crate::cli_app::resolve_p2p_minimal();
     let relay_url = match crate::cli_app::resolve_relay_url(
@@ -1059,27 +1084,33 @@ pub async fn run_members(
     .await
 }
 
+fn validate_approve_args(a: &MembersApproveArgs) -> Result<(), String> {
+    let clean_code: String = a.code.trim().chars().filter(|c| *c != '-').collect();
+    if clean_code.len() != 6 || !clean_code.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(
+            "--code: expected the 6-digit pairing code shown on the joining machine (for example --code 123456)".into(),
+        );
+    }
+    if let Some(ref fp) = a.fingerprint {
+        let clean_fp: String = fp.trim().chars().filter(|c| *c != '-').collect();
+        if clean_fp.len() != 16 || !clean_fp.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(
+                "--fingerprint: expected the 16-hex-character master key fingerprint shown on the joining machine (for example --fingerprint 1234-5678-9abc-def0)".into(),
+            );
+        }
+    }
+    Ok(())
+}
+
 async fn run_members_inner(
     args: MembersCliArgs,
     config_file: Option<ConfigFile>,
     secret_opts: SecretOpts,
 ) -> ExitCode {
     if let MembersAction::Approve(ref a) = args.action {
-        let clean_code: String = a.code.trim().chars().filter(|c| *c != '-').collect();
-        if clean_code.len() != 6 || !clean_code.bytes().all(|b| b.is_ascii_digit()) {
-            eprintln!(
-                "--code: expected the 6-digit pairing code shown on the joining machine (for example --code 123456)"
-            );
+        if let Err(msg) = validate_approve_args(a) {
+            eprintln!("{msg}");
             return ExitCode::FAILURE;
-        }
-        if let Some(ref fp) = a.fingerprint {
-            let clean_fp: String = fp.trim().chars().filter(|c| *c != '-').collect();
-            if clean_fp.len() != 16 || !clean_fp.bytes().all(|b| b.is_ascii_hexdigit()) {
-                eprintln!(
-                    "--fingerprint: expected the 16-hex-character master key fingerprint shown on the joining machine (for example --fingerprint 1234-5678-9abc-def0)"
-                );
-                return ExitCode::FAILURE;
-            }
         }
     }
 
@@ -1220,6 +1251,7 @@ async fn run_members_inner(
         MembersAction::ReleaseWorker(a) => ClientMessage::ReleaseWorkerId {
             worker_id: a.worker_id,
         },
+        MembersAction::Owner(_) => unreachable!("MembersAction::Owner is handled in run_members"),
     };
 
     if let Err(e) = transport.send_msg(&req).await {
@@ -1337,6 +1369,234 @@ async fn run_members_inner(
         }
         Err(e) => {
             eprintln!("Failed to read response from Master: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn resolve_owner_state_dir(
+    cli_state_dir: Option<PathBuf>,
+    config_file: Option<&ConfigFile>,
+) -> GridResult<PathBuf> {
+    if let Some(dir) = cli_state_dir.filter(|p| !p.as_os_str().is_empty()) {
+        return Ok(dir);
+    }
+    if let Ok(env_dir) = std::env::var("RUSTY_GRID_STATE_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            return Ok(PathBuf::from(trimmed));
+        }
+    }
+    if let Some(cfg_dir) = config_file
+        .and_then(|c| c.master.as_ref())
+        .and_then(|m| m.state_dir.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(PathBuf::from(cfg_dir));
+    }
+    rusty_grid_core::noise_auth::default_oxideswarm_dir().ok_or_else(|| {
+        GridError::Config(
+            "cannot determine master state directory (pass --state-dir DIR or set OXIDESWARM_HOME)"
+                .into(),
+        )
+    })
+}
+
+pub(crate) async fn apply_owner_request_local(
+    state_dir: &std::path::Path,
+    action: rusty_grid_master::owner_request::OwnerAction,
+    target: &str,
+    wait_timeout: std::time::Duration,
+) -> GridResult<rusty_grid_master::owner_request::OwnerRequestOutcome> {
+    use rusty_grid_master::owner_request::{
+        clear_stale_owner_result, reclaim_owner_request, take_owner_result, write_owner_request,
+        OwnerAction, OwnerRequest, OwnerRequestOutcome,
+    };
+    use rusty_grid_master::server::{MemberStore, MEMBERS_FILE_NAME};
+
+    let members_path = state_dir.join(MEMBERS_FILE_NAME);
+    if !members_path.is_file() {
+        return Err(GridError::Config(format!(
+            "no {MEMBERS_FILE_NAME} found in '{}' (start the master with OXS-AUTH v3 or pass --state-dir DIR)",
+            state_dir.display()
+        )));
+    }
+
+    let request_id = uuid::Uuid::new_v4().to_string();
+    clear_stale_owner_result(state_dir)?;
+    write_owner_request(
+        state_dir,
+        &OwnerRequest {
+            request_id: request_id.clone(),
+            action,
+            target: target.to_string(),
+        },
+    )?;
+
+    let poll_interval = std::time::Duration::from_millis(50);
+    let deadline = tokio::time::Instant::now() + wait_timeout;
+    while tokio::time::Instant::now() < deadline {
+        if let Some(outcome) = take_owner_result(state_dir, &request_id)? {
+            return Ok(outcome);
+        }
+        tokio::time::sleep(poll_interval).await;
+    }
+    if let Some(outcome) = take_owner_result(state_dir, &request_id)? {
+        return Ok(outcome);
+    }
+
+    if !reclaim_owner_request(state_dir, &request_id)? {
+        // The running master consumed `owner.request` right at the boundary; wait briefly for
+        // `owner.result` to land.
+        let grace = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+        while tokio::time::Instant::now() < grace {
+            if let Some(outcome) = take_owner_result(state_dir, &request_id)? {
+                return Ok(outcome);
+            }
+            tokio::time::sleep(poll_interval).await;
+        }
+        return Err(GridError::Config(
+            "the master accepted owner.request but did not write owner.result in time; check `oxideswarm members owner`".into(),
+        ));
+    }
+
+    // No running master picked up `owner.request`; update `members.json` directly on disk.
+    let store = MemberStore::load_file(&members_path)?;
+    let entry = match action {
+        OwnerAction::Set => store.set_owner(target)?,
+        OwnerAction::Clear => store.clear_owner(target)?,
+    };
+    Ok(OwnerRequestOutcome {
+        request_id,
+        ok: true,
+        member_id: Some(entry.id),
+        name: Some(entry.name),
+        message: None,
+        owner_keys: store.owner_keys(),
+    })
+}
+
+fn render_owner_list(store: &rusty_grid_master::server::MemberStore, json: bool) {
+    let owner_keys = store.owner_keys();
+    let members = store.list_members();
+    if json {
+        let owners: Vec<serde_json::Value> = owner_keys
+            .iter()
+            .map(|pk| {
+                let entry = members.iter().find(|m| m.public_key == *pk);
+                serde_json::json!({
+                    "id": pk.member_id(),
+                    "name": entry.map(|m| sanitize_terminal_text(&m.name)),
+                    "public_key": pk,
+                    "fingerprint": pk.fingerprint(),
+                    "roles": entry.map(|m| &m.roles),
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::json!({
+                "owner_keys": owner_keys,
+                "owners": owners,
+            })
+        );
+        return;
+    }
+    if owner_keys.is_empty() {
+        println!("No owner device is set.");
+        return;
+    }
+    for pk in &owner_keys {
+        if let Some(m) = members.iter().find(|m| m.public_key == *pk) {
+            println!(
+                "{}  name={}  roles={}  fingerprint={}  owner=yes",
+                m.id,
+                sanitize_terminal_text(&m.name),
+                format_roles(&m.roles),
+                pk.fingerprint()
+            );
+        } else {
+            println!(
+                "{}  name=-  roles=-  fingerprint={}  owner=yes",
+                pk.member_id(),
+                pk.fingerprint()
+            );
+        }
+    }
+}
+
+async fn run_members_owner(args: MembersOwnerArgs, config_file: Option<&ConfigFile>) -> ExitCode {
+    use rusty_grid_master::owner_request::OwnerAction;
+    use rusty_grid_master::server::{MemberStore, MEMBERS_FILE_NAME};
+
+    let state_dir = match resolve_owner_state_dir(args.state_dir, config_file) {
+        Ok(dir) => dir,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let Some(target) = args.target else {
+        if args.clear {
+            eprintln!(
+                "Error: --clear requires a member name or ID (usage: oxideswarm members owner --clear <MEMBER>)"
+            );
+            return ExitCode::FAILURE;
+        }
+        let members_path = state_dir.join(MEMBERS_FILE_NAME);
+        let store = if members_path.exists() {
+            match MemberStore::load_file(&members_path) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        } else {
+            MemberStore::new()
+        };
+        render_owner_list(&store, args.json);
+        return ExitCode::SUCCESS;
+    };
+
+    let action = if args.clear {
+        OwnerAction::Clear
+    } else {
+        OwnerAction::Set
+    };
+    let wait_timeout = std::time::Duration::from_millis(2_500);
+    match apply_owner_request_local(&state_dir, action, &target, wait_timeout).await {
+        Ok(outcome) if outcome.ok => {
+            let member_id = outcome.member_id.unwrap_or_default();
+            let safe_name = sanitize_terminal_text(outcome.name.as_deref().unwrap_or(""));
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "action": action,
+                        "member_id": member_id,
+                        "name": safe_name,
+                        "owner_keys": outcome.owner_keys,
+                    })
+                );
+            } else if args.clear {
+                println!("Cleared owner mark from {safe_name} ({member_id})");
+            } else {
+                println!("Marked {safe_name} ({member_id}) as an owner device");
+            }
+            ExitCode::SUCCESS
+        }
+        Ok(outcome) => {
+            let msg = outcome
+                .message
+                .unwrap_or_else(|| "owner request refused".into());
+            eprintln!("Error: {}", sanitize_terminal_text(&msg));
+            ExitCode::FAILURE
+        }
+        Err(e) => {
+            eprintln!("Error: {}", sanitize_terminal_text(&e.to_string()));
             ExitCode::FAILURE
         }
     }
@@ -1819,5 +2079,119 @@ mod tests {
             .unwrap(),
             (Some("10.0.0.5:8088".into()), Some("local-ticket".into()))
         );
+    }
+
+    #[test]
+    fn members_owner_cli_args_parse() {
+        let list = MembersCliArgs::try_parse_from(["members", "owner"]).unwrap();
+        assert!(matches!(
+            list.action,
+            MembersAction::Owner(MembersOwnerArgs {
+                target: None,
+                clear: false,
+                ..
+            })
+        ));
+        let set = MembersCliArgs::try_parse_from([
+            "members",
+            "owner",
+            "phone",
+            "--state-dir",
+            "/tmp/ox",
+            "--json",
+        ])
+        .unwrap();
+        match set.action {
+            MembersAction::Owner(a) => {
+                assert_eq!(a.target.as_deref(), Some("phone"));
+                assert!(!a.clear);
+                assert_eq!(
+                    a.state_dir.as_deref(),
+                    Some(std::path::Path::new("/tmp/ox"))
+                );
+                assert!(a.json);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        let clear =
+            MembersCliArgs::try_parse_from(["members", "owner", "--clear", "phone"]).unwrap();
+        match clear.action {
+            MembersAction::Owner(a) => {
+                assert_eq!(a.target.as_deref(), Some("phone"));
+                assert!(a.clear);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn ct1_apply_owner_request_local_live_reaper_and_offline() {
+        use rusty_grid_master::owner_request::OwnerAction;
+        use rusty_grid_master::reaper::ReaperConfig;
+        use rusty_grid_master::server::{AuthMode, MasterServer, MemberStore, ServerConfig};
+        use rusty_grid_master::SchedulerConfig;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let master_kp = NodeKeypair::generate().unwrap();
+        let phone_kp = NodeKeypair::generate().unwrap();
+        let store = MemberStore::load_from_dir(Some(dir.path())).unwrap();
+        store
+            .ensure_local_host_admin(*phone_kp.public_key(), "phone", true)
+            .unwrap();
+
+        // 1. Live master running: reaper consumes `owner.request` and writes `owner.result`.
+        let mut cfg = ServerConfig::default()
+            .with_state_dir(dir.path().to_path_buf())
+            .with_auth_mode(AuthMode::Members)
+            .with_ephemeral_key(false)
+            .with_master_noise_key(master_kp)
+            .with_members(store.clone());
+        cfg.bind_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.enable_p2p = false;
+        cfg.enable_discovery = false;
+        cfg.enable_web_ui = false;
+        let master = MasterServer::spawn_with_config(
+            cfg,
+            SchedulerConfig::default(),
+            ReaperConfig::new(Duration::from_millis(25), Duration::from_secs(10)),
+        )
+        .await
+        .unwrap();
+
+        let set_outcome = apply_owner_request_local(
+            dir.path(),
+            OwnerAction::Set,
+            "phone",
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert!(set_outcome.ok);
+        assert_eq!(master.members().owner_keys(), vec![*phone_kp.public_key()]);
+        assert!(!dir.path().join("owner.request").exists());
+
+        // 2. Stopped/offline master: CLI reclaims `owner.request` and updates `members.json` directly.
+        let _ = master.shutdown();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let clear_outcome = apply_owner_request_local(
+            dir.path(),
+            OwnerAction::Clear,
+            "phone",
+            Duration::from_millis(150),
+        )
+        .await
+        .unwrap();
+        assert!(clear_outcome.ok);
+        assert!(clear_outcome.owner_keys.is_empty());
+        assert!(!dir.path().join("owner.request").exists());
+
+        let reloaded = MemberStore::load_from_dir(Some(dir.path())).unwrap();
+        assert!(reloaded.owner_keys().is_empty());
     }
 }

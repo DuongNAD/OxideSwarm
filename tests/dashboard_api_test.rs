@@ -657,7 +657,15 @@ fn enroll_pubkey_for_test(
     name: &str,
     roles: Vec<MemberRole>,
 ) {
-    let inv = members.create_invite(roles, 1, 3600, false).unwrap();
+    let inv = members
+        .create_invite(
+            roles,
+            1,
+            3600,
+            false,
+            rusty_grid_master::server::AdminCaller::LocalHost,
+        )
+        .unwrap();
     let h = [0x33u8; 32];
     let proof = compute_enroll_proof(&inv.invite_secret.0, &h);
     members

@@ -38,6 +38,9 @@ pub struct ReaperConfig {
     pub straggler_min_elapsed: Duration,
     /// Multiple of the fastest matching worker's average duration required to trigger a copy.
     pub straggler_multiplier: f64,
+    /// Optional member store polled on each reaper tick for local `owner.request` files
+    /// (design 0130 D2).
+    pub members: Option<Arc<crate::server::MemberStore>>,
 }
 
 impl Default for ReaperConfig {
@@ -49,6 +52,7 @@ impl Default for ReaperConfig {
             scheduler_config: SchedulerConfig::default(),
             straggler_min_elapsed: DEFAULT_STRAGGLER_MIN_ELAPSED,
             straggler_multiplier: DEFAULT_STRAGGLER_MULTIPLIER,
+            members: None,
         }
     }
 }
@@ -90,6 +94,20 @@ impl ReaperConfig {
     pub fn with_straggler_multiplier(mut self, multiplier: f64) -> Self {
         self.straggler_multiplier = multiplier;
         self
+    }
+
+    pub fn with_members(mut self, members: Arc<crate::server::MemberStore>) -> Self {
+        self.members = Some(members);
+        self
+    }
+}
+
+async fn poll_local_owner_request(config: &ReaperConfig) {
+    if let Some(ref members) = config.members {
+        if members.has_pending_owner_request() {
+            let store = Arc::clone(members);
+            let _ = tokio::task::spawn_blocking(move || store.process_owner_request()).await;
+        }
     }
 }
 
@@ -220,6 +238,7 @@ pub fn spawn_reaper_with_broadcast(
                         debug!("Reaper check completed: all active workers healthy");
                     }
                     run_straggler_pass(&registry, &queue, &config).await;
+                    poll_local_owner_request(&config).await;
                 }
                 res = shutdown_rx.changed() => {
                     if res.is_ok() && *shutdown_rx.borrow_and_update() {
@@ -300,6 +319,7 @@ fn spawn_reaper_internal(
                         debug!("Reaper check completed: all active workers healthy");
                     }
                     run_straggler_pass(&registry, &queue, &config).await;
+                    poll_local_owner_request(&config).await;
                 }
                 res = shutdown_rx.changed() => {
                     if res.is_ok() && *shutdown_rx.borrow_and_update() {
