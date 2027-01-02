@@ -551,7 +551,8 @@ pub use win::{
     inspect_dir_security_no_follow, is_handle_trusted_owner, is_path_trusted_owner_no_follow,
     open_acl_or_volume_message, open_acl_or_volume_message_for_aces,
     open_dir_acl_or_volume_message_for_aces, read_dacl, sid_is_resolvable, volume_info,
-    warn_if_readable_by_others, write_private_replace, DirSecuritySnapshot, PrivateDirOutcome,
+    warn_if_readable_by_others, write_private_replace, write_private_replace_durable,
+    DirSecuritySnapshot, PrivateDirOutcome,
 };
 
 /// Builds a process- and call-unique sibling temp path for atomic replacement in the same
@@ -610,9 +611,10 @@ mod win {
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateDirectoryW, CreateFileW, GetFileInformationByHandle, GetVolumeInformationByHandleW,
-        BY_HANDLE_FILE_INFORMATION, CREATE_NEW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        MoveFileExW, BY_HANDLE_FILE_INFORMATION, CREATE_NEW, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, OPEN_EXISTING,
         READ_CONTROL,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -930,6 +932,58 @@ mod win {
             let _ = std::fs::remove_file(&tmp);
         }
         result
+    }
+
+    /// Writes `data` to `path` with a protected DACL and a crash-durable commit barrier for
+    /// handover state files (`design 0127` D5):
+    ///
+    /// 1. Writes and `sync_all()`s a private sibling temporary file.
+    /// 2. Atomically replaces `path` via `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`
+    ///    so Windows flushes the move to disk before returning.
+    /// 3. Reopens the final `path` (refusing reparse points) and calls `sync_all()` (`FlushFileBuffers`)
+    ///    on the final handle, returning every error.
+    pub fn write_private_replace_durable(path: &Path, data: &[u8]) -> io::Result<()> {
+        use std::fs::OpenOptions;
+        use std::io::Write;
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let tmp = super::private_replace_temp_path(path);
+        let _ = std::fs::remove_file(&tmp);
+        let move_result = create_private_new(&tmp).and_then(|mut f| {
+            f.write_all(data)?;
+            f.sync_all()?;
+            drop(f);
+            let src = wide(&tmp)?;
+            let dst = wide(path)?;
+            // SAFETY: `src` and `dst` are valid NUL-terminated UTF-16 paths.
+            if unsafe {
+                MoveFileExW(
+                    src.as_ptr(),
+                    dst.as_ptr(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+        if let Err(err) = move_result {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+        let final_file = OpenOptions::new()
+            .write(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        let meta = final_file.metadata()?;
+        if !meta.is_file() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to sync reparse point or non-file at handover target path",
+            ));
+        }
+        final_file.sync_all()
     }
 
     fn sid_from_ace_bytes(ace_bytes: &[u8], offset: usize) -> io::Result<(String, usize)> {
@@ -2367,6 +2421,19 @@ mod windows_tests {
         write_private_replace(&path, b"one").unwrap();
         write_private_replace(&path, b"two").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"two");
+        let user = current_user_sid().unwrap();
+        let (aces, protected) = read_dacl(&path).unwrap();
+        assert!(protected);
+        assert!(open_grants(&aces, &user).is_empty());
+    }
+
+    #[test]
+    fn write_private_replace_durable_replaces_syncs_and_stays_private() {
+        let parent = open_parent();
+        let path = parent.path().join("handover.json");
+        write_private_replace_durable(&path, b"{\"epoch\":1}\n").unwrap();
+        write_private_replace_durable(&path, b"{\"epoch\":2}\n").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"{\"epoch\":2}\n");
         let user = current_user_sid().unwrap();
         let (aces, protected) = read_dacl(&path).unwrap();
         assert!(protected);

@@ -11,6 +11,7 @@ use std::io::{self, Read};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+#[cfg(not(windows))]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -70,6 +71,7 @@ pub const MOVING_REFUSAL_TEXT: &str = "The master is moving, trying again. [oxs-
 /// handover (design 0127 D2).
 pub const HANDOVER_PAIR_DOMAIN_PREFIX: &str = "oxs-handover-";
 
+#[cfg(not(windows))]
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Returns the backup filename for a moved snapshot (`snapshot.moved-<epoch>.bin`, design 0127 D5).
@@ -337,13 +339,11 @@ impl HandoverState {
     /// failed directory sync is returned as an error because `role: moved` is the handover commit
     /// point).
     ///
-    /// On Windows, delegates to [`crate::private_file::write_private_replace`], which writes a
-    /// protected-DACL temp file, calls `sync_all()` (`FlushFileBuffers`) on the file, closes it,
-    /// and replaces `path` via `std::fs::rename` (`MoveFileExW(MOVEFILE_REPLACE_EXISTING)`).
-    /// Windows has no user-space directory `fsync`: NTFS records the rename in its metadata
-    /// journal, though the rename entry itself is not explicitly forced to non-volatile media
-    /// before `write_private_replace` returns (the same OS boundary documented by
-    /// `rusty_grid_master::store::sync_dir`).
+    /// On Windows, delegates to [`crate::private_file::write_private_replace_durable`], which
+    /// writes a protected-DACL temp file, calls `sync_all()` (`FlushFileBuffers`), closes it,
+    /// replaces `path` via `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` so
+    /// the rename is flushed to disk before returning, and then reopens `path` (refusing reparse
+    /// points) and calls `sync_all()` again, returning every error.
     pub fn save_file(&self, path: &Path) -> Result<(), HandoverError> {
         self.validate()?;
         let parent = path.parent().unwrap_or_else(|| Path::new("."));
@@ -354,7 +354,7 @@ impl HandoverState {
 
         #[cfg(windows)]
         {
-            crate::private_file::write_private_replace(path, &data).map_err(|source| {
+            crate::private_file::write_private_replace_durable(path, &data).map_err(|source| {
                 HandoverError::Io {
                     path: path.to_path_buf(),
                     op: "write",
