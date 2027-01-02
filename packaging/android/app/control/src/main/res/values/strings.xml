@@ -17,6 +17,7 @@
     <string name="locked_reason_screen_off">Locked when the screen turned off. Unlock to continue.</string>
     <string name="locked_reason_background">Locked after 5 minutes in the background. Unlock to continue.</string>
     <string name="locked_reason_key_invalidated">The key on this phone was lost because the screen lock or biometrics changed. Pair this phone again, and revoke its old entry at the computer of the master.</string>
+    <string name="locked_reason_with_notice">%1$s\n\n%2$s</string>
     <string name="action_unlock">Unlock with fingerprint or PIN</string>
     <string name="opening_status">Opening session…</string>
     <string name="corrupt_storage_title">Saved cluster data cannot be read</string>

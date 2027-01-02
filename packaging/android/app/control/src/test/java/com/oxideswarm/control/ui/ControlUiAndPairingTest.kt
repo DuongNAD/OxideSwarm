@@ -17,10 +17,13 @@ import com.oxideswarm.control.keys.VaultCipherProvider
 import com.oxideswarm.control.session.ControlClock
 import com.oxideswarm.control.session.ControlSession
 import com.oxideswarm.control.session.SessionState
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.yield
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -32,6 +35,7 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.security.SecureRandom
 import java.util.TimeZone
+import java.util.concurrent.atomic.AtomicInteger
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -154,6 +158,22 @@ class ControlUiAndPairingTest {
         )
         assertEquals("Something went wrong in the app", internalErr.headline)
         assertEquals("io boom", internalErr.details)
+
+        val lockedAfterSendErr = ControlUiFormatter.formatError(
+            ControlSession.formatError(
+                ControlErrorKind.NOT_UNLOCKED,
+                ControlSession.LOCKED_AFTER_SEND_MESSAGE,
+                null,
+            ),
+            utc,
+        )
+        assertEquals(ControlSession.LOCKED_AFTER_SEND_MESSAGE, lockedAfterSendErr.headline)
+
+        val genericNotUnlockedErr = ControlUiFormatter.formatError(
+            ControlSession.formatError(ControlErrorKind.NOT_UNLOCKED, "locked", null),
+            utc,
+        )
+        assertEquals("Unlock to continue", genericNotUnlockedErr.headline)
     }
 
     @Test
@@ -354,6 +374,162 @@ class ControlUiAndPairingTest {
         }
     }
 
+    @Test
+    fun cancelWhileStartEnrollInFlightWaitsForStartDeletesKeyOnceAndStaysInviteEntry() = runBlocking {
+        val dir = tempFolder.newFolder("pair-cancel-race")
+        val api = FakeControlApi()
+        val vault = KeyVault(dir, InMemoryCipherProvider())
+        val store = ClusterStore(dir)
+        val scope = CoroutineScope(SupervisorJob())
+        val session = ControlSession(api, store, FakeClock(), scope, autoStartPolling = false)
+        val controller = PairingController(session)
+
+        try {
+            val enteredStartEnroll = CompletableDeferred<Unit>()
+            val releaseStartEnroll = CompletableDeferred<Unit>()
+            val events = mutableListOf<String>()
+            val deleteCount = AtomicInteger(0)
+
+            api.startEnrollHandler = { _, _, _, _, _, _ ->
+                events.add("startEnroll")
+                enteredStartEnroll.complete(Unit)
+                releaseStartEnroll.await()
+                ControlResult.Ok(EnrollState.Connecting)
+            }
+            api.cancelEnrollHandler = {
+                events.add("cancelEnroll")
+                ControlResult.Ok(EnrollState.Cancelled)
+            }
+
+            assertTrue(controller.checkInvite("oxs1-invite:race", hasExistingKey = false))
+
+            val startJob = async {
+                controller.startOrRetryEnrollment(
+                    deviceName = "Race Phone",
+                    clusterName = "Lab",
+                    saveEncryptedKey = { priv, masterHex ->
+                        events.add("saveEncryptedKey")
+                        vault.saveWithCipher(vault.prepareEncryptCipher(), priv, masterHex)
+                    },
+                )
+            }
+
+            enteredStartEnroll.await()
+            assertTrue(controller.state.value is PairingUiState.WaitingApproval)
+            assertTrue(vault.hasKeyFile())
+
+            val cancelJob = async {
+                controller.cancelAndDeleteKey(
+                    deleteEncryptedKey = {
+                        deleteCount.incrementAndGet()
+                        vault.deleteAll()
+                    },
+                )
+            }
+
+            // Let cancelJob enter cancelAndDeleteKey and block on pairingMutex before releasing startEnroll.
+            while ((controller.state.value as? PairingUiState.WaitingApproval)?.cancelling != true) {
+                yield()
+            }
+
+            // Release the startEnroll gate after cancel is waiting on the pairing mutex.
+            releaseStartEnroll.complete(Unit)
+
+            val startAccepted = startJob.await()
+            val cancelState = cancelJob.await()
+
+            assertFalse(startAccepted)
+            assertEquals(listOf("saveEncryptedKey", "startEnroll", "cancelEnroll"), events)
+            assertEquals(1, deleteCount.get())
+            assertFalse(vault.hasKeyFile())
+            assertTrue(cancelState is PairingUiState.InviteEntry)
+            assertTrue(controller.state.value is PairingUiState.InviteEntry)
+            assertEquals(
+                PairingController.CANCELLED_KEY_DELETED_NOTICE,
+                (controller.state.value as PairingUiState.InviteEntry).noticeMessage,
+            )
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun cancelFromFailedCallsCancelPairingAndPreservesKeyIfAlreadyApproved() = runBlocking {
+        val dir = tempFolder.newFolder("pair-cancel-failed")
+        val api = FakeControlApi()
+        val vault = KeyVault(dir, InMemoryCipherProvider())
+        val store = ClusterStore(dir)
+        val scope = CoroutineScope(SupervisorJob())
+        val session = ControlSession(api, store, FakeClock(), scope, autoStartPolling = false)
+        val controller = PairingController(session)
+
+        try {
+            // Case 1: Failed -> Cancel stops bridge session via cancelEnroll and deletes key once.
+            api.startEnrollHandler = { _, _, _, _, _, _ ->
+                ControlResult.Ok(EnrollState.Failed(ControlErrorKind.TIMEOUT, "timed out"))
+            }
+            var cancelCalls = 0
+            api.cancelEnrollHandler = {
+                cancelCalls += 1
+                ControlResult.Ok(EnrollState.Cancelled)
+            }
+            assertTrue(controller.checkInvite("oxs1-invite:fail1", hasExistingKey = false))
+            assertFalse(
+                controller.startOrRetryEnrollment(
+                    deviceName = "Phone A",
+                    clusterName = "Lab",
+                    saveEncryptedKey = { priv, masterHex ->
+                        vault.saveWithCipher(vault.prepareEncryptCipher(), priv, masterHex)
+                    },
+                ),
+            )
+            assertTrue(controller.state.value is PairingUiState.Failed)
+            assertTrue(vault.hasKeyFile())
+
+            val afterCancel = controller.cancelAndDeleteKey(
+                deleteEncryptedKey = { vault.deleteAll() },
+            )
+            assertEquals(1, cancelCalls)
+            assertFalse(vault.hasKeyFile())
+            assertTrue(afterCancel is PairingUiState.InviteEntry)
+
+            // Case 2: Failed -> Cancel while approval arrived keeps the key and moves to Approved.
+            assertTrue(controller.checkInvite("oxs1-invite:fail2", hasExistingKey = false))
+            assertFalse(
+                controller.startOrRetryEnrollment(
+                    deviceName = "Phone B",
+                    clusterName = "Lab",
+                    saveEncryptedKey = { priv, masterHex ->
+                        vault.saveWithCipher(vault.prepareEncryptCipher(), priv, masterHex)
+                    },
+                ),
+            )
+            assertTrue(controller.state.value is PairingUiState.Failed)
+            api.cancelEnrollHandler = {
+                cancelCalls += 1
+                ControlResult.Ok(
+                    EnrollState.Enrolled(
+                        memberId = "abcdef0123456789",
+                        roles = listOf("admin"),
+                        masterKeyHex = "22".repeat(32),
+                        masterFingerprint = "aaaa-bbbb-cccc-dddd",
+                        lanAddr = "192.0.2.10:8088",
+                        via = ConnectionVia.LAN,
+                    ),
+                )
+            }
+            val afterLateApproval = controller.cancelAndDeleteKey(
+                deleteEncryptedKey = { throw AssertionError("must keep key when cancelEnroll returns Enrolled") },
+            )
+            assertEquals(2, cancelCalls)
+            assertTrue(vault.hasKeyFile())
+            assertNotNull(store.load())
+            assertTrue(afterLateApproval is PairingUiState.Approved)
+        } finally {
+            scope.cancel()
+        }
+    }
+
     // =========================================================================
     // 4-tab presenter tests (Cluster, Requests, Members, This phone)
     // =========================================================================
@@ -419,6 +595,15 @@ class ControlUiAndPairingTest {
                 name = "gpu-box",
                 publicKeyHex = "55".repeat(32),
                 fingerprint = "5555-5555-5555-5555",
+                roles = listOf("worker"),
+                enrolledAt = 1_767_225_600L,
+                lastSeen = 1_767_225_700L,
+            ),
+            MemberItem(
+                id = "0011223344556677",
+                name = "   ",
+                publicKeyHex = "66".repeat(32),
+                fingerprint = "6666-6666-6666-6666",
                 roles = listOf("worker"),
                 enrolledAt = 1_767_225_600L,
                 lastSeen = 1_767_225_700L,
@@ -492,11 +677,17 @@ class ControlUiAndPairingTest {
             assertTrue(adminReq.requiresOwnerConfirmation)
             assertEquals(ControlTabsPresenter.ADMIN_APPROVAL_WARNING, adminReq.adminWarningText)
 
-            // Members tab: self has canRevoke = false; other member has canRevoke = true.
+            // Members tab: self has canRevoke = false; other member has canRevoke = true;
+            // unnamed member displays "(unnamed)" but editableName starts empty.
             val selfRow = openModel.members.first { it.isThisPhone }
-            val otherRow = openModel.members.first { !it.isThisPhone }
+            val namedOtherRow = openModel.members.first { it.raw.id == "fedcba9876543210" }
+            val unnamedRow = openModel.members.first { it.raw.id == "0011223344556677" }
             assertFalse(selfRow.canRevoke)
-            assertTrue(otherRow.canRevoke)
+            assertTrue(namedOtherRow.canRevoke)
+            assertEquals("gpu-box", namedOtherRow.displayName)
+            assertEquals("gpu-box", namedOtherRow.editableName)
+            assertEquals("(unnamed)", unnamedRow.displayName)
+            assertEquals("", unnamedRow.editableName)
 
             // This phone tab
             val tp = openModel.thisPhone!!

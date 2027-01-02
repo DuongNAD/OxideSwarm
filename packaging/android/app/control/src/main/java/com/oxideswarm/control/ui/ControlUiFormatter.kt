@@ -196,10 +196,18 @@ object ControlUiFormatter {
             ControlErrorKind.INVALID_INPUT -> FormattedError(
                 headline = cleanRaw.ifEmpty { "Invalid input" },
             )
-            ControlErrorKind.NOT_UNLOCKED -> FormattedError(
-                headline = "Unlock to continue",
-                details = cleanRaw.takeIf { it.isNotEmpty() },
-            )
+            ControlErrorKind.NOT_UNLOCKED -> {
+                val lockedAfterSend =
+                    error.rawMessage == com.oxideswarm.control.session.ControlSession.LOCKED_AFTER_SEND_MESSAGE
+                FormattedError(
+                    headline = if (lockedAfterSend) {
+                        cleanRaw
+                    } else {
+                        "Unlock to continue"
+                    },
+                    details = if (lockedAfterSend) null else cleanRaw.takeIf { it.isNotEmpty() },
+                )
+            }
         }
     }
 

@@ -147,6 +147,7 @@ class ControlSession(
     private val autoStartPolling: Boolean = true,
 ) {
     private val requestMutex = Mutex()
+    private val pairingMutex = Mutex()
     private val epoch = AtomicLong(0L)
 
     @Volatile
@@ -630,27 +631,34 @@ class ControlSession(
         saveEncryptedKey: suspend (privateKey: ByteArray, pinnedMasterKeyHex: String) -> Unit,
         existingKeyMaterial: UnlockedKeyMaterial? = null,
         relayUrl: String? = null,
-    ): ControlResult<EnrollState> {
+        isCancelled: () -> Boolean = { false },
+    ): ControlResult<EnrollState> = pairingMutex.withLock {
+        if (isCancelled()) {
+            existingKeyMaterial?.wipe()
+            return@withLock ControlResult.Ok(EnrollState.Cancelled)
+        }
         if (parsedInvite.expired) {
-            return ControlResult.Err(ControlErrorKind.INVALID_INPUT, "invite has expired")
+            existingKeyMaterial?.wipe()
+            return@withLock ControlResult.Err(ControlErrorKind.INVALID_INPUT, "invite has expired")
         }
         val cleanName = deviceName.trim()
         if (cleanName.isEmpty()) {
-            return ControlResult.Err(ControlErrorKind.INVALID_INPUT, "device name must not be blank")
+            existingKeyMaterial?.wipe()
+            return@withLock ControlResult.Err(ControlErrorKind.INVALID_INPUT, "device name must not be blank")
         }
 
         val privateKey: ByteArray = if (existingKeyMaterial != null) {
             existingKeyMaterial.privateKey.copyOf()
         } else {
             val generated = api.generateKeypair()
-                ?: return ControlResult.Err(ControlErrorKind.INTERNAL, "failed to generate device keypair")
+                ?: return@withLock ControlResult.Err(ControlErrorKind.INTERNAL, "failed to generate device keypair")
             try {
                 // Save encrypted BEFORE sending the enroll request so a crash after approval
                 // never leaves an enrolled member without its private key.
                 saveEncryptedKey(generated, parsedInvite.masterKeyHex)
             } catch (e: Exception) {
                 generated.fill(0)
-                return ControlResult.Err(
+                return@withLock ControlResult.Err(
                     ControlErrorKind.INTERNAL,
                     "failed to save encrypted key before enrollment: ${e.message ?: e::class.java.simpleName}",
                 )
@@ -658,7 +666,7 @@ class ControlSession(
             generated
         }
 
-        return try {
+        try {
             api.startEnroll(
                 inviteToken = rawInviteToken,
                 privateKey = privateKey,
@@ -678,16 +686,20 @@ class ControlSession(
     suspend fun pollPairing(
         clusterName: String,
         relayUrl: String? = null,
-    ): ControlResult<EnrollState> {
+    ): ControlResult<EnrollState> = pairingMutex.withLock {
         val res = api.pollEnroll()
         if (res is ControlResult.Ok && res.data is EnrollState.Enrolled) {
             persistEnrolledCluster(clusterName, res.data, relayUrl)
         }
-        return res
+        res
     }
 
     /**
      * Cancels an in-progress enrollment.
+     *
+     * Serialized via [pairingMutex] with [startPairing] and [pollPairing] so a cancel tapped
+     * while `startEnroll` is in flight waits for `startEnroll` to return before calling
+     * `cancelEnroll` and deleting the key (preventing a member approved without a key).
      *
      * If approval had already arrived before cancel (`EnrollState.Enrolled`), persists
      * `cluster.json` and preserves the key instead of deleting it! Only calls [deleteEncryptedKey]
@@ -697,14 +709,14 @@ class ControlSession(
         clusterName: String,
         relayUrl: String? = null,
         deleteEncryptedKey: () -> Unit,
-    ): ControlResult<EnrollState> {
+    ): ControlResult<EnrollState> = pairingMutex.withLock {
         val res = api.cancelEnroll()
         if (res is ControlResult.Ok && res.data is EnrollState.Enrolled) {
             persistEnrolledCluster(clusterName, res.data, relayUrl)
         } else {
             deleteEncryptedKey()
         }
-        return res
+        res
     }
 
     /**

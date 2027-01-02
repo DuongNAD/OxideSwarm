@@ -10,6 +10,7 @@ import com.oxideswarm.control.session.ControlSession
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Pure-Kotlin state machine driving the 7-step Pairing screen (design 0130a §5 & §6).
@@ -73,17 +74,20 @@ sealed class PairingUiState {
         val errorHeadline: String,
         val errorDetail: String? = null,
         val canRetryWithSameKey: Boolean = true,
+        val cancelling: Boolean = false,
     ) : PairingUiState()
 }
 
 class PairingController(
     private val session: ControlSession,
 ) {
+    private val attemptSeq = AtomicLong(0L)
     private val _state = MutableStateFlow<PairingUiState>(PairingUiState.InviteEntry())
     val state: StateFlow<PairingUiState> = _state.asStateFlow()
 
     fun setScreenLockAvailable(deviceSecure: Boolean) {
         if (!deviceSecure) {
+            attemptSeq.incrementAndGet()
             _state.value = PairingUiState.NeedsScreenLock
         } else if (_state.value is PairingUiState.NeedsScreenLock) {
             _state.value = PairingUiState.InviteEntry()
@@ -91,12 +95,14 @@ class PairingController(
     }
 
     fun resetToInviteEntry(noticeMessage: String? = null) {
+        attemptSeq.incrementAndGet()
         _state.value = PairingUiState.InviteEntry(noticeMessage = noticeMessage)
     }
 
     fun updateInviteDraft(text: String) {
         val cur = _state.value
         if (cur is PairingUiState.InviteEntry) {
+            if (cur.inviteText == text && cur.errorMessage == null) return
             _state.value = cur.copy(inviteText = text, errorMessage = null)
         }
     }
@@ -216,6 +222,7 @@ class PairingController(
             return false
         }
 
+        val myAttempt = attemptSeq.incrementAndGet()
         _state.value = PairingUiState.WaitingApproval(
             rawInviteToken = rawToken,
             parsed = parsed,
@@ -231,7 +238,11 @@ class PairingController(
             saveEncryptedKey = saveEncryptedKey,
             existingKeyMaterial = existingKeyMaterial,
             relayUrl = relayUrl,
+            isCancelled = { attemptSeq.get() != myAttempt },
         )
+        if (attemptSeq.get() != myAttempt) {
+            return false
+        }
         return applyEnrollResult(rawToken, parsed, cleanCluster, cleanDevice, res)
     }
 
@@ -239,8 +250,12 @@ class PairingController(
      * Polls the active enrollment once (called periodically while in [PairingUiState.WaitingApproval]).
      */
     suspend fun pollOnce(relayUrl: String? = null): PairingUiState {
+        val myAttempt = attemptSeq.get()
         val cur = _state.value as? PairingUiState.WaitingApproval ?: return _state.value
         val res = session.pollPairing(clusterName = cur.clusterName, relayUrl = relayUrl)
+        if (attemptSeq.get() != myAttempt) {
+            return _state.value
+        }
         applyEnrollResult(cur.rawInviteToken, cur.parsed, cur.clusterName, cur.deviceName, res)
         return _state.value
     }
@@ -248,9 +263,10 @@ class PairingController(
     /**
      * Cancels an in-progress enrollment or abandons a failed attempt.
      *
-     * If approval had already arrived before cancel, transitions to [PairingUiState.Approved] and
-     * keeps the key intact. Otherwise deletes the stored key and shows the §5 step-7 caveat that
-     * an entry may exist on the master if it had already been approved.
+     * Increments [attemptSeq] immediately so any superseded `startPairing` / `pollPairing`
+     * reply cannot overwrite the cancelled state, and serializes through [ControlSession.cancelPairing]
+     * in BOTH [PairingUiState.WaitingApproval] and [PairingUiState.Failed] so any active bridge
+     * enrollment session is stopped first and a concurrent approval keeps the key.
      */
     suspend fun cancelAndDeleteKey(
         deleteEncryptedKey: () -> Unit,
@@ -258,12 +274,17 @@ class PairingController(
     ): PairingUiState {
         when (val cur = _state.value) {
             is PairingUiState.WaitingApproval -> {
+                if (cur.cancelling) return _state.value
+                val myCancelAttempt = attemptSeq.incrementAndGet()
                 _state.value = cur.copy(cancelling = true)
                 val res = session.cancelPairing(
                     clusterName = cur.clusterName,
                     relayUrl = relayUrl,
                     deleteEncryptedKey = deleteEncryptedKey,
                 )
+                if (attemptSeq.get() != myCancelAttempt) {
+                    return _state.value
+                }
                 if (res is ControlResult.Ok && res.data is EnrollState.Enrolled) {
                     val enrolled = res.data
                     _state.value = PairingUiState.Approved(
@@ -278,7 +299,34 @@ class PairingController(
                     noticeMessage = CANCELLED_KEY_DELETED_NOTICE,
                 )
             }
-            is PairingUiState.Failed, is PairingUiState.Preview -> {
+            is PairingUiState.Failed -> {
+                if (cur.cancelling) return _state.value
+                val myCancelAttempt = attemptSeq.incrementAndGet()
+                _state.value = cur.copy(cancelling = true)
+                val res = session.cancelPairing(
+                    clusterName = cur.clusterName,
+                    relayUrl = relayUrl,
+                    deleteEncryptedKey = deleteEncryptedKey,
+                )
+                if (attemptSeq.get() != myCancelAttempt) {
+                    return _state.value
+                }
+                if (res is ControlResult.Ok && res.data is EnrollState.Enrolled) {
+                    val enrolled = res.data
+                    _state.value = PairingUiState.Approved(
+                        clusterName = cur.clusterName,
+                        memberId = enrolled.memberId,
+                        masterFingerprint = enrolled.masterFingerprint,
+                        ownerCommand = ControlUiFormatter.ownerCommandForMember(enrolled.memberId),
+                    )
+                    return _state.value
+                }
+                _state.value = PairingUiState.InviteEntry(
+                    noticeMessage = CANCELLED_KEY_DELETED_NOTICE,
+                )
+            }
+            is PairingUiState.Preview -> {
+                attemptSeq.incrementAndGet()
                 deleteEncryptedKey()
                 _state.value = PairingUiState.InviteEntry(
                     noticeMessage = CANCELLED_KEY_DELETED_NOTICE,

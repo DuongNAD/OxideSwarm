@@ -2,6 +2,8 @@ package com.oxideswarm.control.ui
 
 import android.content.Context
 import com.oxideswarm.control.R
+import com.oxideswarm.control.api.ControlErrorKind
+import com.oxideswarm.control.api.CreatedInvite
 import com.oxideswarm.control.bridge.JniControlApi
 import com.oxideswarm.control.keys.ClusterStore
 import com.oxideswarm.control.keys.ClusterStoreCorruptException
@@ -13,6 +15,7 @@ import com.oxideswarm.control.session.SessionState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
 
 /**
  * Process-scoped holder keeping [ControlSession], [PairingController], and transient non-secret
@@ -37,11 +40,20 @@ internal class ControlAppHolder private constructor(appContext: Context) {
     )
     val pairingController = PairingController(session)
 
+    data class PendingErrorNotice(
+        val kind: ControlErrorKind,
+        val formatted: ControlUiFormatter.FormattedError,
+        val isLockedAfterSend: Boolean,
+    )
+
     var initialized: Boolean = false
     var selectedTabId: Int = R.id.tab_cluster
     var pinnedMasterFingerprint: String? = null
     var storageCorruptMessage: String? = null
+    var lockedPostSendNotice: String? = null
     val requestCodeDrafts: MutableMap<String, String> = mutableMapOf()
+    val pendingCreatedInvite: MutableStateFlow<CreatedInvite?> = MutableStateFlow(null)
+    val pendingErrorNotice: MutableStateFlow<PendingErrorNotice?> = MutableStateFlow(null)
 
     fun ensureInitialized(hasDeviceScreenLock: Boolean) {
         if (initialized) return
@@ -60,6 +72,10 @@ internal class ControlAppHolder private constructor(appContext: Context) {
     fun clearVolatileUiState() {
         pinnedMasterFingerprint = null
         requestCodeDrafts.clear()
+        pendingCreatedInvite.value = null
+        if (pendingErrorNotice.value?.isLockedAfterSend != true) {
+            pendingErrorNotice.value = null
+        }
     }
 
     fun lockNowAndClear(reason: LockReason) {

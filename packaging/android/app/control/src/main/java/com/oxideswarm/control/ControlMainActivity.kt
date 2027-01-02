@@ -15,8 +15,10 @@ import android.view.Menu
 import android.view.MenuItem
 import android.view.View
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
@@ -101,13 +103,21 @@ class ControlMainActivity : AppCompatActivity() {
     private var networkCallbackRegistered: Boolean = false
     private var screenOffRegistered: Boolean = false
     private var lastErrorDetails: String? = null
+    private var lastRenderedWorkersKey: List<String> = emptyList()
     private var lastRenderedRequestsKey: List<String> = emptyList()
+    private var lastRenderedMembersKey: List<String> = emptyList()
+    private var updatingInviteField: Boolean = false
+    private val activeDialogs: MutableList<AlertDialog> = mutableListOf()
+    private var activeCreatedInviteDialog: AlertDialog? = null
+    private var activeCreatedInviteToken: String? = null
 
     private val screenOffReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == Intent.ACTION_SCREEN_OFF) {
                 holder.clearVolatileUiState()
+                dismissAllDialogs()
                 session.onScreenOff()
+                wipeRenderedOpenViews(session.state.value)
             }
         }
     }
@@ -149,6 +159,8 @@ class ControlMainActivity : AppCompatActivity() {
         val stillOpen = session.onForegrounded()
         if (!stillOpen && session.state.value !is SessionState.Open) {
             holder.clearVolatileUiState()
+            dismissAllDialogs()
+            wipeRenderedOpenViews(session.state.value)
         }
         if (session.state.value is SessionState.NoCluster && storageCorruptMessage == null) {
             pairingController.setScreenLockAvailable(ControlBiometricHelper.hasDeviceScreenLock(this))
@@ -165,6 +177,7 @@ class ControlMainActivity : AppCompatActivity() {
     override fun onDestroy() {
         pairingPollJob?.cancel()
         unregisterPlatformCallbacks()
+        dismissAllDialogs()
         if (isFinishing) {
             holder.lockNowAndClear(LockReason.MANUAL)
         }
@@ -244,9 +257,19 @@ class ControlMainActivity : AppCompatActivity() {
     private fun observeStateFlows() {
         viewScope.launch {
             session.state.collect { state ->
-                if (state is SessionState.Locked || state is SessionState.NoCluster) {
-                    holder.clearVolatileUiState()
-                    lastRenderedRequestsKey = emptyList()
+                when (state) {
+                    is SessionState.Locked, is SessionState.NoCluster -> {
+                        if (state is SessionState.NoCluster) {
+                            holder.lockedPostSendNotice = null
+                        }
+                        holder.clearVolatileUiState()
+                        dismissAllDialogs()
+                        wipeRenderedOpenViews(state)
+                    }
+                    is SessionState.Open -> {
+                        holder.lockedPostSendNotice = null
+                    }
+                    is SessionState.Opening -> Unit
                 }
                 invalidateOptionsMenu()
                 renderTopLevel(state, pairingController.state.value)
@@ -256,6 +279,26 @@ class ControlMainActivity : AppCompatActivity() {
             pairingController.state.collect { pState ->
                 updatePairingPolling(pState)
                 renderTopLevel(session.state.value, pState)
+            }
+        }
+        viewScope.launch {
+            holder.pendingCreatedInvite.collect { invite ->
+                if (invite == null || session.state.value !is SessionState.Open) {
+                    dismissCreatedInviteDialogOnly()
+                } else if (
+                    activeCreatedInviteToken != invite.inviteToken ||
+                    activeCreatedInviteDialog?.isShowing != true
+                ) {
+                    showCreatedInviteDialog(invite)
+                }
+            }
+        }
+        viewScope.launch {
+            holder.pendingErrorNotice.collect { notice ->
+                if (notice != null) {
+                    holder.pendingErrorNotice.value = null
+                    displayControlError(notice)
+                }
             }
         }
     }
@@ -277,12 +320,7 @@ class ControlMainActivity : AppCompatActivity() {
         binding.buttonTryNow.setOnClickListener { session.refreshNow() }
         binding.buttonErrorDetails.setOnClickListener {
             val details = lastErrorDetails ?: return@setOnClickListener
-            val dialog = MaterialAlertDialogBuilder(this)
-                .setTitle(R.string.error_details_title)
-                .setMessage(details)
-                .setPositiveButton(R.string.action_close, null)
-                .create()
-            ControlBiometricHelper.showSecureDialog(dialog)
+            showErrorDetailsDialog(details)
         }
 
         binding.buttonInviteMachine.setOnClickListener { showCreateInviteDialog() }
@@ -304,12 +342,23 @@ class ControlMainActivity : AppCompatActivity() {
         p.buttonOpenSecuritySettings.setOnClickListener {
             startActivity(Intent(Settings.ACTION_SECURITY_SETTINGS))
         }
+        p.editInviteToken.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                if (updatingInviteField) return
+                pairingController.updateInviteDraft(s?.toString().orEmpty())
+            }
+        })
         p.buttonPasteInvite.setOnClickListener {
             val pasted = ControlBiometricHelper.readClipboardOnceAndClear(this)
             if (pasted == null) {
                 showToast(getString(R.string.pairing_clipboard_empty))
             } else {
+                updatingInviteField = true
                 p.editInviteToken.setText(pasted)
+                p.editInviteToken.setSelection(pasted.length)
+                updatingInviteField = false
                 pairingController.updateInviteDraft(pasted)
                 showToast(getString(R.string.pairing_clipboard_pasted_cleared))
             }
@@ -368,6 +417,8 @@ class ControlMainActivity : AppCompatActivity() {
         val showApprovedOverlay = pairingState is PairingUiState.Approved
         if (storageCorruptMessage != null) {
             setKeepScreenOn(false)
+            clearInviteFieldIfNonEmpty()
+            wipeRenderedOpenViews(sessionState)
             binding.layoutCorrupt.visibility = View.VISIBLE
             binding.layoutLocked.visibility = View.GONE
             binding.includePairing.root.visibility = View.GONE
@@ -386,6 +437,7 @@ class ControlMainActivity : AppCompatActivity() {
         }
 
         setKeepScreenOn(false)
+        clearInviteFieldIfNonEmpty()
         binding.includePairing.root.visibility = View.GONE
 
         when (sessionState) {
@@ -395,7 +447,13 @@ class ControlMainActivity : AppCompatActivity() {
                 binding.textLockedClusterName.text =
                     ControlUiFormatter.sanitizeDisplayText(sessionState.profile.name)
                         .ifEmpty { getString(R.string.locked_title) }
-                binding.textLockedReason.text = lockReasonText(sessionState.reason)
+                val baseReason = lockReasonText(sessionState.reason)
+                val postSendNotice = holder.lockedPostSendNotice
+                binding.textLockedReason.text = if (!postSendNotice.isNullOrBlank()) {
+                    getString(R.string.locked_reason_with_notice, baseReason, postSendNotice)
+                } else {
+                    baseReason
+                }
                 binding.progressOpening.visibility = View.GONE
                 binding.textOpeningStatus.visibility = View.GONE
                 binding.buttonUnlock.visibility = View.VISIBLE
@@ -451,9 +509,20 @@ class ControlMainActivity : AppCompatActivity() {
 
         setKeepScreenOn(state is PairingUiState.WaitingApproval && state.keepScreenOn)
 
+        if (state !is PairingUiState.InviteEntry) {
+            clearInviteFieldIfNonEmpty()
+        }
+
         when (state) {
             is PairingUiState.NeedsScreenLock -> Unit
             is PairingUiState.InviteEntry -> {
+                val currentFieldText = p.editInviteToken.text?.toString().orEmpty()
+                if (currentFieldText != state.inviteText) {
+                    updatingInviteField = true
+                    p.editInviteToken.setText(state.inviteText)
+                    p.editInviteToken.setSelection(p.editInviteToken.text?.length ?: 0)
+                    updatingInviteField = false
+                }
                 p.textPairingNotice.visibility =
                     if (!state.noticeMessage.isNullOrBlank()) View.VISIBLE else View.GONE
                 p.textPairingNotice.text = state.noticeMessage.orEmpty()
@@ -510,6 +579,8 @@ class ControlMainActivity : AppCompatActivity() {
                 p.textFailedDetail.text = state.errorDetail.orEmpty()
                 p.buttonRetrySameKey.visibility =
                     if (state.canRetryWithSameKey) View.VISIBLE else View.GONE
+                p.buttonRetrySameKey.isEnabled = !state.cancelling
+                p.buttonCancelDeleteKey.isEnabled = !state.cancelling
             }
         }
     }
@@ -575,6 +646,35 @@ class ControlMainActivity : AppCompatActivity() {
             binding.textMasterKeyFingerprint.text = tp.masterKeyFingerprint
             binding.textPairedOn.text = tp.pairedOnText
             binding.textPhoneOwnerCommand.text = tp.ownerCommand
+        } else {
+            binding.textPhoneClusterName.text = ""
+            binding.textPhoneKeyFingerprint.text = ""
+            binding.textMasterKeyFingerprint.text = ""
+            binding.textPairedOn.text = ""
+            binding.textPhoneOwnerCommand.text = ""
+        }
+    }
+
+    private fun wipeRenderedOpenViews(state: SessionState) {
+        lastErrorDetails = null
+        lastRenderedWorkersKey = emptyList()
+        lastRenderedRequestsKey = emptyList()
+        lastRenderedMembersKey = emptyList()
+        renderTabs(
+            ControlTabsPresenter.build(
+                state = state,
+                pinnedMasterFingerprint = null,
+                nowWallMs = clock.wallClockMs(),
+            ),
+        )
+    }
+
+    private fun clearInviteFieldIfNonEmpty() {
+        val field = binding.includePairing.editInviteToken
+        if (!field.text.isNullOrEmpty()) {
+            updatingInviteField = true
+            field.setText("")
+            updatingInviteField = false
         }
     }
 
@@ -590,6 +690,20 @@ class ControlMainActivity : AppCompatActivity() {
     }
 
     private fun renderWorkersList(workers: List<WorkerRowUiModel>) {
+        val renderKey = workers.map {
+            "${it.displayName}|${it.systemText}|${it.coresAndRamText}|${it.gpuText}"
+        }
+        if (renderKey == lastRenderedWorkersKey && binding.containerWorkers.childCount == workers.size) {
+            for (i in workers.indices) {
+                val child = binding.containerWorkers.getChildAt(i)
+                val loadView = child.findViewById<android.widget.TextView>(R.id.textWorkerLoad)
+                if (loadView != null && loadView.text.toString() != workers[i].loadText) {
+                    loadView.text = workers[i].loadText
+                }
+            }
+            return
+        }
+        lastRenderedWorkersKey = renderKey
         binding.containerWorkers.removeAllViews()
         val inflater = LayoutInflater.from(this)
         for (w in workers) {
@@ -614,12 +728,15 @@ class ControlMainActivity : AppCompatActivity() {
                 val child = binding.containerRequests.getChildAt(i)
                 val metaView = child.findViewById<android.widget.TextView>(R.id.textRequestMeta)
                 val req = requests[i]
-                metaView?.text = getString(
+                val newMeta = getString(
                     R.string.request_meta_format,
                     req.systemText,
                     req.rolesText,
                     req.ageText,
                 )
+                if (metaView != null && metaView.text.toString() != newMeta) {
+                    metaView.text = newMeta
+                }
             }
             return
         }
@@ -668,6 +785,26 @@ class ControlMainActivity : AppCompatActivity() {
     }
 
     private fun renderMembersList(members: List<MemberRowUiModel>) {
+        val renderKey = members.map {
+            "${it.raw.id}|${it.displayName}|${it.editableName}|${it.rolesText}|${it.isThisPhone}|${it.canRevoke}"
+        }
+        if (renderKey == lastRenderedMembersKey && binding.containerMembers.childCount == members.size) {
+            for (i in members.indices) {
+                val child = binding.containerMembers.getChildAt(i)
+                val metaView = child.findViewById<android.widget.TextView>(R.id.textMemberMeta)
+                val m = members[i]
+                val newMeta = getString(
+                    R.string.member_meta_format,
+                    m.rolesText,
+                    m.lastSeenText,
+                )
+                if (metaView != null && metaView.text.toString() != newMeta) {
+                    metaView.text = newMeta
+                }
+            }
+            return
+        }
+        lastRenderedMembersKey = renderKey
         binding.containerMembers.removeAllViews()
         val inflater = LayoutInflater.from(this)
         for (m in members) {
@@ -914,7 +1051,7 @@ class ControlMainActivity : AppCompatActivity() {
                 startFreshPairingEncrypt(deviceName, clusterName)
             }
             .create()
-        ControlBiometricHelper.showSecureDialog(dialog)
+        showTrackedSecureDialog(dialog)
     }
 
     private fun requestOwnerConfirmation(
@@ -959,8 +1096,9 @@ class ControlMainActivity : AppCompatActivity() {
     }
 
     private fun handleKeyPermanentlyInvalidated() {
-        pinnedMasterFingerprint = null
-        requestCodeDrafts.clear()
+        dismissAllDialogs()
+        holder.clearVolatileUiState()
+        holder.lockedPostSendNotice = null
         storageCorruptMessage = null
         session.removeCluster { keyVault.deleteAll() }
         pairingController.resetToInviteEntry(
@@ -988,7 +1126,7 @@ class ControlMainActivity : AppCompatActivity() {
                     }
                 }
                 .create()
-            ControlBiometricHelper.showSecureDialog(dialog)
+            showTrackedSecureDialog(dialog)
         } else {
             executeApprove(req.raw, parsedCode, confirmation = null)
         }
@@ -1015,7 +1153,7 @@ class ControlMainActivity : AppCompatActivity() {
                         ),
                     )
                 }
-                is ControlResult.Err -> showControlErrorToast(res.kind, res.message)
+                is ControlResult.Err -> showControlError(res.kind, res.message)
             }
         }
     }
@@ -1032,19 +1170,21 @@ class ControlMainActivity : AppCompatActivity() {
                             requestCodeDrafts.remove(req.raw.pendingId)
                             showToast(getString(R.string.request_rejected_toast))
                         }
-                        is ControlResult.Err -> showControlErrorToast(res.kind, res.message)
+                        is ControlResult.Err -> showControlError(res.kind, res.message)
                     }
                 }
             }
             .create()
-        ControlBiometricHelper.showSecureDialog(dialog)
+        showTrackedSecureDialog(dialog)
     }
 
     private fun showRenameMemberDialog(member: MemberRowUiModel) {
         val input = EditText(this).apply {
-            setText(member.displayName)
+            setText(member.editableName)
             hint = getString(R.string.rename_dialog_hint)
             importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+            imeOptions = EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+            isSaveEnabled = false
             setSingleLine(true)
         }
         val dialog = MaterialAlertDialogBuilder(this)
@@ -1057,13 +1197,13 @@ class ControlMainActivity : AppCompatActivity() {
                     viewScope.launch {
                         when (val res = session.renameMember(member.raw.id, clean)) {
                             is ControlResult.Ok -> showToast(getString(R.string.member_renamed_toast))
-                            is ControlResult.Err -> showControlErrorToast(res.kind, res.message)
+                            is ControlResult.Err -> showControlError(res.kind, res.message)
                         }
                     }
                 }
             }
             .create()
-        ControlBiometricHelper.showSecureDialog(dialog)
+        showTrackedSecureDialog(dialog)
     }
 
     private fun confirmRevokeMember(member: MemberRowUiModel) {
@@ -1079,13 +1219,13 @@ class ControlMainActivity : AppCompatActivity() {
                     viewScope.launch {
                         when (val res = session.revokeMember(member.raw.id, confirmation)) {
                             is ControlResult.Ok -> showToast(getString(R.string.member_revoked_toast))
-                            is ControlResult.Err -> showControlErrorToast(res.kind, res.message)
+                            is ControlResult.Err -> showControlError(res.kind, res.message)
                         }
                     }
                 }
             }
             .create()
-        ControlBiometricHelper.showSecureDialog(dialog)
+        showTrackedSecureDialog(dialog)
     }
 
     private fun showCreateInviteDialog() {
@@ -1108,7 +1248,9 @@ class ControlMainActivity : AppCompatActivity() {
                         ControlUiFormatter.InviteDurationOption.ONE_DAY.seconds
                     else -> ControlUiFormatter.InviteDurationOption.ONE_HOUR.seconds
                 }
-                viewScope.launch {
+                holder.scope.launch {
+                    val lastGood =
+                        (session.state.value as? SessionState.Open)?.connection?.lastGoodWallMs
                     when (
                         val res = session.createInvite(
                             rolesCsv = role,
@@ -1117,16 +1259,31 @@ class ControlMainActivity : AppCompatActivity() {
                             requireApproval = true,
                         )
                     ) {
-                        is ControlResult.Ok -> showCreatedInviteDialog(res.data)
-                        is ControlResult.Err -> showControlErrorToast(res.kind, res.message)
+                        is ControlResult.Ok -> {
+                            if (session.state.value is SessionState.Open) {
+                                holder.pendingCreatedInvite.value = res.data
+                            }
+                        }
+                        is ControlResult.Err -> {
+                            val formatted = ControlUiFormatter.formatError(
+                                ControlSession.formatError(res.kind, res.message, lastGood),
+                            )
+                            holder.pendingErrorNotice.value = ControlAppHolder.PendingErrorNotice(
+                                kind = res.kind,
+                                formatted = formatted,
+                                isLockedAfterSend =
+                                    res.message == ControlSession.LOCKED_AFTER_SEND_MESSAGE,
+                            )
+                        }
                     }
                 }
             }
             .create()
-        ControlBiometricHelper.showSecureDialog(dialog)
+        showTrackedSecureDialog(dialog)
     }
 
     private fun showCreatedInviteDialog(invite: CreatedInvite) {
+        dismissCreatedInviteDialogOnly()
         val dialog = MaterialAlertDialogBuilder(this)
             .setTitle(R.string.invite_created_title)
             .setMessage(getString(R.string.invite_key_door_warning))
@@ -1150,7 +1307,17 @@ class ControlMainActivity : AppCompatActivity() {
                 )
             }
             .create()
-        ControlBiometricHelper.showSecureDialog(dialog)
+        activeCreatedInviteDialog = dialog
+        activeCreatedInviteToken = invite.inviteToken
+        showTrackedSecureDialog(dialog) {
+            if (activeCreatedInviteDialog === dialog) {
+                activeCreatedInviteDialog = null
+                activeCreatedInviteToken = null
+            }
+            if (holder.pendingCreatedInvite.value?.inviteToken == invite.inviteToken) {
+                holder.pendingCreatedInvite.value = null
+            }
+        }
     }
 
     private fun confirmRemoveCluster() {
@@ -1159,8 +1326,9 @@ class ControlMainActivity : AppCompatActivity() {
             .setMessage(R.string.confirm_remove_cluster_body)
             .setNegativeButton(R.string.action_cancel, null)
             .setPositiveButton(R.string.action_remove_cluster) { _, _ ->
-                pinnedMasterFingerprint = null
-                requestCodeDrafts.clear()
+                dismissAllDialogs()
+                holder.clearVolatileUiState()
+                holder.lockedPostSendNotice = null
                 storageCorruptMessage = null
                 session.removeCluster { keyVault.deleteAll() }
                 pairingController.resetToInviteEntry()
@@ -1169,18 +1337,71 @@ class ControlMainActivity : AppCompatActivity() {
                 )
             }
             .create()
-        ControlBiometricHelper.showSecureDialog(dialog)
+        showTrackedSecureDialog(dialog)
     }
 
     private fun lockSessionManually() {
-        pinnedMasterFingerprint = null
-        requestCodeDrafts.clear()
-        session.lockNow(LockReason.MANUAL)
+        dismissAllDialogs()
+        holder.lockNowAndClear(LockReason.MANUAL)
     }
 
     // =========================================================================
-    // Pairing polling & helpers
+    // Dialog tracking, pairing polling & error helpers
     // =========================================================================
+
+    private fun showTrackedSecureDialog(
+        dialog: AlertDialog,
+        onDismiss: (() -> Unit)? = null,
+    ): AlertDialog {
+        if (isFinishing || isDestroyed) return dialog
+        activeDialogs.add(dialog)
+        dialog.setOnDismissListener {
+            activeDialogs.remove(dialog)
+            onDismiss?.invoke()
+        }
+        return ControlBiometricHelper.showSecureDialog(dialog)
+    }
+
+    private fun dismissCreatedInviteDialogOnly() {
+        val dlg = activeCreatedInviteDialog ?: return
+        activeCreatedInviteDialog = null
+        activeCreatedInviteToken = null
+        activeDialogs.remove(dlg)
+        try {
+            dlg.setOnDismissListener(null)
+            if (dlg.isShowing) {
+                dlg.dismiss()
+            }
+        } catch (_: Exception) {
+            // Ignore if window is already detached.
+        }
+    }
+
+    private fun dismissAllDialogs() {
+        activeCreatedInviteDialog = null
+        activeCreatedInviteToken = null
+        val snapshot = activeDialogs.toList()
+        activeDialogs.clear()
+        for (dialog in snapshot) {
+            try {
+                dialog.setOnDismissListener(null)
+                if (dialog.isShowing) {
+                    dialog.dismiss()
+                }
+            } catch (_: Exception) {
+                // Ignore if window is already detached.
+            }
+        }
+    }
+
+    private fun showErrorDetailsDialog(details: String) {
+        val dialog = MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.error_details_title)
+            .setMessage(details)
+            .setPositiveButton(R.string.action_close, null)
+            .create()
+        showTrackedSecureDialog(dialog)
+    }
 
     private fun updatePairingPolling(state: PairingUiState) {
         if (state is PairingUiState.WaitingApproval && !state.cancelling) {
@@ -1208,12 +1429,43 @@ class ControlMainActivity : AppCompatActivity() {
         }
     }
 
-    private fun showControlErrorToast(kind: ControlErrorKind, rawMessage: String) {
+    private fun showControlError(kind: ControlErrorKind, rawMessage: String) {
         val lastGood = (session.state.value as? SessionState.Open)?.connection?.lastGoodWallMs
         val formatted = ControlUiFormatter.formatError(
             ControlSession.formatError(kind, rawMessage, lastGood),
         )
-        showToast(formatted.headline)
+        displayControlError(
+            ControlAppHolder.PendingErrorNotice(
+                kind = kind,
+                formatted = formatted,
+                isLockedAfterSend = rawMessage == ControlSession.LOCKED_AFTER_SEND_MESSAGE,
+            ),
+        )
+    }
+
+    private fun displayControlError(notice: ControlAppHolder.PendingErrorNotice) {
+        if (notice.isLockedAfterSend) {
+            holder.lockedPostSendNotice = notice.formatted.headline
+            showToast(notice.formatted.headline)
+            if (session.state.value is SessionState.Locked) {
+                renderTopLevel(session.state.value, pairingController.state.value)
+            }
+            return
+        }
+        if (notice.kind == ControlErrorKind.INTERNAL && session.state.value is SessionState.Open) {
+            val builder = MaterialAlertDialogBuilder(this)
+                .setMessage(notice.formatted.headline)
+                .setPositiveButton(R.string.action_close, null)
+            val details = notice.formatted.details
+            if (!details.isNullOrBlank()) {
+                builder.setNeutralButton(R.string.action_details) { _, _ ->
+                    showErrorDetailsDialog(details)
+                }
+            }
+            showTrackedSecureDialog(builder.create())
+            return
+        }
+        showToast(notice.formatted.headline)
     }
 
     private fun showToast(message: String) {

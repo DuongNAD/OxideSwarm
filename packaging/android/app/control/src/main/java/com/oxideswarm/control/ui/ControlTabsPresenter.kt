@@ -51,6 +51,7 @@ data class RequestRowUiModel(
 data class MemberRowUiModel(
     val raw: MemberItem,
     val displayName: String,
+    val editableName: String,
     val rolesText: String,
     val lastSeenText: String,
     val isThisPhone: Boolean,
@@ -183,9 +184,11 @@ object ControlTabsPresenter {
                 .filter { it.isNotEmpty() }
                 .joinToString(", ")
                 .ifEmpty { "member" }
+            val sanitizedName = ControlUiFormatter.sanitizeDisplayText(m.name)
             MemberRowUiModel(
                 raw = m,
-                displayName = ControlUiFormatter.sanitizeDisplayText(m.name).ifEmpty { "(unnamed)" },
+                displayName = sanitizedName.ifEmpty { "(unnamed)" },
+                editableName = sanitizedName,
                 rolesText = roles,
                 lastSeenText = ControlUiFormatter.formatRelativeAgeFromSeconds(m.lastSeen, nowWallMs),
                 isThisPhone = isSelf,

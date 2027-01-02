@@ -93,10 +93,12 @@
                 android:background="@color/surface"
                 android:gravity="top|start"
                 android:hint="@string/pairing_invite_hint"
+                android:imeOptions="flagNoPersonalizedLearning"
                 android:importantForAutofill="no"
                 android:inputType="textMultiLine|textNoSuggestions"
                 android:minLines="4"
                 android:padding="12dp"
+                android:saveEnabled="false"
                 android:textColor="@color/text_primary"
                 android:textColorHint="@color/text_secondary"
                 android:textSize="13sp" />

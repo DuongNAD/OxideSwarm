@@ -53,11 +53,13 @@
             android:background="@color/surface"
             android:fontFamily="monospace"
             android:hint="@string/request_code_hint"
+            android:imeOptions="flagNoPersonalizedLearning"
             android:importantForAutofill="no"
             android:inputType="textNoSuggestions"
             android:maxLength="12"
             android:minHeight="48dp"
             android:padding="10dp"
+            android:saveEnabled="false"
             android:textColor="@color/text_primary"
             android:textColorHint="@color/text_secondary"
             android:textSize="16sp" />
