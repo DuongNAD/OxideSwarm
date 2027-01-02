@@ -961,3 +961,266 @@ fn revoke_cancels_revoked_members_own_task_on_its_own_worker_instead_of_requeuin
         cluster.logs()
     );
 }
+
+#[test]
+fn ct1_local_master_cli_with_cluster_secret_and_auth_both_manages_owners_and_admins() {
+    let master_home = TempDir::new().unwrap();
+    let owner_phone = Member::new();
+    let owner_tablet = Member::new();
+    let spare_admin = Member::new();
+
+    // 1. Generate default cluster.secret in master_home and pre-seed three enrolled admin members.
+    let gen = run_cmd(with(master_home.path(), &["secret", "generate"]));
+    assert!(gen.status.success(), "{}", text(&gen.stderr));
+    let secret_path = master_home
+        .path()
+        .join(".oxideswarm")
+        .join("cluster.secret");
+    assert!(secret_path.is_file());
+
+    let members_json = serde_json::to_string_pretty(&serde_json::json!({
+        "version": 1,
+        "members": [
+            {
+                "id": owner_phone.id(),
+                "name": "owner-phone",
+                "public_key": owner_phone.kp.public_key().to_hex(),
+                "roles": ["admin", "client"],
+            },
+            {
+                "id": owner_tablet.id(),
+                "name": "owner-tablet",
+                "public_key": owner_tablet.kp.public_key().to_hex(),
+                "roles": ["admin", "client"],
+            },
+            {
+                "id": spare_admin.id(),
+                "name": "spare-admin",
+                "public_key": spare_admin.kp.public_key().to_hex(),
+                "roles": ["admin", "client"],
+            },
+        ],
+    }))
+    .unwrap();
+    let members_path = master_home.path().join(".oxideswarm").join("members.json");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(&members_path, &members_json).unwrap();
+        fs::set_permissions(&members_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    #[cfg(windows)]
+    rusty_grid_core::private_file::write_private_replace(&members_path, members_json.as_bytes())
+        .unwrap();
+
+    // 2. Start the real master binary with default cluster.secret + `--auth both` and `--state-dir`
+    //    pointing at the private `~/.oxideswarm` directory so `TaskStore` holds `store.lock`.
+    let state_dir = master_home.path().join(".oxideswarm");
+    let port_file = master_home.path().join("master.port");
+    let mut cmd = cli(master_home.path());
+    cmd.args([
+        "master",
+        "--listen",
+        "127.0.0.1:0",
+        "--auth",
+        "both",
+        "--max-host-cpu-pct",
+        "100",
+        "--state-dir",
+    ])
+    .arg(&state_dir)
+    .arg("--port-file")
+    .arg(&port_file);
+    let mut master = Service::spawn(cmd, master_home.path().join("master.log"));
+
+    let mut port = None;
+    assert!(
+        wait_for(BOUND, || {
+            port = fs::read_to_string(&port_file)
+                .ok()
+                .and_then(|p| p.trim().parse::<u16>().ok());
+            port.is_some() && master.log().contains("Master v3 public key:")
+        }),
+        "master did not start; log:\n{}",
+        master.log()
+    );
+    let addr = format!("127.0.0.1:{}", port.unwrap());
+
+    // 3. Mark both owner devices via the live master reaper (`members owner <target>`).
+    for name in ["owner-phone", "owner-tablet"] {
+        let out = run_cmd(with(master_home.path(), &["members", "owner", name]));
+        assert!(
+            out.status.success(),
+            "members owner {name} failed:\nstdout:\n{}\nstderr:\n{}\nmaster:\n{}",
+            text(&out.stdout),
+            text(&out.stderr),
+            master.log()
+        );
+    }
+
+    // 4. Even though default `cluster.secret` is present and the master runs `--auth both`,
+    //    local admin CLI commands on loopback must authenticate with the master host's own
+    //    `node.key` first so owner-protected mutations succeed from the master's own machine.
+    let inv = run_cmd(with(
+        master_home.path(),
+        &["invite", "--roles", "admin", "--master", &addr],
+    ));
+    assert!(
+        inv.status.success(),
+        "local admin invite failed under --auth both + cluster.secret:\nstdout:\n{}\nstderr:\n{}\nmaster:\n{}",
+        text(&inv.stdout),
+        text(&inv.stderr),
+        master.log()
+    );
+
+    let rename = run_cmd(with(
+        master_home.path(),
+        &[
+            "members",
+            "rename",
+            "spare-admin",
+            "spare-renamed",
+            "--master",
+            &addr,
+        ],
+    ));
+    assert!(
+        rename.status.success(),
+        "local rename of admin failed:\n{}\n{}",
+        text(&rename.stdout),
+        text(&rename.stderr)
+    );
+
+    let revoke_spare = run_cmd(with(
+        master_home.path(),
+        &["members", "revoke", "spare-renamed", "--master", &addr],
+    ));
+    assert!(
+        revoke_spare.status.success(),
+        "local revoke of spare admin failed:\n{}\n{}",
+        text(&revoke_spare.stdout),
+        text(&revoke_spare.stderr)
+    );
+
+    let revoke_owner = run_cmd(with(
+        master_home.path(),
+        &["members", "revoke", "owner-tablet", "--master", &addr],
+    ));
+    assert!(
+        revoke_owner.status.success(),
+        "local revoke of owner device failed:\n{}\n{}",
+        text(&revoke_owner.stdout),
+        text(&revoke_owner.stderr)
+    );
+
+    // 5. Explicit `--secret-file` forces v2 ClusterSecret authentication (not local host v3),
+    //    which the master must refuse for admin invites and owner/admin revocation.
+    let secret_str = secret_path.to_string_lossy().into_owned();
+    let v2_inv = run_cmd(with(
+        master_home.path(),
+        &[
+            "--secret-file",
+            &secret_str,
+            "invite",
+            "--roles",
+            "admin",
+            "--master",
+            &addr,
+        ],
+    ));
+    assert!(
+        !v2_inv.status.success(),
+        "explicit --secret-file admin invite must be refused"
+    );
+    let v2_inv_err = text(&v2_inv.stderr);
+    assert!(
+        v2_inv_err.contains("owner's device") || v2_inv_err.contains("from afar"),
+        "expected owner-device refusal for v2 admin invite, got:\n{v2_inv_err}"
+    );
+
+    let v2_revoke = run_cmd(with(
+        master_home.path(),
+        &[
+            "--secret-file",
+            &secret_str,
+            "members",
+            "revoke",
+            "owner-phone",
+            "--master",
+            &addr,
+        ],
+    ));
+    assert!(
+        !v2_revoke.status.success(),
+        "explicit --secret-file revoke of owner must be refused"
+    );
+    let v2_revoke_err = text(&v2_revoke.stderr);
+    assert!(
+        v2_revoke_err.contains("owner's device") || v2_revoke_err.contains("from afar"),
+        "expected owner-device refusal for v2 revoke, got:\n{v2_revoke_err}"
+    );
+
+    // 6. While the master is still running (holding `store.lock`), `members owner --offline`
+    //    must refuse without touching `members.json`.
+    let before_members = fs::read(&members_path).unwrap();
+    let offline_while_running = run_cmd(with(
+        master_home.path(),
+        &["members", "owner", "--clear", "--offline", "owner-phone"],
+    ));
+    assert!(
+        !offline_while_running.status.success(),
+        "--offline while master holds store.lock must be refused"
+    );
+    assert!(
+        text(&offline_while_running.stderr).contains(
+            "a master is running on this state directory; run the command without --offline"
+        ),
+        "unexpected stderr:\n{}",
+        text(&offline_while_running.stderr)
+    );
+    assert_eq!(
+        fs::read(&members_path).unwrap(),
+        before_members,
+        "members.json must stay unchanged when --offline is refused by store.lock"
+    );
+
+    // 7. Stop the master: `members owner --clear` without `--offline` must fail without editing
+    //    `members.json`; repeating with `--offline` must clear the mark on disk.
+    master.stop();
+    let no_offline = run_cmd(with(
+        master_home.path(),
+        &["members", "owner", "--clear", "owner-phone"],
+    ));
+    assert!(
+        !no_offline.status.success(),
+        "stopped master clear without --offline must fail"
+    );
+    assert!(
+        text(&no_offline.stderr)
+            .contains("no running master answered; if it is stopped, repeat with --offline"),
+        "unexpected stderr:\n{}",
+        text(&no_offline.stderr)
+    );
+    let list_still = run_cmd(with(master_home.path(), &["members", "owner", "--json"]));
+    assert!(list_still.status.success());
+    assert!(
+        text(&list_still.stdout).contains(&owner_phone.id()),
+        "owner-phone mark must remain intact after non-offline timeout:\n{}",
+        text(&list_still.stdout)
+    );
+
+    let with_offline = run_cmd(with(
+        master_home.path(),
+        &["members", "owner", "--clear", "--offline", "owner-phone"],
+    ));
+    assert!(
+        with_offline.status.success(),
+        "stopped master clear with --offline failed:\n{}\n{}",
+        text(&with_offline.stdout),
+        text(&with_offline.stderr)
+    );
+    let list_cleared = run_cmd(with(master_home.path(), &["members", "owner", "--json"]));
+    assert!(list_cleared.status.success());
+    let parsed: serde_json::Value = serde_json::from_slice(&list_cleared.stdout).unwrap();
+    assert_eq!(parsed["owner_keys"].as_array().unwrap().len(), 0);
+}

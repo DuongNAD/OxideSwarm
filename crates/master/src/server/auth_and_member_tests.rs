@@ -551,7 +551,13 @@ async fn test_round3_item6_v2_reclaims_squatted_worker_id_and_survives_restart_a
     let member_kp = NodeKeypair::generate().unwrap();
     let members = MemberStore::load_from_dir(Some(&members_dir)).unwrap();
     let inv = members
-        .create_invite(vec![MemberRole::Worker], 1, 3600, false)
+        .create_invite(
+            vec![MemberRole::Worker],
+            1,
+            3600,
+            false,
+            AdminCaller::LocalHost,
+        )
         .unwrap();
     let h = [0x22u8; 32];
     let proof = compute_enroll_proof(&inv.invite_secret.0, &h);
@@ -745,7 +751,13 @@ async fn test_round4_n3_server_disconnect_race_and_nit3_confirm_timeout_message(
     let master_pub = *master_kp.public_key();
     let members = MemberStore::load_from_dir(Some(dir.path())).unwrap();
     let inv = members
-        .create_invite(vec![MemberRole::Worker], 1, 3600, true)
+        .create_invite(
+            vec![MemberRole::Worker],
+            1,
+            3600,
+            true,
+            AdminCaller::LocalHost,
+        )
         .unwrap();
 
     let mut cfg = ServerConfig::default()
@@ -849,7 +861,13 @@ async fn test_round4_n3_server_disconnect_race_and_nit3_confirm_timeout_message(
     //    client-cancelled message ("enrollment cancelled by joining machine").
     let mem_nit3 = MemberStore::new();
     let inv_nit3 = mem_nit3
-        .create_invite(vec![MemberRole::Worker], 1, 3600, true)
+        .create_invite(
+            vec![MemberRole::Worker],
+            1,
+            3600,
+            true,
+            AdminCaller::LocalHost,
+        )
         .unwrap();
     let j_nit3 = NodeKeypair::generate().unwrap();
     let h_nit3 = [0x99u8; 32];
@@ -907,7 +925,11 @@ async fn test_round4_n3_server_disconnect_race_and_nit3_confirm_timeout_message(
             Some(ClientResponse::EnrollPending { .. })
         ));
         mem_nit3
-            .approve_pending(&pid_nit3, derive_pairing_code(&h_nit3).as_str())
+            .approve_pending(
+                &pid_nit3,
+                derive_pairing_code(&h_nit3).as_str(),
+                AdminCaller::LocalHost,
+            )
             .unwrap();
         assert!(matches!(
             c_trans.recv_msg::<ClientResponse>().await.unwrap(),
@@ -950,7 +972,13 @@ async fn test_r6_m1_release_worker_wire_error_and_s1_shutdown_flush() {
         .unwrap()
         .with_auth_mode(AuthMode::Both);
     let inv = members
-        .create_invite(vec![MemberRole::Worker], 1, 3600, true)
+        .create_invite(
+            vec![MemberRole::Worker],
+            1,
+            3600,
+            true,
+            AdminCaller::LocalHost,
+        )
         .unwrap();
 
     let mut cfg = ServerConfig::default()
@@ -1945,4 +1973,335 @@ async fn test_ax3_subscribe_task_output_v3_rbac_and_revocation() {
     assert_eq!(master.output_broker().stats().active_subscribers, 0);
 
     let _ = master.shutdown();
+}
+
+#[tokio::test]
+async fn ct1_owner_policy_over_tcp_reaper_request_and_restart() {
+    use rusty_grid_core::cluster_auth::client_handshake;
+    use rusty_grid_core::noise_auth::{
+        compute_enroll_proof, derive_pairing_code, v3_client_handshake,
+        v3_client_handshake_with_hash, HandshakePurpose, MemberEntry, MemberRole, RedactedString,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let secret = ClusterSecret::generate().unwrap();
+    let master_kp = NodeKeypair::generate().unwrap();
+    let master_pub = *master_kp.public_key();
+    let host_kp = NodeKeypair::generate().unwrap();
+    let phone_kp = NodeKeypair::generate().unwrap();
+    let spare_kp = NodeKeypair::generate().unwrap();
+    let other_admin_kp = NodeKeypair::generate().unwrap();
+
+    let members = MemberStore::load_from_dir(Some(dir.path())).unwrap();
+    members
+        .ensure_local_host_admin(*host_kp.public_key(), "local-host", true)
+        .unwrap();
+    let enroll_admin = |store: &MemberStore, kp: &NodeKeypair, name: &str, byte: u8| {
+        let inv = store
+            .create_invite(
+                vec![MemberRole::Admin],
+                1,
+                3600,
+                true,
+                AdminCaller::LocalHost,
+            )
+            .unwrap();
+        let h = [byte; 32];
+        let proof = compute_enroll_proof(&inv.invite_secret.0, &h);
+        let (pid, _rx) = match store
+            .handle_enroll_request(
+                *kp.public_key(),
+                &h,
+                "1111-2222-3333-4444",
+                "127.0.0.1:46000",
+                &inv.invite_id,
+                &proof,
+                name.into(),
+                "linux".into(),
+                "x86_64".into(),
+            )
+            .unwrap()
+        {
+            members::EnrollOutcome::Pending {
+                pending_id,
+                decision_rx,
+            } => (pending_id, decision_rx),
+            _ => panic!("expected Pending"),
+        };
+        store
+            .approve_pending(
+                &pid,
+                derive_pairing_code(&h).as_str(),
+                AdminCaller::LocalHost,
+            )
+            .unwrap();
+    };
+    enroll_admin(&members, &phone_kp, "phone", 0x21);
+    enroll_admin(&members, &spare_kp, "spare", 0x22);
+    enroll_admin(&members, &other_admin_kp, "other-admin", 0x23);
+
+    let spawn_master = |store: MemberStore| {
+        let mut cfg = ServerConfig::default()
+            .with_state_dir(dir.path().to_path_buf())
+            .with_cluster_secret(secret.clone())
+            .with_auth_mode(AuthMode::Both)
+            .with_ephemeral_key(false)
+            .with_master_noise_key(master_kp.clone())
+            .with_members(store);
+        cfg.bind_addr = "127.0.0.1:0".parse().unwrap();
+        #[cfg(feature = "p2p")]
+        {
+            cfg.enable_p2p = false;
+        }
+        cfg.enable_discovery = false;
+        #[cfg(feature = "dashboard")]
+        {
+            cfg.enable_web_ui = false;
+        }
+        MasterServer::spawn_with_config(
+            cfg,
+            SchedulerConfig::default(),
+            ReaperConfig::new(Duration::from_millis(25), Duration::from_secs(10)),
+        )
+    };
+
+    let master = spawn_master(members.clone()).await.unwrap();
+    let addr = master.server_addr;
+
+    // 1. Mark `phone` and `spare` as owners via local `owner.request` processed by the reaper tick.
+    for (req_id, target) in [("tcp-req-1", "phone"), ("tcp-req-2", "spare")] {
+        crate::owner_request::write_owner_request(
+            dir.path(),
+            &crate::owner_request::OwnerRequest {
+                request_id: req_id.into(),
+                action: crate::owner_request::OwnerAction::Set,
+                target: target.into(),
+            },
+        )
+        .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let outcome = loop {
+            if let Some(res) = crate::owner_request::take_owner_result(dir.path(), req_id).unwrap()
+            {
+                break res;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "reaper did not process {req_id}"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        };
+        assert!(outcome.ok, "unexpected failure: {outcome:?}");
+    }
+    assert_eq!(master.members().owner_keys().len(), 2);
+
+    let connect_v3 = |kp: NodeKeypair, target_addr: std::net::SocketAddr| async move {
+        let s = TcpStream::connect(target_addr).await.unwrap();
+        let mut t = MessageTransport::new(s);
+        let sk = v3_client_handshake(&mut t, &kp, &master_pub, HandshakePurpose::Member)
+            .await
+            .unwrap();
+        t.enable_encryption(&sk, EndpointRole::Client);
+        t
+    };
+    let connect_v2 = |target_addr: std::net::SocketAddr, sec: ClusterSecret| async move {
+        let s = TcpStream::connect(target_addr).await.unwrap();
+        let mut t = MessageTransport::new(s);
+        let sk = client_handshake(&mut t, &sec).await.unwrap();
+        t.enable_encryption(&sk, EndpointRole::Client);
+        t
+    };
+
+    // 2. Owner creates an admin invite over TCP and a candidate opens a pending admin request.
+    let mut phone_conn = connect_v3(phone_kp.clone(), addr).await;
+    phone_conn
+        .send_msg(&ClientMessage::CreateInvite {
+            roles: vec![MemberRole::Admin],
+            max_uses: 1,
+            expires_in_secs: 3600,
+            require_approval: true,
+        })
+        .await
+        .unwrap();
+    let (inv_id, inv_secret) = match phone_conn.recv_msg::<ClientResponse>().await.unwrap() {
+        Some(ClientResponse::InviteCreated {
+            invite_id,
+            invite_secret,
+            ..
+        }) => (invite_id, invite_secret),
+        other => panic!("owner CreateInvite(admin) failed: {other:?}"),
+    };
+
+    let cand_kp = NodeKeypair::generate().unwrap();
+    let mut cand_conn = MessageTransport::new(TcpStream::connect(addr).await.unwrap());
+    let (csk, chh) = v3_client_handshake_with_hash(
+        &mut cand_conn,
+        &cand_kp,
+        &master_pub,
+        HandshakePurpose::Enroll,
+    )
+    .await
+    .unwrap();
+    cand_conn.enable_encryption(&csk, EndpointRole::Client);
+    let cand_code = derive_pairing_code(&chh).as_str().to_string();
+    let cand_proof = compute_enroll_proof(&inv_secret.0, &chh);
+    cand_conn
+        .send_msg(&ClientMessage::Enroll {
+            invite_id: inv_id,
+            proof: cand_proof,
+            name: "cand-admin".into(),
+            os: "linux".into(),
+            arch: "x86_64".into(),
+        })
+        .await
+        .unwrap();
+    let cand_pid = match cand_conn.recv_msg::<ClientResponse>().await.unwrap() {
+        Some(ClientResponse::EnrollPending { pending_id }) => pending_id,
+        other => panic!("expected EnrollPending, got {other:?}"),
+    };
+
+    // 3. Both another `admin` (v3) and a cluster-secret client (v2) are refused for all four.
+    let mut other_conn = connect_v3(other_admin_kp.clone(), addr).await;
+    let mut v2_conn = connect_v2(addr, secret.clone()).await;
+    for (label, conn) in [
+        ("other-admin", &mut other_conn),
+        ("v2-secret", &mut v2_conn),
+    ] {
+        for msg in [
+            ClientMessage::CreateInvite {
+                roles: vec![MemberRole::Admin],
+                max_uses: 1,
+                expires_in_secs: 3600,
+                require_approval: true,
+            },
+            ClientMessage::ApproveEnrollment {
+                pending_id: cand_pid.clone(),
+                pairing_code: RedactedString(cand_code.clone()),
+            },
+            ClientMessage::RenameMember {
+                target: other_admin_kp.member_id(),
+                new_name: "nope".into(),
+            },
+            ClientMessage::RevokeMember {
+                target: other_admin_kp.member_id(),
+            },
+        ] {
+            conn.send_msg(&msg).await.unwrap();
+            match conn.recv_msg::<ClientResponse>().await.unwrap() {
+                Some(ClientResponse::Error { message }) => {
+                    assert!(
+                        message.contains("owner's device"),
+                        "{label} expected owner's device refusal for {msg:?}, got: {message}"
+                    );
+                }
+                other => panic!("{label} expected Error for {msg:?}, got: {other:?}"),
+            }
+        }
+    }
+
+    // 4. Owner (`phone`) approves the pending admin, renames and revokes it over TCP, but CANNOT
+    //    revoke or rename the other owner (`spare`) from afar.
+    phone_conn
+        .send_msg(&ClientMessage::ApproveEnrollment {
+            pending_id: cand_pid,
+            pairing_code: RedactedString(cand_code),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        phone_conn.recv_msg::<ClientResponse>().await.unwrap(),
+        Some(ClientResponse::EnrollmentApproved { .. })
+    ));
+    assert!(matches!(
+        cand_conn.recv_msg::<ClientResponse>().await.unwrap(),
+        Some(ClientResponse::Enrolled { .. })
+    ));
+    cand_conn.send_msg(&ClientMessage::Hello).await.unwrap();
+    let _ = cand_conn.recv_msg::<ClientResponse>().await.unwrap();
+
+    phone_conn
+        .send_msg(&ClientMessage::RenameMember {
+            target: cand_kp.member_id(),
+            new_name: "cand-renamed".into(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        phone_conn.recv_msg::<ClientResponse>().await.unwrap(),
+        Some(ClientResponse::MemberRenamed { .. })
+    ));
+    phone_conn
+        .send_msg(&ClientMessage::RevokeMember {
+            target: cand_kp.member_id(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        phone_conn.recv_msg::<ClientResponse>().await.unwrap(),
+        Some(ClientResponse::MemberRevoked { .. })
+    ));
+    for forbidden_on_owner in [
+        ClientMessage::RevokeMember {
+            target: spare_kp.member_id(),
+        },
+        ClientMessage::RenameMember {
+            target: spare_kp.member_id(),
+            new_name: "hijacked-spare".into(),
+        },
+    ] {
+        phone_conn.send_msg(&forbidden_on_owner).await.unwrap();
+        match phone_conn.recv_msg::<ClientResponse>().await.unwrap() {
+            Some(ClientResponse::Error { message }) => {
+                assert!(message.contains("from afar"), "got: {message}");
+            }
+            other => panic!("expected Error revoking/renaming owner from afar, got: {other:?}"),
+        }
+    }
+
+    // 5. Restart master from disk: owner marks survive, v2 is still refused, and the master
+    //    machine's own key (`host_kp`) can revoke an owner locally.
+    let _ = master.shutdown();
+    let reloaded = MemberStore::load_from_dir(Some(dir.path())).unwrap();
+    reloaded
+        .ensure_local_host_admin(*host_kp.public_key(), "local-host", true)
+        .unwrap();
+    let master2 = spawn_master(reloaded).await.unwrap();
+    let addr2 = master2.server_addr;
+    assert_eq!(master2.members().owner_keys().len(), 2);
+
+    let mut v2_after = connect_v2(addr2, secret.clone()).await;
+    v2_after
+        .send_msg(&ClientMessage::CreateInvite {
+            roles: vec![MemberRole::Admin],
+            max_uses: 1,
+            expires_in_secs: 3600,
+            require_approval: true,
+        })
+        .await
+        .unwrap();
+    match v2_after.recv_msg::<ClientResponse>().await.unwrap() {
+        Some(ClientResponse::Error { message }) => {
+            assert!(message.contains("owner's device"), "got: {message}");
+        }
+        other => panic!("v2 after restart should be refused, got: {other:?}"),
+    }
+
+    let mut host_conn = connect_v3(host_kp.clone(), addr2).await;
+    host_conn
+        .send_msg(&ClientMessage::RevokeMember {
+            target: spare_kp.member_id(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        host_conn.recv_msg::<ClientResponse>().await.unwrap(),
+        Some(ClientResponse::MemberRevoked { .. })
+    ));
+    let _ = MemberEntry::new("unused-import-guard", *host_kp.public_key(), vec![]);
+    let _ = master2.shutdown();
 }

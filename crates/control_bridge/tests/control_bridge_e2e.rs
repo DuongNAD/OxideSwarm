@@ -60,7 +60,13 @@ async fn ct2_bridge_session_lifecycle_handover_error_envelope_and_enroll_polling
     let viewer_gen = generate_device_keypair().unwrap();
     let viewer_kp = NodeKeypair::from_private_bytes(*viewer_gen.private_bytes).unwrap();
     let seed_inv = members
-        .create_invite(vec![MemberRole::Client], 1, 3600, false)
+        .create_invite(
+            vec![MemberRole::Client],
+            1,
+            3600,
+            false,
+            rusty_grid_master::server::members::AdminCaller::LocalHost,
+        )
         .unwrap();
     let seed_hash = [0x22u8; 32];
     let seed_proof = compute_enroll_proof(&seed_inv.invite_secret.0, &seed_hash);
@@ -205,7 +211,11 @@ async fn ct2_bridge_session_lifecycle_handover_error_envelope_and_enroll_polling
     };
     assert_eq!(pending_info.pairing_code.len(), 6);
     members
-        .approve_pending(&pending_info.pending_id, &pending_info.pairing_code)
+        .approve_pending(
+            &pending_info.pending_id,
+            &pending_info.pairing_code,
+            rusty_grid_master::server::members::AdminCaller::LocalHost,
+        )
         .unwrap();
 
     let enrolled = loop {

@@ -43,6 +43,21 @@ tokio::task_local! {
     static CLIENT_RELAY_URL: Option<String>;
     static CLIENT_V3_AUTH: Option<(NodeKeypair, PublicKey)>;
     static CLIENT_LOCAL_V3_FALLBACK: Option<(NodeKeypair, PublicKey)>;
+    static CLIENT_PREFER_LOCAL_V3: bool;
+}
+
+/// Scopes whether loopback client connections should authenticate with this machine's own
+/// `node.key` (from `active_client_local_v3_fallback`) before falling back to a default
+/// `cluster.secret` (design 0130 D2, used by `members`, `invite`, and `usb create`).
+pub async fn with_client_prefer_local_v3<F>(prefer: bool, fut: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    CLIENT_PREFER_LOCAL_V3.scope(prefer, fut).await
+}
+
+fn client_prefers_local_v3() -> bool {
+    CLIENT_PREFER_LOCAL_V3.try_with(|v| *v).unwrap_or(false)
 }
 
 /// Records the global `--master-key <HEX>` CLI flag value for the current CLI invocation.
@@ -648,6 +663,86 @@ async fn authenticate_v2_or_local_v3(
     }
 }
 
+async fn authenticate_prefer_local_v3(
+    transport: &mut MessageTransport<GridStream>,
+    addr: &str,
+    codec: rusty_grid_core::protocol::WireCodec,
+    node_key: NodeKeypair,
+    master_pub: PublicKey,
+    fallback_secret: Option<&ClusterSecret>,
+) -> Result<Option<ClientAuthIdentity>, ConnectAttemptError> {
+    let hs_res = tokio::time::timeout(
+        AUTH_TIMEOUT,
+        v3_client_handshake(transport, &node_key, &master_pub, HandshakePurpose::Member),
+    )
+    .await
+    .map_err(|_| {
+        ConnectAttemptError::Fatal(GridError::Timeout {
+            operation: "cluster_authentication".into(),
+            duration_secs: AUTH_TIMEOUT.as_secs(),
+        })
+    })?;
+    match hs_res {
+        Ok(session_key) => {
+            transport.enable_encryption(&session_key, EndpointRole::Client);
+            Ok(
+                auth_identity_key(Some(&master_pub), None).map(|key_id| ClientAuthIdentity {
+                    key_id,
+                    credential: PinnedClientCredential::V3 {
+                        node_key,
+                        master_pub,
+                    },
+                }),
+            )
+        }
+        Err(v3_err) => {
+            let reconnect = || async {
+                let s = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
+                    .await
+                    .map_err(|_| {
+                        GridError::ConnectionFailed(format!(
+                            "Failed to connect to Master at {addr}: timed out after {}s",
+                            CONNECT_TIMEOUT.as_secs()
+                        ))
+                    })?
+                    .map_err(|e| {
+                        GridError::ConnectionFailed(format!(
+                            "Failed to connect to Master at {addr}: {e}"
+                        ))
+                    })?;
+                let _ = configure_tcp_stream(&s);
+                Ok::<_, GridError>(MessageTransport::with_codec(GridStream::Tcp(s), codec))
+            };
+            if let Some(secret) = fallback_secret {
+                if let Ok(mut transport2) = reconnect().await {
+                    if let Ok(Ok(v2_key)) = tokio::time::timeout(
+                        AUTH_TIMEOUT,
+                        client_handshake(&mut transport2, secret),
+                    )
+                    .await
+                    {
+                        transport2.enable_encryption(&v2_key, EndpointRole::Client);
+                        *transport = transport2;
+                        return Ok(auth_identity_key(None, Some(secret)).map(|key_id| {
+                            ClientAuthIdentity {
+                                key_id,
+                                credential: PinnedClientCredential::V2(secret.clone()),
+                            }
+                        }));
+                    }
+                }
+            } else if matches!(
+                &v3_err,
+                GridError::AuthFailed(detail) if detail.contains("no cluster secret configured")
+            ) {
+                *transport = reconnect().await.map_err(ConnectAttemptError::Fatal)?;
+                return Ok(None);
+            }
+            Err(ConnectAttemptError::Fatal(v3_err))
+        }
+    }
+}
+
 async fn authenticate_local_v3_fallback(
     transport: &mut MessageTransport<GridStream>,
     addr: &str,
@@ -731,6 +826,18 @@ async fn authenticate_client_transport(
             transport, addr, via_p2p, node_key, master_pub,
         ))
         .await;
+    }
+    if allow_local_v3_fallback
+        && client_prefers_local_v3()
+        && !via_p2p
+        && !master_requires_secret(addr, false)
+    {
+        if let Some((node_key, master_pub)) = active_client_local_v3_fallback() {
+            return Box::pin(authenticate_prefer_local_v3(
+                transport, addr, codec, node_key, master_pub, secret,
+            ))
+            .await;
+        }
     }
     if let Some(secret) = secret {
         return Box::pin(authenticate_v2_or_local_v3(

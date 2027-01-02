@@ -20,9 +20,10 @@ pub use rusty_grid_control::connect::{
     normalize_master_addr, resolve_and_validate_rendezvous_url, resolve_client_wire_codec,
     resolve_master_addr, resolve_master_target, set_cli_master_key_flag,
     set_client_p2p_minimal_preset_for_testing, set_default_client_local_v3_fallback,
-    set_default_client_v3_auth, with_client_local_v3_fallback, with_client_relay_url,
-    with_client_v3_auth, AUTH_EXIT_CODE, AUTH_TIMEOUT, CONNECT_TIMEOUT, DEFAULT_DASHBOARD_PORT,
-    DEFAULT_MASTER_ADDR, DEFAULT_MASTER_PORT, DISCOVERY_TIMEOUT, MASTER_KEY_ENV,
+    set_default_client_v3_auth, with_client_local_v3_fallback, with_client_prefer_local_v3,
+    with_client_relay_url, with_client_v3_auth, AUTH_EXIT_CODE, AUTH_TIMEOUT, CONNECT_TIMEOUT,
+    DEFAULT_DASHBOARD_PORT, DEFAULT_MASTER_ADDR, DEFAULT_MASTER_PORT, DISCOVERY_TIMEOUT,
+    MASTER_KEY_ENV,
 };
 
 /// Opens an unauthenticated raw TCP or P2P `STREAM_CLIENT` stream to `addr`.

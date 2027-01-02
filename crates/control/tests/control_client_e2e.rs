@@ -66,7 +66,13 @@ async fn ct2_full_d4_operations_and_d5_enroll_against_real_master() {
         .unwrap();
     // Seed a worker-only member so we can verify role enforcement too.
     let seed_inv = members
-        .create_invite(vec![MemberRole::Worker], 1, 3600, false)
+        .create_invite(
+            vec![MemberRole::Worker],
+            1,
+            3600,
+            false,
+            rusty_grid_master::server::members::AdminCaller::LocalHost,
+        )
         .unwrap();
     let seed_hash = [0x11u8; 32];
     let seed_proof = compute_enroll_proof(&seed_inv.invite_secret.0, &seed_hash);
@@ -612,7 +618,13 @@ async fn ct2_finding3_and_4_handover_reported_when_post_hop_request_refused() {
     // Enroll phone as Client (NOT Admin) so handover succeeds, then `list_members` is refused.
     let members_new = MemberStore::load_from_dir(Some(dir_new.path())).unwrap();
     let inv = members_new
-        .create_invite(vec![MemberRole::Client], 1, 3600, false)
+        .create_invite(
+            vec![MemberRole::Client],
+            1,
+            3600,
+            false,
+            rusty_grid_master::server::members::AdminCaller::LocalHost,
+        )
         .unwrap();
     let hash = [0x33u8; 32];
     let proof = compute_enroll_proof(&inv.invite_secret.0, &hash);

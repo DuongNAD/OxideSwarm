@@ -113,6 +113,7 @@ async fn hand3_worker_follows_v3_pinned_key_keeps_running_task_and_updates_confi
             1,
             3600,
             false,
+            rusty_grid_master::server::members::AdminCaller::LocalHost,
         )
         .expect("create invite");
     let hh = [0x42u8; 32];
