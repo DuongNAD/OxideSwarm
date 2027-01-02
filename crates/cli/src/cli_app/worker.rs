@@ -829,6 +829,13 @@ pub(super) async fn run_worker(
     );
 
     let mut config = WorkerConfig::new(master_addr);
+    let handover_source = crate::handover_follow::determine_worker_master_source(
+        args.master.is_some(),
+        config_file.as_ref(),
+    );
+    config = config.with_handover_callback(crate::handover_follow::worker_handover_callback(
+        handover_source,
+    ));
     if let Some((node_key, master_pub)) = v3_auth {
         config = config.with_v3_auth(node_key, master_pub);
     }

@@ -240,6 +240,9 @@ pub struct ServerConfig {
     pub members: Arc<MemberStore>,
     /// True when `with_members` was called explicitly so `bind_full` does not overwrite it from `state_dir`.
     members_explicit: bool,
+    /// Minimum handover epoch announced in `RegisterAck` (`master-epoch=<n>`, design 0127 D5).
+    /// When `state_dir` holds a `handover.json` with a higher epoch, that epoch takes precedence.
+    pub handover_epoch: u64,
 }
 
 impl Default for ServerConfig {
@@ -299,6 +302,7 @@ impl Default for ServerConfig {
             local_node_key_path: None,
             members: Arc::new(MemberStore::new()),
             members_explicit: false,
+            handover_epoch: 0,
         }
     }
 }
@@ -336,6 +340,12 @@ impl ServerConfig {
     /// Configures the ephemeral port file output path.
     pub fn with_port_file(mut self, path: impl Into<PathBuf>) -> Self {
         self.port_file = Some(path.into());
+        self
+    }
+
+    /// Sets the handover epoch announced to workers in `RegisterAck` (`master-epoch=<n>`).
+    pub fn with_handover_epoch(mut self, epoch: u64) -> Self {
+        self.handover_epoch = epoch;
         self
     }
 
@@ -736,14 +746,11 @@ impl MasterServer {
 
         // A state directory on a volume that keeps no file permissions (exFAT, FAT32) would hold the
         // keys and the member list readable by every account, and a restart would refuse
-        // `members.json`: refuse it before anything is read or written there (BUG-24, design 0085).
-        if let Some(ref state_dir) = config.state_dir {
-            rusty_grid_core::private_file::ensure_volume_keeps_permissions(
-                state_dir,
-                "state directory",
-            )
-            .map_err(GridError::Config)?;
-        }
+        // `members.json` (BUG-24, design 0085); also enforce `handover.json` role (design 0127 D5).
+        let master_epoch = crate::signpost::validate_master_state_dir(
+            config.state_dir.as_deref(),
+            config.handover_epoch,
+        )?;
 
         if !config.members_explicit && config.auth_mode.allows_members() {
             if let Some(ref state_dir) = config.state_dir {
@@ -1000,6 +1007,7 @@ impl MasterServer {
             member_connections: crate::member_connections::MemberConnections::default(),
             p2p_ticket: p2p_ticket.clone(),
             enroll_confirm_timeout: Duration::from_secs(ENROLL_CONFIRM_TIMEOUT_SECS),
+            master_epoch,
         };
 
         Ok(Self {

@@ -54,9 +54,12 @@ use crate::sandbox::SandboxConfig;
 use crate::staging::{OutputLimits, DEFAULT_OUTPUT_LIMIT_BYTES};
 use crate::workspace::{WorkspaceLimits, DEFAULT_MAX_WORKSPACES, DEFAULT_WORKSPACE_LIMIT_MB};
 
+mod handover;
 mod portal;
 mod session;
 mod tasks;
+
+pub use handover::{MasterHandoverCallback, MasterHandoverEvent};
 
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
@@ -407,6 +410,12 @@ pub struct WorkerConfig {
     /// `enable_os_keep_awake`).
     #[doc(hidden)]
     pub keep_awake_controller: Option<Arc<crate::power::KeepAwakeController>>,
+    /// Minimum handover epoch already seen for this cluster (design 0127 D5). Any master
+    /// announcing a lower `master-epoch` is refused.
+    pub initial_master_epoch: u64,
+    /// Optional callback invoked once after the first accepted registration on a new master
+    /// following an authenticated handover redirect (design 0127 D6; also used by Android AN2).
+    pub handover_callback: Option<MasterHandoverCallback>,
 }
 
 impl std::fmt::Debug for WorkerConfig {
@@ -493,7 +502,22 @@ impl WorkerConfig {
             enable_os_power_monitor: true,
             enable_os_keep_awake: true,
             keep_awake_controller: None,
+            initial_master_epoch: 0,
+            handover_callback: None,
         }
+    }
+
+    /// Sets the minimum handover epoch already seen for this cluster (`design 0127` D5).
+    pub fn with_initial_master_epoch(mut self, epoch: u64) -> Self {
+        self.initial_master_epoch = epoch;
+        self
+    }
+
+    /// Registers a callback invoked once after the worker follows an authenticated master
+    /// handover and completes its first accepted registration on the new master (`design 0127` D6).
+    pub fn with_handover_callback(mut self, callback: MasterHandoverCallback) -> Self {
+        self.handover_callback = Some(callback);
+        self
     }
 
     pub fn with_redirection_portal(mut self, enable: bool) -> Self {
@@ -1116,6 +1140,8 @@ pub struct WorkerClient {
     /// Consecutive failed P2P dials (reset by a successful one).
     #[cfg(feature = "p2p")]
     p2p_failures: AtomicU32,
+    /// Master handover epoch & authenticated redirect state machine (design 0127 D5-D6).
+    handover: std::sync::Mutex<handover::WorkerHandoverState>,
 }
 
 /// Task runner tasks are spawned and hold a clone of `active_task_table`, so they would outlive a
@@ -1501,18 +1527,12 @@ impl WorkerClient {
             );
         }
 
-        let keep_awake = if let Some(ctrl) = config.keep_awake_controller.clone() {
-            ctrl.set_enabled(effective_control_limits.keep_awake);
-            ctrl
-        } else if config.enable_os_keep_awake {
-            Arc::new(crate::power::KeepAwakeController::system(
-                effective_control_limits.keep_awake,
-            ))
-        } else {
-            Arc::new(crate::power::KeepAwakeController::noop(
-                effective_control_limits.keep_awake,
-            ))
-        };
+        let keep_awake =
+            resolve_keep_awake_controller(&config, effective_control_limits.keep_awake);
+        let handover = std::sync::Mutex::new(handover::WorkerHandoverState::new(
+            config.master_addr.clone(),
+            config.initial_master_epoch,
+        ));
 
         let control = crate::control::ControlHandle::new(
             worker_id,
@@ -1589,6 +1609,7 @@ impl WorkerClient {
             p2p_conn: Arc::new(tokio::sync::RwLock::new(None)),
             #[cfg(feature = "p2p")]
             p2p_failures: AtomicU32::new(0),
+            handover,
         }
     }
 
@@ -2347,37 +2368,12 @@ impl WorkerClient {
                         break;
                     }
 
-                    let auth_failure =
-                        matches!(e, GridError::AuthFailed(_) | GridError::AuthRequired(_));
-                    let mut delay_hint = None;
-                    if auth_failure {
-                        // One actionable line per attempt, and a long pause: the same secret
-                        // cannot start working by itself, so there is nothing to gain from a hot loop.
-                        error!(
-                            worker_id = %self.worker_id,
-                            error = %e,
-                            retry_in_secs = AUTH_FAILURE_MIN_BACKOFF.as_secs(),
-                            "Cluster authentication with the Master failed; this worker cannot register until it holds the Master's cluster secret (use --secret-file, OXIDESWARM_SECRET or ~/.oxideswarm/cluster.secret, then restart the worker)"
-                        );
-                        delay_hint = Some(AUTH_FAILURE_MIN_BACKOFF);
-                    } else if self.master_shutdown_announced {
-                        // Not an error and not a reason to exit: the Master is restarting (or
-                        // going away for good). The ordinary backoff rhythm applies, so a restart
-                        // is noticed within about a second and a long outage costs one cheap
-                        // connection attempt every few seconds.
-                        info!(
-                            worker_id = %self.worker_id,
-                            attempt = backoff.attempt() + 1,
-                            "Master announced its shutdown; reconnecting with backoff until it is back"
-                        );
-                    } else {
-                        warn!(
-                            worker_id = %self.worker_id,
-                            error = %e,
-                            attempt = backoff.attempt() + 1,
-                            "Connection dropped or failed; applying exponential backoff before reconnect"
-                        );
+                    if self.try_follow_handover_on_error(&e, &mut backoff) {
+                        *self.master_beacon.write().await = None;
+                        continue;
                     }
+
+                    let delay_hint = self.log_reconnect_failure(&e, &backoff);
 
                     *self.master_beacon.write().await = None;
 
@@ -2504,6 +2500,117 @@ impl WorkerClient {
             }
         }
         run_result
+    }
+
+    /// Returns the currently active master TCP address (which may have moved after an
+    /// authenticated handover redirect).
+    pub fn current_master_addr(&self) -> String {
+        self.handover
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .current_master_addr()
+    }
+
+    /// Highest master handover epoch accepted by this worker so far (design 0127 D5).
+    pub fn highest_seen_master_epoch(&self) -> u64 {
+        self.handover
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .highest_seen_epoch()
+    }
+
+    pub(super) fn is_authenticated_master(&self) -> bool {
+        self.config.master_public_key.is_some() || self.config.cluster_secret.is_some()
+    }
+
+    pub(super) fn check_and_record_register_epoch(
+        &self,
+        ack_message: Option<&str>,
+    ) -> Result<Option<MasterHandoverEvent>, GridError> {
+        self.handover
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .on_register_accepted(ack_message)
+    }
+
+    pub(super) fn notify_master_handover(&self, event: &MasterHandoverEvent) {
+        if let Some(ref cb) = self.config.handover_callback {
+            (cb.0)(event);
+        }
+    }
+
+    fn try_follow_handover_on_error(
+        &self,
+        err: &GridError,
+        backoff: &mut ExponentialBackoff,
+    ) -> bool {
+        let action = self
+            .handover
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .on_connection_error(
+                err,
+                self.is_authenticated_master(),
+                std::time::Instant::now(),
+            );
+        match action {
+            handover::HandoverAction::DialImmediately { .. } => {
+                backoff.reset();
+                true
+            }
+            handover::HandoverAction::Moving | handover::HandoverAction::NotHandover => false,
+        }
+    }
+
+    fn log_reconnect_failure(
+        &self,
+        e: &GridError,
+        backoff: &ExponentialBackoff,
+    ) -> Option<Duration> {
+        let auth_failure = matches!(e, GridError::AuthFailed(_) | GridError::AuthRequired(_));
+        if auth_failure {
+            // One actionable line per attempt, and a long pause: the same secret cannot start
+            // working by itself, so there is nothing to gain from a hot loop.
+            error!(
+                worker_id = %self.worker_id,
+                error = %e,
+                retry_in_secs = AUTH_FAILURE_MIN_BACKOFF.as_secs(),
+                "Cluster authentication with the Master failed; this worker cannot register until it holds the Master's cluster secret (use --secret-file, OXIDESWARM_SECRET or ~/.oxideswarm/cluster.secret, then restart the worker)"
+            );
+            Some(AUTH_FAILURE_MIN_BACKOFF)
+        } else if self.master_shutdown_announced {
+            // Not an error and not a reason to exit: the Master is restarting (or going away for
+            // good). The ordinary backoff rhythm applies, so a restart is noticed within about a
+            // second and a long outage costs one cheap connection attempt every few seconds.
+            info!(
+                worker_id = %self.worker_id,
+                attempt = backoff.attempt() + 1,
+                "Master announced its shutdown; reconnecting with backoff until it is back"
+            );
+            None
+        } else {
+            warn!(
+                worker_id = %self.worker_id,
+                error = %e,
+                attempt = backoff.attempt() + 1,
+                "Connection dropped or failed; applying exponential backoff before reconnect"
+            );
+            None
+        }
+    }
+}
+
+fn resolve_keep_awake_controller(
+    config: &WorkerConfig,
+    enabled: bool,
+) -> Arc<crate::power::KeepAwakeController> {
+    if let Some(ctrl) = config.keep_awake_controller.clone() {
+        ctrl.set_enabled(enabled);
+        ctrl
+    } else if config.enable_os_keep_awake {
+        Arc::new(crate::power::KeepAwakeController::system(enabled))
+    } else {
+        Arc::new(crate::power::KeepAwakeController::noop(enabled))
     }
 }
 

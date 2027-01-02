@@ -448,17 +448,27 @@ pub async fn open_raw_master_stream(
     }
 }
 
-/// Like [`connect_master`], but with an explicit optional `relay_url` (`https://...`) for P2P
-/// client connections. Validates `relay_url` and checks for conflicts with P2P minimal mode before
-/// any network activity.
-pub async fn connect_master_with_relay(
-    addr: &str,
-    secret: Option<&ClusterSecret>,
-    relay_url: Option<&str>,
-) -> GridResult<MessageTransport<GridStream>> {
-    let codec = resolve_client_wire_codec()?;
-    let (addr, stream, via_p2p) = open_raw_master_stream(addr, secret, relay_url).await?;
+const CLIENT_MOVING_RETRY_INTERVAL: Duration = Duration::from_millis(500);
+const CLIENT_MOVING_MAX_WAIT: Duration = Duration::from_secs(15);
 
+enum ConnectAttemptError {
+    Handover {
+        notice: rusty_grid_core::handover::HandoverNotice,
+        auth_key_id: String,
+        resolved_addr: String,
+        raw_message: String,
+    },
+    Fatal(GridError),
+}
+
+async fn authenticate_client_transport(
+    transport: &mut MessageTransport<GridStream>,
+    addr: &str,
+    via_p2p: bool,
+    codec: rusty_grid_core::protocol::WireCodec,
+    secret: Option<&ClusterSecret>,
+    allow_local_v3_fallback: bool,
+) -> Result<Option<String>, ConnectAttemptError> {
     let upgrade_hint = |detail: &str| {
         GridError::ConnectionFailed(format!(
             "Failed to connect to Master at {addr}: the reply to the protocol version check could not be read ({detail}). If the Master is running an older or newer build, upgrade both Master and CLI to protocol version {}",
@@ -466,55 +476,68 @@ pub async fn connect_master_with_relay(
         ))
     };
 
-    let mut transport = MessageTransport::with_codec(stream, codec);
-    if let Some((node_key, master_pub)) = active_client_v3_auth()? {
+    if let Some((node_key, master_pub)) =
+        active_client_v3_auth().map_err(ConnectAttemptError::Fatal)?
+    {
         let hs_res = tokio::time::timeout(
             AUTH_TIMEOUT,
-            v3_client_handshake(
-                &mut transport,
-                &node_key,
-                &master_pub,
-                HandshakePurpose::Member,
-            ),
+            v3_client_handshake(transport, &node_key, &master_pub, HandshakePurpose::Member),
         )
         .await
-        .map_err(|_| GridError::Timeout {
-            operation: "cluster_authentication".into(),
-            duration_secs: AUTH_TIMEOUT.as_secs(),
+        .map_err(|_| {
+            ConnectAttemptError::Fatal(GridError::Timeout {
+                operation: "cluster_authentication".into(),
+                duration_secs: AUTH_TIMEOUT.as_secs(),
+            })
         })?;
         let session_key = match hs_res {
             Ok(key) => key,
             Err(GridError::HandshakeFailed(detail)) if via_p2p => {
-                return Err(upgrade_hint(&detail));
+                return Err(ConnectAttemptError::Fatal(upgrade_hint(&detail)));
             }
             Err(GridError::ConnectionClosed) if via_p2p => {
-                return Err(upgrade_hint("connection closed by peer"));
+                return Err(ConnectAttemptError::Fatal(upgrade_hint(
+                    "connection closed by peer",
+                )));
             }
             Err(GridError::Io(e)) if via_p2p => {
-                return Err(upgrade_hint(&e.to_string()));
+                return Err(ConnectAttemptError::Fatal(upgrade_hint(&e.to_string())));
             }
-            Err(other) => return Err(other),
+            Err(other) => return Err(ConnectAttemptError::Fatal(other)),
         };
         transport.enable_encryption(&session_key, EndpointRole::Client);
-    } else if let Some(secret) = secret {
-        let hs_res = tokio::time::timeout(AUTH_TIMEOUT, client_handshake(&mut transport, secret))
+        return Ok(crate::handover_follow::auth_identity_key(
+            Some(&master_pub),
+            None,
+        ));
+    }
+
+    if let Some(secret) = secret {
+        let hs_res = tokio::time::timeout(AUTH_TIMEOUT, client_handshake(transport, secret))
             .await
-            .map_err(|_| GridError::Timeout {
-                operation: "cluster_authentication".into(),
-                duration_secs: AUTH_TIMEOUT.as_secs(),
+            .map_err(|_| {
+                ConnectAttemptError::Fatal(GridError::Timeout {
+                    operation: "cluster_authentication".into(),
+                    duration_secs: AUTH_TIMEOUT.as_secs(),
+                })
             })?;
-        match hs_res {
+        return match hs_res {
             Ok(session_key) => {
                 transport.enable_encryption(&session_key, EndpointRole::Client);
+                Ok(crate::handover_follow::auth_identity_key(
+                    None,
+                    Some(secret),
+                ))
             }
             Err(v2_err) => {
-                if !via_p2p
-                    && !master_requires_secret(&addr, false)
+                if allow_local_v3_fallback
+                    && !via_p2p
+                    && !master_requires_secret(addr, false)
                     && matches!(v2_err, GridError::AuthFailed(_))
                 {
                     if let Some((node_key, master_pub)) = active_client_local_v3_fallback() {
                         if let Ok(Ok(stream2)) =
-                            tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&addr)).await
+                            tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await
                         {
                             let _ = configure_tcp_stream(&stream2);
                             let mut transport2 =
@@ -531,83 +554,113 @@ pub async fn connect_master_with_relay(
                             .await
                             {
                                 transport2.enable_encryption(&v3_key, EndpointRole::Client);
-                                transport = transport2;
-                            } else {
-                                return Err(v2_err);
+                                *transport = transport2;
+                                return Ok(crate::handover_follow::auth_identity_key(
+                                    Some(&master_pub),
+                                    None,
+                                ));
                             }
-                        } else {
-                            return Err(v2_err);
                         }
-                    } else {
-                        return Err(v2_err);
                     }
-                } else {
-                    return match v2_err {
-                        GridError::HandshakeFailed(detail) if via_p2p => Err(upgrade_hint(&detail)),
-                        GridError::ConnectionClosed if via_p2p => {
-                            Err(upgrade_hint("connection closed by peer"))
-                        }
-                        GridError::Io(e) if via_p2p => Err(upgrade_hint(&e.to_string())),
-                        other => Err(other),
-                    };
                 }
+                Err(ConnectAttemptError::Fatal(match v2_err {
+                    GridError::HandshakeFailed(detail) if via_p2p => upgrade_hint(&detail),
+                    GridError::ConnectionClosed if via_p2p => {
+                        upgrade_hint("connection closed by peer")
+                    }
+                    GridError::Io(e) if via_p2p => upgrade_hint(&e.to_string()),
+                    other => other,
+                }))
             }
-        }
-    } else if !via_p2p && !master_requires_secret(&addr, false) {
+        };
+    }
+
+    if allow_local_v3_fallback && !via_p2p && !master_requires_secret(addr, false) {
         if let Some((node_key, master_pub)) = active_client_local_v3_fallback() {
             let hs_res = tokio::time::timeout(
                 AUTH_TIMEOUT,
-                v3_client_handshake(
-                    &mut transport,
-                    &node_key,
-                    &master_pub,
-                    HandshakePurpose::Member,
-                ),
+                v3_client_handshake(transport, &node_key, &master_pub, HandshakePurpose::Member),
             )
             .await
-            .map_err(|_| GridError::Timeout {
-                operation: "cluster_authentication".into(),
-                duration_secs: AUTH_TIMEOUT.as_secs(),
+            .map_err(|_| {
+                ConnectAttemptError::Fatal(GridError::Timeout {
+                    operation: "cluster_authentication".into(),
+                    duration_secs: AUTH_TIMEOUT.as_secs(),
+                })
             })?;
             match hs_res {
                 Ok(session_key) => {
                     transport.enable_encryption(&session_key, EndpointRole::Client);
+                    return Ok(crate::handover_follow::auth_identity_key(
+                        Some(&master_pub),
+                        None,
+                    ));
                 }
                 Err(GridError::AuthFailed(ref detail))
                     if detail.contains("no cluster secret configured") =>
                 {
-                    let stream2 = match tokio::time::timeout(
-                        CONNECT_TIMEOUT,
-                        TcpStream::connect(&addr),
-                    )
-                    .await
-                    {
-                        Ok(Ok(s)) => s,
-                        Ok(Err(e)) => {
-                            return Err(GridError::ConnectionFailed(format!(
-                                "Failed to connect to Master at {addr}: {e}"
-                            )))
-                        }
-                        Err(_) => {
-                            return Err(GridError::ConnectionFailed(format!(
-                                "Failed to connect to Master at {addr}: timed out after {}s",
-                                CONNECT_TIMEOUT.as_secs()
-                            )))
-                        }
-                    };
+                    let stream2 =
+                        match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await
+                        {
+                            Ok(Ok(s)) => s,
+                            Ok(Err(e)) => {
+                                return Err(ConnectAttemptError::Fatal(
+                                    GridError::ConnectionFailed(format!(
+                                        "Failed to connect to Master at {addr}: {e}"
+                                    )),
+                                ))
+                            }
+                            Err(_) => {
+                                return Err(ConnectAttemptError::Fatal(
+                                    GridError::ConnectionFailed(format!(
+                                    "Failed to connect to Master at {addr}: timed out after {}s",
+                                    CONNECT_TIMEOUT.as_secs()
+                                )),
+                                ))
+                            }
+                        };
                     let _ = configure_tcp_stream(&stream2);
-                    transport = MessageTransport::with_codec(GridStream::Tcp(stream2), codec);
+                    *transport = MessageTransport::with_codec(GridStream::Tcp(stream2), codec);
                 }
-                Err(other) => return Err(other),
+                Err(other) => return Err(ConnectAttemptError::Fatal(other)),
             }
         }
     }
 
+    Ok(None)
+}
+
+async fn connect_master_once(
+    addr: &str,
+    secret: Option<&ClusterSecret>,
+    relay_url: Option<&str>,
+    allow_local_v3_fallback: bool,
+) -> Result<(MessageTransport<GridStream>, String), ConnectAttemptError> {
+    let codec = resolve_client_wire_codec().map_err(ConnectAttemptError::Fatal)?;
+    let (addr, stream, via_p2p) = open_raw_master_stream(addr, secret, relay_url)
+        .await
+        .map_err(ConnectAttemptError::Fatal)?;
+
+    let upgrade_hint = |detail: &str| {
+        GridError::ConnectionFailed(format!(
+            "Failed to connect to Master at {addr}: the reply to the protocol version check could not be read ({detail}). If the Master is running an older or newer build, upgrade both Master and CLI to protocol version {}",
+            rusty_grid_core::protocol::PROTOCOL_VERSION_CURRENT
+        ))
+    };
+
+    let mut transport = MessageTransport::with_codec(stream, codec);
+    let auth_key_id = authenticate_client_transport(
+        &mut transport,
+        &addr,
+        via_p2p,
+        codec,
+        secret,
+        allow_local_v3_fallback,
+    )
+    .await?;
+
     // Verify protocol version compatibility with a side-effect-free Hello request before any
-    // caller sends a state-changing message (such as SubmitTask or CancelTask). A Master older
-    // than protocol version 6 cannot decode Hello and closes the connection (`ConnectionClosed`,
-    // or a bincode/IO framing error when it dies mid-frame). Those failures of the probe, and only
-    // of the probe, are reported with the "older or newer build" upgrade hint.
+    // caller sends a state-changing message (such as SubmitTask or CancelTask).
     let probe_future = async {
         transport
             .send_msg(&rusty_grid_core::protocol::ClientMessage::Hello)
@@ -618,31 +671,165 @@ pub async fn connect_master_with_relay(
     };
     let probe_reply = tokio::time::timeout(AUTH_TIMEOUT, probe_future)
         .await
-        .map_err(|_| GridError::Timeout {
-            operation: "protocol_version_check".into(),
-            duration_secs: AUTH_TIMEOUT.as_secs(),
+        .map_err(|_| {
+            ConnectAttemptError::Fatal(GridError::Timeout {
+                operation: "protocol_version_check".into(),
+                duration_secs: AUTH_TIMEOUT.as_secs(),
+            })
         })?
-        .map_err(|e| match GridError::from(e) {
-            GridError::Framing(detail) => upgrade_hint(&detail),
-            GridError::ConnectionClosed if via_p2p => upgrade_hint("connection closed by peer"),
-            GridError::Io(io_err) if via_p2p => upgrade_hint(&io_err.to_string()),
-            other => other,
+        .map_err(|e| {
+            ConnectAttemptError::Fatal(match GridError::from(e) {
+                GridError::Framing(detail) => upgrade_hint(&detail),
+                GridError::ConnectionClosed if via_p2p => upgrade_hint("connection closed by peer"),
+                GridError::Io(io_err) if via_p2p => upgrade_hint(&io_err.to_string()),
+                other => other,
+            })
         })?;
     match probe_reply {
-        Some(rusty_grid_core::protocol::ClientResponse::Hello { .. }) => Ok(transport),
+        Some(rusty_grid_core::protocol::ClientResponse::Hello { .. }) => Ok((transport, addr)),
         Some(rusty_grid_core::protocol::ClientResponse::Error { message }) => {
             if message.contains("Incompatible protocol version") {
-                Err(GridError::IncompatibleVersion(message))
+                Err(ConnectAttemptError::Fatal(GridError::IncompatibleVersion(
+                    message,
+                )))
+            } else if let Some(key_id) = auth_key_id {
+                if let Some(notice) = rusty_grid_core::handover::parse_handover_notice(&message) {
+                    return Err(ConnectAttemptError::Handover {
+                        notice,
+                        auth_key_id: key_id,
+                        resolved_addr: addr,
+                        raw_message: message,
+                    });
+                }
+                Err(ConnectAttemptError::Fatal(GridError::ConnectionFailed(
+                    message,
+                )))
             } else {
-                Err(GridError::ConnectionFailed(message))
+                Err(ConnectAttemptError::Fatal(GridError::ConnectionFailed(
+                    message,
+                )))
             }
         }
-        Some(other) => Err(GridError::UnexpectedMessage {
+        Some(other) => Err(ConnectAttemptError::Fatal(GridError::UnexpectedMessage {
             expected: "Hello".into(),
             actual: format!("{other:?}"),
-        }),
-        None if via_p2p => Err(upgrade_hint("connection closed by peer")),
-        None => Err(GridError::ConnectionClosed),
+        })),
+        None if via_p2p => Err(ConnectAttemptError::Fatal(upgrade_hint(
+            "connection closed by peer",
+        ))),
+        None => Err(ConnectAttemptError::Fatal(GridError::ConnectionClosed)),
+    }
+}
+
+/// Like [`connect_master`], but with an explicit optional `relay_url` (`https://...`) for P2P
+/// client connections. Validates `relay_url` and checks for conflicts with P2P minimal mode before
+/// any network activity. Follows authenticated master handover redirects per design 0127 D6.
+pub async fn connect_master_with_relay(
+    addr: &str,
+    secret: Option<&ClusterSecret>,
+    relay_url: Option<&str>,
+) -> GridResult<MessageTransport<GridStream>> {
+    use rusty_grid_core::handover::HandoverNotice;
+
+    let mut current_addr = addr.to_string();
+    let mut allow_local_v3 = true;
+    let mut moving_deadline: Option<tokio::time::Instant> = None;
+    let mut visited = std::collections::HashSet::new();
+    let mut pending_candidates: Vec<String> = Vec::new();
+    let mut pending_next_idx: usize = 0;
+    let mut pending_epoch: u64 = 0;
+    let mut pending_key_id: Option<String> = None;
+    let mut origin_addr: Option<String> = None;
+    let mut last_hop_epoch: u64 = 0;
+
+    loop {
+        match connect_master_once(&current_addr, secret, relay_url, allow_local_v3).await {
+            Ok((transport, connected_addr)) => {
+                if let Some(key_id) = pending_key_id.take() {
+                    crate::handover_follow::client_record_epoch(&key_id, pending_epoch);
+                    let source = crate::handover_follow::active_client_master_addr_source();
+                    crate::handover_follow::persist_or_announce_moved_master(
+                        &source,
+                        &connected_addr,
+                        pending_epoch,
+                    );
+                    let ev = crate::handover_follow::ClientHandoverEvent {
+                        old_master_addr: origin_addr.unwrap_or_else(|| addr.to_string()),
+                        new_master_addr: connected_addr,
+                        epoch: pending_epoch,
+                        all_addrs: pending_candidates,
+                    };
+                    crate::handover_follow::notify_client_handover(&ev);
+                }
+                return Ok(transport);
+            }
+            Err(ConnectAttemptError::Handover {
+                notice: HandoverNotice::Moving,
+                raw_message,
+                ..
+            }) => {
+                let deadline = *moving_deadline
+                    .get_or_insert_with(|| tokio::time::Instant::now() + CLIENT_MOVING_MAX_WAIT);
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(GridError::ConnectionFailed(raw_message));
+                }
+                tokio::time::sleep(CLIENT_MOVING_RETRY_INTERVAL).await;
+            }
+            Err(ConnectAttemptError::Handover {
+                notice: HandoverNotice::Moved(moved),
+                auth_key_id,
+                resolved_addr,
+                raw_message,
+            }) => {
+                visited.insert(resolved_addr.clone());
+                if moved.epoch <= last_hop_epoch
+                    || !crate::handover_follow::client_check_and_reserve_move(
+                        &auth_key_id,
+                        moved.epoch,
+                    )
+                {
+                    tracing::warn!(
+                        addr = %resolved_addr,
+                        offered_epoch = moved.epoch,
+                        last_hop_epoch,
+                        "Refusing client handover redirect (non-increasing epoch or >3 moves/min)"
+                    );
+                    return Err(GridError::ConnectionFailed(raw_message));
+                }
+                let candidates: Vec<String> = moved
+                    .to
+                    .into_iter()
+                    .filter(|c| !visited.contains(c))
+                    .collect();
+                if candidates.is_empty() {
+                    tracing::warn!(
+                        addr = %resolved_addr,
+                        epoch = moved.epoch,
+                        "Refusing client handover redirect loop back to visited address"
+                    );
+                    return Err(GridError::ConnectionFailed(raw_message));
+                }
+                if origin_addr.is_none() {
+                    origin_addr = Some(resolved_addr);
+                }
+                last_hop_epoch = moved.epoch;
+                pending_epoch = moved.epoch;
+                pending_key_id = Some(auth_key_id);
+                current_addr = candidates[0].clone();
+                pending_candidates = candidates;
+                pending_next_idx = 1;
+                allow_local_v3 = false;
+                moving_deadline = None;
+            }
+            Err(ConnectAttemptError::Fatal(err)) => {
+                if pending_next_idx < pending_candidates.len() {
+                    current_addr = pending_candidates[pending_next_idx].clone();
+                    pending_next_idx += 1;
+                    continue;
+                }
+                return Err(err);
+            }
+        }
     }
 }
 

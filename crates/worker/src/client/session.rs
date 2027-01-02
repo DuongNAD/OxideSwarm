@@ -1118,7 +1118,7 @@ impl WorkerClient {
 
     /// Connects over plain TCP, discovering the Master first when the address is `auto`.
     pub(super) async fn establish_tcp(&self) -> GridResult<(WorkerStreamMode, String)> {
-        let mut target_addr = self.config.master_addr.clone();
+        let mut target_addr = self.current_master_addr();
         #[cfg(feature = "p2p")]
         let mut discovered_p2p_ticket: Option<String> = None;
         if target_addr.is_empty()
@@ -2609,6 +2609,8 @@ impl WorkerClient {
                     )));
                 }
 
+                let handover_event = self.check_and_record_register_epoch(message.as_deref())?;
+
                 let interval = if heartbeat_interval_secs > 0 {
                     Duration::from_secs(heartbeat_interval_secs)
                 } else {
@@ -2692,6 +2694,10 @@ impl WorkerClient {
                         heartbeat_interval_secs = interval.as_secs(),
                         "Worker successfully registered with Master"
                     );
+                }
+
+                if let Some(ev) = handover_event {
+                    self.notify_master_handover(&ev);
                 }
 
                 Ok(interval)
