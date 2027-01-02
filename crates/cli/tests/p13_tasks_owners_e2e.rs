@@ -519,6 +519,55 @@ async fn p13_b_and_c_rbac_pagination_secrecy_cold_isolation_and_cli() {
         "{active_stdout}"
     );
 
+    // Explicit `--limit 500` follows `next` across pages until all 207 active tasks are collected.
+    let tasks_500_json = cli_in_home(
+        &cli_home,
+        &["tasks", "--limit", "500", "--json", "--master", &addr_str],
+    )
+    .await;
+    assert!(
+        tasks_500_json.status.success(),
+        "oxideswarm tasks --limit 500 --json failed: {}",
+        String::from_utf8_lossy(&tasks_500_json.stderr)
+    );
+    let parsed_500: serde_json::Value = serde_json::from_slice(&tasks_500_json.stdout).unwrap();
+    assert_eq!(
+        parsed_500["tasks"].as_array().unwrap().len(),
+        submitted_ids.len()
+    );
+    assert!(parsed_500["next"].is_null());
+
+    // Explicit `--limit 202` follows `next` to 202 tasks and reports "more" without a total count.
+    let tasks_202_text = cli_in_home(
+        &cli_home,
+        &["tasks", "--limit", "202", "--master", &addr_str],
+    )
+    .await;
+    assert!(
+        tasks_202_text.status.success(),
+        "oxideswarm tasks --limit 202 failed: {}",
+        String::from_utf8_lossy(&tasks_202_text.stderr)
+    );
+    let stdout_202 = String::from_utf8_lossy(&tasks_202_text.stdout);
+    let row_count_202 = stdout_202.lines().filter(|l| l.contains("state=")).count();
+    assert_eq!(row_count_202, 202, "expected 202 rows:\n{stdout_202}");
+    assert!(
+        stdout_202.contains("more active tasks available"),
+        "{stdout_202}"
+    );
+
+    // Without `--limit`, fetches one page (200) and indicates more.
+    let tasks_default_json =
+        cli_in_home(&cli_home, &["tasks", "--json", "--master", &addr_str]).await;
+    assert!(tasks_default_json.status.success());
+    let parsed_default: serde_json::Value =
+        serde_json::from_slice(&tasks_default_json.stdout).unwrap();
+    assert_eq!(
+        parsed_default["tasks"].as_array().unwrap().len(),
+        MAX_TASK_LIST_LIMIT as usize
+    );
+    assert!(!parsed_default["next"].is_null());
+
     let members_text = cli_in_home(&cli_home, &["members", "list", "--master", &addr_str]).await;
     assert!(
         members_text.status.success(),

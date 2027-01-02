@@ -845,86 +845,114 @@ async fn run_tasks_inner(
     } else {
         TaskListFilter::Active
     };
-    let limit = args.limit.unwrap_or(MAX_TASK_LIST_LIMIT);
-    let msg = ClientMessage::ListTasks {
-        filter,
-        before: None,
-        limit,
-    };
-    let code = match exchange(
-        &mut transport,
-        &master_addr,
-        had_secret,
-        &msg,
-        "Failed to list tasks",
-    )
-    .await
-    {
-        Err(code) => code,
-        Ok(ClientResponse::TasksList { tasks, next }) => {
-            if args.json {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "filter": filter.as_str(),
-                        "tasks": tasks,
-                        "next": next,
-                    })
-                );
-            } else if tasks.is_empty() {
-                println!("No {} tasks.", filter.as_str());
-            } else {
-                for t in &tasks {
-                    let program = t
-                        .program
-                        .as_deref()
-                        .map(sanitize_terminal_text)
-                        .unwrap_or_else(|| "-".into());
-                    let worker = t
-                        .worker_name
-                        .as_deref()
-                        .map(sanitize_terminal_text)
-                        .unwrap_or_else(|| "-".into());
-                    let submitter = t
-                        .submitter_member_name
-                        .as_deref()
-                        .map(sanitize_terminal_text)
-                        .unwrap_or_else(|| "-".into());
-                    let started = t
-                        .started_at_utc
-                        .map(|ts| ts.to_string())
-                        .unwrap_or_else(|| "-".into());
-                    println!(
-                        "{}  state={:?}  kind={}  program={}  worker={}  submitter={}  tries={}  gpu={}  submitted_at={}  started_at={}",
-                        t.task_id,
-                        t.state,
-                        sanitize_terminal_text(&t.kind),
-                        program,
-                        worker,
-                        submitter,
-                        t.tries,
-                        t.gpu,
-                        t.submitted_at_utc,
-                        started,
-                    );
-                }
-                if next.is_some() {
-                    println!("(more {} tasks available)", filter.as_str());
+    let follow_pages = args.limit.is_some_and(|n| n > MAX_TASK_LIST_LIMIT);
+    let target = args.limit.filter(|&n| n > 0).unwrap_or(MAX_TASK_LIST_LIMIT) as usize;
+
+    let mut tasks = Vec::new();
+    let mut next_cursor = None;
+    let mut exit_code = ExitCode::SUCCESS;
+
+    while tasks.len() < target {
+        let remaining = (target - tasks.len()).min(MAX_TASK_LIST_LIMIT as usize) as u32;
+        let msg = ClientMessage::ListTasks {
+            filter,
+            before: next_cursor,
+            limit: remaining,
+        };
+        match exchange(
+            &mut transport,
+            &master_addr,
+            had_secret,
+            &msg,
+            "Failed to list tasks",
+        )
+        .await
+        {
+            Err(code) => {
+                exit_code = code;
+                break;
+            }
+            Ok(ClientResponse::TasksList { tasks: page, next }) => {
+                let page_empty = page.is_empty();
+                tasks.extend(page);
+                let prev_cursor = next_cursor;
+                next_cursor = next;
+                if !follow_pages
+                    || next_cursor.is_none()
+                    || page_empty
+                    || next_cursor == prev_cursor
+                {
+                    break;
                 }
             }
-            ExitCode::SUCCESS
+            Ok(ClientResponse::Error { message }) => {
+                eprintln!("Error: {}", sanitize_terminal_text(&message));
+                exit_code = ExitCode::FAILURE;
+                break;
+            }
+            Ok(other) => {
+                eprintln!("Unexpected response from Master: {other:?}");
+                exit_code = ExitCode::FAILURE;
+                break;
+            }
         }
-        Ok(ClientResponse::Error { message }) => {
-            eprintln!("Error: {}", sanitize_terminal_text(&message));
-            ExitCode::FAILURE
+    }
+
+    if exit_code == ExitCode::SUCCESS {
+        tasks.truncate(target);
+        if args.json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "filter": filter.as_str(),
+                    "tasks": tasks,
+                    "next": next_cursor,
+                })
+            );
+        } else if tasks.is_empty() {
+            println!("No {} tasks.", filter.as_str());
+        } else {
+            for t in &tasks {
+                let program = t
+                    .program
+                    .as_deref()
+                    .map(sanitize_terminal_text)
+                    .unwrap_or_else(|| "-".into());
+                let worker = t
+                    .worker_name
+                    .as_deref()
+                    .map(sanitize_terminal_text)
+                    .unwrap_or_else(|| "-".into());
+                let submitter = t
+                    .submitter_member_name
+                    .as_deref()
+                    .map(sanitize_terminal_text)
+                    .unwrap_or_else(|| "-".into());
+                let started = t
+                    .started_at_utc
+                    .map(|ts| ts.to_string())
+                    .unwrap_or_else(|| "-".into());
+                println!(
+                    "{}  state={:?}  kind={}  program={}  worker={}  submitter={}  tries={}  gpu={}  submitted_at={}  started_at={}",
+                    t.task_id,
+                    t.state,
+                    sanitize_terminal_text(&t.kind),
+                    program,
+                    worker,
+                    submitter,
+                    t.tries,
+                    t.gpu,
+                    t.submitted_at_utc,
+                    started,
+                );
+            }
+            if next_cursor.is_some() {
+                println!("(more {} tasks available)", filter.as_str());
+            }
         }
-        Ok(other) => {
-            eprintln!("Unexpected response from Master: {other:?}");
-            ExitCode::FAILURE
-        }
-    };
+    }
     let _ = tokio::time::timeout(TRANSPORT_CLOSE_TIMEOUT, transport.close()).await;
-    code
+    exit_code
 }
 
 #[cfg(test)]

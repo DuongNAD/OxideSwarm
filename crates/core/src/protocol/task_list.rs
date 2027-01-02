@@ -53,10 +53,45 @@ pub struct TaskListEntry {
     pub gpu: bool,
 }
 
+fn is_bidi_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' // Arabic Letter Mark
+            | '\u{200E}'..='\u{200F}' // LRM, RLM
+            | '\u{202A}'..='\u{202E}' // LRE, RLE, PDF, LRO, RLO
+            | '\u{2066}'..='\u{2069}' // LRI, RLI, FSI, PDI
+    )
+}
+
+/// Cuts off any trailing CLI arguments embedded inside a `program` string: stops at the first
+/// control character, and at the first whitespace followed by `-` or `/` after the executable
+/// name (so `"my tool.exe"` stays intact while `"tool --token=abc"` becomes `"tool"` and
+/// `"cmd.exe /c secret"` becomes `"cmd.exe"`).
+fn strip_embedded_program_args(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !is_bidi_format_char(*c))
+        .take_while(|c| !c.is_control())
+        .collect();
+    let trimmed = cleaned.trim_start();
+    let mut prev_ws = false;
+    let mut cut_at = trimmed.len();
+    for (idx, ch) in trimmed.char_indices() {
+        if prev_ws && matches!(ch, '-' | '/') {
+            cut_at = idx;
+            break;
+        }
+        prev_ws = ch.is_whitespace();
+    }
+    trimmed[..cut_at].trim_end().to_string()
+}
+
 /// Extracts a safe single-line basename (`<= 64` Unicode chars) from a program path, stripping any
-/// directory components (`/` or `\`) so paths never leak over `ListTasks`.
+/// directory components (`/` or `\`), control characters, hidden bidi direction characters, and
+/// embedded arguments (` -...` / ` /...`) so paths and arguments never leak over `ListTasks`.
 pub fn sanitize_program_basename(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().trim_end_matches(['/', '\\']);
+    let without_args = strip_embedded_program_args(raw);
+    let trimmed = without_args.trim().trim_end_matches(['/', '\\']);
     if trimmed.is_empty() {
         return None;
     }
@@ -69,10 +104,12 @@ pub fn sanitize_program_basename(raw: &str) -> Option<String> {
 }
 
 /// Sanitizes an optional display label (`worker_name`, `submitter_member_name`, or basename) into
-/// a single line of at most [`MAX_TASK_LIST_PROGRAM_CHARS`] (`64`) Unicode scalar values.
+/// a single line of at most [`MAX_TASK_LIST_PROGRAM_CHARS`] (`64`) Unicode scalar values, removing
+/// hidden Unicode bidirectional/direction characters and collapsing control characters.
 pub fn sanitize_task_list_label(raw: &str) -> Option<String> {
     let collapsed = raw
         .chars()
+        .filter(|c| !is_bidi_format_char(*c))
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect::<String>()
         .split_whitespace()
@@ -110,7 +147,7 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
-    fn sanitize_program_basename_strips_unix_and_windows_paths_and_caps_at_64_chars() {
+    fn sanitize_program_basename_strips_paths_args_controls_bidi_and_caps_at_64_chars() {
         assert_eq!(
             sanitize_program_basename("/usr/local/bin/python3"),
             Some("python3".into())
@@ -120,8 +157,28 @@ mod tests {
             Some("runner.exe".into())
         );
         assert_eq!(
+            sanitize_program_basename(r"C:\Program Files\SecretTool\my tool.exe"),
+            Some("my tool.exe".into())
+        );
+        assert_eq!(
             sanitize_program_basename("/opt/secret/tool\n--token=abc\r\tname"),
-            Some("tool --token=abc name".into())
+            Some("tool".into())
+        );
+        assert_eq!(
+            sanitize_program_basename("tool --token=abc name"),
+            Some("tool".into())
+        );
+        assert_eq!(
+            sanitize_program_basename("/opt/bin/my tool.exe --secret=xyz /etc/shadow"),
+            Some("my tool.exe".into())
+        );
+        assert_eq!(
+            sanitize_program_basename(r"C:\Windows\System32\cmd.exe /C echo secret"),
+            Some("cmd.exe".into())
+        );
+        assert_eq!(
+            sanitize_program_basename("tool \u{202E}--token=abc"),
+            Some("tool".into())
         );
         let long = format!("/secret/dir/{}", "a".repeat(90));
         let got = sanitize_program_basename(&long).unwrap();
@@ -132,6 +189,16 @@ mod tests {
         assert_eq!(sanitize_program_basename("   "), None);
         assert_eq!(sanitize_program_basename("/"), None);
         assert_eq!(sanitize_program_basename("/a/b/.."), None);
+    }
+
+    #[test]
+    fn sanitize_task_list_label_strips_unicode_bidi_direction_controls() {
+        let poisoned = "alice\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2066}\u{2067}\u{2068}\u{2069}\u{200E}\u{200F}\u{061C}-laptop";
+        assert_eq!(
+            sanitize_task_list_label(poisoned),
+            Some("alice-laptop".into())
+        );
+        assert_eq!(sanitize_task_list_label("\u{202E}\u{2066}\u{200F}"), None);
     }
 
     #[test]
