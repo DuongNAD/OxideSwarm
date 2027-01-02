@@ -19,7 +19,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Faster failover after a killed or crashed worker (`SCHED-6`, [design 0126](docs/design/0126-shorter-hold-after-a-closed-connection.md)): closed TCP connections use a 12 s adoption hold instead of 30 s, and workers cap their reconnect dial pause at 1 s while keeping running tasks (`JU1`).
 - Updated the ADOPT-1 round-one study kit templates and `scripts/study_timer.py` examples to `0.5.1`, separated the bilingual participant goal sheet from the facilitator solution commands, and added `tests/test_adopt1_kit_parity.py` (`JU9`).
 - Tightened `docs/guides/cut-a-release.md` after the E9 second-person rehearsal: fixed the wire-diff grep, updated stale `0.4.x` examples to `0.5.x` / protocol 12, added missing checklist items, keg-only `openssl@3` `PATH`, and bounded worker readiness polling (`JU3`).
-- Internal (`MAINT-3`): split `run_submit_with_secret_inner` (`crates/cli/src/cli_app/submit.rs`), `tool_submit` (`crates/cli/src/mcp/submit.rs`), and `WorkerClient::handle_assign_task_with_checkpoint` (`crates/worker/src/client/tasks.rs`) into cohesive helpers under 200 lines (`JM4`, `JD3`, `JW4`).
+- Internal (`MAINT-3`): split `run_submit_with_secret_inner` (`crates/cli/src/cli_app/submit.rs`), `tool_submit` (`crates/cli/src/mcp/submit.rs`), `run_mcp_matrix` (`crates/cli/src/mcp/submit_matrix.rs`), and `WorkerClient::handle_assign_task_with_checkpoint` (`crates/worker/src/client/tasks.rs`) into cohesive helpers under 200 lines (`JM4`, `JD3`, `JU12`, `JW4`).
 
 ### Fixed
 
