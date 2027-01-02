@@ -132,302 +132,183 @@ pub(super) fn resolve_worker_target(
     )
 }
 
-pub(super) async fn run_worker(
-    args: WorkerArgs,
-    config_file: Option<ConfigFile>,
-    secret_opts: SecretOpts,
-) -> ExitCode {
-    rusty_grid_core::capabilities::suppress_windows_error_dialogs();
-    let worker_cfg = config_file.as_ref().and_then(|c| c.worker.clone());
-    if let Some(action) = args.action.clone() {
-        return run_worker_control_action(
-            action,
-            args.control_socket.as_deref(),
-            args.name.as_deref(),
-            worker_cfg.as_ref().and_then(|w| w.name.as_deref()),
-        )
-        .await;
-    }
-    let rendezvous_url =
-        match crate::connect::resolve_and_validate_rendezvous_url(args.rendezvous.as_deref()) {
-            Ok(url) => url,
-            Err(e) => {
-                eprintln!("{e}");
-                return ExitCode::FAILURE;
-            }
-        };
-    let hw_cfg = worker_cfg.as_ref().and_then(|w| w.hardware.clone());
+struct WorkerHardwareOpts {
+    cores: Option<usize>,
+    ram_mb: Option<u64>,
+    gpu: Option<bool>,
+    no_gpu: bool,
+    simulate_gpu: bool,
+    gpu_name: Option<String>,
+    blender: Option<bool>,
+    no_blender: bool,
+    blender_path: Option<String>,
+    blender_version: Option<String>,
+    vram_mb: Option<u64>,
+    cuda: Option<bool>,
+    no_cuda: bool,
+    no_battery: bool,
+}
 
-    let p2p_minimal = resolve_p2p_minimal();
-    let relay_url = match resolve_relay_url(
-        args.relay_url,
-        config_file.as_ref().and_then(|c| c.worker_relay_url()),
-        p2p_minimal,
-    ) {
-        Ok(url) => url,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let (master_addr, p2p_ticket) =
-        match resolve_worker_target(args.master, args.p2p_ticket, worker_cfg.as_ref()) {
-            Ok(resolved) => resolved,
-            Err(e) => {
-                eprintln!("{e}");
-                return ExitCode::FAILURE;
-            }
-        };
-
-    let v3_auth = match secret_opts.resolve_v3_auth(config_file.as_ref(), SecretSection::Worker) {
-        Ok(v3) => v3,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let cluster_secret = match secret_opts.resolve(config_file.as_ref(), SecretSection::Worker) {
-        Ok(secret) => secret,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    // Fail closed: a worker obeys whatever its master sends, so without a credential it may only
-    // follow a master on this machine. Remote, `auto`-discovered and P2P-ticket masters need a
-    // cluster credential (the cluster secret or a pinned v3 master key) unless --insecure is given.
-    let insecure = peer_insecure(args.insecure, worker_cfg.as_ref().and_then(|w| w.insecure));
-    let peer_outcome = match crate::secret_cmd::decide_peer_credential(
-        cluster_secret.is_some() || v3_auth.is_some(),
-        &master_addr,
-        p2p_ticket.is_some(),
-        insecure,
-        PeerRole::Worker,
-    ) {
-        Ok(outcome) => outcome,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::from(AUTH_EXIT_CODE);
-        }
-    };
-    let announce_target = peer_announce_target(&master_addr, p2p_ticket.as_deref());
-    announce_peer_secret(peer_outcome, PeerRole::Worker, &announce_target);
-
-    let name = resolve_opt_string(
-        args.name,
-        &["RUSTY_GRID_WORKER_NAME", "RUSTY_GRID_NAME"],
-        worker_cfg.as_ref().and_then(|w| w.name.clone()),
-    );
-
-    let tags = resolve_opt_field(
-        (!args.tags.is_empty()).then_some(args.tags),
-        &["RUSTY_GRID_WORKER_TAGS"],
-        worker_cfg.as_ref().and_then(|w| w.tags.clone()),
-        |list| {
-            let tags: Vec<String> = list
-                .split(',')
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
-                .map(str::to_string)
-                .collect();
-            (!tags.is_empty()).then_some(tags)
-        },
-    )
-    .unwrap_or_default();
-    if let Some(e) = tags.iter().find_map(|t| validate_user_tag(t).err()) {
-        eprintln!("--tag: {e}");
-        return ExitCode::FAILURE;
-    }
-
+fn resolve_worker_hardware_opts(
+    args: &WorkerArgs,
+    worker_cfg: Option<&crate::config::WorkerFileConfig>,
+    hw_cfg: Option<&crate::config::WorkerHardwareConfig>,
+) -> WorkerHardwareOpts {
     let cores = resolve_opt_usize(
         args.cores,
         &["RUSTY_GRID_CORES", "RUSTY_GRID_CPU_CORES"],
         worker_cfg
-            .as_ref()
             .and_then(|w| w.cores)
-            .or_else(|| hw_cfg.as_ref().and_then(|h| h.cores)),
+            .or_else(|| hw_cfg.and_then(|h| h.cores)),
     );
-
     let ram_mb = resolve_opt_u64(
         args.ram_mb,
         &["RUSTY_GRID_RAM_MB", "RUSTY_GRID_OVERRIDE_RAM_MB"],
         worker_cfg
-            .as_ref()
             .and_then(|w| w.ram_mb)
-            .or_else(|| hw_cfg.as_ref().and_then(|h| h.ram_mb)),
+            .or_else(|| hw_cfg.and_then(|h| h.ram_mb)),
     );
-
     let gpu = resolve_opt_field(
         if args.gpu { Some(true) } else { None },
         &["RUSTY_GRID_GPU", "RUSTY_GRID_ENABLE_GPU"],
         worker_cfg
-            .as_ref()
             .and_then(|w| w.gpu)
-            .or_else(|| hw_cfg.as_ref().and_then(|h| h.gpu)),
+            .or_else(|| hw_cfg.and_then(|h| h.gpu)),
         |s| s.parse().ok(),
     );
-
     let no_gpu = resolve_bool(
         if args.no_gpu { Some(true) } else { None },
         &["RUSTY_GRID_NO_GPU"],
         worker_cfg
-            .as_ref()
             .and_then(|w| w.no_gpu)
-            .or_else(|| hw_cfg.as_ref().and_then(|h| h.no_gpu)),
+            .or_else(|| hw_cfg.and_then(|h| h.no_gpu)),
         false,
     );
-
     let simulate_gpu = resolve_bool(
         if args.simulate_gpu { Some(true) } else { None },
         &["RUSTY_GRID_SIMULATE_GPU"],
         worker_cfg
-            .as_ref()
             .and_then(|w| w.simulate_gpu)
-            .or_else(|| hw_cfg.as_ref().and_then(|h| h.simulate_gpu)),
+            .or_else(|| hw_cfg.and_then(|h| h.simulate_gpu)),
         false,
     );
-
     let gpu_name = resolve_opt_string(
-        args.gpu_name,
+        args.gpu_name.clone(),
         &["RUSTY_GRID_GPU_NAME"],
         worker_cfg
-            .as_ref()
             .and_then(|w| w.gpu_name.clone())
-            .or_else(|| hw_cfg.as_ref().and_then(|h| h.gpu_name.clone())),
+            .or_else(|| hw_cfg.and_then(|h| h.gpu_name.clone())),
     );
-
     let blender = resolve_opt_field(
         if args.blender { Some(true) } else { None },
         &["RUSTY_GRID_BLENDER", "RUSTY_GRID_ENABLE_BLENDER"],
         worker_cfg
-            .as_ref()
             .and_then(|w| w.blender)
-            .or_else(|| hw_cfg.as_ref().and_then(|h| h.blender)),
+            .or_else(|| hw_cfg.and_then(|h| h.blender)),
         |s| s.parse().ok(),
     );
-
     let no_blender = resolve_bool(
         if args.no_blender { Some(true) } else { None },
         &["RUSTY_GRID_NO_BLENDER", "RUSTY_GRID_DISABLE_BLENDER"],
         worker_cfg
-            .as_ref()
             .and_then(|w| w.no_blender)
-            .or_else(|| hw_cfg.as_ref().and_then(|h| h.no_blender)),
+            .or_else(|| hw_cfg.and_then(|h| h.no_blender)),
         false,
     );
-
     let blender_path = resolve_opt_string(
-        args.blender_path,
+        args.blender_path.clone(),
         &["RUSTY_GRID_BLENDER_PATH"],
         worker_cfg
-            .as_ref()
             .and_then(|w| w.blender_path.clone())
-            .or_else(|| hw_cfg.as_ref().and_then(|h| h.blender_path.clone())),
+            .or_else(|| hw_cfg.and_then(|h| h.blender_path.clone())),
     );
-
     let blender_version = resolve_opt_string(
-        args.blender_version,
+        args.blender_version.clone(),
         &["RUSTY_GRID_BLENDER_VERSION"],
         worker_cfg
-            .as_ref()
             .and_then(|w| w.blender_version.clone())
-            .or_else(|| hw_cfg.as_ref().and_then(|h| h.blender_version.clone())),
+            .or_else(|| hw_cfg.and_then(|h| h.blender_version.clone())),
     );
-
     let vram_mb = resolve_opt_u64(
         args.vram_mb,
         &["RUSTY_GRID_VRAM_MB", "RUSTY_GRID_GPU_VRAM_MB"],
         worker_cfg
-            .as_ref()
             .and_then(|w| w.vram_mb)
-            .or_else(|| hw_cfg.as_ref().and_then(|h| h.vram_mb)),
+            .or_else(|| hw_cfg.and_then(|h| h.vram_mb)),
     );
-
     let cuda = resolve_opt_field(
         if args.cuda { Some(true) } else { None },
         &["RUSTY_GRID_CUDA", "RUSTY_GRID_ENABLE_CUDA"],
         worker_cfg
-            .as_ref()
             .and_then(|w| w.cuda)
-            .or_else(|| hw_cfg.as_ref().and_then(|h| h.cuda)),
+            .or_else(|| hw_cfg.and_then(|h| h.cuda)),
         |s| s.parse().ok(),
     );
-
     let no_cuda = resolve_bool(
         if args.no_cuda { Some(true) } else { None },
         &["RUSTY_GRID_NO_CUDA", "RUSTY_GRID_DISABLE_CUDA"],
         worker_cfg
-            .as_ref()
             .and_then(|w| w.no_cuda)
-            .or_else(|| hw_cfg.as_ref().and_then(|h| h.no_cuda)),
+            .or_else(|| hw_cfg.and_then(|h| h.no_cuda)),
         false,
     );
-
     let no_battery = resolve_no_battery();
 
-    let max_concurrency = resolve_opt_usize(
-        args.max_concurrency,
-        &[
-            "RUSTY_GRID_MAX_CONCURRENCY",
-            "RUSTY_GRID_MAX_CONCURRENT_TASKS",
-        ],
-        worker_cfg.as_ref().and_then(|w| w.max_concurrency),
-    );
+    WorkerHardwareOpts {
+        cores,
+        ram_mb,
+        gpu,
+        no_gpu,
+        simulate_gpu,
+        gpu_name,
+        blender,
+        no_blender,
+        blender_path,
+        blender_version,
+        vram_mb,
+        cuda,
+        no_cuda,
+        no_battery,
+    }
+}
 
-    let heartbeat_interval = resolve_u64(
-        args.heartbeat_interval_secs,
-        &["RUSTY_GRID_HEARTBEAT_INTERVAL_SECS"],
-        worker_cfg.as_ref().and_then(|w| w.heartbeat_interval_secs),
-        3,
-    );
-
-    let session_resume_grace_secs = resolve_opt_u64(
-        args.session_resume_grace_secs,
-        &["RUSTY_GRID_SESSION_RESUME_GRACE_SECS"],
-        worker_cfg
-            .as_ref()
-            .and_then(|w| w.session_resume_grace_secs),
-    );
-
-    let sandbox_base_dir = resolve_opt_string(
-        args.sandbox_base_dir.map(|p| p.display().to_string()),
-        &["RUSTY_GRID_SANDBOX_BASE_DIR"],
-        worker_cfg.as_ref().and_then(|w| w.sandbox_base_dir.clone()),
-    );
-
+fn resolve_worker_isolation_and_secret_guard(
+    args: &WorkerArgs,
+    worker_cfg: Option<&crate::config::WorkerFileConfig>,
+    secret_opts: &SecretOpts,
+) -> Result<(Option<ProcessPriority>, IsolationLevel, Vec<PathBuf>), ExitCode> {
     // A misspelt priority must not silently run tasks at full priority on the owner's machine.
-    let task_priority =
-        match resolve_opt_string(args.task_priority, &["RUSTY_GRID_TASK_PRIORITY"], None)
-            .map(|text| text.parse::<ProcessPriority>())
-        {
-            Some(Ok(priority)) => Some(priority),
-            Some(Err(e)) => {
-                eprintln!("--task-priority: {e}");
-                return ExitCode::FAILURE;
-            }
-            None => None,
-        };
+    let task_priority = match resolve_opt_string(
+        args.task_priority.clone(),
+        &["RUSTY_GRID_TASK_PRIORITY"],
+        None,
+    )
+    .map(|text| text.parse::<ProcessPriority>())
+    {
+        Some(Ok(priority)) => Some(priority),
+        Some(Err(e)) => {
+            eprintln!("--task-priority: {e}");
+            return Err(ExitCode::FAILURE);
+        }
+        None => None,
+    };
 
     // A misspelt level must not silently run tasks unconfined on the owner's machine.
     let isolation = match resolve_isolation(
-        args.isolation,
+        args.isolation.clone(),
         &[ISOLATION_ENV],
-        worker_cfg.as_ref().and_then(|w| w.isolation.clone()),
+        worker_cfg.and_then(|w| w.isolation.clone()),
     ) {
         Ok(level) => level,
         Err(e) => {
             eprintln!("--isolation: {e}");
-            return ExitCode::FAILURE;
+            return Err(ExitCode::FAILURE);
         }
     };
     let isolation_read_dirs = resolve_isolation_read_dirs(
         &args.isolation_read_dirs,
         std::env::var_os(rusty_grid_worker::ISOLATION_READ_DIRS_ENV).as_deref(),
-        worker_cfg
-            .as_ref()
-            .and_then(|w| w.isolation_read_dirs.as_deref()),
+        worker_cfg.and_then(|w| w.isolation_read_dirs.as_deref()),
     );
     if isolation == IsolationLevel::Off && !isolation_read_dirs.is_empty() {
         eprintln!(
@@ -441,167 +322,125 @@ pub(super) async fn run_worker(
     // A task can read the environment and argv of this user's other processes on macOS, so a
     // secret passed that way would defeat the isolation it is meant to enforce.
     if isolation != IsolationLevel::Off {
-        let exposed = crate::secret_cmd::secret_exposed_to_tasks(&secret_opts, |name| {
+        let exposed = crate::secret_cmd::secret_exposed_to_tasks(secret_opts, |name| {
             std::env::var_os(name).map(|v| v.to_string_lossy().into_owned())
         });
         if let Some(channel) = exposed {
             eprintln!("{}", crate::secret_cmd::exposed_secret_error(channel));
-            return ExitCode::from(AUTH_EXIT_CODE);
+            return Err(ExitCode::from(AUTH_EXIT_CODE));
         }
     }
+    Ok((task_priority, isolation, isolation_read_dirs))
+}
 
-    let keep_sandboxes = resolve_bool(
-        if args.keep_sandboxes {
-            Some(true)
-        } else {
-            None
-        },
-        &["RUSTY_GRID_KEEP_SANDBOXES"],
-        worker_cfg.as_ref().and_then(|w| w.keep_sandboxes),
-        false,
-    );
-
-    let no_portal = resolve_bool(
-        args.no_portal.then_some(true),
-        &["RUSTY_GRID_NO_PORTAL"],
-        worker_cfg.as_ref().and_then(|w| w.no_portal),
-        false,
-    );
-
-    // Decided here, before `name` moves into the config: see `identity::persistence_wanted`.
-    let keep_worker_id = rusty_grid_worker::identity::persistence_wanted(
-        name.as_deref(),
-        std::env::var_os(rusty_grid_worker::identity::WORKER_ID_FILE_ENV).as_deref(),
-    );
-
-    let mut config = WorkerConfig::new(master_addr);
-    if let Some((node_key, master_pub)) = v3_auth {
-        config = config.with_v3_auth(node_key, master_pub);
-    }
-    if let Some(secret) = cluster_secret.as_ref() {
-        config = config.with_cluster_secret(secret.clone());
-    }
-    if let Some(ticket) = p2p_ticket {
-        config = config.with_p2p_ticket(ticket);
-    }
-    if p2p_minimal {
-        config = config.with_p2p_minimal_preset(true);
-    }
-    config = config
-        .with_relay_url(relay_url)
-        .with_rendezvous_url(rendezvous_url);
-    if let Some(n) = name {
-        config = config.with_name(n);
-    }
-    config = config.with_tags(tags);
-    if let Some(c) = cores {
+fn apply_worker_hardware_config(mut config: WorkerConfig, hw: WorkerHardwareOpts) -> WorkerConfig {
+    if let Some(c) = hw.cores {
         config = config.with_cores(c);
     }
-    if let Some(r) = ram_mb {
+    if let Some(r) = hw.ram_mb {
         config = config.with_ram_mb(r);
     }
-    if let Some(g) = gpu {
+    if let Some(g) = hw.gpu {
         config = config.with_gpu(g);
     }
-    if no_gpu {
+    if hw.no_gpu {
         config = config.with_no_gpu(true);
     }
     // Look for a real GPU unless told not to (a build without the wgpu engine says so below).
-    config = config.with_gpu_autodetect(!no_gpu);
-    if simulate_gpu {
+    config = config.with_gpu_autodetect(!hw.no_gpu);
+    if hw.simulate_gpu {
         config = config.with_simulate_gpu(true);
     }
-    if let Some(gn) = gpu_name {
+    if let Some(gn) = hw.gpu_name {
         config = config.with_gpu_name(gn);
     }
-    if let Some(b) = blender {
+    if let Some(b) = hw.blender {
         config = config.with_blender(b);
     }
-    if no_blender {
+    if hw.no_blender {
         config = config.with_no_blender(true);
     }
-    if let Some(bp) = blender_path {
+    if let Some(bp) = hw.blender_path {
         config = config.with_blender_path(bp);
     }
-    if let Some(bv) = blender_version {
+    if let Some(bv) = hw.blender_version {
         config = config.with_blender_version(bv);
     }
-    if let Some(vram) = vram_mb {
+    if let Some(vram) = hw.vram_mb {
         config = config.with_vram_mb(vram);
     }
-    if let Some(c) = cuda {
+    if let Some(c) = hw.cuda {
         config = config.with_cuda(c);
     }
-    if no_cuda {
+    if hw.no_cuda {
         config = config.with_no_cuda(true);
     }
-    if no_battery {
+    if hw.no_battery {
         config = config.with_no_battery(true);
     }
-    if let Some(mc) = max_concurrency {
-        config = config.with_max_concurrency(mc);
-    }
-    if let Some(sbd) = sandbox_base_dir {
-        config = config.with_sandbox_base_dir(PathBuf::from(sbd));
-    }
-    if let Some(priority) = task_priority {
-        config = config.with_process_priority(priority);
-    }
-    config = config
-        .with_isolation(isolation)
-        .with_isolation_read_dirs(isolation_read_dirs);
-    if isolation != IsolationLevel::Off {
-        config = config.with_protected_files(crate::secret_cmd::secret_files_to_protect(
-            &secret_opts,
-            config_file.as_ref(),
-            |name| std::env::var_os(name).map(|v| v.to_string_lossy().into_owned()),
-        ));
-    }
-    config = config.with_keep_sandboxes(keep_sandboxes);
+    config
+}
+
+fn apply_worker_storage_and_workspace_config(
+    mut config: WorkerConfig,
+    args: &WorkerArgs,
+    worker_cfg: Option<&crate::config::WorkerFileConfig>,
+    keep_worker_id: bool,
+    heartbeat_interval: u64,
+    session_resume_grace_secs: Option<u64>,
+) -> Result<WorkerConfig, ExitCode> {
     let blob_cache_mb = resolve_u64(
         args.blob_cache_mb,
         &["RUSTY_GRID_BLOB_CACHE_MB"],
-        worker_cfg.as_ref().and_then(|w| w.blob_cache_mb),
+        worker_cfg.and_then(|w| w.blob_cache_mb),
         rusty_grid_worker::DEFAULT_BLOB_CACHE_MAX_BYTES / MIB,
     );
     let output_limit_mb = resolve_u64(
         args.output_limit_mb,
         &["RUSTY_GRID_OUTPUT_LIMIT_MB"],
-        worker_cfg.as_ref().and_then(|w| w.output_limit_mb),
+        worker_cfg.and_then(|w| w.output_limit_mb),
         rusty_grid_worker::DEFAULT_OUTPUT_LIMIT_BYTES / MIB,
     );
     let workspaces = resolve_bool(
         args.workspaces.then_some(true),
         &["RUSTY_GRID_WORKSPACES"],
-        worker_cfg.as_ref().and_then(|w| w.workspaces),
+        worker_cfg.and_then(|w| w.workspaces),
         false,
     );
     let workspace_root = resolve_opt_string(
-        args.workspace_root.map(|p| p.display().to_string()),
+        args.workspace_root
+            .as_ref()
+            .map(|p| p.display().to_string()),
         &["RUSTY_GRID_WORKSPACE_ROOT"],
-        worker_cfg.as_ref().and_then(|w| w.workspace_root.clone()),
+        worker_cfg.and_then(|w| w.workspace_root.clone()),
     )
     .map(PathBuf::from);
     let workspace_limit_mb = resolve_u64(
         args.workspace_limit_mb,
         &["RUSTY_GRID_WORKSPACE_LIMIT_MB"],
-        worker_cfg.as_ref().and_then(|w| w.workspace_limit_mb),
+        worker_cfg.and_then(|w| w.workspace_limit_mb),
         rusty_grid_worker::DEFAULT_WORKSPACE_LIMIT_MB,
     );
     if workspace_limit_mb == 0 {
         eprintln!("--workspace-limit-mb / workspace_limit_mb must be at least 1 MiB (got 0)");
-        return ExitCode::FAILURE;
+        return Err(ExitCode::FAILURE);
     }
     let max_workspaces = resolve_usize(
         args.max_workspaces,
         &["RUSTY_GRID_MAX_WORKSPACES"],
-        worker_cfg.as_ref().and_then(|w| w.max_workspaces),
+        worker_cfg.and_then(|w| w.max_workspaces),
         rusty_grid_worker::DEFAULT_MAX_WORKSPACES,
     );
     if max_workspaces == 0 {
         eprintln!("--max-workspaces / max_workspaces must be at least 1 (got 0)");
-        return ExitCode::FAILURE;
+        return Err(ExitCode::FAILURE);
     }
+    let no_portal = resolve_bool(
+        args.no_portal.then_some(true),
+        &["RUSTY_GRID_NO_PORTAL"],
+        worker_cfg.and_then(|w| w.no_portal),
+        false,
+    );
     config = config
         .with_blob_cache_bytes(blob_cache_mb.saturating_mul(MIB))
         .with_output_limit_bytes(output_limit_mb.saturating_mul(MIB))
@@ -622,22 +461,29 @@ pub(super) async fn run_worker(
     }
 
     let wire_codec = match resolve_wire_codec(
-        args.wire_codec,
-        worker_cfg.as_ref().and_then(|w| w.wire_codec.clone()),
+        args.wire_codec.clone(),
+        worker_cfg.and_then(|w| w.wire_codec.clone()),
     ) {
         Ok(codec) => codec,
         Err(e) => {
             eprintln!("{e}");
-            return ExitCode::FAILURE;
+            return Err(ExitCode::FAILURE);
         }
     };
-    config = config.with_wire_codec(wire_codec);
+    Ok(config.with_wire_codec(wire_codec))
+}
 
-    let config_write_path = resolve_config_write_path(config_file.as_ref());
+fn configure_worker_limits_and_control(
+    mut config: WorkerConfig,
+    args: &WorkerArgs,
+    worker_cfg: Option<&crate::config::WorkerFileConfig>,
+    config_file: Option<&ConfigFile>,
+) -> Result<(WorkerConfig, bool), ExitCode> {
+    let config_write_path = resolve_config_write_path(config_file);
     let loaded_file_limits = config_write_path
         .as_deref()
         .and_then(|p| load_worker_limits_from_toml(p).ok());
-    let fallback_file_cfg = worker_cfg.clone().or_else(|| {
+    let fallback_file_cfg = worker_cfg.cloned().or_else(|| {
         loaded_file_limits
             .as_ref()
             .map(|lim| crate::config::WorkerFileConfig {
@@ -676,7 +522,7 @@ pub(super) async fn run_worker(
         Ok(lim) => lim,
         Err(e) => {
             eprintln!("error: {e}");
-            return ExitCode::FAILURE;
+            return Err(ExitCode::FAILURE);
         }
     };
     let initial_limits = WorkerLimitsConfig {
@@ -691,7 +537,9 @@ pub(super) async fn run_worker(
     };
 
     let control_socket_override = resolve_opt_string(
-        args.control_socket.map(|p| p.display().to_string()),
+        args.control_socket
+            .as_ref()
+            .map(|p| p.display().to_string()),
         &["RUSTY_GRID_CONTROL_SOCKET", "OXIDESWARM_CONTROL_SOCKET"],
         None,
     )
@@ -701,7 +549,7 @@ pub(super) async fn run_worker(
     if let Some(ref endpoint) = control_endpoint {
         if let Err(e) = endpoint.validate() {
             eprintln!("error: {e}");
-            return ExitCode::FAILURE;
+            return Err(ExitCode::FAILURE);
         }
     }
     let persist_hook = config_write_path.clone().map(|path| {
@@ -722,12 +570,15 @@ pub(super) async fn run_worker(
         .with_control_config_path(config_write_path)
         .with_limit_persist_hook(persist_hook)
         .with_daily_budget_dir(budget_dir);
+    Ok((config, resolved_limits.no_tasks_on_battery))
+}
 
-    let mut client = WorkerClient::new(config);
-    if let Err(e) = client.validate_isolation_config() {
-        eprintln!("error: {e}");
-        return ExitCode::FAILURE;
-    }
+fn print_worker_startup_banner(
+    client: &WorkerClient,
+    no_battery: bool,
+    no_tasks_on_battery: bool,
+    peer_outcome: PeerSecretOutcome,
+) {
     println!(
         "RustyGrid Worker {} initializing [Name: {}, Cores: {}, RAM: {}MB, GPU: {}, Simulated: {}]",
         client.worker_id(),
@@ -748,7 +599,7 @@ pub(super) async fn run_worker(
         eprintln!(
             "Warning: host battery and thermal protection is disabled (RUSTY_GRID_NO_BATTERY); this worker will accept tasks regardless of battery level or thermal state"
         );
-        if resolved_limits.no_tasks_on_battery {
+        if no_tasks_on_battery {
             eprintln!(
                 "Warning: --no-tasks-on-battery is ignored while RUSTY_GRID_NO_BATTERY is enabled"
             );
@@ -763,6 +614,287 @@ pub(super) async fn run_worker(
             "Cluster authentication: OFF (--insecure; the master is not authenticated)"
         ),
     }
+}
+
+struct WorkerConnectionAuth {
+    rendezvous_url: Option<String>,
+    p2p_minimal: bool,
+    relay_url: Option<String>,
+    master_addr: String,
+    p2p_ticket: Option<String>,
+    v3_auth: Option<(
+        rusty_grid_core::noise_auth::NodeKeypair,
+        rusty_grid_core::noise_auth::PublicKey,
+    )>,
+    cluster_secret: Option<rusty_grid_core::cluster_auth::ClusterSecret>,
+    peer_outcome: PeerSecretOutcome,
+}
+
+fn resolve_worker_connection_and_auth(
+    args: &WorkerArgs,
+    config_file: Option<&ConfigFile>,
+    worker_cfg: Option<&crate::config::WorkerFileConfig>,
+    secret_opts: &SecretOpts,
+) -> Result<WorkerConnectionAuth, ExitCode> {
+    let rendezvous_url =
+        match crate::connect::resolve_and_validate_rendezvous_url(args.rendezvous.as_deref()) {
+            Ok(url) => url,
+            Err(e) => {
+                eprintln!("{e}");
+                return Err(ExitCode::FAILURE);
+            }
+        };
+
+    let p2p_minimal = resolve_p2p_minimal();
+    let relay_url = match resolve_relay_url(
+        args.relay_url.clone(),
+        config_file.and_then(|c| c.worker_relay_url()),
+        p2p_minimal,
+    ) {
+        Ok(url) => url,
+        Err(e) => {
+            eprintln!("{e}");
+            return Err(ExitCode::FAILURE);
+        }
+    };
+
+    let (master_addr, p2p_ticket) =
+        match resolve_worker_target(args.master.clone(), args.p2p_ticket.clone(), worker_cfg) {
+            Ok(resolved) => resolved,
+            Err(e) => {
+                eprintln!("{e}");
+                return Err(ExitCode::FAILURE);
+            }
+        };
+
+    let v3_auth = match secret_opts.resolve_v3_auth(config_file, SecretSection::Worker) {
+        Ok(v3) => v3,
+        Err(e) => {
+            eprintln!("{e}");
+            return Err(ExitCode::FAILURE);
+        }
+    };
+    let cluster_secret = match secret_opts.resolve(config_file, SecretSection::Worker) {
+        Ok(secret) => secret,
+        Err(e) => {
+            eprintln!("{e}");
+            return Err(ExitCode::FAILURE);
+        }
+    };
+
+    // Fail closed: a worker obeys whatever its master sends, so without a credential it may only
+    // follow a master on this machine. Remote, `auto`-discovered and P2P-ticket masters need a
+    // cluster credential (the cluster secret or a pinned v3 master key) unless --insecure is given.
+    let insecure = peer_insecure(args.insecure, worker_cfg.and_then(|w| w.insecure));
+    let peer_outcome = match crate::secret_cmd::decide_peer_credential(
+        cluster_secret.is_some() || v3_auth.is_some(),
+        &master_addr,
+        p2p_ticket.is_some(),
+        insecure,
+        PeerRole::Worker,
+    ) {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            eprintln!("{e}");
+            return Err(ExitCode::from(AUTH_EXIT_CODE));
+        }
+    };
+    let announce_target = peer_announce_target(&master_addr, p2p_ticket.as_deref());
+    announce_peer_secret(peer_outcome, PeerRole::Worker, &announce_target);
+
+    Ok(WorkerConnectionAuth {
+        rendezvous_url,
+        p2p_minimal,
+        relay_url,
+        master_addr,
+        p2p_ticket,
+        v3_auth,
+        cluster_secret,
+        peer_outcome,
+    })
+}
+
+pub(super) async fn run_worker(
+    args: WorkerArgs,
+    config_file: Option<ConfigFile>,
+    secret_opts: SecretOpts,
+) -> ExitCode {
+    rusty_grid_core::capabilities::suppress_windows_error_dialogs();
+    let worker_cfg = config_file.as_ref().and_then(|c| c.worker.clone());
+    if let Some(action) = args.action.clone() {
+        return run_worker_control_action(
+            action,
+            args.control_socket.as_deref(),
+            args.name.as_deref(),
+            worker_cfg.as_ref().and_then(|w| w.name.as_deref()),
+        )
+        .await;
+    }
+    let hw_cfg = worker_cfg.as_ref().and_then(|w| w.hardware.clone());
+    let WorkerConnectionAuth {
+        rendezvous_url,
+        p2p_minimal,
+        relay_url,
+        master_addr,
+        p2p_ticket,
+        v3_auth,
+        cluster_secret,
+        peer_outcome,
+    } = match resolve_worker_connection_and_auth(
+        &args,
+        config_file.as_ref(),
+        worker_cfg.as_ref(),
+        &secret_opts,
+    ) {
+        Ok(resolved) => resolved,
+        Err(code) => return code,
+    };
+
+    let name = resolve_opt_string(
+        args.name.clone(),
+        &["RUSTY_GRID_WORKER_NAME", "RUSTY_GRID_NAME"],
+        worker_cfg.as_ref().and_then(|w| w.name.clone()),
+    );
+    let tags = resolve_opt_field(
+        (!args.tags.is_empty()).then_some(args.tags.clone()),
+        &["RUSTY_GRID_WORKER_TAGS"],
+        worker_cfg.as_ref().and_then(|w| w.tags.clone()),
+        |list| {
+            let tags: Vec<String> = list
+                .split(',')
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_string)
+                .collect();
+            (!tags.is_empty()).then_some(tags)
+        },
+    )
+    .unwrap_or_default();
+    if let Some(e) = tags.iter().find_map(|t| validate_user_tag(t).err()) {
+        eprintln!("--tag: {e}");
+        return ExitCode::FAILURE;
+    }
+
+    let hw = resolve_worker_hardware_opts(&args, worker_cfg.as_ref(), hw_cfg.as_ref());
+    let no_battery = hw.no_battery;
+    let max_concurrency = resolve_opt_usize(
+        args.max_concurrency,
+        &[
+            "RUSTY_GRID_MAX_CONCURRENCY",
+            "RUSTY_GRID_MAX_CONCURRENT_TASKS",
+        ],
+        worker_cfg.as_ref().and_then(|w| w.max_concurrency),
+    );
+    let heartbeat_interval = resolve_u64(
+        args.heartbeat_interval_secs,
+        &["RUSTY_GRID_HEARTBEAT_INTERVAL_SECS"],
+        worker_cfg.as_ref().and_then(|w| w.heartbeat_interval_secs),
+        3,
+    );
+    let session_resume_grace_secs = resolve_opt_u64(
+        args.session_resume_grace_secs,
+        &["RUSTY_GRID_SESSION_RESUME_GRACE_SECS"],
+        worker_cfg
+            .as_ref()
+            .and_then(|w| w.session_resume_grace_secs),
+    );
+    let sandbox_base_dir = resolve_opt_string(
+        args.sandbox_base_dir
+            .as_ref()
+            .map(|p| p.display().to_string()),
+        &["RUSTY_GRID_SANDBOX_BASE_DIR"],
+        worker_cfg.as_ref().and_then(|w| w.sandbox_base_dir.clone()),
+    );
+
+    let (task_priority, isolation, isolation_read_dirs) =
+        match resolve_worker_isolation_and_secret_guard(&args, worker_cfg.as_ref(), &secret_opts) {
+            Ok(resolved) => resolved,
+            Err(code) => return code,
+        };
+    let keep_sandboxes = resolve_bool(
+        if args.keep_sandboxes {
+            Some(true)
+        } else {
+            None
+        },
+        &["RUSTY_GRID_KEEP_SANDBOXES"],
+        worker_cfg.as_ref().and_then(|w| w.keep_sandboxes),
+        false,
+    );
+
+    // Decided here, before `name` moves into the config: see `identity::persistence_wanted`.
+    let keep_worker_id = rusty_grid_worker::identity::persistence_wanted(
+        name.as_deref(),
+        std::env::var_os(rusty_grid_worker::identity::WORKER_ID_FILE_ENV).as_deref(),
+    );
+
+    let mut config = WorkerConfig::new(master_addr);
+    if let Some((node_key, master_pub)) = v3_auth {
+        config = config.with_v3_auth(node_key, master_pub);
+    }
+    if let Some(secret) = cluster_secret.as_ref() {
+        config = config.with_cluster_secret(secret.clone());
+    }
+    if let Some(ticket) = p2p_ticket {
+        config = config.with_p2p_ticket(ticket);
+    }
+    if p2p_minimal {
+        config = config.with_p2p_minimal_preset(true);
+    }
+    config = config
+        .with_relay_url(relay_url)
+        .with_rendezvous_url(rendezvous_url);
+    if let Some(n) = name {
+        config = config.with_name(n);
+    }
+    config = apply_worker_hardware_config(config.with_tags(tags), hw);
+    if let Some(mc) = max_concurrency {
+        config = config.with_max_concurrency(mc);
+    }
+    if let Some(sbd) = sandbox_base_dir {
+        config = config.with_sandbox_base_dir(PathBuf::from(sbd));
+    }
+    if let Some(priority) = task_priority {
+        config = config.with_process_priority(priority);
+    }
+    config = config
+        .with_isolation(isolation)
+        .with_isolation_read_dirs(isolation_read_dirs);
+    if isolation != IsolationLevel::Off {
+        config = config.with_protected_files(crate::secret_cmd::secret_files_to_protect(
+            &secret_opts,
+            config_file.as_ref(),
+            |name| std::env::var_os(name).map(|v| v.to_string_lossy().into_owned()),
+        ));
+    }
+    config = config.with_keep_sandboxes(keep_sandboxes);
+    config = match apply_worker_storage_and_workspace_config(
+        config,
+        &args,
+        worker_cfg.as_ref(),
+        keep_worker_id,
+        heartbeat_interval,
+        session_resume_grace_secs,
+    ) {
+        Ok(cfg) => cfg,
+        Err(code) => return code,
+    };
+    let (config, no_tasks_on_battery) = match configure_worker_limits_and_control(
+        config,
+        &args,
+        worker_cfg.as_ref(),
+        config_file.as_ref(),
+    ) {
+        Ok(resolved) => resolved,
+        Err(code) => return code,
+    };
+
+    let mut client = WorkerClient::new(config);
+    if let Err(e) = client.validate_isolation_config() {
+        eprintln!("error: {e}");
+        return ExitCode::FAILURE;
+    }
+    print_worker_startup_banner(&client, no_battery, no_tasks_on_battery, peer_outcome);
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     tokio::spawn(async move {
