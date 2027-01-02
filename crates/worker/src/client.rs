@@ -44,7 +44,9 @@ use rusty_grid_core::task::TaskId;
 use crate::backoff::{BackoffConfig, ExponentialBackoff};
 use crate::blob_cache::DEFAULT_BLOB_CACHE_MAX_BYTES;
 use crate::blob_client::BlobClient;
-use crate::gpu::{apply_gpu_policy_with_cuda, probe_real_gpu, GpuNotice, GpuRequest, NoticeLevel};
+use crate::gpu::{
+    apply_gpu_policy_with_cuda_detailed, probe_real_gpu, GpuNotice, GpuRequest, NoticeLevel,
+};
 use crate::heartbeat::{spawn_mobile_poller, HeartbeatTracker, MobileTelemetryHandle};
 use crate::identity::{default_worker_id_path, load_or_create_worker_id};
 use crate::isolation::IsolationLevel;
@@ -140,6 +142,33 @@ pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// this worker does not have). Retrying faster cannot succeed with the same secret and would only
 /// hammer the Master (which itself delays every failed authentication).
 pub const AUTH_FAILURE_MIN_BACKOFF: Duration = Duration::from_secs(30);
+
+/// Maximum pre-jitter pause before redialing while the worker is inside its session-resume window
+/// (`resume_deadline` set; `SCHED-6`, design 0126 D2; also used during master handover, design
+/// 0127). This applies to every worker in the resume window, with or without running tasks, so
+/// idle workers also reconnect promptly after a master restart or handover. With a 12 s
+/// closed-connection hold on the master, a 1 s cap ensures a worker cut off for 9 s redials by
+/// ~10.2 s while keeping the ordinary 10 s backoff cap once the resume window ends.
+pub const RESUME_DIAL_PAUSE_MAX: Duration = Duration::from_secs(1);
+
+/// Computes the reconnect dial delay for the next attempt, applying [`RESUME_DIAL_PAUSE_MAX`]
+/// while `resume_window_open` is true and preserving any `delay_hint` floor (such as
+/// [`AUTH_FAILURE_MIN_BACKOFF`]).
+pub(crate) fn reconnect_dial_delay(
+    backoff: &mut ExponentialBackoff,
+    resume_window_open: bool,
+    delay_hint: Option<Duration>,
+) -> Duration {
+    let mut delay = if resume_window_open {
+        backoff.next_delay_with_max(RESUME_DIAL_PAUSE_MAX)
+    } else {
+        backoff.next_delay()
+    };
+    if let Some(min_delay) = delay_hint {
+        delay = delay.max(min_delay);
+    }
+    delay
+}
 
 type EvacuationHook = Box<dyn Fn() -> Option<String> + Send + Sync>;
 
@@ -1011,6 +1040,8 @@ pub struct WorkerClient {
     capabilities: WorkerCapabilities,
     /// What start-up had to say about the GPU (see [`WorkerClient::gpu_notices`]).
     gpu_notices: Vec<GpuNotice>,
+    /// Live whole-card free-VRAM monitor for discrete NVIDIA GPUs (`FEAT-9b`, design 0129).
+    gpu_memory_monitor: Option<crate::gpu_memory::GpuMemoryMonitor>,
     active_tasks: Arc<AtomicUsize>,
     heartbeat_tracker: Arc<HeartbeatTracker>,
     backoff_config: BackoffConfig,
@@ -1298,40 +1329,8 @@ impl WorkerClient {
             &tool_tags,
             elevated_on_windows,
         ));
-        // A real GPU is advertised only if this binary can compute on one (see `gpu`).
-        let vram_explicitly_overridden = config.vram_mb.is_some()
-            || std::env::var("RUSTY_GRID_VRAM_MB")
-                .or_else(|_| std::env::var("OXIDE_SWARM_VRAM_MB"))
-                .ok()
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .is_some();
-        let cuda_override = rusty_grid_core::capabilities::explicit_cuda_override(
-            config.no_gpu,
-            config.no_cuda,
-            config.cuda,
-        );
-        let gpu_request = GpuRequest {
-            no_gpu: config.no_gpu,
-            simulate_gpu: config.simulate_gpu,
-            gpu: config.gpu,
-            auto_detect: config.auto_detect_gpu || physical_gpu_requested_by_env(),
-            gpu_name: config.gpu_name.clone(),
-            allow_probe_vram_override: !vram_explicitly_overridden,
-            cuda_override,
-        };
-        let gpu_notices =
-            apply_gpu_policy_with_cuda(&mut capabilities, &gpu_request, probe_real_gpu, |found| {
-                rusty_grid_core::capabilities::detect_cuda_support_for_adapter(
-                    true,
-                    Some(&found.device_name),
-                )
-            });
-        for notice in &gpu_notices {
-            match notice.level {
-                NoticeLevel::Info => info!("{}", notice.message),
-                NoticeLevel::Warn => warn!("{}", notice.message),
-            }
-        }
+        let (gpu_notices, gpu_memory_monitor) =
+            Self::configure_gpu_capabilities(&config, &mut capabilities);
 
         let (mobile, mobile_fed_externally) = match config.mobile_telemetry.clone() {
             Some(handle) => {
@@ -1528,6 +1527,7 @@ impl WorkerClient {
             worker_id,
             capabilities,
             gpu_notices,
+            gpu_memory_monitor,
             active_tasks,
             heartbeat_tracker,
             backoff_config: BackoffConfig::default(),
@@ -1724,6 +1724,135 @@ impl WorkerClient {
     pub fn with_capabilities(mut self, capabilities: WorkerCapabilities) -> Self {
         self.capabilities = capabilities;
         self
+    }
+
+    /// Injects a custom [`crate::gpu_memory::GpuMemoryMonitor`] for live GPU free-memory tests
+    /// (`FEAT-9b`, design 0129).
+    #[doc(hidden)]
+    pub fn with_gpu_memory_monitor(mut self, monitor: crate::gpu_memory::GpuMemoryMonitor) -> Self {
+        self.gpu_memory_monitor = Some(monitor);
+        self
+    }
+
+    fn configure_gpu_capabilities(
+        config: &WorkerConfig,
+        capabilities: &mut WorkerCapabilities,
+    ) -> (Vec<GpuNotice>, Option<crate::gpu_memory::GpuMemoryMonitor>) {
+        // A real GPU is advertised only if this binary can compute on one (see `gpu`).
+        let vram_explicitly_overridden = config.vram_mb.is_some()
+            || std::env::var("RUSTY_GRID_VRAM_MB")
+                .or_else(|_| std::env::var("OXIDE_SWARM_VRAM_MB"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .is_some();
+        let cuda_override = rusty_grid_core::capabilities::explicit_cuda_override(
+            config.no_gpu,
+            config.no_cuda,
+            config.cuda,
+        );
+        let gpu_request = GpuRequest {
+            no_gpu: config.no_gpu,
+            simulate_gpu: config.simulate_gpu,
+            gpu: config.gpu,
+            auto_detect: config.auto_detect_gpu || physical_gpu_requested_by_env(),
+            gpu_name: config.gpu_name.clone(),
+            allow_probe_vram_override: !vram_explicitly_overridden,
+            cuda_override,
+        };
+        let gpu_outcome = apply_gpu_policy_with_cuda_detailed(
+            capabilities,
+            &gpu_request,
+            probe_real_gpu,
+            |found| {
+                rusty_grid_core::capabilities::detect_cuda_support_for_adapter(
+                    true,
+                    Some(&found.device_name),
+                )
+            },
+        );
+        for notice in &gpu_outcome.notices {
+            match notice.level {
+                NoticeLevel::Info => info!("{}", notice.message),
+                NoticeLevel::Warn => warn!("{}", notice.message),
+            }
+        }
+        let monitor = if capabilities.has_gpu
+            && !capabilities.is_simulated_gpu
+            && !vram_explicitly_overridden
+            && !rusty_grid_core::placement::has_unified_vram_tag(&capabilities.tags)
+            && !gpu_outcome.initial_memory.is_some_and(|m| m.unified_memory)
+        {
+            gpu_outcome
+                .real_adapter_name
+                .filter(|name| rusty_grid_core::capabilities::is_nvidia_adapter_name(name))
+                .map(|adapter_name| {
+                    crate::gpu_memory::GpuMemoryMonitor::new_nvidia(
+                        adapter_name,
+                        capabilities.vram_mb,
+                    )
+                })
+        } else {
+            None
+        };
+        (gpu_outcome.notices, monitor)
+    }
+
+    async fn run_initial_gpu_memory_probe(&mut self, shutdown_rx: &mut watch::Receiver<bool>) {
+        let Some(probe) = self
+            .gpu_memory_monitor
+            .as_ref()
+            .filter(|m| !m.is_disabled())
+            .map(crate::gpu_memory::GpuMemoryMonitor::probe_arc)
+        else {
+            return;
+        };
+        let probe_fut = tokio::task::spawn_blocking(move || probe.probe_free_memory());
+        tokio::select! {
+            res = probe_fut => {
+                if let Ok(outcome) = res {
+                    if let Some(monitor) = self.gpu_memory_monitor.as_mut() {
+                        if let Some(effective_mb) = monitor.apply_initial_sample(outcome) {
+                            let prev = self.capabilities.vram_mb;
+                            self.capabilities.vram_mb = Some(effective_mb);
+                            if prev != Some(effective_mb) {
+                                info!(
+                                    worker_id = %self.worker_id,
+                                    budget_cap_mb = prev,
+                                    effective_vram_mb = effective_mb,
+                                    "Initial live GPU free-memory probe updated advertised VRAM"
+                                );
+                            }
+                        } else if monitor.take_ambiguous_warning_needed() {
+                            warn!(
+                                worker_id = %self.worker_id,
+                                "Multiple NVIDIA GPUs detected and adapter name did not uniquely match one; keeping initial VRAM figure"
+                            );
+                        }
+                    }
+                }
+            }
+            _ = shutdown_rx.changed() => {}
+        }
+    }
+
+    fn log_immediate_wake_reconnect(&self) {
+        if self
+            .pending_wake_jump
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+        {
+            info!(
+                worker_id = %self.worker_id,
+                "Worker detected system wake; reconnecting immediately without backoff"
+            );
+        } else {
+            info!(
+                worker_id = %self.worker_id,
+                vram_mb = self.capabilities.vram_mb,
+                "Worker re-registering immediately without backoff with updated capabilities"
+            );
+        }
     }
 
     /// Test hook scaling `BuiltinTest` sleep durations by `multiplier.max(1)` on this worker's
@@ -2193,6 +2322,7 @@ impl WorkerClient {
             }
         }
         self.sync_and_evaluate_limits(false).await;
+        self.run_initial_gpu_memory_probe(&mut shutdown_rx).await;
 
         let mut power_events_rx = self.power_events_rx.take();
         let mut power_monitor: Option<crate::power::SystemPowerMonitor> = None;
@@ -2329,10 +2459,7 @@ impl WorkerClient {
 
                     if self.wake_reconnect_pending.swap(false, Ordering::AcqRel) {
                         self.control.set_disconnected(None);
-                        info!(
-                            worker_id = %self.worker_id,
-                            "Worker detected system wake; reconnecting immediately without backoff"
-                        );
+                        self.log_immediate_wake_reconnect();
                         backoff.reset();
                         continue;
                     }
@@ -2381,10 +2508,7 @@ impl WorkerClient {
 
                     *self.master_beacon.write().await = None;
 
-                    let mut delay = backoff.next_delay();
-                    if let Some(min_delay) = delay_hint {
-                        delay = delay.max(min_delay);
-                    }
+                    let delay = self.next_reconnect_delay(&mut backoff, delay_hint);
                     let sleep_fut = tokio::time::sleep(delay);
                     tokio::pin!(sleep_fut);
                     let mut should_break = false;
@@ -2504,6 +2628,14 @@ impl WorkerClient {
             }
         }
         run_result
+    }
+
+    fn next_reconnect_delay(
+        &self,
+        backoff: &mut ExponentialBackoff,
+        delay_hint: Option<Duration>,
+    ) -> Duration {
+        reconnect_dial_delay(backoff, self.resume_deadline.is_some(), delay_hint)
     }
 }
 

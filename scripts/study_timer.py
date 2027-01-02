@@ -893,7 +893,7 @@ def _build_parser() -> argparse.ArgumentParser:
             choices=ALLOWED_INSTALL_METHODS,
             help="Whether participant starts from README release install or USB kit.",
         )
-        p.add_argument("--release", required=True, help="OxideSwarm release tested (e.g. 0.4.4).")
+        p.add_argument("--release", required=True, help="OxideSwarm release tested (e.g. 0.5.1).")
         p.add_argument(
             "--consent",
             action="store_true",

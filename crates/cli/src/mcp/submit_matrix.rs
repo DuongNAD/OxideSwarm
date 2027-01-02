@@ -1,11 +1,13 @@
 //! MCP `submit` `matrix` fan-out handler (design 0101, AX-1).
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
+use rusty_grid_core::capabilities::WorkerCapabilities;
 use rusty_grid_core::placement::Placement;
 use rusty_grid_core::protocol::{ClientMessage, ClientResponse};
 use rusty_grid_core::task::Task;
@@ -13,8 +15,9 @@ use rusty_grid_core::task::Task;
 use crate::blobs::{PreparedInputs, UploadReport};
 use crate::connect::{connect_master, save_output_artifacts};
 use crate::matrix::{
-    check_placeability, ensure_non_symlink_cell_dir, execute_matrix, expand_cells,
-    MatrixProgressEvent, MatrixReport, MatrixSpec, DEFAULT_MAX_MATRIX_CELLS, HARD_MAX_MATRIX_CELLS,
+    check_placeability, ensure_non_symlink_cell_dir, execute_matrix, expand_cells, CellExecution,
+    MatrixCell, MatrixProgressEvent, MatrixReport, MatrixSpec, DEFAULT_MAX_MATRIX_CELLS,
+    HARD_MAX_MATRIX_CELLS,
 };
 
 use super::submit::prepare_mcp_output_dir_in_dir;
@@ -63,6 +66,401 @@ where
     }
 }
 
+struct ParsedMatrixRequest {
+    cells: Vec<MatrixCell>,
+    base_out_dir: Option<PathBuf>,
+}
+
+fn parse_matrix_request(
+    args: &Value,
+    matrix_val: &Value,
+    base_placement: &Placement,
+    allow_env_axes: bool,
+) -> Result<ParsedMatrixRequest, ToolCallResult> {
+    let max_cells = match args.get("max_matrix_cells") {
+        None | Some(Value::Null) => DEFAULT_MAX_MATRIX_CELLS,
+        Some(v) => match v.as_u64().and_then(|n| usize::try_from(n).ok()) {
+            Some(n) if (1..=HARD_MAX_MATRIX_CELLS).contains(&n) => n,
+            _ => {
+                return Err(ToolCallResult::error(format!(
+                    "Property 'max_matrix_cells' must be an integer between 1 and {HARD_MAX_MATRIX_CELLS}"
+                )));
+            }
+        },
+    };
+
+    let spec = MatrixSpec::parse_mcp_value(matrix_val, max_cells).map_err(ToolCallResult::error)?;
+    let cells =
+        expand_cells(&spec, base_placement, allow_env_axes).map_err(ToolCallResult::error)?;
+
+    // Validate and prepare `output_dir` upfront before contacting the master or executing tasks.
+    let base_out_dir = match args.get("output_dir") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(out_dir_str)) => {
+            let cwd = std::env::current_dir().map_err(|e| {
+                ToolCallResult::error(format!(
+                    "Output directory error: cannot determine working directory: {e}"
+                ))
+            })?;
+            let dir = prepare_mcp_output_dir_in_dir(&cwd, out_dir_str)
+                .map_err(|e| ToolCallResult::error(format!("Output directory error: {e}")))?;
+            Some(dir)
+        }
+        Some(_) => {
+            return Err(ToolCallResult::error(
+                "Output directory error: property 'output_dir' must be a string",
+            ));
+        }
+    };
+
+    Ok(ParsedMatrixRequest {
+        cells,
+        base_out_dir,
+    })
+}
+
+async fn fetch_matrix_workers(
+    state: &McpState,
+    template: &Task,
+    explicit_wait_secs: Option<u64>,
+) -> Result<(String, Vec<WorkerCapabilities>, u64), ToolCallResult> {
+    let target_addr = state
+        .resolve_target_addr()
+        .await
+        .map_err(ToolCallResult::error)?;
+
+    let rpc_wait_secs = explicit_wait_secs.unwrap_or_else(|| {
+        template
+            .requirements
+            .timeout_secs
+            .saturating_add(crate::matrix::DEFAULT_WAIT_MARGIN_SECS)
+    });
+    let rpc_timeout =
+        Duration::from_secs(rpc_wait_secs.clamp(2, 10)).max(DEFAULT_MASTER_RPC_TIMEOUT);
+    let workers = match state
+        .request_with_timeout(&ClientMessage::ListWorkers, rpc_timeout)
+        .await
+    {
+        Ok(ClientResponse::WorkerList { workers }) => workers,
+        Ok(ClientResponse::Error { message }) => {
+            return Err(ToolCallResult::error(format!(
+                "Failed to list workers: {message}"
+            )));
+        }
+        Ok(other) => {
+            return Err(ToolCallResult::error(format!(
+                "Unexpected Master response to ListWorkers: {other:?}"
+            )));
+        }
+        Err(e) => {
+            return Err(ToolCallResult::error(format!(
+                "Failed to list workers: {e}"
+            )));
+        }
+    };
+
+    Ok((target_addr, workers, rpc_wait_secs))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upload_matrix_blobs(
+    state: &McpState,
+    ctx: &mut ToolCallContext,
+    io_cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+    target_addr: &str,
+    rpc_wait_secs: u64,
+    upload_deadline: tokio::time::Instant,
+    prepared_inputs: &PreparedInputs,
+    ws_uploads: Option<&PreparedInputs>,
+    ws_meta: &mut Option<WorkspaceSubmitMeta>,
+) -> Result<Option<UploadReport>, ToolCallResult> {
+    let mut input_upload: Option<UploadReport> = None;
+    let blob_connect_timeout =
+        Duration::from_secs(rpc_wait_secs.max(1)).min(DEFAULT_MASTER_RPC_TIMEOUT);
+    if !prepared_inputs.inputs.is_empty() {
+        let connect_deadline =
+            crate::matrix::safe_deadline(blob_connect_timeout).min(upload_deadline);
+        let conn = match run_cancellable_until(
+            connect_deadline,
+            io_cancel_rx,
+            crate::blobs::BlobConnection::connect(target_addr, state.secret.as_ref()),
+        )
+        .await
+        {
+            IoOutcome::Done(Ok(c)) => c,
+            IoOutcome::Done(Err(e)) => {
+                return Err(ToolCallResult::error(format!(
+                    "Failed to connect to Master for input blob upload: {e}"
+                )));
+            }
+            IoOutcome::TimedOut => {
+                return Err(ToolCallResult::error(format!(
+                    "Timed out connecting to Master at {target_addr} for input blob upload"
+                )));
+            }
+            IoOutcome::Cancelled => {
+                ctx.aborted_by_cancel = true;
+                return Err(ToolCallResult::error(
+                    "Matrix submission cancelled by client",
+                ));
+            }
+        };
+        let up_outcome = run_cancellable_until(
+            upload_deadline,
+            io_cancel_rx,
+            crate::blobs::upload_inputs(&conn, prepared_inputs),
+        )
+        .await;
+        conn.close().await;
+        match up_outcome {
+            IoOutcome::Done(Ok(stats)) => input_upload = Some(stats),
+            IoOutcome::Done(Err(e)) => {
+                return Err(ToolCallResult::error(format!(
+                    "Failed to upload input files: {e}"
+                )));
+            }
+            IoOutcome::TimedOut => {
+                return Err(ToolCallResult::error(format!(
+                    "Timed out uploading input files to Master at {target_addr}"
+                )));
+            }
+            IoOutcome::Cancelled => {
+                ctx.aborted_by_cancel = true;
+                return Err(ToolCallResult::error(
+                    "Matrix submission cancelled by client",
+                ));
+            }
+        }
+    }
+
+    if let Some(uploads) = ws_uploads {
+        let connect_deadline =
+            crate::matrix::safe_deadline(blob_connect_timeout).min(upload_deadline);
+        let conn = match run_cancellable_until(
+            connect_deadline,
+            io_cancel_rx,
+            crate::blobs::BlobConnection::connect(target_addr, state.secret.as_ref()),
+        )
+        .await
+        {
+            IoOutcome::Done(Ok(c)) => c,
+            IoOutcome::Done(Err(e)) => {
+                return Err(ToolCallResult::error(format!(
+                    "Failed to connect to Master for workspace blob upload: {e}"
+                )));
+            }
+            IoOutcome::TimedOut => {
+                return Err(ToolCallResult::error(format!(
+                    "Timed out connecting to Master at {target_addr} for workspace blob upload"
+                )));
+            }
+            IoOutcome::Cancelled => {
+                ctx.aborted_by_cancel = true;
+                return Err(ToolCallResult::error(
+                    "Matrix submission cancelled by client",
+                ));
+            }
+        };
+        let ws_up_outcome = run_cancellable_until(
+            upload_deadline,
+            io_cancel_rx,
+            crate::blobs::upload_inputs(&conn, uploads),
+        )
+        .await;
+        conn.close().await;
+        match ws_up_outcome {
+            IoOutcome::Done(Ok(stats)) => {
+                if let Some(ref mut meta) = ws_meta {
+                    meta.uploaded_bytes = stats.bytes;
+                }
+            }
+            IoOutcome::Done(Err(e)) => {
+                return Err(ToolCallResult::error(format!(
+                    "Failed to upload workspace files: {e}"
+                )));
+            }
+            IoOutcome::TimedOut => {
+                return Err(ToolCallResult::error(format!(
+                    "Timed out uploading workspace files to Master at {target_addr}"
+                )));
+            }
+            IoOutcome::Cancelled => {
+                ctx.aborted_by_cancel = true;
+                return Err(ToolCallResult::error(
+                    "Matrix submission cancelled by client",
+                ));
+            }
+        }
+    }
+
+    Ok(input_upload)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn collect_matrix_outputs(
+    state: &McpState,
+    ctx: &mut ToolCallContext,
+    io_cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+    target_addr: &str,
+    wait_secs: u64,
+    transfer_timeout: Duration,
+    base_out_dir: &Path,
+    executions: &mut [CellExecution],
+) -> Result<(), ToolCallResult> {
+    let any_outputs = executions
+        .iter()
+        .any(|e| e.result.as_ref().is_some_and(|r| !r.outputs.is_empty()));
+    if any_outputs {
+        let dl_timeout = Duration::from_secs(wait_secs.max(1)).min(DEFAULT_MASTER_RPC_TIMEOUT);
+        let dl_connect_deadline = crate::matrix::safe_deadline(dl_timeout);
+        let dl_io_deadline = crate::matrix::safe_deadline(transfer_timeout);
+        match run_cancellable_until(
+            dl_connect_deadline,
+            io_cancel_rx,
+            crate::blobs::BlobConnection::connect(target_addr, state.secret.as_ref()),
+        )
+        .await
+        {
+            IoOutcome::Done(Ok(conn)) => {
+                let mut cancelled_during_download = false;
+                for exec in executions.iter_mut() {
+                    let Some(ref result) = exec.result else {
+                        continue;
+                    };
+                    if result.outputs.is_empty() {
+                        continue;
+                    }
+                    let cell_dir = match ensure_non_symlink_cell_dir(base_out_dir, &exec.cell.slug)
+                    {
+                        Ok(dir) => dir,
+                        Err(e) => {
+                            exec.download_error = Some(e);
+                            continue;
+                        }
+                    };
+                    match run_cancellable_until(
+                        dl_io_deadline,
+                        io_cancel_rx,
+                        crate::blobs::download_outputs(&conn, &result.outputs, &cell_dir),
+                    )
+                    .await
+                    {
+                        IoOutcome::Done(Ok(paths)) => exec.saved_outputs = Some(paths),
+                        IoOutcome::Done(Err(e)) => {
+                            exec.download_error =
+                                Some(format!("Failed to download output files: {e}"));
+                        }
+                        IoOutcome::TimedOut => {
+                            // Go on: every later cell then reports its own error.
+                            exec.download_error =
+                                Some("Timed out downloading output files".to_string());
+                        }
+                        IoOutcome::Cancelled => {
+                            cancelled_during_download = true;
+                            break;
+                        }
+                    }
+                }
+                conn.close().await;
+                if cancelled_during_download {
+                    ctx.aborted_by_cancel = true;
+                    return Err(ToolCallResult::error(
+                        "Matrix submission cancelled by client",
+                    ));
+                }
+            }
+            IoOutcome::Done(Err(e)) => {
+                return Err(ToolCallResult::error(format!(
+                    "Failed to connect to Master for output download: {e}"
+                )));
+            }
+            IoOutcome::TimedOut => {
+                return Err(ToolCallResult::error(format!(
+                    "Timed out connecting to Master at {target_addr} for output download"
+                )));
+            }
+            IoOutcome::Cancelled => {
+                ctx.aborted_by_cancel = true;
+                return Err(ToolCallResult::error(
+                    "Matrix submission cancelled by client",
+                ));
+            }
+        }
+    }
+
+    for exec in executions.iter_mut() {
+        let Some(ref result) = exec.result else {
+            continue;
+        };
+        if !result.artifacts.is_empty() {
+            let cell_dir = match ensure_non_symlink_cell_dir(base_out_dir, &exec.cell.slug) {
+                Ok(dir) => dir,
+                Err(e) => {
+                    exec.download_error.get_or_insert(e);
+                    continue;
+                }
+            };
+            match save_output_artifacts(&result.artifacts, &cell_dir) {
+                Ok(paths) => exec.saved_artifacts = Some(paths),
+                Err(e) => {
+                    exec.download_error
+                        .get_or_insert_with(|| format!("Failed to save artifacts: {e}"));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn build_matrix_tool_result(
+    executions: Vec<CellExecution>,
+    ws_meta: Option<&WorkspaceSubmitMeta>,
+    input_upload: Option<UploadReport>,
+    max_output_bytes: usize,
+    submit_started: Instant,
+) -> ToolCallResult {
+    let workspace_summary = ws_meta.map(|meta| {
+        let mut ws = json!({
+            "name": meta.name,
+            "files": meta.files,
+            "uploaded_bytes": meta.uploaded_bytes,
+            "skipped": meta.skipped,
+        });
+        if !meta.skipped_entries.is_empty() {
+            ws["skipped_entries"] = json!(meta.skipped_entries);
+        }
+        ws
+    });
+
+    let executed_count = executions
+        .iter()
+        .filter(|e| e.result.is_some())
+        .count()
+        .max(1);
+    let per_cell_max_bytes = if max_output_bytes == 0 {
+        0
+    } else {
+        (max_output_bytes / executed_count)
+            .max(512)
+            .min(max_output_bytes)
+    };
+
+    let waited_ms = submit_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    let report = MatrixReport::from_executions(
+        executions,
+        waited_ms,
+        per_cell_max_bytes,
+        input_upload,
+        workspace_summary,
+    );
+
+    let is_error = report.any_failed();
+    let mut out = ToolCallResult::ok_json(&report.to_json());
+    out.is_error = is_error;
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_mcp_matrix(
     state: &McpState,
@@ -79,49 +477,12 @@ pub(super) async fn run_mcp_matrix(
     max_output_bytes: usize,
     submit_started: Instant,
 ) -> ToolCallResult {
-    let max_cells = match args.get("max_matrix_cells") {
-        None | Some(Value::Null) => DEFAULT_MAX_MATRIX_CELLS,
-        Some(v) => match v.as_u64().and_then(|n| usize::try_from(n).ok()) {
-            Some(n) if (1..=HARD_MAX_MATRIX_CELLS).contains(&n) => n,
-            _ => {
-                return ToolCallResult::error(format!(
-                    "Property 'max_matrix_cells' must be an integer between 1 and {HARD_MAX_MATRIX_CELLS}"
-                ));
-            }
-        },
-    };
-
-    let spec = match MatrixSpec::parse_mcp_value(matrix_val, max_cells) {
-        Ok(s) => s,
-        Err(e) => return ToolCallResult::error(e),
-    };
-    let cells = match expand_cells(&spec, base_placement, allow_env_axes) {
-        Ok(c) => c,
-        Err(e) => return ToolCallResult::error(e),
-    };
-
-    // Validate and prepare `output_dir` upfront before contacting the master or executing tasks.
-    let base_out_dir = match args.get("output_dir") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(out_dir_str)) => {
-            let cwd = match std::env::current_dir() {
-                Ok(dir) => dir,
-                Err(e) => {
-                    return ToolCallResult::error(format!(
-                        "Output directory error: cannot determine working directory: {e}"
-                    ))
-                }
-            };
-            match prepare_mcp_output_dir_in_dir(&cwd, out_dir_str) {
-                Ok(dir) => Some(dir),
-                Err(e) => return ToolCallResult::error(format!("Output directory error: {e}")),
-            }
-        }
-        Some(_) => {
-            return ToolCallResult::error(
-                "Output directory error: property 'output_dir' must be a string",
-            )
-        }
+    let ParsedMatrixRequest {
+        cells,
+        base_out_dir,
+    } = match parse_matrix_request(args, matrix_val, base_placement, allow_env_axes) {
+        Ok(parsed) => parsed,
+        Err(err) => return err,
     };
 
     if ctx.is_cancelled() {
@@ -129,34 +490,11 @@ pub(super) async fn run_mcp_matrix(
         return ToolCallResult::error("Matrix submission cancelled by client");
     }
 
-    let target_addr = match state.resolve_target_addr().await {
-        Ok(addr) => addr,
-        Err(e) => return ToolCallResult::error(e),
-    };
-
-    let rpc_wait_secs = explicit_wait_secs.unwrap_or_else(|| {
-        template
-            .requirements
-            .timeout_secs
-            .saturating_add(crate::matrix::DEFAULT_WAIT_MARGIN_SECS)
-    });
-    let rpc_timeout =
-        Duration::from_secs(rpc_wait_secs.clamp(2, 10)).max(DEFAULT_MASTER_RPC_TIMEOUT);
-    let workers = match state
-        .request_with_timeout(&ClientMessage::ListWorkers, rpc_timeout)
-        .await
-    {
-        Ok(ClientResponse::WorkerList { workers }) => workers,
-        Ok(ClientResponse::Error { message }) => {
-            return ToolCallResult::error(format!("Failed to list workers: {message}"))
-        }
-        Ok(other) => {
-            return ToolCallResult::error(format!(
-                "Unexpected Master response to ListWorkers: {other:?}"
-            ))
-        }
-        Err(e) => return ToolCallResult::error(format!("Failed to list workers: {e}")),
-    };
+    let (target_addr, workers, rpc_wait_secs) =
+        match fetch_matrix_workers(state, &template, explicit_wait_secs).await {
+            Ok(fetched) => fetched,
+            Err(err) => return err,
+        };
 
     let placeability =
         check_placeability(&cells, &workers, &template.requirements, ws_meta.is_some());
@@ -181,114 +519,26 @@ pub(super) async fn run_mcp_matrix(
     let upload_deadline =
         explicit_deadline.unwrap_or_else(|| crate::matrix::safe_deadline(transfer_timeout));
     let mut io_cancel_rx = ctx.cancel_rx.clone();
-    let mut input_upload: Option<UploadReport> = None;
-    if placeable_count > 0 {
-        let blob_connect_timeout =
-            Duration::from_secs(rpc_wait_secs.max(1)).min(DEFAULT_MASTER_RPC_TIMEOUT);
-        if !prepared_inputs.inputs.is_empty() {
-            let connect_deadline =
-                crate::matrix::safe_deadline(blob_connect_timeout).min(upload_deadline);
-            let conn = match run_cancellable_until(
-                connect_deadline,
-                &mut io_cancel_rx,
-                crate::blobs::BlobConnection::connect(&target_addr, state.secret.as_ref()),
-            )
-            .await
-            {
-                IoOutcome::Done(Ok(c)) => c,
-                IoOutcome::Done(Err(e)) => {
-                    return ToolCallResult::error(format!(
-                        "Failed to connect to Master for input blob upload: {e}"
-                    ))
-                }
-                IoOutcome::TimedOut => {
-                    return ToolCallResult::error(format!(
-                        "Timed out connecting to Master at {target_addr} for input blob upload"
-                    ))
-                }
-                IoOutcome::Cancelled => {
-                    ctx.aborted_by_cancel = true;
-                    return ToolCallResult::error("Matrix submission cancelled by client");
-                }
-            };
-            let up_outcome = run_cancellable_until(
-                upload_deadline,
-                &mut io_cancel_rx,
-                crate::blobs::upload_inputs(&conn, &prepared_inputs),
-            )
-            .await;
-            conn.close().await;
-            match up_outcome {
-                IoOutcome::Done(Ok(stats)) => input_upload = Some(stats),
-                IoOutcome::Done(Err(e)) => {
-                    return ToolCallResult::error(format!("Failed to upload input files: {e}"))
-                }
-                IoOutcome::TimedOut => {
-                    return ToolCallResult::error(format!(
-                        "Timed out uploading input files to Master at {target_addr}"
-                    ))
-                }
-                IoOutcome::Cancelled => {
-                    ctx.aborted_by_cancel = true;
-                    return ToolCallResult::error("Matrix submission cancelled by client");
-                }
-            }
+    let input_upload = if placeable_count > 0 {
+        match upload_matrix_blobs(
+            state,
+            ctx,
+            &mut io_cancel_rx,
+            &target_addr,
+            rpc_wait_secs,
+            upload_deadline,
+            &prepared_inputs,
+            ws_uploads.as_ref(),
+            &mut ws_meta,
+        )
+        .await
+        {
+            Ok(report) => report,
+            Err(err) => return err,
         }
-
-        if let Some(ref uploads) = ws_uploads {
-            let connect_deadline =
-                crate::matrix::safe_deadline(blob_connect_timeout).min(upload_deadline);
-            let conn = match run_cancellable_until(
-                connect_deadline,
-                &mut io_cancel_rx,
-                crate::blobs::BlobConnection::connect(&target_addr, state.secret.as_ref()),
-            )
-            .await
-            {
-                IoOutcome::Done(Ok(c)) => c,
-                IoOutcome::Done(Err(e)) => {
-                    return ToolCallResult::error(format!(
-                        "Failed to connect to Master for workspace blob upload: {e}"
-                    ))
-                }
-                IoOutcome::TimedOut => {
-                    return ToolCallResult::error(format!(
-                        "Timed out connecting to Master at {target_addr} for workspace blob upload"
-                    ))
-                }
-                IoOutcome::Cancelled => {
-                    ctx.aborted_by_cancel = true;
-                    return ToolCallResult::error("Matrix submission cancelled by client");
-                }
-            };
-            let ws_up_outcome = run_cancellable_until(
-                upload_deadline,
-                &mut io_cancel_rx,
-                crate::blobs::upload_inputs(&conn, uploads),
-            )
-            .await;
-            conn.close().await;
-            match ws_up_outcome {
-                IoOutcome::Done(Ok(stats)) => {
-                    if let Some(ref mut meta) = ws_meta {
-                        meta.uploaded_bytes = stats.bytes;
-                    }
-                }
-                IoOutcome::Done(Err(e)) => {
-                    return ToolCallResult::error(format!("Failed to upload workspace files: {e}"))
-                }
-                IoOutcome::TimedOut => {
-                    return ToolCallResult::error(format!(
-                        "Timed out uploading workspace files to Master at {target_addr}"
-                    ))
-                }
-                IoOutcome::Cancelled => {
-                    ctx.aborted_by_cancel = true;
-                    return ToolCallResult::error("Matrix submission cancelled by client");
-                }
-            }
-        }
-    }
+    } else {
+        None
+    };
 
     if ctx.is_cancelled() {
         ctx.aborted_by_cancel = true;
@@ -357,145 +607,29 @@ pub(super) async fn run_mcp_matrix(
     }
 
     if let Some(ref base_out_dir) = base_out_dir {
-        let any_outputs = executions
-            .iter()
-            .any(|e| e.result.as_ref().is_some_and(|r| !r.outputs.is_empty()));
-        if any_outputs {
-            let dl_timeout = Duration::from_secs(wait_secs.max(1)).min(DEFAULT_MASTER_RPC_TIMEOUT);
-            let dl_connect_deadline = crate::matrix::safe_deadline(dl_timeout);
-            let dl_io_deadline = crate::matrix::safe_deadline(transfer_timeout);
-            match run_cancellable_until(
-                dl_connect_deadline,
-                &mut io_cancel_rx,
-                crate::blobs::BlobConnection::connect(&target_addr, state.secret.as_ref()),
-            )
-            .await
-            {
-                IoOutcome::Done(Ok(conn)) => {
-                    let mut cancelled_during_download = false;
-                    for exec in &mut executions {
-                        let Some(ref result) = exec.result else {
-                            continue;
-                        };
-                        if result.outputs.is_empty() {
-                            continue;
-                        }
-                        let cell_dir =
-                            match ensure_non_symlink_cell_dir(base_out_dir, &exec.cell.slug) {
-                                Ok(dir) => dir,
-                                Err(e) => {
-                                    exec.download_error = Some(e);
-                                    continue;
-                                }
-                            };
-                        match run_cancellable_until(
-                            dl_io_deadline,
-                            &mut io_cancel_rx,
-                            crate::blobs::download_outputs(&conn, &result.outputs, &cell_dir),
-                        )
-                        .await
-                        {
-                            IoOutcome::Done(Ok(paths)) => exec.saved_outputs = Some(paths),
-                            IoOutcome::Done(Err(e)) => {
-                                exec.download_error =
-                                    Some(format!("Failed to download output files: {e}"));
-                            }
-                            IoOutcome::TimedOut => {
-                                // Go on: every later cell then reports its own error.
-                                exec.download_error =
-                                    Some("Timed out downloading output files".to_string());
-                            }
-                            IoOutcome::Cancelled => {
-                                cancelled_during_download = true;
-                                break;
-                            }
-                        }
-                    }
-                    conn.close().await;
-                    if cancelled_during_download {
-                        ctx.aborted_by_cancel = true;
-                        return ToolCallResult::error("Matrix submission cancelled by client");
-                    }
-                }
-                IoOutcome::Done(Err(e)) => {
-                    return ToolCallResult::error(format!(
-                        "Failed to connect to Master for output download: {e}"
-                    ))
-                }
-                IoOutcome::TimedOut => {
-                    return ToolCallResult::error(format!(
-                        "Timed out connecting to Master at {target_addr} for output download"
-                    ))
-                }
-                IoOutcome::Cancelled => {
-                    ctx.aborted_by_cancel = true;
-                    return ToolCallResult::error("Matrix submission cancelled by client");
-                }
-            }
-        }
-
-        for exec in &mut executions {
-            let Some(ref result) = exec.result else {
-                continue;
-            };
-            if !result.artifacts.is_empty() {
-                let cell_dir = match ensure_non_symlink_cell_dir(base_out_dir, &exec.cell.slug) {
-                    Ok(dir) => dir,
-                    Err(e) => {
-                        exec.download_error.get_or_insert(e);
-                        continue;
-                    }
-                };
-                match save_output_artifacts(&result.artifacts, &cell_dir) {
-                    Ok(paths) => exec.saved_artifacts = Some(paths),
-                    Err(e) => {
-                        exec.download_error
-                            .get_or_insert_with(|| format!("Failed to save artifacts: {e}"));
-                    }
-                }
-            }
+        if let Err(err) = collect_matrix_outputs(
+            state,
+            ctx,
+            &mut io_cancel_rx,
+            &target_addr,
+            wait_secs,
+            transfer_timeout,
+            base_out_dir,
+            &mut executions,
+        )
+        .await
+        {
+            return err;
         }
     }
 
-    let workspace_summary = ws_meta.as_ref().map(|meta| {
-        let mut ws = json!({
-            "name": meta.name,
-            "files": meta.files,
-            "uploaded_bytes": meta.uploaded_bytes,
-            "skipped": meta.skipped,
-        });
-        if !meta.skipped_entries.is_empty() {
-            ws["skipped_entries"] = json!(meta.skipped_entries);
-        }
-        ws
-    });
-
-    let executed_count = executions
-        .iter()
-        .filter(|e| e.result.is_some())
-        .count()
-        .max(1);
-    let per_cell_max_bytes = if max_output_bytes == 0 {
-        0
-    } else {
-        (max_output_bytes / executed_count)
-            .max(512)
-            .min(max_output_bytes)
-    };
-
-    let waited_ms = submit_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-    let report = MatrixReport::from_executions(
+    build_matrix_tool_result(
         executions,
-        waited_ms,
-        per_cell_max_bytes,
+        ws_meta.as_ref(),
         input_upload,
-        workspace_summary,
-    );
-
-    let is_error = report.any_failed();
-    let mut out = ToolCallResult::ok_json(&report.to_json());
-    out.is_error = is_error;
-    out
+        max_output_bytes,
+        submit_started,
+    )
 }
 
 #[cfg(all(test, unix))]

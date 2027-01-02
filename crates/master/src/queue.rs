@@ -198,6 +198,24 @@ impl PartialOrd for DelayedRetryKey {
 /// Default cap on infrastructure failovers (worker lost, reaped or superseded) per task.
 pub const DEFAULT_MAX_FAILOVERS: u32 = 10;
 
+/// Maximum session-resume hold when a TCP worker connection ended with an explicit peer close or
+/// reset (`SCHED-6`, design 0126 D1/D2).
+pub const CLOSED_CONNECTION_HOLD: Duration = Duration::from_secs(12);
+
+/// How the master learned that a worker session ended (`SCHED-6`, design 0126 D1).
+///
+/// Passed as a typed value from the transport/reaper layer — never inferred from reason strings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisconnectCause {
+    /// The peer closed or reset its single-stream TCP connection (`LaneKind::Unified` EOF or a
+    /// read error of kind `ConnectionReset`, `ConnectionAborted`, `BrokenPipe`, or
+    /// `UnexpectedEof`).
+    Closed,
+    /// Silence/heartbeat timeout, QUIC multiplexed lane loss, decryption/protocol error, write
+    /// error, master shutdown cleanup, or any other cause where the worker may still be running.
+    Silent,
+}
+
 /// Default cap on uncharged voluntary worker drains (`WorkerMessage::Disconnecting`) per task.
 pub const DEFAULT_MAX_EVACUATIONS: u32 = 10;
 

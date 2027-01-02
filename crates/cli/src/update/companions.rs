@@ -1,8 +1,10 @@
-//! The other programs of a release archive (`oxideswarm`, `rusty-grid`, `ox-mode`).
+//! The other programs of a release archive (`oxideswarm`, `rusty-grid`, `ox-mode`, and
+//! `oxideswarm-tray` on Windows/macOS).
 //!
-//! An install holds all three side by side, and a background service may run `rusty-grid`. An
-//! update therefore replaces the ones that stand beside the updated program too, each with its own
-//! `<exe>.previous`. It never adds a program that was not there.
+//! An install holds these binaries side by side, and a background service may run `rusty-grid` or
+//! a desktop session may run `oxideswarm-tray`. An update therefore replaces the ones that stand
+//! beside the updated program too, each with its own `<exe>.previous`. It never adds a program
+//! that was not there.
 
 use std::path::{Path, PathBuf};
 
@@ -10,7 +12,29 @@ use super::apply::{apply_binary_swap, previous_exe_path, rollback_binary_swap};
 use super::extract::{extract_verified_binary, smoke_check_binary};
 use super::UpdateError;
 
-const ARCHIVE_PROGRAMS: [&str; 3] = ["oxideswarm", "rusty-grid", "ox-mode"];
+const TRAY_PROGRAM: &str = "oxideswarm-tray";
+const ARCHIVE_PROGRAMS: [&str; 4] = ["oxideswarm", "rusty-grid", "ox-mode", TRAY_PROGRAM];
+
+fn is_tray_binary_name(name: &str) -> bool {
+    let stem = name
+        .strip_suffix(std::env::consts::EXE_SUFFIX)
+        .unwrap_or(name);
+    stem.eq_ignore_ascii_case(TRAY_PROGRAM)
+}
+
+fn format_swap_failure(name: &str, err: &UpdateError, rollback: bool) -> String {
+    if is_tray_binary_name(name) && matches!(err, UpdateError::General(_)) {
+        if rollback {
+            return format!(
+                "{name} (close the running tray app first, then run `oxideswarm update --rollback` again: {err})"
+            );
+        }
+        return format!(
+            "{name} (close the running tray app first, then run the installer again to replace it: {err})"
+        );
+    }
+    format!("{name} ({err})")
+}
 
 /// What happened to the programs beside the updated one.
 #[derive(Debug, Default)]
@@ -35,6 +59,20 @@ impl Companions {
         let mut out = String::new();
         if !self.replaced.is_empty() {
             out.push_str(&format!(" Also {verb}: {}.", names(&self.replaced)));
+            if self.replaced.iter().any(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(is_tray_binary_name)
+            }) {
+                let target_desc = if verb == "rolled back" {
+                    "restored"
+                } else {
+                    "updated"
+                };
+                out.push_str(&format!(
+                    " If the tray app is running, close it and start it again to use the {target_desc} binary."
+                ));
+            }
         }
         for line in &self.kept {
             out.push_str(&format!(" Not {verb}: {line}."));
@@ -95,17 +133,24 @@ pub(super) async fn replace(
         }
         // The main program is staged as `oxideswarm` in `extract_dir`, so each gets its own folder.
         let dir = extract_dir.join(format!("{name}.d"));
-        let result = async {
+        let staged = async {
             std::fs::create_dir(&dir)
                 .map_err(|e| UpdateError::General(format!("staging failed: {e}")))?;
             let staged = extract_verified_binary(archive_path, archive_name, &dir, &name)?;
             smoke_check_binary(&staged, version).await?;
-            apply_binary_swap(&path, &staged, true)
+            Ok::<PathBuf, UpdateError>(staged)
         }
         .await;
-        match result {
+        let staged = match staged {
+            Ok(staged) => staged,
+            Err(e) => {
+                done.kept.push(format!("{name} ({e})"));
+                continue;
+            }
+        };
+        match apply_binary_swap(&path, &staged, true) {
             Ok(_) => done.replaced.push(path),
-            Err(e) => done.kept.push(format!("{name} ({e})")),
+            Err(e) => done.kept.push(format_swap_failure(&name, &e, false)),
         }
     }
     done
@@ -134,7 +179,7 @@ pub(super) async fn restore(current_exe: &Path) -> Companions {
         }
         match rollback_binary_swap(&path, true) {
             Ok(_) => done.replaced.push(path),
-            Err(e) => done.kept.push(format!("{name} ({e})")),
+            Err(e) => done.kept.push(format_swap_failure(&name, &e, true)),
         }
     }
     done
@@ -157,4 +202,73 @@ pub(super) async fn stale_note(current_exe: &Path, version: &str) -> String {
         " Another version stands beside it: {}. Run the installer again to replace it.",
         stale.join(", ")
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_swap_failure_explains_closing_running_tray_first() {
+        let tray_name = format!("{TRAY_PROGRAM}{}", std::env::consts::EXE_SUFFIX);
+        let gen_err =
+            UpdateError::General("failed moving current binary: sharing violation".into());
+        let ver_err = UpdateError::Verify("refusing symlink".into());
+
+        let upd = format_swap_failure(&tray_name, &gen_err, false);
+        assert!(
+            upd.contains("close the running tray app first")
+                && upd.contains("run the installer again to replace it")
+                && !upd.contains("`oxideswarm update`"),
+            "{upd}"
+        );
+
+        let rb = format_swap_failure(&tray_name, &gen_err, true);
+        assert!(
+            rb.contains("close the running tray app first")
+                && rb.contains("`oxideswarm update --rollback`"),
+            "{rb}"
+        );
+
+        // Verification failures (symlinks, archive checks) must not blame a running tray.
+        let ver = format_swap_failure(&tray_name, &ver_err, false);
+        assert!(!ver.contains("close the running tray app first"), "{ver}");
+
+        // Non-tray companions keep the standard format.
+        let rg = format_swap_failure("rusty-grid", &gen_err, false);
+        assert!(!rg.contains("close the running tray app first"), "{rg}");
+    }
+
+    #[test]
+    fn summary_mentions_restarting_tray_only_when_tray_was_replaced() {
+        let tray_name = format!("{TRAY_PROGRAM}{}", std::env::consts::EXE_SUFFIX);
+        let without_tray = Companions {
+            replaced: vec![PathBuf::from("/tmp/rusty-grid")],
+            kept: Vec::new(),
+        };
+        assert_eq!(
+            without_tray.summary("updated"),
+            " Also updated: rusty-grid."
+        );
+
+        let with_tray = Companions {
+            replaced: vec![PathBuf::from("/tmp/rusty-grid"), PathBuf::from(&tray_name)],
+            kept: Vec::new(),
+        };
+        let upd_msg = with_tray.summary("updated");
+        assert!(
+            upd_msg.contains(&format!("Also updated: rusty-grid, {tray_name}.")),
+            "{upd_msg}"
+        );
+        assert!(
+            upd_msg.contains("close it and start it again to use the updated binary."),
+            "{upd_msg}"
+        );
+
+        let rb_msg = with_tray.summary("rolled back");
+        assert!(
+            rb_msg.contains("close it and start it again to use the restored binary."),
+            "{rb_msg}"
+        );
+    }
 }
