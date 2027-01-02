@@ -31,6 +31,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `oxideswarm join --confirm-on-stdin` on macOS and Linux no longer loses the confirmation line when the invite and the answer arrive in one write (`BUG-185`, also affected `0.5.1`).
 - Master handover persistence and step-5 firewall diagnostics (`BUG-184`): `oxideswarm handover take` and `give` now persist `[master].state_dir` and the concrete `[master].listen` address into `rusty-grid.toml` (`give` learns the running master's real bound address from `handover.settings.json` in `flag/env > live master > config > default` order, serves temporary moving/moved replies on it, and refuses foreign config `state_dir` before commit unless `--replace`), and step-5 reachability failures name the port and Windows Defender Firewall on both sides.
 - Master blob store output-pin eviction (`BUG-182`, [design 0006](docs/design/0006-content-addressed-data-plane.md)): capped finished-task output pins to at most half of `--blob-store-mb` (releasing the oldest pins early while keeping the newest task's outputs) so finished outputs cannot evict newly uploaded inputs or results.
 - Master action cache cap (`BUG-183`): clamped startup action-cache capacity to at most one quarter of `--blob-store-mb` with one warning line naming both flags (leaving the `4096`/`512 MiB` defaults unchanged) so cached results and finished outputs cannot starve new uploads on small stores.
