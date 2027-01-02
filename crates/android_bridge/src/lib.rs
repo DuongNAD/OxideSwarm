@@ -589,9 +589,9 @@ fn is_refusal_error(msg: &str) -> bool {
     trimmed.starts_with("Authentication failed:")
         || trimmed.starts_with("Authentication required:")
         || trimmed.starts_with("Worker registration rejected:")
-        || trimmed.starts_with("Incompatible protocol version ")
         || trimmed.starts_with("Registration rejected by master")
-        || trimmed.starts_with("Invalid P2P ticket")
+        || trimmed.contains("Incompatible protocol version ")
+        || trimmed.contains("Invalid P2P ticket")
         || trimmed.contains("member has been revoked")
         || trimmed.contains("does not have the worker role")
 }
@@ -2310,32 +2310,66 @@ mod tests {
 
     #[test]
     fn an2_d_is_refusal_error_matches_exact_refusals_not_handshake_drops() {
-        // Real master refusals -> REFUSED
+        use rusty_grid_core::error::GridError;
+        use rusty_grid_core::protocol::format_incompatible_version_error;
+
+        let incompat = format_incompatible_version_error("Master", 9);
+
+        // Real master/config refusals produced by GridError -> REFUSED
         assert!(is_refusal_error(
-            "Authentication failed: wrong cluster secret"
+            &GridError::AuthFailed("wrong cluster secret".into()).to_string()
         ));
         assert!(is_refusal_error(
-            "Authentication required: master requires a cluster secret"
+            &GridError::AuthRequired("master requires a cluster secret".into()).to_string()
         ));
         assert!(is_refusal_error(
-            "Worker registration rejected: member has been revoked"
+            &GridError::RegistrationRejected("member has been revoked".into()).to_string()
         ));
         assert!(is_refusal_error(
-            "Incompatible protocol version 9 from Master (supported: 12..=12)"
+            &GridError::IncompatibleVersion(incompat.clone()).to_string()
         ));
-        assert!(is_refusal_error("Invalid P2P ticket: missing node id"));
+        assert!(is_refusal_error(
+            &GridError::HandshakeFailed(incompat.clone()).to_string()
+        ));
+        assert!(is_refusal_error(
+            &GridError::HandshakeFailed(format!(
+                "Transport error awaiting RegisterAck: {incompat}"
+            ))
+            .to_string()
+        ));
+        assert!(is_refusal_error(
+            &GridError::Config("Invalid P2P ticket: missing node id".into()).to_string()
+        ));
 
         // Transient transport/handshake drops or master handover -> LOST (NOT REFUSED)
-        assert!(!is_refusal_error("Protocol framing error: unexpected EOF"));
         assert!(!is_refusal_error(
-            "Registration handshake failed: Connection closed unexpectedly"
+            &GridError::Framing("unexpected EOF".into()).to_string()
+        ));
+        assert!(!is_refusal_error(&GridError::ConnectionClosed.to_string()));
+        assert!(!is_refusal_error(
+            &GridError::HandshakeFailed("Connection closed unexpectedly".into()).to_string()
         ));
         assert!(!is_refusal_error(
-            "Worker registration rejected: The master is moving, trying again. [oxs-moving v1]"
+            &GridError::HandshakeFailed(
+                "Transport error awaiting RegisterAck: connection reset".into()
+            )
+            .to_string()
         ));
         assert!(!is_refusal_error(
-            "I/O error: Connection refused (os error 111)"
+            &GridError::RegistrationRejected(
+                "The master is moving, trying again. [oxs-moving v1]".into()
+            )
+            .to_string()
         ));
-        assert!(!is_refusal_error("Connection failed: handshake timed out"));
+        assert!(!is_refusal_error(
+            &GridError::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "connection refused",
+            ))
+            .to_string()
+        ));
+        assert!(!is_refusal_error(
+            &GridError::ConnectionFailed("handshake timed out".into()).to_string()
+        ));
     }
 }
