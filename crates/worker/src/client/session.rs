@@ -1554,10 +1554,6 @@ impl WorkerClient {
         ProtocolCapabilities::from_bits_truncate(self.negotiated_features.load(Ordering::Acquire))
     }
 
-    /// The event loop of one registered connection: reacts to the Master's frames, watches for a
-    /// silently dead peer, reports live mobile telemetry, and obeys the local shutdown signal.
-    /// Returns `Ok(())` only for the local shutdown; every other way out is an error the
-    /// supervisor answers by reconnecting.
     fn send_initial_mobile_telemetry(
         &self,
         worker_id: uuid::Uuid,
@@ -1762,6 +1758,13 @@ impl WorkerClient {
         dead_after: &mut Duration,
         session: &Session,
     ) -> Option<GridResult<()>> {
+        // Dead-peer watchdog + PWR-2 wake detector:
+        // 1) If wall-clock jumped more than 2x the effective heartbeat interval ahead of
+        //    `Instant`, the host resumed from sleep on a platform whose monotonic clock
+        //    pauses during suspend (macOS/Linux): drop the stale connection and reconnect
+        //    immediately instead of waiting for `dead_after`.
+        // 2) Otherwise, nothing received for `dead_after` (and no frame upload making
+        //    progress) means the Master is gone even though the socket still accepts writes.
         let effective_hb = self.current_keepalive_interval(heartbeat_interval);
         if let Some(jump) = wake_detector.observe(effective_hb) {
             let threshold = effective_hb.saturating_mul(WAKE_JUMP_HEARTBEAT_FACTOR);
@@ -2012,6 +2015,9 @@ impl WorkerClient {
         let farewell = close_state.farewell;
         let presleep_ack = close_state.presleep_ack;
         let presleep_hard_deadline = close_state.presleep_hard_deadline;
+        // Subtract any detected sleep duration (`PWR-2`) from the session-resume grace window so a
+        // worker waking after the Master already expired its hold window cancels stale runs cleanly
+        // before reconnecting instead of keeping them alive for a full fresh grace window.
         let grace = self
             .effective_resume_grace()
             .saturating_sub(detected_wake_jump.unwrap_or(Duration::ZERO));
@@ -2289,6 +2295,10 @@ impl WorkerClient {
         (control_rx, ctrl_state)
     }
 
+    /// The event loop of one registered connection: reacts to the Master's frames, watches for a
+    /// silently dead peer, reports live mobile telemetry, and obeys the local shutdown signal.
+    /// Returns `Ok(())` only for the local shutdown; every other way out is an error the
+    /// supervisor answers by reconnecting.
     pub(super) async fn run_session(
         &mut self,
         mut session: Session,
@@ -2330,6 +2340,7 @@ impl WorkerClient {
         // `Register` carries only `MobileCapabilities` (no `network_type`, `battery_temperature`,
         // or tiers), so send one `MobileTelemetry` right after `RegisterAck` when the Master
         // announced `mobile-telemetry` (unless a test configured `initial_telemetry_delay`).
+        // Only to a Master that said it can read the report (an older one would drop us for it).
         let report_telemetry = self.master_takes_mobile_telemetry.load(Ordering::Acquire);
         let mut last_reported = if report_telemetry {
             self.send_initial_mobile_telemetry(worker_id, &session)
@@ -2385,6 +2396,7 @@ impl WorkerClient {
                     self.handle_session_telemetry_tick(worker_id, &session, &mut last_reported);
                 }
 
+                // Local pause / resume control transitions (`design 0113` D2/D3).
                 ev = control_rx.recv() => {
                     if let Some(res) = self.handle_session_control_event(
                         worker_id,
