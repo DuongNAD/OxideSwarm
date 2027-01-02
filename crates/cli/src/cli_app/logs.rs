@@ -955,6 +955,7 @@ mod tests {
 
     #[tokio::test]
     async fn stream_task_output_live_handles_closed_ctrl_c_and_false_updates_without_livelock() {
+        let _env_guard = crate::test_env_lock::lock_read_async().await;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let task_id = TaskId(Uuid::new_v4());
@@ -1009,6 +1010,7 @@ mod tests {
 
     #[tokio::test]
     async fn stream_task_output_live_ignores_false_watch_send_without_dropping_in_flight_frame() {
+        let _env_guard = crate::test_env_lock::lock_read_async().await;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let task_id = TaskId(Uuid::new_v4());
@@ -1063,6 +1065,7 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_result_for_logs_fallback_exits_promptly_on_terminal_cancelled_status() {
+        let _env_guard = crate::test_env_lock::lock_read_async().await;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let task_id = TaskId(Uuid::new_v4());

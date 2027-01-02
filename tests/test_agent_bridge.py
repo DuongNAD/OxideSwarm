@@ -1203,6 +1203,34 @@ class Claims(CoordCase):
         self.assertEqual(self.out(self.claim("item", "--prefix", "BUG", "--title", "b")), "BUG-1")
         self.assertEqual(self.out(self.claim("item", "--prefix", "NEW", "--title", "n")), "NEW-1")
 
+    def test_bug179_claim_item_decodes_utf8_backlog_under_non_utf8_codepage(self):
+        # UTF-8 bytes for `Đ` (0xc4 0x90) and `—` (0xe2 0x80 0x94) include 0x90, which fails cp1252.
+        self.write_repo_file(
+            "docs/BACKLOG.md",
+            "## Phase 12\n\n| TEST-48 | a |\n| TEST-77 | Kiểm thử tiếng Việt (Đ) — BUG-179 |\n",
+        )
+        self.commit_all("utf8 backlog entry")
+        self.git("update-ref", "refs/remotes/origin/master", "HEAD")
+
+        # Also assert git_output explicitly specifies UTF-8 + replace so this check fails on UTF-8 locales too.
+        seen_kwargs = {}
+        real_check_output = subprocess.check_output
+
+        def spy_check_output(*args, **kwargs):
+            seen_kwargs.update(kwargs)
+            return real_check_output(*args, **kwargs)
+
+        with mock.patch.object(bridge_module.subprocess, "check_output", side_effect=spy_check_output):
+            out_text = bridge_module.git_output(self.repo, "show", "origin/master:docs/BACKLOG.md")
+        self.assertEqual(seen_kwargs.get("encoding"), "utf-8")
+        self.assertEqual(seen_kwargs.get("errors"), "replace")
+        self.assertIn("TEST-77", out_text)
+        self.assertIn("Đ", out_text)
+
+        env = dict(self.env, PYTHONUTF8="0")
+        res = self.claim("item", "--prefix", "TEST", "--title", "after utf8 backlog", env=env)
+        self.assertEqual((res.returncode, self.out(res)), (0, "TEST-78"), res.stderr)
+
     def test_a_claim_record_holds_project_metadata_only(self):
         self.claim("design", "--title", "A title", "--branch", "claude/x", "--pr", "#300")
         name = self.claim_files("design")[0]
