@@ -11,6 +11,7 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -22,7 +23,7 @@ use uuid::Uuid;
 use rusty_grid_core::cluster_auth::ClusterSecret;
 use rusty_grid_core::handover::{
     format_moved_refusal, format_moving_refusal, now_unix_secs, HandoverError, HandoverRole,
-    HandoverState,
+    HandoverSeenWorkers, HandoverState,
 };
 use rusty_grid_core::noise_auth::{master_noise_key_path, HandshakePurpose, NodeKeypair};
 use rusty_grid_core::protocol::{
@@ -34,11 +35,12 @@ use rusty_grid_core::{GridError, GridResult};
 
 use crate::server::{
     authenticate_and_read_first_message, drain_refusal_stream, remove_port_file, write_port_file,
-    AuthMode, MasterAuthContext, MemberStore, DEFAULT_MAX_CONNECTIONS,
+    AcceptBackoff, AuthMode, MasterAuthContext, MemberStore, DEFAULT_MAX_CONNECTIONS,
     DEFAULT_MAX_PENDING_HANDSHAKES,
 };
 
 const SIGNPOST_REPLY_TIMEOUT: Duration = Duration::from_secs(2);
+const SEEN_WORKERS_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Operating mode of a [`SignpostServer`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +65,7 @@ impl SignpostMode {
 #[derive(Debug, Clone)]
 pub struct SignpostConfig {
     pub bind_addr: SocketAddr,
+    pub state_dir: Option<PathBuf>,
     pub port_file: Option<PathBuf>,
     pub handshake_timeout_secs: u64,
     pub max_connections: usize,
@@ -80,6 +83,7 @@ impl SignpostConfig {
     pub fn new(bind_addr: SocketAddr, mode: SignpostMode) -> Self {
         Self {
             bind_addr,
+            state_dir: None,
             port_file: None,
             handshake_timeout_secs: 5,
             max_connections: DEFAULT_MAX_CONNECTIONS,
@@ -91,6 +95,11 @@ impl SignpostConfig {
             members: Arc::new(MemberStore::new()),
             mode,
         }
+    }
+
+    pub fn with_state_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.state_dir = Some(dir.into());
+        self
     }
 
     pub fn with_port_file(mut self, path: impl Into<PathBuf>) -> Self {
@@ -174,6 +183,7 @@ impl SignpostConfig {
                 moved_to: state.moved_to,
             },
         )
+        .with_state_dir(state_dir)
         .with_auth_mode(auth_mode)
         .with_members(members);
         if let Some(secret) = cluster_secret {
@@ -190,7 +200,7 @@ impl SignpostConfig {
 pub struct SignpostHandle {
     local_addr: SocketAddr,
     refusal_text: Arc<RwLock<String>>,
-    seen_workers: Arc<RwLock<BTreeMap<Uuid, u64>>>,
+    seen_workers: Arc<RwLock<HandoverSeenWorkers>>,
     shutdown_tx: watch::Sender<bool>,
     join_handle: Option<tokio::task::JoinHandle<()>>,
     port_file: Option<PathBuf>,
@@ -224,6 +234,7 @@ impl SignpostHandle {
         self.seen_workers
             .read()
             .unwrap_or_else(|e| e.into_inner())
+            .seen_workers
             .clone()
     }
 
@@ -304,8 +315,24 @@ impl SignpostServer {
             write_port_file(port_path, local_addr.port()).await?;
         }
 
+        let initial_seen = match config.state_dir.as_deref() {
+            Some(dir) => match HandoverSeenWorkers::load(dir) {
+                Ok(table) => table,
+                Err(e) => {
+                    warn!(
+                        state_dir = %dir.display(),
+                        error = %e,
+                        "Could not load existing handover_seen.json; starting with empty seen-workers table"
+                    );
+                    HandoverSeenWorkers::new()
+                }
+            },
+            None => HandoverSeenWorkers::new(),
+        };
+
         let refusal_text = Arc::new(RwLock::new(initial_text));
-        let seen_workers: Arc<RwLock<BTreeMap<Uuid, u64>>> = Arc::new(RwLock::new(BTreeMap::new()));
+        let seen_workers = Arc::new(RwLock::new(initial_seen));
+        let seen_dirty = Arc::new(AtomicBool::new(false));
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
         let conn_limit = Arc::new(Semaphore::new(config.max_connections.max(1)));
@@ -313,6 +340,7 @@ impl SignpostServer {
         let handshake_timeout = Duration::from_secs(config.handshake_timeout_secs.max(1));
         let wire_codec = config.wire_codec;
         let cluster_secret = config.cluster_secret.clone();
+        let persist_state_dir = config.state_dir.clone();
         config.members.set_auth_mode(config.auth_mode);
         let auth_ctx = MasterAuthContext {
             auth_mode: config.auth_mode,
@@ -337,7 +365,15 @@ impl SignpostServer {
 
         let loop_refusal = Arc::clone(&refusal_text);
         let loop_seen = Arc::clone(&seen_workers);
+        let loop_dirty = Arc::clone(&seen_dirty);
         let join_handle = tokio::spawn(async move {
+            let mut accept_backoff = AcceptBackoff::new();
+            let mut flush_tick = tokio::time::interval_at(
+                tokio::time::Instant::now() + SEEN_WORKERS_FLUSH_INTERVAL,
+                SEEN_WORKERS_FLUSH_INTERVAL,
+            );
+            flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
             loop {
                 tokio::select! {
                     biased;
@@ -346,11 +382,36 @@ impl SignpostServer {
                             break;
                         }
                     }
+                    _ = flush_tick.tick(), if persist_state_dir.is_some() => {
+                        flush_seen_workers_if_dirty(
+                            persist_state_dir.as_deref(),
+                            &loop_seen,
+                            &loop_dirty,
+                        )
+                        .await;
+                    }
                     accepted = listener.accept() => {
                         let (stream, peer_addr) = match accepted {
-                            Ok(pair) => pair,
+                            Ok(pair) => {
+                                accept_backoff.reset();
+                                pair
+                            }
                             Err(e) => {
-                                warn!(error = %e, "Signpost TCP accept error");
+                                let pause = accept_backoff.failure();
+                                warn!(
+                                    error = %e,
+                                    retry_in_ms = pause.as_millis() as u64,
+                                    "Signpost TCP accept error"
+                                );
+                                tokio::select! {
+                                    biased;
+                                    changed = shutdown_rx.changed() => {
+                                        if changed.is_err() || *shutdown_rx.borrow() {
+                                            break;
+                                        }
+                                    }
+                                    _ = tokio::time::sleep(pause) => {}
+                                }
                                 continue;
                             }
                         };
@@ -365,6 +426,7 @@ impl SignpostServer {
                         let _ = configure_tcp_stream(&stream);
                         let refusal = Arc::clone(&loop_refusal);
                         let seen = Arc::clone(&loop_seen);
+                        let dirty = Arc::clone(&loop_dirty);
                         let secret = cluster_secret.clone();
                         let ctx = auth_ctx.clone();
                         tokio::spawn(async move {
@@ -377,6 +439,7 @@ impl SignpostServer {
                                 handshake_timeout,
                                 refusal,
                                 seen,
+                                dirty,
                                 conn_permit,
                                 hs_permit,
                             )
@@ -385,6 +448,8 @@ impl SignpostServer {
                     }
                 }
             }
+            flush_seen_workers_if_dirty(persist_state_dir.as_deref(), &loop_seen, &loop_dirty)
+                .await;
             info!(addr = %local_addr, "Master handover signpost stopped");
         });
 
@@ -399,6 +464,44 @@ impl SignpostServer {
     }
 }
 
+async fn flush_seen_workers_if_dirty(
+    state_dir: Option<&Path>,
+    seen_workers: &Arc<RwLock<HandoverSeenWorkers>>,
+    seen_dirty: &Arc<AtomicBool>,
+) {
+    let Some(dir) = state_dir else {
+        return;
+    };
+    if !seen_dirty.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let snapshot = seen_workers
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let dir_owned = dir.to_path_buf();
+    let res = tokio::task::spawn_blocking(move || snapshot.save(&dir_owned)).await;
+    match res {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            warn!(
+                state_dir = %dir.display(),
+                error = %e,
+                "Failed to persist handover_seen.json"
+            );
+            seen_dirty.store(true, Ordering::Release);
+        }
+        Err(e) => {
+            warn!(
+                state_dir = %dir.display(),
+                error = %e,
+                "Background task persisting handover_seen.json panicked"
+            );
+            seen_dirty.store(true, Ordering::Release);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_signpost_connection(
     stream: tokio::net::TcpStream,
@@ -408,7 +511,8 @@ async fn handle_signpost_connection(
     auth_ctx: MasterAuthContext,
     handshake_timeout: Duration,
     refusal_text: Arc<RwLock<String>>,
-    seen_workers: Arc<RwLock<BTreeMap<Uuid, u64>>>,
+    seen_workers: Arc<RwLock<HandoverSeenWorkers>>,
+    seen_dirty: Arc<AtomicBool>,
     _conn_permit: OwnedSemaphorePermit,
     hs_permit: OwnedSemaphorePermit,
 ) {
@@ -435,6 +539,12 @@ async fn handle_signpost_connection(
     if detected_codec == WireCodec::Json {
         transport.set_outbound_codec(WireCodec::Json);
     }
+    let peer_version = transport
+        .last_peer_version()
+        .unwrap_or(PROTOCOL_VERSION_CURRENT);
+    if let Some(version) = transport.last_peer_version() {
+        transport.set_peer_version(version);
+    }
     let message = refusal_text
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -460,13 +570,14 @@ async fn handle_signpost_connection(
                 seen_workers
                     .write()
                     .unwrap_or_else(|e| e.into_inner())
-                    .insert(worker_id, now_unix_secs());
+                    .record(worker_id, now_unix_secs());
+                seen_dirty.store(true, Ordering::Release);
             }
             let reply = MasterMessage::RegisterAck {
                 accepted: false,
                 worker_id,
                 heartbeat_interval_secs: 0,
-                protocol_version: PROTOCOL_VERSION_CURRENT,
+                protocol_version: peer_version,
                 features: ProtocolCapabilities::empty(),
                 message: Some(message),
             };
@@ -681,5 +792,142 @@ mod tests {
             err_mv.to_string().contains("192.0.2.10:8088"),
             "err={err_mv}"
         );
+    }
+
+    #[tokio::test]
+    async fn signpost_persists_seen_workers_to_disk_and_reloads_on_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let secret = ClusterSecret::from_bytes(&[0x33; 32]).expect("secret");
+        let cfg = SignpostConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            SignpostMode::Moved {
+                epoch: 2,
+                moved_to: vec!["192.0.2.10:8088".into()],
+            },
+        )
+        .with_state_dir(dir.path())
+        .with_auth_mode(AuthMode::Secret)
+        .with_cluster_secret(secret.clone());
+        let handle = SignpostServer::spawn(cfg).await.expect("spawn signpost");
+        let addr = handle.local_addr();
+
+        let wid = Uuid::new_v4();
+        let stream = TcpStream::connect(addr).await.expect("connect");
+        let mut transport = MessageTransport::new(stream);
+        let key = client_handshake(&mut transport, &secret)
+            .await
+            .expect("v2 handshake");
+        transport.enable_encryption(&key, EndpointRole::Client);
+        transport
+            .send_msg(&WorkerMessage::Register {
+                worker_id: wid,
+                capabilities: WorkerCapabilities::new("w-persist", 2, 1024, false, false, None),
+                protocol_version: PROTOCOL_VERSION_CURRENT,
+                features: ProtocolCapabilities::all_supported(),
+            })
+            .await
+            .expect("send register");
+        let _: Option<MasterMessage> = transport.recv_msg().await.expect("recv ack");
+        assert!(handle.seen_workers().contains_key(&wid));
+
+        // Stopping flushes handover_seen.json atomically as a private file.
+        handle.stop().await;
+        let seen_path = dir
+            .path()
+            .join(rusty_grid_core::handover::HANDOVER_SEEN_FILE);
+        assert!(
+            seen_path.is_file(),
+            "handover_seen.json must be flushed on stop"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&seen_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let persisted = HandoverSeenWorkers::load(dir.path()).expect("load persisted");
+        assert!(persisted.seen_workers.contains_key(&wid));
+
+        // A restarted signpost reloads the persisted table.
+        let handle2 = SignpostServer::spawn(
+            SignpostConfig::new(
+                "127.0.0.1:0".parse().unwrap(),
+                SignpostMode::Moved {
+                    epoch: 2,
+                    moved_to: vec!["192.0.2.10:8088".into()],
+                },
+            )
+            .with_state_dir(dir.path())
+            .with_auth_mode(AuthMode::Secret)
+            .with_cluster_secret(secret),
+        )
+        .await
+        .expect("respawn signpost");
+        assert!(handle2.seen_workers().contains_key(&wid));
+        handle2.stop().await;
+    }
+
+    #[tokio::test]
+    async fn signpost_answers_v11_submit_and_status_clients_with_moved_sentence() {
+        use rusty_grid_core::protocol::PROTOCOL_VERSION_MIN_COMPATIBLE;
+        use rusty_grid_core::task::{Task, TaskRequirements, TaskSpec};
+
+        let secret = ClusterSecret::from_bytes(&[0x77; 32]).expect("secret");
+        let cfg = SignpostConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            SignpostMode::Moved {
+                epoch: 4,
+                moved_to: vec!["192.0.2.40:8088".into()],
+            },
+        )
+        .with_auth_mode(AuthMode::Secret)
+        .with_cluster_secret(secret.clone());
+        let handle = SignpostServer::spawn(cfg).await.expect("spawn signpost");
+        let addr = handle.local_addr();
+
+        // Simulate a 0.4.11 (v11) `status` client and `submit` client.
+        let client_msgs = [
+            ClientMessage::ClusterStatus,
+            ClientMessage::SubmitTask {
+                task: Task::new(
+                    TaskSpec::new_command("echo", vec!["hi".into()]),
+                    TaskRequirements::generic(1, 64),
+                ),
+                wait: false,
+            },
+        ];
+        for msg in client_msgs {
+            let stream = TcpStream::connect(addr).await.expect("connect v11");
+            let mut transport = MessageTransport::new(stream);
+            transport.set_peer_version(PROTOCOL_VERSION_MIN_COMPATIBLE);
+            let key = client_handshake(&mut transport, &secret)
+                .await
+                .expect("v2 handshake");
+            transport.enable_encryption(&key, EndpointRole::Client);
+            transport.send_msg(&msg).await.expect("send v11 client msg");
+            let resp: ClientResponse = transport
+                .recv_msg()
+                .await
+                .expect("v11 client must decode moved sentence cleanly without version error")
+                .expect("some response");
+            match resp {
+                ClientResponse::Error { message } => {
+                    assert!(
+                        message.contains("This master moved to 192.0.2.40:8088."),
+                        "expected moved sentence, got: {message}"
+                    );
+                    assert_eq!(
+                        parse_handover_notice(&message),
+                        Some(HandoverNotice::Moved(MovedNotice {
+                            epoch: 4,
+                            to: vec!["192.0.2.40:8088".into()],
+                        }))
+                    );
+                }
+                other => panic!("expected ClientResponse::Error, got {other:?}"),
+            }
+        }
+
+        handle.stop().await;
     }
 }

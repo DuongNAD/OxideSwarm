@@ -18,6 +18,67 @@ use rusty_grid_core::handover::{
 
 const MOVE_RATE_WINDOW: Duration = Duration::from_secs(60);
 
+/// Maximum total time a worker keeps running tasks alive across repeated authenticated
+/// `[oxs-moving v1]` answers from a handover signpost (design 0127 D6).
+pub(super) const HANDOVER_MOVING_MAX_RESUME_HOLD: Duration = Duration::from_secs(5 * 60);
+
+/// Tracks the worker's session-resume grace window across disconnects and renews it on
+/// authenticated `[oxs-moving v1]` replies up to `started_at + 5 min` (design 0127 D6).
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct ResumeWindowState {
+    deadline: Option<tokio::time::Instant>,
+    started_at: Option<tokio::time::Instant>,
+    duration: Duration,
+}
+
+impl ResumeWindowState {
+    pub(super) fn start(&mut self, now: tokio::time::Instant, duration: Duration) {
+        if duration.is_zero() {
+            self.clear();
+            return;
+        }
+        self.started_at = Some(now);
+        self.duration = duration;
+        self.deadline = Some(now + duration);
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.deadline = None;
+        self.started_at = None;
+        self.duration = Duration::ZERO;
+    }
+
+    pub(super) fn deadline(&self) -> Option<tokio::time::Instant> {
+        self.deadline
+    }
+
+    pub(super) fn is_active(&self, now: tokio::time::Instant) -> bool {
+        self.deadline.is_some_and(|d| now < d)
+    }
+
+    pub(super) fn is_expired(&self, now: tokio::time::Instant) -> bool {
+        self.deadline.is_some_and(|d| now >= d)
+    }
+
+    /// Renews the active resume deadline to `min(now + window, started_at + 5 min)` when an
+    /// authenticated signpost answers `[oxs-moving v1]` (design 0127 D6).
+    pub(super) fn renew_on_moving(&mut self, now: tokio::time::Instant) -> bool {
+        let (Some(started_at), Some(current)) = (self.started_at, self.deadline) else {
+            return false;
+        };
+        if now >= current || self.duration.is_zero() {
+            return false;
+        }
+        let ceiling = started_at + HANDOVER_MOVING_MAX_RESUME_HOLD;
+        let renewed = (now + self.duration).min(ceiling);
+        if renewed > current {
+            self.deadline = Some(renewed);
+            return true;
+        }
+        false
+    }
+}
+
 /// Event reported once after a worker follows a master handover and completes its first accepted
 /// registration on the new master (design 0127 D6; also consumed by Android AN2 / design 0128).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -383,5 +444,33 @@ mod tests {
             HandoverAction::NotHandover
         );
         assert_eq!(st2.current_master_addr(), "192.0.2.1:8088");
+    }
+
+    #[test]
+    fn moving_renews_resume_window_up_to_five_minute_cap() {
+        let mut win = ResumeWindowState::default();
+        let t0 = tokio::time::Instant::now();
+        win.start(t0, Duration::from_secs(30));
+        assert_eq!(win.deadline(), Some(t0 + Duration::from_secs(30)));
+
+        // At t0 + 20s an authenticated Moving answer extends deadline to t0 + 50s.
+        assert!(win.renew_on_moving(t0 + Duration::from_secs(20)));
+        assert_eq!(win.deadline(), Some(t0 + Duration::from_secs(50)));
+
+        // Repeated Moving answers keep extending past the initial 30s window,
+        // but never beyond started_at + 5 minutes (300s).
+        let mut t = t0 + Duration::from_secs(40);
+        while t < t0 + Duration::from_secs(300) {
+            win.renew_on_moving(t);
+            t += Duration::from_secs(20);
+        }
+        assert_eq!(
+            win.deadline(),
+            Some(t0 + HANDOVER_MOVING_MAX_RESUME_HOLD),
+            "renewal must stop at started_at + 5 minutes"
+        );
+        // Further Moving at t0 + 295s cannot push past the 5-minute cap.
+        assert!(!win.renew_on_moving(t0 + Duration::from_secs(295)));
+        assert_eq!(win.deadline(), Some(t0 + HANDOVER_MOVING_MAX_RESUME_HOLD));
     }
 }

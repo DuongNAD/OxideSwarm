@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
 use rusty_grid_core::cluster_auth::ClusterSecret;
-use rusty_grid_core::handover::{HandoverRole, HandoverState, MAX_MOVES_PER_MINUTE};
+use rusty_grid_core::handover::{
+    ensure_blocking_snapshot_header, HandoverRole, HandoverState, MAX_MOVES_PER_MINUTE,
+};
 use rusty_grid_core::noise_auth::PublicKey;
 use rusty_grid_master::server::{AuthMode, ServerConfig};
 use rusty_grid_master::{SignpostConfig, SignpostServer};
@@ -263,17 +265,27 @@ pub fn determine_client_master_source(
 /// Builds the worker handover callback for `oxideswarm worker` (design 0127 D6).
 pub fn worker_handover_callback(source: MasterAddrSource) -> MasterHandoverCallback {
     MasterHandoverCallback(Arc::new(move |ev: &MasterHandoverEvent| {
-        persist_or_announce_moved_master(&source, &ev.new_master_addr, ev.epoch);
+        persist_or_announce_moved_master(
+            &source,
+            &ev.old_master_addr,
+            &ev.new_master_addr,
+            ev.epoch,
+        );
     }))
 }
 
-/// Updates `[worker]`, `[submit]`, and `[status]` in the config file when `source` is
-/// [`MasterAddrSource::ConfigFile`], or prints a single actionable line when the address came
-/// from a CLI flag or environment variable (design 0127 D6).
-pub fn persist_or_announce_moved_master(source: &MasterAddrSource, new_addr: &str, epoch: u64) {
+/// Updates `[worker]`, `[submit]`, and `[status]` entries matching `old_addr` in the config file
+/// when `source` is [`MasterAddrSource::ConfigFile`], or prints a single actionable line when the
+/// address came from a CLI flag or environment variable (design 0127 D6).
+pub fn persist_or_announce_moved_master(
+    source: &MasterAddrSource,
+    old_addr: &str,
+    new_addr: &str,
+    epoch: u64,
+) {
     match source {
         MasterAddrSource::ConfigFile { path } => {
-            match update_config_file_master_addr(path, new_addr) {
+            match update_config_file_master_addr(path, old_addr, new_addr) {
                 Ok(true) => {
                     eprintln!(
                         "Master moved to {new_addr} (epoch {epoch}); updated {}",
@@ -285,7 +297,7 @@ pub fn persist_or_announce_moved_master(source: &MasterAddrSource, new_addr: &st
                         master = %new_addr,
                         epoch,
                         path = %path.display(),
-                        "Config file already points to moved master"
+                        "Config file already points to moved master (or had no matching section)"
                     );
                 }
                 Err(e) => {
@@ -321,56 +333,56 @@ pub fn persist_or_announce_moved_master(source: &MasterAddrSource, new_addr: &st
     }
 }
 
-/// Updates `[worker].master`, `[submit].master`, and `[status].master` in `path` via
-/// [`crate::join::plan_target_with_master_key`] while preserving any existing `[worker].p2p_ticket`
-/// and `master_key` (design 0127 D1 & D6).
+/// Re-reads `path` and updates ONLY `[worker].master`, `[submit].master`, and `[status].master`
+/// entries whose normalized address equals `old_addr`, replacing them with `new_addr` while never
+/// touching `master_key`, `p2p_ticket`, or sections belonging to other clusters (design 0127 D6).
 ///
-/// Returns `Ok(true)` if the file was updated, `Ok(false)` if it already pointed to `new_addr`.
+/// Returns `Ok(true)` if the file was updated, `Ok(false)` if no matching entry needed a change.
 pub fn update_config_file_master_addr(
     path: &Path,
+    old_addr: &str,
     new_addr: &str,
 ) -> rusty_grid_core::GridResult<bool> {
-    let existing = crate::join::read_config_for_plan(path)?;
-    let (existing_ticket, existing_master_key) = existing
-        .as_deref()
-        .map(extract_existing_ticket_and_master_key)
-        .unwrap_or((None, None));
-    let plan = crate::join::plan_target_with_master_key(
-        existing.as_deref(),
-        Some(new_addr),
-        existing_ticket.as_deref(),
-        existing_master_key.as_deref(),
-        path,
-    )?;
-    if plan.changes.is_empty() {
+    let old_norm = normalize_master_addr(old_addr);
+    let new_norm = normalize_master_addr(new_addr);
+    if old_norm == new_norm {
         return Ok(false);
     }
-    let _ = crate::join::apply_plan(path, existing.as_deref(), &plan)?;
-    Ok(true)
-}
-
-fn extract_existing_ticket_and_master_key(text: &str) -> (Option<String>, Option<String>) {
-    let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else {
-        return (None, None);
+    let Some(existing) = crate::join::read_config_for_plan(path)? else {
+        return Ok(false);
     };
-    let ticket = doc
-        .get("worker")
-        .and_then(|v| v.as_table())
-        .and_then(|t| t.get("p2p_ticket"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let master_key = ["worker", "submit", "status"].into_iter().find_map(|sec| {
-        doc.get(sec)
-            .and_then(|v| v.as_table())
-            .and_then(|t| t.get("master_key"))
+    let mut doc = existing.parse::<toml_edit::DocumentMut>().map_err(|e| {
+        rusty_grid_core::GridError::Config(format!(
+            "cannot parse config file '{}': {e}",
+            path.display()
+        ))
+    })?;
+    let mut changes = Vec::new();
+    for section in ["worker", "submit", "status"] {
+        let Some(table) = doc.get_mut(section).and_then(|v| v.as_table_mut()) else {
+            continue;
+        };
+        let matches_old = table
+            .get("master")
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string)
-    });
-    (ticket, master_key)
+            .is_some_and(|current| normalize_master_addr(current) == old_norm);
+        if matches_old {
+            table["master"] = toml_edit::value(new_addr);
+            changes.push(format!("[{section}].master"));
+        }
+    }
+    if changes.is_empty() {
+        return Ok(false);
+    }
+    let plan = crate::join::ConfigPlan {
+        text: doc.to_string(),
+        changes,
+        conflicts: Vec::new(),
+    };
+    let _ = crate::join::apply_plan(path, Some(&existing), &plan)?;
+    Ok(true)
 }
 
 /// Checks `<state_dir>/handover.json` before `oxideswarm master` opens `TaskStore` or starts
@@ -408,6 +420,25 @@ pub(crate) async fn maybe_run_master_handover_guard(
             Some(ExitCode::FAILURE)
         }
         HandoverRole::Moved => {
+            // D5 crash-recovery window between commit steps (2) and (3): if the process crashed
+            // after writing `handover.json = moved` and before writing the `0xFFFF_FFFF` blocking
+            // header into `snapshot.bin`, finish writing and syncing the blocking header now.
+            match ensure_blocking_snapshot_header(dir, state.epoch) {
+                Ok(true) => {
+                    info!(
+                        state_dir = %dir.display(),
+                        epoch = state.epoch,
+                        "Completed D5 handover recovery: wrote blocking 0xFFFF_FFFF header into snapshot.bin"
+                    );
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    eprintln!(
+                        "Refusing to start handover signpost: could not write blocking snapshot.bin header: {e}"
+                    );
+                    return Some(ExitCode::FAILURE);
+                }
+            }
             let mut signpost_cfg = match SignpostConfig::from_moved_state_dir(
                 server_config.bind_addr,
                 dir,
@@ -451,38 +482,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn update_config_file_preserves_p2p_ticket_and_master_key() {
+    fn update_config_file_preserves_p2p_ticket_master_key_and_other_clusters() {
         let dir = tempfile::tempdir().expect("tempdir");
         let cfg_path = dir.path().join("oxideswarm.toml");
-        let mk = "aa".repeat(32);
+        let mk_a = "aa".repeat(32);
+        let mk_b = "bb".repeat(32);
+        // Cluster A in [worker] (bare host -> normalized to :8088) and [status];
+        // Cluster B in [submit] with its own master address and master_key.
         let initial = format!(
-            "[worker]\nmaster = \"192.0.2.1:8088\"\np2p_ticket = \"node1keepme\"\nmaster_key = \"{mk}\"\n\n\
-             [submit]\nmaster = \"192.0.2.1:8088\"\nmaster_key = \"{mk}\"\n\n\
-             [status]\nmaster = \"192.0.2.1:8088\"\nmaster_key = \"{mk}\"\n"
+            "[worker]\nmaster = \"192.0.2.1\"\np2p_ticket = \"node1keepme\"\nmaster_key = \"{mk_a}\"\n\n\
+             [submit]\nmaster = \"198.51.100.9:8088\"\nmaster_key = \"{mk_b}\"\n\n\
+             [status]\nmaster = \"192.0.2.1:8088\"\nmaster_key = \"{mk_a}\"\n"
         );
         std::fs::write(&cfg_path, initial).expect("write initial");
 
         let changed =
-            update_config_file_master_addr(&cfg_path, "192.0.2.10:8088").expect("update config");
+            update_config_file_master_addr(&cfg_path, "192.0.2.1:8088", "192.0.2.10:8088")
+                .expect("update config");
         assert!(changed);
 
         let updated = std::fs::read_to_string(&cfg_path).expect("read updated");
-        assert!(
-            updated.contains("master = \"192.0.2.10:8088\""),
-            "{updated}"
-        );
-        assert!(!updated.contains("192.0.2.1:8088"), "{updated}");
-        assert!(
-            updated.contains("p2p_ticket = \"node1keepme\""),
-            "p2p_ticket must stay intact after move: {updated}"
-        );
-        assert!(
-            updated.contains(&format!("master_key = \"{mk}\"")),
-            "master_key must stay intact after move: {updated}"
-        );
+        let doc = updated
+            .parse::<toml_edit::DocumentMut>()
+            .expect("valid toml");
+        assert_eq!(doc["worker"]["master"].as_str(), Some("192.0.2.10:8088"));
+        assert_eq!(doc["worker"]["p2p_ticket"].as_str(), Some("node1keepme"));
+        assert_eq!(doc["worker"]["master_key"].as_str(), Some(mk_a.as_str()));
+        assert_eq!(doc["status"]["master"].as_str(), Some("192.0.2.10:8088"));
+        assert_eq!(doc["status"]["master_key"].as_str(), Some(mk_a.as_str()));
+        // Cluster B's [submit] entry and master_key must be completely untouched.
+        assert_eq!(doc["submit"]["master"].as_str(), Some("198.51.100.9:8088"));
+        assert_eq!(doc["submit"]["master_key"].as_str(), Some(mk_b.as_str()));
 
         // Idempotent second call makes no further change.
-        assert!(!update_config_file_master_addr(&cfg_path, "192.0.2.10:8088").expect("idempotent"));
+        assert!(
+            !update_config_file_master_addr(&cfg_path, "192.0.2.1:8088", "192.0.2.10:8088")
+                .expect("idempotent")
+        );
     }
 
     #[test]

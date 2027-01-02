@@ -1086,8 +1086,9 @@ pub struct WorkerClient {
     last_heartbeat_interval_ms: AtomicU64,
     /// True while disconnected within an active session-resume grace window.
     resume_window_active: Arc<AtomicBool>,
-    /// Deadline after which kept-alive tasks and buffered outbox entries are cancelled/cleared.
-    resume_deadline: Option<tokio::time::Instant>,
+    /// Deadline and origin of the active session-resume grace window (renewed on authenticated
+    /// `[oxs-moving v1]` answers up to 5 minutes from disconnect, design 0127 D6).
+    resume_window: handover::ResumeWindowState,
     /// Outbox for checkpoints and completed task results produced while disconnected within the
     /// session-resume grace window.
     pending_resume_outbox: Arc<std::sync::Mutex<tasks::PendingResumeOutbox>>,
@@ -1576,7 +1577,7 @@ impl WorkerClient {
             last_negotiated_hold_secs: AtomicU64::new(0),
             last_heartbeat_interval_ms: AtomicU64::new(0),
             resume_window_active: Arc::new(AtomicBool::new(false)),
-            resume_deadline: None,
+            resume_window: handover::ResumeWindowState::default(),
             pending_resume_outbox: Arc::new(std::sync::Mutex::new(
                 tasks::PendingResumeOutbox::with_capacity(2 * concurrency_permits.max(1)),
             )),
@@ -2242,7 +2243,7 @@ impl WorkerClient {
         loop {
             if *shutdown_rx.borrow() {
                 info!(worker_id = %self.worker_id, "Worker shutdown requested; exiting supervisor");
-                self.resume_deadline = None;
+                self.resume_window.clear();
                 self.expire_resume_window("FAST_SHUTDOWN").await;
                 break;
             }
@@ -2252,7 +2253,7 @@ impl WorkerClient {
                     .wait_while_host_sleeping(&mut shutdown_rx, &mut power_events_rx, &mut backoff)
                     .await
                 {
-                    self.resume_deadline = None;
+                    self.resume_window.clear();
                     self.expire_resume_window("FAST_SHUTDOWN").await;
                     break;
                 }
@@ -2286,11 +2287,9 @@ impl WorkerClient {
                 && evac_reason.is_none()
                 && !self.host_sleeping
                 && !self.resume_reconnect_pending.load(Ordering::Acquire)
-                && self
-                    .resume_deadline
-                    .is_some_and(|d| tokio::time::Instant::now() < d);
+                && self.resume_window.is_active(tokio::time::Instant::now());
             if !keep_for_resume {
-                self.resume_deadline = None;
+                self.resume_window.clear();
                 self.expire_resume_window(&cancel_reason).await;
             }
 
@@ -2304,7 +2303,7 @@ impl WorkerClient {
                     if *shutdown_rx.borrow() {
                         self.control.set_disconnected(None);
                         info!(worker_id = %self.worker_id, "Worker terminating on shutdown signal after connection notice");
-                        self.resume_deadline = None;
+                        self.resume_window.clear();
                         self.expire_resume_window("FAST_SHUTDOWN").await;
                         break;
                     }
@@ -2318,7 +2317,7 @@ impl WorkerClient {
                             )
                             .await
                         {
-                            self.resume_deadline = None;
+                            self.resume_window.clear();
                             self.expire_resume_window("FAST_SHUTDOWN").await;
                             break;
                         }
@@ -2362,7 +2361,7 @@ impl WorkerClient {
 
                     if let GridError::Config(_) = e {
                         error!(worker_id = %self.worker_id, error = %e, "Worker configuration error; not retrying");
-                        self.resume_deadline = None;
+                        self.resume_window.clear();
                         self.expire_resume_window(&cancel_reason).await;
                         run_result = Err(e);
                         break;
@@ -2386,7 +2385,7 @@ impl WorkerClient {
                     let mut should_break = false;
                     loop {
                         let resume_wait = async {
-                            match self.resume_deadline {
+                            match self.resume_window.deadline() {
                                 Some(d) => tokio::time::sleep_until(d).await,
                                 None => std::future::pending::<()>().await,
                             }
@@ -2396,19 +2395,19 @@ impl WorkerClient {
                             res = shutdown_rx.changed() => {
                                 if res.is_ok() && *shutdown_rx.borrow() {
                                     info!(worker_id = %self.worker_id, "Shutdown signal received during backoff wait");
-                                    self.resume_deadline = None;
+                                    self.resume_window.clear();
                                     self.expire_resume_window("FAST_SHUTDOWN").await;
                                     should_break = true;
                                     break;
                                 } else if res.is_err() {
-                                    self.resume_deadline = None;
+                                    self.resume_window.clear();
                                     self.expire_resume_window("FAST_SHUTDOWN").await;
                                     should_break = true;
                                     break;
                                 }
                             }
                             _ = resume_wait => {
-                                self.resume_deadline = None;
+                                self.resume_window.clear();
                                 self.expire_resume_window("session-resume grace window expired").await;
                             }
                             ev = crate::power::recv_power_event(&mut power_events_rx) => {
@@ -2419,7 +2418,7 @@ impl WorkerClient {
                                             "System sleep notice received during reconnect backoff; pausing until wake"
                                         );
                                         self.keep_awake.set_suspended(true);
-                                        self.resume_deadline = None;
+                                        self.resume_window.clear();
                                         let _ = tokio::time::timeout(
                                             crate::power::PRESLEEP_DRAIN_BUDGET,
                                             self.expire_resume_window(
@@ -2540,7 +2539,7 @@ impl WorkerClient {
     }
 
     fn try_follow_handover_on_error(
-        &self,
+        &mut self,
         err: &GridError,
         backoff: &mut ExponentialBackoff,
     ) -> bool {
@@ -2558,7 +2557,12 @@ impl WorkerClient {
                 backoff.reset();
                 true
             }
-            handover::HandoverAction::Moving | handover::HandoverAction::NotHandover => false,
+            handover::HandoverAction::Moving => {
+                self.resume_window
+                    .renew_on_moving(tokio::time::Instant::now());
+                false
+            }
+            handover::HandoverAction::NotHandover => false,
         }
     }
 

@@ -11,7 +11,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rusty_grid_cli::connect::{connect_master, with_client_v3_auth};
+use rusty_grid_cli::connect::{connect_master, with_client_local_v3_fallback, with_client_v3_auth};
 use rusty_grid_cli::handover_follow::{
     reset_client_follow_state_for_testing, with_client_handover_callback,
     with_client_master_addr_source, worker_handover_callback, ClientHandoverCallback,
@@ -19,8 +19,9 @@ use rusty_grid_cli::handover_follow::{
 };
 use rusty_grid_core::cluster_auth::ClusterSecret;
 use rusty_grid_core::handover::{
-    blocking_snapshot_header, format_moved_refusal, now_unix_secs, parse_handover_notice,
-    HandoverNotice, HandoverState, MovedNotice,
+    blocking_snapshot_header, format_moved_refusal, is_blocking_snapshot_header,
+    moved_snapshot_filename, now_unix_secs, parse_handover_notice, HandoverNotice, HandoverState,
+    MovedNotice, SNAPSHOT_MAGIC,
 };
 use rusty_grid_core::noise_auth::{master_noise_key_path, NodeKeypair};
 use rusty_grid_core::protocol::{ClientMessage, ClientResponse};
@@ -32,7 +33,8 @@ use rusty_grid_master::{
     MasterServer, ReaperConfig, SchedulerConfig, SignpostConfig, SignpostMode, SignpostServer,
 };
 use rusty_grid_worker::{
-    ExponentialBackoff, MasterHandoverCallback, MasterHandoverEvent, WorkerClient, WorkerConfig,
+    BackoffConfig, ExponentialBackoff, MasterHandoverCallback, MasterHandoverEvent, WorkerClient,
+    WorkerConfig,
 };
 use tokio::sync::watch;
 
@@ -62,30 +64,23 @@ fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) {
     }
 }
 
-fn sleep_and_count_task(marker_file: &std::path::Path) -> Task {
+fn sleep_and_count_task_secs(marker_file: &std::path::Path, sleep_secs: u64) -> Task {
     #[cfg(unix)]
-    let spec = TaskSpec::new_command(
-        "sh",
-        vec![
-            "-c".into(),
-            format!(
-                "echo start >> '{}'; sleep 3; echo moved-once",
-                marker_file.display()
-            ),
-        ],
-    );
+    let spec = TaskSpec::new_shell_script(format!(
+        "echo start >> '{}'\nsleep {sleep_secs}\necho moved-once\n",
+        marker_file.display()
+    ));
     #[cfg(windows)]
-    let spec = TaskSpec::new_command(
-        "cmd",
-        vec![
-            "/C".into(),
-            format!(
-                "echo start>>\"{}\" & ping -n 4 127.0.0.1 >nul & echo moved-once",
-                marker_file.display()
-            ),
-        ],
-    );
+    let spec = TaskSpec::new_shell_script(format!(
+        "echo start>>\"{}\"\r\nping -n {} 127.0.0.1 >nul\r\necho moved-once\r\n",
+        marker_file.display(),
+        sleep_secs + 1
+    ));
     Task::new(spec, TaskRequirements::generic(1, 64))
+}
+
+fn sleep_and_count_task(marker_file: &std::path::Path) -> Task {
+    sleep_and_count_task_secs(marker_file, 3)
 }
 
 #[tokio::test]
@@ -729,7 +724,13 @@ async fn hand3_master_cli_incoming_refusal_moved_signpost_and_blocking_snapshot_
         "blocking snapshot header must trigger version refusal: {store_err}"
     );
 
-    // 3. `oxideswarm master` on `role: moved` starts the TCP signpost (even with blocking snapshot).
+    // 3. `oxideswarm master` on `role: moved` recovers an unblocked snapshot.bin (D5 crash window
+    //    between commit steps 2 and 3) and starts the TCP signpost.
+    let mut unblocked_snap = vec![0u8; 48];
+    unblocked_snap[..8].copy_from_slice(SNAPSHOT_MAGIC);
+    unblocked_snap[8..12].copy_from_slice(&6u32.to_le_bytes());
+    std::fs::write(moved_dir.join("snapshot.bin"), &unblocked_snap)
+        .expect("write unblocked v6 snapshot to simulate step 2->3 crash");
     let secret = test_secret(0x77);
     let secret_file = tmp.path().join("cluster.secret");
     secret.save_file(&secret_file, true).expect("save secret");
@@ -778,6 +779,17 @@ async fn hand3_master_cli_incoming_refusal_moved_signpost_and_blocking_snapshot_
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
 
+    // D5 recovery must have written the blocking header and backed up snapshot.moved-3.bin.
+    let recovered_snap = std::fs::read(moved_dir.join("snapshot.bin")).expect("read snapshot.bin");
+    assert!(
+        is_blocking_snapshot_header(&recovered_snap),
+        "moved master startup must write blocking 0xFFFF_FFFF header into snapshot.bin"
+    );
+    assert_eq!(
+        std::fs::read(moved_dir.join(moved_snapshot_filename(3))).expect("backup snapshot"),
+        unblocked_snap
+    );
+
     // Connect a raw worker handshake and verify exact D6 refusal sentence + 0.5.1 retryability.
     let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
@@ -817,4 +829,365 @@ async fn hand3_master_cli_incoming_refusal_moved_signpost_and_blocking_snapshot_
 
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[tokio::test]
+async fn hand3_local_v3_client_refuses_open_master_before_hello_and_follows_real_master() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    reset_client_follow_state_for_testing();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let state_new = tmp.path().join("state-new");
+    std::fs::create_dir_all(&state_new).unwrap();
+    let cfg_path = tmp.path().join("oxideswarm.toml");
+
+    // Cluster identity + local-host member enrolled on both signpost and new master.
+    let master_kp = NodeKeypair::generate().expect("master kp");
+    let local_kp = NodeKeypair::generate().expect("local kp");
+    let master_pub = *master_kp.public_key();
+    master_kp
+        .save_file(&master_noise_key_path(Some(&state_new)).unwrap(), true)
+        .expect("save master_noise.key");
+    let members_new = MemberStore::load_from_dir(Some(&state_new)).expect("load members");
+    members_new
+        .ensure_local_host_admin(*local_kp.public_key(), "local-host", true)
+        .expect("add local-host member");
+    let members_sp = Arc::new(MemberStore::load_from_dir(Some(&state_new)).expect("load sp"));
+
+    // Spy listener that acts like an open server reading a plaintext ClientMessage (must NEVER
+    // receive a decoded ClientMessage from a local-v3-only client hopping from a signpost).
+    let spy_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind spy");
+    let spy_addr = spy_listener.local_addr().unwrap().to_string();
+    let spy_accepted = Arc::new(AtomicBool::new(false));
+    let spy_accepted_flag = Arc::clone(&spy_accepted);
+    let spy_received_client_msg = Arc::new(AtomicBool::new(false));
+    let spy_flag = Arc::clone(&spy_received_client_msg);
+    let spy_task = tokio::spawn(async move {
+        if let Ok((stream, _)) = spy_listener.accept().await {
+            spy_accepted_flag.store(true, Ordering::SeqCst);
+            let mut transport = rusty_grid_core::MessageTransport::new(stream);
+            if let Ok(Some(_msg)) = tokio::time::timeout(
+                Duration::from_millis(800),
+                transport.recv_msg::<ClientMessage>(),
+            )
+            .await
+            .unwrap_or(Ok(None))
+            {
+                spy_flag.store(true, Ordering::SeqCst);
+            }
+        }
+    });
+
+    // Real open MasterServer (no secret, no members).
+    let open_master = MasterServer::spawn_with_config(
+        ServerConfig::new("127.0.0.1:0".parse().unwrap())
+            .with_auth_mode(AuthMode::Secret)
+            .with_discovery(false)
+            .with_web_ui(false),
+        SchedulerConfig::default().without_host_cpu_backpressure(),
+        ReaperConfig::default(),
+    )
+    .await
+    .expect("spawn open master");
+    let open_addr = open_master.server_addr().to_string();
+
+    // Signpost initially points to [spy_addr, open_addr] at epoch 1.
+    let signpost = SignpostServer::spawn(
+        SignpostConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            SignpostMode::Moved {
+                epoch: 1,
+                moved_to: vec![spy_addr, open_addr],
+            },
+        )
+        .with_auth_mode(AuthMode::Members)
+        .with_master_noise_key(master_kp)
+        .with_members(members_sp),
+    )
+    .await
+    .expect("spawn signpost");
+    let sp_addr = signpost.local_addr().to_string();
+
+    let initial_cfg = format!("[submit]\nmaster = \"{sp_addr}\"\n");
+    std::fs::write(&cfg_path, &initial_cfg).expect("write initial cfg");
+
+    // (a) Local-v3-only client (no pinned v3 auth, no cluster secret): signpost -> open targets
+    //     MUST fail before sending Hello, leave config unchanged, and record nothing.
+    let events: Arc<Mutex<Vec<ClientHandoverEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_c = Arc::clone(&events);
+    let err = with_client_v3_auth(
+        None,
+        with_client_local_v3_fallback(
+            Some((local_kp.clone(), master_pub)),
+            with_client_master_addr_source(
+                MasterAddrSource::ConfigFile {
+                    path: cfg_path.clone(),
+                },
+                with_client_handover_callback(
+                    Some(ClientHandoverCallback(Arc::new(move |ev| {
+                        events_c.lock().unwrap().push(ev.clone());
+                    }))),
+                    connect_master(&sp_addr, None),
+                ),
+            ),
+        ),
+    )
+    .await
+    .err()
+    .expect("local-v3-only client MUST refuse open handover targets");
+    assert!(
+        !matches!(err, GridError::UnexpectedMessage { .. }),
+        "unexpected error variant: {err}"
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(2), spy_task).await;
+    assert!(
+        spy_accepted.load(Ordering::SeqCst),
+        "client must have authenticated with the signpost and attempted the pinned handshake to the candidate"
+    );
+    assert!(
+        !spy_received_client_msg.load(Ordering::SeqCst),
+        "no plaintext Hello or ClientMessage may reach an unauthenticated handover target"
+    );
+    assert!(
+        events.lock().unwrap().is_empty(),
+        "no handover event may be emitted when targets fail auth"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&cfg_path).unwrap(),
+        initial_cfg,
+        "config file must stay unchanged when handover targets fail auth"
+    );
+    let _ = open_master.shutdown();
+
+    // (b) Same local-v3-only client follows the SAME signpost (still epoch 1, proving nothing was
+    //     recorded in step a) to the real new members-only master and succeeds.
+    HandoverState::active(1, now_unix_secs())
+        .save(&state_new)
+        .expect("save state_new active epoch 1");
+    let real_master = MasterServer::spawn_with_config(
+        ServerConfig::new("127.0.0.1:0".parse().unwrap())
+            .with_state_dir(&state_new)
+            .with_auth_mode(AuthMode::Members)
+            .with_discovery(false)
+            .with_web_ui(false),
+        SchedulerConfig::default().without_host_cpu_backpressure(),
+        ReaperConfig::default(),
+    )
+    .await
+    .expect("spawn real new master");
+    let real_addr = real_master.server_addr().to_string();
+    signpost
+        .set_mode(SignpostMode::Moved {
+            epoch: 1,
+            moved_to: vec![real_addr.clone()],
+        })
+        .expect("point signpost to real master");
+
+    let events_ok: Arc<Mutex<Vec<ClientHandoverEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_ok_c = Arc::clone(&events_ok);
+    let mut transport = with_client_v3_auth(
+        None,
+        with_client_local_v3_fallback(
+            Some((local_kp.clone(), master_pub)),
+            with_client_master_addr_source(
+                MasterAddrSource::ConfigFile {
+                    path: cfg_path.clone(),
+                },
+                with_client_handover_callback(
+                    Some(ClientHandoverCallback(Arc::new(move |ev| {
+                        events_ok_c.lock().unwrap().push(ev.clone());
+                    }))),
+                    connect_master(&sp_addr, None),
+                ),
+            ),
+        ),
+    )
+    .await
+    .expect("local-v3-only client must follow to real members-only new master");
+
+    transport
+        .send_msg(&ClientMessage::ClusterStatus)
+        .await
+        .expect("send status");
+    let status: ClientResponse = transport
+        .recv_msg()
+        .await
+        .expect("recv status")
+        .expect("some status");
+    assert!(matches!(status, ClientResponse::ClusterStatus { .. }));
+
+    {
+        let evs = events_ok.lock().unwrap();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].new_master_addr, real_addr);
+        assert_eq!(evs[0].epoch, 1);
+    }
+    let updated_cfg = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(updated_cfg.contains(&real_addr), "cfg={updated_cfg}");
+
+    // (c) "v2 secret failed, local v3 worked": client carrying a rejected v2 secret still pins
+    //     the local v3 identity that authenticated the signpost and follows to the members-only
+    //     new master.
+    reset_client_follow_state_for_testing();
+    let wrong_v2_secret = test_secret(0xee);
+    let mut transport_v2_fb = with_client_v3_auth(
+        None,
+        with_client_local_v3_fallback(
+            Some((local_kp, master_pub)),
+            connect_master(&sp_addr, Some(&wrong_v2_secret)),
+        ),
+    )
+    .await
+    .expect("client whose v2 secret failed and local v3 succeeded must follow with pinned v3");
+    transport_v2_fb
+        .send_msg(&ClientMessage::ClusterStatus)
+        .await
+        .expect("send status after v2->v3 fallback hop");
+    let status_fb: ClientResponse = transport_v2_fb
+        .recv_msg()
+        .await
+        .expect("recv status")
+        .expect("some status");
+    assert!(matches!(status_fb, ClientResponse::ClusterStatus { .. }));
+
+    signpost.stop().await;
+    let _ = real_master.shutdown();
+}
+
+#[tokio::test]
+async fn hand3_moving_renews_short_resume_window_and_keeps_running_task_alive() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let state_a = tmp.path().join("state-a");
+    let state_b = tmp.path().join("state-b");
+    let worker_sb = tmp.path().join("worker-sb");
+    let marker = tmp.path().join("moving-starts.log");
+    std::fs::create_dir_all(&state_a).unwrap();
+    std::fs::create_dir_all(&worker_sb).unwrap();
+
+    let secret = test_secret(0x5d);
+    // Master A negotiates 30s session-resume hold, capped on the worker to a short 2s effective
+    // grace window (`effective_resume_grace() == 2s`). The signpost stays in Moving mode for 3.5s
+    // (> 2s) so the task only survives if Moving renews `resume_deadline`.
+    let master_a = MasterServer::spawn_with_config(
+        ServerConfig::new("127.0.0.1:0".parse().unwrap())
+            .with_state_dir(&state_a)
+            .with_cluster_secret(secret.clone())
+            .with_auth_mode(AuthMode::Secret)
+            .with_session_resume_hold(Duration::from_secs(30))
+            .with_discovery(false)
+            .with_web_ui(false),
+        SchedulerConfig::default().without_host_cpu_backpressure(),
+        ReaperConfig::default(),
+    )
+    .await
+    .expect("spawn master A");
+    let addr_a = master_a.server_addr();
+
+    let mut worker = WorkerClient::new(
+        WorkerConfig::new(addr_a.to_string())
+            .with_cluster_secret(secret.clone())
+            .with_name("hand3-moving-renew-w")
+            .with_cores(2)
+            .with_ram_mb(2048)
+            .with_no_battery(true)
+            .with_sandbox_base_dir(&worker_sb)
+            .with_redirection_portal(false)
+            .with_session_resume_grace_cap(Some(Duration::from_secs(2))),
+    );
+    worker.set_backoff_config(BackoffConfig {
+        initial: Duration::from_millis(200),
+        max: Duration::from_millis(300),
+        factor: 1.5,
+        jitter_ratio: 0.0,
+    });
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let wh = tokio::spawn(async move {
+        let _ = worker.run(stop_rx).await;
+        worker
+    });
+
+    let reg_deadline = Instant::now() + Duration::from_secs(15);
+    while master_a.list_workers().await.unwrap().is_empty() {
+        assert!(
+            Instant::now() < reg_deadline,
+            "worker did not join master A"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Start a 5s task and confirm it is executing before Master A stops.
+    let task_id = master_a
+        .submit_task(sleep_and_count_task_secs(&marker, 5))
+        .await
+        .expect("submit 5s task");
+    let start_deadline = Instant::now() + Duration::from_secs(15);
+    while !marker.exists() {
+        assert!(Instant::now() < start_deadline, "task did not start");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let _ = master_a.shutdown();
+    copy_dir_recursive(&state_a, &state_b);
+    HandoverState::active(1, now_unix_secs())
+        .save(&state_b)
+        .expect("save state_b epoch 1");
+
+    let master_b = MasterServer::spawn_with_config(
+        ServerConfig::new("127.0.0.1:0".parse().unwrap())
+            .with_state_dir(&state_b)
+            .with_cluster_secret(secret.clone())
+            .with_auth_mode(AuthMode::Secret)
+            .with_session_resume_hold(Duration::from_secs(30))
+            .with_discovery(false)
+            .with_web_ui(false),
+        SchedulerConfig::default().without_host_cpu_backpressure(),
+        ReaperConfig::default(),
+    )
+    .await
+    .expect("spawn master B");
+    let addr_b = master_b.server_addr().to_string();
+
+    // Signpost stays in Moving mode for 3.5s (> 2.0s capped worker resume grace).
+    let signpost = SignpostServer::spawn(
+        SignpostConfig::new(addr_a, SignpostMode::Moving)
+            .with_auth_mode(AuthMode::Secret)
+            .with_cluster_secret(secret),
+    )
+    .await
+    .expect("spawn moving signpost");
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+
+    signpost
+        .set_mode(SignpostMode::Moved {
+            epoch: 1,
+            moved_to: vec![addr_b.clone()],
+        })
+        .expect("switch signpost to moved");
+
+    let result = master_b
+        .wait_task(task_id, Some(Duration::from_secs(20)))
+        .await
+        .expect("task survived Moving past short resume window and finished on Master B");
+    assert_eq!(result.exit_code, 0, "result={result:?}");
+    let stdout = String::from_utf8_lossy(result.stdout.as_bytes());
+    assert!(stdout.contains("moved-once"), "stdout={stdout}");
+
+    let starts = std::fs::read_to_string(&marker).expect("read marker");
+    let start_lines: Vec<&str> = starts.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(
+        start_lines.len(),
+        1,
+        "task must run exactly once without being killed by the 2s initial resume window: {starts:?}"
+    );
+
+    let _ = stop_tx.send(true);
+    let finished_w = tokio::time::timeout(Duration::from_secs(10), wh)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(finished_w.current_master_addr(), addr_b);
+    signpost.stop().await;
+    let _ = master_b.shutdown();
 }

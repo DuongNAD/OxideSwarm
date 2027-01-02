@@ -4,17 +4,19 @@
 //! `HAND-3` (the signpost listener, `master-epoch=<n>` announcements, and worker/client following)
 //! without altering the wire protocol (`protocol.rs` stays at protocol 12).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+#[cfg(not(windows))]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::fs_safety::is_link_or_reparse;
 use crate::protocol::PROTOCOL_VERSION_CURRENT;
@@ -70,6 +72,19 @@ pub const MOVING_REFUSAL_TEXT: &str = "The master is moving, trying again. [oxs-
 /// handover (design 0127 D2).
 pub const HANDOVER_PAIR_DOMAIN_PREFIX: &str = "oxs-handover-";
 
+/// File name of the persisted signpost seen-workers table inside `--state-dir` (design 0127 D7).
+pub const HANDOVER_SEEN_FILE: &str = "handover_seen.json";
+
+/// Supported schema version for [`HandoverSeenWorkers`] (`handover_seen.json`).
+pub const HANDOVER_SEEN_VERSION: u32 = 1;
+
+/// Maximum worker IDs kept in `handover_seen.json` (oldest evicted first).
+pub const MAX_HANDOVER_SEEN_WORKERS: usize = 4096;
+
+/// Maximum byte size accepted when reading `handover_seen.json`.
+pub const MAX_HANDOVER_SEEN_BYTES: u64 = 512 * 1024;
+
+#[cfg(not(windows))]
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Returns the backup filename for a moved snapshot (`snapshot.moved-<epoch>.bin`, design 0127 D5).
@@ -346,27 +361,211 @@ impl HandoverState {
     /// `rusty_grid_master::store::sync_dir`).
     pub fn save_file(&self, path: &Path) -> Result<(), HandoverError> {
         self.validate()?;
-        let parent = path.parent().unwrap_or_else(|| Path::new("."));
-        reject_link_if_present(parent)?;
-        reject_link_if_present(path)?;
         let mut data = serde_json::to_vec_pretty(self)?;
         data.push(b'\n');
+        write_private_atomic_bytes(path, &data)
+    }
+}
 
-        #[cfg(windows)]
-        {
-            crate::private_file::write_private_replace(path, &data).map_err(|source| {
-                HandoverError::Io {
-                    path: path.to_path_buf(),
-                    op: "write",
+/// Persisted table of workers that have contacted the handover signpost, stored in
+/// `<state_dir>/handover_seen.json` so `oxideswarm handover status` can inspect it from another
+/// process (design 0127 D7).
+///
+/// JSON schema (`version = 1`):
+/// ```json
+/// {
+///   "version": 1,
+///   "seen_workers": {
+///     "<worker-uuid>": 1798900000
+///   }
+/// }
+/// ```
+/// Entries map each worker UUID to its last-seen UTC Unix timestamp in seconds and are capped at
+/// [`MAX_HANDOVER_SEEN_WORKERS`] (4,096), evicting the oldest entries first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoverSeenWorkers {
+    pub version: u32,
+    #[serde(default)]
+    pub seen_workers: BTreeMap<Uuid, u64>,
+}
+
+impl Default for HandoverSeenWorkers {
+    fn default() -> Self {
+        Self {
+            version: HANDOVER_SEEN_VERSION,
+            seen_workers: BTreeMap::new(),
+        }
+    }
+}
+
+impl HandoverSeenWorkers {
+    /// Creates an empty `version = 1` seen-workers table.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records a worker contact timestamp and enforces the [`MAX_HANDOVER_SEEN_WORKERS`] cap,
+    /// evicting the oldest entries first.
+    pub fn record(&mut self, worker_id: Uuid, seen_at_unix_secs: u64) {
+        if worker_id.is_nil() {
+            return;
+        }
+        self.seen_workers.insert(worker_id, seen_at_unix_secs);
+        self.enforce_cap();
+    }
+
+    /// Trims the table down to at most [`MAX_HANDOVER_SEEN_WORKERS`] entries by removing the
+    /// smallest `(timestamp, uuid)` pairs first.
+    pub fn enforce_cap(&mut self) {
+        while self.seen_workers.len() > MAX_HANDOVER_SEEN_WORKERS {
+            let Some((&oldest_id, _)) = self.seen_workers.iter().min_by_key(|(&id, &ts)| (ts, id))
+            else {
+                break;
+            };
+            self.seen_workers.remove(&oldest_id);
+        }
+    }
+
+    /// Loads `<state_dir>/handover_seen.json`, returning an empty table if the file is absent.
+    pub fn load(state_dir: &Path) -> Result<Self, HandoverError> {
+        let path = state_dir.join(HANDOVER_SEEN_FILE);
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::new()),
+            Err(source) => {
+                return Err(HandoverError::Io {
+                    path,
+                    op: "stat",
                     source,
-                }
-            })?;
-            Ok(())
+                });
+            }
+        };
+        if is_link_or_reparse(&meta) {
+            return Err(HandoverError::UnsafePath(path));
         }
-        #[cfg(not(windows))]
+        if meta.len() > MAX_HANDOVER_SEEN_BYTES {
+            return Err(HandoverError::FileTooLarge {
+                path,
+                max: MAX_HANDOVER_SEEN_BYTES,
+            });
+        }
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
         {
-            write_private_atomic_unix(path, parent, &data)
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
         }
+        let file = opts.open(&path).map_err(|source| HandoverError::Io {
+            path: path.clone(),
+            op: "open",
+            source,
+        })?;
+        let mut bytes = Vec::new();
+        file.take(MAX_HANDOVER_SEEN_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|source| HandoverError::Io {
+                path: path.clone(),
+                op: "read",
+                source,
+            })?;
+        if bytes.len() as u64 > MAX_HANDOVER_SEEN_BYTES {
+            return Err(HandoverError::FileTooLarge {
+                path,
+                max: MAX_HANDOVER_SEEN_BYTES,
+            });
+        }
+        let mut table: Self = serde_json::from_slice(&bytes)?;
+        if table.version != HANDOVER_SEEN_VERSION {
+            return Err(HandoverError::UnsupportedVersion(table.version));
+        }
+        table.seen_workers.retain(|id, _| !id.is_nil());
+        table.enforce_cap();
+        Ok(table)
+    }
+
+    /// Atomically saves `<state_dir>/handover_seen.json` as a private (`0600`) file.
+    pub fn save(&self, state_dir: &Path) -> Result<(), HandoverError> {
+        let mut normalized = self.clone();
+        normalized.version = HANDOVER_SEEN_VERSION;
+        normalized.seen_workers.retain(|id, _| !id.is_nil());
+        normalized.enforce_cap();
+        let path = state_dir.join(HANDOVER_SEEN_FILE);
+        let mut data = serde_json::to_vec_pretty(&normalized)?;
+        data.push(b'\n');
+        write_private_atomic_bytes(&path, &data)
+    }
+}
+
+/// Ensures `<state_dir>/snapshot.bin` starts with the `0xFFFF_FFFF` blocking header when
+/// `handover.json` is already `role: moved` (closes the D5 crash-recovery window between commit
+/// steps 2 and 3). Returns `Ok(true)` if the blocking header was written, `Ok(false)` if it was
+/// already in place.
+pub fn ensure_blocking_snapshot_header(
+    state_dir: &Path,
+    epoch: u64,
+) -> Result<bool, HandoverError> {
+    let snapshot_path = state_dir.join("snapshot.bin");
+    reject_link_if_present(state_dir)?;
+    reject_link_if_present(&snapshot_path)?;
+
+    let mut existing_head = [0u8; STORE_HEADER_LEN];
+    let mut has_existing = false;
+    match fs::File::open(&snapshot_path) {
+        Ok(mut f) => {
+            has_existing = true;
+            if f.read_exact(&mut existing_head).is_ok()
+                && is_blocking_snapshot_header(&existing_head)
+            {
+                return Ok(false);
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(source) => {
+            return Err(HandoverError::Io {
+                path: snapshot_path,
+                op: "open",
+                source,
+            });
+        }
+    }
+
+    if has_existing {
+        let backup_path = state_dir.join(moved_snapshot_filename(epoch));
+        reject_link_if_present(&backup_path)?;
+        if !backup_path.exists() {
+            fs::rename(&snapshot_path, &backup_path).map_err(|source| HandoverError::Io {
+                path: backup_path,
+                op: "backup snapshot",
+                source,
+            })?;
+        }
+    }
+
+    let header = blocking_snapshot_header(epoch);
+    write_private_atomic_bytes(&snapshot_path, &header)?;
+    Ok(true)
+}
+
+fn write_private_atomic_bytes(path: &Path, data: &[u8]) -> Result<(), HandoverError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    reject_link_if_present(parent)?;
+    reject_link_if_present(path)?;
+
+    #[cfg(windows)]
+    {
+        crate::private_file::write_private_replace(path, data).map_err(|source| {
+            HandoverError::Io {
+                path: path.to_path_buf(),
+                op: "write",
+                source,
+            }
+        })?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        write_private_atomic_unix(path, parent, data)
     }
 }
 
@@ -1028,5 +1227,53 @@ mod tests {
             incoming_state_dir_path(Path::new("state"), 1),
             Some(PathBuf::from("state.incoming-1"))
         );
+    }
+
+    #[test]
+    fn seen_workers_round_trips_and_evicts_oldest_above_cap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(HandoverSeenWorkers::load(dir.path())
+            .expect("missing")
+            .seen_workers
+            .is_empty());
+
+        let mut table = HandoverSeenWorkers::new();
+        let oldest = Uuid::from_u128(1);
+        let newest = Uuid::from_u128(5000);
+        table.record(oldest, 10);
+        for i in 2..=(MAX_HANDOVER_SEEN_WORKERS as u128 + 2) {
+            table.record(Uuid::from_u128(i), 100 + i as u64);
+        }
+        table.record(newest, 99_999);
+        assert_eq!(table.seen_workers.len(), MAX_HANDOVER_SEEN_WORKERS);
+        assert!(
+            !table.seen_workers.contains_key(&oldest),
+            "oldest entry must be evicted once cap is exceeded"
+        );
+        assert_eq!(table.seen_workers.get(&newest), Some(&99_999));
+
+        table.save(dir.path()).expect("save seen workers");
+        let loaded = HandoverSeenWorkers::load(dir.path()).expect("reload seen workers");
+        assert_eq!(loaded, table);
+    }
+
+    #[test]
+    fn ensure_blocking_snapshot_header_recovers_missing_or_unblocked_snapshot() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let snap = dir.path().join("snapshot.bin");
+        let mut live_snap = vec![0u8; 48];
+        live_snap[..8].copy_from_slice(SNAPSHOT_MAGIC);
+        live_snap[8..12].copy_from_slice(&6u32.to_le_bytes());
+        fs::write(&snap, &live_snap).expect("write live snapshot");
+
+        assert!(ensure_blocking_snapshot_header(dir.path(), 2).expect("recover"));
+        let replaced = fs::read(&snap).expect("read replaced");
+        assert!(is_blocking_snapshot_header(&replaced));
+        assert_eq!(
+            fs::read(dir.path().join(moved_snapshot_filename(2))).expect("backup exists"),
+            live_snap
+        );
+        // Second call is a no-op once the blocking header is present.
+        assert!(!ensure_blocking_snapshot_header(dir.path(), 2).expect("idempotent"));
     }
 }

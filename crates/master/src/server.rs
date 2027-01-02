@@ -1711,7 +1711,7 @@ async fn resolve_p2p_secret_key(key_path_opt: Option<&Path>) -> GridResult<iroh:
 /// descriptors, out of buffers) cannot spin the accept loop. Starts short, doubles up to a ceiling
 /// and starts over after a successful accept.
 #[derive(Debug)]
-struct AcceptBackoff {
+pub(crate) struct AcceptBackoff {
     next: Duration,
 }
 
@@ -1719,20 +1719,20 @@ impl AcceptBackoff {
     const INITIAL: Duration = Duration::from_millis(50);
     const MAX: Duration = Duration::from_secs(1);
 
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             next: Self::INITIAL,
         }
     }
 
     /// The pause to take after another failure; the following one is twice as long.
-    fn failure(&mut self) -> Duration {
+    pub(crate) fn failure(&mut self) -> Duration {
         let pause = self.next;
         self.next = (self.next * 2).min(Self::MAX);
         pause
     }
 
-    fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.next = Self::INITIAL;
     }
 }
