@@ -1,0 +1,80 @@
+# Rust functions allowed to exceed 200 lines (design 0125, MAINT-3).
+#
+# Format: <path>::[Type::]<fn_name> <max_lines>, one per line (`#` starts a comment).
+# Duplicate keys inside the same file (if any) are suffixed with `#2`, `#3`, ... in source order.
+# Enforced by `python3 scripts/check_function_length.py` using `clippy.toml`
+# (`too-many-lines-threshold = 200`) and `cargo clippy --workspace --lib --bins --locked
+# --message-format=json -- -W clippy::too_many_lines`:
+#   - a function not listed here fails when Clippy reports more than 200 lines;
+#   - a listed function fails when it exceeds its allowlisted maximum;
+#   - the list may only shrink: never add an entry or raise a number;
+#   - a listed function that shrank only gets a warning: lower its maximum, or delete the
+#     entry once the function is at or below 200 lines.
+
+crates/agent_mesh/src/client.rs::AgentMeshClient::connect 314
+crates/agent_mesh/src/executor.rs::CommandExecutor::execute_subprocess 206
+crates/agent_mesh/src/hub.rs::Connection::route 275
+crates/agent_mesh/src/main.rs::main 332
+crates/cli/src/blobs.rs::scan_workspace_source 218
+crates/cli/src/cli_app/master.rs::run_master_inner 537
+crates/cli/src/cli_app/shard.rs::run_shard_with_secret_inner 724
+crates/cli/src/cli_app/submit.rs::build_task_spec 288
+crates/cli/src/cli_app/submit.rs::run_matrix_submit 267
+crates/cli/src/cli_app/submit.rs::run_submit_with_secret_inner 968
+crates/cli/src/cli_app/tasks.rs::run_result_inner 269
+crates/cli/src/cli_app/tasks.rs::run_status_inner 243
+crates/cli/src/cli_app/worker.rs::run_worker 599
+crates/cli/src/join.rs::run_join_invite_with_pair 510
+crates/cli/src/matrix.rs::execute_matrix 333
+crates/cli/src/mcp.rs::available_tools 563
+crates/cli/src/mcp.rs::run_stdio_server 435
+crates/cli/src/mcp.rs::validate_tool_arguments 601
+crates/cli/src/mcp/shard.rs::tool_shard 935
+crates/cli/src/mcp/submit.rs::tool_submit 923
+crates/cli/src/mcp/submit_matrix.rs::run_mcp_matrix 393
+crates/cli/src/mcp/task_result.rs::tool_task_result 257
+crates/cli/src/mcp/tasks.rs::handle_tasks_result 259
+crates/cli/src/members_cmd.rs::run_invite_inner 239
+crates/cli/src/members_cmd.rs::run_members_inner 272
+crates/cli/src/mode_cli/dev.rs::launch_local_dev_cluster_with_ports 610
+crates/cli/src/pair.rs::run_invite_code 407
+crates/cli/src/update/mod.rs::run_update_with_options 206
+crates/cli/src/usb_kit.rs::run_usb_create 326
+crates/cli/src/verify_gate.rs::run_verify_gate_with_options_cancellable 387
+crates/core/src/protocol/client_resp_mirrors.rs::BinaryClientResponse::from_client_response 211
+crates/core/src/protocol/client_resp_mirrors.rs::HumanClientResponse::from_client_response 211
+crates/master/src/mapreduce.rs::MapReduceEngine::execute 203
+crates/master/src/members.rs::MemberStore::approve_pending 206
+crates/master/src/metrics.rs::render_prometheus_metrics 242
+crates/master/src/queue/lifecycle.rs::TaskQueue::handle_session_evacuated 262
+crates/master/src/queue/lifecycle.rs::TaskQueue::record_result_from_enqueued 589
+crates/master/src/queue/lifecycle.rs::TaskQueue::sweep_worker_tasks 310
+crates/master/src/queue/recovery.rs::TaskQueue::attach_store_and_replay 426
+crates/master/src/scheduler.rs::Engine::place 265
+crates/master/src/scheduler.rs::WorkloadScheduler::dispatch 291
+crates/master/src/scheduler.rs::WorkloadScheduler::schedule_batch 435
+crates/master/src/server.rs::MasterServer::bind_full 268
+crates/master/src/server.rs::MasterServer::run 332
+crates/master/src/server.rs::MasterServer::spawn_with_config 400
+crates/master/src/server/client_and_members.rs::handle_client_connection 666
+crates/master/src/server/client_and_members.rs::handle_member_admin_message 294
+crates/master/src/server/client_and_members.rs::wait_for_pending_enrollment 283
+crates/master/src/server/handshakes.rs::authenticate_and_read_first_message 244
+crates/master/src/server/handshakes.rs::run_v3_auth_from_hello 228
+crates/master/src/server/tasks_and_blobs.rs::apply_task_result_inner 283
+crates/master/src/session.rs::handle_inbound_message 396
+crates/master/src/session.rs::register 606
+crates/master/src/session.rs::run_connection 225
+crates/tray/src/platform.rs::BackendState::handle_command 203
+crates/worker/src/client.rs::WorkerClient::new 332
+crates/worker/src/client.rs::WorkerClient::run 441
+crates/worker/src/client/session.rs::WorkerClient::run_session 603
+crates/worker/src/client/session.rs::WorkerClient::spawn_limits_probe_poller 252
+crates/worker/src/client/tasks.rs::WorkerClient::handle_assign_task_with_checkpoint 675
+crates/worker/src/isolation.rs::validate_extra_read_only_dirs 253
+crates/worker/src/process_tree.rs::configure_command 201
+crates/worker/src/runner/supervise.rs::TaskRunner::execute_process_supervised_with_checkpoint 653
+crates/worker/src/runner/workloads.rs::TaskRunner::execute_rust_compilation_workload 226
+crates/worker/src/runner/workloads.rs::TaskRunner::execute_workspace_workload 297
+crates/worker/src/workspace.rs::WorkspaceGuard::sync 288
+crates/worker/src/workspace.rs::ensure_target_walks_no_on_disk_symlink 227
