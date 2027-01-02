@@ -1143,8 +1143,10 @@ pub struct OutputPinGuard {
 
 impl OutputPinGuard {
     /// Binds the pinned output blobs to `task_id` for [`BlobStore::output_pin_retention`] after
-    /// the task reached a terminal state. When total pinned output bytes exceed `max_bytes`,
-    /// releases the oldest terminal output pins early, never those of `task_id`.
+    /// the task reached a terminal state. When total pinned output bytes exceed half of
+    /// `max_bytes` (`max_bytes / 2`, BUG-182), releases the oldest terminal output pins early,
+    /// never those of `task_id`. Unpinned blobs stay in the store as ordinary LRU entries until
+    /// space is needed.
     pub async fn commit_terminal(mut self, task_id: TaskId) {
         let ids = std::mem::take(&mut self.ids);
         if ids.is_empty() {
@@ -1167,8 +1169,8 @@ impl OutputPinGuard {
             ) {
                 release_output_pins(&mut inner, previous.ids);
             }
-            while inner.output_pins.len() > 1 && inner.output_pinned_bytes() > self.store.max_bytes
-            {
+            let output_pin_cap = self.store.max_bytes / 2;
+            while inner.output_pins.len() > 1 && inner.output_pinned_bytes() > output_pin_cap {
                 let Some(oldest_task) = inner
                     .output_pins
                     .iter()
@@ -1672,7 +1674,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn output_pins_exceeding_max_bytes_release_oldest_terminal_pins_early_but_keep_newest() {
+    async fn output_pins_exceeding_half_max_bytes_release_oldest_terminal_pins_early_but_keep_newest(
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let store = open(dir.path(), 3000);
         let out1 = store.put(&vec![1u8; 1200]).await.unwrap();
@@ -1687,11 +1690,14 @@ mod tests {
             .unwrap()
             .commit_terminal(TaskId::new())
             .await;
-        assert_eq!(store.stats().pinned_blobs, 2);
+        // 2,400 B > 1,500 B (max_bytes / 2): `out1`'s pin ends early without deleting `out1`
+        // while total bytes (2,400) remain within `max_bytes` (3,000).
+        assert_eq!(store.stats().pinned_blobs, 1);
         assert!(store.contains(&out1) && store.contains(&out2));
 
-        // Third 1200-byte output brings pinned output bytes to 3600 > 3000 (max_bytes):
-        // the oldest terminal output pin (`out1`) must be released early and evicted.
+        // Third 1,200-byte output pushes total bytes to 3,600 > 3,000 (max_bytes): the unpinned
+        // oldest output (`out1`) is evicted to make room, while `out2` becomes an ordinary LRU
+        // entry and `out3` stays pinned.
         let out3 = store.put(&vec![3u8; 1200]).await.unwrap();
         store
             .check_and_pin_outputs(&[out3])
@@ -1700,11 +1706,136 @@ mod tests {
             .await;
         assert!(
             !store.contains(&out1),
-            "oldest terminal output pin must be released early and evicted when output pins exceed max_bytes"
+            "oldest terminal output pin must be released early and evicted when store exceeds max_bytes"
         );
         assert!(store.contains(&out2) && store.contains(&out3));
-        assert_eq!(store.stats().pinned_blobs, 2);
+        assert_eq!(store.stats().pinned_blobs, 1);
         assert!(store.stats().bytes <= 3000);
+    }
+
+    #[tokio::test]
+    async fn bug182_full_finished_outputs_leave_headroom_for_two_new_client_inputs() {
+        use rusty_grid_core::blob::{InputSource, TaskInput};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(dir.path(), 10_000);
+
+        // Fill the store to its 10,000-byte bound with five 2,000-byte finished task outputs.
+        let mut finished = Vec::new();
+        for i in 1..=5u8 {
+            let id = store.put(&vec![i; 2_000]).await.unwrap();
+            store
+                .check_and_pin_outputs(&[id])
+                .unwrap()
+                .commit_terminal(TaskId::new())
+                .await;
+            finished.push(id);
+        }
+        // Oldest pins released early (keeping <= max_bytes/2 = 5,000 pinned), without deleting
+        // them from the store while total_bytes <= max_bytes.
+        assert_eq!(store.stats().bytes, 10_000);
+        assert!(finished.iter().all(|id| store.contains(id)));
+
+        // Two clients upload one input each before either submits.
+        let in1 = store.put(&vec![0xA1; 1_000]).await.unwrap();
+        let in2 = store.put(&vec![0xA2; 1_000]).await.unwrap();
+
+        let mk_input = |id: BlobId| {
+            vec![TaskInput {
+                path: "in.bin".into(),
+                source: InputSource::File {
+                    id,
+                    size: 1_000,
+                    executable: false,
+                },
+            }]
+        };
+        let resolved1 = store.resolve_inputs(&mk_input(in1)).await;
+        assert!(
+            resolved1.is_ok(),
+            "first client's newly uploaded input must survive the second client's upload: {resolved1:?}"
+        );
+        store.pin_task(TaskId::new(), resolved1.unwrap());
+        let resolved2 = store.resolve_inputs(&mk_input(in2)).await;
+        assert!(
+            resolved2.is_ok(),
+            "second client's newly uploaded input must be accepted: {resolved2:?}"
+        );
+        store.pin_task(TaskId::new(), resolved2.unwrap());
+        // The newest finished tasks' outputs (<= half of max_bytes) remain present.
+        assert!(store.contains(&finished[3]) && store.contains(&finished[4]));
+    }
+
+    #[tokio::test]
+    async fn bug182_full_finished_outputs_leave_headroom_between_output_upload_and_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(dir.path(), 10_000);
+
+        for i in 1..=5u8 {
+            let id = store.put(&vec![i + 10; 2_000]).await.unwrap();
+            store
+                .check_and_pin_outputs(&[id])
+                .unwrap()
+                .commit_terminal(TaskId::new())
+                .await;
+        }
+
+        // Worker A uploads its output, then Worker B uploads another blob before Worker A's
+        // TaskResult arrives to commit/pin its output.
+        let out_a = store.put(&vec![0xB1; 1_000]).await.unwrap();
+        let out_b = store.put(&vec![0xB2; 1_000]).await.unwrap();
+
+        let guard_a = match store.check_and_pin_outputs(&[out_a]) {
+            Ok(g) => g,
+            Err(missing) => panic!(
+                "Worker A's uploaded output must survive until TaskResult commits it (missing: {missing:?})"
+            ),
+        };
+        guard_a.commit_terminal(TaskId::new()).await;
+
+        let guard_b = match store.check_and_pin_outputs(&[out_b]) {
+            Ok(g) => g,
+            Err(missing) => panic!(
+                "Worker B's uploaded output must survive until TaskResult commits it (missing: {missing:?})"
+            ),
+        };
+        guard_b.commit_terminal(TaskId::new()).await;
+        assert!(store.contains(&out_a) && store.contains(&out_b));
+    }
+
+    #[tokio::test]
+    async fn bug182_single_task_outputs_larger_than_half_store_stay_pinned() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(dir.path(), 10_000);
+
+        // One older finished task (2,000 B).
+        let old_out = store.put(&vec![0xC0; 2_000]).await.unwrap();
+        store
+            .check_and_pin_outputs(&[old_out])
+            .unwrap()
+            .commit_terminal(TaskId::new())
+            .await;
+
+        // Newest task produces 7,000 B of outputs (> max_bytes/2 = 5,000 B).
+        let big_a = store.put(&vec![0xC1; 3_500]).await.unwrap();
+        let big_b = store.put(&vec![0xC2; 3_500]).await.unwrap();
+        store
+            .check_and_pin_outputs(&[big_a, big_b])
+            .unwrap()
+            .commit_terminal(TaskId::new())
+            .await;
+
+        // Older task's pin ended early without deleting its blob while total_bytes (9,000) <= 10,000;
+        // the newest task's 7,000 B of outputs remain pinned.
+        assert!(store.contains(&old_out));
+        assert!(store.contains(&big_a) && store.contains(&big_b));
+        assert_eq!(store.stats().pinned_blobs, 2);
+
+        // A new upload forces eviction: the unpinned older output is evicted, while both outputs
+        // of the newest (>50%) task stay pinned and readable.
+        let fresh = store.put(&vec![0xC3; 2_500]).await.unwrap();
+        assert!(!store.contains(&old_out));
+        assert!(store.contains(&big_a) && store.contains(&big_b) && store.contains(&fresh));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

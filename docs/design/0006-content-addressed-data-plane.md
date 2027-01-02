@@ -1,7 +1,7 @@
 # 0006: Content-addressed task inputs and output files
 
 Status: Implemented
-Created: 2026-10-26    Updated: 2026-11-04
+Created: 2026-10-26    Updated: 2027-01-02
 
 ## Summary
 
@@ -112,9 +112,11 @@ Behaviour before this change (design record 0003, inline staging):
   task between admission and its terminal state are pinned and never evicted, and output blobs of a
   finished task stay pinned for 10 minutes (`BlobStoreConfig::output_pin_retention`) so the client
   can download them; pinned inputs can hold the store above its bound for that time. When total
-  pinned output bytes exceed `max_bytes`, the store releases the oldest terminal output pins early,
-  and never those of the newest task (so a single task whose outputs exceed `max_bytes` can also
-  hold the store above its bound during the retention window). A
+  pinned output bytes exceed half of `max_bytes` (`max_bytes / 2`, BUG-182), the store releases the
+  oldest terminal output pins early—leaving those files on disk as ordinary LRU blobs rather than
+  deleting them—and never releases those of the newest task (so a single task whose outputs exceed
+  half of `max_bytes` keeps them during the retention window, while newly uploaded inputs and
+  outputs retain headroom before admission or result commit). A
   sweeper (every 30 s) releases the input pins of finished tasks, releases output pins past their
   10-minute retention window, and drops uploads idle for 10 minutes.
 - Admission (`admit_blob_task`): every input blob, and every file of every input tree, must be in
@@ -239,3 +241,8 @@ Behaviour before this change (design record 0003, inline staging):
   cancellation receiver alive through post-exit output collection and output blob upload, so a
   cancellation arriving after the process exits interrupts `upload_task_outputs` and reports a
   single `130` (`Cancelled`) result instead of aborting the task task without a result.
+- 2027-01-02: BUG-182 follow-up on `mac/bug-182-output-pins`: cap terminal task output pins in
+  `OutputPinGuard::commit_terminal` at half of `max_bytes` (`max_bytes / 2`), releasing the oldest
+  terminal pins early to ordinary LRU entries (never deleting them immediately and never unpinning
+  the newest task's outputs), so newly uploaded inputs and outputs keep headroom before task
+  admission or result commit.
