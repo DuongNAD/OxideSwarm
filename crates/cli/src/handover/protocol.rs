@@ -18,9 +18,21 @@ use crate::config::MasterFileConfig;
 pub const HANDOVER_PROTOCOL_VERSION: u8 = 1;
 
 /// Private file inside `--state-dir` written by a live `oxideswarm master` holding its effective
-/// non-path runtime settings (resolved from CLI flags, env vars, and config) so `handover give`
-/// transfers settings passed via flags/env rather than only the config file (design 0127 D1/D4).
+/// runtime settings (resolved from CLI flags, env vars, and config) plus its concrete bound
+/// `listen_addr` so `handover give` transfers non-path settings and knows the old master's real
+/// listen address even when `give` is invoked without `--listen` (design 0127 D1/D4, BUG-184).
 pub(crate) const HANDOVER_SETTINGS_FILE: &str = "handover.settings.json";
+
+/// Local-only JSON schema written to `<state_dir>/handover.settings.json` by a running master.
+/// `listen_addr` stays strictly on the old machine and is never copied into [`HandoverBundle`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct LocalHandoverSettingsFile {
+    #[serde(flatten)]
+    pub settings: HandoverMasterSettings,
+    /// Concrete local bind address (`IP:port`, non-zero port) that the running master serves on.
+    #[serde(default)]
+    pub listen_addr: Option<String>,
+}
 
 /// UDP port for handover short-code discovery (distinct JSON `kind` from `oxs-pair`).
 pub const HANDOVER_UDP_PORT: u16 = 8087;
@@ -96,6 +108,10 @@ pub struct TakerHello {
     /// Whether the taker explicitly passed `--replace` to rename aside conflicting cluster files.
     #[serde(default)]
     pub replace: bool,
+    /// Target machine operating system (`std::env::consts::OS`), used to name Windows Defender
+    /// Firewall in step-5 reachability guidance when the new machine's port is blocked (BUG-184).
+    #[serde(default)]
+    pub os: Option<String>,
 }
 
 /// Giver's single reply over the SPAKE2-AEAD channel after step 2 checks and user `[y/N]` (D2).

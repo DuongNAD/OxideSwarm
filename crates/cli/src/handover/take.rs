@@ -27,10 +27,10 @@ use zeroize::Zeroize;
 use crate::wordlist::PairCode;
 
 use super::bundle::{
-    apply_master_settings_to_config, available_disk_bytes, cold_result_path,
-    member_store_from_bytes, prepare_members_for_taker, probe_cluster_endpoint,
-    raw_bytes_blake3_hex, read_optional_regular, secret_bytes_blake3_hex, write_private_durable,
-    TempAuthListener, TempListenerMode,
+    apply_master_settings_to_config, available_disk_bytes, check_taker_config_state_dir,
+    cold_result_path, member_store_from_bytes, prepare_members_for_taker, probe_cluster_endpoint,
+    raw_bytes_blake3_hex, read_optional_regular, resolve_absolute_path, secret_bytes_blake3_hex,
+    write_private_durable, TempAuthListener, TempListenerMode,
 };
 use super::channel::{
     connect_encrypted_data_channel, create_private_dir, discover_giver_control_addr,
@@ -121,6 +121,8 @@ pub struct TakeOutcome {
     #[allow(dead_code)]
     pub recovered_via_old_port_poll: bool,
     pub master_settings: Option<HandoverMasterSettings>,
+    /// Config file updated with `[master].state_dir` and `[master].listen`, if any.
+    pub config_written: Option<PathBuf>,
 }
 
 /// Runs `handover take <code>` end-to-end (design 0127 D1–D5).
@@ -133,6 +135,7 @@ where
     OnCheck: FnMut(&str),
 {
     check_taker_target_state_dir(&opts.state_dir, opts.replace)?;
+    check_taker_config_state_dir(opts.config_path.as_deref(), &opts.state_dir, opts.replace)?;
 
     let node_key = load_or_create_taker_node_key(opts.node_key_path.as_deref())?;
     let bind_ip = match opts.bind_ip_override {
@@ -193,6 +196,7 @@ where
         existing_secret_blake3,
         existing_p2p_key_blake3,
         replace: opts.replace,
+        os: Some(std::env::consts::OS.to_string()),
     };
 
     // Step 1 & 2: SPAKE2 + receive single 32-byte handover secret after giver confirms `[y/N]`.
@@ -412,9 +416,17 @@ async fn run_taker_data_steps(
         }
         Ok(DataMessage::Abort { reason }) => {
             verify_listener.stop().await;
-            return Err(TakerStepError::CleanupIncoming(GridError::Config(format!(
-                "giver aborted before commit: {reason}"
-            ))));
+            let reason = if cfg!(windows)
+                && reason.contains("does not answer on port")
+                && !reason.contains("Windows Defender Firewall")
+            {
+                reason.replace("in its firewall", "in Windows Defender Firewall")
+            } else {
+                reason
+            };
+            return Err(TakerStepError::CleanupIncoming(
+                GridError::ConnectionFailed(reason),
+            ));
         }
         Ok(_) => {
             verify_listener.stop().await;
@@ -459,6 +471,7 @@ async fn run_taker_data_steps(
     let promoted = promote_incoming_dir_to_active(
         incoming_dir,
         &opts.state_dir,
+        bound_addr,
         next_epoch,
         opts.replace,
         opts.p2p_key_path.as_deref(),
@@ -469,13 +482,14 @@ async fn run_taker_data_steps(
 
     Ok(TakeOutcome {
         epoch: next_epoch,
-        state_dir: opts.state_dir.clone(),
+        state_dir: promoted.abs_state_dir,
         replaced_backup: promoted.replaced_backup,
         replaced_key_backups: promoted.replaced_key_backups,
         proved_listen_addr: bound_addr,
         verified_addrs: verify_addrs,
         recovered_via_old_port_poll: recovered_via_poll,
         master_settings: promoted.master_settings,
+        config_written: promoted.config_written,
     })
 }
 
@@ -486,6 +500,7 @@ async fn run_taker_data_steps(
 /// - `"moved, epoch N"` -> proceeds without asking.
 /// - Running active master or `"moving"` -> refuses (never starts a second master).
 /// - Unreachable (or no address recorded) -> asks the operator `[y/N]` before promoting.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_take_finish<Confirm>(
     state_dir: &Path,
     replace: bool,
@@ -493,11 +508,13 @@ pub(crate) async fn run_take_finish<Confirm>(
     secret_file_path: Option<&Path>,
     node_key_path: Option<&Path>,
     config_path: Option<&Path>,
+    listen_override: Option<SocketAddr>,
     mut confirm: Confirm,
 ) -> GridResult<TakeOutcome>
 where
     Confirm: FnMut(&str) -> GridResult<bool>,
 {
+    check_taker_config_state_dir(config_path, state_dir, replace)?;
     let (incoming_dir, epoch) = find_incoming_handover_dir(state_dir)?;
     let meta = read_staged_extra_meta_strict(&incoming_dir)?;
 
@@ -566,15 +583,20 @@ where
         }
     }
 
-    let persisted_listen = meta
-        .as_ref()
-        .and_then(|m| m.listen_addr.as_deref())
-        .and_then(|s| s.parse::<SocketAddr>().ok())
+    let persisted_listen = listen_override
+        .filter(|sa| sa.port() != 0)
+        .or_else(|| {
+            meta.as_ref()
+                .and_then(|m| m.listen_addr.as_deref())
+                .and_then(|s| s.parse::<SocketAddr>().ok())
+                .filter(|sa| sa.port() != 0)
+        })
         .unwrap_or_else(|| "0.0.0.0:8088".parse().expect("valid default socket addr"));
 
     let promoted = promote_incoming_dir_to_active(
         &incoming_dir,
         state_dir,
+        persisted_listen,
         epoch,
         replace,
         p2p_key_path,
@@ -584,13 +606,14 @@ where
 
     Ok(TakeOutcome {
         epoch,
-        state_dir: state_dir.to_path_buf(),
+        state_dir: promoted.abs_state_dir,
         replaced_backup: promoted.replaced_backup,
         replaced_key_backups: promoted.replaced_key_backups,
         proved_listen_addr: persisted_listen,
         verified_addrs: Vec::new(),
         recovered_via_old_port_poll: recovered_via_poll,
         master_settings: promoted.master_settings,
+        config_written: promoted.config_written,
     })
 }
 
@@ -864,9 +887,11 @@ async fn poll_old_master_for_commit(
 }
 
 struct PromoteResult {
+    abs_state_dir: PathBuf,
     replaced_backup: Option<PathBuf>,
     replaced_key_backups: Vec<PathBuf>,
     master_settings: Option<HandoverMasterSettings>,
+    config_written: Option<PathBuf>,
 }
 
 fn check_home_key_install_allowed(
@@ -930,18 +955,21 @@ fn install_or_clear_home_key_file(
     Ok(backup)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn promote_incoming_dir_to_active(
     incoming_dir: &Path,
     state_dir: &Path,
+    listen_addr: SocketAddr,
     epoch: u64,
     replace: bool,
     p2p_key_path: Option<&Path>,
     secret_file_path: Option<&Path>,
     config_path: Option<&Path>,
 ) -> GridResult<PromoteResult> {
-    // Parse staged metadata and validate all target paths BEFORE mutating anything on disk so
-    // corrupt metadata or another cluster's key file leaves `incoming_dir` and `STAGED_META_FILE`
-    // completely intact.
+    // Parse staged metadata and validate all target paths (including existing config state_dir)
+    // BEFORE mutating anything on disk so corrupt metadata, another cluster's key file, or a
+    // conflicting config leaves `incoming_dir` and `STAGED_META_FILE` completely intact.
+    check_taker_config_state_dir(config_path, state_dir, replace)?;
     let meta = read_staged_extra_meta_strict(incoming_dir)?;
 
     let resolved_p2p_dst = p2p_key_path
@@ -1003,9 +1031,19 @@ fn promote_incoming_dir_to_active(
             }
         }
         master_settings = m.master_settings.clone();
-        if let (Some(ref settings), Some(cfg_path)) = (&master_settings, config_path) {
-            apply_master_settings_to_config(cfg_path, settings)?;
-        }
+    }
+
+    let abs_state_dir = resolve_absolute_path(state_dir)?;
+    let mut config_written = None;
+    if let Some(cfg_path) = config_path {
+        apply_master_settings_to_config(
+            cfg_path,
+            master_settings.as_ref(),
+            &abs_state_dir,
+            listen_addr,
+            replace,
+        )?;
+        config_written = Some(cfg_path.to_path_buf());
     }
 
     HandoverState::active(epoch, now_unix_secs())
@@ -1018,9 +1056,11 @@ fn promote_incoming_dir_to_active(
     }
 
     Ok(PromoteResult {
+        abs_state_dir,
         replaced_backup,
         replaced_key_backups,
         master_settings,
+        config_written,
     })
 }
 
