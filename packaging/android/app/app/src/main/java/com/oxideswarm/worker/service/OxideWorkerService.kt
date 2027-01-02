@@ -439,6 +439,7 @@ class OxideWorkerService : Service(), WorkerEngineListener {
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to acquire MulticastLock", e)
             }
+            Unit
         }
     }
 
@@ -467,6 +468,7 @@ class OxideWorkerService : Service(), WorkerEngineListener {
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to renew CPU wake lock", e)
             }
+            Unit
         }
     }
 
@@ -504,6 +506,7 @@ class OxideWorkerService : Service(), WorkerEngineListener {
             } catch (e: Exception) {
                 Log.e(TAG, "Error releasing MulticastLock", e)
             }
+            Unit
         }
     }
 
