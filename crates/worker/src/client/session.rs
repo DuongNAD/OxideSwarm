@@ -41,8 +41,13 @@ const FAREWELL_TIMEOUT: Duration = Duration::from_secs(1);
 /// Capacity of the per-session control queue (heartbeats, telemetry, farewell).
 const CONTROL_QUEUE_CAPACITY: usize = 16;
 
-/// Capacity of the per-session data queue (task progress, results, checkpoints).
+/// Capacity of the per-session data queue (task progress, results, checkpoints, resume).
 const DATA_QUEUE_CAPACITY: usize = 64;
+
+/// Capacity of the per-session blob-request queue (`BlobRequest`, design 0132 D2).
+/// Kept strictly behind `data_rx` so queued upload/download requests never stall `TaskResult`
+/// or `Checkpoint` frames, and strictly ahead of best-effort live output (`live_rx`).
+const BLOB_QUEUE_CAPACITY: usize = 64;
 
 /// Capacity of the per-session low-priority live-output queue (`TaskOutputChunk`, design 0109 D2).
 const LIVE_SESSION_QUEUE_CAPACITY: usize = 64;
@@ -215,16 +220,22 @@ pub(super) fn rewrite_oversized_task_result(
 
 /// Writes queued messages to one lane until told to close or until a write fails.
 ///
-/// The control queue (heartbeats, telemetry, the farewell) is always drained before the next data
-/// message (progress, results, checkpoints) is started, so a burst of results can never push a
-/// heartbeat back by more than the one frame already on the wire. An oversized `TaskResult` is
-/// rewritten into a failure that fits (`rewrite_oversized_task_result`) and an oversized
-/// `Checkpoint` is dropped with a warning; any other write failure is reported through `events`.
-/// On `closing` the writer first flushes the control queue and then returns.
+/// Strict priority order (design 0109 D2, design 0132 D2):
+/// 1. `control_rx` (heartbeats, telemetry, farewell)
+/// 2. `flush_first` (trailing live-output chunks belonging to a finishing task + its `TaskResult`)
+/// 3. `data_rx` (task progress, checkpoints, results, resume — strict FIFO among themselves)
+/// 4. `blob_rx` (`BlobRequest` — matched by `request_id`, may wait behind task frames)
+/// 5. `deferred_live` / `live_rx` (`TaskOutputChunk` for other running tasks)
+///
+/// An oversized `TaskResult` is rewritten into a failure that fits (`rewrite_oversized_task_result`)
+/// and an oversized `Checkpoint` is dropped with a warning; any other write failure is reported
+/// through `events`. On `closing` the writer first flushes the control queue and then returns.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn lane_writer<W: AsyncWrite + Unpin>(
     mut writer: MessageWriter<W>,
     mut control_rx: mpsc::Receiver<WorkerMessage>,
     mut data_rx: mpsc::Receiver<WorkerMessage>,
+    mut blob_rx: mpsc::Receiver<WorkerMessage>,
     mut live_rx: mpsc::Receiver<WorkerMessage>,
     lane: &'static str,
     mut closing: watch::Receiver<bool>,
@@ -247,25 +258,29 @@ pub(super) async fn lane_writer<W: AsyncWrite + Unpin>(
                 } else {
                     match data_rx.try_recv() {
                         Ok(msg) => msg,
-                        Err(_) => {
-                            if let Some(msg) = deferred_live.pop_front() {
-                                msg
-                            } else {
-                                tokio::select! {
-                                    biased;
-                                    Some(msg) = control_rx.recv() => msg,
-                                    changed = closing.changed() => {
-                                        if changed.is_err() {
-                                            return;
+                        Err(_) => match blob_rx.try_recv() {
+                            Ok(msg) => msg,
+                            Err(_) => {
+                                if let Some(msg) = deferred_live.pop_front() {
+                                    msg
+                                } else {
+                                    tokio::select! {
+                                        biased;
+                                        Some(msg) = control_rx.recv() => msg,
+                                        changed = closing.changed() => {
+                                            if changed.is_err() {
+                                                return;
+                                            }
+                                            continue;
                                         }
-                                        continue;
+                                        Some(msg) = data_rx.recv() => msg,
+                                        Some(msg) = blob_rx.recv() => msg,
+                                        Some(msg) = live_rx.recv() => msg,
+                                        else => return,
                                     }
-                                    Some(msg) = data_rx.recv() => msg,
-                                    Some(msg) = live_rx.recv() => msg,
-                                    else => return,
                                 }
                             }
-                        }
+                        },
                     }
                 }
             }
@@ -418,9 +433,11 @@ pub(super) fn spawn_lane_reader<R: AsyncRead + Unpin + Send + 'static>(
 pub(super) struct Session {
     pub(super) control_tx: mpsc::Sender<WorkerMessage>,
     pub(super) data_tx: mpsc::Sender<WorkerMessage>,
+    pub(super) blob_tx: mpsc::Sender<WorkerMessage>,
     pub(super) live_tx: mpsc::Sender<WorkerMessage>,
     pub(super) control_rx: Option<mpsc::Receiver<WorkerMessage>>,
     pub(super) data_rx: Option<mpsc::Receiver<WorkerMessage>>,
+    pub(super) blob_rx: Option<mpsc::Receiver<WorkerMessage>>,
     pub(super) live_rx: Option<mpsc::Receiver<WorkerMessage>>,
     pub(super) inbound_tx: mpsc::Sender<Inbound>,
     pub(super) inbound_rx: mpsc::Receiver<Inbound>,
@@ -434,15 +451,18 @@ impl Session {
     pub(super) fn new(clock: Arc<IoClock>) -> Self {
         let (control_tx, control_rx) = mpsc::channel(CONTROL_QUEUE_CAPACITY);
         let (data_tx, data_rx) = mpsc::channel(DATA_QUEUE_CAPACITY);
+        let (blob_tx, blob_rx) = mpsc::channel(BLOB_QUEUE_CAPACITY);
         let (live_tx, live_rx) = mpsc::channel(LIVE_SESSION_QUEUE_CAPACITY);
         let (inbound_tx, inbound_rx) = mpsc::channel(64);
         let (closing_tx, _) = watch::channel(false);
         Self {
             control_tx,
             data_tx,
+            blob_tx,
             live_tx,
             control_rx: Some(control_rx),
             data_rx: Some(data_rx),
+            blob_rx: Some(blob_rx),
             live_rx: Some(live_rx),
             inbound_tx,
             inbound_rx,
@@ -455,7 +475,8 @@ impl Session {
 
     /// Starts the reader and writer tasks of one lane. `control` / `data` say which outbound
     /// queues this lane serves: a single TCP stream serves both, a QUIC session one each.
-    /// Live output chunks always ride the `data` lane at strictly lower priority than `data_rx`.
+    /// Blob requests ride the `data` lane at strictly lower priority than `data_rx`, and live
+    /// output chunks ride at strictly lower priority than both `data_rx` and `blob_rx`.
     pub(super) fn attach_lane<W, R>(
         &mut self,
         writer: MessageWriter<W>,
@@ -475,6 +496,10 @@ impl Session {
             .then(|| self.data_rx.take())
             .flatten()
             .unwrap_or_else(closed_queue);
+        let blob_rx = data
+            .then(|| self.blob_rx.take())
+            .flatten()
+            .unwrap_or_else(closed_queue);
         let live_rx = data
             .then(|| self.live_rx.take())
             .flatten()
@@ -483,6 +508,7 @@ impl Session {
             writer,
             control_rx,
             data_rx,
+            blob_rx,
             live_rx,
             lane,
             self.closing_tx.subscribe(),
@@ -2227,14 +2253,15 @@ impl WorkerClient {
             self.expire_resume_window("reconnected to a Master with session-resume disabled")
                 .await;
         }
-        // Blob requests ride the data queue: the QUIC data stream, never the control stream.
+        // Blob requests ride the dedicated lower-priority blob queue on the data lane so upload
+        // chunks never stall `Checkpoint` / `TaskResult` frames (design 0132 D2).
         // Snapshot the outbox and publish `blob_client` + `session_data_tx` while holding the
         // outbox lock before clearing `resume_window_active` so a task finishing right as the
         // session starts never sees both `session_data_tx == None` and `resume_window_active == false`.
         let blob_client = self
             .master_has_blobs
             .load(Ordering::Acquire)
-            .then(|| BlobClient::new(session.data_tx.clone()));
+            .then(|| BlobClient::new(session.blob_tx.clone()));
         let (buffered_checkpoints, buffered_results) = {
             let mut outbox = self
                 .pending_resume_outbox

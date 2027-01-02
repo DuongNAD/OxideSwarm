@@ -23,7 +23,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite, ReadHalf};
+use tokio::io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf};
 use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit};
 use tokio::task::{AbortHandle, JoinHandle};
 use tracing::{debug, info, warn};
@@ -34,7 +34,7 @@ use rusty_grid_core::cluster_auth::ClusterSecret;
 use rusty_grid_core::noise_auth::HandshakePurpose;
 use rusty_grid_core::protocol::{
     format_incompatible_version_error, is_protocol_version_compatible, InboundMessage,
-    MessageReader, ProtocolCapabilities, ProtocolError, PROTOCOL_VERSION_CURRENT,
+    MessageReader, MessageWriter, ProtocolCapabilities, ProtocolError, PROTOCOL_VERSION_CURRENT,
 };
 use rusty_grid_core::{
     GridError, GridResult, MasterMessage, MessageTransport, WireCodec, WorkerMessage,
@@ -150,12 +150,26 @@ fn build_register_ack(
     }
 }
 
-/// Maximum number of outbound data-lane messages buffered in `router_task` once `data_out_tx`
-/// is full (`BUG-19`).
+/// Capacity of the per-worker outbound `BlobReply` queue (design 0132 D1).
+/// Kept separate from `outbound_tx` so queued blob chunks never stall `AssignTask`,
+/// `CancelTask`, or `HeartbeatAck`.
+pub(crate) const BLOB_OUTBOUND_QUEUE_CAPACITY: usize = 64;
+
+/// Capacity of the QUIC data-lane non-blob queue behind `router_task` (`AssignTask`,
+/// `AssignTaskWithCheckpoint`, `CancelTask`, design 0132 D1).
+pub(crate) const TASK_DATA_OUT_CAPACITY: usize = 128;
+
+/// Capacity of the QUIC data-lane `BlobReply` channel between `router_task` and
+/// `data_writer_task`. Kept at 1 so `PendingDataBuffer` accounts accurately for queued
+/// blob replies up to [`MAX_PENDING_DATA_BYTES`] while keeping one chunk pre-staged.
+pub(crate) const BLOB_DATA_OUT_CAPACITY: usize = 1;
+
+/// Maximum number of outbound `BlobReply` messages buffered in `router_task` once
+/// `blob_data_tx` is full (`BUG-19`, design 0132 D1).
 pub(crate) const MAX_PENDING_DATA_MESSAGES: usize = 256;
 
-/// Maximum estimated bytes of outbound data-lane messages buffered in `router_task` once
-/// `data_out_tx` is full (`BUG-19`, 64 MiB).
+/// Maximum estimated bytes of outbound `BlobReply` messages buffered in `router_task` once
+/// `blob_data_tx` is full (`BUG-19`, design 0132 D1, 64 MiB).
 pub(crate) const MAX_PENDING_DATA_BYTES: usize = 64 * 1024 * 1024;
 
 /// Fixed byte estimate for non-`BlobReply` data-lane messages (`AssignTask`,
@@ -226,7 +240,8 @@ impl RouterBacklogStats {
     }
 }
 
-/// Bounded FIFO buffer for data-lane messages overflowed from `data_out_tx` inside `router_task`.
+/// Bounded FIFO buffer for `BlobReply` messages overflowed from `blob_data_tx` inside
+/// `router_task` (design 0132 D1: holds blob replies only; non-blob data frames use `task_data_tx`).
 struct PendingDataBuffer {
     queue: VecDeque<(MasterMessage, usize)>,
     bytes: usize,
@@ -267,6 +282,383 @@ impl PendingDataBuffer {
         self.bytes = self.bytes.saturating_sub(msg_bytes);
         self.stats.record(self.queue.len(), self.bytes);
         Some(msg)
+    }
+}
+
+/// Shared context needed by outbound writer tasks when a frame exceeds `MAX_FRAME_SIZE`.
+struct OutboundErrorContext {
+    registry: WorkerRegistry,
+    queue: TaskQueue,
+    scheduler_notify: Arc<tokio::sync::Notify>,
+    waiters: WaiterMap,
+    worker_id: Uuid,
+    session_id: u64,
+    blob_store: Option<Arc<BlobStore>>,
+    #[cfg(feature = "dashboard")]
+    broadcast_tx: Option<DashboardTx>,
+}
+
+fn try_take_shutdown(
+    shutdown_flush_rx: &mut Option<oneshot::Receiver<MasterMessage>>,
+) -> Option<MasterMessage> {
+    let rx = shutdown_flush_rx.as_mut()?;
+    match rx.try_recv() {
+        Ok(msg) => {
+            *shutdown_flush_rx = None;
+            Some(msg)
+        }
+        Err(oneshot::error::TryRecvError::Empty) => None,
+        Err(oneshot::error::TryRecvError::Closed) => {
+            *shutdown_flush_rx = None;
+            None
+        }
+    }
+}
+
+/// Single-stream (TCP) outbound writer task (design 0132 D1).
+///
+/// Serves `shutdown_flush_rx` first, then all non-`BlobReply` messages on `outbound_rx` in strict
+/// FIFO order, and only writes `BlobReply` frames (`deferred_blobs` / `blob_outbound_rx`) when no
+/// non-blob message is waiting. Any `BlobReply` injected onto `outbound_rx` is also demoted into
+/// `deferred_blobs` (up to [`MAX_PENDING_DATA_MESSAGES`]) so non-blob frames behind it still go
+/// first.
+async fn single_writer_loop<C: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    mut writer: MessageWriter<WriteHalf<StampedStream<C>>>,
+    mut outbound_rx: mpsc::Receiver<MasterMessage>,
+    mut blob_outbound_rx: mpsc::Receiver<MasterMessage>,
+    mut shutdown_flush_rx: Option<oneshot::Receiver<MasterMessage>>,
+    err_ctx: OutboundErrorContext,
+) {
+    let mut deferred_blobs: VecDeque<MasterMessage> = VecDeque::new();
+    let mut blob_closed = false;
+
+    loop {
+        if let Some(msg) = try_take_shutdown(&mut shutdown_flush_rx) {
+            let _ = writer.send_msg(&msg).await;
+            break;
+        }
+
+        // 1. Drain any ready non-blob message from `outbound_rx` ahead of all queued blobs.
+        let mut next_msg: Option<MasterMessage> = None;
+        loop {
+            match outbound_rx.try_recv() {
+                Ok(msg @ MasterMessage::BlobReply { .. })
+                    if deferred_blobs.len() < MAX_PENDING_DATA_MESSAGES =>
+                {
+                    deferred_blobs.push_back(msg);
+                }
+                Ok(msg) => {
+                    next_msg = Some(msg);
+                    break;
+                }
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => return,
+            }
+        }
+
+        // 2. If no non-blob message is ready, take the next queued `BlobReply`.
+        if next_msg.is_none() {
+            if let Some(blob) = deferred_blobs.pop_front() {
+                next_msg = Some(blob);
+            } else if !blob_closed {
+                match blob_outbound_rx.try_recv() {
+                    Ok(blob) => next_msg = Some(blob),
+                    Err(mpsc::error::TryRecvError::Empty) => {}
+                    Err(mpsc::error::TryRecvError::Disconnected) => blob_closed = true,
+                }
+            }
+        }
+
+        // 3. All queues empty: await the next event with strict priority order.
+        let msg = match next_msg {
+            Some(msg) => msg,
+            None => {
+                tokio::select! {
+                    biased;
+                    res = async {
+                        match shutdown_flush_rx.as_mut() {
+                            Some(rx) => rx.await.ok(),
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        shutdown_flush_rx = None;
+                        if let Some(msg) = res {
+                            let _ = writer.send_msg(&msg).await;
+                            break;
+                        }
+                        continue;
+                    }
+                    maybe_msg = outbound_rx.recv() => {
+                        let Some(msg) = maybe_msg else {
+                            break;
+                        };
+                        if matches!(msg, MasterMessage::BlobReply { .. })
+                            && deferred_blobs.len() < MAX_PENDING_DATA_MESSAGES
+                        {
+                            deferred_blobs.push_back(msg);
+                            continue;
+                        }
+                        msg
+                    }
+                    maybe_blob = blob_outbound_rx.recv(), if !blob_closed => {
+                        match maybe_blob {
+                            Some(blob) => blob,
+                            None => {
+                                blob_closed = true;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        match writer.send_msg(&msg).await {
+            Ok(()) => {}
+            Err(ProtocolError::FrameTooLarge { size, max }) => {
+                handle_oversized_master_message(
+                    msg,
+                    size,
+                    max,
+                    &err_ctx.registry,
+                    &err_ctx.queue,
+                    &err_ctx.scheduler_notify,
+                    &err_ctx.waiters,
+                    err_ctx.worker_id,
+                    err_ctx.session_id,
+                    err_ctx.blob_store.as_ref(),
+                    #[cfg(feature = "dashboard")]
+                    err_ctx.broadcast_tx.as_ref(),
+                )
+                .await;
+            }
+            Err(e) => {
+                debug!(error = %e, "Outbound message write failed; terminating writer task");
+                break;
+            }
+        }
+    }
+}
+
+fn enqueue_blob_reply(
+    msg: MasterMessage,
+    blob_data_tx: &mpsc::Sender<MasterMessage>,
+    pending_blobs: &mut PendingDataBuffer,
+    staged: &mut Option<(MasterMessage, usize)>,
+) -> bool {
+    if pending_blobs.is_empty() && staged.is_none() {
+        match blob_data_tx.try_send(msg) {
+            Ok(()) => return true,
+            Err(mpsc::error::TrySendError::Full(blob_msg)) => {
+                let bytes = estimate_data_message_bytes(&blob_msg);
+                pending_blobs.push_back(blob_msg, bytes);
+                return true;
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => return false,
+        }
+    }
+    let bytes = estimate_data_message_bytes(&msg);
+    if staged.is_none() && pending_blobs.fits(bytes) {
+        pending_blobs.push_back(msg, bytes);
+    } else {
+        debug_assert!(staged.is_none());
+        *staged = Some((msg, bytes));
+    }
+    true
+}
+
+fn promote_staged_blob(
+    pending_blobs: &mut PendingDataBuffer,
+    staged: &mut Option<(MasterMessage, usize)>,
+) {
+    if let Some((_, bytes)) = staged.as_ref() {
+        if pending_blobs.fits(*bytes) {
+            if let Some((msg, bytes)) = staged.take() {
+                pending_blobs.push_back(msg, bytes);
+            }
+        }
+    }
+}
+
+/// Multiplexed (QUIC) outbound router task (design 0132 D1).
+///
+/// Splits non-blob data frames (`AssignTask`, `AssignTaskWithCheckpoint`, `CancelTask`) onto
+/// `task_data_tx` and `BlobReply` frames onto `blob_data_tx` (overflowing only `BlobReply` into
+/// `PendingDataBuffer`). Control messages still route to `ctrl_out_tx`.
+async fn multiplexed_router_loop(
+    mut outbound_rx: mpsc::Receiver<MasterMessage>,
+    mut blob_outbound_rx: mpsc::Receiver<MasterMessage>,
+    ctrl_out_tx: mpsc::Sender<MasterMessage>,
+    task_data_tx: mpsc::Sender<MasterMessage>,
+    blob_data_tx: mpsc::Sender<MasterMessage>,
+    router_backlog_stats: Arc<RouterBacklogStats>,
+) {
+    let mut pending_blobs = PendingDataBuffer::new(router_backlog_stats);
+    let mut staged_task: Option<MasterMessage> = None;
+    let mut staged_outbound_blob: Option<(MasterMessage, usize)> = None;
+    let mut staged_blob: Option<(MasterMessage, usize)> = None;
+    let mut outbound_closed = false;
+    let mut blob_closed = false;
+
+    loop {
+        if outbound_closed && staged_task.is_none() && pending_blobs.is_empty() {
+            break;
+        }
+
+        tokio::select! {
+            biased;
+            permit = task_data_tx.reserve(), if staged_task.is_some() => {
+                match permit {
+                    Ok(permit) => {
+                        if let Some(msg) = staged_task.take() {
+                            permit.send(msg);
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            msg_opt = outbound_rx.recv(),
+                if !outbound_closed && staged_task.is_none() && staged_outbound_blob.is_none() =>
+            {
+                match msg_opt {
+                    Some(msg @ MasterMessage::BlobReply { .. }) => {
+                        if !enqueue_blob_reply(
+                            msg,
+                            &blob_data_tx,
+                            &mut pending_blobs,
+                            &mut staged_outbound_blob,
+                        ) {
+                            break;
+                        }
+                    }
+                    Some(
+                        msg @ (MasterMessage::AssignTask { .. }
+                        | MasterMessage::AssignTaskWithCheckpoint { .. }
+                        | MasterMessage::CancelTask { .. }),
+                    ) => match task_data_tx.try_send(msg) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(task_msg)) => {
+                            staged_task = Some(task_msg);
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => break,
+                    },
+                    Some(ctrl_msg) => {
+                        if ctrl_out_tx.send(ctrl_msg).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => {
+                        outbound_closed = true;
+                    }
+                }
+            }
+            permit = blob_data_tx.reserve(), if !pending_blobs.is_empty() => {
+                match permit {
+                    Ok(permit) => {
+                        if let Some(msg) = pending_blobs.pop_front() {
+                            permit.send(msg);
+                        }
+                        promote_staged_blob(&mut pending_blobs, &mut staged_outbound_blob);
+                        promote_staged_blob(&mut pending_blobs, &mut staged_blob);
+                    }
+                    Err(_) => break,
+                }
+            }
+            msg_opt = blob_outbound_rx.recv(),
+                if !outbound_closed
+                    && !blob_closed
+                    && staged_blob.is_none()
+                    && !pending_blobs.is_at_cap() =>
+            {
+                match msg_opt {
+                    Some(msg) => {
+                        if !enqueue_blob_reply(
+                            msg,
+                            &blob_data_tx,
+                            &mut pending_blobs,
+                            &mut staged_blob,
+                        ) {
+                            break;
+                        }
+                    }
+                    None => {
+                        blob_closed = true;
+                    }
+                }
+            }
+            else => break,
+        }
+    }
+}
+
+/// Multiplexed (QUIC) data-lane writer task (design 0132 D1).
+///
+/// Always drains non-blob task frames from `task_data_rx` before pulling a `BlobReply` from
+/// `blob_data_rx`, keeping strict FIFO order among non-blob frames.
+async fn multiplexed_data_writer_loop<D: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    mut data_writer: MessageWriter<WriteHalf<StampedStream<D>>>,
+    mut task_data_rx: mpsc::Receiver<MasterMessage>,
+    mut blob_data_rx: mpsc::Receiver<MasterMessage>,
+    data_write_timeout: Duration,
+    data_writer_err_tx: mpsc::Sender<ProtocolError>,
+    err_ctx: OutboundErrorContext,
+) {
+    loop {
+        let msg = match task_data_rx.try_recv() {
+            Ok(msg) => msg,
+            Err(_) => {
+                tokio::select! {
+                    biased;
+                    Some(msg) = task_data_rx.recv() => msg,
+                    Some(msg) = blob_data_rx.recv() => msg,
+                    else => break,
+                }
+            }
+        };
+
+        let send_res =
+            match tokio::time::timeout(data_write_timeout, data_writer.send_msg(&msg)).await {
+                Ok(res) => res,
+                Err(_) => {
+                    let timeout_secs = data_write_timeout.as_secs();
+                    warn!(
+                        worker_id = %err_ctx.worker_id,
+                        session_id = err_ctx.session_id,
+                        variant = %msg.variant_name(),
+                        timeout_secs = timeout_secs,
+                        "Data lane write timed out; terminating worker session"
+                    );
+                    Err(ProtocolError::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("data lane write timed out after {timeout_secs}s"),
+                    )))
+                }
+            };
+        match send_res {
+            Ok(()) => {}
+            Err(ProtocolError::FrameTooLarge { size, max }) => {
+                handle_oversized_master_message(
+                    msg,
+                    size,
+                    max,
+                    &err_ctx.registry,
+                    &err_ctx.queue,
+                    &err_ctx.scheduler_notify,
+                    &err_ctx.waiters,
+                    err_ctx.worker_id,
+                    err_ctx.session_id,
+                    err_ctx.blob_store.as_ref(),
+                    #[cfg(feature = "dashboard")]
+                    err_ctx.broadcast_tx.as_ref(),
+                )
+                .await;
+            }
+            Err(e) => {
+                debug!(error = %e, "Data writer send error; terminating");
+                let _ = data_writer_err_tx.try_send(e);
+                break;
+            }
+        }
     }
 }
 
@@ -576,6 +968,7 @@ pub(crate) struct WorkerSession<
     negotiated_features: ProtocolCapabilities,
     lanes: ActiveLanes<C, D>,
     outbound_tx: mpsc::Sender<MasterMessage>,
+    blob_outbound_tx: mpsc::Sender<MasterMessage>,
     blob_service: Option<BlobService>,
     registry: WorkerRegistry,
     queue: TaskQueue,
@@ -985,7 +1378,9 @@ impl<
         let worker_supports_resume =
             negotiated_features.contains(ProtocolCapabilities::SESSION_RESUME);
 
-        let (outbound_tx, mut outbound_rx) = mpsc::channel::<MasterMessage>(128);
+        let (outbound_tx, outbound_rx) = mpsc::channel::<MasterMessage>(128);
+        let (blob_outbound_tx, blob_outbound_rx) =
+            mpsc::channel::<MasterMessage>(BLOB_OUTBOUND_QUEUE_CAPACITY);
         let registration = match registry
             .register_session_with_member_store(
                 worker_id,
@@ -1190,64 +1585,26 @@ impl<
         // 5. Split transport(s) and spawn outbound writer task(s)
         let lanes = match pre_auth {
             PreAuthSession::Single { transport, .. } => {
-                let (mut writer, reader) = transport.split();
-                let writer_registry = registry.clone();
-                let writer_queue = queue.clone();
-                let writer_sched_notify = Arc::clone(&scheduler_notify);
-                let writer_waiters = Arc::clone(&waiters);
-                let writer_blob_store = blob_store.clone();
-                #[cfg(feature = "dashboard")]
-                let writer_broadcast_tx = broadcast_tx.clone();
+                let (writer, reader) = transport.split();
+                let err_ctx = OutboundErrorContext {
+                    registry: registry.clone(),
+                    queue: queue.clone(),
+                    scheduler_notify: Arc::clone(&scheduler_notify),
+                    waiters: Arc::clone(&waiters),
+                    worker_id,
+                    session_id,
+                    blob_store: blob_store.clone(),
+                    #[cfg(feature = "dashboard")]
+                    broadcast_tx: broadcast_tx.clone(),
+                };
                 let (shutdown_flush_tx, shutdown_flush_rx) = oneshot::channel::<MasterMessage>();
-                let mut shutdown_flush_rx = Some(shutdown_flush_rx);
-                let writer_task = tokio::spawn(async move {
-                    loop {
-                        tokio::select! {
-                            biased;
-                            res = async {
-                                match shutdown_flush_rx.as_mut() {
-                                    Some(rx) => rx.await.ok(),
-                                    None => std::future::pending().await,
-                                }
-                            } => {
-                                shutdown_flush_rx = None;
-                                if let Some(msg) = res {
-                                    let _ = writer.send_msg(&msg).await;
-                                    break;
-                                }
-                            }
-                            maybe_msg = outbound_rx.recv() => {
-                                let Some(msg) = maybe_msg else {
-                                    break;
-                                };
-                                match writer.send_msg(&msg).await {
-                                    Ok(()) => {}
-                                    Err(ProtocolError::FrameTooLarge { size, max }) => {
-                                        handle_oversized_master_message(
-                                            msg,
-                                            size,
-                                            max,
-                                            &writer_registry,
-                                            &writer_queue,
-                                            &writer_sched_notify,
-                                            &writer_waiters,
-                                            worker_id,
-                                            session_id,
-                                            writer_blob_store.as_ref(),
-                                            #[cfg(feature = "dashboard")]
-                                            writer_broadcast_tx.as_ref(),
-                                        )
-                                        .await;
-                                    }
-                                    Err(e) => {
-                                        debug!(error = %e, "Outbound message write failed; terminating writer task");
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                });
+                let writer_task = tokio::spawn(single_writer_loop(
+                    writer,
+                    outbound_rx,
+                    blob_outbound_rx,
+                    Some(shutdown_flush_rx),
+                    err_ctx,
+                ));
                 let writer_abort = writer_task.abort_handle();
                 ActiveLanes::Single {
                     reader,
@@ -1265,116 +1622,24 @@ impl<
                 ..
             } => {
                 let (mut ctrl_writer, ctrl_reader) = ctrl_transport.split();
-                let (mut data_writer, data_reader) = data_transport.split();
+                let (data_writer, data_reader) = data_transport.split();
 
                 let (ctrl_out_tx, mut ctrl_out_rx) = mpsc::channel::<MasterMessage>(64);
-                let (data_out_tx, mut data_out_rx) = mpsc::channel::<MasterMessage>(64);
+                let (task_data_tx, task_data_rx) =
+                    mpsc::channel::<MasterMessage>(TASK_DATA_OUT_CAPACITY);
+                let (blob_data_tx, blob_data_rx) =
+                    mpsc::channel::<MasterMessage>(BLOB_DATA_OUT_CAPACITY);
                 let (data_writer_err_tx, data_writer_err_rx) = mpsc::channel::<ProtocolError>(1);
                 let ctrl_reply_tx = ctrl_out_tx.clone();
 
-                let router_task = tokio::spawn(async move {
-                    let mut pending_data = PendingDataBuffer::new(router_backlog_stats);
-
-                    loop {
-                        if pending_data.is_empty() {
-                            match outbound_rx.recv().await {
-                                Some(msg) => match msg {
-                                    MasterMessage::AssignTask { .. }
-                                    | MasterMessage::AssignTaskWithCheckpoint { .. }
-                                    | MasterMessage::CancelTask { .. }
-                                    | MasterMessage::BlobReply { .. } => {
-                                        match data_out_tx.try_send(msg) {
-                                            Ok(()) => {}
-                                            Err(tokio::sync::mpsc::error::TrySendError::Full(
-                                                data_msg,
-                                            )) => {
-                                                let msg_bytes =
-                                                    estimate_data_message_bytes(&data_msg);
-                                                pending_data.push_back(data_msg, msg_bytes);
-                                            }
-                                            Err(
-                                                tokio::sync::mpsc::error::TrySendError::Closed(_),
-                                            ) => break,
-                                        }
-                                    }
-                                    ctrl_msg => {
-                                        if ctrl_out_tx.send(ctrl_msg).await.is_err() {
-                                            break;
-                                        }
-                                    }
-                                },
-                                None => break,
-                            }
-                        } else if pending_data.is_at_cap() {
-                            match data_out_tx.reserve().await {
-                                Ok(permit) => {
-                                    if let Some(msg) = pending_data.pop_front() {
-                                        permit.send(msg);
-                                    }
-                                }
-                                Err(_) => break,
-                            }
-                        } else {
-                            tokio::select! {
-                                send_permit = data_out_tx.reserve() => {
-                                    match send_permit {
-                                        Ok(permit) => {
-                                            if let Some(msg) = pending_data.pop_front() {
-                                                permit.send(msg);
-                                            }
-                                        }
-                                        Err(_) => break,
-                                    }
-                                }
-                                msg_opt = outbound_rx.recv() => {
-                                    match msg_opt {
-                                        Some(msg) => match msg {
-                                            MasterMessage::AssignTask { .. }
-                                            | MasterMessage::AssignTaskWithCheckpoint { .. }
-                                            | MasterMessage::CancelTask { .. }
-                                            | MasterMessage::BlobReply { .. } => {
-                                                let msg_bytes = estimate_data_message_bytes(&msg);
-                                                let mut closed = false;
-                                                while !pending_data.fits(msg_bytes) {
-                                                    match data_out_tx.reserve().await {
-                                                        Ok(permit) => {
-                                                            if let Some(front) =
-                                                                pending_data.pop_front()
-                                                            {
-                                                                permit.send(front);
-                                                            }
-                                                        }
-                                                        Err(_) => {
-                                                            closed = true;
-                                                            break;
-                                                        }
-                                                    }
-                                                }
-                                                if closed {
-                                                    break;
-                                                }
-                                                pending_data.push_back(msg, msg_bytes);
-                                            }
-                                            ctrl_msg => {
-                                                if ctrl_out_tx.send(ctrl_msg).await.is_err() {
-                                                    break;
-                                                }
-                                            }
-                                        },
-                                        None => {
-                                            while let Some(msg) = pending_data.pop_front() {
-                                                if data_out_tx.send(msg).await.is_err() {
-                                                    break;
-                                                }
-                                            }
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                });
+                let router_task = tokio::spawn(multiplexed_router_loop(
+                    outbound_rx,
+                    blob_outbound_rx,
+                    ctrl_out_tx,
+                    task_data_tx,
+                    blob_data_tx,
+                    router_backlog_stats,
+                ));
 
                 let (shutdown_flush_tx, shutdown_flush_rx) = oneshot::channel::<MasterMessage>();
                 let mut shutdown_flush_rx = Some(shutdown_flush_rx);
@@ -1420,64 +1685,25 @@ impl<
                     }
                 });
 
-                let data_registry = registry.clone();
-                let data_queue = queue.clone();
-                let data_sched_notify = Arc::clone(&scheduler_notify);
-                let data_waiters = Arc::clone(&waiters);
-                let data_blob_store = blob_store.clone();
-                #[cfg(feature = "dashboard")]
-                let data_broadcast_tx = broadcast_tx.clone();
-                let data_writer_task = tokio::spawn(async move {
-                    while let Some(msg) = data_out_rx.recv().await {
-                        let send_res = match tokio::time::timeout(
-                            data_write_timeout,
-                            data_writer.send_msg(&msg),
-                        )
-                        .await
-                        {
-                            Ok(res) => res,
-                            Err(_) => {
-                                let timeout_secs = data_write_timeout.as_secs();
-                                warn!(
-                                    worker_id = %worker_id,
-                                    session_id = session_id,
-                                    variant = %msg.variant_name(),
-                                    timeout_secs = timeout_secs,
-                                    "Data lane write timed out; terminating worker session"
-                                );
-                                Err(ProtocolError::Io(std::io::Error::new(
-                                    std::io::ErrorKind::TimedOut,
-                                    format!("data lane write timed out after {timeout_secs}s"),
-                                )))
-                            }
-                        };
-                        match send_res {
-                            Ok(()) => {}
-                            Err(ProtocolError::FrameTooLarge { size, max }) => {
-                                handle_oversized_master_message(
-                                    msg,
-                                    size,
-                                    max,
-                                    &data_registry,
-                                    &data_queue,
-                                    &data_sched_notify,
-                                    &data_waiters,
-                                    worker_id,
-                                    session_id,
-                                    data_blob_store.as_ref(),
-                                    #[cfg(feature = "dashboard")]
-                                    data_broadcast_tx.as_ref(),
-                                )
-                                .await;
-                            }
-                            Err(e) => {
-                                debug!(error = %e, "Data writer send error; terminating");
-                                let _ = data_writer_err_tx.try_send(e);
-                                break;
-                            }
-                        }
-                    }
-                });
+                let err_ctx = OutboundErrorContext {
+                    registry: registry.clone(),
+                    queue: queue.clone(),
+                    scheduler_notify: Arc::clone(&scheduler_notify),
+                    waiters: Arc::clone(&waiters),
+                    worker_id,
+                    session_id,
+                    blob_store: blob_store.clone(),
+                    #[cfg(feature = "dashboard")]
+                    broadcast_tx: broadcast_tx.clone(),
+                };
+                let data_writer_task = tokio::spawn(multiplexed_data_writer_loop(
+                    data_writer,
+                    task_data_rx,
+                    blob_data_rx,
+                    data_write_timeout,
+                    data_writer_err_tx,
+                    err_ctx,
+                ));
 
                 let ctrl_writer_abort = ctrl_writer_task.abort_handle();
                 ActiveLanes::Multiplexed {
@@ -1496,7 +1722,7 @@ impl<
 
         let blob_service = blob_store
             .clone()
-            .map(|store| BlobService::spawn(store, outbound_tx.clone()));
+            .map(|store| BlobService::spawn(store, blob_outbound_tx.clone()));
 
         let sched_notify = scheduler_notify.clone();
         tokio::spawn(async move {
@@ -1510,6 +1736,7 @@ impl<
             negotiated_features,
             lanes,
             outbound_tx,
+            blob_outbound_tx,
             blob_service,
             registry,
             queue,
@@ -1781,7 +2008,7 @@ impl<
             ) => {
                 serve_worker_blob_request(
                     self.blob_service.as_ref(),
-                    &self.outbound_tx,
+                    &self.blob_outbound_tx,
                     request_id,
                     request,
                 )
@@ -3017,8 +3244,9 @@ mod tests {
     async fn test_multiplexed_data_lane_backlog_capped_by_messages_and_bytes() {
         use rusty_grid_core::blob_transfer::BLOB_CHUNK_BYTES;
 
-        // Part 1: Message-count cap (`MAX_PENDING_DATA_MESSAGES = 256`) when the data lane is
-        // never drained.
+        // Part 1: Message-count cap (`MAX_PENDING_DATA_MESSAGES = 256`) on `PendingDataBuffer`,
+        // which holds `BlobReply` frames only (design 0132 D1), when the data lane is never
+        // drained.
         {
             let registry = WorkerRegistry::new();
             let queue = TaskQueue::new();
@@ -3027,7 +3255,7 @@ mod tests {
             let (stop_tx, stop_rx) = watch::channel(false);
 
             let (c_master, c_worker) = tokio::io::duplex(64 * 1024);
-            // 64-byte data duplex buffer so the very first `AssignTask` blocks inside
+            // 64-byte data duplex buffer so the very first ~300 B `BlobReply` blocks inside
             // `data_writer_task` while `_d_worker` is never read.
             let (d_master, _d_worker) = tokio::io::duplex(64);
             let (session_task, stats) = spawn_test_multiplexed_session_with_stats(
@@ -3069,45 +3297,40 @@ mod tests {
                 .await
                 .unwrap();
 
-            // Send enough small `AssignTask` messages to fill:
-            //   1 in `data_writer_task` (blocked writing to `d_master`),
-            //  64 in `data_out_tx` (capacity 64),
-            // 256 in `pending_data` (`MAX_PENDING_DATA_MESSAGES`),
+            // Send enough `BlobReply` messages to fill:
+            //   1 in `data_writer_task` (blocked writing to 64 B `d_master`),
+            //   1 in `blob_data_tx` (`BLOB_DATA_OUT_CAPACITY`),
+            // 256 in `pending_blobs` (`MAX_PENDING_DATA_MESSAGES`),
+            //   1 in `staged_outbound_blob`,
             // 128 in `outbound_rx` (capacity 128).
-            let total_capacity = 1 + 64 + MAX_PENDING_DATA_MESSAGES + 128;
+            let blob_id = BlobId::of(b"bug19-msg-cap-blob");
+            let total_capacity = 1 + BLOB_DATA_OUT_CAPACITY + MAX_PENDING_DATA_MESSAGES + 1 + 128;
             let mut accepted = 0usize;
             for i in 0..(total_capacity + 32) {
-                let task = Task::new(
-                    TaskSpec::Command {
-                        program: "echo".into(),
-                        args: vec![format!("msg-cap-{i}"), "x".repeat(256)],
-                        env: HashMap::new(),
-                        working_dir: None,
-                        stdin: None,
-                    },
-                    TaskRequirements::generic(1, 64),
-                );
-                match outbound_tx.try_send(MasterMessage::AssignTask { task }) {
+                let make_msg = |req_id: u64| {
+                    if req_id == 0 {
+                        // Oversize past the 64-byte duplex pipe so `data_writer_task` blocks.
+                        MasterMessage::BlobReply {
+                            request_id: req_id,
+                            reply: BlobReply::Failed {
+                                message: "b".repeat(256),
+                            },
+                        }
+                    } else {
+                        MasterMessage::BlobReply {
+                            request_id: req_id,
+                            reply: BlobReply::NotFound { id: blob_id },
+                        }
+                    }
+                };
+                match outbound_tx.try_send(make_msg(i as u64)) {
                     Ok(()) => {
                         accepted += 1;
                         tokio::task::yield_now().await;
                     }
-                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(retry_msg)) => {
                         tokio::time::sleep(Duration::from_millis(10)).await;
-                        let retry_task = Task::new(
-                            TaskSpec::Command {
-                                program: "echo".into(),
-                                args: vec![format!("msg-cap-retry-{i}"), "x".repeat(256)],
-                                env: HashMap::new(),
-                                working_dir: None,
-                                stdin: None,
-                            },
-                            TaskRequirements::generic(1, 64),
-                        );
-                        if outbound_tx
-                            .try_send(MasterMessage::AssignTask { task: retry_task })
-                            .is_ok()
-                        {
+                        if outbound_tx.try_send(retry_msg).is_ok() {
                             accepted += 1;
                         } else {
                             break;
@@ -3123,12 +3346,12 @@ mod tests {
             assert_eq!(
                 stats.pending_messages(),
                 MAX_PENDING_DATA_MESSAGES,
-                "router pending_data must stop at MAX_PENDING_DATA_MESSAGES"
+                "router pending_blobs must stop at MAX_PENDING_DATA_MESSAGES"
             );
             assert_eq!(
                 stats.max_pending_messages(),
                 MAX_PENDING_DATA_MESSAGES,
-                "router pending_data count must never exceed MAX_PENDING_DATA_MESSAGES"
+                "router pending_blobs count must never exceed MAX_PENDING_DATA_MESSAGES"
             );
             assert_eq!(
                 stats.pending_bytes(),
@@ -3137,7 +3360,7 @@ mod tests {
             assert!(stats.max_pending_bytes() <= MAX_PENDING_DATA_BYTES);
             assert_eq!(
                 accepted, total_capacity,
-                "once data_writer (1) + data_out_tx (64) + pending_data (256) + outbound_rx (128) are full, outbound_tx must backpressure further sends"
+                "once data_writer (1) + blob_data_tx ({BLOB_DATA_OUT_CAPACITY}) + pending_blobs ({MAX_PENDING_DATA_MESSAGES}) + staged (1) + outbound_rx (128) are full, outbound_tx must backpressure further sends"
             );
             assert!(
                 matches!(
@@ -3147,21 +3370,11 @@ mod tests {
                     }),
                     Err(tokio::sync::mpsc::error::TrySendError::Full(_))
                 ),
-                "outbound_tx must remain full and reject additional data messages while data lane is undrained"
+                "outbound_tx must remain full and reject additional messages while data lane is undrained"
             );
 
-            // Control-lane behavior while `pending_data` is at its cap:
-            // - Inbound control messages answered via `ctrl_reply_tx` (`Heartbeat` ->
-            //   `HeartbeatAck`, `ClaimMasterRole` -> `RoleHandoverAck`, and master `Shutdown`)
-            //   write directly to `ctrl_out_tx`, bypassing `outbound_rx` and `router_task`, so
-            //   they continue flowing unimpeded even when `pending_data` is at its cap and
-            //   `outbound_tx` is completely full.
-            // - No control message is sent through the shared `outbound_tx` channel today.
-            //   `router_task` still forwards a non-data `MasterMessage` it finds there (a
-            //   defensive `ctrl_msg` arm). Such a message would wait in `outbound_rx` behind the
-            //   stalled data backlog once `pending_data` reaches `MAX_PENDING_DATA_MESSAGES` or
-            //   `MAX_PENDING_DATA_BYTES`, until `data_out_tx` drains `pending_data` below the cap
-            //   or `DATA_LANE_WRITE_TIMEOUT` ends the session.
+            // Control-lane heartbeats continue flowing unimpeded via `ctrl_reply_tx` ->
+            // `ctrl_out_tx` while `pending_blobs` is at its cap.
             for ts in [3_001_u64, 3_002, 3_003] {
                 mux_ctrl
                     .send_msg(&WorkerMessage::Heartbeat {
@@ -3179,7 +3392,7 @@ mod tests {
                 )
                 .await
                 .expect(
-                    "HeartbeatAck must arrive on control lane while pending_data is at message cap",
+                    "HeartbeatAck must arrive on control lane while pending_blobs is at message cap",
                 )
                 .expect("control lane decode must succeed")
                 .expect("control lane must stay open");
@@ -3190,9 +3403,105 @@ mod tests {
             session_task.abort();
         }
 
+        // Part 1b: Non-blob `AssignTask` messages bypass `PendingDataBuffer` (`stats` stays 0)
+        // and still backpressure cleanly once `task_data_tx` + `staged_task` + `outbound_rx` fill.
+        {
+            let registry = WorkerRegistry::new();
+            let queue = TaskQueue::new();
+            let scheduler_notify = Arc::new(tokio::sync::Notify::new());
+            let waiters: WaiterMap = Arc::new(RwLock::new(HashMap::new()));
+            let (stop_tx, stop_rx) = watch::channel(false);
+
+            let (c_master, c_worker) = tokio::io::duplex(64 * 1024);
+            let (d_master, _d_worker) = tokio::io::duplex(64);
+            let (session_task, stats) = spawn_test_multiplexed_session_with_stats(
+                c_master,
+                d_master,
+                registry.clone(),
+                queue.clone(),
+                Arc::clone(&scheduler_notify),
+                Arc::clone(&waiters),
+                stop_rx,
+                None,
+            );
+
+            let mut mux_ctrl = MessageTransport::new(c_worker);
+            let worker_id = Uuid::new_v4();
+            mux_ctrl
+                .send_msg(&WorkerMessage::Register {
+                    worker_id,
+                    capabilities: WorkerCapabilities::new(
+                        "bug19-task-cap-worker",
+                        4,
+                        4096,
+                        false,
+                        false,
+                        None,
+                    ),
+                    protocol_version: PROTOCOL_VERSION_CURRENT,
+                    features: ProtocolCapabilities::all_supported(),
+                })
+                .await
+                .unwrap();
+            match mux_ctrl.recv_msg::<MasterMessage>().await.unwrap() {
+                Some(MasterMessage::RegisterAck { accepted: true, .. }) => {}
+                other => panic!("expected RegisterAck, got {other:?}"),
+            }
+            let session_id = registry.get_worker(worker_id).await.unwrap().session_id;
+            let (outbound_tx, _) = registry
+                .reserve_dispatch(&worker_id, session_id)
+                .await
+                .unwrap();
+
+            let task_capacity = 1 + TASK_DATA_OUT_CAPACITY + 1 + 128;
+            let mut accepted = 0usize;
+            for i in 0..(task_capacity + 32) {
+                let make_task = || MasterMessage::AssignTask {
+                    task: Task::new(
+                        TaskSpec::Command {
+                            program: "echo".into(),
+                            args: vec![format!("task-cap-{i}"), "t".repeat(256)],
+                            env: HashMap::new(),
+                            working_dir: None,
+                            stdin: None,
+                        },
+                        TaskRequirements::generic(1, 64),
+                    ),
+                };
+                match outbound_tx.try_send(make_task()) {
+                    Ok(()) => {
+                        accepted += 1;
+                        tokio::task::yield_now().await;
+                    }
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(retry_msg)) => {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        if outbound_tx.try_send(retry_msg).is_ok() {
+                            accepted += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                        panic!("outbound_tx closed unexpectedly");
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            assert_eq!(
+                stats.pending_messages(),
+                0,
+                "PendingDataBuffer must hold BlobReply frames only, never AssignTask"
+            );
+            assert_eq!(accepted, task_capacity);
+
+            let _ = stop_tx.send(true);
+            session_task.abort();
+        }
+
         // Part 2: Byte cap (`MAX_PENDING_DATA_BYTES = 64 MiB`) when the data lane is never
-        // drained, including a leading small `AssignTask` so a 4 MiB `BlobReply::Chunk` at the
-        // boundary cannot push `pending_bytes` above `MAX_PENDING_DATA_BYTES`.
+        // drained, including a leading small `BlobReply::NotFound` (1 KiB) so a 4 MiB
+        // `BlobReply::Chunk` at the boundary cannot push `pending_bytes` above
+        // `MAX_PENDING_DATA_BYTES`.
         {
             let registry = WorkerRegistry::new();
             let queue = TaskQueue::new();
@@ -3246,24 +3555,26 @@ mod tests {
             let shared_chunk = Bytes::from(vec![0x5A_u8; BLOB_CHUNK_BYTES]);
             let blob_id = BlobId::of(b"bug19-byte-cap-blob");
 
-            // First fill `data_writer_task` (1) and `data_out_tx` (64), then place 1 small
-            // `AssignTask` (1024 B) into `pending_data` followed by 4 MiB `BlobReply::Chunk`s.
-            // Because 1024 B + 16 * 4 MiB > 64 MiB, `pending_data` may accept at most 15 of the
+            // First block `data_writer_task` (1 frame > 64 B), fill `blob_data_tx` (1 frame),
+            // and place 1 small `BlobReply::NotFound` (1024 B) into `pending_blobs`.
+            // Because 1024 B + 16 * 4 MiB > 64 MiB, `pending_blobs` may accept at most 15 of the
             // 4 MiB chunks (16 messages total: 1024 B + 60 MiB < 64 MiB) and must hold the 16th
-            // 4 MiB chunk waiting for `data_out_tx` room without exceeding `MAX_PENDING_DATA_BYTES`.
-            for i in 0..66 {
-                let task = Task::new(
-                    TaskSpec::Command {
-                        program: "echo".into(),
-                        args: vec![format!("seed-{i}"), "s".repeat(256)],
-                        env: HashMap::new(),
-                        working_dir: None,
-                        stdin: None,
+            // 4 MiB chunk in `staged_outbound_blob` without exceeding `MAX_PENDING_DATA_BYTES`.
+            outbound_tx
+                .send(MasterMessage::BlobReply {
+                    request_id: 9_000,
+                    reply: BlobReply::Failed {
+                        message: "s".repeat(256),
                     },
-                    TaskRequirements::generic(1, 64),
-                );
+                })
+                .await
+                .unwrap();
+            for seed_req in 9_001..=(9_000 + BLOB_DATA_OUT_CAPACITY as u64 + 1) {
                 outbound_tx
-                    .send(MasterMessage::AssignTask { task })
+                    .send(MasterMessage::BlobReply {
+                        request_id: seed_req,
+                        reply: BlobReply::NotFound { id: blob_id },
+                    })
                     .await
                     .unwrap();
             }
@@ -3310,7 +3621,7 @@ mod tests {
             assert_eq!(
                 stats.pending_messages(),
                 16,
-                "1 AssignTask (1 KiB) + 15 BlobReply chunks (60 MiB) fit in pending_data while the 16th 4 MiB chunk waits for data_out_tx room"
+                "1 small BlobReply (1 KiB) + 15 BlobReply chunks (60 MiB) fit in pending_blobs while the 16th 4 MiB chunk waits for blob_data_tx room"
             );
             assert_eq!(
                 stats.pending_bytes(),
@@ -3328,10 +3639,10 @@ mod tests {
             );
             assert!(
                 sent_chunks >= 16 + 128,
-                "15 chunks in pending_data + 1 staged chunk + 128 in outbound_rx must fill outbound_tx"
+                "15 chunks in pending_blobs + 1 staged chunk + 128 in outbound_rx must fill outbound_tx"
             );
 
-            // Heartbeats on the control lane must still be answered while `pending_data` is
+            // Heartbeats on the control lane must still be answered while `pending_blobs` is
             // blocked at the byte cap.
             mux_ctrl
                 .send_msg(&WorkerMessage::Heartbeat {
@@ -3348,7 +3659,7 @@ mod tests {
                 mux_ctrl.recv_msg::<MasterMessage>(),
             )
             .await
-            .expect("HeartbeatAck must arrive on control lane while pending_data is at byte cap")
+            .expect("HeartbeatAck must arrive on control lane while pending_blobs is at byte cap")
             .expect("control lane decode must succeed")
             .expect("control lane must stay open");
             assert_eq!(ack, MasterMessage::HeartbeatAck { timestamp: 4_004 });
@@ -4504,5 +4815,409 @@ mod tests {
         );
 
         let _ = stop_tx.send(true);
+    }
+
+    /// Deterministic write gate for NET-11 D1 tests: parks the writer inside `poll_write`
+    /// without timers or timing assertions until released by the test.
+    struct HoldGate {
+        held: std::sync::atomic::AtomicBool,
+        parked_tx: watch::Sender<bool>,
+        waker: std::sync::Mutex<Option<std::task::Waker>>,
+    }
+
+    impl HoldGate {
+        fn new(held: bool) -> Arc<Self> {
+            let (parked_tx, _) = watch::channel(false);
+            Arc::new(Self {
+                held: std::sync::atomic::AtomicBool::new(held),
+                parked_tx,
+                waker: std::sync::Mutex::new(None),
+            })
+        }
+
+        fn hold(&self) {
+            let _ = self.parked_tx.send(false);
+            self.held.store(true, Ordering::SeqCst);
+        }
+
+        fn release(&self) {
+            self.held.store(false, Ordering::SeqCst);
+            let _ = self.parked_tx.send(false);
+            if let Some(w) = self.waker.lock().unwrap().take() {
+                w.wake();
+            }
+        }
+
+        async fn wait_parked(&self) {
+            let mut rx = self.parked_tx.subscribe();
+            let _ = rx.wait_for(|&p| p).await;
+        }
+    }
+
+    struct HoldableStream {
+        inner: tokio::io::DuplexStream,
+        gate: Arc<HoldGate>,
+    }
+
+    impl AsyncRead for HoldableStream {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for HoldableStream {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if self.gate.held.load(Ordering::SeqCst) {
+                *self.gate.waker.lock().unwrap() = Some(cx.waker().clone());
+                if self.gate.held.load(Ordering::SeqCst) {
+                    let _ = self.gate.parked_tx.send(true);
+                    return std::task::Poll::Pending;
+                }
+            }
+            std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    #[tokio::test]
+    async fn test_net11_tcp_task_and_cancel_go_ahead_of_16_queued_blob_replies() {
+        let (master_raw, worker_raw) = tokio::io::duplex(256 * 1024);
+        let gate = HoldGate::new(true);
+        let rx_clock = RxClock::new();
+        let transport = MessageTransport::with_codec(
+            StampedStream::new(
+                HoldableStream {
+                    inner: master_raw,
+                    gate: Arc::clone(&gate),
+                },
+                rx_clock,
+            ),
+            WireCodec::Bincode,
+        );
+        let (writer, _reader) = transport.split();
+        let (outbound_tx, outbound_rx) = mpsc::channel(128);
+        let (blob_outbound_tx, blob_outbound_rx) = mpsc::channel(BLOB_OUTBOUND_QUEUE_CAPACITY);
+        let err_ctx = OutboundErrorContext {
+            registry: WorkerRegistry::new(),
+            queue: TaskQueue::new(),
+            scheduler_notify: Arc::new(tokio::sync::Notify::new()),
+            waiters: Arc::new(RwLock::new(HashMap::new())),
+            worker_id: Uuid::new_v4(),
+            session_id: 1,
+            blob_store: None,
+            #[cfg(feature = "dashboard")]
+            broadcast_tx: None,
+        };
+        let writer_task = tokio::spawn(single_writer_loop(
+            writer,
+            outbound_rx,
+            blob_outbound_rx,
+            None,
+            err_ctx,
+        ));
+        let mut peer = MessageTransport::with_codec(worker_raw, WireCodec::Bincode);
+
+        let blob_id = BlobId::of(b"net11-tcp-blob");
+        let make_chunk = |req_id: u64| MasterMessage::BlobReply {
+            request_id: req_id,
+            reply: BlobReply::Chunk {
+                id: blob_id,
+                offset: req_id * 1024,
+                total_size: 17 * 1024,
+                data: Bytes::from(vec![0x5Au8; 1024]),
+            },
+        };
+
+        // Chunk 0 enters `poll_write` and parks behind the hold gate.
+        blob_outbound_tx.send(make_chunk(0)).await.unwrap();
+        gate.wait_parked().await;
+
+        // Queue 16 more chunks in `blob_outbound_tx`, then a task + its cancel + a heartbeat ack
+        // on `outbound_tx`.
+        for req_id in 1..=16_u64 {
+            blob_outbound_tx.send(make_chunk(req_id)).await.unwrap();
+        }
+        let task = Task::new(
+            TaskSpec::Command {
+                program: "echo".into(),
+                args: vec!["probe".into()],
+                env: HashMap::new(),
+                working_dir: None,
+                stdin: None,
+            },
+            TaskRequirements::generic(1, 64),
+        );
+        let task_id = task.id;
+        outbound_tx
+            .send(MasterMessage::AssignTask { task })
+            .await
+            .unwrap();
+        outbound_tx
+            .send(MasterMessage::CancelTask {
+                task_id,
+                reason: Some("cancel after assign".into()),
+            })
+            .await
+            .unwrap();
+        outbound_tx
+            .send(MasterMessage::HeartbeatAck { timestamp: 777 })
+            .await
+            .unwrap();
+
+        gate.release();
+
+        let mut labels = Vec::new();
+        for _ in 0..20 {
+            let msg = peer
+                .recv_msg::<MasterMessage>()
+                .await
+                .unwrap()
+                .expect("frame");
+            labels.push(match msg {
+                MasterMessage::BlobReply { request_id, .. } => format!("blob:{request_id}"),
+                MasterMessage::AssignTask { task } => {
+                    assert_eq!(task.id, task_id);
+                    "assign".to_string()
+                }
+                MasterMessage::CancelTask { task_id: cid, .. } => {
+                    assert_eq!(cid, task_id);
+                    "cancel".to_string()
+                }
+                MasterMessage::HeartbeatAck { timestamp } => format!("hb:{timestamp}"),
+                other => panic!("unexpected frame: {other:?}"),
+            });
+        }
+
+        let mut expected = vec![
+            "blob:0".to_string(),
+            "assign".to_string(),
+            "cancel".to_string(),
+            "hb:777".to_string(),
+        ];
+        for req_id in 1..=16_u64 {
+            expected.push(format!("blob:{req_id}"));
+        }
+        assert_eq!(labels, expected);
+
+        drop(outbound_tx);
+        drop(blob_outbound_tx);
+        let _ = writer_task.await;
+    }
+
+    #[tokio::test]
+    async fn test_net11_quic_task_and_cancel_go_ahead_of_16_queued_blob_replies() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let store = BlobStore::open(&BlobStoreConfig::new(
+            temp_dir.path().join("blobs"),
+            DEFAULT_BLOB_STORE_MAX_BYTES,
+        ))
+        .unwrap();
+        let payload = vec![0xA5u8; 4096];
+        let blob_id = store.put(&payload).await.unwrap();
+
+        let registry = WorkerRegistry::new();
+        let queue = TaskQueue::new();
+        let scheduler_notify = Arc::new(tokio::sync::Notify::new());
+        let waiters: WaiterMap = Arc::new(RwLock::new(HashMap::new()));
+        let (stop_tx, stop_rx) = watch::channel(false);
+
+        let (c_master, c_worker) = tokio::io::duplex(64 * 1024);
+        let (d_master_raw, d_worker) = tokio::io::duplex(256 * 1024);
+        let gate = HoldGate::new(false);
+        let pre_auth = PreAuthSession::new_multiplexed(
+            c_master,
+            HoldableStream {
+                inner: d_master_raw,
+                gate: Arc::clone(&gate),
+            },
+            SocketAddr::from(([127, 0, 0, 1], 55_011)),
+            WireCodec::Bincode,
+            #[cfg(feature = "p2p")]
+            None,
+            #[cfg(feature = "p2p")]
+            None,
+        );
+        let stats = pre_auth
+            .router_backlog_stats()
+            .expect("multiplexed session carries RouterBacklogStats");
+        let session_task = tokio::spawn({
+            let registry = registry.clone();
+            let queue = queue.clone();
+            let scheduler_notify = Arc::clone(&scheduler_notify);
+            let waiters = Arc::clone(&waiters);
+            let store = Arc::clone(&store);
+            async move {
+                WorkerSession::run_connection(
+                    pre_auth,
+                    registry,
+                    queue,
+                    scheduler_notify,
+                    waiters,
+                    10,
+                    Duration::from_secs(5),
+                    stop_rx,
+                    None,
+                    WireCodec::Bincode,
+                    None,
+                    MasterAuthContext::default(),
+                    None,
+                    Some(store),
+                    None,
+                    #[cfg(feature = "dashboard")]
+                    None,
+                )
+                .await
+            }
+        });
+
+        let mut mux_ctrl = MessageTransport::new(c_worker);
+        let mut mux_data = MessageTransport::new(d_worker);
+        let worker_id = Uuid::new_v4();
+        mux_ctrl
+            .send_msg(&WorkerMessage::Register {
+                worker_id,
+                capabilities: WorkerCapabilities::new(
+                    "net11-quic-worker",
+                    4,
+                    4096,
+                    false,
+                    false,
+                    None,
+                ),
+                protocol_version: PROTOCOL_VERSION_CURRENT,
+                features: ProtocolCapabilities::all_supported(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            mux_ctrl.recv_msg::<MasterMessage>().await.unwrap(),
+            Some(MasterMessage::RegisterAck { accepted: true, .. })
+        ));
+        let session_id = registry.get_worker(worker_id).await.unwrap().session_id;
+        let (outbound_tx, _) = registry
+            .reserve_dispatch(&worker_id, session_id)
+            .await
+            .unwrap();
+
+        // Hold data-lane writes, then request chunk 0 and wait until `data_writer_task` parks
+        // inside `poll_write` on chunk 0.
+        gate.hold();
+        mux_data
+            .send_msg(&WorkerMessage::BlobRequest {
+                request_id: 0,
+                request: BlobRequest::Read {
+                    id: blob_id,
+                    offset: 0,
+                    max_len: 1024,
+                },
+            })
+            .await
+            .unwrap();
+        gate.wait_parked().await;
+
+        // Request 16 more chunks through the real `BlobService` -> `blob_outbound_rx` ->
+        // `router_task` path and wait deterministically until all 16 have reached `blob_data_tx`
+        // (1) + `PendingDataBuffer` (15).
+        for req_id in 1..=16_u64 {
+            mux_data
+                .send_msg(&WorkerMessage::BlobRequest {
+                    request_id: req_id,
+                    request: BlobRequest::Read {
+                        id: blob_id,
+                        offset: 0,
+                        max_len: 1024,
+                    },
+                })
+                .await
+                .unwrap();
+        }
+        while stats.pending_messages() < 16 - BLOB_DATA_OUT_CAPACITY {
+            tokio::task::yield_now().await;
+        }
+
+        // Now queue `AssignTask` followed by `CancelTask` on `outbound_tx` behind the 16 chunks,
+        // and wait until `router_task` has moved both into `task_data_tx`.
+        let task = Task::new(
+            TaskSpec::Command {
+                program: "echo".into(),
+                args: vec!["quic-probe".into()],
+                env: HashMap::new(),
+                working_dir: None,
+                stdin: None,
+            },
+            TaskRequirements::generic(1, 64),
+        );
+        let task_id = task.id;
+        outbound_tx
+            .send(MasterMessage::AssignTask { task })
+            .await
+            .unwrap();
+        outbound_tx
+            .send(MasterMessage::CancelTask {
+                task_id,
+                reason: Some("cancel after assign".into()),
+            })
+            .await
+            .unwrap();
+        while outbound_tx.capacity() < outbound_tx.max_capacity() {
+            tokio::task::yield_now().await;
+        }
+
+        gate.release();
+
+        let mut labels = Vec::new();
+        for _ in 0..19 {
+            let msg = mux_data
+                .recv_msg::<MasterMessage>()
+                .await
+                .unwrap()
+                .expect("data lane frame");
+            labels.push(match msg {
+                MasterMessage::BlobReply { request_id, .. } => format!("blob:{request_id}"),
+                MasterMessage::AssignTask { task } => {
+                    assert_eq!(task.id, task_id);
+                    "assign".to_string()
+                }
+                MasterMessage::CancelTask { task_id: cid, .. } => {
+                    assert_eq!(cid, task_id);
+                    "cancel".to_string()
+                }
+                other => panic!("unexpected data lane frame: {other:?}"),
+            });
+        }
+
+        let mut expected = vec![
+            "blob:0".to_string(),
+            "assign".to_string(),
+            "cancel".to_string(),
+        ];
+        for req_id in 1..=16_u64 {
+            expected.push(format!("blob:{req_id}"));
+        }
+        assert_eq!(labels, expected);
+
+        let _ = stop_tx.send(true);
+        session_task.abort();
     }
 }
