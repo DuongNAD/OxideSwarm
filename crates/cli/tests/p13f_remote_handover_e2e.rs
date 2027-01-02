@@ -167,6 +167,7 @@ struct LiveP13fCluster {
     owner2_home: PathBuf,
     new_home: PathBuf,
     third_home: PathBuf,
+    #[cfg(windows)]
     job_home: PathBuf,
     old_state: PathBuf,
     new_state: PathBuf,
@@ -212,19 +213,15 @@ async fn setup_live_p13f_cluster() -> LiveP13fCluster {
     let old_home = root.path().join("old-home");
     let new_home = root.path().join("new-home");
     let third_home = root.path().join("third-home");
+    #[cfg(windows)]
     let job_home = root.path().join("job-home");
     let owner_home = root.path().join("owner-home");
     let owner2_home = root.path().join("owner2-home");
-    for d in [
-        &old_home,
-        &new_home,
-        &third_home,
-        &job_home,
-        &owner_home,
-        &owner2_home,
-    ] {
+    for d in [&old_home, &new_home, &third_home, &owner_home, &owner2_home] {
         fs::create_dir_all(d.join(".oxideswarm")).unwrap();
     }
+    #[cfg(windows)]
+    fs::create_dir_all(job_home.join(".oxideswarm")).unwrap();
 
     let old_state = old_home.join("master-state");
     let new_state = new_home.join("master-state");
@@ -263,12 +260,16 @@ async fn setup_live_p13f_cluster() -> LiveP13fCluster {
         .save_file(&third_home.join(".oxideswarm").join("node.key"), false)
         .unwrap();
 
-    let job_worker_kp = NodeKeypair::generate().unwrap();
-    job_worker_kp
-        .save_file(&job_home.join(".oxideswarm").join("node.key"), false)
-        .unwrap();
+    #[cfg(windows)]
+    let job_worker_kp = {
+        let kp = NodeKeypair::generate().unwrap();
+        kp.save_file(&job_home.join(".oxideswarm").join("node.key"), false)
+            .unwrap();
+        kp
+    };
 
-    let store = MemberStore::from_entries(vec![
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut entries = vec![
         MemberEntry::new(
             "local-host",
             *old_host_kp.public_key(),
@@ -294,12 +295,14 @@ async fn setup_live_p13f_cluster() -> LiveP13fCluster {
             *standby2_kp.public_key(),
             vec![MemberRole::Worker],
         ),
-        MemberEntry::new(
-            "tray-job-box",
-            *job_worker_kp.public_key(),
-            vec![MemberRole::Worker],
-        ),
-    ]);
+    ];
+    #[cfg(windows)]
+    entries.push(MemberEntry::new(
+        "tray-job-box",
+        *job_worker_kp.public_key(),
+        vec![MemberRole::Worker],
+    ));
+    let store = MemberStore::from_entries(entries);
     store.set_save_path(Some(old_state.join("members.json")));
     store.set_owner("owner-device").unwrap();
     store.set_owner("owner-device-2").unwrap();
@@ -326,16 +329,23 @@ async fn setup_live_p13f_cluster() -> LiveP13fCluster {
     }
 
     // Configure secondary worker homes with pinned master_key.
-    for (home, name) in [(&third_home, "standby-box-2"), (&job_home, "tray-job-box")] {
-        fs::write(
-            home.join(".oxideswarm").join("rusty-grid.toml"),
-            format!(
-                "[worker]\nmaster = \"{old_addr}\"\nmaster_key = \"{}\"\nname = \"{name}\"\n",
-                master_pub.to_hex()
-            ),
-        )
-        .unwrap();
-    }
+    fs::write(
+        third_home.join(".oxideswarm").join("rusty-grid.toml"),
+        format!(
+            "[worker]\nmaster = \"{old_addr}\"\nmaster_key = \"{}\"\nname = \"standby-box-2\"\n",
+            master_pub.to_hex()
+        ),
+    )
+    .unwrap();
+    #[cfg(windows)]
+    fs::write(
+        job_home.join(".oxideswarm").join("rusty-grid.toml"),
+        format!(
+            "[worker]\nmaster = \"{old_addr}\"\nmaster_key = \"{}\"\nname = \"tray-job-box\"\n",
+            master_pub.to_hex()
+        ),
+    )
+    .unwrap();
 
     // Configure standby machine's worker TOML with pinned master_key.
     fs::write(
@@ -460,6 +470,7 @@ async fn setup_live_p13f_cluster() -> LiveP13fCluster {
         owner2_home,
         new_home,
         third_home,
+        #[cfg(windows)]
         job_home,
         old_state,
         new_state,

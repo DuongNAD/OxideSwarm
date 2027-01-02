@@ -806,6 +806,17 @@ impl<
         matches!(self, Self::Multiplexed { .. })
     }
 
+    fn is_p2p(&self) -> bool {
+        #[cfg(feature = "p2p")]
+        {
+            self.is_multiplexed() || self.p2p_conn().is_some()
+        }
+        #[cfg(not(feature = "p2p"))]
+        {
+            self.is_multiplexed()
+        }
+    }
+
     fn is_encrypted(&self) -> bool {
         match self {
             Self::Single { transport, .. } => transport.is_encrypted(),
@@ -1155,10 +1166,7 @@ impl<
         // non-member by itself.
         let member_conn = match v3_peer.as_ref() {
             Some(peer) if peer.purpose == HandshakePurpose::Member => {
-                #[cfg(feature = "p2p")]
-                let over_quic = pre_auth.is_multiplexed() || pre_auth.p2p_conn().is_some();
-                #[cfg(not(feature = "p2p"))]
-                let over_quic = pre_auth.is_multiplexed();
+                let over_quic = pre_auth.is_p2p();
                 let lane =
                     MemberLane::classify(matches!(first_msg, InboundMessage::Worker(_)), over_quic);
                 let guard = auth_ctx.member_connections.register(&peer.member_id, lane);
@@ -1497,7 +1505,7 @@ impl<
             .set_peer_version(&worker_id, session_id, peer_version)
             .await;
         registry
-            .set_p2p_session(&worker_id, session_id, is_multiplexed)
+            .set_p2p_session(&worker_id, session_id, pre_auth.is_p2p())
             .await;
         if peer_version < PROTOCOL_VERSION_CURRENT {
             warn!(
@@ -5257,5 +5265,35 @@ mod tests {
 
         let _ = stop_tx.send(true);
         session_task.abort();
+    }
+
+    #[test]
+    fn test_pre_auth_is_p2p_matches_multiplexed_and_single_tcp() {
+        let (s_master, _s_peer) = tokio::io::duplex(1024);
+        let single_tcp = PreAuthSession::new_single(
+            s_master,
+            SocketAddr::from(([127, 0, 0, 1], 55_020)),
+            WireCodec::Bincode,
+            1,
+            #[cfg(feature = "p2p")]
+            None,
+            #[cfg(feature = "p2p")]
+            None,
+        );
+        assert!(!single_tcp.is_p2p());
+
+        let (c_master, _c_peer) = tokio::io::duplex(1024);
+        let (d_master, _d_peer) = tokio::io::duplex(1024);
+        let mux = PreAuthSession::new_multiplexed(
+            c_master,
+            d_master,
+            SocketAddr::from(([127, 0, 0, 1], 55_021)),
+            WireCodec::Bincode,
+            #[cfg(feature = "p2p")]
+            None,
+            #[cfg(feature = "p2p")]
+            None,
+        );
+        assert!(mux.is_p2p());
     }
 }
