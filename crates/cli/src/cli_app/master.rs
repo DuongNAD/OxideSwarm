@@ -913,12 +913,21 @@ fn build_effective_handover_settings(
 fn persist_live_handover_settings(
     state_dir: Option<&std::path::Path>,
     settings: &crate::handover::HandoverMasterSettings,
+    listen_addr: std::net::SocketAddr,
 ) {
     let Some(dir) = state_dir else {
         return;
     };
     let path = dir.join(crate::handover::HANDOVER_SETTINGS_FILE);
-    match serde_json::to_vec_pretty(settings) {
+    let mut effective = settings.clone();
+    if effective.listen_port.is_none() && listen_addr.port() != 0 {
+        effective.listen_port = Some(listen_addr.port());
+    }
+    let payload = crate::handover::LocalHandoverSettingsFile {
+        settings: effective,
+        listen_addr: (listen_addr.port() != 0).then(|| listen_addr.to_string()),
+    };
+    match serde_json::to_vec_pretty(&payload) {
         Ok(bytes) => {
             if let Err(e) = crate::handover::write_private_durable(&path, &bytes) {
                 tracing::warn!(
@@ -982,13 +991,15 @@ async fn run_master_lifecycle_loop(
             }
             None => return ExitCode::SUCCESS,
         };
-        // Persist effective non-path runtime settings (flags + env + config) into `--state-dir`
-        // while this process holds `store.lock`, so `handover give` always observes the real
-        // active settings with zero race when `handover.request` arrives.
-        persist_live_handover_settings(state_dir, effective_handover_settings);
-        // Pin the concrete bound port so a post-handover signpost or rollback resume rebinds the
-        // exact address workers already know (essential when `--listen ...:0` was used).
+        // Pin the concrete bound port first so both `handover.settings.json` (used by `handover
+        // give` when invoked without `--listen`) and a post-handover signpost or rollback resume
+        // use the exact address workers already know (essential when `--listen ...:0` was used).
         server_config.bind_addr = handle.server_addr();
+        persist_live_handover_settings(
+            state_dir,
+            effective_handover_settings,
+            server_config.bind_addr,
+        );
         print_master_startup_banner(&handle, secret.is_some(), enable_p2p, p2p_ticket_file).await;
 
         let reason = await_master_shutdown(shutdown_signals, &handle).await;
