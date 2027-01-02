@@ -588,6 +588,17 @@ class ControlSessionTest {
             assertTrue(revoked is ControlResult.Ok)
             assertTrue(api.calls.contains("revokeMember:victim-1"))
             assertTrue(confFresh.isUsed())
+
+            // 7. createInvite MUST refuse any invite granting the admin role (design 0130a §5).
+            for (badRoles in listOf("admin", "ADMIN", "worker, admin", "client,Admin")) {
+                val adminInv = session.createInvite(rolesCsv = badRoles, expiresInSecs = 900L)
+                assertTrue("Expected Err for rolesCsv='$badRoles'", adminInv is ControlResult.Err)
+                assertEquals(ControlErrorKind.INVALID_INPUT, (adminInv as ControlResult.Err).kind)
+                assertFalse(api.calls.contains("createInvite:$badRoles"))
+            }
+            val workerInv = session.createInvite(rolesCsv = "worker", expiresInSecs = 900L)
+            assertTrue(workerInv is ControlResult.Ok)
+            assertTrue(api.calls.contains("createInvite:worker"))
         } finally {
             scope.cancel()
         }

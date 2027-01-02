@@ -586,8 +586,18 @@ class ControlSession(
         maxUses: Int = 1,
         expiresInSecs: Long,
         requireApproval: Boolean = true,
-    ): ControlResult<CreatedInvite> =
-        runMutationAndRefresh { api.createInvite(rolesCsv, maxUses, expiresInSecs, requireApproval) }
+    ): ControlResult<CreatedInvite> {
+        val hasAdminRole = rolesCsv
+            .split(',')
+            .any { it.trim().equals("admin", ignoreCase = true) }
+        if (hasAdminRole) {
+            return ControlResult.Err(
+                ControlErrorKind.INVALID_INPUT,
+                "invites granting the admin role cannot be created from the phone",
+            )
+        }
+        return runMutationAndRefresh { api.createInvite(rolesCsv, maxUses, expiresInSecs, requireApproval) }
+    }
 
     suspend fun revokeInvite(inviteId: String): ControlResult<InviteRevoked> =
         runMutationAndRefresh { api.revokeInvite(inviteId) }
