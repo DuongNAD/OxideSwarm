@@ -15,6 +15,7 @@ import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.util.Log
+import androidx.core.content.ContextCompat
 import com.oxideswarm.worker.receiver.BootCompletedReceiver
 import com.oxideswarm.worker.runner.*
 import com.oxideswarm.worker.util.SystemInfoHelper
@@ -114,7 +115,12 @@ class OxideWorkerService : Service(), WorkerEngineListener {
             }
         }
         val filter = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
-        val stickyIntent = registerReceiver(batteryReceiver, filter)
+        val stickyIntent = ContextCompat.registerReceiver(
+            this,
+            batteryReceiver,
+            filter,
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
         if (stickyIntent != null) {
             val level = stickyIntent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
             val scale = stickyIntent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)

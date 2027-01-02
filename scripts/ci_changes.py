@@ -13,6 +13,39 @@ UNIX_OS = ["ubuntu-latest", "macos-latest"]
 PR_WORKSPACE_OS = ["ubuntu-latest", "windows-latest"]
 DOCS_ONLY_OS = ["ubuntu-latest"]
 GIT_TIMEOUT_SECS = 30
+ANDROID_PATH_PREFIXES = (
+    "packaging/android/",
+    "crates/android_bridge/",
+    "crates/worker/",
+    "crates/core/",
+)
+ANDROID_EXACT_PATHS = (
+    ".github/workflows/ci.yml",
+    "scripts/ci_changes.py",
+)
+
+
+def is_android_path(path: str) -> bool:
+    """Return True when a relative repo path affects the Android app build job (AND-1, design 0128)."""
+    if not path or "\\" in path or path.startswith("/"):
+        return False
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in path):
+        return False
+    norm = path.replace("\\", "/")
+    parts = norm.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return False
+    return norm in ANDROID_EXACT_PATHS or any(norm.startswith(p) for p in ANDROID_PATH_PREFIXES)
+
+
+def needs_android(paths) -> bool:
+    """Fail closed: run the Android app job when paths are unknown/empty or touch an Android input."""
+    if paths is None:
+        return True
+    items = list(paths)
+    if not items:
+        return True
+    return any(is_android_path(p) for p in items)
 
 
 def is_doc_path(path: str) -> bool:
@@ -43,15 +76,19 @@ def is_docs_only(paths) -> bool:
 
 
 def compute_outputs(event_name: str, paths) -> dict[str, str]:
-    """Compute GitHub Actions outputs (`docs_only`, `os_all`, `os_unix`, `os_workspace`, `macos_tier`).
+    """Compute GitHub Actions outputs (`docs_only`, `os_all`, `os_unix`, `os_workspace`, `macos_tier`, `run_android`).
 
     - Docs-only `pull_request`: Linux only (`macos_tier=none`).
     - Code `pull_request` (including ambiguous/empty diffs, fail-closed): full Linux & Windows
       matrices plus the reduced macOS set (`os_workspace` omits `macos-latest`, `macos_tier=pr-reduced`).
     - Any non-PR event (`push` on `master` or `release/*`, `workflow_dispatch`, etc.): full
       three-OS matrix everywhere (`os_workspace=ALL_OS`, `macos_tier=full`).
+    - `run_android`: `true` on non-PR events, on ambiguous/empty PR diffs (fail-closed), or when a PR
+      touches `packaging/android/`, `crates/android_bridge/`, `crates/worker/`, `crates/core/`, or
+      the CI workflow/classifier.
     """
     if event_name == "pull_request":
+        run_android = "true" if needs_android(paths) else "false"
         if is_docs_only(paths):
             return {
                 "docs_only": "true",
@@ -59,6 +96,7 @@ def compute_outputs(event_name: str, paths) -> dict[str, str]:
                 "os_unix": json.dumps(DOCS_ONLY_OS),
                 "os_workspace": json.dumps(DOCS_ONLY_OS),
                 "macos_tier": "none",
+                "run_android": run_android,
             }
         return {
             "docs_only": "false",
@@ -66,6 +104,7 @@ def compute_outputs(event_name: str, paths) -> dict[str, str]:
             "os_unix": json.dumps(UNIX_OS),
             "os_workspace": json.dumps(PR_WORKSPACE_OS),
             "macos_tier": "pr-reduced",
+            "run_android": run_android,
         }
     return {
         "docs_only": "false",
@@ -73,6 +112,7 @@ def compute_outputs(event_name: str, paths) -> dict[str, str]:
         "os_unix": json.dumps(UNIX_OS),
         "os_workspace": json.dumps(ALL_OS),
         "macos_tier": "full",
+        "run_android": "true",
     }
 
 
@@ -197,7 +237,8 @@ def main(argv: list[str] | None = None) -> int:
     count = 0 if paths is None else len(paths)
     print(
         f"event={event_name or '<unset>'} changed_paths={count} "
-        f"docs_only={outputs['docs_only']} macos_tier={outputs['macos_tier']}"
+        f"docs_only={outputs['docs_only']} macos_tier={outputs['macos_tier']} "
+        f"run_android={outputs['run_android']}"
     )
     return 0
 
