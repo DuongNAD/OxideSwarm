@@ -2980,6 +2980,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "Miri: ring detects CPU features in C and assembly")]
     fn ma3_rendezvous_auth_lease_and_key_error_paths() {
         // 1. `is_valid_lease_key` rejects empty, >64 chars, and URL/path-special characters.
         assert!(!is_valid_lease_key(""));
