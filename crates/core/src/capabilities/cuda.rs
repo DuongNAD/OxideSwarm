@@ -1,6 +1,7 @@
 //! NVIDIA CUDA toolkit and driver-runtime capability probing.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use super::{run_command_bounded, run_host_probe, ProbeExecOutcome, HOST_PROBE_TIMEOUT};
 
@@ -45,7 +46,7 @@ fn is_truthy_env(val: &str) -> bool {
 }
 
 /// Returns true when a GPU adapter name clearly identifies an NVIDIA GPU.
-pub(super) fn is_nvidia_adapter_name(name: &str) -> bool {
+pub fn is_nvidia_adapter_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     ["nvidia", "geforce", "quadro", "tesla"]
         .iter()
@@ -104,6 +105,64 @@ where
     env_dir_or(&env, &["SystemRoot", "WINDIR"], r"C:\Windows")
         .join("System32")
         .join("nvcuda.dll")
+}
+
+/// Returns trusted absolute paths for `nvidia-smi` without consulting `PATH` or the current
+/// working directory (design 0129 D1).
+fn absolute_nvidia_smi_paths_with_env<F>(env: F) -> Vec<PathBuf>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    #[cfg(windows)]
+    {
+        windows_nvidia_smi_fallbacks_with_env(env)
+            .into_iter()
+            .filter(|p| p.is_absolute())
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = env;
+        vec![
+            PathBuf::from("/usr/bin/nvidia-smi"),
+            PathBuf::from("/usr/local/bin/nvidia-smi"),
+        ]
+    }
+}
+
+/// Queries live NVIDIA GPU memory (`memory.free,memory.total,name`) in CSV form via a full
+/// system path to `nvidia-smi`, bounded by `timeout` (design 0129 D1). Never searches `PATH` or
+/// the working directory.
+pub fn query_nvidia_smi_memory_csv(timeout: Duration) -> Option<String> {
+    const ARGS: [&str; 2] = [
+        "--query-gpu=memory.free,memory.total,name",
+        "--format=csv,noheader,nounits",
+    ];
+    for program in absolute_nvidia_smi_paths_with_env(|k| std::env::var(k).ok()) {
+        if !program.is_absolute() || !program.is_file() {
+            continue;
+        }
+        let mut cmd = std::process::Command::new(&program);
+        cmd.args(ARGS);
+        match run_command_bounded(&mut cmd, timeout) {
+            ProbeExecOutcome::Output(output) => {
+                if output.status.success() {
+                    return Some(String::from_utf8_lossy(&output.stdout).into_owned());
+                }
+                return None;
+            }
+            ProbeExecOutcome::TimedOut => {
+                tracing::warn!(
+                    probe = "nvidia-smi --query-gpu=memory.free,memory.total,name",
+                    timeout_secs = timeout.as_secs_f32(),
+                    "Live GPU free-memory probe timed out; ignoring probe result"
+                );
+                return None;
+            }
+            ProbeExecOutcome::SpawnFailed => continue,
+        }
+    }
+    None
 }
 
 /// Runs `nvidia-smi` with `args`, trying `PATH` first and standard Windows driver paths on
@@ -383,6 +442,35 @@ mod tests {
         assert_eq!(
             windows_nvcuda_dll_path_with_env(env),
             win.join("System32").join("nvcuda.dll")
+        );
+    }
+
+    #[test]
+    fn absolute_nvidia_smi_paths_never_use_relative_or_cwd() {
+        let paths = absolute_nvidia_smi_paths_with_env(|k| match k {
+            "SystemRoot" => Some("relative_windows_dir".to_string()),
+            "ProgramFiles" => Some(".".to_string()),
+            _ => None,
+        });
+        for p in &paths {
+            assert!(
+                p.is_absolute(),
+                "expected absolute path only, got {}",
+                p.display()
+            );
+        }
+        #[cfg(windows)]
+        assert!(
+            paths.is_empty(),
+            "relative SystemRoot/ProgramFiles must be rejected"
+        );
+        #[cfg(not(windows))]
+        assert_eq!(
+            paths,
+            vec![
+                PathBuf::from("/usr/bin/nvidia-smi"),
+                PathBuf::from("/usr/local/bin/nvidia-smi"),
+            ]
         );
     }
 }

@@ -44,7 +44,7 @@ use crate::action_cache::ActionCache;
 use crate::blob_store::BlobStore;
 use crate::liveness::{RxClock, StampedStream};
 use crate::member_connections::{MemberConnectionGuard, MemberLane};
-use crate::queue::TaskQueue;
+use crate::queue::{DisconnectCause, TaskQueue};
 use crate::registry::{HeartbeatOutcome, WorkerRegistry};
 use crate::server::members::MEMBER_NO_LONGER_ENROLLED;
 #[cfg(feature = "dashboard")]
@@ -55,10 +55,10 @@ use crate::server::{
     apply_mobile_telemetry, authenticate_and_read_first_message, drain_refusal_stream,
     failover_superseded_session, feature_announcement, handle_client_connection,
     handle_oversized_master_message, handle_session_task_message,
-    handle_worker_disconnect_with_broadcast, handle_worker_evacuate_with_broadcast,
-    handle_workers_revoked_with_broadcast, reject_master_role_claim, resolve_terminal_waiters,
-    send_refusal_and_drain, serve_worker_blob_request, AbortOnDrop, BlobService, MasterAuthContext,
-    WaiterMap,
+    handle_worker_disconnect_with_broadcast, handle_worker_disconnect_with_cause,
+    handle_worker_evacuate_with_broadcast, handle_workers_revoked_with_broadcast,
+    reject_master_role_claim, resolve_terminal_waiters, send_refusal_and_drain,
+    serve_worker_blob_request, AbortOnDrop, BlobService, MasterAuthContext, WaiterMap,
 };
 
 /// Which inbound lane delivered a [`WorkerMessage`].
@@ -94,6 +94,36 @@ impl LaneKind {
         match self {
             Self::Unified => "Connection terminated",
             Self::Control | Self::Data => "Multiplexed connection terminated",
+        }
+    }
+
+    fn eof_disconnect_cause(self) -> DisconnectCause {
+        match self {
+            Self::Unified => DisconnectCause::Closed,
+            Self::Control | Self::Data => DisconnectCause::Silent,
+        }
+    }
+
+    fn error_disconnect_cause(self, err: &ProtocolError) -> DisconnectCause {
+        if self != Self::Unified {
+            return DisconnectCause::Silent;
+        }
+        match err {
+            ProtocolError::UnexpectedEof | ProtocolError::ConnectionClosed => {
+                DisconnectCause::Closed
+            }
+            ProtocolError::Io(io_err)
+                if matches!(
+                    io_err.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::UnexpectedEof
+                ) =>
+            {
+                DisconnectCause::Closed
+            }
+            _ => DisconnectCause::Silent,
         }
     }
 }
@@ -1502,8 +1532,9 @@ impl<
                             }
                             Ok((lane, None)) => {
                                 let reason = lane.eof_reason();
-                                info!(worker_id = %self.worker_id, ?lane, "{reason}");
-                                handle_worker_disconnect_with_broadcast(
+                                let cause = lane.eof_disconnect_cause();
+                                info!(worker_id = %self.worker_id, ?lane, ?cause, "{reason}");
+                                handle_worker_disconnect_with_cause(
                                     &self.registry,
                                     &self.queue,
                                     &self.scheduler_notify,
@@ -1512,6 +1543,7 @@ impl<
                                     Some(self.session_id),
                                     reason,
                                     false,
+                                    cause,
                                     #[cfg(feature = "dashboard")]
                                     self.broadcast_tx.as_ref(),
                                 )
@@ -1520,8 +1552,9 @@ impl<
                             }
                             Err((lane, e)) => {
                                 let reason = lane.error_reason(&e);
-                                warn!(worker_id = %self.worker_id, ?lane, error = %e, "Worker stream read error");
-                                handle_worker_disconnect_with_broadcast(
+                                let cause = lane.error_disconnect_cause(&e);
+                                warn!(worker_id = %self.worker_id, ?lane, ?cause, error = %e, "Worker stream read error");
+                                handle_worker_disconnect_with_cause(
                                     &self.registry,
                                     &self.queue,
                                     &self.scheduler_notify,
@@ -1530,6 +1563,7 @@ impl<
                                     Some(self.session_id),
                                     &reason,
                                     false,
+                                    cause,
                                     #[cfg(feature = "dashboard")]
                                     self.broadcast_tx.as_ref(),
                                 )
@@ -1551,7 +1585,7 @@ impl<
             }
         }
 
-        handle_worker_disconnect_with_broadcast(
+        handle_worker_disconnect_with_cause(
             &self.registry,
             &self.queue,
             &self.scheduler_notify,
@@ -1560,6 +1594,7 @@ impl<
             Some(self.session_id),
             default_lane.cleanup_reason(),
             false,
+            DisconnectCause::Silent,
             #[cfg(feature = "dashboard")]
             self.broadcast_tx.as_ref(),
         )
@@ -4239,5 +4274,216 @@ mod tests {
 
         let _ = stop_tx_b.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(5), handle_b).await;
+    }
+
+    #[test]
+    fn sched6_d1_lane_disconnect_cause_classification() {
+        assert_eq!(
+            LaneKind::Unified.eof_disconnect_cause(),
+            DisconnectCause::Closed
+        );
+        assert_eq!(
+            LaneKind::Control.eof_disconnect_cause(),
+            DisconnectCause::Silent
+        );
+        assert_eq!(
+            LaneKind::Data.eof_disconnect_cause(),
+            DisconnectCause::Silent
+        );
+
+        for err in [
+            ProtocolError::UnexpectedEof,
+            ProtocolError::ConnectionClosed,
+            ProtocolError::Io(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+            ProtocolError::Io(std::io::Error::from(std::io::ErrorKind::ConnectionAborted)),
+            ProtocolError::Io(std::io::Error::from(std::io::ErrorKind::BrokenPipe)),
+            ProtocolError::Io(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)),
+        ] {
+            assert_eq!(
+                LaneKind::Unified.error_disconnect_cause(&err),
+                DisconnectCause::Closed,
+                "expected Closed on Unified for {err:?}"
+            );
+            assert_eq!(
+                LaneKind::Control.error_disconnect_cause(&err),
+                DisconnectCause::Silent,
+                "QUIC Control lane must stay Silent for {err:?}"
+            );
+            assert_eq!(
+                LaneKind::Data.error_disconnect_cause(&err),
+                DisconnectCause::Silent,
+                "QUIC Data lane must stay Silent for {err:?}"
+            );
+        }
+
+        for err in [
+            ProtocolError::Violation("AEAD integrity check failed".into()),
+            ProtocolError::InvalidFormatTag(0x99),
+            ProtocolError::FrameTooLarge { size: 99, max: 10 },
+            ProtocolError::Io(std::io::Error::from(std::io::ErrorKind::TimedOut)),
+            ProtocolError::Io(std::io::Error::other("write failed")),
+        ] {
+            assert_eq!(
+                LaneKind::Unified.error_disconnect_cause(&err),
+                DisconnectCause::Silent,
+                "expected Silent on Unified for {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sched6_single_lane_eof_uses_closed_hold_and_multiplexed_eof_uses_full_hold() {
+        let full_hold = Duration::from_secs(30);
+        let registry = WorkerRegistry::new();
+        let queue = TaskQueue::new();
+        queue.set_session_resume_hold(full_hold).await;
+        let scheduler_notify = Arc::new(tokio::sync::Notify::new());
+        let waiters: WaiterMap = Arc::new(RwLock::new(HashMap::new()));
+        let (stop_tx, stop_rx) = watch::channel(false);
+
+        // 1. Single-stream TCP session closing with EOF gets the 12 s closed-connection cap.
+        let (s_master, s_worker) = tokio::io::duplex(64 * 1024);
+        let pre_auth = PreAuthSession::new_single(
+            s_master,
+            SocketAddr::from(([127, 0, 0, 1], 55_101)),
+            WireCodec::Bincode,
+            4,
+            #[cfg(feature = "p2p")]
+            None,
+            #[cfg(feature = "p2p")]
+            None,
+        );
+        let single_task = tokio::spawn({
+            let registry = registry.clone();
+            let queue = queue.clone();
+            let scheduler_notify = Arc::clone(&scheduler_notify);
+            let waiters = Arc::clone(&waiters);
+            let stop_rx = stop_rx.clone();
+            async move {
+                WorkerSession::run_connection(
+                    pre_auth,
+                    registry,
+                    queue,
+                    scheduler_notify,
+                    waiters,
+                    10,
+                    Duration::from_secs(5),
+                    stop_rx,
+                    None,
+                    WireCodec::Bincode,
+                    None,
+                    MasterAuthContext::default(),
+                    None,
+                    None,
+                    None,
+                    #[cfg(feature = "dashboard")]
+                    None,
+                )
+                .await
+            }
+        });
+
+        let mut single_cli = MessageTransport::new(s_worker);
+        let w_tcp = Uuid::new_v4();
+        single_cli
+            .send_msg(&WorkerMessage::Register {
+                worker_id: w_tcp,
+                capabilities: WorkerCapabilities::new("tcp-w", 2, 1024, false, false, None),
+                protocol_version: PROTOCOL_VERSION_CURRENT,
+                features: ProtocolCapabilities::all_supported(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            single_cli.recv_msg::<MasterMessage>().await.unwrap(),
+            Some(MasterMessage::RegisterAck { accepted: true, .. })
+        ));
+        let tcp_session_id = registry.get_worker(w_tcp).await.unwrap().session_id;
+        let tcp_tid = queue
+            .submit(Task::new(
+                TaskSpec::new_command("echo", vec!["tcp".into()]),
+                TaskRequirements::generic(1, 64),
+            ))
+            .await
+            .unwrap();
+        queue
+            .schedule_tasks_batch_in_sessions(&[(tcp_tid, w_tcp, tcp_session_id)])
+            .await;
+        queue.mark_running(&tcp_tid, w_tcp).await.unwrap();
+
+        let before_tcp = std::time::Instant::now();
+        drop(single_cli);
+        let _ = tokio::time::timeout(Duration::from_secs(5), single_task).await;
+        let after_tcp = std::time::Instant::now();
+
+        let (_, tcp_until) = queue
+            .task_adoptable_by(&tcp_tid)
+            .await
+            .expect("TCP EOF task must be held");
+        assert!(
+            tcp_until >= before_tcp + crate::queue::CLOSED_CONNECTION_HOLD
+                && tcp_until <= after_tcp + crate::queue::CLOSED_CONNECTION_HOLD,
+            "TCP EOF must cap hold at 12 s, got {:?}",
+            tcp_until.saturating_duration_since(before_tcp)
+        );
+
+        // 2. Multiplexed (QUIC-shaped) session closing with EOF keeps the full 30 s hold.
+        let (c_master, c_worker) = tokio::io::duplex(64 * 1024);
+        let (d_master, d_worker) = tokio::io::duplex(64 * 1024);
+        let mux_task = spawn_test_multiplexed_session(
+            c_master,
+            d_master,
+            registry.clone(),
+            queue.clone(),
+            Arc::clone(&scheduler_notify),
+            Arc::clone(&waiters),
+            stop_rx,
+            None,
+        );
+        let mut mux_ctrl = MessageTransport::new(c_worker);
+        let _mux_data = MessageTransport::new(d_worker);
+        let w_quic = Uuid::new_v4();
+        mux_ctrl
+            .send_msg(&WorkerMessage::Register {
+                worker_id: w_quic,
+                capabilities: WorkerCapabilities::new("quic-w", 2, 1024, false, false, None),
+                protocol_version: PROTOCOL_VERSION_CURRENT,
+                features: ProtocolCapabilities::all_supported(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            mux_ctrl.recv_msg::<MasterMessage>().await.unwrap(),
+            Some(MasterMessage::RegisterAck { accepted: true, .. })
+        ));
+        let quic_session_id = registry.get_worker(w_quic).await.unwrap().session_id;
+        let quic_tid = queue
+            .submit(Task::new(
+                TaskSpec::new_command("echo", vec!["quic".into()]),
+                TaskRequirements::generic(1, 64),
+            ))
+            .await
+            .unwrap();
+        queue
+            .schedule_tasks_batch_in_sessions(&[(quic_tid, w_quic, quic_session_id)])
+            .await;
+        queue.mark_running(&quic_tid, w_quic).await.unwrap();
+
+        let before_quic = std::time::Instant::now();
+        drop(mux_ctrl);
+        let _ = tokio::time::timeout(Duration::from_secs(5), mux_task).await;
+        let after_quic = std::time::Instant::now();
+
+        let (_, quic_until) = queue
+            .task_adoptable_by(&quic_tid)
+            .await
+            .expect("QUIC EOF task must be held");
+        assert!(
+            quic_until >= before_quic + full_hold && quic_until <= after_quic + full_hold,
+            "QUIC EOF must keep full 30 s hold, got {:?}",
+            quic_until.saturating_duration_since(before_quic)
+        );
+
+        let _ = stop_tx.send(true);
     }
 }

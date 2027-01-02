@@ -6,7 +6,10 @@ use std::time::Duration;
 use crate::task::TaskRequirements;
 
 mod cuda;
-pub use cuda::{detect_cuda_support, detect_cuda_support_for_adapter, explicit_cuda_override};
+pub use cuda::{
+    detect_cuda_support, detect_cuda_support_for_adapter, explicit_cuda_override,
+    is_nvidia_adapter_name, query_nvidia_smi_memory_csv,
+};
 
 /// Battery status tier for mobile load-shedding and concurrency limiting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

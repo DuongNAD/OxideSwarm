@@ -20,17 +20,17 @@ Build, tag, verify, and publish a versioned OxideSwarm release for Linux, macOS,
 
 Compare `origin/master` against the previous release tag `v<PREV>` to see whether any merged change touched [crates/core/src/protocol.rs](../../crates/core/src/protocol.rs) (`PROTOCOL_VERSION_CURRENT`, `PROTOCOL_VERSION_MIN_COMPATIBLE`) or [crates/master/src/store.rs](../../crates/master/src/store.rs) (`STORE_FORMAT_VERSION`):
 
-- **No wire change (`0.4.x` patch releases):** the two protocol constants and `STORE_FORMAT_VERSION` are unchanged since `v<PREV>` (when the one-version window is open `PROTOCOL_VERSION_MIN_COMPATIBLE == PROTOCOL_VERSION_CURRENT - 1`; when closed `PROTOCOL_VERSION_MIN_COMPATIBLE == PROTOCOL_VERSION_CURRENT`, [design 0083](../design/0083-one-version-window.md) D1). Note `"no wire change"` in the pull request and changelog.
+- **No wire change (patch releases):** the two protocol constants and `STORE_FORMAT_VERSION` are unchanged since `v<PREV>` (when the one-version window is open `PROTOCOL_VERSION_MIN_COMPATIBLE == PROTOCOL_VERSION_CURRENT - 1`; when closed `PROTOCOL_VERSION_MIN_COMPATIBLE == PROTOCOL_VERSION_CURRENT`, [design 0083](../design/0083-one-version-window.md) D1). Note `"no wire change"` in the pull request and changelog.
 - **Wire change:** the wire-change pull request itself bumps `PROTOCOL_VERSION_CURRENT` and states `"wire change"` in its description; if the change cannot be carried across the window, that pull request sets `PROTOCOL_VERSION_MIN_COMPATIBLE = PROTOCOL_VERSION_CURRENT`, states `"wire change, window closed"`, and deletes `crates/core/tests/data/wire_layout_previous.txt` (which exists only while `MIN < CURRENT`, with its `# protocol_version` header equal to `MIN`, [design 0083](../design/0083-one-version-window.md) D1 and D7). A release pull request never edits those constants. Cut the release within 48 hours of the wire-change merge, or before the next wire change merges, whichever comes first ([design 0076](../design/0076-protocol-compatibility-and-release-train.md) D1.2).
 
 On the release author's workstation:
 
 ```bash
 git fetch origin --tags
-# Empty output means no wire change (`|| true` prevents exit 1 under `set -e`):
-git diff v<PREV> origin/master -- crates/core/src/protocol.rs crates/master/src/store.rs | grep -E '^[-+].*(PROTOCOL_VERSION_(CURRENT|MIN_COMPATIBLE)|STORE_FORMAT_VERSION)' || true
-grep -n -E "PROTOCOL_VERSION_(CURRENT|MIN_COMPATIBLE)" crates/core/src/protocol.rs
-grep -n "STORE_FORMAT_VERSION" crates/master/src/store.rs
+# Empty output means neither constant definition changed (`|| true` prevents exit 1 under `set -e`):
+git diff v<PREV> origin/master -- crates/core/src/protocol.rs crates/master/src/store.rs | grep -E '^[-+]pub const (PROTOCOL_VERSION_(CURRENT|MIN_COMPATIBLE)|STORE_FORMAT_VERSION)\b' || true
+grep -n -E "^pub const PROTOCOL_VERSION_(CURRENT|MIN_COMPATIBLE)" crates/core/src/protocol.rs
+grep -n "^pub const STORE_FORMAT_VERSION" crates/master/src/store.rs
 ```
 
 ### 2. Get the owner's go-ahead and prepare the release pull request
@@ -40,13 +40,15 @@ grep -n "STORE_FORMAT_VERSION" crates/master/src/store.rs
    - [Cargo.toml](../../Cargo.toml): set `[workspace.package] version = "<X.Y.Z>"`. Workspace crates inherit `version.workspace = true`; keep `version = "0.0.0"` in `fuzz/Cargo.toml`.
    - [CITATION.cff](../../CITATION.cff): set `version` to `"<X.Y.Z>"` and `date-released` to the release date (`s5b_release_readiness_m2_citation_and_skew_pin_e2e` compares it with `Cargo.toml`).
    - [scripts/install.sh](../../scripts/install.sh) and [scripts/install.ps1](../../scripts/install.ps1): set the default version (`DEFAULT_VERSION`, `$DefaultVersion`, and the `(default: ...)` help text) to `<X.Y.Z>`; keep CRLF line endings in `install.ps1`.
-   - [Cargo.lock](../../Cargo.lock) and [fuzz/Cargo.lock](../../fuzz/Cargo.lock): refresh the OxideSwarm workspace package version entries and confirm `cargo check --workspace --all-targets --locked` passes.
+   - [Cargo.lock](../../Cargo.lock) and [fuzz/Cargo.lock](../../fuzz/Cargo.lock): refresh the OxideSwarm workspace package version entries (`cargo metadata` needs network access on first run if platform-specific crates such as `windows-link` are not yet in the local Cargo cache) and confirm `cargo check --workspace --all-targets --locked` passes.
    - [CHANGELOG.md](../../CHANGELOG.md): move the items under `## [Unreleased]` into `## [<X.Y.Z>] - <YYYY-MM-DD>`, write a summary paragraph naming protocol and store compatibility, and add `### Upgrading from <PREV>`. Leave an empty `## [Unreleased]` section at the top.
    - [README.md](../../README.md): update all `v<PREV>` / `<PREV>` installer, archive, and `xattr` references in `Install` (verify with `git grep "<PREV>" README.md`).
-   - [docs/reference.md](../reference.md): update all `v<PREV>` / `<PREV>` installer defaults (`--version`), archive, `sudo install`, Windows `Path`, and `xattr` references in `Install`, plus `OxideSwarm <X.Y.Z> covers the user story above` in `Status and limits` (verify with `git grep "<PREV>" docs/reference.md`).
+   - [docs/reference.md](../reference.md): update all `v<PREV>` / `<PREV>` installer defaults (`--version`), archive, `sudo install`, Windows `Path`, and `xattr` references in `Install`, plus `OxideSwarm <X.Y.Z> covers the user story above` and the protocol compatibility row in `Status and limits` (verify with `git grep "<PREV>" docs/reference.md`).
    - [DEPLOYMENT.md](../../DEPLOYMENT.md): update the protocol release range line in section `3.5`.
-   - [ROADMAP.md](../ROADMAP.md): update `- Releases (<YYYY-MM-DD>):` under `## Today`, the release summary paragraph under `## Where the project stands`, and add a row to the `Releases` table (no status-log entry).
+   - [ROADMAP.md](../ROADMAP.md): update `- Releases (<YYYY-MM-DD>):` under `## Today`, the release summary paragraph under `## Where the project stands`, and add a row to the `Releases` table (no status-log entry). After the tag is pushed, flip any `"Prepared"` wording for `<X.Y.Z>` to `"Released"` in a follow-up or at release-prep time if the owner agrees.
    - [BACKLOG.md](../BACKLOG.md): append one dated line `Release <X.Y.Z> prepared (<wire and contents summary>)` to `## Status log`.
+   - Study kit parity: if `tests/test_adopt1_kit_parity.py` is present, update the active round-one templates in `docs/study/2026-11-adopt-1/` and the `--release` CLI example in `scripts/study_timer.py` to `<X.Y.Z>` (leaving historic study records untouched) and run `python3 tests/test_adopt1_kit_parity.py`.
+   - Protocol skew pin (wire-change releases only): if `PROTOCOL_VERSION_CURRENT` bumped, update `PREVIOUS_PROTOCOL_RELEASE` in [.github/workflows/ci.yml](../../.github/workflows/ci.yml) and its assertion in `s5b_release_readiness_m2_citation_and_skew_pin_e2e` ([crates/cli/tests/e2e_opaque_suite.rs](../../crates/cli/tests/e2e_opaque_suite.rs)).
 
 On the release author's workstation:
 
@@ -70,14 +72,14 @@ On the release author's workstation:
 git add Cargo.toml Cargo.lock fuzz/Cargo.lock CITATION.cff scripts/install.sh scripts/install.ps1 CHANGELOG.md README.md docs/reference.md DEPLOYMENT.md docs/ROADMAP.md docs/BACKLOG.md
 git commit -m "release: prepare <X.Y.Z> (no wire change)"
 git push -u origin <AUTHOR>/release-<X.Y.Z>
-gh pr create --title "release: prepare <X.Y.Z> (no wire change)" --body "Release preparation for <X.Y.Z>, approved by the owner in chat on <YYYY-MM-DD> (\"<OWNER_APPROVAL>\"). No wire change: protocol <P>, store format <S>; it mixes freely with <PREV>.\n\n- Versions: Cargo.toml, Cargo.lock, fuzz/Cargo.lock\n- CHANGELOG.md, README.md, docs/reference.md, DEPLOYMENT.md, docs/ROADMAP.md, docs/BACKLOG.md\n\nAfter merge: tag v<X.Y.Z> on the merge commit, then run the Mac and Windows release checks."
+gh pr create --title "release: prepare <X.Y.Z> (no wire change)" --body "Release preparation for <X.Y.Z>, approved by the owner in chat on <YYYY-MM-DD> (\"<OWNER_APPROVAL>\"). No wire change: protocol <P>, store format <S>; it mixes freely with <PREV>.\n\n- Versions & installers: Cargo.toml, Cargo.lock, fuzz/Cargo.lock, CITATION.cff, scripts/install.sh, scripts/install.ps1\n- Docs: CHANGELOG.md, README.md, docs/reference.md, DEPLOYMENT.md, docs/ROADMAP.md, docs/BACKLOG.md\n\nAfter merge: tag v<X.Y.Z> on the merge commit, then run the Mac and Windows release checks."
 ```
 
 ### 3. Merge and push the `v<X.Y.Z>` tag to run `.github/workflows/release.yml`
 
 **Owner-only step today.** Merging into protected `master` and pushing a `v*` tag require repository maintainer/admin rights held by the owner until step 3 of `LV-15` grants a second maintainer those rights. Even once a second maintainer holds merge and tag rights, tagging still waits for the owner's explicit yes until the owner changes that rule. Publishing the GitHub release itself is done automatically by the `publish` job's `GITHUB_TOKEN` (`contents: write`).
 
-After CI and Release checks pass and reviews are green, merge the pull request to `master`, read the exact merge commit SHA, create an annotated tag `v<X.Y.Z>` with `-m "OxideSwarm <X.Y.Z>"`, and push the tag. For `0.4.x` releases under `Q108` ([docs/ROADMAP.md](../ROADMAP.md)), pin a branch `release/<X.Y.Z>-q108` at that release-preparation merge commit so its three consecutive green CI runs can finish while `master` moves forward, then tag that exact commit once the third green run passes. Dispatch the three `Q108` runs on `release/<X.Y.Z>-q108` via `gh workflow run ci.yml --ref release/<X.Y.Z>-q108` while keeping repository queued runs low (`<= 12`). Once `v<X.Y.Z>` is tagged and all machines pass post-release archive checks, delete the temporary pin branch (`git push origin :release/<X.Y.Z>-q108`) so stale release branches do not accumulate. Pushing `v<X.Y.Z>` triggers [.github/workflows/release.yml](../../.github/workflows/release.yml):
+After CI and Release checks pass and reviews are green, merge the pull request to `master`, read the exact merge commit SHA, create an annotated tag `v<X.Y.Z>` with `-m "OxideSwarm <X.Y.Z>"`, and push the tag. When `Q108` applies ([docs/ROADMAP.md](../ROADMAP.md)), pin a branch `release/<X.Y.Z>-q108` at that release-preparation merge commit so its three consecutive green CI runs can finish while `master` moves forward, then tag that exact commit once the third green run passes. Dispatch the three `Q108` runs on `release/<X.Y.Z>-q108` via `gh workflow run ci.yml --ref release/<X.Y.Z>-q108` while keeping repository queued runs low (`<= 12`). Once `v<X.Y.Z>` is tagged and all machines pass post-release archive checks, delete the temporary pin branch (`git push origin :release/<X.Y.Z>-q108`) so stale release branches do not accumulate. Pushing `v<X.Y.Z>` triggers [.github/workflows/release.yml](../../.github/workflows/release.yml):
 
 1. `build` compiles release binaries (`--locked`, with and without `--features gpu-wgpu`) and packages `oxideswarm`, `rusty-grid`, `ox-mode`, licences, and scripts for eight targets (`x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-pc-windows-msvc`, each standard and `-gpu`).
 2. `checksums` downloads all eight archives, writes `SHA256SUMS`, verifies `sha256sum -c SHA256SUMS`, and runs `actions/attest` to record one signed SLSA build provenance attestation covering all eight archives.
@@ -154,10 +156,10 @@ gh release upload "v<X.Y.Z>" SHA256SUMS.sig --repo DuongNAD/OxideSwarm
 gh release view "v<X.Y.Z>" --repo DuongNAD/OxideSwarm --json assets --jq '.assets | length, .[].name'
 ```
 
-#### Verify `SHA256SUMS.sig` with the `0.4.9` client and with the signed `<X.Y.Z>` client
+#### Verify `SHA256SUMS.sig` with a previous client and with the signed `<X.Y.Z>` client
 
-1. **Check the `0.4.9` client fail-closed behavior against real GitHub:** `v0.4.9` shipped with the placeholder `[0u8; 32]` key. Running `oxideswarm-0.4.9 update --check --version <X.Y.Z>` reports exit `10` (update available), and running `oxideswarm-0.4.9 update --yes --no-restart --version <X.Y.Z>` against real GitHub must fail closed with exit `21` (`release signing public key is not yet configured in this build`) without modifying the binary.
-2. **Exercise the `0.4.9` client's real `ring` Ed25519 verifier against the signed `SHA256SUMS.sig` over loopback** on a throwaway copy of the `0.4.9` binary (never your installed binary). `<PUBKEY_HEX>` is the 64-character hex public key matching `RELEASE_SIGNING_PUBLIC_KEY` (`OXIDESWARM_UPDATE_TEST_PUBKEY` is strictly loopback-only):
+1. **Historical `0.4.9` fail-closed check (only when verifying legacy `v0.4.9`):** `v0.4.9` shipped with the placeholder `[0u8; 32]` key. Running `oxideswarm-0.4.9 update --check --version <X.Y.Z>` reports exit `10` (update available), and running `oxideswarm-0.4.9 update --yes --no-restart --version <X.Y.Z>` against real GitHub must fail closed with exit `21` (`release signing public key is not yet configured in this build`) without modifying the binary.
+2. **Exercise the client's real `ring` Ed25519 verifier against the signed `SHA256SUMS.sig` over loopback** on a throwaway copy of `<PREV>` (or `0.4.9`, downloaded from GitHub Releases; never your installed binary). `<PUBKEY_HEX>` is the 64-character hex public key matching `RELEASE_SIGNING_PUBLIC_KEY` (`OXIDESWARM_UPDATE_TEST_PUBKEY` is strictly loopback-only; when testing a signed `v0.4.10+` binary against the real key, `OXIDESWARM_UPDATE_TEST_PUBKEY` is optional because the key is already compiled in):
 
 ```bash
 # Inside <VERIFY_DIR> (containing SHA256SUMS, SHA256SUMS.sig, and the platform archive <ARCHIVE>):
@@ -190,7 +192,7 @@ NO_PROXY=127.0.0.1,localhost,::1 \
   OXIDESWARM_UPDATE_BASE_URL="http://127.0.0.1:18749" \
   OXIDESWARM_UPDATE_TEST_PUBKEY="<PUBKEY_HEX>" \
   "$PWD/oxideswarm-049-scratch" update --yes --no-restart --version "<X.Y.Z>"
-"$PWD/oxideswarm-049-scratch" --version   # must now print rusty-grid <X.Y.Z>
+"$PWD/oxideswarm-049-scratch" --version   # must print oxideswarm <X.Y.Z> (or rusty-grid <X.Y.Z> on 0.5.1 and earlier)
 ```
 
 3. **Verify the new signed `<X.Y.Z>` binary directly against GitHub** (once `RELEASE_SIGNING_PUBLIC_KEY` is compiled into `<X.Y.Z>`):
@@ -231,8 +233,9 @@ On the macOS (`<ARCH>`) test machine:
   mkdir -p "$TEST_ROOT/home" "$TEST_ROOT/blobs" "$TEST_ROOT/sb1" "$TEST_ROOT/sb2" "$TEST_ROOT/verify"
   cd "$TEST_ROOT"
 
-  # Ensure OpenSSL 3.x is first on PATH (macOS /usr/bin/openssl is LibreSSL without ED25519):
-  export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+  # Ensure OpenSSL 3.x is first on PATH (macOS /usr/bin/openssl is LibreSSL without ED25519;
+  # include keg-only openssl@3 paths in case `brew install openssl@3` was not linked):
+  export PATH="/opt/homebrew/opt/openssl@3/bin:/usr/local/opt/openssl@3/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
   gh release download v<X.Y.Z> --repo DuongNAD/OxideSwarm -p "oxideswarm-<X.Y.Z>-<ARCH>-apple-darwin.tar.gz" -p SHA256SUMS -p SHA256SUMS.sig
   shasum -a 256 -c SHA256SUMS --ignore-missing
   gh attestation verify "oxideswarm-<X.Y.Z>-<ARCH>-apple-darwin.tar.gz" --repo DuongNAD/OxideSwarm   # releases after v0.4.3
@@ -258,8 +261,13 @@ On the macOS (`<ARCH>`) test machine:
   "$BIN" worker --master "$MASTER_ADDR" --name smoke-w2 --isolation fs --no-gpu --no-portal --sandbox-base-dir "$TEST_ROOT/sb2" > "$TEST_ROOT/w2.log" 2>&1 &
   W2_PID=$!
 
-  sleep 2
+  # Wait up to 15 s for both smoke workers to register (avoid fixed-sleep races on loaded hosts):
+  for _ in $(seq 1 75); do
+    [ "$("$BIN" workers --master "$MASTER_ADDR" --json 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); print(len([w for w in d if "state:disconnected" not in (w.get("tags") or [])]))' 2>/dev/null || echo 0)" -ge 2 ] && break
+    sleep 0.2
+  done
   "$BIN" submit --master "$MASTER_ADDR" --wait -- echo hi
+  # `--verify 1` waits for the task and verifies the output against 1 other worker automatically:
   "$BIN" submit --master "$MASTER_ADDR" --verify 1 --output det.txt --output-dir "$TEST_ROOT/verify" --type shell --command "printf 'deterministic\n' > det.txt"
   "$BIN" doctor --master "$MASTER_ADDR" --expect-workers 2 --skip-gpu
 
@@ -338,7 +346,12 @@ try {
     $w1 = Start-Process -FilePath $Bin -ArgumentList "worker","--master",$MasterAddr,"--name","smoke-w1","--no-gpu","--no-portal","--sandbox-base-dir","$TestRoot\sb1" -PassThru -WindowStyle Hidden
     $w2 = Start-Process -FilePath $Bin -ArgumentList "worker","--master",$MasterAddr,"--name","smoke-w2","--no-gpu","--no-portal","--sandbox-base-dir","$TestRoot\sb2" -PassThru -WindowStyle Hidden
 
-    Start-Sleep -Seconds 2
+    # Wait up to 15 s for both smoke workers to register:
+    for ($i = 0; $i -lt 75; $i++) {
+        $ws = (& $Bin workers --master $MasterAddr --json 2>$null | ConvertFrom-Json)
+        if ($ws -and @($ws).Count -ge 2) { break }
+        Start-Sleep -Milliseconds 200
+    }
     & $Bin submit --master $MasterAddr --wait -- cmd /c echo hi
     if ($LASTEXITCODE -ne 0) { throw "submit echo failed ($LASTEXITCODE)" }
     & $Bin submit --master $MasterAddr --verify 1 --output det.txt --output-dir "$TestRoot\verify" -- cmd /c "echo deterministic>det.txt"
@@ -360,7 +373,7 @@ try {
 
 ### 6b. Mixed-version compatibility smoke check
 
-When `PROTOCOL_VERSION_MIN_COMPATIBLE < PROTOCOL_VERSION_CURRENT`, run this 4-pair loopback check against the previous release (`v<PREV>`) and the oldest compatible protocol release (`v<MIN>`, for example `v0.4.8` on protocol `10`):
+When `PROTOCOL_VERSION_MIN_COMPATIBLE < PROTOCOL_VERSION_CURRENT`, run this 4-pair loopback check against the previous release (`v<PREV>`) and the oldest compatible protocol release (`v<MIN>`, for example `v0.4.11` on protocol `11` when `CURRENT = 12`):
 
 - `v<PREV>` worker & CLI -> `v<X.Y.Z>` master: connects and runs `submit --wait` (`exit 0`).
 - `v<X.Y.Z>` worker & CLI -> `v<PREV>` master: connects and runs `submit --wait` (`exit 0`, when both share `PROTOCOL_VERSION_CURRENT`).
@@ -385,7 +398,7 @@ On each test machine, confirm the release check output includes these exact form
 ```text
 oxideswarm-<X.Y.Z>-<ARCH>-apple-darwin.tar.gz: OK
 ✓ Verification succeeded!
-rusty-grid <X.Y.Z>
+oxideswarm <X.Y.Z>    # (or `rusty-grid <X.Y.Z>` on 0.5.1 and earlier)
 ...
 Stdout:
 hi
@@ -395,7 +408,7 @@ verified: 1 file(s) identical on 2 workers (smoke-w2, smoke-w1, all <OS>/<ARCH>)
 Summary: <N> passed, 0 warnings, 0 failed, <N> skipped
 ```
 
-Record the macOS and Windows check results with exact output lines before closing the release. When a second maintainer completes a release from this runbook alone (`LV-15` step 4, proof run V3), record its date, any unclear step, and the verification outcome in the status log of [design 0058](../design/0058-lasting-value.md).
+Record the macOS and Windows check results with exact output lines before closing the release. A rehearsal with fake packages and a throwaway Ed25519 key checks the runbook commands locally, but cannot prove GitHub merge/tag permissions, OIDC SLSA attestations, or the owner's offline Ed25519 signature; only a second maintainer completing a real release from this runbook alone (`LV-15` step 4, proof run V3) supplies that evidence, recorded with its date, any unclear step, and the verification outcome in the status log of [design 0058](../design/0058-lasting-value.md).
 
 ## Accounts and secrets
 

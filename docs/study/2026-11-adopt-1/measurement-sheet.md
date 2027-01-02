@@ -1,6 +1,6 @@
 # Measurement Sheet — `ADOPT-1` Round-One Study (`M15`–`M17`)
 
-Fillable offline measurement template for the facilitator (owner) to record round-one `ADOPT-1` sessions on `v0.4.10` ([design 0059 D4 & D8](../../design/0059-first-users.md#d4-a-study-of-first-use-adopt-1)).
+Fillable offline measurement template for the facilitator (owner) to record round-one `ADOPT-1` sessions on `v0.5.1` ([design 0059 D4 & D8](../../design/0059-first-users.md#d4-a-study-of-first-use-adopt-1)).
 
 - **Status:** **Planned** (blank template; contains zero results).
 - **Privacy rule:** Keep the real-name-to-label (`P1`–`P5`) mapping offline only. Never record real names, OS usernames, hostnames, IP addresses, invite codes, pairing codes, `cluster.secret`, `node.key`, or file contents here or in git.
@@ -31,15 +31,15 @@ Question asked: *"In the last week, did you wait more than five minutes for your
 
 ## 2. Session measurements (`M15`, `M16`, `M17`)
 
-Hand-out kit used: `v0.4.10` (`scripts/install.sh` / `scripts/install.ps1`, official release archive, or USB kit built with `v0.4.10` `oxideswarm usb create`).
+Hand-out kit used: `v0.5.1` (`scripts/install.sh` / `scripts/install.ps1`, official release archive, or USB kit built with `v0.5.1` `oxideswarm usb create`). Record the exact release printed by `oxideswarm --version`, and record build-provenance verification as checked only when `gh attestation verify` actually ran and succeeded (when `gh` is missing or not signed in, only `SHA256SUMS` was verified).
 
-| Label | Date (`YYYY-MM-DD`) | Primary OS / arch | Second OS / arch | Install method (`readme` / `usb` / `script`) | Release | Consent (`yes`) | `install` (min) | `join` (min) | `first_task` (min) | `M15` total (`install`+`join`+`first_task`, min) | `M16` unaided (`yes`/`no`, 0 help in steps 1–3) | `file_round_trip` (min) | `own_job` category & ran (`yes`/`no`/`skipped`) | `M17` day-14 repeat use (`yes`/`no`) & reason |
+| Label | Date (`YYYY-MM-DD`) | Primary OS / arch | Second OS / arch | Install method (`readme` / `usb-kit`) | Release | Consent (`yes`) | `install` (min) | `join` (min) | `first_task` (min) | `M15` total (`install`+`join`+`first_task`, min) | `M16` unaided (`yes`/`no`, 0 help in steps 1–3) | `file_round_trip` (min) | `own_job` category & ran (`yes`/`no`/`skipped`) | `M17` day-14 repeat use (`yes`/`no`) & reason |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `P1` | | | | | `0.4.10` | | | | | | | | | |
-| `P2` | | | | | `0.4.10` | | | | | | | | | |
-| `P3` | | | | | `0.4.10` | | | | | | | | | |
-| `P4` | | | | | `0.4.10` | | | | | | | | | |
-| `P5` | | | | | `0.4.10` | | | | | | | | | |
+| `P1` | | | | | `0.5.1` | | | | | | | | | |
+| `P2` | | | | | `0.5.1` | | | | | | | | | |
+| `P3` | | | | | `0.5.1` | | | | | | | | | |
+| `P4` | | | | | `0.5.1` | | | | | | | | | |
+| `P5` | | | | | `0.5.1` | | | | | | | | | |
 
 **Round-one summary (fill after >= 3 sessions complete day-14 follow-up):**
 - `M15` median / min / max (minutes; working target: `<= 10` min): `___ / ___ / ___`
