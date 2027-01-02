@@ -2551,3 +2551,212 @@ fn test_n1_readonly_home_secret_only_master_and_n2_d6_named_worker_v2_to_v3_and_
         gpu2_v3.log()
     );
 }
+
+#[test]
+fn bug185_confirm_on_stdin_single_write_two_writes_decline_and_eof() {
+    use std::io::Read;
+
+    let master_home = TempDir::new().unwrap();
+    let (_master, addr) = start_master(master_home.path(), &["--auth", "members"]);
+
+    let make_invite = || -> String {
+        let out = run_cmd(with(
+            master_home.path(),
+            &[
+                "invite",
+                "--master",
+                &addr,
+                "--roles",
+                "client",
+                "--no-approval",
+            ],
+        ));
+        assert!(
+            out.status.success(),
+            "invite failed: stdout={} stderr={}",
+            text(&out.stdout),
+            text(&out.stderr)
+        );
+        text(&out.stdout)
+            .lines()
+            .find(|l| l.trim().starts_with("oxs1-invite:"))
+            .expect("oxs1-invite line on stdout")
+            .trim()
+            .to_string()
+    };
+
+    // 1. Single write `<invite>\ny\n` on piped stdin joins cleanly (BUG-185 regression).
+    let join_single_yes = TempDir::new().unwrap();
+    let inv_single_yes = make_invite();
+    let out_yes = run_with_stdin(
+        with(
+            join_single_yes.path(),
+            &["join", "--confirm-on-stdin", "--no-doctor"],
+        ),
+        &format!("{inv_single_yes}\ny\n"),
+    );
+    assert!(
+        out_yes.status.success(),
+        "single-write `<invite>\\ny\\n` must join:\nstdout={}\nstderr={}",
+        text(&out_yes.stdout),
+        text(&out_yes.stderr)
+    );
+    let cfg_yes = join_single_yes
+        .path()
+        .join(".oxideswarm")
+        .join("rusty-grid.toml");
+    assert!(
+        fs::read_to_string(&cfg_yes)
+            .expect("read config")
+            .contains("master_key"),
+        "expected pinned master_key in joined config"
+    );
+    assert!(
+        join_single_yes
+            .path()
+            .join(".oxideswarm")
+            .join("node.key")
+            .is_file(),
+        "expected node.key after confirmed join"
+    );
+
+    // 2. Single write `<invite>\nn\n` declines and writes nothing.
+    let join_no = TempDir::new().unwrap();
+    let inv_no = make_invite();
+    let out_no = run_with_stdin(
+        with(
+            join_no.path(),
+            &["join", "--confirm-on-stdin", "--no-doctor"],
+        ),
+        &format!("{inv_no}\nn\n"),
+    );
+    assert!(
+        !out_no.status.success(),
+        "single-write `<invite>\\nn\\n` must fail"
+    );
+    assert!(
+        text(&out_no.stderr).contains("Confirmation declined"),
+        "expected decline message, got stderr={}",
+        text(&out_no.stderr)
+    );
+    assert!(
+        !join_no
+            .path()
+            .join(".oxideswarm")
+            .join("rusty-grid.toml")
+            .exists()
+            && !join_no.path().join(".oxideswarm").join("node.key").exists(),
+        "declined join must write nothing"
+    );
+
+    // 3. Single write `<invite>\n` followed by EOF declines and writes nothing.
+    let join_eof = TempDir::new().unwrap();
+    let inv_eof = make_invite();
+    let out_eof = run_with_stdin(
+        with(
+            join_eof.path(),
+            &["join", "--confirm-on-stdin", "--no-doctor"],
+        ),
+        &format!("{inv_eof}\n"),
+    );
+    assert!(
+        !out_eof.status.success(),
+        "`<invite>\\n` with EOF must decline"
+    );
+    assert!(
+        text(&out_eof.stderr).contains("Confirmation declined"),
+        "expected decline message on EOF, got stderr={}",
+        text(&out_eof.stderr)
+    );
+    assert!(
+        !join_eof
+            .path()
+            .join(".oxideswarm")
+            .join("rusty-grid.toml")
+            .exists()
+            && !join_eof
+                .path()
+                .join(".oxideswarm")
+                .join("node.key")
+                .exists(),
+        "EOF decline must write nothing"
+    );
+
+    // 4. Two separate writes (as oxideswarm-tray does): write `<invite>\n`, wait deterministically
+    //    on stdout for the `[y/N]: ` prompt (no wall clock), then write `y\n` in a second write.
+    let join_two_writes = TempDir::new().unwrap();
+    let inv_two = make_invite();
+    let mut cmd = with(
+        join_two_writes.path(),
+        &["join", "--confirm-on-stdin", "--no-doctor"],
+    );
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn join for two-write test");
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let stderr_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr.read_to_end(&mut buf);
+        buf
+    });
+
+    stdin
+        .write_all(format!("{inv_two}\n").as_bytes())
+        .expect("write invite line");
+    stdin.flush().expect("flush invite line");
+
+    let mut out_bytes = Vec::new();
+    let mut chunk = [0u8; 256];
+    let mut saw_prompt = false;
+    while let Ok(n) = stdout.read(&mut chunk) {
+        if n == 0 {
+            break;
+        }
+        out_bytes.extend_from_slice(&chunk[..n]);
+        if text(&out_bytes).contains("[y/N]: ") {
+            saw_prompt = true;
+            break;
+        }
+    }
+    assert!(
+        saw_prompt,
+        "join exited before printing `[y/N]: ` prompt; stdout={}",
+        text(&out_bytes)
+    );
+
+    stdin.write_all(b"y\n").expect("write confirmation line");
+    stdin.flush().expect("flush confirmation line");
+    drop(stdin);
+
+    let _ = stdout.read_to_end(&mut out_bytes);
+    let status = child.wait().expect("wait for two-write join");
+    let err_bytes = stderr_thread.join().expect("join stderr reader");
+    assert!(
+        status.success(),
+        "two-write `<invite>\\n` then `y\\n` must join:\nstdout={}\nstderr={}",
+        text(&out_bytes),
+        text(&err_bytes)
+    );
+    assert!(
+        fs::read_to_string(
+            join_two_writes
+                .path()
+                .join(".oxideswarm")
+                .join("rusty-grid.toml")
+        )
+        .expect("read config")
+        .contains("master_key"),
+        "expected pinned master_key in two-write joined config"
+    );
+    assert!(
+        join_two_writes
+            .path()
+            .join(".oxideswarm")
+            .join("node.key")
+            .is_file(),
+        "expected node.key after two-write confirmed join"
+    );
+}

@@ -208,8 +208,12 @@ pub fn read_token(reader: impl Read) -> GridResult<String> {
     clean_token(&text)
 }
 
-/// Reads a single newline-terminated join credential line bounded by [`MAX_TOKEN_BYTES`], leaving
-/// any subsequent confirmation line (`[y/N]`) unread on `reader` (used by `--confirm-on-stdin`).
+/// Reads a single newline-terminated join credential line bounded by [`MAX_TOKEN_BYTES`].
+///
+/// Leaves any subsequent confirmation line (`[y/N]`) unread on `reader` only when the caller
+/// reads that confirmation through the **same** buffered reader (for example `std::io::stdin()`
+/// via `ConfirmationTerminal::Stdin`; a separate `dup(0)` descriptor bypasses `Stdin`'s
+/// userspace buffer and sees EOF on a single-write pipe).
 pub fn read_token_line(mut reader: impl Read) -> GridResult<String> {
     let max_bytes = usize::try_from(MAX_TOKEN_BYTES).unwrap_or(usize::MAX);
     let mut raw = zeroize::Zeroizing::new(Vec::with_capacity(256));
@@ -1173,10 +1177,15 @@ enum ConfirmationTerminal {
 /// Opens the controlling terminal handle used for the `[y/N]` confirmation check *before*
 /// opening a network connection to the master so a non-interactive environment without a
 /// controlling terminal fails immediately without sending an enrollment request.
-fn open_confirmation_terminal(stdin_is_terminal: bool) -> GridResult<ConfirmationTerminal> {
-    if stdin_is_terminal {
+fn open_confirmation_terminal(confirm_via_stdin: bool) -> GridResult<ConfirmationTerminal> {
+    if confirm_via_stdin {
+        // Only duplicate fd 0 when stdin is a real terminal (where `tcflush` on the duplicated
+        // descriptor keeps a multi-line terminal paste `<invite>\ny\n` from auto-answering).
+        // When stdin is a pipe (`--confirm-on-stdin`), `read_token_line(stdin.lock())` may
+        // already have buffered the confirmation line inside `std::io::stdin()`, so return
+        // `ConfirmationTerminal::Stdin` to share that buffer (`BUG-185`).
         #[cfg(unix)]
-        {
+        if std::io::stdin().is_terminal() {
             use std::os::fd::FromRawFd;
             // SAFETY: `dup` takes descriptor 0 by value and returns a new descriptor or -1.
             let dup_fd = unsafe { libc::dup(0) };
