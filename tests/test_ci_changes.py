@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -73,6 +74,38 @@ class ClassifierTests(unittest.TestCase):
         self.assertFalse(mod.is_docs_only(["Cargo.toml"]))
         self.assertFalse(mod.is_docs_only(["CITATION.cff"]))
 
+    def test_is_android_path_and_needs_android(self):
+        mod = load_ci_changes()
+        for yes in (
+            "packaging/android/app/build.gradle.kts",
+            "packaging/android/build_android_jni.sh",
+            "crates/android_bridge/src/lib.rs",
+            "crates/worker/src/lib.rs",
+            "crates/core/src/protocol.rs",
+            ".github/workflows/ci.yml",
+            "scripts/ci_changes.py",
+        ):
+            self.assertTrue(mod.is_android_path(yes), f"expected True for {yes!r}")
+        for no in (
+            "",
+            "/packaging/android/app/build.gradle.kts",
+            "../packaging/android/app/build.gradle.kts",
+            "packaging/android/app/build.gradle.kts\n",
+            "packaging\\android\\app\\build.gradle.kts",
+            "crates/cli/src/main.rs",
+            "crates/master/src/main.rs",
+            "README.md",
+            "docs/design/0128-android-app.md",
+            "Cargo.toml",
+        ):
+            self.assertFalse(mod.is_android_path(no), f"expected False for {no!r}")
+
+        # Fail closed when paths are unknown or empty.
+        self.assertTrue(mod.needs_android(None))
+        self.assertTrue(mod.needs_android([]))
+        self.assertFalse(mod.needs_android(["README.md", "crates/cli/src/lib.rs"]))
+        self.assertTrue(mod.needs_android(["README.md", "crates/worker/src/lib.rs"]))
+
     def test_compute_outputs_matrix_selection(self):
         mod = load_ci_changes()
         full_all = '["ubuntu-latest", "macos-latest", "windows-latest"]'
@@ -88,6 +121,7 @@ class ClassifierTests(unittest.TestCase):
                 "os_unix": docs_list,
                 "os_workspace": docs_list,
                 "macos_tier": "none",
+                "run_android": "false",
             },
         )
         self.assertEqual(
@@ -98,6 +132,18 @@ class ClassifierTests(unittest.TestCase):
                 "os_unix": full_unix,
                 "os_workspace": pr_workspace,
                 "macos_tier": "pr-reduced",
+                "run_android": "false",
+            },
+        )
+        self.assertEqual(
+            mod.compute_outputs("pull_request", ["packaging/android/app/build.gradle.kts"]),
+            {
+                "docs_only": "false",
+                "os_all": full_all,
+                "os_unix": full_unix,
+                "os_workspace": pr_workspace,
+                "macos_tier": "pr-reduced",
+                "run_android": "true",
             },
         )
         self.assertEqual(
@@ -108,6 +154,7 @@ class ClassifierTests(unittest.TestCase):
                 "os_unix": full_unix,
                 "os_workspace": pr_workspace,
                 "macos_tier": "pr-reduced",
+                "run_android": "true",
             },
         )
         self.assertEqual(
@@ -118,6 +165,7 @@ class ClassifierTests(unittest.TestCase):
                 "os_unix": full_unix,
                 "os_workspace": pr_workspace,
                 "macos_tier": "pr-reduced",
+                "run_android": "true",
             },
         )
         self.assertEqual(
@@ -128,6 +176,7 @@ class ClassifierTests(unittest.TestCase):
                 "os_unix": full_unix,
                 "os_workspace": full_all,
                 "macos_tier": "full",
+                "run_android": "true",
             },
         )
         self.assertEqual(
@@ -138,6 +187,7 @@ class ClassifierTests(unittest.TestCase):
                 "os_unix": full_unix,
                 "os_workspace": full_all,
                 "macos_tier": "full",
+                "run_android": "true",
             },
         )
         self.assertEqual(
@@ -148,6 +198,7 @@ class ClassifierTests(unittest.TestCase):
                 "os_unix": full_unix,
                 "os_workspace": full_all,
                 "macos_tier": "full",
+                "run_android": "true",
             },
         )
 
@@ -221,6 +272,7 @@ class GitCliTests(unittest.TestCase):
             self.assertEqual(json.loads(out_docs["os_unix"]), ["ubuntu-latest"])
             self.assertEqual(json.loads(out_docs["os_workspace"]), ["ubuntu-latest"])
             self.assertEqual(out_docs["macos_tier"], "none")
+            self.assertEqual(out_docs["run_android"], "false")
 
             # Non-PR event on the same merge commit stays fail-closed (full CI)
             out_push, _ = self._run_cli(tmp, "push")
@@ -234,8 +286,9 @@ class GitCliTests(unittest.TestCase):
                 ["ubuntu-latest", "macos-latest", "windows-latest"],
             )
             self.assertEqual(out_push["macos_tier"], "full")
+            self.assertEqual(out_push["run_android"], "true")
 
-            # 2) Mixed code + docs PR merge commit runs Linux/Windows full + reduced macOS tier
+            # 2) Mixed code + docs PR merge commit (outside Android paths) skips android-app
             self._git(tmp, "checkout", "-b", "code-pr", "master")
             with open(os.path.join(tmp, "docs", "note.md"), "w", encoding="utf-8") as fh:
                 fh.write("note\n")
@@ -261,8 +314,27 @@ class GitCliTests(unittest.TestCase):
                 ["ubuntu-latest", "windows-latest"],
             )
             self.assertEqual(out_code["macos_tier"], "pr-reduced")
+            self.assertEqual(out_code["run_android"], "false")
 
-            # 3) Single-parent commit without HEAD^2 fails closed (never docs-only)
+            # 2b) PR touching packaging/android/ enables run_android
+            self._git(tmp, "checkout", "-b", "android-pr", "master")
+            os.makedirs(os.path.join(tmp, "packaging", "android", "app"), exist_ok=True)
+            with open(
+                os.path.join(tmp, "packaging", "android", "app", "build.gradle.kts"),
+                "w",
+                encoding="utf-8",
+            ) as fh:
+                fh.write("// android\n")
+            self._git(tmp, "add", ".")
+            self._git(tmp, "commit", "-m", "android change")
+            self._git(tmp, "checkout", "master")
+            self._git(tmp, "merge", "--no-ff", "android-pr", "-m", "merge android")
+
+            out_android, _ = self._run_cli(tmp, "pull_request")
+            self.assertEqual(out_android["docs_only"], "false")
+            self.assertEqual(out_android["run_android"], "true")
+
+            # 3) Single-parent commit without HEAD^2 fails closed (never docs-only, runs android)
             with open(os.path.join(tmp, "README.md"), "w", encoding="utf-8") as fh:
                 fh.write("# Amended\n")
             self._git(tmp, "add", "README.md")
@@ -270,6 +342,7 @@ class GitCliTests(unittest.TestCase):
             out_single, _ = self._run_cli(tmp, "pull_request")
             self.assertEqual(out_single["docs_only"], "false")
             self.assertEqual(out_single["macos_tier"], "pr-reduced")
+            self.assertEqual(out_single["run_android"], "true")
 
 
 class WorkflowContractTests(unittest.TestCase):
@@ -283,6 +356,7 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("scripts/ci_changes.py", changes)
         self.assertIn("os_workspace: ${{ steps.detect.outputs.os_workspace }}", changes)
         self.assertIn("macos_tier: ${{ steps.detect.outputs.macos_tier }}", changes)
+        self.assertIn("run_android: ${{ steps.detect.outputs.run_android }}", changes)
 
         for j in ("clippy", "test", "agent-bridge"):
             blk = job_block(ci, j)
@@ -343,16 +417,79 @@ class WorkflowContractTests(unittest.TestCase):
             "deny",
         ):
             self.assertIn(dep, gate)
+        # AND-1 (design 0128): android-app is non-required and must not gate ci-required.
+        self.assertNotIn("android-app", gate)
 
         # Ensure no job-level `if:` line references `matrix.` (invalid in GitHub Actions).
         for line in ci.splitlines():
             if line.startswith("    if:"):
                 self.assertNotIn("matrix.", line)
 
-        # Every `uses:` action must be pinned to a 40-hex SHA.
+        # Every external `uses:` action must be pinned to a 40-hex SHA; local reusable workflows
+        # (`./.github/workflows/*.yml`) are pinned by the repository commit itself.
         for line in ci.splitlines():
             if "uses:" in line and not line.lstrip().startswith("#"):
+                if "uses: ./.github/workflows/" in line:
+                    continue
                 self.assertRegex(line, r"@[0-9a-f]{40}\b", f"unpinned action in ci.yml: {line}")
+
+    def test_ci_yml_android_app_job_and_wrapper(self):
+        ci = read_text(CI_YML_PATH)
+        android_caller = job_block(ci, "android-app")
+        self.assertIn("name: android app", android_caller)
+        self.assertIn("needs: changes", android_caller)
+        self.assertIn("needs.changes.outputs.run_android == 'true'", android_caller)
+        self.assertIn("uses: ./.github/workflows/android.yml", android_caller)
+
+        android_yml_path = os.path.join(ROOT, ".github", "workflows", "android.yml")
+        self.assertTrue(os.path.isfile(android_yml_path), "missing .github/workflows/android.yml")
+        android_yml = read_text(android_yml_path)
+        self.assertIn("workflow_call:", android_yml)
+        self.assertIn("branches: ['android-ci/**']", android_yml)
+        self.assertIn("permissions:\n  contents: read", android_yml)
+        self.assertIn("cancel-in-progress: true", android_yml)
+        self.assertNotIn("secrets.", android_yml)
+        for line in android_yml.splitlines():
+            if "uses:" in line and not line.lstrip().startswith("#"):
+                self.assertRegex(
+                    line, r"@[0-9a-f]{40}\b", f"unpinned action in android.yml: {line}"
+                )
+
+        android = job_block(android_yml, "android-app")
+        self.assertIn("name: android app", android)
+        self.assertIn("runs-on: ubuntu-latest", android)
+        self.assertIn("aarch64-linux-android,x86_64-linux-android", android)
+        self.assertIn("build_android_jni.sh --release --locked --target aarch64-linux-android", android)
+        self.assertIn("build_android_jni.sh --release --locked --target x86_64-linux-android", android)
+        self.assertIn("./gradlew --no-daemon --stacktrace assembleDebug lintDebug testDebugUnitTest", android)
+        self.assertIn("lib/arm64-v8a/liboxideworker.so", android)
+        self.assertIn("lib/x86_64/liboxideworker.so", android)
+        self.assertIn("retention-days: 14", android)
+
+        mod = load_ci_changes()
+        self.assertTrue(mod.is_android_path(".github/workflows/android.yml"))
+
+        app_root = os.path.join(ROOT, "packaging", "android", "app")
+        # Broken top-level symlink packaging/android/app/src must stay removed (AND-1).
+        self.assertFalse(os.path.lexists(os.path.join(app_root, "src")))
+        gradlew = os.path.join(app_root, "gradlew")
+        gradlew_bat = os.path.join(app_root, "gradlew.bat")
+        wrapper_jar = os.path.join(app_root, "gradle", "wrapper", "gradle-wrapper.jar")
+        wrapper_props = os.path.join(app_root, "gradle", "wrapper", "gradle-wrapper.properties")
+        for p in (gradlew, gradlew_bat, wrapper_jar, wrapper_props):
+            self.assertTrue(os.path.isfile(p), f"missing wrapper file: {p}")
+        with open(gradlew, "rb") as fh:
+            gradlew_bytes = fh.read()
+        self.assertNotIn(b"\r", gradlew_bytes, "gradlew must use LF line endings")
+        self.assertIn(b"org.gradle.wrapper.GradleWrapperMain", gradlew_bytes)
+        props_text = read_text(wrapper_props)
+        self.assertIn("gradle-8.5-bin.zip", props_text)
+        self.assertRegex(props_text, r"distributionSha256Sum=[0-9a-f]{64}\b")
+        for density in ("mdpi", "hdpi", "xhdpi", "xxhdpi", "xxxhdpi"):
+            icon = os.path.join(
+                app_root, "app", "src", "main", "res", f"mipmap-{density}", "ic_launcher.png"
+            )
+            self.assertTrue(os.path.isfile(icon), f"missing API 24/25 launcher icon: {icon}")
 
     def test_release_yml_darwin_gate_and_pinning(self):
         rel = read_text(RELEASE_YML_PATH)
@@ -618,6 +755,67 @@ class CiHeartbeatTests(unittest.TestCase):
                         ["--log", fifo, "--", sys.executable, "-c", "print('x')"]
                     )
                     self.assertEqual(rc, 2, f"expected exit 2 for fifo log, got {rc}, err={err!r}")
+
+    def _run_leftover_child_case(self, exit_code: int):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = os.path.join(tmp, "leftover.log")
+            pid_file = os.path.join(tmp, "child.pid")
+            # Parent prints output, spawns a sleeper grandchild inheriting stdout/stderr, and exits.
+            parent_script = (
+                "import os, subprocess, sys; "
+                "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+                f"open({pid_file!r}, 'w', encoding='utf-8').write(str(p.pid)); "
+                "print('parent-line-1', flush=True); "
+                "print('parent-err-2', file=sys.stderr, flush=True); "
+                f"sys.exit({exit_code})"
+            )
+            t0 = time.monotonic()
+            try:
+                rc, out, _ = self._run_main(
+                    [
+                        "--log",
+                        log_path,
+                        "--interval",
+                        "5",
+                        "--post-exit-drain",
+                        "0.3",
+                        "--",
+                        sys.executable,
+                        "-c",
+                        parent_script,
+                    ]
+                )
+                elapsed = time.monotonic() - t0
+                with open(log_path, encoding="utf-8") as fh:
+                    logged = fh.read()
+            finally:
+                if os.path.isfile(pid_file):
+                    try:
+                        with open(pid_file, encoding="utf-8") as pid_fh:
+                            child_pid = int(pid_fh.read().strip())
+                        if os.name == "nt":
+                            subprocess.run(
+                                ["taskkill", "/PID", str(child_pid), "/F"],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                            )
+                        else:
+                            os.kill(child_pid, 9)
+                    except Exception:
+                        pass
+
+            self.assertEqual(rc, exit_code)
+            self.assertLess(elapsed, 5.0, f"should return promptly after drain window, took {elapsed:.2f}s")
+            for text in (out, logged):
+                self.assertIn("parent-line-1", text)
+                self.assertIn("parent-err-2", text)
+                self.assertIn("leftover process still holds the output", text)
+
+    def test_test138_leftover_child_warns_and_returns_zero(self):
+        self._run_leftover_child_case(0)
+
+    def test_test138_failing_command_with_leftover_child_warns_and_preserves_failure(self):
+        self._run_leftover_child_case(5)
 
 
 if __name__ == "__main__":

@@ -36,6 +36,16 @@ impl TaskQueue {
         inner.tasks.get(task_id).map(|e| e.to_info())
     }
 
+    /// Returns the active session-resume adoption hold `(worker_id, hold_until)` for tests.
+    #[cfg(test)]
+    pub(crate) async fn task_adoptable_by(
+        &self,
+        task_id: &TaskId,
+    ) -> Option<(uuid::Uuid, std::time::Instant)> {
+        let inner = self.inner.read().await;
+        inner.tasks.get(task_id).and_then(|e| e.adoptable_by)
+    }
+
     /// Retrieves task metadata and terminal exit code/error purely from RAM without loading
     /// spilled cold result files from disk.
     pub async fn get_status_detail(&self, task_id: &TaskId) -> Option<TaskStatusDetail> {

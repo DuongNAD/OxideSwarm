@@ -9,6 +9,11 @@ rem    switch_role.cmd worker [MASTER_IP:8088 | auto] [extra rusty-grid argument
 rem    switch_role.cmd status
 rem    switch_role.cmd stop
 rem
+rem  Note: `switch_role.cmd master` starts a new, empty master. To move an existing
+rem  master (queue, results, blobs, members, and cluster keys) to another machine,
+rem  use `oxideswarm handover give` / `oxideswarm handover take`
+rem  (see ..\docs\guides\move-the-master.md).
+rem
 rem  Only processes started by these launchers (PID files in
 rem  %USERPROFILE%\.oxideswarm\run) are ever stopped. The cluster secret
 rem  (%USERPROFILE%\.oxideswarm\cluster.secret) must be shared: the master creates it

@@ -44,6 +44,7 @@ mod tasks;
 mod worker;
 mod workspaces;
 
+pub(crate) use master::run_master_in_process;
 pub use shard::{run_shard, ShardArgs};
 pub(crate) use submit::normalize_workspace_cwd;
 pub use submit::{build_task_spec, run_submit, validate_glb_header};
@@ -79,7 +80,7 @@ pub(crate) const RELAY_URL_HELP: &str = "Custom iroh relay URL (https://...) to 
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "rusty-grid",
+    name = "oxideswarm",
     about = "Distributed computing framework for general, compilation, and GPU workloads",
     version
 )]
@@ -216,9 +217,12 @@ pub enum Commands {
 
     /// Check for, verify, apply, or roll back OxideSwarm releases (UPD-1, design 0118)
     Update(crate::update::UpdateArgs),
+
+    /// Hand the master role over to another machine with a one-time short code (design 0127)
+    Handover(crate::handover::HandoverArgs),
 }
 
-#[derive(Parser, Debug, Clone)]
+#[derive(Parser, Debug, Clone, Default)]
 pub struct MasterArgs {
     #[arg(
         long,
@@ -1484,8 +1488,58 @@ fn init_default_fmt_subscriber(env_filter: tracing_subscriber::EnvFilter, info_t
     };
 }
 
+/// Resolves the canonical CLI display name (`"oxideswarm"` or `"rusty-grid"`) from `argv[0]`
+/// so `--version` and `--help` usage lines match the program that was started (`BUG-180`).
+///
+/// Strips `.previous` and `.exe` suffixes case-insensitively so Windows executables and
+/// `oxideswarm update` rollback backups (`oxideswarm.previous`, `oxideswarm.exe.previous`)
+/// still report a canonical name recognized by `update::companions::version_of`. Unrecognized
+/// executable names fall back to `default_name`.
+pub fn resolved_program_name(
+    argv0: Option<&std::ffi::OsStr>,
+    default_name: &'static str,
+) -> &'static str {
+    let Some(file_name) = argv0
+        .and_then(|raw| std::path::Path::new(raw).file_name())
+        .and_then(|name| name.to_str())
+    else {
+        return default_name;
+    };
+    let mut stem = file_name.to_ascii_lowercase();
+    for suffix in [".previous", ".exe"] {
+        if let Some(stripped) = stem.strip_suffix(suffix) {
+            stem = stripped.to_string();
+        }
+    }
+    match stem.as_str() {
+        "oxideswarm" => "oxideswarm",
+        "rusty-grid" => "rusty-grid",
+        _ => default_name,
+    }
+}
+
+/// Builds the top-level [`clap::Command`] configured with `program_name` for both `--version`
+/// output and `--help` usage lines (`BUG-180`).
+pub fn command_for(program_name: &'static str) -> clap::Command {
+    <Cli as clap::CommandFactory>::command()
+        .name(program_name)
+        .bin_name(program_name)
+}
+
 pub async fn run_cli() -> ExitCode {
-    run_cli_with(Cli::parse()).await
+    run_cli_for("oxideswarm").await
+}
+
+/// Parses process arguments using the invoked binary name (falling back to `default_name`) and
+/// executes the requested subcommand.
+pub async fn run_cli_for(default_name: &'static str) -> ExitCode {
+    let program = resolved_program_name(std::env::args_os().next().as_deref(), default_name);
+    let matches = command_for(program).get_matches();
+    let cli = match <Cli as clap::FromArgMatches>::from_arg_matches(&matches) {
+        Ok(cli) => cli,
+        Err(err) => err.exit(),
+    };
+    run_cli_with(cli).await
 }
 
 pub async fn run_cli_with(cli: Cli) -> ExitCode {
@@ -1661,6 +1715,14 @@ pub async fn run_cli_with(cli: Cli) -> ExitCode {
             Box::pin(crate::rendezvous_cmd::run_rendezvous(args, secret_opts)).await
         }
         Commands::Update(args) => Box::pin(crate::update::run_update(args)).await,
+        Commands::Handover(args) => {
+            Box::pin(crate::handover::run_handover(
+                args,
+                config_file,
+                secret_opts,
+            ))
+            .await
+        }
     };
     rusty_grid_core::transport::drain_pending_p2p_client_closes().await;
     exit_code
@@ -1798,7 +1860,7 @@ pub(crate) fn resolve_relay_url(
 
 /// Resolves `--state-dir` / `RUSTY_GRID_STATE_DIR` / `master.state_dir` without mutating the
 /// process environment.
-pub(super) fn resolve_state_dir_value(
+pub(crate) fn resolve_state_dir_value(
     cli_val: Option<PathBuf>,
     env_val: Option<&str>,
     cfg_val: Option<&str>,
@@ -1826,19 +1888,9 @@ pub(crate) fn resolve_no_battery() -> bool {
 
 /// Parses a `RUSTY_GRID_P2P_MINIMAL` environment value (`1`, `true`, `yes`, or `on`,
 /// case-insensitive). Config files and alias names cannot disable DERP relay / address lookup.
-pub(crate) fn resolve_p2p_minimal_from(raw: Option<&str>) -> bool {
-    matches!(
-        raw.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
-        Some("1" | "true" | "yes" | "on")
-    )
-}
-
-/// Reads `RUSTY_GRID_P2P_MINIMAL` (`1`, `true`, `yes`, or `on`, case-insensitive) from the process
-/// environment (and nowhere else: config files and alias names cannot disable DERP relay / address
-/// lookup).
-pub(crate) fn resolve_p2p_minimal() -> bool {
-    resolve_p2p_minimal_from(std::env::var("RUSTY_GRID_P2P_MINIMAL").ok().as_deref())
-}
+pub(crate) use rusty_grid_control::connect::resolve_p2p_minimal;
+#[cfg(test)]
+pub(crate) use rusty_grid_control::connect::resolve_p2p_minimal_from;
 
 /// Resolves when the worker is asked to stop: Ctrl-C, and the signals a service manager, `kill`
 /// or the platform's stop mechanism send (SIGTERM; on Windows the console-close, break and
@@ -1854,7 +1906,7 @@ pub(super) async fn wait_for_worker_shutdown_signal() {
 /// process is still starting (a service manager stopping a master right after it started) is
 /// kept and handled by [`ShutdownSignals::wait`] instead of killing the process with the default
 /// action before it can shut down cleanly.
-pub(super) struct ShutdownSignals {
+pub(crate) struct ShutdownSignals {
     #[cfg(unix)]
     interrupt: Option<tokio::signal::unix::Signal>,
     #[cfg(unix)]
@@ -1871,7 +1923,7 @@ pub(super) struct ShutdownSignals {
 
 impl ShutdownSignals {
     /// Installs the handlers now (needs a Tokio runtime).
-    pub(super) fn install() -> Self {
+    pub(crate) fn install() -> Self {
         #[cfg(unix)]
         {
             use tokio::signal::unix::{signal, SignalKind};
@@ -1897,7 +1949,7 @@ impl ShutdownSignals {
     }
 
     /// Resolves on the first stop signal, including one that arrived before this call.
-    pub(super) async fn wait(mut self) {
+    pub(crate) async fn wait(&mut self) {
         #[cfg(unix)]
         {
             tokio::select! {

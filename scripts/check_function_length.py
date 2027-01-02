@@ -22,24 +22,103 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Mapping, NamedTuple, Optional, Tuple, Union
 
 MAX_FUNCTION_LINES = 200
 DEFAULT_ALLOWLIST = "scripts/rust-function-length-allowlist.txt"
+CURRENT_ALLOWLIST_VERSION = 2
+VALID_PLATFORM_SCOPES = ("windows", "unix", "linux", "macos")
+_ALLOWLIST_VERSION_RE = re.compile(r"^#\s*allowlist-version\s*:\s*(\d+)\s*$")
+
 ALLOWLIST_HEADER = """\
 # Rust functions allowed to exceed 200 lines (design 0125, MAINT-3).
+# allowlist-version: 2
 #
-# Format: <path>::[Type::]<fn_name> <max_lines>, one per line (`#` starts a comment).
+# Format: <path>::[Type::]<fn_name> <max_lines> [windows|unix|linux|macos[,...]], one per line
+# (`#` starts a comment). Omit the platform tag for cross-platform functions.
 # Duplicate keys inside the same file (if any) are suffixed with `#2`, `#3`, ... in source order.
 # Enforced by `python3 scripts/check_function_length.py` using `clippy.toml`
 # (`too-many-lines-threshold = 200`) and `cargo clippy --workspace --lib --bins --locked
 # --message-format=json -- -W clippy::too_many_lines`:
 #   - a function not listed here fails when Clippy reports more than 200 lines;
 #   - a listed function fails when it exceeds its allowlisted maximum;
-#   - the list may only shrink: never add an entry or raise a number;
+#   - a platform-scoped entry (such as `windows` or `windows,macos`) is enforced on matching
+#     platforms, skipped (without spurious warnings) on non-matching platforms, and fails if
+#     compiled on a non-matching platform;
+#   - the list may only shrink: never add an entry, widen a platform scope, or raise a number;
 #   - a listed function that shrank only gets a warning: lower its maximum, or delete the
 #     entry once the function is at or below 200 lines.
 """
+
+
+class AllowlistEntry(NamedTuple):
+    max_lines: int
+    platform: Optional[str] = None
+
+
+def detect_platform(override: Optional[str] = None) -> str:
+    """Normalizes the active OS platform to `windows`, `linux`, or `macos`."""
+    if override and override != "auto":
+        if override not in ("windows", "linux", "macos"):
+            raise ValueError(f"unsupported platform override: {override}")
+        return override
+    if sys.platform.startswith("win"):
+        return "windows"
+    if sys.platform == "darwin":
+        return "macos"
+    return "linux"
+
+
+ALL_PLATFORMS = frozenset(("windows", "linux", "macos"))
+
+
+def parse_platform_scope(raw: str) -> str:
+    """Validates a platform tag or comma-separated list (e.g. `windows`, `windows,macos`)."""
+    tokens = [tok.strip().lower() for tok in raw.split(",")]
+    if not tokens or any(not tok for tok in tokens):
+        raise ValueError(
+            f"malformed platform scope `{raw}` "
+            f"(expected comma-separated subset of {', '.join(VALID_PLATFORM_SCOPES)})"
+        )
+    seen = set()
+    expanded = set()
+    for tok in tokens:
+        if tok not in VALID_PLATFORM_SCOPES:
+            raise ValueError(
+                f"unknown platform scope `{tok}` in `{raw}` "
+                f"(expected one of {', '.join(VALID_PLATFORM_SCOPES)})"
+            )
+        if tok in seen:
+            raise ValueError(f"duplicate platform token `{tok}` in `{raw}`")
+        seen.add(tok)
+        if tok == "unix":
+            expanded.update(("linux", "macos"))
+        else:
+            expanded.add(tok)
+    if expanded == ALL_PLATFORMS:
+        raise ValueError(
+            f"platform scope `{raw}` covers all platforms; omit the platform tag instead"
+        )
+    return ",".join(tokens)
+
+
+def scope_platforms(scope: Optional[str]) -> frozenset[str]:
+    """Expands an optional platform scope string into the concrete OS set it covers."""
+    if scope is None:
+        return ALL_PLATFORMS
+    out = set()
+    for tok in scope.split(","):
+        t = tok.strip().lower()
+        if t == "unix":
+            out.update(("linux", "macos"))
+        else:
+            out.add(t)
+    return frozenset(out)
+
+
+def platform_matches(scope: Optional[str], current_platform: str) -> bool:
+    """Returns True when an allowlist platform scope applies to `current_platform`."""
+    return current_platform in scope_platforms(scope)
 
 _LINE_COUNT_RE = re.compile(r"\((\d+)/(\d+)\)")
 _FN_NAME_RE = re.compile(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)")
@@ -186,21 +265,42 @@ def parse_clippy_json(text: str, root: Optional[Path] = None) -> List[Tuple[str,
     return resolved
 
 
-def parse_allowlist(text: str, allowlist_label: str = DEFAULT_ALLOWLIST) -> Dict[str, int]:
-    """Parses `<key> <max_lines>` lines, rejecting malformed, duplicate, or `<= 200` entries."""
-    mapping: Dict[str, int] = {}
+def parse_allowlist_entries(
+    text: str, allowlist_label: str = DEFAULT_ALLOWLIST
+) -> Tuple[Dict[str, AllowlistEntry], int]:
+    """Parses `<key> <max_lines> [platform]` lines and optional `# allowlist-version: N` header.
+
+    Returns `(entries, version)` where `version` defaults to `1` if the header has no version tag.
+    """
+    mapping: Dict[str, AllowlistEntry] = {}
+    version = 1
     for lineno, raw in enumerate(text.splitlines(), start=1):
+        vm = _ALLOWLIST_VERSION_RE.match(raw.strip())
+        if vm:
+            parsed_ver = int(vm.group(1))
+            if parsed_ver < 1 or parsed_ver > CURRENT_ALLOWLIST_VERSION:
+                raise ValueError(
+                    f"{allowlist_label}:{lineno}: unsupported allowlist-version {parsed_ver}"
+                )
+            version = max(version, parsed_ver)
+            continue
         # Preserve `#2` suffix in keys by only treating `#` as comment when preceded by
         # start-of-line or whitespace.
         cleaned = re.split(r"(?:^|\s)#", raw, maxsplit=1)[0].strip()
         if not cleaned:
             continue
         parts = cleaned.split()
-        if len(parts) != 2 or not parts[1].isdigit():
+        if len(parts) not in (2, 3) or not parts[1].isdigit():
             raise ValueError(
-                f"{allowlist_label}:{lineno}: expected `<key> <max_lines>`, got `{raw}`"
+                f"{allowlist_label}:{lineno}: expected `<key> <max_lines> [platform]`, got `{raw}`"
             )
         key, max_lines = parts[0], int(parts[1])
+        platform: Optional[str] = None
+        if len(parts) == 3:
+            try:
+                platform = parse_platform_scope(parts[2])
+            except ValueError as exc:
+                raise ValueError(f"{allowlist_label}:{lineno}: {exc}") from exc
         if max_lines <= MAX_FUNCTION_LINES:
             raise ValueError(
                 f"{allowlist_label}:{lineno}: `{key}` has maximum {max_lines}, which is not "
@@ -208,73 +308,149 @@ def parse_allowlist(text: str, allowlist_label: str = DEFAULT_ALLOWLIST) -> Dict
             )
         if key in mapping:
             raise ValueError(f"{allowlist_label}:{lineno}: duplicate entry `{key}`")
-        mapping[key] = max_lines
-    return mapping
+        mapping[key] = AllowlistEntry(max_lines=max_lines, platform=platform)
+    return mapping, version
+
+
+def parse_allowlist(text: str, allowlist_label: str = DEFAULT_ALLOWLIST) -> Dict[str, int]:
+    """Parses allowlist text and returns `{key: max_lines}` (compatibility helper)."""
+    entries, _ = parse_allowlist_entries(text, allowlist_label)
+    return {key: entry.max_lines for key, entry in entries.items()}
+
+
+def _coerce_entries(
+    raw: Mapping[str, Union[AllowlistEntry, int]],
+) -> Dict[str, AllowlistEntry]:
+    out: Dict[str, AllowlistEntry] = {}
+    for key, val in raw.items():
+        if isinstance(val, AllowlistEntry):
+            out[key] = val
+        else:
+            out[key] = AllowlistEntry(max_lines=int(val), platform=None)
+    return out
 
 
 def evaluate(
     measured: List[Tuple[str, int]],
-    allowlist: Dict[str, int],
-    base_allowlist: Optional[Dict[str, int]] = None,
+    allowlist: Mapping[str, Union[AllowlistEntry, int]],
+    base_allowlist: Optional[Mapping[str, Union[AllowlistEntry, int]]] = None,
+    *,
+    platform: Optional[str] = None,
+    allowlist_version: int = CURRENT_ALLOWLIST_VERSION,
+    base_version: int = CURRENT_ALLOWLIST_VERSION,
 ) -> Tuple[List[str], List[str]]:
     """Compares measured `(key, lines)` against allowlist and optional shrink-only baseline."""
+    current_platform = detect_platform(platform)
+    entries = _coerce_entries(allowlist)
+    base_entries = _coerce_entries(base_allowlist) if base_allowlist is not None else None
+
     failures: List[str] = []
     warnings: List[str] = []
     measured_map: Dict[str, int] = {}
 
     for key, lines in measured:
         measured_map[key] = lines
-        allowed = allowlist.get(key)
-        if allowed is None:
+        entry = entries.get(key)
+        if entry is None:
             if lines > MAX_FUNCTION_LINES:
                 failures.append(
                     f"{key}: has {lines} lines, above the limit {MAX_FUNCTION_LINES}; "
                     f"split the function (do not add it to the allowlist)"
                 )
-        elif lines > allowed:
-            failures.append(
-                f"{key}: has {lines} lines, above its allowlisted maximum {allowed}; "
-                f"the allowlist may only shrink"
-            )
-        elif lines < allowed:
-            if lines > MAX_FUNCTION_LINES:
-                warnings.append(
-                    f"{key}: now {lines} lines, lower its allowlist maximum from {allowed} to {lines}"
+        else:
+            if not platform_matches(entry.platform, current_platform):
+                failures.append(
+                    f"{key}: marked `{entry.platform}`-only in allowlist but compiled on "
+                    f"`{current_platform}`; remove the platform tag or fix cfg gating"
                 )
-            else:
-                warnings.append(
-                    f"{key}: now {lines} lines, at or below {MAX_FUNCTION_LINES}; "
-                    f"remove its allowlist entry (was {allowed})"
+            if lines > entry.max_lines:
+                failures.append(
+                    f"{key}: has {lines} lines, above its allowlisted maximum {entry.max_lines}; "
+                    f"the allowlist may only shrink"
                 )
+            elif lines < entry.max_lines:
+                if lines > MAX_FUNCTION_LINES:
+                    warnings.append(
+                        f"{key}: now {lines} lines, lower its allowlist maximum from "
+                        f"{entry.max_lines} to {lines}"
+                    )
+                else:
+                    warnings.append(
+                        f"{key}: now {lines} lines, at or below {MAX_FUNCTION_LINES}; "
+                        f"remove its allowlist entry (was {entry.max_lines})"
+                    )
 
-    for key in sorted(allowlist):
-        if key not in measured_map:
+    for key in sorted(entries):
+        entry = entries[key]
+        if key not in measured_map and platform_matches(entry.platform, current_platform):
             warnings.append(
-                f"{key}: allowlisted (max {allowlist[key]}) but no longer exceeds "
+                f"{key}: allowlisted (max {entry.max_lines}) but no longer exceeds "
                 f"{MAX_FUNCTION_LINES} lines (or was removed); remove its allowlist entry"
             )
 
-    if base_allowlist is not None:
-        for key, max_lines in sorted(allowlist.items()):
-            if key not in base_allowlist:
+    if base_entries is not None:
+        if allowlist_version < base_version:
+            failures.append(
+                f"allowlist version downgraded from {base_version} to {allowlist_version}; "
+                f"the allowlist may only move forward"
+            )
+        non_linux_seed_migration = base_version == 1 and allowlist_version >= 2
+        for key, entry in sorted(entries.items()):
+            base_entry = base_entries.get(key)
+            if base_entry is None:
+                if (
+                    non_linux_seed_migration
+                    and entry.platform is not None
+                    and not platform_matches(entry.platform, "linux")
+                ):
+                    continue
                 failures.append(
-                    f"{key}: added to allowlist (max {max_lines}); the allowlist may only shrink"
-                )
-            elif max_lines > base_allowlist[key]:
-                failures.append(
-                    f"{key}: allowlist maximum raised from {base_allowlist[key]} to {max_lines}; "
+                    f"{key}: added to allowlist (max {entry.max_lines}); "
                     f"the allowlist may only shrink"
                 )
+            else:
+                if entry.max_lines > base_entry.max_lines:
+                    failures.append(
+                        f"{key}: allowlist maximum raised from {base_entry.max_lines} to "
+                        f"{entry.max_lines}; the allowlist may only shrink"
+                    )
+                if scope_platforms(entry.platform) != scope_platforms(base_entry.platform):
+                    failures.append(
+                        f"{key}: platform scope changed from `{base_entry.platform or 'all'}` "
+                        f"to `{entry.platform or 'all'}`; platform scope cannot be altered"
+                    )
 
     return failures, warnings
 
 
-def format_allowlist(measured: List[Tuple[str, int]]) -> str:
-    """Formats measured `(key, lines)` pairs into canonical allowlist text."""
-    lines = [ALLOWLIST_HEADER.rstrip("\n"), ""]
-    for key, count in sorted(measured, key=lambda item: item[0]):
+def format_allowlist(
+    measured: List[Tuple[str, int]],
+    existing_entries: Optional[Mapping[str, AllowlistEntry]] = None,
+    platform: Optional[str] = None,
+) -> str:
+    """Formats measured `(key, lines)` pairs into canonical allowlist text.
+
+    Preserves platform-scoped entries from `existing_entries` that belong to other platforms so
+    regenerating on Linux does not drop `windows` entries (and vice versa).
+    """
+    current_platform = detect_platform(platform)
+    merged: Dict[str, AllowlistEntry] = {}
+    if existing_entries:
+        for key, entry in existing_entries.items():
+            if not platform_matches(entry.platform, current_platform):
+                merged[key] = entry
+    for key, count in measured:
         if count > MAX_FUNCTION_LINES:
-            lines.append(f"{key} {count}")
+            prev_plat = existing_entries[key].platform if existing_entries and key in existing_entries else None
+            merged[key] = AllowlistEntry(max_lines=count, platform=prev_plat)
+
+    lines = [ALLOWLIST_HEADER.rstrip("\n"), ""]
+    for key in sorted(merged):
+        entry = merged[key]
+        if entry.platform:
+            lines.append(f"{key} {entry.max_lines} {entry.platform}")
+        else:
+            lines.append(f"{key} {entry.max_lines}")
     return "\n".join(lines) + "\n"
 
 
@@ -311,38 +487,39 @@ def resolve_base_allowlist(
     base_allowlist_path: Optional[str],
     base_ref: Optional[str],
     no_baseline: bool,
-) -> Tuple[Optional[Dict[str, int]], str]:
+) -> Tuple[Optional[Dict[str, AllowlistEntry]], int, str]:
     """Resolves the shrink-only baseline allowlist according to CLI options."""
     if no_baseline:
-        return None, "disabled"
+        return None, CURRENT_ALLOWLIST_VERSION, "disabled"
 
     if base_allowlist_path is not None:
         text = Path(base_allowlist_path).read_text(encoding="utf-8")
-        return parse_allowlist(text, base_allowlist_path), base_allowlist_path
+        entries, ver = parse_allowlist_entries(text, base_allowlist_path)
+        return entries, ver, base_allowlist_path
 
     if base_ref is not None:
         if not _git_ref_exists(base_ref, root):
             raise RuntimeError(f"baseline git ref not found: {base_ref}")
         text = _git_show_file(base_ref, allowlist_rel, root)
         if text is None:
-            return None, f"{base_ref} (no allowlist yet)"
-        return parse_allowlist(text, f"{base_ref}:{allowlist_rel}"), f"{base_ref}:{allowlist_rel}"
+            return None, CURRENT_ALLOWLIST_VERSION, f"{base_ref} (no allowlist yet)"
+        entries, ver = parse_allowlist_entries(text, f"{base_ref}:{allowlist_rel}")
+        return entries, ver, f"{base_ref}:{allowlist_rel}"
 
     # Default local behavior: compare against HEAD when the allowlist is edited locally,
     # otherwise against origin/master if it carries an allowlist.
     head_text = _git_show_file("HEAD", allowlist_rel, root)
     if head_text is not None and head_text != current_text:
-        return parse_allowlist(head_text, f"HEAD:{allowlist_rel}"), f"HEAD:{allowlist_rel}"
+        entries, ver = parse_allowlist_entries(head_text, f"HEAD:{allowlist_rel}")
+        return entries, ver, f"HEAD:{allowlist_rel}"
 
     if _git_ref_exists("origin/master", root):
         master_text = _git_show_file("origin/master", allowlist_rel, root)
         if master_text is not None:
-            return (
-                parse_allowlist(master_text, f"origin/master:{allowlist_rel}"),
-                f"origin/master:{allowlist_rel}",
-            )
+            entries, ver = parse_allowlist_entries(master_text, f"origin/master:{allowlist_rel}")
+            return entries, ver, f"origin/master:{allowlist_rel}"
 
-    return None, "none (initial allowlist)"
+    return None, CURRENT_ALLOWLIST_VERSION, "none (initial allowlist)"
 
 
 def run_clippy_json(root: Path) -> str:
@@ -406,6 +583,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="Write the current >200-line functions into the allowlist file",
     )
     parser.add_argument(
+        "--platform",
+        default="auto",
+        choices=("auto", "windows", "linux", "macos"),
+        help="Target platform for scoped allowlist entries (default: auto-detect host OS)",
+    )
+    parser.add_argument(
         "--root",
         default=".",
         help="Repository root directory (default: .)",
@@ -417,6 +600,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     allowlist_path = Path(allowlist_rel) if os.path.isabs(allowlist_rel) else (root / allowlist_rel)
 
     try:
+        current_platform = detect_platform(args.platform)
         if args.clippy_json:
             clippy_out = Path(args.clippy_json).read_text(encoding="utf-8")
         else:
@@ -427,16 +611,24 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 1
 
     if args.generate:
-        content = format_allowlist(measured)
+        existing_entries = None
+        if allowlist_path.is_file():
+            try:
+                existing_entries, _ = parse_allowlist_entries(
+                    allowlist_path.read_text(encoding="utf-8"), allowlist_rel
+                )
+            except (OSError, ValueError):
+                existing_entries = None
+        content = format_allowlist(measured, existing_entries, platform=current_platform)
         allowlist_path.write_text(content, encoding="utf-8", newline="\n")
         count = sum(1 for _, lines in measured if lines > MAX_FUNCTION_LINES)
-        print(f"Wrote {count} entries to {allowlist_path}")
+        print(f"Wrote {count} entries to {allowlist_path} (platform: {current_platform})")
         return 0
 
     try:
         current_text = allowlist_path.read_text(encoding="utf-8")
-        allowlist = parse_allowlist(current_text, allowlist_rel)
-        base_allowlist, base_label = resolve_base_allowlist(
+        allowlist, allowlist_version = parse_allowlist_entries(current_text, allowlist_rel)
+        base_allowlist, base_version, base_label = resolve_base_allowlist(
             allowlist_rel,
             current_text,
             root,
@@ -448,7 +640,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
-    failures, warnings = evaluate(measured, allowlist, base_allowlist)
+    failures, warnings = evaluate(
+        measured,
+        allowlist,
+        base_allowlist,
+        platform=current_platform,
+        allowlist_version=allowlist_version,
+        base_version=base_version,
+    )
 
     for w in warnings:
         print(f"warning: {w}")
@@ -456,8 +655,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"error: {f}", file=sys.stderr)
 
     print(
-        f"function-length check: {len(measured)} >{MAX_FUNCTION_LINES}-line function(s) reported, "
-        f"{len(allowlist)} allowlisted (baseline: {base_label}), "
+        f"function-length check ({current_platform}): {len(measured)} >{MAX_FUNCTION_LINES}-line "
+        f"function(s) reported, {len(allowlist)} allowlisted (baseline: {base_label}), "
         f"{len(warnings)} warning(s), {len(failures)} error(s)."
     )
     return 1 if failures else 0

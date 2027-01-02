@@ -1644,6 +1644,7 @@ mod e5_shard_tests {
 
     #[tokio::test]
     async fn bug162_tool_shard_blob_upload_honours_deadline_and_cancellation() {
+        let _env_guard = crate::test_env_lock::lock_read_async().await;
         use rusty_grid_core::capabilities::WorkerCapabilities;
         use rusty_grid_core::protocol::{MessageTransport, PROTOCOL_VERSION_CURRENT};
         use uuid::Uuid;

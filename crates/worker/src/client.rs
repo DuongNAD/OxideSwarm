@@ -44,7 +44,9 @@ use rusty_grid_core::task::TaskId;
 use crate::backoff::{BackoffConfig, ExponentialBackoff};
 use crate::blob_cache::DEFAULT_BLOB_CACHE_MAX_BYTES;
 use crate::blob_client::BlobClient;
-use crate::gpu::{apply_gpu_policy_with_cuda, probe_real_gpu, GpuNotice, GpuRequest, NoticeLevel};
+use crate::gpu::{
+    apply_gpu_policy_with_cuda_detailed, probe_real_gpu, GpuNotice, GpuRequest, NoticeLevel,
+};
 use crate::heartbeat::{spawn_mobile_poller, HeartbeatTracker, MobileTelemetryHandle};
 use crate::identity::{default_worker_id_path, load_or_create_worker_id};
 use crate::isolation::IsolationLevel;
@@ -54,9 +56,12 @@ use crate::sandbox::SandboxConfig;
 use crate::staging::{OutputLimits, DEFAULT_OUTPUT_LIMIT_BYTES};
 use crate::workspace::{WorkspaceLimits, DEFAULT_MAX_WORKSPACES, DEFAULT_WORKSPACE_LIMIT_MB};
 
+mod handover;
 mod portal;
 mod session;
 mod tasks;
+
+pub use handover::{MasterHandoverCallback, MasterHandoverEvent};
 
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
@@ -140,6 +145,33 @@ pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// this worker does not have). Retrying faster cannot succeed with the same secret and would only
 /// hammer the Master (which itself delays every failed authentication).
 pub const AUTH_FAILURE_MIN_BACKOFF: Duration = Duration::from_secs(30);
+
+/// Maximum pre-jitter pause before redialing while the worker is inside its session-resume window
+/// (`resume_deadline` set; `SCHED-6`, design 0126 D2; also used during master handover, design
+/// 0127). This applies to every worker in the resume window, with or without running tasks, so
+/// idle workers also reconnect promptly after a master restart or handover. With a 12 s
+/// closed-connection hold on the master, a 1 s cap ensures a worker cut off for 9 s redials by
+/// ~10.2 s while keeping the ordinary 10 s backoff cap once the resume window ends.
+pub const RESUME_DIAL_PAUSE_MAX: Duration = Duration::from_secs(1);
+
+/// Computes the reconnect dial delay for the next attempt, applying [`RESUME_DIAL_PAUSE_MAX`]
+/// while `resume_window_open` is true and preserving any `delay_hint` floor (such as
+/// [`AUTH_FAILURE_MIN_BACKOFF`]).
+pub(crate) fn reconnect_dial_delay(
+    backoff: &mut ExponentialBackoff,
+    resume_window_open: bool,
+    delay_hint: Option<Duration>,
+) -> Duration {
+    let mut delay = if resume_window_open {
+        backoff.next_delay_with_max(RESUME_DIAL_PAUSE_MAX)
+    } else {
+        backoff.next_delay()
+    };
+    if let Some(min_delay) = delay_hint {
+        delay = delay.max(min_delay);
+    }
+    delay
+}
 
 type EvacuationHook = Box<dyn Fn() -> Option<String> + Send + Sync>;
 
@@ -407,6 +439,12 @@ pub struct WorkerConfig {
     /// `enable_os_keep_awake`).
     #[doc(hidden)]
     pub keep_awake_controller: Option<Arc<crate::power::KeepAwakeController>>,
+    /// Minimum handover epoch already seen for this cluster (design 0127 D5). Any master
+    /// announcing a lower `master-epoch` is refused.
+    pub initial_master_epoch: u64,
+    /// Optional callback invoked once after the first accepted registration on a new master
+    /// following an authenticated handover redirect (design 0127 D6; also used by Android AN2).
+    pub handover_callback: Option<MasterHandoverCallback>,
 }
 
 impl std::fmt::Debug for WorkerConfig {
@@ -493,7 +531,22 @@ impl WorkerConfig {
             enable_os_power_monitor: true,
             enable_os_keep_awake: true,
             keep_awake_controller: None,
+            initial_master_epoch: 0,
+            handover_callback: None,
         }
+    }
+
+    /// Sets the minimum handover epoch already seen for this cluster (`design 0127` D5).
+    pub fn with_initial_master_epoch(mut self, epoch: u64) -> Self {
+        self.initial_master_epoch = epoch;
+        self
+    }
+
+    /// Registers a callback invoked once after the worker follows an authenticated master
+    /// handover and completes its first accepted registration on the new master (`design 0127` D6).
+    pub fn with_handover_callback(mut self, callback: MasterHandoverCallback) -> Self {
+        self.handover_callback = Some(callback);
+        self
     }
 
     pub fn with_redirection_portal(mut self, enable: bool) -> Self {
@@ -1011,6 +1064,8 @@ pub struct WorkerClient {
     capabilities: WorkerCapabilities,
     /// What start-up had to say about the GPU (see [`WorkerClient::gpu_notices`]).
     gpu_notices: Vec<GpuNotice>,
+    /// Live whole-card free-VRAM monitor for discrete NVIDIA GPUs (`FEAT-9b`, design 0129).
+    gpu_memory_monitor: Option<crate::gpu_memory::GpuMemoryMonitor>,
     active_tasks: Arc<AtomicUsize>,
     heartbeat_tracker: Arc<HeartbeatTracker>,
     backoff_config: BackoffConfig,
@@ -1062,8 +1117,9 @@ pub struct WorkerClient {
     last_heartbeat_interval_ms: AtomicU64,
     /// True while disconnected within an active session-resume grace window.
     resume_window_active: Arc<AtomicBool>,
-    /// Deadline after which kept-alive tasks and buffered outbox entries are cancelled/cleared.
-    resume_deadline: Option<tokio::time::Instant>,
+    /// Deadline and origin of the active session-resume grace window (renewed on authenticated
+    /// `[oxs-moving v1]` answers up to 5 minutes from disconnect, design 0127 D6).
+    resume_window: handover::ResumeWindowState,
     /// Outbox for checkpoints and completed task results produced while disconnected within the
     /// session-resume grace window.
     pending_resume_outbox: Arc<std::sync::Mutex<tasks::PendingResumeOutbox>>,
@@ -1116,6 +1172,8 @@ pub struct WorkerClient {
     /// Consecutive failed P2P dials (reset by a successful one).
     #[cfg(feature = "p2p")]
     p2p_failures: AtomicU32,
+    /// Master handover epoch & authenticated redirect state machine (design 0127 D5-D6).
+    handover: std::sync::Mutex<handover::WorkerHandoverState>,
 }
 
 /// Task runner tasks are spawned and hold a clone of `active_task_table`, so they would outlive a
@@ -1298,40 +1356,8 @@ impl WorkerClient {
             &tool_tags,
             elevated_on_windows,
         ));
-        // A real GPU is advertised only if this binary can compute on one (see `gpu`).
-        let vram_explicitly_overridden = config.vram_mb.is_some()
-            || std::env::var("RUSTY_GRID_VRAM_MB")
-                .or_else(|_| std::env::var("OXIDE_SWARM_VRAM_MB"))
-                .ok()
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .is_some();
-        let cuda_override = rusty_grid_core::capabilities::explicit_cuda_override(
-            config.no_gpu,
-            config.no_cuda,
-            config.cuda,
-        );
-        let gpu_request = GpuRequest {
-            no_gpu: config.no_gpu,
-            simulate_gpu: config.simulate_gpu,
-            gpu: config.gpu,
-            auto_detect: config.auto_detect_gpu || physical_gpu_requested_by_env(),
-            gpu_name: config.gpu_name.clone(),
-            allow_probe_vram_override: !vram_explicitly_overridden,
-            cuda_override,
-        };
-        let gpu_notices =
-            apply_gpu_policy_with_cuda(&mut capabilities, &gpu_request, probe_real_gpu, |found| {
-                rusty_grid_core::capabilities::detect_cuda_support_for_adapter(
-                    true,
-                    Some(&found.device_name),
-                )
-            });
-        for notice in &gpu_notices {
-            match notice.level {
-                NoticeLevel::Info => info!("{}", notice.message),
-                NoticeLevel::Warn => warn!("{}", notice.message),
-            }
-        }
+        let (gpu_notices, gpu_memory_monitor) =
+            Self::configure_gpu_capabilities(&config, &mut capabilities);
 
         let (mobile, mobile_fed_externally) = match config.mobile_telemetry.clone() {
             Some(handle) => {
@@ -1501,18 +1527,12 @@ impl WorkerClient {
             );
         }
 
-        let keep_awake = if let Some(ctrl) = config.keep_awake_controller.clone() {
-            ctrl.set_enabled(effective_control_limits.keep_awake);
-            ctrl
-        } else if config.enable_os_keep_awake {
-            Arc::new(crate::power::KeepAwakeController::system(
-                effective_control_limits.keep_awake,
-            ))
-        } else {
-            Arc::new(crate::power::KeepAwakeController::noop(
-                effective_control_limits.keep_awake,
-            ))
-        };
+        let keep_awake =
+            resolve_keep_awake_controller(&config, effective_control_limits.keep_awake);
+        let handover = std::sync::Mutex::new(handover::WorkerHandoverState::new(
+            config.master_addr.clone(),
+            config.initial_master_epoch,
+        ));
 
         let control = crate::control::ControlHandle::new(
             worker_id,
@@ -1528,6 +1548,7 @@ impl WorkerClient {
             worker_id,
             capabilities,
             gpu_notices,
+            gpu_memory_monitor,
             active_tasks,
             heartbeat_tracker,
             backoff_config: BackoffConfig::default(),
@@ -1556,7 +1577,7 @@ impl WorkerClient {
             last_negotiated_hold_secs: AtomicU64::new(0),
             last_heartbeat_interval_ms: AtomicU64::new(0),
             resume_window_active: Arc::new(AtomicBool::new(false)),
-            resume_deadline: None,
+            resume_window: handover::ResumeWindowState::default(),
             pending_resume_outbox: Arc::new(std::sync::Mutex::new(
                 tasks::PendingResumeOutbox::with_capacity(2 * concurrency_permits.max(1)),
             )),
@@ -1589,6 +1610,7 @@ impl WorkerClient {
             p2p_conn: Arc::new(tokio::sync::RwLock::new(None)),
             #[cfg(feature = "p2p")]
             p2p_failures: AtomicU32::new(0),
+            handover,
         }
     }
 
@@ -1724,6 +1746,135 @@ impl WorkerClient {
     pub fn with_capabilities(mut self, capabilities: WorkerCapabilities) -> Self {
         self.capabilities = capabilities;
         self
+    }
+
+    /// Injects a custom [`crate::gpu_memory::GpuMemoryMonitor`] for live GPU free-memory tests
+    /// (`FEAT-9b`, design 0129).
+    #[doc(hidden)]
+    pub fn with_gpu_memory_monitor(mut self, monitor: crate::gpu_memory::GpuMemoryMonitor) -> Self {
+        self.gpu_memory_monitor = Some(monitor);
+        self
+    }
+
+    fn configure_gpu_capabilities(
+        config: &WorkerConfig,
+        capabilities: &mut WorkerCapabilities,
+    ) -> (Vec<GpuNotice>, Option<crate::gpu_memory::GpuMemoryMonitor>) {
+        // A real GPU is advertised only if this binary can compute on one (see `gpu`).
+        let vram_explicitly_overridden = config.vram_mb.is_some()
+            || std::env::var("RUSTY_GRID_VRAM_MB")
+                .or_else(|_| std::env::var("OXIDE_SWARM_VRAM_MB"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .is_some();
+        let cuda_override = rusty_grid_core::capabilities::explicit_cuda_override(
+            config.no_gpu,
+            config.no_cuda,
+            config.cuda,
+        );
+        let gpu_request = GpuRequest {
+            no_gpu: config.no_gpu,
+            simulate_gpu: config.simulate_gpu,
+            gpu: config.gpu,
+            auto_detect: config.auto_detect_gpu || physical_gpu_requested_by_env(),
+            gpu_name: config.gpu_name.clone(),
+            allow_probe_vram_override: !vram_explicitly_overridden,
+            cuda_override,
+        };
+        let gpu_outcome = apply_gpu_policy_with_cuda_detailed(
+            capabilities,
+            &gpu_request,
+            probe_real_gpu,
+            |found| {
+                rusty_grid_core::capabilities::detect_cuda_support_for_adapter(
+                    true,
+                    Some(&found.device_name),
+                )
+            },
+        );
+        for notice in &gpu_outcome.notices {
+            match notice.level {
+                NoticeLevel::Info => info!("{}", notice.message),
+                NoticeLevel::Warn => warn!("{}", notice.message),
+            }
+        }
+        let monitor = if capabilities.has_gpu
+            && !capabilities.is_simulated_gpu
+            && !vram_explicitly_overridden
+            && !rusty_grid_core::placement::has_unified_vram_tag(&capabilities.tags)
+            && !gpu_outcome.initial_memory.is_some_and(|m| m.unified_memory)
+        {
+            gpu_outcome
+                .real_adapter_name
+                .filter(|name| rusty_grid_core::capabilities::is_nvidia_adapter_name(name))
+                .map(|adapter_name| {
+                    crate::gpu_memory::GpuMemoryMonitor::new_nvidia(
+                        adapter_name,
+                        capabilities.vram_mb,
+                    )
+                })
+        } else {
+            None
+        };
+        (gpu_outcome.notices, monitor)
+    }
+
+    async fn run_initial_gpu_memory_probe(&mut self, shutdown_rx: &mut watch::Receiver<bool>) {
+        let Some(probe) = self
+            .gpu_memory_monitor
+            .as_ref()
+            .filter(|m| !m.is_disabled())
+            .map(crate::gpu_memory::GpuMemoryMonitor::probe_arc)
+        else {
+            return;
+        };
+        let probe_fut = tokio::task::spawn_blocking(move || probe.probe_free_memory());
+        tokio::select! {
+            res = probe_fut => {
+                if let Ok(outcome) = res {
+                    if let Some(monitor) = self.gpu_memory_monitor.as_mut() {
+                        if let Some(effective_mb) = monitor.apply_initial_sample(outcome) {
+                            let prev = self.capabilities.vram_mb;
+                            self.capabilities.vram_mb = Some(effective_mb);
+                            if prev != Some(effective_mb) {
+                                info!(
+                                    worker_id = %self.worker_id,
+                                    budget_cap_mb = prev,
+                                    effective_vram_mb = effective_mb,
+                                    "Initial live GPU free-memory probe updated advertised VRAM"
+                                );
+                            }
+                        } else if monitor.take_ambiguous_warning_needed() {
+                            warn!(
+                                worker_id = %self.worker_id,
+                                "Multiple NVIDIA GPUs detected and adapter name did not uniquely match one; keeping initial VRAM figure"
+                            );
+                        }
+                    }
+                }
+            }
+            _ = shutdown_rx.changed() => {}
+        }
+    }
+
+    fn log_immediate_wake_reconnect(&self) {
+        if self
+            .pending_wake_jump
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+        {
+            info!(
+                worker_id = %self.worker_id,
+                "Worker detected system wake; reconnecting immediately without backoff"
+            );
+        } else {
+            info!(
+                worker_id = %self.worker_id,
+                vram_mb = self.capabilities.vram_mb,
+                "Worker re-registering immediately without backoff with updated capabilities"
+            );
+        }
     }
 
     /// Test hook scaling `BuiltinTest` sleep durations by `multiplier.max(1)` on this worker's
@@ -2193,6 +2344,7 @@ impl WorkerClient {
             }
         }
         self.sync_and_evaluate_limits(false).await;
+        self.run_initial_gpu_memory_probe(&mut shutdown_rx).await;
 
         let mut power_events_rx = self.power_events_rx.take();
         let mut power_monitor: Option<crate::power::SystemPowerMonitor> = None;
@@ -2221,7 +2373,7 @@ impl WorkerClient {
         loop {
             if *shutdown_rx.borrow() {
                 info!(worker_id = %self.worker_id, "Worker shutdown requested; exiting supervisor");
-                self.resume_deadline = None;
+                self.resume_window.clear();
                 self.expire_resume_window("FAST_SHUTDOWN").await;
                 break;
             }
@@ -2231,7 +2383,7 @@ impl WorkerClient {
                     .wait_while_host_sleeping(&mut shutdown_rx, &mut power_events_rx, &mut backoff)
                     .await
                 {
-                    self.resume_deadline = None;
+                    self.resume_window.clear();
                     self.expire_resume_window("FAST_SHUTDOWN").await;
                     break;
                 }
@@ -2265,11 +2417,9 @@ impl WorkerClient {
                 && evac_reason.is_none()
                 && !self.host_sleeping
                 && !self.resume_reconnect_pending.load(Ordering::Acquire)
-                && self
-                    .resume_deadline
-                    .is_some_and(|d| tokio::time::Instant::now() < d);
+                && self.resume_window.is_active(tokio::time::Instant::now());
             if !keep_for_resume {
-                self.resume_deadline = None;
+                self.resume_window.clear();
                 self.expire_resume_window(&cancel_reason).await;
             }
 
@@ -2283,7 +2433,7 @@ impl WorkerClient {
                     if *shutdown_rx.borrow() {
                         self.control.set_disconnected(None);
                         info!(worker_id = %self.worker_id, "Worker terminating on shutdown signal after connection notice");
-                        self.resume_deadline = None;
+                        self.resume_window.clear();
                         self.expire_resume_window("FAST_SHUTDOWN").await;
                         break;
                     }
@@ -2297,7 +2447,7 @@ impl WorkerClient {
                             )
                             .await
                         {
-                            self.resume_deadline = None;
+                            self.resume_window.clear();
                             self.expire_resume_window("FAST_SHUTDOWN").await;
                             break;
                         }
@@ -2329,10 +2479,7 @@ impl WorkerClient {
 
                     if self.wake_reconnect_pending.swap(false, Ordering::AcqRel) {
                         self.control.set_disconnected(None);
-                        info!(
-                            worker_id = %self.worker_id,
-                            "Worker detected system wake; reconnecting immediately without backoff"
-                        );
+                        self.log_immediate_wake_reconnect();
                         backoff.reset();
                         continue;
                     }
@@ -2341,56 +2488,28 @@ impl WorkerClient {
 
                     if let GridError::Config(_) = e {
                         error!(worker_id = %self.worker_id, error = %e, "Worker configuration error; not retrying");
-                        self.resume_deadline = None;
+                        self.resume_window.clear();
                         self.expire_resume_window(&cancel_reason).await;
                         run_result = Err(e);
                         break;
                     }
 
-                    let auth_failure =
-                        matches!(e, GridError::AuthFailed(_) | GridError::AuthRequired(_));
-                    let mut delay_hint = None;
-                    if auth_failure {
-                        // One actionable line per attempt, and a long pause: the same secret
-                        // cannot start working by itself, so there is nothing to gain from a hot loop.
-                        error!(
-                            worker_id = %self.worker_id,
-                            error = %e,
-                            retry_in_secs = AUTH_FAILURE_MIN_BACKOFF.as_secs(),
-                            "Cluster authentication with the Master failed; this worker cannot register until it holds the Master's cluster secret (use --secret-file, OXIDESWARM_SECRET or ~/.oxideswarm/cluster.secret, then restart the worker)"
-                        );
-                        delay_hint = Some(AUTH_FAILURE_MIN_BACKOFF);
-                    } else if self.master_shutdown_announced {
-                        // Not an error and not a reason to exit: the Master is restarting (or
-                        // going away for good). The ordinary backoff rhythm applies, so a restart
-                        // is noticed within about a second and a long outage costs one cheap
-                        // connection attempt every few seconds.
-                        info!(
-                            worker_id = %self.worker_id,
-                            attempt = backoff.attempt() + 1,
-                            "Master announced its shutdown; reconnecting with backoff until it is back"
-                        );
-                    } else {
-                        warn!(
-                            worker_id = %self.worker_id,
-                            error = %e,
-                            attempt = backoff.attempt() + 1,
-                            "Connection dropped or failed; applying exponential backoff before reconnect"
-                        );
+                    if self.try_follow_handover_on_error(&e, &mut backoff) {
+                        *self.master_beacon.write().await = None;
+                        continue;
                     }
+
+                    let delay_hint = self.log_reconnect_failure(&e, &backoff);
 
                     *self.master_beacon.write().await = None;
 
-                    let mut delay = backoff.next_delay();
-                    if let Some(min_delay) = delay_hint {
-                        delay = delay.max(min_delay);
-                    }
+                    let delay = self.next_reconnect_delay(&mut backoff, delay_hint);
                     let sleep_fut = tokio::time::sleep(delay);
                     tokio::pin!(sleep_fut);
                     let mut should_break = false;
                     loop {
                         let resume_wait = async {
-                            match self.resume_deadline {
+                            match self.resume_window.deadline() {
                                 Some(d) => tokio::time::sleep_until(d).await,
                                 None => std::future::pending::<()>().await,
                             }
@@ -2400,19 +2519,19 @@ impl WorkerClient {
                             res = shutdown_rx.changed() => {
                                 if res.is_ok() && *shutdown_rx.borrow() {
                                     info!(worker_id = %self.worker_id, "Shutdown signal received during backoff wait");
-                                    self.resume_deadline = None;
+                                    self.resume_window.clear();
                                     self.expire_resume_window("FAST_SHUTDOWN").await;
                                     should_break = true;
                                     break;
                                 } else if res.is_err() {
-                                    self.resume_deadline = None;
+                                    self.resume_window.clear();
                                     self.expire_resume_window("FAST_SHUTDOWN").await;
                                     should_break = true;
                                     break;
                                 }
                             }
                             _ = resume_wait => {
-                                self.resume_deadline = None;
+                                self.resume_window.clear();
                                 self.expire_resume_window("session-resume grace window expired").await;
                             }
                             ev = crate::power::recv_power_event(&mut power_events_rx) => {
@@ -2423,7 +2542,7 @@ impl WorkerClient {
                                             "System sleep notice received during reconnect backoff; pausing until wake"
                                         );
                                         self.keep_awake.set_suspended(true);
-                                        self.resume_deadline = None;
+                                        self.resume_window.clear();
                                         let _ = tokio::time::timeout(
                                             crate::power::PRESLEEP_DRAIN_BUDGET,
                                             self.expire_resume_window(
@@ -2504,6 +2623,130 @@ impl WorkerClient {
             }
         }
         run_result
+    }
+
+    fn next_reconnect_delay(
+        &self,
+        backoff: &mut ExponentialBackoff,
+        delay_hint: Option<Duration>,
+    ) -> Duration {
+        reconnect_dial_delay(backoff, self.resume_window.deadline().is_some(), delay_hint)
+    }
+
+    /// Returns the currently active master TCP address (which may have moved after an
+    /// authenticated handover redirect).
+    pub fn current_master_addr(&self) -> String {
+        self.handover
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .current_master_addr()
+    }
+
+    /// Highest master handover epoch accepted by this worker so far (design 0127 D5).
+    pub fn highest_seen_master_epoch(&self) -> u64 {
+        self.handover
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .highest_seen_epoch()
+    }
+
+    pub(super) fn is_authenticated_master(&self) -> bool {
+        self.config.master_public_key.is_some() || self.config.cluster_secret.is_some()
+    }
+
+    pub(super) fn check_and_record_register_epoch(
+        &self,
+        ack_message: Option<&str>,
+    ) -> Result<Option<MasterHandoverEvent>, GridError> {
+        self.handover
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .on_register_accepted(ack_message)
+    }
+
+    pub(super) fn notify_master_handover(&self, event: &MasterHandoverEvent) {
+        if let Some(ref cb) = self.config.handover_callback {
+            (cb.0)(event);
+        }
+    }
+
+    fn try_follow_handover_on_error(
+        &mut self,
+        err: &GridError,
+        backoff: &mut ExponentialBackoff,
+    ) -> bool {
+        let action = self
+            .handover
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .on_connection_error(
+                err,
+                self.is_authenticated_master(),
+                std::time::Instant::now(),
+            );
+        match action {
+            handover::HandoverAction::DialImmediately { .. } => {
+                backoff.reset();
+                true
+            }
+            handover::HandoverAction::Moving => {
+                self.resume_window
+                    .renew_on_moving(tokio::time::Instant::now());
+                false
+            }
+            handover::HandoverAction::NotHandover => false,
+        }
+    }
+
+    fn log_reconnect_failure(
+        &self,
+        e: &GridError,
+        backoff: &ExponentialBackoff,
+    ) -> Option<Duration> {
+        let auth_failure = matches!(e, GridError::AuthFailed(_) | GridError::AuthRequired(_));
+        if auth_failure {
+            // One actionable line per attempt, and a long pause: the same secret cannot start
+            // working by itself, so there is nothing to gain from a hot loop.
+            error!(
+                worker_id = %self.worker_id,
+                error = %e,
+                retry_in_secs = AUTH_FAILURE_MIN_BACKOFF.as_secs(),
+                "Cluster authentication with the Master failed; this worker cannot register until it holds the Master's cluster secret (use --secret-file, OXIDESWARM_SECRET or ~/.oxideswarm/cluster.secret, then restart the worker)"
+            );
+            Some(AUTH_FAILURE_MIN_BACKOFF)
+        } else if self.master_shutdown_announced {
+            // Not an error and not a reason to exit: the Master is restarting (or going away for
+            // good). The ordinary backoff rhythm applies, so a restart is noticed within about a
+            // second and a long outage costs one cheap connection attempt every few seconds.
+            info!(
+                worker_id = %self.worker_id,
+                attempt = backoff.attempt() + 1,
+                "Master announced its shutdown; reconnecting with backoff until it is back"
+            );
+            None
+        } else {
+            warn!(
+                worker_id = %self.worker_id,
+                error = %e,
+                attempt = backoff.attempt() + 1,
+                "Connection dropped or failed; applying exponential backoff before reconnect"
+            );
+            None
+        }
+    }
+}
+
+fn resolve_keep_awake_controller(
+    config: &WorkerConfig,
+    enabled: bool,
+) -> Arc<crate::power::KeepAwakeController> {
+    if let Some(ctrl) = config.keep_awake_controller.clone() {
+        ctrl.set_enabled(enabled);
+        ctrl
+    } else if config.enable_os_keep_awake {
+        Arc::new(crate::power::KeepAwakeController::system(enabled))
+    } else {
+        Arc::new(crate::power::KeepAwakeController::noop(enabled))
     }
 }
 

@@ -123,6 +123,7 @@ pub(crate) struct LiveStreamOutcome {
     pub last_seq: u64,
     pub interrupted: bool,
     pub timed_out: bool,
+    pub connection_closed: bool,
     pub server_error: Option<String>,
 }
 
@@ -480,9 +481,11 @@ pub(crate) async fn stream_task_output_live(
                 break;
             }
             Ok(Some(_other)) => {
+                outcome.connection_closed = true;
                 break;
             }
             Ok(None) => {
+                outcome.connection_closed = true;
                 break;
             }
             Err(e) => {
@@ -564,7 +567,10 @@ pub(crate) async fn collect_task_output_snapshot(
                 outcome.server_error = Some(message);
                 break;
             }
-            Ok(Ok(Some(_))) | Ok(Ok(None)) => break,
+            Ok(Ok(Some(_))) | Ok(Ok(None)) => {
+                outcome.connection_closed = true;
+                break;
+            }
             Ok(Err(e)) => {
                 transport.close().await;
                 return Err(GridError::from(e));
@@ -693,7 +699,10 @@ async fn run_logs_inner(
                         &chunk.bytes,
                     );
                 }
-                if args.follow && snap_outcome.terminal_status.is_none() {
+                if args.follow
+                    && !snap_outcome.connection_closed
+                    && snap_outcome.terminal_status.is_none()
+                {
                     let after = (snap_outcome.last_seq > 0).then_some(snap_outcome.last_seq);
                     match stream_task_output_live(
                         &master_addr,
@@ -782,36 +791,12 @@ async fn run_logs_inner(
         {
             FallbackFetch::Completed(result) => {
                 source = "result";
-                let mut synth = Vec::new();
-                if !result.stdout.is_empty() {
-                    synth.push(OutputChunkItem {
-                        stream: OutputStream::Stdout,
-                        seq: 1,
-                        attempt: 1,
-                        dropped_bytes: 0,
-                        bytes: result.stdout.as_bytes().to_vec(),
-                    });
-                }
-                if !result.stderr.is_empty() {
-                    synth.push(OutputChunkItem {
-                        stream: OutputStream::Stderr,
-                        seq: 2,
-                        attempt: 1,
-                        dropped_bytes: 0,
-                        bytes: result.stderr.as_bytes().to_vec(),
-                    });
-                }
-                let selected = apply_tail_filter(&synth, args.tail, args.tail_bytes);
-                for chunk in &selected {
-                    emitter.emit_chunk(chunk.stream, chunk.seq, chunk.attempt, 0, &chunk.bytes);
-                }
-                final_status = Some(if result.is_success() {
-                    TaskStatus::Completed
-                } else if result.exit_code == 130 {
-                    TaskStatus::Cancelled
-                } else {
-                    TaskStatus::Failed
-                });
+                final_status = Some(emit_result_fallback_chunks(
+                    &result,
+                    args.tail,
+                    args.tail_bytes,
+                    &mut emitter,
+                ));
             }
             FallbackFetch::TerminalNoResult(status) => {
                 final_status = Some(status);
@@ -826,6 +811,22 @@ async fn run_logs_inner(
     }
 
     emitter.finish_decoders();
+
+    if args.follow && final_status.is_none() {
+        let message = if outcome.connection_closed {
+            "master closed the connection before the task reached a terminal state"
+        } else {
+            "live output stream ended before the task reached a terminal state"
+        };
+        return report_logs_error(args.json, message);
+    }
+    if outcome.connection_closed {
+        return report_logs_error(
+            args.json,
+            "master closed the connection before finishing task output",
+        );
+    }
+
     if args.json {
         let end = serde_json::json!({
             "event": "end",
@@ -837,6 +838,44 @@ async fn run_logs_inner(
         println!("{end}");
     }
     ExitCode::SUCCESS
+}
+
+fn emit_result_fallback_chunks(
+    result: &rusty_grid_core::task::TaskResult,
+    tail_lines: Option<usize>,
+    tail_bytes: Option<usize>,
+    emitter: &mut LiveChunkEmitter,
+) -> TaskStatus {
+    let mut synth = Vec::new();
+    if !result.stdout.is_empty() {
+        synth.push(OutputChunkItem {
+            stream: OutputStream::Stdout,
+            seq: 1,
+            attempt: 1,
+            dropped_bytes: 0,
+            bytes: result.stdout.as_bytes().to_vec(),
+        });
+    }
+    if !result.stderr.is_empty() {
+        synth.push(OutputChunkItem {
+            stream: OutputStream::Stderr,
+            seq: 2,
+            attempt: 1,
+            dropped_bytes: 0,
+            bytes: result.stderr.as_bytes().to_vec(),
+        });
+    }
+    let selected = apply_tail_filter(&synth, tail_lines, tail_bytes);
+    for chunk in &selected {
+        emitter.emit_chunk(chunk.stream, chunk.seq, chunk.attempt, 0, &chunk.bytes);
+    }
+    if result.is_success() {
+        TaskStatus::Completed
+    } else if result.exit_code == 130 {
+        TaskStatus::Cancelled
+    } else {
+        TaskStatus::Failed
+    }
 }
 
 #[derive(Debug)]
@@ -955,6 +994,7 @@ mod tests {
 
     #[tokio::test]
     async fn stream_task_output_live_handles_closed_ctrl_c_and_false_updates_without_livelock() {
+        let _env_guard = crate::test_env_lock::lock_read_async().await;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let task_id = TaskId(Uuid::new_v4());
@@ -1009,6 +1049,7 @@ mod tests {
 
     #[tokio::test]
     async fn stream_task_output_live_ignores_false_watch_send_without_dropping_in_flight_frame() {
+        let _env_guard = crate::test_env_lock::lock_read_async().await;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let task_id = TaskId(Uuid::new_v4());
@@ -1063,6 +1104,7 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_result_for_logs_fallback_exits_promptly_on_terminal_cancelled_status() {
+        let _env_guard = crate::test_env_lock::lock_read_async().await;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let task_id = TaskId(Uuid::new_v4());
@@ -1098,5 +1140,202 @@ mod tests {
             res,
             FallbackFetch::TerminalNoResult(TaskStatus::Cancelled)
         ));
+    }
+
+    #[tokio::test]
+    async fn bug181_logs_follow_returns_nonzero_when_master_closes_before_terminal_state() {
+        struct IsolatedHomeGuard {
+            saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+            _dir: tempfile::TempDir,
+        }
+        impl IsolatedHomeGuard {
+            fn new() -> Self {
+                const VARS: &[&str] = &[
+                    "OXIDESWARM_HOME",
+                    "OXIDESWARM_SECRET",
+                    "OXIDESWARM_SECRET_FILE",
+                    "OXIDESWARM_CONFIG",
+                    "RUSTY_GRID_CONFIG",
+                    "RUSTY_GRID_MASTER_KEY",
+                    "RUSTY_GRID_AUTH",
+                    "RUSTY_GRID_STATE_DIR",
+                    "RUSTY_GRID_WIRE_CODEC",
+                ];
+                let dir = tempfile::tempdir().unwrap();
+                let saved: Vec<_> = VARS.iter().map(|&k| (k, std::env::var_os(k))).collect();
+                for &k in VARS {
+                    std::env::remove_var(k);
+                }
+                std::env::set_var("OXIDESWARM_HOME", dir.path().join("empty_oxideswarm"));
+                crate::connect::set_default_client_v3_auth(None);
+                crate::connect::set_default_client_local_v3_fallback(None);
+                Self { saved, _dir: dir }
+            }
+        }
+        impl Drop for IsolatedHomeGuard {
+            fn drop(&mut self) {
+                crate::connect::set_default_client_v3_auth(None);
+                crate::connect::set_default_client_local_v3_fallback(None);
+                for (k, v) in &self.saved {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+
+        let _env_guard = crate::test_env_lock::lock_async().await;
+        let _home_guard = IsolatedHomeGuard::new();
+        let task_id = TaskId(Uuid::new_v4());
+
+        // Case 1: Master streams one chunk and abruptly closes TCP (EOF, e.g. member revoked).
+        let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr1 = listener1.local_addr().unwrap().to_string();
+        let srv1 = tokio::spawn(async move {
+            let (sock, _) = listener1.accept().await.unwrap();
+            let mut transport = MessageTransport::new(sock);
+            accept_hello(&mut transport).await;
+            let req: ClientMessage = transport.recv_msg().await.unwrap().unwrap();
+            assert!(matches!(
+                req,
+                ClientMessage::SubscribeTaskOutput { follow: true, .. }
+            ));
+            transport
+                .send_msg(&ClientResponse::TaskOutputChunk {
+                    task_id,
+                    stream: OutputStream::Stdout,
+                    seq: 1,
+                    attempt: 1,
+                    dropped_bytes: 0,
+                    bytes: TaskBytes::from_static(b"partial-line\n"),
+                })
+                .await
+                .unwrap();
+            // Drop socket abruptly without sending TaskOutputEnd.
+        });
+
+        let code1 = crate::connect::with_client_v3_auth(None, async {
+            run_logs_inner(
+                LogsArgs {
+                    task_id: task_id.0,
+                    master: Some(addr1),
+                    relay_url: None,
+                    follow: true,
+                    tail: None,
+                    tail_bytes: None,
+                    json: false,
+                    insecure: true,
+                },
+                None,
+                SecretOpts::default(),
+            )
+            .await
+        })
+        .await;
+        srv1.await.unwrap();
+        assert_eq!(
+            code1,
+            ExitCode::FAILURE,
+            "logs --follow must exit non-zero on abrupt master close before terminal state"
+        );
+
+        // Case 2: Master sends TaskOutputEnd with terminal_status=None (e.g. master shutdown
+        // while task is still running).
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap().to_string();
+        let srv2 = tokio::spawn(async move {
+            let (sock, _) = listener2.accept().await.unwrap();
+            let mut transport = MessageTransport::new(sock);
+            accept_hello(&mut transport).await;
+            let _req: ClientMessage = transport.recv_msg().await.unwrap().unwrap();
+            transport
+                .send_msg(&ClientResponse::TaskOutputEnd {
+                    task_id,
+                    dropped_bytes: 0,
+                    terminal_status: None,
+                })
+                .await
+                .unwrap();
+        });
+
+        let code2 = crate::connect::with_client_v3_auth(None, async {
+            run_logs_inner(
+                LogsArgs {
+                    task_id: task_id.0,
+                    master: Some(addr2),
+                    relay_url: None,
+                    follow: true,
+                    tail: None,
+                    tail_bytes: None,
+                    json: false,
+                    insecure: true,
+                },
+                None,
+                SecretOpts::default(),
+            )
+            .await
+        })
+        .await;
+        srv2.await.unwrap();
+        assert_eq!(
+            code2,
+            ExitCode::FAILURE,
+            "logs --follow must exit non-zero when TaskOutputEnd arrives without terminal_status"
+        );
+
+        // Case 3: Master streams a chunk and sends TaskOutputEnd with terminal_status=Some(Completed) -> exit 0.
+        let listener3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr3 = listener3.local_addr().unwrap().to_string();
+        let srv3 = tokio::spawn(async move {
+            let (sock, _) = listener3.accept().await.unwrap();
+            let mut transport = MessageTransport::new(sock);
+            accept_hello(&mut transport).await;
+            let _req: ClientMessage = transport.recv_msg().await.unwrap().unwrap();
+            transport
+                .send_msg(&ClientResponse::TaskOutputChunk {
+                    task_id,
+                    stream: OutputStream::Stdout,
+                    seq: 1,
+                    attempt: 1,
+                    dropped_bytes: 0,
+                    bytes: TaskBytes::from_static(b"done-line\n"),
+                })
+                .await
+                .unwrap();
+            transport
+                .send_msg(&ClientResponse::TaskOutputEnd {
+                    task_id,
+                    dropped_bytes: 0,
+                    terminal_status: Some(TaskStatus::Completed),
+                })
+                .await
+                .unwrap();
+        });
+
+        let code3 = crate::connect::with_client_v3_auth(None, async {
+            run_logs_inner(
+                LogsArgs {
+                    task_id: task_id.0,
+                    master: Some(addr3),
+                    relay_url: None,
+                    follow: true,
+                    tail: None,
+                    tail_bytes: None,
+                    json: false,
+                    insecure: true,
+                },
+                None,
+                SecretOpts::default(),
+            )
+            .await
+        })
+        .await;
+        srv3.await.unwrap();
+        assert_eq!(
+            code3,
+            ExitCode::SUCCESS,
+            "logs --follow must still exit 0 when task reaches a terminal state"
+        );
     }
 }

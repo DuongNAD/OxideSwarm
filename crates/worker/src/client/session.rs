@@ -41,8 +41,13 @@ const FAREWELL_TIMEOUT: Duration = Duration::from_secs(1);
 /// Capacity of the per-session control queue (heartbeats, telemetry, farewell).
 const CONTROL_QUEUE_CAPACITY: usize = 16;
 
-/// Capacity of the per-session data queue (task progress, results, checkpoints).
+/// Capacity of the per-session data queue (task progress, results, checkpoints, resume).
 const DATA_QUEUE_CAPACITY: usize = 64;
+
+/// Capacity of the per-session blob-request queue (`BlobRequest`, design 0132 D2).
+/// Kept strictly behind `data_rx` so queued upload/download requests never stall `TaskResult`
+/// or `Checkpoint` frames, and strictly ahead of best-effort live output (`live_rx`).
+const BLOB_QUEUE_CAPACITY: usize = 64;
 
 /// Capacity of the per-session low-priority live-output queue (`TaskOutputChunk`, design 0109 D2).
 const LIVE_SESSION_QUEUE_CAPACITY: usize = 64;
@@ -215,16 +220,22 @@ pub(super) fn rewrite_oversized_task_result(
 
 /// Writes queued messages to one lane until told to close or until a write fails.
 ///
-/// The control queue (heartbeats, telemetry, the farewell) is always drained before the next data
-/// message (progress, results, checkpoints) is started, so a burst of results can never push a
-/// heartbeat back by more than the one frame already on the wire. An oversized `TaskResult` is
-/// rewritten into a failure that fits (`rewrite_oversized_task_result`) and an oversized
-/// `Checkpoint` is dropped with a warning; any other write failure is reported through `events`.
-/// On `closing` the writer first flushes the control queue and then returns.
+/// Strict priority order (design 0109 D2, design 0132 D2):
+/// 1. `control_rx` (heartbeats, telemetry, farewell)
+/// 2. `flush_first` (trailing live-output chunks belonging to a finishing task + its `TaskResult`)
+/// 3. `data_rx` (task progress, checkpoints, results, resume — strict FIFO among themselves)
+/// 4. `blob_rx` (`BlobRequest` — matched by `request_id`, may wait behind task frames)
+/// 5. `deferred_live` / `live_rx` (`TaskOutputChunk` for other running tasks)
+///
+/// An oversized `TaskResult` is rewritten into a failure that fits (`rewrite_oversized_task_result`)
+/// and an oversized `Checkpoint` is dropped with a warning; any other write failure is reported
+/// through `events`. On `closing` the writer first flushes the control queue and then returns.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn lane_writer<W: AsyncWrite + Unpin>(
     mut writer: MessageWriter<W>,
     mut control_rx: mpsc::Receiver<WorkerMessage>,
     mut data_rx: mpsc::Receiver<WorkerMessage>,
+    mut blob_rx: mpsc::Receiver<WorkerMessage>,
     mut live_rx: mpsc::Receiver<WorkerMessage>,
     lane: &'static str,
     mut closing: watch::Receiver<bool>,
@@ -247,25 +258,29 @@ pub(super) async fn lane_writer<W: AsyncWrite + Unpin>(
                 } else {
                     match data_rx.try_recv() {
                         Ok(msg) => msg,
-                        Err(_) => {
-                            if let Some(msg) = deferred_live.pop_front() {
-                                msg
-                            } else {
-                                tokio::select! {
-                                    biased;
-                                    Some(msg) = control_rx.recv() => msg,
-                                    changed = closing.changed() => {
-                                        if changed.is_err() {
-                                            return;
+                        Err(_) => match blob_rx.try_recv() {
+                            Ok(msg) => msg,
+                            Err(_) => {
+                                if let Some(msg) = deferred_live.pop_front() {
+                                    msg
+                                } else {
+                                    tokio::select! {
+                                        biased;
+                                        Some(msg) = control_rx.recv() => msg,
+                                        changed = closing.changed() => {
+                                            if changed.is_err() {
+                                                return;
+                                            }
+                                            continue;
                                         }
-                                        continue;
+                                        Some(msg) = data_rx.recv() => msg,
+                                        Some(msg) = blob_rx.recv() => msg,
+                                        Some(msg) = live_rx.recv() => msg,
+                                        else => return,
                                     }
-                                    Some(msg) = data_rx.recv() => msg,
-                                    Some(msg) = live_rx.recv() => msg,
-                                    else => return,
                                 }
                             }
-                        }
+                        },
                     }
                 }
             }
@@ -418,9 +433,11 @@ pub(super) fn spawn_lane_reader<R: AsyncRead + Unpin + Send + 'static>(
 pub(super) struct Session {
     pub(super) control_tx: mpsc::Sender<WorkerMessage>,
     pub(super) data_tx: mpsc::Sender<WorkerMessage>,
+    pub(super) blob_tx: mpsc::Sender<WorkerMessage>,
     pub(super) live_tx: mpsc::Sender<WorkerMessage>,
     pub(super) control_rx: Option<mpsc::Receiver<WorkerMessage>>,
     pub(super) data_rx: Option<mpsc::Receiver<WorkerMessage>>,
+    pub(super) blob_rx: Option<mpsc::Receiver<WorkerMessage>>,
     pub(super) live_rx: Option<mpsc::Receiver<WorkerMessage>>,
     pub(super) inbound_tx: mpsc::Sender<Inbound>,
     pub(super) inbound_rx: mpsc::Receiver<Inbound>,
@@ -434,15 +451,18 @@ impl Session {
     pub(super) fn new(clock: Arc<IoClock>) -> Self {
         let (control_tx, control_rx) = mpsc::channel(CONTROL_QUEUE_CAPACITY);
         let (data_tx, data_rx) = mpsc::channel(DATA_QUEUE_CAPACITY);
+        let (blob_tx, blob_rx) = mpsc::channel(BLOB_QUEUE_CAPACITY);
         let (live_tx, live_rx) = mpsc::channel(LIVE_SESSION_QUEUE_CAPACITY);
         let (inbound_tx, inbound_rx) = mpsc::channel(64);
         let (closing_tx, _) = watch::channel(false);
         Self {
             control_tx,
             data_tx,
+            blob_tx,
             live_tx,
             control_rx: Some(control_rx),
             data_rx: Some(data_rx),
+            blob_rx: Some(blob_rx),
             live_rx: Some(live_rx),
             inbound_tx,
             inbound_rx,
@@ -455,7 +475,8 @@ impl Session {
 
     /// Starts the reader and writer tasks of one lane. `control` / `data` say which outbound
     /// queues this lane serves: a single TCP stream serves both, a QUIC session one each.
-    /// Live output chunks always ride the `data` lane at strictly lower priority than `data_rx`.
+    /// Blob requests ride the `data` lane at strictly lower priority than `data_rx`, and live
+    /// output chunks ride at strictly lower priority than both `data_rx` and `blob_rx`.
     pub(super) fn attach_lane<W, R>(
         &mut self,
         writer: MessageWriter<W>,
@@ -475,6 +496,10 @@ impl Session {
             .then(|| self.data_rx.take())
             .flatten()
             .unwrap_or_else(closed_queue);
+        let blob_rx = data
+            .then(|| self.blob_rx.take())
+            .flatten()
+            .unwrap_or_else(closed_queue);
         let live_rx = data
             .then(|| self.live_rx.take())
             .flatten()
@@ -483,6 +508,7 @@ impl Session {
             writer,
             control_rx,
             data_rx,
+            blob_rx,
             live_rx,
             lane,
             self.closing_tx.subscribe(),
@@ -1118,7 +1144,7 @@ impl WorkerClient {
 
     /// Connects over plain TCP, discovering the Master first when the address is `auto`.
     pub(super) async fn establish_tcp(&self) -> GridResult<(WorkerStreamMode, String)> {
-        let mut target_addr = self.config.master_addr.clone();
+        let mut target_addr = self.current_master_addr();
         #[cfg(feature = "p2p")]
         let mut discovered_p2p_ticket: Option<String> = None;
         if target_addr.is_empty()
@@ -1253,7 +1279,7 @@ impl WorkerClient {
             Finished(GridResult<(WorkerStreamMode, String)>),
         }
 
-        let mut deadline = self.resume_deadline;
+        let mut deadline = self.resume_window.deadline();
         let established = {
             let establish_fut = self.establish_stream();
             tokio::pin!(establish_fut);
@@ -1286,7 +1312,9 @@ impl WorkerClient {
                 }
             }
         };
-        self.resume_deadline = deadline;
+        if deadline.is_none() {
+            self.resume_window.clear();
+        }
         let established = match established {
             EstablishSelect::Shutdown => {
                 info!(worker_id = %self.worker_id, "Shutdown requested while connecting to Master");
@@ -1295,7 +1323,7 @@ impl WorkerClient {
             EstablishSelect::PreSleep(ack) => {
                 info!(worker_id = %self.worker_id, "System sleep notice received while connecting to Master; pausing until wake");
                 self.keep_awake.set_suspended(true);
-                self.resume_deadline = None;
+                self.resume_window.clear();
                 let _ = tokio::time::timeout(
                     crate::power::PRESLEEP_DRAIN_BUDGET,
                     self.expire_resume_window(crate::power::SYSTEM_SLEEP_DISCONNECT_REASON),
@@ -1353,7 +1381,7 @@ impl WorkerClient {
                     PreSleep(Option<crate::power::PowerAckGuard>),
                     Finished(GridResult<Duration>),
                 }
-                let mut deadline = self.resume_deadline;
+                let mut deadline = self.resume_window.deadline();
                 let handshake = {
                     let hs_fut = self.perform_handshake(&mut ctrl_transport);
                     tokio::pin!(hs_fut);
@@ -1384,7 +1412,9 @@ impl WorkerClient {
                         }
                     }
                 };
-                self.resume_deadline = deadline;
+                if deadline.is_none() {
+                    self.resume_window.clear();
+                }
                 let heartbeat_interval = match handshake {
                     HandshakeSelect::Finished(Ok(interval)) => interval,
                     outcome => {
@@ -1395,7 +1425,7 @@ impl WorkerClient {
                             HandshakeSelect::PreSleep(ack) => {
                                 info!(worker_id = %self.worker_id, "System sleep notice received during P2P handshake; pausing until wake");
                                 self.keep_awake.set_suspended(true);
-                                self.resume_deadline = None;
+                                self.resume_window.clear();
                                 let _ = tokio::time::timeout(
                                     crate::power::PRESLEEP_DRAIN_BUDGET,
                                     self.expire_resume_window(
@@ -1469,7 +1499,7 @@ impl WorkerClient {
             PreSleep(Option<crate::power::PowerAckGuard>),
             Finished(GridResult<Duration>),
         }
-        let mut deadline = self.resume_deadline;
+        let mut deadline = self.resume_window.deadline();
         let handshake = {
             let hs_fut = self.perform_handshake(&mut transport);
             tokio::pin!(hs_fut);
@@ -1500,7 +1530,9 @@ impl WorkerClient {
                 }
             }
         };
-        self.resume_deadline = deadline;
+        if deadline.is_none() {
+            self.resume_window.clear();
+        }
         let handshake = match handshake {
             HandshakeSelect::Shutdown => {
                 info!(worker_id = %self.worker_id, "Shutdown requested during handshake");
@@ -1509,7 +1541,7 @@ impl WorkerClient {
             HandshakeSelect::PreSleep(ack) => {
                 info!(worker_id = %self.worker_id, "System sleep notice received during handshake; pausing until wake");
                 self.keep_awake.set_suspended(true);
-                self.resume_deadline = None;
+                self.resume_window.clear();
                 let _ = tokio::time::timeout(
                     crate::power::PRESLEEP_DRAIN_BUDGET,
                     self.expire_resume_window(crate::power::SYSTEM_SLEEP_DISCONNECT_REASON),
@@ -2026,12 +2058,13 @@ impl WorkerClient {
             && current_evacuation_reason().is_none()
             && !self.host_sleeping
             && !self.resume_reconnect_pending.load(Ordering::Acquire)
+            && farewell.is_none()
             && grace > Duration::ZERO
         {
-            self.resume_deadline = Some(tokio::time::Instant::now() + grace);
+            self.resume_window.start(tokio::time::Instant::now(), grace);
             self.resume_window_active.store(true, Ordering::Release);
         } else {
-            self.resume_deadline = None;
+            self.resume_window.clear();
             self.resume_window_active.store(false, Ordering::Release);
         }
         *self
@@ -2220,14 +2253,15 @@ impl WorkerClient {
             self.expire_resume_window("reconnected to a Master with session-resume disabled")
                 .await;
         }
-        // Blob requests ride the data queue: the QUIC data stream, never the control stream.
+        // Blob requests ride the dedicated lower-priority blob queue on the data lane so upload
+        // chunks never stall `Checkpoint` / `TaskResult` frames (design 0132 D2).
         // Snapshot the outbox and publish `blob_client` + `session_data_tx` while holding the
         // outbox lock before clearing `resume_window_active` so a task finishing right as the
         // session starts never sees both `session_data_tx == None` and `resume_window_active == false`.
         let blob_client = self
             .master_has_blobs
             .load(Ordering::Acquire)
-            .then(|| BlobClient::new(session.data_tx.clone()));
+            .then(|| BlobClient::new(session.blob_tx.clone()));
         let (buffered_checkpoints, buffered_results) = {
             let mut outbox = self
                 .pending_resume_outbox
@@ -2248,7 +2282,7 @@ impl WorkerClient {
             self.resume_window_active.store(false, Ordering::Release);
             (cps, res)
         };
-        self.resume_deadline = None;
+        self.resume_window.clear();
         (blob_client, buffered_checkpoints, buffered_results)
     }
 
@@ -2293,6 +2327,96 @@ impl WorkerClient {
             pending_resume_reconnect: false,
         };
         (control_rx, ctrl_state)
+    }
+
+    fn init_gpu_memory_poll_state(
+        &self,
+    ) -> (
+        tokio::time::Interval,
+        Option<JoinHandle<crate::gpu_memory::GpuFreeMemoryProbeOutcome>>,
+    ) {
+        let interval = self
+            .gpu_memory_monitor
+            .as_ref()
+            .map_or(crate::gpu_memory::GPU_MEMORY_POLL_INTERVAL, |m| {
+                m.poll_interval()
+            });
+        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        (tick, None)
+    }
+
+    async fn poll_gpu_memory_if_idle(
+        &mut self,
+        inflight: &mut Option<JoinHandle<crate::gpu_memory::GpuFreeMemoryProbeOutcome>>,
+    ) {
+        let is_idle = self.active_task_table.read().await.is_empty();
+        let Some(monitor) = self.gpu_memory_monitor.as_mut() else {
+            return;
+        };
+        if monitor.is_disabled() {
+            return;
+        }
+        if !is_idle {
+            monitor.on_busy();
+            return;
+        }
+        let probe = monitor.probe_arc();
+        *inflight = Some(tokio::task::spawn_blocking(move || {
+            probe.probe_free_memory()
+        }));
+    }
+
+    async fn finish_gpu_memory_poll(
+        &mut self,
+        worker_id: uuid::Uuid,
+        res: Result<crate::gpu_memory::GpuFreeMemoryProbeOutcome, tokio::task::JoinError>,
+        close_state: &mut SessionCloseState,
+    ) -> Option<GridResult<()>> {
+        let is_idle = self.active_task_table.read().await.is_empty();
+        let monitor = self.gpu_memory_monitor.as_mut()?;
+        if !is_idle {
+            monitor.on_busy();
+            return None;
+        }
+        let Ok(outcome) = res else {
+            return None;
+        };
+        match monitor.observe_idle(tokio::time::Instant::now(), outcome) {
+            crate::gpu_memory::GpuMemoryDecision::NoChange => {
+                if monitor.take_ambiguous_warning_needed() {
+                    warn!(
+                        worker_id = %worker_id,
+                        "Multiple NVIDIA GPUs detected and adapter name did not uniquely match one; keeping initial VRAM figure"
+                    );
+                }
+                None
+            }
+            crate::gpu_memory::GpuMemoryDecision::DisabledAfterFailures { failures, kept_mb } => {
+                warn!(
+                    worker_id = %worker_id,
+                    consecutive_failures = failures,
+                    kept_vram_mb = kept_mb,
+                    "Live GPU free-memory probe failed repeatedly; stopping live VRAM polling and keeping start value"
+                );
+                None
+            }
+            crate::gpu_memory::GpuMemoryDecision::Reregister { old_mb, new_mb } => {
+                self.capabilities.vram_mb = Some(new_mb);
+                info!(
+                    worker_id = %worker_id,
+                    old_vram_mb = old_mb,
+                    new_vram_mb = new_mb,
+                    "Idle GPU free memory changed by more than 1 GiB for 30 s; re-registering immediately"
+                );
+                close_state.farewell = Some(WorkerMessage::Disconnecting {
+                    worker_id,
+                    reason: "GPU free memory changed; re-registering".to_string(),
+                });
+                self.wake_reconnect_pending.store(true, Ordering::Release);
+                Some(Err(GridError::ConnectionClosed))
+            }
+        }
     }
 
     /// The event loop of one registered connection: reacts to the Master's frames, watches for a
@@ -2356,6 +2480,7 @@ impl WorkerClient {
                 .max(Duration::from_millis(50)),
         );
         limit_eval_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let (mut gpu_mem_tick, mut gpu_mem_inflight) = self.init_gpu_memory_poll_state();
 
         let mut close_state = SessionCloseState {
             farewell: None,
@@ -2445,6 +2570,18 @@ impl WorkerClient {
                         &mut ctrl_state,
                     ).await {
                         break res;
+                    }
+                }
+
+                // Live whole-card free GPU memory polling for discrete NVIDIA cards (design 0129).
+                _ = gpu_mem_tick.tick(), if self.gpu_memory_monitor.as_ref().is_some_and(|m| !m.is_disabled()) && gpu_mem_inflight.is_none() => {
+                    self.poll_gpu_memory_if_idle(&mut gpu_mem_inflight).await;
+                }
+
+                res = async { gpu_mem_inflight.as_mut().expect("guarded by is_some").await }, if gpu_mem_inflight.is_some() => {
+                    gpu_mem_inflight = None;
+                    if let Some(done) = self.finish_gpu_memory_poll(worker_id, res, &mut close_state).await {
+                        break done;
                     }
                 }
 
@@ -2609,6 +2746,8 @@ impl WorkerClient {
                     )));
                 }
 
+                let handover_event = self.check_and_record_register_epoch(message.as_deref())?;
+
                 let interval = if heartbeat_interval_secs > 0 {
                     Duration::from_secs(heartbeat_interval_secs)
                 } else {
@@ -2652,10 +2791,7 @@ impl WorkerClient {
                 }
 
                 if hold_secs > 0 {
-                    if self
-                        .resume_deadline
-                        .is_some_and(|d| tokio::time::Instant::now() >= d)
-                    {
+                    if self.resume_window.is_expired(tokio::time::Instant::now()) {
                         self.expire_resume_window("session-resume grace window expired")
                             .await;
                     }
@@ -2692,6 +2828,10 @@ impl WorkerClient {
                         heartbeat_interval_secs = interval.as_secs(),
                         "Worker successfully registered with Master"
                     );
+                }
+
+                if let Some(ev) = handover_event {
+                    self.notify_master_handover(&ev);
                 }
 
                 Ok(interval)

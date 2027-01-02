@@ -7,6 +7,11 @@
 #   ./switch_role.sh status
 #   ./switch_role.sh stop
 #
+# Note: `switch_role.sh master` starts a new, empty master. To move an existing
+# master (queue, results, blobs, members, and cluster keys) to another machine,
+# use `oxideswarm handover give` / `oxideswarm handover take` (see
+# docs/guides/move-the-master.md).
+#
 # Every shared-secret rule of the grid applies (see docs/SECURITY.md):
 #   * the master listens on 0.0.0.0:8088 and, on first start, creates
 #     ~/.oxideswarm/cluster.secret; workers and clients must hold the same file;
@@ -378,6 +383,8 @@ do_master() {
     echo "  * CONNECT FROM OTHER LAN MACHINES (after copying cluster.secret):"
     echo "      ./switch_role.sh worker ${LOCAL_IP}:${CLUSTER_PORT}      (macOS/Linux)"
     echo "      windows\\switch_role.cmd worker ${LOCAL_IP}:${CLUSTER_PORT}   (Windows)"
+    echo "  * MOVE AN EXISTING MASTER LATER (keeping queue, members, and keys):"
+    echo "      oxideswarm handover give   (old master)  ->  oxideswarm handover take <CODE>   (new master)"
     echo "  * Security: authenticated TCP on :${CLUSTER_PORT} encrypts traffic post-handshake (ChaCha20-Poly1305)."
     echo "    Across untrusted WAN networks, use --p2p (QUIC) or a VPN/SSH tunnel."
     echo "=============================================================================="

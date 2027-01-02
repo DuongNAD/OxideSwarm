@@ -159,17 +159,18 @@ class ManagedProcessRunner(private val context: Context) : WorkerEngine {
         activeListener?.onStateChanged(WorkerState.STOPPED, "Worker process terminated")
     }
 
-    private suspend fun readStream(inputStream: java.io.InputStream, prefix: String) = withContext(Dispatchers.IO) {
-        val reader = BufferedReader(InputStreamReader(inputStream))
-        var activeTasks = 0
-        var totalTasks = 0
+    private suspend fun readStream(inputStream: java.io.InputStream, prefix: String) {
+        withContext(Dispatchers.IO) {
+            val reader = BufferedReader(InputStreamReader(inputStream))
+            var activeTasks = 0
+            var totalTasks = 0
 
-        try {
-            var line: String?
-            while (reader.readLine().also { line = it } != null) {
-                line?.let { l ->
+            try {
+                var line: String?
+                while (reader.readLine().also { line = it } != null) {
+                    val l = line ?: continue
                     activeListener?.onLogLine("$prefix $l")
-                    
+
                     // Parse telemetry signals from standard worker log output
                     if (l.contains("Executing task") || l.contains("Task assigned")) {
                         activeTasks++
@@ -180,9 +181,9 @@ class ManagedProcessRunner(private val context: Context) : WorkerEngine {
                         activeListener?.onStatsUpdated(activeTasks, totalTasks)
                     }
                 }
+            } catch (e: Exception) {
+                // Stream closed
             }
-        } catch (e: Exception) {
-            // Stream closed
         }
     }
 
@@ -190,7 +191,8 @@ class ManagedProcessRunner(private val context: Context) : WorkerEngine {
         isRunningFlag.set(false)
         supervisorJob?.cancel()
 
-        process?.let { p ->
+        val p = process
+        if (p != null) {
             try {
                 Log.i(TAG, "Terminating worker process gracefully...")
                 p.destroy()
